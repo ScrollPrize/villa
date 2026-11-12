@@ -51,10 +51,19 @@ class TrainEVAMAE(BaseTrainer):
         self.vit_patch_size = (8, 8, 8)
         
         if mgr is not None:
-            self.mask_ratio = getattr(mgr, 'mask_ratio', self.mask_ratio)
-            self.vit_patch_size = getattr(mgr, 'vit_patch_size', self.vit_patch_size)
-            
-            # Override learning rate, weight decay, and warmup for MAE training
+            # Values set in the config take precedence over the MAE defaults above
+            trc = getattr(mgr, 'tr_configs', None) or {}
+            model_cfg = getattr(mgr, 'model_config', None) or {}
+            self.mask_ratio = getattr(mgr, 'mask_ratio', model_cfg.get('patch_drop_rate', self.mask_ratio))
+            self.vit_patch_size = getattr(mgr, 'vit_patch_size', model_cfg.get('patch_embed_size', self.vit_patch_size))
+            self.drop_path_rate = model_cfg.get('drop_path_rate', self.drop_path_rate)
+            self.attention_drop_rate = model_cfg.get('attn_drop_rate', self.attention_drop_rate)
+            if 'initial_lr' in trc:
+                self.initial_lr = float(trc['initial_lr'])
+            if 'weight_decay' in trc:
+                self.weight_decay = float(trc['weight_decay'])
+
+            # Learning rate, weight decay, and warmup for MAE training
             mgr.initial_lr = self.initial_lr
             mgr.weight_decay = self.weight_decay
             mgr.warmup_duration = self.warmup_duration_whole_net
