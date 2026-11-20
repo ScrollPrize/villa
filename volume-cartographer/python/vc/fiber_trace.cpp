@@ -10,6 +10,8 @@
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
+#include "vc_cache_bindings.hpp"
+
 #include <Python.h>
 
 #include <array>
@@ -188,36 +190,29 @@ struct NormalSamplerHandle {
     std::string location;
 };
 
-vc::lasagna::LasagnaDatasetOpenOptions openOptions(
-    const std::optional<std::string>& remoteCacheRoot,
-    double workingToBaseScale)
+// Datasets are linked to the process caches (configure_caches) when opened.
+vc::lasagna::LasagnaDatasetOpenOptions openOptions(double workingToBaseScale)
 {
     vc::lasagna::LasagnaDatasetOpenOptions options;
     options.workingToBaseScale = workingToBaseScale;
-    if (remoteCacheRoot.has_value())
-        options.remoteCacheRoot = *remoteCacheRoot;
     return options;
 }
 
 std::unique_ptr<PredictionFieldHandle> openPredictionField(
     const std::string& location,
-    size_t cacheBytes,
     int scaledownPower,
-    const std::optional<std::string>& remoteCacheRoot,
     bool enableWidth)
 {
     auto handle = std::make_unique<PredictionFieldHandle>();
     {
         nb::gil_scoped_release release;
         const auto opened = vc::lasagna::LasagnaDataset::openLocation(
-            location, openOptions(remoteCacheRoot, 1.0));
+            location, openOptions(1.0));
         handle->scales = ft::resolveFiberPredictionTraceScales(
             opened.manifest(), scaledownPower);
-        auto manifest = opened.manifest();
-        manifest.workingToBaseScale = handle->scales.traceToBaseScale;
-        handle->dataset = std::make_unique<vc::lasagna::LasagnaDataset>(std::move(manifest));
+        handle->dataset = std::make_unique<vc::lasagna::LasagnaDataset>(
+            opened.atWorkingScale(handle->scales.traceToBaseScale));
         ft::FiberPredictionFieldOptions options;
-        options.maxCachedBytes=cacheBytes;
         options.enableWidth=enableWidth;
         handle->field = std::make_unique<ft::FiberPredictionField>(*handle->dataset, options);
         handle->location = location;
@@ -227,9 +222,7 @@ std::unique_ptr<PredictionFieldHandle> openPredictionField(
 
 std::unique_ptr<NormalSamplerHandle> openNormalSampler(
     const std::string& location,
-    double workingToBaseScale,
-    size_t cacheBytes,
-    const std::optional<std::string>& remoteCacheRoot)
+    double workingToBaseScale)
 {
     if (!(workingToBaseScale > 0.0) || !std::isfinite(workingToBaseScale))
         throw std::invalid_argument("working_to_base_scale must be positive");
@@ -238,9 +231,8 @@ std::unique_ptr<NormalSamplerHandle> openNormalSampler(
         nb::gil_scoped_release release;
         handle->dataset = std::make_unique<vc::lasagna::LasagnaDataset>(
             vc::lasagna::LasagnaDataset::openLocation(
-                location, openOptions(remoteCacheRoot, workingToBaseScale)));
-        handle->sampler = std::make_unique<vc::lasagna::LasagnaNormalSampler>(
-            *handle->dataset, vc::lasagna::LasagnaNormalSamplerOptions{cacheBytes});
+                location, openOptions(workingToBaseScale)));
+        handle->sampler = std::make_unique<vc::lasagna::LasagnaNormalSampler>(*handle->dataset);
         handle->workingToBaseScale = workingToBaseScale;
         handle->location = location;
     }
@@ -910,27 +902,27 @@ NB_MODULE(fiber_trace, m)
                      [](const NormalSamplerHandle& self) { return self.workingToBaseScale; })
         .def_prop_ro("location", [](const NormalSamplerHandle& self) { return self.location; });
 
+    bindCacheConfiguration(m);
     m.def("open_prediction_field", &openPredictionField,
-          "location"_a, "cache_bytes"_a = size_t{512} << 20, "scaledown_power"_a = 2,
-          "remote_cache_root"_a = nb::none(), "enable_width"_a = false,
+          "location"_a, "scaledown_power"_a = 2, "enable_width"_a = false,
           "Open a Lasagna fiber-prediction dataset (presence/nx/ny) as a beam tracer field. "
-          "Trace voxels are prediction voxels divided by 2**scaledown_power.");
+          "Trace voxels are prediction voxels divided by 2**scaledown_power. The dataset reads "
+          "through the process caches (configure_caches), shared with every other dataset.");
     m.def("open_normal_sampler", &openNormalSampler,
-          "location"_a, "working_to_base_scale"_a, "cache_bytes"_a = size_t{512} << 20,
-          "remote_cache_root"_a = nb::none(),
-          "Open a Lasagna normal dataset (nx/ny/grad_mag) at the tracer's working scale.");
+          "location"_a, "working_to_base_scale"_a,
+          "Open a Lasagna normal dataset (nx/ny/grad_mag) at the tracer's working scale, read "
+          "through the process caches (configure_caches).");
 
-    m.def("open_fiber_normal_sampler",[](const PredictionFieldHandle& field,size_t cacheBytes) {
+    m.def("open_fiber_normal_sampler",[](const PredictionFieldHandle& field) {
         auto handle=std::make_unique<NormalSamplerHandle>();
         nb::gil_scoped_release release;
         handle->dataset=std::make_unique<vc::lasagna::LasagnaDataset>(
-            vc::lasagna::fiberNormalManifest(field.dataset->manifest()));
-        handle->sampler=std::make_unique<vc::lasagna::LasagnaNormalSampler>(*handle->dataset,
-            vc::lasagna::LasagnaNormalSamplerOptions{cacheBytes});
+            vc::lasagna::fiberSheetNormalDataset(*field.dataset));
+        handle->sampler=std::make_unique<vc::lasagna::LasagnaNormalSampler>(*handle->dataset);
         handle->workingToBaseScale=field.scales.traceToBaseScale;
         handle->location=field.location;
         return handle;
-    },"field"_a,"cache_bytes"_a=size_t{512}<<20);
+    },"field"_a,"The field's predicted sheet normals, read through the field's caches.");
 
     m.def("prediction_presence_storage",[](const PredictionFieldHandle& field) {
         const auto& manifest=field.dataset->manifest();
