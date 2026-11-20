@@ -283,9 +283,6 @@ CliOptions parseArgs(int argc, char** argv) {
     if (needsPathExtraction(options.command) && options.normalManifestLocation.empty()) fail("--normal-manifest is required");
     if (options.storageChunkSideBaseVoxels <= 0) fail("--storage-chunk-side must be positive");
     vc::fiber_tracer::validateFiberletPathConfig(options.paths);
-    if ((vcr::zarr::isRemote(options.manifestLocation) ||
-         vcr::zarr::isRemote(options.normalManifestLocation)) && options.remoteCacheDirectory.empty())
-        fail("direct remote manifests require --remote-cache-dir");
     return options;
 }
 nlohmann::json fiberletSourceIdentity(
@@ -687,7 +684,6 @@ int runWholeVolumePreprocessing(
 
     vc::lasagna::LasagnaDatasetOpenOptions normalOptions;
     normalOptions.workingToBaseScale = grid.predictionToBaseScale;
-    normalOptions.remoteCacheRoot = options.remoteCacheDirectory;
     const auto normalDataset = vc::lasagna::LasagnaDataset::openLocation(options.normalManifestLocation, normalOptions);
     validateFiberletNormalDatasetCompatibility(grid, normalDataset);
     auto normalSampler =
@@ -759,7 +755,9 @@ int runWholeVolumePreprocessing(
               << " input_chunks=" << totalInput << " missing_chunks=" << scan.missingChunks << " empty_chunks=" << scan.emptyChunks
               << " nonempty_chunks=" << scan.nonemptyChunksZYX.size() << " active_output_chunks=" << activeChunks.size() << '\n';
 
-    auto memoryCache = std::make_shared<vcr::MemoryCache>(options.decodedCacheBytes);
+    // Fiberlet chunk bytes are kept in the run's one memory cache, beside the
+    // prediction and normal chunks.
+    auto memoryCache = vc::VolumeCaches::process()->memory();
     const auto workerCount = static_cast<std::size_t>(std::max(1, options.anchors.parallelThreads));
 
     // Whole-volume parallelism is across chunks so one global worker budget can
@@ -983,10 +981,16 @@ int main(int argc, char** argv) {
     vc::cuda::applyToolOptions(argc, argv);
     try {
         CliOptions options = parseArgs(argc, argv);
-        vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-        openOptions.remoteCacheRoot = options.remoteCacheDirectory;
-        const auto dataset = vc::lasagna::LasagnaDataset::openLocation(options.manifestLocation, openOptions);
-        const vc::fiber_tracer::FiberPredictionField field(dataset, vc::fiber_tracer::FiberPredictionFieldBindingMode::CanonicalStoredGrid, options.decodedCacheBytes);
+        // --cache-gib and --remote-cache-dir set the process caches every
+        // dataset below is linked to.
+        {
+            vc::ProcessCacheSettings caches;
+            caches.memoryBytes = options.decodedCacheBytes;
+            caches.remoteCacheRoot = options.remoteCacheDirectory;
+            vc::VolumeCaches::configureProcess(caches);
+        }
+        const auto dataset = vc::lasagna::LasagnaDataset::openLocation(options.manifestLocation);
+        const vc::fiber_tracer::FiberPredictionField field(dataset, vc::fiber_tracer::FiberPredictionFieldBindingMode::CanonicalStoredGrid);
         const auto grid = field.storedGridInfo();
         if (isWholeVolumeCommand(options.command)) return runWholeVolumePreprocessing(options, dataset, field, grid);
         if (options.command == Command::Anchors) {
@@ -1045,7 +1049,6 @@ int main(int argc, char** argv) {
 
         vc::lasagna::LasagnaDatasetOpenOptions normalOptions;
         normalOptions.workingToBaseScale = grid.predictionToBaseScale;
-        normalOptions.remoteCacheRoot = options.remoteCacheDirectory;
         const auto normalDataset = vc::lasagna::LasagnaDataset::openLocation(options.normalManifestLocation, normalOptions);
         vc::fiber_tracer::validateFiberletNormalDatasetCompatibility(grid, normalDataset);
         const vc::lasagna::LasagnaNormalSampler normalSampler(normalDataset);

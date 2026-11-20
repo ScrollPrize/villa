@@ -315,6 +315,21 @@ int run(const std::string& configPath)
         }
         measuredOptions = measuredOptionsFrom(cfg);
         signOptions = signOptionsFrom(cfg);
+        // One memory budget and one remote cache root for everything the run
+        // reads: the datasets below are linked to the process caches.
+        {
+            const auto section = cfg.value("caches", Json::object());
+            vc::ProcessCacheSettings settings;
+            if (section.contains("memory_bytes")) settings.memoryBytes = section.at("memory_bytes").get<std::size_t>();
+            if (section.contains("remote_cache")) settings.remoteCacheRoot = section.at("remote_cache").get<std::string>();
+            vc::VolumeCaches::configureProcess(settings);
+            for (const char* name : {"winding", "prediction"})
+                for (const char* key : {"cache_bytes", "remote_cache"})
+                    if (cfg.value(name, Json::object()).contains(key))
+                        throw std::invalid_argument(std::string(name) + "." + key +
+                                                    " is not a setting: the run has one cache, caches.memory_bytes "
+                                                    "and caches.remote_cache");
+        }
         std::unique_ptr<vc::lasagna::LasagnaNormalSampler> sampler;
         ScaffoldWindingDistances distances;
         if (eventOptions->measureWindingDistances) {
@@ -327,10 +342,8 @@ int run(const std::string& configPath)
                 throw std::invalid_argument("measured winding separations are sampled in base voxels; run at scale 1");
             vc::lasagna::LasagnaDatasetOpenOptions open;
             open.workingToBaseScale = 1.;
-            if (section.contains("remote_cache")) open.remoteCacheRoot = section.at("remote_cache").get<std::string>();
             auto dataset = vc::lasagna::LasagnaDataset::openLocation(section.at("manifest"), open);
             vc::lasagna::LasagnaNormalSamplerOptions samplerOptions;
-            samplerOptions.maxCachedBytes = section.value("cache_bytes", samplerOptions.maxCachedBytes);
             samplerOptions.readerThreads = section.value("reader_threads", std::size_t{0});
             samplerOptions.windingRegionBaseVoxels =
                 section.value("region_base_voxels", samplerOptions.windingRegionBaseVoxels);
@@ -358,19 +371,16 @@ int run(const std::string& configPath)
                 throw std::invalid_argument("normals.source fused needs prediction.manifest");
             vc::lasagna::LasagnaDatasetOpenOptions open;
             open.workingToBaseScale = 1.;
-            if (section.contains("remote_cache")) open.remoteCacheRoot = section.at("remote_cache").get<std::string>();
             predictionDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
                 vc::lasagna::LasagnaDataset::openLocation(section.at("manifest"), open));
             normalOptions->predictionIdentity = section.at("manifest").get<std::string>();
             sheetDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
                 vc::lasagna::fiberSheetNormalDataset(*predictionDataset));
             vc::lasagna::LasagnaNormalSamplerOptions samplerOptions;
-            samplerOptions.maxCachedBytes = section.value("cache_bytes", samplerOptions.maxCachedBytes);
             samplerOptions.readerThreads = section.value("reader_threads", std::size_t{0});
             sheetSampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*sheetDataset, samplerOptions);
-            predictionArrays = std::make_shared<vc::lasagna::LasagnaGroupArrays>(samplerOptions.maxCachedBytes, true);
-            const auto presence =
-                vc::lasagna::bindLasagnaChannel(predictionDataset->manifest(), "presence", *predictionArrays);
+            predictionArrays = std::make_shared<vc::lasagna::LasagnaGroupArrays>(*predictionDataset, true);
+            const auto presence = vc::lasagna::bindLasagnaChannel(*predictionArrays, "presence");
             axisSampler = [sheetSampler, presence](std::span<const vc::geometry::Point> points,
                                                    std::size_t workers) {
                 std::vector<cv::Vec3d> xyz;

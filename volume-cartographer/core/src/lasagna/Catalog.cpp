@@ -9,10 +9,12 @@
 
 namespace vc::lasagna {
 namespace {
-void validateGroupDescriptor(const vc::lasagna::LasagnaDatasetManifest& manifest,
+void validateGroupDescriptor(const vc::lasagna::LasagnaDataset& dataset,
                              const vc::lasagna::LasagnaChannelGroup& group)
 {
-    const auto meta = vc::lasagna::openLasagnaGroupArray(group, nullptr).meta;
+    const auto& manifest = dataset.manifest();
+    // Metadata only: no chunk is read.
+    const auto meta = vc::lasagna::openLasagnaGroupArrayUncached(dataset, group).meta;
     if (meta.dtype != "|u1")
         throw std::runtime_error("Lasagna channel group '" + group.name +
                                  "' must be uint8");
@@ -65,8 +67,8 @@ CatalogDatasetKind validatePrepared(const vcr::catalog::OpenDataVolume& volume,
     for (const auto& group : manifest.groups) {
         if (scheduled.insert(group.relativeZarrKey).second) {
             const auto* groupPtr = &group;
-            validations.push_back(std::async(std::launch::async, [&manifest, groupPtr]() {
-                validateGroupDescriptor(manifest, *groupPtr);
+            validations.push_back(std::async(std::launch::async, [&dataset, groupPtr]() {
+                validateGroupDescriptor(dataset, *groupPtr);
             }));
         }
     }
@@ -162,10 +164,7 @@ CachedCatalogDataset cacheCatalogDataset(
     } else {
         const auto manifestUrl = discoverManifestUrl(artifactUrl);
         relativeName = manifestUrl.substr(manifestUrl.find_last_of('/') + 1);
-        LasagnaDatasetOpenOptions options;
-        options.remoteCacheRoot = cacheRoot;
-        options.discoverAwsCredentials = false;
-        (void)materializeLasagnaManifest(manifestUrl, options);
+        (void)materializeLasagnaManifest(manifestUrl, cacheRoot, false, false);
         if (!std::filesystem::is_regular_file(finalDir / relativeName))
             throw std::runtime_error("Lasagna manifest did not cache at " + (finalDir / relativeName).string());
     }

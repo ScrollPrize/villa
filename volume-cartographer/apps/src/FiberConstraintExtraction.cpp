@@ -194,7 +194,17 @@ int runFiberConstraintExtraction(int argc, char** argv)
         throw std::invalid_argument("Fiber source must be sealed or history enabled; input was not modified");
     vc::lasagna::LasagnaDatasetOpenOptions open;
     open.workingToBaseScale=1.;
-    open.remoteCacheRoot=cfg.at("remote_cache").get<std::string>();
+    // One decoded-chunk budget and one remote cache root for the run: every
+    // dataset opened below is linked to the process caches.
+    {
+        vc::ProcessCacheSettings caches;
+        const auto cacheMode=cfg.value("normal_cache_mode",std::string("auto"));
+        if(cacheMode=="auto") caches.memoryAvailableFraction=cfg.value("normal_cache_fraction",0.5);
+        else if(cacheMode!="fixed") throw std::invalid_argument("normal_cache_mode must be fixed or auto");
+        else if(cfg.contains("normal_cache_bytes")) caches.memoryBytes=cfg.at("normal_cache_bytes").get<std::size_t>();
+        caches.remoteCacheRoot=cfg.at("remote_cache").get<std::string>();
+        vc::VolumeCaches::configureProcess(caches);
+    }
     auto normalInput=openFiberConstraintSource(cfg,"normal",scan,open);
     auto dataset=std::move(normalInput.dataset);
     auto provenance=std::move(normalInput.provenance);
@@ -202,7 +212,7 @@ int runFiberConstraintExtraction(int argc, char** argv)
     // "fused": the compound sheet axis, weighted by its presence, pulls the geometry
     // strip normals (chunk pipeline). The presence channel is bound from the
     // prediction's own manifest, which the sheet-normal view below renames.
-    const auto predictionManifest=dataset.manifest();
+    const auto predictionDataset=dataset;
     if(normalSource=="fiber"||normalSource=="fused"){
         if(normalSource=="fused"&&!cfg.value("chunk_pipeline",true))
             throw std::invalid_argument("normal_source fused requires the chunk pipeline");
@@ -350,17 +360,6 @@ int runFiberConstraintExtraction(int argc, char** argv)
         return 0;
     }
     vc::lasagna::LasagnaNormalSamplerOptions samplerOptions;
-    samplerOptions.maxCachedBytes=cfg.value("normal_cache_bytes",samplerOptions.maxCachedBytes);
-    const auto cacheMode=cfg.value("normal_cache_mode",std::string("auto"));
-    if(cacheMode=="auto") {
-        samplerOptions.autoCacheFraction=cfg.value("normal_cache_fraction",0.5);
-        // One process budget, not one fraction of available RAM per dataset.
-        samplerOptions.memoryCache=vcr::MemoryCache::automatic(*samplerOptions.autoCacheFraction);
-    } else if(cacheMode!="fixed") {
-        throw std::invalid_argument("normal_cache_mode must be fixed or auto");
-    } else if(cfg.value("normal_cache_shared",false)) {
-        samplerOptions.memoryCache=std::make_shared<vcr::MemoryCache>(samplerOptions.maxCachedBytes);
-    }
     samplerOptions.channelCache=cfg.value("normal_channel_cache",false);
     samplerOptions.readerThreads=cfg.value("reader_threads",size_t{0});
     samplerOptions.pointInterpolation=cfg.value("normal_point_interpolation",true);
@@ -372,11 +371,9 @@ int runFiberConstraintExtraction(int argc, char** argv)
     std::unique_ptr<vc::lasagna::LasagnaGroupArrays> presenceArrays;
     std::optional<vc::lasagna::LasagnaChannelBinding> presence;
     if(normalSource=="fused"){
-        presenceArrays=samplerOptions.memoryCache
-            ?std::make_unique<vc::lasagna::LasagnaGroupArrays>(samplerOptions.memoryCache,samplerOptions.channelCache)
-            :std::make_unique<vc::lasagna::LasagnaGroupArrays>(samplerOptions.maxCachedBytes,samplerOptions.channelCache);
+        presenceArrays=std::make_unique<vc::lasagna::LasagnaGroupArrays>(predictionDataset,samplerOptions.channelCache);
         presenceArrays->readerThreads=samplerOptions.readerThreads;
-        presence=vc::lasagna::bindLasagnaChannel(predictionManifest,"presence",*presenceArrays);
+        presence=vc::lasagna::bindLasagnaChannel(*presenceArrays,"presence");
     }
     std::unique_ptr<vc::lasagna::LasagnaNormalSampler> separateWindings;
     if(windingInput)separateWindings=std::make_unique<vc::lasagna::LasagnaNormalSampler>(windingInput->dataset,samplerOptions);
@@ -431,8 +428,8 @@ int runFiberConstraintExtraction(int argc, char** argv)
         vcr::zarr::atomicWrite(std::filesystem::path(cfg.at("output").get<std::string>()),benchmark.dump(2)+"\n");
         std::cout<<benchmark.dump()<<std::endl;return 0;
     }
-    vc::lasagna::LasagnaGroupArrays arrays(0);
-    const double spacing=vc::lasagna::bindLasagnaChannel(dataset.manifest(),"nx",arrays).spacing;
+    auto arrays=vc::lasagna::LasagnaGroupArrays::uncached(dataset);
+    const double spacing=vc::lasagna::bindLasagnaChannel(arrays,"nx").spacing;
     std::cout<<"selected fibers="<<lines.size()<<" points="<<totalPoints<<" arc_base="<<totalArc
              <<" unsigned normals; no alignment"<<std::endl;
     Json result={{"config",cfg},{"fibers_store_uuid",store.uuid(txn)},
@@ -542,7 +539,7 @@ int runFiberConstraintExtraction(int argc, char** argv)
         for(const auto& mapping:mappings)databaseOptions.baseToStored.push_back(mapping.inverse());
         const auto axis=loadAxis();
         result["chunk_pipeline"]=extractFiberConstraintChunks(cfg,result,ids,lines,options,normals,windingSampler,axis,std::move(databaseOptions),[&] {
-            // The two samplers share the auto cache: count each cache once.
+            // The samplers share the process cache: count each cache once.
             Json caches=Json::array();std::set<const vcr::MemoryCache*> seen;size_t bytes=0;
             for(const auto* sampler:{&normals,&windingSampler})for(const auto& binding:sampler->regionChannels())
                 if(const auto& cache=binding.array->memory_cache();cache&&seen.insert(cache.get()).second) {

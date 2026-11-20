@@ -231,7 +231,6 @@ std::optional<ResolvedOpenDataLasagna> resolveLasagnaSnapshot(const LasagnaResol
     const auto manualLocation = snapshot.manualLocation;
     if (manualLocation.empty()) return std::nullopt;
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = vc3d::remoteCachePathFs();
     const auto resolvedLocation = vcr::zarr::isRemote(manualLocation)
         ? manualLocation
         : vc::project::resolveLocalPath(manualLocation, snapshot.projectPath.parent_path()).string();

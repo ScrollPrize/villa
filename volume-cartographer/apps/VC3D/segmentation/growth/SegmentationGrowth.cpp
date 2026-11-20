@@ -295,12 +295,11 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
             qCInfo(lcSegGrowth) << "  regular tracer OpenMP threads forced to 1";
         }
 
-        // The tracer samples the working level point by point from its memory cache
-        // (the tracer's cache_size parameter, as for vc_grow_seg_from_seed).
-        auto options = context.volume->sourceOpenOptions();
-        options.memoryCache = std::make_shared<vcr::MemoryCache>(size_t(params.value("cache_size", 1e9)));
+        // The tracer samples the working level point by point from the memory
+        // cache the volume shares with every viewer and tool of the application.
         auto level = vcr::zarr::openPyramidLevel(
-            context.volume->sourceLocation(), context.volume->baseScaleLevel(), options);
+            context.volume->sourceLocation(), context.volume->baseScaleLevel(),
+            context.volume->sourceOpenOptions());
         QuadSurface* surface = tracer(*level.array,
                                       1.0f,
                                       origin,

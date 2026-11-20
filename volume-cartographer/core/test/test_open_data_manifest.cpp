@@ -483,7 +483,7 @@ TEST_CASE("Manual project Lasagna resolution materializes a selected remote mani
     server.serveDirectory(served);
     const std::string location = server.url() + "/manual/data.lasagna.json";
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-    openOptions.remoteCacheRoot = root;
+    openOptions.detachedCaches = vc::VolumeCaches::detached(0, root);
     const auto cached = vc::lasagna::LasagnaDataset::openLocation(
         location, openOptions);
 

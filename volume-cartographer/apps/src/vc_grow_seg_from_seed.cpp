@@ -322,11 +322,17 @@ static int run_main(int argc, char *argv[])
     nlohmann::json remote_metadata;
     if (std::isfinite(requested_voxelsize) && requested_voxelsize > 0.0)
         remote_metadata["voxelsize"] = requested_voxelsize;
+    // cache_size is the decoded-chunk budget of the process caches the volume
+    // is read through.
+    {
+        vc::ProcessCacheSettings caches;
+        caches.memoryBytes = size_t(params.value("cache_size", 1e9));
+        vc::VolumeCaches::configureProcess(caches);
+    }
     auto volume = remote_volume
         ? Volume::NewFromUrl(volume_arg, remote_metadata)
         : Volume::New(vol_path);
-    auto level0_options = volume->sourceOpenOptions();
-    level0_options.memoryCache = std::make_shared<vcr::MemoryCache>(size_t(params.value("cache_size", 1e9)));
+    const auto level0_options = volume->sourceOpenOptions();
     // The tracer reads this level only: a sparse pyramid without it fails here.
     std::shared_ptr<vcr::zarr::OpenedArray> level0;
     try {

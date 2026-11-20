@@ -4,6 +4,7 @@
 #include <vc_reader/grid.hpp>
 #include <vc_reader/display.hpp>
 #include <vc_reader/zarr.hpp>
+#include "vc/core/util/VolumeCaches.hpp"
 #include <vc_reader/array.hpp>
 
 #include <opencv2/core.hpp>
@@ -471,8 +472,13 @@ int main(int argc, char *argv[])
     const RefinementConfig cfg = parse_config(params);
 
     const int level = std::stoi(cfg.dataset_group);
-    vcr::zarr::OpenOptions options;
-    options.memoryCache = std::make_shared<vcr::MemoryCache>(cfg.cache_bytes);
+    // The volume is read through the process caches, of the configured budget.
+    {
+        vc::ProcessCacheSettings caches;
+        caches.memoryBytes = cfg.cache_bytes;
+        vc::VolumeCaches::configureProcess(caches);
+    }
+    const auto options = vc::VolumeCaches::process()->openOptions(false);
     std::optional<vcr::zarr::OpenedArray> opened;
     vcr::zarr::LevelPlacement base;
     try {

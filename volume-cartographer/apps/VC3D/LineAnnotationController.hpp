@@ -532,10 +532,9 @@ public:
     // datasets - possibly remote manifests - are opened on any thread.
     struct FiberOptimizationInputSources {
         bool loaded = false;
-        std::filesystem::path projectDirectory, remoteCacheRoot;
+        std::filesystem::path projectDirectory;
         std::string fiberDataset, lasagnaDataset, normalSource;
         std::optional<std::array<std::size_t, 3>> annotationShapeZYX;
-        std::shared_ptr<vcr::MemoryCache> memoryCache;
     };
     [[nodiscard]] FiberOptimizationInputSources fiberOptimizationInputSources() const;
     [[nodiscard]] static std::optional<ResolvedFiberOptimizationInputs>

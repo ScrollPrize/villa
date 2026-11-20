@@ -8496,18 +8496,17 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
                     if (approximatelyEqual(scale, session.workingToBaseScale)) return true;
                 }
                 vc::lasagna::LasagnaDatasetOpenOptions options;
-                options.remoteCacheRoot = vc3d::remoteCachePathFs();
                 const auto location = vcr::zarr::isRemote(fiberLocation)
                     ? fiberLocation : vc::project::resolveLocalPath(
                         fiberLocation, vpkg->path().parent_path()).string();
                 const auto opened = vc::lasagna::LasagnaDataset::openLocation(location, options);
                 if (vc3d::line_annotation::usePredictedFiberNormals(opened.manifest(), normalPreference)) {
-                    auto manifest = vc::lasagna::fiberNormalManifest(opened.manifest());
                     // Annotation points are in the displayed volume's grid. A
                     // compound pyramid can start below the model's base/L0.
-                    manifest.workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
-                        manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
-                    auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+                    auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
+                        vc::lasagna::fiberSheetNormalDataset(opened).atWorkingScale(
+                            vc3d::line_annotation::resolveFiberNormalCoordinateScales(
+                                opened.manifest().baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase));
                     auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
                     session.dataset = std::move(dataset);
                     session.normalSampler = std::move(sampler);
@@ -8582,16 +8581,13 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
     auto openSelectedDataset = [&](const std::string& location) {
         vc::lasagna::LasagnaDatasetOpenOptions options;
         options.workingToBaseScale = workingToBaseScale;
-        options.remoteCacheRoot = vc3d::remoteCachePathFs();
         const std::string resolved =
             vcr::zarr::isRemote(location) ? location : vc::project::resolveLocalPath(location, vpkg->path().parent_path()).string();
         auto opened = vc::lasagna::LasagnaDataset::openLocation(resolved, options);
         if (annotationShapeZYX(_state) && opened.manifest().baseShapeZYX) {
-            auto manifest = opened.manifest();
             workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
-                manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
-            manifest.workingToBaseScale = workingToBaseScale;
-            return vc::lasagna::LasagnaDataset(std::move(manifest));
+                opened.manifest().baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
+            return opened.atWorkingScale(workingToBaseScale);
         }
         return opened;
     };
@@ -8863,7 +8859,6 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
             manifestPath = vc::project::resolveLocalPath(selected, vpkg->path().parent_path());
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
             const std::string resolved = vcr::zarr::isRemote(selected)
                 ? selected
                 : vc::project::resolveLocalPath(
@@ -8897,7 +8892,6 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
         session.selectedFiberInferenceDatasetLocation != selected) {
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
             const std::string resolved = vcr::zarr::isRemote(selected)
                 ? selected
                 : vc::project::resolveLocalPath(
@@ -8908,10 +8902,8 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
             const auto traceScales =
                 vc::fiber_tracer::resolveFiberPredictionTraceScales(
                     openedDataset.manifest());
-            auto predictionManifest = openedDataset.manifest();
-            predictionManifest.workingToBaseScale = traceScales.traceToBaseScale;
             auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(predictionManifest));
+                openedDataset.atWorkingScale(traceScales.traceToBaseScale));
             auto field = std::make_shared<vc::fiber_tracer::FiberPredictionField>(*dataset);
             session.fiberInferenceDataset = std::move(dataset);
             session.fiberPredictionField = std::move(field);
@@ -8947,18 +8939,17 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
         try {
             vc::lasagna::LasagnaDatasetOpenOptions options;
             options.workingToBaseScale = session.fiberTraceToBaseScale;
-            options.remoteCacheRoot = vc3d::remoteCachePathFs();
             const std::string normalLocation =
                 vcr::zarr::isRemote(session.selectedDatasetLocation)
                     ? session.selectedDatasetLocation
                     : vc::project::resolveLocalPath(
                           session.selectedDatasetLocation,
                           vpkg->path().parent_path()).string();
-            auto manifest = session.usingFiberNormals
-                ? session.dataset->manifest()
-                : vc::lasagna::LasagnaDataset::openLocation(normalLocation, options).manifest();
-            manifest.workingToBaseScale = traceToNormalBase;
-            auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+            auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
+                (session.usingFiberNormals
+                     ? *session.dataset
+                     : vc::lasagna::LasagnaDataset::openLocation(normalLocation, options))
+                    .atWorkingScale(traceToNormalBase));
             auto sampler =
                 std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
             session.traceNormalDataset = std::move(dataset);
@@ -12895,7 +12886,6 @@ LineAnnotationController::resolveFiberOptimizationInputs(
         return std::nullopt;
     }
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = sources.remoteCacheRoot;
     const auto resolveLocation = [&sources](const std::string& location) {
         return vcr::zarr::isRemote(location)
             ? location
@@ -12914,10 +12904,8 @@ LineAnnotationController::resolveFiberOptimizationInputs(
                 resolveLocation(candidate), options);
             const auto scales =
                 vc::fiber_tracer::resolveFiberPredictionTraceScales(opened.manifest());
-            auto manifest = opened.manifest();
-            manifest.workingToBaseScale = scales.traceToBaseScale;
             auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(manifest));
+                opened.atWorkingScale(scales.traceToBaseScale));
             auto predictions =
                 std::make_shared<vc::fiber_tracer::FiberPredictionField>(*dataset);
             result.fiberManifestLocation = candidate;
@@ -12950,36 +12938,29 @@ LineAnnotationController::resolveFiberOptimizationInputs(
         if (candidate.empty() || result.normalDataset || !result.fiberDataset)
             continue;
         try {
-            auto normalManifest = predictedNormals
-                ? vc::lasagna::fiberNormalManifest(result.fiberDataset->manifest())
+            // Every dataset here reads through the application's caches, linked
+            // when it was opened; the samplers are rebuilt per request and reuse
+            // what the process already decoded.
+            const auto normalSource = predictedNormals
+                ? vc::lasagna::fiberSheetNormalDataset(*result.fiberDataset)
                 : vc::lasagna::LasagnaDataset::openLocation(
-                    resolveLocation(candidate), options).manifest();
+                    resolveLocation(candidate), options);
+            const auto& normalManifest = normalSource.manifest();
             const auto coordinateScales =
                 vc3d::line_annotation::resolveFiberNormalCoordinateScales(
                     normalManifest.baseShapeZYX,
                     sources.annotationShapeZYX.has_value() ? sources.annotationShapeZYX : result.fiberDataset->manifest().baseShapeZYX,
                     result.traceToBaseScale);
 
-            auto baseManifest = normalManifest;
-            baseManifest.workingToBaseScale =
-                coordinateScales.fiberBaseToNormalBase;
             auto baseDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(baseManifest));
-            // The app's own chunk cache, never a private one: these
-            // samplers are rebuilt per request and would otherwise start
-            // cold and re-read what the process already decoded.
-            vc::lasagna::LasagnaNormalSamplerOptions samplerOptions;
-            samplerOptions.memoryCache = sources.memoryCache;
+                normalSource.atWorkingScale(coordinateScales.fiberBaseToNormalBase));
             auto baseSampler =
-                std::make_shared<vc::lasagna::LasagnaNormalSampler>(*baseDataset, samplerOptions);
+                std::make_shared<vc::lasagna::LasagnaNormalSampler>(*baseDataset);
 
-            auto traceManifest = normalManifest;
-            traceManifest.workingToBaseScale =
-                coordinateScales.traceToNormalBase;
             auto traceDataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                std::move(traceManifest));
+                normalSource.atWorkingScale(coordinateScales.traceToNormalBase));
             auto traceSampler =
-                std::make_shared<vc::lasagna::LasagnaNormalSampler>(*traceDataset, samplerOptions);
+                std::make_shared<vc::lasagna::LasagnaNormalSampler>(*traceDataset);
 
             result.normalManifestLocation = candidate;
             result.normalDataset = std::move(baseDataset);
@@ -13011,14 +12992,12 @@ LineAnnotationController::FiberOptimizationInputSources LineAnnotationController
     const auto vpkg = _state->vpkg();
     sources.loaded = true;
     sources.projectDirectory = vpkg->path().parent_path();
-    sources.remoteCacheRoot = vc3d::remoteCachePathFs();
     sources.fiberDataset = vpkg->selectedFiberInferenceDataset();
     const auto fiberEntries = vpkg->fiberInferenceDatasetEntries();
     if (sources.fiberDataset.empty() && fiberEntries.size() == 1) sources.fiberDataset = fiberEntries.front().location;
     sources.lasagnaDataset = vpkg->selectedLasagnaDataset();
     sources.normalSource = vpkg->annotationNormalSource();
     sources.annotationShapeZYX = annotationShapeZYX(_state);
-    sources.memoryCache = _state->volumeMemoryCache();
     return sources;
 }
 

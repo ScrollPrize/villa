@@ -384,7 +384,7 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
         spec.useAwsSigv4 ? signedS3Location(remoteUrl) : remoteUrl,
         discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     // VC's cache root, byte limit, floor and parallelism apply from the first metadata read.
-    auto openOptions = vc::settings::remoteOpenOptions(vc::settings::remoteCachePath());
+    auto openOptions = vc::VolumeCaches::process()->uncachedOpenOptions(true);
     openOptions.access = access;
     const auto allLevels = vcr::zarr::pyramidLevels(
         access.kind == vcr::zarr::Access::Kind::Anonymous ? remoteUrl : signedS3Location(remoteUrl), openOptions);
@@ -417,7 +417,6 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
     vol->remoteLocator_ = spec.portableLocator;
     vol->baseScaleLevel_ = spec.baseScaleLevel;
     vol->remoteAccess_ = access;
-    vol->remoteCacheRoot_ = vc::settings::remoteCachePath();
     const auto& first = physical[static_cast<std::size_t>(firstPresentLevel)];
     vol->_slices = baseExtent(first.shape[0], first.placement.scale[0] / working.scale[0]);
     vol->_height = baseExtent(first.shape[1], first.placement.scale[1] / working.scale[1]);
@@ -501,28 +500,46 @@ std::string Volume::sourceLocation() const
     return remoteAccess_.kind == vcr::zarr::Access::Kind::Anonymous ? remoteUrl_ : signedS3Location(remoteUrl_);
 }
 
-vcr::zarr::OpenOptions Volume::sourceOpenOptions() const
+vcr::zarr::OpenOptions Volume::uncachedSourceOpenOptions() const
 {
     if (!isRemote_)
         return {};
     // Chunks live at <root>/<scheme>/<bucket>/<path>, shared with every vc_reader
     // user of the root. A volume cached by an earlier VC3D keeps its own folder.
-    auto options = vc::settings::remoteOpenOptions(remoteCacheRoot_);
+    auto options = caches_->uncachedOpenOptions(true);
     options.access = remoteAccess_;
-    if (!remoteCacheRoot_.empty()) {
-        options.compressCache = vc::settings::remoteCacheDelta3dEnabled();
-        if (const auto folder = remoteCacheRoot_ / remoteSourceCacheId_; std::filesystem::is_directory(folder))
-            options.vc3dVolumeDir = folder;
-    }
+    options.compressCache = vc::settings::remoteCacheDelta3dEnabled();
+    if (const auto folder = caches_->remoteCacheRoot() / remoteSourceCacheId_; std::filesystem::is_directory(folder))
+        options.vc3dVolumeDir = folder;
     return options;
+}
+
+vcr::zarr::OpenOptions Volume::sourceOpenOptions() const
+{
+    auto options = uncachedSourceOpenOptions();
+    options.memoryCache = caches_->memory();
+    return options;
+}
+
+std::filesystem::path Volume::remoteCacheRoot() const
+{
+    return isRemote_ ? caches_->remoteCacheRoot() : std::filesystem::path{};
+}
+
+void Volume::detachCaches(std::shared_ptr<vc::VolumeCaches> detached)
+{
+    if (!detached)
+        throw std::invalid_argument("detachCaches needs caches");
+    caches_ = std::move(detached);
 }
 
 std::filesystem::path Volume::remotePersistentCachePath() const
 {
-    if (!isRemote_ || remoteCacheRoot_.empty())
+    if (!isRemote_)
         return {};
-    const auto folder = remoteCacheRoot_ / remoteSourceCacheId_;
-    return std::filesystem::is_directory(folder) ? folder : vcr::zarr::decodedCachePath(remoteCacheRoot_, sourceLocation());
+    const auto root = caches_->remoteCacheRoot();
+    const auto folder = root / remoteSourceCacheId_;
+    return std::filesystem::is_directory(folder) ? folder : vcr::zarr::decodedCachePath(root, sourceLocation());
 }
 
 int Volume::sliceWidth() const noexcept { return _width; }

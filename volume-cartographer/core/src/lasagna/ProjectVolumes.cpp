@@ -66,8 +66,7 @@ namespace
 {
 // Base shapes per manifest location: a manifest is immutable, so each is read
 // once however often the project's volumes are walked.
-std::optional<std::array<std::size_t, 3>> baseShapeOfTags(const std::vector<std::string>& tags,
-                                                          const std::filesystem::path& remoteCacheRoot)
+std::optional<std::array<std::size_t, 3>> baseShapeOfTags(const std::vector<std::string>& tags)
 {
     static std::mutex mutex;
     static std::map<std::string, std::optional<std::array<std::size_t, 3>>> cache;
@@ -80,9 +79,7 @@ std::optional<std::array<std::size_t, 3>> baseShapeOfTags(const std::vector<std:
         if (const auto cached = cache.find(location); cached != cache.end()) return cached->second;
         std::optional<std::array<std::size_t, 3>> shape;
         try {
-            LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot = remoteCacheRoot;
-            shape = LasagnaDataset::openLocation(location, options).manifest().baseShapeZYX;
+            shape = LasagnaDataset::openLocation(location).manifest().baseShapeZYX;
         } catch (const std::exception&) {
             shape = std::nullopt;  // unreadable manifest: no base, no edge
         }
@@ -93,8 +90,7 @@ std::optional<std::array<std::size_t, 3>> baseShapeOfTags(const std::vector<std:
 }
 }  // namespace
 
-std::vector<vcr::catalog::Registration> lasagnaProjectRegistrations(const VolumePkg& pkg,
-                                                                   const std::filesystem::path& remoteCacheRoot)
+std::vector<vcr::catalog::Registration> lasagnaProjectRegistrations(const VolumePkg& pkg)
 {
     std::vector<LasagnaRegistrationVolume> volumes;
     for (const auto& id : pkg.volumeIDs()) {
@@ -112,7 +108,7 @@ std::vector<vcr::catalog::Registration> lasagnaProjectRegistrations(const Volume
         entry.coordinateId = voxels.volume;
         entry.coordinateScale = voxels.scale;
         entry.shapeZYX = {std::size_t(shape[0]), std::size_t(shape[1]), std::size_t(shape[2])};
-        entry.lasagnaBaseShapeZYX = baseShapeOfTags(pkg.volumeTags(id), remoteCacheRoot);
+        entry.lasagnaBaseShapeZYX = baseShapeOfTags(pkg.volumeTags(id));
         volumes.push_back(std::move(entry));
     }
     return lasagnaBaseShapeRegistrations(volumes);
