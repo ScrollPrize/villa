@@ -187,6 +187,16 @@ public:
     }
 
     std::size_t max_bytes() const { return budget_.load(std::memory_order_relaxed); }
+    // Changes the byte budget of a fixed cache while it is in use; a smaller budget
+    // evicts down to it. An auto-sized cache follows available memory instead and
+    // throws std::logic_error.
+    void set_max_bytes(std::size_t max_bytes)
+    {
+        if (auto_) throw std::logic_error("an auto-sized memory cache has no byte budget to set");
+        budget_.store(max_bytes, std::memory_order_relaxed);
+        if (maintenance_.load(std::memory_order_relaxed)) request_eviction();
+        else trim();
+    }
     bool is_auto() const noexcept { return auto_.has_value(); }
     double fraction() const noexcept { return auto_ ? auto_->fraction : 0; }
     double smoothing_seconds() const noexcept { return auto_ ? auto_->smoothing_seconds : 0; }

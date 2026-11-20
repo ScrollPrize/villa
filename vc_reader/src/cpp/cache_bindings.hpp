@@ -1,7 +1,9 @@
 #pragma once
 #include <vc_reader/cache.hpp>
+#include <vc_reader/array.hpp>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
+#include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -50,5 +52,12 @@ inline void bind(nanobind::module_& m)
     m.def("download_prefix", &downloadPrefix, "location"_a, "options"_a,
           "workers"_a = 16, "progress"_a.none() = DownloadCallback{}, "cancel"_a.none() = nullptr,
           nb::call_guard<nb::gil_scoped_release>());
+    m.def("process_memory_cache", &processMemoryCache,
+          "The one decoded-chunk MemoryCache of this process, created on first use. Not for forked workers.");
+    m.def("configure_process_memory_cache", [](std::size_t maxBytes, double availableFraction) {
+              configureProcessMemoryCache({maxBytes, availableFraction});
+          }, "max_bytes"_a = kDefaultProcessMemoryCacheBytes, "available_fraction"_a = 0.,
+          "Set the process memory cache's budget; a byte budget also resizes an existing cache.");
+    m.def("process_memory_cache_created", &processMemoryCacheCreated);
 }
 } // namespace vcr::cache::python

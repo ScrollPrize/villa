@@ -13,6 +13,57 @@ namespace vcr::cache {
 
 namespace {
 
+struct ProcessMemory {
+    std::mutex mutex;
+    ProcessMemoryBudget budget;
+    std::shared_ptr<MemoryCache> cache;
+};
+
+ProcessMemory& processMemory()
+{
+    static ProcessMemory state;
+    return state;
+}
+
+} // namespace
+
+std::shared_ptr<MemoryCache> processMemoryCache()
+{
+    auto& state = processMemory();
+    std::lock_guard lock(state.mutex);
+    if (!state.cache)
+        state.cache = state.budget.availableFraction > 0 ? MemoryCache::automatic(state.budget.availableFraction)
+                                                         : std::make_shared<MemoryCache>(state.budget.bytes);
+    return state.cache;
+}
+
+void configureProcessMemoryCache(const ProcessMemoryBudget& budget)
+{
+    if (!(budget.availableFraction >= 0 && budget.availableFraction < 1))
+        throw std::invalid_argument("process memory cache fraction must be in [0, 1)");
+    auto& state = processMemory();
+    std::lock_guard lock(state.mutex);
+    if (state.cache && budget != state.budget) {
+        // Readers already share the cache: a byte budget is resized in place, but the
+        // kind of budget is fixed at creation.
+        if (state.budget.availableFraction > 0 || budget.availableFraction > 0)
+            throw std::logic_error("the process memory cache already exists: its budget cannot change to, from "
+                                   "or between shares of available memory; configure it before the first "
+                                   "volume read");
+        state.cache->set_max_bytes(budget.bytes);
+    }
+    state.budget = budget;
+}
+
+bool processMemoryCacheCreated()
+{
+    auto& state = processMemory();
+    std::lock_guard lock(state.mutex);
+    return state.cache != nullptr;
+}
+
+namespace {
+
 // Reads chunks 0..total-1 (chunkAt maps one to its grid index) through the array's caches.
 template <typename ChunkAt>
 PrefillResult prefillChunks(Array& array, std::size_t total, ChunkAt chunkAt, const std::atomic<bool>* cancel,
