@@ -189,12 +189,13 @@ vc_scaffold_solve config.json
 | `constraints.maximum_winding_distance`, `.enforce_maximum_winding` | `1.5`, `false` | turns, and whether to reject beyond it |
 | `constraints.perpendicular_offset`, `.winding_scale`, `.enclosures` | `0.5`, `1`, `true` | relation conventions |
 | `weights.perpendicular`, `.parallel`, `.enclosure` | `1`, `1`, `1` | weight per measured arc |
-| `winding.manifest`, `winding.remote_cache` | — | the Lasagna normal dataset the separations are measured on |
+| `winding.manifest` | — | the Lasagna normal dataset the separations are measured on |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `1000`, `1`, `64`, `64` | the strip solve; the measurements below say why these and not the tracer's |
 | `normals.manual_display_normals`, `.approved_pieces`, `.adjacent_links` | `true` | which anchors fix a sign |
 | `normals.source` | `geometry` | `geometry` (variant A) or `fused` (variant B) |
 | `normals.axis_weight`, `.presence_floor`, `.presence_full` | `100`, `0`, `128` | the fused axis term and its presence mapping |
-| `prediction.manifest`, `prediction.remote_cache` | — | the fiber-inference dataset a fused run reads |
+| `prediction.manifest` | — | the fiber-inference dataset a fused run reads |
+| `caches.memory_bytes`, `caches.remote_cache` | 2 GiB, VC's remote cache directory | the one decoded-chunk memory budget and remote disk cache root of the run; every dataset it opens shares them |
 | `sign.solve`, `sign.backend` | `true`, `irls` | decide unanchored signs; `irls` or `ceres` |
 | `normals.prediction_chunk` | `65536` | vertices per call into the prediction sampler; changes no result |
 | `include_untagged` | `false` | load the fibers without an H/V tag too |
