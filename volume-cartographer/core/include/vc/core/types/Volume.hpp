@@ -10,6 +10,8 @@
 
 #include <vc_reader/zarr.hpp>
 
+#include "vc/core/util/VolumeCaches.hpp"
+
 #include <atomic>
 
 
@@ -40,7 +42,7 @@ public:
     // s3:// bucket (or S3 virtual-host URL) is signed with the AWS credentials of
     // the environment and ~/.aws when there are any and discoverAwsCredentials is
     // true; false forces anonymous requests. Remote chunks are always persisted
-    // beneath the process-wide remote cache root.
+    // beneath the remote cache root of the process caches.
     static std::shared_ptr<Volume> NewFromUrl(
         const std::string& url,
         const nlohmann::json& metadata = {},
@@ -58,17 +60,38 @@ public:
     [[nodiscard]] const nlohmann::json& metadata() const noexcept { return metadata_; }
     [[nodiscard]] const std::string& remoteUrl() const noexcept { return remoteUrl_; }
     [[nodiscard]] const std::string& remoteLocator() const noexcept { return remoteLocator_; }
-    [[nodiscard]] std::filesystem::path remoteCacheRoot() const noexcept { return remoteCacheRoot_; }
+    // The disk cache root of a remote volume (its caches' root); empty for a local one.
+    [[nodiscard]] std::filesystem::path remoteCacheRoot() const;
     // Source identity before project/catalog metadata overrides: annotation IDs
     // and working levels do not rename disk caches.
     [[nodiscard]] std::filesystem::path remotePersistentCachePath() const;
     [[nodiscard]] std::filesystem::path path() const noexcept { return path_; }
 
     // Where vc_reader opens this volume's source: the local path or remote URL
-    // (s3:// for signed S3), with the credentials and the VC3D cache directory to
-    // open it with. Working level L is physical pyramid level L + baseScaleLevel().
+    // (s3:// for signed S3). Working level L is physical pyramid level
+    // L + baseScaleLevel().
     [[nodiscard]] std::string sourceLocation() const;
+    // The options every read of this volume's chunks opens it with: the
+    // volume's caches (the shared memory cache; for a remote volume the disk
+    // cache directory, VC's remote settings and the VC3D cache folder) and its
+    // credentials. Readers add nothing cache-related: the memory cache is the
+    // one every other reader of volume data uses.
     [[nodiscard]] vcr::zarr::OpenOptions sourceOpenOptions() const;
+    // The same without the memory cache, for metadata and for reads that must
+    // not keep their chunks (see vc::VolumeCaches::uncachedOpenOptions).
+    [[nodiscard]] vcr::zarr::OpenOptions uncachedSourceOpenOptions() const;
+
+    // The cache infrastructure this volume reads through: the process caches
+    // from construction.
+    [[nodiscard]] const std::shared_ptr<vc::VolumeCaches>& caches() const noexcept { return caches_; }
+    // =====================================================================
+    // WARNING: DETACHES THIS VOLUME FROM THE SHARED CACHES.
+    // Afterwards its chunks are read through `detached`
+    // (vc::VolumeCaches::detached) and nothing the process already decoded is
+    // reused. Only for tests that count reads and benchmarks of cold reads;
+    // application and tool code never calls this.
+    // =====================================================================
+    void detachCaches(std::shared_ptr<vc::VolumeCaches> detached);
 
     [[nodiscard]] int sliceWidth() const noexcept;
     [[nodiscard]] int sliceHeight() const noexcept;
@@ -112,5 +135,5 @@ protected:
     std::optional<std::int64_t> channel_, channelCount_;
     std::string sourceVolumeId_;
     vcr::zarr::Access remoteAccess_;
-    std::filesystem::path remoteCacheRoot_;
+    std::shared_ptr<vc::VolumeCaches> caches_ = vc::VolumeCaches::process();
 };

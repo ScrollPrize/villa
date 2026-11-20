@@ -37,9 +37,10 @@ std::string lasagnaIdentity(const std::string& manifestBytes, const std::string&
                                                 QCryptographicHash::Sha256).toHex().toStdString();
 }
 
-ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDatasetManifest& manifest,
+ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDataset& dataset,
                               const std::string& location, const std::string& identity)
 {
+    const auto& manifest = dataset.manifest();
     ProjectLasagna result;
     result.location = location;
     result.identity = identity;
@@ -71,6 +72,7 @@ ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDatasetManifest& manifes
         scaledown = group->scaledown;
         if (group->isRemote()) result.remoteGroups[input] = *group;
     }
+    if (!result.remoteGroups.empty()) result.remoteCacheRoot = dataset.caches()->remoteCacheRoot();
     if (result.stores.empty())
         result.error = location + " has no nx, ny or grad_mag channel";
     else
@@ -106,36 +108,34 @@ std::string datasetLocation(const VolumePkg& pkg, const std::string& selected)
 }
 
 struct OpenedDataset {
-    vc::lasagna::LasagnaDatasetManifest manifest;
+    vc::lasagna::LasagnaDataset dataset;
     std::string identity;  // empty for a remote dataset
 };
 
-OpenedDataset openDataset(const std::string& location, const std::filesystem::path& remoteCacheRoot)
+OpenedDataset openDataset(const std::string& location)
 {
-    vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = remoteCacheRoot;
-    auto manifest = vc::lasagna::LasagnaDataset::openLocation(location, options).manifest();
+    auto dataset = vc::lasagna::LasagnaDataset::openLocation(location);
+    const auto& manifest = dataset.manifest();
     // The service identifies a remote dataset by its URL, the location sent.
-    if (manifest.manifestIsRemote) return {std::move(manifest), {}};
+    if (manifest.manifestIsRemote) return {std::move(dataset), {}};
     // A local copy of a remote dataset may predate caching its provenance.
     vc::lasagna::cacheLasagnaProvenance(manifest);
     const auto file = std::filesystem::is_directory(manifest.manifestPath)
         ? manifest.manifestPath / ".zattrs" : manifest.manifestPath;
     auto identity = lasagnaIdentity(fileBytes(file), manifest.manifestPath.filename().string(),
                                     provenanceText(manifest));
-    return {std::move(manifest), std::move(identity)};
+    return {std::move(dataset), std::move(identity)};
 }
 } // namespace
 
-std::optional<ProjectLasagna> projectLasagna(const VolumePkg& pkg,
-                                             const std::filesystem::path& remoteCacheRoot)
+std::optional<ProjectLasagna> projectLasagna(const VolumePkg& pkg)
 {
     const std::string selected = pkg.selectedLasagnaDataset();
     if (selected.empty()) return std::nullopt;
     const std::string location = datasetLocation(pkg, selected);
     try {
-        const auto dataset = openDataset(location, remoteCacheRoot);
-        return projectLasagna(dataset.manifest, location, dataset.identity);
+        const auto dataset = openDataset(location);
+        return projectLasagna(dataset.dataset, location, dataset.identity);
     } catch (const std::exception& error) {
         ProjectLasagna unreadable;
         unreadable.location = location;
@@ -147,7 +147,7 @@ std::optional<ProjectLasagna> projectLasagna(const VolumePkg& pkg,
 ProjectLasagna withCachedStores(ProjectLasagna lasagna)
 {
     for (const auto& [input, group] : lasagna.remoteGroups) {
-        const auto directory = *vc::lasagna::lasagnaChannelArrayCacheDirectory(group);
+        const auto directory = *vc::lasagna::lasagnaChannelArrayCacheDirectory(lasagna.remoteCacheRoot, group);
         if (directory.filename().string() != lasagna.group) {
             lasagna.error = "the cache directory " + directory.string() + " of " + lasagna.stores[input] +
                             " does not end in its array " + lasagna.group;
@@ -186,18 +186,17 @@ std::string remoteManifestUrl(const vc::lasagna::LasagnaDatasetManifest& manifes
     return vcr::joinLocation(manifest.remoteSourceBaseLocation, manifest.manifestPath.filename().string());
 }
 
-std::optional<ProjectDataset> projectFiberInference(const VolumePkg& pkg,
-                                                    const std::filesystem::path& remoteCacheRoot)
+std::optional<ProjectDataset> projectFiberInference(const VolumePkg& pkg)
 {
     const std::string selected = pkg.selectedFiberInferenceDataset();
     if (selected.empty()) return std::nullopt;
     ProjectDataset result;
     result.location = datasetLocation(pkg, selected);
     try {
-        const auto dataset = openDataset(result.location, remoteCacheRoot);
+        const auto dataset = openDataset(result.location);
         result.identity = dataset.identity;
-        result.baseShapeZYX = dataset.manifest.baseShapeZYX;
-        result.remoteManifest = remoteManifestUrl(dataset.manifest);
+        result.baseShapeZYX = dataset.dataset.manifest().baseShapeZYX;
+        result.remoteManifest = remoteManifestUrl(dataset.dataset.manifest());
     } catch (const std::exception& error) {
         result.error = "cannot read " + result.location + ": " + error.what();
     }

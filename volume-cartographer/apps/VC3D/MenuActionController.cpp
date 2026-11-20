@@ -1190,7 +1190,7 @@ void MenuActionController::startOpenDataVolumePrefill(const std::shared_ptr<Volu
         try {
             // Populate disk only; opening without a memory cache keeps the level
             // from displacing chunks the viewers are using.
-            auto options = volume->sourceOpenOptions();
+            auto options = volume->uncachedSourceOpenOptions();
             options.activity = vc3d::dataActivity().raw;  // its downloads show as raw data
             auto opened = vcr::zarr::openPyramidLevel(
                 volume->sourceLocation(), result.physicalLevel, options);
@@ -1990,7 +1990,6 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
         }
     }
     if (needsRemoteCache) {
-        openOptions.remoteCacheRoot = vc3d::remoteCachePathFs();
     }
 
     const auto targetPackage = _window->_state->vpkg();

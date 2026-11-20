@@ -75,43 +75,30 @@ namespace {
     return normalized.generic_string();
 }
 
-void applyRemoteGroup(LasagnaChannelGroup& group,
-                      std::filesystem::path remoteCacheRoot,
-                      bool discoverAwsCredentials)
+// The caches a dataset opened with `options` is linked to.
+[[nodiscard]] std::shared_ptr<vc::VolumeCaches> cachesOf(const LasagnaDatasetOpenOptions& options)
 {
-    if (remoteCacheRoot.empty()) {
-        throw std::runtime_error("Remote Lasagna group requires a remote cache directory: " + group.relativeZarrKey);
-    }
-    group.remoteCacheRoot = std::move(remoteCacheRoot);
-    group.discoverAwsCredentials = discoverAwsCredentials;
+    return options.detachedCaches ? options.detachedCaches : vc::VolumeCaches::process();
 }
 
 void resolveGroupLocations(
     LasagnaDatasetManifest& manifest,
     const LasagnaDatasetOpenOptions& options)
 {
-    const std::filesystem::path optionRemoteCacheRoot =
-        options.remoteCacheRoot.empty()
-            ? std::filesystem::path{}
-            : std::filesystem::absolute(options.remoteCacheRoot).lexically_normal();
-    // vc_reader keys its cache by URL (<root>/<scheme>/<bucket>/<path>), so
-    // the caller's cache root is shared by every dataset and tool.
-    const std::filesystem::path defaultRemoteCacheRoot =
-        optionRemoteCacheRoot.empty()
-            ? manifest.remoteCacheRoot
-            : optionRemoteCacheRoot;
+    // A remote group's chunks are cached under the remote cache root of the
+    // dataset's caches; vc_reader keys them by URL
+    // (<root>/<scheme>/<bucket>/<path>), so every dataset and tool shares them.
     const bool discoverAwsCredentials =
         manifest.discoverAwsCredentials && options.discoverAwsCredentials;
 
     for (auto& group : manifest.groups) {
         group.sourceLocation.clear();
         group.zarrPath.clear();
-        group.remoteCacheRoot.clear();
         group.discoverAwsCredentials = true;
 
         if (vcr::zarr::isRemote(group.relativeZarrKey)) {
             group.sourceLocation = runtimeLocation(group.relativeZarrKey);
-            applyRemoteGroup(group, defaultRemoteCacheRoot, discoverAwsCredentials);
+            group.discoverAwsCredentials = discoverAwsCredentials;
             continue;
         }
 
@@ -125,7 +112,7 @@ void resolveGroupLocations(
         if (!manifest.remoteSourceBaseLocation.empty()) {
             const auto key = normalizedRelativeRemoteKey(group.relativeZarrKey);
             group.sourceLocation = vcr::joinLocation(manifest.remoteSourceBaseLocation, key);
-            applyRemoteGroup(group, defaultRemoteCacheRoot, discoverAwsCredentials);
+            group.discoverAwsCredentials = discoverAwsCredentials;
             continue;
         }
 
@@ -152,8 +139,7 @@ void loadRemoteMarker(LasagnaDatasetManifest& manifest)
     if (copy->manifestFile.has_parent_path())
         manifest.remoteSourceBaseLocation = vcr::joinLocation(
             manifest.remoteSourceBaseLocation, copy->manifestFile.parent_path().generic_string());
-    // Its arrays cache under the shared root, not beside the manifest.
-    manifest.remoteCacheRoot = vc::settings::remoteCachePath();
+    // Its arrays cache under the caches' remote root, not beside the manifest.
     manifest.discoverAwsCredentials =
         !marker.value("anonymous", false);
 }
@@ -185,8 +171,34 @@ std::optional<LasagnaRemoteCopy> lasagnaRemoteCopy(const std::filesystem::path& 
 }
 
 LasagnaDataset::LasagnaDataset(LasagnaDatasetManifest manifest)
-    : manifest_(std::move(manifest))
+    : LasagnaDataset(std::move(manifest), vc::VolumeCaches::process())
 {
+}
+
+LasagnaDataset::LasagnaDataset(LasagnaDatasetManifest manifest, std::shared_ptr<vc::VolumeCaches> caches)
+    : manifest_(std::move(manifest)), caches_(std::move(caches))
+{
+}
+
+LasagnaDataset LasagnaDataset::derived(LasagnaDatasetManifest manifest) const
+{
+    return LasagnaDataset(std::move(manifest), caches_);
+}
+
+LasagnaDataset LasagnaDataset::atWorkingScale(double workingToBaseScale) const
+{
+    if (!(workingToBaseScale > 0.0) || !std::isfinite(workingToBaseScale))
+        throw std::runtime_error("Lasagna working-to-base scale must be positive");
+    auto manifest = manifest_;
+    manifest.workingToBaseScale = workingToBaseScale;
+    return LasagnaDataset(std::move(manifest), caches_);
+}
+
+LasagnaDataset LasagnaDataset::withDetachedCaches(std::shared_ptr<vc::VolumeCaches> detached) const
+{
+    if (!detached)
+        throw std::invalid_argument("withDetachedCaches needs caches");
+    return LasagnaDataset(manifest_, std::move(detached));
 }
 
 namespace {
@@ -250,7 +262,9 @@ void cacheLasagnaProvenance(const LasagnaDatasetManifest& manifest,
     std::filesystem::rename(temporary, destination);
 }
 
-MaterializedLasagnaManifest materializeLasagnaManifest(const std::string& manifestLocation, const LasagnaDatasetOpenOptions& options)
+MaterializedLasagnaManifest materializeLasagnaManifest(
+    const std::string& manifestLocation, const std::filesystem::path& remoteCacheRoot,
+    bool refreshManifest, bool discoverAwsCredentials)
 {
     if (!vcr::zarr::isRemote(manifestLocation)) {
         return {
@@ -258,9 +272,6 @@ MaterializedLasagnaManifest materializeLasagnaManifest(const std::string& manife
             manifestLocation,
             true,
         };
-    }
-    if (options.remoteCacheRoot.empty()) {
-        throw std::runtime_error("Remote Lasagna manifest requires --remote-cache-dir: " + redacted(manifestLocation));
     }
     const auto identity = sourceName(manifestLocation);
     const auto slash = identity.rfind('/');
@@ -270,15 +281,17 @@ MaterializedLasagnaManifest materializeLasagnaManifest(const std::string& manife
     // vc_reader's file cache keeps the manifest at the location's place under the root, under
     // the root's byte limit and free-space floor (VC's settings). A cached copy is trusted;
     // refreshManifest reads it again. The request goes to the location as given, query included.
-    const auto root = std::filesystem::absolute(options.remoteCacheRoot).lexically_normal();
+    if (remoteCacheRoot.empty())
+        throw std::runtime_error("Remote Lasagna manifest requires a remote cache directory: " + redacted(manifestLocation));
+    const auto root = std::filesystem::absolute(remoteCacheRoot).lexically_normal();
     const auto location = runtimeLocation(manifestLocation);
     const auto manifestPath = vcr::zarr::decodedCachePath(root, location);
-    if (options.refreshManifest) {
+    if (refreshManifest) {
         std::error_code ignored;
         std::filesystem::remove(manifestPath, ignored);
     }
     const bool hit = std::filesystem::is_regular_file(manifestPath);
-    const auto access = vcr::zarr::resolveAccess(identity, options.discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
+    const auto access = vcr::zarr::resolveAccess(identity, discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     vcr::sources::EncodedFiles files([root, access](const std::string&) {
         auto open = vc::settings::remoteOpenOptions(root);
         open.access = access;
@@ -316,7 +329,7 @@ LasagnaDataset LasagnaDataset::open(const std::filesystem::path& manifestPath,
     manifest.activity = options.activity;
     loadRemoteMarker(manifest);
     resolveGroupLocations(manifest, options);
-    return LasagnaDataset(std::move(manifest));
+    return LasagnaDataset(std::move(manifest), cachesOf(options));
 }
 
 LasagnaDataset LasagnaDataset::openLocation(
@@ -332,7 +345,7 @@ LasagnaDataset LasagnaDataset::openLocation(
         sourceName(manifestLocation).ends_with(".zarr")
             ? vcr::joinLocation(runtimeLocation(manifestLocation), ".zattrs")
             : manifestLocation,
-        options);
+        cachesOf(options)->remoteCacheRoot(), options.refreshManifest, options.discoverAwsCredentials);
     auto openMaterialized = [&](const MaterializedLasagnaManifest& source,
                                 const LasagnaDatasetOpenOptions& openOptions) {
         auto manifest = LasagnaDatasetManifest::parseFile(source.path);
@@ -341,9 +354,8 @@ LasagnaDataset LasagnaDataset::openLocation(
         manifest.workingToBaseScale = openOptions.workingToBaseScale;
         manifest.activity = openOptions.activity;
         manifest.remoteSourceBaseLocation = vcr::parentLocation(source.location);
-        manifest.remoteCacheRoot = source.path.parent_path();
         resolveGroupLocations(manifest, openOptions);
-        return LasagnaDataset(std::move(manifest));
+        return LasagnaDataset(std::move(manifest), cachesOf(openOptions));
     };
     return openMaterialized(materialized, options);
 }
@@ -368,30 +380,41 @@ bool LasagnaDataset::hasNormalSource() const noexcept
     return manifest_.hasNormalSource();
 }
 
-vcr::zarr::OpenedArray openLasagnaGroupArray(
-    const LasagnaChannelGroup& group, std::shared_ptr<vcr::MemoryCache> cache,std::size_t readerThreads,
-    std::shared_ptr<vcr::ActivityMeter> activity)
+namespace {
+
+// `activity` (the manifest's) receives the array's chunk reads.
+vcr::zarr::OpenedArray openGroupArray(const LasagnaChannelGroup& group, vcr::zarr::OpenOptions options,
+                                      std::size_t readerThreads, std::shared_ptr<vcr::ActivityMeter> activity)
 {
-    if (!group.isRemote()) {
-        vcr::zarr::OpenOptions options;
-        options.activity = std::move(activity);
-        options.memoryCache = std::move(cache);
-        options.threads=readerThreads;
-        return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
-    }
-    // Chunks cache under the group's root with VC's byte limit, floor and parallelism.
-    const auto& location = group.sourceLocation;
-    auto options = vc::settings::remoteOpenOptions(group.remoteCacheRoot);
     options.activity = std::move(activity);
-    options.memoryCache = std::move(cache);
-    if(readerThreads)options.threads=readerThreads;
+    if (readerThreads) options.threads = readerThreads;
+    if (!group.isRemote())
+        return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
+    // Chunks cache under the caches' remote root with VC's byte limit, floor and parallelism.
+    const auto& location = group.sourceLocation;
     options.access = vcr::zarr::resolveAccess(location, group.discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     return vcr::zarr::openArray(location, options);
 }
 
+} // namespace
+
+vcr::zarr::OpenedArray openLasagnaGroupArray(
+    const LasagnaDataset& dataset, const LasagnaChannelGroup& group, std::size_t readerThreads)
+{
+    return openGroupArray(group, dataset.caches()->openOptions(group.isRemote()), readerThreads,
+                          dataset.manifest().activity);
+}
+
+vcr::zarr::OpenedArray openLasagnaGroupArrayUncached(
+    const LasagnaDataset& dataset, const LasagnaChannelGroup& group)
+{
+    return openGroupArray(group, dataset.caches()->uncachedOpenOptions(group.isRemote()), 0,
+                          dataset.manifest().activity);
+}
+
 LasagnaDataset fiberSheetNormalDataset(const LasagnaDataset& prediction)
 {
-    return LasagnaDataset(fiberNormalManifest(prediction.manifest()));
+    return prediction.derived(fiberNormalManifest(prediction.manifest()));
 }
 
 namespace {
@@ -401,10 +424,10 @@ constexpr const char* kLasagnaArrayCopies = "lasagna_arrays";
 } // namespace
 
 std::optional<std::filesystem::path> lasagnaChannelArrayCacheDirectory(
-    const LasagnaChannelGroup& group)
+    const std::filesystem::path& remoteCacheRoot, const LasagnaChannelGroup& group)
 {
     if (!group.isRemote()) return std::nullopt;
-    return vcr::zarr::decodedCachePath(group.remoteCacheRoot / kLasagnaArrayCopies, group.sourceLocation);
+    return vcr::zarr::decodedCachePath(remoteCacheRoot / kLasagnaArrayCopies, group.sourceLocation);
 }
 
 namespace {
@@ -517,12 +540,13 @@ bool downloadArrayObjects(
 }
 
 bool cacheLasagnaChannelArray(
+    const std::filesystem::path& remoteCacheRoot,
     const LasagnaChannelGroup& group,
     const std::function<void(const LasagnaArrayCacheProgress&)>& progress,
     const std::function<bool()>& cancelled,
     std::shared_ptr<vcr::ActivityMeter> activity)
 {
-    const auto directory = lasagnaChannelArrayCacheDirectory(group);
+    const auto directory = lasagnaChannelArrayCacheDirectory(remoteCacheRoot, group);
     if (!directory) throw std::runtime_error("Lasagna group " + group.name + " is not remote");
     const auto marker = *directory / kCachedArrayMarker;
     auto objects = markedObjects(marker);

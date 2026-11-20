@@ -22,10 +22,16 @@ int main(int argc, char** argv)
             const auto indices = vc3dControlPointLineIndices(fiber, "normal baking");
             const auto manifest = request.at("manifest").get<std::string>();
             const auto cache = request.value("cache_root", std::string{});
-            const auto key = manifest + '\n' + cache;
+            // The process has one remote cache root: a request naming
+            // another one than an earlier request fails.
+            if (!cache.empty()) {
+                vc::ProcessCacheSettings caches;
+                caches.remoteCacheRoot = cache;
+                vc::VolumeCaches::configureProcess(caches);
+            }
+            const auto& key = manifest;
             if (!datasets.contains(key)) {
                 vc::lasagna::LasagnaDatasetOpenOptions options;
-                options.remoteCacheRoot = cache;
                 options.workingToBaseScale = 1.0;
                 datasets[key] = std::make_unique<vc::lasagna::LasagnaDataset>(
                     vc::lasagna::LasagnaDataset::openLocation(manifest, options));

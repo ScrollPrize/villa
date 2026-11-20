@@ -20,7 +20,10 @@ class Volume;
 namespace vcr::reader_cuda { class Reader; class Pool; }
 
 // The pyramid levels of volumes that VC3D's tools sample, each opened once and
-// shared, holding their decoded chunks in one memory cache.
+// shared. Their decoded chunks are held in the process memory cache
+// (vc::VolumeCaches::process()), which every volume and Lasagna dataset the
+// application opens is linked to from its construction; CState sets its budget
+// from the RAM cache setting before the first volume is read.
 class OpenedVolumes {
 public:
     struct Level {
@@ -35,7 +38,7 @@ public:
     // gpuCacheBytes > 0 samples on the GPU, keeping up to that many bytes resident in
     // one device cache that every level of every volume shares, as the memory cache
     // (builds with CUDA, when a device is present).
-    explicit OpenedVolumes(std::size_t cacheBytes, std::size_t gpuCacheBytes = 0);
+    explicit OpenedVolumes(std::size_t gpuCacheBytes = 0);
 
     // Working level `level` of `volume` (physical level level + baseScaleLevel()),
     // opened on first use. Map volume coordinates to the level's indices with
@@ -57,7 +60,7 @@ public:
     struct CacheStats {
         std::size_t bytes = 0, capacity = 0;
     };
-    // The decoded bytes the shared memory cache holds, and its limit.
+    // The decoded bytes the process memory cache holds, and its limit.
     CacheStats cacheStats() const { return {cache_->nbytes(), cache_->max_bytes()}; }
     struct TransferStats {
         std::uint64_t chunks = 0, bytes = 0;
@@ -86,7 +89,7 @@ private:
     std::shared_ptr<vcr::zarr::OpenedArray> open(const Volume& volume, int physical);
 
     std::mutex mutex_;
-    std::shared_ptr<vcr::MemoryCache> cache_;
+    std::shared_ptr<vcr::MemoryCache> cache_;  // the process memory cache
     std::size_t gpuCacheBytes_ = 0;
     std::shared_ptr<vcr::reader_cuda::Pool> gpuPool_;  // before readers_: they release into it
     std::shared_ptr<const vc3d::VolumeStreams> streams_;

@@ -18,13 +18,9 @@ namespace vc::lasagna
 
 void validateLasagnaNormalDatasetStructure(const LasagnaDataset& dataset);
 
-// The memory cache of the sampler's channel arrays: `memoryCache` when set (one
-// cache shared with other readers), else an auto-sized cache when requested,
-// else a new fixed cache of maxCachedBytes.
+// How a sampler reads. There is nothing cache-related to choose: the sampler
+// reads through the caches of the dataset it is given.
 struct LasagnaNormalSamplerOptions {
-    size_t maxCachedBytes = 512ULL * 1024ULL * 1024ULL;
-    std::shared_ptr<vcr::MemoryCache> memoryCache;
-    std::optional<double> autoCacheFraction;
     bool channelCache = false;
     bool pointInterpolation = true;
     bool windingPointInterpolation = true;
@@ -41,6 +37,9 @@ public:
         bool valid = false;
     };
 
+    // Samples `dataset` through its caches (LasagnaDataset::caches()): every
+    // sampler and field of the dataset, and of every other dataset linked to
+    // the same caches, shares one memory cache.
     explicit LasagnaNormalSampler(const LasagnaDataset& dataset);
     LasagnaNormalSampler(const LasagnaDataset& dataset, LasagnaNormalSamplerOptions options);
     ~LasagnaNormalSampler() override;

@@ -82,13 +82,20 @@ TEST_CASE("A dataset's meter sees the reads of the samplers built from it, and k
     CHECK(meter->disk_active == 0);
     CHECK(meter->network_started == 0);
 
-    // A copy of the manifest (how VC3D derives rescaled and fibre-normal
-    // datasets) reports into the same meter; a fresh sampler reads again.
-    auto copied = dataset.manifest();
-    copied.workingToBaseScale = 1.0;
-    const vc::lasagna::LasagnaDataset derived(std::move(copied));
+    // A derived dataset (how VC3D makes rescaled and fibre-normal datasets)
+    // reports into the same meter and reads through the same caches: a fresh
+    // sampler finds the chunk in memory and reads nothing.
+    const auto derived = dataset.atWorkingScale(1.0);
+    CHECK(derived.manifest().activity == meter);
     {
         const vc::lasagna::LasagnaNormalSampler sampler(derived);
+        CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);
+    }
+    CHECK(meter->disk_completed == afterFirst);
+    // Through caches of its own it reads the chunk again, into that meter.
+    const auto cold = derived.withDetachedCaches(vc::VolumeCaches::detached(std::size_t(1) << 20));
+    {
+        const vc::lasagna::LasagnaNormalSampler sampler(cold);
         CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);
     }
     CHECK(meter->disk_completed > afterFirst);

@@ -486,7 +486,7 @@ TEST_CASE("Manual project Lasagna resolution materializes a selected remote mani
     server.serveDirectory(served);
     const std::string location = server.url() + "/manual/data.lasagna.json";
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-    openOptions.remoteCacheRoot = root;
+    openOptions.detachedCaches = vc::VolumeCaches::detached(0, root);
     const auto cached = vc::lasagna::LasagnaDataset::openLocation(
         location, openOptions);
 
@@ -601,10 +601,7 @@ TEST_CASE("A catalog's compact Lasagna artifact caches, reopens and resolves its
     CHECK_THROWS_WITH_AS((void)vc::lasagna::catalogManifestUrl("s3://bucket/two"),
                          doctest::Contains("found 0 and 2"), std::runtime_error);
     const auto seed = [&](const vcr::catalog::OpenDataArtifact& published) {
-        vc::lasagna::LasagnaDatasetOpenOptions options;
-        options.remoteCacheRoot = cache;
-        options.discoverAwsCredentials = false;
-        (void)vc::lasagna::materializeLasagnaManifest(published.url() + "/run.zarr/.zattrs", options);
+        (void)vc::lasagna::materializeLasagnaManifest(published.url() + "/run.zarr/.zattrs", cache, false, false);
     };
     seed(artifact);
     const auto cached = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, cache);
@@ -637,8 +634,10 @@ TEST_CASE("A catalog's compact Lasagna artifact caches, reopens and resolves its
     CHECK(std::filesystem::is_regular_file(cached.manifest.parent_path() / "inference.json"));
 
     // By the store's URL, as a manual attachment or a catalog entry's source location.
+    // A disk cache root of this test's own: the manifest must not land in the
+    // process cache root.
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = root / "manual";
+    options.detachedCaches = vc::VolumeCaches::detached(std::size_t(64) << 20, root / "manual");
     options.discoverAwsCredentials = false;
     for (const auto* suffix : {"/run.zarr", "/run.zarr/"}) {
         const auto manual = vc::lasagna::LasagnaDataset::openLocation(artifact.url() + suffix, options);

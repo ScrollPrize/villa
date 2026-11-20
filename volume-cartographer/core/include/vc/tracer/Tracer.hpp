@@ -8,8 +8,9 @@ namespace vcr { class Array; }
 class SurfaceQuerySet;
 
 QuadSurface *grow_surf_from_surfs(QuadSurface *seed, const std::vector<QuadSurface*> &surfs_v, const nlohmann::json &params, float voxelsize = 1.0);
-// Grows a surface in `volume`, a uint8 CT level (give it a MemoryCache: the tracer
-// samples it point by point); coordinates are that level's voxels.
+// Grows a surface in `volume`, a uint8 CT level opened with
+// Volume::sourceOpenOptions() (the tracer samples it point by point from the
+// shared memory cache those carry); coordinates are that level's voxels.
 // On resume, grow_steps limits the number of new generations, counted from the
 // highest usable input generation (or the explicit rewind). With no grow_steps,
 // generations remains the exclusive absolute limit.

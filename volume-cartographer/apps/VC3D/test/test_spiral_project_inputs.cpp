@@ -83,7 +83,7 @@ void describesTheLasagnaDataset()
 {
     using vc::lasagna::LasagnaDatasetManifest;
     const auto manifest = LasagnaDatasetManifest::parseText(kManifest, "/data/s.lasagna.json");
-    const auto lasagna = vc3d::spiral::projectLasagna(manifest, "/data/s.lasagna.json", "run-1");
+    const auto lasagna = vc3d::spiral::projectLasagna(vc::lasagna::LasagnaDataset(manifest), "/data/s.lasagna.json", "run-1");
     require(lasagna.error.empty(), "a readable dataset: " + lasagna.error);
     require(lasagna.identity == "run-1", "the identity");
     require(lasagna.group == "4", "the arrays' name");
@@ -112,9 +112,9 @@ void describesTheLasagnaDataset()
                  .value("lasagna").toObject().contains("identity"),
             "a remote dataset is sent without an identity");
 
-    const auto shared = vc3d::spiral::projectLasagna(LasagnaDatasetManifest::parseText(R"({
+    const auto shared = vc3d::spiral::projectLasagna(vc::lasagna::LasagnaDataset(LasagnaDatasetManifest::parseText(R"({
         "version": 2, "groups": {"normals": {"zarr": "n.zarr/0", "scaledown": 2, "channels": ["nx", "ny"]}}})",
-        "/data/n.lasagna.json"), "/data/n.lasagna.json", "run-2");
+        "/data/n.lasagna.json")), "/data/n.lasagna.json", "run-2");
     require(shared.error.find("single-channel") != std::string::npos, "a multichannel array is refused");
 }
 // A dataset's identity is its provenance run_uuid when the record names this
@@ -186,9 +186,11 @@ void givesALocalServiceTheCachedArrays(const fs::path& directory)
     for (auto& group : manifest.groups) {
         group.sourceLocation = "https://data.example/s/" + group.relativeZarrKey;
         group.zarrPath.clear();
-        group.remoteCacheRoot = cacheRoot;
     }
-    const auto lasagna = vc3d::spiral::projectLasagna(manifest, "/project/s.lasagna.json", "run-4");
+    // The dataset's caches name the remote cache root its arrays are kept under.
+    const auto lasagna = vc3d::spiral::projectLasagna(
+        vc::lasagna::LasagnaDataset(manifest).withDetachedCaches(vc::VolumeCaches::detached(0, cacheRoot)),
+        "/project/s.lasagna.json", "run-4");
     require(lasagna.error.empty() && lasagna.stores.at("normal_x") == "https://data.example/s/s_nx.ome.zarr",
             "a remote dataset's stores are remote locations: " + lasagna.error);
     require(lasagna.remoteGroups.size() == 3, "the remote groups are kept by input");
