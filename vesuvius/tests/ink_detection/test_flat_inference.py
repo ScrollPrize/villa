@@ -226,6 +226,40 @@ def test_discarded_layer_window_warns_and_falls_back(caplog):
     assert caplog.text == ""
 
 
+def test_partly_outside_layer_window_warns_and_is_clamped(caplog):
+    def select(layer_start, layer_end):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            return select_layer_indices(
+                28,
+                layer_start=layer_start,
+                layer_end=layer_end,
+                output_depth=17,
+                direction="forward",
+            ).tolist()
+
+    assert select(13, 30) == list(range(13, 28))
+    assert "[13, 30) extends past depth=28 and was clamped to [13, 28)" in caplog.text
+    assert "Only 15 real layers fill the model's 17-layer input" in caplog.text
+    assert "the other 2 are zeros, 1 before and 1 after" in caplog.text
+
+    assert select(-40, 10) == list(range(10))
+    assert "clamped to [0, 10)" in caplog.text
+    assert "the other 7 are zeros, 3 before and 4 after" in caplog.text
+
+    assert select(0, 40) == list(range(6, 23))
+    assert "clamped to [0, 28)" in caplog.text
+    assert "real layers" not in caplog.text
+
+    for layer_start, layer_end in ((3, 20), (6, 23), (None, None), (None, 20)):
+        select(layer_start, layer_end)
+        assert caplog.text == ""
+
+    select(40, 50)
+    assert "is empty after clamping" in caplog.text
+    assert "was clamped" not in caplog.text
+
+
 def test_blocks_occupancy_blend_accumulation_and_truncating_tiles():
     occupancy = np.array([[False, True], [False, False]])
     blocks = iter_blocks((5, 7), 4, 3, occupancy, (3, 4))

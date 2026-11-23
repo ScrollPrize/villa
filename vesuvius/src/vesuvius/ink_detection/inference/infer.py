@@ -231,7 +231,10 @@ def select_layer_indices(
 
     A requested window that is empty after clamping falls back to the full
     source depth, which is logged as a warning so the run is not silently
-    equivalent to an unwindowed one.
+    equivalent to an unwindowed one. A window that is only partly outside the
+    source depth is clamped, which is logged as a warning too: the model then
+    reads different layers than requested, and fewer layers than its input
+    depth are zero-padded around the center (see `FlatPatchReader.read`).
     """
 
     depth = int(depth)
@@ -241,8 +244,10 @@ def select_layer_indices(
         start += depth
     if stop < 0:
         stop += depth
+    requested = (start, stop)
     start = max(0, start)
     stop = min(depth, stop)
+    clamped = stop > start and (start, stop) != requested
     if stop <= start:
         if layer_start is not None or layer_end is not None:
             LOGGER.warning(
@@ -259,6 +264,25 @@ def select_layer_indices(
         np.arange(start, stop, dtype=np.int64),
         output_depth=output_depth,
     )
+    if clamped:
+        padding = int(output_depth) - indices.size
+        LOGGER.warning(
+            "Requested source-Z window [%s, %s) extends past depth=%d and was "
+            "clamped to [%d, %d).%s",
+            layer_start,
+            layer_end,
+            depth,
+            start,
+            stop,
+            (
+                f" Only {indices.size} real layers fill the model's "
+                f"{int(output_depth)}-layer input; the other {padding} are "
+                f"zeros, {padding // 2} before and {padding - padding // 2} "
+                "after the real layers."
+                if padding > 0
+                else ""
+            ),
+        )
     if direction == "reverse":
         indices = indices[::-1]
     return indices
