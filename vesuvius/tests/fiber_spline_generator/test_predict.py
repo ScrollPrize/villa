@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from vesuvius.fiber_spline_generator.predict import MIN_STD, normalize, predict_fibers, window_starts
+from vesuvius.fiber_spline_generator.predict import MIN_STD, _autocast, normalize, predict_fibers, window_starts
 
 
 CPU = torch.device("cpu")
@@ -70,3 +70,11 @@ def test_mirroring_averages_the_logits_of_the_eight_flips():
     single = predict_fibers(network, ct, (16, 16, 16), device=CPU, mirror=False)
     assert np.abs(mirrored.astype(int) - reference).max() <= 1
     assert np.abs(single.astype(int) - reference).max() > 1
+
+
+@pytest.mark.parametrize("native_bf16, chosen", [(False, torch.float16), (True, torch.bfloat16)])
+def test_cuda_autocast_uses_bf16_only_where_the_card_has_it_natively(monkeypatch, native_bf16, chosen):
+    # A card older than Ampere answers True by emulation and False without it.
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: including_emulation or native_bf16)
+    monkeypatch.setattr(torch, "autocast", lambda device_type, dtype: (device_type, dtype))
+    assert _autocast(torch.device("cuda")) == ("cuda", chosen)

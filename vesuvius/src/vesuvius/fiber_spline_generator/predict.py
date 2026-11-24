@@ -47,7 +47,11 @@ def normalize(ct: np.ndarray) -> np.ndarray:
 def _autocast(device: torch.device):
     if device.type != "cuda":
         return contextlib.nullcontext()
-    return torch.autocast("cuda", dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+    # bfloat16 only where the card computes it natively (compute capability 8
+    # and up). Older CUDA cards only emulate it, and PyTorch keeps their bf16
+    # convolutions out of cuDNN; float16 goes through cuDNN and is much faster.
+    native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+    return torch.autocast("cuda", dtype=torch.bfloat16 if native_bf16 else torch.float16)
 
 
 def _accumulators(shape: tuple[int, ...], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
