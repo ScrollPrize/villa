@@ -20,11 +20,16 @@ through x = y = 0; the base's top face is at z = -7 and the alignment arrow is a
 at the +y edge, its tip pointing outwards (+y).
 
 Usage:
-    render_case_ir.py ID [ID ...] | all  --msi DIR --work DIR --cases DIR [--out DIR] [--refit]
+    render_case_ir.py ID [ID ...] | all  --msi DIR --work DIR --cases DIR [--out DIR] [--roi FILE] [--refit]
 
 --msi and --work are as for register_ir.py; --cases holds the scrollcase kits (<id>/<id>_scroll.stl,
 _left.stl, _right.stl). --out (default MSI/registration) is register_ir.py's output folder: poses/ is
 read from it and case_poses/, case_views_ir/, case_face_ir/ and logs/ are written to it.
+
+--roi FILE draws regions of interest as dashed boxes, e.g. {"0525": [{"x": [-10, 20], "z": [20, 40]}]}:
+per id, a list of boxes in the case frame (mm), each with "x", "y" and "z" as [low, high]; an axis left
+out takes the fragment's extent. In the oblique views the parts of a box behind the fragment's near
+surface are drawn faint.
 """
 
 import argparse
@@ -55,6 +60,7 @@ ARROW = np.array([[-0.625, 46.25], [0.625, 46.25], [0.625, 51.0], [1.67, 51.0], 
 C_ARROW = (255, 80, 0)
 C_SECTION = (20, 90, 200)
 C_OUTLINE = (40, 40, 40)
+C_BOX = (200, 0, 200)
 C_AXES = {"x": (220, 30, 30), "y": (20, 150, 40), "z": (40, 80, 230)}
 
 
@@ -185,7 +191,7 @@ def render_case(view, case_tm, case_ray):
 
 def render_fragment(view, mesh, s, R, t, pose_R, pose_t, ir8, mask):
     """Fragment colours on the view's pixel grid: IR where the multispectral camera saw it, texture elsewhere.
-    Rays are cast in the mesh frame (X_mesh = R^T (X_case - t) / s). Returns rgb (h,w,3), hit mask, IR mask."""
+    Rays are cast in the mesh frame (X_mesh = R^T (X_case - t) / s). Returns rgb (h,w,3), hit mask, IR mask, depth."""
     o, d = view.rays()
     ri_, fi, loc = mesh.cast((o - t) @ R / s, d @ R)
     bary = np.clip(trimesh.triangles.points_to_barycentric(mesh.V[mesh.F[fi]], loc), 0, 1)
@@ -198,7 +204,10 @@ def render_fragment(view, mesh, s, R, t, pose_R, pose_t, ir8, mask):
     hit[ri_] = True
     ir = np.zeros(view.h * view.w, bool)
     ir[ri_] = seen
-    return rgb.reshape(view.h, view.w, 3), hit.reshape(view.h, view.w), ir.reshape(view.h, view.w)
+    depth = np.full(view.h * view.w, -np.inf, np.float32)
+    depth[ri_] = (s * loc @ R.T + t) @ view.out   # first-hit depth in the case frame, larger = nearer
+    return (rgb.reshape(view.h, view.w, 3), hit.reshape(view.h, view.w), ir.reshape(view.h, view.w),
+            depth.reshape(view.h, view.w))
 
 
 def cavity_faces(case_tm, fid, reach=2.7):
@@ -268,7 +277,62 @@ def annotate(img, view, axis_len=15.0, arrow_label=True):
     text(img, view.name, (int(16 * k), int(40 * k)), (0, 0, 0), 1.2 * k, max(int(3 * k), 1))
 
 
-def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label=True):
+def roi_boxes(rois, fid, Vc, log):
+    """(lo, hi) corners in the case frame of each region of interest given for this fragment. A box gives
+    "x", "y" and "z" as [low, high] in mm; a missing axis takes the fragment's extent along it."""
+    out = []
+    for i, spec in enumerate(rois.get(fid, [])):
+        unknown = set(spec) - set("xyz")
+        if unknown:
+            raise SystemExit(f"{fid}: region {i}: unknown keys {sorted(unknown)} (expected x, y, z)")
+        lo, hi = Vc.min(0), Vc.max(0)
+        for ax, name in enumerate("xyz"):
+            if name in spec:
+                a, b = map(float, spec[name])
+                if not a < b:
+                    raise SystemExit(f"{fid}: region {i}: {name} needs [low, high] with low < high, got {spec[name]}")
+                lo[ax], hi[ax] = a, b
+        inside = ((Vc >= lo) & (Vc <= hi)).all(1).mean()
+        log(f"  region {i}: x {lo[0]:.2f}..{hi[0]:.2f}, y {lo[1]:.2f}..{hi[1]:.2f}, z {lo[2]:.2f}..{hi[2]:.2f} mm"
+            f"{''.join(f' ({n}: fragment extent)' for n in 'xyz' if n not in spec)}; holds {inside:.1%} of the "
+            f"fragment's vertices")
+        out.append((lo, hi))
+    return out
+
+
+def draw_box(img, view, box, frag_depth=None, hidden_alpha=0.28):
+    """The box's 12 edges, dashed. With frag_depth (the fragment's first-hit depth along view.out, -inf
+    where it is not hit), the parts of an edge behind the fragment's near surface are drawn faint."""
+    lo, hi = box
+    k = view.px / 12.0
+    c = np.array([[(lo[0], hi[0])[i], (lo[1], hi[1])[j], (lo[2], hi[2])[m]] for i in (0, 1) for j in (0, 1) for m in (0, 1)])
+    p, depth = view.to_px(c), c @ view.out
+    on, off = 14 * k, 9 * k
+    col = np.array(C_BOX, np.float32)
+    for a in range(8):
+        for b in range(a + 1, 8):
+            if bin(a ^ b).count("1") != 1:
+                continue
+            d = p[b] - p[a]
+            n = np.linalg.norm(d)
+            if n < 1:
+                continue
+            layer = np.zeros(img.shape[:2], np.uint8)
+            for q in np.arange(0, n, on + off):
+                u, v = p[a] + d * q / n, p[a] + d * min(q + on, n) / n
+                cv2.line(layer, tuple(np.round(u * 8).astype(int)), tuple(np.round(v * 8).astype(int)), 255,
+                         max(int(round(3 * k)), 2), cv2.LINE_AA, shift=3)
+            ys, xs = np.nonzero(layer)
+            alpha = layer[ys, xs].astype(np.float32) / 255
+            if frag_depth is not None:
+                # depth of the edge at each of its pixels, from the pixel's position along the edge
+                f = np.clip(((xs + 0.5 - p[a, 0]) * d[0] + (ys + 0.5 - p[a, 1]) * d[1]) / n ** 2, 0, 1)
+                behind = depth[a] + f * (depth[b] - depth[a]) < frag_depth[ys, xs] - 0.05
+                alpha = alpha * np.where(behind, hidden_alpha, 1.0)
+            img[ys, xs] = (img[ys, xs] * (1 - alpha[:, None]) + col * alpha[:, None]).astype(np.uint8)
+
+
+def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label=True, boxes=(), occlude=False):
     """One panel. frag = (rgb, hit, ir) from render_fragment; section = the cavity's triangles or None."""
     img = np.full((view.h, view.w, 3), 255, np.float32)
     shade, cmask, edge = render_case(view, case_tm, case_ray)
@@ -278,7 +342,7 @@ def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label
         a = 0.42 * cmask[..., None]
         img = img * (1 - a) + body * a
         img[edge] = img[edge] * 0.45 + np.array(C_OUTLINE, np.float32) * 0.55 * 0.6 + 255 * 0.55 * 0.4
-    rgb, hit, _ = frag
+    rgb, hit, _, frag_depth = frag
     img[hit] = rgb[hit]
     img = np.ascontiguousarray(np.clip(img, 0, 255).astype(np.uint8))
     k = view.px / 12.0
@@ -286,6 +350,8 @@ def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label
     cv2.drawContours(img, cnts, -1, C_OUTLINE, max(int(round(2 * k)), 2), cv2.LINE_AA)
     if section is not None:
         cv2.drawContours(img, silhouette(view, section), -1, C_SECTION, max(int(round(2 * k)), 2), cv2.LINE_AA)
+    for box in boxes:
+        draw_box(img, view, box, frag_depth if occlude else None)
     annotate(img, view, arrow_label=arrow_label)
     return img
 
@@ -303,7 +369,7 @@ def hstack(tiles, gap=24):
 
 # ---------------------------------------------------------------- driver
 
-def run(fid, outdir, refit):
+def run(fid, outdir, refit, rois):
     lines = []
 
     def log(msg):
@@ -340,6 +406,11 @@ def run(fid, outdir, refit):
         f"{Vc[:, 1].max():.2f}, z {Vc[:, 2].min():.2f}..{Vc[:, 2].max():.2f} mm; radius about the axis "
         f"{np.hypot(Vc[:, 0], Vc[:, 1]).max():.2f} mm")
 
+    on_axis = Vc[np.abs(Vc[:, 0]) < 0.25, 2]
+    if len(on_axis):
+        log(f"  on the plane x = 0 the fragment spans z {on_axis.min():.2f}..{on_axis.max():.2f} mm")
+    boxes = roi_boxes(rois, fid, Vc, log)
+    cp["roi_boxes"] = [dict(lo=lo.tolist(), hi=hi.tolist()) for lo, hi in boxes]
     halves = [trimesh.load(CASES / fid / f"{fid}_{side}.stl") for side in ("left", "right")]
     case_tm = trimesh.util.concatenate(halves)
     case_ray = trimesh.ray.ray_pyembree.RayMeshIntersector(case_tm)
@@ -413,7 +484,7 @@ def run(fid, outdir, refit):
     tiles = []
     for view in views:
         frag = render_fragment(view, mesh, s, R, t, pose_R, pose_t, ir8, mask)
-        tiles.append(compose(view, case_tm, case_ray, frag, cav))
+        tiles.append(compose(view, case_tm, case_ray, frag, cav, boxes=boxes, occlude=view.name.startswith("oblique")))
         if view.name.startswith("from") and "IR face" in view.name:
             log(f"  IR covers {frag[2].sum() / max(frag[1].sum(), 1):.1%} of the fragment in the IR-face view")
     sheet = hstack(tiles)
@@ -426,7 +497,7 @@ def run(fid, outdir, refit):
     close = View("IR face, case frame", right, z, (min(u.min(), 0) - m, min(v.min(), BASE_TOP_Z) - m),
                  (max(u.max(), 0) + m, v.max() + m), CLOSE_PX_MM)
     frag = render_fragment(close, mesh, s, R, t, pose_R, pose_t, ir8, mask)
-    img = compose(close, case_tm, case_ray, frag, cav, ghost=False)
+    img = compose(close, case_tm, case_ray, frag, cav, ghost=False, boxes=boxes)
     cv2.imwrite(str(outdir / "case_face_ir" / f"{fid}_case_face_ir.png"), img[..., ::-1])
     log(f"  wrote case_views_ir/{fid}_case_views.png ({sheet.shape[1]} x {sheet.shape[0]} px at {PX_MM:g} px/mm) and "
         f"case_face_ir/{fid}_case_face_ir.png ({img.shape[1]} x {img.shape[0]} px at {CLOSE_PX_MM:g} px/mm)")
@@ -441,6 +512,7 @@ def main():
     ap.add_argument("--work", required=True, type=Path, help="photogrammetry work folder (case axis files)")
     ap.add_argument("--cases", required=True, type=Path, help="scrollcase kit folders, one per id")
     ap.add_argument("--out", type=Path, help="register_ir.py's output folder (default MSI/registration)")
+    ap.add_argument("--roi", type=Path, help="JSON file of regions of interest to draw, per id (see README.md)")
     ap.add_argument("--refit", action="store_true", help="refit the mesh -> case transform even if case_poses has it")
     args = ap.parse_args()
     global CASES
@@ -449,8 +521,12 @@ def main():
     for d in ("case_poses", "case_views_ir", "case_face_ir", "logs"):
         (outdir / d).mkdir(parents=True, exist_ok=True)
     ids = IDS if "all" in args.ids else args.ids
+    rois = json.loads(args.roi.read_text()) if args.roi else {}
+    unknown = set(rois) - set(IDS)
+    if unknown:
+        raise SystemExit(f"{args.roi}: unknown ids {sorted(unknown)}")
     for fid in ids:
-        run(fid, outdir, args.refit)
+        run(fid, outdir, args.refit, rois)
     if "all" in args.ids:
         rows = [cv2.imread(str(outdir / "case_views_ir" / f"{fid}_case_views.png")) for fid in ids]
         w = max(r.shape[1] for r in rows)

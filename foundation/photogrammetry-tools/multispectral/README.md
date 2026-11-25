@@ -8,7 +8,7 @@ photogrammetry mesh, puts the 1050 nm frame on the mesh, and renders the fragmen
 |---|---|---|
 | `register_ir.py ID... --msi MSI --work WORK` | camera pose of the multispectral frame in the mesh frame; IR projected onto the mesh | `poses/<id>_pose.json`, `mesh_views_ir/`, `face_ir/`, `qa/<id>_overlay.jpg`, `logs/` |
 | `stack_views.py OUT` | one sheet of every fragment's textured `mesh_views_ir` row | `mesh_views_ir/stacked_mesh_views.{png,jpg}` |
-| `render_case_ir.py ID... --msi MSI --work WORK --cases CASES` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
+| `render_case_ir.py ID... --msi MSI --work WORK --cases CASES [--roi ROIS.json]` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
 
 `MSI` holds one capture folder per fragment (`Raw/*.dng`, `Processed/*.jpg`, named
 `<folder>+<band code>_<sequence no.>`); `WORK` is the photogrammetry work folder; `CASES` holds the
@@ -71,5 +71,19 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
   silhouette of the cavity (case triangles within 2.7 mm of `<id>_scroll.stl`); orange is the arrow at
   true size; the ringed dot with 15 mm x/y/z axes is the origin. The fragment is drawn over the case,
   not hidden by it.
+- **Regions of interest:** `--roi FILE` draws dashed magenta boxes on the fragments named in a JSON
+  file, each box given in the case frame in mm:
+
+  ```json
+  {"0525": [{"x": [-10, 20], "z": [19.5, 39.5]}],
+   "1482": [{"x": [-22, 8], "y": [-1.6, 12.3], "z": [20, 40]}]}
+  ```
+
+  An axis left out takes the fragment's extent along it; an id may have several boxes. The log gives
+  each box's corners and the share of the fragment's vertices inside it, and the corners are saved as
+  `roi_boxes` in the case pose file. In the two oblique views the parts of a box behind the fragment's
+  near surface are drawn faint, so it shows where the box enters the fragment; the other views draw
+  every edge at full strength. To place a box, the log also gives the fragment's extent in the case
+  frame and its span in z on the plane x = 0 (above the origin).
 - `case_face_ir/<id>_case_face_ir.png` is the IR face alone, looking along its own normal flattened to
   horizontal, at 20 px/mm.
