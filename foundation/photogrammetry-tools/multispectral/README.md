@@ -85,5 +85,13 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
   near surface are drawn faint, so it shows where the box enters the fragment; the other views draw
   every edge at full strength. To place a box, the log also gives the fragment's extent in the case
   frame and its span in z on the plane x = 0 (above the origin).
+- **Mosaic tiles:** `--mosaic` adds a seventh view, the top view again with the CT mosaic tiles drawn as
+  blue circles (each is a column along z), without the region boxes. Only tiles whose disc lies partly
+  over the fragment's projection along z are drawn, pale where under 25% of the disc is over it; the log
+  and `mosaic_tiles` in the case pose file list each tile's centre and that share. The geometry is
+  fixed in the script (`MOSAIC_*`) and is that of the 2.4 um mosaic protocol used in the 2026-12
+  session: rings 19.0 mm inside and 19.6 mm outside, 16.7 mm apart along a row, rows 11.8 mm apart with
+  alternate rows shifted half a pitch, in rows of 4 to 9 to 4 tiles (69). The pattern is placed with its
+  centre on the case axis and its rows along x; change the constants for another protocol.
 - `case_face_ir/<id>_case_face_ir.png` is the IR face alone, looking along its own normal flattened to
   horizontal, at 20 px/mm.

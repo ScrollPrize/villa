@@ -20,7 +20,7 @@ through x = y = 0; the base's top face is at z = -7 and the alignment arrow is a
 at the +y edge, its tip pointing outwards (+y).
 
 Usage:
-    render_case_ir.py ID [ID ...] | all  --msi DIR --work DIR --cases DIR [--out DIR] [--roi FILE] [--refit]
+    render_case_ir.py ID [ID ...] | all  --msi DIR --work DIR --cases DIR [--out DIR] [--roi FILE] [--mosaic] [--refit]
 
 --msi and --work are as for register_ir.py; --cases holds the scrollcase kits (<id>/<id>_scroll.stl,
 _left.stl, _right.stl). --out (default MSI/registration) is register_ir.py's output folder: poses/ is
@@ -30,6 +30,10 @@ read from it and case_poses/, case_views_ir/, case_face_ir/ and logs/ are writte
 per id, a list of boxes in the case frame (mm), each with "x", "y" and "z" as [low, high]; an axis left
 out takes the fragment's extent. In the oblique views the parts of a box behind the fragment's near
 surface are drawn faint.
+
+--mosaic adds a second top view with the CT mosaic tiles (circles: the columns scanned) that lie over the
+fragment's projection along z, pale where under 25% of the tile's disc is over it. The tile geometry is
+the 2.4 um mosaic protocol of the 2026-12 session (constants MOSAIC_* below).
 """
 
 import argparse
@@ -61,6 +65,15 @@ C_ARROW = (255, 80, 0)
 C_SECTION = (20, 90, 200)
 C_OUTLINE = (40, 40, 40)
 C_BOX = (200, 0, 200)
+# CT mosaic tiles (columns along z, so circles in the xy plane). This geometry is that of the 2.4 um mosaic
+# protocol used in the 2026-12 session, read off the planning drawing at 10 px/mm: rings 19.0 mm inside,
+# 19.6 mm outside; 11 rows 11.8 mm apart holding 4,5,6,7,8,9,8,7,6,5,4 tiles 16.7 mm apart, alternate rows
+# shifted half a pitch. Placed with the pattern's centre on the case axis and its rows along x.
+MOSAIC_RING_MM = (19.0, 19.6)
+MOSAIC_PITCH_MM = (16.7, 11.8)
+MOSAIC_CENTRES = np.array([[(i - (8 - abs(r)) / 2) * MOSAIC_PITCH_MM[0], r * MOSAIC_PITCH_MM[1], 0.0]
+                           for r in range(-5, 6) for i in range(9 - abs(r))])
+C_MOSAIC = (0, 0, 255)
 C_AXES = {"x": (220, 30, 30), "y": (20, 150, 40), "z": (40, 80, 230)}
 
 
@@ -332,7 +345,40 @@ def draw_box(img, view, box, frag_depth=None, hidden_alpha=0.28):
             img[ys, xs] = (img[ys, xs] * (1 - alpha[:, None]) + col * alpha[:, None]).astype(np.uint8)
 
 
-def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label=True, boxes=(), occlude=False):
+MOSAIC_PALE_BELOW = 0.25   # tiles with less than this share of their disc over the fragment are drawn pale
+
+
+def mosaic_overlap(Vc, F, px_mm=20.0):
+    """Share of each tile's disc (outer diameter) lying over the fragment's projection along z."""
+    r = MOSAIC_RING_MM[1] / 2
+    lo = Vc[:, :2].min(0) - 1
+    size = np.ceil((Vc[:, :2].max(0) + 1 - lo) * px_mm).astype(int)
+    foot = np.zeros((size[1], size[0]), np.uint8)
+    tri = np.round((Vc[F][:, :, :2] - lo) * px_mm * 8).astype(np.int32)
+    for i in range(0, len(tri), 20000):
+        cv2.fillPoly(foot, list(tri[i:i + 20000]), 1, cv2.LINE_8, shift=3)
+    yy, xx = np.nonzero(foot)
+    P = np.stack([xx, yy], 1) / px_mm + lo   # centres of the footprint's cells, mm
+    disc = np.pi * r * r * px_mm ** 2
+    return np.array([(np.hypot(P[:, 0] - c[0], P[:, 1] - c[1]) <= r).sum() / disc for c in MOSAIC_CENTRES])
+
+
+def draw_mosaic(img, view, overlap):
+    """Rings of the mosaic tiles that lie over the fragment (overlap > 0); the barely overlapping ones pale.
+    Only meaningful in a view along z."""
+    r = sum(MOSAIC_RING_MM) / 4 * view.px
+    width = max(int(round((MOSAIC_RING_MM[1] - MOSAIC_RING_MM[0]) / 2 * view.px)), 2)
+    px = view.to_px(MOSAIC_CENTRES)
+    for pale in (True, False):
+        layer = img.copy()
+        for c, f in zip(px, overlap):
+            if f > 0 and (f < MOSAIC_PALE_BELOW) == pale:
+                cv2.circle(layer, tuple(np.round(c * 8).astype(int)), int(round(r * 8)), C_MOSAIC, width, cv2.LINE_AA, shift=3)
+        img[:] = cv2.addWeighted(layer, 0.22, img, 0.78, 0) if pale else layer
+
+
+def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label=True, boxes=(), occlude=False,
+            mosaic=None):
     """One panel. frag = (rgb, hit, ir) from render_fragment; section = the cavity's triangles or None."""
     img = np.full((view.h, view.w, 3), 255, np.float32)
     shade, cmask, edge = render_case(view, case_tm, case_ray)
@@ -352,6 +398,8 @@ def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label
         cv2.drawContours(img, silhouette(view, section), -1, C_SECTION, max(int(round(2 * k)), 2), cv2.LINE_AA)
     for box in boxes:
         draw_box(img, view, box, frag_depth if occlude else None)
+    if mosaic is not None:
+        draw_mosaic(img, view, mosaic)
     annotate(img, view, arrow_label=arrow_label)
     return img
 
@@ -369,7 +417,7 @@ def hstack(tiles, gap=24):
 
 # ---------------------------------------------------------------- driver
 
-def run(fid, outdir, refit, rois):
+def run(fid, outdir, refit, rois, mosaic):
     lines = []
 
     def log(msg):
@@ -481,10 +529,25 @@ def run(fid, outdir, refit, rois):
         fitted("edge-on from +x", np.cross(z, px_), z),
         fitted("top", [1, 0, 0], [0, 1, 0]),
     ]
+    overlap = None
+    if mosaic:
+        views.append(fitted("top, with the 2.4 um mosaic tiles over the fragment", [1, 0, 0], [0, 1, 0]))
+        overlap = mosaic_overlap(Vc, mesh.F)
+        shown = np.nonzero(overlap > 0)[0]
+        log(f"  mosaic: {len(shown)} of {len(overlap)} tiles lie over the fragment's projection along z, "
+            f"{int((overlap[shown] < MOSAIC_PALE_BELOW).sum())} of them with under {MOSAIC_PALE_BELOW:.0%} of their "
+            f"disc over it")
+        for i in shown:
+            log(f"    tile at x {MOSAIC_CENTRES[i, 0]:+.2f}, y {MOSAIC_CENTRES[i, 1]:+.2f} mm: {overlap[i]:.1%}")
+        cp["mosaic_tiles"] = [dict(x=float(MOSAIC_CENTRES[i, 0]), y=float(MOSAIC_CENTRES[i, 1]),
+                                   overlap=float(overlap[i])) for i in shown]
+        cp_path.write_text(json.dumps(cp, indent=1))
     tiles = []
     for view in views:
         frag = render_fragment(view, mesh, s, R, t, pose_R, pose_t, ir8, mask)
-        tiles.append(compose(view, case_tm, case_ray, frag, cav, boxes=boxes, occlude=view.name.startswith("oblique")))
+        on_mosaic = "mosaic" in view.name
+        tiles.append(compose(view, case_tm, case_ray, frag, cav, boxes=() if on_mosaic else boxes,
+                             occlude=view.name.startswith("oblique"), mosaic=overlap if on_mosaic else None))
         if view.name.startswith("from") and "IR face" in view.name:
             log(f"  IR covers {frag[2].sum() / max(frag[1].sum(), 1):.1%} of the fragment in the IR-face view")
     sheet = hstack(tiles)
@@ -513,6 +576,8 @@ def main():
     ap.add_argument("--cases", required=True, type=Path, help="scrollcase kit folders, one per id")
     ap.add_argument("--out", type=Path, help="register_ir.py's output folder (default MSI/registration)")
     ap.add_argument("--roi", type=Path, help="JSON file of regions of interest to draw, per id (see README.md)")
+    ap.add_argument("--mosaic", action="store_true",
+                    help="add a top view with the 2026-12 session's 2.4 um mosaic tiles that lie over the fragment")
     ap.add_argument("--refit", action="store_true", help="refit the mesh -> case transform even if case_poses has it")
     args = ap.parse_args()
     global CASES
@@ -526,7 +591,7 @@ def main():
     if unknown:
         raise SystemExit(f"{args.roi}: unknown ids {sorted(unknown)}")
     for fid in ids:
-        run(fid, outdir, args.refit, rois)
+        run(fid, outdir, args.refit, rois, args.mosaic)
     if "all" in args.ids:
         rows = [cv2.imread(str(outdir / "case_views_ir" / f"{fid}_case_views.png")) for fid in ids]
         w = max(r.shape[1] for r in rows)
