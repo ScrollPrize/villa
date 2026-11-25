@@ -497,6 +497,18 @@ The generator uses multiple workers and may finish its parent process even if a 
 
 Inputs may be the generator's output directory (searched for `*_scroll.stl`) or individual scroll STLs. The coordinates are those of the case frame: z along the case axis, origin on the axis at the base of the scroll, and the origin at the centre of the smallest circle enclosing the scroll's projection (so a lopsided fragment can look off-centre). +y is marked by the alignment arrow engraved on the bottom cap; the `_right` half lies on the +y side of the split, turned with it by the split rotation in `scroll_summary.csv`. For each scroll it writes `<padded-scroll-number>_xy_outline.csv`, the points of a closed counter-clockwise polyline in order, at most 1 mm apart (`x_mm,y_mm`; the script stops if a projection falls into several pieces), and `<padded-scroll-number>_xy_outline.png` showing the outline over the mesh footprint coloured by height, with the lining's outer circle (the diameter in `scroll_summary.csv`) dashed; `xy_outlines_overview.png` shows all of them. The projection is rasterised on a 0.5 mm grid, so the outline is within about 0.5 mm of the true footprint; use `--margin` to grow it outwards, and `--cell` and `--step` to change the grid and point spacing.
 
+#### Multispectral images in the case frame
+
+Where a fragment also has a multispectral capture (one frame per LED band, as from a MegaVision E7), [`photogrammetry-tools/multispectral/`](../photogrammetry-tools/multispectral/) registers it to the textured mesh and shows the infrared frame on the fragment as it sits in its case. This is optional and does not change the kit; it needs its own small virtual environment (see that folder's README).
+
+```bash
+cd ../photogrammetry-tools/multispectral
+.venv/bin/python register_ir.py all --msi /path/to/multispectral --work /path/to/work
+.venv/bin/python render_case_ir.py all --msi /path/to/multispectral --work /path/to/work --cases "$SCROLLCASE_OUTPUT"
+```
+
+`register_ir.py` solves the multispectral camera's pose in the mesh frame and writes it with quality figures to `poses/<id>_pose.json`, alongside an overlay to inspect; its `FRAGMENTS` table names each sample's capture folder and textured mesh, so edit it for the session. `render_case_ir.py` fits the textured mesh to `<padded-scroll-number>_scroll.stl`, writes that transform to `case_poses/<id>_case_pose.json`, and renders views fixed in the case frame with the case and cavity outlines, the alignment arrow and the origin. Before using the renders, check in its log that the fit residual is well under a millimetre and far below the next distinct orientation's, that no fragment samples lie inside case material, and that the clearance is close to the lining offset.
+
 #### Printing
 
 For scrolls fixtured in Naples, the historical supplier is 3DNa S.r.L. in Pomigliano d'Arco (NA). The printed cases are fragile and can be damaged in transit, so local printing and hand delivery to the library are preferred when possible. If shipment is unavoidable, use substantial protective packaging.
