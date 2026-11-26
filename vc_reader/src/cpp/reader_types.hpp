@@ -79,6 +79,14 @@ inline std::optional<SplitLocation> numberedLevel(const std::string& path, const
     return split;
 }
 
+// The last segment of a path, trailing separators ignored; the whole path if it has no separator.
+inline std::string lastSegment(const std::string& path, const char* separators)
+{
+    const auto trimmed = trimSeparators(path, separators);
+    const auto split = splitLocation(trimmed, separators);
+    return split ? split->leaf : trimmed;
+}
+
 // How requests authenticate.
 // A key below a remote location: slashes between them collapse, and a query (a signed
 // URL's token) stays at the end, its bytes untouched. Anything without a scheme is a
