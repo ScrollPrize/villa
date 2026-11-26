@@ -31,9 +31,13 @@ per id, a list of boxes in the case frame (mm), each with "x", "y" and "z" as [l
 out takes the fragment's extent. In the oblique views the parts of a box behind the fragment's near
 surface are drawn faint.
 
---mosaic adds a second top view with the CT mosaic tiles (circles: the columns scanned) that lie over the
-fragment's projection along z, pale where under 25% of the tile's disc is over it. The tile geometry is
-the 2.4 um mosaic protocol of the 2026-12 session (constants MOSAIC_* below).
+--mosaic adds a second top view with the CT mosaic centred on the case axis: the tiles (circles: the
+columns scanned) with at least 25% of their disc over the fragment's projection along z. The tile geometry
+is the 2.4 um mosaic protocol of the 2026-12 session (constants MOSAIC_* below). Where optimise_mosaic.py
+has written mosaic_plan/<id>_mosaic_plan.json it also adds three views of that placement: the top view
+with the chosen tiles, and the two oblique views with the columns drawn and the important surface (the
+pink marking of face_ir_masked/<id>_face_ir.png) tinted by how far inside the columns' union it is. With
+`all`, those three columns are also stacked, each row named, as case_views_ir/stacked_mosaic_views.jpg.
 """
 
 import argparse
@@ -345,7 +349,7 @@ def draw_box(img, view, box, frag_depth=None, hidden_alpha=0.28):
             img[ys, xs] = (img[ys, xs] * (1 - alpha[:, None]) + col * alpha[:, None]).astype(np.uint8)
 
 
-MOSAIC_PALE_BELOW = 0.25   # tiles with less than this share of their disc over the fragment are drawn pale
+MOSAIC_MIN_OVERLAP = 0.25   # tiles with less than this share of their disc over the fragment are not drawn
 
 
 def mosaic_overlap(Vc, F, px_mm=20.0):
@@ -364,22 +368,160 @@ def mosaic_overlap(Vc, F, px_mm=20.0):
 
 
 def draw_mosaic(img, view, overlap):
-    """Rings of the mosaic tiles that lie over the fragment (overlap > 0); the barely overlapping ones pale.
+    """Rings of the mosaic tiles with at least MOSAIC_MIN_OVERLAP of their disc over the fragment.
     Only meaningful in a view along z."""
     r = sum(MOSAIC_RING_MM) / 4 * view.px
     width = max(int(round((MOSAIC_RING_MM[1] - MOSAIC_RING_MM[0]) / 2 * view.px)), 2)
-    px = view.to_px(MOSAIC_CENTRES)
-    for pale in (True, False):
-        layer = img.copy()
-        for c, f in zip(px, overlap):
-            if f > 0 and (f < MOSAIC_PALE_BELOW) == pale:
-                cv2.circle(layer, tuple(np.round(c * 8).astype(int)), int(round(r * 8)), C_MOSAIC, width, cv2.LINE_AA, shift=3)
-        img[:] = cv2.addWeighted(layer, 0.22, img, 0.78, 0) if pale else layer
+    for c, f in zip(view.to_px(MOSAIC_CENTRES), overlap):
+        if f >= MOSAIC_MIN_OVERLAP:
+            cv2.circle(img, tuple(np.round(c * 8).astype(int)), int(round(r * 8)), C_MOSAIC, width, cv2.LINE_AA, shift=3)
+
+
+EDGE_MM = 1.5   # inside a column but nearer than this to its wall counts as only "probably" scanned
+C_COVER = {"clear": (0, 170, 70), "probable": (255, 170, 0), "outside": (235, 30, 30)}
+COVER_TEXT = {"clear": f"important surface at least {EDGE_MM:g} mm inside the columns' union",
+              "probable": f"important surface in the union, within {EDGE_MM:g} mm of its edge",
+              "outside": "important surface outside every column"}
+
+
+class FaceMask:
+    """The "important" surface: the pink marking painted on face_ir_masked/<id>_face_ir.png, lifted onto the
+    mesh. That image has the geometry of register_ir.face_ortho (orthographic along the mesh's thin axis from
+    the multispectral camera's side, 20 px/mm), so each pixel is a first hit of a ray, recast here."""
+
+    def __init__(self, fid, mesh, pose, folder, px_per_mm=20.0):
+        path = folder / f"{fid}_face_ir.png"
+        if not path.exists():
+            raise SystemExit(f"{path} is missing: copy face_ir/{fid}_face_ir.png there and paint the surface that "
+                             f"must be scanned in solid pink, about RGB (200, 24, 120)")
+        im = cv2.imread(str(path))[..., ::-1].astype(int)
+        pink = (im[..., 0] > 150) & (im[..., 1] < 90) & (im[..., 2] > 70) & (im[..., 2] < 180)
+        C = -np.array(pose["R"]).T @ np.array(pose["t"])
+        self.n = mesh.axes[2] * np.sign((C - mesh.c) @ mesh.axes[2])
+        self.a = mesh.axes[0]
+        self.b = np.cross(self.n, self.a)
+        Q = mesh.V - mesh.c
+        self.ext = np.abs(Q @ self.a).max() * 1.04, np.abs(Q @ self.b).max() * 1.04
+        self.px, self.c = px_per_mm, mesh.c
+        w, h = int(2 * self.ext[0] * px_per_mm), int(2 * self.ext[1] * px_per_mm)
+        if (h, w) != pink.shape:
+            raise SystemExit(f"{path}: {pink.shape[1]} x {pink.shape[0]} px, expected {w} x {h}")
+        gx, gy = np.meshgrid((np.arange(w) + 0.5) / px_per_mm - self.ext[0], self.ext[1] - (np.arange(h) + 0.5) / px_per_mm)
+        far = np.abs(Q @ self.n).max() + 10
+        o = mesh.c + gx.reshape(-1, 1) * self.a + gy.reshape(-1, 1) * self.b + far * self.n
+        ri_, _, loc = mesh.cast(o, np.repeat(-self.n[None], len(o), 0))
+        self.depth = np.full(h * w, -np.inf)
+        self.depth[ri_] = (loc - mesh.c) @ self.n
+        self.depth = self.depth.reshape(h, w)
+        on = np.zeros(h * w, bool)
+        on[ri_] = pink.reshape(-1)[ri_]
+        self.pink = on.reshape(h, w)
+        self.points = loc[pink.reshape(-1)[ri_]]            # mesh frame, one per pink pixel on the fragment
+        self.off_fragment = int(pink.sum() - self.pink.sum())
+
+    def lookup(self, X):
+        """Whether mesh-frame surface points X are on the pink-marked surface."""
+        q = X - self.c
+        x = np.floor((q @ self.a + self.ext[0]) * self.px).astype(int)
+        y = np.floor((self.ext[1] - q @ self.b) * self.px).astype(int)
+        h, w = self.pink.shape
+        ok = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        out = np.zeros(len(X), bool)
+        xi, yi = x[ok], y[ok]
+        # on the face the image shows: within a little of that pixel's first hit
+        out[ok] = self.pink[yi, xi] & (q[ok] @ self.n >= self.depth[yi, xi] - 0.15)
+        return out
+
+
+def union_margin(xy, centres, radius, cell=0.05, reach=4.0):
+    """How far inside the union of the columns (full-diameter discs) each point is, mm: its distance to the
+    union's boundary, negative outside. Measured on a raster of the union, so good to about a cell; points
+    farther than `reach` outside the discs' bounding box just read as far outside."""
+    centres = np.asarray(centres, float)
+    lo = centres.min(0) - radius - reach
+    n = np.ceil((centres.max(0) + radius + reach - lo) / cell).astype(int)
+    gx, gy = np.meshgrid(lo[0] + (np.arange(n[0]) + 0.5) * cell, lo[1] + (np.arange(n[1]) + 0.5) * cell)
+    inside = np.zeros(gx.shape, bool)
+    for c in centres:
+        inside |= (gx - c[0]) ** 2 + (gy - c[1]) ** 2 <= radius * radius
+    m = np.where(inside, cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5),
+                 -cv2.distanceTransform((~inside).astype(np.uint8), cv2.DIST_L2, 5)) * cell
+    ij = np.floor((np.asarray(xy, float) - lo) / cell).astype(int)
+    ok = (ij[:, 0] >= 0) & (ij[:, 0] < n[0]) & (ij[:, 1] >= 0) & (ij[:, 1] < n[1])
+    out = np.full(len(ij), -reach)
+    out[ok] = m[ij[ok, 1], ij[ok, 0]]
+    return out
+
+
+def column_margin(xy, plan):
+    """Margin of each point inside the union of the plan's columns (see union_margin)."""
+    return union_margin(xy, plan["tile_centres_in_case_frame_mm"], plan["tile_diameter_mm"] / 2)
+
+
+def cover_class(margin):
+    return np.where(margin >= EDGE_MM, 0, np.where(margin >= 0, 1, 2))   # index into C_COVER's order
+
+
+def tint_coverage(img, view, hit, depth, cover, alpha=0.5):
+    """Tint the important (pink-marked) surface by where it stands relative to the plan's columns."""
+    plan, fm, (sc, R, t) = cover
+    ys, xs = np.nonzero(hit)
+    u = view.lo[0] + (xs + 0.5) / view.px
+    v = view.hi[1] - (ys + 0.5) / view.px
+    X = u[:, None] * view.right + v[:, None] * view.up + depth[ys, xs][:, None] * view.out
+    keep = fm.lookup((X - t) @ R / sc)
+    ys, xs, X = ys[keep], xs[keep], X[keep]
+    cls = cover_class(column_margin(X[:, :2], plan))
+    col = np.array(list(C_COVER.values()), np.float32)[cls]
+    img[ys, xs] = img[ys, xs] * (1 - alpha) + col * alpha
+
+
+def draw_columns(img, view, plan):
+    """Each column's circle at the fragment's base (z = 0) and at its top, joined by its two outline edges."""
+    k = view.px / 12.0
+    top = float(plan.get("fragment_top_mm", 0.0))
+    a = np.linspace(0, 2 * np.pi, 181)
+    r = plan["tile_diameter_mm"] / 2
+    for c in plan["tile_centres_in_case_frame_mm"]:
+        for zc in (0.0, top):
+            ring = np.column_stack([c[0] + r * np.cos(a), c[1] + r * np.sin(a), np.full(len(a), zc)])
+            cv2.polylines(img, [np.round(view.to_px(ring) * 8).astype(np.int32)], True, C_MOSAIC,
+                          max(int(round(2 * k)), 1), cv2.LINE_AA, shift=3)
+        # outline edges: the generators farthest left and right as seen in this view
+        side = np.cross(view.out, [0.0, 0.0, 1.0])
+        if np.linalg.norm(side) > 1e-6:
+            side = side / np.linalg.norm(side) * r
+            for sgn in (-1, 1):
+                seg = np.array([[c[0] + sgn * side[0], c[1] + sgn * side[1], zc] for zc in (0.0, top)])
+                cv2.polylines(img, [np.round(view.to_px(seg) * 8).astype(np.int32)], False, C_MOSAIC,
+                              max(int(round(2 * k)), 1), cv2.LINE_AA, shift=3)
+
+
+def draw_cover_legend(img, view):
+    k = view.px / 12.0
+    y = int(62 * k)
+    for name, colour in C_COVER.items():
+        cv2.rectangle(img, (int(18 * k), y), (int(46 * k), y + int(24 * k)), colour, -1)
+        text(img, COVER_TEXT[name], (int(56 * k), y + int(20 * k)), (0, 0, 0), 0.75 * k, max(int(2 * k), 1))
+        y += int(34 * k)
+
+
+def draw_plan(img, view, plan):
+    """The optimised placement from optimise_mosaic.py: its tiles, and a cross at the mosaic's centre tile."""
+    k = view.px / 12.0
+    r = plan["tile_diameter_mm"] / 2 * view.px
+    width = max(int(round((MOSAIC_RING_MM[1] - MOSAIC_RING_MM[0]) / 2 * view.px)), 2)
+    for c in view.to_px(np.column_stack([np.array(plan["tile_centres_in_case_frame_mm"]), np.zeros(plan["tiles"])])):
+        cv2.circle(img, tuple(np.round(c * 8).astype(int)), int(round(r * 8)), C_MOSAIC, width, cv2.LINE_AA, shift=3)
+        cv2.circle(img, tuple(np.round(c).astype(int)), max(int(round(3 * k)), 2), C_MOSAIC, -1, cv2.LINE_AA)
+    m = view.to_px([*plan["mosaic_centre_in_case_frame_mm"], 0.0])[0]
+    cv2.drawMarker(img, tuple(np.round(m).astype(int)), C_MOSAIC, cv2.MARKER_TILTED_CROSS, int(round(26 * k)),
+                   max(int(round(3 * k)), 2), cv2.LINE_AA)
 
 
 def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label=True, boxes=(), occlude=False,
-            mosaic=None):
-    """One panel. frag = (rgb, hit, ir) from render_fragment; section = the cavity's triangles or None."""
+            mosaic=None, plan=None, cover=None):
+    """One panel. frag = (rgb, hit, ir, depth) from render_fragment; section = the cavity's triangles or None."""
     img = np.full((view.h, view.w, 3), 255, np.float32)
     shade, cmask, edge = render_case(view, case_tm, case_ray)
     if ghost:
@@ -390,6 +532,8 @@ def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label
         img[edge] = img[edge] * 0.45 + np.array(C_OUTLINE, np.float32) * 0.55 * 0.6 + 255 * 0.55 * 0.4
     rgb, hit, _, frag_depth = frag
     img[hit] = rgb[hit]
+    if cover is not None:
+        tint_coverage(img, view, hit, frag_depth, cover)
     img = np.ascontiguousarray(np.clip(img, 0, 255).astype(np.uint8))
     k = view.px / 12.0
     cnts, _ = cv2.findContours(cmask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
@@ -400,6 +544,11 @@ def compose(view, case_tm, case_ray, frag, section=None, ghost=True, arrow_label
         draw_box(img, view, box, frag_depth if occlude else None)
     if mosaic is not None:
         draw_mosaic(img, view, mosaic)
+    if plan is not None:
+        draw_plan(img, view, plan)
+    if cover is not None:
+        draw_columns(img, view, cover[0])
+        draw_cover_legend(img, view)
     annotate(img, view, arrow_label=arrow_label)
     return img
 
@@ -529,25 +678,52 @@ def run(fid, outdir, refit, rois, mosaic):
         fitted("edge-on from +x", np.cross(z, px_), z),
         fitted("top", [1, 0, 0], [0, 1, 0]),
     ]
-    overlap = None
+    overlap = plan = cover = None
     if mosaic:
-        views.append(fitted("top, with the 2.4 um mosaic tiles over the fragment", [1, 0, 0], [0, 1, 0]))
+        views.append(fitted(f"top, mosaic centred: the tiles at least {MOSAIC_MIN_OVERLAP:.0%} over the fragment",
+                            [1, 0, 0], [0, 1, 0]))
         overlap = mosaic_overlap(Vc, mesh.F)
         shown = np.nonzero(overlap > 0)[0]
-        log(f"  mosaic: {len(shown)} of {len(overlap)} tiles lie over the fragment's projection along z, "
-            f"{int((overlap[shown] < MOSAIC_PALE_BELOW).sum())} of them with under {MOSAIC_PALE_BELOW:.0%} of their "
-            f"disc over it")
+        log(f"  mosaic centred: {len(shown)} of {len(overlap)} tiles lie over the fragment's projection along z, "
+            f"{int((overlap[shown] < MOSAIC_MIN_OVERLAP).sum())} of them with under {MOSAIC_MIN_OVERLAP:.0%} of their "
+            f"disc over it (not drawn)")
         for i in shown:
             log(f"    tile at x {MOSAIC_CENTRES[i, 0]:+.2f}, y {MOSAIC_CENTRES[i, 1]:+.2f} mm: {overlap[i]:.1%}")
         cp["mosaic_tiles"] = [dict(x=float(MOSAIC_CENTRES[i, 0]), y=float(MOSAIC_CENTRES[i, 1]),
                                    overlap=float(overlap[i])) for i in shown]
+        plan_path = outdir / "mosaic_plan" / f"{fid}_mosaic_plan.json"
+        if plan_path.exists():
+            # the placement from optimise_mosaic.py: its tiles from above, then the two oblique viewpoints
+            # again with the columns and the important surface tinted by its margin inside their union
+            plan = json.loads(plan_path.read_text())
+            plan["fragment_top_mm"] = float(Vc[:, 2].max())
+            views.append(fitted(f"top, mosaic placed: {plan['tiles']} tiles, {plan['coverage']:.1%} of the volume, "
+                                f"important surface {plan['mask_min_margin_mm']:.1f} mm or more inside",
+                                [1, 0, 0], [0, 1, 0]))
+            views.append(oblique("oblique from +y: important surface in the placed mosaic columns?", -ob))
+            views.append(oblique("oblique from -y: important surface in the placed mosaic columns?", ob))
+            fm = FaceMask(fid, mesh, pose, outdir / "face_ir_masked")
+            cover = (plan, fm, (s, R, t))
+            margin = column_margin((s * fm.points @ R.T + t)[:, :2], plan)
+            share = np.bincount(cover_class(margin), minlength=3) / max(len(margin), 1)
+            log(f"  mosaic placed: {plan['tiles']} tiles, {plan['coverage']:.2%} of the volume, mosaic centre at "
+                f"{np.round(plan['mosaic_centre_in_case_frame_mm'], 2).tolist()} mm in the case frame")
+            log(f"  important surface ({len(margin)} marked pixels on the fragment, {fm.off_fragment} off it) against "
+                f"the union of the placed columns: at least {EDGE_MM:g} mm inside {share[0]:.2%}, nearer its edge "
+                f"{share[1]:.2%}, outside {share[2]:.2%}; least margin {margin.min():+.2f} mm")
+            cp["important_surface_in_mosaic_columns"] = dict(
+                edge_mm=EDGE_MM, min_margin_mm=float(margin.min()), **{n: float(share[i]) for i, n in enumerate(C_COVER)})
+        else:
+            log(f"  no {plan_path.name}: run optimise_mosaic.py for the placed-mosaic views")
         cp_path.write_text(json.dumps(cp, indent=1))
     tiles = []
     for view in views:
         frag = render_fragment(view, mesh, s, R, t, pose_R, pose_t, ir8, mask)
-        on_mosaic = "mosaic" in view.name
-        tiles.append(compose(view, case_tm, case_ray, frag, cav, boxes=() if on_mosaic else boxes,
-                             occlude=view.name.startswith("oblique"), mosaic=overlap if on_mosaic else None))
+        centred, placed = "mosaic centred" in view.name, "mosaic placed" in view.name
+        covered = "placed mosaic columns" in view.name
+        tiles.append(compose(view, case_tm, case_ray, frag, cav, boxes=() if centred or placed or covered else boxes,
+                             occlude=view.name.startswith("oblique"), mosaic=overlap if centred else None,
+                             plan=plan if placed else None, cover=cover if covered else None))
         if view.name.startswith("from") and "IR face" in view.name:
             log(f"  IR covers {frag[2].sum() / max(frag[1].sum(), 1):.1%} of the fragment in the IR-face view")
     sheet = hstack(tiles)
@@ -565,7 +741,22 @@ def run(fid, outdir, refit, rois, mosaic):
     log(f"  wrote case_views_ir/{fid}_case_views.png ({sheet.shape[1]} x {sheet.shape[0]} px at {PX_MM:g} px/mm) and "
         f"case_face_ir/{fid}_case_face_ir.png ({img.shape[1]} x {img.shape[0]} px at {CLOSE_PX_MM:g} px/mm)")
     (outdir / "logs" / f"{fid}_case_render.log").write_text("\n".join(lines) + "\n")
-    return sheet
+    # where the three placed-mosaic columns begin in the sheet, if it has them
+    return sheet.shape[1] - sum(t.shape[1] + 24 for t in tiles[-3:]) + 24 if plan is not None else None
+
+
+def stack(rows, ids=None, gap=40, band=110):
+    """Rows one above the other at half size, optionally each under a band naming its fragment."""
+    w = max(r.shape[1] for r in rows)
+    out = []
+    for i, r in enumerate(rows):
+        if ids is not None:
+            head = np.full((band, w, 3), 255, np.uint8)
+            name = "PHerc. " + ids[i] if ids[i].isdigit() else ids[i]
+            cv2.putText(head, name, (30, band - 28), cv2.FONT_HERSHEY_SIMPLEX, 2.6, (0, 0, 0), 6, cv2.LINE_AA)
+            out += [head]
+        out += [np.pad(r, ((0, gap), (0, w - r.shape[1]), (0, 0)), constant_values=255)]
+    return cv2.resize(np.concatenate(out, 0), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
 
 
 def main():
@@ -577,7 +768,8 @@ def main():
     ap.add_argument("--out", type=Path, help="register_ir.py's output folder (default MSI/registration)")
     ap.add_argument("--roi", type=Path, help="JSON file of regions of interest to draw, per id (see README.md)")
     ap.add_argument("--mosaic", action="store_true",
-                    help="add a top view with the 2026-12 session's 2.4 um mosaic tiles that lie over the fragment")
+                    help="add top views with the 2026-12 session's 2.4 um mosaic tiles: centred, and as placed by "
+                         "optimise_mosaic.py where it has written a plan")
     ap.add_argument("--refit", action="store_true", help="refit the mesh -> case transform even if case_poses has it")
     args = ap.parse_args()
     global CASES
@@ -590,19 +782,16 @@ def main():
     unknown = set(rois) - set(IDS)
     if unknown:
         raise SystemExit(f"{args.roi}: unknown ids {sorted(unknown)}")
-    for fid in ids:
-        run(fid, outdir, args.refit, rois, args.mosaic)
+    cuts = {fid: run(fid, outdir, args.refit, rois, args.mosaic) for fid in ids}
     if "all" in args.ids:
-        rows = [cv2.imread(str(outdir / "case_views_ir" / f"{fid}_case_views.png")) for fid in ids]
-        w = max(r.shape[1] for r in rows)
-        gap = 40
-        out = []
-        for r in rows:
-            out += [np.pad(r, ((0, gap), (0, w - r.shape[1]), (0, 0)), constant_values=255)]
-        big = np.concatenate(out, 0)
-        small = cv2.resize(big, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        cv2.imwrite(str(outdir / "case_views_ir" / "stacked_case_views.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 90])
-
+        d = outdir / "case_views_ir"
+        rows = {fid: cv2.imread(str(d / f"{fid}_case_views.png")) for fid in ids}
+        cv2.imwrite(str(d / "stacked_case_views.jpg"), stack(list(rows.values())), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        # the placed mosaic alone: the right-hand three columns of the fragments that have a plan, each row named
+        planned = [fid for fid in ids if cuts[fid] is not None]
+        if planned:
+            cv2.imwrite(str(d / "stacked_mosaic_views.jpg"),
+                        stack([rows[fid][:, cuts[fid]:] for fid in planned], planned), [cv2.IMWRITE_JPEG_QUALITY, 90])
 
 if __name__ == "__main__":
     main()

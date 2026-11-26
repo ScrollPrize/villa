@@ -8,7 +8,8 @@ photogrammetry mesh, puts the 1050 nm frame on the mesh, and renders the fragmen
 |---|---|---|
 | `register_ir.py ID... --msi MSI --work WORK` | camera pose of the multispectral frame in the mesh frame; IR projected onto the mesh | `poses/<id>_pose.json`, `mesh_views_ir/`, `face_ir/`, `qa/<id>_overlay.jpg`, `logs/` |
 | `stack_views.py OUT` | one sheet of every fragment's textured `mesh_views_ir` row | `mesh_views_ir/stacked_mesh_views.{png,jpg}` |
-| `render_case_ir.py ID... --msi MSI --work WORK --cases CASES [--roi ROIS.json]` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
+| `render_case_ir.py ID... --msi MSI --work WORK --cases CASES [--roi ROIS.json] [--mosaic]` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
+| `optimise_mosaic.py ID... --out OUT` | where to put the case on the CT mosaic so the fewest tiles cover the fragment | `mosaic_plan/<id>_mosaic_plan.json` |
 
 `MSI` holds one capture folder per fragment (`Raw/*.dng`, `Processed/*.jpg`, named
 `<folder>+<band code>_<sequence no.>`); `WORK` is the photogrammetry work folder; `CASES` holds the
@@ -23,6 +24,9 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
 .venv/bin/python register_ir.py all --msi MSI --work WORK
 .venv/bin/python stack_views.py MSI/registration
 .venv/bin/python render_case_ir.py all --msi MSI --work WORK --cases CASES
+# optional, for a CT mosaic: mark the important surface (see below), place the mosaic, draw it
+.venv/bin/python optimise_mosaic.py all --out MSI/registration
+.venv/bin/python render_case_ir.py all --msi MSI --work WORK --cases CASES --mosaic
 ```
 
 `embreex` supplies the ray caster trimesh needs here; `rawpy` reads the DNGs. `register_ir.py` imports
@@ -85,13 +89,50 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
   near surface are drawn faint, so it shows where the box enters the fragment; the other views draw
   every edge at full strength. To place a box, the log also gives the fragment's extent in the case
   frame and its span in z on the plane x = 0 (above the origin).
-- **Mosaic tiles:** `--mosaic` adds a seventh view, the top view again with the CT mosaic tiles drawn as
-  blue circles (each is a column along z), without the region boxes. Only tiles whose disc lies partly
-  over the fragment's projection along z are drawn, pale where under 25% of the disc is over it; the log
-  and `mosaic_tiles` in the case pose file list each tile's centre and that share. The geometry is
-  fixed in the script (`MOSAIC_*`) and is that of the 2.4 um mosaic protocol used in the 2026-12
+- **Mosaic tiles:** `--mosaic` adds a seventh view, the top view again with the CT mosaic centred on the
+  case axis, its tiles drawn as blue circles (each is a column along z), without the region boxes. Only
+  tiles with at least 25% of their disc over the fragment's projection along z are drawn; the log and
+  `mosaic_tiles` in the case pose file list every overlapping tile's centre and that share. The geometry
+  is fixed in the script (`MOSAIC_*`) and is that of the 2.4 um mosaic protocol used in the 2026-12
   session: rings 19.0 mm inside and 19.6 mm outside, 16.7 mm apart along a row, rows 11.8 mm apart with
-  alternate rows shifted half a pitch, in rows of 4 to 9 to 4 tiles (69). The pattern is placed with its
-  centre on the case axis and its rows along x; change the constants for another protocol.
+  alternate rows shifted half a pitch, in rows of 4 to 9 to 4 tiles (69). The pattern's rows run along
+  x; change the constants for another protocol.
+- **Placed mosaic:** where `mosaic_plan/<id>_mosaic_plan.json` exists (next section), `--mosaic` adds
+  three more views: the top view with the plan's tiles and a cross at the mosaic's centre tile, then
+  the two oblique views with the columns drawn from the fragment's base to its top and the important
+  surface tinted green (at least 1.5 mm inside the union of the columns), amber (inside, nearer its
+  edge) or red (outside). The log and `important_surface_in_mosaic_columns` in the case pose file give
+  those shares over every marked pixel, and the least margin. `all` also writes
+  `stacked_mosaic_views.jpg`: those three columns for every fragment with a plan, each row named.
 - `case_face_ir/<id>_case_face_ir.png` is the IR face alone, looking along its own normal flattened to
   horizontal, at 20 px/mm.
+
+## Mosaic placement (`optimise_mosaic.py`)
+
+Finds the translation of the case in the xy plane, relative to the mosaic, at which the fewest tiles
+meet two requirements. Only the translation is searched: the pattern and its orientation are those of
+`render_case_ir.py`.
+
+- **Volume:** the chosen tiles, taken as full-height columns, hold at least `--target` (default 95%) of
+  the fragment's volume. Volume comes from a thickness map: the length of material along z over each
+  0.25 mm cell, from vertical rays through the mesh in the case frame.
+- **Important surface:** every marked point is at least `--mask-margin` (default 1.5 mm) inside the
+  union of the chosen tiles' full-diameter discs, measured to the union's boundary, so a point near
+  the wall of one column but well inside its neighbour is fine. No other surface is constrained.
+- **Marking the surface:** copy `face_ir/<id>_face_ir.png` to `face_ir_masked/<id>_face_ir.png` (same
+  size) and paint the surface that must be scanned in solid pink, about RGB (200, 24, 120). Each pink
+  pixel is taken back to the mesh point it shows, then to the case frame. Marking the whole face is
+  the way to require all of it.
+- **Search:** every offset in one lattice cell (16.7 x 11.8 mm, 0.25 mm steps; all others repeat it).
+  At each, tiles that are the only holder of some marked point are forced and the rest are chosen
+  exhaustively. The plan is the smallest number of tiles that works anywhere; among those placements,
+  the one that tolerates the largest position error, so the reported margin is usually above the
+  requirement. If the lattice cannot hold the marked surface at the requested margin anywhere, the log
+  says so and the plan is made for the largest margin that is possible.
+- **Plan file:** `tiles`, `coverage` (volume), `mask_min_margin_mm`, `tolerance_mm` (how far off the
+  case can be, in any direction, with the same tiles still meeting both), `move_case_from_centred_mm`,
+  `mosaic_centre_in_case_frame_mm`, the tiles' centres in the case frame and in the pattern
+  (`tiles_in_pattern_mm`, relative to the centre tile), `by_tile_count`, and `one_more_tile`: the same
+  for one tile more, which buys tolerance.
+- Fragments are independent, so they can be run side by side, e.g.
+  `printf '%s\n' 0525 0608 | xargs -P 2 -I{} .venv/bin/python optimise_mosaic.py {} --out OUT`.
