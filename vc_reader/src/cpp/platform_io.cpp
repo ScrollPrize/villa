@@ -15,7 +15,9 @@
 #include <process.h>
 
 #include <algorithm>
+#include <cstring>
 #include <random>
+#include <vector>
 
 #ifndef O_ACCMODE  // not in the Microsoft <fcntl.h>
 #define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
@@ -122,8 +124,45 @@ int fsync(int fd) { return ::_commit(fd); }
 
 void sync_directory(const std::filesystem::path&, const std::string&) {}
 
+namespace {
+// FILE_RENAME_INFO_EX, declared here because older MinGW headers lack it.
+struct RenameInfoEx {
+    DWORD flags;
+    HANDLE root;
+    DWORD nameBytes;
+    WCHAR name[1];
+};
+constexpr DWORD kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
+constexpr FILE_INFO_BY_HANDLE_CLASS kFileRenameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+
+// Renames `from` over `to` with POSIX semantics: the name changes at once and a handle
+// open on the old `to` (shared for delete) keeps reading the old file. Needs Windows 10 1607
+// and NTFS; returns false where unsupported or refused, and the caller falls back.
+bool replace_posix(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    const HANDLE source = ::CreateFileW(from.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (source == INVALID_HANDLE_VALUE) return false;
+    std::error_code ignored;
+    // A path with no verbatim form (device, drive-relative) is left to the MoveFileEx fallback.
+    const std::wstring target = verbatim_path(std::filesystem::absolute(to, ignored).wstring());
+    if (target.empty()) { ::CloseHandle(source); return false; }
+    std::vector<char> raw(sizeof(RenameInfoEx) + target.size() * sizeof(WCHAR));
+    auto* info = reinterpret_cast<RenameInfoEx*>(raw.data());
+    info->flags = kReplaceIfExists | kPosixSemantics;
+    info->root = nullptr;
+    info->nameBytes = static_cast<DWORD>(target.size() * sizeof(WCHAR));
+    std::memcpy(info->name, target.c_str(), target.size() * sizeof(WCHAR));
+    const bool done = ::SetFileInformationByHandle(source, kFileRenameInfoEx, info, static_cast<DWORD>(raw.size())) != 0;
+    ::CloseHandle(source);
+    return done;
+}
+}  // namespace
+
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable)
 {
+    // A durable replace keeps MoveFileEx: only it can wait for the move to reach the disk.
+    if (!durable && replace_posix(from, to)) return;
     const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
     if (!::MoveFileExW(from.c_str(), to.c_str(), flags)) {
         const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());

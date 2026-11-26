@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/file.h>
@@ -38,6 +39,41 @@ struct FileStat {
     FileTime modified, changed;
 };
 
+// The `\\?\` form of an absolute Windows path, for the POSIX-semantics rename, which takes
+// no relative or `.`/`..` names; empty where there is none and the caller keeps MoveFileEx:
+// a path that is not absolute (relative, `C:foo`, `\foo`) or a `\\.\` device path. Pure string
+// work, so it is tested on every platform. A trailing separator is dropped; a verbatim path is
+// kept as given; UNC `\\server\share\x` becomes `\\?\UNC\server\share\x`.
+inline std::wstring verbatim_path(std::wstring path)
+{
+    for (auto& c : path) if (c == L'/') c = L'\\';
+    if (path.compare(0, 4, L"\\\\?\\") == 0) return path;
+    if (path.compare(0, 4, L"\\\\.\\") == 0) return {};
+    const bool unc = path.compare(0, 2, L"\\\\") == 0;
+    const bool drive = path.size() >= 3 && ((path[0] >= L'a' && path[0] <= L'z') || (path[0] >= L'A' && path[0] <= L'Z')) &&
+                       path[1] == L':' && path[2] == L'\\';
+    if (!unc && !drive) return {};
+    const std::size_t fixed = unc ? 2 : 1;  // server and share, or the drive, never popped by `..`
+    std::vector<std::wstring> parts;
+    for (std::size_t i = 0; i < path.size();) {
+        std::size_t j = path.find(L'\\', i);
+        if (j == std::wstring::npos) j = path.size();
+        std::wstring part = path.substr(i, j - i);
+        i = j + 1;
+        if (part.empty() || part == L".") continue;
+        if (part == L"..") { if (parts.size() > fixed) parts.pop_back(); continue; }
+        parts.push_back(std::move(part));
+    }
+    if (parts.size() < fixed) return {};
+    std::wstring out = unc ? L"\\\\?\\UNC" : L"\\\\?\\";
+    for (std::size_t k = 0; k < parts.size(); ++k) {
+        if (unc || k) out += L'\\';
+        out += parts[k];
+    }
+    if (drive && parts.size() == 1) out += L'\\';
+    return out;
+}
+
 #ifdef _WIN32
 
 // open(2). The descriptor is binary and not inherited, and the file is shared for
@@ -51,7 +87,10 @@ int reopen_read(int fd);
 int fsync(int fd);
 // No-op: NTFS journals the rename itself.
 void sync_directory(const std::filesystem::path& directory, const std::string& what);
-// MoveFileEx(MOVEFILE_REPLACE_EXISTING); `durable` also waits for the move to reach the disk.
+// Replaces `to` with `from`. Unless `durable`, a POSIX-semantics rename first, so a reader
+// holding `to` open (open_file shares it for delete) keeps the old bytes, as on POSIX;
+// otherwise, or where that is refused, MoveFileEx(MOVEFILE_REPLACE_EXISTING), and `durable`
+// also waits for the move to reach the disk.
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable);
 int fstat(int fd, FileStat& out);
 const std::uint8_t* map_read(int fd, std::size_t size);

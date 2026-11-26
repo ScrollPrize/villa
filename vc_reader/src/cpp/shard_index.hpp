@@ -1,6 +1,7 @@
 // Shared indexed-shard geometry, checksums and payload validation.
 #pragma once
 #include "chunk_io.hpp"
+#include "platform_io.hpp"
 #include <array>
 #include <fstream>
 #include <limits>
@@ -95,25 +96,26 @@ public:
     }
 };
 
-// Keep index and payload on the same opened file across atomic replacements.
+// Keep index and payload on the same opened file across atomic replacements. The file
+// is opened through platform::open_file, which on Windows shares it for delete, so a
+// writer can replace or remove it while it is open and this reader keeps the old bytes.
 class LocalShard {
 public:
     LocalShard(const std::filesystem::path& path, const ShardLayout& layout)
         : layout_(layout)
     {
         errno = 0;
-        file_.open(path, std::ios::binary);
+        file_ = File(platform::open_file(path, O_RDONLY));
         if (!file_) {
             // Use the failed open's result: checking existence afterward races
             // a writer publishing the first version of this shard.
             if (errno == ENOENT) return;
             throw std::runtime_error("cannot open shard " + utf8String(path));
         }
-        file_.seekg(0, std::ios::end);
-        const auto size = file_.tellg();
-        if (size < 0 || std::uint64_t(size) < layout_.indexBytes)
+        platform::FileStat stat;
+        if (platform::fstat(file_.fd(), stat) != 0 || stat.size < 0 || std::uint64_t(stat.size) < layout_.indexBytes)
             throw std::runtime_error("truncated shard index");
-        total = std::uint64_t(size);
+        total = std::uint64_t(stat.size);
         read(layout_.indexEnd ? total - layout_.indexBytes : 0, layout_.indexBytes, index);
         layout_.validate(index, total);
     }
@@ -131,12 +133,15 @@ public:
     {
         if (offset > total || length > total-offset)
             throw std::runtime_error("shard range exceeds opened file");
-        file_.seekg(std::streamoff(offset));
-        file_.read(reinterpret_cast<char*>(destination), std::streamsize(length));
-        if (!file_) throw std::runtime_error("truncated shard payload");
+        for (std::size_t got = 0; got < length;) {
+            const auto k = platform::pread(file_.fd(), destination + got, length - got, std::int64_t(offset + got));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) throw std::runtime_error("truncated shard payload");
+            got += std::size_t(k);
+        }
     }
 
-    void close() { file_.close(); }
+    void close() { file_ = File(); }
 
     std::vector<std::uint8_t> index;
     std::uint64_t total = 0;
@@ -148,6 +153,6 @@ private:
         readRange(offset, length, body.data());
     }
     const ShardLayout& layout_;
-    std::ifstream file_;
+    File file_;  // closes itself if the constructor throws
 };
 }  // namespace vcr

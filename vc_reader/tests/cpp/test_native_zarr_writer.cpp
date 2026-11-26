@@ -1,9 +1,16 @@
 // Native Zarr writes: every codec round-trips through the reader, empty chunks are
 // skipped, regions are read-modified-written, and attributes and metadata are kept.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/native/chunk_io.hpp"
+#include "vc_reader/native/platform_io.hpp"
+#include "vc_reader/native/shard_index.hpp"
 #include "vc_reader/native/rounding.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "vc_reader/native/reader_types.hpp"
@@ -14,6 +21,7 @@
 #include <future>
 #include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -385,6 +393,148 @@ void concurrentShards(const fs::path& root)
         std::vector<uint8_t> chunk(8);
         require(w.reader().read_chunk({t / 4, (t / 2) % 2, t % 2}, chunk.data(), chunk.size()) &&
                 chunk == std::vector<uint8_t>(8, uint8_t(1 + t + 8 * 19)), "concurrent distinct chunks retain every update");
+    }
+}
+// Whether this volume is expected to replace a file that is open elsewhere. Everywhere
+// but Windows, yes. On Windows the POSIX-semantics rename is used only on NTFS; on a volume
+// that refuses it (FAT, exFAT, some network shares) replace_file keeps MoveFileEx, which is
+// refused while the file is open, as before this change and by design. The volume is asked
+// directly (GetVolumeInformationW), not through the code under test, so the check cannot
+// hide a defect in it. Only the non-durable path is covered: a durable (Fsync) replace,
+// files::replaceFile, publishPath and Store::writeFile's rename still use MoveFileEx and
+// are still refused against an open file, on every volume.
+bool replaceWhileOpenExpected(const fs::path& dir)
+{
+#ifdef _WIN32
+    fs::create_directories(dir);
+    wchar_t volume[MAX_PATH] = L"", name[MAX_PATH] = L"";
+    const auto absolute = fs::absolute(dir).wstring();
+    if (!GetVolumePathNameW(absolute.c_str(), volume, MAX_PATH) ||
+        !GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH) ||
+        std::wstring(name) != L"NTFS") {
+        std::cout << "skipped: replace while open needs NTFS (" << dir.string() << " is " << std::string(name, name + wcslen(name)) << ")\n";
+        return false;
+    }
+#else
+    (void)dir;
+#endif
+    return true;
+}
+
+// Open descriptors (handles on Windows) of this process, or -1 where not counted.
+long openDescriptors()
+{
+#ifdef __linux__
+    long n = 0;
+    for (const auto& entry : fs::directory_iterator("/proc/self/fd")) { (void)entry; ++n; }
+    return n;
+#elif defined(_WIN32)
+    DWORD n = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &n) ? long(n) : -1;
+#else
+    return -1;
+#endif
+}
+
+// A shard that cannot be read must not keep its file open: the constructor throws, so the
+// file has to close itself.
+void shardOpenDoesNotLeak(const fs::path& root)
+{
+    fs::create_directories(root / "leak");
+    const vcr::ShardLayout layout({2, 2, 2}, true, true, 8);  // index of 132 bytes with its CRC
+    const auto truncated = root / "leak" / "truncated", badCrc = root / "leak" / "bad-crc";
+    std::ofstream(truncated, std::ios::binary) << "abc";
+    std::ofstream(badCrc, std::ios::binary) << std::string(layout.indexBytes, '\0');
+    const auto before = openDescriptors();
+    int refused = 0;
+    for (int i = 0; i < 50; ++i)
+        for (const auto& file : {truncated, badCrc}) {
+            try { vcr::LocalShard shard(file, layout); } catch (const std::runtime_error&) { ++refused; }
+        }
+    require(refused == 100, "both corrupt shards are refused");
+    require(before < 0 || openDescriptors() == before, "refused shards leave no descriptor open");
+}
+
+// The \\?\ form handed to the POSIX-semantics rename; pure string work, so it runs everywhere.
+void verbatimPaths()
+{
+    const std::wstring a200(200, L'a'), b200(200, L'b');
+    const struct { std::wstring in, out; const char* what; } cases[] = {
+        {L"a\\b", L"", "relative: left to MoveFileEx"},
+        {L"C:foo", L"", "drive-relative: left to MoveFileEx"},
+        {L"\\foo", L"", "root-relative: left to MoveFileEx"},
+        {L"\\\\.\\pipe\\x", L"", "device path: left to MoveFileEx"},
+        {L"\\\\srv", L"", "UNC without a share: left to MoveFileEx"},
+        {L"C:\\a\\b", L"\\\\?\\C:\\a\\b", "drive-absolute"},
+        {L"c:/a/b", L"\\\\?\\c:\\a\\b", "forward slashes"},
+        {L"C:\\a\\b\\", L"\\\\?\\C:\\a\\b", "trailing separator dropped"},
+        {L"C:\\a\\\\b", L"\\\\?\\C:\\a\\b", "doubled separator"},
+        {L"C:\\a\\..\\b\\.\\c", L"\\\\?\\C:\\b\\c", ". and .. resolved"},
+        {L"C:\\..\\a", L"\\\\?\\C:\\a", ".. above the root stays at the root"},
+        {L"C:\\", L"\\\\?\\C:\\", "drive root"},
+        {L"\\\\srv\\share\\d\\f", L"\\\\?\\UNC\\srv\\share\\d\\f", "UNC"},
+        {L"\\\\srv\\share\\..\\x", L"\\\\?\\UNC\\srv\\share\\x", ".. cannot leave the share"},
+        {L"\\\\?\\C:\\a\\..\\b", L"\\\\?\\C:\\a\\..\\b", "verbatim kept as given"},
+        {L"\\\\?\\UNC\\srv\\share\\f", L"\\\\?\\UNC\\srv\\share\\f", "verbatim UNC kept as given"},
+        {L"C:\\" + a200 + L"\\" + b200, L"\\\\?\\C:\\" + a200 + L"\\" + b200, "long path (over 260) gets the prefix only"},
+    };
+    for (const auto& c : cases)
+        require(vcr::platform::verbatim_path(c.in) == c.out, std::string("verbatim_path: ") + c.what);
+}
+
+std::string readAll(int fd)
+{
+    char buffer[64];
+    const auto n = vcr::platform::pread(fd, buffer, sizeof buffer, 0);
+    return n < 0 ? std::string("<read failed>") : std::string(buffer, std::size_t(n));
+}
+
+// A file that is open while it is replaced or removed: the open descriptor keeps the old
+// bytes, a fresh open sees the new file. POSIX semantics; on Windows these need the
+// share-for-delete open and the POSIX rename.
+void replaceWhileOpen(const fs::path& root)
+{
+    if (!replaceWhileOpenExpected(root)) return;
+    fs::create_directories(root / "open-replace");
+    const auto target = root / "open-replace" / "target", source = root / "open-replace" / "source";
+    std::ofstream(target, std::ios::binary) << "OLD";
+    std::ofstream(source, std::ios::binary) << "NEW";
+    const int held = vcr::platform::open_file(target, O_RDONLY);
+    require(held >= 0, "open the target");
+    vcr::platform::replace_file(source, target, false);
+    require(readAll(held) == "OLD", "descriptor open across a replace keeps the old bytes");
+    const int fresh = vcr::platform::open_file(target, O_RDONLY);
+    require(fresh >= 0 && readAll(fresh) == "NEW", "a fresh open sees the replacement");
+    ::close(fresh);
+    ::close(held);
+}
+
+// A reader holding a shard open while a writer rewrites or removes it.
+void shardWhileRead(const fs::path& root)
+{
+    if (!replaceWhileOpenExpected(root)) return;
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    auto w = vcr::zarr::Writer::create(root / "shard-while-read", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    std::vector<uint8_t> oldBytes, newBytes;
+    {
+        vcr::LocalShard held(w.chunkPath({0, 0, 0}), layout);
+        require(held.readEntry(0, oldBytes), "shard has the first chunk");
+        w.writeChunk({0, 0, 0}, second.data(), second.size());  // replaces the open shard
+        require(held.readEntry(0, body) && body == oldBytes, "reader keeps the old chunk across a rewrite");
+        require(vcr::LocalShard(w.chunkPath({0, 0, 0}), layout).readEntry(0, newBytes) && newBytes != oldBytes,
+                "a new reader sees the rewritten chunk");
+    }
+    {
+        vcr::LocalShard held(w.chunkPath({0, 0, 0}), layout);
+        require(w.removeChunk({0, 0, 0}), "the last chunk is removed");  // removes the open shard
+        require(held.readEntry(0, body) && body == newBytes, "reader keeps the chunk across removal of the shard");
+        require(!vcr::LocalShard(w.chunkPath({0, 0, 0}), layout).readEntry(0, body), "a new reader sees no shard");
     }
 }
 void pyramids(const fs::path& root)
@@ -914,6 +1064,10 @@ int main()
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
         concurrentShards(root);
+        verbatimPaths();
+        shardOpenDoesNotLeak(root);
+        replaceWhileOpen(root);
+        shardWhileRead(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {
