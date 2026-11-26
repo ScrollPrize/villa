@@ -5,6 +5,106 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_HAS_CUDNN_FUSED_CONV = hasattr(torch.ops.aten, "cudnn_convolution_relu") and hasattr(
+    torch.ops.aten, "cudnn_convolution_add_relu"
+)
+
+
+def _active_cudnn_lowp_dtype(x: torch.Tensor):
+    """Return bf16/fp16 dtype if fused CUDA cuDNN epilogue kernels should run, else None."""
+    if not _HAS_CUDNN_FUSED_CONV or not x.is_cuda:
+        return None
+    if not (torch.backends.cudnn.is_available() and torch.backends.cudnn.enabled):
+        return None
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return None
+    dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+    if dt in (torch.bfloat16, torch.float16):
+        return dt
+    return None
+
+
+def fuse_conv3d_bn3d_eval(conv: nn.Conv3d, bn: nn.BatchNorm3d) -> nn.Conv3d:
+    """Fold an eval-mode Conv3d -> BatchNorm3d pair into a single Conv3d(bias=True) in float64."""
+    if conv.training or bn.training:
+        raise RuntimeError("Conv3d + BatchNorm3d folding is evaluation-only; call .eval() first")
+    if not bn.track_running_stats or bn.running_mean is None or bn.running_var is None:
+        raise RuntimeError("BatchNorm3d must track running statistics to fold into Conv3d")
+
+    with torch.no_grad():
+        w = conv.weight.detach().to(torch.float64)
+        if conv.bias is not None:
+            b_conv = conv.bias.detach().to(torch.float64)
+        else:
+            b_conv = torch.zeros(w.shape[0], dtype=torch.float64, device=w.device)
+
+        mean = bn.running_mean.detach().to(torch.float64)
+        var = bn.running_var.detach().to(torch.float64)
+        inv_std = torch.rsqrt(var + bn.eps)
+        if bn.affine:
+            scale = bn.weight.detach().to(torch.float64) * inv_std
+            shift = bn.bias.detach().to(torch.float64) - mean * scale
+        else:
+            scale = inv_std
+            shift = -mean * scale
+
+        fused = nn.Conv3d(
+            in_channels=conv.in_channels,
+            out_channels=conv.out_channels,
+            kernel_size=conv.kernel_size,
+            stride=conv.stride,
+            padding=conv.padding,
+            dilation=conv.dilation,
+            groups=conv.groups,
+            bias=True,
+            padding_mode=conv.padding_mode,
+            device=conv.weight.device,
+            dtype=conv.weight.dtype,
+        )
+        fused.weight.copy_((w * scale.view(-1, 1, 1, 1, 1)).to(dtype=conv.weight.dtype))
+        fused.bias.copy_((b_conv * scale + shift).to(dtype=conv.weight.dtype))
+        fused.requires_grad_(False)
+        fused.eval()
+        return fused
+
+
+def fuse_resnet_bn_eval(backbone: "ResNet") -> int:
+    """Fold all eval-mode Conv3d + BatchNorm3d pairs inside a ResNet backbone.
+
+    Note: Caller-level input normalization before a padded stem Conv3d is
+    deliberately NOT folded here because zero-padding breaks pre-conv affine
+    equivalence at volume boundaries.
+    """
+    if backbone.training:
+        raise RuntimeError("fuse_resnet_bn_eval requires the backbone to be in eval() mode")
+
+    folded = 0
+    if isinstance(backbone.conv1, nn.Conv3d) and isinstance(backbone.bn1, nn.BatchNorm3d):
+        backbone.conv1 = fuse_conv3d_bn3d_eval(backbone.conv1, backbone.bn1)
+        backbone.bn1 = nn.Identity()
+        folded += 1
+
+    for module in backbone.modules():
+        if module is backbone:
+            continue
+        for conv_attr, bn_attr in (("conv1", "bn1"), ("conv2", "bn2"), ("conv3", "bn3")):
+            conv = getattr(module, conv_attr, None)
+            bn = getattr(module, bn_attr, None)
+            if isinstance(conv, nn.Conv3d) and isinstance(bn, nn.BatchNorm3d):
+                setattr(module, conv_attr, fuse_conv3d_bn3d_eval(conv, bn))
+                setattr(module, bn_attr, nn.Identity())
+                folded += 1
+        ds = getattr(module, "downsample", None)
+        if isinstance(ds, nn.Sequential) and len(ds) == 2:
+            if isinstance(ds[0], nn.Conv3d) and isinstance(ds[1], nn.BatchNorm3d):
+                ds[0] = fuse_conv3d_bn3d_eval(ds[0], ds[1])
+                ds[1] = nn.Identity()
+                folded += 1
+
+    if folded > 0:
+        backbone._eval_bn_fused = True
+    return folded
+
 
 def get_inplanes():
     return [64, 128, 256, 512]
@@ -77,6 +177,72 @@ class Bottleneck(nn.Module):
         self.stride = stride
 
     def forward(self, x):
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and isinstance(self.bn1, nn.Identity)
+            and isinstance(self.bn2, nn.Identity)
+            and isinstance(self.bn3, nn.Identity)
+            and self.conv1.bias is not None
+            and self.conv2.bias is not None
+            and self.conv3.bias is not None
+        ):
+            dt = _active_cudnn_lowp_dtype(x)
+            if dt is not None:
+                mf = torch.channels_last_3d
+                xin = x.to(dtype=dt, memory_format=mf)
+                out = torch.ops.aten.cudnn_convolution_relu(
+                    xin,
+                    self.conv1.weight.detach().to(dtype=dt, memory_format=mf),
+                    self.conv1.bias.detach().to(dtype=dt),
+                    list(self.conv1.stride),
+                    list(self.conv1.padding),
+                    list(self.conv1.dilation),
+                    self.conv1.groups,
+                )
+                out = torch.ops.aten.cudnn_convolution_relu(
+                    out,
+                    self.conv2.weight.detach().to(dtype=dt, memory_format=mf),
+                    self.conv2.bias.detach().to(dtype=dt),
+                    list(self.conv2.stride),
+                    list(self.conv2.padding),
+                    list(self.conv2.dilation),
+                    self.conv2.groups,
+                )
+                if self.downsample is not None:
+                    if (
+                        isinstance(self.downsample, nn.Sequential)
+                        and len(self.downsample) == 2
+                        and isinstance(self.downsample[0], nn.Conv3d)
+                        and isinstance(self.downsample[1], nn.Identity)
+                    ):
+                        ds_conv = self.downsample[0]
+                        ds_bias = ds_conv.bias.detach().to(dtype=dt) if ds_conv.bias is not None else None
+                        residual = F.conv3d(
+                            xin,
+                            ds_conv.weight.detach().to(dtype=dt, memory_format=mf),
+                            ds_bias,
+                            ds_conv.stride,
+                            ds_conv.padding,
+                            ds_conv.dilation,
+                            ds_conv.groups,
+                        )
+                    else:
+                        residual = self.downsample(xin).to(dtype=dt, memory_format=mf)
+                else:
+                    residual = xin
+                return torch.ops.aten.cudnn_convolution_add_relu(
+                    out,
+                    self.conv3.weight.detach().to(dtype=dt, memory_format=mf),
+                    residual,
+                    1.0,
+                    self.conv3.bias.detach().to(dtype=dt),
+                    list(self.conv3.stride),
+                    list(self.conv3.padding),
+                    list(self.conv3.dilation),
+                    self.conv3.groups,
+                )
+
         residual = x
 
         out = self.conv1(x)
@@ -153,6 +319,9 @@ class ResNet(nn.Module):
         self.avgpool = nn.AdaptiveMaxPool3d((1, 1, 1))
         self.fc = nn.Linear(block_inplanes[3] * block.expansion, n_classes)
 
+        self._eval_bn_fused = False
+        self._eval_stem_chunk_size = 4
+
         for m in self.modules():
             if isinstance(m, nn.Conv3d):
                 nn.init.kaiming_normal_(m.weight,
@@ -197,14 +366,63 @@ class ResNet(nn.Module):
 
         return nn.Sequential(*layers)
 
-    def forward(self, x):
+    def train(self, mode: bool = True):
+        if mode and getattr(self, "_eval_bn_fused", False):
+            raise RuntimeError(
+                "Cannot switch a BatchNorm-folded inference ResNet back to train() mode"
+            )
+        return super().train(mode)
+
+    def _forward_stem_chunk(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and isinstance(self.bn1, nn.Identity)
+            and self.conv1.bias is not None
+        ):
+            dt = _active_cudnn_lowp_dtype(x)
+            if dt is not None:
+                mf = torch.channels_last_3d
+                y = torch.ops.aten.cudnn_convolution_relu(
+                    x.to(dtype=dt, memory_format=mf),
+                    self.conv1.weight.detach().to(dtype=dt, memory_format=mf),
+                    self.conv1.bias.detach().to(dtype=dt),
+                    list(self.conv1.stride),
+                    list(self.conv1.padding),
+                    list(self.conv1.dilation),
+                    self.conv1.groups,
+                )
+                return y if self.no_max_pool else self.maxpool(y)
+
         x = self.conv1(x)
         x = self.bn1(x)
         x = self.relu(x)
         if not self.no_max_pool:
             x = self.maxpool(x)
+        return x
+
+    def forward(self, x):
+        stem_chunk = getattr(self, "_eval_stem_chunk_size", 0)
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and not self.no_max_pool
+            and stem_chunk > 0
+            and x.shape[0] > stem_chunk
+        ):
+            # Stem ops are strictly per-sample in eval mode; micro-chunking avoids
+            # cuDNN's multi-GB full-batch 7x7x7 workspace and full-res conv1 buffer.
+            chunks = [
+                self._forward_stem_chunk(x[s : s + stem_chunk])
+                for s in range(0, x.shape[0], stem_chunk)
+            ]
+            x = torch.cat(chunks, dim=0)
+            del chunks
+        else:
+            x = self._forward_stem_chunk(x)
 
         x1 = self.layer1(x)
+        del x
         x2 = self.layer2(x1)
         x3 = self.layer3(x2)
         x4 = self.layer4(x3)
