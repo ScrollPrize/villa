@@ -136,8 +136,14 @@ def resolve_amp_dtype(
     requested: str,
     checkpoint: Any,
     source: str | Path = "<memory>",
+    device: torch.device | None = None,
 ) -> torch.dtype | None:
-    """Resolve a CLI AMP request, with auto delegated to checkpoint config."""
+    """Resolve a CLI AMP request, with auto delegated to checkpoint config.
+
+    Given ``device``, ``auto`` does not hand a bfloat16 checkpoint to a CUDA
+    card without native bfloat16 (compute capability below 8): PyTorch keeps
+    its bfloat16 convolutions out of cuDNN. An explicit ``bf16`` is honoured.
+    """
 
     normalized = str(requested).strip().lower()
     if normalized == "default":
@@ -147,7 +153,23 @@ def resolve_amp_dtype(
     if normalized == "bf16":
         return torch.bfloat16
     if normalized == "auto":
-        return checkpoint_amp_dtype(checkpoint, source)
+        dtype = checkpoint_amp_dtype(checkpoint, source)
+        if (
+            dtype is torch.bfloat16
+            and device is not None
+            and device.type == "cuda"
+            and not torch.version.hip
+            and torch.cuda.get_device_capability(device)[0] < 8
+        ):
+            LOGGER.warning(
+                "Checkpoint %s asks for bfloat16 autocast, but %s has no native "
+                "bfloat16 (compute capability below 8); using float16. "
+                "Pass --amp-dtype bf16 to force bfloat16",
+                source,
+                device,
+            )
+            return torch.float16
+        return dtype
     raise ValueError(f"Unsupported --amp-dtype value {requested!r}")
 
 
