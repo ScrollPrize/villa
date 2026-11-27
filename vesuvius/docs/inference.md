@@ -177,6 +177,8 @@ The merged logits retain the same class/channel dimension as the individual part
 
 Finalize logits into probabilities or masks and optionally build a multiscale pyramid. The command writes OME-NGFF metadata and (when requested) deletes the intermediate logits directory.
 
+Only output chunks that overlap a chunk stored in the merged logits are read, from one listing of the store. The rest of the volume holds the fill value and is counted as empty without being read, so finalizing a `--bbox` run takes time in proportion to the region rather than the whole volume. A store that cannot be listed is visited chunk by chunk.
+
 ```bash
 vesuvius.finalize_outputs /tmp/merged_logits.zarr /tmp/final_output.zarr \
   --mode binary \

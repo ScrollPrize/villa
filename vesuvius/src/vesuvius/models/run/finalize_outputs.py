@@ -8,6 +8,7 @@ import shutil
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+from itertools import product
 from vc_reader.reader import ObjectStore, ZarrWriter, open_zarr
 from vesuvius.utils.io.zarr_utils import wait_for_zarr_creation
 from vesuvius.utils.k8s import get_tqdm_kwargs
@@ -207,6 +208,39 @@ def compute_finalized_shape(spatial_shape, num_classes, config: FinalizeConfig):
             return (1, *spatial_shape)
         else:
             return (num_classes + 1, *spatial_shape)
+
+
+def chunks_with_input(input_path, input_store, output_chunks, config: FinalizeConfig):
+    """Spatial indices of the output chunks that overlap a chunk stored in the input array.
+
+    Every other output chunk reads nothing but the input's fill value (blending fills with
+    0). When finalization skips such a chunk as empty, as it does for any finite fill value,
+    visiting only these chunks writes the same output; a `--bbox` run's merged logits have
+    the shape of the whole volume but store only the region's chunks. One listing of the
+    input store, no chunk data read. Returns None, meaning visit every chunk, when the fill
+    value would not be skipped or the store cannot be listed.
+    """
+    num_classes = input_store.shape[0]
+    fill = input_store.fill_value
+    if fill is None:
+        return None
+    fill_chunk = np.full((num_classes, 1, 1, 1), fill, dtype=input_store.dtype)
+    with np.errstate(invalid='ignore'):  # a NaN fill warns when cast to uint8
+        if not apply_finalization(fill_chunk, num_classes, config)[1]:
+            return None
+    try:
+        stored = ZarrWriter.open(input_path).stored_chunks()
+    except Exception as e:
+        print(f"Could not list the chunks stored in {input_path} ({type(e).__name__}: {e}); visiting every chunk")
+        return None
+    with_input = set()
+    for index in stored:
+        spans = []
+        for i, c, o, n in zip(index[1:], input_store.chunks[1:], output_chunks, input_store.shape[1:]):
+            start, stop = i * c, min((i + 1) * c, n)
+            spans.append(range(start // o, (stop - 1) // o + 1))
+        with_input.update(product(*spans))
+    return with_input
 
 
 # --- Worker Process State ---
@@ -480,7 +514,13 @@ def finalize_logits(
         chunk_infos = all_chunk_infos
 
     total_chunks = len(chunk_infos)
-    print(f"Processing data in {total_chunks} chunks using {num_workers} worker processes...")
+    config = FinalizeConfig(mode=mode, threshold=threshold, is_multi_task=is_multi_task, target_info=target_info)
+    with_input = chunks_with_input(input_path, input_store, output_chunks[1:], config)
+    if with_input is not None:
+        chunk_infos = [chunk_info for chunk_info in chunk_infos if chunk_info['indices'] in with_input]
+        print(f"{len(chunk_infos)} of the {total_chunks} chunks overlap chunks stored in the input; "
+              f"the rest hold only its fill value and are counted as empty without being read")
+    print(f"Processing data in {len(chunk_infos)} chunks using {num_workers} worker processes...")
     
     # main processing function with partial application of common arguments
     # This allows us to pass only the chunk_info to the worker function
@@ -499,7 +539,7 @@ def finalize_logits(
     )
     
     total_processed = 0
-    empty_chunks = 0
+    empty_chunks = total_chunks - len(chunk_infos)
     with ProcessPoolExecutor(max_workers=num_workers, initializer=_init_worker,
                              initargs=(input_path, output_path)) as executor:
 
@@ -508,7 +548,7 @@ def finalize_logits(
         from concurrent.futures import as_completed
         for future in tqdm(
             as_completed(future_to_chunk),
-            total=total_chunks,
+            total=len(chunk_infos),
             desc="Processing Chunks",
             **tqdm_kwargs,
         ):
