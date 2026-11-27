@@ -1117,7 +1117,7 @@ def merge_inference_outputs(
         chunk_size: Spatial chunk size (Z, Y, X) for output Zarr stores.
                     If None, will use patch_size as a starting point.
         num_workers: Number of worker processes to use.
-                     If None, defaults to CPU_COUNT - 1.
+                     If None, half the CPU count, at most the CPUs this process may run on.
         compression_level: Zarr compression level (0-9, 0=none)
         verbose: Print progress messages.
         num_parts: Number of parts to split the blending process into.
@@ -1135,10 +1135,13 @@ def merge_inference_outputs(
 
     # blosc has an issuse with threading , so we disable it
     if num_workers is None:
-        # just use half the cpu count 
-        num_workers = max(1, mp.cpu_count() // 2)
+        # Half the CPU count for memory efficiency, but no more than the CPUs this process may
+        # run on: in a Slurm job on a large node, cpu_count() is every CPU of the node.
+        # process_cpu_count (Python 3.13+) honours CPU affinity.
+        usable = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+        num_workers = max(1, min(mp.cpu_count() // 2, usable))
     
-    print(f"Using {num_workers} worker processes (half of CPU count for memory efficiency)")
+    print(f"Using {num_workers} worker processes (half of CPU count for memory efficiency, at most the usable CPUs)")
 
     # Add partitioning information
     if num_parts > 1:
@@ -1405,7 +1408,7 @@ def build_parser():
     parser.add_argument('--chunk_size', type=str, default=None,
                         help='Spatial chunk size (Z,Y,X) for output Zarr. Comma-separated. If not specified, optimized size will be used.')
     parser.add_argument('--num_workers', type=int, default=None,
-                        help='Number of worker processes. Default: CPU_COUNT - 1')
+                        help='Number of worker processes. Default: CPU_COUNT // 2, at most the CPUs this process may run on')
     parser.add_argument('--compression_level', type=int, default=1, choices=range(10),
                         help='Compression level (0-9, 0=none). Default: 1')
     parser.add_argument('--quiet', action='store_true',
@@ -1473,7 +1476,7 @@ def build_blend_and_finalize_parser():
     parser.add_argument('--chunk_size', type=str, default=None,
                         help='Spatial chunk size (Z,Y,X) for output Zarr. Comma-separated.')
     parser.add_argument('--num_workers', type=int, default=None,
-                        help='Number of worker processes. Default: CPU_COUNT // 2')
+                        help='Number of worker processes. Default: CPU_COUNT // 2, at most the CPUs this process may run on')
     parser.add_argument('--compression_level', type=int, default=1, choices=range(10),
                         help='Compression level (0-9, 0=none). Default: 1')
     parser.add_argument('--quiet', action='store_true',
