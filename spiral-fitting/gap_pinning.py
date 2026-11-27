@@ -56,6 +56,7 @@ import torch
 import torch.nn.functional as F
 
 from gap_parameterization import inverse_lower_bounded_gap, lower_bounded_gap
+from sample_spiral import get_theta_and_radii
 
 # Points per chunk when sampling winding radii at pins (each point gathers G radii).
 RADII_CHUNK = 65536
@@ -216,53 +217,58 @@ def fill_sheets(num, den, geom, settings, dr):
     half_u, arc = along_theta_half_width(geom, settings, dr)
     half_z = z_half_width(geom, settings)
     passes = int(settings.fill_passes)
-    blurred_num = box_blur(num, half_u, half_z, passes)
+    fill = box_blur(num, half_u, half_z, passes)
     blurred_den = box_blur(den, half_u, half_z, passes)
-    count = box_blur(torch.ones_like(den), half_u, half_z, passes)
-    has = blurred_den > 1e-12
-    fill = torch.where(has, blurred_num / blurred_den.clamp(min=1e-300), torch.zeros_like(num))
+    fill = torch.where(blurred_den > 1e-12, fill / blurred_den.clamp(min=1e-300),
+                       torch.zeros_like(fill))
     # One row of pins every pin_spacing voxels puts arc / spacing weight per
     # node; the z blur averages it over (2 half_z + 1) rows per pass, and the
     # repeated box's central weight is 1 / (2 half_z + 1).
-    row_density = blurred_den / count * (2 * half_z + 1)
+    confidence = blurred_den.div_(box_blur(torch.ones_like(den), half_u, half_z, passes))
+    del blurred_den
     expected = arc / float(settings.pin_spacing_voxels)
-    confidence = (row_density / expected * settings.confidence_scale).clamp(0, 1)
+    confidence.mul_((2 * half_z + 1) * settings.confidence_scale).div_(expected).clamp_(0, 1)
     return fill, confidence
 
 
-def solve_across_sheets(fill, confidence, geom, stiffness):
+def solve_across_sheets(fill, confidence, geom, stiffness, rows_per_chunk=32):
     """D [Z, num_u]: per (theta node, z row) column over sheets 0..G, the
     minimiser of sum a_k (D_k - fill_k)^2 + sum (D_{k+1} - D_k)^2 with
     a_k = stiffness * conf_k, sheet 0 and u = 1 held at 0 (Thomas algorithm,
-    vectorised over the columns)."""
+    vectorised over the columns, ``rows_per_chunk`` z rows at a time)."""
     K = geom.G + 1
-    f = fill.view(geom.Z, K, geom.T).permute(1, 0, 2)  # [K, Z, T]
-    a = (stiffness * confidence).view(geom.Z, K, geom.T).permute(1, 0, 2).clone()
-    f = f.clone()
-    a[0] = HARD_ANCHOR
-    f[0] = 0.0
-    a[1, :, 0] = HARD_ANCHOR
-    f[1, :, 0] = 0.0
-    rhs = a * f
-    neighbours = torch.full((K,), 2.0, dtype=a.dtype, device=a.device)
+    D = torch.empty_like(fill)
+    neighbours = torch.full((K, 1, 1), 2.0, dtype=fill.dtype, device=fill.device)
     neighbours[0] = neighbours[-1] = 1.0
-    diag = a + neighbours[:, None, None]
-    c_prime = torch.empty_like(a)
-    d_prime = torch.empty_like(a)
-    c_prime[0] = -1.0 / diag[0]
-    d_prime[0] = rhs[0] / diag[0]
-    for k in range(1, K):
-        denominator = diag[k] + c_prime[k - 1]  # diag - lower * c', lower = -1
-        c_prime[k] = -1.0 / denominator
-        d_prime[k] = (rhs[k] + d_prime[k - 1]) / denominator
-    D = torch.empty_like(a)
-    D[-1] = d_prime[-1]
-    for k in range(K - 2, -1, -1):
-        D[k] = d_prime[k] - c_prime[k] * D[k + 1]
-    # Exact zeros where the anchor is hard (the solve leaves ~1e-12 there).
-    D[0] = 0.0
-    D[1, :, 0] = 0.0
-    return D.permute(1, 0, 2).reshape(geom.Z, geom.num_u)
+    for begin in range(0, geom.Z, rows_per_chunk):
+        rows = slice(begin, min(begin + rows_per_chunk, geom.Z))
+        n = rows.stop - rows.start
+        f = fill[rows].view(n, K, geom.T).permute(1, 0, 2).clone()  # [K, rows, T]
+        a = (stiffness * confidence[rows]).view(n, K, geom.T).permute(1, 0, 2).clone()
+        a[0] = HARD_ANCHOR
+        f[0] = 0.0
+        a[1, :, 0] = HARD_ANCHOR
+        f[1, :, 0] = 0.0
+        rhs = a * f
+        diag = a + neighbours
+        del a, f
+        c_prime = torch.empty_like(rhs)
+        d_prime = torch.empty_like(rhs)
+        c_prime[0] = -1.0 / diag[0]
+        d_prime[0] = rhs[0] / diag[0]
+        for k in range(1, K):
+            denominator = diag[k] + c_prime[k - 1]  # diag - lower * c', lower = -1
+            c_prime[k] = -1.0 / denominator
+            d_prime[k] = (rhs[k] + d_prime[k - 1]) / denominator
+        out = torch.empty_like(rhs)
+        out[-1] = d_prime[-1]
+        for k in range(K - 2, -1, -1):
+            out[k] = d_prime[k] - c_prime[k] * out[k + 1]
+        # Exact zeros where the anchor is hard (the solve leaves ~1e-12 there).
+        out[0] = 0.0
+        out[1, :, 0] = 0.0
+        D[rows] = out.permute(1, 0, 2).reshape(n, geom.num_u)
+    return D
 
 
 def residual_on_sheets(D, geom):
@@ -294,7 +300,7 @@ def _sheet_radii(gap_expander, theta, z, sheet, work):
     return radii.view(theta.shape).to(work, torch.float64)
 
 
-def write_radius_change(delta, geom, gap_expander, logits):
+def write_radius_change(delta, geom, gap_expander, logits, reference=None):
     """Write into ``logits`` (in place) the gaps that move winding radius
     R_{j+1} by ``delta`` ([Z, G, T + 1], linear in theta between grid
     nodes; relative to the radii of ``logits`` on entry) at the strip pixels
@@ -308,7 +314,12 @@ def write_radius_change(delta, geom, gap_expander, logits):
     Gaps are floored at min_gap + 1e-3. A pixel whose target change and
     inner-radius change are both exactly zero keeps its logit; gap G - 1 and
     pixel 0 (pinned to zero) are never written. Returns the number of pixels
-    the floor raised."""
+    the floor raised.
+
+    With ``reference`` (another gap expander, possibly on a different
+    lattice), ``delta`` is relative to the reference's radii instead and
+    every pixel is written: delta = 0 resamples the reference's radius field
+    onto this lattice."""
     j_of, phi = geom.pixel_theta()
     tc = phi * geom.T
     t0 = tc.floor().clamp(max=geom.T - 1).long()
@@ -327,13 +338,18 @@ def write_radius_change(delta, geom, gap_expander, logits):
         zz = z[:, None].expand(-1, pixels.numel())
         change = torch.lerp(delta[:, j + 1, t0[pixels]], delta[:, j + 1, t0[pixels] + 1],
                             w[pixels][None, :])
-        # Old radii: the logits on entry; new inner radius: the logits written so far.
-        with torch.no_grad():
-            current = logits.detach().clone()
-            logits.copy_(original)
-            old_outer = _sheet_radii(gap_expander, theta, zz, j + 1, geom.work)
-            old_inner = _sheet_radii(gap_expander, theta, zz, j, geom.work)
-            logits.copy_(current)
+        # Old radii: the reference, or the logits on entry; new inner radius:
+        # the logits written so far.
+        if reference is not None:
+            old_outer = _sheet_radii(reference, theta, zz, j + 1, geom.work)
+            old_inner = None
+        else:
+            with torch.no_grad():
+                current = logits.detach().clone()
+                logits.copy_(original)
+                old_outer = _sheet_radii(gap_expander, theta, zz, j + 1, geom.work)
+                old_inner = _sheet_radii(gap_expander, theta, zz, j, geom.work)
+                logits.copy_(current)
         new_inner = _sheet_radii(gap_expander, theta, zz, j, geom.work)
         gap = old_outer + change - new_inner
         floored = gap < floor
@@ -342,12 +358,32 @@ def write_radius_change(delta, geom, gap_expander, logits):
             gap, dr, gap_expander.min_gap, gap_expander.softplus_bias,
             gap_expander.softplus_scale)
         stored = (effective / gap_expander.gap_expander_lr_scale).to(geom.device, logits.dtype)
-        keep = ((change == 0) & (new_inner == old_inner) & ~floored).to(geom.device)
+        if old_inner is None:
+            keep = torch.zeros_like(floored, device=geom.device)
+        else:
+            keep = ((change == 0) & (new_inner == old_inner) & ~floored).to(geom.device)
         floored_total += int((floored & ~keep.to(geom.work)).sum())
         pixels = pixels.to(geom.device)
         with torch.no_grad():
             column = logits[0, 0][:, pixels]
             logits[0, 0][:, pixels] = torch.where(keep, column, stored)
+    if reference is not None:
+        # Gap G - 1 moves no winding radius but is read beside gap G - 2 at
+        # theta near 2pi (one strip): carry the reference's values over.
+        pixels = torch.nonzero(j_of == geom.G - 1).squeeze(-1)
+        theta = (2 * math.pi * phi[pixels]).to(geom.device, torch.float32)[None, :].expand(geom.Z, -1)
+        zz = z[:, None].expand(-1, pixels.numel())
+        reference._pinned_scaled_logits = None
+        with torch.no_grad():
+            latent = reference.get_logits_by_winding(theta.flatten(), zz.flatten())[..., geom.G - 1]
+            gap = lower_bounded_gap(latent, reference.dr_per_winding.detach(), reference.min_gap,
+                                    reference.softplus_bias, reference.softplus_scale)
+        effective = inverse_lower_bounded_gap(
+            as_float64(gap).to(geom.work), dr, gap_expander.min_gap, gap_expander.softplus_bias,
+            gap_expander.softplus_scale)
+        stored = (effective / gap_expander.gap_expander_lr_scale).to(geom.device, logits.dtype)
+        with torch.no_grad():
+            logits[0, 0][:, pixels.to(geom.device)] = stored.view(geom.Z, -1)
     gap_expander._pinned_scaled_logits = None
     return floored_total
 
@@ -440,16 +476,20 @@ class PinTarget:
 def build_target(gap_expander, pins, settings):
     """Steps 1-5 once, from the residuals of the fitted table. ``pins``:
     dict of tensors theta, z, r and int sheet (canonical k, 1 <= k <= G - 1)
-    on the model device."""
+    on the model device, and optionally a per-pin splat ``weight``."""
     geom = StripGeometry(gap_expander, settings.theta_nodes)
     theta, z, r, sheet = pins['theta'], pins['z'], pins['r'], pins['sheet']
     u = as_float64(sheet).to(geom.work) + as_float64(theta).to(geom.work) / (2 * math.pi)
     pin_old = as_float64(pin_radii(gap_expander, theta, z, sheet)).to(geom.work)
     residual = as_float64(r).to(geom.work) - pin_old
-    num, den = splat(geom, u, z, residual, torch.ones_like(residual))
+    weight = pins.get('weight')
+    num, den = splat(geom, u, z, residual,
+                     torch.ones_like(residual) if weight is None else weight)
     dr = float(gap_expander.dr_per_winding.detach())
     fill, confidence = fill_sheets(num, den, geom, settings, dr)
+    del num, den
     D = solve_across_sheets(fill, confidence, geom, settings.anchor_stiffness)
+    del fill
     radii = radii_grid(gap_expander, geom)
     D_sheets = residual_on_sheets(D, geom)
     pinned = radii + D_sheets
@@ -549,3 +589,76 @@ def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, hold
         f'changed; |gap change| max {summary["gap_change_max"]:.3f}, mean '
         f'{summary["gap_change_mean"]:.3f} voxels; smallest gap {summary["min_gap_after"]:.3f}')
     return summary
+
+
+def resample_gap_table(reference, gap_expander, logits, iterations=3):
+    """Write into ``logits`` (the stored parameter of ``gap_expander``, any
+    lattice) the radius field of ``reference``, ``iterations`` outward sweeps
+    of write_radius_change against it. One sweep is exact at each strip pixel
+    except near theta = 2pi, where gap j is read beside the first pixel of
+    gap j + 1, which that sweep writes only afterwards; each further sweep
+    starts from the written table, so that coupling shrinks. Returns the
+    radius change against the reference on a grid of this lattice's nodes
+    ([Z, G, T + 1] float64, work device)."""
+    geom = StripGeometry(gap_expander, int(gap_expander.params.num_by_winding.max()))
+    target = radii_grid(reference, geom)
+    for _ in range(int(iterations)):
+        write_radius_change(torch.zeros_like(target), geom, gap_expander, logits,
+                            reference=reference)
+    gap_expander._pinned_scaled_logits = None
+    return radii_grid(gap_expander, geom) - target
+
+
+def near_cells(geom, u_from, z_from, u_to, z_to, cells):
+    """Whether each ``to`` point's nearest grid node (theta node on the
+    unrolled strip, z row) lies within ``cells`` nodes (Chebyshev) of the
+    nearest node of a ``from`` point; ``cells`` = 0 means the same nearest
+    node. (The splat spreads each pin bilinearly over its four surrounding
+    nodes; this test looks at the nearest one only.)"""
+    return cell_distance(geom, u_from, z_from, u_to, z_to, int(cells)) <= int(cells)
+
+
+def cell_distance(geom, u_from, z_from, u_to, z_to, max_cells):
+    """Chebyshev distance in grid cells (theta nodes on the unrolled strip,
+    z rows) from each ``to`` point's cell to the nearest cell holding a
+    ``from`` point, capped at max_cells + 1."""
+    ut = (as_float64(u_to).to(geom.work) * geom.T).round().long().clamp(0, geom.num_u - 1)
+    zt = geom.z_to_row(z_to).round().long()
+    uf = (as_float64(u_from).to(geom.work) * geom.T).round().long().clamp(0, geom.num_u - 1)
+    zf = geom.z_to_row(z_from).round().long()
+    distance = torch.full((geom.Z, geom.num_u), max_cells + 1, dtype=torch.int16, device=geom.work)
+    reached = torch.zeros(geom.Z, geom.num_u, dtype=torch.bool, device=geom.work)
+    reached[zf, uf] = True
+    distance[reached] = 0
+    for step in range(1, max_cells + 1):
+        reached = F.max_pool2d(reached[None, None].float(), 3, stride=1, padding=1)[0, 0] > 0
+        distance[reached & (distance > step)] = step
+    return distance[zt, ut]
+
+
+def containing_winding(gap_expander, intermediate_zyx):
+    """The winding c (between R_c and R_{c+1}) holding each intermediate
+    point, as the gap expander's own inverse brackets it: floor of the
+    shifted canonical radius over dr, clipped to [0, G - 2] like the
+    inverse's search."""
+    with torch.no_grad():
+        canonical = gap_expander.inv(intermediate_zyx)
+        _, _, shifted = get_theta_and_radii(canonical[..., 1:], gap_expander.dr_per_winding)
+    G = len(gap_expander.params.num_by_winding)
+    return torch.floor(shifted / gap_expander.dr_per_winding.detach()).long().clamp(0, G - 2)
+
+
+def offset_pin_radius(radius, offset, stretch, gap, dr):
+    """The radius a pin asks of its sheet k for a point an ``offset`` (input
+    voxels) outward of it, as the fiber loss defines that offset: the loss
+    subtracts ``offset * stretch`` from the point's spiral radius, with
+    ``stretch`` sample_spiral.get_radial_normal_stretch of the full slice ->
+    spiral transform (which includes the tilt of the sheet against the
+    radial direction). For a point inside winding c the gap expander maps
+    radius linearly, ``dr`` spiral voxels per ``gap_c = R_{c+1} - R_c``
+    intermediate voxels, so ``stretch`` = O * dr / gap_c (O the stretch of
+    the outer maps) and the point sits on target when R_k = radius - offset
+    * stretch * gap_c / dr. ``gap`` must be that of the winding holding the
+    point (containing_winding): k for a point outward of its sheet, k - 1
+    for one still inward of it (not R_{k+1} - R_k). Evaluated with the fitted table's stretch and gap."""
+    return radius - offset * stretch * gap / dr

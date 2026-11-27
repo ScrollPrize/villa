@@ -243,3 +243,252 @@ def test_radii_grid_matches_the_transform():
     theta = torch.full((geom.Z,), 2 * math.pi * 7 / geom.T)
     direct = make().get_transformed_winding_radii(theta, geom.z_rows.float())
     torch.testing.assert_close(grid[:, :, 7].float(), direct)
+
+
+# --- V pins, suppression, finer lattice, metrics -----------------------------
+
+def _fake_solve(zyx, w_s, family):
+    """A one-component winding solve, one fiber per point, seam c = 0."""
+    import types
+    import numpy as np
+    n = len(zyx)
+    return types.SimpleNamespace(
+        c=0.0, w_min=w_s.copy(), w_max=w_s.copy(), fiber_cc=np.zeros(n, np.int64), largest_cc=0,
+        point_fiber=np.arange(n), fiber_uuid=np.zeros((n, 16), np.uint8),
+        cc_component=np.zeros(1, np.int64), run_uuid='test', piece_offsets=np.arange(n + 1),
+        zyx=zyx.astype(np.float32), w_s=w_s, family=np.full(n, family, np.int8),
+        n0=np.floor(w_s).astype(np.int64))
+
+
+def test_v_only_pins_bring_the_loss_s_to_c0():
+    import pyro.distributions as dist
+    from config import Config
+    from fiber_cc_loss import FiberCCLoss
+    from fiber_solve_inputs import FAMILY_V
+    from gap_pinning import containing_winding, offset_pin_radius
+    from sample_spiral import get_radial_normal_stretch
+
+    params, make = _model()
+    G = len(params.num_by_winding)
+    with torch.no_grad():
+        # Alternate the gap per winding (about +-20%) so R_k - R_{k-1} and
+        # R_{k+1} - R_k differ clearly.
+        first = params.winding_first_logit_idx.long()
+        for j in range(G):
+            params.logits[..., first[j]:first[j + 1]] += 0.001 * (-1) ** j
+    scale = 0.8  # slice -> intermediate shrinks yx: stretch 0.8 before the gap expander
+    to_intermediate = dist.transforms.AffineTransform(
+        loc=torch.zeros(3), scale=torch.tensor([1.0, scale, scale]))
+    offset = 3.5
+    generator = torch.Generator().manual_seed(5)
+    count = 4000
+    sheet = torch.randint(3, 8, (count,), generator=generator)
+    theta = 0.05 + torch.rand(count, generator=generator) * (2 * math.pi - 0.1)
+    z = 10 + torch.rand(count, generator=generator) * (MAX_Z - 20)
+    # Intermediate radius: the sheet, a smooth error, and the offset carried by the stretch.
+    # (smooth in z: the default fill smooths over +-1 row twice here)
+    error = 2.0 * torch.sin(theta + 0.3 * sheet) + 0.004 * (z - MAX_Z / 2)
+    # On odd sheets the true surface lies 4 + offset voxels inward of the
+    # fitted one, so those points sit inside winding k - 1.
+    inward = sheet % 2 == 1
+    error = torch.where(inward, -(offset * scale + 4.0) + 0.5 * error, error)
+    r = pin_radii(make(), theta, z, sheet) + error + offset * scale
+    inter = torch.stack([z, torch.sin(theta) * r, torch.cos(theta) * r], dim=-1)
+    zyx = to_intermediate.inv(inter)
+    c0 = 2
+    w_s = (sheet - c0).double() + theta.double() / (2 * math.pi)
+    config = Config().as_dict()
+    config.update({'fiber_largest_cc_min_percentile': 0.0, 'fiber_outlier_margin_turns': 100.0,
+                   'fiber_largest_cc_min_winding': c0 + 1,
+                   'fiber_vertical_radial_offset_enabled': True,
+                   'fiber_vertical_radial_offset_voxels': offset})
+    loss = FiberCCLoss(_fake_solve(zyx.numpy(), w_s.numpy(), FAMILY_V), config, torch.device('cpu'),
+                       log=lambda *_: None)
+    assert loss.c0 == c0
+
+    def s_of():
+        full = dist.transforms.ComposeTransform([to_intermediate, make().inv])
+        s, ok = loss.evaluate_points(full, torch.tensor(DR), torch.arange(count))
+        assert bool(ok.all())
+        return s
+
+    before = (s_of() - c0).abs()
+    assert float(before.mean()) > 0.03
+    full = dist.transforms.ComposeTransform([to_intermediate, make().inv])
+    stretch = get_radial_normal_stretch(full, zyx)
+    winding = containing_winding(make(), inter)
+    assert torch.equal(winding, torch.where(inward, sheet - 1, sheet))
+    gap = pin_radii(make(), theta, z, winding + 1) - pin_radii(make(), theta, z, winding)
+    # Untilted sheets: the full stretch is the outer map's times dr / gap.
+    torch.testing.assert_close(stretch * gap / DR, torch.full_like(stretch, scale), rtol=0, atol=0.06)
+    # Before pinning, the pin residual in spiral voxels is the loss's dr (s - c0)
+    # with the containing winding's gap, and visibly not with R_{k+1} - R_k.
+    s_before = s_of()
+    base = pin_radii(make(), theta, z, sheet)
+    residual = offset_pin_radius(r, offset, stretch, gap, DR) - base
+    torch.testing.assert_close(residual * DR / gap, (s_before - c0) * DR, rtol=0, atol=0.05)
+    gap_k = pin_radii(make(), theta, z, sheet + 1) - base
+    wrong = offset_pin_radius(r, offset, stretch, gap_k, DR) - base
+    assert float(((wrong * DR / gap - (s_before - c0) * DR)[inward]).abs().mean()) > 0.2
+    pins = {'theta': theta, 'z': z, 'r': offset_pin_radius(r, offset, stretch, gap, DR),
+            'sheet': sheet}
+    pin_gap_table(make, params.logits, pins, _settings(params, fill_z_voxels=24.0), 3, **NO_LOG)
+    after = (s_of() - c0).abs()
+    assert float(after.median()) < 0.1 * float(before.median())
+    assert float(after.mean()) < 0.01
+    assert G == 11
+
+
+def test_v_suppression_by_cells():
+    from gap_pinning import near_cells
+    params, make = _model()
+    geom = StripGeometry(make(), int(params.num_by_winding.max()))
+    T = geom.T
+    u_h = torch.tensor([5.0 + 100 / T])
+    z_h = geom.z_rows[4:5].float()
+    u_v = torch.tensor([5.0 + 100 / T, 5.0 + 101 / T, 5.0 + 103 / T, 5.0 + 100 / T])
+    z_v = torch.cat([geom.z_rows[4:5], geom.z_rows[4:5], geom.z_rows[4:5], geom.z_rows[6:7]]).float()
+    assert near_cells(geom, u_h, z_h, u_v, z_v, 0).tolist() == [True, False, False, False]
+    assert near_cells(geom, u_h, z_h, u_v, z_v, 2).tolist() == [True, True, False, True]
+    from gap_pinning import cell_distance
+    assert cell_distance(geom, u_h, z_h, u_v, z_v, 16).tolist() == [0, 1, 3, 2]
+    assert cli.parse_suppression('off') is None and cli.parse_suppression('2') == 2
+
+
+def test_resample_onto_a_finer_lattice_keeps_the_radius_field():
+    from gap_pinning import resample_gap_table
+    params, make = _model()
+    with torch.no_grad():
+        z = torch.linspace(0, 1, params.logits.shape[-2])[:, None]
+        x = torch.linspace(0, 1, params.logits.shape[-1])[None, :]
+        params.logits.add_((0.0005 * torch.cos(40 * x + 3 * z))[None, None])
+    fine = GapExpanderParams(resolution=12, min_z=0.0, max_z=MAX_Z, num_windings=12,
+                             dr_per_winding=DR)
+    assert fine.logits.shape[-1] > params.logits.shape[-1]
+
+    def make_fine():
+        return GapExpandingTransform(
+            fine, torch.tensor(DR), 0.0, MAX_Z, gap_expander_lr_scale=0.3, min_gap=1.0,
+            softplus_bias=4.0, softplus_scale=make().softplus_scale)
+    change = resample_gap_table(make(), make_fine(), fine.logits)
+    assert float(change.abs().max()) < 0.15
+    assert float(change.abs().mean()) < 0.01
+    generator = torch.Generator().manual_seed(9)
+    theta = torch.rand(5000, generator=generator) * 2 * math.pi
+    z = torch.rand(5000, generator=generator) * MAX_Z
+    old = make().get_transformed_winding_radii(theta, z)
+    new = make_fine().get_transformed_winding_radii(theta, z)
+    assert float((old - new).abs().max()) < 0.1
+    assert float((old - new).abs().mean()) < 0.01
+
+
+def test_fiber_metrics_core_rule_and_cli_defaults():
+    # Fiber 0: both points within 0.1; fiber 1: one core point at 0.3 and one
+    # out-of-core point at 0.9; fiber 2: only out of core.
+    distance = torch.tensor([0.05, 0.08, 0.3, 0.9, 0.2])
+    ok = torch.ones(5, dtype=torch.bool)
+    fiber = torch.tensor([0, 0, 1, 1, 2])
+    core = torch.tensor([True, True, True, False, False])
+    all_sheets = cli.fiber_metrics(distance, ok, fiber, torch.ones(5, dtype=torch.bool))
+    assert all_sheets['fibers'] == 3
+    assert all_sheets['fibers_all_within_0.5'] == pytest.approx(2 / 3)
+    assert all_sheets['point_weighted_all_within_0.5'] == pytest.approx(3 / 5)
+    core_only = cli.fiber_metrics(distance, ok, fiber, core)
+    assert core_only['fibers'] == 2  # fiber 2 has no core point
+    assert core_only['fibers_all_within_0.5'] == 1.0  # fiber 1's out-of-core point is ignored
+    assert core_only['fibers_all_within_0.1'] == 0.5
+    assert core_only['points_within_0.25'] == pytest.approx(2 / 3)
+    args = cli.build_parser().parse_args(
+        ['--checkpoint', 'c', '--inputs', 'i', '--cache', 'x', '--out-dir', 'o'])
+    assert (args.pin_families, args.suppress_v_near_h, tuple(args.core_sheets),
+            args.gap_resolution) == ('H', '0', (6, 70), 0)
+
+
+def test_resample_onto_the_same_lattice_is_exact_after_a_second_sweep():
+    # One sweep leaves an error near theta = 2pi (gap j is read beside gap
+    # j + 1's first pixel, written later); the further sweeps remove it.
+    from gap_pinning import resample_gap_table
+    params, make = _model()
+    with torch.no_grad():
+        z = torch.linspace(0, 1, params.logits.shape[-2])[:, None]
+        x = torch.linspace(0, 1, params.logits.shape[-1])[None, :]
+        params.logits.add_((0.002 * torch.cos(60 * x + 3 * z))[None, None])
+    copy = GapExpanderParams(resolution=24, min_z=0.0, max_z=MAX_Z, num_windings=12,
+                             dr_per_winding=DR)
+
+    def make_copy():
+        return GapExpandingTransform(copy, torch.tensor(DR), 0.0, MAX_Z, gap_expander_lr_scale=0.3,
+                                     min_gap=1.0, softplus_bias=4.0)
+    one = resample_gap_table(make(), make_copy(), copy.logits, iterations=1).abs().max()
+    three = resample_gap_table(make(), make_copy(), copy.logits, iterations=3).abs().max()
+    assert float(three) < 1e-3
+    assert float(three) <= float(one)
+
+
+def test_swap_gap_lattice_resamples_registers_and_round_trips(tmp_path):
+    import types
+    from checkpoint_migrations import expand_gap_checkpoint_capacity, tolerate_checkpoint_config
+    from config import Config, FitConfig
+    from transforms import SpiralAndTransform
+
+    def build(config):
+        z_span = 16 * 12
+        zs = torch.arange(0, z_span + 1, dtype=torch.float32)
+        return SpiralAndTransform(
+            flow_integration_steps=3, flow_integration_solver='rk4',
+            flow_min_corner_zyx=torch.tensor([0, -96, -96]),
+            flow_max_corner_zyx=torch.tensor([z_span, 96, 96]),
+            umbilicus_zyx=torch.stack([zs, torch.zeros_like(zs), torch.zeros_like(zs)], dim=-1),
+            config=config)
+
+    values = Config().as_dict()
+    values.update({'model_gap_expander_num_windings': 10, 'model_gap_expander_capacity_windings': 10})
+    config = FitConfig(values)
+    model = build(config)
+    with torch.no_grad():
+        z = torch.linspace(0, 1, model.gap_expander_params.logits.shape[-2])[:, None]
+        x = torch.linspace(0, 1, model.gap_expander_params.logits.shape[-1])[None, :]
+        model.gap_expander_params.logits.copy_((0.0005 * torch.cos(20 * x + 3 * z))[None, None])
+    old_logits = model.gap_expander_params.logits
+    others = [p for p in model.parameters() if p is not old_logits]
+    optimiser = torch.optim.AdamW([{'params': others}, {'params': [old_logits]}], lr=1e-6)
+    sum(p.sum() for p in model.parameters()).backward()
+    optimiser.step()
+    reference, _ = model.get_slice_to_intermediate_transform()
+    generator = torch.Generator().manual_seed(4)
+    theta = torch.rand(4000, generator=generator) * 2 * math.pi
+    zz = float(reference.min_z) + torch.rand(4000, generator=generator) * float(reference.max_z - reference.min_z)
+    before = reference.get_transformed_winding_radii(theta, zz).detach()
+    ctx = types.SimpleNamespace(spiral_and_transform=model, optimiser=optimiser, config=config,
+                                device=torch.device('cpu'), gap_expander_params=[old_logits],
+                                dist_grad_params=None, dist_grad_named=None,
+                                slice_to_spiral_transform=None)
+
+    report = cli.swap_gap_lattice(ctx, 12)
+
+    new = model.gap_expander_params
+    fresh = model.make_gap_expander_params(12)
+    assert new.logits.shape == fresh.logits.shape and new.logits.shape[-1] > old_logits.shape[-1]
+    assert torch.equal(new.winding_first_logit_idx, fresh.winding_first_logit_idx)
+    assert config['model_gap_expander_logit_resolution'] == 12
+    assert any(p is new.logits for p in optimiser.param_groups[1]['params'])
+    assert not any(p is old_logits for group in optimiser.param_groups for p in group['params'])
+    assert new.logits not in optimiser.state and old_logits not in optimiser.state
+    assert ctx.gap_expander_params == [new.logits]
+    assert report['radius_change_at_random_points']['mean'] < 0.02
+    after = model.get_slice_to_intermediate_transform()[0].get_transformed_winding_radii(theta, zz)
+    assert float((after - before).abs().max()) < 0.2
+
+    # Save and load the way a checkpoint does: the stored config shapes the new model.
+    path = tmp_path / 'ck.pt'
+    torch.save({'cfg': dict(config), 'spiral_and_transform': model.state_dict(),
+                'optimiser': optimiser.state_dict()}, path)
+    loaded, _ = tolerate_checkpoint_config(torch.load(path, weights_only=False))
+    loaded = expand_gap_checkpoint_capacity(loaded, loaded['cfg']['model_gap_expander_capacity_windings'])
+    again = build(FitConfig(loaded['cfg']))
+    again.load_state_dict(loaded['spiral_and_transform'])
+    torch.testing.assert_close(again.gap_expander_params.logits, new.logits, rtol=0, atol=0)
+    again_logits = again.gap_expander_params.logits
+    reloaded = torch.optim.AdamW([{'params': [p for p in again.parameters() if p is not again_logits]},
+                                  {'params': [again_logits]}], lr=1e-6)
+    reloaded.load_state_dict(loaded['optimiser'])

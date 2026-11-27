@@ -429,10 +429,17 @@ class SpiralAndTransform(nn.Module):
 
         self.linear_logits = nn.Parameter(torch.zeros([int(flow_max_corner_zyx[0] - flow_min_corner_zyx[0]) // config['model_linear_z_resolution'], 2, 2], dtype=torch.float32))
 
-        self.gap_expander_params = GapExpanderParams(
-            resolution=config['model_gap_expander_logit_resolution'],
-            min_z=flow_min_corner_zyx[0],
-            max_z=flow_max_corner_zyx[0],
+        self.gap_expander_params = self.make_gap_expander_params(
+            config['model_gap_expander_logit_resolution'])
+
+    def make_gap_expander_params(self, resolution):
+        """Fresh (identity) gap-expander parameters for this model's flow z
+        range and winding capacity at lattice ``resolution``."""
+        config = self.cfg
+        return GapExpanderParams(
+            resolution=resolution,
+            min_z=self.flow_min_corner_zyx[0],
+            max_z=self.flow_max_corner_zyx[0],
             num_windings=config.get(
                 'model_gap_expander_capacity_windings',
                 config['model_gap_expander_num_windings']),
