@@ -467,22 +467,36 @@ class SpiralAndTransform(nn.Module):
             maybe_flip = [pyro.distributions.transforms.AffineTransform(loc=0., scale=_acw_flip_scale(self.device))]
         return gap_expander, maybe_flip, diffeomorphism, truncate_frac
 
+    def _get_gap_and_outer_transforms(self, truncate_at_step=None, shared=None):
+        """The gap expander and, in spiral -> slice order, the transforms
+        applied after it (flip, flow, linear map, umbilicus)."""
+        gap_expander, maybe_flip, diffeomorphism, truncate_frac = self._get_transform_parts(truncate_at_step, shared)
+        scaled_linear_logits = (
+            shared[1] if shared is not None
+            else self.linear_logits * self.linear_logits_scale)
+        return gap_expander, [
+            *maybe_flip,
+            diffeomorphism,
+            VaryingLinearTransform(scaled_linear_logits, self.flow_min_corner_zyx[0], self.flow_max_corner_zyx[0], truncate_frac),
+            self.umbilicus_transform,
+        ]
+
     def get_slice_to_spiral_transform(self, truncate_at_step=None, shared=None):
         # `shared` optionally supplies the (dr_per_winding, scaled_linear_logits,
         # pinned_scaled_gap_logits) triple from get_shared_transform_tensors(),
         # typically as detached leaves so many separate loss backwards can run
         # through one transform instance without retain_graph.
-        gap_expander, maybe_flip, diffeomorphism, truncate_frac = self._get_transform_parts(truncate_at_step, shared)
-        scaled_linear_logits = (
-            shared[1] if shared is not None
-            else self.linear_logits * self.linear_logits_scale)
-        return pyro.distributions.transforms.ComposeTransform([
-            gap_expander,
-            *maybe_flip,
-            diffeomorphism,
-            VaryingLinearTransform(scaled_linear_logits, self.flow_min_corner_zyx[0], self.flow_max_corner_zyx[0], truncate_frac),
-            self.umbilicus_transform,
-        ]).inv
+        gap_expander, outer = self._get_gap_and_outer_transforms(truncate_at_step, shared)
+        return pyro.distributions.transforms.ComposeTransform([gap_expander, *outer]).inv
+
+    def get_slice_to_intermediate_transform(self):
+        """``(gap_expander, slice_to_intermediate)``: the slice -> spiral map
+        split before its innermost step, so ``gap_expander.inv`` of the
+        second's output is the slice -> spiral transform. The intermediate
+        (post-flow) space is where the gap expander moves points radially;
+        theta and z are the same there as in spiral space."""
+        gap_expander, outer = self._get_gap_and_outer_transforms()
+        return gap_expander, pyro.distributions.transforms.ComposeTransform(outer).inv
 
     def get_dr_per_winding(self):
         return lower_bounded_dr(

@@ -130,3 +130,15 @@ def test_cached_gap_constants_built_in_inference_mode_still_train():
     latent = torch.zeros(3, requires_grad=True)
     lower_bounded_gap(latent, torch.tensor(16.0), 1.0, 4.0, 0.3).sum().backward()
     assert torch.isfinite(latent.grad).all()
+
+
+def test_inverse_lower_bounded_gap_round_trips():
+    from gap_parameterization import (
+        calibrated_gap_softplus_scale, inverse_lower_bounded_gap, lower_bounded_gap)
+    dr = torch.tensor(19.2, dtype=torch.float64)
+    scale = calibrated_gap_softplus_scale(20.0, 1.0, 4.0)
+    gap = torch.tensor([1.001, 1.5, 5.0, 19.2, 40.0, 190.0], dtype=torch.float64)
+    latent = inverse_lower_bounded_gap(gap, dr, 1.0, 4.0, scale)
+    torch.testing.assert_close(lower_bounded_gap(latent, dr, 1.0, 4.0, scale), gap,
+                               rtol=1e-10, atol=1e-10)
+    assert abs(float(inverse_lower_bounded_gap(dr[None], dr, 1.0, 4.0, scale))) < 1e-12

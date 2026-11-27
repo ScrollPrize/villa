@@ -80,6 +80,23 @@ def lower_bounded_gap(
     return min_gap + (dr_per_winding - min_gap) * ratio
 
 
+def inverse_lower_bounded_gap(
+    gap: torch.Tensor,
+    dr_per_winding: torch.Tensor,
+    min_gap: float,
+    bias: float,
+    softplus_scale: float,
+) -> torch.Tensor:
+    """The effective latent whose lower_bounded_gap is ``gap`` (> min_gap).
+
+    Computed in ``gap``'s dtype; pass float64 for an accurate inverse.
+    """
+    dtype = gap.dtype
+    ratio = (gap - min_gap) / (dr_per_winding.to(dtype) - min_gap)
+    softplus_bias = F.softplus(torch.tensor(bias, dtype=dtype, device=gap.device))
+    return (inverse_softplus(ratio * softplus_bias) - bias) / softplus_scale
+
+
 def lower_bounded_dr(raw_logit: torch.Tensor, min_gap: float) -> torch.Tensor:
     """Keep the global nominal winding spacing above the local gap floor."""
     return min_gap + F.softplus(raw_logit * DR_PARAMETER_SCALE)

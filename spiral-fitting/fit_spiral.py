@@ -2413,6 +2413,11 @@ class FitContext:
             'preview_first_winding': 10,
             **({'torch_mps_rng_state': torch.mps.get_rng_state()}
                if self.device.type == 'mps' else {}),
+            # Free-form provenance a tool adds to what it saves (e.g.
+            # pin_gap_table's 'gap_pinning'); absent unless set, and no
+            # loader reads it.
+            **({'annotations': dict(self.checkpoint_annotations)}
+               if getattr(self, 'checkpoint_annotations', None) else {}),
         }
 
     def _checkpoint_input_manifest(self):
@@ -3853,72 +3858,79 @@ class FitContext:
         # Final outputs
         # ==========================================================================
 
-        suffix = 'fitted'
         if self.dist.is_main_process:
+            self.write_final_outputs('fitted')
+
+    def write_final_outputs(self, suffix):
+        """The end-of-stage outputs of the main process: the final
+        checkpoint (completed_iterations = the configured horizon), the fiber
+        health metrics, the fiber and patch satisfaction passes and the mesh
+        export."""
+        progress = progress_or_null(self.progress)
+        progress.begin(
+            'saving_checkpoint', 'Saving final checkpoint',
+            detail=f'checkpoint_{suffix}.ckpt')
+        self._save_model(suffix, self.num_training_steps)
+        if self.config.get('output_save_png_visualizations', False):
             progress.begin(
-                'saving_checkpoint', 'Saving final checkpoint',
-                detail=f'checkpoint_{suffix}.ckpt')
-            self._save_model(suffix, self.num_training_steps)
-            if self.config.get('output_save_png_visualizations', False):
-                progress.begin(
-                    'finalizing', 'Preparing final visualizations')
-                (
-                    zs_for_visualisation,
-                    slice_yx,
-                    scroll_slices_for_visualisation,
-                    prediction_slices_for_visualisation,
-                    quad_label_map,
-                ) = self._prepare_png_visualization_inputs()
-            else:
-                zs_for_visualisation = None
-                slice_yx = None
-                scroll_slices_for_visualisation = None
-                prediction_slices_for_visualisation = None
-                quad_label_map = None
-            if self._fiber_loss_active():
-                fiber_metrics = self.fiber_cc_loss.metrics(
-                    self.spiral_and_transform.get_slice_to_spiral_transform(),
-                    self.spiral_and_transform.get_dr_per_winding().detach(),
-                    self.num_training_steps)
-                for line in self.fiber_cc_loss.metrics_lines(
-                        fiber_metrics, self.config, suffix):
-                    print(line)
-            progress.begin(
-                'finalizing', 'Computing satisfaction metrics and outputs')
-            fiber_summary = self._fiber_satisfaction(suffix)
-            save_overlay_and_print_satisfaction(
-                suffix,
-                spiral_and_transform=self.spiral_and_transform,
-                slice_to_spiral_transform=self.slice_to_spiral_transform,
-                dr_per_winding=self.dr_per_winding,
-                patches_list=self.verified_patches_list,
-                patches_dict=self.verified_patches,
-                patch_atlas=self.patch_atlas,
-                tracks=self.tracks,
-                out_path=self.out_path,
-                cfg=self.config,
-                z_begin=self.z_begin,
-                z_end=self.z_end,
-                flow_field_radius=self.flow_field_radius,
-                flow_min_corner_spiral_zyx=self.flow_min_corner_spiral_zyx,
-                flow_max_corner_spiral_zyx=self.flow_max_corner_spiral_zyx,
-                zs_for_visualisation=zs_for_visualisation,
-                slice_yx=slice_yx,
-                scroll_slices_for_visualisation=scroll_slices_for_visualisation,
-                prediction_slices_for_visualisation=prediction_slices_for_visualisation,
-                quad_label_map=quad_label_map,
-                z_to_umbilicus_yx=self.umbilicus,
-                render_volume_scale=self.render_volume_scale,
-                voxel_size_um=self.voxel_size_um,
-                z_direction_is_top_to_bottom=self.z_direction_is_top_to_bottom,
-                run_tag=self.run_tag,
-                save_png_visualizations=self.config.get('output_save_png_visualizations', False),
-                progress=progress,
-                fiber_windings=self._fiber_range_windings(),
-                extra_summary=fiber_summary,
-            )
-            progress.finish()
-            progress.clear()
+                'finalizing', 'Preparing final visualizations')
+            (
+                zs_for_visualisation,
+                slice_yx,
+                scroll_slices_for_visualisation,
+                prediction_slices_for_visualisation,
+                quad_label_map,
+            ) = self._prepare_png_visualization_inputs()
+        else:
+            zs_for_visualisation = None
+            slice_yx = None
+            scroll_slices_for_visualisation = None
+            prediction_slices_for_visualisation = None
+            quad_label_map = None
+        if self._fiber_loss_active():
+            fiber_metrics = self.fiber_cc_loss.metrics(
+                self.spiral_and_transform.get_slice_to_spiral_transform(),
+                self.spiral_and_transform.get_dr_per_winding().detach(),
+                self.num_training_steps)
+            for line in self.fiber_cc_loss.metrics_lines(
+                    fiber_metrics, self.config, suffix):
+                print(line)
+        progress.begin(
+            'finalizing', 'Computing satisfaction metrics and outputs')
+        fiber_summary = self._fiber_satisfaction(suffix)
+        save_overlay_and_print_satisfaction(
+            suffix,
+            spiral_and_transform=self.spiral_and_transform,
+            slice_to_spiral_transform=self.slice_to_spiral_transform,
+            dr_per_winding=self.dr_per_winding,
+            patches_list=self.verified_patches_list,
+            patches_dict=self.verified_patches,
+            patch_atlas=self.patch_atlas,
+            tracks=self.tracks,
+            out_path=self.out_path,
+            cfg=self.config,
+            z_begin=self.z_begin,
+            z_end=self.z_end,
+            flow_field_radius=self.flow_field_radius,
+            flow_min_corner_spiral_zyx=self.flow_min_corner_spiral_zyx,
+            flow_max_corner_spiral_zyx=self.flow_max_corner_spiral_zyx,
+            zs_for_visualisation=zs_for_visualisation,
+            slice_yx=slice_yx,
+            scroll_slices_for_visualisation=scroll_slices_for_visualisation,
+            prediction_slices_for_visualisation=prediction_slices_for_visualisation,
+            quad_label_map=quad_label_map,
+            z_to_umbilicus_yx=self.umbilicus,
+            render_volume_scale=self.render_volume_scale,
+            voxel_size_um=self.voxel_size_um,
+            z_direction_is_top_to_bottom=self.z_direction_is_top_to_bottom,
+            run_tag=self.run_tag,
+            save_png_visualizations=self.config.get('output_save_png_visualizations', False),
+            progress=progress,
+            fiber_windings=self._fiber_range_windings(),
+            extra_summary=fiber_summary,
+        )
+        progress.finish()
+        progress.clear()
 
     def close(self):
         """Release the sparse volume stores this context owns.
