@@ -19,6 +19,7 @@ from tqdm.auto import tqdm
 from torch.utils.data import DataLoader
 from vesuvius.utils.models.load_nnunet_model import load_model_for_inference
 from vesuvius.models.utilities.compilation import has_triton
+from vesuvius.models.utilities.conv3d_slabs import apply_conv3d_slabs
 from vesuvius.models.utilities.get_accelerator import get_accelerator
 from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
 from vesuvius.data.vc_dataset import VCDataset
@@ -351,6 +352,7 @@ class Inferer():
                  bbox: [list, tuple] = None,
                  chunk_cache_mb: int = 0,
                  in_memory_blend: dict = None,
+                 conv3d_slabs: int = 0,
                  ):
         print(f"Initializing Inferer with output_dir: '{output_dir}'")
         if output_dir and not output_dir.strip():
@@ -386,6 +388,7 @@ class Inferer():
         self.max_patches = max_patches
         self.bbox = tuple(bbox) if bbox is not None else None
         self.chunk_cache_mb = chunk_cache_mb
+        self.conv3d_slabs = conv3d_slabs
         # When set, patches are blended in RAM and written straight to
         # in_memory_blend['output_path'] instead of to logits_part_*.zarr (see InMemoryBlender).
         self.in_memory_blend = dict(in_memory_blend) if in_memory_blend else None
@@ -421,6 +424,8 @@ class Inferer():
             raise ValueError(f"max_patches must be >= 1 when provided, got {self.max_patches}.")
         if self.chunk_cache_mb < 0:
             raise ValueError(f"chunk_cache_mb must be >= 0, got {self.chunk_cache_mb}.")
+        if self.conv3d_slabs < 0:
+            raise ValueError(f"conv3d_slabs must be >= 0, got {self.conv3d_slabs}.")
         if self.in_memory_blend is not None:
             if not self.in_memory_blend.get('output_path'):
                 raise ValueError("in_memory_blend needs an 'output_path'.")
@@ -637,6 +642,10 @@ class Inferer():
         swapped = speed_up_3d_convs_on_mps(model, self.device)
         if self.verbose and swapped:
             print(f"MPS: running {swapped} 3D convolutions through 2D kernels")
+        if self.conv3d_slabs > 1:
+            swapped = apply_conv3d_slabs(model, self.conv3d_slabs)
+            if self.verbose:
+                print(f"Running {swapped} 3x3x3 convolutions in {self.conv3d_slabs} depth slabs on large inputs")
         return model
     
     def _load_train_py_model(self, checkpoint_path):
@@ -1393,6 +1402,8 @@ def build_parser():
                            'cache, so overlapping patches reuse chunks instead of downloading '
                            'them again. Each DataLoader worker keeps its own cache. Requires '
                            'zarr 3. Default 0 (off).')
+    parser.add_argument('--conv3d_slabs', type=int, default=0,
+                      help='Run each large 3x3x3 convolution in this many depth slabs; 8 avoids a slow MIOpen path on an AMD MI50. 0 or 1 is one call (off). Default 0.')
     parser.add_argument('--max_patches', type=int, default=None,
                       help='Optional cap on patch positions processed by this part. '
                            'Intended for smoke tests; production inference leaves this unset.')
@@ -1516,6 +1527,7 @@ def main():
         bbox=bbox,
         chunk_cache_mb=args.chunk_cache_mb,
         in_memory_blend=in_memory_blend,
+        conv3d_slabs=args.conv3d_slabs,
     )
 
     try:
