@@ -31,7 +31,13 @@ from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from vc_reader.tifxyz import full_extent
-from vc_reader.resident import sample_field_tile as bilinear_field_tile
+from vc_reader.resident import (
+    grid_vertex_query as _native_grid_vertex_query,
+    jacobi_fill_uv as _native_jacobi_fill_uv,
+    locate_surface_triangles as _native_locate_surface_triangles,
+    prepare_surface_quads as _native_prepare_surface_quads,
+    sample_field_tile as bilinear_field_tile,
+)
 import vc_reader.transforms as A
 
 
@@ -719,17 +725,6 @@ def _closest_points_on_triangles(
     return best_distance, best_bary
 
 
-_CELL_NEIGHBOR_OFFSETS = np.array(
-    [
-        (di, dj, dk)
-        for di in (-1, 0, 1)
-        for dj in (-1, 0, 1)
-        for dk in (-1, 0, 1)
-    ],
-    dtype=np.int64,
-)
-
-
 class GridVertexIndex:
     """Uniform 3D bucket index over near-uniformly spaced points.
 
@@ -762,15 +757,39 @@ class GridVertexIndex:
         cell_ids = np.ravel_multi_index(
             (cells[:, 0], cells[:, 1], cells[:, 2]), self.grid_shape
         )
-        self.order = np.argsort(cell_ids, kind="stable")
-        self.sorted_cell_ids = cell_ids[self.order]
-        self.sorted_points = candidate_points[self.order]
+        self.order = np.ascontiguousarray(
+            np.argsort(cell_ids, kind="stable"), dtype=np.int64
+        )
+        self.sorted_cell_ids = np.ascontiguousarray(
+            cell_ids[self.order], dtype=np.int64
+        )
+        self.sorted_points = np.ascontiguousarray(
+            candidate_points[self.order], dtype=np.float64
+        )
+        changes = (
+            np.flatnonzero(
+                self.sorted_cell_ids[1:] != self.sorted_cell_ids[:-1]
+            )
+            + 1
+        )
+        starts = np.empty(changes.size + 1, dtype=np.int64)
+        starts[0] = 0
+        starts[1:] = changes
+        self.unique_cell_ids = np.ascontiguousarray(
+            self.sorted_cell_ids[starts], dtype=np.int64
+        )
+        self.cell_offsets = np.empty(starts.size + 1, dtype=np.int64)
+        self.cell_offsets[:-1] = starts
+        self.cell_offsets[-1] = self.count
 
     def query(
         self,
         points: FloatArray,
         k: int,
         chunk_size: int = 16_384,
+        *,
+        workers: int = -1,
+        max_distance: float = math.inf,
     ) -> Tuple[NDArray[np.float64], NDArray[np.int64]]:
         """Return ``(distances, indices)`` of up to ``k`` nearest candidates.
 
@@ -781,108 +800,27 @@ class GridVertexIndex:
 
         if k < 1:
             raise ValueError("k must be positive")
-        query = np.asarray(points, dtype=np.float64)
+        query = np.ascontiguousarray(points, dtype=np.float64)
         if query.ndim != 2 or query.shape[1] != 3:
             raise ValueError(f"query points must be (N, 3); got {query.shape}")
-        total = query.shape[0]
-        distances = np.full((total, k), np.inf, dtype=np.float64)
-        indices = np.full((total, k), self.count, dtype=np.int64)
-        spans = [
-            (start, min(total, start + max(1, chunk_size)))
-            for start in range(0, total, max(1, chunk_size))
-        ]
-        if len(spans) <= 1:
-            for start, end in spans:
-                self._query_chunk(
-                    query[start:end],
-                    k,
-                    distances[start:end],
-                    indices[start:end],
-                )
-            return distances, indices
-        # Chunks write to disjoint output slices; the large NumPy kernels
-        # release the GIL, so threads parallelise like cKDTree's workers=-1.
-        with ThreadPoolExecutor(max_workers=min(len(spans), os.cpu_count() or 1)) as pool:
-            futures = [
-                pool.submit(
-                    self._query_chunk,
-                    query[start:end],
-                    k,
-                    distances[start:end],
-                    indices[start:end],
-                )
-                for start, end in spans
-            ]
-            for future in futures:
-                future.result()
-        return distances, indices
-
-    def _query_chunk(
-        self,
-        chunk: NDArray[np.float64],
-        k: int,
-        distances_out: NDArray[np.float64],
-        indices_out: NDArray[np.int64],
-    ) -> None:
-        count = chunk.shape[0]
-        if count == 0:
-            return
-        grid_shape = np.asarray(self.grid_shape, dtype=np.int64)
-        cell_float = np.floor((chunk - self.origin) / self.cell_size)
-        # Non-finite or absurdly distant queries must not wrap during the
-        # int64 cast; anything outside [-2, shape + 1] has no candidates.
-        cell_float = np.where(np.isfinite(cell_float), cell_float, -10.0)
-        cells = np.clip(cell_float, -2.0, grid_shape + 1.0).astype(np.int64)
-
-        neighbors = cells[:, None, :] + _CELL_NEIGHBOR_OFFSETS[None, :, :]
-        in_grid = np.all(
-            (neighbors >= 0) & (neighbors < grid_shape[None, None, :]), axis=2
+        if query.shape[0] == 0:
+            return (
+                np.empty((0, k), dtype=np.float64),
+                np.empty((0, k), dtype=np.int64),
+            )
+        return _native_grid_vertex_query(
+            self.sorted_points,
+            self.unique_cell_ids,
+            self.cell_offsets,
+            self.order,
+            self.origin,
+            self.cell_size,
+            self.grid_shape,
+            query,
+            k,
+            max_distance=max_distance,
+            workers=workers,
         )
-        safe = np.clip(neighbors, 0, grid_shape[None, None, :] - 1)
-        ids = np.ravel_multi_index(
-            (safe[..., 0], safe[..., 1], safe[..., 2]), self.grid_shape
-        ).ravel()
-        starts = np.searchsorted(self.sorted_cell_ids, ids, side="left")
-        ends = np.searchsorted(self.sorted_cell_ids, ids, side="right")
-        counts = np.where(in_grid.ravel(), ends - starts, 0)
-        per_query = counts.reshape(count, -1).sum(axis=1)
-        width = int(per_query.max(initial=0))
-        if width == 0:
-            return
-
-        # Flatten every (query, neighbour-cell) candidate range. Candidates
-        # stay grouped by query because counts iterates query-major.
-        range_ends = np.cumsum(counts)
-        candidate_total = int(range_ends[-1])
-        flat = np.arange(candidate_total, dtype=np.int64)
-        within_range = flat - np.repeat(range_ends - counts, counts)
-        candidate_sorted = np.repeat(starts, counts) + within_range
-        query_ends = np.cumsum(per_query)
-        query_of_candidate = np.repeat(
-            np.arange(count, dtype=np.int64), per_query
-        )
-        column = flat - np.repeat(query_ends - per_query, per_query)
-
-        difference = (
-            self.sorted_points[candidate_sorted] - chunk[query_of_candidate]
-        )
-        distance_sq = np.einsum("ij,ij->i", difference, difference)
-        padded_distance = np.full((count, width), np.inf, dtype=np.float64)
-        padded_index = np.full((count, width), self.count, dtype=np.int64)
-        padded_distance[query_of_candidate, column] = distance_sq
-        padded_index[query_of_candidate, column] = self.order[candidate_sorted]
-
-        if width > k:
-            keep = np.argpartition(padded_distance, k - 1, axis=1)[:, :k]
-            selected_distance = np.take_along_axis(padded_distance, keep, 1)
-            selected_index = np.take_along_axis(padded_index, keep, 1)
-        else:
-            selected_distance = padded_distance
-            selected_index = padded_index
-        found = np.isfinite(selected_distance)
-        columns = selected_distance.shape[1]
-        distances_out[:, :columns][found] = np.sqrt(selected_distance[found])
-        indices_out[:, :columns][found] = selected_index[found]
 
 
 class SurfaceMapper:
@@ -957,12 +895,29 @@ class SurfaceMapper:
             self.grid_index = GridVertexIndex(transformed, cell_size)
 
         height, width = source.shape
+        self.valid_flat = np.ascontiguousarray(self.valid_flat, dtype=np.int64)
         self.tx = np.full((height, width), np.nan, dtype=np.float64)
         self.ty = np.full((height, width), np.nan, dtype=np.float64)
         self.tz = np.full((height, width), np.nan, dtype=np.float64)
         self.tx.ravel()[self.valid_flat] = transformed[:, 0]
         self.ty.ravel()[self.valid_flat] = transformed[:, 1]
         self.tz.ravel()[self.valid_flat] = transformed[:, 2]
+
+        if self.tree is not None:
+            self._source_min = np.asarray(self.tree.mins, dtype=np.float64)
+            self._source_max = np.asarray(self.tree.maxes, dtype=np.float64)
+        else:
+            assert self.grid_index is not None
+            self._source_min = self.grid_index.origin
+            self._source_max = transformed.max(axis=0)
+        (
+            self._quad_valid,
+            valid_quad_count,
+            self._max_tri_edge,
+        ) = _native_prepare_surface_quads(
+            self.tx, self.ty, self.tz, source.valid
+        )
+        self._has_valid_quads = valid_quad_count > 0
 
     def locate(
         self,
@@ -977,27 +932,23 @@ class SurfaceMapper:
     ]:
         """Map target XYZ points to source ``(row, col)`` grid coordinates.
 
-        ``query_workers`` bounds the KDTree query's internal threads; callers
-        that already parallelise across batches should pass 1 to avoid
+        ``query_workers`` bounds internal thread parallelism; callers that
+        already parallelise across batches should pass 1 to avoid
         oversubscription.
         """
 
-        query = np.asarray(points, dtype=np.float64)
+        query = np.ascontiguousarray(points, dtype=np.float64)
         if query.ndim != 2 or query.shape[1] != 3:
             raise ValueError(f"query points must be (N, 3); got {query.shape}")
         count = query.shape[0]
-        best_distance_sq = np.full(count, np.inf, dtype=np.float64)
-        best_row = np.full(count, np.nan, dtype=np.float64)
-        best_col = np.full(count, np.nan, dtype=np.float64)
         if count == 0:
             return (
-                best_row,
-                best_col,
+                np.full(0, np.nan, dtype=np.float64),
+                np.full(0, np.nan, dtype=np.float64),
                 np.zeros(0, dtype=bool),
                 np.full(0, np.inf, dtype=np.float64),
             )
 
-        k = min(self.nearest_vertices, self.valid_flat.size)
         if self.grid_index is not None:
             if (
                 math.isfinite(max_distance)
@@ -1010,98 +961,128 @@ class SurfaceMapper:
                     "SurfaceMapper with index_max_distance=max_distance or "
                     "vertex_index='kdtree'"
                 )
-            _, neighbor_indices = self.grid_index.query(query, k=k)
+
+        if math.isnan(max_distance) or max_distance < 0.0:
+            return (
+                np.full(count, np.nan, dtype=np.float64),
+                np.full(count, np.nan, dtype=np.float64),
+                np.zeros(count, dtype=bool),
+                np.full(count, np.inf, dtype=np.float64),
+            )
+
+        if not self._has_valid_quads:
+            if math.isinf(max_distance) and max_distance > 0.0:
+                accepted = np.all(np.isfinite(query), axis=1)
+            else:
+                accepted = np.zeros(count, dtype=bool)
+            return (
+                np.full(count, np.nan, dtype=np.float64),
+                np.full(count, np.nan, dtype=np.float64),
+                accepted,
+                np.full(count, np.inf, dtype=np.float64),
+            )
+
+        active_idx: Optional[NDArray[np.int64]] = None
+        active_query = query
+        if math.isfinite(max_distance):
+            lo = self._source_min - max_distance
+            hi = self._source_max + max_distance
+            in_bbox = (
+                (query[:, 0] >= lo[0])
+                & (query[:, 0] <= hi[0])
+                & (query[:, 1] >= lo[1])
+                & (query[:, 1] <= hi[1])
+                & (query[:, 2] >= lo[2])
+                & (query[:, 2] <= hi[2])
+            )
+            if not in_bbox.any():
+                return (
+                    np.full(count, np.nan, dtype=np.float64),
+                    np.full(count, np.nan, dtype=np.float64),
+                    np.zeros(count, dtype=bool),
+                    np.full(count, np.inf, dtype=np.float64),
+                )
+            if not in_bbox.all():
+                active_idx = np.flatnonzero(in_bbox)
+                active_query = np.ascontiguousarray(
+                    query[active_idx], dtype=np.float64
+                )
+            # Any source triangle within max_distance of a query point has all
+            # vertices within max_distance + max_tri_edge by the triangle
+            # inequality. Add a small margin so strict '< distance_upper_bound'
+            # in cKDTree never clips a boundary vertex.
+            vertex_upper_bound = (
+                (max_distance + self._max_tri_edge) * (1.0 + 1e-6) + 1e-9
+            )
         else:
-            assert self.tree is not None
-            _, neighbor_indices = self.tree.query(
-                query,
+            vertex_upper_bound = math.inf
+            if self.grid_index is None:
+                finite_mask = (
+                    np.isfinite(query[:, 0])
+                    & np.isfinite(query[:, 1])
+                    & np.isfinite(query[:, 2])
+                )
+                if not finite_mask.any():
+                    return (
+                        np.full(count, np.nan, dtype=np.float64),
+                        np.full(count, np.nan, dtype=np.float64),
+                        np.zeros(count, dtype=bool),
+                        np.full(count, np.inf, dtype=np.float64),
+                    )
+                if not finite_mask.all():
+                    active_idx = np.flatnonzero(finite_mask)
+                    active_query = np.ascontiguousarray(
+                        query[active_idx], dtype=np.float64
+                    )
+
+        k = min(self.nearest_vertices, self.valid_flat.size)
+        if self.grid_index is not None:
+            _, neighbor_indices = self.grid_index.query(
+                active_query,
                 k=k,
                 workers=query_workers,
+                max_distance=vertex_upper_bound,
             )
+        else:
+            assert self.tree is not None
+            if math.isfinite(vertex_upper_bound):
+                _, neighbor_indices = self.tree.query(
+                    active_query,
+                    k=k,
+                    distance_upper_bound=vertex_upper_bound,
+                    workers=query_workers,
+                )
+            else:
+                _, neighbor_indices = self.tree.query(
+                    active_query,
+                    k=k,
+                    workers=query_workers,
+                )
         if neighbor_indices.ndim == 1:
             neighbor_indices = neighbor_indices[:, None]
 
-        source_height, source_width = self.source.shape
-        assert self.source.valid is not None
-
-        # Neighboring vertices share quads; evaluate each (query, quad) pair once.
-        neighbor_exists = neighbor_indices < self.valid_flat.size
-        safe_neighbors = np.where(neighbor_exists, neighbor_indices, 0)
-        flat = self.valid_flat[safe_neighbors]
-        vertex_rows = (flat // source_width).astype(np.int64)
-        vertex_cols = (flat % source_width).astype(np.int64)
-        offset_rows = np.array([-1, -1, 0, 0], dtype=np.int64)
-        offset_cols = np.array([-1, 0, -1, 0], dtype=np.int64)
-        cell_rows = vertex_rows[:, :, None] + offset_rows[None, None, :]
-        cell_cols = vertex_cols[:, :, None] + offset_cols[None, None, :]
-        cell_exists = (
-            neighbor_exists[:, :, None]
-            & (cell_rows >= 0)
-            & (cell_cols >= 0)
-            & (cell_rows < source_height - 1)
-            & (cell_cols < source_width - 1)
+        rows_a, cols_a, accepted_a, distances_a = _native_locate_surface_triangles(
+            active_query,
+            neighbor_indices,
+            self.valid_flat,
+            self.tx,
+            self.ty,
+            self.tz,
+            self._quad_valid,
+            max_distance,
+            workers=query_workers,
         )
-        cell_ids = np.where(
-            cell_exists, cell_rows * (source_width - 1) + cell_cols, -1
-        ).reshape(count, -1)
-        cell_ids.sort(axis=1)
-        keep = cell_ids >= 0
-        keep[:, 1:] &= cell_ids[:, 1:] != cell_ids[:, :-1]
+        if active_idx is None:
+            return rows_a, cols_a, accepted_a, distances_a
 
-        pair_query, pair_slot = np.nonzero(keep)
-        if pair_query.size:
-            pair_cell = cell_ids[pair_query, pair_slot]
-            cell_row = pair_cell // (source_width - 1)
-            cell_col = pair_cell % (source_width - 1)
-            quad_valid = (
-                self.source.valid[cell_row, cell_col]
-                & self.source.valid[cell_row, cell_col + 1]
-                & self.source.valid[cell_row + 1, cell_col]
-                & self.source.valid[cell_row + 1, cell_col + 1]
-            )
-            pair_query = pair_query[quad_valid]
-            cell_row = cell_row[quad_valid]
-            cell_col = cell_col[quad_valid]
-        if pair_query.size:
-            pair_points = query[pair_query]
-            p00 = self._points_at(cell_row, cell_col)
-            p10 = self._points_at(cell_row, cell_col + 1)
-            p01 = self._points_at(cell_row + 1, cell_col)
-            p11 = self._points_at(cell_row + 1, cell_col + 1)
-
-            first_distance, first_bary = _closest_points_on_triangles(
-                pair_points, p00, p10, p01
-            )
-            second_distance, second_bary = _closest_points_on_triangles(
-                pair_points, p10, p11, p01
-            )
-            use_second = second_distance < first_distance
-            pair_distance = np.where(use_second, second_distance, first_distance)
-            pair_row = cell_row + np.where(
-                use_second,
-                second_bary[:, 1] + second_bary[:, 2],
-                first_bary[:, 2],
-            )
-            pair_col = cell_col + np.where(
-                use_second,
-                second_bary[:, 0] + second_bary[:, 1],
-                first_bary[:, 1],
-            )
-
-            order = np.lexsort((pair_distance, pair_query))
-            sorted_queries = pair_query[order]
-            first_of_query = np.flatnonzero(
-                np.r_[True, sorted_queries[1:] != sorted_queries[:-1]]
-            )
-            selected = order[first_of_query]
-            chosen = pair_query[selected]
-            best_distance_sq[chosen] = pair_distance[selected]
-            best_row[chosen] = pair_row[selected]
-            best_col[chosen] = pair_col[selected]
-
-        accepted = best_distance_sq <= max_distance * max_distance
-        distances = np.sqrt(best_distance_sq)
-        distances[~accepted] = np.inf
+        best_row = np.full(count, np.nan, dtype=np.float64)
+        best_col = np.full(count, np.nan, dtype=np.float64)
+        accepted = np.zeros(count, dtype=bool)
+        distances = np.full(count, np.inf, dtype=np.float64)
+        best_row[active_idx] = rows_a
+        best_col[active_idx] = cols_a
+        accepted[active_idx] = accepted_a
+        distances[active_idx] = distances_a
         return best_row, best_col, accepted, distances
 
     def build_target_uv_map(
@@ -1119,13 +1100,20 @@ class SurfaceMapper:
     ]:
         """Map target stored-grid vertices to source stored-grid coordinates.
 
-        Batches run on ``workers`` threads (default: all cores); each batch
-        writes a disjoint slice of the output fields, so results are
-        identical to the serial order regardless of thread count.
+        Each batch parallelises both neighbour search and triangle projection
+        across ``workers`` threads (default: all cores) while keeping only one
+        batch in memory at a time. Results are deterministic and identical
+        regardless of thread count.
         """
 
         if query_batch_size <= 0:
             raise ValueError("query_batch_size must be positive")
+        if workers is None:
+            worker_count = os.cpu_count() or 1
+        else:
+            if workers < 1:
+                raise ValueError(f"workers must be positive; got {workers}")
+            worker_count = int(workers)
         assert target.valid is not None
         target_valid_flat = np.flatnonzero(target.valid)
         target_height, target_width = target.shape
@@ -1136,7 +1124,6 @@ class SurfaceMapper:
         batch_count = max(
             1, math.ceil(target_valid_flat.size / query_batch_size)
         )
-        worker_count = _resolve_worker_count(workers, batch_count)
 
         target_x_flat = target.x.ravel()
         target_y_flat = target.y.ravel()
@@ -1146,7 +1133,8 @@ class SurfaceMapper:
         mapped_distances_flat = mapped_distances.ravel()
         mapped_valid_flat = mapped_valid.ravel()
 
-        def process_batch(start: int) -> None:
+        completed = 0
+        for start in range(0, target_valid_flat.size, query_batch_size):
             indices = target_valid_flat[start : start + query_batch_size]
             points = np.column_stack(
                 (
@@ -1158,7 +1146,7 @@ class SurfaceMapper:
             rows, cols, accepted, distances = self.locate(
                 points,
                 max_distance=max_distance,
-                query_workers=1 if worker_count > 1 else -1,
+                query_workers=worker_count,
             )
             accepted_indices = indices[accepted]
             mapped_rows_flat[accepted_indices] = rows[accepted].astype(
@@ -1171,21 +1159,9 @@ class SurfaceMapper:
                 accepted
             ].astype(np.float32)
             mapped_valid_flat[accepted_indices] = True
-
-        completed = 0
-
-        def on_batch_done(_: None) -> None:
-            nonlocal completed
             completed += 1
             if progress is not None:
                 progress(completed, batch_count)
-
-        _run_ordered(
-            process_batch,
-            range(0, target_valid_flat.size, query_batch_size),
-            worker_count,
-            on_result=on_batch_done,
-        )
 
         # Keep shape references explicit for static checkers and catch accidental
         # ravel/indexing mistakes during future refactors.
@@ -1250,18 +1226,12 @@ def _fill_uv_field(
     nearest_valid = A.DistanceTransform(mode="outside", indices="_nearest", implicit_background=True)({"mask": valid[None]})
     anchor_distance = np.asarray(nearest_valid["mask_sdt"][0], dtype=np.float64)
     nearest = nearest_valid["mask_nearest"]
-    filled_rows = filled_rows[tuple(nearest)]
-    filled_cols = filled_cols[tuple(nearest)]
-    for _ in range(max(0, smoothing_iterations)):
-        for field in (filled_rows, filled_cols):
-            padded = np.pad(field, 1, mode="edge")
-            neighbours = 0.25 * (
-                padded[:-2, 1:-1]
-                + padded[2:, 1:-1]
-                + padded[1:-1, :-2]
-                + padded[1:-1, 2:]
-            )
-            field[fill_mask] = neighbours[fill_mask]
+    filled_rows = np.ascontiguousarray(filled_rows[tuple(nearest)], dtype=np.float64)
+    filled_cols = np.ascontiguousarray(filled_cols[tuple(nearest)], dtype=np.float64)
+    iterations = max(0, int(smoothing_iterations))
+    if iterations > 0:
+        _native_jacobi_fill_uv(filled_rows, fill_mask, iterations)
+        _native_jacobi_fill_uv(filled_cols, fill_mask, iterations)
     return filled_rows, filled_cols, fill_mask, anchor_distance
 
 
@@ -1348,6 +1318,7 @@ def transfer_array(
     additional_outputs: Optional[Sequence[NDArray]] = None,
     materialize_output: bool = True,
     rasterizer: str = "auto",
+    mapper: Optional[SurfaceMapper] = None,
     tile_callback: Optional[
         Callable[
             [
@@ -1478,13 +1449,14 @@ def transfer_array(
     if not math.isfinite(max_distance) or max_distance <= 0:
         raise ValueError(f"max_distance must be positive; got {max_distance}")
 
-    mapper = SurfaceMapper(
-        source,
-        affine=effective_affine,
-        nearest_vertices=nearest_vertices,
-        vertex_index=vertex_index,
-        index_max_distance=max_distance,
-    )
+    if mapper is None:
+        mapper = SurfaceMapper(
+            source,
+            affine=effective_affine,
+            nearest_vertices=nearest_vertices,
+            vertex_index=vertex_index,
+            index_max_distance=max_distance,
+        )
     stats = MappingStats()
     source_height, source_width = source.shape
     label_height, label_width = label.shape
@@ -1675,18 +1647,18 @@ def transfer_array(
             ]
             tile_valid = np.zeros(tile_shape, dtype=np.uint8)
         tile_valid[...] = native.validity
-        sampled_rows, sampled_cols = np.nonzero(
-            native.source_indices >= 0
-        )
-        sampled_indices = native.source_indices[
-            sampled_rows, sampled_cols
-        ]
-        for flat_label, current_output in zip(
-            native_flat_labels, tile_labels
-        ):
-            current_output[sampled_rows, sampled_cols] = (
-                flat_label[sampled_indices]
-            )
+        sampled = native.source_indices >= 0
+        if sampled.all():
+            for flat_label, current_output in zip(
+                native_flat_labels, tile_labels
+            ):
+                current_output[...] = flat_label[native.source_indices]
+        elif sampled.any():
+            sampled_indices = native.source_indices[sampled]
+            for flat_label, current_output in zip(
+                native_flat_labels, tile_labels
+            ):
+                current_output[sampled] = flat_label[sampled_indices]
         measured = np.isfinite(native.distances)
         if distance_output is not None:
             tile_distance = distance_output[

@@ -180,6 +180,7 @@ def _mapping_preflight(
     *,
     nearest_vertices: int,
     sample_limit: int,
+    mapper: Optional[SurfaceMapper] = None,
 ) -> dict:
     """Sample exact point-to-triangle coverage before allocating outputs."""
 
@@ -204,12 +205,13 @@ def _mapping_preflight(
     )
     # Use a KD-tree to measure distances beyond the matching radius;
     # the grid index cannot guarantee those neighbors.
-    mapper = SurfaceMapper(
-        source,
-        affine=affine,
-        nearest_vertices=nearest_vertices,
-        vertex_index="kdtree",
-    )
+    if mapper is None:
+        mapper = SurfaceMapper(
+            source,
+            affine=affine,
+            nearest_vertices=nearest_vertices,
+            vertex_index="kdtree",
+        )
     _, _, _, distances = mapper.locate(
         target_points,
         max_distance=math.inf,
@@ -582,6 +584,18 @@ def run_single(args, stage_name: str = "transfer") -> dict:
         f"Affine direction: {affine_choice.direction}; "
         f"maximum surface distance: {max_distance:.4g} target voxels"
     )
+    shared_mapper: Optional[SurfaceMapper] = None
+    if (
+        not args.dry_run
+        and not planar
+        and getattr(args, "vertex_index", "kdtree") == "kdtree"
+    ):
+        shared_mapper = SurfaceMapper(
+            source,
+            affine=affine_choice.matrix,
+            nearest_vertices=args.nearest_vertices,
+            vertex_index="kdtree",
+        )
     preflight = _mapping_preflight(
         source,
         target,
@@ -589,6 +603,7 @@ def run_single(args, stage_name: str = "transfer") -> dict:
         max_distance,
         nearest_vertices=args.nearest_vertices,
         sample_limit=preflight_sample_points,
+        mapper=shared_mapper,
     )
     report["preflight_mapping"] = preflight
     print(
@@ -748,6 +763,7 @@ def run_single(args, stage_name: str = "transfer") -> dict:
                     item.array for item in additional_rasters
                 ],
                 valid_output=(None if valid_raster is None else valid_raster.array),
+                mapper=shared_mapper,
                 distance_output=distance_array,
                 materialize_output=not stream_output,
                 rasterizer=selected_rasterizer,
