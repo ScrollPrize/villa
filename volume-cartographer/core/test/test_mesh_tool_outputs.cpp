@@ -113,6 +113,77 @@ QuadSurface curvedSurface()
     return QuadSurface(points, {0.25f, 0.25f});
 }
 
+// Both strips have complete full-resolution quads, but a stride-four cell
+// spanning invalid column 3 has valid sampled corners on different strips.
+QuadSurface separatedStrips()
+{
+    cv::Mat_<cv::Vec3f> points(9, 9);
+    for (int r = 0; r < points.rows; ++r)
+        for (int c = 0; c < points.cols; ++c)
+            points(r, c) = c == 3 ? cv::Vec3f(-1.f, -1.f, -1.f)
+                                   : cv::Vec3f(2.f + c, 2.f + r, 30.f);
+    return QuadSurface(points, {0.25f, 0.25f});
+}
+
+// Four tiny full-resolution islands have one valid corner apiece in the
+// stride-four grid; neither coarse triangle has source-component support.
+QuadSurface separateCorners()
+{
+    cv::Mat_<cv::Vec3f> points(5, 5, cv::Vec3f(-1.f, -1.f, -1.f));
+    for (int r0 : {0, 3})
+        for (int c0 : {0, 3})
+            for (int r = r0; r < r0 + 2; ++r)
+                for (int c = c0; c < c0 + 2; ++c)
+                    points(r, c) = {2.f + c, 2.f + r, 30.f};
+    return QuadSurface(points, {0.25f, 0.25f});
+}
+
+struct ObjCounts { int vertices = 0, uvs = 0, normals = 0, faces = 0; };
+
+ObjCounts checkObjRecords(const std::string& obj, bool rightStripOnly)
+{
+    ObjCounts counts;
+    std::vector<int> used;
+    std::istringstream lines(obj);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("v ", 0) == 0) {
+            ++counts.vertices;
+            if (rightStripOnly) {
+                float x = 0.f;
+                REQUIRE(std::sscanf(line.c_str(), "v %f", &x) == 1);
+                CHECK(x >= 6.f);
+            }
+        } else if (line.rfind("vt ", 0) == 0) {
+            ++counts.uvs;
+            if (rightStripOnly) {
+                float u = 0.f;
+                REQUIRE(std::sscanf(line.c_str(), "vt %f", &u) == 1);
+                CHECK((u == 16.f || u == 32.f)); // stride / 0.25, from PR #2516
+            }
+        } else if (line.rfind("vn ", 0) == 0) {
+            ++counts.normals;
+        } else if (line.rfind("f ", 0) == 0) {
+            ++counts.faces;
+            int v[3], vt[3], vn[3];
+            REQUIRE(std::sscanf(line.c_str(), "f %d/%d/%d %d/%d/%d %d/%d/%d",
+                                &v[0], &vt[0], &vn[0], &v[1], &vt[1], &vn[1],
+                                &v[2], &vt[2], &vn[2]) == 9);
+            for (int i = 0; i < 3; ++i) {
+                CHECK(v[i] == vt[i]);
+                CHECK(v[i] == vn[i]);
+                CHECK(v[i] > 0 && v[i] <= counts.vertices);
+                used.push_back(v[i]);
+            }
+        }
+    }
+    CHECK(counts.vertices == counts.uvs);
+    CHECK(counts.vertices == counts.normals);
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    CHECK(used.size() == static_cast<std::size_t>(counts.vertices));
+    return counts;
+}
+
 // A 6 x 7 vertex sheet with jittered UVs (no UV on a grid line) and two
 // quads left out, as v/vt/vn faces.
 void writeJitteredObj(const fs::path& path)
@@ -191,6 +262,45 @@ TEST_CASE("vc_tifxyz2obj --keep writes the decimated grid")
           "v 116.000000 120.000000 80.800003\nvt 16.000000 0.000000\nvn 0.107703 0.000000 0.994183\n"
           "v 108.000000 128.000000 81.800003\nvt 8.000000 8.000000\nvn 0.143499 0.000000 0.989651\n"
           "v 116.000000 128.000000 80.800003\nvt 16.000000 8.000000\nvn 0.099504 0.000000 0.995037");
+}
+
+TEST_CASE("vc_tifxyz2obj omits coarse faces between separate source pieces")
+{
+    Dir dir;
+    separatedStrips().save(dir.path / "strips", true);
+    const auto command = tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "strips") + " ";
+    run(command + quoted(dir.path / "coarse.obj") + " --keep=6.25", dir.path / "coarse.log");
+    const auto coarse = checkObjRecords(readFile(dir.path / "coarse.obj"), true);
+    CHECK(coarse.faces == 4);
+    CHECK(coarse.vertices == 6);
+
+    // A full-resolution export has two separate strips and needs no filtering.
+    run(command + quoted(dir.path / "full.obj"), dir.path / "full.log");
+    const auto full = checkObjRecords(readFile(dir.path / "full.obj"), false);
+    CHECK(full.faces == 96);
+
+    // The normalized UV option remains available on the filtered mesh.
+    run(command + quoted(dir.path / "normalized.obj") + " --keep=6.25 --normalize-uv",
+        dir.path / "normalized.log");
+    std::istringstream lines(readFile(dir.path / "normalized.obj"));
+    for (std::string line; std::getline(lines, line);)
+        if (line.rfind("vt ", 0) == 0) {
+            float u = 0.f;
+            REQUIRE(std::sscanf(line.c_str(), "vt %f", &u) == 1);
+            CHECK((u == 0.5f || u == 1.f));
+        }
+}
+
+TEST_CASE("vc_tifxyz2obj does not publish an OBJ with no supported coarse face")
+{
+    Dir dir;
+    separateCorners().save(dir.path / "corners", true);
+    const auto output = dir.path / "no-faces.obj";
+    const auto command = tool("VC_TIFXYZ2OBJ_BIN") + " " + quoted(dir.path / "corners") + " " +
+                         quoted(output) + " --keep=6.25 > " + quoted(dir.path / "no-faces.log") + " 2>&1";
+    CHECK(std::system(command.c_str()) != 0);
+    CHECK(!fs::exists(output));
+    CHECK(readFile(dir.path / "no-faces.log").find("every coarse face crossed a gap") != std::string::npos);
 }
 
 TEST_CASE("vc_obj2tifxyz and vc_obj2tifxyz_legacy rasterize an OBJ")
