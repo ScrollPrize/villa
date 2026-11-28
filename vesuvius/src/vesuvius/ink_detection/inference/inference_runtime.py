@@ -15,7 +15,7 @@ from torch._inductor.exc import TritonMissing
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
-from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs_on_mps
+from vesuvius.models.utilities.mps_conv3d import ENV_KEEP_NATIVE, speed_up_3d_convs_on_mps
 
 
 LOGGER = logging.getLogger(__name__)
@@ -238,8 +238,9 @@ def prepare_model_for_inference(
 
     On MPS the model's 3D convolutions run through 2D kernels (``speed_up_3d_convs_on_mps``,
     off with ``VESUVIUS_MPS_NATIVE_CONV3D=1``), as in ``vesuvius.predict``. Such a model is not
-    compiled: with torch 2.12.1 Inductor's Metal kernels for it fail to build, and the forward
-    would only fall back to eager after the failed attempt.
+    compiled: with torch 2.12.1 Inductor could not build the Metal kernel for the instance norm
+    after a swapped convolution, so the first forward fell back to eager only after a failed
+    compile. ``vesuvius.predict`` and the trainers do not compile on MPS either.
     """
 
     requested = tuple(int(device_id) for device_id in gpu_ids)
@@ -281,7 +282,11 @@ def prepare_model_for_inference(
     if swapped:
         LOGGER.info("MPS: running %d 3D convolutions through 2D kernels", swapped)
         if compile_enabled:
-            LOGGER.info("Skipping torch.compile for the model with 2D-kernel 3D convolutions")
+            LOGGER.info(
+                "Skipping torch.compile for the 2D-kernel 3D convolutions "
+                "(%s=1 keeps native conv3d and compile)",
+                ENV_KEEP_NATIVE,
+            )
             compile_enabled = False
     if len(requested) > 1:
         compile_enabled = False

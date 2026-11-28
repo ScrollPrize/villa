@@ -30,6 +30,7 @@ from vesuvius.ink_detection.volume_io import (
     select_volume_level,
 )
 from vesuvius.models.utilities.get_accelerator import get_accelerator
+from vesuvius.models.utilities.mps_conv3d import MPSConv3d
 
 def test_inference_import_does_not_add_runtime_side_effects():
     source = """
@@ -295,8 +296,6 @@ def _prepare_on(monkeypatch, conv, device_type, *, native_conv3d=None, compile_m
 
 @pytest.mark.parametrize("compile_model", [True, False])
 def test_mps_inference_runs_3d_convs_through_2d_kernels_uncompiled(monkeypatch, compile_model):
-    from vesuvius.models.utilities.mps_conv3d import MPSConv3d
-
     model, prepared, compiled = _prepare_on(
         monkeypatch, nn.Conv3d(1, 2, 3, padding=1), "mps", compile_model=compile_model
     )
