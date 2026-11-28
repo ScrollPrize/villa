@@ -39,7 +39,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
     prepare_model_for_inference,
     resolve_amp_dtype,
 )
-from vesuvius.ink_detection.inference.streamed_execution import stream_large_activations
+from vesuvius.models.utilities.streamed_execution import stream_large_activations
 from vesuvius.ink_detection.models.checkpoint import (
     config_from_checkpoint,
     load_checkpoint,
