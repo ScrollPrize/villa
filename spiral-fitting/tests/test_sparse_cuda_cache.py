@@ -82,6 +82,28 @@ def test_legacy_vcz1_reader_uses_standalone_delta3d(tmp_path, monkeypatch):
     assert calls == [(payload, len(chunk), b'VCZ1')]
 
 
+def test_reader_names_a_truncated_chunk(tmp_path):
+    compressor = {'id': 'blosc', 'cname': 'lz4', 'clevel': 5, 'shuffle': 1,
+                  'blocksize': 0}
+    import numcodecs
+    # Smooth like a normal channel, so blosc compresses it (a chunk it stores
+    # uncompressed does not fail to decode when cut short).
+    data = (128 + 100 * np.sin(np.arange(32 ** 3) / 50)).astype(np.uint8).tobytes()
+    encoded = numcodecs.get_codec(compressor).encode(data)
+    chunk_path = tmp_path / '60' / '45' / '47'
+    chunk_path.parent.mkdir(parents=True)
+    chunk_path.write_bytes(encoded[:len(encoded) * 2 // 3])
+
+    reader = _make_chunk_reader(compressor, 32 ** 3)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        reader(chunk_path)
+    assert str(chunk_path) in str(excinfo.value)
+    assert 'fetch it again' in str(excinfo.value)
+    chunk_path.write_bytes(encoded)
+    assert reader(chunk_path).tobytes() == data
+
+
 class RecordingProgress:
     def __init__(self):
         self.begins = []
