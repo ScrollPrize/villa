@@ -256,7 +256,7 @@ zarr::OpenOptions EncodedFiles::resolve(const std::string& location, std::vector
         std::string path = dir;
         if (path.starts_with("~/"))
             if (const char* home = std::getenv("HOME")) path = std::string(home) + path.substr(1);
-        roots.push_back(fs::weakly_canonical(utf8Path(path)));
+        roots.push_back(cacheRootPath(utf8Path(path)));
     }
     return options;
 }
