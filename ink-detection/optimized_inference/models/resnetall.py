@@ -14,6 +14,10 @@ def _active_cudnn_lowp_dtype(x: torch.Tensor):
     """Return bf16/fp16 dtype if fused CUDA cuDNN epilogue kernels should run, else None."""
     if not _HAS_CUDNN_FUSED_CONV or not x.is_cuda:
         return None
+    # ROCm builds report MIOpen through torch.backends.cudnn; the fused cuDNN
+    # epilogue ops are validated on NVIDIA cuDNN only.
+    if getattr(torch.version, "hip", None):
+        return None
     if not (torch.backends.cudnn.is_available() and torch.backends.cudnn.enabled):
         return None
     if hasattr(torch, "compiler") and torch.compiler.is_compiling():

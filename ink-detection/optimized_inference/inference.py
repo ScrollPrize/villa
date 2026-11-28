@@ -376,7 +376,10 @@ def create_inference_dataloader(
             reverse,
             CFG.size,
             CFG.max_clip_value,
-            return_uint8=(np.dtype(source._dtype) == np.dtype(np.uint8)),
+            # Defer normalization to the device only on CUDA, where on-device
+            # division is verified bit-exact against the host float32 path.
+            # Without CUDA (CPU, MPS) the original host path is kept.
+            return_uint8=(np.dtype(source._dtype) == np.dtype(np.uint8) and torch.cuda.is_available()),
         )
 
         loader = DataLoader(

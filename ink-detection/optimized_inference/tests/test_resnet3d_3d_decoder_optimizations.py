@@ -1,8 +1,10 @@
 import copy
+import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import torch
@@ -205,10 +207,13 @@ class ResNet3D3DDecoderOptimizationTests(unittest.TestCase):
         bb_opt.to(dev)
         x = torch.randn(6, 1, 16, 64, 64, device=dev)
 
+        # Thresholds keep >= 1.4x margin over values measured on an RTX 4070 Ti SUPER
+        # (torch 2.12.1+cu130, cuDNN 9.20): fp32/TF32 rel-L1 1.4e-3, cos 0.9999989;
+        # fp16 rel-L1 1.8e-3, cos 0.9999984; bf16 rel-L1 1.35e-2, cos 0.99990.
         for dtype, max_rel_l1, min_cos in (
             (torch.float32, 2e-3, 0.99999),
-            (torch.float16, 1e-2, 0.9998),
-            (torch.bfloat16, 3e-2, 0.999),
+            (torch.float16, 5e-3, 0.99999),
+            (torch.bfloat16, 2.5e-2, 0.9998),
         ):
             with torch.inference_mode(), torch.autocast("cuda", dtype=dtype, enabled=(dtype != torch.float32)):
                 y_ref = bb_ref(x)
@@ -231,9 +236,139 @@ class ResNet3D3DDecoderOptimizationTests(unittest.TestCase):
                 y_opt = bb_opt(x)
             for a, b in zip(y_ref, y_opt):
                 rel_l1 = (a - b).abs().mean().item() / max(a.abs().mean().item(), 1e-6)
-                self.assertLess(rel_l1, 5e-5)
+                # Measured 2.6e-6: folding is exact up to fp32 re-association.
+                self.assertLess(rel_l1, 1e-5)
         finally:
             torch.backends.cudnn.allow_tf32 = prev_tf32
+
+    @staticmethod
+    def _random_bn_resnet50(dev):
+        torch.manual_seed(7)
+        bb_ref = resnetall.generate_model(model_depth=50, n_input_channels=1, forward_features=True).eval()
+        for m in bb_ref.modules():
+            if isinstance(m, nn.BatchNorm3d):
+                with torch.no_grad():
+                    m.running_mean.uniform_(-0.5, 0.5)
+                    m.running_var.uniform_(0.5, 2.0)
+                    m.weight.uniform_(0.5, 1.5)
+                    m.bias.uniform_(-0.2, 0.2)
+        bb_opt = copy.deepcopy(bb_ref).eval()
+        resnetall.fuse_resnet_bn_eval(bb_opt)
+        return bb_ref.to(dev), bb_opt.to(dev)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_lowp_error_bounded_by_stock_precision_noise(self):
+        """The optimized low-precision path must not drift further from an IEEE fp32
+        reference than the unmodified (unfused, NCDHW) model does in the same precision.
+
+        This anchors the tolerance to the stock model's own precision error instead
+        of a free-standing constant.
+        """
+        dev = torch.device("cuda:0")
+        bb_ref, bb_opt = self._random_bn_resnet50(dev)
+        x = torch.randn(6, 1, 16, 64, 64, device=dev)
+        prev_tf32 = torch.backends.cudnn.allow_tf32
+        try:
+            torch.backends.cudnn.allow_tf32 = False
+            with torch.inference_mode():
+                y_strict = [t.float() for t in bb_ref(x)]
+            torch.backends.cudnn.allow_tf32 = True
+            for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                with torch.inference_mode(), torch.autocast("cuda", dtype=dtype, enabled=(dtype != torch.float32)):
+                    y_stock = bb_ref(x)
+                    y_opt = bb_opt(x)
+                for ref, s, o in zip(y_strict, y_stock, y_opt):
+                    denom = max(ref.abs().mean().item(), 1e-6)
+                    err_stock = (s.float() - ref).abs().mean().item() / denom
+                    err_opt = (o.float() - ref).abs().mean().item() / denom
+                    # Measured ratio err_opt / err_stock: 0.86-0.97.
+                    self.assertLessEqual(err_opt, 1.5 * err_stock + 1e-7, msg=f"{dtype}: {err_opt} vs stock {err_stock}")
+        finally:
+            torch.backends.cudnn.allow_tf32 = prev_tf32
+
+    def test_lowp_cudnn_dispatch_predicate(self):
+        """Fused cuDNN epilogue + channels_last_3d only on CUDA bf16/fp16 with cuDNN enabled."""
+        x_cpu = torch.zeros(1)
+        self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x_cpu))
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x_cpu))
+        if not torch.cuda.is_available():
+            return
+        x = torch.zeros(1, device="cuda")
+        self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x))
+        self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x.double()))
+        for dt in (torch.float16, torch.bfloat16):
+            with torch.autocast("cuda", dtype=dt):
+                self.assertEqual(resnetall._active_cudnn_lowp_dtype(x), dt)
+            self.assertEqual(resnetall._active_cudnn_lowp_dtype(x.to(dt)), dt)
+        prev = torch.backends.cudnn.enabled
+        try:
+            torch.backends.cudnn.enabled = False
+            with torch.autocast("cuda", dtype=torch.float16):
+                self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x))
+        finally:
+            torch.backends.cudnn.enabled = prev
+        # ROCm (MIOpen behind torch.backends.cudnn) must use the plain path.
+        with mock.patch.object(torch.version, "hip", "6.0"), torch.autocast("cuda", dtype=torch.float16):
+            self.assertIsNone(resnetall._active_cudnn_lowp_dtype(x))
+
+    def test_cpu_fallback_folded_backbone_matches_unfolded(self):
+        """CPU (fp32 and autocast bf16) runs the plain folded Conv3d path in NCDHW."""
+        bb_ref, bb_opt = self._random_bn_resnet50(torch.device("cpu"))
+        x = torch.randn(2, 1, 8, 32, 32)
+        with torch.inference_mode():
+            y_ref = bb_ref(x)
+            y_opt = bb_opt(x)
+        for a, b in zip(y_ref, y_opt):
+            self.assertTrue(b.is_contiguous())
+            rel_l1 = (a - b).abs().mean().item() / max(a.abs().mean().item(), 1e-6)
+            self.assertLess(rel_l1, 1e-5)
+        with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+            y_ref_bf = bb_ref(x)
+            y_opt_bf = bb_opt(x)
+        for ref, s, o in zip(y_ref, y_ref_bf, y_opt_bf):
+            self.assertTrue(o.is_contiguous())
+            denom = max(ref.abs().mean().item(), 1e-6)
+            err_stock = (s.float() - ref).abs().mean().item() / denom
+            err_opt = (o.float() - ref).abs().mean().item() / denom
+            self.assertLessEqual(err_opt, 1.5 * err_stock + 1e-7)
+
+    @unittest.skipUnless(importlib.util.find_spec("vc_reader") is not None, "vc_reader required to import inference.py")
+    def test_sliding_window_uint8_path_bit_exact(self):
+        """uint8 tiles normalized on device equal the original float32 CPU path bit-for-bit,
+        including clipping (> max_clip_value), resizing and reversed layer order."""
+        import inference as inf
+
+        rng = np.random.default_rng(11)
+        layers = rng.integers(0, 256, size=(70, 90, 6), dtype=np.uint8)
+        layers[:12, :12, :] = 0  # fully empty corner -> exercises the validity mask
+        src = inf.LayersSource(layers)
+        xyxys = np.array([[0, 0, 48, 48], [30, 20, 78, 68], [42, 22, 90, 70]], dtype=np.int32)
+        clip = float(inf.CFG.max_clip_value)
+        for reverse in (False, True):
+            for size in (48, 32):
+                ds_f32 = inf.SlidingWindowDataset(src, xyxys, reverse, size, clip, return_uint8=False)
+                ds_u8 = inf.SlidingWindowDataset(src, xyxys, reverse, size, clip, return_uint8=True)
+                div = torch.tensor(clip, dtype=torch.float32)
+                for i in range(len(xyxys)):
+                    t_f32, xy_f32, v_f32 = ds_f32[i]
+                    t_u8, xy_u8, v_u8 = ds_u8[i]
+                    self.assertEqual(t_u8.dtype, torch.uint8)
+                    self.assertTrue(np.array_equal(xy_f32, xy_u8))
+                    self.assertTrue(np.array_equal(v_f32, v_u8))
+                    self.assertTrue(torch.equal(t_f32, torch.div(t_u8.to(torch.float32), div)))
+                    if torch.cuda.is_available():
+                        on_dev = torch.div(t_u8.cuda().to(torch.float32), div.cuda()).cpu()
+                        self.assertTrue(torch.equal(t_f32, on_dev))
+
+        # The loader only defers normalization to the device when CUDA is present.
+        prev = (inf.CFG.workers, inf.CFG.in_chans, inf.CFG.num_parts)
+        try:
+            inf.CFG.workers, inf.CFG.in_chans, inf.CFG.num_parts = 0, layers.shape[2], 1
+            loader, _, _ = inf.create_inference_dataloader(src, None, False)
+            self.assertEqual(loader.dataset.return_uint8, torch.cuda.is_available())
+        finally:
+            inf.CFG.workers, inf.CFG.in_chans, inf.CFG.num_parts = prev
 
 
 if __name__ == "__main__":
