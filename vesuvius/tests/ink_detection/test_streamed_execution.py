@@ -233,17 +233,105 @@ def test_tensors_created_inside_forward_get_an_explanatory_error():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 @pytest.mark.parametrize("amp", [None, torch.float16])
-def test_streamed_cuda_matches_plain(amp):
+@pytest.mark.parametrize("host_precision", ["compute", "float32"])
+def test_streamed_cuda_matches_plain(amp, host_precision):
     net = _tiny_unet()
     x = torch.randn(1, 1, 32, 24, 20)
     with torch.inference_mode():
         expected = net(x)
-        streamed = stream_large_activations(copy.deepcopy(net).cuda(), torch.device("cuda"), threshold_voxels=12**3, slab=5)
+        streamed = stream_large_activations(
+            copy.deepcopy(net).cuda(), torch.device("cuda"), threshold_voxels=12**3, slab=5,
+            host_precision=host_precision,
+        )
         with torch.autocast("cuda", dtype=amp or torch.float16, enabled=amp is not None):
             actual = streamed(x)
     assert actual.device.type == "cpu"
+    stored = torch.float16 if amp is not None and host_precision == "compute" else torch.float32
+    assert actual.dtype == stored
     tolerance = 1e-4 if amp is None else 5e-2
     torch.testing.assert_close(actual.float(), expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_compute_precision_stores_what_plain_autocast_stores():
+    """Under fp16 autocast every host activation is float16, like the plain pass's tensors."""
+    net = _tiny_unet()
+    x = torch.randn(1, 1, 32, 24, 20)
+    seen = []
+    streamed = stream_large_activations(copy.deepcopy(net).cuda(), torch.device("cuda"), threshold_voxels=12**3, slab=5)
+    for module in streamed.modules():
+        if isinstance(module, (StreamedConv3d, StreamedConvTranspose3d, HostAwareModule)):
+            module.register_forward_hook(lambda _m, _i, out: seen.append((out.device.type, out.dtype)))
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        streamed(x)
+    host = [dtype for device, dtype in seen if device == "cpu"]
+    assert host and all(dtype == torch.float16 for dtype in host)
+
+
+@pytest.mark.parametrize("affine", [True, False])
+@pytest.mark.parametrize("track", [False, True])
+def test_channel_chunked_instance_norm_is_bitwise_identical(monkeypatch, affine, track):
+    import vesuvius.models.utilities.streamed_execution as streamed_module
+
+    norm = nn.InstanceNorm3d(7, affine=affine, track_running_stats=track).eval()
+    if affine:
+        nn.init.normal_(norm.weight)
+        nn.init.normal_(norm.bias)
+    if track:
+        norm.running_mean.normal_()
+        norm.running_var.uniform_(0.5, 2.0)
+    x = torch.randn(2, 7, 9, 10, 11) * 3 + 1
+    monkeypatch.setattr(streamed_module, "_NORM_CHUNK_ELEMENTS", 2 * 2 * 990)  # two channels per step
+    wrapped = HostAwareModule(norm)
+    with torch.inference_mode():
+        assert torch.equal(wrapped(x), norm(x))
+        half = wrapped(x.half())
+    assert half.dtype == torch.float16
+    assert torch.equal(half, norm(x.half().float()).half())
+
+
+def test_other_host_modules_return_their_input_dtype():
+    norm = nn.GroupNorm(2, 4)
+    x = torch.randn(1, 4, 5, 5, 5).half()
+    with torch.inference_mode():
+        out = HostAwareModule(norm)(x)
+    assert out.dtype == torch.float16
+    torch.testing.assert_close(out, norm(x.float()).half())
+
+
+def test_pooling_without_a_half_cpu_kernel_falls_back_to_float32(monkeypatch):
+    import vesuvius.models.utilities.streamed_execution as streamed_module
+
+    monkeypatch.setattr(streamed_module, "_NORM_CHUNK_ELEMENTS", 3 * 8 * 8 * 8)  # three channels per step
+    pool = nn.AvgPool3d(2, 2)
+    x = torch.randn(1, 7, 8, 8, 8).half()
+    wrapped = streamed_module.HostPrecisionFallback(pool)
+    with torch.inference_mode():
+        out = wrapped(x)
+        expected = pool(x.float()).half()
+    assert out.dtype == torch.float16
+    assert torch.equal(out, expected)
+    with torch.inference_mode():
+        assert torch.equal(wrapped(x.float()), pool(x.float()))  # float32 input: untouched
+
+
+def test_empty_containers_are_not_wrapped():
+    class _WithEmptyDict(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv3d(1, 1, 1)
+            self.activations = nn.ModuleDict()
+
+        def forward(self, x):
+            return self.conv(x) if "ink" not in self.activations else x
+
+    streamed = stream_large_activations(_WithEmptyDict(), CPU, threshold_voxels=0)
+    assert isinstance(streamed.model.activations, nn.ModuleDict)
+
+
+def test_unknown_host_precision_is_refused():
+    with pytest.raises(ValueError, match="host_precision"):
+        stream_large_activations(_tiny_unet(), CPU, threshold_voxels=0, host_precision="float16")
 
 
 # ---- the native CLI ----
@@ -253,6 +341,10 @@ def test_cli_option_is_optional_and_positive():
     common = ["tifxyz", "model.pth", "out.zarr"]
     assert native.parse_args(common).stream_activations_above is None
     assert native.parse_args([*common, "--stream-activations-above", "128"]).stream_activations_above == 128
+    assert native.parse_args(common).stream_host_precision == "compute"
+    assert native.parse_args([*common, "--stream-host-precision", "float32"]).stream_host_precision == "float32"
+    with pytest.raises(SystemExit):
+        native.parse_args([*common, "--stream-host-precision", "float16"])
     with pytest.raises(SystemExit):
         native.parse_args([*common, "--stream-activations-above", "0"])
 

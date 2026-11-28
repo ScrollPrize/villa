@@ -1,19 +1,31 @@
 """Run a 3D convolutional network at its trained patch size with bounded GPU memory.
 
-Activations whose spatial size exceeds a threshold are kept in host memory as
-float32. Every ``Conv3d`` and ``ConvTranspose3d`` that reads or writes such an
+Activations whose spatial size exceeds a threshold are kept in host memory.
+Every ``Conv3d`` and ``ConvTranspose3d`` that reads or writes such an
 activation runs on the accelerator one depth slab at a time, reading exactly
 the input planes its kernel needs, so the accelerator holds one slab instead of
 the whole activation. Other layers with parameters (normalisation layers, for
-example) that receive a host activation run on a float32 host copy, so
-whole-patch statistics such as InstanceNorm's are computed exactly as in a
-plain forward pass. Smaller activations (the deeper stages) stay on the
-accelerator and run unchanged.
+example) that receive a host activation run on the host in float32, so
+whole-patch statistics such as InstanceNorm's are computed over the whole
+patch exactly as in a plain forward pass. Smaller activations (the deeper
+stages) stay on the accelerator and run unchanged.
+
+Host activations are stored in the dtype the accelerator computed them in
+(``host_precision="compute"``, the default): float16 or bfloat16 under
+autocast, float32 otherwise. That is the dtype a plain autocast forward pass
+keeps the same tensors in, and it halves host memory under autocast.
+``host_precision="float32"`` stores every host activation as float32 instead
+(the original behaviour, kept as a reference; about twice the host memory).
+Host-side normalisation always computes in float32 and returns its input's
+dtype; InstanceNorm runs a few channels at a time, so it never needs a float32
+copy of a whole reduced-precision activation. Parameter-free layers whose CPU
+kernel has no reduced-precision version (``avg_pool3d``) fall back to float32
+in the same way.
 
 The computation is the same as a plain forward pass on the full patch: the
 network sees the same context and the same normalisation statistics. Only the
-floating-point evaluation order differs, and host-side operations run in
-float32 rather than under autocast.
+floating-point evaluation order differs, and host-side normalisation computes
+in float32 where a plain autocast pass may use reduced precision.
 
 Supported: Conv3d with any stride, dilation, groups and numeric, ``"same"`` or
 ``"valid"`` zero padding; ConvTranspose3d with any kernel, stride, padding,
@@ -33,6 +45,11 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+HOST_PRECISIONS = ("compute", "float32")
+
+# Elements of float32 scratch per host InstanceNorm step (256 MiB).
+_NORM_CHUNK_ELEMENTS = 64 * 2**20
 
 
 def _spatial_size(shape) -> int:
@@ -66,12 +83,20 @@ class _Forwarding(nn.Module):
 
 
 class _Streamed(_Forwarding):
-    def __init__(self, module: nn.Module, device: torch.device, threshold_voxels: int, slab: int) -> None:
+    def __init__(
+        self,
+        module: nn.Module,
+        device: torch.device,
+        threshold_voxels: int,
+        slab: int,
+        host_precision: str = "compute",
+    ) -> None:
         super().__init__()
         self.inner = module
         self.device = device
         self.threshold_voxels = int(threshold_voxels)
         self.slab = int(slab)
+        self.host_float32 = host_precision == "float32"
 
     def _host(self, out_spatial: int) -> bool:
         return out_spatial > self.threshold_voxels
@@ -100,7 +125,7 @@ class StreamedConv3d(_Streamed):
             raise NotImplementedError(
                 f"streamed Conv3d supports zero padding only, got padding_mode={conv.padding_mode!r}"
             )
-        pieces = []
+        out = None
         for o0 in range(0, out_d, self.slab):
             o1 = min(out_d, o0 + self.slab)
             # input plane range in the zero-padded coordinate system, shifted back by pz0
@@ -113,8 +138,19 @@ class StreamedConv3d(_Streamed):
             part = x[:, :, a:b].to(self.device, non_blocking=True)
             part = F.pad(part, (px0, px1, py0, py1, before, after))
             y = F.conv3d(part, conv.weight, conv.bias, conv.stride, 0, conv.dilation, conv.groups)
-            pieces.append(y.float().cpu() if to_host else y)
-        return torch.cat(pieces, dim=2)
+            del part
+            if to_host and self.host_float32:
+                y = y.float()
+            if out is None:
+                # Allocated once; slabs are written in place instead of collected and concatenated.
+                out = torch.empty(
+                    (x.shape[0], y.shape[1], out_d, out_h, out_w),
+                    dtype=y.dtype,
+                    device="cpu" if to_host else y.device,
+                )
+            out[:, :, o0:o1].copy_(y)
+            del y
+        return out
 
 
 class StreamedConvTranspose3d(_Streamed):
@@ -151,52 +187,91 @@ class StreamedConvTranspose3d(_Streamed):
             dtype = torch.get_autocast_dtype(self.device.type)
         else:
             dtype = conv.weight.dtype
+        out = torch.empty(
+            (x.shape[0], conv.out_channels, out_d, hw[0], hw[1]),
+            dtype=torch.float32 if to_host and self.host_float32 else dtype,
+            device="cpu" if to_host else self.device,
+        )
 
-        def bias_planes(count: int) -> torch.Tensor:
+        def bias_planes(start: int, stop: int) -> None:
             # Uncropped planes that no input reaches hold the bias alone.
-            planes = torch.zeros((x.shape[0], conv.out_channels, count, hw[0], hw[1]), device=self.device, dtype=dtype)
-            if conv.bias is not None:
-                planes = planes + conv.bias.view(1, -1, 1, 1, 1).to(dtype)
-            return planes
+            target = out[:, :, start:stop]
+            if conv.bias is None:
+                target.zero_()
+            else:
+                target.copy_(conv.bias.detach().to(dtype).view(1, -1, 1, 1, 1).expand_as(target))
 
-        pieces = []
         for o0 in range(0, out_d, self.slab):
             o1 = min(out_d, o0 + self.slab)
             g0, g1 = o0 + pz, o1 + pz  # uncropped output planes [g0, g1)
             i0 = max(0, -((reach - g0) // sz))  # ceil((g0 - reach) / sz): first input reaching g0
             i1 = min(depth, (g1 - 1) // sz + 1)  # inputs with i * sz <= g1 - 1
-            parts = []
             if i0 >= i1:
-                parts.append(bias_planes(o1 - o0))
-            else:
-                part = x[:, :, i0:i1].to(self.device, non_blocking=True)
-                y = F.conv_transpose3d(
-                    part,
-                    conv.weight,
-                    conv.bias,
-                    conv.stride,
-                    (0, conv.padding[1], conv.padding[2]),
-                    (0, conv.output_padding[1], conv.output_padding[2]),
-                    conv.groups,
-                    conv.dilation,
-                ).to(dtype)
-                # y plane j is uncropped plane i0 * sz + j
-                lead = max(0, i0 * sz - g0)
-                start = max(0, g0 - i0 * sz)
-                body = y[:, :, start : start + (o1 - o0) - lead]
-                trail = (o1 - o0) - lead - body.shape[2]
-                if lead:
-                    parts.append(bias_planes(lead))
-                parts.append(body)
-                if trail:
-                    parts.append(bias_planes(trail))
-            y = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
-            pieces.append(y.float().cpu() if to_host else y)
-        return torch.cat(pieces, dim=2)
+                bias_planes(o0, o1)
+                continue
+            part = x[:, :, i0:i1].to(self.device, non_blocking=True)
+            y = F.conv_transpose3d(
+                part,
+                conv.weight,
+                conv.bias,
+                conv.stride,
+                (0, conv.padding[1], conv.padding[2]),
+                (0, conv.output_padding[1], conv.output_padding[2]),
+                conv.groups,
+                conv.dilation,
+            ).to(dtype)
+            del part
+            # y plane j is uncropped plane i0 * sz + j
+            lead = max(0, i0 * sz - g0)
+            start = max(0, g0 - i0 * sz)
+            body = y[:, :, start : start + (o1 - o0) - lead]
+            filled = body.shape[2]
+            if lead:
+                bias_planes(o0, o0 + lead)
+            out[:, :, o0 + lead : o0 + lead + filled].copy_(body)
+            if o0 + lead + filled < o1:
+                bias_planes(o0 + lead + filled, o1)
+            del y, body
+        return out
+
+
+def _instance_norm_by_channels(norm: nn.modules.instancenorm._InstanceNorm, x: torch.Tensor) -> torch.Tensor:
+    """InstanceNorm computed in float32 a few channels at a time, returned in ``x.dtype``.
+
+    Each (sample, channel) pair is normalised over its own whole spatial
+    extent, so splitting the channels changes nothing; it only bounds the
+    float32 scratch instead of copying a whole reduced-precision activation.
+    """
+
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    channels = x.shape[1]
+    step = max(1, _NORM_CHUNK_ELEMENTS // max(1, x.shape[0] * _spatial_size(x.shape)))
+    use_input_stats = norm.training or not norm.track_running_stats
+
+    def part(tensor, c0, c1):
+        return None if tensor is None else tensor[c0:c1]
+
+    for c0 in range(0, channels, step):
+        c1 = min(channels, c0 + step)
+        out[:, c0:c1] = F.instance_norm(
+            x[:, c0:c1].float(),
+            part(norm.running_mean, c0, c1),
+            part(norm.running_var, c0, c1),
+            part(norm.weight, c0, c1),
+            part(norm.bias, c0, c1),
+            use_input_stats,
+            norm.momentum if norm.momentum is not None else 0.0,
+            norm.eps,
+        )
+    return out
 
 
 class HostAwareModule(_Forwarding):
-    """Run accelerator tensors on the module and host tensors on a float32 host copy."""
+    """Run accelerator tensors on the module and host tensors on a float32 host copy.
+
+    Host results come back in the input's dtype: a float16 host activation
+    stays float16 although the module computes in float32.
+    """
 
     def __init__(self, module: nn.Module) -> None:
         super().__init__()
@@ -205,9 +280,70 @@ class HostAwareModule(_Forwarding):
         object.__setattr__(self, "_host", copy.deepcopy(module).float().cpu())
 
     def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        if x.device.type == "cpu":
-            return self._host(x.float(), *args, **kwargs)
-        return self.inner(x, *args, **kwargs)
+        if x.device.type != "cpu":
+            return self.inner(x, *args, **kwargs)
+        host = self._host
+        if (
+            isinstance(host, nn.modules.instancenorm._InstanceNorm)
+            and not args
+            and not kwargs
+            and x.dim() == host._get_no_batch_dim() + 1
+        ):
+            return _instance_norm_by_channels(host, x)
+        y = host(x.float(), *args, **kwargs)
+        if isinstance(y, torch.Tensor) and y.is_floating_point() and x.is_floating_point():
+            y = y.to(x.dtype)
+        return y
+
+
+_CHANNELWISE = (
+    nn.modules.pooling._AvgPoolNd,
+    nn.modules.pooling._MaxPoolNd,
+    nn.modules.pooling._AdaptiveAvgPoolNd,
+    nn.modules.pooling._AdaptiveMaxPoolNd,
+    nn.modules.pooling._LPPoolNd,
+)
+
+
+_CONTAINERS = (nn.Sequential, nn.ModuleList, nn.ModuleDict, nn.ParameterList, nn.ParameterDict)
+
+
+class HostPrecisionFallback(_Forwarding):
+    """Parameter-free leaf module that may lack a reduced-precision CPU kernel.
+
+    Host activations are float16/bfloat16 under autocast, and some CPU kernels
+    (``avg_pool3d``, for example) do not exist for those dtypes. When the
+    module raises NotImplementedError for such an input it is evaluated in
+    float32 and the result cast back, as a plain autocast pass on the GPU
+    would accumulate in float32 and store the reduced dtype. Pooling works per
+    channel, so it is evaluated a few channels at a time to bound the float32
+    scratch.
+    """
+
+    def __init__(self, module: nn.Module) -> None:
+        super().__init__()
+        self.inner = module
+        self._needs_float32 = False
+
+    def forward(self, x: torch.Tensor, *args, **kwargs):
+        low = (
+            isinstance(x, torch.Tensor)
+            and x.device.type == "cpu"
+            and x.dtype in (torch.float16, torch.bfloat16)
+        )
+        if not low:
+            return self.inner(x, *args, **kwargs)
+        if not self._needs_float32:
+            try:
+                return self.inner(x, *args, **kwargs)
+            except NotImplementedError:
+                self._needs_float32 = True
+        if isinstance(self.inner, _CHANNELWISE) and not args and not kwargs and x.dim() >= 3:
+            step = max(1, _NORM_CHUNK_ELEMENTS // max(1, x.shape[0] * _spatial_size(x.shape)))
+            pieces = [self.inner(x[:, c0 : c0 + step].float()).to(x.dtype) for c0 in range(0, x.shape[1], step)]
+            return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)
+        y = self.inner(x.float(), *args, **kwargs)
+        return y.to(x.dtype) if isinstance(y, torch.Tensor) and y.is_floating_point() else y
 
 
 # Backwards-compatible name used by earlier callers.
@@ -259,17 +395,23 @@ def stream_large_activations(
     *,
     threshold_voxels: int,
     slab: int = 16,
+    host_precision: str = "compute",
 ) -> nn.Module:
     """Wrap ``model``'s layers in place and return a model that accepts a host input.
 
     Activations with more than ``threshold_voxels`` spatial voxels stay on the
     host; ``slab`` is the number of output depth planes computed per
-    accelerator call. Raises ValueError for architectures that cannot be
-    streamed safely (see the module docstring).
+    accelerator call. ``host_precision`` is ``"compute"`` (keep host
+    activations in the dtype they were computed in) or ``"float32"`` (the
+    original reference behaviour, about twice the host memory under autocast).
+    Raises ValueError for architectures that cannot be streamed safely (see
+    the module docstring).
     """
 
     if threshold_voxels < 0 or slab < 1:
         raise ValueError("threshold_voxels must be >= 0 and slab >= 1")
+    if host_precision not in HOST_PRECISIONS:
+        raise ValueError(f"host_precision must be one of {HOST_PRECISIONS}, got {host_precision!r}")
     rejected = unsupported_modules(model)
     if rejected:
         raise ValueError(
@@ -280,11 +422,17 @@ def stream_large_activations(
     def visit(module: nn.Module) -> None:
         for name, child in module.named_children():
             if isinstance(child, nn.Conv3d):
-                setattr(module, name, StreamedConv3d(child, device, threshold_voxels, slab))
+                setattr(module, name, StreamedConv3d(child, device, threshold_voxels, slab, host_precision))
             elif isinstance(child, nn.ConvTranspose3d):
-                setattr(module, name, StreamedConvTranspose3d(child, device, threshold_voxels, slab))
+                setattr(module, name, StreamedConvTranspose3d(child, device, threshold_voxels, slab, host_precision))
             elif not any(True for _ in child.children()) and _owns_tensors(child):
                 setattr(module, name, HostAwareModule(child))
+            elif (
+                host_precision == "compute"
+                and not any(True for _ in child.children())
+                and not isinstance(child, _CONTAINERS)
+            ):
+                setattr(module, name, HostPrecisionFallback(child))
             else:
                 visit(child)
 

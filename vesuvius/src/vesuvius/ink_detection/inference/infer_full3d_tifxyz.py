@@ -156,8 +156,19 @@ def parse_args(argv: Sequence[str] | None = None):
         help=(
             "Keep activations larger than EDGE^3 voxels in host memory and run the "
             "layers that touch them on the GPU in depth slabs. Runs the full trained "
-            "patch with bounded GPU memory (e.g. 128 for 3 GB GPUs) at the cost of "
-            "host-device transfers. Disables torch.compile."
+            "patch with bounded GPU memory (e.g. 64 for 3 GB GPUs) at the cost of "
+            "host-device transfers and host RAM. Disables torch.compile."
+        ),
+    )
+    parser.add_argument(
+        "--stream-host-precision",
+        choices=("compute", "float32"),
+        default="compute",
+        help=(
+            "dtype of host-resident activations with --stream-activations-above: "
+            "'compute' keeps the dtype the GPU computed them in (float16/bfloat16 "
+            "under --amp-dtype, the same as a plain pass); 'float32' stores them "
+            "as float32 (about twice the host RAM)."
         ),
     )
     parser.add_argument("--plan-only", action="store_true")
@@ -944,7 +955,10 @@ def _load_native_model(payload, config, args) -> NativeModelBundle:
         if device.type == "cpu":
             raise ValueError("--stream-activations-above needs a GPU device")
         model = stream_large_activations(
-            model, device, threshold_voxels=int(args.stream_activations_above) ** 3
+            model,
+            device,
+            threshold_voxels=int(args.stream_activations_above) ** 3,
+            host_precision=args.stream_host_precision,
         )
     return NativeModelBundle(
         streamed=streamed,

@@ -151,10 +151,18 @@ EDGE` keeps activations larger than `EDGE`³ voxels in host memory and runs the
 convolutions that touch them in depth slabs. The model still sees the full
 trained patch and computes whole-patch normalisation statistics, so the output
 matches a plain run up to floating-point order. Smaller patches are not
-equivalent: they change the context and normalisation statistics. For the
-256³ `ink_3d_dino_guided` model, `--stream-activations-above 64` peaked at
-1.25 GB of GPU memory under float16. Expect host-device transfers to dominate
-runtime, and allow several GB of host RAM per patch.
+equivalent: they change the context and normalisation statistics.
+
+Host activations are kept in the dtype the GPU computed them in
+(`--stream-host-precision compute`, the default), so under `--amp-dtype fp16`
+they take half the host RAM of float32; normalisation still computes in
+float32. `--stream-host-precision float32` keeps the original float32 storage.
+For the 256³ `ink_3d_dino_guided` model in float16 on a 3 GB GTX 1060,
+`--stream-activations-above 64` used 0.9 GB of GPU memory, 8.4 GB of process
+RAM and 31-44 s per patch; float32 host storage needed over 12.7 GB of RAM.
+Leave at least that much RAM free: when it runs short, transfers slow down
+sharply. A threshold close to the GPU's capacity (128 on a 3 GB GPU) can stall
+on Windows, where the driver pages GPU memory to host RAM instead of failing.
 
 ## Checkpoints and metrics
 
