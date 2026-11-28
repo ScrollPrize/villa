@@ -251,3 +251,78 @@ def test_root_volume_view_and_level_selection_share_one_open(tmp_path):
     assert tuple(select_volume_level(opened, "0", source=str(root_path)).shape) == (3, 4, 5)
     assert tuple(select_volume_level(opened, "3", source=str(root_path)).shape) == (1, 1, 1)
     assert tuple(open_volume(root_path, 0).shape) == (3, 4, 5)
+
+
+class _StaysOnHost(nn.Module):
+    """One convolution in a module that ignores ``to()``, so every device branch runs on any CI host."""
+
+    def __init__(self, conv: nn.Module) -> None:
+        super().__init__()
+        self.conv = conv
+
+    def to(self, *args, **kwargs):
+        return self
+
+    def forward(self, x):
+        return self.conv(x)
+
+
+def _prepare_on(monkeypatch, conv, device_type, *, native_conv3d=None, compile_model=True):
+    if native_conv3d is None:
+        monkeypatch.delenv("VESUVIUS_MPS_NATIVE_CONV3D", raising=False)
+    else:
+        monkeypatch.setenv("VESUVIUS_MPS_NATIVE_CONV3D", native_conv3d)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    compiled = []
+
+    def record_compile(model, **kwargs):
+        compiled.append(model)
+        return model
+
+    monkeypatch.setattr(torch, "compile", record_compile)
+    model = _StaysOnHost(conv)
+    prepared, device = prepare_model_for_inference(
+        model,
+        gpu_ids=(),
+        compile_model=compile_model,
+        compile_mode="default",
+        device_type=device_type,
+    )
+    assert device.type == device_type
+    return model, prepared, compiled
+
+
+@pytest.mark.parametrize("compile_model", [True, False])
+def test_mps_inference_runs_3d_convs_through_2d_kernels_uncompiled(monkeypatch, compile_model):
+    from vesuvius.models.utilities.mps_conv3d import MPSConv3d
+
+    model, prepared, compiled = _prepare_on(
+        monkeypatch, nn.Conv3d(1, 2, 3, padding=1), "mps", compile_model=compile_model
+    )
+
+    assert type(model.conv) is MPSConv3d
+    assert prepared is model
+    assert compiled == []
+
+
+@pytest.mark.parametrize(
+    "device_type, conv_type, native_conv3d",
+    [
+        ("cpu", nn.Conv3d, None),
+        ("cuda", nn.Conv3d, None),
+        ("mps", nn.Conv3d, "1"),
+        ("mps", nn.Conv2d, None),
+    ],
+    ids=["cpu", "cuda", "mps-native-conv3d", "mps-without-conv3d"],
+)
+def test_inference_keeps_native_convs_and_compile_otherwise(
+    monkeypatch, device_type, conv_type, native_conv3d
+):
+    model, prepared, compiled = _prepare_on(
+        monkeypatch, conv_type(1, 2, 3, padding=1), device_type, native_conv3d=native_conv3d
+    )
+
+    assert type(model.conv) is conv_type
+    assert compiled == [model]
+    assert prepared.model is model
