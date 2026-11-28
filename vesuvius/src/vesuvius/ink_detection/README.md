@@ -146,6 +146,16 @@ The native tifxyz directory must contain `x.tif`, `y.tif`, `z.tif`, and
 `volume_source.txt`. Use `--plan-only` to inspect occupied-chunk and patch
 counts without creating output.
 
+On a GPU too small for the model's trained patch, `--stream-activations-above
+EDGE` keeps activations larger than `EDGE`³ voxels in host memory and runs the
+convolutions that touch them in depth slabs. The model still sees the full
+trained patch and computes whole-patch normalisation statistics, so the output
+matches a plain run up to floating-point order. Smaller patches are not
+equivalent: they change the context and normalisation statistics. For the
+256³ `ink_3d_dino_guided` model, `--stream-activations-above 64` peaked at
+1.25 GB of GPU memory under float16. Expect host-device transfers to dominate
+runtime, and allow several GB of host RAM per patch.
+
 ## Checkpoints and metrics
 
 Training embeds the resolved JSON config in each checkpoint. Inference
