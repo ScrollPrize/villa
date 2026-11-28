@@ -339,12 +339,27 @@ def lasagna_scale_for(source: LasagnaSource, volume_shape_zyx) -> tuple[int | No
     return int(scale), how
 
 
+def _windows_long_path(path: str | os.PathLike[str]) -> str:
+    r"""``path`` in Windows' extended-length form (``\\?\C:\...``) when it is
+    long enough to hit the 260-character limit that applies unless the machine
+    has long paths enabled; unchanged elsewhere and when short. Open, replace
+    and isfile all accept the result, so it can be handed on."""
+    text = os.fspath(path)
+    if os.name != "nt" or len(text) < 240 or text.startswith("\\\\?\\"):
+        return text
+    text = os.path.abspath(text)
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
 def write_lasagna_source(directory: str | os.PathLike[str], source: LasagnaSource) -> str:
     """Write ``source`` under ``directory`` as the document
     ``load_lasagna_source`` reads; returns its path. Named by its identity."""
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=True)
-    path = target / f"lasagna-{source.identity}.json"
+    # The identity is in the directory name and again in the file name, so under
+    # a deep cache directory this path passes Windows' 260-character limit.
+    path = Path(_windows_long_path(Path(directory) / f"lasagna-{source.identity}.json"))
+    path.parent.mkdir(parents=True, exist_ok=True)
     document = {"format": SOURCE_FORMAT, "version": SOURCE_VERSION, **source.manifest()}
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(document, indent=2) + "\n")
