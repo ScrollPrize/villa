@@ -1101,7 +1101,8 @@ backend of `extract_surface_tracks.py` instead of Kimimaro, its CPU backend;
 on a machine without an NVIDIA GPU of compute capability 8.0 or newer, add
 Kimimaro with `uv sync --extra cpu` (with pip: `pip install -e '.[cpu]'`), and
 pass `--extra cpu` on later syncs too, since a plain `uv sync` removes it again.
-Other platforms get Kimimaro by default.
+Other platforms get Kimimaro by default. On Linux aarch64 (tested on DGX
+Spark), `uv sync` installs both: the GPU backend packages and Kimimaro.
 
 On AMD GPUs (ROCm, Linux x86-64) the CUDA-only packages are not needed and
 `uv sync` would pull the CUDA 12 build of PyTorch, so create the environment
@@ -1576,7 +1577,7 @@ range is half-open (`[z-min, z-max)`).
 Two backends write the same keys in the same format:
 
 - `gpu`: Brook (`brook-cu12`) and cuCIM on NVIDIA GPUs, one worker process
-  per GPU. It needs Linux x86-64, GPUs of compute capability 8.0 or newer
+  per GPU. It needs Linux x86-64 or aarch64, GPUs of compute capability 8.0 or newer
   (Ampere or later) and an NVIDIA driver R545 or newer (R570 or newer where the
   driver JIT-compiles Brook's PTX). The CUDA 12 libraries come as pip wheels
   (`brook-cu12` bundles its runtime; CuPy and cuCIM use NVIDIA's CUDA wheels
