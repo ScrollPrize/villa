@@ -341,16 +341,21 @@ def lasagna_scale_for(source: LasagnaSource, volume_shape_zyx) -> tuple[int | No
 
 def _windows_long_path(path: str | os.PathLike[str]) -> str:
     r"""``path`` in Windows' extended-length form (``\\?\C:\...``) when it is
-    long enough to hit the 260-character limit that applies unless the machine
-    has long paths enabled; unchanged elsewhere and when short. Open, replace
-    and isfile all accept the result, so it can be handed on."""
+    long enough (once made absolute) to hit the 260-character limit that
+    applies unless the machine has long paths enabled; unchanged elsewhere and
+    when short. Open, replace and isfile all accept the result, so it can be
+    handed on."""
     text = os.fspath(path)
-    if os.name != "nt" or len(text) < 240 or text.startswith("\\\\?\\"):
+    if os.name != "nt" or text.startswith("\\\\?\\"):
         return text
-    text = os.path.abspath(text)
-    if text.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + text[2:]
-    return "\\\\?\\" + text
+    # A short relative path under a deep working directory is long once
+    # resolved, so measure the absolute path.
+    absolute = os.path.abspath(text)
+    if len(absolute) < 240:
+        return text
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
 
 
 def write_lasagna_source(directory: str | os.PathLike[str], source: LasagnaSource) -> str:
