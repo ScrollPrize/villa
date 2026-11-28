@@ -492,3 +492,148 @@ def test_swap_gap_lattice_resamples_registers_and_round_trips(tmp_path):
     reloaded = torch.optim.AdamW([{'params': [p for p in again.parameters() if p is not again_logits]},
                                   {'params': [again_logits]}], lr=1e-6)
     reloaded.load_state_dict(loaded['optimiser'])
+
+
+def test_normal_distance_fit_voxels_on_a_known_stretch():
+    import pyro.distributions as dist
+    from config import Config
+    from fiber_cc_loss import FiberCCLoss
+    from fiber_solve_inputs import FAMILY_H
+    from sample_spiral import get_radial_normal_stretch
+
+    params, make = _model()
+    with torch.no_grad():
+        params.logits.zero_()  # identity gaps: the full stretch is the outer map's
+    scale = 0.8
+    to_intermediate = dist.transforms.AffineTransform(
+        loc=torch.zeros(3), scale=torch.tensor([1.0, scale, scale]))
+    generator = torch.Generator().manual_seed(8)
+    count = 2000
+    sheet = torch.randint(3, 8, (count,), generator=generator)
+    theta = 0.05 + torch.rand(count, generator=generator) * (2 * math.pi - 0.1)
+    z = 10 + torch.rand(count, generator=generator) * (MAX_Z - 20)
+    off = (torch.rand(count, generator=generator) - 0.5) * 8.0  # intermediate voxels
+    r = pin_radii(make(), theta, z, sheet) + off
+    zyx = to_intermediate.inv(torch.stack([z, torch.sin(theta) * r, torch.cos(theta) * r], dim=-1))
+    c0 = 2
+    w_s = (sheet - c0).double() + theta.double() / (2 * math.pi)
+    config = Config().as_dict()
+    config.update({'fiber_largest_cc_min_percentile': 0.0, 'fiber_outlier_margin_turns': 100.0,
+                   'fiber_largest_cc_min_winding': c0 + 1})
+    loss = FiberCCLoss(_fake_solve(zyx.numpy(), w_s.numpy(), FAMILY_H), config,
+                       torch.device('cpu'), log=lambda *_: None)
+    full = dist.transforms.ComposeTransform([to_intermediate, make().inv])
+    s, ok = loss.evaluate_points(full, torch.tensor(DR), torch.arange(count))
+    stretch = get_radial_normal_stretch(full, zyx)
+    torch.testing.assert_close(stretch, torch.full_like(stretch, scale), rtol=0, atol=1e-3)
+    distance = cli.normal_distance_fit_voxels(s, c0, DR, stretch)
+    torch.testing.assert_close(distance, off.abs() / scale, rtol=0, atol=1e-3)
+    check = cli.check_voxel_conversion(loss, full, torch.tensor(DR), torch.arange(count),
+                                       count=500)
+    assert abs(check['2']['mean_abs_relative_error']) < 0.01
+    assert abs(check['5']['mean_abs_relative_error']) < 0.01
+    m = cli.voxel_metrics(distance, ok, torch.arange(count), torch.ones(count, dtype=torch.bool),
+                          (2.0, 5.0))
+    expected = float(((off.abs() / scale) <= 2.0).double().mean())
+    assert abs(m['points_within_2vx'] - expected) < 1e-9
+    assert m['fibers_all_within_2vx'] == pytest.approx(expected)
+    assert m['median_voxels'] == pytest.approx(float((off.abs() / scale).median()), abs=0.01)
+
+
+def test_holes_mode_pin_rounds_reduce_the_pin_residual():
+    params, make = _model()
+    noisy = _pins(make, list(range(2, 9)), 3000, noise=1.5, seed=5)
+    settings = _settings(params, fill_mode='holes', refine_iterations=4)
+    plain = pin_gap_table(make, params.logits, noisy, settings, 2, **NO_LOG)
+    params2, make2 = _model()
+    rounds = pin_gap_table(make2, params2.logits, noisy,
+                           _settings(params2, fill_mode='holes', refine_iterations=4, pin_iterations=3),
+                           2, **NO_LOG)
+    assert len(rounds['pin_rounds']) == 4
+    assert rounds['pin_rounds'][-1]['mean'] < plain['writes'][-1]['pin_residual']['mean']
+
+
+def _rough_pins(make, count=100, seed=6, z_range=(5.0, MAX_Z - 5.0)):
+    # Sparse pins (about one per bilinear cell) on a perturbation varying
+    # within a few strip pixels in theta: the pixel write cannot follow it
+    # between pixels, a fit through the transform can.
+    return _pins(make, [3, 4, 5, 6], count, z_range=z_range, seed=seed,
+                 extra=lambda sheet, theta, z: 2.0 * torch.sin(9 * theta + sheet) + 0.01 * z)
+
+
+def test_direct_write_meets_pins_where_the_pixel_write_misses():
+    params, make = _model()
+    pins = _rough_pins(make)
+    pixel = pin_gap_table(make, params.logits, pins,
+                          _settings(params, fill_mode='holes', refine_iterations=6), 2, **NO_LOG)
+    params2, make2 = _model()
+    direct = pin_gap_table(make2, params2.logits, pins,
+                           _settings(params2, fill_mode='holes', refine_iterations=6,
+                                     write_mode='direct', direct_steps=200), 2, **NO_LOG)
+    before = pixel['writes'][-1]['pin_residual']['mean']
+    after = direct['direct_write']['history'][-1]['mean']
+    assert direct['direct_write']['history'][0]['mean'] == pytest.approx(before, rel=1e-3)
+    assert before > 0.1 and after < 0.05 * before
+    # The stored logit-0 column is left as it was (the transform pins it).
+    torch.testing.assert_close(params2.logits.detach()[..., 0], _model()[0].logits.detach()[..., 0],
+                               rtol=0, atol=0)
+
+
+def test_direct_write_anchor_restrains_unpinned_pixels_that_get_gradient():
+    # Pins only on sheet 6: gaps 0..4 move R_6 too (they receive gradient) but
+    # hold no pin footprint, so only the anchor keeps them at the start table.
+    from gap_pinning import direct_write, pin_footprint, strip_gaps
+
+    def run(anchor):
+        params, make = _model()
+        pins = _pins(make, [6], 150, seed=7,
+                     extra=lambda sheet, theta, z: 3.0 * torch.sin(5 * theta))
+        start = strip_gaps(make()).detach().clone()
+        footprint = pin_footprint(make(), pins['theta'], pins['z'], pins['sheet'])
+        direct_write(make, params.logits, pins,
+                     _settings(params, write_mode='direct', direct_steps=150, direct_anchor=anchor),
+                     log=lambda *_: None)
+        first = params.winding_first_logit_idx.long()
+        inner = torch.zeros_like(footprint)
+        inner[:, 1:int(first[5])] = True
+        change = (strip_gaps(make()).detach() - start).abs()[inner & ~footprint]
+        return float(change.mean())
+
+    free, anchored = run(0.0), run(10.0)
+    assert free > 0.05
+    assert anchored < 0.2 * free
+
+
+def test_zero_write_passes_write_nothing():
+    for mode in ('pixel', 'direct'):
+        params, make = _model()
+        before = params.logits.detach().clone()
+        pins = _pins(make, [3, 4], 500)
+        settings = _settings(params, fill_mode='holes', refine_iterations=2, pin_iterations=2,
+                             write_mode=mode)
+        summary = pin_gap_table(make, params.logits, pins, settings, 0, **NO_LOG)
+        assert summary['writes'] == [] and summary['pin_rounds'] == []
+        assert summary['direct_write'] is None
+        assert torch.equal(params.logits.detach(), before)
+
+
+def test_direct_write_moves_only_the_logits_and_reports_limits():
+    from gap_pinning import direct_write
+    params, make_plain = _model()
+    dr = torch.tensor(DR, requires_grad=True)
+
+    def make():
+        return GapExpandingTransform(params, dr, 0.0, MAX_Z, gap_expander_lr_scale=0.3,
+                                     min_gap=1.0, softplus_bias=4.0)
+    pins = _pins(make_plain, [3, 4, 5], 120, seed=2)
+    # Two pins in one bilinear cell asking for radii 6 voxels apart: a conflict.
+    pins = {k: torch.cat([v, v[:1]]) for k, v in pins.items()}
+    pins['r'][-1] = pins['r'][0] + 6.0
+    out = direct_write(make, params.logits, pins,
+                       _settings(params, write_mode='direct', direct_steps=80), log=lambda *_: None)
+    assert dr.grad is None and params.logits.grad is None
+    limits = out['limits']
+    assert limits['in_conflicting_cell'] >= 2
+    assert limits['pins_off_by_half_voxel'] >= limits['in_conflicting_cell']
+    assert limits['at_min_gap'] == 0
+    assert limits['non_conflicting_pins_misfit']['mean'] < 0.1

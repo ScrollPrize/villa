@@ -121,7 +121,56 @@ def build_parser():
                              'about 0.5 points); the z rows do not nest (num_z is set by the '
                              'spacing); the gap logits\' optimizer moments are dropped')
     parser.add_argument('--core-sheets', type=int, nargs=2, default=(6, 70), metavar=('LO', 'HI'))
+    parser.add_argument('--v-offset', type=float, default=None,
+                        help='vertical-fiber radial offset (fit voxels) for this run: replaces '
+                             'fiber_vertical_radial_offset_voxels in the fiber loss, so the V '
+                             'pins and every metric (reference, before, after, the satisfaction '
+                             'passes) use it; the saved checkpoint keeps the trained value in its '
+                             'configuration and records this one in its annotation')
+    parser.add_argument('--voxel-tolerances', type=float, nargs='+', default=(1.0, 2.0, 3.0, 5.0),
+                        help='tolerances in FIT voxels (the fit volume, fit_volume_level; the '
+                             'loss\'s point frame) for the voxel fiber metrics: a point is '
+                             'within T voxels when accepted and |s - c0| dr / stretch <= T, its '
+                             'distance from its target sheet along the sheet normal in that frame '
+                             '(stretch: the loss\'s get_radial_normal_stretch)')
+    parser.add_argument('--attribution', action='store_true',
+                        help='report why fibers are not fully satisfied after pinning '
+                             '(pin_feasibility.attribute_failures), the fully-satisfied rate by '
+                             'fiber length, and the shapes of fibers with a far stretch')
+    parser.add_argument('--fill-mode', choices=('smooth', 'holes'), default='smooth',
+                        help="'smooth': the along-sheet blur averages every node with its "
+                             "neighbours; 'holes': nodes holding pins keep their own value and "
+                             'are held in the cross-sheet solve, the blur only fills nodes '
+                             'without pins')
+    parser.add_argument('--write-mode', choices=('pixel', 'direct'), default='pixel',
+                        help="'pixel': write the grid target gap by gap; 'direct': then fit the "
+                             "stored logits to the pins through the transform's own radii "
+                             '(gap_pinning.direct_write)')
+    parser.add_argument('--direct-steps', type=int, default=200)
+    parser.add_argument('--direct-lr', type=float, default=2e-4)
+    parser.add_argument('--direct-anchor', type=float, default=1.0,
+                        help='weight of keeping strip gaps outside every pin footprint at the '
+                             'starting (hole-filled) table, relative to the mean squared pin misfit')
+    parser.add_argument('--pin-iterations', type=int, default=0,
+                        help="with --fill-mode holes: rounds of correcting the target by the "
+                             "pins' misfit under the written transform, then writing again")
+    parser.add_argument('--refine-iterations', type=int, default=0,
+                        help="with --fill-mode holes: least-squares corrections of the pinned "
+                             'nodes against the pins (bilinear splat and sampling)')
+    parser.add_argument('--reject-mode', choices=('fit', 'local'), default='fit',
+                        help="'fit': reject pins more than --reject-turns from the current fit; "
+                             "'local': reject pins whose residual differs by more than "
+                             '--reject-turns (times dr) from their local consensus '
+                             '(pin_feasibility.local_consensus: the median over other fibers on '
+                             'the same sheet within a 48-voxel block when two or more, else '
+                             'the inner/outer-sheet interpolation in the same ray column, else 0)')
     return parser
+
+
+def check_args(parser, args):
+    """Refuse options that would be silently ignored."""
+    if args.fill_mode != 'holes' and (args.refine_iterations or args.pin_iterations):
+        parser.error('--refine-iterations and --pin-iterations need --fill-mode holes')
 
 
 def parse_suppression(text):
@@ -135,7 +184,13 @@ def settings_from_args(args, max_num_by_winding, pin_spacing_voxels):
         fill_passes=args.fill_passes, max_fill_turns=args.max_fill_turns,
         pin_spacing_voxels=float(pin_spacing_voxels),
         confidence_scale=args.confidence_scale, anchor_stiffness=args.anchor_stiffness,
-        min_gap_eps=args.min_gap_eps)
+        min_gap_eps=args.min_gap_eps, fill_mode=getattr(args, 'fill_mode', 'smooth'),
+        refine_iterations=getattr(args, 'refine_iterations', 0),
+        pin_iterations=getattr(args, 'pin_iterations', 0),
+        write_mode=getattr(args, 'write_mode', 'pixel'),
+        direct_steps=getattr(args, 'direct_steps', 200),
+        direct_lr=getattr(args, 'direct_lr', 2e-4),
+        direct_anchor=getattr(args, 'direct_anchor', 1.0))
 
 
 def peak_rss_gib():
@@ -278,7 +333,7 @@ def refuse(parser, args, checkpoint):
                      'remaps finished fits only')
 
 
-def fiber_metrics(distance, ok, fiber, mask):
+def fiber_metrics(distance, ok, fiber, mask, thresholds=THRESHOLDS):
     """Over the points in ``mask``: the fraction within T turns (accepted
     and |s - c0| <= T), the fraction of fibers with every masked point within
     T, and the masked points of those fibers as a fraction of all masked
@@ -291,13 +346,192 @@ def fiber_metrics(distance, ok, fiber, mask):
     total = torch.bincount(f, minlength=int(fiber.max()) + 1)
     present = total > 0
     out['fibers'] = int(present.sum())
-    for t in THRESHOLDS:
+    for t in thresholds:
         good = as_float64((ok & (distance <= t))[mask]).to(f.device)
         good_count = torch.bincount(f, weights=good, minlength=total.numel())
         all_good = present & (good_count.round().long() == total)
         out[f'points_within_{t}'] = float(good.mean())
         out[f'fibers_all_within_{t}'] = float(all_good.sum() / present.sum())
         out[f'point_weighted_all_within_{t}'] = float(total[all_good].sum() / total.sum())
+    return out
+
+
+def normal_distance_fit_voxels(s, c0, dr, stretch):
+    """Distance (fit voxels: the loss's point frame, one fit voxel being
+    2^fit_volume_level voxels of the volume) of a point from its target sheet
+    along the sheet normal in that frame, to first order: the loss's s is in canonical
+    turns (dr spiral voxels each) and ``stretch`` (sample_spiral.
+    get_radial_normal_stretch, the loss's own) is spiral radius per fit
+    voxel along that normal, so |s - c0| dr / stretch."""
+    return (s - c0).abs() * dr / stretch.clamp(min=1e-6)
+
+
+def voxel_metrics(distance, ok, fiber, mask, tolerances):
+    """Over the points in ``mask``: per tolerance T (fit voxels) the
+    fraction of points within T (accepted and distance <= T), of fibers with
+    every masked point within T, and point-weighted; and the median and p90
+    of the distance over accepted points."""
+    out = {}
+    for t in tolerances:
+        row = fiber_metrics(distance, ok, fiber, mask, thresholds=(t,))
+        out.update({k.replace(f'_{t}', f'_{t:g}vx'): v for k, v in row.items()})
+    d = as_float64(distance[mask & ok])
+    if d.numel():
+        q = torch.quantile(d[:: max(1, d.numel() // 1_000_000)],
+                           torch.tensor([0.5, 0.9], dtype=d.dtype, device=d.device))
+        out.update({'median_voxels': float(q[0]), 'p90_voxels': float(q[1])})
+    return out
+
+
+def check_voxel_conversion(loss, transform, dr, index, distances=(2.0, 5.0), count=20_000,
+                           seed=3):
+    """Displace a seeded sample of points along the sheet normal (in the
+    loss's fit-voxel frame) by +-d fit voxels and compare the change in the loss's s (times dr / stretch) with
+    d: the first-order conversion's relative error (mean, p95) per d."""
+    from sample_spiral import get_radial_covector_in_scroll_space
+    generator = torch.Generator().manual_seed(seed)
+    pick = index[torch.randperm(index.numel(), generator=generator)[:count].to(index.device)]
+    original = loss.zyx
+    with torch.no_grad():
+        normal = torch.cat([torch.nn.functional.normalize(get_radial_covector_in_scroll_space(
+            transform, original[pick[b:b + CHUNK]], epsilon=2.0), dim=-1)
+            for b in range(0, pick.numel(), CHUNK)])
+        stretch = get_radial_normal_stretch(transform, original[pick])
+        s0, ok0 = loss.evaluate_points(transform, dr, pick)
+        out = {}
+        try:
+            for d in distances:
+                errors = []
+                for sign in (1.0, -1.0):
+                    loss.zyx = original.clone()
+                    loss.zyx[pick] = original[pick] + sign * d * normal
+                    s1, ok1 = loss.evaluate_points(transform, dr, pick)
+                    moved = (s1 - s0) * dr / stretch * sign
+                    good = ok0 & ok1 & ((s1 - s0).abs() < 0.5)
+                    errors.append(((moved - d) / d)[good])
+                e = as_float64(torch.cat(errors))
+                out[f'{d:g}'] = {'points': int(e.numel()), 'mean_relative_error': float(e.mean()),
+                                 'mean_abs_relative_error': float(e.abs().mean()),
+                                 'p95_abs_relative_error': float(torch.quantile(e.abs(), 0.95))}
+        finally:
+            loss.zyx = original
+    return out
+
+
+def rejection_counts(candidate, phase_ok, within, in_range):
+    """Candidates rejected for phase (rho), for distance (the reject mode's
+    test, within = False) and for the sheet range, in that order."""
+    return {'rejected_rho': int((candidate & ~phase_ok).sum()),
+            'rejected_distance': int((candidate & phase_ok & ~within).sum()),
+            'rejected_sheet_range': int((candidate & phase_ok & within & ~in_range).sum())}
+
+
+def failure_causes(ok_after, candidate, phase_ok, within, in_range, used, r_pin, pin_old,
+                   stages, tolerance, node, vertical, fiber):
+    """The ordered (name, mask) causes attribute_failures assigns, for one
+    tolerance. Per-point inputs (all points): ok_after, candidate, phase_ok,
+    within, in_range, used; per used pin (in the order of torch.nonzero(used)):
+    r_pin, the fitted table's radius pin_old, the radius at each build stage (dict of 'pin_splat', 'pin_fill',
+    'pin_solve', 'pin_clamped', 'pin_intended'; pin_intended is the final
+    target, which differs from pin_clamped only after pin rounds), the
+    tolerance (intermediate voxels), the nearest-node id, family and fiber.
+    A used pin's first stage that misses it by more than the tolerance names
+    the cause: the splat (split by which pins of the node disagree), the
+    along-sheet fill, the cross-sheet solve, the clamp, the pin rounds; if
+    every stage meets it, the write-back."""
+    from pin_feasibility import node_disagreement
+    work = r_pin.device
+    used = used.to(work)
+    used_idx = torch.nonzero(used).squeeze(-1)
+    r_pin = as_float64(r_pin)
+    miss = {k: (as_float64(v).to(work) - r_pin).abs() > tolerance for k, v in stages.items()}
+    other_family, same_family, own_fiber = node_disagreement(
+        node, vertical, fiber, r_pin - as_float64(pin_old).to(work), tolerance)
+    splat_miss = miss['pin_splat']
+
+    def full(mask):
+        m = torch.zeros_like(used)
+        m[used_idx] = mask.to(work)
+        return m
+
+    return [
+        ('a_not_accepted', ~ok_after.to(work)),
+        ('b_rejected_for_distance', (candidate & phase_ok & in_range & ~within).to(work)),
+        ('c1_node_other_family', full(splat_miss & other_family)),
+        ('c2_node_same_family_other_fibers', full(splat_miss & same_family)),
+        ('c3_node_own_fiber', full(splat_miss & own_fiber)),
+        ('c4_node_bilinear_neighbours', full(splat_miss)),
+        ('c5_fill_smoothing', full(miss['pin_fill'])),
+        ('c6_cross_sheet_solve', full(miss['pin_solve'])),
+        ('d_clamp', full(miss['pin_clamped'])),
+        ('d2_pin_rounds', full(miss['pin_intended'])),
+        ('e_write_back', used),
+        ('f_never_a_pin', ~used),
+    ]
+
+
+def failure_report(loss, model, points, plan, used, candidate, phase_ok, within, in_range,
+                   s_after, ok_after, stretch_after, vox, reference_s, reference_ok, dr, c0,
+                   core):
+    """Why fibers stay unsatisfied after pinning, at 0.5 and 0.25 turn and
+    2 fit voxels: each failing point's first applicable cause
+    (failure_causes, attribute_failures). Tolerances are compared in
+    intermediate voxels: T turns as T gap_k, T fit voxels as T stretch gap_k
+    / dr, with the final table's gap R_{k+1} - R_k at the point. Also the
+    fully-satisfied rate by fiber length and the far-stretch shapes (on the
+    reference fit). Runs on the work device."""
+    from pin_feasibility import attribute_failures, far_stretch_classes, satisfied_by_length
+    device = points['r'].device
+    work = work_device(device)
+    gap_expander, _ = model.get_slice_to_intermediate_transform()
+    G = len(model.gap_expander_params.num_by_winding)
+    sheet = points['sheet'].clamp(0, G - 2)
+    gap = as_float64(pin_radii(gap_expander, points['theta'], points['z'], sheet + 1)
+                     - pin_radii(gap_expander, points['theta'], points['z'], sheet))
+    used_w = used.to(work)
+    used_idx = torch.nonzero(used_w).squeeze(-1)
+    geom = plan.geom
+    u = as_float64(points['sheet'])[used_idx] + as_float64(points['theta'])[used_idx] / (2 * math.pi)
+    row, column = geom.nearest_node(u, as_float64(points['z'])[used_idx])
+    node = (row * geom.num_u + column).to(work)
+    r_pin = as_float64(points['r_pin'])[used_idx]
+    stages = {name: getattr(plan, name)
+              for name in ('pin_splat', 'pin_fill', 'pin_solve', 'pin_clamped', 'pin_intended')}
+    dist_after = as_float64((s_after - c0).abs())
+    tolerances = {'0.5 turn': (dist_after <= 0.5, 0.5 * gap),
+                  '2 fit voxels': (as_float64(vox['after'][0]) <= 2.0,
+                                   2.0 * as_float64(stretch_after) * gap / dr),
+                  '0.25 turn': (dist_after <= 0.25, 0.25 * gap)}
+    fiber = points['fiber'].to(work)
+    vertical = points['vertical'].to(work)
+    core_w = core.to(work)
+    flags = [x.to(work) for x in (ok_after, candidate, phase_ok, within, in_range)]
+    out = {}
+    for name, (within_t, tol) in tolerances.items():
+        good = flags[0] & within_t
+        causes = failure_causes(*flags, used_w, r_pin, plan.pin_old, stages, tol[used_idx],
+                                node, vertical[used_idx], fiber[used_idx])
+        out[name] = {scope: attribute_failures(fiber[m], good[m], [(k, v[m]) for k, v in causes])
+                     for scope, m in (('all', torch.ones_like(used_w)), ('core', core_w))}
+        reference_ok_w = reference_ok.to(work)
+        ref_good = reference_ok_w & (
+            (as_float64((reference_s - c0).abs()) <= float(name.split()[0])) if 'turn' in name
+            else (as_float64(vox['reference'][0]) <= 2.0))
+        out[name]['by_fiber_length'] = {'reference': satisfied_by_length(fiber, ref_good),
+                                        'pinned': satisfied_by_length(fiber, good)}
+    index = points['index']
+    n_label = torch.round(loss.w_s[index].cpu().double()
+                          - points['theta'].cpu().double() / (2 * math.pi))
+    signed = (reference_s - c0).cpu()
+    fiber_cpu, vertical_cpu, core_cpu = fiber.cpu(), vertical.cpu(), core.cpu()
+    far = {}
+    for fam, fm in (('H', ~vertical_cpu), ('V', vertical_cpu)):
+        for scope, sm in (('all', torch.ones_like(fm)), ('core', core_cpu)):
+            m = fm & sm
+            far[f'{fam} {scope}'] = far_stretch_classes(
+                fiber_cpu[m], signed[m], reference_ok.cpu()[m], n_label[m],
+                loss.w_s[index].cpu()[m], loss.zyx[index].cpu()[m])
+    out['far_stretch'] = far
     return out
 
 
@@ -335,10 +569,10 @@ def collect_points(ctx):
     vertical = loss.vertical[index]
     offset = vertical_radial_offset(ctx.config)
     r_pin = points['r'].clone()
-    stretch = torch.zeros_like(points['r'])
+    # The loss's normal stretch at every point (V offsets and voxel distances).
+    stretch = get_radial_normal_stretch(transform, loss.zyx[index], device=device)
     if offset and bool(vertical.any()):
         v = torch.nonzero(vertical).squeeze(-1)
-        stretch[v] = get_radial_normal_stretch(transform, loss.zyx[index[v]], device=device)
         # The gap of the winding holding the point (its bracket in the
         # gap expander's inverse), which the loss's stretch carries.
         winding = points['winding'][v]
@@ -487,13 +721,12 @@ def v_change_by_h_distance(geom, points, used_h, c0, dr, core, before_s, after_s
     return out
 
 
-def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    suppression = parse_suppression(args.suppress_v_near_h)
+def load_context(parser, args, check_out_dir=True):
+    """The FitContext of a finished fit, loaded the way a resumed fit is
+    (refusing a used --out-dir and an unfinished checkpoint first)."""
     checkpoint, _ = tolerate_checkpoint_config(load_checkpoint_cpu(args.checkpoint))
-    refuse(parser, args, checkpoint)
-
+    if check_out_dir:
+        refuse(parser, args, checkpoint)
     from dataclasses import replace
     from fit_session import load_input_manifest
     from fit_spiral import FitContext
@@ -515,6 +748,33 @@ def main(argv=None):
     ctx.build_device_state()
     if ctx.num_training_steps != ctx.start_iteration:
         raise SystemExit('the resumed fit has training steps left; stage 1 takes none')
+    ctx.load_started = started
+    return ctx
+
+
+V_OFFSET_KEYS = ('fiber_vertical_radial_offset_enabled', 'fiber_vertical_radial_offset_voxels')
+
+
+def apply_v_offset(ctx, voxels):
+    """Use a vertical-fiber radial offset of ``voxels`` in the fiber loss
+    (its config values and FiberCCLoss.refill_vertical_offsets). Returns the
+    previous config values."""
+    previous = {key: ctx.config[key] for key in V_OFFSET_KEYS}
+    ctx.config.update({'fiber_vertical_radial_offset_enabled': True,
+                       'fiber_vertical_radial_offset_voxels': float(voxels)})
+    ctx.fiber_cc_loss.refill_vertical_offsets(ctx.config)
+    return previous
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    suppression = parse_suppression(args.suppress_v_near_h)
+    check_args(parser, args)
+    ctx = load_context(parser, args)
+    started = ctx.load_started
+    trained_v_offset = (apply_v_offset(ctx, args.v_offset) if args.v_offset is not None
+                        else None)
     loss = ctx.fiber_cc_loss
     model = ctx.spiral_and_transform
     solve = ctx.fiber_solve
@@ -548,6 +808,27 @@ def main(argv=None):
           f'{report["signed_by_band_core"]}')
     reference_s, reference_ok = points['s'], points['ok']
 
+    # Distortion of the current table: each call builds a fresh transform,
+    # since the gap logits change in place (an older transform object would
+    # read them as they are when it is first evaluated).
+    sample = torch.Generator(device='cpu').manual_seed(7)
+    pick = points['index'][torch.randperm(points['index'].numel(), generator=sample)[:100_000]
+                           .to(device)]
+    zyx_sample = loss.zyx[pick]
+    report['round_trip'] = {}
+    report['sym_dirichlet'] = {'points': args.dirichlet_points}
+
+    def distortion(label):
+        current = model.get_slice_to_spiral_transform()
+        report['round_trip'][label] = round_trip(current, zyx_sample)
+        report['sym_dirichlet'][label] = dirichlet(ctx, current, dr, args.dirichlet_points)
+
+    distortion('reference')
+    reference_stretch = points['stretch']
+    report['voxel_conversion_check'] = check_voxel_conversion(
+        loss, model.get_slice_to_spiral_transform(), dr, points['index'])
+    print(f'first-order voxel conversion check: {report["voxel_conversion_check"]}')
+
     # Optional finer lattice, resampled before pinning.
     if args.gap_resolution and args.gap_resolution != ctx.config['model_gap_expander_logit_resolution']:
         report['resample'] = swap_gap_lattice(ctx, args.gap_resolution)
@@ -561,10 +842,14 @@ def main(argv=None):
         core = (points['sheet'] >= lo) & (points['sheet'] <= hi)
         vertical, fiber = points['vertical'], points['fiber']
 
+    if 'resample' in report:
+        distortion('before')
+    else:
+        report['round_trip']['before'] = report['round_trip']['reference']
+        report['sym_dirichlet']['before'] = report['sym_dirichlet']['reference']
     if device.type == 'cuda':
         torch.cuda.reset_peak_memory_stats()
     build_started = time.perf_counter()
-    transform = model.get_slice_to_spiral_transform()
     gap_expander, _ = model.get_slice_to_intermediate_transform()
     G = len(model.gap_expander_params.num_by_winding)
     s_before, ok_before = points['s'], points['ok']
@@ -589,8 +874,34 @@ def main(argv=None):
 
     phase_ok = accepted(points['rho'])
     in_range = (points['sheet'] >= 1) & (points['sheet'] <= G - 1)
-    within = dist_before <= args.reject_turns
     candidate = pinned_family & ~holdout
+    if args.reject_mode == 'local':
+        from pin_feasibility import local_consensus
+        pool = torch.nonzero(candidate & phase_ok & in_range).squeeze(-1)
+        delta = points['r_pin'][pool] - pin_radii(gap_expander, points['theta'][pool],
+                                                  points['z'][pool], points['sheet'][pool])
+        geometry = (G, int(model.gap_expander_params.num_by_winding.max()),
+                    int(model.gap_expander_params.logits.shape[-2]),
+                    float(gap_expander.min_z), float(gap_expander.max_z))
+        consensus, source = local_consensus(points['sheet'][pool], points['theta'][pool],
+                                            points['z'][pool], delta, fiber[pool], drf, geometry)
+        agree = ((as_float64(delta) - consensus.to(as_float64(delta).device)).abs()
+                 <= args.reject_turns * drf).to(device)
+        # Only the pool (accepted, in range) is judged; the rest keeps
+        # within = True so the counts below attribute it to rho or range.
+        within = torch.ones_like(candidate)
+        within[pool] = agree
+        source = source.to(device)
+        report['local_consensus'] = {
+            'pool': int(pool.numel()),
+            'source_block': int((source == 2).sum()), 'source_column': int((source == 1).sum()),
+            'source_zero': int((source == 0).sum()),
+            'rejected_beyond_half_turn_of_fit': int((~agree & (dist_before[pool] > 0.5)).sum()),
+            'rejected_within_half_turn_of_fit': int((~agree & (dist_before[pool] <= 0.5)).sum()),
+            'kept_beyond_half_turn_of_fit': int((agree & (dist_before[pool] > 0.5)).sum())}
+        print(f'local consensus: {report["local_consensus"]}')
+    else:
+        within = dist_before <= args.reject_turns
     pinnable = phase_ok & within & in_range
     used = candidate & pinnable
     settings = settings_from_args(args, model.gap_expander_params.num_by_winding.max(),
@@ -608,9 +919,7 @@ def main(argv=None):
     counts = {
         'largest_points': int(points['r'].numel()), 'families': args.pin_families,
         'holdout': holdout_counts,
-        'rejected_rho': int((candidate & ~phase_ok).sum()),
-        'rejected_distance': int((candidate & phase_ok & ~within).sum()),
-        'rejected_sheet_range': int((candidate & phase_ok & within & ~in_range).sum()),
+        **rejection_counts(candidate, phase_ok, within, in_range),
         'suppressed_v_near_h': int(suppressed.sum()),
         'used_h': int((used & ~vertical).sum()), 'used_v': int((used & vertical).sum()),
         'G': G, 'sheet_min': int(points['sheet'].min()), 'sheet_max': int(points['sheet'].max()),
@@ -642,12 +951,16 @@ def main(argv=None):
     held = pin_set(holdout & pinnable)
     report['settings'] = dataclasses.asdict(settings)
     gap_before = gap_stats(gap_expander, drf)
+    from gap_pinning import roughness
+    report['roughness_core'] = {'before': roughness(gap_expander, geom, (lo, hi))}
 
     def make_gap_expander():
         return model.get_slice_to_intermediate_transform()[0]
 
+    diagnostics = {}
     report['table'] = pin_gap_table(make_gap_expander, model.gap_expander_params.logits, pins,
-                                    settings, args.iterations, holdout=held)
+                                    settings, args.iterations, holdout=held,
+                                    diagnostics=diagnostics)
     build_seconds = time.perf_counter() - build_started
     report['build'] = {
         'seconds': build_seconds,
@@ -664,7 +977,11 @@ def main(argv=None):
     transform_after = ctx.slice_to_spiral_transform
     s_after, ok_after = loss.evaluate_points(transform_after, dr, points['index'])
     dist_after = (s_after - c0).abs()
+    report['signed_by_band_core_after'] = signed_by_band(
+        {**points, 's': s_after, 'ok': ok_after}, c0, drf, core)
     gap_after = gap_stats(make_gap_expander(), drf)
+    report['roughness_core']['after'] = roughness(make_gap_expander(), geom, (lo, hi))
+    print(f'roughness (core sheets, RMS second difference, voxels): {report["roughness_core"]}')
     report['gaps'] = {'before': gap_before, 'after': gap_after}
     print(f'gaps before: {gap_before}\ngaps after:  {gap_after}')
 
@@ -705,6 +1022,29 @@ def main(argv=None):
                     report['fiber_metrics'][f'{name} {fam} holdout'] = {
                         'before': fiber_metrics(dist_before, ok_before, fiber, hm),
                         'after': fiber_metrics(dist_after, ok_after, fiber, hm)}
+    # The same in fit voxels along the sheet normal.
+    stretch_after = get_radial_normal_stretch(transform_after, loss.zyx[points['index']],
+                                              device=device)
+    vox = {'reference': (normal_distance_fit_voxels(reference_s, c0, drf, reference_stretch), reference_ok),
+           'before': (normal_distance_fit_voxels(s_before, c0, drf, points['stretch']), ok_before),
+           'after': (normal_distance_fit_voxels(s_after, c0, drf, stretch_after), ok_after)}
+    tolerances = tuple(args.voxel_tolerances)
+    report['fiber_metrics_voxels'] = {}
+    for name, m in (('all sheets', every), ('core', core)):
+        for fam, fam_mask in (('All', every), ('H', ~vertical), ('V', vertical)):
+            report['fiber_metrics_voxels'][f'{name} {fam}'] = {
+                label: voxel_metrics(d, ok, fiber, m & fam_mask, tolerances)
+                for label, (d, ok) in vox.items()}
+            if fam != 'All' and bool((m & holdout & fam_mask).any()):
+                report['fiber_metrics_voxels'][f'{name} {fam} holdout'] = {
+                    label: voxel_metrics(d, ok, fiber, m & holdout & fam_mask, tolerances)
+                    for label, (d, ok) in vox.items() if label != 'reference'}
+    if args.attribution:
+        report['attribution'] = failure_report(
+            loss, model, points, diagnostics['plan'], used, pinned_family & ~holdout,
+            phase_ok, within, in_range, s_after, ok_after, stretch_after, vox, reference_s,
+            reference_ok, drf, c0, core)
+        print('attribution:', json.dumps(report['attribution'])[:4000])
     for name, rows in report['fiber_metrics'].items():
         for label in [k for k in ('reference', 'before', 'after') if k in rows]:
             row = rows[label]
@@ -717,20 +1057,17 @@ def main(argv=None):
         print(f'V change by distance (cells) to the nearest H pin, core: '
               f'{report["v_change_by_h_distance_core"]}')
 
-    sample = torch.Generator(device='cpu').manual_seed(7)
-    index = points['index']
-    pick = index[torch.randperm(index.numel(), generator=sample)[:100_000].to(device)]
-    zyx_sample = loss.zyx[pick]
-    report['round_trip'] = {'before': round_trip(transform, zyx_sample),
-                            'after': round_trip(transform_after, zyx_sample)}
-    report['sym_dirichlet'] = {'points': args.dirichlet_points,
-                               'before': dirichlet(ctx, transform, dr, args.dirichlet_points),
-                               'after': dirichlet(ctx, transform_after, dr, args.dirichlet_points)}
+    distortion('after')
     print(f'round trip |T^-1 T x - x|: {report["round_trip"]}')
     print(f'symmetric Dirichlet (fixed sample, unweighted): {report["sym_dirichlet"]}')
 
     # Outputs: checkpoint (same format, annotated), satisfaction pass, mesh export.
+    if trained_v_offset is not None:
+        # The checkpoint keeps the trained offset in its configuration (the
+        # fiber loss keeps using the override for the passes below).
+        ctx.config.update(trained_v_offset)
     ctx.checkpoint_annotations = {'gap_pinning': {
+        'v_offset': points['offset'], 'reject_mode': args.reject_mode,
         'source_checkpoint': os.path.abspath(args.checkpoint),
         'settings': report['settings'], 'reject_turns': report['args']['reject_turns'],
         'pin_families': args.pin_families, 'suppress_v_near_h': args.suppress_v_near_h,

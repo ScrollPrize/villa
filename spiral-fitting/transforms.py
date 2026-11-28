@@ -186,6 +186,17 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
         winding_radii = winding_zero_radii[..., None] + torch.cat([torch.zeros_like(inter_winding_distances[..., :1]), torch.cumsum(inter_winding_distances, dim=-1)[..., :-1]], dim=-1)
         return winding_radii
 
+    def strip_coordinates(self, theta, winding=None):
+        """Where on the unrolled logit strip (0 .. total logits) gap
+        ``winding`` is read at angle ``theta``: every gap along a new last dim
+        when ``winding`` is None, else the given gap per element."""
+        first = self.params.winding_first_logit_idx
+        theta_normalised = theta / (2 * torch.pi)
+        if winding is None:
+            return torch.lerp(first[:-1], first[1:], theta_normalised[..., None])
+        winding = winding.long()
+        return torch.lerp(first[winding], first[winding + 1], theta_normalised)
+
     def get_logits_by_winding(self, theta, z):
         """Pinned, interpolated native gap logits at ``(theta, z)``.
 
@@ -196,10 +207,7 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
         """
         num_windings = len(self.params.num_by_winding)
         winding_first_logit_idx = self.params.winding_first_logit_idx
-        theta_normalised = theta / (2 * torch.pi)
-        winding_coords = torch.lerp(
-            winding_first_logit_idx[:-1], winding_first_logit_idx[1:],
-            theta_normalised[..., None])
+        winding_coords = self.strip_coordinates(theta)
         winding_coords_normalised = (
             winding_coords / winding_first_logit_idx[-1] * 2 - 1)
         z_normalised = (z - self.min_z) / (self.max_z - self.min_z) * 2 - 1
