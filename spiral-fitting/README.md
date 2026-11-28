@@ -147,6 +147,30 @@ in float64, since float32 angles move the outer nodes by up to half a voxel.
 Where `float_hi()` is float32 they are built on the CPU and only the node
 positions are copied to the device.
 
+### What to expect on a CPU-only machine
+
+Measured on a 4 vCPU / 15 GB Linux machine with no GPU, on PHerc0358, band
+z 7222-7522 (300 slices), with the level-2 Lasagna inputs, at villa `ee9198c85`:
+
+| stage | time | notes |
+|---|---|---|
+| `uv` environment with CPU torch | about 18 min | first build, cold cache |
+| band-only fetch of the `nx`, `ny`, `grad_mag` level-2 chunks | about 19 min | 9,430 chunk keys per array, about 70% absent (a 404 is an empty chunk) |
+| `pack_resident_pools.py --what normals,grad_mag` | seconds | packs only the chunks present |
+| `FIT_SPIRAL_DEVICE=cpu` fit | 0.55-0.65 s per step (1.1 s with another job on the CPU); 5,000 steps in 55 min | peak RSS about 1.7 GB |
+| source-surface export | about 10 s | |
+
+- Run a probe fit of a few hundred steps first: if the loss is not falling by
+  then, a longer run does not help.
+- Choose the winding count from the scroll's outer edge at your height. With the
+  default 130 windings, windings 79-130 of this band lay outside the scroll.
+- `flatten_spiral_checkpoint --device cpu` still runs its Lasagna stage on CUDA
+  (#2697); until that lands, render from the exported source surface.
+
+The commands, logs and per-stage numbers of this run, through rendering and
+reader-v3 ink detection, are in
+[vesuvius-fl-cpu-report](https://github.com/Rano200/vesuvius-fl-cpu-report).
+
 ## Opt-in flow-field switches
 
 Both are off by default and do not change the math.
