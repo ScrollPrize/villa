@@ -6,6 +6,7 @@
 #include <optional>
 #include <filesystem>
 
+#include <opencv2/core/mat.hpp>
 #include <opencv2/core/types.hpp>
 #include <nlohmann/json.hpp>
 
@@ -80,5 +81,16 @@ namespace vc::core::util {
         struct pimpl;
         std::unique_ptr<pimpl> pimpl_;
     };
+
+// Distance, in voxels, from each valid cell to the nearest sheet line the
+// normal grids hold in the axis-aligned slices through it (the smallest over
+// the XY, XZ and YZ slices). Small where the scan's surface prediction runs
+// through the cell, large where it predicts nothing nearby (damage, cracks,
+// gaps between wraps). Cells farther than max_dist, and invalid cells, get
+// max_dist. Only cells with mask != 0 are measured when a mask is given.
+cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
+                                     const NormalGridVolume& normal_grids,
+                                     float max_dist = 16.f,
+                                     const cv::Mat_<uchar>& mask = cv::Mat_<uchar>());
 
 } // namespace vc::core::util

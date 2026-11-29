@@ -782,4 +782,61 @@ bool hasNormalGridFiles(const std::filesystem::path& dir)
            fs::is_directory(dir / "yz", ec) && fs::is_regular_file(dir / "metadata.json", ec);
 }
 
+namespace {
+
+float pointSegmentDist(const cv::Point2f& p, const cv::Point2f& a, const cv::Point2f& b)
+{
+    const cv::Point2f ab = b - a;
+    const float len2 = ab.dot(ab);
+    float t = len2 > 0.f ? (p - a).dot(ab) / len2 : 0.f;
+    t = std::clamp(t, 0.f, 1.f);
+    const cv::Point2f d = p - (a + t * ab);
+    return std::sqrt(d.dot(d));
+}
+
+} // namespace
+
+cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
+                                     const NormalGridVolume& normal_grids,
+                                     float max_dist,
+                                     const cv::Mat_<uchar>& mask)
+{
+    cv::Mat_<float> out(points.rows, points.cols, max_dist);
+    const double scale = normal_grids.coordinateScale();
+    const bool use_mask = !mask.empty();
+#pragma omp parallel for schedule(dynamic, 4)
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            if (use_mask && !mask(r, c)) continue;
+            const cv::Vec3f& p = points(r, c);
+            if (p[0] == -1.f) continue;
+            float best = max_dist;
+            for (int plane = 0; plane < 3; ++plane) {
+                const auto grid = normal_grids.query_nearest(cv::Point3f(p[0], p[1], p[2]), plane);
+                if (!grid) continue;
+                cv::Point2f q;
+                if (plane == 0) q = {p[0], p[1]};
+                else if (plane == 1) q = {p[0], p[2]};
+                else q = {p[1], p[2]};
+                q *= static_cast<float>(scale);
+                const float radius = best * static_cast<float>(scale);
+                for (const auto& path : grid->get(q, radius)) {
+                    if (!path || path->empty()) continue;
+                    if (path->size() == 1) {
+                        const cv::Point2f d = q - cv::Point2f((*path)[0]);
+                        best = std::min(best, static_cast<float>(std::sqrt(d.dot(d)) / scale));
+                        continue;
+                    }
+                    for (size_t i = 0; i + 1 < path->size(); ++i) {
+                        const float d = pointSegmentDist(q, (*path)[i], (*path)[i + 1]);
+                        best = std::min(best, static_cast<float>(d / scale));
+                    }
+                }
+            }
+            out(r, c) = best;
+        }
+    }
+    return out;
+}
+
 } // namespace vc::core::util

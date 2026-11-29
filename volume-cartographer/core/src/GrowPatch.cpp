@@ -2311,9 +2311,51 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         std::cout << "ROI inpaint completed: " << inpaint_count
                   << " holes, " << inpaint_skip << " skipped" << std::endl;
 
+        // Flag how well the scan supports each filled cell: the distance to the
+        // nearest sheet line the normal grids predict there. Fills far from any
+        // predicted sheet (damage, cracks) are guesses and need review.
+        cv::Mat_<uint8_t> inpaint_support;
+        nlohmann::json support_meta;
+        if (trace_data.ngv) {
+            cv::Mat_<uchar> filled(result_points.size(), static_cast<uchar>(0));
+            for (int y = 0; y < result_points.rows; ++y)
+                for (int x = 0; x < result_points.cols; ++x)
+                    if (source_points(y, x)[0] == -1.0f && result_points(y, x)[0] != -1.0f)
+                        filled(y, x) = 1;
+            const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(
+                result_points, *trace_data.ngv, 16.f, filled);
+            inpaint_support = cv::Mat_<uint8_t>(result_points.size(), INPAINT_SUPPORT_NONE);
+            int counts[4] = {0, 0, 0, 0};
+            for (int y = 0; y < result_points.rows; ++y) {
+                for (int x = 0; x < result_points.cols; ++x) {
+                    if (!filled(y, x)) continue;
+                    const float d = dist(y, x);
+                    const uint8_t cls = d <= INPAINT_SUPPORTED_DIST ? INPAINT_SUPPORTED
+                                      : d <= INPAINT_WEAK_DIST ? INPAINT_WEAK
+                                      : INPAINT_UNSUPPORTED;
+                    inpaint_support(y, x) = cls;
+                    ++counts[cls];
+                }
+            }
+            const int total = counts[1] + counts[2] + counts[3];
+            support_meta = {{"filled_cells", total},
+                            {"supported_cells", counts[INPAINT_SUPPORTED]},
+                            {"weak_cells", counts[INPAINT_WEAK]},
+                            {"unsupported_cells", counts[INPAINT_UNSUPPORTED]},
+                            {"supported_dist_vx", INPAINT_SUPPORTED_DIST},
+                            {"weak_dist_vx", INPAINT_WEAK_DIST}};
+            std::cout << "inpaint support: " << total << " filled cells, "
+                      << counts[INPAINT_SUPPORTED] << " supported, "
+                      << counts[INPAINT_WEAK] << " weak, "
+                      << counts[INPAINT_UNSUPPORTED] << " unsupported" << std::endl;
+        }
+
         auto surf = new QuadSurface(result_points_storage.release(), {1/T, 1/T});
         surf->setDpi(voxelsize > 0 ? float(25400.0 / voxelsize) : 0.f);
         surf->setChannel("generations", resume_generations.clone());
+        if (!inpaint_support.empty()) {
+            surf->setChannel("inpaint_support", inpaint_support);
+        }
 
         if (!mask.empty()) {
             surf->setChannel("mask", mask);
@@ -2330,6 +2372,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         vc::surface::storeAreaMeta(surf->meta, area_est_vx2,
                                    static_cast<double>(voxelsize));
         surf->meta["max_gen"] = stop_gen;
+        if (!support_meta.is_null()) surf->meta["inpaint_support"] = support_meta;
         surf->meta["elapsed_time_s"] = f_timer.seconds();
 
         delete timer;

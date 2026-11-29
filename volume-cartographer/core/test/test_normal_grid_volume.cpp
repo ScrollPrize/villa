@@ -249,6 +249,33 @@ TEST_CASE("get_grid with a real (committed) GridStore file is read back")
     fs::remove_all(d);
 }
 
+TEST_CASE("sheetSupportDistance: distance to the nearest predicted sheet line, capped")
+{
+    auto d = makeEmptyNgvDir("support", /*sparseVolume=*/1);
+    {
+        // One sheet line along y = 105 in the XY slice at z = 10.
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 256, 256), 16);
+        gs.add({cv::Point(70, 105), cv::Point(112, 105), cv::Point(160, 105)});
+        gs.save((d / "xy" / "000010.grid").string());
+    }
+    NormalGridVolume v(d.string());
+    cv::Mat_<cv::Vec3f> points(1, 5, cv::Vec3f(-1.f, -1.f, -1.f));
+    points(0, 0) = {100.f, 105.f, 10.f};  // on the line
+    points(0, 1) = {100.f, 110.f, 10.f};  // 5 voxels off it
+    points(0, 2) = {100.f, 140.f, 10.f};  // beyond max_dist
+    points(0, 3) = {100.f, 105.f, 10.f};  // masked out
+    // points(0, 4) stays invalid
+    cv::Mat_<uchar> mask(1, 5, static_cast<uchar>(1));
+    mask(0, 3) = 0;
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f, mask);
+    CHECK(dist(0, 0) == doctest::Approx(0.f));
+    CHECK(dist(0, 1) == doctest::Approx(5.f));
+    CHECK(dist(0, 2) == 16.f);
+    CHECK(dist(0, 3) == 16.f);
+    CHECK(dist(0, 4) == 16.f);
+    fs::remove_all(d);
+}
+
 // Writes `n` small xy slices (slice i is file i.grid) into a fresh directory.
 static fs::path makeSlices(const std::string& tag, int n)
 {
