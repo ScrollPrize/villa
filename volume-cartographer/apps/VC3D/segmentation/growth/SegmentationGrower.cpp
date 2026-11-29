@@ -33,6 +33,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <optional>
 #include <utility>
 #include <cstdint>
 #include <cctype>
@@ -990,6 +991,18 @@ void SegmentationGrower::onFutureFinished()
     }
 
     cv::Mat generations = result.surface->channel("generations");
+    // Tracer inpaint flags how well the scan backs each filled cell. Any other
+    // growth reshapes the grid, so an earlier inpaint's flags no longer apply.
+    const cv::Mat inpaintSupport = request.inpaintOnly
+        ? result.surface->channel("inpaint_support", SURF_CHANNEL_NORESIZE)
+        : cv::Mat();
+    std::optional<std::pair<int, int>> inpaintSupportSummary;
+    if (request.inpaintOnly && result.surface->meta.is_object() &&
+        result.surface->meta.contains("inpaint_support")) {
+        const auto& support = result.surface->meta["inpaint_support"];
+        inpaintSupportSummary = std::make_pair(support.value("filled_cells", 0),
+                                               support.value("unsupported_cells", 0));
+    }
 
     std::vector<std::shared_ptr<QuadSurface>> surfacesToUpdate;
     surfacesToUpdate.reserve(3);
@@ -1047,6 +1060,9 @@ void SegmentationGrower::onFutureFinished()
 
         if (!generations.empty()) {
             targetSurface->setChannel("generations", generations);
+        }
+        if (!inpaintSupport.empty() || targetSurface->channelLoaded("inpaint_support")) {
+            targetSurface->setChannel("inpaint_support", inpaintSupport);
         }
     }
 
@@ -1200,6 +1216,11 @@ void SegmentationGrower::onFutureFinished()
         message = tr("Corrections applied; tracer growth complete.");
     } else if (request.inpaintOnly) {
         message = tr("Tracer inpainting complete.");
+        if (inpaintSupportSummary) {
+            const auto [filled, unsupported] = *inpaintSupportSummary;
+            message = tr("Tracer inpainting complete: %1 cells filled, %2 not backed by the scan (review those).")
+                          .arg(filled).arg(unsupported);
+        }
     } else {
         message = tr("Tracer growth complete.");
     }

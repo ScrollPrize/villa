@@ -11,6 +11,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include "vc/core/util/ImageMat.hpp"
+#include "vc/tracer/Tracer.hpp"
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -24,6 +25,29 @@
 
 namespace {
 constexpr qreal kInkDetectionZ = 18.0;
+constexpr const char* kInpaintSupportChannel = "inpaint_support";
+
+// Tracer inpaint's flags: weak fills yellow, fills the scan does not back red;
+// supported fills and untouched cells stay clear.
+QImage inpaintSupportImage(const cv::Mat& support)
+{
+    if (support.empty() || support.type() != CV_8UC1) {
+        return {};
+    }
+    QImage image(support.cols, support.rows, QImage::Format_ARGB32);
+    for (int y = 0; y < support.rows; ++y) {
+        auto* out = reinterpret_cast<QRgb*>(image.scanLine(y));
+        const auto* in = support.ptr<uint8_t>(y);
+        for (int x = 0; x < support.cols; ++x) {
+            switch (in[x]) {
+            case INPAINT_WEAK: out[x] = qRgba(255, 200, 0, 255); break;
+            case INPAINT_UNSUPPORTED: out[x] = qRgba(230, 30, 30, 255); break;
+            default: out[x] = qRgba(0, 0, 0, 0); break;
+            }
+        }
+    }
+    return image;
+}
 
 cv::Mat_<uint8_t> toU8Scalar(const cv::Mat& src)
 {
@@ -135,6 +159,8 @@ InkDetectionOverlayController::InkDetectionOverlayController(CState* state, QObj
     if (_state) {
         connect(_state, &CState::surfaceChanged, this, [this](const std::string& name, std::shared_ptr<Surface>, bool isEditUpdate) {
             if (isEditUpdate && name == "segmentation" && activeSegmentKey() == _selectedSegmentKey) {
+                // An Inpaint run updates the surface in place: redraw its flags.
+                refreshSurfaceChannelOption();
                 return;
             }
             if (name.empty() || name == "segmentation") {
@@ -338,6 +364,10 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
         } catch (const std::exception&) {
             next.clear();
         }
+        if (const auto quad = std::dynamic_pointer_cast<QuadSurface>(surface);
+            quad && quad->channelLoaded(kInpaintSupportChannel)) {
+            next.push_back(inpaintSupportOption());
+        }
     }
 
     std::filesystem::path nextSelectedPath;
@@ -380,9 +410,53 @@ std::string InkDetectionOverlayController::activeSegmentKey() const
     return surface ? surface->id : std::string{};
 }
 
+InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintSupportOption()
+{
+    Option option;
+    option.label = tr("Inpaint support (yellow weak, red unsupported)");
+    option.localPath = std::filesystem::path("surface-channel") / kInpaintSupportChannel;
+    option.surfaceChannel = kInpaintSupportChannel;
+    return option;
+}
+
+void InkDetectionOverlayController::refreshSurfaceChannelOption()
+{
+    auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+    const bool hasChannel = surface && surface->channelLoaded(kInpaintSupportChannel);
+    const auto existing = std::find_if(_options.begin(), _options.end(), [](const Option& option) {
+        return option.surfaceChannel == kInpaintSupportChannel;
+    });
+    if (hasChannel != (existing != _options.end())) {
+        // Became available or went away: rebuild the list.
+        _selectedSegmentKey.clear();
+        refreshOptionsForActiveSurface();
+        return;
+    }
+    if (hasChannel && _selectedPath == existing->localPath) {
+        _selectedImage = {};
+        loadSelectedImage();
+        refreshAll();
+    }
+}
+
 void InkDetectionOverlayController::loadSelectedImage()
 {
     if (_selectedPath.empty()) {
+        return;
+    }
+
+    const auto selectedOption = std::find_if(_options.begin(), _options.end(), [&](const Option& option) {
+        return option.localPath == _selectedPath;
+    });
+    if (selectedOption != _options.end() && !selectedOption->surfaceChannel.empty()) {
+        auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+        if (!surface) {
+            return;
+        }
+        LoadedImage loaded;
+        loaded.baseImage = inpaintSupportImage(surface->channel(selectedOption->surfaceChannel, SURF_CHANNEL_NORESIZE));
+        loaded.image = applyImageFlips(loaded.baseImage);
+        _selectedImage = std::move(loaded);
         return;
     }
 
