@@ -137,6 +137,11 @@ TEST_CASE("B5: points the tifxyz loader drops (negative X) do not count in the c
     rz.determineGridDimensions(1.f);
     std::unique_ptr<QuadSurface> s(rz.createQuadSurface(1.f));
     CHECK(std::abs(s->scale()[0] - 1.f) < 0.05f);  // counting the dropped points gives about 0.33
+    // a store keeps them, so they count there
+    rz.setKeepNegativeXY(true);
+    rz.determineGridDimensions(1.f);
+    s.reset(rz.createQuadSurface(1.f));
+    CHECK(std::abs(s->scale()[0] - 1.f / 3.f) < 0.02f);
 }
 
 TEST_CASE("B6: the calibration keeps exactly the points the tifxyz directory loader keeps")

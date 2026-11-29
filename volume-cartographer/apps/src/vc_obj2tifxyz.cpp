@@ -41,8 +41,8 @@ int main(int argc, char *argv[])
         std::cout << "  --uv-metric         : UVs are metric (default; UV units == OBJ units unless --uv-to-obj is set). The" << std::endl;
         std::cout << "                        saved scale (grid cells per OBJ unit) is calibrated to the geometry written, per axis" << std::endl;
         std::cout << "  --uv-non-metric     : Revert to legacy behavior (scale measured from the 3D mesh, scaled by mesh_units)" << std::endl;
-        std::cout << "  --uv-to-obj=<ratio> : OBJ units per 1 UV unit (default: 1.0). Only used with --uv-metric, to size the grid; the saved"  << std::endl;
-        std::cout << "                        scale is measured from the geometry, and the UV extent is the fallback when that fails." << std::endl;
+        std::cout << "  --uv-to-obj=<ratio> : OBJ units per 1 UV unit (default: 1.0). Does not size the grid; only used with --uv-metric"  << std::endl;
+        std::cout << "                        and no source, for the UV-extent scale used when the geometry cannot be measured." << std::endl;
         std::cout << "  --uv-downsample=<f> : Uniform UV decimation factor (>=1.0). Reduces grid by ~f^2." << std::endl;
         std::cout << "  --grid-cap=<pixels> : Upper bound on total grid pixels. Implies extra decimation if needed." << std::endl;
         std::cout << "  --uuid=<id>         : Metadata UUID. Defaults to a fresh random UUID." << std::endl;
@@ -192,6 +192,7 @@ int main(int argc, char *argv[])
     converter.setUVToObj(uv_to_obj);
     converter.setUVDownsample(uv_downsample);
     converter.setGridCapPixels(grid_cap);
+    converter.setKeepNegativeXY(!store_output.store.empty());
 
     // Load OBJ file
     vc::meshing::UvMesh mesh;

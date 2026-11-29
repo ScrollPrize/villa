@@ -373,9 +373,11 @@ QuadSurface* UvGridRasterizer::createQuadSurface(float mesh_units) {
         // geometry actually written, per axis: grid cells per OBJ unit, the inverse of the mean spacing of
         // neighbouring points. Positions stay in OBJ units, so mesh_units does not apply.
         const float uv_scale[2] = {scale[0], scale[1]};
-        // Median spacing per axis over every pair of neighbouring points that the tifxyz loader keeps: the median
+        // Median spacing per axis over every pair of neighbouring points that the output keeps: the median
         // is not moved by a few stretched triangles (a mean of every fourth interior row and column is).
-        const auto kept = [](const cv::Vec3f& p) { return vc::geometry::validSurfacePoint(p) && p[0] >= 0.f && p[1] >= 0.f; };
+        const auto kept = [this](const cv::Vec3f& p) {
+            return vc::geometry::validSurfacePoint(p) && (keep_negative_xy || (p[0] >= 0.f && p[1] >= 0.f));
+        };
         std::vector<float> dx, dy;
         for (int j = 0; j < points->rows; ++j) {
             for (int i = 0; i < points->cols; ++i) {
