@@ -164,7 +164,7 @@ def resolve_amp_dtype(
             LOGGER.warning(
                 "Checkpoint %s asks for bfloat16 autocast, but %s has no native "
                 "bfloat16 (compute capability below 8); using float16. "
-                "Pass --amp-dtype bf16 to force bfloat16",
+                "Pass --amp-dtype bf16 to force bfloat16 on a single GPU",
                 source,
                 device,
             )
