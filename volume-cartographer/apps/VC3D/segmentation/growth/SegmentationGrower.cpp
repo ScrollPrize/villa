@@ -7,6 +7,7 @@
 #include "../SegmentationModule.hpp"
 #include "../SurfaceCorrections.hpp"
 #include "../SegmentationWidget.hpp"
+#include "../SurfaceGridEdit.hpp"
 
 #include "../../CState.hpp"
 #include "../../ViewerManager.hpp"
@@ -990,7 +991,6 @@ void SegmentationGrower::onFutureFinished()
         return;
     }
 
-    cv::Mat generations = result.surface->channel("generations");
     // Tracer inpaint flags how well the scan backs each filled cell. Any other
     // growth reshapes the grid, so an earlier inpaint's flags no longer apply.
     const cv::Mat inpaintSupport = request.inpaintOnly
@@ -1032,6 +1032,11 @@ void SegmentationGrower::onFutureFinished()
     }
 
     if (primarySurface && primaryPoints && resultPoints) {
+        if (request.inpaintOnly && _context.module && _context.module->hasActiveSession()) {
+            auto* base = _context.module->activeBaseSurface();
+            if (base && base->rawPointsPtr()->size() == resultPoints->size())
+                (void)_context.module->captureSurfaceUndoSnapshot();
+        }
         std::swap(*primaryPoints, *resultPoints);
         primarySurface->invalidateCache();
     } else if (primarySurface && primaryPoints) {
@@ -1058,10 +1063,8 @@ void SegmentationGrower::onFutureFinished()
             targetSurface->invalidateCache();
         }
 
-        if (!generations.empty()) {
-            targetSurface->setChannel("generations", generations);
-        }
-        if (!inpaintSupport.empty() || targetSurface->channelLoaded("inpaint_support")) {
+        segmentation::applyGrowthChannels(*targetSurface, *result.surface);
+        if (!inpaintSupport.empty()) {
             targetSurface->setChannel("inpaint_support", inpaintSupport);
         }
     }
@@ -1075,10 +1078,6 @@ void SegmentationGrower::onFutureFinished()
         surfaceToPersist = request.segmentationSurface.get();
     }
 
-    // Mask is no longer valid after growth/inpainting
-    if (surfaceToPersist) {
-        surfaceToPersist->invalidateMask();
-    }
     // The grid (and its validity) changed: an edit's draft follows it; without
     // an edit the grown surface is saved below.
     if (sessionActive) {
