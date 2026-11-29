@@ -2,6 +2,7 @@ import json
 import io
 import unittest
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -1120,7 +1121,16 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertFalse(kernels_used(root / "opt_out.lasagna.json", keep_native=True))
 			self.assertFalse((root / ".opt_out_conv3d_2d_kernels").exists())
 			self.assertEqual(_cleanup_predict3d_temp_files(root), 0)
-			self.assertTrue((root / ".fresh_conv3d_2d_kernels").is_file())
+			marker = root / ".fresh_conv3d_2d_kernels"
+			self.assertTrue(marker.is_file())
+			legacy = root / "fresh.lasagna.json"
+			_write_predict3d_manifest(legacy, {})
+			self.assertFalse(kernels_used(legacy), "a compact marker cannot select kernels for a legacy output")
+			legacy.unlink()
+			shutil.rmtree(root / "fresh.zarr")
+			self.assertFalse(kernels_used(fresh, keep_native=True), "a stale marker cannot override a fresh opt-out")
+			self.assertFalse(marker.exists())
+			self.assertFalse(kernels_used(fresh), "the fresh native output keeps its kernel path on resume")
 
 	def test_conv3d_2d_kernels_only_for_fresh_mps_outputs_or_marked_resumes(self):
 		decide = preprocess_wrapper._conv3d_2d_kernels_for_run

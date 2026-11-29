@@ -186,9 +186,9 @@ def _conv3d_2d_kernels_for_run(
 	that exists without it was started with PyTorch's own kernels. A fresh output on MPS uses the 2-D
 	kernels unless ``VESUVIUS_MPS_NATIVE_CONV3D=1``.
 	"""
-	if marker_exists:
-		return True
-	return torch.device(device).type == "mps" and not keep_native and not output_exists
+	if output_exists:
+		return marker_exists
+	return torch.device(device).type == "mps" and not keep_native
 
 
 class LasagnaCosPredict3DAdapter:
@@ -1622,16 +1622,23 @@ def run_preprocess_3d(
 		),
 	)
 	# Decide before the outputs are created: their existence is what marks a resume.
-	conv3d_marker = Path(out_dir) / f".{prefix}{CONV3D_2D_KERNELS_MARKER}"
+	marker_suffix = ".legacy" if output_format == "legacy" else ""
+	conv3d_marker = Path(out_dir) / f".{prefix}{CONV3D_2D_KERNELS_MARKER}{marker_suffix}"
+	output_exists = os.path.exists(output_path)
+	if output_format == "legacy":
+		output_exists = output_exists or any(os.path.exists(path) for path in (
+			cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path))
 	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
 		device=torch_device,
-		output_exists=any(os.path.exists(path) for path in (
-			output_path, cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)),
+		output_exists=output_exists,
 		marker_exists=conv3d_marker.exists(),
 		keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
 	)
-	if predict_adapter.conv3d_2d_kernels:
-		conv3d_marker.write_text("3-D convolutions run through 2-D kernels on MPS; a resume keeps them.\n")
+	if not output_exists:
+		if predict_adapter.conv3d_2d_kernels:
+			conv3d_marker.write_text("3-D convolutions run through 2-D kernels on MPS; a resume keeps them.\n")
+		else:
+			conv3d_marker.unlink(missing_ok=True)
 	if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
 		print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
 	elif torch_device.type == "mps":
