@@ -125,6 +125,7 @@ struct Surface::Impl {
             g.destination[a * 5] = 1.0f / options.spacing[std::size_t(a)];
         }
         g.orientation = options.flipNormals ? -1.0f : 1.0f;
+        g.patchNormalFallback = options.patchNormalFallback;
         return g;
     }
 
@@ -138,6 +139,25 @@ struct Surface::Impl {
         for(std::size_t i=0;i<n;++i)d.firstAt(int(i),du.data(),dv.data());
         for(std::size_t i=0;i<n;++i)d.mixedAt(int(i),duv.data());
         buildCoreDerivatives();
+    }
+
+    // Unit normals at valid vertices from the same differences as the bicubic derivatives, taken in
+    // physical space and oriented like the patch normal (spacing, flipNormals); NaN where invalid or
+    // where the cross product has no direction.
+    void buildVertexNormals()
+    {
+        const std::size_t n = std::size_t(v.rows) * v.cols;
+        packedNormals.assign(n * 3, std::numeric_limits<float>::quiet_NaN());
+        const Derivatives d{view(), v.rows, v.cols};
+        const PointMap g = map();
+        for (std::size_t i = 0; i < n; ++i) {
+            const int r = int(i / v.cols), c = int(i % v.cols);
+            if (!d.ok(r, c)) continue;
+            const auto m = geometry::cross(geometry::linear(g.physical, d.first(r, c, true)),
+                                           geometry::linear(g.physical, d.first(r, c, false))) * g.orientation;
+            const float len = std::sqrt(geometry::dot(m, m));
+            if (len > 0) geometry::store(packedNormals.data() + 3 * i, m * (1.0f / len));
+        }
     }
 
     // Only perimeter vertices change when the grid is restricted to the core.
@@ -250,6 +270,8 @@ Surface::Surface(Vertices vertices, SurfaceOptions options) : impl_(std::make_un
     }
     if (s.options.interpolation == Interpolation::Bicubic)
         s.buildDerivatives();
+    else if (s.options.vertexNormals && !vertices.normals)
+        s.buildVertexNormals();
 }
 
 std::shared_ptr<const Surface> Surface::snapshot(Vertices vertices, SurfaceOptions options)

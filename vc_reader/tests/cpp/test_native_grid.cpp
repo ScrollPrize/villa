@@ -297,6 +297,113 @@ void testCoreSign()
             "a fold that leaves the context no normal keeps the core's");
 }
 
+// A linear surface derives its vertex normals from the bicubic derivatives' differences: one sided
+// next to a hole and at a piece boundary, and a patch normal where the blend has no direction.
+void testVertexNormals()
+{
+    const int rows = 6, cols = 8;
+    std::vector<float> xyz(std::size_t(rows) * cols * 3);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) {
+            float* p = &xyz[(std::size_t(r) * cols + c) * 3];
+            p[0] = float(c), p[1] = float(r), p[2] = 0.1f * float(c * c);  // du = (1, 0, 0.2 c), dv = (0, 1, 0)
+        }
+    const auto normalAt = [&](const vcr::grid::Surface& s, double x, double y, float* n) {
+        float p[3];
+        s.resample({x, y, 1, 1, 1, 1}, p, n);
+    };
+    const auto expect = [&](const float* n, float slope, const char* what) {
+        const float length = std::sqrt(1 + slope * slope);
+        require(near(n[0], -slope / length, 1e-3f) && near(n[1], 0, 1e-3f) && near(n[2], 1 / length, 1e-3f), what);
+    };
+    vcr::grid::SurfaceOptions options;
+    options.interpolation = vcr::grid::Interpolation::Linear;
+    options.vertexNormals = true;
+    float n[3];
+
+    // Centred differences inside: slope 0.2 c at column 2 is 0.4.
+    vcr::grid::Surface plain({xyz.data(), rows, cols, std::size_t(cols) * 3}, options);
+    normalAt(plain, 2 - 1e-4, 2 - 1e-4, n);
+    expect(n, 0.4f, "centred vertex normal");
+
+    // Hole at vertex (2, 3): vertex (2, 2) uses the one sided difference, slope 0.3.
+    std::vector<std::uint8_t> valid(std::size_t(rows) * cols, 1);
+    valid[2 * cols + 3] = 0;
+    vcr::grid::Surface holed({xyz.data(), rows, cols, std::size_t(cols) * 3, nullptr, valid.data()}, options);
+    normalAt(holed, 2 - 1e-4, 2 - 1e-4, n);
+    expect(n, 0.3f, "one sided vertex normal next to a hole");
+
+    // Pieces [0, 4) and [4, 8): column 3 does not look across, slope 0.5 instead of 0.6.
+    options.components = {{0, 4}, {4, 8}};
+    vcr::grid::Surface pieces({xyz.data(), rows, cols, std::size_t(cols) * 3}, options);
+    normalAt(pieces, 3 - 1e-4, 2 - 1e-4, n);
+    expect(n, 0.5f, "one sided vertex normal at a piece boundary");
+    options.components.clear();
+
+    // Opposite vertex normals blend to nothing mid cell: no point, unless the patch normal is taken.
+    std::vector<float> flat = flatGrid(3, 3), given(flat.size());
+    for (std::size_t k = 0; k < flat.size(); k += 3)
+        given[k + 2] = (k / 3) % 3 == 0 ? 1.0f : -1.0f;  // column 0 up, columns 1 and 2 down
+    vcr::grid::SurfaceOptions linear;
+    linear.interpolation = vcr::grid::Interpolation::Linear;
+    float p[3];
+    vcr::grid::Surface none({flat.data(), 3, 3, 9, given.data()}, linear);
+    none.resample({0.5, 0.5, 1, 1, 1, 1}, p, n);
+    require(std::isnan(n[0]) || (n[0] == 0 && n[1] == 0 && n[2] == 0), "no direction without the fallback");
+    linear.patchNormalFallback = true;
+    vcr::grid::Surface fallback({flat.data(), 3, 3, 9, given.data()}, linear);
+    fallback.resample({0.5, 0.5, 1, 1, 1, 1}, p, n);
+    require(near(n[0], 0) && near(n[1], 0) && near(n[2], 1), "the patch normal where the blend has no direction");
+
+    // A fold: at vertex (2, 2) the centred tangents are parallel, so the derived normal has no direction.
+    std::vector<float> fold(7 * 7 * 3, 0.f);
+    for (int r = 0; r < 7; ++r)
+        for (int c = 0; c < 7; ++c) {
+            fold[std::size_t((r * 7 + c) * 3)] = float(c);
+            fold[std::size_t((r * 7 + c) * 3 + 1)] = float(r);
+        }
+    fold[std::size_t((2 * 7 + 1) * 3 + 1)] = 1;  // (2, 1) to (1, 1, 0)
+    fold[std::size_t((1 * 7 + 2) * 3)] = 0;      // (1, 2) to (0, 2, 0)
+    fold[std::size_t((1 * 7 + 2) * 3 + 1)] = 2;
+    vcr::grid::SurfaceOptions folded;
+    folded.interpolation = vcr::grid::Interpolation::Linear;
+    folded.vertexNormals = true;
+    vcr::grid::Surface bare({fold.data(), 7, 7, 21}, folded);
+    bare.resample({2.25, 2.25, 1, 1, 1, 1}, p, n);
+    require(std::isnan(n[0]) || (n[0] == 0 && n[1] == 0 && n[2] == 0), "a derived normal without direction leaves no sample without the fallback");
+    folded.patchNormalFallback = true;
+    vcr::grid::Surface kept({fold.data(), 7, 7, 21}, folded);
+    kept.resample({2.25, 2.25, 1, 1, 1, 1}, p, n);
+    require(std::isfinite(p[0]) && near(p[0], 2.25f) && near(p[1], 2.25f) && near(n[0], 0) && near(n[1], 0) && near(n[2], 1),
+            "a derived normal without direction takes the patch normal");
+    kept.resample({4.5, 4.5, 1, 1, 1, 1}, p, n);
+    require(near(n[0], 0) && near(n[1], 0) && near(n[2], 1), "neighbours of the fold keep their derived normals");
+
+    // Anisotropic spacing and flipNormals: on a tilted plane the derived normals equal the patch normal,
+    // in physical space and with its orientation.
+    std::vector<float> plane(std::size_t(5) * 5 * 3);
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 5; ++c) {
+            float* q = &plane[(std::size_t(r) * 5 + c) * 3];
+            q[0] = float(c), q[1] = float(r), q[2] = 0.5f * float(c) + 0.25f * float(r);
+        }
+    for (const bool flip : {false, true}) {
+        vcr::grid::SurfaceOptions patch;
+        patch.interpolation = vcr::grid::Interpolation::Linear;
+        patch.spacing = {1, 1, 3};
+        patch.flipNormals = flip;
+        vcr::grid::SurfaceOptions derived = patch;
+        derived.vertexNormals = true;
+        float a[3], b[3];
+        vcr::grid::Surface byPatch({plane.data(), 5, 5, 15}, patch);
+        vcr::grid::Surface byVertex({plane.data(), 5, 5, 15}, derived);
+        byPatch.resample({2.5, 2.5, 1, 1, 1, 1}, p, a);
+        byVertex.resample({2.5, 2.5, 1, 1, 1, 1}, p, b);
+        require(std::isfinite(a[0]) && near(a[0], b[0], 1e-5f) && near(a[1], b[1], 1e-5f) && near(a[2], b[2], 1e-5f),
+                "derived vertex normals follow the spacing and the orientation of the patch normal");
+    }
+}
+
 int main()
 {
     namespace fs = std::filesystem;
@@ -307,6 +414,7 @@ int main()
         testCoreSign();
         testDefaultInterpolation();
         testResample();
+        testVertexNormals();
 
         // A 16^3 volume with value = x + 2y + 3z (chunks 8^3) and its 8^3 half level
         // with value 200 everywhere, both local stores.
