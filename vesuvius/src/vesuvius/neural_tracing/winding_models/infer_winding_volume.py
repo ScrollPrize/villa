@@ -456,10 +456,12 @@ def parse_args():
                              "per --gpus entry; else mps, else cpu); mps "
                              "(Apple GPU) and cpu run one worker")
     parser.add_argument("--batch-size", type=int, default=None,
-                        help="slabs per model forward (default: 8 on cuda; "
-                             "1 on mps and cpu, where each slab of a batch "
-                             "adds about 3 GB of host memory and larger "
-                             "batches give the same output)")
+                        help="slabs per model forward, or per decode batch "
+                             "with --phase-cache (default: 8 on cuda; 1 on "
+                             "mps and cpu; larger batches give the same "
+                             "output; measured on CPU with the public 9 um "
+                             "winding model, each extra slab added about "
+                             "3 GB of host memory)")
     parser.add_argument("--compile", action="store_true",
                         help="torch.compile the model in each worker (adds "
                              "~a minute of warmup per GPU; pays off on long "
