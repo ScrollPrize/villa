@@ -274,20 +274,38 @@ static CropBox3i crop_from_args(const std::vector<int>& v) {
     return c;
 }
 
+// Writes a PLY beside `path` and puts it there only when every write has
+// succeeded (end_streaming): a run that fails or is interrupted, a full disk
+// say, leaves a PLY already at `path` as it was, never a truncated one.
 struct PlyWriter {
-    explicit PlyWriter(const fs::path& path) : path(path) {}
+    explicit PlyWriter(const fs::path& path) : path(path)
+    {
+        staged_path = path;
+        staged_path += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    PlyWriter(const PlyWriter&) = delete;
+    PlyWriter& operator=(const PlyWriter&) = delete;
+    ~PlyWriter()
+    {
+        if (published) return;
+        out.close();
+        edges_out.close();
+        std::error_code ec;
+        fs::remove(staged_path, ec);
+        if (!tmp_edges_path.empty()) fs::remove(tmp_edges_path, ec);
+    }
 
     void begin_ascii_streaming() {
         // We must output vertices first, then edges (PLY element order).
         // To avoid storing all edges in memory OR iterating grids twice,
         // write edges to a temporary file and append it at the end.
-        out.open(path, std::ios::in | std::ios::out | std::ios::trunc);
+        out.open(staged_path, std::ios::in | std::ios::out | std::ios::trunc);
         if (!out) {
-            throw std::runtime_error("Failed to open output file for writing: " + path.string());
+            throw std::runtime_error("Failed to open output file for writing: " + staged_path.string());
         }
 
-        tmp_edges_path = path;
-        tmp_edges_path += ".edges.tmp";
+        tmp_edges_path = staged_path;
+        tmp_edges_path += ".edges";
         edges_out.open(tmp_edges_path, std::ios::out | std::ios::trunc);
         if (!edges_out) {
             throw std::runtime_error("Failed to open temp edge file for writing: " + tmp_edges_path.string());
@@ -334,9 +352,11 @@ struct PlyWriter {
 
     void end_streaming() {
         edges_out.close();
+        if (edges_out.fail()) throw std::runtime_error("Failed to write temp edge file: " + tmp_edges_path.string());
+        if (!out) throw std::runtime_error("Failed to write " + staged_path.string());
 
         // Append edges after vertices.
-        {
+        if (edge_count > 0) {  // (inserting an empty buffer would set failbit)
             std::ifstream edges_in(tmp_edges_path, std::ios::in);
             if (!edges_in) {
                 throw std::runtime_error("Failed to open temp edge file for reading: " + tmp_edges_path.string());
@@ -349,9 +369,12 @@ struct PlyWriter {
         write_header_with_counts(vertex_count, edge_count);
         out.flush();
         out.close();
+        if (out.fail()) throw std::runtime_error("Failed to write " + staged_path.string());
 
         std::error_code ec;
         fs::remove(tmp_edges_path, ec);
+        fs::rename(staged_path, path);  // throws on failure; the old file stays
+        published = true;
     }
 
     // Helpers for manual streaming/merge (avoid making internals public).
@@ -409,7 +432,8 @@ private:
         out << "end_header\n";
     }
 
-    fs::path path;
+    fs::path path, staged_path;
+    bool published = false;
     size_t vertex_count = 0;
     size_t edge_count = 0;
 
@@ -457,9 +481,21 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
         }
     }
 
-    std::ofstream out(out_ply, std::ios::out | std::ios::trunc);
+    // Written beside out_ply and put there only once complete (see PlyWriter).
+    fs::path staged = out_ply;
+    staged += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    struct RemoveUnlessPublished {
+        const fs::path& path;
+        bool published = false;
+        ~RemoveUnlessPublished()
+        {
+            std::error_code ec;
+            if (!published) fs::remove(path, ec);
+        }
+    } cleanup{staged};
+    std::ofstream out(staged, std::ios::out | std::ios::trunc);
     if (!out) {
-        throw std::runtime_error("Failed to open output PLY for writing: " + out_ply.string());
+        throw std::runtime_error("Failed to open output PLY for writing: " + staged.string());
     }
 
     out << "ply\n";
@@ -487,6 +523,10 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
             out << "4 " << v00 << " " << v01 << " " << v11 << " " << v10 << "\n";
         }
     }
+    out.close();
+    if (out.fail()) throw std::runtime_error("Failed to write " + staged.string());
+    fs::rename(staged, out_ply);
+    cleanup.published = true;
 }
 
 static void add_gridstore_paths_as_ply_polylines(
@@ -924,6 +964,15 @@ static std::optional<cv::Vec3i> infer_volume_shape_from_grids(const fs::path& ng
     return cv::Vec3i(*X, *Y, *Z);
 }
 
+// With range reads, a normal-grid read that failed answered with no paths, as
+// for an empty region: what was derived from it is incomplete, so it is not
+// published (GrowPatch does the same before it saves a patch).
+static void throw_if_normal_grid_reads_failed(const vc::core::util::NormalGridVolume& ngv, const fs::path& output) {
+    if (const uint64_t failures = ngv.readFailures())
+        throw std::runtime_error("normal grid reads failed " + std::to_string(failures) + " time(s); " +
+                                 output.string() + " was not written");
+}
+
 static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, const std::optional<CropBox3i>& crop_opt) {
     vc::core::util::NormalGridVolume ngv(input_dir.string());
     const int sparse_volume = ngv.metadata().value("sparse-volume", 1);
@@ -963,6 +1012,8 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
         }
     }
 
+    // A slice whose read failed answered with no paths: the PLY would lack them.
+    throw_if_normal_grid_reads_failed(ngv, out_ply);
     ply.end_streaming();
 }
 
@@ -2168,6 +2219,22 @@ static void run_fit_normals(
     }
     const auto ngv_cache_stats = ngv.cacheStats();
 
+    if (ngv.readFailures()) {
+        for (auto& to : t_out) {
+            to.vtx.close();
+            to.edg.close();
+            std::error_code ec;
+            fs::remove(to.vtx_path, ec);
+            fs::remove(to.edg_path, ec);
+        }
+        if (output_spool) {
+            output_spool.reset();
+            std::error_code ec;
+            fs::remove_all(spool_dir, ec);
+        }
+        throw_if_normal_grid_reads_failed(ngv, out_ply_opt ? *out_ply_opt : out_zarr_opt ? *out_zarr_opt : fs::path("output"));
+    }
+
     if (dbg_tif) {
         // Write float TIFFs into the current working directory.
         vcr::sources::writeTiff(fs::path("dbg_fit_rms.tif"), vc::core::util::imageBuffer(dbg_rms).view());
@@ -2326,7 +2393,18 @@ static void run_fit_normals(
 
 } // namespace
 
+static int run(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}
+
+static int run(int argc, char** argv) {
     po::options_description desc("vc_ngrids options");
     desc.add_options()
         ("help,h", "Print help")

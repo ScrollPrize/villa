@@ -68,6 +68,7 @@ public:
     }
     std::atomic<int> requests{0};
     std::atomic<bool> ignoreRange{false};
+    std::atomic<int> untagged{0};  // this many next answers carry no ETag
     void setEtag(std::string etag)
     {
         std::lock_guard lock(mutex_);
@@ -102,6 +103,8 @@ private:
             std::lock_guard lock(mutex_);
             etag = etag_;
         }
+        if (untagged.fetch_sub(1) > 0) etag.clear();
+        const std::string etagHeader = etag.empty() ? std::string() : "ETag: " + etag + "\r\n";
         std::string head, body;
         if (path != "/bucket/data.bin") {
             head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n";
@@ -115,12 +118,12 @@ private:
                 const auto end = std::min<std::uint64_t>(last, data_.size() - 1);
                 body = data_.substr(first, end - first + 1);
                 head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + std::to_string(first) + "-" +
-                       std::to_string(end) + "/" + std::to_string(data_.size()) + "\r\nETag: " + etag +
-                       "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+                       std::to_string(end) + "/" + std::to_string(data_.size()) + "\r\n" + etagHeader +
+                       "Content-Length: " + std::to_string(body.size()) + "\r\n";
             }
         } else {
             body = data_;
-            head = "HTTP/1.1 200 OK\r\nETag: " + etag + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+            head = "HTTP/1.1 200 OK\r\n" + etagHeader + "Content-Length: " + std::to_string(body.size()) + "\r\n";
         }
         const auto answer = head + "Connection: close\r\n\r\n" + body;
         for (std::size_t sent = 0; sent < answer.size();) {
@@ -205,6 +208,24 @@ int main()
         server.setEtag("\"v2\"");
         CHECK(raises<sources::EncodedFiles::Changed>([&] { (void)files.readRanges(server.url(), {{10, 10}}, got.version); }));
         server.setEtag("\"v1\"");
+
+        // Only a tag naming exact bytes is a version. A weak one (the same for
+        // revisions a server deems equivalent) is none: the parts are returned
+        // with no version, and one is not taken for a version asked for.
+        server.setEtag("W/\"v1\"");
+        CHECK(files.readRanges(server.url(), ranges).version.empty());
+        CHECK(raises<sources::EncodedFiles::Changed>([&] { (void)files.readRanges(server.url(), {{10, 10}}, "W/\"v1\""); }));
+        server.setEtag("\"v1\"");
+        CHECK(raises<sources::EncodedFiles::Changed>([&] { (void)files.readRanges(server.url(), {{10, 10}}, "W/\"v1\""); }));
+        // One part of a batch with no tag, whichever part arrives first: the
+        // parts are not known to be one revision, so no version.
+        for (int part = 0; part < 4; ++part) {
+            server.untagged = 1;
+            CHECK(files.readRanges(server.url(), ranges).version.empty());
+            server.untagged = 0;
+        }
+        server.untagged = 0;
+        CHECK(files.readRanges(server.url(), ranges).version == "\"v1\"");
 
         CHECK(raises<zarr::NotFound>([&] { (void)files.readRanges(server.url("absent.bin"), {{0, 1}}); }));
         CHECK(raises<std::exception>([&] { (void)files.readRanges(server.url(), {{data.size(), 4}}); }));
@@ -583,6 +604,93 @@ int main()
         CHECK(onDisk <= 300);
         CHECK(fs::file_size(pack) == 290);
         for (int fd : {admitted[0], admitted[1], reconciled[0], reconciled[1]}) ::close(fd);
+    }
+
+    // The same, paused after the append's bytes reach the disk: the index the
+    // other process rebuilds counts them once (the pack as it was before, and
+    // the reservation for its growth), so a file that still fits beside both
+    // is kept, then and after the append settles.
+    {
+        const auto liveRoot = root / "live-written";
+        fs::create_directories(liveRoot);
+        constexpr std::int64_t KiB = 1024;
+        const auto make = [liveRoot](const std::string& location) {
+            zarr::OpenOptions options;
+            options.access = zarr::resolveAccess(location, zarr::AuthMode::Anonymous);
+            options.cacheDirs = {liveRoot.string()};
+            options.cacheMaxBytes = 768 * KiB;
+            return options;
+        };
+        const auto base = zarr::decodedCachePath(liveRoot, server.url()).string();
+        const std::string pack = base + ".ranges", unrelated = base + ".unrelated.ranges", small = base + ".small.ranges";
+        fs::create_directories(fs::path(pack).parent_path());
+        // Each in a process of its own: this one opens no cache index, so the
+        // processes forked below inherit no connection to it (one shared across
+        // fork() is not safe to use; on macOS it can wait forever).
+        const auto put = [&](const std::string& path, std::int64_t bytes) {
+            const pid_t writer = ::fork();
+            if (writer == 0) {
+                ::alarm(120);  // a hang fails the test instead of stalling it
+                sources::EncodedFiles files(make);
+                bool fit = false;
+                files.writeFile(server.url(), path, [&](const sources::EncodedFiles::Fits& fits) -> std::optional<std::int64_t> {
+                    fit = fits(bytes);
+                    { std::ofstream(path, std::ios::binary) << std::string(std::size_t(bytes), 'u'); }
+                    return bytes;
+                });
+                ::_exit(fit ? 0 : 2);
+            }
+            int status = 0;
+            ::waitpid(writer, &status, 0);
+            CHECK((WIFEXITED(status) && WEXITSTATUS(status) == 0));
+        };
+        put(unrelated, 100 * KiB);
+        put(pack, 400 * KiB);
+        int written[2], reconciled[2];
+        CHECK(::pipe(written) == 0);
+        CHECK(::pipe(reconciled) == 0);
+        const pid_t appender = ::fork();
+        if (appender == 0) {
+            ::alarm(120);
+            sources::EncodedFiles files(make);
+            files.writeFile(server.url(), pack, [&](const sources::EncodedFiles::Fits& fits) -> std::optional<std::int64_t> {
+                if (!fits(640 * KiB)) ::_exit(2);
+                { std::ofstream(pack, std::ios::binary | std::ios::app) << std::string(240 * KiB, 'p'); }
+                char c = 1;
+                (void)!::write(written[1], &c, 1);
+                (void)!::read(reconciled[0], &c, 1);  // another process opens the cache meanwhile
+                return static_cast<std::int64_t>(fs::file_size(pack));
+            });
+            ::_exit(0);
+        }
+        char c = 0;
+        CHECK(::read(written[0], &c, 1) == 1);
+        const pid_t other_process = ::fork();
+        if (other_process == 0) {
+            ::alarm(120);
+            sources::EncodedFiles files(make);  // rebuilds the index from the disk: the pack is 640 KiB there
+            bool fit = false;
+            files.writeFile(server.url(), small, [&](const sources::EncodedFiles::Fits& fits) -> std::optional<std::int64_t> {
+                fit = fits(10 * KiB);  // 100 + 400 + 240 + 10 of 768 KiB
+                if (fit) { std::ofstream(small, std::ios::binary) << std::string(10 * KiB, 's'); }
+                return fit ? std::optional<std::int64_t>(10 * KiB) : std::nullopt;
+            });
+            ::_exit(fit && fs::exists(unrelated) ? 0 : 3);
+        }
+        int status = 0, appended = 0;
+        ::waitpid(other_process, &status, 0);
+        c = 1;
+        (void)!::write(reconciled[1], &c, 1);  // let the append settle before any check
+        ::waitpid(appender, &appended, 0);
+        for (int fd : {written[0], written[1], reconciled[0], reconciled[1]}) ::close(fd);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);  // fitted, and the unrelated file kept
+        CHECK(WIFEXITED(appended) && WEXITSTATUS(appended) == 0);
+        CHECK(fs::exists(unrelated));  // and still there after the append settles
+        CHECK(fs::file_size(pack) == std::uintmax_t(640 * KiB));
+        std::uintmax_t onDisk = 0;
+        for (const auto& entry : fs::directory_iterator(fs::path(pack).parent_path()))
+            if (entry.is_regular_file()) onDisk += entry.file_size();
+        CHECK(onDisk <= std::uintmax_t(768 * KiB));
     }
 
     // A pack its reader owns (vcr::ownFile) is not evicted (its owner may be

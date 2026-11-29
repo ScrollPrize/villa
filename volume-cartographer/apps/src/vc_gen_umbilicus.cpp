@@ -455,6 +455,17 @@ int main(int argc, char** argv)
         }
     }
 
+    // With range reads, a slice whose read failed answered with no paths, as an
+    // empty one does: an estimate from it is wrong or missing, so nothing is
+    // written (GrowPatch does the same before it saves a patch).
+    if (volume) {
+        if (const uint64_t readFailures = volume->readFailures()) {
+            std::cerr << "Error: normal grid reads failed " << readFailures
+                      << " time(s); nothing was written." << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+
     std::vector<Estimate> estimates;
     estimates.reserve(results.size());
     for (const auto& r : results) {

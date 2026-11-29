@@ -463,13 +463,16 @@ TEST_CASE("Range reads: queries in flight while a slice changes never answer fro
     };
     const auto v1 = bigGrid(0);
     const auto v1bytes = readFile(s.store / "xy" / gridName(5));
+    const cv::Rect early(100, 100, 200, 200), held(3000, 2000, 300, 300), later(1000, 2600, 300, 300);
+    // Answers of each version, taken before the next one replaces the file the
+    // reference stores read.
+    const auto v1held = points(v1->get(held)), v1later = points(v1->get(later));
     setenv("VC_GRID_CACHE_BYTES", "1", 1);
     std::unique_ptr<NormalGridVolume> reader;
     {
         RangeReads on;
         reader = std::make_unique<NormalGridVolume>(s.dir.string());
     }
-    const cv::Rect early(100, 100, 200, 200), held(3000, 2000, 300, 300), later(1000, 2600, 300, 300);
     const auto a = reader->get_grid(0, 5);
     REQUIRE(a != nullptr);
     CHECK(points(a->get(early)) == points(v1->get(early)));
@@ -500,6 +503,7 @@ TEST_CASE("Range reads: queries in flight while a slice changes never answer fro
     while (!holding) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
     const auto v2 = bigGrid(3);  // replaced on the server
+    const auto v2held = points(v2->get(held)), v2later = points(v2->get(later));
     {
         NormalGridVolume wholeReader(s.dir.string());  // and cached whole by another reader
         REQUIRE(wholeReader.get_grid(0, 5) != nullptr);
@@ -511,13 +515,68 @@ TEST_CASE("Range reads: queries in flight while a slice changes never answer fro
     inFlight.join();
     unsetenv("VC_GRID_CACHE_BYTES");
 
-    REQUIRE(points(v1->get(held)) != points(v2->get(held)));
-    REQUIRE(points(v1->get(later)) != points(v2->get(later)));
+    REQUIRE(v1held != v2held);
+    REQUIRE(v1later != v2later);
     // The old version's paths, or none (the rest of its reads met the new
     // version): never the new one's.
-    CHECK((heldAnswer.empty() || heldAnswer == points(v1->get(held))));
-    CHECK((laterAnswer.empty() || laterAnswer == points(v1->get(later))));
+    CHECK((heldAnswer.empty() || heldAnswer == v1held));
+    CHECK((laterAnswer.empty() || laterAnswer == v1later));
     if (heldAnswer.empty() || laterAnswer.empty()) CHECK(reader->readFailures() >= 1);  // GrowPatch does not save
+}
+
+TEST_CASE("Range reads: a store whose tags do not name exact bytes has its slices read whole, at one revision")
+{
+    // A weak ETag stays the same when the server deems a rewrite equivalent, so
+    // regions read under it may come from two revisions. Such a slice is read
+    // whole, as without range reads: every region answers from the revision
+    // first read, after the server's copy changes, with no failure.
+    Streamed s;
+    s.server.sendWeakETag("same");
+    const auto bigGrid = [&](int dx) {
+        vc::core::util::GridStore big(cv::Rect(0, 0, 4000, 3000), 32);
+        for (int y = 5; y < 3000; y += 37)
+            for (int x = 5; x < 4000; x += 41) big.add({cv::Point(x, y), cv::Point(x + 6 + dx, y + 3), cv::Point(x + 12, y + 1)});
+        big.save((s.store / "xy" / gridName(5)).string());
+        return std::make_unique<vc::core::util::GridStore>((s.store / "xy" / gridName(5)).string());
+    };
+    const auto v1 = bigGrid(0);
+    std::unique_ptr<NormalGridVolume> reader;
+    {
+        RangeReads on;
+        reader = std::make_unique<NormalGridVolume>(s.dir.string());
+    }
+    const cv::Rect early(100, 100, 200, 200), later(3000, 2000, 300, 300);
+    const auto first = points(v1->get(later));
+    const auto a = reader->get_grid(0, 5);
+    REQUIRE(a != nullptr);
+    CHECK(points(a->get(early)) == points(v1->get(early)));
+
+    const auto v2 = bigGrid(3);  // rewritten on the server, the same weak tag
+    const auto second = points(v2->get(later));
+    REQUIRE(first != second);
+    const auto got = points(a->get(later));
+    CHECK(got == first);
+    CHECK(reader->readFailures() == 0);
+}
+
+TEST_CASE("Range reads: a slice read whole for want of an exact version is counted when its download fails")
+{
+    // With range reads a failed read is reported, never taken for an empty
+    // region, also for a slice read whole; a slice not on the server is empty.
+    Streamed s;
+    s.server.sendWeakETag("same");
+    s.server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (request.path == "/ng/xy/" + gridName(5) && request.header("range").empty())
+            return LoopbackHttpServer::Response{503, "", {}, false};
+        return std::nullopt;
+    });
+    RangeReads on;
+    NormalGridVolume reader(s.dir.string());
+    CHECK(reader.get_grid(0, 5) == nullptr);
+    CHECK(reader.readFailures() == 1);  // GrowPatch does not save
+    CHECK(reader.get_grid(0, 4) != nullptr);
+    CHECK(reader.get_grid(0, 40) == nullptr);  // not on the server: empty, not a failure
+    CHECK(reader.readFailures() == 1);
 }
 
 TEST_CASE("Range reads: in an outage a region that cannot be read is counted, not taken as empty, and reads after it")

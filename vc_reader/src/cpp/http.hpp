@@ -54,6 +54,10 @@ struct HttpOptions {
 struct HttpResponse {
     long status = 0;
     std::string etag, modified, content_range;
+    // Whether etag names these exact bytes. A weak HTTP tag (W/...) does not,
+    // nor does the SFTP adapter's, made from the file's size and modification
+    // time: a file rewritten with both unchanged keeps its tag.
+    bool etag_names_bytes = true;
     std::size_t bytes = 0;
     std::optional<std::size_t> content_length;
     std::string content_encoding, content_type;
@@ -464,6 +468,7 @@ private:
                     throw std::runtime_error("sftp range starts past the end of " + url);
                 response.status = ranged ? 206 : 200;
                 response.etag = "\"" + std::to_string(a.modified.value_or(0)) + "-" + std::to_string(*a.size) + "\"";
+                response.etag_names_bytes = false;
                 if (!if_match.empty() && if_match != response.etag)
                     throw std::runtime_error("sftp object changed between reads: " + url);
                 if (ranged)

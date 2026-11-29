@@ -173,11 +173,14 @@ public:
     // a range past its end raises (std::out_of_range when read in place).
     struct Ranges {
         std::vector<std::string> parts;
-        // The remote object's ETag, or empty for a file read in place. Pass it back as
+        // The remote object's ETag when every part came with the same one and it names
+        // exact bytes (not a weak W/ tag, nor SFTP's, made of size and modification
+        // time); empty for a file read in place, or when some part had no exact tag:
+        // then the parts are not known to be of one revision. Pass it back as
         // `version` on later reads of the same file: an object replaced in between then
         // raises Changed instead of mixing two versions' bytes. With a version given, a
         // cached copy is not read in place (its version is not known), and a response
-        // without an ETag is not taken for that version (Changed).
+        // with no exact tag is not taken for that version (Changed).
         std::string version;
         std::optional<std::uint64_t> size;  // the whole file's, when storage says
     };

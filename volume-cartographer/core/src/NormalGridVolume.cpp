@@ -525,7 +525,8 @@
         // False when the store does not have the file, or when fetching it failed: that
         // is counted, kept in last_fetch_error and reported on stderr once per message.
         bool ensure_local_file(const std::string& rel,
-                               std::optional<vcr::sources::EncodedFiles::Opened>* pinned = nullptr) const {
+                               std::optional<vcr::sources::EncodedFiles::Opened>* pinned = nullptr,
+                               bool* failed = nullptr) const {
             if (!remote) {
                 std::error_code ec;
                 return fs::exists(fs::path(base_path) / rel, ec);
@@ -538,6 +539,7 @@
                 return false;
             } catch (const std::exception& e) {
                 fetch_failures.fetch_add(1, std::memory_order_relaxed);
+                if (failed) *failed = true;
                 std::lock_guard<std::mutex> lock(fetch_error_mutex);
                 if (last_fetch_error != e.what()) {
                     last_fetch_error = e.what();
@@ -957,8 +959,13 @@
                     std::error_code ec;
                     if (!fs::exists(fs::path(base_path) / rel, ec)) read_ahead(plane_idx, slice_idx);
                 }
-                if (!ensure_local_file(rel, &pinned)) {
+                bool fetch_failed = false;
+                if (!ensure_local_file(rel, &pinned, &fetch_failed)) {
                     if (pin) return unavailable("could not be read");
+                    // With range reads a failed read is reported, never taken for an
+                    // empty region, whether the slice is read in parts or whole (as
+                    // one with no exact version is); a file not on the server is empty.
+                    if (range_reads && fetch_failed) return unavailable("could not be downloaded");
                     std::unique_lock<std::shared_mutex> lock(mutex);
                     insert_locked(key, nullptr);
                     return nullptr;
@@ -1022,7 +1029,7 @@
         {
             read_failures->fetch_add(1, std::memory_order_relaxed);
             RemoteGridFile::reportFailure(remote_url + "/" + rel + ": " + why +
-                                          "; a trace using it would mix two versions");
+                                          "; results that need it are not saved");
         }
 
         // Caller must hold the exclusive lock.

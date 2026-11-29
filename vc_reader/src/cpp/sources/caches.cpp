@@ -361,7 +361,11 @@ EncodedFiles::Ranges EncodedFiles::readRanges(const std::string& location,
     std::mutex answers;
     std::exception_ptr failure;
     bool missing = false;
+    // The one version every part is known to be (pinned, or the first part's),
+    // and whether any part was of no exact version: then the parts are not
+    // known to be of one revision, so none is reported.
     std::optional<std::string> seen = version.empty() ? std::nullopt : std::optional<std::string>(version);
+    bool unversioned = false;
     std::size_t received = 0;
     std::atomic<std::size_t> next{0};
     const auto work = [&] {
@@ -382,10 +386,19 @@ EncodedFiles::Ranges EncodedFiles::readRanges(const std::string& location,
                     missing = true;
                     return;
                 }
-                if (seen && response.etag != *seen)  // no ETag: not known to be that version
+                const bool exact = !response.etag.empty() && response.etag.rfind("W/", 0) != 0 && response.etag_names_bytes;
+                if (!exact) {
+                    if (!version.empty())  // not known to be the version asked for
+                        throw Changed(location + ": a range read gave no exact version (ETag " +
+                                      (response.etag.empty() ? std::string("none") : response.etag) + ", wanted " +
+                                      version + ")");
+                    unversioned = true;
+                } else if (seen && response.etag != *seen) {
                     throw Changed(location + ": the object changed between range reads (ETag " + *seen + " then " +
-                                  (response.etag.empty() ? std::string("none") : response.etag) + ")");
-                if (!seen && !response.etag.empty()) seen = response.etag;
+                                  response.etag + ")");
+                } else if (!seen) {
+                    seen = response.etag;
+                }
                 if (!out.size) out.size = rangeTotal(response.content_range);
                 out.parts[i].assign(reinterpret_cast<const char*>(body.data()), body.size());
                 received += body.size();
@@ -413,7 +426,7 @@ EncodedFiles::Ranges EncodedFiles::readRanges(const std::string& location,
     }
     if (failure) std::rethrow_exception(failure);
     if (missing) throw zarr::NotFound(location + ": remote file does not exist");
-    out.version = seen.value_or(std::string());
+    out.version = unversioned ? std::string() : seen.value_or(std::string());
     return out;
 }
 

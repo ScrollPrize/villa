@@ -106,6 +106,13 @@ public:
     // Sends a strong ETag (a hash of the file's bytes) with every file served,
     // as S3 does, so a client can tell versions of a file apart.
     void sendETags(bool on = true) { etags_ = on; }
+    // Sends this weak ETag (W/"...") for every file instead, whatever its bytes:
+    // a server that deems revisions equivalent. Empty: back to sendETags.
+    void sendWeakETag(std::string tag)
+    {
+        std::lock_guard lock(mutex_);
+        weak_etag_ = std::move(tag);
+    }
 
     void serveDirectory(std::filesystem::path root, std::string prefix = "/")
     {
@@ -366,16 +373,23 @@ private:
                 return {403, "<Error><Code>AccessDenied</Code><Message>unsigned request</Message></Error>", {{"Content-Type", "application/xml"}}, false};
             if (request.query.count("list-type")) return listing(bucket, request);
             if (request.path.size() <= base.size() + 1) return {404, "", {}, false};
-            return file(bucket.root / request.path.substr(base.size() + 1), request, etags_);
+            return file(bucket.root / request.path.substr(base.size() + 1), request, etags_, weakETag());
         }
         for (const auto& directory : directories) {
             if (!request.path.starts_with(directory.prefix)) continue;
-            return file(directory.root / request.path.substr(directory.prefix.size()), request, etags_);
+            return file(directory.root / request.path.substr(directory.prefix.size()), request, etags_, weakETag());
         }
         return {404, "not found: " + request.path, {}, false};
     }
 
-    static Response file(const std::filesystem::path& path, const Request& request, bool etag = false)
+    std::string weakETag()
+    {
+        std::lock_guard lock(mutex_);
+        return weak_etag_;
+    }
+
+    static Response file(const std::filesystem::path& path, const Request& request, bool etag = false,
+                         const std::string& weak = {})
     {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec)) return {404, "", {}, false};
@@ -385,7 +399,9 @@ private:
         Response response;
         response.headers.emplace_back("Content-Type", "application/octet-stream");
         response.headers.emplace_back("Accept-Ranges", "bytes");
-        if (etag) {
+        if (!weak.empty()) {
+            response.headers.emplace_back("ETag", "W/\"" + weak + "\"");
+        } else if (etag) {
             std::uint64_t h = 1469598103934665603ull;  // FNV-1a
             for (const unsigned char c : data) h = (h ^ c) * 1099511628211ull;
             response.headers.emplace_back("ETag", "\"" + std::to_string(h) + "\"");
@@ -471,6 +487,7 @@ private:
     std::thread acceptThread_;
     mutable std::mutex mutex_;
     std::atomic<bool> etags_{false};
+    std::string weak_etag_;
     std::vector<int> connectionFds_;
     std::vector<std::thread> connectionThreads_;
     std::vector<Directory> directories_;

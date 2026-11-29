@@ -353,6 +353,15 @@ if(VC_BUILD_APPS)
         ENVIRONMENT "VC_NGRIDS_BIN=$<TARGET_FILE:vc_ngrids>"
         TIMEOUT 180)
 
+    # Spawns vc_gen_umbilicus and vc_ngrids on a loopback store with range reads.
+    if(NOT WIN32)  # fork() and POSIX sockets
+        vc_add_test(NAME test_ngrid_tools_publish)
+        add_dependencies(test_ngrid_tools_publish vc_gen_umbilicus vc_ngrids)
+        set_tests_properties(test_ngrid_tools_publish PROPERTIES
+            ENVIRONMENT "VC_GEN_UMBILICUS_BIN=$<TARGET_FILE:vc_gen_umbilicus>;VC_NGRIDS_BIN=$<TARGET_FILE:vc_ngrids>"
+            TIMEOUT 180)
+    endif()
+
     # Spawns the built vc_grow_seg_from_seed on a synthetic sheet in store mode.
     vc_add_test(NAME test_grow_seg_store_mode LIBS doctest::doctest vc_core vc_tracer vc_object_store::vc_object_geometry)
     add_dependencies(test_grow_seg_store_mode vc_grow_seg_from_seed)

@@ -62,6 +62,9 @@ public:
                  "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY);");
             exec("CREATE TABLE IF NOT EXISTS adopted_namespaces(path TEXT PRIMARY KEY);");
             exec("CREATE TABLE IF NOT EXISTS downloads(path TEXT PRIMARY KEY, size INTEGER NOT NULL);");
+            // A file growing in place (with_file): its growth is reserved as the
+            // download `temp`, and `base` is what the file was charged before it.
+            exec("CREATE TABLE IF NOT EXISTS appends(temp TEXT PRIMARY KEY, path TEXT NOT NULL, base INTEGER NOT NULL);");
             transaction([&] {
                 clean_downloads();
                 // Budgets used to be seeded at 1 GiB, which nobody chose and which evicted the
@@ -370,6 +373,11 @@ public:
                     reservation = std::make_unique<AtomicFile>(path);
                     lock_file(reservation->fd());
                     record_download(reservation->temporary_path(), static_cast<std::size_t>(growth));
+                    Statement a(db_, "INSERT OR REPLACE INTO appends(temp,path,base) VALUES(?,?,?)");
+                    a.text(1, reservation->temporary_path());
+                    a.text(2, path);
+                    a.integer(3, before);
+                    a.step();
                 }
                 accepted = true;
             });
@@ -578,6 +586,8 @@ private:
     {
         Statement s(db_, "DELETE FROM downloads WHERE path=?");
         s.text(1, path); s.step();
+        Statement a(db_, "DELETE FROM appends WHERE temp=?");
+        a.text(1, path); a.step();
     }
 
     void record_download(const std::string& path, std::size_t size)
@@ -792,18 +802,32 @@ private:
                     scan(directory,files);
             }
         }
+        // A file growing now (with_file) has its growth reserved, part of it
+        // written already: charged what it was before, so the bytes written are
+        // counted once, in the reservation, which keeps the unwritten rest
+        // until the writer settles.
+        exec("DELETE FROM appends WHERE temp NOT IN (SELECT path FROM downloads);");
+        std::map<std::string, std::int64_t> growing;
+        {
+            Statement a(db_, "SELECT path, MIN(base) FROM appends GROUP BY path");
+            while (a.step())
+                growing[reinterpret_cast<const char*>(sqlite3_column_text(a.get(), 0))] = sqlite3_column_int64(a.get(), 1);
+        }
         {
             Statement owned(db_, "SELECT path FROM files");
             while (owned.step()) {
-                const auto path = utf8Path(reinterpret_cast<const char*>(sqlite3_column_text(owned.get(), 0)));
-                check_path(utf8String(path));
+                const std::string name = reinterpret_cast<const char*>(sqlite3_column_text(owned.get(), 0));
+                const auto path = utf8Path(name);
+                check_path(name);
                 std::error_code ec;
-                if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec)))
+                if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) {
                     // Whole files their owners write (downloads, packs) are dense:
                     // charged their length, which a file just written may not
                     // have allocated yet (APFS allocates later).
-                    files.emplace_back(std::filesystem::last_write_time(path), utf8String(path),
-                                       static_cast<std::int64_t>(std::filesystem::file_size(path)));
+                    auto size = static_cast<std::int64_t>(std::filesystem::file_size(path));
+                    if (const auto g = growing.find(name); g != growing.end()) size = std::min(size, g->second);
+                    files.emplace_back(std::filesystem::last_write_time(path), name, size);
+                }
             }
         }
         std::sort(files.begin(), files.end());

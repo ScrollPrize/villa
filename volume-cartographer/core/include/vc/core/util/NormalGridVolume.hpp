@@ -65,11 +65,13 @@ namespace vc::core::util {
         std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx) const;
         CacheStats cacheStats() const;
         void resetCacheStats() const;
-        // Reads of slices read a part at a time (range reads) that failed for
-        // good: the region could not be fetched and the slice could not be
-        // read whole either, so the query answered with no paths. A caller
-        // must not take such an answer for an empty region; GrowPatch checks
-        // this before it saves a patch.
+        // With range reads, reads of slices that failed for good: a region that
+        // could not be fetched, a slice that changed since it was first read,
+        // or one read whole (it has no exact version) whose download failed.
+        // The query answered with no paths then, and a caller must not take
+        // that for an empty region: GrowPatch checks this before it saves a
+        // patch, and the tools that publish results from normal grids check it
+        // before they publish.
         uint64_t readFailures() const;
         double coordinateScale() const;
         double outputSpiralStep() const;
