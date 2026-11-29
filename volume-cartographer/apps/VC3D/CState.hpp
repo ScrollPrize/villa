@@ -13,6 +13,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <set>
 #include <vector>
 
 #include <opencv2/core/mat.hpp>
@@ -96,6 +97,13 @@ public:
     void setStoreSelection(const std::string& kind, const std::string& id);
     // Called before a source is changed or detached; failure leaves it unchanged.
     std::function<bool()> prepareStoreSwitch;
+    // The same for a change that only affects the routes of these object kinds
+    // (a selection change, or a store reference removed or replaced that these
+    // kinds select); unset: prepareStoreSwitch.
+    std::function<bool(const std::set<std::string>& kinds)> prepareStoreKindsSwitch;
+    bool prepareStoreSwitchForKinds(const std::set<std::string>& kinds);
+    // The object kinds whose selection names this store reference.
+    std::set<std::string> kindsSelecting(const std::string& id) const;
     void pollObjectStoreChanges();
     // Crash recovery of the session's drafts (not started until the
     // application gives it a directory; the object-store owner's).
@@ -152,7 +160,9 @@ public:
     void closeAll(const std::function<void()>& afterSave = {});
 
     // --- Surfaces (inlined from CSurfaceCollection) ---
-    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false, bool isEditUpdate = false);
+    enum class SurfaceDraftMode { Automatic, Full, KeepExisting };
+    void setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend = false,
+                    bool isEditUpdate = false, SurfaceDraftMode draftMode = SurfaceDraftMode::Automatic);
     // While an edit session publishes the open surface's changed rectangles to
     // its draft itself, edit updates do not re-draft the whole surface.
     void setActiveSurfaceEditing(bool editing) { _activeSurfaceEditing = editing; }
@@ -207,10 +217,12 @@ private:
     // queries read it there rather than from its store.
     // `saved`: the surface holds its committed geometry (just opened), so its
     // draft needs no checkpoint until it changes.
-    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false);
+    void draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved = false, bool fullChannels = false);
     std::string _activeSurfaceDraft;
     SessionDrafts* _sessionDrafts = nullptr;
     bool _activeSurfaceEditing = false;
+    // A blocked transform is displayed without replacing its source draft.
+    bool _segmentationPreviewOnly = false;
 
     void restoreStoreRoutes();
     std::optional<vc::objects::AttachmentIdentity> attachedAt(const std::filesystem::path& path) const;
