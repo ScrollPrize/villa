@@ -6,8 +6,8 @@ build a boolean numpy array over the chunk grid marking which chunks actually
 exist on disk/S3. This lets callers pre-filter patches that fall entirely in
 empty regions of a sparse input volume without ever reading the underlying data.
 
-Also provides a disk cache keyed by the array's `.zarray` ETag (S3) or mtime
-(local), so repeat runs pay no listing cost after the first.
+Also provides a disk cache keyed by the array's `.zarray` ETag, so repeat runs
+on S3 pay no listing cost after the first. Local arrays are always listed.
 
 Cache lookup order (read): explicit override URL (env var
 ``VESUVIUS_CHUNK_OCCUPANCY_URL``) → sidecar next to the input array →
@@ -259,7 +259,10 @@ def build_chunk_occupancy(
         return None
 
     sig = _zarray_signature(array_url, anon=anon) if use_cache else None
-    if sig is not None:
+    # The signature only covers .zarray, so it cannot see chunks written after the
+    # cache was saved (e.g. a local copy still being filled in). Listing a local
+    # array is cheap, so only remote arrays read the cache.
+    if sig is not None and array_url.startswith("s3://"):
         cached, source = _load_cached(array_url, sig, grid_dims)
         if cached is not None:
             occ = int(cached.sum())
@@ -275,6 +278,8 @@ def build_chunk_occupancy(
                 _save_cached(array_url, sig, cached)
             return cached
         print(f"  Chunk occupancy cache MISS for {array_url} (will build and cache)")
+    elif sig is not None:
+        print(f"  Chunk occupancy cache not read for local array {array_url} (listing it)")
     elif use_cache:
         print(
             f"  Chunk occupancy cache skipped for {array_url} "
