@@ -9,6 +9,7 @@ the other side, no obstruction and CT at the join.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 import numpy as np
@@ -30,9 +31,10 @@ FAMILIES = {"V": 0, "H": 1}
 # border and has its own copy of the fiber there: a spline of the same family
 # within MATCH_RADIUS voxels of MATCH_SHARE of the dropped points. The end is
 # kept when no other block has such a copy, and when dropping the cut ends of
-# both copies would leave them less than KEEP_OVERLAP voxels of shared length,
-# so the trim never removes geometry or a join that main keeps. CUT_END is half
-# the CLI's 32-voxel block margin.
+# both copies would leave them less than KEEP_OVERLAP voxels of shared length.
+# These tests only propose a trim: trim_zone keeps it only where the zone then
+# still writes every fiber main writes. CUT_END is half the
+# CLI's 32-voxel block margin.
 CUT_END = 16.
 MATCH_RADIUS = 3.
 MATCH_SHARE = .8
@@ -126,6 +128,87 @@ def trim_cut_ends(traces: Iterable[tuple[str, np.ndarray]], low_zyx: Sequence[in
         stop = len(points) if keep[1] else last
         result.append((family, points[start:stop]))
     return result
+
+
+def _dense(points, step=.5):
+    """The polyline ``points`` resampled at most ``step`` voxels apart, its vertices included."""
+    points = np.asarray(points, dtype=np.float64)
+    if len(points) < 2:
+        return points
+    pieces = [np.linspace(a, b, max(1, int(math.ceil(np.linalg.norm(b - a) / step))), endpoint=False)
+              for a, b in zip(points[:-1], points[1:])]
+    return np.concatenate([*pieces, points[-1:]])
+
+
+def _uncovered(fibers, written, radius):
+    """The ``fibers`` no single fiber of ``written`` lies within ``radius`` voxels of along their whole length."""
+    if not written:
+        return list(fibers)
+    points = [_dense(f["points"]) for f in written]
+    owner = np.repeat(np.arange(len(written)), [len(p) for p in points])
+    everything = cKDTree(np.concatenate(points))
+    trees: dict[int, cKDTree] = {}
+    failed = []
+    for fiber in fibers:
+        line = _dense(fiber["points"])
+        candidates = {int(owner[k]) for k in everything.query_ball_point(line[0], radius)}
+        for c in candidates:
+            if written[c]["family"] != fiber["family"]:
+                continue
+            tree = trees.setdefault(c, cKDTree(points[c]))
+            if np.isfinite(tree.query(line, distance_upper_bound=radius)[0]).all():
+                break
+        else:
+            failed.append(fiber)
+    return failed
+
+
+def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds=4):
+    """A Stitcher of the zone's ``blocks`` with the cut ends trimmed, or None where no trim is kept.
+
+    ``blocks`` are Stitcher.add_block's arguments with every block's splines as fitted, and ``reach_xyz`` the
+    (low, high) corners of the box the zone's blocks read together. Each block's cut ends are trimmed against
+    its neighbours' splines (trim_cut_ends), and the zone is stitched with all the trims at once, since the two
+    copies of a fiber bent at a border join only when both are trimmed. ``writes`` gives the fibers the CLI
+    writes from a Stitcher, ``main`` those it writes from the untrimmed splines. The trims stand only if each
+    fiber of ``main`` lies within ``radius`` voxels of a single written fiber, so that none is lost, shortened
+    or split, whatever the catalogue then joins. Otherwise the trimmed splines near a fiber that fails are
+    restored and the zone is stitched again; after ``rounds`` attempts every trim is dropped.
+    """
+    boxes = [(np.asarray(low, dtype=int), np.asarray(low, dtype=int) + np.asarray(size, dtype=int))
+             for _, low, size, _, _ in blocks]
+    meets = [[j for j, (lo2, hi2) in enumerate(boxes) if j != i and np.all(lo2 < hi) and np.all(lo < hi2)]
+             for i, (lo, hi) in enumerate(boxes)]
+    reach_low, reach_high = (np.asarray(v, dtype=int)[::-1] for v in reach_xyz)
+    fitted = [list(traces) for _, _, _, traces, _ in blocks]
+    traces = []
+    for i, (low, high) in enumerate(boxes):
+        neighbours = [(family, np.asarray(points) + boxes[j][0][::-1], boxes[j][0][::-1], boxes[j][1][::-1])
+                      for j in meets[i] for family, points in fitted[j]]
+        traces.append(trim_cut_ends(fitted[i], low[::-1], high[::-1], reach_low, reach_high, neighbours))
+    changed = [(i, k) for i in range(len(blocks)) for k, ((_, a), (_, b)) in enumerate(zip(fitted[i], traces[i]))
+               if len(a) != len(b)]
+    for attempt in range(rounds):
+        if not changed:
+            return None
+        stitcher = Stitcher(Path(root) / f"trim-{attempt}")
+        try:
+            for (name, low, size, _, core), held in zip(blocks, traces):
+                stitcher.add_block(name, low, size, held, core)
+            failed = _uncovered(main, writes(stitcher), radius)
+        except BaseException:
+            stitcher.close()
+            raise
+        if not failed:
+            return stitcher
+        stitcher.close()
+        near = cKDTree(np.concatenate([_dense(f["points"]) for f in failed]))
+        blamed = [(i, k) for i, k in changed if np.isfinite(near.query(
+            np.asarray(fitted[i][k][1], dtype=np.float64)[:, ::-1] + boxes[i][0], distance_upper_bound=radius)[0]).any()]
+        for i, k in blamed or changed:
+            traces[i][k] = fitted[i][k]
+        changed = [c for c in changed if c not in set(blamed or changed)]
+    return None
 
 
 class _Frozen:

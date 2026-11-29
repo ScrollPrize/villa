@@ -1,10 +1,11 @@
 import numpy as np
+import pytest
 
 from vesuvius.fiber_spline_generator.cleanup import clean
 from vesuvius.fiber_spline_generator.cli import GAP_MODEL
 from vesuvius.fiber_spline_generator.extend.ct_support import CTSupport
 from vesuvius.fiber_spline_generator.extend.gap_model import Predictor, geometry_features
-from vesuvius.fiber_spline_generator.extend.stitch import Stitcher, trim_cut_ends
+from vesuvius.fiber_spline_generator.extend.stitch import Stitcher, trim_cut_ends, trim_zone
 
 SHAPE_XYZ = (320, 96, 96)
 
@@ -224,3 +225,122 @@ def test_short_splines_are_kept_once_by_the_block_owning_them(tmp_path):
     finally:
         stitcher.close()
     assert len(fibers) == 1 and fibers[0]["family"] == 1
+
+
+# The review's cases (villa #2711): zones of default 512-voxel blocks whose fitted splines main stitches into
+# fibers that the trim must not lose, shorten or split.
+def straight(x, y, z):
+    """ZYX points of a straight spline: the one coordinate given as a (start, stop) range runs at 0.5-voxel steps."""
+    ranged = {name: v for name, v in (("x", x), ("y", y), ("z", z)) if isinstance(v, tuple)}
+    (name, (start, stop)), = ranged.items()
+    values = np.arange(start, stop + 0.25, 0.5)
+    at = {"x": x, "y": y, "z": z, name: values}
+    return np.stack([np.broadcast_to(np.asarray(at[k], float), values.shape) for k in "zyx"], axis=1)
+
+
+def zone(tmp_path, owned_xyz, fitted, shape_xyz, trim=True):
+    """The fibers the CLI writes for a zone filling a volume of ``shape_xyz``: the blocks ``owned_xyz`` (origin,
+    size) with their fitted ``(family, absolute ZYX)`` splines, cut ends trimmed or not, stitched and cleaned at the
+    default join angle and length."""
+    from vesuvius.fiber_spline_generator.cli import BLOCK_MARGIN, DEFAULT_MAX_JOIN_ANGLE, DEFAULT_MIN_LENGTH
+
+    shape = np.asarray(shape_xyz)
+    boxes = [(np.maximum(np.asarray(o) - BLOCK_MARGIN, 0), np.minimum(np.asarray(o) + np.asarray(s) + BLOCK_MARGIN, shape))
+             for o, s in owned_xyz]
+    blocks = [(f"block-{i}", low.tolist(), (high - low).tolist(), [(family, points - low[::-1]) for family, points in fitted[i]],
+               (np.asarray(o), np.asarray(o) + np.asarray(s))) for i, ((o, s), (low, high)) in enumerate(zip(owned_xyz, boxes))]
+
+    def writes(stitcher):
+        return clean(stitcher.stitched(), DEFAULT_MAX_JOIN_ANGLE, DEFAULT_MIN_LENGTH)
+
+    stitcher = Stitcher(tmp_path / "main")
+    try:
+        for block in blocks:
+            stitcher.add_block(*block)
+        main = writes(stitcher)
+        if not trim:
+            return main
+        trimmed = trim_zone(tmp_path / "trim", blocks, (np.zeros(3), shape), writes, main)
+        if trimmed is None:
+            return main
+        try:
+            return writes(trimmed)
+        finally:
+            trimmed.close()
+    finally:
+        stitcher.close()
+
+
+def uncovered(main, trimmed, radius=3.):
+    """The fibers of ``main`` that no single fiber of ``trimmed`` covers to within ``radius`` voxels: the largest
+    distance from a point of the main fiber (its segments sampled every 0.25 voxels) to the trimmed polyline."""
+    def sampled(points):
+        points = np.asarray(points, float)
+        return np.concatenate([np.linspace(a, b, 1 + int(np.ceil(np.linalg.norm(b - a) / .25))) for a, b in zip(points[:-1], points[1:])])
+
+    def distance(p, points):
+        a, b = np.asarray(points[:-1], float), np.asarray(points[1:], float)
+        t = np.clip(np.einsum("ij,ij->i", p - a, b - a) / np.maximum(np.einsum("ij,ij->i", b - a, b - a), 1e-12), 0, 1)
+        return np.linalg.norm(a + t[:, None] * (b - a) - p, axis=1).min()
+
+    def covers(t, f):
+        return t["family"] == f["family"] and max(distance(p, t["points"]) for p in sampled(f["points"])) <= radius
+    return [f for f in main if not any(covers(t, f) for t in trimmed)]
+
+
+TWO_BLOCKS = [((0, 0, 0), (512, 160, 160)), ((512, 0, 0), (512, 160, 160))]
+FOUR_BLOCKS = [((x, y, 0), (512, 512, 160)) for y in (0, 512) for x in (0, 512)]
+REVIEW_CASES = {
+    # The trim makes two overlaps admissible at block 0's tip; the catalogue selects neither, and cleanup drops
+    # the 98.5, 91 and 44-voxel pieces. Main writes one fiber over x 428..588.
+    "two contenders at one tip": (TWO_BLOCKS, (1024, 160, 160), [
+        [("V", straight((428, 537), 48, 12))],
+        [("V", straight((497, 588), 49, 13)), ("V", straight((483, 540), 47, 12))]]),
+    # The same conflict at block 1's tip, with the two contenders in block 0.
+    "two contenders at the other tip": (TWO_BLOCKS, (1024, 160, 160), [
+        [("V", straight((436, 527), 49, 13)), ("V", straight((484, 541), 47, 12))],
+        [("V", straight((487, 596), 48, 12))]]),
+    # Cut back to x 526.5, block 0's trace shares 19.5 voxels with its continuation, under the catalogue's 24,
+    # and joins the shorter trace instead: the fiber ends at x 538, not 596.
+    "a shorter continuation replaces the original": (TWO_BLOCKS, (1024, 160, 160), [
+        [("V", straight((428, 537), 48, 12))],
+        [("V", straight((507, 596), 49, 13)), ("V", straight((497, 538), 47, 12))]]),
+    # Two blocks below the y border both fit the 107-voxel trace and both drop its tail past y 527: 97 voxels are
+    # left, under the 100 cleanup keeps.
+    "two blocks trim the same tail": (FOUR_BLOCKS, (1024, 1024, 160), [
+        [("V", straight(512, (430, 537), 12))], [("V", straight(512, (430, 537), 12))], [], []]),
+    # 1.75 voxels beside block 0's trace, block 1's passes the trim's proximity test and fails the catalogue's
+    # overlap test: the only trace long enough to write is cut to 99 voxels.
+    "a neighbour too far to join": (TWO_BLOCKS, (1024, 160, 160), [
+        [("V", straight((428, 537), 48, 12))],
+        [("V", straight((497, 560), 49.75, 12))]]),
+    # Block 1's spline keeps its bent start, which fails the overlap test: block 0's trace, cut to 98.5 voxels,
+    # joins nothing and is dropped. Main writes both.
+    "a neighbour with a bent start": (TWO_BLOCKS, (1024, 160, 160), [
+        [("V", straight((429, 537), 48, 12))],
+        [("V", hooked(straight((497, 640), 48, 12), 497))]]),
+}
+
+
+def test_main_writes_a_fiber_in_every_review_case(tmp_path):
+    for name, (owned, shape, fitted) in REVIEW_CASES.items():
+        main = zone(tmp_path / name / "main", owned, fitted, shape, trim=False)
+        assert main, name
+
+
+@pytest.mark.parametrize("name", sorted(REVIEW_CASES))
+def test_the_trim_keeps_every_fiber_main_writes(tmp_path, name):
+    owned, shape, fitted = REVIEW_CASES[name]
+    main = zone(tmp_path / "main", owned, fitted, shape, trim=False)
+    trimmed = zone(tmp_path / "trimmed", owned, fitted, shape)
+    assert not uncovered(main, trimmed), [(f["points"][0].round(1), f["points"][-1].round(1)) for f in uncovered(main, trimmed)]
+
+
+def test_the_zone_still_joins_copies_bent_at_the_seam(tmp_path):
+    # Both copies bend where their block's border cuts them: main writes the fiber twice over x 480..543.
+    fitted = [[("V", hooked(straight((300, 543), 48, 12), 543))], [("V", hooked(straight((480, 760), 48, 12), 480))]]
+    main = zone(tmp_path / "main", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
+    assert len(main) == 2
+    (fiber,) = zone(tmp_path / "trimmed", TWO_BLOCKS, fitted, (1024, 160, 160))
+    assert np.isclose(fiber["points"][:, 0].min(), 300) and np.isclose(fiber["points"][:, 0].max(), 760)
+    assert not uncovered(main, [fiber])
