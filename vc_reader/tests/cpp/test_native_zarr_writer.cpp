@@ -508,6 +508,40 @@ void replaceWhileOpen(const fs::path& root)
 }
 
 // A reader holding a shard open while a writer rewrites or removes it.
+// On every volume, removing a shard's last chunk while another reader holds the shard either
+// frees the key at once or fails and leaves the shard readable; it never reports success while
+// the name is still taken. Where a file that is open elsewhere can be replaced (see
+// replaceWhileOpenExpected), the removal must succeed.
+void removeWhileHeld(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    auto w = vcr::zarr::Writer::create(root / "remove-while-held", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), stored, body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    const auto shard = w.chunkPath({0, 0, 0});
+    vcr::LocalShard held(shard, layout);
+    require(held.readEntry(0, stored), "shard has the chunk");
+    bool removed = false;
+    try {
+        removed = w.removeChunk({0, 0, 0});
+    } catch (const std::exception&) {
+        require(!replaceWhileOpenExpected(root), "removal while a reader holds the shard succeeds here");
+        require(held.readEntry(0, body) && body == stored, "a refused removal leaves the held reader's chunk");
+        require(vcr::LocalShard(shard, layout).readEntry(0, body) && body == stored,
+                "a refused removal leaves the shard readable");
+        return;
+    }
+    require(removed, "the last chunk is removed");
+    require(!fs::exists(shard), "a removed shard's key is free at once");
+    require(held.readEntry(0, body) && body == stored, "the held reader keeps the removed chunk");
+    w.writeChunk({0, 0, 0}, second.data(), second.size());
+    require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
+}
+
 void shardWhileRead(const fs::path& root)
 {
     if (!replaceWhileOpenExpected(root)) return;
@@ -1066,6 +1100,7 @@ int main()
         shardOpenDoesNotLeak(root);
         replaceWhileOpen(root);
         shardWhileRead(root);
+        removeWhileHeld(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {

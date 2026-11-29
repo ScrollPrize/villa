@@ -170,6 +170,47 @@ void replace_file(const std::filesystem::path& from, const std::filesystem::path
     }
 }
 
+namespace {
+// FILE_DISPOSITION_INFO_EX, declared here because older MinGW headers lack it.
+struct DispositionInfoEx {
+    DWORD flags;
+};
+constexpr DWORD kDispositionDelete = 0x1, kDispositionPosixSemantics = 0x2;
+constexpr FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+
+[[noreturn]] void remove_failed(const std::filesystem::path& path, DWORD error)
+{
+    throw std::filesystem::filesystem_error("cannot remove file", path,
+                                            std::error_code(static_cast<int>(error), std::system_category()));
+}
+}  // namespace
+
+void remove_file(const std::filesystem::path& path)
+{
+    HANDLE handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD error = ::GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+        remove_failed(path, error);
+    }
+    DispositionInfoEx posix{kDispositionDelete | kDispositionPosixSemantics};
+    const bool removed = ::SetFileInformationByHandle(handle, kFileDispositionInfoEx, &posix, sizeof posix) != 0;
+    ::CloseHandle(handle);
+    if (removed) return;
+    // No POSIX delete here (FAT, exFAT, older Windows). An ordinary delete of a file another
+    // handle holds would leave the name pending; an exclusive handle refuses instead, and with
+    // no other handle the name is gone when it closes.
+    handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (handle == INVALID_HANDLE_VALUE) remove_failed(path, ::GetLastError());
+    FILE_DISPOSITION_INFO legacy{TRUE};
+    const bool deleted = ::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy) != 0;
+    const DWORD error = deleted ? 0 : ::GetLastError();
+    ::CloseHandle(handle);
+    if (!deleted) remove_failed(path, error);
+}
+
 int fstat(int fd, FileStat& out)
 {
     struct _stat64 st{};

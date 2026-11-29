@@ -291,7 +291,7 @@ struct Writer::Impl {
         if (!replacement && !existed) return false;
         if (!replacement && !remaining) {
             previous.close();  // Windows cannot delete a file that is still open
-            fs::remove(file);
+            platform::remove_file(file);  // the key is free when this returns, or nothing changed
             return true;
         }
         detail::atomicWriteFile(file, [&](std::ostream& out) {
