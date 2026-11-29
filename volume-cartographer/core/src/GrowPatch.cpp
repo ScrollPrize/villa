@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <sstream>
 #include <cmath>
 #include <queue>
 #include <unordered_map>
@@ -2183,24 +2184,44 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         int inpaint_skip = 0;
         constexpr int margin = 4;
 
+        // Holes are solved independently and in parallel. Every hole reads the
+        // surface as it was before inpainting (a hole's ROI never sees another
+        // hole's fill), and the results are written back in contour order, so
+        // the output does not depend on thread count or scheduling.
+        const cv::Mat_<cv::Vec3f> source_points = result_points.clone();
+        struct HoleResult {
+            cv::Rect roi;
+            cv::Mat_<uchar> mask;
+            TraceParameters params;
+            bool filled = false;
+            bool skipped = false;
+            std::string message;
+        };
+        std::vector<HoleResult> hole_results(contours.size());
+
+#pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < static_cast<int>(contours.size()); ++i) {
+            HoleResult& out = hole_results[i];
             if (hierarchy[i][3] == -1) {
-                ++inpaint_skip;
+                out.skipped = true;
                 continue;
             }
 
             cv::Rect roi = cv::boundingRect(contours[i]);
             roi.x = std::max(0, roi.x - margin);
             roi.y = std::max(0, roi.y - margin);
-            roi.width = std::min(result_points.cols - roi.x, roi.width + 2 * margin);
-            roi.height = std::min(result_points.rows - roi.y, roi.height + 2 * margin);
+            roi.width = std::min(source_points.cols - roi.x, roi.width + 2 * margin);
+            roi.height = std::min(source_points.rows - roi.y, roi.height + 2 * margin);
+            out.roi = roi;
 
             if (roi.width <= 4 || roi.height <= 4 ||
                 roi.x < 2 || roi.y < 2 ||
-                roi.x + roi.width > result_points.cols - 2 ||
-                roi.y + roi.height > result_points.rows - 2) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: insufficient margin around roi " << roi << std::endl;
+                roi.x + roi.width > source_points.cols - 2 ||
+                roi.y + roi.height > source_points.rows - 2) {
+                out.skipped = true;
+                std::ostringstream msg;
+                msg << "skip ROI inpaint: insufficient margin around roi " << roi;
+                out.message = msg.str();
                 continue;
             }
 
@@ -2217,7 +2238,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             // the hole: keep every valid cell fixed.
             for (int y = 0; y < roi.height; ++y) {
                 for (int x = 0; x < roi.width; ++x) {
-                    if (result_points(roi.y + y, roi.x + x)[0] != -1.0f) {
+                    if (source_points(roi.y + y, roi.x + x)[0] != -1.0f) {
                         inpaint_mask(y, x) = 1;
                     }
                 }
@@ -2229,7 +2250,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             local_params.state = cv::Mat_<uint8_t>(roi.size(), static_cast<uint8_t>(0));
             for (int y = 0; y < roi.height; ++y) {
                 for (int x = 0; x < roi.width; ++x) {
-                    const cv::Vec3f& p = result_points(roi.y + y, roi.x + x);
+                    const cv::Vec3f& p = source_points(roi.y + y, roi.x + x);
                     if (p[0] != -1.0f) {
                         local_params.dpoints(y, x) = cv::Vec3d(p[0], p[1], p[2]);
                         local_params.state(y, x) = STATE_LOC_VALID | STATE_COORD_VALID;
@@ -2238,37 +2259,46 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             }
 
             bool did_inpaint = false;
+            std::ostringstream msg;
             try {
                 did_inpaint = inpaint(cv::Rect(0, 0, roi.width, roi.height),
                                       inpaint_mask,
                                       local_params,
                                       trace_data);
+                if (!did_inpaint) {
+                    msg << "skip ROI inpaint: mask border check failed for roi " << roi;
+                }
             } catch (const cv::Exception& ex) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: OpenCV exception for roi " << roi << " => " << ex.what() << std::endl;
-                continue;
+                msg << "skip ROI inpaint: OpenCV exception for roi " << roi << " => " << ex.what();
             } catch (const std::exception& ex) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: exception for roi " << roi << " => " << ex.what() << std::endl;
-                continue;
+                msg << "skip ROI inpaint: exception for roi " << roi << " => " << ex.what();
             } catch (...) {
+                msg << "skip ROI inpaint: unknown exception for roi " << roi;
+            }
+            out.message = msg.str();
+            out.skipped = !did_inpaint;
+            out.filled = did_inpaint;
+            if (did_inpaint) {
+                out.mask = std::move(inpaint_mask);
+                out.params = std::move(local_params);
+            }
+        }
+
+        for (const HoleResult& res : hole_results) {
+            if (!res.message.empty()) {
+                std::cout << res.message << std::endl;
+            }
+            if (res.skipped) {
                 ++inpaint_skip;
-                std::cout << "skip ROI inpaint: unknown exception for roi " << roi << std::endl;
                 continue;
             }
-
-            if (!did_inpaint) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: mask border check failed for roi " << roi << std::endl;
-                continue;
-            }
-
+            const cv::Rect& roi = res.roi;
             for (int y = 0; y < roi.height; ++y) {
                 for (int x = 0; x < roi.width; ++x) {
-                    if (inpaint_mask(y, x) != 0 || !(local_params.state(y, x) & STATE_LOC_VALID)) {
+                    if (res.mask(y, x) != 0 || !(res.params.state(y, x) & STATE_LOC_VALID)) {
                         continue;
                     }
-                    const cv::Vec3d& p = local_params.dpoints(y, x);
+                    const cv::Vec3d& p = res.params.dpoints(y, x);
                     if (p[0] != -1.0) {
                         result_points(roi.y + y, roi.x + x) =
                             cv::Vec3f(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]));
