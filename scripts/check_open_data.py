@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Compare a Vesuvius open-data bucket with the `metadata.json` that describes it.
+
+The bucket and `metadata.json` are published by different jobs and nothing
+compares them afterwards.  This script does that comparison with read-only
+requests: S3 list calls plus one small `.zattrs` GET per surface volume.  No
+volume data is downloaded.
+
+Checks:
+
+  orphan  A folder under `<sample>/volumes/` that no origin in the same sample's
+          `metadata.json` entry points at.  A sample missing from the catalogue
+          is not covered.
+  scale   A surface volume whose OME-NGFF in-plane pixel size is not what its
+          own folder name implies: `<px>um-...-L<k>.zarr` -> `px * 2 ** k`.
+          Z spacing is not checked, and a scale with no axis unit is the
+          renderer's relative pyramid, accepted only when it is 1.0.
+  level   A surface volume whose `source_group` disagrees with its `-L<k>` suffix.
+
+Origin paths are read as keys in the audited bucket, which is how the public
+catalogue publishes them.
+
+Usage:
+
+    python3 scripts/check_open_data.py                 # every check, table output
+    python3 scripts/check_open_data.py --json          # machine readable
+    python3 scripts/check_open_data.py --check orphan  # one check
+    python3 scripts/check_open_data.py --catalog local/metadata.json
+
+Exit status: 0 when the bucket matches, 1 when anything was reported, and 2 when
+the audit could not run: an unreadable catalogue, a bucket request that kept
+failing, or no surface volume readable at all.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import http.client
+import json
+import math
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ElementTree
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+DEFAULT_BUCKET = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com"
+DEFAULT_CATALOG = "metadata.json"
+S3_NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+SURFACE_NAME = re.compile(
+    r"^(?P<px>[0-9.]+)um-.*?volume-[0-9]+(?P<suffix>(?:-[A-Za-z0-9]+)*)\.zarr$"
+)
+LEVEL_SUFFIX = re.compile(r"-L(?P<level>[0-9]+)(?=$|-)")
+RELATIVE_SCALE = 1.0
+# Folder names print the pixel size with up to three decimals, so a value within
+# a thousandth of `px * 2 ** k` is the same size rounded.
+SCALE_TOLERANCE = 1e-3
+# Voxel units the renderer writes, as micrometres per unit.
+MICROMETERS_PER_UNIT = {
+    "micrometer": 1.0, "micrometre": 1.0, "um": 1.0, "\u00b5m": 1.0,
+    "nanometer": 1e-3, "nanometre": 1e-3, "nm": 1e-3,
+    "millimeter": 1e3, "millimetre": 1e3, "mm": 1e3,
+    "meter": 1e6, "metre": 1e6, "m": 1e6,
+}
+CHECKS = ("orphan", "scale", "level")
+
+
+class BucketError(RuntimeError):
+    """A bucket request failed, or the requested key does not exist."""
+
+
+class TransientBucketError(BucketError):
+    """The bucket kept failing, so the audit would be incomplete."""
+
+
+class Store(Protocol):
+    """The two read operations the checks need."""
+
+    def read(self, key: str) -> bytes: ...
+
+    def folders(self, prefix: str) -> tuple[str, ...]: ...
+
+
+class HttpStore:
+    """Read-only S3 over HTTPS: a plain GET plus list-objects-v2 with a delimiter."""
+
+    def __init__(
+        self, base: str = DEFAULT_BUCKET, *, timeout: float = 30.0, attempts: int = 4,
+    ) -> None:
+        self.base = base.rstrip("/") + "/"
+        self.timeout = timeout
+        self.attempts = attempts
+
+    def read(self, key: str) -> bytes:
+        raw = self._get(self.base + key)
+        if raw[:2] != b"\x1f\x8b":
+            return raw
+        try:
+            return gzip.decompress(raw)
+        except (OSError, EOFError) as failure:
+            raise BucketError(f"cannot decompress {key}: {failure}") from failure
+
+    def folders(self, prefix: str) -> tuple[str, ...]:
+        found: list[str] = []
+        token: str | None = None
+        while True:
+            query = {"list-type": "2", "prefix": prefix, "delimiter": "/", "max-keys": "1000"}
+            if token:
+                query["continuation-token"] = token
+            url = self.base + "?" + urllib.parse.urlencode(query)
+            try:
+                page = ElementTree.fromstring(self._get(url))
+            except ElementTree.ParseError as failure:
+                raise BucketError(f"cannot parse the listing of {prefix}: {failure}") from failure
+            found.extend(
+                node.findtext(S3_NAMESPACE + "Prefix") or ""
+                for node in page.iter(S3_NAMESPACE + "CommonPrefixes")
+            )
+            token = page.findtext(S3_NAMESPACE + "NextContinuationToken") or None
+            if not token:
+                return tuple(found)
+
+    def _get(self, url: str) -> bytes:
+        error: Exception | None = None
+        for attempt in range(self.attempts):
+            try:
+                with urllib.request.urlopen(url, timeout=self.timeout) as response:
+                    return response.read()
+            except urllib.error.HTTPError as failure:
+                if failure.code < 500:
+                    raise BucketError(f"HTTP {failure.code} for {url}") from failure
+                error = failure
+            except (OSError, http.client.HTTPException) as failure:
+                # URLError, timeouts, resets, and a short body (IncompleteRead).
+                error = failure
+            if attempt + 1 < self.attempts:
+                time.sleep(0.5 * 2 ** attempt)
+        raise TransientBucketError(
+            f"request failed after {self.attempts} attempts: {url} ({error})")
+
+
+@dataclass(frozen=True)
+class Finding:
+    check: str
+    subject: str
+    detail: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"check": self.check, "subject": self.subject, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class SurfaceName:
+    pixel_um: float
+    level: int
+
+
+@dataclass(frozen=True)
+class DeclaredScale:
+    value: float
+    unit: str | None
+
+
+@dataclass(frozen=True)
+class Coverage:
+    total: int
+    checked: int
+    skipped_paths: tuple[str, ...] = ()
+
+    @property
+    def skipped(self) -> int:
+        return self.total - self.checked
+
+
+@dataclass(frozen=True)
+class Report:
+    findings: list[Finding]
+    surface: Coverage
+    samples: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "findings": [finding.as_dict() for finding in self.findings],
+            "surface_volumes": {
+                "total": self.surface.total,
+                "checked": self.surface.checked,
+                "skipped": self.surface.skipped,
+                "skipped_paths": list(self.surface.skipped_paths),
+            },
+            "samples": self.samples,
+        }
+
+
+def load_catalog(
+    store: Store, source: str = DEFAULT_CATALOG, *, local: bool = True,
+) -> dict[str, Any]:
+    """Read `metadata.json` from a local path when asked, otherwise from the bucket."""
+    if local and os.path.isfile(source):
+        with open(source, "rb") as handle:
+            raw = handle.read()
+        document = json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+    else:
+        document = json.loads(store.read(source))
+    if not isinstance(document, dict) or not isinstance(document.get("samples"), dict):
+        raise ValueError(f"{source} is not a Vesuvius catalogue")
+    return document
+
+
+def _data_origins(record: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    for entry in record.get("data") or ():
+        if not isinstance(entry, dict):
+            continue
+        for origin in entry.get("origins") or ():
+            if isinstance(origin, dict):
+                yield origin
+
+
+def sample_references(sample: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Every origin path in one sample's entry, as (full paths, folder names)."""
+    paths: set[str] = set()
+    names: set[str] = set()
+    for group in ("volumes", "segments"):
+        for record in (sample.get(group) or {}).values():
+            for origin in _data_origins(record):
+                path = str(origin.get("path") or "").strip().rstrip("/")
+                if path:
+                    paths.add(path)
+                    names.add(path.rsplit("/", 1)[-1])
+    return paths, names
+
+
+def check_orphans(document: dict[str, Any], store: Store) -> list[Finding]:
+    findings: list[Finding] = []
+    for sample_name in sorted(document["samples"]):
+        paths, names = sample_references(document["samples"][sample_name])
+        for folder in store.folders(f"{sample_name}/volumes/"):
+            path = folder.rstrip("/")
+            # The folder-name match keeps a relative origin path from being
+            # reported as an orphan.  It stays inside this sample: a folder that
+            # only another sample catalogues is still an orphan here.
+            if path in paths or path.rsplit("/", 1)[-1] in names:
+                continue
+            findings.append(Finding(
+                "orphan", path + "/",
+                "no metadata.json data entry points at this volume folder"))
+    return findings
+
+
+def surface_volume_paths(document: dict[str, Any]) -> tuple[str, ...]:
+    paths: set[str] = set()
+    for sample in document["samples"].values():
+        for segment in (sample.get("segments") or {}).values():
+            for origin in _data_origins(segment):
+                path = str(origin.get("path") or "").strip().rstrip("/")
+                if "/surface-volumes/" in path and path.endswith(".zarr"):
+                    paths.add(path + "/")
+    return tuple(sorted(paths))
+
+
+def parse_surface_name(path: str) -> SurfaceName | None:
+    """`<px>um-...-volume-<id>[-L<k>...].zarr/` -> pixel size and pyramid level."""
+    name = path.rstrip("/").rsplit("/", 1)[-1]
+    match = SURFACE_NAME.match(name)
+    if match is None:
+        return None
+    try:
+        pixel_um = float(match.group("px"))
+    except ValueError:
+        return None
+    level = LEVEL_SUFFIX.search(match.group("suffix"))
+    return SurfaceName(pixel_um, int(level.group("level")) if level else 0)
+
+
+def _axis_index(axes: Sequence[Any], name: str) -> int | None:
+    for index, axis in enumerate(axes):
+        if isinstance(axis, dict) and axis.get("name") == name:
+            return index
+    return None
+
+
+def declared_scale(attrs: dict[str, Any]) -> DeclaredScale | None:
+    """The in-plane pixel size and its unit, when both are readable.
+
+    The renderer writes ZYX axes with `scale = (voxel * slice_step, voxel / px, voxel / px)`,
+    so the first scale value is the spacing between layers, not the pixel size.
+    """
+    try:
+        multiscale = attrs["multiscales"][0]
+        dataset = multiscale["datasets"][0]
+        scale = next(
+            transform["scale"] for transform in dataset["coordinateTransformations"]
+            if transform.get("type") == "scale")
+        axes = multiscale.get("axes") or ()
+        index = _axis_index(axes, "x")
+        if index is None or index >= len(scale):
+            index = len(scale) - 1
+        value = float(scale[index])
+    except (KeyError, IndexError, StopIteration, TypeError, ValueError):
+        return None
+    axis = axes[index] if index < len(axes) and isinstance(axes[index], dict) else {}
+    unit = axis.get("unit")
+    return DeclaredScale(value, str(unit) if unit else None)
+
+
+def _micrometers(declared: DeclaredScale) -> float | None:
+    """The declared pixel size in micrometres, or None for a unit we cannot read."""
+    factor = MICROMETERS_PER_UNIT.get((declared.unit or "").strip().lower())
+    return None if factor is None else declared.value * factor
+
+
+def _surface_findings(
+    path: str, name: SurfaceName, declared: DeclaredScale, attrs: dict[str, Any],
+    checks: Sequence[str],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if "scale" in checks:
+        if declared.unit is None:
+            if not math.isclose(declared.value, RELATIVE_SCALE, rel_tol=0.0, abs_tol=1e-9):
+                findings.append(Finding(
+                    "scale", path,
+                    f"declared {declared.value:g} with no axis unit; "
+                    f"a unitless pyramid must be relative ({RELATIVE_SCALE:g})"))
+        else:
+            expected = name.pixel_um * 2 ** name.level
+            value_um = _micrometers(declared)
+            if value_um is None:
+                findings.append(Finding(
+                    "scale", path,
+                    f"declared {declared.value:g} with unit {declared.unit!r}, "
+                    "which cannot be compared with the folder name"))
+            elif not math.isclose(value_um, expected, rel_tol=SCALE_TOLERANCE):
+                findings.append(Finding(
+                    "scale", path,
+                    f"declared {value_um:g} um, folder name implies "
+                    f"{expected:g} um ({name.pixel_um:g} um x 2^{name.level})"))
+    source_group = attrs.get("source_group")
+    if ("level" in checks and isinstance(source_group, int)
+            and not isinstance(source_group, bool) and source_group != name.level):
+        findings.append(Finding(
+            "level", path,
+            f"source_group is {source_group} but the folder name says -L{name.level}"))
+    return findings
+
+
+def check_surface_volumes(
+    document: dict[str, Any], store: Store, *, checks: Sequence[str] = CHECKS, workers: int = 8,
+) -> tuple[list[Finding], Coverage]:
+    paths = surface_volume_paths(document)
+
+    def inspect(path: str) -> list[Finding] | None:
+        name = parse_surface_name(path)
+        if name is None:
+            return None
+        try:
+            attrs = json.loads(store.read(path + ".zattrs"))
+        except TransientBucketError:
+            raise
+        except (BucketError, ValueError):
+            return None
+        if not isinstance(attrs, dict):
+            return None
+        declared = declared_scale(attrs)
+        if declared is None:
+            return None
+        return _surface_findings(path, name, declared, attrs, checks)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(inspect, paths))
+    findings = [finding for result in results if result for finding in result]
+    skipped = tuple(path for path, result in zip(paths, results, strict=True) if result is None)
+    return findings, Coverage(len(paths), len(paths) - len(skipped), skipped)
+
+
+def audit(
+    document: dict[str, Any], store: Store, *, checks: Sequence[str] = CHECKS, workers: int = 8,
+) -> Report:
+    findings: list[Finding] = []
+    surface = Coverage(0, 0)
+    if "orphan" in checks:
+        findings += check_orphans(document, store)
+    if "scale" in checks or "level" in checks:
+        surface_findings, surface = check_surface_volumes(
+            document, store, checks=checks, workers=workers)
+        findings += surface_findings
+    findings.sort(key=lambda finding: (finding.check, finding.subject))
+    return Report(findings, surface, len(document["samples"]))
+
+
+def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare the public open-data bucket with its metadata.json.")
+    parser.add_argument("--bucket", default=DEFAULT_BUCKET, help="bucket base URL")
+    parser.add_argument(
+        "--catalog", default=None,
+        help=f"bucket key or local metadata.json path (default: {DEFAULT_CATALOG} in the bucket)")
+    parser.add_argument(
+        "--check", action="append", choices=CHECKS,
+        help="run only this check (repeatable; default: all)")
+    parser.add_argument("--workers", type=int, default=8, help="parallel .zattrs requests")
+    parser.add_argument("--json", action="store_true", help="emit findings as JSON")
+    args = parser.parse_args(argv)
+
+    source = args.catalog or DEFAULT_CATALOG
+    store = store or HttpStore(args.bucket)
+    try:
+        document = load_catalog(store, source, local=args.catalog is not None)
+    except (BucketError, OSError, ValueError) as error:
+        print(f"cannot read the catalogue: {error}", file=sys.stderr)
+        return 2
+    if args.catalog is not None and os.path.isfile(args.catalog):
+        print(f"catalogue: local file {args.catalog}", file=sys.stderr)
+
+    checks = tuple(args.check or CHECKS)
+    try:
+        report = audit(document, store, checks=checks, workers=args.workers)
+    except BucketError as error:
+        print(f"bucket request failed: {error}", file=sys.stderr)
+        return 2
+    except Exception as error:  # anything unexpected must not look like a finding
+        print(f"audit failed: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report.as_dict(), indent=2))
+    else:
+        for finding in report.findings:
+            print(f"{finding.check:6} {finding.subject}")
+            print(f"       {finding.detail}")
+        print(f"\n{len(report.findings)} finding(s)")
+
+    if report.surface.total:
+        print(
+            f"{report.surface.checked}/{report.surface.total} surface volumes checked, "
+            f"{report.surface.skipped} skipped; {report.samples} samples",
+            file=sys.stderr)
+        if not report.surface.checked:
+            print("no surface volume could be read; the audit is empty", file=sys.stderr)
+            return 2
+    return 1 if report.findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
