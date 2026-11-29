@@ -38,7 +38,7 @@ def test_cells_become_one_over_scale_and_stay_on_the_surface():
     r = np.hypot(out[..., 0][v] - 2000, out[..., 1][v] - 2000)
     # linear interpolation between input vertices: sagitta of a 60-voxel chord is 0.75 voxels
     assert np.abs(r - radius).max() < 1.0
-    assert stats["handedness_in"] == stats["handedness_out"]
+    assert stats["flipped_cells_dropped"] == 0
     # rows still run along z, in the same direction
     z = np.where(v, out[..., 2], np.nan)
     assert np.nanmean(np.diff(np.nanmean(z, 1))) > 0
@@ -71,3 +71,17 @@ def test_cli_writes_tifxyz_and_refuses_to_overwrite(tmp_path):
     dr, dc = steps(out)
     assert abs(np.median(dc) - 20) < 0.3
     assert rg.main([str(src), str(dst)]) == 2
+
+
+def test_cells_across_a_hole_are_not_renderable():
+    from vc_reader import tifxyz
+
+    rows, cols = np.mgrid[0:30, 0:40].astype(np.float64)
+    for r, c in [(4, 8), (5, 12)]:
+        xyz = np.stack([cols * 11.1, rows * 11.1, np.full_like(rows, 500.0)], -1)
+        xyz[r, c] = -1
+        out, _ = rg.regrid(xyz, 0.05)
+        gy, gx = np.mgrid[0:out.shape[0] - 1:0.1, 0:out.shape[1] - 1:0.1].astype(np.float32)
+        p, ok = tifxyz.Surface(np.ascontiguousarray(out)).points_at(gy, gx)[:2]
+        dc, dr = (np.asarray(p)[np.asarray(ok, bool)][:, :2] / 11.1 - [c, r]).T
+        assert not ((abs(dc) < 0.95) & (abs(dr) < 0.95) & (abs(dc + dr) < 0.95)).any(), (r, c)

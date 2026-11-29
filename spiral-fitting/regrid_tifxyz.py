@@ -38,7 +38,9 @@ from scipy.sparse.csgraph import connected_components
 
 
 def read_tifxyz(path: Path):
-    xyz = np.stack([tifffile.imread(path / f"{c}.tif") for c in "xyz"], -1).astype(np.float64)
+    from vc_reader import tifxyz
+
+    xyz = tifxyz.read(path).xyz.astype(np.float64)
     meta = json.loads((path / "meta.json").read_text())
     return xyz, meta
 
@@ -54,6 +56,11 @@ def grid_triangles(valid: np.ndarray) -> np.ndarray:
     a, b, c, d = idx[:-1, :-1], idx[:-1, 1:], idx[1:, :-1], idx[1:, 1:]
     va, vb, vc, vd = valid[:-1, :-1], valid[:-1, 1:], valid[1:, :-1], valid[1:, 1:]
     return np.concatenate([np.stack([a, b, c], -1)[va & vb & vc], np.stack([b, d, c], -1)[vb & vd & vc]])
+
+
+def renderable_cells(xyz: np.ndarray) -> np.ndarray:
+    v = valid_mask(xyz)
+    return v[:-1, :-1] & v[:-1, 1:] & v[1:, :-1] & v[1:, 1:]
 
 
 def clean_triangles(xyz, tris, max_edge_factor=3.0, min_normal_dot=0.5):
@@ -105,22 +112,10 @@ def arap_uv(points, tris, uv0, iters=50):
     return igl.arap_solve(uv0[pin], data, uv0)
 
 
-def handedness(xyz: np.ndarray) -> float:
-    """Sign of (d/dcol x d/drow) . (point - axis): which side the grid normal faces."""
-    v = valid_mask(xyz)
-    dc = xyz[:-1, 1:] - xyz[:-1, :-1]
-    dr = xyz[1:, :-1] - xyz[:-1, :-1]
-    n = np.cross(dc, dr)
-    ok = v[:-1, 1:] & v[:-1, :-1] & v[1:, :-1]
-    p = xyz[:-1, :-1].copy()
-    p[..., 2] = 0
-    centre = np.zeros(3)
-    centre[:2] = xyz[..., :2][v].mean(0)
-    return float(np.sign(np.mean(((p - centre) * n).sum(-1)[ok])))
-
-
 def regrid(xyz: np.ndarray, scale: float, iters: int = 50):
     """Return (new_xyz, stats). new_xyz has cells of 1/scale voxels; invalid nodes are -1."""
+    from vc_reader import tifxyz
+
     h, w = xyz.shape[:2]
     tris, clean = clean_triangles(xyz, grid_triangles(valid_mask(xyz)))
     if len(tris) == 0:
@@ -147,6 +142,7 @@ def regrid(xyz: np.ndarray, scale: float, iters: int = 50):
     w2 = int(np.floor(uv[:, 0].max() / step)) + 1
     h2 = int(np.floor(uv[:, 1].max() / step)) + 1
     out = -np.ones((h2, w2, 3), np.float32)
+    src = -np.ones((h2, w2), np.int64)
     tu = uv[t] / step
     lo = np.floor(tu.min(1)).astype(np.int64)
     span = min(int((np.ceil(tu.max(1)).astype(np.int64) - lo).max()) + 1, 8)
@@ -171,10 +167,43 @@ def regrid(xyz: np.ndarray, scale: float, iters: int = 50):
         p = (w0[ti, ci][:, None] * pts[tri[:, 0]] + w1[ti, ci][:, None] * pts[tri[:, 1]]
              + w2_[ti, ci][:, None] * pts[tri[:, 2]])
         out[gy[ti, ci], gx[ti, ci]] = p.astype(np.float32)
+        src[gy[ti, ci], gx[ti, ci]] = s + ti
+    # A cell crossed by the mesh boundary spans a gap even when its four corners are valid.
+    edges, count = np.unique(np.sort(e, 1), axis=0, return_counts=True)
+    q = uv / step
+    a, b = q[edges[count == 1, 0]], q[edges[count == 1, 1]]
+    s = np.linspace(0, 1, int(np.ceil(np.linalg.norm(b - a, axis=1).max(initial=0) * 8)) + 2)
+    on = (a[:, None] + (b - a)[:, None] * s[None, :, None]).reshape(-1, 2)
+    cell = np.floor(on).astype(np.int64)
+    frac = on - cell
+    cell = cell[((frac > 1e-3) & (frac < 1 - 1e-3)).all(1)
+                & (cell[:, 0] < w2 - 1) & (cell[:, 1] < h2 - 1)]
+    cx, cy = np.unique(cell, axis=0).T
+    bad = renderable_cells(out)[cy, cx]
+    for dy, dx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        out[cy[bad] + dy, cx[bad] + dx] = -1
+    # The renderer steps along the normal of the bicubic patch; drop cells where it turns away
+    # from the input triangles that their corners were sampled from.
+    tn = np.cross(pts[t[:, 1]] - pts[t[:, 0]], pts[t[:, 2]] - pts[t[:, 0]])
+    f = np.arange(8, dtype=np.float32) / 8
+    flipped = 0
+    while (cells := renderable_cells(out)).any():
+        cy, cx = np.nonzero(cells)
+        rows = np.repeat(cy[:, None] + f, 8, 1).astype(np.float32)
+        cols = np.tile(cx[:, None] + f, 8).astype(np.float32)
+        n = tifxyz.Surface(np.ascontiguousarray(out)).points_at(rows, cols, normals=True)[2]
+        corners = tn[src[cy[:, None] + [0, 0, 1, 1], cx[:, None] + [0, 1, 0, 1]]]
+        flip = (np.einsum("nsk,nck->nsc", n, corners) < 0).any((1, 2))
+        if not flip.any():
+            break
+        flipped += int(flip.sum())
+        for dy, dx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            out[cy[flip] + dy, cx[flip] + dx] = -1
     stats = {"in_shape": [h, w], "out_shape": [h2, w2], "clean": clean,
              "edge_ratio_p5_p50_p95": [round(float(x), 4) for x in np.percentile(ratio, [5, 50, 95])],
              "in_step_p50": cell_steps(xyz), "out_step_p50": cell_steps(out.astype(np.float64)),
-             "handedness_in": handedness(xyz), "handedness_out": handedness(out.astype(np.float64))}
+             "boundary_cells_dropped": int(bad.sum()),
+             "flipped_cells_dropped": flipped}
     return out, stats
 
 
@@ -221,8 +250,8 @@ def main(argv=None) -> int:
     if p5 < 1 - args.max_distortion or p95 > 1 + args.max_distortion:
         print(f"not written: re-gridding is too far from isometric {json.dumps(stats)}", file=sys.stderr)
         return 1
-    if stats["handedness_in"] != stats["handedness_out"]:
-        print(f"not written: the grid normal would flip {json.dumps(stats)}", file=sys.stderr)
+    if not renderable_cells(out).any():
+        print(f"not written: no renderable cell is left {json.dumps(stats)}", file=sys.stderr)
         return 1
     args.output.mkdir(parents=True)
     for i, c in enumerate("xyz"):
