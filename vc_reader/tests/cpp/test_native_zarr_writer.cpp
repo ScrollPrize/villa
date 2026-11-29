@@ -507,7 +507,6 @@ void replaceWhileOpen(const fs::path& root)
     ::close(held);
 }
 
-// A reader holding a shard open while a writer rewrites or removes it.
 // On every volume, removing a shard's last chunk while another reader holds the shard either
 // frees the key at once or fails and leaves the shard readable; it never reports success while
 // the name is still taken. Where a file that is open elsewhere can be replaced (see
@@ -536,12 +535,14 @@ void removeWhileHeld(const fs::path& root)
         return;
     }
     require(removed, "the last chunk is removed");
-    require(!fs::exists(shard), "a removed shard's key is free at once");
+    std::error_code ec;
+    require(!fs::exists(shard, ec) && !ec, "a removed shard's key is free at once");
     require(held.readEntry(0, body) && body == stored, "the held reader keeps the removed chunk");
     w.writeChunk({0, 0, 0}, second.data(), second.size());
     require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
 }
 
+// A reader holding a shard open while a writer rewrites or removes it.
 void shardWhileRead(const fs::path& root)
 {
     if (!replaceWhileOpenExpected(root)) return;

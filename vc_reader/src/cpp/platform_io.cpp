@@ -187,8 +187,9 @@ constexpr FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = static_cast<FILE_IN
 
 void remove_file(const std::filesystem::path& path)
 {
+    // FILE_FLAG_OPEN_REPARSE_POINT: a symbolic link is removed itself, as by std::filesystem::remove.
     HANDLE handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         const DWORD error = ::GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
@@ -199,10 +200,11 @@ void remove_file(const std::filesystem::path& path)
     ::CloseHandle(handle);
     if (removed) return;
     // No POSIX delete here (FAT, exFAT, older Windows). An ordinary delete of a file another
-    // handle holds would leave the name pending; an exclusive handle refuses instead, and with
-    // no other handle the name is gone when it closes.
-    handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
+    // handle holds would leave the name pending; an exclusive open is refused while a handle with
+    // data or delete access is open, and with none the name is gone when this handle closes. A
+    // handle that only reads attributes does not block the open and can still hold the name briefly.
+    handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) remove_failed(path, ::GetLastError());
     FILE_DISPOSITION_INFO legacy{TRUE};
     const bool deleted = ::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy) != 0;

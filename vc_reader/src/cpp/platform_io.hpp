@@ -92,11 +92,11 @@ void sync_directory(const std::filesystem::path& directory, const std::string& w
 // otherwise, or where that is refused, MoveFileEx(MOVEFILE_REPLACE_EXISTING), and `durable`
 // also waits for the move to reach the disk.
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable);
-// Removes `path` so that its name is free when this returns, or throws and leaves the file as
-// it was; a missing file is not an error. A POSIX-semantics delete first, so other handles
-// (open_file shares for delete) keep reading; where that is refused, the file is opened
-// exclusively, so the delete is refused while another handle holds it instead of leaving the
-// name pending until that handle closes.
+// Removes the file (or symbolic link) at `path`, or throws and leaves it as it was; a missing
+// file is not an error. A POSIX-semantics delete first, so the name is free at once and other
+// handles (open_file shares for delete) keep reading. Where that is refused (FAT, exFAT, older
+// Windows), the file is opened exclusively: the delete is then refused while another reader or
+// writer holds the file, instead of leaving the name pending until it closes.
 void remove_file(const std::filesystem::path& path);
 int fstat(int fd, FileStat& out);
 const std::uint8_t* map_read(int fd, std::size_t size);
