@@ -17,8 +17,17 @@ Checks:
           renderer's relative pyramid, accepted only when it is 1.0.
   level   A surface volume whose `source_group` disagrees with its `-L<k>` suffix.
 
-Origin paths are read as keys in the audited bucket, which is how the public
-catalogue publishes them.
+Origin paths are resolved to keys in the audited bucket: a URL contributes its path,
+`<sample>/...` and the catalogue's `samples/<sample>/...` root are that key, and a
+path relative to the sample folder (`volumes/x.zarr`) is resolved against the sample
+name.  An origin written for another sample stays that other key, so it cannot cover
+a folder here.
+
+This stays on the standard library on purpose.  The `vc_reader` capability map lists
+the catalogue, S3 listing and Zarr attribute readers, but its Python side is the
+compiled `vc_reader._catalog` / `vc_reader._reader` extensions: calling them would
+make the audit need a native `vc_reader` build before it can look at a bucket, and it
+has to run from a plain checkout with `python3`.
 
 Usage:
 
@@ -29,7 +38,7 @@ Usage:
 
 Exit status: 0 when the bucket matches, 1 when anything was reported, and 2 when
 the audit could not run: an unreadable catalogue, a bucket request that kept
-failing, or no surface volume readable at all.
+failing, or no surface volume the checks could compare.
 """
 
 from __future__ import annotations
@@ -223,45 +232,62 @@ def _data_origins(record: dict[str, Any]) -> Iterable[dict[str, Any]]:
                 yield origin
 
 
-def sample_references(sample: dict[str, Any]) -> tuple[set[str], set[str]]:
-    """Every origin path in one sample's entry, as (full paths, folder names)."""
-    paths: set[str] = set()
-    names: set[str] = set()
+def _origin_key(sample_name: str, path: str, catalogue: set[str]) -> str:
+    """An origin path as the key it names in the audited bucket.
+
+    A URL contributes its path.  A key that starts with a sample name is already a
+    bucket key, and so is `samples/<sample>/...`, which the catalogue also uses for
+    the same layout.  Anything else is relative to the sample folder.
+    """
+    location = urllib.parse.urlsplit(path.strip())
+    key = (location.path if location.scheme else path).strip().strip("/")
+    if not key:
+        return ""
+    head, _, rest = key.partition("/")
+    if head == "samples" and rest.split("/", 1)[0] in catalogue:
+        key = rest
+        head = key.split("/", 1)[0]
+    return key if head in catalogue else f"{sample_name}/{key}"
+
+
+def sample_references(
+    sample: dict[str, Any], sample_name: str, catalogue: set[str],
+) -> set[str]:
+    """Every origin in one sample's entry, as keys in the audited bucket."""
+    keys: set[str] = set()
     for group in ("volumes", "segments"):
         for record in (sample.get(group) or {}).values():
             for origin in _data_origins(record):
-                path = str(origin.get("path") or "").strip().rstrip("/")
-                if path:
-                    paths.add(path)
-                    names.add(path.rsplit("/", 1)[-1])
-    return paths, names
+                key = _origin_key(sample_name, str(origin.get("path") or ""), catalogue)
+                if key:
+                    keys.add(key)
+    return keys
 
 
 def check_orphans(document: dict[str, Any], store: Store) -> list[Finding]:
     findings: list[Finding] = []
-    for sample_name in sorted(document["samples"]):
-        paths, names = sample_references(document["samples"][sample_name])
+    samples = set(document["samples"])
+    for sample_name in sorted(samples):
+        keys = sample_references(document["samples"][sample_name], sample_name, samples)
         for folder in store.folders(f"{sample_name}/volumes/"):
-            path = folder.rstrip("/")
-            # The folder-name match keeps a relative origin path from being
-            # reported as an orphan.  It stays inside this sample: a folder that
-            # only another sample catalogues is still an orphan here.
-            if path in paths or path.rsplit("/", 1)[-1] in names:
+            key = folder.rstrip("/")
+            if key in keys:
                 continue
             findings.append(Finding(
-                "orphan", path + "/",
+                "orphan", key + "/",
                 "no metadata.json data entry points at this volume folder"))
     return findings
 
 
 def surface_volume_paths(document: dict[str, Any]) -> tuple[str, ...]:
     paths: set[str] = set()
-    for sample in document["samples"].values():
+    samples = set(document["samples"])
+    for sample_name, sample in document["samples"].items():
         for segment in (sample.get("segments") or {}).values():
             for origin in _data_origins(segment):
-                path = str(origin.get("path") or "").strip().rstrip("/")
-                if "/surface-volumes/" in path and path.endswith(".zarr"):
-                    paths.add(path + "/")
+                key = _origin_key(sample_name, str(origin.get("path") or ""), samples)
+                if "/surface-volumes/" in key and key.endswith(".zarr"):
+                    paths.add(key + "/")
     return tuple(sorted(paths))
 
 
@@ -316,38 +342,45 @@ def _micrometers(declared: DeclaredScale) -> float | None:
     return None if factor is None else declared.value * factor
 
 
-def _surface_findings(
-    path: str, name: SurfaceName, declared: DeclaredScale, attrs: dict[str, Any],
-    checks: Sequence[str],
-) -> list[Finding]:
-    findings: list[Finding] = []
-    if "scale" in checks:
-        if declared.unit is None:
-            if not math.isclose(declared.value, RELATIVE_SCALE, rel_tol=0.0, abs_tol=1e-9):
-                findings.append(Finding(
-                    "scale", path,
-                    f"declared {declared.value:g} with no axis unit; "
-                    f"a unitless pyramid must be relative ({RELATIVE_SCALE:g})"))
-        else:
-            expected = name.pixel_um * 2 ** name.level
-            value_um = _micrometers(declared)
-            if value_um is None:
-                findings.append(Finding(
-                    "scale", path,
-                    f"declared {declared.value:g} with unit {declared.unit!r}, "
-                    "which cannot be compared with the folder name"))
-            elif not math.isclose(value_um, expected, rel_tol=SCALE_TOLERANCE):
-                findings.append(Finding(
-                    "scale", path,
-                    f"declared {value_um:g} um, folder name implies "
-                    f"{expected:g} um ({name.pixel_um:g} um x 2^{name.level})"))
+def _scale_findings(path: str, name: SurfaceName, declared: DeclaredScale) -> list[Finding]:
+    if declared.unit is None:
+        if math.isclose(declared.value, RELATIVE_SCALE, rel_tol=0.0, abs_tol=1e-9):
+            return []
+        return [Finding(
+            "scale", path,
+            f"declared {declared.value:g} with no axis unit; "
+            f"a unitless pyramid must be relative ({RELATIVE_SCALE:g})")]
+    expected = name.pixel_um * 2 ** name.level
+    value_um = _micrometers(declared)
+    if value_um is None:
+        return [Finding(
+            "scale", path,
+            f"declared {declared.value:g} with unit {declared.unit!r}, "
+            "which cannot be compared with the folder name")]
+    if math.isclose(value_um, expected, rel_tol=SCALE_TOLERANCE):
+        return []
+    return [Finding(
+        "scale", path,
+        f"declared {value_um:g} um, folder name implies "
+        f"{expected:g} um ({name.pixel_um:g} um x 2^{name.level})")]
+
+
+def _level_findings(
+    path: str, name: SurfaceName, attrs: dict[str, Any],
+) -> list[Finding] | None:
+    """`source_group` against the `-L<k>` suffix, or None when there is no level to compare.
+
+    It reads nothing from `multiscales`: a missing or unreadable scale must not hide
+    a level that the volume does state.
+    """
     source_group = attrs.get("source_group")
-    if ("level" in checks and isinstance(source_group, int)
-            and not isinstance(source_group, bool) and source_group != name.level):
-        findings.append(Finding(
-            "level", path,
-            f"source_group is {source_group} but the folder name says -L{name.level}"))
-    return findings
+    if not isinstance(source_group, int) or isinstance(source_group, bool):
+        return None
+    if source_group == name.level:
+        return []
+    return [Finding(
+        "level", path,
+        f"source_group is {source_group} but the folder name says -L{name.level}")]
 
 
 def check_surface_volumes(
@@ -367,10 +400,21 @@ def check_surface_volumes(
             return None
         if not isinstance(attrs, dict):
             return None
-        declared = declared_scale(attrs)
-        if declared is None:
-            return None
-        return _surface_findings(path, name, declared, attrs, checks)
+        findings: list[Finding] = []
+        compared = False
+        if "scale" in checks:
+            declared = declared_scale(attrs)
+            if declared is not None:
+                findings += _scale_findings(path, name, declared)
+                compared = True
+        if "level" in checks:
+            level = _level_findings(path, name, attrs)
+            if level is not None:
+                findings += level
+                compared = True
+        # A volume nothing compared is reported as skipped, like one that could not
+        # be read, so a run that compared nothing cannot look clean.
+        return findings if compared else None
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(inspect, paths))
@@ -442,7 +486,7 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
             f"{report.surface.skipped} skipped; {report.samples} samples",
             file=sys.stderr)
         if not report.surface.checked:
-            print("no surface volume could be read; the audit is empty", file=sys.stderr)
+            print("no surface volume could be compared; the audit is empty", file=sys.stderr)
             return 2
     return 1 if report.findings else 0
 

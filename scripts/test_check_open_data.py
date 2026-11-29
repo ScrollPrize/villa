@@ -19,7 +19,7 @@ ORPHAN_SAMPLE = "PHerc0500P2"
 
 def attrs(scale: float, *, unit: str | None = "micrometer",
           source_group: int | bool | None = None, z_scale: float | None = None,
-          slice_step: float | None = None) -> bytes:
+          slice_step: float | None = None, multiscales: bool = True) -> bytes:
     """A surface volume's `.zattrs`, shaped the way `vc_render_tifxyz` writes it."""
     def axis(name: str) -> dict[str, object]:
         entry: dict[str, object] = {"name": name, "type": "space"}
@@ -46,6 +46,8 @@ def attrs(scale: float, *, unit: str | None = "micrometer",
             "metadata": {"downsampling_method": "mean"},
         }],
     }
+    if not multiscales:
+        del payload["multiscales"]
     if source_group is not None:
         payload["source_group"] = source_group
     return json.dumps(payload).encode()
@@ -178,6 +180,47 @@ def test_orphan_folder_catalogued_only_under_another_sample_is_reported():
     assert [finding.subject for finding in findings] == [folder]
 
 
+def test_another_samples_full_key_does_not_cover_a_folder_here():
+    folder = f"{ORPHAN_SAMPLE}/volumes/v.zarr/"
+    foreign = f"{SAMPLE}/volumes/v.zarr/"
+    # Both samples are in the catalogue, so `foreign` is read as the key it is.
+    document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(foreign,))
+    document["samples"][SAMPLE] = catalogue(sample=SAMPLE)["samples"][SAMPLE]
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    findings = checker.check_orphans(document, store)
+
+    assert [finding.subject for finding in findings] == [folder]
+
+
+def test_a_path_under_the_samples_root_is_the_same_key():
+    folder = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
+    document = catalogue(
+        sample=ORPHAN_SAMPLE,
+        volume_paths=(f"samples/{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/",),
+    )
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    assert checker.check_orphans(document, store) == []
+
+
+def test_a_url_origin_is_matched_by_its_key():
+    name = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
+    document = catalogue(
+        sample=ORPHAN_SAMPLE,
+        volume_paths=(f"https://data.aws.ash2txt.org/{name}",),
+    )
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (name,)})
+
+    assert checker.check_orphans(document, store) == []
+
+
+def test_surface_volume_is_audited_under_the_key_its_origin_names():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+
+    assert checker.surface_volume_paths(catalogue(surface_paths=(f"samples/{path}",))) == (path,)
+
+
 def test_in_plane_scale_that_matches_the_folder_name_is_clean():
     path = f"{SURFACE_DIR}/1.129um-0.22m-59keV-volume-20260323082859-L1-t2.zarr/"
     store = FakeStore(objects={
@@ -276,6 +319,55 @@ def test_boolean_source_group_is_ignored():
     findings, _ = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
 
     assert findings == []
+
+
+def test_level_is_compared_when_the_scale_metadata_is_absent():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    store = FakeStore(objects={
+        path + ".zattrs": attrs(2.258, source_group=2, multiscales=False)})
+
+    findings, coverage = checker.check_surface_volumes(
+        catalogue(surface_paths=(path,)), store, checks=("level",))
+
+    assert [(finding.check, finding.detail) for finding in findings] == [
+        ("level", "source_group is 2 but the folder name says -L1")]
+    assert coverage.checked == 1
+
+
+def test_level_check_reports_without_scale_metadata_on_the_command_line(capsys):
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    store = FakeStore(objects={
+        "metadata.json": catalogue_bytes(surface_paths=(path,)),
+        path + ".zattrs": attrs(2.258, source_group=2, multiscales=False),
+    })
+
+    assert checker.main(["--check", "level"], store=store) == 1
+
+    assert "-L1" in capsys.readouterr().out
+
+
+def test_level_is_compared_when_the_scale_cannot_be_read():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    broken = attrs(2.258, source_group=2)
+    broken = json.dumps({**json.loads(broken), "multiscales": "not a list"}).encode()
+    store = FakeStore(objects={path + ".zattrs": broken})
+
+    findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
+
+    assert [(finding.check, finding.subject) for finding in findings] == [("level", path)]
+    assert coverage.checked == 1
+
+
+def test_a_volume_with_nothing_to_compare_is_skipped():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    store = FakeStore(objects={
+        path + ".zattrs": attrs(2.258, multiscales=False)})
+
+    findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
+
+    assert findings == []
+    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 0, 1)
+    assert coverage.skipped_paths == (path,)
 
 
 def test_unreadable_attributes_are_skipped_not_reported():
@@ -430,7 +522,7 @@ def test_a_run_that_checked_nothing_exits_two(capsys):
 
     captured = capsys.readouterr()
     assert "0/1 surface volumes checked, 1 skipped" in captured.err
-    assert "no surface volume could be read" in captured.err
+    assert "no surface volume could be compared" in captured.err
 
 
 def test_http_store_follows_continuation_tokens(monkeypatch):
