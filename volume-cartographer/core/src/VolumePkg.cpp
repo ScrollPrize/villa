@@ -333,6 +333,23 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
     }
 }
 
+std::shared_ptr<const vcr::catalog::OpenDataManifest> openDataCatalogFor(const std::string& location)
+{
+    const std::string source(vcr::catalog::kDefaultManifestUrl);
+    const auto file = vcr::catalog::catalogCacheFile(source);
+    if (auto cached = vcr::catalog::cachedManifest(file)) return cached;
+    if (!vcr::zarr::isRemote(location) || !vcr::zarr::isPublicLocation(location) ||
+        vc::settings::remoteOffline() != vc::settings::RemoteOffline::Off)
+        return nullptr;
+    try {
+        return std::make_shared<const vcr::catalog::OpenDataManifest>(
+            vcr::catalog::loadCatalog(source, {file, false, 3600, 15}).manifest);
+    } catch (const std::exception& ex) {
+        Logger()->warn("Open Data catalog unavailable, so '{}' is named by its URL: {}", location, ex.what());
+        return nullptr;
+    }
+}
+
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest* catalog, const std::string& location)
 {
     auto metadata = nlohmann::json::object();
@@ -425,20 +442,15 @@ std::shared_ptr<VolumePkg> VolumePkg::open(const fs::path& path, const vc::proje
 // bound to that volume store the name. Callers pass the catalog only when it is already
 // cached; once something caches it (VC3D's Open Data catalog window, or vc_reader reading a
 // public volume's metadata), every later open names the volume by the catalog. Load it here
-// first, the way the reader does, so a project opened before then names its volumes the same way.
+// first (vc::project::openDataCatalogFor), so a project opened before then names its volumes
+// the same way, and later working-level changes see the same catalog.
 void VolumePkg::loadCatalogFor(const std::string& location)
 {
     if (opts_.catalog || catalogLoadTried_ || !vcr::zarr::isRemote(location) ||
-        !vcr::zarr::isPublicLocation(location) || vc::settings::remoteOffline() != vc::settings::RemoteOffline::Off)
+        !vcr::zarr::isPublicLocation(location))
         return;
     catalogLoadTried_ = true;
-    const std::string source(vcr::catalog::kDefaultManifestUrl);
-    try {
-        opts_.catalog = std::make_shared<const vcr::catalog::OpenDataManifest>(
-            vcr::catalog::loadCatalog(source, {vcr::catalog::catalogCacheFile(source), false, 3600, 15}).manifest);
-    } catch (const std::exception& ex) {
-        Logger()->warn("Open Data catalog unavailable, so '{}' is named by its URL: {}", location, ex.what());
-    }
+    opts_.catalog = vc::project::openDataCatalogFor(location);
 }
 
 bool VolumePkg::writable() const { return document_.writable(); }
@@ -686,6 +698,9 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
         const auto spec = vc::parseRemoteVolumeSpec(location);
         if (spec.hasBaseScaleSelector)
             persistedLocation = spec.portableLocator;
+        // The caller named the volume with openDataCatalogFor; keep the same catalog for its
+        // working-level changes.
+        loadCatalogFor(location);
     }
     if (!loadedVolumeMatchesLocation(
             volume, persistedLocation, directory())) {

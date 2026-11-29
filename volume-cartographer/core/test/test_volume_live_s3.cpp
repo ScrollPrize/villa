@@ -19,6 +19,8 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <random>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -56,9 +58,28 @@ TEST_CASE("A catalog scan is named by the catalog on a project's first open too"
     const std::string url =
         "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/"
         "20260102150214-2.399um-0.2m-78keV-masked.zarr";
+    // A first run: an empty catalog cache this test owns. VC_READER_CACHE_DIR takes precedence
+    // over XDG_CACHE_HOME and HOME (vcr::catalog::defaultCatalogCacheDir); restored at the end.
+    const auto cacheDir = std::filesystem::temp_directory_path() /
+        ("vc_catalog_first_open_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(cacheDir);
+    const char* previous = std::getenv("VC_READER_CACHE_DIR");
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    setenv("VC_READER_CACHE_DIR", cacheDir.string().c_str(), 1);
+    struct Restore {
+        std::optional<std::string> value;
+        std::filesystem::path dir;
+        ~Restore()
+        {
+            if (value) setenv("VC_READER_CACHE_DIR", value->c_str(), 1);
+            else unsetenv("VC_READER_CACHE_DIR");
+            std::error_code ignored;
+            std::filesystem::remove_all(dir, ignored);
+        }
+    } restore{saved, cacheDir};
     const auto cached = vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl));
-    std::error_code ignored;
-    std::filesystem::remove(cached, ignored);  // this test's isolated cache: a first run
+    REQUIRE(cached.parent_path() == cacheDir);
+    REQUIRE_FALSE(std::filesystem::exists(cached));
 
     const auto store = vc::test::createTestProject();
     vc::project::LoadOptions deferred;  // no catalog, as on a first run
@@ -76,6 +97,20 @@ TEST_CASE("A catalog scan is named by the catalog on a project's first open too"
     // The next open, now with the catalog cached, names it the same way.
     CHECK(store.open({.failOnRemoteError = true, .catalog = vcr::catalog::cachedManifest(cached)})->volumeIDs() ==
           std::vector<std::string>{"20260102150214"});
+
+    // Attach Remote Zarr names the scan the same way, and a project opened without a catalog
+    // takes the attachment's catalog for later working-level changes.
+    const auto attachStore = vc::test::createTestProject();
+    auto attaching = attachStore.open();
+    const auto catalog = vc::project::openDataCatalogFor(url);
+    REQUIRE(catalog);
+    const auto prepared = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
+    REQUIRE(attaching->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, prepared) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    CHECK(attaching->volumeIDs() == std::vector<std::string>{"20260102150214"});
+    REQUIRE(attaching->setVolumeLevel("20260102150214", 2));
+    CHECK(attaching->volumeIDs() == std::vector<std::string>{"20260102150214"});
+    CHECK(attachStore.open({.failOnRemoteError = true})->volumeIDs() == std::vector<std::string>{"20260102150214"});
 }
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")

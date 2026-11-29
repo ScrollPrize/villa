@@ -65,6 +65,11 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
 // catalog volume's ID at every level and the voxel size of the opened grid.
 // Empty for other locations.
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest*, const std::string& location);
+// The catalog to name `location` with: the cached one or, for a public remote location
+// with none cached and remote access online, the catalog loaded the way vc_reader loads it
+// for volume metadata (its cache file, one-hour reuse, 15 s timeout). nullptr otherwise,
+// and when loading fails (the location then keeps its URL-derived ID).
+std::shared_ptr<const vcr::catalog::OpenDataManifest> openDataCatalogFor(const std::string& location);
 
 // The open volume's voxels in the store: those of the volume objects made on it
 // are kept in (the catalog volume it shows, so every working level and derived
