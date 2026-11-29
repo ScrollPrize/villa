@@ -455,7 +455,11 @@ def parse_args():
                              "cuda when available or with --gpus, one worker "
                              "per --gpus entry; else mps, else cpu); mps "
                              "(Apple GPU) and cpu run one worker")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="slabs per model forward (default: 8 on cuda; "
+                             "1 on mps and cpu, where each slab of a batch "
+                             "adds about 3 GB of host memory and larger "
+                             "batches give the same output)")
     parser.add_argument("--compile", action="store_true",
                         help="torch.compile the model in each worker (adds "
                              "~a minute of warmup per GPU; pays off on long "
@@ -507,6 +511,8 @@ def parse_args():
     args = parser.parse_args()
     if args.device is None:
         args.device = _default_device(args.gpus is not None, args.prob_volume)
+    if args.batch_size is None:
+        args.batch_size = 8 if args.device == "cuda" else 1
     if args.device != "cuda" and args.gpus is not None:
         parser.error("--gpus selects CUDA devices; drop it with --device "
                      f"{args.device}")

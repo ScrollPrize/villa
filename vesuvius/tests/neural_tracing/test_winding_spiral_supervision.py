@@ -381,6 +381,22 @@ def test_infer_parse_args_fills_default_device(monkeypatch):
         assert iwv.parse_args().device == "cpu"
 
 
+@pytest.mark.parametrize("cuda, mps, extra, expected", [
+    (True, True, [], 8),
+    (False, True, [], 1),
+    (False, False, [], 1),
+    (False, True, ["--device", "cuda"], 8),
+    (False, True, ["--batch-size", "4"], 4),
+])
+def test_infer_default_batch_size_follows_device(monkeypatch, cuda, mps, extra, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    argv = ["infer_winding_volume.py", "fit.ckpt", "out", "--reference-zarr",
+            "volume.zarr", "--model-ckpt", "model.pth", *extra]
+    with mock.patch.object(sys, "argv", argv):
+        assert iwv.parse_args().batch_size == expected
+
+
 @pytest.mark.parametrize("cuda, mps, expected", [(True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")])
 def test_merge_default_device(monkeypatch, cuda, mps, expected):
     from vesuvius.neural_tracing.winding_models import merge_winding_field as mwf
