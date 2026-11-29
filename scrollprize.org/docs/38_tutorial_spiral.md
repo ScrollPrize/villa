@@ -223,6 +223,8 @@ Then serve the prediction folder over HTTP (e.g. `python3 -m http.server` in `/p
 
 `winding_inference/` is a compact store of winding crossings predicted by a neural winding model along rays through the scroll. It drives the default dense-spacing mode (`dense_spacing_mode: "winding_model"`), so **a fit whose input manifest names no `winding_inference` is refused under the default settings**. To fit without it, set `"dense_spacing_mode": "grad_mag"` (which uses the gradient-magnitude volume instead) or `"input_use_winding_inference": false`.
 
+In `grad_mag` mode, three settings make the spacing loss count the windings the fit actually crosses. Lasagna `grad_mag` reads about 1.4 windings between neighbouring sheets where there is one, so measure the factor for your scroll with `calibrate_grad_mag.py` (it compares `grad_mag` with the surface prediction on a few slices and prints `dense_grad_mag_factor`; 0.18 on Paris 4 and PHerc. 343, 0.19 on PHerc. 0332). Then set `"dense_spacing_project_on_normal": true` (count crossings along the sheet normal, not `grad_mag` times the step length) and `"dense_spacing_trains_dr": true` (let the loss move the global spacing). On a tracks-only fit of Paris 4 from the default start, these with `"loss_weight_dense_spacing": 120` took the fit from 1.33 to 1.04 windings per turn along a curated band.
+
 Generating it takes a winding model and an existing spiral fit, since the rays are seeded on that fit's windings — so a first fit in `grad_mag` mode is the usual starting point. A trained model is published as [`scrollprize/winding_model_9um`](https://huggingface.co/scrollprize/winding_model_9um):
 
 ```bash
