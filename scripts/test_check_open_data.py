@@ -193,22 +193,11 @@ def test_another_samples_full_key_does_not_cover_a_folder_here():
     assert [finding.subject for finding in findings] == [folder]
 
 
-def test_a_path_under_the_samples_root_is_the_same_key():
-    folder = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
-    document = catalogue(
-        sample=ORPHAN_SAMPLE,
-        volume_paths=(f"samples/{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/",),
-    )
-    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
-
-    assert checker.check_orphans(document, store) == []
-
-
 def test_a_url_origin_is_matched_by_its_key():
     name = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
     document = catalogue(
         sample=ORPHAN_SAMPLE,
-        volume_paths=(f"https://data.aws.ash2txt.org/{name}",),
+        volume_paths=(f"{checker.DEFAULT_BUCKET}/{name}",),
     )
     store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (name,)})
 
@@ -221,7 +210,7 @@ def test_a_url_under_an_uncatalogued_sample_covers_only_its_own_key():
     # the URL's path is still a bucket key and must not become `PHerc0500P2/PHerc0999/...`.
     document = catalogue(
         sample=ORPHAN_SAMPLE,
-        volume_paths=("https://data.aws.ash2txt.org/PHerc0999/volumes/v.zarr/",),
+        volume_paths=(f"{checker.DEFAULT_BUCKET}/PHerc0999/volumes/v.zarr/",),
     )
     store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
 
@@ -232,13 +221,13 @@ def test_a_url_under_an_uncatalogued_sample_covers_only_its_own_key():
 
 def test_a_url_under_an_uncatalogued_sample_is_audited_at_its_key():
     path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/".replace(SAMPLE, "PHerc0999", 1)
-    document = catalogue(surface_paths=(f"https://data.aws.ash2txt.org/{path}",))
+    document = catalogue(surface_paths=(f"s3://vesuvius-challenge-open-data/{path}",))
     store = FakeStore(objects={path + ".zattrs": attrs(4.516, source_group=1)})
 
     findings, coverage = checker.check_surface_volumes(document, store)
 
     assert [finding.check for finding in findings] == ["scale"]
-    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 1, 0)
+    assert (coverage["scale"].total, coverage["scale"].checked) == (1, 1)
     assert store.reads == [path + ".zattrs"]
 
 
@@ -251,7 +240,7 @@ def test_an_origin_with_only_a_private_root_does_not_cover_a_folder_here():
     folder = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
     document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(folder,))
     _roots(document, ORPHAN_SAMPLE)["access_roots"] = [
-        {"type": "s3", "url": "s3://private-root", "usage": "internal"}]
+        {"type": "s3", "url": "s3://vesuvius-challenge-open-data", "usage": "private-s3"}]
     store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
 
     findings = checker.check_orphans(document, store)
@@ -271,10 +260,29 @@ def test_an_origin_with_a_public_root_still_covers_its_folder():
     assert checker.check_orphans(document, store) == []
 
 
-def test_surface_volume_is_audited_under_the_key_its_origin_names():
-    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+def test_a_path_style_bucket_url_matches_s3_roots():
+    folder = f"{ORPHAN_SAMPLE}/volumes/v.zarr/"
+    document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(folder,))
+    _roots(document, ORPHAN_SAMPLE)["access_roots"] = [
+        {"type": "s3", "url": "s3://vesuvius-challenge-open-data", "usage": "public-read"}]
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+    bucket = "https://s3.us-east-1.amazonaws.com/vesuvius-challenge-open-data"
 
-    assert checker.surface_volume_paths(catalogue(surface_paths=(f"samples/{path}",))) == (path,)
+    assert checker.check_orphans(document, store, bucket=bucket) == []
+
+
+def test_an_origin_on_the_canonical_channel_covers_no_folder_here():
+    folder = f"{ORPHAN_SAMPLE}/volumes/v.zarr/"
+    surface = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    canonical = [{"type": "https", "url": "https://data.aws.ash2txt.org", "usage": "public-read"}]
+    document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(f"samples/{folder}",))
+    _roots(document, ORPHAN_SAMPLE)["access_roots"] = canonical
+    segments = catalogue(surface_paths=(f"samples/{surface}",))
+    _roots(segments, SAMPLE, "segments")["access_roots"] = canonical
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    assert [finding.subject for finding in checker.check_orphans(document, store)] == [folder]
+    assert checker.surface_volume_paths(segments) == ()
 
 
 def test_in_plane_scale_that_matches_the_folder_name_is_clean():
@@ -287,7 +295,7 @@ def test_in_plane_scale_that_matches_the_folder_name_is_clean():
     findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
 
     assert findings == []
-    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 1, 0)
+    assert coverage == {"scale": checker.Coverage(1, 1), "level": checker.Coverage(1, 1)}
 
 
 def test_doubled_in_plane_scale_is_reported():
@@ -345,7 +353,7 @@ def test_unitless_relative_pyramid_is_accepted():
     findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
 
     assert findings == []
-    assert coverage == checker.Coverage(1, 1)
+    assert coverage["scale"] == checker.Coverage(1, 1)
 
 
 def test_unitless_absolute_scale_is_reported():
@@ -387,7 +395,7 @@ def test_level_is_compared_when_the_scale_metadata_is_absent():
 
     assert [(finding.check, finding.detail) for finding in findings] == [
         ("level", "source_group is 2 but the folder name says -L1")]
-    assert coverage.checked == 1
+    assert coverage == {"level": checker.Coverage(1, 1)}
 
 
 def test_level_check_reports_without_scale_metadata_on_the_command_line(capsys):
@@ -411,7 +419,8 @@ def test_level_is_compared_when_the_scale_cannot_be_read():
     findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
 
     assert [(finding.check, finding.subject) for finding in findings] == [("level", path)]
-    assert coverage.checked == 1
+    assert coverage["level"].checked == 1
+    assert coverage["scale"].skipped_paths == (path,)
 
 
 def test_a_volume_with_nothing_to_compare_is_skipped():
@@ -422,8 +431,8 @@ def test_a_volume_with_nothing_to_compare_is_skipped():
     findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
 
     assert findings == []
-    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 0, 1)
-    assert coverage.skipped_paths == (path,)
+    assert coverage == {
+        "scale": checker.Coverage(1, 0, (path,)), "level": checker.Coverage(1, 0, (path,))}
 
 
 def test_unreadable_attributes_are_skipped_not_reported():
@@ -439,8 +448,8 @@ def test_unreadable_attributes_are_skipped_not_reported():
     findings, coverage = checker.check_surface_volumes(document, store)
 
     assert findings == []
-    assert (coverage.total, coverage.checked, coverage.skipped) == (3, 1, 2)
-    assert set(coverage.skipped_paths) == {missing, broken}
+    assert (coverage["scale"].total, coverage["scale"].checked) == (3, 1)
+    assert set(coverage["scale"].skipped_paths) == {missing, broken}
     assert sorted(store.reads) == sorted(path + ".zattrs" for path in (present, missing, broken))
 
 
@@ -512,7 +521,7 @@ def test_local_catalogue_file_is_read(tmp_path, capsys):
     path.write_text(json.dumps(catalogue()))
     store = FakeStore(folders={f"{SAMPLE}/volumes/": ()})
 
-    assert checker.main(["--catalog", str(path), "--json"], store=store) == 0
+    assert checker.main(["--catalog", str(path), "--check", "orphan", "--json"], store=store) == 0
 
     assert json.loads(capsys.readouterr().out)["findings"] == []
     assert store.reads == []
@@ -526,11 +535,19 @@ def test_default_catalogue_does_not_pick_up_a_local_file(tmp_path, monkeypatch, 
         folders={f"{SAMPLE}/volumes/": ()},
     )
 
-    assert checker.main(["--json"], store=store) == 0
+    assert checker.main(["--check", "orphan", "--json"], store=store) == 0
 
     assert store.reads == ["metadata.json"]
-    assert json.loads(capsys.readouterr().out)["surface_volumes"] == {
-        "total": 0, "checked": 0, "skipped": 0, "skipped_paths": []}
+    assert json.loads(capsys.readouterr().out)["surface_volumes"] == {}
+
+
+def test_a_truncated_local_catalogue_exits_two(tmp_path, capsys):
+    path = tmp_path / "metadata.json"
+    path.write_bytes(gzip.compress(json.dumps(catalogue()).encode())[:20])
+
+    assert checker.main(["--catalog", str(path)], store=FakeStore()) == 2
+
+    assert "cannot read the catalogue" in capsys.readouterr().err
 
 
 def test_non_surface_origins_are_not_audited():
@@ -577,8 +594,17 @@ def test_a_run_that_checked_nothing_exits_two(capsys):
     assert checker.main([], store=store) == 2
 
     captured = capsys.readouterr()
-    assert "0/1 surface volumes checked, 1 skipped" in captured.err
+    assert "scale: 0/1 surface volumes checked, 1 skipped" in captured.err
     assert "no surface volume could be compared" in captured.err
+
+
+def test_a_check_with_no_surface_volume_to_compare_exits_two(capsys):
+    store = FakeStore(objects={"metadata.json": catalogue_bytes()})
+
+    assert checker.main(["--check", "scale", "--json"], store=store) == 2
+
+    assert json.loads(capsys.readouterr().out)["surface_volumes"] == {
+        "scale": {"total": 0, "checked": 0, "skipped": 0, "skipped_paths": []}}
 
 
 def test_http_store_follows_continuation_tokens(monkeypatch):
@@ -655,7 +681,15 @@ def test_a_non_object_transformation_is_unreadable_metadata():
 
     # The scale cannot be read from that entry, so only the level is compared.
     assert findings == []
-    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 1, 0)
+    assert (coverage["scale"].checked, coverage["level"].checked) == (0, 1)
+    assert checker.declared_scale(payload) is None
+
+
+@pytest.mark.parametrize("axes", [{"z": {}, "y": {}, "x": {}}, {"x": {}}, {}])
+def test_object_shaped_axes_are_unreadable_metadata(axes):
+    payload = json.loads(attrs(1.0, unit=None))
+    payload["multiscales"][0]["axes"] = axes
+
     assert checker.declared_scale(payload) is None
 
 

@@ -17,12 +17,12 @@ Checks:
           renderer's relative pyramid, accepted only when it is 1.0.
   level   A surface volume whose `source_group` disagrees with its `-L<k>` suffix.
 
-Origin paths are resolved to keys in the audited bucket: a URL contributes its path,
-`<sample>/...` and the catalogue's `samples/<sample>/...` root are that key, and a
-path relative to the sample folder (`volumes/x.zarr`) is resolved against the sample
-name.  An origin written for another sample stays that other key, so it cannot cover
-a folder here, and an origin whose `access_roots` are all non-public is not read from
-this bucket at all.
+An origin's location is its access root's URL joined with its path, and only a
+`public-read` location in the audited bucket names a key there.  A location in
+another store, such as the canonical bucket, covers no folder here.  An origin with no roots is a plain
+path: a URL, `<sample>/...`, or a path relative to the sample folder (`volumes/x.zarr`).
+An origin written for another sample stays that other key, so it cannot cover a
+folder here.
 
 This stays on the standard library on purpose.  The `vc_reader` capability map lists
 the catalogue, S3 listing and Zarr attribute readers, but its Python side is the
@@ -39,7 +39,7 @@ Usage:
 
 Exit status: 0 when the bucket matches, 1 when anything was reported, and 2 when
 the audit could not run: an unreadable catalogue, a bucket request that kept
-failing, or no surface volume the checks could compare.
+failing, or a requested scale or level check that compared no surface volume.
 """
 
 from __future__ import annotations
@@ -196,17 +196,20 @@ class Coverage:
 @dataclass(frozen=True)
 class Report:
     findings: list[Finding]
-    surface: Coverage
+    surface: dict[str, Coverage]
     samples: int
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "findings": [finding.as_dict() for finding in self.findings],
             "surface_volumes": {
-                "total": self.surface.total,
-                "checked": self.surface.checked,
-                "skipped": self.surface.skipped,
-                "skipped_paths": list(self.surface.skipped_paths),
+                check: {
+                    "total": coverage.total,
+                    "checked": coverage.checked,
+                    "skipped": coverage.skipped,
+                    "skipped_paths": list(coverage.skipped_paths),
+                }
+                for check, coverage in self.surface.items()
             },
             "samples": self.samples,
         }
@@ -232,66 +235,73 @@ def _data_origins(record: dict[str, Any]) -> Iterable[dict[str, Any]]:
         if not isinstance(entry, dict):
             continue
         for origin in entry.get("origins") or ():
-            if isinstance(origin, dict) and _served_publicly(origin):
+            if isinstance(origin, dict):
                 yield origin
 
 
-def _served_publicly(origin: dict[str, Any]) -> bool:
-    """Whether the public bucket is where this origin's path lives.
+def _bucket_location(url: str) -> tuple[str, str]:
+    """An S3 URL (`s3://`, virtual-hosted or path-style) as (bucket, key); any other
+    URL is (host, path)."""
+    location = urllib.parse.urlsplit(url)
+    host, key = location.netloc, location.path.strip("/")
+    if location.scheme != "s3" and host.endswith(".amazonaws.com"):
+        if host.startswith(("s3.", "s3-")):
+            host, _, key = key.partition("/")
+        elif ".s3" in host:
+            host = host.rsplit(".s3", 1)[0]
+    return host, key
 
-    `access_roots` state where an origin is served from.  When every root is a
-    non-public one (`usage: internal`), the path names that private location, so a
-    same-key folder in the audited bucket is not what the origin points at.  An
-    origin that states no roots is read as a plain bucket path, as before.
-    """
+
+def _origin_keys(
+    sample_name: str, origin: dict[str, Any], catalogue: set[str], bucket: str,
+) -> Iterable[str]:
+    """An origin's public locations in the audited bucket, as keys there."""
+    path = str(origin.get("path") or "").strip()
     roots = origin.get("access_roots")
-    if not isinstance(roots, list) or not roots:
-        return True
-    return any(
-        isinstance(root, dict) and str(root.get("usage") or "public-read") == "public-read"
-        for root in roots)
-
-
-def _origin_key(sample_name: str, path: str, catalogue: set[str]) -> str:
-    """An origin path as the key it names in the audited bucket.
-
-    A URL's path is the bucket key itself, whether or not the sample it names has
-    its own catalogue entry.  A bare key that starts with a sample name is already a
-    bucket key, and so is `samples/<sample>/...`, which the catalogue also uses for
-    the same layout.  Anything else is relative to the sample folder.
-    """
-    location = urllib.parse.urlsplit(path.strip())
-    key = (location.path if location.scheme else path).strip().strip("/")
-    if not key:
-        return ""
-    head, _, rest = key.partition("/")
-    if head == "samples" and rest.split("/", 1)[0] in catalogue:
-        key = rest
-        head = key.split("/", 1)[0]
-    if location.scheme:
-        return key
-    return key if head in catalogue else f"{sample_name}/{key}"
+    if isinstance(roots, list) and roots:
+        locations = [
+            str(root["url"]).rstrip("/") + "/" + path.lstrip("/") for root in roots
+            if isinstance(root, dict) and root.get("url")
+            and str(root.get("usage") or "public-read") == "public-read"]
+    else:
+        locations = [path]
+    audited, prefix = _bucket_location(bucket)
+    for location in locations:
+        if urllib.parse.urlsplit(location).scheme:
+            host, key = _bucket_location(location)
+            if host != audited:
+                continue
+            if prefix:
+                if not key.startswith(prefix + "/"):
+                    continue
+                key = key[len(prefix) + 1:]
+        else:
+            key = location.strip("/")
+            if key and key.split("/", 1)[0] not in catalogue:
+                key = f"{sample_name}/{key}"
+        if key:
+            yield key
 
 
 def sample_references(
-    sample: dict[str, Any], sample_name: str, catalogue: set[str],
+    sample: dict[str, Any], sample_name: str, catalogue: set[str], bucket: str = DEFAULT_BUCKET,
 ) -> set[str]:
     """Every origin in one sample's entry, as keys in the audited bucket."""
     keys: set[str] = set()
     for group in ("volumes", "segments"):
         for record in (sample.get(group) or {}).values():
             for origin in _data_origins(record):
-                key = _origin_key(sample_name, str(origin.get("path") or ""), catalogue)
-                if key:
-                    keys.add(key)
+                keys.update(_origin_keys(sample_name, origin, catalogue, bucket))
     return keys
 
 
-def check_orphans(document: dict[str, Any], store: Store) -> list[Finding]:
+def check_orphans(
+    document: dict[str, Any], store: Store, *, bucket: str = DEFAULT_BUCKET,
+) -> list[Finding]:
     findings: list[Finding] = []
     samples = set(document["samples"])
     for sample_name in sorted(samples):
-        keys = sample_references(document["samples"][sample_name], sample_name, samples)
+        keys = sample_references(document["samples"][sample_name], sample_name, samples, bucket)
         for folder in store.folders(f"{sample_name}/volumes/"):
             key = folder.rstrip("/")
             if key in keys:
@@ -302,15 +312,17 @@ def check_orphans(document: dict[str, Any], store: Store) -> list[Finding]:
     return findings
 
 
-def surface_volume_paths(document: dict[str, Any]) -> tuple[str, ...]:
+def surface_volume_paths(
+    document: dict[str, Any], bucket: str = DEFAULT_BUCKET,
+) -> tuple[str, ...]:
     paths: set[str] = set()
     samples = set(document["samples"])
     for sample_name, sample in document["samples"].items():
         for segment in (sample.get("segments") or {}).values():
             for origin in _data_origins(segment):
-                key = _origin_key(sample_name, str(origin.get("path") or ""), samples)
-                if "/surface-volumes/" in key and key.endswith(".zarr"):
-                    paths.add(key + "/")
+                for key in _origin_keys(sample_name, origin, samples, bucket):
+                    if "/surface-volumes/" in key and key.endswith(".zarr"):
+                        paths.add(key + "/")
     return tuple(sorted(paths))
 
 
@@ -347,7 +359,9 @@ def declared_scale(attrs: dict[str, Any]) -> DeclaredScale | None:
         scale = next(
             transform["scale"] for transform in dataset["coordinateTransformations"]
             if isinstance(transform, dict) and transform.get("type") == "scale")
-        axes = multiscale.get("axes") or ()
+        axes = multiscale.get("axes", [])
+        if not isinstance(axes, list):
+            return None
         index = _axis_index(axes, "x")
         if index is None or index >= len(scale):
             index = len(scale) - 1
@@ -408,54 +422,56 @@ def _level_findings(
 
 def check_surface_volumes(
     document: dict[str, Any], store: Store, *, checks: Sequence[str] = CHECKS, workers: int = 8,
-) -> tuple[list[Finding], Coverage]:
-    paths = surface_volume_paths(document)
+    bucket: str = DEFAULT_BUCKET,
+) -> tuple[list[Finding], dict[str, Coverage]]:
+    paths = surface_volume_paths(document, bucket)
 
-    def inspect(path: str) -> list[Finding] | None:
+    def inspect(path: str) -> dict[str, list[Finding]]:
         name = parse_surface_name(path)
         if name is None:
-            return None
+            return {}
         try:
             attrs = json.loads(store.read(path + ".zattrs"))
         except TransientBucketError:
             raise
         except (BucketError, ValueError):
-            return None
+            return {}
         if not isinstance(attrs, dict):
-            return None
-        findings: list[Finding] = []
-        compared = False
+            return {}
+        compared: dict[str, list[Finding]] = {}
         if "scale" in checks:
             declared = declared_scale(attrs)
             if declared is not None:
-                findings += _scale_findings(path, name, declared)
-                compared = True
+                compared["scale"] = _scale_findings(path, name, declared)
         if "level" in checks:
             level = _level_findings(path, name, attrs)
             if level is not None:
-                findings += level
-                compared = True
-        # A volume nothing compared is reported as skipped, like one that could not
-        # be read, so a run that compared nothing cannot look clean.
-        return findings if compared else None
+                compared["level"] = level
+        return compared
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(inspect, paths))
-    findings = [finding for result in results if result for finding in result]
-    skipped = tuple(path for path, result in zip(paths, results, strict=True) if result is None)
-    return findings, Coverage(len(paths), len(paths) - len(skipped), skipped)
+    findings = [finding for result in results for found in result.values() for finding in found]
+    coverage: dict[str, Coverage] = {}
+    for check in ("scale", "level"):
+        if check in checks:
+            skipped = tuple(
+                path for path, result in zip(paths, results, strict=True) if check not in result)
+            coverage[check] = Coverage(len(paths), len(paths) - len(skipped), skipped)
+    return findings, coverage
 
 
 def audit(
     document: dict[str, Any], store: Store, *, checks: Sequence[str] = CHECKS, workers: int = 8,
+    bucket: str = DEFAULT_BUCKET,
 ) -> Report:
     findings: list[Finding] = []
-    surface = Coverage(0, 0)
+    surface: dict[str, Coverage] = {}
     if "orphan" in checks:
-        findings += check_orphans(document, store)
+        findings += check_orphans(document, store, bucket=bucket)
     if "scale" in checks or "level" in checks:
         surface_findings, surface = check_surface_volumes(
-            document, store, checks=checks, workers=workers)
+            document, store, checks=checks, workers=workers, bucket=bucket)
         findings += surface_findings
     findings.sort(key=lambda finding: (finding.check, finding.subject))
     return Report(findings, surface, len(document["samples"]))
@@ -479,7 +495,7 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
     store = store or HttpStore(args.bucket)
     try:
         document = load_catalog(store, source, local=args.catalog is not None)
-    except (BucketError, OSError, ValueError) as error:
+    except (BucketError, OSError, EOFError, ValueError, zlib.error) as error:
         print(f"cannot read the catalogue: {error}", file=sys.stderr)
         return 2
     if args.catalog is not None and os.path.isfile(args.catalog):
@@ -487,7 +503,7 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
 
     checks = tuple(args.check or CHECKS)
     try:
-        report = audit(document, store, checks=checks, workers=args.workers)
+        report = audit(document, store, checks=checks, workers=args.workers, bucket=args.bucket)
     except BucketError as error:
         print(f"bucket request failed: {error}", file=sys.stderr)
         return 2
@@ -503,14 +519,17 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
             print(f"       {finding.detail}")
         print(f"\n{len(report.findings)} finding(s)")
 
-    if report.surface.total:
+    for check, coverage in report.surface.items():
         print(
-            f"{report.surface.checked}/{report.surface.total} surface volumes checked, "
-            f"{report.surface.skipped} skipped; {report.samples} samples",
+            f"{check}: {coverage.checked}/{coverage.total} surface volumes checked, "
+            f"{coverage.skipped} skipped; {report.samples} samples",
             file=sys.stderr)
-        if not report.surface.checked:
-            print("no surface volume could be compared; the audit is empty", file=sys.stderr)
-            return 2
+    empty = [check for check, coverage in report.surface.items() if not coverage.checked]
+    if empty:
+        print(
+            f"no surface volume could be compared for {', '.join(empty)}; the audit is empty",
+            file=sys.stderr)
+        return 2
     return 1 if report.findings else 0
 
 
