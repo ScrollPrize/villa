@@ -299,6 +299,26 @@ TEST_CASE("sheetSupportDistance: a coarse store's slice offset counts")
     fs::remove_all(d);
 }
 
+TEST_CASE("sheetSupportDistance: a sheet on a neighbouring slice counts")
+{
+    auto d = makeEmptyNgvDir("support_neighbour", /*sparseVolume=*/1);
+    {
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 256, 256), 16);
+        gs.add({cv::Point(70, 105), cv::Point(112, 105), cv::Point(160, 105)});
+        gs.save((d / "xy" / "000011.grid").string());
+    }
+    // Farther than that sheet, so it cannot change the distance.
+    std::ofstream(d / "xy" / "000009.grid") << "truncated";
+    NormalGridVolume v(d.string());
+    // Nearest to the empty slice z = 10, 0.75 voxels from the sheet on z = 11.
+    cv::Mat_<cv::Vec3f> points(1, 1, cv::Vec3f(100.f, 105.f, 10.25f));
+    std::string error;
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, v, 16.f, {}, &error);
+    CHECK(dist(0, 0) == doctest::Approx(0.75f));
+    CHECK(error.empty());
+    fs::remove_all(d);
+}
+
 TEST_CASE("sheetSupportDistance: a short search radius still finds a sheet just across a pixel edge")
 {
     auto d = makeEmptyNgvDir("support_window", /*sparseVolume=*/1);

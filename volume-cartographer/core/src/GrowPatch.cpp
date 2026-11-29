@@ -432,7 +432,9 @@ static void score_inpaint_support(QuadSurface& output, const cv::Mat_<uint8_t>& 
         for (int x = 0; x < points.cols; ++x)
             if (filled(y, x) && vc::geometry::validSurfacePoint(points(y, x))) measured(y, x) = 1;
     std::string error;
-    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(points, normal_grids, 16.f, measured, &error);
+    // Only slices within the inclusive weak distance can change a class.
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(
+        points, normal_grids, std::nextafter(INPAINT_WEAK_DIST, INFINITY), measured, &error);
     if (!error.empty()) {
         withhold("normal grids could not be read: " + error);
         return;

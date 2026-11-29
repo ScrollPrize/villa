@@ -288,14 +288,17 @@ void applyGrowthChannels(QuadSurface& surface, QuadSurface& result)
     const auto names = surface.channelNames();
     const bool hadSupport = std::find(names.begin(), names.end(), INPAINT_SUPPORT_CHANNEL) != names.end();
     const auto support = result.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
-    if (!support.empty() && support.size() == size && support.type() == CV_8UC1) {
+    const bool installed = !support.empty() && support.size() == size && support.type() == CV_8UC1;
+    if (installed) {
         surface.setChannel(INPAINT_SUPPORT_CHANNEL, support);
     } else if (hadSupport) {
         surface.setChannel(INPAINT_SUPPORT_CHANNEL, cv::Mat_<uint8_t>(size, uint8_t{INPAINT_SUPPORT_NONE}));
     }
     if (!surface.meta.is_object()) surface.meta = nlohmann::json::object();
-    if (!support.empty() && result.meta.is_object() && result.meta.contains(INPAINT_SUPPORT_CHANNEL))
-        surface.meta[INPAINT_SUPPORT_CHANNEL] = result.meta[INPAINT_SUPPORT_CHANNEL];
+    const auto summary = result.meta.find(INPAINT_SUPPORT_CHANNEL);
+    if (summary != result.meta.end() &&
+        (installed || (summary->is_object() && summary->value("status", std::string()) == "not_scored")))
+        surface.meta[INPAINT_SUPPORT_CHANNEL] = *summary;
     else
         surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
 }

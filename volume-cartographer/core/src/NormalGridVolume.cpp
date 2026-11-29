@@ -38,6 +38,8 @@
         // Bytes charged to the budget when this entry was last (re)counted,
         // held here so eviction subtracts exactly what was added.
         size_t bytes = 0;
+        // Null because fetching the slice failed, not because the store lacks it.
+        bool fetch_failed = false;
     };
 
     // A positive integer from the environment, else `fallback`.
@@ -386,7 +388,8 @@
         // False when the store does not have the file, or when fetching it failed: that
         // is counted, kept in last_fetch_error and reported on stderr once per message.
         bool ensure_local_file(const std::string& rel,
-                               std::optional<vcr::sources::EncodedFiles::Opened>* pinned = nullptr) const {
+                               std::optional<vcr::sources::EncodedFiles::Opened>* pinned = nullptr,
+                               bool* fetch_failed = nullptr) const {
             if (!remote) {
                 std::error_code ec;
                 return fs::exists(fs::path(base_path) / rel, ec);
@@ -399,6 +402,7 @@
                 return false;
             } catch (const std::exception& e) {
                 fetch_failures.fetch_add(1, std::memory_order_relaxed);
+                if (fetch_failed) *fetch_failed = true;
                 std::lock_guard<std::mutex> lock(fetch_error_mutex);
                 if (last_fetch_error != e.what()) {
                     last_fetch_error = e.what();
@@ -450,8 +454,10 @@
             return get_grid(plane_idx, slice_idx);
         }
 
-        std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx) const {
+        std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx,
+                                                  bool* fetch_failed = nullptr) const {
             cv::Vec2i key(plane_idx, slice_idx);
+            if (fetch_failed) *fetch_failed = false;
 
             // Use shared_lock for read-only cache lookup (hot path)
             {
@@ -465,6 +471,7 @@
                         // Note: Removed generation update from hot path to avoid write contention
                         // LRU eviction will still work reasonably well without per-access updates
                         hit = it->second.grid_store;
+                        if (fetch_failed) *fetch_failed = it->second.fetch_failed;
                         found = true;
                     }
                 }
@@ -489,9 +496,12 @@
                 std::error_code ec;
                 if (!fs::exists(fs::path(base_path) / rel, ec)) read_ahead(plane_idx, slice_idx);
             }
-            if (!ensure_local_file(rel, &pinned)) {
+            bool failed = false;
+            if (!ensure_local_file(rel, &pinned, &failed)) {
                 std::unique_lock<std::shared_mutex> lock(mutex);
                 insert_locked(key, nullptr);
+                grid_cache.at(key).fetch_failed = failed;
+                if (fetch_failed) *fetch_failed = failed;
                 return nullptr;
             }
  
@@ -514,6 +524,7 @@
                     // Another thread might have loaded it in the meantime
                     cache_hits++;
                     it->second.generation = ++generation_counter;
+                    if (fetch_failed) *fetch_failed = it->second.fetch_failed;
                     return it->second.grid_store;
                 }
  
@@ -539,6 +550,7 @@
             if (it != grid_cache.end()) {
                 cache_bytes -= std::min(cache_bytes, it->second.bytes);
                 it->second.grid_store = std::move(store);
+                it->second.fetch_failed = false;
                 it->second.generation = ++generation_counter;
                 it->second.bytes = entry_bytes;
                 cache_bytes += entry_bytes;
@@ -711,8 +723,9 @@
         return pimpl_->nearest_slice_index(point, plane_idx);
     }
 
-    std::shared_ptr<const GridStore> NormalGridVolume::get_grid(int plane_idx, int slice_idx) const {
-        return pimpl_->get_grid(plane_idx, slice_idx);
+    std::shared_ptr<const GridStore> NormalGridVolume::get_grid(int plane_idx, int slice_idx,
+                                                                bool* fetch_failed) const {
+        return pimpl_->get_grid(plane_idx, slice_idx, fetch_failed);
     }
 
     NormalGridVolume::CacheStats NormalGridVolume::cacheStats() const {
@@ -809,7 +822,8 @@ cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
     cv::Mat_<float> out(points.rows, points.cols, max_dist);
     const double scale = normal_grids.coordinateScale();
     const bool use_mask = !mask.empty();
-    const uint64_t failures_before = normal_grids.cacheStats().fetchFailures;
+    const int spacing = normal_grids.sliceSpacing();
+    const double spacing_vx = spacing / scale;
     std::atomic<bool> failed{false};
     std::string first_error;
     std::mutex error_mutex;
@@ -824,42 +838,70 @@ cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
                 if (p[0] == -1.f) continue;
                 const cv::Point3f point(p[0], p[1], p[2]);
                 float best = max_dist;
+                // The nearest slice that could not be read; it may hold a sheet nearer than `best`.
+                float unread = max_dist;
+                std::string unread_error;
                 for (int plane = 0; plane < 3; ++plane) {
-                    const int slice = normal_grids.nearest_slice_index(point, plane);
-                    // The cell's coordinate across this plane, and its offset from the slice read.
+                    // The cell's coordinate across this plane, and its position in it.
                     const double across = (plane == 0 ? p[2] : plane == 1 ? p[1] : p[0]) * scale;
-                    const float offset = static_cast<float>(std::abs(across - slice) / scale);
-                    if (offset >= best) continue;
-                    const auto grid = normal_grids.get_grid(plane, slice);
-                    if (!grid) continue;
                     cv::Point2f q;
                     if (plane == 0) q = {p[0], p[1]};
                     else if (plane == 1) q = {p[0], p[2]};
                     else q = {p[1], p[2]};
                     q *= static_cast<float>(scale);
-                    // In-plane distance that could still beat `best`, in grid units;
-                    // the query rectangle covers it entirely, whole pixels outward.
-                    const float reach = std::sqrt(best * best - offset * offset) * static_cast<float>(scale);
-                    const int x0 = static_cast<int>(std::floor(q.x - reach));
-                    const int y0 = static_cast<int>(std::floor(q.y - reach));
-                    const int x1 = static_cast<int>(std::ceil(q.x + reach));
-                    const int y1 = static_cast<int>(std::ceil(q.y + reach));
-                    auto consider = [&](float in_plane_grid) {
-                        const float in_plane = static_cast<float>(in_plane_grid / scale);
-                        best = std::min(best, std::sqrt(in_plane * in_plane + offset * offset));
+                    auto read_slice = [&](int slice) {
+                        if (slice < 0) return;
+                        const float offset = static_cast<float>(std::abs(across - slice) / scale);
+                        if (offset >= best) return;
+                        std::shared_ptr<const GridStore> grid;
+                        bool fetch_failed = false;
+                        std::string what = "fetch failed";
+                        try {
+                            grid = normal_grids.get_grid(plane, slice, &fetch_failed);
+                        } catch (const std::exception& e) {
+                            fetch_failed = true;
+                            what = e.what();
+                        }
+                        if (!grid) {
+                            if (fetch_failed && offset < unread) {
+                                unread = offset;
+                                unread_error = "plane " + std::to_string(plane) + " slice " +
+                                               std::to_string(slice) + ": " + what;
+                            }
+                            return;
+                        }
+                        // In-plane distance that could still beat `best`, in grid units;
+                        // the query rectangle covers it entirely, whole pixels outward.
+                        const float reach = std::sqrt(best * best - offset * offset) * static_cast<float>(scale);
+                        const int x0 = static_cast<int>(std::floor(q.x - reach));
+                        const int y0 = static_cast<int>(std::floor(q.y - reach));
+                        const int x1 = static_cast<int>(std::ceil(q.x + reach));
+                        const int y1 = static_cast<int>(std::ceil(q.y + reach));
+                        auto consider = [&](float in_plane_grid) {
+                            const float in_plane = static_cast<float>(in_plane_grid / scale);
+                            best = std::min(best, std::sqrt(in_plane * in_plane + offset * offset));
+                        };
+                        for (const auto& path : grid->get(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1))) {
+                            if (!path || path->empty()) continue;
+                            if (path->size() == 1) {
+                                const cv::Point2f d = q - cv::Point2f((*path)[0]);
+                                consider(std::sqrt(d.dot(d)));
+                                continue;
+                            }
+                            for (size_t i = 0; i + 1 < path->size(); ++i) {
+                                consider(pointSegmentDist(q, (*path)[i], (*path)[i + 1]));
+                            }
+                        }
                     };
-                    for (const auto& path : grid->get(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1))) {
-                        if (!path || path->empty()) continue;
-                        if (path->size() == 1) {
-                            const cv::Point2f d = q - cv::Point2f((*path)[0]);
-                            consider(std::sqrt(d.dot(d)));
-                            continue;
-                        }
-                        for (size_t i = 0; i + 1 < path->size(); ++i) {
-                            consider(pointSegmentDist(q, (*path)[i], (*path)[i + 1]));
-                        }
+                    const int nearest = normal_grids.nearest_slice_index(point, plane);
+                    read_slice(nearest);
+                    // The slices `step` away lie at least step - 0.5 spacings from the cell.
+                    for (int step = 1; (step - 0.5) * spacing_vx < best; ++step) {
+                        read_slice(nearest - step * spacing);
+                        read_slice(nearest + step * spacing);
                     }
                 }
+                if (unread < best) throw std::runtime_error(unread_error);
                 out(r, c) = best;
             }
         } catch (const std::exception& e) {
@@ -868,15 +910,6 @@ cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
         } catch (...) {
             std::lock_guard<std::mutex> lock(error_mutex);
             if (!failed.exchange(true)) first_error = "unknown error reading a normal-grid slice";
-        }
-    }
-    if (!failed) {
-        // A streaming store reports a failed fetch as a missing slice; its counter tells them apart.
-        const auto stats = normal_grids.cacheStats();
-        if (stats.fetchFailures != failures_before) {
-            failed = true;
-            first_error = "normal-grid fetch failed" +
-                          (stats.lastFetchError.empty() ? std::string() : ": " + stats.lastFetchError);
         }
     }
     if (error) {

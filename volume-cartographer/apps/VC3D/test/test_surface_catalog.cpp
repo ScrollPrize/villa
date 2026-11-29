@@ -519,6 +519,32 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
             "the flags are stored with the surface");
     require(storedMeta.contains(INPAINT_SUPPORT_CHANNEL) && storedMeta.at(INPAINT_SUPPORT_CHANNEL) == summary,
             "the summary is stored with the flags");
+    {
+        auto recovered = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        QuadSurface moved(surface.rawPoints().clone(), {1.f, 1.f});
+        (*moved.rawPointsPtr())(1, 1)[2] = 20.f;
+        moved.setChannel("mask", moved.validMask());
+        SessionDrafts::restoreSurface(*recovered.surface, SessionDrafts::surfaceForDraft(moved));
+        require(cv::countNonZero(recovered.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)) == 0 &&
+                !recovered.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "recovering a draft that moved a flagged vertex drops its flag and the summary");
+        auto resized = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        QuadSurface grown(cv::Mat_<cv::Vec3f>(3, 4, cv::Vec3f(1.f, 1.f, 10.f)), {1.f, 1.f});
+        grown.setChannel("mask", grown.validMask());
+        grown.setChannel("growth_exclusions", cv::Mat_<uint8_t>(3, 4, uint8_t{0}));
+        const auto grownDraft = SessionDrafts::surfaceForDraft(grown);
+        require(SessionDrafts::canRestoreSurface(*resized.surface, grownDraft), "a resized draft can replace the flags");
+        SessionDrafts::restoreSurface(*resized.surface, grownDraft);
+        const auto resizedSupport = resized.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+        require(resizedSupport.size() == cv::Size(4, 3) && cv::countNonZero(resizedSupport) == 0 &&
+                !resized.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "recovering a resized draft drops the flags and the summary");
+        auto rotated = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        rotated.surface->rotate(37.f);
+        require(cv::countNonZero(rotated.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)) == 0 &&
+                !rotated.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "an oblique rotation drops the flags and the summary");
+    }
 
     // Undo of the Inpaint restores the snapshot taken before it: no flags.
     initial.copyTo(*surface.rawPointsPtr());

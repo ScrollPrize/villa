@@ -1,6 +1,8 @@
 #include "SessionDrafts.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
+#include <opencv2/core.hpp>
 #include <stdexcept>
 
 #include <QPointer>
@@ -78,7 +80,7 @@ bool SessionDrafts::canRestoreSurface(QuadSurface& surface, const vc::geometry::
     };
     if (!recorded("growth_exclusions")) return false;
     for (const auto& name : surface.channelNames())
-        if (name != "mask" && !recorded(name)) return false;
+        if (name != "mask" && name != INPAINT_SUPPORT_CHANNEL && !recorded(name)) return false;
     return true;
 }
 
@@ -128,8 +130,10 @@ void SessionDrafts::restoreSurface(QuadSurface& surface, const vc::geometry::Sur
     cv::Mat_<uint8_t> exclusions = resized ? cv::Mat{} : surface.channel("growth_exclusions", SURF_CHANNEL_NORESIZE);
     if (exclusions.empty()) exclusions = cv::Mat_<uint8_t>(size, uint8_t{0});
     else exclusions = exclusions.clone();
+    const cv::Mat previousSupport = surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
     std::vector<std::pair<std::string, cv::Mat>> channels;
     bool recordedExclusions = false;
+    bool recordedSupport = false;
     const std::vector<int64_t> shape{draft.rows, draft.columns};
     for (const auto& channel : draft.channels) {
         const auto pixels = quad_channel_mat(channel);
@@ -142,9 +146,16 @@ void SessionDrafts::restoreSurface(QuadSurface& surface, const vc::geometry::Sur
             // Surface validation already checks whole-multiple alignment.
             if (channel.dtype != "<u2" || channel.shape.size() != 2)
                 throw std::invalid_argument("Recovered generations must be a two-dimensional uint16 channel");
+        } else if (channel.name == INPAINT_SUPPORT_CHANNEL) {
+            recordedSupport = true;
         }
         if (channel.name != "growth_exclusions") channels.emplace_back(channel.name, pixels);
     }
+    // A draft without the support flags keeps them only on vertices it did not move.
+    cv::Mat_<uint8_t> support;
+    if (!recordedSupport && !previousSupport.empty())
+        support = !resized && previousSupport.size() == size && previousSupport.type() == CV_8UC1
+                      ? cv::Mat_<uint8_t>(previousSupport.clone()) : cv::Mat_<uint8_t>(size, uint8_t{0});
     grid->create(size);
     cv::Mat_<uint8_t> mask(size);
     auto oldHidden = std::move(surface.maskedVertices);
@@ -167,11 +178,20 @@ void SessionDrafts::restoreSurface(QuadSurface& surface, const vc::geometry::Sur
                         surface.maskedVertices.set({c, r}, retainedPoints(r, c));
                 }
             }
+            if (!support.empty() && support(r, c) && (!hasPoint || displayed != retainedPoints(r, c)))
+                support(r, c) = 0;
             (*grid)(r, c) = mask(r, c) ? displayed : cv::Vec3f(-1, -1, -1);
         }
     surface.setChannel("mask", mask);
     surface.setChannel("growth_exclusions", exclusions);
     for (const auto& [name, pixels] : channels) surface.setChannel(name, pixels);
+    if (!support.empty()) surface.setChannel(INPAINT_SUPPORT_CHANNEL, support);
+    // Drafts carry no support summary: drop the one that counted other flags.
+    const cv::Mat restoredSupport = surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+    if (surface.meta.is_object() &&
+        (restoredSupport.size() != previousSupport.size() || restoredSupport.type() != previousSupport.type() ||
+         (!restoredSupport.empty() && cv::norm(restoredSupport, previousSupport, cv::NORM_INF) != 0)))
+        surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
     surface.invalidateCache();
 }
 
