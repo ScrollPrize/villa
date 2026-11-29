@@ -637,3 +637,57 @@ def test_direct_write_moves_only_the_logits_and_reports_limits():
     assert limits['pins_off_by_half_voxel'] >= limits['in_conflicting_cell']
     assert limits['at_min_gap'] == 0
     assert limits['non_conflicting_pins_misfit']['mean'] < 0.1
+
+
+def _conflicting_pins(make, geom, sheet=5, node=20, row=4):
+    # Two pins in one bilinear cell of sheet 5, both on a lattice row and next
+    # to node 20: one on it asking 0, one 0.05 cells along asking +2 voxels.
+    # Node 21 holds only 5% of the second pin's weight: the unregularised
+    # least squares fits that pin by moving node 21 ~40 voxels.
+    theta = torch.tensor([node + 1e-3, node + 0.05]) * 2 * math.pi / geom.T
+    z = torch.full((2,), (row + 1e-3) * geom.row_spacing)
+    sheets = torch.full((2,), sheet)
+    r = pin_radii(make(), theta, z, sheets) + torch.tensor([0.0, 2.0])
+    return {'theta': theta, 'z': z, 'r': r, 'sheet': sheets}
+
+
+def test_refinement_does_not_run_away_at_weakly_held_nodes():
+    params, make = _model()
+    geom = StripGeometry(make(), int(params.num_by_winding.max()))
+    pins = _conflicting_pins(make, geom)
+
+    def weak_node_change(smoothing, iterations):
+        plan = build_target(make(), pins, _settings(params, fill_mode='holes',
+                                                    refine_iterations=iterations,
+                                                    refine_smoothing=smoothing))
+        return float(plan.delta[4, 5, 21].abs())
+
+    # Unregularised: far beyond anything the pins ask (2 voxels), growing
+    # with the iteration count.
+    old10, old30 = weak_node_change(0.0, 10), weak_node_change(0.0, 30)
+    assert old10 > 8.0 and old30 > 1.8 * old10
+    # The membrane (the default) keeps it within what the pins ask, and
+    # more iterations converge.
+    default = PinTableSettings(theta_nodes=1).refine_smoothing
+    new10, new30 = weak_node_change(default, 10), weak_node_change(default, 30)
+    assert new10 < 2.0 and abs(new30 - new10) < 0.1
+
+
+def test_refinement_smoothing_leaves_a_consistent_smooth_fit_alone():
+    # Dense pins on one smooth perturbation (no conflicts): the membrane
+    # changes the target by a small fraction of a voxel at most, and a
+    # constant offset not at all (to the float32 rounding of the pin radii).
+    params, make = _model()
+    pins = _pins(make, list(range(2, 9)), 30000)
+
+    def plan(smoothing, p=pins):
+        return build_target(make(), p, _settings(params, fill_mode='holes', refine_iterations=10,
+                                                 refine_smoothing=smoothing))
+
+    plain, smoothed = plan(0.0), plan(0.03)
+    change = (smoothed.target - plain.target).abs()
+    assert float(change.max()) < 0.06 and float(change.mean()) < 0.003
+    assert smoothed.report['table_vs_pins']['mean'] < 0.01
+    offset = _pins(make, list(range(2, 9)), 30000, extra=lambda s, t, z: torch.full_like(z, 1.5))
+    torch.testing.assert_close(plan(0.03, offset).target, plan(0.0, offset).target, rtol=0,
+                               atol=1e-5)

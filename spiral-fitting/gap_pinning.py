@@ -19,7 +19,10 @@ construction:
 3. fill along the unrolled strip and z: a normalised box blur (``passes``
    times; the along-theta width is in voxels of arc, so in nodes it shrinks
    outward), with a confidence from the pin density relative to one fully
-   covered fiber row, decaying to 0 over the blur support;
+   covered fiber row, decaying to 0 over the blur support (fill_mode
+   'holes' instead keeps the pinned nodes' own values, a membrane-regularised
+   least-squares fit of the bilinear surface to the pins, refine_nodes, and
+   blurs only into the nodes without pins);
 4. fill across sheets: per (theta, z) column a tridiagonal least-squares
    solve, ``sum_k a_k (D_k - fill_k)^2 + sum_k (D_{k+1} - D_k)^2`` with
    ``a_k = stiffness * conf_k``; it interpolates linearly in k between
@@ -93,6 +96,12 @@ class PinTableSettings:
     # fills nodes without pins.
     fill_mode: str = 'smooth'
     refine_iterations: int = 0
+    # 'holes' only: weight of the membrane (2D Dirichlet energy between
+    # adjacent pinned nodes of a sheet, in physical spacing; dimensionless,
+    # relative to one pin's squared misfit) in the refinement's least
+    # squares. It keeps the problem well posed where a node holds only a
+    # sliver of its pins' bilinear weight (see refine_nodes).
+    refine_smoothing: float = 0.03
     pinned_stiffness: float = 1.0e6
     # 'holes' only: after the writes, this many rounds of: the pins' misfit
     # under the WRITTEN transform (original pin radii minus achieved radii),
@@ -234,25 +243,105 @@ def sample_nodes(grid, geom, u, z):
     return out
 
 
-def hole_fill(num, den, geom, settings, dr, u, z, residual, weight):
-    """(fill, confidence, refinement report) for fill_mode 'holes': nodes
-    with pin weight take their splat mean, corrected ``refine_iterations``
-    times by the splat of the pins' remaining misfit (pin residual minus the
-    bilinear sample of the node values: a Jacobi-style least-squares fit of
-    the bilinear surface to the ORIGINAL pin residuals); nodes without pins
-    get the normalised blur of the pinned nodes' values (each pinned node
-    weighing one), with the usual decaying confidence; pinned nodes get
-    confidence pinned_stiffness / anchor_stiffness."""
+def membrane_edges(geom, settings, dr, pinned):
+    """The membrane of refine_nodes: per u edge (node i to i + 1 of a row on
+    the unrolled strip) and z edge (row to row + 1), the weight
+    refine_smoothing * h_z / h_u resp. * h_u / h_z (h_u the node's arc,
+    along_theta_half_width; h_z the row spacing: the discrete 2D Dirichlet
+    energy, so the weight does not depend on the grid spacing), zero unless
+    both ends are pinned. Returns (u weights [Z, num_u - 1], z weights
+    [Z - 1, num_u])."""
+    _, arc = along_theta_half_width(geom, settings, dr)
+    h_z = geom.row_spacing
+    lam = float(settings.refine_smoothing)
+    along_u = lam * (h_z / (0.5 * (arc[:-1] + arc[1:])))[None, :] * (pinned[:, :-1] & pinned[:, 1:])
+    along_z = lam * (arc / h_z)[None, :] * (pinned[:-1] & pinned[1:])
+    return along_u, along_z
+
+
+def membrane_stiffness(along_u, along_z):
+    """The Jacobi preconditioner's membrane part: per node, twice the sum of
+    its edge weights (a bound on the membrane Hessian's row sum)."""
+    stiffness = torch.zeros(along_z.shape[0] + 1, along_u.shape[1] + 1,
+                            dtype=along_u.dtype, device=along_u.device)
+    stiffness[:, :-1] += 2 * along_u
+    stiffness[:, 1:] += 2 * along_u
+    stiffness[:-1] += 2 * along_z
+    stiffness[1:] += 2 * along_z
+    return stiffness
+
+
+def membrane_pull(values, along_u, along_z):
+    """Minus the gradient of the membrane energy (half the weighted sum of
+    squared edge differences) at ``values``."""
+    pull = torch.zeros_like(values)
+    step = along_u * (values[:, 1:] - values[:, :-1])
+    pull[:, :-1] += step
+    pull[:, 1:] -= step
+    step = along_z * (values[1:] - values[:-1])
+    pull[:-1] += step
+    pull[1:] -= step
+    return pull
+
+
+def refine_nodes(num, den, geom, settings, dr, u, z, residual, weight):
+    """(values on the pinned nodes, misfit report per iteration): the splat
+    mean, then ``refine_iterations`` preconditioned Jacobi steps on
+
+        sum_pins weight (residual - bilinear sample of the nodes)^2
+          + sum_edges (membrane_edges weight) (difference across the edge)^2,
+
+    each step adding (splat of the misfit + membrane pull) / (splat weight +
+    membrane stiffness) at every pinned node (a step that cannot overshoot:
+    the preconditioner bounds the Hessian's row sums).
+
+    Without the membrane the least squares is ill posed: a node holding only
+    a sliver b of its pins' bilinear weight (pins near the far corners of its
+    cells) fits whatever those pins ask and its better-supported neighbours
+    cannot give by moving ~1/b times as far, so wherever nearby pins disagree
+    by a voxel or two such a node runs away, by about the misfit per
+    iteration (single-node gap spikes of 100+ voxels on real fits, growing
+    with the iteration count). The membrane holds such a node near its
+    neighbours, with a pull that grows continuously with how far it departs
+    from them (no threshold); a node its pins fix barely moves, and where the
+    pins ask for one smooth surface the change is of the order of
+    refine_smoothing times its local curvature over the node's pin weight (a
+    constant offset is not changed at all). The membrane's stationary point
+    is a regularised least squares, so more iterations converge instead of
+    running away."""
     pinned = den > 1e-12
     values = torch.where(pinned, num / den.clamp(min=1e-300), torch.zeros_like(num))
+    iterations = int(settings.refine_iterations)
+    smooth = iterations > 0 and float(settings.refine_smoothing) > 0
+    if smooth:
+        along_u, along_z = membrane_edges(geom, settings, dr, pinned)
+        stiffness = membrane_stiffness(along_u, along_z)
     report = []
-    for step in range(int(settings.refine_iterations) + 1):
+    for step in range(iterations + 1):
         misfit = residual - sample_nodes(values, geom, u, z)
         report.append(residual_stats(misfit))
-        if step == int(settings.refine_iterations):
+        if step == iterations:
             break
         correction, weights = splat(geom, u, z, misfit, weight)
+        del misfit
+        if smooth:
+            correction += membrane_pull(values, along_u, along_z)
+            weights += stiffness
         values = torch.where(pinned, values + correction / weights.clamp(min=1e-300), values)
+        del correction, weights
+    return values, report
+
+
+def hole_fill(num, den, geom, settings, dr, u, z, residual, weight):
+    """(fill, confidence, refinement report) for fill_mode 'holes': nodes
+    with pin weight take their splat mean, refined against the ORIGINAL pin
+    residuals by refine_nodes (a membrane-regularised least-squares fit of
+    the bilinear surface); nodes without pins get the normalised blur of the
+    pinned nodes' values (each pinned node weighing one), with the usual
+    decaying confidence; pinned nodes get confidence pinned_stiffness /
+    anchor_stiffness."""
+    pinned = den > 1e-12
+    values, report = refine_nodes(num, den, geom, settings, dr, u, z, residual, weight)
     half_u, arc = along_theta_half_width(geom, settings, dr)
     half_z = z_half_width(geom, settings)
     passes = int(settings.fill_passes)

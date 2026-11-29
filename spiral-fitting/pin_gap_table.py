@@ -156,7 +156,16 @@ def build_parser():
                              "pins' misfit under the written transform, then writing again")
     parser.add_argument('--refine-iterations', type=int, default=0,
                         help="with --fill-mode holes: least-squares corrections of the pinned "
-                             'nodes against the pins (bilinear splat and sampling)')
+                             'nodes against the pins (bilinear splat and sampling), regularised '
+                             'by --refine-smoothing')
+    parser.add_argument('--refine-smoothing', type=float, default=0.03,
+                        help='with --refine-iterations: weight of a membrane (2D Dirichlet energy '
+                             'between adjacent pinned nodes of a sheet, physical spacing; relative '
+                             "to one pin's squared misfit) in the refinement's least squares. It "
+                             'stops nodes that hold only a sliver of their pins\' bilinear weight '
+                             'from running away where nearby pins disagree (single-node gap spikes); '
+                             '0 is the unregularised fit, which diverges at such nodes as the '
+                             'iterations grow')
     parser.add_argument('--reject-mode', choices=('fit', 'local'), default='fit',
                         help="'fit': reject pins more than --reject-turns from the current fit; "
                              "'local': reject pins whose residual differs by more than "
@@ -186,6 +195,7 @@ def settings_from_args(args, max_num_by_winding, pin_spacing_voxels):
         confidence_scale=args.confidence_scale, anchor_stiffness=args.anchor_stiffness,
         min_gap_eps=args.min_gap_eps, fill_mode=getattr(args, 'fill_mode', 'smooth'),
         refine_iterations=getattr(args, 'refine_iterations', 0),
+        refine_smoothing=getattr(args, 'refine_smoothing', 0.03),
         pin_iterations=getattr(args, 'pin_iterations', 0),
         write_mode=getattr(args, 'write_mode', 'pixel'),
         direct_steps=getattr(args, 'direct_steps', 200),
