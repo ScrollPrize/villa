@@ -1105,8 +1105,11 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     z = torch.empty([num_points], device=device).uniform_(float(z_begin), float(z_end - 1))
     sin_theta, cos_theta = torch.sin(theta), torch.cos(theta)
     spiral_zyx = torch.stack([z, sin_theta * radius, cos_theta * radius], dim=-1)
-    radius_inner = radius - dr / 2
-    radius_outer = radius + dr / 2
+    # dense_spacing_trains_dr: the one-winding step carries the global spacing's gradient, so the spacing loss can
+    # move dr_per_winding (the fit's winding count) instead of only stretching the flow field.
+    step_dr = dr_per_winding if (compute_spacing and cfg['dense_spacing_trains_dr']) else dr
+    radius_inner = radius - step_dr / 2
+    radius_outer = radius + step_dr / 2
     spiral_inner = torch.stack([z, sin_theta * radius_inner, cos_theta * radius_inner], dim=-1)
     spiral_outer = torch.stack([z, sin_theta * radius_outer, cos_theta * radius_outer], dim=-1)
 
@@ -1186,6 +1189,15 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
         # Only score samples whose whole segment lies inside the valid field; a partially covered path
         # would under-integrate and unfairly compare against 1.
         spacing_weight = sample_valid.all(dim=-1).float()
+        if cfg['dense_spacing_project_on_normal']:
+            # grad_mag is |grad w|, so a segment at angle phi to the sheet normal crosses |grad w| * L * cos(phi)
+            # windings, not |grad w| * L. Weight by |n . step| with the Lasagna normal at the midpoint (detached:
+            # orienting the fit is the normals loss's job).
+            if not compute_normals:
+                raise ValueError('dense_spacing_project_on_normal needs the Lasagna normals (input_use_normals)')
+            step_dir = (scroll_displacement / scroll_segment_length[:, None]).detach()
+            integrated_windings = integrated_windings * (target_normal * step_dir).sum(dim=-1).abs()
+            spacing_weight = spacing_weight * normal_weight
         spacing_residual = (integrated_windings - 1.).abs()
         spacing_loss = (spacing_residual * spacing_weight).sum() / spacing_weight.sum().clamp(min=1)
         record_loss_samples('dense_spacing', spiral_zyx, spacing_residual,
