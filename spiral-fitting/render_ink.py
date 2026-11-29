@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import uuid
 import tempfile
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import click
@@ -361,6 +362,41 @@ def max_composite(tif_paths):
     return composite
 
 
+P95_BLOCK_PIXELS = 1 << 18
+
+
+@lru_cache(maxsize=1)
+def percentile_scalar_type():
+    """Discover the installed NumPy's float32 percentile result dtype."""
+    return np.asarray(np.percentile(np.array([0, 0], dtype=np.float32), 95)).dtype
+
+
+def histogram_p95(comp):
+    """Use bounded histogram counts when the percentile rank is unambiguous.
+
+    Cover float32 and float64 rank arithmetic conservatively. If the surrounding
+    order statistics differ, delegate to NumPy rather than reproducing its
+    version-dependent interpolation. Only contiguous uint8/uint16 are eligible.
+    """
+    if (comp.dtype.kind == 'u' and comp.dtype.itemsize <= 2
+            and comp.flags.c_contiguous and comp.size):
+        flat = comp.reshape(-1)
+        hist = np.zeros(1 << (8 * comp.dtype.itemsize), dtype=np.int64)
+        for i in range(0, flat.size, P95_BLOCK_PIXELS):
+            hist += np.bincount(flat[i:i + P95_BLOCK_PIXELS], minlength=hist.size)
+        cdf = hist.cumsum()
+        n = flat.size - 1
+        rank = n * 0.95
+        # Allow for rounding of the sample count and rank in float32.
+        margin = max(1., 4 * float(np.spacing(np.float32(n))))
+        lo = max(0, int(np.floor(rank - margin)))
+        hi = min(n, int(np.ceil(rank + margin)))
+        x, y = np.searchsorted(cdf, [lo, hi], side='right')
+        if x == y:
+            return percentile_scalar_type().type(x)
+    return np.percentile(comp.astype(np.float32), 95, overwrite_input=True)
+
+
 def scale_to_uint8(comp):
     """Scale a composite to 8 bits with its 95th percentile at 255, clipping above.
 
@@ -374,14 +410,7 @@ def scale_to_uint8(comp):
         p95 = np.percentile(strip, 95)
         strip = np.clip(strip / p95, 0, 1) * 255 if p95 > 0 else strip
         return strip.astype(np.uint8), p95
-    # The percentile interpolates between the 'lower' and 'higher' order statistics. When
-    # they are equal, as they nearly always are in a large integer strip, the float32
-    # percentile is exactly that value; otherwise compute it on a float32 copy of the strip.
-    lower = np.percentile(comp, 95, method='lower')
-    if lower == np.percentile(comp, 95, method='higher'):
-        p95 = np.float32(lower)
-    else:
-        p95 = np.percentile(comp.astype(np.float32), 95, overwrite_input=True)
+    p95 = histogram_p95(comp)
     lut = np.arange(np.iinfo(comp.dtype).max + 1, dtype=np.float32)
     lut = (np.clip(lut / p95, 0, 1) * 255 if p95 > 0 else lut).astype(np.uint8)
     strip8 = np.empty(comp.shape, dtype=np.uint8)
