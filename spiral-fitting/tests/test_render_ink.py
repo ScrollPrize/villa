@@ -241,5 +241,61 @@ class RenderInkPathTests(unittest.TestCase):
                 self.assertEqual(actual_p95.tobytes(), p95.tobytes())
 
 
+    def test_histogram_p95_regression(self):
+        rng = np.random.default_rng(123)
+        arrays = [
+            np.arange(20, dtype=np.uint8).reshape(4, 5),
+            np.zeros((37, 41), dtype=np.uint8),
+            rng.integers(0, 256, (101, 107), dtype=np.uint8),
+            rng.integers(0, 65536, (101, 107), dtype=np.uint16),
+            np.full((37, 41), 200, dtype=np.uint16),
+        ]
+
+        for comp in arrays:
+            reference = np.percentile(
+                comp.astype(np.float32), 95
+            )
+            actual = render_ink.histogram_p95(comp)
+            self.assertEqual(actual.tobytes(), reference.tobytes())
+
+        n = 16777218
+        boundary = int((n - 1) * 0.95)
+
+        for delta in (-1, 0, 1):
+            comp = np.full(n, 200, dtype=np.uint8)
+            comp[:boundary + delta] = 0
+
+            reference = np.percentile(
+                comp.astype(np.float32), 95
+            )
+            actual = render_ink.histogram_p95(comp)
+            self.assertEqual(actual.tobytes(), reference.tobytes())
+
+
+
+    def test_histogram_p95_compatibility_matrix(self):
+        rng = np.random.default_rng(42)
+        for dtype in (np.uint8, np.uint16):
+            maximum = np.iinfo(dtype).max
+            for n in (1, 2, 3, 19, 20, 21, 99, 100, 101, 1000,
+                      65537, 262145, 1000000, 16777217):
+                for kind in range(4):
+                    with self.subTest(dtype=dtype, n=n, kind=kind):
+                        if kind == 0:
+                            comp = rng.integers(0, maximum + 1, n, dtype=dtype)
+                        elif kind == 1:
+                            comp = np.full(n, 17, dtype=dtype)
+                        elif kind == 2:
+                            comp = np.zeros(n, dtype=dtype)
+                            comp[int(n * .95):] = maximum
+                        else:
+                            comp = rng.integers(0, 10, n, dtype=dtype)[::2]
+                        reference = np.percentile(comp.astype(np.float32), 95)
+                        actual = render_ink.histogram_p95(comp)
+                        self.assertEqual(np.asarray(actual).dtype,
+                                         np.asarray(reference).dtype)
+                        self.assertEqual(actual.tobytes(), reference.tobytes())
+
+
 if __name__ == "__main__":
     unittest.main()
