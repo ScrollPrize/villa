@@ -171,7 +171,8 @@ def test_swapped_training_step_on_mps_matches_cpu():
 @pytest.mark.parametrize("stack_limit_bytes", [0, 1 << 40])  # per-tap path, stacked path
 def test_depth_tap_conv_matches_native_conv3d_on_mps(stack_limit_bytes):
     # The per-tap path passes conv.weight[:, :, k] to F.conv2d. That slice is not contiguous when kd > 1, and MPS
-    # conv2d on torch 2.12.1 returned wrong values for it.
+    # conv2d before torch 2.14 returns wrong values for it on some Macs (pytorch/pytorch#192212), so this test can
+    # only fail there. test_conv2d_gets_contiguous_weights covers every device.
     torch.manual_seed(0)
     conv = nn.Conv3d(8, 8, 3, padding=1)
     x = torch.randn(1, 8, 16, 32, 32)
@@ -181,6 +182,20 @@ def test_depth_tap_conv_matches_native_conv3d_on_mps(stack_limit_bytes):
         got = conv3d_as_conv2d(conv, x, stack_limit_bytes)
     rel = ((got - want).abs().max() / want.abs().max()).item()
     assert rel < 1e-4, f"relative max error {rel:.3g}"
+
+
+@pytest.mark.parametrize("stack_limit_bytes", [0, 1 << 40])  # per-tap path, stacked path
+def test_conv2d_gets_contiguous_weights(stack_limit_bytes, monkeypatch):
+    # The device-independent half of the test above: every weight that reaches F.conv2d must be contiguous.
+    conv2d, contiguous = F.conv2d, []
+
+    def spy(x, weight, *args, **kwargs):
+        contiguous.append(weight.is_contiguous())
+        return conv2d(x, weight, *args, **kwargs)
+
+    monkeypatch.setattr(F, "conv2d", spy)
+    conv3d_as_conv2d(nn.Conv3d(3, 4, 3, padding=1), torch.randn(1, 3, 5, 6, 7), stack_limit_bytes)
+    assert contiguous and all(contiguous), contiguous
 
 
 def test_per_tap_path_sums_low_precision_taps_in_fp32():

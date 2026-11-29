@@ -82,7 +82,8 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
                     continue
                 first = lo * sd + k * dd - pd - i0
                 tap = xs[first:first + sd * (hi - lo - 1) + 1:sd].reshape((hi - lo) * b, c, h, w)
-                # MPS conv2d on torch 2.12.1 returns wrong values for this non-contiguous weight slice (kd > 1).
+                # On some Macs, MPS conv2d before torch 2.14 reads a strided weight as if it were contiguous
+                # (pytorch/pytorch#192212), and this slice is strided whenever kd > 1.
                 yk = F.conv2d(tap, conv.weight[:, :, k].contiguous(), None, stride, padding, dilation, conv.groups)
                 out_dtype = yk.dtype
                 # Under bf16 autocast, sum the taps in fp32 and round once, as a native 3-D convolution does: bf16
