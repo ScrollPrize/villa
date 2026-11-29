@@ -235,7 +235,8 @@ def _data_origins(record: dict[str, Any]) -> Iterable[dict[str, Any]]:
 def _origin_key(sample_name: str, path: str, catalogue: set[str]) -> str:
     """An origin path as the key it names in the audited bucket.
 
-    A URL contributes its path.  A key that starts with a sample name is already a
+    A URL's path is the bucket key itself, whether or not the sample it names has
+    its own catalogue entry.  A bare key that starts with a sample name is already a
     bucket key, and so is `samples/<sample>/...`, which the catalogue also uses for
     the same layout.  Anything else is relative to the sample folder.
     """
@@ -247,6 +248,8 @@ def _origin_key(sample_name: str, path: str, catalogue: set[str]) -> str:
     if head == "samples" and rest.split("/", 1)[0] in catalogue:
         key = rest
         head = key.split("/", 1)[0]
+    if location.scheme:
+        return key
     return key if head in catalogue else f"{sample_name}/{key}"
 
 

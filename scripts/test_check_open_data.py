@@ -215,6 +215,33 @@ def test_a_url_origin_is_matched_by_its_key():
     assert checker.check_orphans(document, store) == []
 
 
+def test_a_url_under_an_uncatalogued_sample_covers_only_its_own_key():
+    folder = f"{ORPHAN_SAMPLE}/volumes/v.zarr/"
+    # PHerc0999 has no catalogue entry, so it cannot be recognised as a sample name;
+    # the URL's path is still a bucket key and must not become `PHerc0500P2/PHerc0999/...`.
+    document = catalogue(
+        sample=ORPHAN_SAMPLE,
+        volume_paths=("https://data.aws.ash2txt.org/PHerc0999/volumes/v.zarr/",),
+    )
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    findings = checker.check_orphans(document, store)
+
+    assert [finding.subject for finding in findings] == [folder]
+
+
+def test_a_url_under_an_uncatalogued_sample_is_audited_at_its_key():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/".replace(SAMPLE, "PHerc0999", 1)
+    document = catalogue(surface_paths=(f"https://data.aws.ash2txt.org/{path}",))
+    store = FakeStore(objects={path + ".zattrs": attrs(4.516, source_group=1)})
+
+    findings, coverage = checker.check_surface_volumes(document, store)
+
+    assert [finding.check for finding in findings] == ["scale"]
+    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 1, 0)
+    assert store.reads == [path + ".zattrs"]
+
+
 def test_surface_volume_is_audited_under_the_key_its_origin_names():
     path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
 
