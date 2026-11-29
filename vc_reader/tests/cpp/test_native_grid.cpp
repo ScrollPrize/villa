@@ -378,6 +378,30 @@ void testVertexNormals()
             "a derived normal without direction takes the patch normal");
     kept.resample({4.5, 4.5, 1, 1, 1, 1}, p, n);
     require(near(n[0], 0) && near(n[1], 0) && near(n[2], 1), "neighbours of the fold keep their derived normals");
+
+    // Anisotropic spacing and flipNormals: on a tilted plane the derived normals equal the patch normal,
+    // in physical space and with its orientation.
+    std::vector<float> plane(std::size_t(5) * 5 * 3);
+    for (int r = 0; r < 5; ++r)
+        for (int c = 0; c < 5; ++c) {
+            float* q = &plane[(std::size_t(r) * 5 + c) * 3];
+            q[0] = float(c), q[1] = float(r), q[2] = 0.5f * float(c) + 0.25f * float(r);
+        }
+    for (const bool flip : {false, true}) {
+        vcr::grid::SurfaceOptions patch;
+        patch.interpolation = vcr::grid::Interpolation::Linear;
+        patch.spacing = {1, 1, 3};
+        patch.flipNormals = flip;
+        vcr::grid::SurfaceOptions derived = patch;
+        derived.vertexNormals = true;
+        float a[3], b[3];
+        vcr::grid::Surface byPatch({plane.data(), 5, 5, 15}, patch);
+        vcr::grid::Surface byVertex({plane.data(), 5, 5, 15}, derived);
+        byPatch.resample({2.5, 2.5, 1, 1, 1, 1}, p, a);
+        byVertex.resample({2.5, 2.5, 1, 1, 1, 1}, p, b);
+        require(std::isfinite(a[0]) && near(a[0], b[0], 1e-5f) && near(a[1], b[1], 1e-5f) && near(a[2], b[2], 1e-5f),
+                "derived vertex normals follow the spacing and the orientation of the patch normal");
+    }
 }
 
 int main()

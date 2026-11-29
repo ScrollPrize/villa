@@ -141,17 +141,20 @@ struct Surface::Impl {
         buildCoreDerivatives();
     }
 
-    // Unit normals at valid vertices from the same differences as the bicubic derivatives;
-    // NaN where invalid or where the cross product has no direction.
+    // Unit normals at valid vertices from the same differences as the bicubic derivatives, taken in
+    // physical space and oriented like the patch normal (spacing, flipNormals); NaN where invalid or
+    // where the cross product has no direction.
     void buildVertexNormals()
     {
         const std::size_t n = std::size_t(v.rows) * v.cols;
         packedNormals.assign(n * 3, std::numeric_limits<float>::quiet_NaN());
         const Derivatives d{view(), v.rows, v.cols};
+        const PointMap g = map();
         for (std::size_t i = 0; i < n; ++i) {
             const int r = int(i / v.cols), c = int(i % v.cols);
             if (!d.ok(r, c)) continue;
-            const auto m = geometry::cross(d.first(r, c, true), d.first(r, c, false));
+            const auto m = geometry::cross(geometry::linear(g.physical, d.first(r, c, true)),
+                                           geometry::linear(g.physical, d.first(r, c, false))) * g.orientation;
             const float len = std::sqrt(geometry::dot(m, m));
             if (len > 0) geometry::store(packedNormals.data() + 3 * i, m * (1.0f / len));
         }
