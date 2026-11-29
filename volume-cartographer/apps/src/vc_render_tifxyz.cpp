@@ -216,6 +216,9 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     }
     auto options = surf.gridOptions();
     options.interpolation = interpolation;
+    options.patchNormalFallback = true;  // where a fold leaves the vertex normals undefined
+    // Linear patches interpolate vertex normals across cells instead of jumping at their edges.
+    options.vertexNormals = interpolation == vcr::grid::Interpolation::Linear;
     r.grid = std::make_unique<vcr::grid::Surface>(
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
                             r.vertices.step1(), nullptr, valid.data()},
@@ -860,10 +863,9 @@ int main(int argc, char *argv[])
         // How the surface itself is resampled, as opposed to how the volume is
         // sampled along the normal (trilinear slices, nearest-voxel composites).
         ("surface-interpolation", po::value<std::string>()->default_value("bicubic"),
-            "Surface resampling: bicubic (default, bicubic Hermite positions) or "
-            "linear (bilinear positions). Both derive normals from the same position patch. "
-            "Bicubic keeps derivatives continuous across cells; linear can produce steps "
-            "in offset layers at cell edges. Bicubic may overshoot near sharp bends.")
+            "Surface resampling: bicubic (default: bicubic Hermite positions and patch derived normals, "
+            "continuous across cells, may overshoot near sharp bends) or linear (bilinear positions; "
+            "vertex normals interpolated across each cell for offset sampling).")
         ("zarr-output", po::value<std::string>(), "Output path for .zarr (optional)")
         ("zarr-compressor", po::value<std::string>()->default_value("blosc"), "Zarr compressor: blosc, zstd, gzip, lz4, none")
         ("zarr-compression-level", po::value<int>()->default_value(-1), "Zarr compression level (<=0 = compressor default)")

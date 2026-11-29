@@ -70,6 +70,13 @@ struct SurfaceOptions {
     // side of the mesh a signed offset samples with the context around the core, while positions and the
     // size of the normal still come from the whole surface. Ignored with vertex normals and in linear mode.
     std::array<int, 4> core{0, 0, 0, 0};
+    // Where the vertex normals given in `Vertices` blend to a nonfinite or zero normal,
+    // use the patch's normal instead of leaving no point.
+    bool patchNormalFallback = false;
+    // Linear mode, no `normals` in `Vertices`: derive a unit vertex normal at every valid
+    // vertex from Derivatives::first (column direction x row direction), with the holes and
+    // pieces handling of bicubic derivatives, and interpolate those over each cell.
+    bool vertexNormals = false;
 };
 
 // A raster laid over the grid: pixel (i, j) sits at grid column x0 + i * sx + j * kx,
