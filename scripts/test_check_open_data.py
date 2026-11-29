@@ -628,6 +628,37 @@ def test_http_store_retries_server_errors(monkeypatch):
     assert sleeps == [0.5, 1.0]
 
 
+def test_http_store_retries_a_throttled_request(monkeypatch):
+    calls = []
+    sleeps = []
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> FakeResponse:
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(checker.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(checker.time, "sleep", sleeps.append)
+
+    with pytest.raises(checker.TransientBucketError):
+        checker.HttpStore(attempts=2).read("key")
+
+    assert len(calls) == 2
+
+
+def test_a_non_object_transformation_is_unreadable_metadata():
+    path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
+    payload = json.loads(attrs(2.258, source_group=1))
+    payload["multiscales"][0]["datasets"][0]["coordinateTransformations"] = [None]
+    store = FakeStore(objects={path + ".zattrs": json.dumps(payload).encode()})
+
+    findings, coverage = checker.check_surface_volumes(catalogue(surface_paths=(path,)), store)
+
+    # The scale cannot be read from that entry, so only the level is compared.
+    assert findings == []
+    assert (coverage.total, coverage.checked, coverage.skipped) == (1, 1, 0)
+    assert checker.declared_scale(payload) is None
+
+
 def test_http_store_decompresses_a_gzip_body(monkeypatch):
     body = gzip.compress(b'{"a": 1}')
     monkeypatch.setattr(

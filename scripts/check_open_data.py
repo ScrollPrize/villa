@@ -145,7 +145,9 @@ class HttpStore:
                 with urllib.request.urlopen(url, timeout=self.timeout) as response:
                     return response.read()
             except urllib.error.HTTPError as failure:
-                if failure.code < 500:
+                # 429 is the bucket or a proxy asking for a slower retry, not a
+                # statement about the key; any other 4xx is.
+                if failure.code != 429 and failure.code < 500:
                     raise BucketError(f"HTTP {failure.code} for {url}") from failure
                 error = failure
             except (OSError, http.client.HTTPException) as failure:
@@ -343,7 +345,7 @@ def declared_scale(attrs: dict[str, Any]) -> DeclaredScale | None:
         dataset = multiscale["datasets"][0]
         scale = next(
             transform["scale"] for transform in dataset["coordinateTransformations"]
-            if transform.get("type") == "scale")
+            if isinstance(transform, dict) and transform.get("type") == "scale")
         axes = multiscale.get("axes") or ()
         index = _axis_index(axes, "x")
         if index is None or index >= len(scale):
