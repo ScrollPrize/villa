@@ -22,6 +22,7 @@
 #include "vc/core/util/Logging.hpp"
 #include "vc/core/util/RemoteUrl.hpp"
 #include "vc/core/util/NormalGridVolume.hpp"
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include <vc_reader/zarr.hpp>
 
 namespace fs = std::filesystem;
@@ -418,6 +419,26 @@ std::shared_ptr<VolumePkg> VolumePkg::open(const fs::path& path, const vc::proje
     p->readDocument();
     if (!opts.deferResolution) p->resolveAll();
     return p;
+}
+
+// A remote volume the catalog publishes is named by it (catalogVolumeMetadata), and objects
+// bound to that volume store the name. Callers pass the catalog only when it is already
+// cached; once something caches it (VC3D's Open Data catalog window, or vc_reader reading a
+// public volume's metadata), every later open names the volume by the catalog. Load it here
+// first, the way the reader does, so a project opened before then names its volumes the same way.
+void VolumePkg::loadCatalogFor(const std::string& location)
+{
+    if (opts_.catalog || catalogLoadTried_ || !vcr::zarr::isRemote(location) ||
+        !vcr::zarr::isPublicLocation(location) || vc::settings::remoteOffline() != vc::settings::RemoteOffline::Off)
+        return;
+    catalogLoadTried_ = true;
+    const std::string source(vcr::catalog::kDefaultManifestUrl);
+    try {
+        opts_.catalog = std::make_shared<const vcr::catalog::OpenDataManifest>(
+            vcr::catalog::loadCatalog(source, {vcr::catalog::catalogCacheFile(source), false, 3600, 15}).manifest);
+    } catch (const std::exception& ex) {
+        Logger()->warn("Open Data catalog unavailable, so '{}' is named by its URL: {}", location, ex.what());
+    }
 }
 
 bool VolumePkg::writable() const { return document_.writable(); }
@@ -1119,6 +1140,7 @@ void VolumePkg::resolveAll()
     }
 
     std::vector<RemoteVolumeResult> remoteResults(volumes_.size());
+    for (const auto i : remoteIndices) loadCatalogFor(volumes_[i].location);
     if (!remoteIndices.empty()) {
         auto loadRemote = [this, &remoteResults](std::size_t i) {
             const auto& entry = volumes_[i];
@@ -1244,6 +1266,7 @@ void VolumePkg::resolveVolumeEntry(const vc::project::Entry& e)
                                e.location, kDirectRemoteZarrRequired);
                 return;
             }
+            loadCatalogFor(e.location);
             auto v = openRemoteVolumeEntry(e, opts_.catalog.get());
             registerVolumeViews(v, e);
             return;

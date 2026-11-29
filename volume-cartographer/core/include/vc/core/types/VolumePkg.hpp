@@ -207,6 +207,7 @@ private:
     std::filesystem::path path_;
     std::string name_;
     vc::project::LoadOptions opts_;
+    bool catalogLoadTried_ = false;
 
     std::vector<vc::project::Entry> volumes_;
     std::vector<vc::project::Entry> normalGrids_;
@@ -225,6 +226,8 @@ private:
 
     void resolveAll();
     void resolveVolumeEntry(const vc::project::Entry& e);
+    // Loads the Open Data catalog before a public remote volume is named, when the caller had none cached.
+    void loadCatalogFor(const std::string& location);
     bool registerVolumeViews(const std::shared_ptr<Volume>& volume, const vc::project::Entry& entry,
                              bool replace = false);
     void resolveNormalGridEntry(const vc::project::Entry& e);

@@ -17,8 +17,11 @@
 #include <cstdlib>
 #include <atomic>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace {
 
@@ -44,6 +47,36 @@ std::shared_ptr<Volume> openOrSkip()
 }
 
 } // namespace
+
+TEST_CASE("A catalog scan is named by the catalog on a project's first open too")
+{
+    // VC3D gives VolumePkg the catalog only when it is already cached, and every open after
+    // the catalog is cached names the scan by it. An open before then must too, or objects
+    // bound to the volume on that open stay unbound afterwards.
+    const std::string url =
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/"
+        "20260102150214-2.399um-0.2m-78keV-masked.zarr";
+    const auto cached = vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl));
+    std::error_code ignored;
+    std::filesystem::remove(cached, ignored);  // this test's isolated cache: a first run
+
+    const auto store = vc::test::createTestProject();
+    vc::project::LoadOptions deferred;  // no catalog, as on a first run
+    deferred.deferResolution = true;
+    REQUIRE(store.open(deferred)->addVolumeEntry(url, {"vc-remote-auth:anonymous"}));
+    std::shared_ptr<VolumePkg> project;
+    try {
+        project = store.open({.failOnRemoteError = true});
+    } catch (const std::exception& e) {
+        if (requireNetwork()) FAIL("PHerc0139 remote open failed: " << e.what());
+        MESSAGE("Skipping (network unavailable?): " << e.what());
+        return;
+    }
+    CHECK(project->volumeIDs() == std::vector<std::string>{"20260102150214"});
+    // The next open, now with the catalog cached, names it the same way.
+    CHECK(store.open({.failOnRemoteError = true, .catalog = vcr::catalog::cachedManifest(cached)})->volumeIDs() ==
+          std::vector<std::string>{"20260102150214"});
+}
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")
 {
