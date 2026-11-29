@@ -42,12 +42,15 @@ if(VC_READER_ENABLE_CUDA)
     # ptxas from CUDA 12.8 miscompiles transform kernels for compute capability 12.x
     # (ShotNoise returns wrong values when launched on its own); CUDA 12.9 and 13.0
     # compile them correctly. Native GPUs and "all"/"all-major" include 12.x too.
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8
+            AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
         set(_vc_reader_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
         if(_vc_reader_cuda_archs MATCHES "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
             set(_vc_reader_cuda_archs "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
         endif()
-        if(_vc_reader_cuda_archs MATCHES "(^|;)(all|all-major|12[0-9])")
+        # PTX-only "-virtual" entries are JIT-compiled by the driver and unaffected.
+        list(FILTER _vc_reader_cuda_archs INCLUDE REGEX "^(all|all-major|12[0-9][af]?(-real)?)$")
+        if(_vc_reader_cuda_archs)
             message(FATAL_ERROR
                 "CUDA ${CMAKE_CUDA_COMPILER_VERSION} miscompiles vc_reader's CUDA kernels for compute "
                 "capability 12.x (CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES}). Build with "
