@@ -17,6 +17,17 @@ namespace vc::lasagna {
 
 inline constexpr const char* kLasagnaRemoteMarker = "lasagna-remote.json";
 
+// The remote marker of a local copy's manifest: beside a sidecar manifest, and
+// beside the Zarr store that embeds a compact one. `manifest` is the manifest
+// file or the store's directory. nullopt without a marker naming it.
+struct LasagnaRemoteCopy {
+    std::filesystem::path marker;
+    std::filesystem::path manifestFile;  // relative to the artifact
+};
+[[nodiscard]] std::optional<LasagnaRemoteCopy> lasagnaRemoteCopy(const std::filesystem::path& manifest);
+// The location a manifest file is attached and reopened by: a compact
+// manifest's Zarr store, else the file itself.
+[[nodiscard]] std::filesystem::path lasagnaDatasetPath(const std::filesystem::path& manifestFile);
 
 struct LasagnaDatasetOpenOptions {
     double workingToBaseScale = 1.0;
@@ -68,7 +79,11 @@ private:
 // A channel group's Zarr array opened through vc_reader, with `cache` as its
 // memory cache: a local array, or a remote array cached under the group's remote cache root.
 [[nodiscard]] vcr::zarr::OpenedArray openLasagnaGroupArray(
-    const LasagnaChannelGroup& group, std::shared_ptr<vcr::MemoryCache> cache);
+    const LasagnaChannelGroup& group, std::shared_ptr<vcr::MemoryCache> cache,
+    std::size_t readerThreads=0);
+
+// Select predicted sheet normals while preserving the compound channel layout.
+[[nodiscard]] LasagnaDataset fiberSheetNormalDataset(const LasagnaDataset& prediction);
 
 // The directory cacheLasagnaChannelArray keeps a remote group's Zarr array
 // in, byte for byte; nullopt for a local group. It sits under the group's
