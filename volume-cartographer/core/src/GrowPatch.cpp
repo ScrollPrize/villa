@@ -2211,6 +2211,17 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                 hole_contour_roi.push_back({p.x - roi.x, p.y - roi.y});
             }
             cv::fillPoly(inpaint_mask, std::vector<std::vector<cv::Point>>{hole_contour_roi}, cv::Scalar(0));
+            // The contour runs through the valid cells on the hole's rim (and the
+            // polygon may enclose valid islands), so fillPoly also marked those
+            // unknown and the solve would re-place them. Only invalid cells are
+            // the hole: keep every valid cell fixed.
+            for (int y = 0; y < roi.height; ++y) {
+                for (int x = 0; x < roi.width; ++x) {
+                    if (result_points(roi.y + y, roi.x + x)[0] != -1.0f) {
+                        inpaint_mask(y, x) = 1;
+                    }
+                }
+            }
 
             TraceParameters local_params;
             local_params.unit = trace_params.unit;
