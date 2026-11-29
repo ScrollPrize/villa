@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -505,6 +506,29 @@ void replaceWhileOpen(const fs::path& root)
     require(fresh >= 0 && readAll(fresh) == "NEW", "a fresh open sees the replacement");
     ::close(fresh);
     ::close(held);
+}
+
+// remove_file removes a symbolic link itself and keeps its target, as std::filesystem::remove
+// does, and a missing file is not an error. Skipped where links cannot be made (Windows without
+// the symbolic-link privilege).
+void removeFileKeepsLinkTarget(const fs::path& root)
+{
+    const auto dir = root / "remove-link";
+    fs::create_directories(dir);
+    const auto target = dir / "target", link = dir / "link";
+    std::ofstream(target, std::ios::binary) << "KEEP";
+    std::error_code ec;
+    fs::create_symlink(target, link, ec);
+    vcr::platform::remove_file(dir / "missing");
+    if (ec) {
+        std::cout << "skipped: cannot create a symbolic link here (" << ec.message() << ")\n";
+        return;
+    }
+    vcr::platform::remove_file(link);
+    require(!fs::is_symlink(fs::symlink_status(link)) && !fs::exists(fs::symlink_status(link)), "the link is removed");
+    std::ifstream in(target, std::ios::binary);
+    std::string kept((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(kept == "KEEP", "the link's target is kept");
 }
 
 // On every volume, removing a shard's last chunk while another reader holds the shard either
@@ -1102,6 +1126,7 @@ int main()
         replaceWhileOpen(root);
         shardWhileRead(root);
         removeWhileHeld(root);
+        removeFileKeepsLinkTarget(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {
