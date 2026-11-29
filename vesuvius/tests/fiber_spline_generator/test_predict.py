@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 
 import numpy as np
@@ -72,9 +73,21 @@ def test_mirroring_averages_the_logits_of_the_eight_flips():
     assert np.abs(single.astype(int) - reference).max() > 1
 
 
-@pytest.mark.parametrize("native_bf16, chosen", [(False, torch.float16), (True, torch.bfloat16)])
-def test_cuda_autocast_uses_bf16_only_where_the_card_has_it_natively(monkeypatch, native_bf16, chosen):
-    # A card older than Ampere answers True by emulation and False without it.
-    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: including_emulation or native_bf16)
-    monkeypatch.setattr(torch, "autocast", lambda device_type, dtype: (device_type, dtype))
-    assert _autocast(torch.device("cuda")) == ("cuda", chosen)
+@pytest.mark.parametrize("selected, chosen", [(0, torch.float16), (1, torch.bfloat16)])
+def test_cuda_autocast_uses_bf16_only_where_the_selected_card_has_it_natively(monkeypatch, selected, chosen):
+    # Card 0 is older than Ampere: it answers True by emulation and False without it.
+    current = [0]
+
+    @contextlib.contextmanager
+    def select(device):
+        previous, current[0] = current[0], device.index
+        yield
+        current[0] = previous
+
+    used = []
+    monkeypatch.setattr(torch.cuda, "device", select)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: including_emulation or current[0] == 1)
+    monkeypatch.setattr(torch, "autocast", lambda device_type, dtype: used.append((device_type, dtype, current[0])) or contextlib.nullcontext())
+    with _autocast(torch.device("cuda", selected)):
+        assert current[0] == selected
+    assert used == [("cuda", chosen, selected)] and current[0] == 0
