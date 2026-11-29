@@ -150,8 +150,13 @@ def config_from_checkpoint(
     checkpoint: Mapping[str, Any],
     *,
     source: str | Path = "<memory>",
+    for_inference: bool = False,
 ) -> InkConfig:
-    """Reconstruct the typed configuration when a checkpoint stores one."""
+    """Reconstruct the typed configuration when a checkpoint stores one.
+
+    ``for_inference=True`` tolerates a stored loss term this version cannot
+    train with (see ``InkConfig.from_mapping``).
+    """
 
     if not isinstance(checkpoint, Mapping):
         raise ValueError(f"Checkpoint {str(source)!r} must contain a mapping")
@@ -159,4 +164,6 @@ def config_from_checkpoint(
         raise KeyError(
             f"Checkpoint {str(source)!r} is missing required field 'config'"
         )
-    return InkConfig.from_mapping(checkpoint["config"])
+    return InkConfig.from_mapping(
+        checkpoint["config"], for_inference=for_inference
+    )
