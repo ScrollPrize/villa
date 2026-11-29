@@ -9,13 +9,20 @@ _HAS_CUDNN_FUSED_CONV = hasattr(torch.ops.aten, "cudnn_convolution_relu") and ha
     torch.ops.aten, "cudnn_convolution_add_relu"
 )
 
+try:
+    _is_compiling = torch.compiler.is_compiling
+except AttributeError:  # torch < 2.3
+    import torch._dynamo
+
+    _is_compiling = torch._dynamo.is_compiling
+
 
 def _active_cudnn_lowp_dtype(x: torch.Tensor):
     """Return bf16/fp16 dtype if fused CUDA cuDNN epilogue kernels should run, else None."""
     # Checked first: Dynamo cannot trace torch.backends.cudnn.is_available()
     # (torch.compile(fullgraph=True) raises Unsupported), so compiled graphs must
     # return before it and use the plain folded Conv3d path.
-    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+    if _is_compiling():
         return None
     if not _HAS_CUDNN_FUSED_CONV or not x.is_cuda:
         return None
@@ -25,7 +32,10 @@ def _active_cudnn_lowp_dtype(x: torch.Tensor):
         return None
     if not (torch.backends.cudnn.is_available() and torch.backends.cudnn.enabled):
         return None
-    dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+    if hasattr(torch, "get_autocast_dtype"):
+        dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+    else:  # torch < 2.4
+        dt = torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled() else x.dtype
     if dt in (torch.bfloat16, torch.float16):
         return dt
     return None
@@ -419,10 +429,9 @@ class ResNet(nn.Module):
         ):
             # Stem ops are strictly per-sample in eval mode; micro-chunking avoids
             # cuDNN's multi-GB full-batch 7x7x7 workspace and full-res conv1 buffer.
-            chunks = [
-                self._forward_stem_chunk(x[s : s + stem_chunk])
-                for s in range(0, x.shape[0], stem_chunk)
-            ]
+            # Don't reference x inside the comprehension: on Python < 3.12 that makes
+            # `del x` below a DELETE_DEREF, which Dynamo cannot compile.
+            chunks = [self._forward_stem_chunk(c) for c in x.split(stem_chunk)]
             x = torch.cat(chunks, dim=0)
             del chunks
         else:
