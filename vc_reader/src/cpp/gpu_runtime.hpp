@@ -46,7 +46,11 @@ inline constexpr auto get_pool_attribute = VCR_GPU_SYMBOL(hipMemPoolGetAttribute
 inline constexpr auto set_pool_attribute = VCR_GPU_SYMBOL(hipMemPoolSetAttribute, cudaMemPoolSetAttribute);
 inline constexpr auto free = VCR_GPU_SYMBOL(hipFree, cudaFree);
 inline constexpr auto free_host = VCR_GPU_SYMBOL(hipHostFree, cudaFreeHost);
-inline constexpr auto memcpy_async = VCR_GPU_SYMBOL(hipMemcpyAsync, cudaMemcpyAsync);
+// CUDA 13.3 has 2 cudaMemcpyAsync functions, so give the arguments to choose the right one.
+inline Error memcpy_async(void* dst, const void* src, std::size_t bytes,
+                          VCR_GPU_SYMBOL(hipMemcpyKind, cudaMemcpyKind) kind, Stream stream) {
+    return VCR_GPU_SYMBOL(hipMemcpyAsync, cudaMemcpyAsync)(dst, src, bytes, kind, stream);
+}
 inline constexpr auto memset_async = VCR_GPU_SYMBOL(hipMemsetAsync, cudaMemsetAsync);
 inline constexpr auto stream_synchronize = VCR_GPU_SYMBOL(hipStreamSynchronize, cudaStreamSynchronize);
 inline constexpr auto stream_wait_event = VCR_GPU_SYMBOL(hipStreamWaitEvent, cudaStreamWaitEvent);
