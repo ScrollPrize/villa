@@ -21,7 +21,8 @@ Origin paths are resolved to keys in the audited bucket: a URL contributes its p
 `<sample>/...` and the catalogue's `samples/<sample>/...` root are that key, and a
 path relative to the sample folder (`volumes/x.zarr`) is resolved against the sample
 name.  An origin written for another sample stays that other key, so it cannot cover
-a folder here.
+a folder here, and an origin whose `access_roots` are all non-public is not read from
+this bucket at all.
 
 This stays on the standard library on purpose.  The `vc_reader` capability map lists
 the catalogue, S3 listing and Zarr attribute readers, but its Python side is the
@@ -228,8 +229,24 @@ def _data_origins(record: dict[str, Any]) -> Iterable[dict[str, Any]]:
         if not isinstance(entry, dict):
             continue
         for origin in entry.get("origins") or ():
-            if isinstance(origin, dict):
+            if isinstance(origin, dict) and _served_publicly(origin):
                 yield origin
+
+
+def _served_publicly(origin: dict[str, Any]) -> bool:
+    """Whether the public bucket is where this origin's path lives.
+
+    `access_roots` state where an origin is served from.  When every root is a
+    non-public one (`usage: internal`), the path names that private location, so a
+    same-key folder in the audited bucket is not what the origin points at.  An
+    origin that states no roots is read as a plain bucket path, as before.
+    """
+    roots = origin.get("access_roots")
+    if not isinstance(roots, list) or not roots:
+        return True
+    return any(
+        isinstance(root, dict) and str(root.get("usage") or "public-read") == "public-read"
+        for root in roots)
 
 
 def _origin_key(sample_name: str, path: str, catalogue: set[str]) -> str:

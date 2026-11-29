@@ -242,6 +242,35 @@ def test_a_url_under_an_uncatalogued_sample_is_audited_at_its_key():
     assert store.reads == [path + ".zattrs"]
 
 
+def _roots(document: dict, sample: str, group: str = "volumes") -> list:
+    records = document["samples"][sample][group]
+    return records[next(iter(records))]["data"][0]["origins"][0]
+
+
+def test_an_origin_with_only_a_private_root_does_not_cover_a_folder_here():
+    folder = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
+    document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(folder,))
+    _roots(document, ORPHAN_SAMPLE)["access_roots"] = [
+        {"type": "s3", "url": "s3://private-root", "usage": "internal"}]
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    findings = checker.check_orphans(document, store)
+
+    assert [finding.subject for finding in findings] == [folder]
+
+
+def test_an_origin_with_a_public_root_still_covers_its_folder():
+    folder = f"{ORPHAN_SAMPLE}/volumes/20250821110041-0.550um-masked.zarr/"
+    document = catalogue(sample=ORPHAN_SAMPLE, volume_paths=(folder,))
+    _roots(document, ORPHAN_SAMPLE)["access_roots"] = [
+        {"type": "s3", "url": "s3://private-root", "usage": "internal"},
+        {"type": "s3", "url": "s3://vesuvius-challenge-open-data", "usage": "public-read"},
+    ]
+    store = FakeStore(folders={f"{ORPHAN_SAMPLE}/volumes/": (folder,)})
+
+    assert checker.check_orphans(document, store) == []
+
+
 def test_surface_volume_is_audited_under_the_key_its_origin_names():
     path = f"{SURFACE_DIR}/1.129um-x-volume-1-L1.zarr/"
 
