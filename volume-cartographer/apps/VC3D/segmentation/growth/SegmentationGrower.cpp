@@ -991,14 +991,21 @@ void SegmentationGrower::onFutureFinished()
         return;
     }
 
-    // Tracer inpaint flags how well the scan backs each filled cell. Any other
-    // growth reshapes the grid, so an earlier inpaint's flags no longer apply.
-    const cv::Mat inpaintSupport = request.inpaintOnly
-        ? result.surface->channel("inpaint_support", SURF_CHANNEL_NORESIZE)
-        : cv::Mat();
+    // Tracer inpaint's count of filled cells and of fills the scan does not
+    // back, for the status line.
     std::optional<std::pair<int, int>> inpaintSupportSummary;
+    QString inpaintSupportWithheld;
     if (request.inpaintOnly && result.surface->meta.is_object() &&
-        result.surface->meta.contains("inpaint_support")) {
+        result.surface->meta.contains("inpaint_support") &&
+        result.surface->meta["inpaint_support"].is_object() &&
+        result.surface->meta["inpaint_support"].value("status", std::string()) == "not_scored") {
+        inpaintSupportWithheld = QString::fromStdString(
+            result.surface->meta["inpaint_support"].value("reason", std::string("unknown reason")));
+    }
+    if (request.inpaintOnly && result.surface->meta.is_object() &&
+        result.surface->meta.contains("inpaint_support") &&
+        result.surface->meta["inpaint_support"].is_object() &&
+        result.surface->meta["inpaint_support"].contains("filled_cells")) {
         const auto& support = result.surface->meta["inpaint_support"];
         inpaintSupportSummary = std::make_pair(support.value("filled_cells", 0),
                                                support.value("unsupported_cells", 0));
@@ -1063,10 +1070,8 @@ void SegmentationGrower::onFutureFinished()
             targetSurface->invalidateCache();
         }
 
+        // Also installs or clears tracer inpaint's support flags and summary.
         segmentation::applyGrowthChannels(*targetSurface, *result.surface);
-        if (!inpaintSupport.empty()) {
-            targetSurface->setChannel("inpaint_support", inpaintSupport);
-        }
     }
 
     QuadSurface* surfaceToPersist = nullptr;
@@ -1209,17 +1214,19 @@ void SegmentationGrower::onFutureFinished()
     QString message;
     if (!correctionsSaved) {
         message = tr("Growth completed, but corrections were not saved; pending corrections were kept.");
+    } else if (inpaintSupportSummary) {
+        // Ahead of the worker's generic message, which every tracer run sets.
+        const auto [filled, unsupported] = *inpaintSupportSummary;
+        message = tr("Tracer inpainting complete: %1 cells filled, %2 not backed by the scan (review those).")
+                      .arg(filled).arg(unsupported);
+    } else if (!inpaintSupportWithheld.isEmpty()) {
+        message = tr("Tracer inpainting complete; support flags not computed: %1.").arg(inpaintSupportWithheld);
     } else if (!result.statusMessage.isEmpty()) {
         message = result.statusMessage;
     } else if (request.usingCorrections) {
         message = tr("Corrections applied; tracer growth complete.");
     } else if (request.inpaintOnly) {
         message = tr("Tracer inpainting complete.");
-        if (inpaintSupportSummary) {
-            const auto [filled, unsupported] = *inpaintSupportSummary;
-            message = tr("Tracer inpainting complete: %1 cells filled, %2 not backed by the scan (review those).")
-                          .arg(filled).arg(unsupported);
-        }
     } else {
         message = tr("Tracer growth complete.");
     }
