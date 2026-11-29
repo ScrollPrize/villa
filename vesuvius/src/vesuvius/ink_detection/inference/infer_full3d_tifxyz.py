@@ -157,7 +157,8 @@ def parse_args(argv: Sequence[str] | None = None):
             "Keep activations larger than EDGE^3 voxels in host memory and run the "
             "layers that touch them on the GPU in depth slabs. Runs the full trained "
             "patch with bounded GPU memory (e.g. 64 for 3 GB GPUs) at the cost of "
-            "host-device transfers and host RAM. Disables torch.compile."
+            "host-device transfers and host RAM. Disables torch.compile. TTA mirrors "
+            "run one at a time unless --tta-batch-size is set."
         ),
     )
     parser.add_argument(
@@ -1009,6 +1010,10 @@ def run_native_inference(
         else nullcontext()
     )
     variants = tta_variants(bool(args.tta))
+    tta_batch_size = args.tta_batch_size
+    if tta_batch_size is None and bundle.streamed:
+        # Each mirror evaluated together adds a whole patch of host activations.
+        tta_batch_size = 1
     with torch.inference_mode(), autocast:
         for images, metadata in loader:
             # Only CUDA gets non_blocking: on torch 2.11/2.12 an MPS copy can
@@ -1021,7 +1026,7 @@ def run_native_inference(
                 bundle.model,
                 images,
                 variants=variants,
-                tta_batch_size=args.tta_batch_size,
+                tta_batch_size=tta_batch_size,
                 patch_size_zyx=plan.patch_size_zyx,
             )
             probability_values = probabilities[:, 0].cpu().numpy()

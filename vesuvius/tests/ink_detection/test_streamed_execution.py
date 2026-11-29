@@ -315,6 +315,15 @@ def test_pooling_without_a_half_cpu_kernel_falls_back_to_float32(monkeypatch):
         assert torch.equal(wrapped(x.float()), pool(x.float()))  # float32 input: untouched
 
 
+def test_pooling_to_accelerator_size_moves_to_the_accelerator():
+    # A pool-only residual skip must meet its strided conv branch on the same device.
+    meta = torch.device("meta")
+    pool = stream_large_activations(nn.Sequential(nn.AvgPool3d(2, 2)), meta, threshold_voxels=4**3)
+    with torch.inference_mode():
+        assert pool(torch.randn(1, 2, 8, 8, 8)).device == meta
+        assert pool(torch.randn(1, 2, 16, 16, 16)).device == CPU
+
+
 def test_empty_containers_are_not_wrapped():
     class _WithEmptyDict(nn.Module):
         def __init__(self):

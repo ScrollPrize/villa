@@ -121,7 +121,7 @@ def test_native_full3d_inference_keeps_mps_inputs_intact(monkeypatch):
             tta_batch_size=None,
         ),
         bundle=SimpleNamespace(
-            model=model, device=torch.device("mps"), amp_dtype=None
+            model=model, device=torch.device("mps"), amp_dtype=None, streamed=False
         ),
         dataset=dataset,
         plan=SimpleNamespace(

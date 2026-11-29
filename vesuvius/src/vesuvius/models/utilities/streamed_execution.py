@@ -135,7 +135,7 @@ class StreamedConv3d(_Streamed):
             a, b = min(max(i0, 0), depth), min(max(i1, 0), depth)
             before = max(0, min(i1, 0) - i0)
             after = (i1 - i0) - before - (b - a)
-            part = x[:, :, a:b].to(self.device, non_blocking=True)
+            part = x[:, :, a:b].to(self.device, non_blocking=self.device.type == "cuda")
             part = F.pad(part, (px0, px1, py0, py1, before, after))
             y = F.conv3d(part, conv.weight, conv.bias, conv.stride, 0, conv.dilation, conv.groups)
             del part
@@ -209,7 +209,7 @@ class StreamedConvTranspose3d(_Streamed):
             if i0 >= i1:
                 bias_planes(o0, o1)
                 continue
-            part = x[:, :, i0:i1].to(self.device, non_blocking=True)
+            part = x[:, :, i0:i1].to(self.device, non_blocking=self.device.type == "cuda")
             y = F.conv_transpose3d(
                 part,
                 conv.weight,
@@ -303,6 +303,26 @@ _CHANNELWISE = (
     nn.modules.pooling._AdaptiveMaxPoolNd,
     nn.modules.pooling._LPPoolNd,
 )
+
+
+class StreamedPool(_Forwarding):
+    """Pooling whose result is small enough for the accelerator returns it there.
+
+    A residual skip that only pools must meet its strided convolution branch,
+    whose output goes to the accelerator at that size, on the same device.
+    """
+
+    def __init__(self, module: nn.Module, device: torch.device, threshold_voxels: int) -> None:
+        super().__init__()
+        self.inner = module
+        self.device = device
+        self.threshold_voxels = int(threshold_voxels)
+
+    def forward(self, x: torch.Tensor, *args, **kwargs):
+        y = self.inner(x, *args, **kwargs)
+        if isinstance(y, torch.Tensor) and y.device.type == "cpu" and _spatial_size(y.shape) <= self.threshold_voxels:
+            y = y.to(self.device)
+        return y
 
 
 _CONTAINERS = (nn.Sequential, nn.ModuleList, nn.ModuleDict, nn.ParameterList, nn.ParameterDict)
@@ -427,6 +447,9 @@ def stream_large_activations(
                 setattr(module, name, StreamedConvTranspose3d(child, device, threshold_voxels, slab, host_precision))
             elif not any(True for _ in child.children()) and _owns_tensors(child):
                 setattr(module, name, HostAwareModule(child))
+            elif isinstance(child, _CHANNELWISE):
+                pool = HostPrecisionFallback(child) if host_precision == "compute" else child
+                setattr(module, name, StreamedPool(pool, device, threshold_voxels))
             elif (
                 host_precision == "compute"
                 and not any(True for _ in child.children())

@@ -529,7 +529,7 @@ uv run --extra models python -m vesuvius.ink_detection.inference.infer_full3d_ti
 | `--no-compile` | Use eager inference. Multiple selected GPUs also disable compilation. |
 | `--gpus` | Unique comma-separated CUDA IDs; omit for automatic CUDA/CPU selection. |
 | `--device` | `auto` (default), `cpu`, `mps` or `cuda`. `auto` picks CUDA, then MPS, then CPU; `--gpus` selects CUDA devices and cannot be combined with `cpu` or `mps`. |
-| `--stream-activations-above` | Keep activations larger than EDGE^3 voxels in host RAM and run the layers that touch them on the GPU in depth slabs, so the full trained patch runs with bounded GPU memory (single GPU, disables compilation). For 256^3 models on a 3 GB GPU use `64`. See `src/vesuvius/ink_detection/README.md`. |
+| `--stream-activations-above` | Keep activations larger than EDGE^3 voxels in host RAM and run the layers that touch them on the GPU in depth slabs, so the full trained patch runs with bounded GPU memory (single GPU, disables compilation, `--tta-batch-size` defaults to 1). For 256^3 models on a 3 GB GPU use `64`. See `src/vesuvius/ink_detection/README.md`. |
 | `--stream-host-precision` | `compute` (default) stores streamed host activations in the dtype the GPU computed them in (half the RAM under `--amp-dtype fp16`); `float32` stores them as float32. |
 | `--plan-only` | Print volume/chunk/patch counts without building or running the model or creating output. The checkpoint is still deserialized for its config. |
 | `--max-target-chunks` | Refuse plans larger than this positive count. |
