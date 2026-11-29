@@ -703,6 +703,10 @@
         return pimpl_->query_nearest(point, plane_idx);
     }
 
+    int NormalGridVolume::sliceSpacing() const {
+        return pimpl_->sparse_volume;
+    }
+
     int NormalGridVolume::nearest_slice_index(const cv::Point3f& point, int plane_idx) const {
         return pimpl_->nearest_slice_index(point, plane_idx);
     }
@@ -799,42 +803,86 @@ float pointSegmentDist(const cv::Point2f& p, const cv::Point2f& a, const cv::Poi
 cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
                                      const NormalGridVolume& normal_grids,
                                      float max_dist,
-                                     const cv::Mat_<uchar>& mask)
+                                     const cv::Mat_<uchar>& mask,
+                                     std::string* error)
 {
     cv::Mat_<float> out(points.rows, points.cols, max_dist);
     const double scale = normal_grids.coordinateScale();
     const bool use_mask = !mask.empty();
+    const uint64_t failures_before = normal_grids.cacheStats().fetchFailures;
+    std::atomic<bool> failed{false};
+    std::string first_error;
+    std::mutex error_mutex;
 #pragma omp parallel for schedule(dynamic, 4)
     for (int r = 0; r < points.rows; ++r) {
-        for (int c = 0; c < points.cols; ++c) {
-            if (use_mask && !mask(r, c)) continue;
-            const cv::Vec3f& p = points(r, c);
-            if (p[0] == -1.f) continue;
-            float best = max_dist;
-            for (int plane = 0; plane < 3; ++plane) {
-                const auto grid = normal_grids.query_nearest(cv::Point3f(p[0], p[1], p[2]), plane);
-                if (!grid) continue;
-                cv::Point2f q;
-                if (plane == 0) q = {p[0], p[1]};
-                else if (plane == 1) q = {p[0], p[2]};
-                else q = {p[1], p[2]};
-                q *= static_cast<float>(scale);
-                const float radius = best * static_cast<float>(scale);
-                for (const auto& path : grid->get(q, radius)) {
-                    if (!path || path->empty()) continue;
-                    if (path->size() == 1) {
-                        const cv::Point2f d = q - cv::Point2f((*path)[0]);
-                        best = std::min(best, static_cast<float>(std::sqrt(d.dot(d)) / scale));
-                        continue;
-                    }
-                    for (size_t i = 0; i + 1 < path->size(); ++i) {
-                        const float d = pointSegmentDist(q, (*path)[i], (*path)[i + 1]);
-                        best = std::min(best, static_cast<float>(d / scale));
+        if (failed.load(std::memory_order_relaxed)) continue;
+        // Nothing may leave an OpenMP region: a read error is recorded instead.
+        try {
+            for (int c = 0; c < points.cols; ++c) {
+                if (use_mask && !mask(r, c)) continue;
+                const cv::Vec3f& p = points(r, c);
+                if (p[0] == -1.f) continue;
+                const cv::Point3f point(p[0], p[1], p[2]);
+                float best = max_dist;
+                for (int plane = 0; plane < 3; ++plane) {
+                    const int slice = normal_grids.nearest_slice_index(point, plane);
+                    // The cell's coordinate across this plane, and its offset from the slice read.
+                    const double across = (plane == 0 ? p[2] : plane == 1 ? p[1] : p[0]) * scale;
+                    const float offset = static_cast<float>(std::abs(across - slice) / scale);
+                    if (offset >= best) continue;
+                    const auto grid = normal_grids.get_grid(plane, slice);
+                    if (!grid) continue;
+                    cv::Point2f q;
+                    if (plane == 0) q = {p[0], p[1]};
+                    else if (plane == 1) q = {p[0], p[2]};
+                    else q = {p[1], p[2]};
+                    q *= static_cast<float>(scale);
+                    // In-plane distance that could still beat `best`, in grid units;
+                    // the query rectangle covers it entirely, whole pixels outward.
+                    const float reach = std::sqrt(best * best - offset * offset) * static_cast<float>(scale);
+                    const int x0 = static_cast<int>(std::floor(q.x - reach));
+                    const int y0 = static_cast<int>(std::floor(q.y - reach));
+                    const int x1 = static_cast<int>(std::ceil(q.x + reach));
+                    const int y1 = static_cast<int>(std::ceil(q.y + reach));
+                    auto consider = [&](float in_plane_grid) {
+                        const float in_plane = static_cast<float>(in_plane_grid / scale);
+                        best = std::min(best, std::sqrt(in_plane * in_plane + offset * offset));
+                    };
+                    for (const auto& path : grid->get(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1))) {
+                        if (!path || path->empty()) continue;
+                        if (path->size() == 1) {
+                            const cv::Point2f d = q - cv::Point2f((*path)[0]);
+                            consider(std::sqrt(d.dot(d)));
+                            continue;
+                        }
+                        for (size_t i = 0; i + 1 < path->size(); ++i) {
+                            consider(pointSegmentDist(q, (*path)[i], (*path)[i + 1]));
+                        }
                     }
                 }
+                out(r, c) = best;
             }
-            out(r, c) = best;
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!failed.exchange(true)) first_error = e.what();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!failed.exchange(true)) first_error = "unknown error reading a normal-grid slice";
         }
+    }
+    if (!failed) {
+        // A streaming store reports a failed fetch as a missing slice; its counter tells them apart.
+        const auto stats = normal_grids.cacheStats();
+        if (stats.fetchFailures != failures_before) {
+            failed = true;
+            first_error = "normal-grid fetch failed" +
+                          (stats.lastFetchError.empty() ? std::string() : ": " + stats.lastFetchError);
+        }
+    }
+    if (error) {
+        *error = failed ? first_error : std::string();
+    } else if (failed) {
+        throw std::runtime_error(first_error);
     }
     return out;
 }

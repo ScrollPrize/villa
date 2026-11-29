@@ -27,5 +27,7 @@ enum InpaintSupport : uint8_t {
     INPAINT_WEAK = 2,        // within INPAINT_WEAK_DIST voxels
     INPAINT_UNSUPPORTED = 3, // farther: the scan does not back this fill
 };
+// Name of that channel, and of the surface meta key holding its summary.
+inline constexpr const char* INPAINT_SUPPORT_CHANNEL = "inpaint_support";
 inline constexpr float INPAINT_SUPPORTED_DIST = 1.0f;
 inline constexpr float INPAINT_WEAK_DIST = 4.0f;

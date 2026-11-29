@@ -71,6 +71,9 @@ namespace vc::core::util {
         CacheStats cacheStats() const;
         void resetCacheStats() const;
         double coordinateScale() const;
+        // Distance between the stored slices of a plane, in grid coordinates
+        // (divide by coordinateScale() for voxels).
+        int sliceSpacing() const;
         double outputSpiralStep() const;
         int level() const;
 
@@ -83,14 +86,20 @@ namespace vc::core::util {
     };
 
 // Distance, in voxels, from each valid cell to the nearest sheet line the
-// normal grids hold in the axis-aligned slices through it (the smallest over
-// the XY, XZ and YZ slices). Small where the scan's surface prediction runs
-// through the cell, large where it predicts nothing nearby (damage, cracks,
-// gaps between wraps). Cells farther than max_dist, and invalid cells, get
-// max_dist. Only cells with mask != 0 are measured when a mask is given.
+// normal grids hold in the stored slices nearest to it (the smallest over the
+// XY, XZ and YZ planes; the distance includes the cell's offset from the
+// slice). Small where the scan's surface prediction runs through the cell,
+// large where it predicts nothing nearby (damage, cracks, gaps between wraps).
+// Cells farther than max_dist, and invalid cells, get max_dist. Only cells
+// with mask != 0 are measured when a mask is given.
+// A slice that could not be read (a failed fetch, a damaged file) is not the
+// same as a slice without sheets: when `error` is given it receives the first
+// such failure (empty if every slice read), and the distances are then not
+// meaningful. Without `error`, the failure is thrown after the loop.
 cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
                                      const NormalGridVolume& normal_grids,
                                      float max_dist = 16.f,
-                                     const cv::Mat_<uchar>& mask = cv::Mat_<uchar>());
+                                     const cv::Mat_<uchar>& mask = cv::Mat_<uchar>(),
+                                     std::string* error = nullptr);
 
 } // namespace vc::core::util
