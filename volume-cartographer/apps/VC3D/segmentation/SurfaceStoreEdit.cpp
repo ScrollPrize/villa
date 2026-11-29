@@ -191,7 +191,7 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         }
         // Revalidate under the writer lock, including newly added registrations
         // and route choices that a list of existing record versions cannot guard.
-        if (transformed && !request.operations.empty())
+        if (transformed && (!request.operations.empty() || !channels.empty()))
             request.operations.insert(request.operations.begin(), transformed->checkMappingOperation());
         expectRelationshipEndpoints(reader, request);
         // The loaded correction collections move with this editor's surface.
@@ -208,7 +208,8 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
             }, operation);
         }
     });
-    if (request.operations.empty()) return;
+    // A save of unchanged channels still submits its checks and records the draft as saved.
+    if (request.operations.empty() && channels.empty()) return;
     DurableSave durable;
     durable.keepDrafts = true;
     if (draftRevision && *draftRevision && *draftRevision <= _session->draftRevision(_uuid))

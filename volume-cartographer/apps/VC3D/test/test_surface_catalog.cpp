@@ -319,8 +319,10 @@ void checkHistoryGenerationSaves(const fs::path& directory)
     SurfaceStoreEdit current(session, opened.pin);
     const auto publication = opened.pin.reference();
     // An explicit unchanged channel submits a no-op transaction and exercises repinning.
-    current.save(*opened.surface, {0, 0, 2, 2}, {"review"});
+    session->setDraft(record.uuid, quad_surface_grid(*opened.surface), volumeCoordinates("vol", 1), attachment, publication);
+    current.save(*opened.surface, {0, 0, 2, 2}, {"review"}, session->draftRevision(record.uuid));
     require(current.pin().reference() == publication, "no-op save preserves the historical reference");
+    require(session->draftState(record.uuid)->saved, "no-op save records its draft as saved");
     (*opened.surface->rawPointsPtr())(0, 0)[2] = 3;
     current.save(*opened.surface, {0, 0, 2, 2}, {});
     require(current.pin().reference().version == publication.version + 1 &&
@@ -341,6 +343,10 @@ void checkHistoryGenerationSaves(const fs::path& directory)
     (*loaded->rawPointsPtr())(0, 0)[2] = 6;
     require(tool.update(record.uuid, *loaded) == publication.version + 3,
             "reloaded tool input saves in the active generation");
+    rejected = false;
+    try { current.save(*opened.surface, {0, 0, 2, 2}, {"review"}); }
+    catch (const TransactionConflict&) { rejected = true; }
+    require(rejected, "a no-op save of a stale surface conflicts");
 }
 
 void checkToolMappingGuards(const fs::path& directory)
