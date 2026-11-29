@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -562,6 +563,12 @@ inline void locateTrianglesRange(const LocateRequest& r,
     }
 }
 
+// Up to `workers` threads, counting the caller; other values use the shared pool.
+std::shared_ptr<ThreadPool> poolFor(int workers) {
+    if (workers > 1) return sharedPool(std::size_t(workers) - 1);
+    return std::shared_ptr<ThreadPool>(&samplingPool(), [](ThreadPool*) {});
+}
+
 }  // namespace
 
 QuadPrepResult prepareSurfaceQuads(const double* tx, const double* ty, const double* tz,
@@ -665,7 +672,7 @@ void gridVertexQuery(const GridQueryRequest& request) {
         return;
     }
     const std::size_t blocks = std::size_t((q + kBlock - 1) / kBlock);
-    samplingPool().parallel_for(blocks, [&](std::size_t b) {
+    poolFor(request.workers)->parallel_for(blocks, [&](std::size_t b) {
         const std::int64_t begin = std::int64_t(b) * kBlock;
         const std::int64_t end = std::min(q, begin + kBlock);
         gridVertexQueryRange(request, begin, end);
@@ -686,7 +693,7 @@ void locateTriangles(const LocateRequest& request) {
         return;
     }
     const std::size_t blocks = std::size_t((q + kBlock - 1) / kBlock);
-    samplingPool().parallel_for(blocks, [&](std::size_t b) {
+    poolFor(request.workers)->parallel_for(blocks, [&](std::size_t b) {
         const std::int64_t begin = std::int64_t(b) * kBlock;
         const std::int64_t end = std::min(q, begin + kBlock);
         locateTrianglesRange(request, begin, end);
@@ -769,9 +776,10 @@ void jacobiFillUv(double* field, const std::uint8_t* fill_mask,
         }
     };
 
+    const auto pool = use_pool ? poolFor(workers) : nullptr;
     for (int it = 0; it < iterations; ++it) {
         if (use_pool) {
-            samplingPool().parallel_for(num_blocks, [&](std::size_t b) {
+            pool->parallel_for(num_blocks, [&](std::size_t b) {
                 const std::size_t s = b * row_block;
                 const std::size_t e = std::min(n_active, s + row_block);
                 step_rows(s, e);
