@@ -668,6 +668,18 @@ def test_http_store_decompresses_a_gzip_body(monkeypatch):
     assert checker.HttpStore().read("x") == b'{"a": 1}'
 
 
+def test_a_corrupt_deflate_stream_is_unreadable_metadata(monkeypatch):
+    body = b"\x1f\x8b" + b"garbage that is not a deflate stream"
+    monkeypatch.setattr(
+        checker.urllib.request, "urlopen",
+        lambda url, timeout=None: FakeResponse(body))
+
+    with pytest.raises(checker.BucketError) as caught:
+        checker.HttpStore().read("x.zattrs")
+
+    assert not isinstance(caught.value, checker.TransientBucketError)
+
+
 def test_a_short_read_is_transient(monkeypatch):
     def fake_urlopen(url: str, timeout: float | None = None) -> FakeResponse:
         raise http.client.IncompleteRead(b"")

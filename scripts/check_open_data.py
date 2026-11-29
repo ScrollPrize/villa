@@ -57,6 +57,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
+import zlib
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -115,7 +116,7 @@ class HttpStore:
             return raw
         try:
             return gzip.decompress(raw)
-        except (OSError, EOFError) as failure:
+        except (OSError, EOFError, zlib.error) as failure:
             raise BucketError(f"cannot decompress {key}: {failure}") from failure
 
     def folders(self, prefix: str) -> tuple[str, ...]:
