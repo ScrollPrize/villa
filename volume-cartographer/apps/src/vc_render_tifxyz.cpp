@@ -1482,6 +1482,12 @@ int main(int argc, char *argv[])
                               seg_folder.string().c_str(), scale[a], 1.0 / scale[a], names[a], *spacing[a],
                               100.0 * *check.deviation[a], *check.deviation[a] > 0 ? "squeezed" : "stretched");
                 }
+            // An axis without usable sampled pairs has no verdict: say so in strict mode instead of passing silently.
+            if (strictScale)
+                for (int a = 0; a < 2; ++a)
+                    if (!spacing[a])
+                        logPrintf(stderr, "%s: scale check: %s axis unmeasured (no usable vertex pairs sampled); "
+                                  "--strict-scale cannot verify it.\n", seg_folder.string().c_str(), names[a]);
             if (off && strictScale) {
                 logPrintf(stderr, "Not rendering %s (--strict-scale).\n", seg_folder.string().c_str());
                 return false;

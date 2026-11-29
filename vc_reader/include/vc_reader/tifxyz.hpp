@@ -60,7 +60,8 @@ struct SpacingOptions {
     std::optional<float> invalidMarker;
     bool requireFinite = true;
     std::size_t rowStride = 0;            // floats from one row to the next; 0 means cols * 3
-    std::int64_t maxPairs = 0;            // > 0: each axis on a regular lattice of about this many valid pairs
+    std::int64_t maxPairs = 0;            // > 0: each axis on a regular lattice of about this many valid pairs,
+                                          // visited from even and odd start rows/columns when its step is > 1
     unsigned medians = kSpacingAll;       // SpacingMedian bits
 };
 [[nodiscard]] GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t cols, const SpacingOptions& options = {});

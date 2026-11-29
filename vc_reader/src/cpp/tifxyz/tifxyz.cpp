@@ -385,8 +385,10 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
             if (valid > options.maxPairs)
                 l.step = std::int64_t(std::ceil(std::sqrt(double(valid) / double(options.maxPairs))));
         }
-        // At most one distance per lattice pair and per valid pair, so the buffer never reallocates.
-        const std::int64_t lattice = ((rows - dr + l.step - 1) / l.step) * ((cols - dc + l.step - 1) / l.step);
+        // At most one distance per lattice pair (over all start offsets, see axis()) and per valid pair, so the
+        // buffer never reallocates.
+        const std::int64_t offsets = l.step > 1 ? 4 : 1;
+        const std::int64_t lattice = offsets * ((rows - dr + l.step - 1) / l.step) * ((cols - dc + l.step - 1) / l.step);
         l.reserve = std::size_t(std::min(lattice, valid));
         return l;
     };
@@ -397,10 +399,16 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
     // All distances go into one buffer: those along rows first, then those along columns.
     std::vector<double> d;
     d.reserve(rowLattice.reserve + colLattice.reserve);
+    // With a step above 1 the lattice is visited from the even and the odd start row and column (offsets 0 and 1
+    // in each direction), so valid pairs that sit only on odd rows or columns (e.g. rows 1 and 2 of every four)
+    // are not all stepped over. A step of 1 visits every pair once, as before.
     const auto axis = [&](std::int64_t dr, std::int64_t dc, std::int64_t step) {
         if (rows - dr <= 0 || cols - dc <= 0) return;
-        for (std::int64_t r = 0; r + dr < rows; r += step)
-            for (std::int64_t c = 0; c + dc < cols; c += step) {
+        const std::int64_t offsets = step > 1 ? 2 : 1;
+        for (std::int64_t r0 = 0; r0 < offsets; ++r0)
+        for (std::int64_t c0 = 0; c0 < offsets; ++c0)
+        for (std::int64_t r = r0; r + dr < rows; r += step)
+            for (std::int64_t c = c0; c + dc < cols; c += step) {
                 if (!ok(r, c) || !ok(r + dr, c + dc)) continue;
                 const float* a = at(r, c);
                 const float* b = at(r + dr, c + dc);

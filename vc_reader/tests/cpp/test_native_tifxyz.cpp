@@ -130,6 +130,28 @@ static void scaleCheck()
     const auto band = tifxyz::measureSpacing(sparse.data(), rows, cols, lattice);
     CHECK(band.rows && std::abs(*band.rows - 3) < 1e-9 && band.cols && std::abs(*band.cols - 2) < 1e-9);
 
+    // Regularly gappy rows: only rows 1 and 2 of every four are valid, so every row pair starts on an odd row.
+    // With the default 2^20 pairs the lattice step is 2; visiting only even start rows would measure no rows
+    // at all. Rows are 3 apart but the scale claims 2 (+50 %), which must be reported.
+    {
+        const int gr = 2048, gc = 3072;
+        std::vector<float> gappy(std::size_t(gr) * gc * 3, -1.0f);
+        for (int r = 0; r < gr; ++r) {
+            if (r % 4 != 1 && r % 4 != 2) continue;
+            for (int c = 0; c < gc; ++c) {
+                float* p = &gappy[(std::size_t(r) * gc + std::size_t(c)) * 3];
+                p[0] = float(c) * 2, p[1] = float(r) * 3, p[2] = 5;
+            }
+        }
+        tifxyz::SpacingOptions o;
+        o.invalidMarker = -1.0f;
+        o.maxPairs = std::int64_t(1) << 20;
+        const auto gap = tifxyz::checkScale(gappy.data(), gr, gc, {0.5, 0.5}, o);
+        CHECK(gap.measured.rows && std::abs(*gap.measured.rows - 3) < 1e-9);
+        CHECK(gap.deviation[0] && std::abs(*gap.deviation[0] - 0.5) < 1e-9);
+        CHECK(gap.measured.cols && std::abs(*gap.measured.cols - 2) < 1e-9 && std::abs(*gap.deviation[1]) < 1e-9);
+    }
+
     // A single row has no spacing along rows; an empty grid has none at all.
     const auto row = tifxyz::checkScale(xyz, 1, 50, {1.0 / 3, 0.5});
     CHECK(!row.measured.rows && !row.deviation[0] && row.measured.cols);
