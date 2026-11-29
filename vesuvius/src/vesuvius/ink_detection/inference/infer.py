@@ -1190,7 +1190,7 @@ def configure_single_model(
         raise ValueError(
             f"Inference checkpoint {str(checkpoint)!r} requires a config mapping"
         )
-    config = InkConfig.from_mapping(payload["config"])
+    config = InkConfig.from_mapping(payload["config"], inference=True)
     if config.data.mode != "flat":
         raise ValueError(
             f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"

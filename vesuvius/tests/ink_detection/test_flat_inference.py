@@ -467,6 +467,37 @@ def test_cpu_command_checkpoint_to_tiff_timeline(tmp_path, caplog):
     assert np.all(tifffile.imread(output) == 127)
 
 
+def test_cpu_command_runs_a_checkpoint_trained_with_an_unknown_loss_term(tmp_path):
+    """Reader V4 was trained with BrierNNPULoss, which villa does not implement;
+    inference never builds the loss, so the checkpoint must still run."""
+
+    mapping = config_mapping("vesuvius_unet_2p5d", depth=3, side=16)
+    mapping["image_normalization"] = "robust_mad"
+    model = make_model(InkConfig.from_mapping(mapping))
+    with torch.no_grad():
+        for value in model.state_dict().values():
+            if torch.is_floating_point(value):
+                value.zero_()
+    mapping["loss"] = {
+        "terms": [
+            {"name": "BrierNNPULoss", "weight": 1.0, "y_lo": 0.25},
+            {"name": "LabelSmoothedDCAndBCELoss", "weight": 0.25, "weight_dice": 0.0},
+        ]
+    }
+    checkpoint = tmp_path / "model.pth"
+    torch.save({"config": mapping, "model": model.state_dict()}, checkpoint)
+    input_path = tmp_path / "surface.zarr"
+    array = ZarrWriter.create(input_path, shape=(3, 16, 16), chunks=(3, 16, 16), dtype="u1")
+    array[:] = 1
+    output = tmp_path / "prediction.tif"
+
+    assert main(
+        [str(input_path), str(checkpoint), str(output), "--workers", "0",
+         "--no-compile", "--blend-mode", "constant"]
+    ) == 0
+    assert np.all(tifffile.imread(output) == 127)
+
+
 @pytest.mark.parametrize("workers", (0, 1))
 def test_flat_inference_ignores_embedded_io_paths_and_keeps_reference_defaults(
     tmp_path, caplog, monkeypatch, workers

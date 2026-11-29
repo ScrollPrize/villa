@@ -193,3 +193,50 @@ def test_unsupported_loss_names_fail_factually(name):
 
     with pytest.raises(ValueError, match="Unsupported loss term"):
         InkConfig.from_mapping(authored)
+
+
+# Reader V4's loss block (domenicor046/reader-v4 checkpoint config, trimmed).
+READER_V4_LOSS = {
+    "terms": [
+        {"name": "BrierNNPULoss", "metric_name": "brier_nnpu", "weight": 1.0,
+         "alpha": 6.42, "y_lo": 0.25, "target_channels": [0, 2]},
+        {"name": "LabelSmoothedDCAndBCELoss", "metric_name": "full_bce", "weight": 0.25,
+         "weight_dice": 0.0, "weight_ce": 1.0, "bce_label_smoothing": 0.5,
+         "target_channels": [1, 2]},
+    ]
+}
+
+
+def test_inference_parse_drops_loss_terms_villa_cannot_train():
+    authored = config_mapping()
+    authored["loss"] = deepcopy(READER_V4_LOSS)
+
+    with pytest.raises(ValueError, match="Unsupported loss term 'BrierNNPULoss'"):
+        InkConfig.from_mapping(authored)
+    config = InkConfig.from_mapping(authored, inference=True)
+
+    assert [term.metric_name for term in config.loss.terms] == ["full_bce"]
+    assert config.loss.terms[0].weight == 0.25
+    assert config.to_mapping()["loss"] == READER_V4_LOSS
+    assert config.model == InkConfig.from_mapping(config_mapping()).model
+
+
+@pytest.mark.parametrize("name", ["BettiMatchingLoss", "NearbyDiceLoss"])
+def test_inference_parse_accepts_a_loss_of_only_unknown_terms(name):
+    authored = config_mapping()
+    authored["loss"] = {"terms": [{"name": name}]}
+
+    assert InkConfig.from_mapping(authored, inference=True).loss.terms == ()
+
+
+def test_inference_parse_still_validates_supported_terms_and_the_rest():
+    authored = config_mapping()
+    authored["loss"] = {"terms": [{"name": "BrierNNPULoss"}, {"weight": 1.0}]}
+    with pytest.raises(ValueError, match="missing required key 'name'"):
+        InkConfig.from_mapping(authored, inference=True)
+
+    authored = config_mapping()
+    authored["loss"] = deepcopy(READER_V4_LOSS)
+    authored["model_config"]["z_projection_mode"] = "mystery"
+    with pytest.raises(ValueError, match="z_projection"):
+        InkConfig.from_mapping(authored, inference=True)

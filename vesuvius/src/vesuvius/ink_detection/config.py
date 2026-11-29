@@ -1110,6 +1110,42 @@ class LossConfig:
             )
         return cls(terms=tuple(terms))
 
+    @classmethod
+    def for_inference(cls, authored: Mapping[str, Any]) -> "LossConfig":
+        """The loss view of a checkpoint loaded for inference only.
+
+        A checkpoint trained elsewhere can name loss terms this package does not
+        implement (Reader V4: ``BrierNNPULoss``). Inference never builds the
+        loss, so such terms are dropped instead of refusing the checkpoint; the
+        supported terms are parsed as for training, and ``to_mapping()`` still
+        returns the authored config unchanged.
+        """
+
+        raw_loss = authored.get("loss")
+        raw_terms = raw_loss.get("terms") if isinstance(raw_loss, Mapping) else None
+        if not isinstance(raw_terms, list):
+            return cls.from_mapping(authored)
+        kept = [  # malformed terms stay, so they fail as they do for training
+            term
+            for term in raw_terms
+            if not isinstance(term, Mapping)
+            or not term.get("name")
+            or str(term["name"]) in _SUPPORTED_LOSS_TERMS
+        ]
+        if len(kept) == len(raw_terms):
+            return cls.from_mapping(authored)
+        if not any(
+            isinstance(term, Mapping) and float(term.get("weight", 1.0)) != 0.0
+            for term in kept
+        ):
+            return cls(terms=())
+        return cls.from_mapping(
+            {**authored, "loss": {**raw_loss, "terms": kept}}
+        )
+
+
+_SUPPORTED_LOSS_TERMS = frozenset({"LabelSmoothedDCAndBCELoss"})
+
 
 @dataclass(frozen=True)
 class CheckpointConfig:
@@ -1151,14 +1187,22 @@ class InkConfig:
     _canonical: Mapping[str, Any] = field(repr=False)
 
     @classmethod
-    def from_mapping(cls, authored: Mapping[str, Any]) -> "InkConfig":
+    def from_mapping(
+        cls, authored: Mapping[str, Any], *, inference: bool = False
+    ) -> "InkConfig":
+        """Parse an authored config. ``inference=True`` (a checkpoint loaded to
+        predict) skips loss terms villa cannot train with, since inference never
+        builds the loss; every other field is validated as for training."""
+
         if not isinstance(authored, Mapping):
             raise TypeError("ink config must be an object")
-        return cls._from_canonical_mapping(deepcopy(dict(authored)))
+        return cls._from_canonical_mapping(
+            deepcopy(dict(authored)), inference=inference
+        )
 
     @classmethod
     def _from_canonical_mapping(
-        cls, canonical: Mapping[str, Any]
+        cls, canonical: Mapping[str, Any], *, inference: bool = False
     ) -> "InkConfig":
         data = InkDataConfig.from_mapping(canonical)
         model = InkModelConfig.from_mapping(canonical)
@@ -1182,7 +1226,11 @@ class InkConfig:
             data=data,
             model=model,
             targets=targets,
-            loss=LossConfig.from_mapping(canonical),
+            loss=(
+                LossConfig.for_inference(canonical)
+                if inference
+                else LossConfig.from_mapping(canonical)
+            ),
             checkpoint=CheckpointConfig.from_mapping(canonical),
             _canonical=_FrozenMapping(
                 {
