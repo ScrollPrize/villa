@@ -12,7 +12,8 @@ median is 2-11 % above it (missed sheets make gaps wider, sheets met at an
 angle make them longer). It beats the default start but is not the best one:
 the fit's count scales as one over its start, and on PHerc. Paris 4 a start
 above the sheet spacing counted best. Once a fit has been scored along one
-traced sheet, --refit gives the start that counts that sheet right.
+traced sheet, --refit gives an approximate start for a fresh fit (not a
+resume: the start shapes the model), after which the sheet can be rescored.
 
     .venv/bin/python estimate_winding_pitch.py \\
         --predictions /path/to/surface-prediction.zarr/0 \\
@@ -21,7 +22,9 @@ traced sheet, --refit gives the start that counts that sheet right.
 Prints the per-slice medians and the override to start a fit from, e.g.
 {"model_initial_dr_per_winding": 18.5}. Give --scale when the prediction is
 not in the fit's voxels (fit voxels per prediction voxel, e.g. 4 for a level-2
-prediction of a level-0 fit); the umbilicus is read in the fit's voxels.
+prediction of a level-0 fit). Give --umbilicus-scale when the umbilicus is
+not in the fit's voxels: the input manifest's umbilicus.coordinate_scale over
+2^fit_volume_level.
 
     .venv/bin/python estimate_winding_pitch.py --refit 18.5 1.14
 
@@ -68,10 +71,13 @@ def main(argv=None):
                         help="slices to read, in the fit's voxels (two or three across the band to fit)")
     parser.add_argument("--scale", type=float, default=1.0,
                         help="fit voxels per prediction voxel (default 1)")
+    parser.add_argument("--umbilicus-scale", type=float, default=1.0,
+                        help="fit voxels per umbilicus coordinate: the input manifest's "
+                             "umbilicus.coordinate_scale over 2^fit_volume_level (default 1)")
     parser.add_argument("--angles", type=int, default=720)
     parser.add_argument("--refit", type=float, nargs=2, metavar=("START", "WINDINGS_PER_TURN"),
                         help="skip the prediction: the start a fit used and its windings per turn along "
-                             "a traced sheet; prints the start that counts that sheet right")
+                             "a traced sheet; prints an approximate start for a fresh fit")
     args = parser.parse_args(argv)
     if args.refit:
         start, windings_per_turn = args.refit
@@ -81,9 +87,11 @@ def main(argv=None):
         return
     if not (args.predictions and args.umbilicus and args.z):
         parser.error("--predictions, --umbilicus and --z are required unless --refit is given")
+    if args.scale <= 0 or args.umbilicus_scale <= 0:
+        parser.error("--scale and --umbilicus-scale must be positive")
 
     predictions = open_predictions(args.predictions)
-    z_to_yx = json_umbilicus_z_to_yx(args.umbilicus)
+    z_to_yx = json_umbilicus_z_to_yx(args.umbilicus, coordinate_scale=args.umbilicus_scale)
     medians = []
     for z in args.z:
         plane = int(round(z / args.scale))
