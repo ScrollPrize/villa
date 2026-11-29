@@ -396,13 +396,11 @@ void concurrentShards(const fs::path& root)
     }
 }
 // Whether this volume is expected to replace a file that is open elsewhere. Everywhere
-// but Windows, yes. On Windows the POSIX-semantics rename is used only on NTFS; on a volume
-// that refuses it (FAT, exFAT, some network shares) replace_file keeps MoveFileEx, which is
-// refused while the file is open, as before this change and by design. The volume is asked
-// directly (GetVolumeInformationW), not through the code under test, so the check cannot
-// hide a defect in it. Only the non-durable path is covered: a durable (Fsync) replace,
-// files::replaceFile, publishPath and Store::writeFile's rename still use MoveFileEx and
-// are still refused against an open file, on every volume.
+// but Windows, yes. On Windows the test expects it only on NTFS: replace_file tries a
+// POSIX-semantics rename first and falls back to MoveFileEx where Windows refuses it, and
+// MoveFileEx cannot replace an open file. The volume is asked directly
+// (GetVolumeInformationW), not through the code under test. Only the non-durable
+// replace_file path is tested here; a durable replace keeps MoveFileEx.
 bool replaceWhileOpenExpected(const fs::path& dir)
 {
 #ifdef _WIN32
