@@ -433,18 +433,20 @@
             return GridQueryResult{grid1, grid2, weight};
         }
 
-        std::shared_ptr<const GridStore> query_nearest(const cv::Point3f& point, int plane_idx) const {
-
+        int nearest_slice_index(const cv::Point3f& point, int plane_idx) const {
             float coord;
             switch (plane_idx) {
                 case 0: coord = point.z * coordinate_scale; break; // XY plane
                 case 1: coord = point.y * coordinate_scale; break; // XZ plane
                 case 2: coord = point.x * coordinate_scale; break; // YZ plane
-                default: return nullptr;
+                default: return -1;
             }
+            return static_cast<int>(std::round(coord / sparse_volume)) * sparse_volume;
+        }
 
-            int slice_idx = static_cast<int>(std::round(coord / sparse_volume)) * sparse_volume;
-
+        std::shared_ptr<const GridStore> query_nearest(const cv::Point3f& point, int plane_idx) const {
+            const int slice_idx = nearest_slice_index(point, plane_idx);
+            if (plane_idx < 0 || plane_idx > 2) return nullptr;
             return get_grid(plane_idx, slice_idx);
         }
 
@@ -587,7 +589,9 @@
         //
         // Evicting is always safe: the cache is transparent, so a dropped
         // store is reloaded from the same immutable .grid file on the next
-        // miss. Eviction policy affects timing, never results.
+        // miss. Eviction policy affects timing, never results -- provided
+        // callers key anything they cache by slice (nearest_slice_index), not
+        // by the GridStore object, which a reload replaces.
         bool evict_one_locked() const
         {
             if (cache_keys.empty()) {
@@ -697,6 +701,10 @@
 
     std::shared_ptr<const GridStore> NormalGridVolume::query_nearest(const cv::Point3f& point, int plane_idx) const {
         return pimpl_->query_nearest(point, plane_idx);
+    }
+
+    int NormalGridVolume::nearest_slice_index(const cv::Point3f& point, int plane_idx) const {
+        return pimpl_->nearest_slice_index(point, plane_idx);
     }
 
     std::shared_ptr<const GridStore> NormalGridVolume::get_grid(int plane_idx, int slice_idx) const {

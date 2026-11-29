@@ -62,6 +62,10 @@ namespace vc::core::util {
 
         std::optional<GridQueryResult> query(const cv::Point3f& point, int plane_idx) const;
         std::shared_ptr<const GridStore> query_nearest(const cv::Point3f& point, int plane_idx) const;
+        // The slice query_nearest reads for this point (-1 for a bad plane).
+        // A slice's grid is immutable, so (volume, plane, slice) identifies its
+        // contents even when the cache evicts and reloads the GridStore.
+        int nearest_slice_index(const cv::Point3f& point, int plane_idx) const;
         std::shared_ptr<const GridStore> get_grid(int plane_idx, int slice_idx) const;
         CacheStats cacheStats() const;
         void resetCacheStats() const;
