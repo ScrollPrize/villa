@@ -191,7 +191,6 @@ static LevelMap mapToLevel(const vcr::zarr::LevelPlacement& working, const vcr::
 // rendered-level voxels.
 struct RenderSurface {
     cv::Mat_<cv::Vec3f> vertices;
-    std::vector<float> normals;
     std::unique_ptr<vcr::grid::Surface> grid;
 };
 
@@ -215,33 +214,14 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
         for (int a = 0; a < 3; ++a)
             v[a] = v[a] * level.scale[a] + level.offset[a];
     }
-    // Vertex normals from the grid differences, so linear patches interpolate normals across cells instead of jumping at their edges.
-    const int rows = r.vertices.rows, cols = r.vertices.cols; const bool smooth = interpolation == vcr::grid::Interpolation::Linear;
-    if (smooth) r.normals.assign(std::size_t(rows) * cols * 3, NAN);
     auto options = surf.gridOptions();
-    std::vector<int> piece;  // per column, for a linear surface with components
-    if (smooth && !options.components.empty()) {
-        piece.assign(cols, -1);
-        for (std::size_t k = 0; k < options.components.size(); ++k)
-            for (int c = std::max(options.components[k].first, 0); c < std::min(options.components[k].second, cols); ++c)
-                piece[c] = int(k);
-    }
-    const auto ok = [&](int i, int j) { return i >= 0 && j >= 0 && i < rows && j < cols && valid[std::size_t(i) * cols + j]; };
-    const auto d = [&](int i, int j, int di, int dj) {  // central difference, one sided next to an invalid vertex or another piece
-        const auto joined = [&](int s) { return ok(i + s * di, j + s * dj) && (piece.empty() || piece[j + s * dj] == piece[j]); };
-        const int a = joined(-1) ? -1 : 0, b = joined(1) ? 1 : 0;
-        return r.vertices(i + b * di, j + b * dj) - r.vertices(i + a * di, j + a * dj);
-    };
-    for (int i = 0; smooth && i < rows; ++i)
-        for (int j = 0; j < cols; ++j) {
-            const cv::Vec3f n = d(i, j, 0, 1).cross(d(i, j, 1, 0));
-            for (int k = 0; ok(i, j) && k < 3; ++k) r.normals[(std::size_t(i) * cols + j) * 3 + k] = n[k] / float(cv::norm(n));
-        }
     options.interpolation = interpolation;
     options.patchNormalFallback = true;  // where a fold leaves the vertex normals undefined
+    // Linear patches interpolate vertex normals across cells instead of jumping at their edges.
+    options.vertexNormals = interpolation == vcr::grid::Interpolation::Linear;
     r.grid = std::make_unique<vcr::grid::Surface>(
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
-                            r.vertices.step1(), r.normals.empty() ? nullptr : r.normals.data(), valid.data()},
+                            r.vertices.step1(), nullptr, valid.data()},
         std::move(options));
     return r;
 }
@@ -883,10 +863,9 @@ int main(int argc, char *argv[])
         // How the surface itself is resampled, as opposed to how the volume is
         // sampled along the normal (trilinear slices, nearest-voxel composites).
         ("surface-interpolation", po::value<std::string>()->default_value("bicubic"),
-            "Surface resampling: bicubic (default, bicubic Hermite positions) or "
-            "linear (bilinear positions). Both derive normals from the same position patch. "
-            "Bicubic keeps derivatives continuous across cells; linear can produce steps "
-            "in offset layers at cell edges. Bicubic may overshoot near sharp bends.")
+            "Surface resampling: bicubic (default: bicubic Hermite positions and patch derived normals, "
+            "continuous across cells, may overshoot near sharp bends) or linear (bilinear positions; "
+            "vertex normals interpolated across each cell for offset sampling).")
         ("zarr-output", po::value<std::string>(), "Output path for .zarr (optional)")
         ("zarr-compressor", po::value<std::string>()->default_value("blosc"), "Zarr compressor: blosc, zstd, gzip, lz4, none")
         ("zarr-compression-level", po::value<int>()->default_value(-1), "Zarr compression level (<=0 = compressor default)")
