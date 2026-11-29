@@ -33,8 +33,55 @@ class FitDeviceAvailabilityTest(unittest.TestCase):
 			with self.assertRaisesRegex(RuntimeError, "only 1 visible CUDA"):
 				fit._require_torch_device_available(torch.device("cuda:1"))
 
-	def test_bool_index_probe_passes_on_cpu(self) -> None:
-		self.assertTrue(fit._bool_index_sizes_ok(torch.device("cpu")))
+	def test_bool_mask_probe_passes_on_cpu(self) -> None:
+		self.assertTrue(fit._bool_mask_nonzero_ok(torch.device("cpu")))
+
+	@staticmethod
+	def _faulty_nonzero(damage):
+		"""Patch torch.nonzero so its result is passed through damage(result, mask)."""
+		real = torch.nonzero
+
+		def fake(mask, *args, **kwargs):
+			return damage(real(mask, *args, **kwargs).clone(), mask)
+
+		return mock.patch.object(fit.torch, "nonzero", side_effect=fake)
+
+	def test_bool_mask_probe_reports_wrong_row_count(self) -> None:
+		with self._faulty_nonzero(lambda rows, mask: rows[:-3]):
+			self.assertFalse(fit._bool_mask_nonzero_ok(torch.device("cpu")))
+
+	def test_bool_mask_probe_reports_out_of_range_position(self) -> None:
+		# Right row count, one position past the end: the probe must report it
+		# without ever indexing with it (no IndexError, no device-side gather).
+		def damage(rows, mask):
+			rows[-1] = mask.numel() + 7
+			return rows
+
+		with self._faulty_nonzero(damage):
+			self.assertFalse(fit._bool_mask_nonzero_ok(torch.device("cpu")))
+
+	def test_bool_mask_probe_reports_wrong_in_range_position(self) -> None:
+		def damage(rows, mask):
+			rows[0] += 1
+			return rows
+
+		with self._faulty_nonzero(damage):
+			self.assertFalse(fit._bool_mask_nonzero_ok(torch.device("cpu")))
+
+	def test_requested_xpu_names_the_driver_for_an_out_of_range_position(self) -> None:
+		def damage(rows, mask):
+			rows[-1] = mask.numel() + 7
+			return rows
+
+		probe = fit._bool_mask_nonzero_ok
+		with (
+			mock.patch.object(fit.torch, "xpu", mock.Mock(is_available=lambda: True), create=True),
+			# No Intel GPU in the test: run the real probe on CPU tensors.
+			mock.patch.object(fit, "_bool_mask_nonzero_ok", side_effect=lambda device: probe(torch.device("cpu"))),
+			self._faulty_nonzero(damage),
+		):
+			with self.assertRaisesRegex(RuntimeError, "Update the Intel graphics driver"):
+				fit._require_torch_device_available(torch.device("xpu"))
 
 	def test_requested_xpu_fails_fast_when_not_visible(self) -> None:
 		with mock.patch.object(fit.torch, "xpu", mock.Mock(is_available=lambda: False), create=True):
@@ -44,7 +91,7 @@ class FitDeviceAvailabilityTest(unittest.TestCase):
 	def test_requested_xpu_fails_fast_on_wrong_mask_sizes(self) -> None:
 		with (
 			mock.patch.object(fit.torch, "xpu", mock.Mock(is_available=lambda: True), create=True),
-			mock.patch.object(fit, "_bool_index_sizes_ok", return_value=False),
+			mock.patch.object(fit, "_bool_mask_nonzero_ok", return_value=False),
 		):
 			with self.assertRaisesRegex(RuntimeError, "wrong number of rows"):
 				fit._require_torch_device_available(torch.device("xpu"))
