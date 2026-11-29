@@ -20,9 +20,11 @@ listing per level.  No chunk is downloaded by default, so a chunk's content is
 not inspected: a coarse chunk whose block mean rounds down to the fill value is
 legitimately absent, and a level written without the skip-empty rule can store
 a chunk that is entirely fill value under a parent that is correctly missing.
-`--verify` closes that gap for the reported candidates: it decodes the finer
-chunks under each and drops the ones that are all fill value (needs numpy, and
-numcodecs for a compressed array).
+`--verify` rules out the second case for the reported candidates: it decodes
+the finer chunks and drops a candidate when the part of each one under it is
+entirely the fill value (needs numpy, and numcodecs for a compressed array).
+The first case is not modelled: a candidate over sparse low values can still be
+legitimate, while over a 0/255 mask any non-fill voxel makes a non-zero mean.
 
 The downgrade factor of each axis is read from the two level shapes
 (`ceil(shape[k] / shape[k + 1])`), not assumed to be 2: `vc_render_tifxyz`
@@ -48,9 +50,11 @@ A store is a local directory, an `s3://` URL to a key in the audited bucket, or
 an `https://` URL to an S3 bucket root and key.  `--root` sweeps every `*.zarr`
 folder below that bucket key.
 
-Exit status: 0 when every pyramid is complete, 1 when anything was reported,
-and 2 when no pyramid could be read: an unreadable listing, a request that
-kept failing, or store locations that hold no pyramid.
+Exit status: 0 when every checked pyramid is complete, 1 when anything was
+reported, and 2 when the audit itself failed: an unreadable listing, a request
+that kept failing, an unexpected error, or store locations that hold no pyramid.
+Skipped pyramids are listed on stderr and do not change the status.  Needs
+Python 3.10 or later.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ import json
 import os
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,7 +74,7 @@ import zlib
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import pairwise, product
 from typing import Any, Protocol
 from xml.etree import ElementTree
 
@@ -115,8 +120,9 @@ class HttpStore:
         self.attempts = attempts
 
     def read(self, key: str) -> bytes:
-        raw = self._get(self.base + key)
-        if raw[:2] != b"\x1f\x8b":
+        raw = self._get(self.base + urllib.parse.quote(key, safe="/"))
+        # Only metadata is unwrapped: a chunk written with the gzip codec has the same magic.
+        if raw[:2] != b"\x1f\x8b" or not key.rsplit("/", 1)[-1].startswith(".z"):
             return raw
         try:
             return gzip.decompress(raw)
@@ -260,6 +266,8 @@ class Level:
     chunks: tuple[int, ...]
     dtype: str = "|u1"
     compressor: Any = None
+    fill_value: Any = 0
+    order: str = "C"
 
     @property
     def grid(self) -> tuple[int, ...]:
@@ -283,6 +291,7 @@ class PyramidResult:
 @dataclass
 class Report:
     results: list[PyramidResult] = field(default_factory=list)
+    failures: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def findings(self) -> list[Finding]:
@@ -299,6 +308,7 @@ class Report:
     def as_dict(self) -> dict[str, Any]:
         return {
             "findings": [finding.as_dict() for finding in self.findings],
+            "unreadable": [{"root": root, "error": error} for root, error in self.failures],
             "pyramids": {
                 "total": len(self.results),
                 "checked": self.checked,
@@ -310,6 +320,7 @@ class Report:
                 "levels": sum(result.levels for result in self.results),
                 "chunks": sum(result.chunks for result in self.results),
                 "compared_pairs": sum(result.compared for result in self.results),
+                "explained_candidates": sum(result.explained for result in self.results),
                 "unlisted_levels": [
                     {"root": result.root, "levels": list(result.unlisted)}
                     for result in self.results if result.unlisted
@@ -323,19 +334,22 @@ def level_paths(store: Store, root: str) -> tuple[str, ...]:
     declared: list[str] = []
     try:
         attrs = json.loads(store.read(join_key(root, ".zattrs")))
+    except TransientStoreError:
+        raise  # a store that keeps failing is not a store without multiscales
     except (StoreError, ValueError):
         attrs = None
-    if isinstance(attrs, dict):
-        for multiscale in attrs.get("multiscales") or ():
-            if not isinstance(multiscale, dict):
-                continue
-            for dataset in multiscale.get("datasets") or ():
-                if isinstance(dataset, dict) and isinstance(dataset.get("path"), str):
-                    declared.append(str(dataset["path"]).strip("/"))
+    multiscales = attrs.get("multiscales") if isinstance(attrs, dict) else None
+    # OME-NGFF: with several multiscales, the first one is the default image.
+    if isinstance(multiscales, list) and multiscales and isinstance(multiscales[0], dict):
+        for dataset in multiscales[0].get("datasets") or ():
+            if isinstance(dataset, dict) and isinstance(dataset.get("path"), str):
+                declared.append(str(dataset["path"]).strip("/"))
     if declared:
         return tuple(dict.fromkeys(declared))
     try:
         folders = store.children(root + "/" if root else "")
+    except TransientStoreError:
+        raise
     except StoreError:
         return ()
     names = [folder.rstrip("/").rsplit("/", 1)[-1] for folder in folders]
@@ -346,6 +360,8 @@ def read_level(store: Store, root: str, path: str) -> Level | None:
     """One level's `.zarray`, or None when it is not a readable Zarr v2 array."""
     try:
         meta = json.loads(store.read(join_key(root, path, ".zarray")))
+    except TransientStoreError:
+        raise  # dropping the level would silently compare its neighbours instead
     except (StoreError, ValueError):
         return None
     if not isinstance(meta, dict):
@@ -358,9 +374,11 @@ def read_level(store: Store, root: str, path: str) -> Level | None:
     if not all(isinstance(value, int) and value > 0 for value in (*shape, *chunks)):
         return None
     dtype = meta.get("dtype")
+    order = meta.get("order")
     return Level(
         path, tuple(shape), tuple(chunks),
-        str(dtype) if isinstance(dtype, str) else "|u1", meta.get("compressor"))
+        str(dtype) if isinstance(dtype, str) else "|u1", meta.get("compressor"),
+        meta.get("fill_value", 0), order if order == "F" else "C")
 
 
 def chunk_indices(keys: Sequence[str], prefix: str, ndim: int) -> set[tuple[int, ...]]:
@@ -390,31 +408,58 @@ def level_factor(fine: Level, coarse: Level) -> tuple[int, ...] | None:
         if ceil_div(fine_shape, factor) != coarse_shape:
             return None
         factors.append(factor)
+    if all(factor == 1 for factor in factors):
+        return None  # two levels of the same shape are not a pyramid step
     return tuple(factors)
 
 
-def parent_chunk(
+def parent_chunks(
     child: tuple[int, ...], fine: Level, factors: tuple[int, ...], coarse: Level,
-) -> tuple[int, ...] | None:
-    """The chunk of `coarse` covering `child`, or None when it lies outside that level."""
-    parent = tuple(
-        (index * fine_chunk) // (factor * coarse_chunk)
-        for index, fine_chunk, factor, coarse_chunk in zip(
-            child, fine.chunks, factors, coarse.chunks, strict=True)
-    )
-    if any(index >= grid for index, grid in zip(parent, coarse.grid, strict=True)):
-        return None
-    return parent
+) -> list[tuple[int, ...]]:
+    """Every chunk of `coarse` that the voxels of `child` reduce into.
+
+    Usually one; two or more when the finer chunk straddles a coarse chunk boundary
+    (for example finer chunks of 192 under coarse chunks of 128 at factor 2).
+    """
+    ranges = []
+    for index, size, chunk, factor, coarse_chunk, grid in zip(
+            child, fine.shape, fine.chunks, factors, coarse.chunks, coarse.grid, strict=True):
+        first = index * chunk // factor // coarse_chunk
+        last = (min(index * chunk + chunk, size) - 1) // factor // coarse_chunk
+        ranges.append(range(first, min(last, grid - 1) + 1))
+    return list(product(*ranges))
+
+
+def region_under(
+    child: tuple[int, ...], fine: Level, factors: Sequence[int],
+    parent: tuple[int, ...], coarse: Level,
+) -> tuple[slice, ...]:
+    """The part of a decoded `child` chunk that reduces into `parent`, inside the array."""
+    region = []
+    for index, size, chunk, factor, coarse_index, coarse_chunk in zip(
+            child, fine.shape, fine.chunks, factors, parent, coarse.chunks, strict=True):
+        start = index * chunk
+        low = max(start, coarse_index * coarse_chunk * factor)
+        high = min(start + chunk, (coarse_index + 1) * coarse_chunk * factor, size)
+        region.append(slice(low - start, high - start))
+    return tuple(region)
 
 
 def format_chunk(chunk: tuple[int, ...]) -> str:
     return "/".join(str(index) for index in chunk)
 
 
+def _numpy() -> Any:
+    try:
+        import numpy
+    except ImportError as error:  # pragma: no cover - depends on the checkout
+        raise VerifyUnavailable("--verify needs numpy: pip install numpy") from error
+    return numpy
+
+
 def decode_chunk(raw: bytes, level: Level) -> Any:
     """One chunk as an array: raw bytes when it is uncompressed, else numcodecs."""
-    import numpy
-
+    numpy = _numpy()
     data = raw
     if level.compressor:
         try:
@@ -423,31 +468,24 @@ def decode_chunk(raw: bytes, level: Level) -> Any:
             raise VerifyUnavailable(
                 "decoding a compressed chunk needs numcodecs: pip install numcodecs") from error
         data = numcodecs.get_codec(level.compressor).decode(raw)
-    return numpy.frombuffer(data, numpy.dtype(level.dtype)).reshape(level.chunks)
+    array = numpy.frombuffer(data, numpy.dtype(level.dtype))
+    return array.reshape(level.chunks, order=level.order)
 
 
-def blocks_with_data(chunk: Any, factors: Sequence[int]) -> int:
-    """How many blocks of the finer chunk reduce to something other than the fill value."""
-    index = tuple(
-        slice(0, size // factor * factor)
-        for size, factor in zip(chunk.shape, factors, strict=True))
-    trimmed = chunk[index]
-    shape: list[int] = []
-    for size, factor in zip(trimmed.shape, factors, strict=True):
-        shape += [size // factor, factor]
-    means = trimmed.reshape(shape).mean(axis=tuple(range(1, len(shape), 2)))
-    return int((means != 0).sum())
-
-
-def chunk_carries_data(store: Store, root: str, level: Level, chunk: tuple[int, ...],
-                       factors: Sequence[int]) -> int | None:
-    """Non-fill blocks in one chunk; 0 means all fill value, None could not be decoded."""
+def chunk_carries_data(
+    store: Store, root: str, fine: Level, child: tuple[int, ...],
+    factors: Sequence[int], coarse: Level, parent: tuple[int, ...],
+) -> int | None:
+    """Non-fill voxels of `child` under `parent`: 0 is all fill value, None undecodable."""
     try:
-        raw = store.read(join_key(root, level.path, format_chunk(chunk)))
-        array = decode_chunk(raw, level)
-    except (StoreError, ValueError, TypeError):
+        array = decode_chunk(store.read(join_key(root, fine.path, format_chunk(child))), fine)
+        part = array[region_under(child, fine, factors, parent, coarse)]
+        fill = _numpy().array(0 if fine.fill_value is None else fine.fill_value, dtype=array.dtype)
+        return int(_numpy().count_nonzero(part != fill))
+    except VerifyUnavailable:
+        raise
+    except Exception:  # any read or codec failure keeps the gap reported
         return None
-    return blocks_with_data(array, factors)
 
 
 def gap_findings(
@@ -457,8 +495,8 @@ def gap_findings(
     """Chunks a coarse level does not carry, the level pairs compared, and explained gaps.
 
     Without a store, every missing parent is reported as a gap.  With one, the finer
-    chunks under it are decoded first and a gap whose finer chunks are all fill value
-    is counted as explained instead: the writer skips a chunk whose content is empty.
+    chunks under it are decoded first and a gap whose finer voxels under it are all
+    fill value is counted as explained instead: the writer skips an empty chunk.
     """
     findings: list[Finding] = []
     compared = 0
@@ -474,29 +512,29 @@ def gap_findings(
         for child in sorted(chunk_sets[fine.path]):
             if any(index >= grid for index, grid in zip(child, fine.grid, strict=True)):
                 continue  # a stray object past the end of the level, not data of it
-            parent = parent_chunk(child, fine, factors, coarse)
-            if parent is not None and parent not in chunk_sets[coarse.path]:
-                children_by_parent.setdefault(parent, []).append(child)
+            for parent in parent_chunks(child, fine, factors, coarse):
+                if parent not in chunk_sets[coarse.path]:
+                    children_by_parent.setdefault(parent, []).append(child)
         for parent in sorted(children_by_parent):
             children = children_by_parent[parent]
-            carried: int | None = None
+            proof = "; not decoded (--verify reads the finer chunks)"
             if store is not None:
-                # A chunk that is all fill value does not force its parent to exist;
-                # an undecodable one is kept rather than explained away.
-                carried = 0
+                # Fill value under the parent does not force it to exist; an
+                # undecodable chunk is kept rather than explained away.
+                carried: int | None = 0
                 for child in children:
-                    count = chunk_carries_data(store, root, fine, child, factors)
-                    if count is None or count:
-                        carried = count or -1
+                    carried = chunk_carries_data(store, root, fine, child, factors, coarse, parent)
+                    if carried != 0:
                         break
                 if carried == 0:
                     explained += 1
                     continue
+                witness = f"{fine.path}/{format_chunk(child)}"
+                proof = (f"; {witness} holds {carried} non-fill voxels under it" if carried
+                         else f"; {witness} could not be decoded")
             examples = ", ".join(
                 f"{fine.path}/{format_chunk(child)}" for child in children[:2])
             more = "" if len(children) <= 2 else f" and {len(children) - 2} more"
-            proof = (f"; the finer chunk holds {carried} blocks of non-fill data"
-                     if carried and carried > 0 else "")
             findings.append(Finding(
                 "gap", join_key(root, coarse.path, format_chunk(parent)),
                 f"level {coarse.path} stores no chunk here while level {fine.path} stores "
@@ -523,7 +561,8 @@ def audit_pyramid(
     unlisted: list[str] = []
     for level in levels:
         prefix = join_key(root, level.path)
-        listed = store.keys(prefix + "/", max_chunks + 1 if "gap" in checks else None)
+        # `empty` only needs one chunk key per level, not the whole listing.
+        listed = store.keys(prefix + "/", max_chunks + 1 if "gap" in checks else 16)
         if "gap" in checks and len(listed) > max_chunks:
             unlisted.append(level.path)
             continue
@@ -542,10 +581,11 @@ def audit_pyramid(
             "empty", root + "/",
             f"none of its {len(levels)} levels stores a chunk; every read returns the fill value"))
     skipped = None
-    if len(levels) < 2 and not empty:
+    if "gap" in checks and len(levels) < 2 and not empty:
         skipped = "fewer than two readable levels"
     elif "gap" in checks and not compared and not empty:
-        skipped = f"no two levels were listed within {max_chunks} objects (raise --max-chunks)"
+        skipped = (f"no two levels were listed within {max_chunks} objects (raise --max-chunks)"
+                   if unlisted else "no two adjacent levels are one pyramid step apart")
     return PyramidResult(
         root, findings, len(levels), count, compared, tuple(unlisted), explained, skipped)
 
@@ -553,7 +593,7 @@ def audit_pyramid(
 def zarr_roots(store: Store, prefix: str) -> tuple[str, ...]:
     """Every `*.zarr` folder below a bucket key, at any depth."""
     found: list[str] = []
-    pending = [prefix.rstrip("/") + "/"]
+    pending = [prefix.rstrip("/") + "/" if prefix.strip("/") else ""]  # "" is the bucket root
     while pending:
         current = pending.pop()
         for child in store.children(current):
@@ -571,20 +611,30 @@ def audit(
     roots: list[tuple[Store, str]] = []
     for location in locations:
         prefix = location.prefix.rstrip("/")
-        if (prefix and prefix.endswith(".zarr")) or level_paths(location.store, prefix):
+        paths = () if prefix.endswith(".zarr") else level_paths(location.store, prefix)
+        # Digit-named folders (timestamped segment ids) are not levels unless one holds a .zarray.
+        if prefix.endswith(".zarr") or (paths and read_level(location.store, prefix, paths[0])):
             roots.append((location.store, prefix))
         else:
             for root in zarr_roots(location.store, location.prefix):
                 roots.append((location.store, root))
 
     def inspect(root: tuple[Store, str]) -> PyramidResult:
-        return audit_pyramid(
-            root[0], root[1], checks=checks, max_chunks=max_chunks, verify=verify)
+        try:
+            return audit_pyramid(
+                root[0], root[1], checks=checks, max_chunks=max_chunks, verify=verify)
+        except StoreError as failure:
+            # One unreadable store must not cost the sweep the other 43; the run
+            # still ends with status 2 so an incomplete audit never looks clean.
+            return PyramidResult(root[1], [], skipped=f"could not read it: {failure}")
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(inspect, roots))
     results.sort(key=lambda result: result.root)
-    return Report(results)
+    failures = [(result.root, result.skipped.split(": ", 1)[-1])
+                for result in results
+                if result.skipped and result.skipped.startswith("could not read it: ")]
+    return Report(results, failures)
 
 
 def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> int:
@@ -602,7 +652,8 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
         help="run only this check (repeatable; default: all)")
     parser.add_argument(
         "--max-chunks", type=int, default=DEFAULT_MAX_CHUNKS,
-        help="skip a pyramid whose level lists more objects than this (default: %(default)s)")
+        help="leave a level unlisted, and the level pairs beside it unchecked, when it holds "
+             "more objects than this (default: %(default)s)")
     parser.add_argument(
         "--verify", action="store_true",
         help="decode the finer chunks under a gap and drop it when they are all fill value")
@@ -639,6 +690,9 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
     except VerifyUnavailable as error:
         print(f"cannot verify a gap: {error}", file=sys.stderr)
         return 2
+    except Exception:  # a crash must not exit 1, which means "findings"
+        traceback.print_exc()
+        return 2
 
     if args.json:
         print(json.dumps(report.as_dict(), indent=2))
@@ -658,7 +712,7 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
     if args.verify:
         print(
             f"{sum(result.explained for result in report.results)} candidate gaps explained: "
-            "the finer chunks under them are entirely the fill value",
+            "the finer voxels under them are all the fill value",
             file=sys.stderr)
     for result in report.results:
         if result.skipped is not None:
@@ -668,6 +722,11 @@ def main(argv: Sequence[str] | None = None, *, store: Store | None = None) -> in
                 f"partial {result.root}: level {', '.join(result.unlisted)} lists "
                 f"more than {args.max_chunks} objects",
                 file=sys.stderr)
+    if report.failures:
+        for root, error in report.failures:
+            print(f"cannot read {root}: {error}", file=sys.stderr)
+        print("the audit is incomplete", file=sys.stderr)
+        return 2
     if not report.checked:
         print("no pyramid could be read; the audit is empty", file=sys.stderr)
         return 2

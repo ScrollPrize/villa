@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import importlib.util
 import json
 import urllib.error
 import urllib.parse
@@ -12,6 +14,8 @@ import pytest
 # The store of issue #2092: level 5 has no z chunk 2 although level 4 stores
 # surface in the last two slices of chunk 4.
 ISSUE_2092 = "PHerc1299/representations/predictions/surfaces/20260309130042-surface-m7-L2.zarr"
+needs_numpy = pytest.mark.skipif(
+    importlib.util.find_spec("numpy") is None, reason="--verify decodes chunks with numpy")
 RENDER_ROOT = "PHerc1667/segments/20240304141531-w013/surface-volumes/1.129um-volume-1-L1.zarr"
 
 
@@ -273,7 +277,7 @@ def test_levels_that_are_not_one_pyramid_step_apart_are_not_compared():
 
     assert result.findings == []
     assert result.compared == 0
-    assert result.skipped == "no two levels were listed within 50000 objects (raise --max-chunks)"
+    assert result.skipped == "no two adjacent levels are one pyramid step apart"
 
 
 def small_pyramid(child_payload: bytes) -> FakeStore:
@@ -286,6 +290,7 @@ def small_pyramid(child_payload: bytes) -> FakeStore:
     return FakeStore(objects=objects)
 
 
+@needs_numpy
 def test_verify_reports_a_gap_whose_finer_chunk_holds_data():
     payload = bytes([255]) + bytes(63)
     store = small_pyramid(payload)
@@ -293,10 +298,11 @@ def test_verify_reports_a_gap_whose_finer_chunk_holds_data():
     result = checker.audit_pyramid(store, ISSUE_2092, verify=True)
 
     assert [finding.subject for finding in result.findings] == [f"{ISSUE_2092}/1/0/0/0"]
-    assert "holds 1 blocks of non-fill data" in result.findings[0].detail
+    assert "0/1/0/0 holds 1 non-fill voxels under it" in result.findings[0].detail
     assert result.explained == 0
 
 
+@needs_numpy
 def test_verify_explains_a_gap_whose_finer_chunk_is_all_fill_value():
     store = small_pyramid(bytes(64))
 
@@ -307,6 +313,7 @@ def test_verify_explains_a_gap_whose_finer_chunk_is_all_fill_value():
     assert result.skipped is None
 
 
+@needs_numpy
 def test_verify_reads_the_next_child_when_the_first_is_empty():
     objects = build({}, ISSUE_2092, [
         ((8, 8, 8), (4, 4, 4), [(0, 0, 0), (1, 0, 0)]),
@@ -322,6 +329,7 @@ def test_verify_reads_the_next_child_when_the_first_is_empty():
     assert result.explained == 0
 
 
+@needs_numpy
 def test_cli_verify_prints_how_many_candidates_it_explained(capsys):
     store = small_pyramid(bytes(64))
 
@@ -409,7 +417,8 @@ def test_cli_json_carries_findings_and_coverage(capsys):
     assert report["findings"][0]["check"] == "gap"
     assert report["pyramids"] == {
         "total": 1, "checked": 1, "skipped": 0, "skipped_reasons": [],
-        "levels": 2, "chunks": 4, "compared_pairs": 1, "unlisted_levels": [],
+        "levels": 2, "chunks": 4, "compared_pairs": 1, "explained_candidates": 0,
+        "unlisted_levels": [],
     }
 
 
@@ -440,13 +449,14 @@ def test_local_store_reads_a_directory(tmp_path):
     assert [finding.subject for finding in result.findings] == ["1/2/0/0"]
 
 
+@needs_numpy
 def test_verify_keeps_a_gap_whose_finer_chunk_cannot_be_decoded():
     store = small_pyramid(b"not a chunk")
 
     result = checker.audit_pyramid(store, ISSUE_2092, verify=True)
 
     assert len(result.findings) == 1
-    assert "blocks of non-fill data" not in result.findings[0].detail
+    assert "could not be decoded" in result.findings[0].detail
     assert result.explained == 0
 
 
@@ -596,3 +606,300 @@ def test_level_factor_reads_the_step_from_the_shapes(fine, coarse, expected):
         checker.Level("1", coarse, (1,) * len(coarse)))
 
     assert factors == expected
+
+
+# --- Edge cases found in review -------------------------------------------------
+
+
+class FlakyStore(FakeStore):
+    """A store whose reads of one key keep failing, as a throttled bucket does."""
+
+    def __init__(self, *, failing: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.failing = failing
+
+    def read(self, key: str) -> bytes:
+        if key.endswith(self.failing):
+            raise checker.TransientStoreError(f"request failed after 4 attempts: {key}")
+        return super().read(key)
+
+
+def test_a_level_header_that_keeps_failing_is_not_a_missing_level(capsys):
+    # Dropping level 1 would compare level 0 with level 2 and report that pair.
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), [(1, 0, 0)]),
+        ((4, 4, 4), (4, 4, 4), [(0, 0, 0)]),
+        ((2, 2, 2), (4, 4, 4), []),
+    ])
+    store = FlakyStore(objects=objects, failing="/1/.zarray")
+
+    with pytest.raises(checker.TransientStoreError):
+        checker.audit_pyramid(store, ISSUE_2092)
+    assert checker.main([ISSUE_2092], store=store) == 2
+    assert "cannot read " in capsys.readouterr().err
+
+
+def test_a_fine_chunk_that_spans_two_coarse_chunks_checks_both():
+    # Fine chunk 1 covers z 192..383, i.e. coarse z 96..191: coarse chunks 0 and 1.
+    objects = build({}, ISSUE_2092, [
+        ((768, 64, 64), (192, 64, 64), [(1, 0, 0)]),
+        ((384, 32, 32), (128, 32, 32), [(0, 0, 0)]),
+    ])
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092)
+
+    assert [finding.subject for finding in result.findings] == [f"{ISSUE_2092}/1/1/0/0"]
+
+
+@needs_numpy
+def test_verify_reads_only_the_part_of_a_straddling_chunk_under_the_gap():
+    import numpy
+
+    objects = build({}, ISSUE_2092, [
+        ((768, 4, 4), (192, 4, 4), [(1, 0, 0)]),
+        ((384, 2, 2), (128, 4, 4), [(0, 0, 0)]),
+    ])
+    chunk = numpy.zeros((192, 4, 4), numpy.uint8)
+    chunk[10] = 255  # z 202 -> coarse 101, inside the stored coarse chunk 0
+    objects[checker.join_key(ISSUE_2092, "0", "1/0/0")] = chunk.tobytes()
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, verify=True)
+
+    assert result.findings == []
+    assert result.explained == 1
+
+
+@needs_numpy
+@pytest.mark.parametrize("z_chunk", [1, 3])
+def test_verify_does_not_explain_data_in_a_chunk_not_divisible_by_the_factor(z_chunk):
+    # Trimming to a multiple of the factor used to drop the last slice, or all of it.
+    import numpy
+
+    objects = build({}, ISSUE_2092, [
+        ((4 * z_chunk, 4, 4), (z_chunk, 4, 4), [(1, 0, 0)]),
+        ((2 * z_chunk, 2, 2), (z_chunk, 4, 4), []),
+    ])
+    chunk = numpy.zeros((z_chunk, 4, 4), numpy.uint8)
+    chunk[-1] = 255
+    objects[checker.join_key(ISSUE_2092, "0", "1/0/0")] = chunk.tobytes()
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, verify=True)
+
+    assert len(result.findings) == 1
+    assert result.explained == 0
+
+
+@needs_numpy
+def test_verify_compares_against_the_declared_fill_value():
+    store = small_pyramid(bytes([255]) * 64)
+    for path, shape in (("0", (8, 8, 8)), ("1", (4, 4, 4))):
+        store.objects[checker.join_key(ISSUE_2092, path, ".zarray")] = zarray(
+            shape, (4, 4, 4), fill_value=255)
+
+    result = checker.audit_pyramid(store, ISSUE_2092, verify=True)
+
+    assert result.findings == []
+    assert result.explained == 1
+
+
+@needs_numpy
+def test_verify_ignores_the_padding_past_the_end_of_the_array():
+    import numpy
+
+    objects = build({}, ISSUE_2092, [
+        ((6, 4, 4), (4, 4, 4), [(1, 0, 0)]),
+        ((3, 2, 2), (4, 4, 4), []),
+    ])
+    chunk = numpy.zeros((4, 4, 4), numpy.uint8)
+    chunk[3] = 7  # z = 7 lies past the shape of 6
+    objects[checker.join_key(ISSUE_2092, "0", "1/0/0")] = chunk.tobytes()
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, verify=True)
+
+    assert result.findings == []
+
+
+@needs_numpy
+@pytest.mark.parametrize("compressor", [
+    {"id": "zlib", "level": 1},
+    {"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 1},
+])
+def test_verify_keeps_a_gap_when_the_codec_rejects_the_chunk(compressor):
+    pytest.importorskip("numcodecs")
+    store = small_pyramid(b"x" * 40)
+    store.objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = json.dumps({
+        **json.loads(zarray((8, 8, 8), (4, 4, 4))), "compressor": compressor}).encode()
+
+    result = checker.audit_pyramid(store, ISSUE_2092, verify=True)
+
+    assert len(result.findings) == 1
+    assert "could not be decoded" in result.findings[0].detail
+
+
+def test_http_store_leaves_a_gzip_compressed_chunk_to_its_codec(monkeypatch):
+    body = gzip.compress(b"chunk payload")
+
+    monkeypatch.setattr(
+        checker.urllib.request, "urlopen", lambda url, timeout=None: FakeResponse(body))
+
+    assert checker.HttpStore().read("a.zarr/0/1/0/0") == body
+    assert checker.HttpStore().read("a.zarr/0/.zarray") == b"chunk payload"
+
+
+def test_http_store_quotes_the_key(monkeypatch):
+    urls = []
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> FakeResponse:
+        urls.append(url)
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr(checker.urllib.request, "urlopen", fake_urlopen)
+
+    checker.HttpStore("https://b").read("a b/1.129µm.zarr/.zattrs")
+
+    assert urls == ["https://b/a%20b/1.129%C2%B5m.zarr/.zattrs"]
+
+
+def test_only_the_first_multiscale_is_read():
+    attrs = json.dumps({"multiscales": [
+        {"datasets": [{"path": "0"}, {"path": "1"}]},
+        {"datasets": [{"path": "labels/0"}]},
+    ]}).encode()
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), []), ((4, 4, 4), (4, 4, 4), []), ((8, 8, 8), (4, 4, 4), []),
+    ], paths=["0", "1", "labels/0"], attrs=attrs)
+
+    assert checker.level_paths(FakeStore(objects=objects), ISSUE_2092) == ("0", "1")
+
+
+def test_levels_of_the_same_shape_are_not_compared():
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), [(1, 0, 0)]),
+        ((8, 8, 8), (4, 4, 4), []),
+    ])
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092)
+
+    assert result.findings == []
+    assert result.skipped == "no two adjacent levels are one pyramid step apart"
+
+
+def test_a_sweep_from_the_bucket_root_finds_every_pyramid():
+    objects = build({}, "PHerc0139/representations/a.zarr", [((8, 8, 8), (4, 4, 4), [])])
+
+    report = checker.audit([checker.Location(FakeStore(objects=objects), "")])
+
+    assert [result.root for result in report.results] == ["PHerc0139/representations/a.zarr"]
+
+
+def test_a_sweep_descends_through_digit_named_folders_that_are_not_levels():
+    root = "PHerc0332/segments/20231005123336/surface.zarr"
+    objects = build({}, root, [
+        ((8, 8, 8), (4, 4, 4), [(1, 0, 0)]),
+        ((4, 4, 4), (4, 4, 4), []),
+    ])
+
+    report = checker.audit([checker.Location(FakeStore(objects=objects), "PHerc0332/segments")])
+
+    assert [result.root for result in report.results] == [root]
+    assert len(report.findings) == 1
+
+
+def test_the_empty_check_alone_lists_only_a_few_keys_per_level():
+    store = last_two_slices_store()
+
+    checker.audit_pyramid(store, ISSUE_2092, checks=("empty",))
+
+    assert all(limit is not None for _, limit in store.listings)
+
+
+def test_cli_exits_two_on_an_unexpected_error(capsys):
+    class Broken(FakeStore):
+        def keys(self, prefix: str, limit: int | None = None) -> tuple[str, ...]:
+            raise RuntimeError("bug")
+
+    assert checker.main([ISSUE_2092], store=Broken(objects=last_two_slices_store().objects)) == 2
+    assert "RuntimeError: bug" in capsys.readouterr().err
+
+
+class FailingStore(FakeStore):
+    """A fake bucket whose listings under `failing` answer 403."""
+
+    def __init__(self, *, objects: dict[str, bytes], failing: str) -> None:
+        super().__init__(objects=objects)
+        self.failing = failing
+
+    def keys(self, prefix: str, limit: int | None = None) -> tuple[str, ...]:
+        if prefix.startswith(self.failing):
+            raise checker.StoreError(f"HTTP 403 for the listing of {prefix}")
+        return super().keys(prefix, limit)
+
+
+def test_one_store_that_cannot_be_listed_does_not_stop_the_sweep(capsys):
+    objects = build({}, ISSUE_2092, [
+        ((770, 322, 322), (192, 192, 192), [(4, 0, 0)]),
+        ((385, 161, 161), (192, 192, 192), []),
+    ])
+    other = "PHerc0001/representations/predictions/surfaces/b.zarr"
+    build(objects, other, [((8, 8, 8), (4, 4, 4), [])])
+    store = FailingStore(objects=objects, failing="PHerc0001/")
+
+    report = checker.audit([checker.Location(store, "")])
+
+    assert [result.root for result in report.results] == [other, ISSUE_2092]
+    assert report.checked == 1
+    assert report.skipped == 1
+    assert report.failures == [(other, f"HTTP 403 for the listing of {other}/0/")]
+    assert [finding.subject for finding in report.findings] == [f"{ISSUE_2092}/1/2/0/0"]
+    # The other store's gap is still printed, and the exit code says the audit is incomplete.
+    assert checker.main([""], store=store) == 2
+    assert "1 finding(s)" in capsys.readouterr().out
+
+
+def test_the_declared_fill_value_reaches_the_level():
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), [(1, 0, 0)]),
+        ((4, 4, 4), (4, 4, 4), []),
+    ])
+    objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = zarray(
+        (8, 8, 8), (4, 4, 4), fill_value=7)
+
+    level = checker.read_level(FakeStore(objects=objects), ISSUE_2092, "0")
+
+    assert level is not None
+    assert level.fill_value == 7
+
+
+@needs_numpy
+def test_decode_chunk_follows_a_fortran_order_header():
+    import numpy
+
+    array = numpy.arange(8, dtype="u1").reshape((2, 2, 2))
+
+    decoded = checker.decode_chunk(
+        array.tobytes(order="F"), checker.Level("0", (2, 2, 2), (2, 2, 2), order="F"))
+
+    assert numpy.array_equal(decoded, array)
+
+
+def test_a_fortran_order_header_becomes_the_level_order():
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), []),
+        ((4, 4, 4), (4, 4, 4), []),
+    ])
+    objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = json.dumps({
+        **json.loads(zarray((8, 8, 8), (4, 4, 4))), "order": "F"}).encode()
+
+    level = checker.read_level(FakeStore(objects=objects), ISSUE_2092, "0")
+
+    assert level is not None
+    assert level.order == "F"
+
+
+def test_the_empty_check_alone_does_not_skip_a_single_level_store():
+    objects = build({}, ISSUE_2092, [((770, 322, 322), (192, 192, 192), [])])
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, checks=("empty",))
+
+    assert [finding.check for finding in result.findings] == ["empty"]
+    assert result.skipped is None
