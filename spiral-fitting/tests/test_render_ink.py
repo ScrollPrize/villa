@@ -271,6 +271,13 @@ class RenderInkPathTests(unittest.TestCase):
             actual = render_ink.histogram_p95(comp)
             self.assertEqual(actual.tobytes(), reference.tobytes())
 
+        # A float32 rank would reach a 167 here and force a float copy.
+        comp = np.full((6027, 6514), 168, dtype=np.uint8)
+        comp.reshape(-1)[:37296883] = 167
+        render_ink.percentile_scalar_type()
+        with patch.object(np, "percentile", side_effect=AssertionError):
+            self.assertEqual(render_ink.histogram_p95(comp), 168)
+
 
 
     def test_histogram_p95_compatibility_matrix(self):

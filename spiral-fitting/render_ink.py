@@ -374,9 +374,9 @@ def percentile_scalar_type():
 def histogram_p95(comp):
     """Use bounded histogram counts when the percentile rank is unambiguous.
 
-    Cover float32 and float64 rank arithmetic conservatively. If the surrounding
-    order statistics differ, delegate to NumPy rather than reproducing its
-    version-dependent interpolation. Only contiguous uint8/uint16 are eligible.
+    If the surrounding order statistics differ, delegate to NumPy rather than
+    reproducing its version-dependent interpolation. Only contiguous uint8/uint16
+    are eligible.
     """
     if (comp.dtype.kind == 'u' and comp.dtype.itemsize <= 2
             and comp.flags.c_contiguous and comp.size):
@@ -387,10 +387,8 @@ def histogram_p95(comp):
         cdf = hist.cumsum()
         n = flat.size - 1
         rank = n * 0.95
-        # Allow for rounding of the sample count and rank in float32.
-        margin = max(1., 4 * float(np.spacing(np.float32(n))))
-        lo = max(0, int(np.floor(rank - margin)))
-        hi = min(n, int(np.ceil(rank + margin)))
+        lo = int(np.floor(rank))
+        hi = int(np.ceil(rank))
         x, y = np.searchsorted(cdf, [lo, hi], side='right')
         if x == y:
             return percentile_scalar_type().type(x)
