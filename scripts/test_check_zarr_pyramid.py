@@ -16,10 +16,16 @@ import pytest
 ISSUE_2092 = "PHerc1299/representations/predictions/surfaces/20260309130042-surface-m7-L2.zarr"
 needs_numpy = pytest.mark.skipif(
     importlib.util.find_spec("numpy") is None, reason="--verify decodes chunks with numpy")
+needs_numcodecs = pytest.mark.skipif(
+    importlib.util.find_spec("numcodecs") is None,
+    reason="--verify reverses a filter chain with numcodecs")
 RENDER_ROOT = "PHerc1667/segments/20240304141531-w013/surface-volumes/1.129um-volume-1-L1.zarr"
 
 
-def zarray(shape: tuple[int, ...], chunks: tuple[int, ...], *, fill_value: int = 0) -> bytes:
+def zarray(
+    shape: tuple[int, ...], chunks: tuple[int, ...], *, fill_value: int = 0,
+    filters: list[dict[str, object]] | None = None, separator: str = "/",
+) -> bytes:
     """A Zarr v2 array header, shaped the way `vc_render_tifxyz` writes it."""
     return json.dumps({
         "zarr_format": 2,
@@ -29,8 +35,8 @@ def zarray(shape: tuple[int, ...], chunks: tuple[int, ...], *, fill_value: int =
         "compressor": None,
         "fill_value": fill_value,
         "order": "C",
-        "filters": None,
-        "dimension_separator": "/",
+        "filters": filters,
+        "dimension_separator": separator,
     }).encode()
 
 
@@ -86,14 +92,18 @@ def build(
     objects: dict[str, bytes], root: str, levels: list[tuple[tuple[int, ...], tuple[int, ...],
                                                               list[tuple[int, ...]]]],
     *, paths: list[str] | None = None, attrs: bytes | None = None,
+    separators: tuple[str, ...] | None = None,
 ) -> dict[str, bytes]:
     """A pyramid: one `.zarray` and the given chunk keys per level."""
     names = paths or [str(index) for index in range(len(levels))]
     objects[checker.join_key(root, ".zattrs")] = attrs if attrs is not None else zattrs(names)
-    for path, (shape, chunks, indices) in zip(names, levels, strict=True):
-        objects[checker.join_key(root, path, ".zarray")] = zarray(shape, chunks)
-        for index in indices:
-            key = "/".join(str(value) for value in index)
+    for index, (path, (shape, chunks, indices)) in enumerate(
+            zip(names, levels, strict=True)):
+        separator = separators[index] if separators else "/"
+        objects[checker.join_key(root, path, ".zarray")] = zarray(
+            shape, chunks, separator=separator)
+        for chunk in indices:
+            key = separator.join(str(value) for value in chunk)
             objects[checker.join_key(root, path, key)] = b"chunk"
     return objects
 
@@ -418,7 +428,7 @@ def test_cli_json_carries_findings_and_coverage(capsys):
     assert report["pyramids"] == {
         "total": 1, "checked": 1, "skipped": 0, "skipped_reasons": [],
         "levels": 2, "chunks": 4, "compared_pairs": 1, "explained_candidates": 0,
-        "unlisted_levels": [],
+        "unlisted_levels": [], "unreadable_levels": [],
     }
 
 
@@ -903,3 +913,160 @@ def test_the_empty_check_alone_does_not_skip_a_single_level_store():
 
     assert [finding.check for finding in result.findings] == ["empty"]
     assert result.skipped is None
+
+
+# --- Review round two: declared levels, filters, separators, escaped URLs -------
+
+
+@pytest.mark.parametrize("header", [None, b"not json", b"[]"])
+def test_a_declared_level_whose_header_cannot_be_read_fails_the_audit(header, capsys):
+    objects = build({}, ISSUE_2092, [
+        ((770, 322, 322), (192, 192, 192), [(4, 0, 0)]),
+        ((385, 161, 161), (192, 192, 192), [(0, 0, 0)]),
+        ((193, 81, 81), (192, 192, 192), []),
+    ])
+    if header is None:
+        del objects[checker.join_key(ISSUE_2092, "1", ".zarray")]
+    else:
+        objects[checker.join_key(ISSUE_2092, "1", ".zarray")] = header
+    store = FakeStore(objects=objects)
+
+    result = checker.audit_pyramid(store, ISSUE_2092)
+
+    # Levels 0 and 2 are not neighbours: the pair across level 1 is not compared,
+    # so the pyramid cannot be certified clean by comparing them directly.
+    assert result.unreadable == ("1",)
+    assert result.compared == 0
+    assert result.findings == []
+    assert "level 1 has no readable .zarray" in (result.skipped or "")
+
+    report = checker.audit([checker.Location(store, ISSUE_2092)])
+    assert report.failures == [(ISSUE_2092, "level 1 has no readable .zarray")]
+    assert checker.main([ISSUE_2092], store=store) == 2
+    assert f"cannot read {ISSUE_2092}: level 1 has no readable .zarray" in capsys.readouterr().err
+
+
+def test_an_unreadable_level_does_not_let_the_store_count_as_empty():
+    # Level 0 lists no chunk and level 1 cannot be listed at all, so "every read
+    # returns the fill value" is not something this audit can claim.
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), []),
+        ((4, 4, 4), (4, 4, 4), []),
+    ])
+    del objects[checker.join_key(ISSUE_2092, "1", ".zarray")]
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092)
+
+    assert result.findings == []
+    assert result.unreadable == ("1",)
+
+
+def test_the_declared_separator_and_filters_reach_the_level():
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), []),
+        ((4, 4, 4), (4, 4, 4), []),
+    ], separators=(".", "/"))
+    objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = zarray(
+        (8, 8, 8), (4, 4, 4), filters=[{"id": "fixedscaleoffset", "offset": 0.0}],
+        separator=".")
+    store = FakeStore(objects=objects)
+
+    level = checker.read_level(store, ISSUE_2092, "0")
+
+    assert level is not None
+    assert level.separator == "."
+    assert level.filters == ({"id": "fixedscaleoffset", "offset": 0.0},)
+    plain = checker.read_level(store, ISSUE_2092, "1")
+    assert plain is not None
+    assert plain.separator == "/"
+    assert plain.filters == ()
+
+
+def test_a_gap_in_a_dot_separated_level_is_named_with_its_separator():
+    objects = build({}, ISSUE_2092, [
+        ((770, 322, 322), (192, 192, 192), []),
+        ((385, 161, 161), (192, 192, 192), []),
+    ], separators=(".", "."))
+    objects[checker.join_key(ISSUE_2092, "0", "4.0.0")] = b"chunk"
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092)
+
+    assert [finding.subject for finding in result.findings] == [f"{ISSUE_2092}/1/2.0.0"]
+    assert "(0/4.0.0)" in result.findings[0].detail
+
+
+@needs_numpy
+def test_verify_reads_a_finer_chunk_named_with_a_dot_separator():
+    objects = build({}, ISSUE_2092, [
+        ((8, 8, 8), (4, 4, 4), []),
+        ((4, 4, 4), (4, 4, 4), []),
+    ], separators=(".", "."))
+    objects[checker.join_key(ISSUE_2092, "0", "1.0.0")] = bytes(64)
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, verify=True)
+
+    assert result.findings == []
+    assert result.explained == 1
+
+
+@needs_numcodecs
+def test_verify_reverses_a_declared_filter_before_counting_voxels():
+    import numcodecs
+    import numpy
+
+    objects = build({}, ISSUE_2092, [
+        ((8,), (8,), []),
+        ((4,), (2,), []),
+    ])
+    objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = zarray(
+        (8,), (8,), filters=[{"id": "delta", "dtype": "|u1"}])
+    # 255 everywhere is stored as 255 followed by seven zeros under Delta, which a
+    # decoder that ignored the filter would read as fill value under parent 1.
+    payload = numcodecs.Delta(dtype="|u1").encode(numpy.full((8,), 255, dtype="u1"))
+    assert payload.tolist() == [255, 0, 0, 0, 0, 0, 0, 0]
+    objects[checker.join_key(ISSUE_2092, "0", "0")] = payload.tobytes()
+
+    result = checker.audit_pyramid(FakeStore(objects=objects), ISSUE_2092, verify=True)
+
+    assert [finding.subject for finding in result.findings] == [
+        f"{ISSUE_2092}/1/0", f"{ISSUE_2092}/1/1"]
+    assert result.explained == 0
+
+
+@needs_numcodecs
+def test_verify_keeps_a_gap_whose_chunk_uses_a_filter_it_cannot_reverse():
+    store = small_pyramid(bytes(64))
+    store.objects[checker.join_key(ISSUE_2092, "0", ".zarray")] = zarray(
+        (8, 8, 8), (4, 4, 4), filters=[{"id": "no-such-filter"}])
+
+    result = checker.audit_pyramid(store, ISSUE_2092, verify=True)
+
+    assert len(result.findings) == 1
+    assert "uses a filter the checker cannot reverse" in result.findings[0].detail
+    assert result.explained == 0
+
+
+def test_parse_location_decodes_a_percent_encoded_https_path():
+    location = checker.parse_location(
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
+        "a%20b/1.129%C2%B5m.zarr/")
+
+    assert isinstance(location.store, checker.HttpStore)
+    assert location.store.base == (
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/")
+    assert location.prefix == "a b/1.129µm.zarr"
+
+
+def test_a_decoded_url_path_is_quoted_once_when_a_key_is_read(monkeypatch):
+    urls = []
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> FakeResponse:
+        urls.append(url)
+        return FakeResponse(b"{}")
+
+    monkeypatch.setattr(checker.urllib.request, "urlopen", fake_urlopen)
+    location = checker.parse_location("https://b.s3.amazonaws.com/a%20b.zarr/")
+
+    location.store.read(checker.join_key(location.prefix, ".zattrs"))
+
+    assert urls == ["https://b.s3.amazonaws.com/a%20b.zarr/.zattrs"]

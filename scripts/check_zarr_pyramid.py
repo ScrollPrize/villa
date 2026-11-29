@@ -26,9 +26,24 @@ entirely the fill value (needs numpy, and numcodecs for a compressed array).
 The first case is not modelled: a candidate over sparse low values can still be
 legitimate, while over a 0/255 mask any non-fill voxel makes a non-zero mean.
 
+`--verify` reverses the array's `filters` chain as well as its compressor, so a
+filtered chunk is read as the voxel values that were written, not as the bytes
+that encode them.  A filter it does not know is not guessed at: the candidate
+stays reported, with the unsupported filter named, because the alternative is
+to explain a real gap away.
+
+A level that `.zattrs` declares but whose `.zarray` cannot be read (missing,
+malformed, or not accessible) is a failure, not an absent level.  Dropping it
+would compare the levels on either side of it as if they were neighbours, and a
+pyramid whose middle level is unreadable could be certified clean; the run says
+which level it could not read and exits 2.
+
 The downgrade factor of each axis is read from the two level shapes
 (`ceil(shape[k] / shape[k + 1])`), not assumed to be 2: `vc_render_tifxyz`
 reduces only y and x, leaving z at 1, while other writers halve all three.
+Chunk objects are named with the `dimension_separator` each level declares
+(`1/0/0` or `1.0.0`), both when its keys are listed and when `--verify` reads
+one, and a missing chunk is named the way its own level names objects.
 
 The listing side stays on the standard library on purpose.  The `vc_reader`
 capability map lists a Zarr reader, an S3 lister and an array-metadata parser,
@@ -36,7 +51,11 @@ but their Python entry points are the compiled `vc_reader._reader` extension,
 so using them would require a native build before the audit could look at a
 bucket that is already published.  It has to run from a plain checkout with
 `python3`, against the live bucket; only `--verify` reaches for numpy and
-numcodecs, and only to decode the chunks behind a candidate gap.
+numcodecs, and only to decode the chunks behind a candidate gap.  AGENTS.md
+§4.2 asks callers to use what the capability map lists, so this is taken as the
+explicit deviation the section allows and stated here rather than left silent:
+the alternative is an audit that only runs after a native build of this
+monorepo, which defeats a check meant to follow a publish from a stock Python.
 
 Usage:
 
@@ -47,12 +66,15 @@ Usage:
     python3 scripts/check_zarr_pyramid.py --root <key> --verify
 
 A store is a local directory, an `s3://` URL to a key in the audited bucket, or
-an `https://` URL to an S3 bucket root and key.  `--root` sweeps every `*.zarr`
-folder below that bucket key.
+an `https://` URL to an S3 bucket root and key.  The path of an `https://` URL
+is percent-decoded once into the object key, so a copied URL whose key holds a
+space or a non-ASCII name names those objects rather than encoding them a
+second time.  `--root` sweeps every `*.zarr` folder below that bucket key.
 
 Exit status: 0 when every checked pyramid is complete, 1 when anything was
 reported, and 2 when the audit itself failed: an unreadable listing, a request
-that kept failing, an unexpected error, or store locations that hold no pyramid.
+that kept failing, a declared level with no readable `.zarray`, an unexpected
+error, or store locations that hold no pyramid.
 Skipped pyramids are listed on stderr and do not change the status.  Needs
 Python 3.10 or later.
 """
@@ -97,6 +119,10 @@ class TransientStoreError(StoreError):
 
 class VerifyUnavailable(RuntimeError):
     """`--verify` was asked for but the libraries it decodes chunks with are missing."""
+
+
+class UnsupportedFilter(RuntimeError):
+    """A chunk is filtered in a way this script cannot reverse, so it stays a finding."""
 
 
 class Store(Protocol):
@@ -237,7 +263,11 @@ def parse_location(value: str, *, bucket: str = DEFAULT_BUCKET) -> Location:
         return Location(HttpStore(bucket), key)
     parts = urllib.parse.urlsplit(value)
     if parts.scheme in ("http", "https") and parts.netloc:
-        return Location(HttpStore(f"{parts.scheme}://{parts.netloc}"), parts.path.strip("/"))
+        # The path is the object key, which was percent-encoded to be part of a URL;
+        # HttpStore quotes it again, so it has to be decoded exactly once here.
+        return Location(
+            HttpStore(f"{parts.scheme}://{parts.netloc}"),
+            urllib.parse.unquote(parts.path).strip("/"))
     return Location(LocalStore(value), "")
 
 
@@ -268,12 +298,18 @@ class Level:
     compressor: Any = None
     fill_value: Any = 0
     order: str = "C"
+    filters: tuple[Any, ...] = ()
+    separator: str = "/"
 
     @property
     def grid(self) -> tuple[int, ...]:
         return tuple(
             ceil_div(shape, chunk)
             for shape, chunk in zip(self.shape, self.chunks, strict=True))
+
+    def chunk_name(self, chunk: tuple[int, ...]) -> str:
+        """The object name of a chunk, with the separator this level declares."""
+        return self.separator.join(str(index) for index in chunk)
 
 
 @dataclass(frozen=True)
@@ -286,6 +322,7 @@ class PyramidResult:
     unlisted: tuple[str, ...] = ()
     explained: int = 0
     skipped: str | None = None
+    unreadable: tuple[str, ...] = ()
 
 
 @dataclass
@@ -324,6 +361,10 @@ class Report:
                 "unlisted_levels": [
                     {"root": result.root, "levels": list(result.unlisted)}
                     for result in self.results if result.unlisted
+                ],
+                "unreadable_levels": [
+                    {"root": result.root, "levels": list(result.unreadable)}
+                    for result in self.results if result.unreadable
                 ],
             },
         }
@@ -375,10 +416,16 @@ def read_level(store: Store, root: str, path: str) -> Level | None:
         return None
     dtype = meta.get("dtype")
     order = meta.get("order")
+    filters = meta.get("filters")
+    if isinstance(filters, dict):
+        filters = [filters]
+    separator = meta.get("dimension_separator")
     return Level(
         path, tuple(shape), tuple(chunks),
         str(dtype) if isinstance(dtype, str) else "|u1", meta.get("compressor"),
-        meta.get("fill_value", 0), order if order == "F" else "C")
+        meta.get("fill_value", 0), order if order == "F" else "C",
+        tuple(filters) if isinstance(filters, list) else (),
+        separator if separator in (".", "/") else "/")
 
 
 def chunk_indices(keys: Sequence[str], prefix: str, ndim: int) -> set[tuple[int, ...]]:
@@ -445,10 +492,6 @@ def region_under(
     return tuple(region)
 
 
-def format_chunk(chunk: tuple[int, ...]) -> str:
-    return "/".join(str(index) for index in chunk)
-
-
 def _numpy() -> Any:
     try:
         import numpy
@@ -457,17 +500,32 @@ def _numpy() -> Any:
     return numpy
 
 
+def _numcodecs() -> Any:
+    try:
+        import numcodecs
+    except ImportError as error:  # pragma: no cover - depends on the checkout
+        raise VerifyUnavailable(
+            "decoding a compressed or filtered chunk needs numcodecs: "
+            "pip install numcodecs") from error
+    return numcodecs
+
+
 def decode_chunk(raw: bytes, level: Level) -> Any:
-    """One chunk as an array: raw bytes when it is uncompressed, else numcodecs."""
+    """One chunk as an array: raw bytes when it is uncompressed and unfiltered."""
     numpy = _numpy()
-    data = raw
+    data: Any = raw
     if level.compressor:
+        data = _numcodecs().get_codec(level.compressor).decode(data)
+    for spec in reversed(level.filters):
+        # Zarr v2 encodes the filters in the order they are declared and decodes
+        # them in reverse; a chunk read without this does not hold voxel values.
         try:
-            import numcodecs
-        except ImportError as error:  # pragma: no cover - depends on the checkout
-            raise VerifyUnavailable(
-                "decoding a compressed chunk needs numcodecs: pip install numcodecs") from error
-        data = numcodecs.get_codec(level.compressor).decode(raw)
+            codec = _numcodecs().get_codec(spec)
+        except Exception as failure:  # an unknown or unusable filter is not guessed at
+            raise UnsupportedFilter(f"{spec}") from failure
+        data = codec.decode(data)
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        data = numpy.ascontiguousarray(data)  # a filter may hand back an array
     array = numpy.frombuffer(data, numpy.dtype(level.dtype))
     return array.reshape(level.chunks, order=level.order)
 
@@ -475,33 +533,45 @@ def decode_chunk(raw: bytes, level: Level) -> Any:
 def chunk_carries_data(
     store: Store, root: str, fine: Level, child: tuple[int, ...],
     factors: Sequence[int], coarse: Level, parent: tuple[int, ...],
-) -> int | None:
-    """Non-fill voxels of `child` under `parent`: 0 is all fill value, None undecodable."""
+) -> tuple[int | None, str]:
+    """Non-fill voxels of `child` under `parent`, and why none could be counted.
+
+    `0` is all fill value and `None` means the chunk could not be read as voxels;
+    the second element says why, for the finding's own wording.
+    """
     try:
-        array = decode_chunk(store.read(join_key(root, fine.path, format_chunk(child))), fine)
+        array = decode_chunk(
+            store.read(join_key(root, fine.path, fine.chunk_name(child))), fine)
         part = array[region_under(child, fine, factors, parent, coarse)]
         fill = _numpy().array(0 if fine.fill_value is None else fine.fill_value, dtype=array.dtype)
-        return int(_numpy().count_nonzero(part != fill))
+        return int(_numpy().count_nonzero(part != fill)), ""
+    except UnsupportedFilter as failure:
+        return None, f"uses a filter the checker cannot reverse ({failure})"
     except VerifyUnavailable:
         raise
     except Exception:  # any read or codec failure keeps the gap reported
-        return None
+        return None, "could not be decoded"
 
 
 def gap_findings(
-    root: str, level_paths_in_order: Sequence[Level], chunk_sets: dict[str, set[tuple[int, ...]]],
-    *, store: Store | None = None,
+    root: str, declared: Sequence[str], levels: dict[str, Level],
+    chunk_sets: dict[str, set[tuple[int, ...]]], *, store: Store | None = None,
 ) -> tuple[list[Finding], int, int]:
     """Chunks a coarse level does not carry, the level pairs compared, and explained gaps.
 
-    Without a store, every missing parent is reported as a gap.  With one, the finer
-    chunks under it are decoded first and a gap whose finer voxels under it are all
-    fill value is counted as explained instead: the writer skips an empty chunk.
+    Pairs are the consecutive levels `.zattrs` declares, so a level that could not be
+    read is never stepped over: the two beside it are not neighbours and are not
+    compared.  Without a store, every missing parent is reported as a gap.  With one,
+    the finer chunks under it are decoded first and a gap whose finer voxels under it
+    are all fill value is counted as explained instead: the writer skips an empty chunk.
     """
     findings: list[Finding] = []
     compared = 0
     explained = 0
-    for fine, coarse in pairwise(level_paths_in_order):
+    for fine_path, coarse_path in pairwise(declared):
+        if fine_path not in levels or coarse_path not in levels:
+            continue  # one of them has no readable header, so the pair is not a step
+        fine, coarse = levels[fine_path], levels[coarse_path]
         if fine.path not in chunk_sets or coarse.path not in chunk_sets:
             continue  # a level over the listing limit; its neighbour pair is not checked
         factors = level_factor(fine, coarse)
@@ -519,24 +589,26 @@ def gap_findings(
             children = children_by_parent[parent]
             proof = "; not decoded (--verify reads the finer chunks)"
             if store is not None:
-                # Fill value under the parent does not force it to exist; an
-                # undecodable chunk is kept rather than explained away.
+                # Fill value under the parent does not force it to exist; a chunk
+                # that cannot be decoded is kept rather than explained away.
                 carried: int | None = 0
+                reason = ""
                 for child in children:
-                    carried = chunk_carries_data(store, root, fine, child, factors, coarse, parent)
+                    carried, reason = chunk_carries_data(
+                        store, root, fine, child, factors, coarse, parent)
                     if carried != 0:
                         break
                 if carried == 0:
                     explained += 1
                     continue
-                witness = f"{fine.path}/{format_chunk(child)}"
+                witness = f"{fine.path}/{fine.chunk_name(child)}"
                 proof = (f"; {witness} holds {carried} non-fill voxels under it" if carried
-                         else f"; {witness} could not be decoded")
+                         else f"; {witness} {reason or 'could not be decoded'}")
             examples = ", ".join(
-                f"{fine.path}/{format_chunk(child)}" for child in children[:2])
+                f"{fine.path}/{fine.chunk_name(child)}" for child in children[:2])
             more = "" if len(children) <= 2 else f" and {len(children) - 2} more"
             findings.append(Finding(
-                "gap", join_key(root, coarse.path, format_chunk(parent)),
+                "gap", join_key(root, coarse.path, coarse.chunk_name(parent)),
                 f"level {coarse.path} stores no chunk here while level {fine.path} stores "
                 f"{len(children)} below it ({examples}{more}){proof}; a read of the coarse level "
                 "returns the fill value there"))
@@ -547,19 +619,27 @@ def audit_pyramid(
     store: Store, root: str, *, checks: Sequence[str] = CHECKS,
     max_chunks: int = DEFAULT_MAX_CHUNKS, verify: bool = False,
 ) -> PyramidResult:
-    levels: list[Level] = []
-    for path in level_paths(store, root):
+    declared = level_paths(store, root)
+    levels: dict[str, Level] = {}
+    unreadable: list[str] = []
+    for path in declared:
         level = read_level(store, root, path)
-        if level is not None:
-            levels.append(level)
+        if level is None:
+            # A declared level with no readable header is a failure, not an absent
+            # level: dropping it would compare its neighbours as if they were adjacent.
+            unreadable.append(path)
+        else:
+            levels[path] = level
     if not levels:
-        return PyramidResult(root, [], skipped="no Zarr v2 level with a readable .zarray")
+        return PyramidResult(
+            root, [], skipped="no Zarr v2 level with a readable .zarray",
+            unreadable=tuple(unreadable))
 
     # A dense level costs one listing page per 1000 objects, so a level over the
     # limit is left unlisted and only the pairs beside it go unchecked.
     chunk_sets: dict[str, set[tuple[int, ...]]] = {}
     unlisted: list[str] = []
-    for level in levels:
+    for level in levels.values():
         prefix = join_key(root, level.path)
         # `empty` only needs one chunk key per level, not the whole listing.
         listed = store.keys(prefix + "/", max_chunks + 1 if "gap" in checks else 16)
@@ -574,8 +654,10 @@ def audit_pyramid(
     explained = 0
     if "gap" in checks:
         findings, compared, explained = gap_findings(
-            root, levels, chunk_sets, store=store if verify else None)
-    empty = "empty" in checks and count == 0 and not unlisted
+            root, declared, levels, chunk_sets, store=store if verify else None)
+    # Without a readable header on every declared level, an empty listing does not
+    # say the store is empty: that level's chunks were never listed.
+    empty = "empty" in checks and count == 0 and not unlisted and not unreadable
     if empty:
         findings.append(Finding(
             "empty", root + "/",
@@ -584,10 +666,17 @@ def audit_pyramid(
     if "gap" in checks and len(levels) < 2 and not empty:
         skipped = "fewer than two readable levels"
     elif "gap" in checks and not compared and not empty:
-        skipped = (f"no two levels were listed within {max_chunks} objects (raise --max-chunks)"
-                   if unlisted else "no two adjacent levels are one pyramid step apart")
+        if unreadable:
+            skipped = (f"level {', '.join(unreadable)} has no readable .zarray, so its level "
+                       "pairs were not compared")
+        elif unlisted:
+            skipped = f"no two levels were listed within {max_chunks} objects (raise --max-chunks)"
+        else:
+            skipped = "no two adjacent levels are one pyramid step apart"
     return PyramidResult(
-        root, findings, len(levels), count, compared, tuple(unlisted), explained, skipped)
+        root=root, findings=findings, levels=len(levels), chunks=count, compared=compared,
+        unlisted=tuple(unlisted), explained=explained, skipped=skipped,
+        unreadable=tuple(unreadable))
 
 
 def zarr_roots(store: Store, prefix: str) -> tuple[str, ...]:
@@ -631,9 +720,14 @@ def audit(
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         results = list(pool.map(inspect, roots))
     results.sort(key=lambda result: result.root)
-    failures = [(result.root, result.skipped.split(": ", 1)[-1])
-                for result in results
-                if result.skipped and result.skipped.startswith("could not read it: ")]
+    failures: list[tuple[str, str]] = []
+    for result in results:
+        if result.skipped and result.skipped.startswith("could not read it: "):
+            failures.append((result.root, result.skipped.split(": ", 1)[-1]))
+        # A declared level that could not be read leaves the audit incomplete, even
+        # when the pairs beside it reported cleanly.
+        failures.extend(
+            (result.root, f"level {path} has no readable .zarray") for path in result.unreadable)
     return Report(results, failures)
 
 
