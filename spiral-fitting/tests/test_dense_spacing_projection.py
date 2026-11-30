@@ -25,14 +25,25 @@ def sheets_along_x(grad_mag):
             'z_origin': 0, 'y_origin': 0, 'x_origin': 0, 'lasagna_scale': 1}
 
 
-def spacing_loss(dr, grad_mag, **overrides):
+class LinearTransform(ShiftTransform):
+    """Scroll space is a learnable linear map of spiral space (then the same shift)."""
+
+    def __init__(self, centre_zyx):
+        super().__init__(centre_zyx)
+        self.matrix = torch.eye(3, requires_grad=True)
+
+    def inv(self, points):
+        return points @ self.matrix.T + self.centre
+
+
+def spacing_loss(dr, grad_mag, transform=None, **overrides):
     # dense_grad_mag_factor 0.5 / encode 1000 at lasagna_scale 1: stored 250 = 1/8 winding per voxel, i.e. one winding
     # every 8 voxels along the normal.
     cfg = Config().as_dict()
     cfg.update(dense_grad_mag_factor=0.5, **overrides)
     torch.manual_seed(0)
     values = losses.iter_lasagna_losses(
-        ShiftTransform([0., 32., 32.]), dr, sheets_along_x(grad_mag), 3, 4000,
+        transform or ShiftTransform([0., 32., 32.]), dr, sheets_along_x(grad_mag), 3, 4000,
         cfg=cfg, z_begin=1, z_end=3)
     name, value = next(values)  # dense_spacing comes first; the normals graph is never built
     assert name == 'dense_spacing'
@@ -49,6 +60,16 @@ def test_projected_loss_counts_the_crossings_of_a_tilted_step():
     # |1 - |cos theta|| is 1 - 2/pi.
     projected = spacing_loss(torch.tensor(8.), 250, dense_spacing_project_on_normal=True).item()
     assert projected == pytest.approx(1 - 2 / math.pi, abs=0.03)
+
+
+def test_projected_loss_moves_steps_only_along_the_sheet_normal():
+    # Sheets normal to x; the one-winding steps run radially in (y, x). The gradient may stretch scroll space along x
+    # (spacing the sheets) but must not move the steps along y or z, where they slide along the sheets.
+    transform = LinearTransform([0., 32., 32.])
+    spacing_loss(torch.tensor(8.), 125, transform, dense_spacing_project_on_normal=True).backward()
+    grad = transform.matrix.grad
+    assert grad[2].abs().sum() > 0  # x row (zyx order)
+    assert grad[:2].abs().sum() == 0
 
 
 def test_projection_needs_the_normals():
