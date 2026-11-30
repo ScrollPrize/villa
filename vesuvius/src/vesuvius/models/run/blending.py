@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import multiprocessing as mp
 import os
@@ -1192,6 +1193,22 @@ def merge_inference_outputs(
     print(f"  Num Classes: {num_classes}")
     print(f"  Original Volume Shape (Z,Y,X): {original_volume_shape}")
 
+    # Parts predicted with --input_scale lie on a resampled grid. Blending alone keeps that grid (the attrs say
+    # so); a fused finalize writes the resampled output to a temporary store and maps it back at the end.
+    from vesuvius.models.run.input_scale import parts_input_scale
+    input_scale = parts_input_scale([open_zarr(part_files[p]['logits']).attrs for p in part_ids])
+    backmap_path = None
+    if input_scale != 1.0 and finalize_config is not None:
+        from vesuvius.models.run.input_scale import (check_finalize_supported, scaled_output_path,
+                                                     validate_backmap_threshold)
+        check_finalize_supported(finalize_config.mode, num_parts)
+        validate_backmap_threshold(finalize_config.threshold)
+        backmap_path, backmap_threshold = output_path, finalize_config.threshold
+        output_path = scaled_output_path(output_path)
+        finalize_config = dataclasses.replace(finalize_config, threshold=None)
+        print(f"  Input scale {input_scale:g}: finalizing on the resampled grid in {output_path}, "
+              f"then mapping back to {backmap_path}")
+
     # --- 3. Prepare Output Stores ---
     # When fused mode is active, populate finalize_config with multi-task metadata
     # from the logits zarr attrs and use the finalized shape/dtype.
@@ -1387,6 +1404,13 @@ def merge_inference_outputs(
         output_zarr.attrs['processing_mode'] = finalize_config.mode
         output_zarr.attrs['threshold_applied'] = finalize_config.threshold
         output_zarr.attrs['fused_blend_finalize'] = True
+
+    if backmap_path is not None:
+        from vesuvius.models.run.input_scale import backmap_to_input_lattice, remove_path
+        backmap_to_input_lattice(output_path, backmap_path, threshold=backmap_threshold, chunk_size=chunk_size,
+                                 compression_level=compression_level, num_workers=num_workers, verbose=verbose)
+        remove_path(output_path)
+        output_path = backmap_path
 
     print(f"\n--- Merging Finished ---")
     print(f"Final merged output saved to: {output_path}")

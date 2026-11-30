@@ -338,6 +338,21 @@ def finalize_logits(
         is_multi_task = input_store.attrs.get('is_multi_task', False)
         target_info = input_store.attrs.get('target_info', None)
     
+    # Logits predicted with --input_scale lie on a resampled grid: finalize there into a temporary store
+    # (probabilities, no cut) and map that back onto the input grid at the end, cutting the threshold after.
+    backmap_path = None
+    input_scale = float(input_store.attrs.get('input_scale', 1.0)) if hasattr(input_store, 'attrs') else 1.0
+    if input_scale != 1.0:
+        from vesuvius.models.run.input_scale import (check_finalize_supported, scaled_output_path,
+                                                     validate_backmap_threshold)
+        check_finalize_supported(mode, num_parts)
+        validate_backmap_threshold(threshold)
+        backmap_path, backmap_threshold = output_path, threshold
+        output_path = scaled_output_path(output_path)
+        threshold, threshold_enabled = None, False
+        print(f"Input scale {input_scale:g}: finalizing on the resampled grid in {output_path}, "
+              f"then mapping back to {backmap_path}")
+
     # Verify we have the expected number of channels based on mode
     print(f"Input shape: {input_shape}, Num classes: {num_classes}")
     if is_multi_task:
@@ -538,6 +553,13 @@ def finalize_logits(
             print(f"Warning: Failed to copy metadata: {e}")
     elif verbose:
         print(f"Part {part_id} skipping metadata update (handled by part 0)")
+
+    if backmap_path is not None:
+        from vesuvius.models.run.input_scale import backmap_to_input_lattice, remove_path
+        backmap_to_input_lattice(output_path, backmap_path, threshold=backmap_threshold, chunk_size=chunk_size,
+                                 num_workers=num_workers, verbose=verbose)
+        remove_path(output_path)
+        output_path = backmap_path
 
     if delete_intermediates and num_parts == 1:
         # Only delete intermediates when not using partitioning
