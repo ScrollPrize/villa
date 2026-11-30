@@ -365,7 +365,10 @@ def sample_array(values, points, *, order=1, boundary="zeros", fill=0):
     if device.type == 'mps' and order == 1 and boundary == "zeros" and fill == 0 and min(values.shape[2:]) > 1:
         needs_grad = torch.is_grad_enabled() and (values.requires_grad or points.requires_grad)
         if not needs_grad:
-            return _grid_sample_linear(values, points)
+            try:
+                return _grid_sample_linear(values, points)
+            except NotImplementedError:  # PyTorch before MPS grid_sampler_3d
+                pass
     if _uses_cpu_staging(device):
         return sample_array(values.cpu(), points.cpu(), order=order, boundary=boundary, fill=fill).to(device)
     shape = points.shape[1:-1]

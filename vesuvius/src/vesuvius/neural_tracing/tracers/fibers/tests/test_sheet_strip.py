@@ -1,6 +1,7 @@
 """Sheet-strip follower: the tube channel starts without influence, strip targets of analytic surfaces, tube
 rendering, and gradients reach the strip head."""
 import numpy as np
+import pytest
 import torch
 
 from vesuvius.neural_tracing.tracers.fibers.sheet_strip.model import (
@@ -268,7 +269,7 @@ def test_predict_many_batches_fibers():
     from types import SimpleNamespace
     from vesuvius.neural_tracing.tracers.fibers.sheet_strip.infer import StripPredictor
 
-    def run(pipeline, across_fibers):
+    def run(pipeline, across_fibers, read=iter):
         predictor, launched = object.__new__(StripPredictor), []
         predictor.batch, predictor.pipeline, predictor.pad_batches, predictor.cuda_index = 4, pipeline, False, None
 
@@ -285,10 +286,11 @@ def test_predict_many_batches_fibers():
         predictor._prepare, predictor._launch = prepare, launch
         fibers = [SimpleNamespace(id=i) for i in (10, 20, 30)]
         jobs = [(f'k{f.id}', f, np.arange(n)*8.+12.) for f, n in zip(fibers, (3, 6, 2))]
-        return list(predictor.predict_many(iter(jobs), across_fibers=across_fibers)), jobs, launched
+        return predictor.predict_many(read(jobs), across_fibers=across_fibers), jobs, launched
 
     for pipeline, across_fibers in ((True, True), (False, True), (True, False), (False, False)):
         results, jobs, launched = run(pipeline, across_fibers)
+        results = list(results)
         # 11 decisions over fibers of 3, 6 and 2: full batches across the ends, or each fiber's own as predict's
         assert launched == ([4, 4, 3] if across_fibers else [3, 4, 2, 2])
         assert [job for job, _ in results] == jobs
@@ -297,6 +299,16 @@ def test_predict_many_batches_fibers():
             assert heights.shape == (len(arcs), 3, 5) and heights.dtype == np.float64
             assert np.allclose(heights[:, 0, 0], want) and np.allclose(scales[:, 0, 0], -want)
             assert np.allclose(frames[:, 0, 0], want) and np.allclose(positions[:, 0], want)
+
+    def fail_after_first(jobs):
+        yield jobs[0]
+        raise OSError('reading the next fiber')
+
+    for across_fibers in (True, False):  # a failed read still yields the fibers before it, so their strips are saved
+        results, jobs, _ = run(True, across_fibers, fail_after_first)
+        assert next(results)[0] == jobs[0]
+        with pytest.raises(OSError):
+            next(results)
 
 def test_display_grid_puts_higher_z_on_top():
     """An H strip runs along the columns and a V strip along the rows, row 0 the highest z."""

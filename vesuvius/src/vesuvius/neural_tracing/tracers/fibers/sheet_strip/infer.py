@@ -265,11 +265,15 @@ class StripPredictor:
             prepare = lambda part: pool.submit(self._prepare, part)
             part = next(parts, None)
             pending = None if part is None else prepare(part)
+            failure = None
             while part is not None:
                 items, inputs = pending.result()
                 if on_items is not None:
                     on_items(items)
-                upcoming = next(parts, None)
+                try:
+                    upcoming = next(parts, None)
+                except Exception as error:  # reading the next job: yield the jobs this batch completes first
+                    upcoming, failure = None, error
                 if upcoming is not None and self.pipeline:
                     pending = prepare(upcoming)
                 outputs = self._launch(inputs)
@@ -282,6 +286,8 @@ class StripPredictor:
                 part = upcoming
                 while started and started[0].complete():
                     yield started.popleft().result()
+            if failure is not None:
+                raise failure
         while started:  # jobs without decisions after the last batch
             yield started.popleft().result()
 
@@ -363,17 +369,22 @@ def _decision_batches(jobs, size, started, across_fibers):
     """Batches of up to ``size`` (job, arclength) pairs over ``jobs`` in order, each job appended to ``started`` (a
     deque) as it is first read; a batch ends with its job unless ``across_fibers``"""
     part = []
-    for key, fiber, arcs in jobs:
-        job = _Job(key, fiber, arcs)
-        started.append(job)
-        for t in arcs:
-            part.append((job, t))
-            if len(part) == size:
+    try:
+        for key, fiber, arcs in jobs:
+            job = _Job(key, fiber, arcs)
+            started.append(job)
+            for t in arcs:
+                part.append((job, t))
+                if len(part) == size:
+                    yield part
+                    part = []
+            if part and not across_fibers:
                 yield part
                 part = []
-        if part and not across_fibers:
+    except Exception:
+        if part:
             yield part
-            part = []
+        raise
     if part:
         yield part
 
