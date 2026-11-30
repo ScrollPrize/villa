@@ -192,7 +192,8 @@ public:
     QFuture<vc3d::ink_labels::SaveOutcome> save(const SaveOptions& options);
     // Writes all three kinds as version max+1 (validation all zero if
     // unused), so the trainer's per-kind newest-version pick stays paired;
-    // the session continues on the new version.
+    // the session continues on the new version. Takes the store lock first,
+    // as an edit does, and fails if another VC3D holds it.
     QFuture<vc3d::ink_labels::SaveOutcome> saveAsNewVersion();
     // Label versions in the session's store.
     [[nodiscard]] std::vector<int> versions() const;

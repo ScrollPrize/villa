@@ -111,7 +111,8 @@ struct Sidecar {
 inline constexpr const char* kSidecarSchema = "vc3d.ink_labels/1";
 // The .saving record: {"schema", "sidecar": the sidecar being written,
 // "replaces": {kind: {"sha256": hash of the file replaced, or null when the
-// save creates it}}}. A kind the save does not touch is not listed; a listed
+// save creates it, and for a checkpoint "aside": the name of the copy of the
+// replaced file kept until the save ends}}}. A kind the save does not touch is not listed; a listed
 // kind whose sidecar entry is null is removed by the save.
 inline constexpr const char* kSavingSchema = "vc3d.ink_labels.saving/1";
 inline constexpr int kMaxProvenanceEntries = 1000;
@@ -198,8 +199,9 @@ enum class SaveGeneration : uint8_t {
 enum class RepairResult : uint8_t { NothingToRepair, Finished, RolledBack, Failed };
 // Settles an interrupted save of the target: a complete new generation gets
 // its sidecar, a complete previous one just loses the .saving file, and the
-// trainer target's mixed files are put back from .prev when each .prev is the
-// previous generation the save recorded. Failed leaves everything in place.
+// mixed files are put back: the trainer target's from .prev, a checkpoint's
+// from the copies it kept aside, when each is the previous generation the
+// save recorded. Failed leaves everything in place.
 [[nodiscard]] RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QString* message);
 
 // Reads the target's sidecar (if any) and each present label file, streaming
