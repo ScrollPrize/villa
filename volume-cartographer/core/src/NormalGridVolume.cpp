@@ -1214,6 +1214,10 @@
         return pimpl_->read_failures->load(std::memory_order_relaxed);
     }
 
+    bool NormalGridVolume::readsRanges() const {
+        return pimpl_->range_reads;
+    }
+
     NormalGridVolume::CacheStats NormalGridVolume::cacheStats() const {
         return pimpl_->cacheStats();
     }

@@ -339,53 +339,28 @@ static void append_file(std::ostream& out, const fs::path& from)
     }
 }
 
-// Writes `head` then the files `parts` as `target`, once they are complete:
-// a run that fails before (a read, or a write to its private files) leaves
-// `target` as it was. It is written the usual way, opened and truncated, as
-// vc_ngrids always wrote its PLYs, so it keeps the access it had (owner,
-// group, mode, ACL), or, new, gets what its directory gives a new file. First
-// the disk is checked to have room for it; a write that fails all the same
-// (the disk filled meanwhile) is reported.
-static void publish_by_writing(const fs::path& target, const std::string& head, const std::vector<fs::path>& parts)
-{
-    std::uintmax_t need = head.size();
-    for (const auto& part : parts) need += fs::file_size(part);
-    std::error_code ec;
-    const std::uintmax_t old_size = fs::is_regular_file(target, ec) ? fs::file_size(target, ec) : 0;
-    const fs::path dir = target.has_parent_path() ? target.parent_path() : fs::path(".");
-    const auto space = fs::space(dir, ec);
-    if (!ec && need > old_size && space.available < need - old_size)
-        throw std::runtime_error("Not enough free space to write " + target.string() + " (" + std::to_string(need) +
-                                 " bytes); it was left as it was");
-    std::ofstream out(target, std::ios::out | std::ios::trunc | std::ios::binary);
-    if (!out) throw std::runtime_error("Failed to open output file for writing: " + target.string());
-    out.write(head.data(), static_cast<std::streamsize>(head.size()));
-    for (const auto& part : parts) append_file(out, part);
-    out.close();
-    if (out.fail()) throw std::runtime_error("Failed to write " + target.string() + "; it may be incomplete");
-}
-
-// Writes a PLY as `path` once every part of it has been written (its
-// vertices and edges are spooled to private files first): a run that fails
-// or is interrupted before then leaves a PLY already at `path` as it was.
+// Writes a PLY as main always did: its header and vertices straight into
+// `path`, its edges spooled to a private file and appended at the end, so a
+// PLY takes no more disk than the file itself and its edges, and `path` keeps
+// the access it had (or, new, gets what its directory gives a new file). A
+// write that fails is reported. Callers that read normal grids check their
+// reads before they start one (a failed read must not replace a PLY).
 struct PlyWriter {
     explicit PlyWriter(const fs::path& path) : path(path) {}
     PlyWriter(const PlyWriter&) = delete;
     PlyWriter& operator=(const PlyWriter&) = delete;
     ~PlyWriter()
     {
-        out.close();  // before the spools are removed
-        edges_out.close();
+        edges_out.close();  // before the spool is removed
     }
 
     void begin_ascii_streaming() {
         // We must output vertices first, then edges (PLY element order).
         // To avoid storing all edges in memory OR iterating grids twice,
-        // vertices and edges are spooled to files and joined at the end.
-        vertices.emplace(path, "vertices");
-        out.open(vertices->path(), std::ios::out | std::ios::trunc);
+        // write edges to a temporary file and append it at the end.
+        out.open(path, std::ios::in | std::ios::out | std::ios::trunc);
         if (!out) {
-            throw std::runtime_error("Failed to open temp vertex file for writing: " + vertices->path().string());
+            throw std::runtime_error("Failed to open output file for writing: " + path.string());
         }
 
         edges.emplace(path, "edges");
@@ -393,6 +368,8 @@ struct PlyWriter {
         if (!edges_out) {
             throw std::runtime_error("Failed to open temp edge file for writing: " + edges->path().string());
         }
+
+        write_header_with_counts(0, 0);
     }
 
     void write_polyline_streaming(const std::vector<cv::Point3f>& pts, const cv::Vec3b& color_bgr) {
@@ -432,13 +409,19 @@ struct PlyWriter {
     }
 
     void end_streaming() {
-        out.close();
-        if (out.fail()) throw std::runtime_error("Failed to write temp vertex file: " + vertices->path().string());
         edges_out.close();
         if (edges_out.fail()) throw std::runtime_error("Failed to write temp edge file: " + edges->path().string());
-        publish_by_writing(path, header_with_counts(vertex_count, edge_count), {vertices->path(), edges->path()});
-        vertices.reset();  // removes the spools
-        edges.reset();
+
+        // Append edges after vertices.
+        append_file(out, edges->path());
+
+        // Patch header in-place with final counts (fixed width => same header length).
+        out.seekp(0, std::ios::beg);
+        write_header_with_counts(vertex_count, edge_count);
+        out.flush();
+        out.close();
+        if (out.fail()) throw std::runtime_error("Failed to write " + path.string() + "; it is incomplete");
+        edges.reset();  // removes the edge spool
     }
 
     // Helpers for manual streaming/merge (avoid making internals public).
@@ -470,36 +453,34 @@ struct PlyWriter {
     }
 
 private:
-    static std::string header_with_counts(size_t vtx, size_t edg) {
+    void write_header_with_counts(size_t vtx, size_t edg) {
         char vbuf[32];
         char ebuf[32];
         snprintf(vbuf, sizeof(vbuf), "%020zu", vtx);
         snprintf(ebuf, sizeof(ebuf), "%020zu", edg);
 
-        std::ostringstream h;
-        h << "ply\n";
-        h << "format ascii 1.0\n";
-        h << "comment vc_ngrids visualization\n";
-        h << "element vertex " << vbuf << "\n";
-        h << "property float x\n";
-        h << "property float y\n";
-        h << "property float z\n";
-        h << "property uchar red\n";
-        h << "property uchar green\n";
-        h << "property uchar blue\n";
-        h << "element edge " << ebuf << "\n";
-        h << "property int vertex1\n";
-        h << "property int vertex2\n";
-        h << "end_header\n";
-        return h.str();
+        out << "ply\n";
+        out << "format ascii 1.0\n";
+        out << "comment vc_ngrids visualization\n";
+        out << "element vertex " << vbuf << "\n";
+        out << "property float x\n";
+        out << "property float y\n";
+        out << "property float z\n";
+        out << "property uchar red\n";
+        out << "property uchar green\n";
+        out << "property uchar blue\n";
+        out << "element edge " << ebuf << "\n";
+        out << "property int vertex1\n";
+        out << "property int vertex2\n";
+        out << "end_header\n";
     }
 
     fs::path path;
-    std::optional<PrivateFile> vertices, edges;  // spooled, then joined as the PLY
+    std::optional<PrivateFile> edges;  // spooled, then appended
     size_t vertex_count = 0;
     size_t edge_count = 0;
 
-    std::ofstream out;  // the vertex spool
+    std::fstream out;
     std::ofstream edges_out;
     uint32_t next_vertex_idx = 0;
 };
@@ -542,11 +523,9 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
         }
     }
 
-    // Spooled to a private file, then written as out_ply (see publish_by_writing).
-    PrivateFile staged(out_ply, "ply");
-    std::ofstream out(staged.path(), std::ios::out | std::ios::trunc);
+    std::ofstream out(out_ply, std::ios::out | std::ios::trunc);
     if (!out) {
-        throw std::runtime_error("Failed to open temp PLY file for writing: " + staged.path().string());
+        throw std::runtime_error("Failed to open output PLY for writing: " + out_ply.string());
     }
 
     out << "ply\n";
@@ -575,8 +554,18 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
         }
     }
     out.close();
-    if (out.fail()) throw std::runtime_error("Failed to write " + staged.path().string());
-    publish_by_writing(out_ply, std::string(), {staged.path()});
+    if (out.fail()) throw std::runtime_error("Failed to write " + out_ply.string() + "; it is incomplete");
+}
+
+// The region of a slice of plane `plane_idx` that lies in `crop`, in the
+// slice's (u, v) coordinates.
+static cv::Rect crop_query_rect(int plane_idx, const CropBox3i& crop) {
+    const int u_axis = (plane_idx == 2) ? 1 : 0;
+    const int v_axis = (plane_idx == 0) ? 1 : 2;
+    return cv::Rect(crop.min[u_axis],
+                    crop.min[v_axis],
+                    crop.max[u_axis] - crop.min[u_axis],
+                    crop.max[v_axis] - crop.min[v_axis]);
 }
 
 static void add_gridstore_paths_as_ply_polylines(
@@ -595,10 +584,7 @@ static void add_gridstore_paths_as_ply_polylines(
     const int s_axis = (plane_idx == 0) ? 2 : (plane_idx == 1) ? 1 : 0;
 
     // Use GridStore ROI query to avoid decompressing/loading all paths in the slice.
-    const cv::Rect query(crop.min[u_axis],
-                         crop.min[v_axis],
-                         crop.max[u_axis] - crop.min[u_axis],
-                         crop.max[v_axis] - crop.min[v_axis]);
+    const cv::Rect query = crop_query_rect(plane_idx, crop);
 
     const auto paths = grid.get(query);
     for (const auto& path_ptr : paths) {
@@ -1034,9 +1020,6 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
                   std::numeric_limits<int>::max() / 4),
     });
 
-    PlyWriter ply(out_ply);
-    ply.begin_ascii_streaming();
-
     struct PlaneCfg {
         int plane_idx;
         const char* dir;
@@ -1048,23 +1031,42 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
         {1, "xz", 1, cv::Vec3b(0, 255, 0)},   // green
         {2, "yz", 0, cv::Vec3b(255, 0, 0)},   // blue
     };
+    const auto for_each_slice = [&](const auto& visit) {
+        for (const auto& pc : planes) {
+            const int crop_min = crop.min[pc.slice_axis];
+            const int crop_max = crop.max[pc.slice_axis];
+            int slice_start = align_down(crop_min, sparse_volume);
+            if (slice_start < crop_min) slice_start += sparse_volume;
 
-    for (const auto& pc : planes) {
-        const int crop_min = crop.min[pc.slice_axis];
-        const int crop_max = crop.max[pc.slice_axis];
-        int slice_start = align_down(crop_min, sparse_volume);
-        if (slice_start < crop_min) slice_start += sparse_volume;
-
-        for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
-            auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
-            if (!grid) continue;
-            add_gridstore_paths_as_ply_polylines(ply, *grid, pc.plane_idx, slice, crop, pc.color_bgr);
+            for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
+                auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
+                if (grid) visit(pc, slice, *grid);
+            }
         }
+    };
+
+    // With range reads, a slice whose read fails answers with no paths, as an
+    // empty one does. The paths are read first, so that a failed read leaves
+    // a PLY already at out_ply as it was; only then is it written (straight
+    // into out_ply, as without range reads, reading them again, now local).
+    if (ngv.readsRanges()) {
+        for_each_slice([&](const PlaneCfg& pc, int, const vc::core::util::GridStore& grid) {
+            (void)grid.get(crop_query_rect(pc.plane_idx, crop));
+        });
+        throw_if_normal_grid_reads_failed(ngv, out_ply);
     }
 
-    // A slice whose read failed answered with no paths: the PLY would lack them.
-    throw_if_normal_grid_reads_failed(ngv, out_ply);
+    PlyWriter ply(out_ply);
+    ply.begin_ascii_streaming();
+    for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
+        add_gridstore_paths_as_ply_polylines(ply, grid, pc.plane_idx, slice, crop, pc.color_bgr);
+    });
     ply.end_streaming();
+    // A read that failed only now (the first pass's data evicted, then not
+    // read again): out_ply lacks those paths, so this is an error too.
+    if (ngv.readFailures())
+        throw std::runtime_error("normal grid reads failed " + std::to_string(ngv.readFailures()) +
+                                 " time(s) while " + out_ply.string() + " was written; it is incomplete");
 }
 
 static bool looks_like_normals_zarr_root(const fs::path& input_dir) {
