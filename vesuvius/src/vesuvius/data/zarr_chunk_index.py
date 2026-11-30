@@ -164,17 +164,15 @@ def _load_cached(
     return None, None
 
 
-def _save_cached(array_url: str, sig: str, bitmap: np.ndarray, *, replace_override: bool = True) -> None:
+def _save_cached(array_url: str, sig: str, bitmap: np.ndarray, *, write_override: bool = True) -> None:
     """Write override URL first, then sidecar, then per-host local fallback.
 
-    With ``replace_override=False`` an existing override file is left untouched.
+    With ``write_override=False`` the override URL is skipped.
     """
     blob = serialize_bitmap(bitmap, sig)
 
     override = _override_cache_url()
-    if override and not replace_override and _read_cache_blob(override) is not None:
-        override = None
-    if override:
+    if override and write_override:
         if _write_cache_blob(override, blob):
             print(f"  Chunk occupancy cache SAVED to override: {override}")
             return
@@ -236,9 +234,9 @@ def build_chunk_occupancy(
         anon: Use unsigned S3 requests when reading the input array. The
             override cache URL (``VESUVIUS_CHUNK_OCCUPANCY_URL``) is always
             accessed with default credentials and never inherits this flag.
-        publish_override: Replace an existing override cache with a bitmap
-            listed from a local array. Routine local relists leave it alone,
-            since a partial local copy can share the source's .zarray.
+        publish_override: Write a bitmap listed from a local array to the
+            override cache. Routine local relists never write it, since a
+            partial local copy can share the source's .zarray.
 
     Returns:
         A boolean numpy array over the *spatial* chunk grid (leading channel
@@ -387,7 +385,7 @@ def build_chunk_occupancy(
             array_url,
             sig,
             occupancy,
-            replace_override=publish_override or array_url.startswith("s3://"),
+            write_override=publish_override or array_url.startswith("s3://"),
         )
 
     return occupancy
