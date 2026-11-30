@@ -383,6 +383,27 @@ def test_the_absorption_check_is_what_keeps_the_distinct_trace(tmp_path, monkeyp
     assert len(trimmed) == 1 and uncovered(main, trimmed)
 
 
+def test_a_trace_that_diverges_late_does_not_cover_its_neighbour_at_the_128_voxel_block_size(tmp_path, monkeypatch):
+    # The second review at VC3D's 128-voxel blocks: blocks 0 and 5 fit a straight trace at x = z = 128 over y 48..150;
+    # block 1 fits a longer one on the same course from y 20 that drifts away in x past y 116, within 3 voxels of the
+    # first all along it. Trimmed below 100 voxels, the first was dropped and the longer trace counted as its cover.
+    owned = [((x, y, z), (128, 128, 128)) for z in (0, 128) for y in (0, 128) for x in (0, 128)]
+    copy = straight(128, (48, 150), 128)
+    longer = straight(128, (20, 158), 128)
+    longer[:, 2] += .03 * np.clip(longer[:, 1] - 116, 0, None)
+    fitted = [[("V", copy)], [("V", longer)], [], [], [], [("V", copy)], [], []]
+    main = zone(tmp_path / "main", owned, fitted, (256, 256, 256), trim=False)
+    assert len(main) == 2
+    trimmed = zone(tmp_path / "trimmed", owned, fitted, (256, 256, 256))
+    assert len(trimmed) == 2 and not uncovered(main, trimmed)
+
+    from vesuvius.fiber_spline_generator.extend import stitch
+
+    real = stitch._uncovered
+    monkeypatch.setattr(stitch, "_uncovered", lambda fibers, written, radius: real(fibers, written, radius, apart=-np.inf))
+    assert len(zone(tmp_path / "absorbing", owned, fitted, (256, 256, 256))) == 1
+
+
 def _overlap_extension(traces, minimum=24., lateral=2.):
     """A stand-in for the CLI's --extend: joins two straight x-running traces of a family that overlap end to end by
     at least ``minimum`` voxels within ``lateral`` voxels of each other, as the continuation step requires 24."""
