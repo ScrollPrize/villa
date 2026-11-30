@@ -324,11 +324,13 @@ private:
     fs::path path_;
 };
 
-// Copies a whole file onto `out`; an empty one adds nothing (inserting an
-// empty stream buffer would set failbit). Throws when a read or write fails.
+// Copies a whole text file onto `out` (both in text mode, so line endings
+// come out as main wrote them, on Windows too); an empty one adds nothing
+// (inserting an empty stream buffer would set failbit). Throws when a read or
+// write fails.
 static void append_file(std::ostream& out, const fs::path& from)
 {
-    std::ifstream in(from, std::ios::in | std::ios::binary);
+    std::ifstream in(from, std::ios::in);
     if (!in) throw std::runtime_error("Failed to open " + from.string() + " for reading");
     std::vector<char> buffer(1 << 20);
     while (in) {
@@ -568,9 +570,12 @@ static cv::Rect crop_query_rect(int plane_idx, const CropBox3i& crop) {
                     crop.max[v_axis] - crop.min[v_axis]);
 }
 
-static void add_gridstore_paths_as_ply_polylines(
+// The paths of one slice, as GridStore::get answers them.
+using SlicePaths = std::vector<std::shared_ptr<std::vector<cv::Point>>>;
+
+static void add_paths_as_ply_polylines(
     PlyWriter& ply,
-    const vc::core::util::GridStore& grid,
+    const SlicePaths& paths,
     int plane_idx,
     int slice_idx,
     const CropBox3i& crop,
@@ -583,10 +588,6 @@ static void add_gridstore_paths_as_ply_polylines(
     const int v_axis = (plane_idx == 0) ? 1 : 2;
     const int s_axis = (plane_idx == 0) ? 2 : (plane_idx == 1) ? 1 : 0;
 
-    // Use GridStore ROI query to avoid decompressing/loading all paths in the slice.
-    const cv::Rect query = crop_query_rect(plane_idx, crop);
-
-    const auto paths = grid.get(query);
     for (const auto& path_ptr : paths) {
         if (!path_ptr || path_ptr->size() < 2) continue;
 
@@ -655,6 +656,18 @@ static void add_gridstore_paths_as_ply_polylines(
             }
         }
     }
+}
+
+
+static void add_gridstore_paths_as_ply_polylines(
+    PlyWriter& ply,
+    const vc::core::util::GridStore& grid,
+    int plane_idx,
+    int slice_idx,
+    const CropBox3i& crop,
+    const cv::Vec3b& color_bgr) {
+    // Use GridStore ROI query to avoid decompressing/loading all paths in the slice.
+    add_paths_as_ply_polylines(ply, grid.get(crop_query_rect(plane_idx, crop)), plane_idx, slice_idx, crop, color_bgr);
 }
 
 static bool clip_segment_to_crop(cv::Point3f& a, cv::Point3f& b, const CropBox3i& crop) {
@@ -1045,28 +1058,35 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
         }
     };
 
-    // With range reads, a slice whose read fails answers with no paths, as an
-    // empty one does. The paths are read first, so that a failed read leaves
-    // a PLY already at out_ply as it was; only then is it written (straight
-    // into out_ply, as without range reads, reading them again, now local).
+    PlyWriter ply(out_ply);
     if (ngv.readsRanges()) {
-        for_each_slice([&](const PlaneCfg& pc, int, const vc::core::util::GridStore& grid) {
-            (void)grid.get(crop_query_rect(pc.plane_idx, crop));
+        // With range reads, a slice whose read fails answers with no paths, as
+        // an empty one does. So every slice's paths are read, and kept, before
+        // out_ply is touched: a failed read leaves a PLY already there as it
+        // was, and the PLY is written from what was read, with no read after
+        // it is opened (a region evicted meanwhile is not read again). It is
+        // written as without range reads, straight into out_ply; the paths
+        // are held in memory until then.
+        struct Read {
+            const PlaneCfg* plane;
+            int slice;
+            SlicePaths paths;
+        };
+        std::vector<Read> reads;
+        for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
+            reads.push_back(Read{&pc, slice, grid.get(crop_query_rect(pc.plane_idx, crop))});
         });
         throw_if_normal_grid_reads_failed(ngv, out_ply);
+        ply.begin_ascii_streaming();
+        for (const auto& read : reads)
+            add_paths_as_ply_polylines(ply, read.paths, read.plane->plane_idx, read.slice, crop, read.plane->color_bgr);
+    } else {
+        ply.begin_ascii_streaming();
+        for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
+            add_gridstore_paths_as_ply_polylines(ply, grid, pc.plane_idx, slice, crop, pc.color_bgr);
+        });
     }
-
-    PlyWriter ply(out_ply);
-    ply.begin_ascii_streaming();
-    for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
-        add_gridstore_paths_as_ply_polylines(ply, grid, pc.plane_idx, slice, crop, pc.color_bgr);
-    });
     ply.end_streaming();
-    // A read that failed only now (the first pass's data evicted, then not
-    // read again): out_ply lacks those paths, so this is an error too.
-    if (ngv.readFailures())
-        throw std::runtime_error("normal grid reads failed " + std::to_string(ngv.readFailures()) +
-                                 " time(s) while " + out_ply.string() + " was written; it is incomplete");
 }
 
 static bool looks_like_normals_zarr_root(const fs::path& input_dir) {
