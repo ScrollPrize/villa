@@ -701,6 +701,33 @@ int main()
                             "pixels sampled eight at a time report the level they report one by one");
                 }
             }
+            // reportInside keeps the eight-at-a-time path: values and levels are the bits
+            // they are without it, and each pixel's inside flag is the one it gets one by one
+            // (in-volume pixels, fill beyond the edges and the two holes all occur).
+            {
+                vcr::grid::Request reported = request;
+                reported.reportInside = true;
+                const auto wideIn = vcr::grid::sample(vcr::grid::Points{at.data(), normals.data(), W, H}, reported);
+                require(wideIn.values.size() == wide.values.size() &&
+                            std::memcmp(wideIn.values.data(), wide.values.data(), wide.values.size() * sizeof(float)) == 0 &&
+                            wideIn.level == wide.level,
+                        "reportInside leaves values and levels unchanged");
+                std::size_t in = 0, out = 0;
+                for (const auto f : wideIn.inside)
+                    (f ? in : out) += 1;
+                require(in > 100 && out > 10, "the wide raster has pixels inside and outside");
+                for (int s = 0; s < W / strip; ++s) {
+                    std::vector<float> a(std::size_t(strip * H * 3)), n(a.size());
+                    for (int j = 0; j < H; ++j) {
+                        std::memcpy(&a[std::size_t(j * strip * 3)], &at[std::size_t((j * W + s * strip) * 3)], strip * 3 * sizeof(float));
+                        std::memcpy(&n[std::size_t(j * strip * 3)], &normals[std::size_t((j * W + s * strip) * 3)], strip * 3 * sizeof(float));
+                    }
+                    const auto narrow = vcr::grid::sample(vcr::grid::Points{a.data(), n.data(), strip, H}, reported);
+                    for (int j = 0; j < H; ++j)
+                        require(std::memcmp(&narrow.inside[std::size_t(j * strip)], &wideIn.inside[std::size_t(j * W + s * strip)], strip) == 0,
+                                "pixels sampled eight at a time report the inside flag they report one by one");
+                }
+            }
             // A pixel mask: the pixels it keeps are unchanged, the others are not sampled.
             std::vector<std::uint8_t> mask(std::size_t(W * H));
             for (std::size_t q = 0; q < mask.size(); ++q)
