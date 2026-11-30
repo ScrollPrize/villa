@@ -240,6 +240,42 @@ void resultsLoadOnlyIntoWhatWasOpen()
     CHECK(sourceChange(started, now).contains(QStringLiteral("working level")));
 }
 
+// An overlay image is laid out on the segment's grid as it was at the start:
+// a flip while the plugin ran keeps the segment ID but changes the grid.
+void overlaysLoadOnlyOntoTheGridTheyWereMadeFor()
+{
+    OpenSource started{QStringLiteral("/p/a.vcproj"), QStringLiteral("vol1"), QStringLiteral("uuid1"), 1.0};
+    started.segmentGrid = QStringLiteral("grid-before-flip");
+    CHECK(overlayChange(started, started).isEmpty());
+    OpenSource now = started;
+    now.segmentGrid = QStringLiteral("grid-after-flip");
+    CHECK(overlayChange(started, now).contains(QStringLiteral("grid")));
+    now = started;
+    now.volumeId = QStringLiteral("vol2");
+    CHECK(overlayChange(started, now).contains(QStringLiteral("volume")));
+}
+
+// Points go only into the collections, and so the store, they were made for.
+void pointsLoadOnlyIntoTheStoreTheyWereMadeFor()
+{
+    OpenSource started{QStringLiteral("/p/a.vcproj"), QStringLiteral("vol1"), QStringLiteral("uuid1"), 1.0};
+    started.pointStore = QStringLiteral("local-store/1");
+    CHECK(pointsChange(started, started).isEmpty());
+    OpenSource now = started;
+    now.pointStore = QStringLiteral("hosted-store/1");
+    CHECK(pointsChange(started, now).contains(QStringLiteral("store")));
+    now = started;
+    now.pointStore.clear();
+    CHECK(!pointsChange(started, now).isEmpty());
+    // The previous volume's collections are still in memory.
+    now = started;
+    now.pointsCurrent = false;
+    CHECK(pointsChange(started, now).contains(QStringLiteral("previous volume")));
+    now = started;
+    now.scale = 0.5;
+    CHECK(pointsChange(started, now).contains(QStringLiteral("working level")));
+}
+
 } // namespace
 
 int main()
@@ -255,6 +291,8 @@ int main()
     quotesDisplayedCommands();
     segmentsFromAStoreHaveAnId();
     resultsLoadOnlyIntoWhatWasOpen();
+    overlaysLoadOnlyOntoTheGridTheyWereMadeFor();
+    pointsLoadOnlyIntoTheStoreTheyWereMadeFor();
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

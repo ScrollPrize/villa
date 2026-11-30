@@ -26,7 +26,10 @@ template <typename T> class QFutureWatcher;
 // of the copy, since they are already saved with their segment, and so are
 // the seeding panel's temporary previews (temporaryCollections()). The copy is
 // serialized on a worker thread, and the record is written after it, so the
-// record never describes points that are not on disk yet. A clean exit
+// record never describes points that are not on disk yet. The copy also names
+// the volume and voxels its points are in, which win over the record's: a
+// session that ended between the two writes leaves the new copy beside the
+// old record. A clean exit
 // deletes the folder, so a folder whose lock no running VC3D holds is left
 // over from a session that ended unexpectedly; SessionRecoveryDialog offers
 // it at the next start. Nothing is written outside the recovery directory.

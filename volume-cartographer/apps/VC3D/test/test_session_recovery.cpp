@@ -594,6 +594,60 @@ private slots:
         }
     }
 
+    // VC3D stopping between the points copy and the record of a write must
+    // not pair the new points with the old record's volume and scale.
+    void interruptedWriteKeepsPointsWithTheirVoxels()
+    {
+        QTemporaryDir root;
+        VCCollection points;
+        auto session = std::make_unique<SessionRecovery>(root.path());
+        QVERIFY(session->begin(&points));
+        session->setProject(kProject);
+        session->setVolume("volume-a", "uuid-a", 1.0);
+        points.addPoint("corrections", {1.0f, 2.0f, 3.0f});
+        QVERIFY(session->writeNow());
+        const QString directory = session->sessionDirectory();
+        const QString recordPath = QDir(directory).filePath("session.json");
+        QByteArray firstRecord;
+        {
+            QFile record(recordPath);
+            QVERIFY(record.open(QIODevice::ReadOnly));
+            firstRecord = record.readAll();
+        }
+        QCOMPARE(QJsonDocument::fromJson(firstRecord).object()["volume"].toObject()["annotation_volume"].toString(),
+                 QStringLiteral("uuid-a"));
+
+        // A folder in the record's place stops the next write after its
+        // points copy, as a crash there would.
+        QVERIFY(QFile::remove(recordPath));
+        QVERIFY(QDir(directory).mkpath("session.json/blocker"));
+        points.addPoint("corrections", {40.0f, 50.0f, 60.0f});
+        session->setVolume("volume-b", "uuid-b", 0.5);
+        QVERIFY(!session->writeNow());
+        session.reset();
+        // What the crash leaves: the new points copy beside the old record.
+        QVERIFY(QDir(QDir(directory).filePath("session.json")).removeRecursively());
+        {
+            QSaveFile record(recordPath);
+            QVERIFY(record.open(QIODevice::WriteOnly));
+            record.write(firstRecord);
+            QVERIFY(record.commit());
+        }
+
+        SessionRecovery next(root.path());
+        QVERIFY(next.begin(nullptr));
+        const auto leftovers = next.leftoverSessions();
+        QCOMPARE(leftovers.size(), std::size_t{1});
+        const auto& leftover = leftovers.front();
+        QCOMPARE(leftover.volumeId, QStringLiteral("volume-b"));
+        QCOMPARE(leftover.annotationVolume, QStringLiteral("uuid-b"));
+        QCOMPARE(leftover.annotationScale, 0.5);
+        VCCollection restored;
+        QVERIFY(SessionRecovery::restorePoints(leftover, &restored));
+        QCOMPARE(restored.getPoints("corrections").size(), std::size_t{2});
+        next.markCleanExit();
+    }
+
     void prunesEmptyAndOldLeftovers()
     {
         QTemporaryDir root;

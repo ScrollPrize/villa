@@ -125,9 +125,23 @@ struct OpenSource {
     QString volumeId;
     QString annotationVolume;
     double scale = 1.0;
+    // The active segment's grid (a hash of its points and scale); an overlay
+    // image is laid out on it. Empty when not taken.
+    QString segmentGrid;
+    // The store the volume's point collections in memory are kept in, where
+    // added points are saved; empty for none.
+    QString pointStore;
+    // Whether those collections are the open volume's (CState::pointCollectionsCurrent).
+    bool pointsCurrent = true;
 };
 // Why a result made for `started` must not be loaded into `now`, or empty.
 QString sourceChange(const OpenSource& started, const OpenSource& now);
+// The same for an ink overlay image, which is also laid out on the active
+// segment's grid: a flipped or reshaped segment has another.
+QString overlayChange(const OpenSource& started, const OpenSource& now);
+// The same for points, which are also saved to the store the point
+// collections are kept in.
+QString pointsChange(const OpenSource& started, const OpenSource& now);
 
 // Arguments joined for display, each quoted when it contains spaces.
 QString displayCommand(const QString& program, const QStringList& args);

@@ -286,7 +286,10 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         journalTimer->start();
     }
     _pointCollection = new VCCollection(this);
-    if (!objectStoreOwner) _pointCollectionSync = new vc3d::PointCollectionSync(this);
+    if (!objectStoreOwner) {
+        _pointCollectionSync = new vc3d::PointCollectionSync(this);
+        connect(_pointCollectionSync, &vc3d::PointCollectionSync::loadedChanged, this, &CState::pointCollectionsLoaded);
+    }
     if (!objectStoreOwner) {
         _sessionDrafts = new SessionDrafts(_objectStoreSession, this);
         // A store attached again may answer saves left pending.
@@ -380,6 +383,14 @@ std::optional<vc::objects::AttachmentIdentity> CState::storeReference(const std:
 std::optional<vc::objects::AttachmentIdentity> CState::pointCollectionStore(uint64_t collectionId) const
 {
     return _pointCollectionSync ? _pointCollectionSync->storeOf(collectionId) : std::nullopt;
+}
+bool CState::pointCollectionsCurrent() const
+{
+    return !_pointCollectionSync || _pointCollectionSync->current();
+}
+std::optional<vc::objects::AttachmentIdentity> CState::loadedPointCollectionStore() const
+{
+    return _pointCollectionSync ? _pointCollectionSync->loadedStore() : std::nullopt;
 }
 std::optional<std::string> CState::storeReferenceId(const vc::objects::AttachmentIdentity& attachment) const
 {
