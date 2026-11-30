@@ -568,8 +568,7 @@ void removeWhileHeld(const fs::path& root)
 
 // Windows: a handle that only reads attributes (as a size or date query opens) does not block an
 // exclusive open. Removing the shard's last chunk while one is open must still free the key at
-// once, and the store's inventory must not list a removed shard. On every platform the listings
-// skip the temporary name a removal uses (see platform::removal_leftover).
+// once, and the store's inventory must not list a removed shard.
 void removeWhileAttributesHeld(const fs::path& root)
 {
     vcr::zarr::CreateOptions o;
@@ -590,19 +589,11 @@ void removeWhileAttributesHeld(const fs::path& root)
         return keys;
     };
     const auto key = shard.lexically_relative(dir).generic_string();
-    {  // a leftover of a removal that stopped part way is not listed
-        const auto leftover = shard.parent_path() / ("." + shard.filename().string() + ".removing-1-1");
-        std::ofstream(leftover) << "LEFT";
-        const auto slash = key.rfind('/');
-        const auto page = vcr::zarr::Store(dir).listPage(slash == std::string::npos ? "" : key.substr(0, slash + 1), {}, 100);
-        std::size_t pageChunks = 0;
-        for (const auto& object : page.objects) pageChunks += object.key != "zarr.json";
-        require(chunkKeys() == std::vector<std::string>{key} && pageChunks == 1, "listings skip a removal's temporary name");
-        fs::remove(leftover);
-        for (const char* other : {".zarray", "0.removing-1-1", "..removing-1-1", ".0.removing-1", ".0.removing-x-1",
-                                  ".0.removing-1-2.bak", ".0.removing--1"})
-            require(!vcr::platform::removal_leftover(other), std::string("not a removal's temporary name: ") + other);
-        require(vcr::platform::removal_leftover(".c.0.0.0.removing-8672-1"), "a removal's temporary name");
+    {
+        const auto lookalike = shard.parent_path() / ("." + shard.filename().string() + ".removing-1-1");
+        std::ofstream(lookalike) << "KEEP";
+        require(chunkKeys().size() == 2, "listings keep an object named like a removal's temporary file");
+        fs::remove(lookalike);
     }
 #ifdef _WIN32
     const HANDLE attributes = ::CreateFileW(shard.c_str(), FILE_READ_ATTRIBUTES,

@@ -278,7 +278,7 @@ std::vector<s3::Object> Store::list(const std::string& keyPrefix) const
     if (!impl_->remote) {
         std::error_code ec;
         for (fs::recursive_directory_iterator it(utf8Path(impl_->location), ec), end; !ec && it != end; it.increment(ec))
-            if (it->is_regular_file(ec) && !platform::removal_leftover(utf8String(it->path().filename()))) {
+            if (it->is_regular_file(ec) && !platform::removal_pending(it->path())) {
                 auto key = utf8GenericString(it->path().lexically_relative(utf8Path(impl_->location)));
                 if (key.starts_with(keyPrefix))
                     objects.push_back({std::move(key), it->file_size(ec), {}, {}});
@@ -303,9 +303,9 @@ Listing Store::listPage(const std::string& keyPrefix, const std::string& continu
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(utf8Path(impl_->location) / utf8Path(directory), ec)) {
         const auto name = utf8String(entry.path().filename());
-        if (!name.starts_with(namePrefix) || platform::removal_leftover(name)) continue;
+        if (!name.starts_with(namePrefix)) continue;
         if (entry.is_directory(ec)) items.push_back({directory + name, true, 0});
-        else if (entry.is_regular_file(ec)) items.push_back({directory + name, false, entry.file_size(ec)});
+        else if (entry.is_regular_file(ec) && !platform::removal_pending(entry.path())) items.push_back({directory + name, false, entry.file_size(ec)});
     }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.key < b.key; });
     std::size_t start = 0;

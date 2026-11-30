@@ -186,6 +186,8 @@ struct DispositionInfoEx {
 constexpr DWORD kDispositionDelete = 0x1, kDispositionPosixSemantics = 0x2;
 constexpr FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
 
+constexpr wchar_t kRemovalMark[] = L".removing-";
+
 [[noreturn]] void remove_failed(const std::filesystem::path& path, DWORD error)
 {
     throw std::filesystem::filesystem_error("cannot remove file", path,
@@ -210,37 +212,44 @@ void remove_file(const std::filesystem::path& path)
     // No POSIX delete here (FAT, exFAT, older Windows). An ordinary delete of a file another
     // handle holds leaves the name taken until that handle closes. An exclusive open is refused
     // while a handle with data or delete access is open. A handle that only reads attributes does
-    // not block that open, so the file is first renamed to a temporary dot-prefixed name beside it
-    // (see removal_leftover) and deleted there: the name is free at once, and the temporary file
-    // goes when the last handle closes.
+    // not block that open, so once the delete is accepted the file is renamed to a temporary
+    // dot-prefixed name beside it: the name is free at once, and the file goes when the last
+    // handle closes. Deleting before renaming means a refused delete never moves the file.
     handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) remove_failed(path, ::GetLastError());
+    FILE_DISPOSITION_INFO legacy{TRUE};
+    if (!::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy)) {
+        const DWORD error = ::GetLastError();
+        ::CloseHandle(handle);
+        remove_failed(path, error);
+    }
     static std::atomic<unsigned long> removals{0};
     std::error_code ignored;
     const auto full = std::filesystem::absolute(path, ignored);
-    const std::wstring original = verbatim_path(full.wstring());
     const auto temporary = full.parent_path() / (L"." + full.filename().wstring() + kRemovalMark +
                                                  std::to_wstring(::GetCurrentProcessId()) + L"-" +
                                                  std::to_wstring(++removals));
     const std::wstring hidden = verbatim_path(temporary.wstring());
-    if (original.empty() || hidden.empty() || !rename_handle(handle, hidden, 0, FileRenameInfo)) {
-        const DWORD error = original.empty() || hidden.empty() ? ERROR_INVALID_NAME : ::GetLastError();
+    if (hidden.empty() || !rename_handle(handle, hidden, 0, FileRenameInfo)) {
+        const DWORD error = hidden.empty() ? ERROR_INVALID_NAME : ::GetLastError();
+        legacy.DeleteFile = FALSE;
+        ::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy);
         ::CloseHandle(handle);
-        remove_failed(path, error);
-    }
-    FILE_DISPOSITION_INFO legacy{TRUE};
-    if (!::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy)) {
-        const DWORD error = ::GetLastError();
-        const bool restored = rename_handle(handle, original, 0, FileRenameInfo);  // put it back
-        ::CloseHandle(handle);
-        if (!restored)  // something took the name meanwhile; say where the old file is
-            throw std::filesystem::filesystem_error(
-                "cannot remove file; its old contents are left under the second name", path, temporary,
-                std::error_code(static_cast<int>(error), std::system_category()));
         remove_failed(path, error);
     }
     ::CloseHandle(handle);
+}
+
+bool removal_pending(const std::filesystem::path& path)
+{
+    const auto name = path.filename().wstring();
+    if (name.size() < 2 || name[0] != L'.' || name.find(kRemovalMark) == std::wstring::npos) return false;
+    const HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return ::GetLastError() == ERROR_ACCESS_DENIED;  // as for a deleted file
+    ::CloseHandle(handle);
+    return false;
 }
 
 int fstat(int fd, FileStat& out)
