@@ -109,7 +109,7 @@ Because the labels come from model predictions, the process is designed to avoid
 * **Validation regions** are held out, so you can measure whether the model generalizes.
 * Final readings are always reviewed by papyrologists. Machine output is never treated as a substitute for reading.
 
-Now let's train a model. The rest of this tutorial is hands-on: you will set up the training pipeline, download a labeled dataset, train an ink detection model, and run inference on a scroll segment. It is written for Linux (Windows users are advised to use WSL2) and assumes an NVIDIA GPU with a working CUDA installation.
+Now let's train a model. The rest of this tutorial is hands-on: you will set up the training pipeline, download a labeled dataset, train an ink detection model, and run inference on a scroll segment. It is written for Linux (Windows users are advised to use WSL2) and assumes an NVIDIA GPU with a working CUDA installation; Apple Silicon Macs need the extra steps in the macOS note under *Setting up the pipeline*.
 
 ### The dataset
 
@@ -167,23 +167,11 @@ The filename prefixes must exactly match the segment folder name: a segment fold
 
 The ink detection pipeline lives in the [villa repository](https://github.com/ScrollPrize/villa), as the `ink_detection` subpackage of the `vesuvius` package. It uses [uv](https://docs.astral.sh/uv/getting-started/installation/) to manage its Python environment.
 
-```bash
-git clone https://github.com/ScrollPrize/villa.git
-cd villa/vesuvius
-uv sync --extra models
-```
-
-`uv sync --extra models` creates a virtual environment and installs the exact locked dependencies (PyTorch, zarr, and friends). The `models` extra is the machine-learning stack; every command below passes it too. Verify that PyTorch sees your GPU:
-
-```bash
-uv run --extra models python -c "import torch; print(torch.__version__, '| cuda:', torch.cuda.is_available())"
-```
-
 :::note macOS (Apple Silicon)
-Apple Silicon Macs can also run the setup above and the flat inference commands later in this tutorial. PyTorch uses the Apple GPU through its MPS backend. There are three differences to account for:
+Apple Silicon Macs can also run the setup below and the flat inference commands later in this tutorial. PyTorch uses the Apple GPU through its MPS backend. There are three differences to account for:
 
-* `uv sync --extra models` builds two C++ packages from this repository (`vc_reader` and `volume-cartographer`). Before running it, install the native dependencies listed under `required_formulae` in [`volume-cartographer/scripts/build_macos.sh`](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/build_macos.sh).
-* Use Homebrew's LLVM compiler and archive tools in place of the Apple versions. Run the sync as follows:
+* `uv sync --extra models` builds three C++ packages from this repository (`vc_reader`, `vc-object-store` and `volume-cartographer`). Before running it, install the native dependencies listed under `required_formulae` in [`volume-cartographer/scripts/build_macos.sh`](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/build_macos.sh).
+* Use Homebrew's LLVM compiler and archive tools in place of the Apple versions. After cloning the repository as below, run the sync as follows instead:
 
   ```bash
   BREW="$(brew --prefix)"; LLVM="$BREW/opt/llvm/bin"
@@ -200,8 +188,20 @@ Apple Silicon Macs can also run the setup above and the flat inference commands 
   uv run --extra models python -c "import torch; print(torch.__version__, '| mps:', torch.backends.mps.is_available())"
   ```
 
-Inference picks the Apple GPU by default (`--device auto`). As a reference point, the pretrained 9 µm model (see the section on cross-scroll models below) on the published w035 surface volume (5820×5240, 28 slices) takes about 1.5 minutes on an M5 MacBook Pro, against about 7 minutes with `--device cpu`. Tested on macOS 27: this setup, flat inference with the pretrained 9 µm models, and a short training run of the 9 µm recipe with `"mixed_precision": "no"`. Not tested: the training config in this tutorial at full length, and the native 3D modes.
+Inference picks the Apple GPU by default (`--device auto`). As a reference point, the flat inference command in *Run the models* below, with the pretrained 9 µm model, `--batch-size 4` and the published w035 surface volume (5820×5240, 28 slices; downloaded as shown under *Render your segment at 9 µm*, which skips the render), takes about 1.5 minutes on an M5 MacBook Pro, against about 7 minutes with `--device cpu`. Tested on macOS 27: this setup, that inference run, and 600 iterations of a one-segment cut of the 9 µm recipe with `"mixed_precision": "no"`. Not tested: this tutorial's training config (which uses `fp16`) and the native 3D modes.
 :::
+
+```bash
+git clone https://github.com/ScrollPrize/villa.git
+cd villa/vesuvius
+uv sync --extra models
+```
+
+`uv sync --extra models` creates a virtual environment and installs the exact locked dependencies (PyTorch, zarr, and friends). The `models` extra is the machine-learning stack; every command below passes it too. Verify that PyTorch sees your GPU:
+
+```bash
+uv run --extra models python -c "import torch; print(torch.__version__, '| cuda:', torch.cuda.is_available())"
+```
 
 ### Training
 
@@ -568,7 +568,13 @@ For w035 this takes about five minutes and writes a ~900&nbsp;MB Zarr:
 If you are already in VC3D, you don't need the command line for this: right-clicking a segment and choosing **Render** runs the same `vc_render_tifxyz` under the hood, with the same parameters in a dialog.
 :::
 
-(For w035 the rendered surface volume is also already published, under the segment's `surface-volumes/` folder on the data server, so you can skip the render and try the model immediately.)
+For w035 the rendered surface volume is also already published on the data server, so you can skip the render and try the model immediately:
+
+```bash
+aws s3 sync --no-sign-request \
+  s3://vesuvius-challenge-open-data/PHerc0139/segments/20260317000000-w035_2026031718/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/ \
+  ink-dataset/pherc0139/w035/w035_9um.zarr
+```
 
 #### Run the models
 
