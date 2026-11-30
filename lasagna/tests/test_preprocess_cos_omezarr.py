@@ -14,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 import torch
-from vc_reader.reader import ZarrWriter, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 import tiled_predict3d as shared_predict3d
 
@@ -1093,8 +1093,6 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
 			input_path = _write_zarr_array(root / "input.zarr", (8, 8, 8))
-			native = root / "native.lasagna.json"
-			_write_predict3d_manifest(native, {})  # an output started before 2-D kernels existed
 
 			def kernels_used(output_path, *, keep_native=False):
 				seen = []
@@ -1112,29 +1110,40 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					self._run_predict3d_until_model_build(input_path=input_path, output_path=output_path, device=None)
 				return seen[0]
 
-			fresh = root / "fresh.lasagna.json"
+			def write_chunk(store):
+				array = ZarrWriter.open(next(Path(store).rglob(".zarray")).parent)
+				array[tuple(slice(0, c) for c in array.chunks)] = 1
+
+			fresh = root / "predict3d_scan.zarr"  # cleanup treats sibling ".predict3d_*" names as scratch
 			self.assertTrue(kernels_used(fresh))
-			self.assertTrue((root / ".fresh_conv3d_2d_kernels").is_file())
+			write_chunk(fresh)
+			_cleanup_predict3d_temp_files(root)
 			self.assertTrue(kernels_used(fresh), "a resume keeps the 2-D kernels its output started with")
-			extensionless = root / "fresh"
+			extensionless = root / "predict3d_scan"
 			self.assertFalse(kernels_used(extensionless, keep_native=True))
+			write_chunk(extensionless)
 			self.assertTrue(kernels_used(fresh), "a sibling store cannot clear the marker")
 			self.assertFalse(kernels_used(extensionless), "a sibling store cannot select kernels on resume")
-			self.assertFalse(kernels_used(native), "an output started with native kernels keeps them")
-			self.assertFalse((root / ".native_conv3d_2d_kernels").exists())
-			self.assertFalse(kernels_used(root / "opt_out.lasagna.json", keep_native=True))
-			self.assertFalse((root / ".opt_out_conv3d_2d_kernels").exists())
-			self.assertEqual(_cleanup_predict3d_temp_files(root), 0)
-			marker = root / ".fresh_conv3d_2d_kernels"
-			self.assertTrue(marker.is_file())
-			legacy = root / "fresh.lasagna.json"
+			copied = root / "copy" / fresh.name
+			shutil.copytree(fresh, copied)
+			self.assertTrue(kernels_used(copied), "a copied output keeps its kernel path")
+			shutil.rmtree(fresh)
+			self.assertTrue(kernels_used(fresh))  # interrupted before its first chunk
+			self.assertFalse(kernels_used(fresh, keep_native=True))
+			write_chunk(fresh)
+			self.assertFalse(kernels_used(fresh), "a recreated native output keeps PyTorch's kernels")
+
+			legacy = root / "legacy.lasagna.json"
 			_write_predict3d_manifest(legacy, {})
-			self.assertFalse(kernels_used(legacy), "a compact marker cannot select kernels for a legacy output")
-			legacy.unlink()
-			shutil.rmtree(root / "fresh.zarr")
-			self.assertFalse(kernels_used(fresh, keep_native=True), "a stale marker cannot override a fresh opt-out")
-			self.assertFalse(marker.exists())
-			self.assertFalse(kernels_used(fresh), "the fresh native output keeps its kernel path on resume")
+			self.assertTrue(kernels_used(legacy))
+			write_chunk(root / "legacy_cos.ome.zarr")
+			ny = root / "legacy_ny.ome.zarr"
+			del create_group(ny).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER]  # setup interrupted
+			self.assertTrue(kernels_used(legacy), "an empty store does not decide a resume")
+			del create_group(ny).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER]
+			write_chunk(ny)
+			with self.assertRaises(ValueError):
+				kernels_used(legacy)
 
 	def test_conv3d_2d_kernels_only_for_fresh_mps_outputs_or_marked_resumes(self):
 		decide = preprocess_wrapper._conv3d_2d_kernels_for_run

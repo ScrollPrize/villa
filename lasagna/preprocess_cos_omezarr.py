@@ -38,7 +38,7 @@ except ImportError:
 	_HAS_NUMBA = False
 import torch
 import vc_reader
-from vc_reader.reader import ZarrWriter, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 try:
 	from input_level import (
@@ -182,8 +182,8 @@ def _conv3d_2d_kernels_for_run(
 	"""Whether predict3d runs the UNet's 3-D convolutions through vesuvius' 2-D kernels for Apple GPUs.
 
 	The two kernel paths agree only to rounding, so a resumed output keeps the path it was started
-	with and its chunks never mix them. The marker file records a start with 2-D kernels; an output
-	that exists without it was started with PyTorch's own kernels. A fresh output on MPS uses the 2-D
+	with and its chunks never mix them. The marker attribute records a start with 2-D kernels; an output
+	holding chunks without it was started with PyTorch's own kernels. A fresh output on MPS uses the 2-D
 	kernels unless ``VESUVIUS_MPS_NATIVE_CONV3D=1``.
 	"""
 	if output_exists:
@@ -1621,30 +1621,25 @@ def run_preprocess_3d(
 			else None
 		),
 	)
-	# Decide before the outputs are created: their existence is what marks a resume.
-	# The stem drops .zarr for product names, but "scan" and "scan.zarr" can
-	# be separate compact stores. Retain the marker name for canonical .zarr paths.
-	marker_suffix = ""
-	if output_format == "legacy":
-		marker_suffix = ".legacy"
-	elif not Path(output_path).name.endswith(".zarr"):
-		marker_suffix = ".compact"
-	conv3d_marker = Path(out_dir) / f".{prefix}{CONV3D_2D_KERNELS_MARKER}{marker_suffix}"
-	output_exists = os.path.exists(output_path)
-	if output_format == "legacy":
-		output_exists = output_exists or any(os.path.exists(path) for path in (
-			cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path))
+	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
+	# The marker is a store attribute so it stays with the chunks it describes.
+	kernel_stores = [Path(output_path)] if output_format == "compact" else [
+		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+	stored_kernels = set()
+	for store in kernel_stores:
+		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+			attrs_path = store / ".zattrs"
+			stored_kernels.add(attrs_path.is_file()
+				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+	if len(stored_kernels) > 1:
+		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
+			"delete them and rerun")
 	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
 		device=torch_device,
-		output_exists=output_exists,
-		marker_exists=conv3d_marker.exists(),
+		output_exists=bool(stored_kernels),
+		marker_exists=True in stored_kernels,
 		keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
 	)
-	if not output_exists:
-		if predict_adapter.conv3d_2d_kernels:
-			conv3d_marker.write_text("3-D convolutions run through 2-D kernels on MPS; a resume keeps them.\n")
-		else:
-			conv3d_marker.unlink(missing_ok=True)
 	if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
 		print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
 	elif torch_device.type == "mps":
@@ -1679,6 +1674,11 @@ def run_preprocess_3d(
 			grad_mag_factor=_grad_mag_factor_from_input_sd(input_sd),
 			provenance_json="inference.json",
 		)
+	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
+		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
+	for group in kernel_groups:
+		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
+			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 	cos_product = predict_adapter.cos_product
 	normal_product = predict_adapter.normal_product
 
