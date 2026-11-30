@@ -179,6 +179,30 @@ uv sync --extra models
 uv run --extra models python -c "import torch; print(torch.__version__, '| cuda:', torch.cuda.is_available())"
 ```
 
+:::note macOS (Apple Silicon)
+Apple Silicon Macs can also run the setup above and the flat inference commands later in this tutorial. PyTorch uses the Apple GPU through its MPS backend. There are three differences to account for:
+
+* `uv sync --extra models` builds two C++ packages from this repository (`vc_reader` and `volume-cartographer`). Before running it, install the native dependencies listed under `required_formulae` in [`volume-cartographer/scripts/build_macos.sh`](https://github.com/ScrollPrize/villa/blob/main/volume-cartographer/scripts/build_macos.sh).
+* Use Homebrew's LLVM compiler and archive tools in place of the Apple versions. Run the sync as follows:
+
+  ```bash
+  BREW="$(brew --prefix)"; LLVM="$BREW/opt/llvm/bin"
+  export PATH="$LLVM:$PATH" CC="$LLVM/clang" CXX="$LLVM/clang++" SDKROOT="$(xcrun --show-sdk-path)"
+  export CMAKE_PREFIX_PATH="$BREW/opt/sqlite:$BREW/opt/openssl@3"
+  export PKG_CONFIG_PATH="$BREW/opt/sqlite/lib/pkgconfig:$BREW/opt/openssl@3/lib/pkgconfig"
+  export CMAKE_ARGS="-DCMAKE_AR=$LLVM/llvm-ar -DCMAKE_RANLIB=$LLVM/llvm-ranlib -DCMAKE_C_COMPILER_AR=$LLVM/llvm-ar -DCMAKE_C_COMPILER_RANLIB=$LLVM/llvm-ranlib -DCMAKE_CXX_COMPILER_AR=$LLVM/llvm-ar -DCMAKE_CXX_COMPILER_RANLIB=$LLVM/llvm-ranlib -DCMAKE_NM=$LLVM/llvm-nm"
+  uv sync --extra models
+  ```
+
+* CUDA is not available on Apple Silicon. Check whether PyTorch can access the Apple GPU instead:
+
+  ```bash
+  uv run --extra models python -c "import torch; print(torch.__version__, '| mps:', torch.backends.mps.is_available())"
+  ```
+
+Inference picks the Apple GPU by default (`--device auto`). As a reference point, the pretrained 9 µm model (see the section on cross-scroll models below) on the published w035 surface volume (5820×5240, 28 slices) takes about 1.5 minutes on an M5 MacBook Pro, against about 7 minutes with `--device cpu`. Tested on macOS 27: this setup, flat inference with the pretrained 9 µm models, and a short training run of the 9 µm recipe with `"mixed_precision": "no"`. Not tested: the training config in this tutorial at full length, and the native 3D modes.
+:::
+
 ### Training
 
 Training runs are configured with a single JSON file. Create `configs/ink_tutorial.json` (the `configs` folder doesn't exist yet; create it too), pointing `segments_path` at the folder containing your downloaded segments:
