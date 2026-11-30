@@ -211,8 +211,8 @@ labels on the clipboard as JSON:
 }
 ```
 
-`label_version` appears only when the store has more than one version, so
-the trainer reads the version you saved instead of the newest. Add
+`label_version` names the version you saved, so the trainer reads it instead
+of the newest one or the config's top-level `label_version`. Add
 `volume_scale` as in your config. Setting `surface_volume_paths` means
 `x.tif` is not needed in non-native modes; native 3D modes need `x.tif` in
 the segment folder, which the label folder does not have.

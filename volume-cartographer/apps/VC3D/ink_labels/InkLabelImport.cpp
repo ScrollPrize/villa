@@ -525,7 +525,7 @@ std::vector<int> listVersions(const fs::path& dir, std::string_view prefix, Vers
     return {versions.begin(), versions.end()};
 }
 
-QJsonObject datasetEntry(const StorePaths& paths, const fs::path& projectDir, const std::vector<int>& versions)
+QJsonObject datasetEntry(const StorePaths& paths, const fs::path& projectDir, const std::vector<int>& /*versions*/)
 {
     const QString seg = QString::fromStdString(paths.prefix);
     QJsonObject entry;
@@ -534,10 +534,10 @@ QJsonObject datasetEntry(const StorePaths& paths, const fs::path& projectDir, co
     QJsonObject volumes;
     volumes[seg] = qpath(paths.dir / (paths.prefix + ".zarr"));
     entry["surface_volume_paths"] = volumes;
-    // The trainer picks the newest version per kind unless told otherwise;
-    // unversioned files are its "v1".
-    if (versions.size() > 1 || paths.version > 1)
-        entry["label_version"] = QStringLiteral("v%1").arg(paths.version);
+    // Always name the saved version: without it the row inherits the config's
+    // top-level label_version, or the trainer picks the newest version per
+    // kind. Unversioned files are its "v1".
+    entry["label_version"] = QStringLiteral("v%1").arg(paths.version);
     return entry;
 }
 

@@ -94,9 +94,9 @@ enum class VersionFiles : uint8_t {
 
 // The ink detection trainer's dataset entry for this store's segment:
 // segments_path, segment_names, surface_volume_paths (the surface volume
-// rendered next to the labels) and, when the store has more than one label
-// version, label_version, so the trainer reads the version that was saved
-// instead of the newest one. volume_scale is left for the caller's config.
+// rendered next to the labels) and label_version, so the trainer reads the
+// version that was saved instead of the newest one or the config's top-level
+// version. volume_scale is left for the caller's config.
 // The commands that make the label zarrs and the surface volume are in
 // docs/ink_labels.md.
 [[nodiscard]] QJsonObject datasetEntry(const StorePaths& paths, const std::filesystem::path& projectDir,

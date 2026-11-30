@@ -514,3 +514,80 @@ def test_conversion_refuses_masks_from_an_interrupted_vc3d_save(tmp_path):
     with pytest.raises(ValueError, match="interrupted VC3D save"):
         convert_image(ink)
     assert not (tmp_path / "seg_inklabels.zarr").exists()
+
+
+def _vc3d_store(directory: Path, ink_value: int, supervised_at: tuple[int, int]) -> None:
+    """Write one VC3D save: ink everywhere ink_value, one supervised pixel."""
+    tifffile.imwrite(
+        directory / "seg_inklabels.tif", np.full((16, 16), ink_value, dtype=np.uint8)
+    )
+    supervision = np.zeros((16, 16), dtype=np.uint8)
+    supervision[supervised_at] = 255
+    tifffile.imwrite(directory / "seg_supervision_mask.tif", supervision)
+    (directory / "seg_inklabels.json").write_text(f'{{"save": {ink_value}}}')
+
+
+def test_vc3d_save_during_conversion_publishes_no_mixed_set(tmp_path, monkeypatch):
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    inputs = find_target_images(tmp_path)
+    assert [path.name for path in inputs] == [
+        "seg_inklabels.tif",
+        "seg_supervision_mask.tif",
+    ]
+    real_convert = create_label_zarrs_module.convert_image
+    calls = []
+
+    def convert_then_save(path, **kwargs):
+        result = real_convert(path, **kwargs)
+        calls.append(path)
+        if len(calls) == 1:
+            # VC3D completes a save after the first file is converted.
+            _vc3d_store(tmp_path, 2, (12, 12))
+        return result
+
+    monkeypatch.setattr(create_label_zarrs_module, "convert_image", convert_then_save)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=True)
+    errors = list(outcome["errors"])
+    assert {Path(error["input"]).name for error in errors} == {
+        "seg_inklabels.tif",
+        "seg_supervision_mask.tif",
+    }
+    assert not any(result["status"] == "written" for result in outcome["results"])
+    assert sorted(path.name for path in tmp_path.iterdir() if "zarr" in path.name) == []
+
+    # Converting again reads the one settled save.
+    monkeypatch.setattr(create_label_zarrs_module, "convert_image", real_convert)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=True)
+    assert list(outcome["errors"]) == []
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    supervision = open_group(tmp_path / "seg_supervision_mask.zarr")["0"][
+        DEFAULT_LABEL_SLICE
+    ]
+    assert int(ink[3, 3]) == 2 and supervision[12, 12] == 255
+    assert int(supervision.sum()) == 255
+
+
+def test_vc3d_label_zarrs_record_their_generation(tmp_path):
+    from vesuvius.ink_detection.data.segment import (
+        recorded_vc3d_generation,
+        vc3d_label_generation,
+    )
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    generation = vc3d_label_generation(tmp_path / "seg_inklabels.tif")
+    assert generation is not None
+    for name in ("seg_inklabels.tif", "seg_supervision_mask.tif"):
+        assert convert_image(tmp_path / name, levels=2)["status"] == "written"
+        output = (tmp_path / name).with_suffix(".zarr")
+        assert recorded_vc3d_generation(output) == generation
+        assert open_group(output).attrs["multiscales"][0]["name"] == output.stem
+    assert not [path for path in tmp_path.iterdir() if "converting" in path.name]
+
+    # TIFFs without a VC3D sidecar convert as before, with no generation.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    tifffile.imwrite(plain / "plain_inklabels.tif", np.ones((4, 4), dtype=np.uint8))
+    assert convert_image(plain / "plain_inklabels.tif", levels=2)["status"] == "written"
+    assert recorded_vc3d_generation(plain / "plain_inklabels.zarr") is None

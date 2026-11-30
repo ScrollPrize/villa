@@ -3384,9 +3384,10 @@ void TestInkLabels::datasetEntryTargetsTheSegment()
     QCOMPARE(entry.value("segment_names").toArray(), QJsonArray{QStringLiteral("seg_a")});
     QCOMPARE(entry.value("surface_volume_paths").toObject().value("seg_a").toString(),
              QStringLiteral("/data/proj/ink_labels/seg_a/seg_a.zarr"));
-    QVERIFY(!entry.contains("label_version"));  // one version: the trainer's default
-    // With several versions, the saved one is named, also v1 (unnumbered),
-    // since the trainer otherwise takes the newest.
+    // The saved version is always named, also v1 (unnumbered) and a store's
+    // only version, since the row otherwise inherits a top-level
+    // label_version or the trainer takes the newest.
+    QCOMPARE(entry.value("label_version").toString(), QStringLiteral("v1"));
     QCOMPARE(datasetEntry(paths, "/data/proj", {1, 2}).value("label_version").toString(), QStringLiteral("v1"));
     StorePaths v3 = paths;
     v3.version = 3;

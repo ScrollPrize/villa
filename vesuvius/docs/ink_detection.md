@@ -64,6 +64,13 @@ Required label basenames are `<segment>_inklabels.zarr` and
 assets use `_v<N>` before the extension. Without `label_version`, each label
 kind independently selects its greatest numeric version. With an explicit
 `label_version`, ink and supervision assets must both exist at that version.
+A `label_version` in a `datasets` entry applies to that dataset and overrides
+the top-level one; entries without it use the top-level setting.
+
+Label Zarrs converted from a VC3D label store record which save they came
+from. `create_label_zarrs` publishes a store's Zarrs only when every TIFF of
+that save converted and none changed meanwhile, and discovery refuses ink and
+supervision Zarrs of one version converted from different saves.
 
 ## Volume paths and disk cache
 
@@ -329,7 +336,7 @@ Data, patch, and augmentation controls:
 | `patch_finding_type` | `default` or `subtiling`. Subtiling requires `patch_finding_filter_empty_tile: true`. |
 | `patch_finding_scale`, `patch_finding_tile_size`, `patch_finding_stride` | Optional subtiling/scan controls. |
 | `unlabeled_patch_min_data_coverage` | Rejected: unlabeled discovery uses a fixed `0.25` nonempty-coverage threshold. |
-| `label_version` | Optional explicit `v<N>` label version. |
+| `label_version` | Optional explicit `v<N>` label version; a `datasets` entry may set its own. |
 | `patch_cache_filename` | Optional patch-index JSON path; otherwise the cache is under `out_dir`. |
 | `volume_auth_json` | Optional HTTPS Basic-Auth JSON with `username` and `password`. Public Vesuvius S3 is opened anonymously. |
 | `volume_cache_dir`, `volume_cache_max_gb` | Optional Zarr-3 compressed-chunk cache root and per-volume decimal-GB budget. |

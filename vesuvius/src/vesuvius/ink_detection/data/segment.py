@@ -106,6 +106,77 @@ def interrupted_vc3d_save(label_path: str | Path) -> str | None:
     return None if all_written or all_replaced else problem
 
 
+VC3D_GENERATION_ATTR = "vc3d_label_generation"
+
+
+def vc3d_label_generation(label_path: str | Path) -> str | None:
+    """Content hash of a VC3D store's label TIFF set, or None outside one.
+
+    A label TIFF belongs to a VC3D store when its version's
+    ``<segment>_inklabels[_vN].json`` sidecar or ``.json.saving`` record
+    exists. The hash covers every label kind of that version, so a save
+    that replaces any of them changes it. Other TIFFs have no generation.
+    """
+    label_path = Path(label_path)
+    parsed = parse_label_asset_path(label_path)
+    if parsed is None or str(parsed["extension"]) not in {".tif", ".tiff"}:
+        return None
+    version_num = int(parsed["version_num"])
+    version_suffix = f"_v{version_num}" if version_num > 1 else ""
+    prefix = str(parsed["prefix"])
+    directory = label_path.parent
+    sidecar = directory / f"{prefix}_inklabels{version_suffix}.json"
+    if not sidecar.exists() and not sidecar.with_name(sidecar.name + ".saving").exists():
+        return None
+    digest = hashlib.sha256()
+    for suffix, kind in _LABEL_SUFFIXES:
+        path = directory / f"{prefix}{suffix}{version_suffix}.tif"
+        sha = _file_sha256(path) if path.is_file() else "-"
+        digest.update(f"{kind}:{sha}\n".encode())
+    return digest.hexdigest()
+
+
+def recorded_vc3d_generation(zarr_path: str | Path) -> str | None:
+    """The VC3D generation a label Zarr was converted from, if recorded."""
+    zarr_path = Path(zarr_path)
+    for name, key in ((".zattrs", None), ("zarr.json", "attributes")):
+        metadata = zarr_path / name
+        if not metadata.is_file():
+            continue
+        try:
+            attrs = json.loads(metadata.read_text())
+        except (OSError, ValueError):
+            return None
+        if key is not None:
+            attrs = attrs.get(key) or {}
+        value = attrs.get(VC3D_GENERATION_ATTR) if isinstance(attrs, dict) else None
+        return None if value in (None, "") else str(value)
+    return None
+
+
+def _refuse_mixed_vc3d_generations(paths: list[Path | None]) -> None:
+    """Refuse label Zarrs of one version converted from different VC3D saves."""
+    by_version: dict[int, dict[Path, str | None]] = {}
+    for path in paths:
+        if path is None or path.suffix.lower() != ".zarr":
+            continue
+        parsed = parse_label_asset_path(path)
+        if parsed is None:
+            continue
+        by_version.setdefault(int(parsed["version_num"]), {})[path] = (
+            recorded_vc3d_generation(path)
+        )
+    for recorded in by_version.values():
+        generations = set(recorded.values())
+        if len(generations) > 1 and generations != {None}:
+            names = ", ".join(sorted(path.name for path in recorded))
+            raise ValueError(
+                f"{next(iter(recorded)).parent}: {names} were converted from "
+                f"different VC3D saves; convert the label TIFFs again with "
+                f"--overwrite"
+            )
+
+
 def _refuse_interrupted_vc3d_saves(paths: list[Path | None]) -> None:
     for path in paths:
         if path is None or path.suffix.lower() not in {".tif", ".tiff"}:
@@ -142,7 +213,7 @@ def discover_segment_labels(
 ) -> Segment:
     """Resolve independently greatest versions, or one matching explicit version."""
     normalized_extension = str(extension).lower()
-    requested = segment.data_config.label_version
+    requested = segment.source.label_version or segment.data_config.label_version
     candidates_by_version: dict[int, dict[str, Path]] = {}
     candidates_by_kind: dict[str, dict[int, Path]] = {
         "inklabels": {},
@@ -185,13 +256,13 @@ def discover_segment_labels(
         _warn_if_validation_unused(
             segment, selected.get("validation_mask"), normalized_extension
         )
-        _refuse_interrupted_vc3d_saves(
-            [
-                selected["inklabels"],
-                selected["supervision_mask"],
-                selected.get("validation_mask"),
-            ]
-        )
+        chosen = [
+            selected["inklabels"],
+            selected["supervision_mask"],
+            selected.get("validation_mask"),
+        ]
+        _refuse_interrupted_vc3d_saves(chosen)
+        _refuse_mixed_vc3d_generations(chosen)
         return replace(
             segment,
             inklabels=selected["inklabels"],
@@ -218,6 +289,7 @@ def discover_segment_labels(
             segment, selected_paths["validation_mask"], normalized_extension
         )
     _refuse_interrupted_vc3d_saves(list(selected_paths.values()))
+    _refuse_mixed_vc3d_generations(list(selected_paths.values()))
     return replace(
         segment,
         inklabels=selected_paths["inklabels"],
