@@ -7,7 +7,7 @@ exist on disk/S3. This lets callers pre-filter patches that fall entirely in
 empty regions of a sparse input volume without ever reading the underlying data.
 
 Also provides a disk cache keyed by the array's `.zarray` ETag, so repeat runs
-on S3 pay no listing cost after the first. Local arrays are always listed.
+on remote arrays pay no listing cost after the first. Local arrays are always listed.
 
 Cache lookup order (read): explicit override URL (env var
 ``VESUVIUS_CHUNK_OCCUPANCY_URL``) → sidecar next to the input array →
@@ -269,7 +269,8 @@ def build_chunk_occupancy(
     # The signature only covers .zarray, so it cannot see chunks written after the
     # cache was saved (e.g. a local copy still being filled in). Listing a local
     # array is cheap, so only remote arrays read the cache.
-    if sig is not None and array_url.startswith("s3://"):
+    is_local = "://" not in array_url
+    if sig is not None and not is_local:
         cached, source = _load_cached(array_url, sig, grid_dims)
         if cached is not None:
             occ = int(cached.sum())
@@ -385,7 +386,7 @@ def build_chunk_occupancy(
             array_url,
             sig,
             occupancy,
-            write_override=publish_override or array_url.startswith("s3://"),
+            write_override=publish_override or not is_local,
         )
 
     return occupancy
