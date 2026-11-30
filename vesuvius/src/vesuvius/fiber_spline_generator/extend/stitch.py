@@ -140,40 +140,54 @@ def _dense(points, step=.5):
     return np.concatenate([*pieces, points[-1:]])
 
 
-def _uncovered(fibers, written, radius):
-    """The ``fibers`` no single fiber of ``written`` lies within ``radius`` voxels of along their whole length."""
+def _uncovered(fibers, written, radius, apart=CUT_END):
+    """The ``fibers`` that ``written`` does not keep: a fiber no single written fiber lies within ``radius`` voxels
+    of along its whole length, and two fibers covered by one written fiber where neither reaches ``apart`` voxels
+    past the other along it. A trim may join two fibers end to end; it may not absorb one into another."""
     if not written:
         return list(fibers)
     points = [_dense(f["points"]) for f in written]
+    arcs = [np.concatenate([[0.], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))]) for p in points]
     owner = np.repeat(np.arange(len(written)), [len(p) for p in points])
     everything = cKDTree(np.concatenate(points))
     trees: dict[int, cKDTree] = {}
-    failed = []
-    for fiber in fibers:
+    failed: set[int] = set()
+    spans: dict[int, list[tuple[int, float, float]]] = {}
+    for n, fiber in enumerate(fibers):
         line = _dense(fiber["points"])
-        candidates = {int(owner[k]) for k in everything.query_ball_point(line[0], radius)}
-        for c in candidates:
+        best = None  # the closest cover: the written fiber with the smallest largest distance
+        for c in sorted({int(owner[k]) for k in everything.query_ball_point(line[0], radius)}):
             if written[c]["family"] != fiber["family"]:
                 continue
-            tree = trees.setdefault(c, cKDTree(points[c]))
-            if np.isfinite(tree.query(line, distance_upper_bound=radius)[0]).all():
-                break
+            distance, index = trees.setdefault(c, cKDTree(points[c])).query(line, distance_upper_bound=radius)
+            if np.isfinite(distance).all() and (best is None or distance.max() < best[0]):
+                along = arcs[c][index]
+                best = (float(distance.max()), c, float(along.min()), float(along.max()))
+        if best is None:
+            failed.add(n)
         else:
-            failed.append(fiber)
-    return failed
+            spans.setdefault(best[1], []).append((n, best[2], best[3]))
+    for rows in spans.values():
+        for k, (a, a0, a1) in enumerate(rows):
+            for b, b0, b1 in rows[k + 1:]:
+                if (a0 <= b0 + apart and a1 >= b1 - apart) or (b0 <= a0 + apart and b1 >= a1 - apart):
+                    failed.update((a, b))
+    return [fiber for n, fiber in enumerate(fibers) if n in failed]
 
 
 def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds=4):
-    """A Stitcher of the zone's ``blocks`` with the cut ends trimmed, or None where no trim is kept.
+    """The fibers the CLI writes from the zone's ``blocks`` with the cut ends trimmed, or None where no trim is kept.
 
     ``blocks`` are Stitcher.add_block's arguments with every block's splines as fitted, and ``reach_xyz`` the
     (low, high) corners of the box the zone's blocks read together. Each block's cut ends are trimmed against
     its neighbours' splines (trim_cut_ends), and the zone is stitched with all the trims at once, since the two
     copies of a fiber bent at a border join only when both are trimmed. ``writes`` gives the fibers the CLI
-    writes from a Stitcher, ``main`` those it writes from the untrimmed splines. The trims stand only if each
-    fiber of ``main`` lies within ``radius`` voxels of a single written fiber, so that none is lost, shortened
-    or split, whatever the catalogue then joins. Otherwise the trimmed splines near a fiber that fails are
-    restored and the zone is stitched again; after ``rounds`` attempts every trim is dropped.
+    finally writes from a Stitcher (after any extension and the cleanup), ``main`` those it writes from the
+    untrimmed splines. The trims stand only if every fiber of ``main`` is kept (_uncovered): each lies within
+    ``radius`` voxels of a single written fiber, and no written fiber holds two of them one inside the other, so
+    that none is lost, shortened, split or absorbed, whatever the catalogue or the extension then joins.
+    Otherwise the trimmed splines near a fiber that fails are restored and the zone is stitched again; after
+    ``rounds`` attempts every trim is dropped.
     """
     boxes = [(np.asarray(low, dtype=int), np.asarray(low, dtype=int) + np.asarray(size, dtype=int))
              for _, low, size, _, _ in blocks]
@@ -195,13 +209,12 @@ def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds
         try:
             for (name, low, size, _, core), held in zip(blocks, traces):
                 stitcher.add_block(name, low, size, held, core)
-            failed = _uncovered(main, writes(stitcher), radius)
-        except BaseException:
+            written = writes(stitcher)
+        finally:
             stitcher.close()
-            raise
+        failed = _uncovered(main, written, radius)
         if not failed:
-            return stitcher
-        stitcher.close()
+            return written
         near = cKDTree(np.concatenate([_dense(f["points"]) for f in failed]))
         blamed = [(i, k) for i, k in changed if np.isfinite(near.query(
             np.asarray(fitted[i][k][1], dtype=np.float64)[:, ::-1] + boxes[i][0], distance_upper_bound=radius)[0]).any()]
