@@ -117,7 +117,7 @@ bool VolumeAttachmentController::start(
 
     const auto targetPackage = _window->_state->vpkg();
     const VolumeAttachmentRequest loadRequest = request;
-    // A package that has a catalog names the volume with it.
+    // Used only when the catalog lookup below fails.
     auto packageCatalog = targetPackage->catalog();
     auto* watcher = new QFutureWatcher<TaskResult>(this);
     connect(
@@ -193,9 +193,11 @@ bool VolumeAttachmentController::start(
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
                     // Named as the project names it on every open (VolumePkg::loadCatalogFor).
-                    // The only catalog lookup of the attachment, off the GUI thread.
-                    result.catalog = packageCatalog ? packageCatalog
-                                                    : vc::project::openDataCatalogFor(location);
+                    // The only catalog lookup of the attachment, off the GUI thread. The cached
+                    // catalog is the latest one (an Open Data refresh rewrites it), so a newly
+                    // listed scan is named as a reopen will name it.
+                    result.catalog = vc::project::openDataCatalogFor(location);
+                    if (!result.catalog) result.catalog = packageCatalog;
                     result.volume = Volume::NewFromUrl(
                         location,
                         vc::project::catalogVolumeMetadata(result.catalog.get(), location),

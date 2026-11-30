@@ -14,6 +14,7 @@
 #include <vc_object_store/objects/ObjectStore.hpp>
 #include <vc_reader/catalog.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <atomic>
 #include <exception>
@@ -155,6 +156,14 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
     CHECK(project->volume(derivedId)->baseScaleLevel() == 2);
     CHECK(project->volume(derivedId)->id() == derivedId);
 
+    // Attaching the same scan again names it by the catalog, without moving the copy already open.
+    const auto renamed = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
+    REQUIRE_NOTHROW(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog));
+    CHECK_FALSE(project->catalogView(derivedId));
+    CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
+    REQUIRE(project->setVolumeLevel(derivedId, 1));
+    CHECK(project->volume(derivedId)->id() == derivedId);
+
     // A package that has the catalog refuses a scan named without it, before changing anything.
     const auto catalogStore = vc::test::createTestProject();
     auto withCatalog = catalogStore.open({.catalog = catalog});
@@ -162,6 +171,55 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
                     std::runtime_error);
     CHECK(withCatalog->volumeIDs().empty());
     CHECK(catalogStore.open()->volumeIDs().empty());
+}
+
+TEST_CASE("A scan listed by an Open Data refresh is attached under its catalog ID")
+{
+    // A project opened with a catalog from before PHerc 0139 was listed; the user refreshes
+    // Open Data (the cached catalog now lists it) and attaches the scan. It must get the ID a
+    // reopen will give it, and the volume already open must keep its frame.
+    const std::string url =
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/"
+        "20260102150214-2.399um-0.2m-78keV-masked.zarr";
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> refreshed;
+    std::shared_ptr<Volume> open;
+    std::shared_ptr<Volume> listed;
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> snapshot;
+    try {
+        refreshed = vc::project::openDataCatalogFor(url);
+        REQUIRE(refreshed);
+        const auto view = vc::project::catalogVolumeView(refreshed.get(), url);
+        REQUIRE(view);
+        auto raw = refreshed->raw;
+        REQUIRE(raw["samples"].erase(view->sampleId) == 1);
+        snapshot = std::make_shared<const vcr::catalog::OpenDataManifest>(
+            vcr::catalog::parseOpenDataManifest(raw.dump(), refreshed->manifestUrl));
+        open = Volume::NewFromUrl(kVolumeUrl, vc::project::catalogVolumeMetadata(snapshot.get(), kVolumeUrl), false);
+        listed = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(refreshed.get(), url), false);
+    } catch (const std::exception& e) {
+        if (requireNetwork()) FAIL("remote open failed: " << e.what());
+        MESSAGE("Skipping (network unavailable?): " << e.what());
+        return;
+    }
+    REQUIRE_FALSE(vc::project::catalogVolumeView(snapshot.get(), url));
+    REQUIRE(listed->id() == "20260102150214");
+
+    const auto store = vc::test::createTestProject();
+    auto project = store.open({.catalog = snapshot});
+    REQUIRE(project->attachPreparedVolume(kVolumeUrl, {"vc-remote-auth:anonymous"}, open, snapshot) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    const auto openFrame = vc::project::annotationVolume(project.get(), *open).volume;
+
+    REQUIRE(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, listed, refreshed) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    CHECK(project->catalog() == refreshed);
+    CHECK(vc::project::annotationVolume(project.get(), *listed).volume == "20260102150214");
+    CHECK(vc::project::annotationVolume(project.get(), *open).volume == openFrame);
+    REQUIRE(project->setVolumeLevel("20260102150214", 2));
+    CHECK(project->volume("20260102150214")->id() == "20260102150214");
+
+    const auto reopened = store.open({.failOnRemoteError = true, .catalog = refreshed})->volumeIDs();
+    CHECK(std::find(reopened.begin(), reopened.end(), "20260102150214") != reopened.end());
 }
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")

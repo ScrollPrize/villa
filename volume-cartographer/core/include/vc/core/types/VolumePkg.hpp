@@ -135,8 +135,9 @@ public:
     bool addVolumeEntry(const std::string& location, std::vector<std::string> tags = {});
     // Record an already-loaded volume and its tags as one project change.
     // `volume` must have been loaded from `location`, named with `namingCatalog` (nullptr when
-    // the caller had no catalog). A package without a catalog keeps that one, so its later
-    // working-level changes name the volume the same way; nothing is fetched here.
+    // the caller had no catalog). The package keeps that catalog when it has none, or when it
+    // is newer (an Open Data refresh) and names every volume already open the same way, so the
+    // volume's working-level changes name it the same way; nothing is fetched here.
     AttachVolumeResult attachPreparedVolume(
         const std::string& location,
         std::vector<std::string> tags,
@@ -231,9 +232,10 @@ private:
     std::string currentVolumeId_;
 
     std::map<std::string, std::shared_ptr<Volume>> loadedVolumes_;
-    // Remote URLs of loaded volumes that were named with the package's catalog. One opened
-    // before the package had a catalog keeps its URL-derived ID, so the catalog gives it no view.
-    std::set<std::string> catalogNamedUrls_;
+    // Source IDs of loaded remote volumes that were named with the package's catalog. One opened
+    // before the package had a catalog keeps its URL-derived ID, so the catalog gives it no view,
+    // even when the same scan is attached again under its catalog ID.
+    std::set<std::string> catalogNamedVolumes_;
     std::map<std::string, std::vector<std::string>> volumeTagsByID_;
     std::vector<std::filesystem::path> resolvedNormalGridPaths_;
 
