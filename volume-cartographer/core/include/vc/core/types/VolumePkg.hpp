@@ -232,9 +232,9 @@ private:
     std::string currentVolumeId_;
 
     std::map<std::string, std::shared_ptr<Volume>> loadedVolumes_;
-    // Source IDs of loaded remote volumes that were named with the package's catalog. One opened
-    // before the package had a catalog keeps its URL-derived ID, so the catalog gives it no view,
-    // even when the same scan is attached again under its catalog ID.
+    // Source IDs of loaded remote volumes the package's catalog listed when they were opened. One
+    // opened before the package had a catalog that listed it keeps its URL-derived ID, so the
+    // catalog gives it no view.
     std::set<std::string> catalogNamedVolumes_;
     std::map<std::string, std::vector<std::string>> volumeTagsByID_;
     std::vector<std::filesystem::path> resolvedNormalGridPaths_;
@@ -264,4 +264,9 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
+// The ID a catalog scan had when VC3D opened it without the catalog (vcr::zarr::vc3dVolumeId of
+// its URL), offered for recovering work saved under it. Only for a scan's own zarr named by the
+// catalog, so both IDs name the same full-resolution grid; nullopt otherwise, including
+// predictions and other datasets derived from a scan, whose grid can be coarser.
+std::optional<std::string> urlDerivedScanId(const VolumePkg* pkg, const Volume& volume);
 }

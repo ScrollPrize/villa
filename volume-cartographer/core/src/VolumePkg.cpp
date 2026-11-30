@@ -742,6 +742,13 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
         });
     const bool backingEntryExists = entry != volumes_.end();
     const std::string volumeId = volume->id();
+    // The scan is already open from this entry, under the ID it was opened with: keep that copy,
+    // so the entry and the working levels of its views stay one.
+    if (backingEntryExists && !loadedVolumes_.contains(volumeId) &&
+        std::any_of(loadedVolumes_.begin(), loadedVolumes_.end(), [&](const auto& candidate) {
+            return loadedVolumeMatchesLocation(candidate.second, entry->location, directory());
+        }))
+        return AttachVolumeResult::AlreadyAttached;
     auto loaded = loadedVolumes_.find(volumeId);
     if (loaded != loadedVolumes_.end() &&
         !loadedVolumeMatchesLocation(
@@ -762,7 +769,8 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
     }
     if (insertVolume) {
         loadedVolumes_.emplace(volumeId, volume);
-        if (volume->isRemote() && opts_.catalog) catalogNamedVolumes_.insert(volume->sourceVolumeId());
+        if (volume->isRemote() && vc::project::catalogVolumeView(opts_.catalog.get(), volume->remoteLocator()))
+            catalogNamedVolumes_.insert(volume->sourceVolumeId());
     }
 
     if (backingEntryExists && !entry->tags.empty())
@@ -1265,7 +1273,8 @@ void VolumePkg::resolveAll()
         }
         try {
             registerVolumeViews(resolved.volume, entry);
-            if (opts_.catalog) catalogNamedVolumes_.insert(resolved.volume->id());
+            if (vc::project::catalogVolumeView(opts_.catalog.get(), resolved.volume->remoteLocator()))
+                catalogNamedVolumes_.insert(resolved.volume->id());
         }
         catch (const std::exception& ex) {
             if (opts_.failOnRemoteError) throw;
@@ -1327,7 +1336,8 @@ void VolumePkg::resolveVolumeEntry(const vc::project::Entry& e)
             loadCatalogFor(e.location);
             auto v = openRemoteVolumeEntry(e, opts_.catalog.get());
             registerVolumeViews(v, e);
-            if (opts_.catalog) catalogNamedVolumes_.insert(v->id());
+            if (vc::project::catalogVolumeView(opts_.catalog.get(), v->remoteLocator()))
+                catalogNamedVolumes_.insert(v->id());
             return;
         } catch (const std::exception& ex) {
             if (opts_.failOnRemoteError) {
@@ -1415,4 +1425,13 @@ vc::project::AnnotationVolume vc::project::annotationVolume(const VolumePkg* pkg
     }
     const double scale = std::ldexp(1.0, -volume.baseScaleLevel());
     return {{volume.sourceVolumeId(), scale}, positive(volume.voxelSize() * scale)};
+}
+
+std::optional<std::string> vc::project::urlDerivedScanId(const VolumePkg* pkg, const Volume& volume)
+{
+    const auto view = pkg ? pkg->catalogView(volume.id()) : std::nullopt;
+    if (!view || !view->source || !volume.isRemote()) return std::nullopt;
+    auto id = vcr::zarr::vc3dVolumeId(volume.remoteUrl());
+    if (id == view->volumeId) return std::nullopt;
+    return id;
 }

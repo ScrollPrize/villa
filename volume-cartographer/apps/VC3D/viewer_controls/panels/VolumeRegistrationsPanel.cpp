@@ -21,8 +21,6 @@
 
 #include <set>
 
-#include <vc_reader/zarr.hpp>
-
 namespace {
 using vcr::catalog::TransformStatus;
 
@@ -150,10 +148,11 @@ void VolumeRegistrationsPanel::registerTransform()
         volumes.insert(registration.source);
         volumes.insert(registration.target);
     }
-    // A public scan opened before VC3D had the Open Data catalog was named by an ID derived from
-    // its URL, and work saved then is bound to that ID. It is this scan's own grid, so the
-    // identity registered from it, in the store that holds that work, shows the work here.
-    std::string historical = volume->isRemote() ? vcr::zarr::vc3dVolumeId(volume->remoteUrl()) : std::string{};
+    // A catalog scan opened before VC3D had the Open Data catalog was named by an ID derived from
+    // its URL, and work saved then is bound to that ID. Offered only when that ID names this scan's
+    // own full-resolution grid, where the identity registered from it, in the store that holds
+    // that work, shows the work here.
+    std::string historical = vc::project::urlDerivedScanId(_state->vpkg().get(), *volume).value_or(std::string{});
     if (historical == target) historical.clear();
     volumes.erase(target);
     if (!historical.empty()) {
@@ -178,9 +177,13 @@ void VolumeRegistrationsPanel::registerTransform()
     const QString identity = QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 1 0");
     matrix->setPlaceholderText(identity);
     if (!historical.empty()) matrix->setPlainText(identity);
+    // Identity belongs to the URL-derived ID only: another source needs its own matrix.
     connect(source, &QComboBox::currentTextChanged, matrix, [=](const QString& text) {
-        if (!historical.empty() && text == QString::fromStdString(historical) && matrix->toPlainText().trimmed().isEmpty())
+        const bool fromHistorical = !historical.empty() && text == QString::fromStdString(historical);
+        if (fromHistorical && matrix->toPlainText().trimmed().isEmpty())
             matrix->setPlainText(identity);
+        else if (!fromHistorical && matrix->toPlainText() == identity)
+            matrix->clear();
     });
     form->addRow(tr("Matrix"), matrix);
     form->addRow(new QLabel(tr("Three or four rows of four numbers mapping full-resolution source-volume voxels "

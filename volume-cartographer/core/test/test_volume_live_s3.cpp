@@ -152,14 +152,17 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
     REQUIRE(project->catalog() == catalog);
     CHECK_FALSE(project->catalogView(derivedId));
     CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
+    CHECK_FALSE(vc::project::urlDerivedScanId(project.get(), *project->volume(derivedId)));
+
+    // Attaching the same scan again, at the same level, keeps the copy already open and its entry.
+    const auto renamed = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
+    CHECK(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog) ==
+          VolumePkg::AttachVolumeResult::AlreadyAttached);
+    const auto ids = project->volumeIDs();
+    CHECK(std::find(ids.begin(), ids.end(), "20260102150214") == ids.end());
     REQUIRE(project->setVolumeLevel(derivedId, 2));
     CHECK(project->volume(derivedId)->baseScaleLevel() == 2);
     CHECK(project->volume(derivedId)->id() == derivedId);
-
-    // Attaching the same scan again names it by the catalog, without moving the copy already open.
-    const auto renamed = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
-    REQUIRE_NOTHROW(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog));
-    CHECK_FALSE(project->catalogView(derivedId));
     CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
     REQUIRE(project->setVolumeLevel(derivedId, 1));
     CHECK(project->volume(derivedId)->id() == derivedId);
@@ -220,6 +223,58 @@ TEST_CASE("A scan listed by an Open Data refresh is attached under its catalog I
 
     const auto reopened = store.open({.failOnRemoteError = true, .catalog = refreshed})->volumeIDs();
     CHECK(std::find(reopened.begin(), reopened.end(), "20260102150214") != reopened.end());
+
+    // Recovery: the catalog scan offers its URL-derived ID, which names its own grid.
+    const auto offered = vc::project::urlDerivedScanId(project.get(), *project->volume("20260102150214"));
+    REQUIRE(offered);
+    CHECK(*offered == vcr::zarr::vc3dVolumeId(listed->remoteUrl()));
+
+    // A scan the snapshot did not list, already open under its URL-derived ID, keeps its frame
+    // and working levels when an unrelated attachment brings the refreshed catalog.
+    const auto unlistedStore = vc::test::createTestProject();
+    auto unlistedProject = unlistedStore.open({.catalog = snapshot});
+    const auto unlisted = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(snapshot.get(), url), false);
+    const std::string derivedId = unlisted->id();
+    REQUIRE(derivedId != "20260102150214");
+    REQUIRE(unlistedProject->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, unlisted, snapshot) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    const auto other = Volume::NewFromUrl(kVolumeUrl, vc::project::catalogVolumeMetadata(refreshed.get(), kVolumeUrl), false);
+    REQUIRE(unlistedProject->attachPreparedVolume(kVolumeUrl, {"vc-remote-auth:anonymous"}, other, refreshed) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    CHECK(unlistedProject->catalog() == refreshed);
+    CHECK_FALSE(unlistedProject->catalogView(derivedId));
+    CHECK(vc::project::annotationVolume(unlistedProject.get(), *unlisted).volume == derivedId);
+    REQUIRE(unlistedProject->setVolumeLevel(derivedId, 2));
+    CHECK(unlistedProject->volume(derivedId)->id() == derivedId);
+}
+
+TEST_CASE("Register Transform offers no identity default for a prediction on a coarser grid")
+{
+    // The PHerc 0332 surface prediction published at level 2: its own full-resolution grid is the
+    // parent scan's level 2, so identity from its URL-derived ID would misplace its objects.
+    const std::string prediction =
+        "s3://vesuvius-challenge-open-data/PHerc0332/representations/predictions/surfaces/"
+        "20251211183505-surface-20260413222639-surface-m7-L2-th0.2.zarr/";
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
+    std::shared_ptr<Volume> volume;
+    try {
+        catalog = vc::project::openDataCatalogFor(prediction);
+        REQUIRE(catalog);
+        volume = Volume::NewFromUrl(prediction, vc::project::catalogVolumeMetadata(catalog.get(), prediction), false);
+    } catch (const std::exception& e) {
+        if (requireNetwork()) FAIL("PHerc0332 prediction open failed: " << e.what());
+        MESSAGE("Skipping (network unavailable?): " << e.what());
+        return;
+    }
+    const auto store = vc::test::createTestProject();
+    auto project = store.open({.catalog = catalog});
+    REQUIRE(project->attachPreparedVolume(prediction, {"vc-remote-auth:anonymous"}, volume, catalog) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    const auto view = project->catalogView(volume->id());
+    REQUIRE(view);
+    CHECK_FALSE(view->source);
+    CHECK(view->level == 2);
+    CHECK_FALSE(vc::project::urlDerivedScanId(project.get(), *volume));
 }
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")
