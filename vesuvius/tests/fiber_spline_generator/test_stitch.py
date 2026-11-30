@@ -469,3 +469,46 @@ def test_the_zone_still_joins_copies_bent_at_the_seam(tmp_path):
     (fiber,) = zone(tmp_path / "trimmed", TWO_BLOCKS, fitted, (1024, 160, 160))
     assert np.isclose(fiber["points"][:, 0].min(), 300) and np.isclose(fiber["points"][:, 0].max(), 760)
     assert not uncovered(main, [fiber])
+
+
+def spans(fibers):
+    return sorted((round(f["points"][:, 0].min()), round(f["points"][:, 0].max())) for f in fibers)
+
+
+def staggered(apart, bent):
+    """The third review: block 0 fits a trace over x 300..541 and block 1 one over x 482..760, ``apart`` voxels to
+    the side through the x range both blocks read; ``bent`` where each block's border cuts it."""
+    if bent:
+        return [[("V", hooked(straight((300, 543), 48, 12), 543))], [("V", hooked(straight((480, 760), 48, 12 + apart), 480))]]
+    return [[("V", straight((300, 541), 48, 12))], [("V", straight((482, 760), 48, 12 + apart))]]
+
+
+def test_main_joins_two_blocks_traces_within_the_catalogues_median_distance(tmp_path):
+    # The catalogue joins overlapping traces whose median distance is within MAX_MEDIAN: with straight ends, main
+    # writes the two traces 1.4 voxels apart as one fiber, and keeps them apart at 1.6.
+    from vesuvius.fiber_spline_generator.extend.overlap import MAX_MEDIAN
+
+    assert MAX_MEDIAN == 1.5
+    assert spans(zone(tmp_path / "1.4", TWO_BLOCKS, staggered(1.4, bent=False), (1024, 160, 160), trim=False)) == [(300, 760)]
+    assert spans(zone(tmp_path / "1.6", TWO_BLOCKS, staggered(1.6, bent=False), (1024, 160, 160), trim=False)) == [(300, 541), (482, 760)]
+
+
+def test_the_trim_joins_bent_traces_where_main_joins_straight_ones(tmp_path):
+    # Bent at the borders, the traces fail the overlap test and main writes both. Trimmed, they join as main joins
+    # them straight: at 1.4 voxels, and not at 1.6.
+    for apart, joined in ((1.4, [(300, 760)]), (1.6, [(300, 543), (480, 760)])):
+        fitted = staggered(apart, bent=True)
+        main = zone(tmp_path / f"main-{apart}", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
+        assert spans(main) == [(300, 543), (480, 760)]
+        trimmed = zone(tmp_path / f"trimmed-{apart}", TWO_BLOCKS, fitted, (1024, 160, 160))
+        assert spans(trimmed) == joined and not uncovered(main, trimmed)
+
+
+def test_the_trim_keeps_both_traces_where_one_block_fits_both(tmp_path):
+    # Each block fits both traces through the x range both read. Each tip then has two contenders and the catalogue
+    # joins neither; trimmed, both fibers would be shortened, so the trims are dropped and main's two are written.
+    fitted = [[("V", hooked(straight((300, 543), 48, 12), 543)), ("V", hooked(straight((482, 543), 48, 13.4), 543))],
+              [("V", hooked(straight((480, 541), 48, 12), 480)), ("V", hooked(straight((480, 760), 48, 13.4), 480))]]
+    main = zone(tmp_path / "main", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
+    trimmed = zone(tmp_path / "trimmed", TWO_BLOCKS, fitted, (1024, 160, 160))
+    assert spans(main) == spans(trimmed) == [(300, 543), (480, 760)]
