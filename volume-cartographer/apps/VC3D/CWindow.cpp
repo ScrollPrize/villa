@@ -2378,7 +2378,8 @@ CWindow::VolumeAttachResult CWindow::attachVolumeToCurrentPackage(
     const std::shared_ptr<Volume>& volume,
     const QString& location,
     std::vector<std::string> tags,
-    const QString& preferredVolumeId)
+    const QString& preferredVolumeId,
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog)
 {
     if (!_state || !_state->vpkg() || !volume) {
         throw std::logic_error("cannot attach a volume without an open project");
@@ -2387,7 +2388,8 @@ CWindow::VolumeAttachResult CWindow::attachVolumeToCurrentPackage(
     const auto result = _state->vpkg()->attachPreparedVolume(
         location.toStdString(),
         std::move(tags),
-        volume);
+        volume,
+        std::move(namingCatalog));
     if (result == VolumePkg::AttachVolumeResult::VolumeIdConflict)
         return VolumeAttachResult::VolumeIdConflict;
 

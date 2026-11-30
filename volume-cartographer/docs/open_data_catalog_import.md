@@ -98,7 +98,11 @@ refreshed automatically.
 Project entries carry no catalog tags. What a remote volume shows is asked of the
 catalog the project was loaded with: `VolumePkg::catalogView(volumeId)` (sample,
 catalog volume, level, and whether it is the volume's own zarr or a dataset
-derived from it). Normal-grid and Lasagna entries are local caches whose remote
+derived from it). A volume opened while the project had no catalog (the lookup
+failed) keeps the ID it was opened with for the rest of the session, even if a
+later attachment brings the catalog: `catalogView` gives it no view, and its
+working levels reopen it under the same ID. Overlay checks still compare its
+catalog grid. Normal-grid and Lasagna entries are local caches whose remote
 marker records the published URL; `normalGridsCatalogView` and
 `lasagnaCatalogView` resolve it through the catalog. Normal grids and Lasagna pair
 with the open volume by catalog volume and level. Artifacts without

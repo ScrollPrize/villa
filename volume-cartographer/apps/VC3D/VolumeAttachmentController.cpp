@@ -20,6 +20,8 @@
 
 struct VolumeAttachmentController::TaskResult {
     std::shared_ptr<Volume> volume;
+    // The catalog the volume was named with; the package records the volume with it.
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
     QString error;
 };
 
@@ -115,6 +117,8 @@ bool VolumeAttachmentController::start(
 
     const auto targetPackage = _window->_state->vpkg();
     const VolumeAttachmentRequest loadRequest = request;
+    // A package that has a catalog names the volume with it.
+    auto packageCatalog = targetPackage->catalog();
     auto* watcher = new QFutureWatcher<TaskResult>(this);
     connect(
         watcher,
@@ -154,7 +158,8 @@ bool VolumeAttachmentController::start(
                         task.volume,
                         request.location,
                         std::move(request.tags),
-                        preferredVolumeId);
+                        preferredVolumeId,
+                        std::move(task.catalog));
                     if (result == CWindow::VolumeAttachResult::VolumeIdConflict) {
                         outcome.error = QObject::tr(
                             "A different volume with id '%1' is already attached.")
@@ -178,7 +183,7 @@ bool VolumeAttachmentController::start(
 
     _inFlight = true;
     watcher->setFuture(QtConcurrent::run(
-        [request = loadRequest]() {
+        [request = loadRequest, packageCatalog = std::move(packageCatalog)]() {
             TaskResult result;
             try {
                 const std::string location = request.location.toStdString();
@@ -188,10 +193,12 @@ bool VolumeAttachmentController::start(
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
                     // Named as the project names it on every open (VolumePkg::loadCatalogFor).
-                    const auto catalog = vc::project::openDataCatalogFor(location);
+                    // The only catalog lookup of the attachment, off the GUI thread.
+                    result.catalog = packageCatalog ? packageCatalog
+                                                    : vc::project::openDataCatalogFor(location);
                     result.volume = Volume::NewFromUrl(
                         location,
-                        vc::project::catalogVolumeMetadata(catalog.get(), location),
+                        vc::project::catalogVolumeMetadata(result.catalog.get(), location),
                         !anonymous);
                 } else {
                     result.volume = Volume::New(std::filesystem::path(location), nlohmann::json::object());

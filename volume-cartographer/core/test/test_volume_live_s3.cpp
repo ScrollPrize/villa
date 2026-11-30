@@ -105,12 +105,63 @@ TEST_CASE("A catalog scan is named by the catalog on a project's first open too"
     const auto catalog = vc::project::openDataCatalogFor(url);
     REQUIRE(catalog);
     const auto prepared = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
-    REQUIRE(attaching->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, prepared) ==
+    REQUIRE(attaching->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, prepared, catalog) ==
             VolumePkg::AttachVolumeResult::Attached);
     CHECK(attaching->volumeIDs() == std::vector<std::string>{"20260102150214"});
     REQUIRE(attaching->setVolumeLevel("20260102150214", 2));
     CHECK(attaching->volumeIDs() == std::vector<std::string>{"20260102150214"});
     CHECK(attachStore.open({.failOnRemoteError = true})->volumeIDs() == std::vector<std::string>{"20260102150214"});
+}
+
+TEST_CASE("An attached catalog scan keeps the ID it was named with for the session")
+{
+    // Attach Remote Zarr names the scan off the GUI thread; when that catalog lookup fails the
+    // scan gets its URL-derived ID. Its annotation frame and working levels must keep that ID,
+    // and a later attachment that brings the catalog must not rename scans already loaded.
+    const std::string url =
+        "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/"
+        "20260102150214-2.399um-0.2m-78keV-masked.zarr";
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
+    std::shared_ptr<Volume> fallback;
+    try {
+        catalog = vc::project::openDataCatalogFor(url);
+        fallback = Volume::NewFromUrl(url, nlohmann::json::object(), false);  // a failed lookup
+    } catch (const std::exception& e) {
+        if (requireNetwork()) FAIL("PHerc0139 remote open failed: " << e.what());
+        MESSAGE("Skipping (network unavailable?): " << e.what());
+        return;
+    }
+    REQUIRE(catalog);
+    const std::string derivedId = fallback->id();
+    REQUIRE(derivedId != "20260102150214");
+
+    // A package without a catalog records the scan under the ID it was named with.
+    const auto store = vc::test::createTestProject();
+    auto project = store.open();
+    REQUIRE(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, fallback, nullptr) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    CHECK(project->volumeIDs() == std::vector<std::string>{derivedId});
+    CHECK(vc::project::annotationVolume(project.get(), *fallback).volume == derivedId);
+
+    // Another public scan attached with the catalog gives the package that catalog; the first
+    // scan keeps its ID, annotation frame and working levels.
+    const auto named = Volume::NewFromUrl(kVolumeUrl, vc::project::catalogVolumeMetadata(catalog.get(), kVolumeUrl), false);
+    REQUIRE(project->attachPreparedVolume(kVolumeUrl, {"vc-remote-auth:anonymous"}, named, catalog) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    REQUIRE(project->catalog() == catalog);
+    CHECK_FALSE(project->catalogView(derivedId));
+    CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
+    REQUIRE(project->setVolumeLevel(derivedId, 2));
+    CHECK(project->volume(derivedId)->baseScaleLevel() == 2);
+    CHECK(project->volume(derivedId)->id() == derivedId);
+
+    // A package that has the catalog refuses a scan named without it, before changing anything.
+    const auto catalogStore = vc::test::createTestProject();
+    auto withCatalog = catalogStore.open({.catalog = catalog});
+    CHECK_THROWS_AS(withCatalog->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, fallback, nullptr),
+                    std::runtime_error);
+    CHECK(withCatalog->volumeIDs().empty());
+    CHECK(catalogStore.open()->volumeIDs().empty());
 }
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")
