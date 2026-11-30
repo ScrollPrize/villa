@@ -127,19 +127,23 @@ struct Store {
     }
 };
 
-// Runs a built tool; its exit status (-1 when it did not exit). With
-// `maxFileBytes`, no file it writes can grow past that (its writes fail, as
-// on a full disk; the log is written before the limit applies).
+// Runs a built tool, its output kept in `log`; its exit status (-1 when it
+// did not exit). With `maxFileBytes`, no file it writes can grow past that
+// (its writes fail, as on a full disk); its output comes through a pipe, so
+// the log is whole all the same.
 int run(const char* variable, std::vector<std::string> args, const fs::path& log, rlim_t maxFileBytes = 0)
 {
     const char* binary = std::getenv(variable);
     REQUIRE_MESSAGE(binary != nullptr, variable << " is not set");
     args.insert(args.begin(), binary);
+    int pipefd[2];
+    REQUIRE(::pipe(pipefd) == 0);
     const pid_t child = ::fork();
     if (child == 0) {
-        std::FILE* f = std::freopen(log.c_str(), "w", stdout);
-        (void)f;
-        ::dup2(::fileno(stdout), 2);
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], 1);
+        ::dup2(pipefd[1], 2);
+        ::close(pipefd[1]);
         if (maxFileBytes) {
             std::signal(SIGXFSZ, SIG_IGN);  // a failed write, not a killed process
             const rlimit limit{maxFileBytes, maxFileBytes};
@@ -151,8 +155,14 @@ int run(const char* variable, std::vector<std::string> args, const fs::path& log
         ::execv(binary, argv.data());
         ::_exit(127);
     }
+    ::close(pipefd[1]);
+    std::string output;
+    char buffer[4096];
+    for (ssize_t n; (n = ::read(pipefd[0], buffer, sizeof buffer)) > 0;) output.append(buffer, std::size_t(n));
+    ::close(pipefd[0]);
     int status = 0;
     ::waitpid(child, &status, 0);
+    std::ofstream(log, std::ios::binary) << output;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -258,6 +268,18 @@ bool denyNobody(const fs::path& path)
 #endif
 }
 
+// Gives the directory a default ACL that grants `nobody` reading new files
+// but masks the grant (the mask lets nothing through); false where that
+// cannot be done here.
+bool restrictiveDefaultAcl(const fs::path& dir)
+{
+#if defined(__APPLE__)
+    return std::system(("chmod +a 'user:nobody deny read,file_inherit' '" + dir.string() + "'").c_str()) == 0;
+#else
+    return std::system(("setfacl -d -m u::rw,g::r,o::r,u:nobody:r,m::--- '" + dir.string() + "' 2>/dev/null").c_str()) == 0;
+#endif
+}
+
 // A group this user can give its files other than its own, if any.
 std::optional<gid_t> anotherGroup()
 {
@@ -310,6 +332,22 @@ TEST_CASE("vc_ngrids --vis-ply: a replaced PLY keeps the access the old one had"
             CHECK((statOf(ply).st_mode & 07777) == 0640);
         }
     }
+    SUBCASE("a new one gets what its directory gives any new file") {
+        const auto dir = s.out / "restricted";
+        fs::create_directories(dir);
+        if (!restrictiveDefaultAcl(dir)) {
+            MESSAGE("no default ACL support here");
+        } else {
+            const auto ply = dir / "grids.ply", plain = dir / "plain";
+            { std::ofstream(plain) << "x"; }  // created the usual way
+            REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "first.log") == 0);
+            CHECK((statOf(ply).st_mode & 07777) == (statOf(plain).st_mode & 07777));
+            CHECK(statOf(ply).st_gid == statOf(plain).st_gid);
+            const auto acl = aclOf(plain);
+            CHECK(acl.find("nobody") != std::string::npos);
+            CHECK(aclOf(ply) == acl);
+        }
+    }
     SUBCASE("its ACL") {
         const auto ply = s.out / "acl.ply";
         REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "first.log") == 0);
@@ -351,5 +389,57 @@ TEST_CASE("vc_ngrids --fit-normals: workers that fit no normal still give the PL
     CHECK(fs::exists(zarr / "fit_rms" / "0"));
     CHECK(!s.leftovers());
     for (const auto& entry : fs::directory_iterator(s.out))  // no worker parts left behind
+        CHECK(entry.path().filename().string().find(".part") == std::string::npos);
+}
+
+namespace {
+
+// A local store whose three planes all have paths enough around (4000, 4000,
+// 1000) for every sample there to be fit a normal.
+fs::path fittableStore(const Store& s)
+{
+    const auto local = s.scratch / "fittable";
+    fs::copy(s.store, local, fs::copy_options::recursive);
+    for (const char* plane : {"xz", "yz"}) {
+        fs::create_directories(local / plane);
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 8000, 3000), 64);
+        for (int z = 500; z <= 1500; z += 8) {  // sheets crossing the plane, as long paths
+            std::vector<cv::Point> path;
+            for (int x = 3400; x <= 4600; x += 12) path.emplace_back(x, z + (x / 12) % 3);
+            gs.add(path);
+        }
+        gs.save((local / plane / gridName(4000)).string());
+    }
+    return local;
+}
+
+}  // namespace
+
+TEST_CASE("vc_ngrids --fit-normals: a worker's failed write is reported, the PLY and zarr left as they were")
+{
+    Store s;
+    const auto local = fittableStore(s);
+    const auto ply = s.out / "normals.ply", zarr = s.out / "normals.zarr";
+    const std::vector<std::string> args{"-i", local.string(), "--fit-normals", "--vis-normals", ply.string(),
+                                        "--output-zarr", zarr.string(), "--step", "16",
+                                        "--crop", "3992", "3992", "992", "4024", "4024", "1024"};
+    const int healthy = run("VC_NGRIDS_BIN", args, s.out / "healthy.log");
+    if (healthy != 0) MESSAGE(readFile(s.out / "healthy.log"));
+    REQUIRE(healthy == 0);
+    const auto ply0 = readFile(ply);
+    if (ply0.find("element vertex " + std::string(20, '0')) != std::string::npos) {
+        fs::copy(local, "/tmp/fittable-debug", fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+        MESSAGE(readFile(s.out / "healthy.log"));
+    }
+    REQUIRE(ply0.find("element vertex " + std::string(20, '0')) == std::string::npos);  // normals were fit
+    const auto rms0 = readFile(zarr / "fit_rms" / "0" / "zarr.json") + readFile(zarr / "fit_rms" / "0" / ".zarray");
+
+    // The workers' part files cannot grow past a few lines (as on a full disk).
+    CHECK(run("VC_NGRIDS_BIN", args, s.out / "full.log", 256) != 0);
+    CHECK(readFile(s.out / "full.log").find("temporary files") != std::string::npos);
+    CHECK(readFile(ply) == ply0);
+    CHECK(readFile(zarr / "fit_rms" / "0" / "zarr.json") + readFile(zarr / "fit_rms" / "0" / ".zarray") == rms0);
+    CHECK(!s.leftovers());
+    for (const auto& entry : fs::directory_iterator(s.out))
         CHECK(entry.path().filename().string().find(".part") == std::string::npos);
 }

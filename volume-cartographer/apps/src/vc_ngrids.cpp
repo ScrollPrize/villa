@@ -36,15 +36,10 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
-#if defined(__linux__)
-#include <sys/xattr.h>
-#elif defined(__APPLE__)
-#include <sys/acl.h>
-#endif
 #include <random>
+#include <sstream>
 
 namespace fs = std::filesystem;
 namespace po = boost::program_options;
@@ -286,23 +281,12 @@ static CropBox3i crop_from_args(const std::vector<int>& v) {
     return c;
 }
 
-// The process's umask, read once at startup (umask() can only be read by
-// setting it): what a file created the usual way would get.
-#ifndef _WIN32
-static mode_t g_umask = 022;
-#endif
-
-// A file of this run's own, beside `target`: created exclusively (an existing
-// file of that name, anyone's, is never truncated or taken over), readable by
-// its owner only while it is written, and removed by this object unless
-// published. publish() gives it the access `target` has (its mode, group and
-// ACL; for a new target, what a file created the usual way would get) and
-// only then renames it over `target`: a run that fails, a full disk say,
-// leaves `target` as it was, and nobody kept from reading it can read the
-// replacement or its staged copy.
-class StagedFile {
+// A private file of this run's own, beside `target`: created exclusively (an
+// existing file of that name, anyone's, is never truncated or taken over),
+// readable by its owner only, and removed by this object.
+class PrivateFile {
 public:
-    StagedFile(const fs::path& target, const std::string& role) : target_(target)
+    PrivateFile(const fs::path& target, const std::string& role)
     {
         std::random_device rd;
         for (int attempt = 0; attempt < 100; ++attempt) {
@@ -327,76 +311,17 @@ public:
         }
         throw std::runtime_error("Failed to create a temporary file beside " + target.string());
     }
-    StagedFile(const StagedFile&) = delete;
-    StagedFile& operator=(const StagedFile&) = delete;
-    ~StagedFile()
+    PrivateFile(const PrivateFile&) = delete;
+    PrivateFile& operator=(const PrivateFile&) = delete;
+    ~PrivateFile()
     {
-        if (published_) return;
         std::error_code ec;
         fs::remove(path_, ec);  // this run's own file: created exclusively above
     }
     const fs::path& path() const { return path_; }
 
-    void publish()
-    {
-#ifndef _WIN32
-        const char* staged = path_.c_str();
-        struct stat target{};
-        if (::stat(target_.c_str(), &target) == 0) {
-            // Replaced by a file of this run's user: one owned by another user
-            // would change hands, so it is left alone.
-            if (target.st_uid != ::geteuid())
-                throw std::runtime_error(target_.string() + " belongs to another user; it was not replaced");
-            copy_acl(target_, path_);
-            struct stat mine{};
-            if (::stat(staged, &mine) != 0) throw std::runtime_error("Failed to stat " + path_.string());
-            if (mine.st_gid != target.st_gid && ::chown(staged, static_cast<uid_t>(-1), target.st_gid) != 0)
-                throw std::runtime_error(target_.string() + ": its group cannot be kept; it was not replaced");
-            if (::chmod(staged, target.st_mode & 07777) != 0)
-                throw std::runtime_error("Failed to set the mode of " + path_.string());
-        } else if (::chmod(staged, 0666 & ~g_umask) != 0) {
-            throw std::runtime_error("Failed to set the mode of " + path_.string());
-        }
-#endif
-        fs::rename(path_, target_);  // throws on failure; `target` stays as it was
-        published_ = true;
-    }
-
 private:
-#ifndef _WIN32
-    // The target's ACL (or its lack of one) onto the staged file, which may
-    // have inherited a directory's default one.
-    static void copy_acl(const fs::path& from, const fs::path& to)
-    {
-#if defined(__linux__)
-        const char* name = "system.posix_acl_access";
-        const ssize_t n = ::getxattr(from.c_str(), name, nullptr, 0);
-        if (n < 0) {
-            if (errno != ENODATA && errno != ENOTSUP)
-                throw std::runtime_error(from.string() + ": its ACL cannot be read; it was not replaced");
-            if (::removexattr(to.c_str(), name) != 0 && errno != ENODATA && errno != ENOTSUP)
-                throw std::runtime_error("Failed to clear the ACL of " + to.string());
-            return;
-        }
-        std::vector<char> acl(static_cast<size_t>(n));
-        const ssize_t got = ::getxattr(from.c_str(), name, acl.data(), acl.size());
-        if (got < 0 || ::setxattr(to.c_str(), name, acl.data(), static_cast<size_t>(got), 0) != 0)
-            throw std::runtime_error(from.string() + ": its ACL cannot be kept; it was not replaced");
-#elif defined(__APPLE__)
-        acl_t acl = ::acl_get_file(from.c_str(), ACL_TYPE_EXTENDED);
-        if (!acl) acl = ::acl_init(0);  // none: clear any the staged file inherited
-        const bool ok = acl && ::acl_set_file(to.c_str(), ACL_TYPE_EXTENDED, acl) == 0;
-        if (acl) ::acl_free(acl);
-        if (!ok) throw std::runtime_error(from.string() + ": its ACL cannot be kept; it was not replaced");
-#else
-        (void)from;
-        (void)to;
-#endif
-    }
-#endif
-
-    fs::path target_, path_;
-    bool published_ = false;
+    fs::path path_;
 };
 
 // Copies a whole file onto `out`; an empty one adds nothing (inserting an
@@ -414,28 +339,53 @@ static void append_file(std::ostream& out, const fs::path& from)
     }
 }
 
-// Writes a PLY beside `path` and puts it there only when every write has
-// succeeded (end_streaming): a run that fails or is interrupted, a full disk
-// say, leaves a PLY already at `path` as it was, never a truncated one, and
-// the replacement keeps the access the old one had (see StagedFile).
+// Writes `head` then the files `parts` as `target`, once they are complete:
+// a run that fails before (a read, or a write to its private files) leaves
+// `target` as it was. It is written the usual way, opened and truncated, as
+// vc_ngrids always wrote its PLYs, so it keeps the access it had (owner,
+// group, mode, ACL), or, new, gets what its directory gives a new file. First
+// the disk is checked to have room for it; a write that fails all the same
+// (the disk filled meanwhile) is reported.
+static void publish_by_writing(const fs::path& target, const std::string& head, const std::vector<fs::path>& parts)
+{
+    std::uintmax_t need = head.size();
+    for (const auto& part : parts) need += fs::file_size(part);
+    std::error_code ec;
+    const std::uintmax_t old_size = fs::is_regular_file(target, ec) ? fs::file_size(target, ec) : 0;
+    const fs::path dir = target.has_parent_path() ? target.parent_path() : fs::path(".");
+    const auto space = fs::space(dir, ec);
+    if (!ec && need > old_size && space.available < need - old_size)
+        throw std::runtime_error("Not enough free space to write " + target.string() + " (" + std::to_string(need) +
+                                 " bytes); it was left as it was");
+    std::ofstream out(target, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!out) throw std::runtime_error("Failed to open output file for writing: " + target.string());
+    out.write(head.data(), static_cast<std::streamsize>(head.size()));
+    for (const auto& part : parts) append_file(out, part);
+    out.close();
+    if (out.fail()) throw std::runtime_error("Failed to write " + target.string() + "; it may be incomplete");
+}
+
+// Writes a PLY as `path` once every part of it has been written (its
+// vertices and edges are spooled to private files first): a run that fails
+// or is interrupted before then leaves a PLY already at `path` as it was.
 struct PlyWriter {
     explicit PlyWriter(const fs::path& path) : path(path) {}
     PlyWriter(const PlyWriter&) = delete;
     PlyWriter& operator=(const PlyWriter&) = delete;
     ~PlyWriter()
     {
-        out.close();  // before the staged files are removed (unless published)
+        out.close();  // before the spools are removed
         edges_out.close();
     }
 
     void begin_ascii_streaming() {
         // We must output vertices first, then edges (PLY element order).
         // To avoid storing all edges in memory OR iterating grids twice,
-        // write edges to a temporary file and append it at the end.
-        staged.emplace(path, "ply");
-        out.open(staged->path(), std::ios::in | std::ios::out | std::ios::trunc);
+        // vertices and edges are spooled to files and joined at the end.
+        vertices.emplace(path, "vertices");
+        out.open(vertices->path(), std::ios::out | std::ios::trunc);
         if (!out) {
-            throw std::runtime_error("Failed to open output file for writing: " + staged->path().string());
+            throw std::runtime_error("Failed to open temp vertex file for writing: " + vertices->path().string());
         }
 
         edges.emplace(path, "edges");
@@ -443,8 +393,6 @@ struct PlyWriter {
         if (!edges_out) {
             throw std::runtime_error("Failed to open temp edge file for writing: " + edges->path().string());
         }
-
-        write_header_with_counts(0, 0);
     }
 
     void write_polyline_streaming(const std::vector<cv::Point3f>& pts, const cv::Vec3b& color_bgr) {
@@ -484,22 +432,13 @@ struct PlyWriter {
     }
 
     void end_streaming() {
+        out.close();
+        if (out.fail()) throw std::runtime_error("Failed to write temp vertex file: " + vertices->path().string());
         edges_out.close();
         if (edges_out.fail()) throw std::runtime_error("Failed to write temp edge file: " + edges->path().string());
-        if (!out) throw std::runtime_error("Failed to write " + staged->path().string());
-
-        // Append edges after vertices.
-        append_file(out, edges->path());
-
-        // Patch header in-place with final counts (fixed width => same header length).
-        out.seekp(0, std::ios::beg);
-        write_header_with_counts(vertex_count, edge_count);
-        out.flush();
-        out.close();
-        if (out.fail()) throw std::runtime_error("Failed to write " + staged->path().string());
-
-        edges.reset();  // removes the edge spool
-        staged->publish();
+        publish_by_writing(path, header_with_counts(vertex_count, edge_count), {vertices->path(), edges->path()});
+        vertices.reset();  // removes the spools
+        edges.reset();
     }
 
     // Helpers for manual streaming/merge (avoid making internals public).
@@ -531,34 +470,36 @@ struct PlyWriter {
     }
 
 private:
-    void write_header_with_counts(size_t vtx, size_t edg) {
+    static std::string header_with_counts(size_t vtx, size_t edg) {
         char vbuf[32];
         char ebuf[32];
         snprintf(vbuf, sizeof(vbuf), "%020zu", vtx);
         snprintf(ebuf, sizeof(ebuf), "%020zu", edg);
 
-        out << "ply\n";
-        out << "format ascii 1.0\n";
-        out << "comment vc_ngrids visualization\n";
-        out << "element vertex " << vbuf << "\n";
-        out << "property float x\n";
-        out << "property float y\n";
-        out << "property float z\n";
-        out << "property uchar red\n";
-        out << "property uchar green\n";
-        out << "property uchar blue\n";
-        out << "element edge " << ebuf << "\n";
-        out << "property int vertex1\n";
-        out << "property int vertex2\n";
-        out << "end_header\n";
+        std::ostringstream h;
+        h << "ply\n";
+        h << "format ascii 1.0\n";
+        h << "comment vc_ngrids visualization\n";
+        h << "element vertex " << vbuf << "\n";
+        h << "property float x\n";
+        h << "property float y\n";
+        h << "property float z\n";
+        h << "property uchar red\n";
+        h << "property uchar green\n";
+        h << "property uchar blue\n";
+        h << "element edge " << ebuf << "\n";
+        h << "property int vertex1\n";
+        h << "property int vertex2\n";
+        h << "end_header\n";
+        return h.str();
     }
 
     fs::path path;
-    std::optional<StagedFile> staged, edges;  // the PLY being written, the edges spooled for it
+    std::optional<PrivateFile> vertices, edges;  // spooled, then joined as the PLY
     size_t vertex_count = 0;
     size_t edge_count = 0;
 
-    std::fstream out;
+    std::ofstream out;  // the vertex spool
     std::ofstream edges_out;
     uint32_t next_vertex_idx = 0;
 };
@@ -601,11 +542,11 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
         }
     }
 
-    // Written beside out_ply and put there only once complete (see StagedFile).
-    StagedFile staged(out_ply, "ply");
+    // Spooled to a private file, then written as out_ply (see publish_by_writing).
+    PrivateFile staged(out_ply, "ply");
     std::ofstream out(staged.path(), std::ios::out | std::ios::trunc);
     if (!out) {
-        throw std::runtime_error("Failed to open output PLY for writing: " + staged.path().string());
+        throw std::runtime_error("Failed to open temp PLY file for writing: " + staged.path().string());
     }
 
     out << "ply\n";
@@ -635,7 +576,7 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
     }
     out.close();
     if (out.fail()) throw std::runtime_error("Failed to write " + staged.path().string());
-    staged.publish();
+    publish_by_writing(out_ply, std::string(), {staged.path()});
 }
 
 static void add_gridstore_paths_as_ply_polylines(
@@ -1631,7 +1572,7 @@ static void run_fit_normals(
     // Optional PLY output: per-thread temp files then merge.
     const int nthreads = std::max(1, omp_get_max_threads());
     struct ThreadOut {
-        std::unique_ptr<StagedFile> vtx_file, edg_file;  // this run's own; removed with it
+        std::unique_ptr<PrivateFile> vtx_file, edg_file;  // this run's own; removed with it
         fs::path vtx_path;
         fs::path edg_path;
         std::ofstream vtx;
@@ -1644,8 +1585,8 @@ static void run_fit_normals(
         const fs::path& out_ply = *out_ply_opt;
         t_out.resize(static_cast<size_t>(nthreads));
         for (int t = 0; t < nthreads; ++t) {
-            t_out[t].vtx_file = std::make_unique<StagedFile>(out_ply, "normals.vtx.part" + std::to_string(t));
-            t_out[t].edg_file = std::make_unique<StagedFile>(out_ply, "normals.edg.part" + std::to_string(t));
+            t_out[t].vtx_file = std::make_unique<PrivateFile>(out_ply, "normals.vtx.part" + std::to_string(t));
+            t_out[t].edg_file = std::make_unique<PrivateFile>(out_ply, "normals.edg.part" + std::to_string(t));
             t_out[t].vtx_path = t_out[t].vtx_file->path();
             t_out[t].edg_path = t_out[t].edg_file->path();
             t_out[t].vtx.open(t_out[t].vtx_path, std::ios::out | std::ios::trunc);
@@ -2359,10 +2300,16 @@ static void run_fit_normals(
     if (out_ply_opt.has_value()) {
         const fs::path& out_ply = *out_ply_opt;
 
-        // Close per-thread temp files before merge.
+        // Close per-thread temp files before merge. A worker's count is of
+        // what it meant to write: a write of its that failed (a full disk)
+        // stops the export before anything is published, while a worker that
+        // fit no normal (an empty part) is fine.
         for (auto& to : t_out) {
             to.vtx.close();
             to.edg.close();
+            if (to.vtx.fail() || to.edg.fail())
+                throw std::runtime_error("Failed to write the fitted normals' temporary files beside " + out_ply.string() +
+                                         "; nothing was written");
         }
 
         // Merge into a single PLY (streaming).
@@ -2494,10 +2441,6 @@ static void run_fit_normals(
 static int run(int argc, char** argv);
 
 int main(int argc, char** argv) {
-#ifndef _WIN32
-    g_umask = ::umask(0);  // read it (before any thread starts) and put it back
-    ::umask(g_umask);
-#endif
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {
