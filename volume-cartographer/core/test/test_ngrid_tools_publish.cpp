@@ -20,11 +20,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <csignal>
+#include <grp.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -209,4 +212,144 @@ TEST_CASE("vc_ngrids --vis-ply: a PLY that cannot be written whole leaves the on
     CHECK(readFile(s.out / "full.log").find("Failed to write") != std::string::npos);
     CHECK(readFile(ply) == ply0);
     CHECK(!s.leftovers());
+}
+
+namespace {
+
+struct stat statOf(const fs::path& path)
+{
+    struct stat st{};
+    REQUIRE(::stat(path.c_str(), &st) == 0);
+    return st;
+}
+
+// What a command prints (its standard output).
+std::string output(const std::string& command)
+{
+    std::string out;
+    if (std::FILE* p = ::popen(command.c_str(), "r")) {
+        char buffer[512];
+        while (std::fgets(buffer, sizeof buffer, p)) out += buffer;
+        ::pclose(p);
+    }
+    return out;
+}
+
+// The file's ACL entries as text, or empty when the platform has no tool.
+std::string aclOf(const fs::path& path)
+{
+#if defined(__APPLE__)
+    // `ls -le`: the ACL entries follow the file's line.
+    const auto listing = output("ls -led '" + path.string() + "'");
+    const auto line = listing.find('\n');
+    return line == std::string::npos ? std::string() : listing.substr(line + 1);
+#else
+    return output("getfacl -c '" + path.string() + "' 2>/dev/null");
+#endif
+}
+
+// Denies `nobody` reading the file; false where that cannot be done here.
+bool denyNobody(const fs::path& path)
+{
+#if defined(__APPLE__)
+    return std::system(("chmod +a 'user:nobody deny read' '" + path.string() + "'").c_str()) == 0;
+#else
+    return std::system(("setfacl -m u:nobody:--- '" + path.string() + "' 2>/dev/null").c_str()) == 0;
+#endif
+}
+
+// A group this user can give its files other than its own, if any.
+std::optional<gid_t> anotherGroup()
+{
+    if (::geteuid() == 0) {
+        if (const auto* g = ::getgrnam("nogroup")) return g->gr_gid;
+        if (const auto* g = ::getgrnam("nobody")) return g->gr_gid;
+        return gid_t(65534);
+    }
+    gid_t groups[256];
+    const int n = ::getgroups(256, groups);
+    for (int i = 0; i < n; ++i)
+        if (groups[i] != ::getegid()) return groups[i];
+    return std::nullopt;
+}
+
+}  // namespace
+
+TEST_CASE("vc_ngrids --vis-ply: a replaced PLY keeps the access the old one had")
+{
+    Store s;
+    const mode_t umaskBefore = ::umask(022);
+    const auto args = [&](const fs::path& ply) {
+        return std::vector<std::string>{"-i", s.dir.string(), "--vis-ply", ply.string(),
+                                        "--crop", "0", "0", "1000", "8000", "8000", "2001"};
+    };
+
+    SUBCASE("its mode") {
+        const auto ply = s.out / "private.ply";
+        REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "first.log") == 0);
+        CHECK((statOf(ply).st_mode & 07777) == 0644);  // a new file: as the umask has it
+        REQUIRE(::chmod(ply.c_str(), 0600) == 0);
+        REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "again.log") == 0);
+        CHECK((statOf(ply).st_mode & 07777) == 0600);
+    }
+    SUBCASE("its group, in a directory that hands out another") {
+        const auto other = anotherGroup();
+        if (!other) {
+            MESSAGE("no second group to test with");
+        } else {
+            const auto shared = s.out / "shared";
+            fs::create_directories(shared);
+            REQUIRE(::chown(shared.c_str(), static_cast<uid_t>(-1), *other) == 0);
+            REQUIRE(::chmod(shared.c_str(), 02775) == 0);  // setgid: new files get its group
+            const auto ply = shared / "grids.ply";
+            REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "first.log") == 0);
+            REQUIRE(::chown(ply.c_str(), static_cast<uid_t>(-1), ::getegid()) == 0);
+            REQUIRE(::chmod(ply.c_str(), 0640) == 0);
+            REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "again.log") == 0);
+            CHECK(statOf(ply).st_gid == ::getegid());
+            CHECK((statOf(ply).st_mode & 07777) == 0640);
+        }
+    }
+    SUBCASE("its ACL") {
+        const auto ply = s.out / "acl.ply";
+        REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "first.log") == 0);
+        if (!denyNobody(ply)) {
+            MESSAGE("no ACL support here");
+        } else {
+            const auto acl = aclOf(ply);
+            REQUIRE(acl.find("nobody") != std::string::npos);
+            REQUIRE(run("VC_NGRIDS_BIN", args(ply), s.out / "again.log") == 0);
+            CHECK(aclOf(ply) == acl);
+        }
+    }
+    CHECK(!s.leftovers());
+    ::umask(umaskBefore);
+}
+
+TEST_CASE("vc_ngrids --fit-normals: workers that fit no normal still give the PLY and the zarr")
+{
+    // A local store (as without range reads) whose xz and yz planes hold one
+    // short path each, and a fit needs many samples in two planes: no sample
+    // gets a normal, so every worker's part is empty.
+    Store s;
+    const auto local = s.scratch / "local";
+    fs::copy(s.store, local, fs::copy_options::recursive);
+    for (const char* plane : {"xz", "yz"}) {
+        fs::create_directories(local / plane);
+        vc::core::util::GridStore gs(cv::Rect(0, 0, 8000, 3000), 64);
+        gs.add({cv::Point(10, 10), cv::Point(20, 12)});
+        gs.save((local / plane / gridName(4000)).string());
+    }
+    const auto ply = s.out / "normals.ply", zarr = s.out / "normals.zarr";
+    const std::vector<std::string> args{"-i", local.string(), "--fit-normals", "--vis-normals", ply.string(),
+                                        "--output-zarr", zarr.string(), "--step", "16",
+                                        "--crop", "3900", "3900", "1000", "3932", "3932", "1032"};
+    const int status = run("VC_NGRIDS_BIN", args, s.out / "fit.log");
+    if (status != 0) MESSAGE(readFile(s.out / "fit.log"));
+    CHECK(status == 0);
+    CHECK(readFile(ply).find("element vertex " + std::string(20, '0')) != std::string::npos);
+    CHECK(fs::exists(zarr / "fit_rms" / "0"));
+    CHECK(!s.leftovers());
+    for (const auto& entry : fs::directory_iterator(s.out))  // no worker parts left behind
+        CHECK(entry.path().filename().string().find(".part") == std::string::npos);
 }

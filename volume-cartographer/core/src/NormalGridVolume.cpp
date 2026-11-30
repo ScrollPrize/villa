@@ -667,7 +667,9 @@
                                 std::error_code ec;
                                 if (!fs::exists(fs::path(base_path) / relative_grid_path(plane_idx, slice), ec)) {
                                     const auto file = range_file(plane_idx, slice, rect);
-                                    if (file && *file) {
+                                    // A slice of no exact version is read whole by the
+                                    // tracer's own query, not a part at a time here.
+                                    if (file && *file && !(*file)->version().empty()) {
                                         const auto b = bucket_rect((*file)->layout(), rect);
                                         (*file)->ensureBuckets(b.x0, b.y0, b.x1, b.y1, /*foreground=*/false);
                                     }

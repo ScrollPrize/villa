@@ -258,6 +258,7 @@ RemoteGridFile::RemoteGridFile(std::string url, const std::string& local_path, R
     const fs::path dir = fs::path(local_path).parent_path();
     in_memory_ = options.in_memory;
     version_ = options.version;  // pinned by the trace, or empty for a first read
+    version_decided_ = !version_.empty();
     bool below_floor = false;
     if (!in_memory_) {
         std::error_code ec;
@@ -499,7 +500,11 @@ bool RemoteGridFile::reuse()
         g_resident -= resident_.exchange(0);  // what place() charged while replaying
         return false;
     }
-    version_ = pack_version;
+    {
+        std::lock_guard lock(mutex_);
+        version_ = pack_version;
+        version_decided_ = true;
+    }
     pack_identity_ = get(fixed + 16, 8);
     packed_ = std::move(packed);
     tiles_done_ = std::move(done);
@@ -664,6 +669,8 @@ RemoteGridFile::Fetched RemoteGridFile::fetch(const std::vector<std::pair<uint64
     {
         std::lock_guard lock(mutex_);
         version = version_;
+        if (version_decided_ && version.empty())
+            throw Changed("remote grid " + url_ + " has no exact version: its parts are not read, it is read whole");
     }
     auto fetched = fetch_(ranges, version);
     if (fetched.parts.size() != ranges.size()) throw std::runtime_error("range fetch returned the wrong number of parts");
@@ -677,7 +684,10 @@ RemoteGridFile::Fetched RemoteGridFile::fetch(const std::vector<std::pair<uint64
     if (!version.empty() && fetched.version != version)
         throw Changed("remote grid " + url_ + " is no longer version " + version);
     std::lock_guard lock(mutex_);
-    if (version_.empty()) version_ = fetched.version;
+    if (!version_decided_) {  // the first read decides it
+        version_ = fetched.version;
+        version_decided_ = true;
+    }
     return fetched;
 }
 

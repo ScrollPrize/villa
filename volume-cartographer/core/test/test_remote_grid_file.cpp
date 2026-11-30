@@ -520,6 +520,32 @@ TEST_CASE("Remote grid: a changed remote file is not mixed into the mirror")
     for (const auto& rect : randomRects(11, 50)) CHECK(points(fresh.get(rect)) == points(v2_whole.get(rect)));
 }
 
+TEST_CASE("Remote grid: a mirror first read with no exact version never takes on a later one")
+{
+    // Its header is of no known revision, so no later part can be known to
+    // match it: a reader (read-ahead, say) asking it for more is refused, even
+    // once the store gives an exact version, and the mirror stays unversioned,
+    // so the tracer's own query reads the slice whole.
+    Scratch s;
+    Remote remote;
+    remote.bytes = makeGrid(s.dir / "v1.grid", 9);
+    remote.version = "";  // no exact version (a weak or missing tag)
+    const auto mirror = open(remote, s.dir / "m" / "g.grid");
+    CHECK(mirror->version().empty());
+    {
+        std::lock_guard lock(remote.mutex);
+        remote.bytes = makeGrid(s.dir / "v2.grid", 10);
+        remote.version = "v2";
+    }
+    const auto before = remote.requests.load();
+    int failures = 0;
+    GridStore store(mirror, GridStore::RemoteEvents{[&] { ++failures; }});
+    CHECK(store.get(cv::Point2f(7000, 5500), 80).empty());
+    CHECK(failures == 1);
+    CHECK(remote.requests == before);  // nothing asked of the store
+    CHECK(mirror->version().empty());
+}
+
 TEST_CASE("Remote grid: corrupt files raise or read nothing, never past the mirror")
 {
     Scratch s;

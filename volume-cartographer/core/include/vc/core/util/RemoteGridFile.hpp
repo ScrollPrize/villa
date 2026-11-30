@@ -165,6 +165,11 @@ private:
     std::string pack_path_;
     RangeFetcher fetch_;
     std::string version_;
+    // Set once the file's first read (or its pack's check) has decided the
+    // version; from then on it never changes. A mirror decided with none is
+    // read no further a part at a time: its first bytes are of no known
+    // revision, so no later part can be known to match them.
+    bool version_decided_ = false;
     bool in_memory_ = false;
     std::function<void(const std::string&, const Options::Write&)> budgeted_;
     std::function<bool(const std::string&, uint64_t, const std::function<bool(int)>&)> publish_;
