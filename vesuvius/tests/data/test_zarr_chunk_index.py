@@ -46,6 +46,48 @@ def test_sidecar_cache_hit_is_materialized_to_override(tmp_path, monkeypatch):
         assert data["occupancy"].sum() == 1
 
 
+
+def test_http_sidecar_is_read_without_aws_auth(tmp_path, monkeypatch):
+    array_url = "http://127.0.0.1:8000/volume.zarr/0"
+    zarray = json.dumps(
+        {
+            "zarr_format": 2,
+            "shape": [4, 4, 4],
+            "chunks": [2, 2, 2],
+            "dtype": "|u1",
+            "compressor": None,
+            "fill_value": 0,
+            "order": "C",
+            "filters": None,
+            "dimension_separator": ".",
+        }
+    ).encode("ascii")
+    cached = np.zeros((2, 2, 2), dtype=bool)
+    cached[0, 0, 0] = True
+    remote = {
+        array_url + "/.zarray": zarray,
+        array_url + "/.chunk_occupancy.npz": serialize_bitmap(cached, hashlib.md5(zarray).hexdigest()),
+    }
+    read_url = zarr_chunk_index._read_url
+
+    def fake_read_url(url, *, anon=False):
+        if not url.startswith("http://"):
+            return read_url(url, anon=anon)
+        if not anon:
+            raise ValueError("AWS auth is not supported for HTTP URLs")
+        return remote.get(url)
+
+    monkeypatch.setattr(zarr_chunk_index, "_read_url", fake_read_url)
+
+    override = tmp_path / "shared" / "chunk-occupancy.npz"
+    monkeypatch.setenv("VESUVIUS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv(ENV_OVERRIDE_URL, str(override))
+    occupancy = build_chunk_occupancy(array_url, chunks=(2, 2, 2), shape=(4, 4, 4), use_cache=True, anon=True)
+
+    assert occupancy.sum() == 1
+    with np.load(override) as data:
+        assert data["occupancy"].sum() == 1
+
 def test_local_array_sees_chunks_written_after_cache(tmp_path, monkeypatch):
     array_path = tmp_path / "volume.zarr" / "0"
     array_path.mkdir(parents=True)
