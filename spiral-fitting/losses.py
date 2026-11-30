@@ -1191,13 +1191,12 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
         spacing_weight = sample_valid.all(dim=-1).float()
         if cfg['dense_spacing_project_on_normal']:
             # grad_mag is |grad w|, so a segment at angle phi to the sheet normal crosses |grad w| * L * cos(phi)
-            # windings, not |grad w| * L. Weight by |n . step| with the Lasagna normal at the midpoint (detached:
-            # orienting the fit is the normals loss's job).
+            # windings, not |grad w| * L: use density * |n . step| with the Lasagna normal n at the midpoint (a fixed
+            # target). Written this way, not as the length-weighted integral times cos, so the gradient moves the
+            # step only along n: through |step| it would also slide the surface along the sheet, where the tracks
+            # (per-slice curves) don't hold it, and the fit would tilt its steps instead of spacing them.
             if not compute_normals:
                 raise ValueError('dense_spacing_project_on_normal needs the Lasagna normals (input_use_normals)')
-            # Written as density * |n . step| (not the length-weighted integral times a detached cos) so the gradient
-            # moves the step only along the normal: through |step| it would also slide the surface along the sheet,
-            # where the tracks (per-slice curves) don't hold it, and the fit would tilt its steps instead of spacing.
             integrated_windings = ((density * sample_valid.float()).sum(dim=-1) / num_steps
                                    * (target_normal * scroll_displacement).sum(dim=-1).abs())
             spacing_weight = spacing_weight * normal_weight
