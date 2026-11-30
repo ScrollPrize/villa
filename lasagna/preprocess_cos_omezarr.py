@@ -1622,7 +1622,13 @@ def run_preprocess_3d(
 		),
 	)
 	# Decide before the outputs are created: their existence is what marks a resume.
-	marker_suffix = ".legacy" if output_format == "legacy" else ""
+	# The stem drops .zarr for product names, but "scan" and "scan.zarr" can
+	# be separate compact stores. Retain the marker name for canonical .zarr paths.
+	marker_suffix = ""
+	if output_format == "legacy":
+		marker_suffix = ".legacy"
+	elif not Path(output_path).name.endswith(".zarr"):
+		marker_suffix = ".compact"
 	conv3d_marker = Path(out_dir) / f".{prefix}{CONV3D_2D_KERNELS_MARKER}{marker_suffix}"
 	output_exists = os.path.exists(output_path)
 	if output_format == "legacy":

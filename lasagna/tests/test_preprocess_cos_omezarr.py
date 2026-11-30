@@ -1116,6 +1116,10 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(kernels_used(fresh))
 			self.assertTrue((root / ".fresh_conv3d_2d_kernels").is_file())
 			self.assertTrue(kernels_used(fresh), "a resume keeps the 2-D kernels its output started with")
+			extensionless = root / "fresh"
+			self.assertFalse(kernels_used(extensionless, keep_native=True))
+			self.assertTrue(kernels_used(fresh), "a sibling store cannot clear the marker")
+			self.assertFalse(kernels_used(extensionless), "a sibling store cannot select kernels on resume")
 			self.assertFalse(kernels_used(native), "an output started with native kernels keeps them")
 			self.assertFalse((root / ".native_conv3d_2d_kernels").exists())
 			self.assertFalse(kernels_used(root / "opt_out.lasagna.json", keep_native=True))
