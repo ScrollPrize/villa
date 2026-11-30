@@ -1127,6 +1127,18 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			copied = root / "copy" / fresh.name
 			shutil.copytree(fresh, copied)
 			self.assertTrue(kernels_used(copied), "a copied output keeps its kernel path")
+
+			model = mock.Mock()
+
+			def try_cpu_tile(adapter, *, device):
+				adapter.run_tile_inference(model, torch.zeros(1, 1, 8, 8, 8), device=device)
+
+			with mock.patch.object(
+				LasagnaCosPredict3DAdapter, "load_model", autospec=True, side_effect=try_cpu_tile,
+			):
+				with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
+					self._run_predict3d_until_model_build(input_path=input_path, output_path=copied)
+			model.assert_not_called()
 			shutil.rmtree(fresh)
 			self.assertTrue(kernels_used(fresh))  # interrupted before its first chunk
 			self.assertFalse(kernels_used(fresh, keep_native=True))

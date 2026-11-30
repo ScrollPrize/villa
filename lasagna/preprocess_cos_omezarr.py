@@ -276,6 +276,11 @@ class LasagnaCosPredict3DAdapter:
 			module.running_var = torch.ones(module.num_features, device=device)
 
 	def run_tile_inference(self, model, tile: torch.Tensor, *, device: torch.device):
+		if self.conv3d_2d_kernels and device.type != "mps":
+			raise ValueError(
+				"Output was started with MPS 2-D convolution kernels. "
+				"Resume inference on MPS or choose a new output path."
+			)
 		with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
 			output = model(tile)
 		return output["output"] if isinstance(output, dict) else output
