@@ -123,19 +123,24 @@ struct SessionWrite
     QByteArray record;
 };
 
-// Adds the voxels to a points copy written by saveToJSON (whose readers
-// ignore other keys).
-bool addVoxels(const std::string& path, const nlohmann::json& voxels)
+// Writes the points as PointCollections::saveToJSON does (its readers ignore
+// other keys), with their voxels, in one pass: the path may be a pipe.
+bool savePointsWithVoxels(const PointCollections& points, const std::string& path, const nlohmann::json& voxels)
 {
-    nlohmann::json document;
-    try {
-        std::ifstream in(path);
-        document = nlohmann::json::parse(in);
-    } catch (const std::exception&) {
-        return false;
+    nlohmann::json document = nlohmann::json::object();
+    document["vc_pointcollections_json_version"] = "1";  // PointCollections' format
+    nlohmann::json collections = nlohmann::json::object();
+    for (const auto& [id, collection] : points.getAllCollections()) {
+        nlohmann::json entry;
+        to_json(entry, collection);
+        collections[std::to_string(id)] = std::move(entry);
     }
+    document["collections"] = std::move(collections);
     document[kPointsVoxelsKey] = voxels;
     std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
+    }
     out << document.dump(4);
     out.flush();
     if (!out.good()) {
@@ -152,7 +157,7 @@ bool writeSession(const SessionWrite& job)
         // Write beside the copy and rename over it, so a crash mid-write
         // leaves the previous copy intact.
         const QString temporary = pointsPath + QStringLiteral(".tmp");
-        bool saved = job.points->saveToJSON(localPath(temporary)) && addVoxels(localPath(temporary), job.voxels);
+        bool saved = savePointsWithVoxels(*job.points, localPath(temporary), job.voxels);
         if (saved) {
             std::error_code error;
             std::filesystem::rename(localPath(temporary), localPath(pointsPath), error);
