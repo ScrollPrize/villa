@@ -1,8 +1,9 @@
-// The command-line tools that publish results derived from normal grids
-// (vc_gen_umbilicus, vc_ngrids --vis-ply), run on a streamed store with range
-// reads: when a slice's later regions cannot be read, they report it and
-// publish nothing, leaving earlier results as they were; with every region
-// read they publish as before.
+// The command-line tools that publish results derived from normal grids,
+// run on a streamed store. With range reads, vc_gen_umbilicus and vc_ngrids
+// --fit-normals report a slice whose regions cannot be read and publish
+// nothing; vc_ngrids --vis-ply reads its slices whole, as without range
+// reads. And the PLYs vc_ngrids writes: their access, a failed write, and a
+// fit whose workers found no normal or failed to write.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
@@ -15,7 +16,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <functional>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -76,9 +76,6 @@ struct Store {
     fs::path dir = vcr::zarr::decodedCachePath(root, url);
     std::atomic<int> rangeRequestsFor2000{0};
     std::atomic<bool> deny{false};
-    // While set and true, every request for slice 2000 is refused.
-    std::function<bool()> refuse2000When;
-    std::atomic<int> refused2000{0};
 
     Store()
     {
@@ -94,10 +91,6 @@ struct Store {
         // With `deny`, slice 2000's regions after its first read (the header)
         // are refused; whole GETs are still answered.
         server.setHandler([this](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
-            if (request.path == "/ng/xy/" + gridName(2000) && refuse2000When && refuse2000When()) {
-                ++refused2000;
-                return LoopbackHttpServer::Response{403, "", {}, false};
-            }
             if (request.path != "/ng/xy/" + gridName(2000) || request.header("range").empty()) return std::nullopt;
             if (deny && rangeRequestsFor2000.fetch_add(1) >= 1) return LoopbackHttpServer::Response{403, "", {}, false};
             return std::nullopt;
@@ -196,54 +189,27 @@ TEST_CASE("vc_gen_umbilicus with range reads: a slice whose regions stop arrivin
     CHECK(readFile(csv) == csv0);
 }
 
-TEST_CASE("vc_ngrids --vis-ply with range reads: a slice whose regions stop arriving is reported, the PLY kept")
+TEST_CASE("vc_ngrids --vis-ply reads its slices whole, also with range reads on")
 {
+    // It reads every path in its crop, so range reads could save nothing: it
+    // exports as without them (refused ranges do not matter to it), and its
+    // PLY is the one an export without range reads writes.
     Store s;
-    const auto ply = s.out / "grids.ply";
-    const std::vector<std::string> args{"-i", s.dir.string(), "--vis-ply", ply.string(),
+    const auto ply = s.out / "grids.ply", plain = s.out / "plain.ply";
+    const auto args = [&](const fs::path& out) {
+        return std::vector<std::string>{"-i", s.dir.string(), "--vis-ply", out.string(),
                                         "--crop", "0", "0", "1000", "8000", "8000", "2001"};
-    REQUIRE(run("VC_NGRIDS_BIN", args, s.out / "ok.log") == 0);
-    const auto ply0 = readFile(ply);
-    CHECK(ply0.find("element edge") != std::string::npos);
-    CHECK(!s.leftovers());
-
-    s.freshCache();
-    s.deny = true;
-    CHECK(run("VC_NGRIDS_BIN", args, s.out / "denied.log") != 0);
-    CHECK(s.rangeRequestsFor2000 > 1);
-    CHECK(readFile(s.out / "denied.log").find("normal grid reads failed") != std::string::npos);
-    CHECK(readFile(ply) == ply0);  // not replaced by one lacking slice 2000's paths
-    CHECK(!s.leftovers());         // nor its staged copy left behind
-}
-
-TEST_CASE("vc_ngrids --vis-ply with range reads: no slice is read after the PLY is opened")
-{
-    // As a reviewer found: slices held in memory only (the cache is below its
-    // free-space floor) and little of that, so what the export read first is
-    // evicted before it writes. The PLY is written from what was read, so a
-    // slice that cannot be read once the PLY has been truncated is not needed.
-    Store s;
-    std::ofstream(s.config / "VC3D.ini") << "[perf]\nremote_cache_min_free_gib=1000000\n";
-    setenv("VC_NORMAL_GRID_RANGE_MEMORY_BYTES", "131072", 1);
-    const auto ply = s.out / "grids.ply";
-    const std::vector<std::string> args{"-i", s.dir.string(), "--vis-ply", ply.string(),
-                                        "--crop", "0", "0", "1000", "8000", "8000", "2001"};
-    REQUIRE(run("VC_NGRIDS_BIN", args, s.out / "ok.log") == 0);
-    const auto ply0 = readFile(ply);
-    REQUIRE(ply0.size() > 4096);
-
-    s.freshCache();
-    s.refuse2000When = [&] {
-        std::error_code ec;
-        return fs::file_size(ply, ec) != ply0.size();  // once it is truncated
     };
-    const int status = run("VC_NGRIDS_BIN", args, s.out / "again.log");
-    s.refuse2000When = nullptr;
-    unsetenv("VC_NORMAL_GRID_RANGE_MEMORY_BYTES");
-    if (status != 0) MESSAGE(readFile(s.out / "again.log"));
-    CHECK(status == 0);
-    CHECK(s.refused2000 == 0);  // nothing asked for once the PLY was opened
-    CHECK(readFile(ply) == ply0);
+    unsetenv("VC_NORMAL_GRID_RANGE_READS");
+    REQUIRE(run("VC_NGRIDS_BIN", args(plain), s.out / "plain.log") == 0);
+    setenv("VC_NORMAL_GRID_RANGE_READS", "1", 1);
+
+    s.freshCache();
+    s.deny = true;  // slice 2000's ranges after the first are refused
+    CHECK(run("VC_NGRIDS_BIN", args(ply), s.out / "ranges-on.log") == 0);
+    CHECK(s.rangeRequestsFor2000 == 0);  // none asked for
+    CHECK(readFile(ply) == readFile(plain));
+    CHECK(readFile(ply).find("element edge") != std::string::npos);
     CHECK(!s.leftovers());
 }
 

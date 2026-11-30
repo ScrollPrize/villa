@@ -253,6 +253,7 @@
          // without range support, a file that is not GridStore v3) is downloaded
          // whole, as without the option.
          bool range_reads = false;
+         bool range_reads_allowed = true;  // false: read whole, whatever the setting
          uint64_t range_min_free_bytes = 0;
          // Under readahead_mutex: (plane, slice, tile) keys read-ahead was started
          // from, and those it has prefetched.
@@ -285,7 +286,8 @@
          mutable std::atomic<uint64_t> range_over_cap_checks{0}, range_trimmed_at{0};
          mutable std::mutex range_trim_mutex;
 
-         pimpl(const std::string& path, int requested_level) : base_path(path) {
+         pimpl(const std::string& path, int requested_level, bool allow_range_reads)
+            : base_path(path), range_reads_allowed(allow_range_reads) {
             load_remote_marker();
             if (!ensure_local_file("metadata.json")) {
                 throw std::runtime_error(missing_file_error("metadata.json"));
@@ -444,7 +446,7 @@
             range_min_free_bytes = static_cast<uint64_t>(
                 std::max<std::int64_t>(0, vc::settings::remoteOpenOptions(root).cacheMinFreeBytes.value_or(0)));
             const char* rr = std::getenv("VC_NORMAL_GRID_RANGE_READS");
-            range_reads = rr && std::string(rr) == "1";
+            range_reads = range_reads_allowed && rr && std::string(rr) == "1";
 #ifdef _WIN32
             if (range_reads) {
                 std::cerr << "VC_NORMAL_GRID_RANGE_READS is not available on Windows; normal grids are read whole"
@@ -1196,7 +1198,13 @@
         : NormalGridVolume(path, 0) {}
 
     NormalGridVolume::NormalGridVolume(const std::string& path, int level)
-        : pimpl_(std::make_unique<pimpl>(path, level)) {}
+        : NormalGridVolume(path, level, Reads::AsConfigured) {}
+
+    NormalGridVolume::NormalGridVolume(const std::string& path, Reads reads)
+        : NormalGridVolume(path, 0, reads) {}
+
+    NormalGridVolume::NormalGridVolume(const std::string& path, int level, Reads reads)
+        : pimpl_(std::make_unique<pimpl>(path, level, reads == Reads::AsConfigured)) {}
  
     std::optional<NormalGridVolume::GridQueryResult> NormalGridVolume::query(const cv::Point3f& point, int plane_idx) const {
         return pimpl_->query(point, plane_idx);

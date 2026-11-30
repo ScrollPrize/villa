@@ -48,8 +48,16 @@ namespace vc::core::util {
             std::string lastFetchError;
         };
 
+        // How a streamed store's slices are read: as configured (range reads
+        // when VC_NORMAL_GRID_RANGE_READS=1), or always whole, for a reader
+        // that reads every path of the slices it visits, which range reads
+        // cannot save anything for.
+        enum class Reads { AsConfigured, Whole };
+
         explicit NormalGridVolume(const std::string& path);
         NormalGridVolume(const std::string& path, int level);
+        NormalGridVolume(const std::string& path, Reads reads);
+        NormalGridVolume(const std::string& path, int level, Reads reads);
         ~NormalGridVolume();
         NormalGridVolume(NormalGridVolume&&) noexcept;
         NormalGridVolume& operator=(NormalGridVolume&&) noexcept;

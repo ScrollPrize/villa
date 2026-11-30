@@ -1023,7 +1023,11 @@ static void throw_if_normal_grid_reads_failed(const vc::core::util::NormalGridVo
 }
 
 static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, const std::optional<CropBox3i>& crop_opt) {
-    vc::core::util::NormalGridVolume ngv(input_dir.string());
+    // Every path in the crop is read, so range reads could save nothing: the
+    // slices are read whole, as without them (main's export, unchanged: the
+    // memory, disk and access it takes, and a slice that cannot be read
+    // left out of the PLY, as it always was).
+    vc::core::util::NormalGridVolume ngv(input_dir.string(), vc::core::util::NormalGridVolume::Reads::Whole);
     const int sparse_volume = ngv.metadata().value("sparse-volume", 1);
 
     const CropBox3i crop = crop_opt.value_or(CropBox3i{
@@ -1032,6 +1036,9 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
                   std::numeric_limits<int>::max() / 4,
                   std::numeric_limits<int>::max() / 4),
     });
+
+    PlyWriter ply(out_ply);
+    ply.begin_ascii_streaming();
 
     struct PlaneCfg {
         int plane_idx;
@@ -1044,48 +1051,20 @@ static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, cons
         {1, "xz", 1, cv::Vec3b(0, 255, 0)},   // green
         {2, "yz", 0, cv::Vec3b(255, 0, 0)},   // blue
     };
-    const auto for_each_slice = [&](const auto& visit) {
-        for (const auto& pc : planes) {
-            const int crop_min = crop.min[pc.slice_axis];
-            const int crop_max = crop.max[pc.slice_axis];
-            int slice_start = align_down(crop_min, sparse_volume);
-            if (slice_start < crop_min) slice_start += sparse_volume;
 
-            for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
-                auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
-                if (grid) visit(pc, slice, *grid);
-            }
+    for (const auto& pc : planes) {
+        const int crop_min = crop.min[pc.slice_axis];
+        const int crop_max = crop.max[pc.slice_axis];
+        int slice_start = align_down(crop_min, sparse_volume);
+        if (slice_start < crop_min) slice_start += sparse_volume;
+
+        for (int slice = slice_start; slice < crop_max; slice += std::max(1, sparse_volume)) {
+            auto grid = ngv.query_nearest(point_for_slice_query(cv::Point3f(0.f, 0.f, 0.f), pc.plane_idx, slice), pc.plane_idx);
+            if (!grid) continue;
+            add_gridstore_paths_as_ply_polylines(ply, *grid, pc.plane_idx, slice, crop, pc.color_bgr);
         }
-    };
-
-    PlyWriter ply(out_ply);
-    if (ngv.readsRanges()) {
-        // With range reads, a slice whose read fails answers with no paths, as
-        // an empty one does. So every slice's paths are read, and kept, before
-        // out_ply is touched: a failed read leaves a PLY already there as it
-        // was, and the PLY is written from what was read, with no read after
-        // it is opened (a region evicted meanwhile is not read again). It is
-        // written as without range reads, straight into out_ply; the paths
-        // are held in memory until then.
-        struct Read {
-            const PlaneCfg* plane;
-            int slice;
-            SlicePaths paths;
-        };
-        std::vector<Read> reads;
-        for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
-            reads.push_back(Read{&pc, slice, grid.get(crop_query_rect(pc.plane_idx, crop))});
-        });
-        throw_if_normal_grid_reads_failed(ngv, out_ply);
-        ply.begin_ascii_streaming();
-        for (const auto& read : reads)
-            add_paths_as_ply_polylines(ply, read.paths, read.plane->plane_idx, read.slice, crop, read.plane->color_bgr);
-    } else {
-        ply.begin_ascii_streaming();
-        for_each_slice([&](const PlaneCfg& pc, int slice, const vc::core::util::GridStore& grid) {
-            add_gridstore_paths_as_ply_polylines(ply, grid, pc.plane_idx, slice, crop, pc.color_bgr);
-        });
     }
+
     ply.end_streaming();
 }
 
