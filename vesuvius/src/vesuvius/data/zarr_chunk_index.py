@@ -164,11 +164,16 @@ def _load_cached(
     return None, None
 
 
-def _save_cached(array_url: str, sig: str, bitmap: np.ndarray) -> None:
-    """Write override URL first, then sidecar, then per-host local fallback."""
+def _save_cached(array_url: str, sig: str, bitmap: np.ndarray, *, replace_override: bool = True) -> None:
+    """Write override URL first, then sidecar, then per-host local fallback.
+
+    With ``replace_override=False`` an existing override file is left untouched.
+    """
     blob = serialize_bitmap(bitmap, sig)
 
     override = _override_cache_url()
+    if override and not replace_override and _read_cache_blob(override) is not None:
+        override = None
     if override:
         if _write_cache_blob(override, blob):
             print(f"  Chunk occupancy cache SAVED to override: {override}")
@@ -216,6 +221,7 @@ def build_chunk_occupancy(
     verbose: bool = False,
     use_cache: bool = True,
     anon: bool = False,
+    publish_override: bool = False,
 ) -> Optional[np.ndarray]:
     """
     Build a boolean bitmap over the spatial chunk grid of a zarr v2 array.
@@ -230,6 +236,9 @@ def build_chunk_occupancy(
         anon: Use unsigned S3 requests when reading the input array. The
             override cache URL (``VESUVIUS_CHUNK_OCCUPANCY_URL``) is always
             accessed with default credentials and never inherits this flag.
+        publish_override: Replace an existing override cache with a bitmap
+            listed from a local array. Routine local relists leave it alone,
+            since a partial local copy can share the source's .zarray.
 
     Returns:
         A boolean numpy array over the *spatial* chunk grid (leading channel
@@ -374,7 +383,12 @@ def build_chunk_occupancy(
         )
 
     if use_cache and sig is not None:
-        _save_cached(array_url, sig, occupancy)
+        _save_cached(
+            array_url,
+            sig,
+            occupancy,
+            replace_override=publish_override or array_url.startswith("s3://"),
+        )
 
     return occupancy
 
