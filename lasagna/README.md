@@ -10,7 +10,8 @@ service, downloader, and full 2D/3D preprocessing stack.
 The bootstrap compiles the sibling `volume-cartographer`, `vc_reader` and
 `vc_object_store` packages from C++ source, and `uv` does not install system
 C++ libraries. Install them first. On Ubuntu 24.04, with the Universe
-component enabled:
+component enabled (as root, for example in a container, run the commands
+without `sudo`):
 
 ```bash
 sudo apt-get update
