@@ -74,6 +74,25 @@ inline std::wstring verbatim_path(std::wstring path)
     return out;
 }
 
+// Where Windows has no POSIX delete, remove_file first renames the file to
+// `.<name>.removing-<pid>-<n>` beside it, so such names are reserved. Listings skip them: the
+// file is about to go, or a removal stopped part way (the program ended between the rename and
+// the delete, or the rename back failed) and left it there.
+inline constexpr wchar_t kRemovalMark[] = L".removing-";
+inline bool removal_leftover(const std::string& name)
+{
+    const auto digits = [&](std::size_t from, std::size_t to) {
+        if (from >= to) return false;
+        for (auto i = from; i < to; ++i)
+            if (name[i] < '0' || name[i] > '9') return false;
+        return true;
+    };
+    const auto mark = name.rfind(".removing-");
+    if (name.size() < 2 || name[0] != '.' || mark == std::string::npos || mark < 2) return false;
+    const auto dash = name.find('-', mark + 10);
+    return dash != std::string::npos && digits(mark + 10, dash) && digits(dash + 1, name.size());
+}
+
 #ifdef _WIN32
 
 // open(2). The descriptor is binary and not inherited, and the file is shared for
@@ -95,8 +114,11 @@ void replace_file(const std::filesystem::path& from, const std::filesystem::path
 // Removes the file (or symbolic link) at `path`, or throws and leaves it as it was; a missing
 // file is not an error. A POSIX-semantics delete first, so the name is free at once and other
 // handles (open_file shares for delete) keep reading. Where that is refused (FAT, exFAT, older
-// Windows), the file is opened exclusively: the delete is then refused while another reader or
-// writer holds the file, instead of leaving the name pending until it closes.
+// Windows), the file is opened exclusively, so the delete is refused while another reader or
+// writer holds it; otherwise it is renamed to a temporary name beside it (see
+// removal_leftover) and deleted there, so the name is free at once even while a handle that
+// only reads attributes is still open. If that delete then fails, the file is renamed back; if
+// its name was taken meanwhile, the error names the temporary path where the file was left.
 void remove_file(const std::filesystem::path& path);
 int fstat(int fd, FileStat& out);
 const std::uint8_t* map_read(int fd, std::size_t size);

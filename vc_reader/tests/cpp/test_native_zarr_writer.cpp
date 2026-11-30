@@ -566,6 +566,63 @@ void removeWhileHeld(const fs::path& root)
     require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
 }
 
+// Windows: a handle that only reads attributes (as a size or date query opens) does not block an
+// exclusive open. Removing the shard's last chunk while one is open must still free the key at
+// once, and the store's inventory must not list a removed shard. On every platform the listings
+// skip the temporary name a removal uses (see platform::removal_leftover).
+void removeWhileAttributesHeld(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    const auto dir = root / "remove-attributes-held";
+    auto w = vcr::zarr::Writer::create(dir, o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), stored, body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    const auto shard = w.chunkPath({0, 0, 0});
+    require(vcr::LocalShard(shard, layout).readEntry(0, stored), "shard has the chunk");
+    const auto chunkKeys = [&] {
+        std::vector<std::string> keys;
+        for (const auto& object : vcr::zarr::Store(dir).list())
+            if (object.key != "zarr.json") keys.push_back(object.key);
+        return keys;
+    };
+    const auto key = shard.lexically_relative(dir).generic_string();
+    {  // a leftover of a removal that stopped part way is not listed
+        const auto leftover = shard.parent_path() / ("." + shard.filename().string() + ".removing-1-1");
+        std::ofstream(leftover) << "LEFT";
+        const auto slash = key.rfind('/');
+        const auto page = vcr::zarr::Store(dir).listPage(slash == std::string::npos ? "" : key.substr(0, slash + 1), {}, 100);
+        std::size_t pageChunks = 0;
+        for (const auto& object : page.objects) pageChunks += object.key != "zarr.json";
+        require(chunkKeys() == std::vector<std::string>{key} && pageChunks == 1, "listings skip a removal's temporary name");
+        fs::remove(leftover);
+        for (const char* other : {".zarray", "0.removing-1-1", "..removing-1-1", ".0.removing-1", ".0.removing-x-1",
+                                  ".0.removing-1-2.bak", ".0.removing--1"})
+            require(!vcr::platform::removal_leftover(other), std::string("not a removal's temporary name: ") + other);
+        require(vcr::platform::removal_leftover(".c.0.0.0.removing-8672-1"), "a removal's temporary name");
+    }
+#ifdef _WIN32
+    const HANDLE attributes = ::CreateFileW(shard.c_str(), FILE_READ_ATTRIBUTES,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(attributes != INVALID_HANDLE_VALUE, "an attribute-only handle opens");
+    struct Close { HANDLE h; ~Close() { ::CloseHandle(h); } } close{attributes};
+    // Such a handle must not block the removal, so a refusal fails the test.
+    require(w.removeChunk({0, 0, 0}), "the last chunk is removed");
+    std::error_code ec;
+    require(!fs::exists(shard, ec) && !ec, "a removed shard's key is free at once");
+    require(chunkKeys().empty(), "the inventory lists no removed shard");
+    w.writeChunk({0, 0, 0}, second.data(), second.size());
+    require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
+    require(chunkKeys() == std::vector<std::string>{key}, "the inventory lists only the new shard");
+#else
+    std::cout << "skipped: attribute-only handles are a Windows case\n";
+#endif
+}
+
 // A reader holding a shard open while a writer rewrites or removes it.
 void shardWhileRead(const fs::path& root)
 {
@@ -1126,6 +1183,7 @@ int main()
         replaceWhileOpen(root);
         shardWhileRead(root);
         removeWhileHeld(root);
+        removeWhileAttributesHeld(root);
         removeFileKeepsLinkTarget(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";

@@ -15,6 +15,7 @@
 #include <process.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -135,6 +136,19 @@ struct RenameInfoEx {
 constexpr DWORD kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
 constexpr FILE_INFO_BY_HANDLE_CLASS kFileRenameInfoEx = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
 
+// Renames the file open as `handle` (with DELETE access) to the full path `target`. FileRenameInfo
+// has the same layout, its first field read as ReplaceIfExists.
+bool rename_handle(HANDLE handle, const std::wstring& target, DWORD flags, FILE_INFO_BY_HANDLE_CLASS kind)
+{
+    std::vector<char> raw(sizeof(RenameInfoEx) + target.size() * sizeof(WCHAR));
+    auto* info = reinterpret_cast<RenameInfoEx*>(raw.data());
+    info->flags = flags;
+    info->root = nullptr;
+    info->nameBytes = static_cast<DWORD>(target.size() * sizeof(WCHAR));
+    std::memcpy(info->name, target.c_str(), target.size() * sizeof(WCHAR));
+    return ::SetFileInformationByHandle(handle, kind, info, static_cast<DWORD>(raw.size())) != 0;
+}
+
 // Renames `from` over `to` with POSIX semantics: the name changes at once and a handle
 // open on the old `to` (shared for delete) keeps reading the old file. Needs Windows 10 1607
 // and NTFS; returns false where unsupported or refused, and the caller falls back.
@@ -147,13 +161,7 @@ bool replace_posix(const std::filesystem::path& from, const std::filesystem::pat
     // A path with no verbatim form (device, drive-relative) is left to the MoveFileEx fallback.
     const std::wstring target = verbatim_path(std::filesystem::absolute(to, ignored).wstring());
     if (target.empty()) { ::CloseHandle(source); return false; }
-    std::vector<char> raw(sizeof(RenameInfoEx) + target.size() * sizeof(WCHAR));
-    auto* info = reinterpret_cast<RenameInfoEx*>(raw.data());
-    info->flags = kReplaceIfExists | kPosixSemantics;
-    info->root = nullptr;
-    info->nameBytes = static_cast<DWORD>(target.size() * sizeof(WCHAR));
-    std::memcpy(info->name, target.c_str(), target.size() * sizeof(WCHAR));
-    const bool done = ::SetFileInformationByHandle(source, kFileRenameInfoEx, info, static_cast<DWORD>(raw.size())) != 0;
+    const bool done = rename_handle(source, target, kReplaceIfExists | kPosixSemantics, kFileRenameInfoEx);
     ::CloseHandle(source);
     return done;
 }
@@ -200,17 +208,39 @@ void remove_file(const std::filesystem::path& path)
     ::CloseHandle(handle);
     if (removed) return;
     // No POSIX delete here (FAT, exFAT, older Windows). An ordinary delete of a file another
-    // handle holds would leave the name pending; an exclusive open is refused while a handle with
-    // data or delete access is open, and with none the name is gone when this handle closes. A
-    // handle that only reads attributes does not block the open and can still hold the name briefly.
+    // handle holds leaves the name taken until that handle closes. An exclusive open is refused
+    // while a handle with data or delete access is open. A handle that only reads attributes does
+    // not block that open, so the file is first renamed to a temporary dot-prefixed name beside it
+    // (see removal_leftover) and deleted there: the name is free at once, and the temporary file
+    // goes when the last handle closes.
     handle = ::CreateFileW(path.c_str(), DELETE | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) remove_failed(path, ::GetLastError());
+    static std::atomic<unsigned long> removals{0};
+    std::error_code ignored;
+    const auto full = std::filesystem::absolute(path, ignored);
+    const std::wstring original = verbatim_path(full.wstring());
+    const auto temporary = full.parent_path() / (L"." + full.filename().wstring() + kRemovalMark +
+                                                 std::to_wstring(::GetCurrentProcessId()) + L"-" +
+                                                 std::to_wstring(++removals));
+    const std::wstring hidden = verbatim_path(temporary.wstring());
+    if (original.empty() || hidden.empty() || !rename_handle(handle, hidden, 0, FileRenameInfo)) {
+        const DWORD error = original.empty() || hidden.empty() ? ERROR_INVALID_NAME : ::GetLastError();
+        ::CloseHandle(handle);
+        remove_failed(path, error);
+    }
     FILE_DISPOSITION_INFO legacy{TRUE};
-    const bool deleted = ::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy) != 0;
-    const DWORD error = deleted ? 0 : ::GetLastError();
+    if (!::SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof legacy)) {
+        const DWORD error = ::GetLastError();
+        const bool restored = rename_handle(handle, original, 0, FileRenameInfo);  // put it back
+        ::CloseHandle(handle);
+        if (!restored)  // something took the name meanwhile; say where the old file is
+            throw std::filesystem::filesystem_error(
+                "cannot remove file; its old contents are left under the second name", path, temporary,
+                std::error_code(static_cast<int>(error), std::system_category()));
+        remove_failed(path, error);
+    }
     ::CloseHandle(handle);
-    if (!deleted) remove_failed(path, error);
 }
 
 int fstat(int fd, FileStat& out)
