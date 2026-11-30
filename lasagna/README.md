@@ -33,30 +33,6 @@ Verify the selected PyTorch build and GPU access:
 python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'
 ```
 
-### Apple silicon (MPS)
-
-On a Mac the bootstrap selects the CPU build, which includes PyTorch's MPS
-backend. `fit.py` runs fits on the Apple GPU by default (`--device auto` picks
-CUDA, then MPS, then the CPU), or pass `--device mps` to require it. Volume
-fits sample the streamed uint8 chunks with native Metal kernels
-(`u8_sample_metal.py`, compiled at first use through
-`torch.mps.compile_shader`, so no Xcode or C++ build is needed), and flatten
-fits with `fused_flatten_adam_clamp` use a Metal clamped-Adam step
-(`flatten_clamped_adam_metal.py`). The step, bend and smooth mesh losses run as
-fused Metal kernels with their gradients (`mesh_loss_metal.py`). Set
-`LASAGNA_METAL=0` to use the plain PyTorch versions of all of these instead,
-which are much slower on MPS but useful for comparison. `--device cpu` also runs every fit mode, with the same PyTorch
-code.
-
-The `winding_vol` loss needs PyTorch 2.15 or newer on MPS: 2.11 has no MPS
-backward for its 3D grid sample, so there a fit whose stages weight it stops
-before optimization with an error. Run those fits with `--device cpu` or
-`cuda`, or a newer PyTorch.
-
-`compile_flatten` needs PyTorch 2.15 or newer on MPS: older Inductor versions
-generate Metal that fails to compile, and the fit then falls back to eager
-mode with a warning.
-
 The install exposes these commands, including the native Fiberlet processor
 packaged by the sibling Volume Cartographer Python distribution:
 
@@ -246,11 +222,12 @@ preprocessing commands above.
 
 ## Apple-silicon Macs (MPS) and CPU-only machines
 
-The 3D fit runs on CUDA, on Apple-silicon GPUs and on the CPU. Pass `--device mps` or `--device cpu` to `fit.py`; for
-the fit service, set `device` in the job config's `args`. The default stays `cuda`. Without CUDA the fit stops rather
-than fall back silently; on a Mac its error names `--device mps`. PyPI's macOS PyTorch wheels include MPS. The
-service's `/export_vis` takes `device` from its request body, also defaulting to `cuda`; VC3D's vis export doesn't set
-it, so that export still needs a CUDA service.
+The 3D fit runs on CUDA, on Apple-silicon GPUs and on the CPU. `--device` defaults to `auto`, which picks CUDA, then
+MPS, then the CPU, in `fit.py` (flatten fits included) and `cyl_init_tool.py`; pass `--device mps` or `--device cpu`
+to choose. For the fit service, set `device` in the job config's `args`, or leave it out for `auto`; the service's
+`/export_vis` also uses `auto` when its request body has no `device`, as with VC3D's vis export. An explicit
+`--device cuda` without CUDA stops rather than fall back silently; on a Mac its error names `--device mps`. PyPI's
+macOS PyTorch wheels include MPS.
 
 How the volumes are read:
 - **CUDA and ROCm** (`device.type == "cuda"`) keep the device-pointer chunk cache and its `.cu` kernels, unchanged.
@@ -278,6 +255,22 @@ How the volumes are read:
   `LASAGNA_METAL=0` gives their torch ops.
 - On the CPU only the chunk cache reads the variable: `1` raises there, as does an invalid value. The dense samplers
   ignore it off MPS, and CUDA never reads it.
+
+The same values govern two more sets of Metal kernels on MPS, compiled at first use like the samplers:
+- `mesh_loss_metal`: the step, bend and smooth mesh losses, each as one forward and one backward dispatch instead of
+  a few hundred small ops per step. The backward gathers per vertex with no float atomics, so it is deterministic.
+- `flatten_clamped_adam_metal`: flatten's clamped-Adam step (`fused_flatten_adam_clamp`), as one dispatch per
+  parameter, mirroring the Triton kernel CUDA uses.
+
+Unset, each runs when its shader compiles and otherwise uses the PyTorch code it mirrors, with the reason printed
+once; `0` uses the PyTorch code; `1` raises instead of falling back.
+
+PyTorch version limits on MPS:
+- The `winding_vol` loss needs PyTorch 2.15 or newer: 2.11 has no MPS backward for its 3D grid sample. On an older
+  PyTorch, a fit whose stages weight it stops before loading data, naming `--device cpu`, `cuda` or a newer PyTorch.
+  This includes a positive weight on a stage that never evaluates the loss; set that weight to 0.
+- `compile_flatten` needs PyTorch 2.15 or newer: older Inductor versions generate Metal that fails to compile, and
+  the fit falls back to eager mode with a warning.
 
 What to expect:
 - **Memory.** Nothing is evicted: every chunk a fit touches stays loaded until the fit ends, as with the CUDA cache.
