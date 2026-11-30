@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Tuple
@@ -132,6 +133,22 @@ def test_identity_image_patch_matches_slab(identity_pair):
     label = sample["fibers"].numpy().squeeze(0)
     assert set(np.unique(label).tolist()).issubset({0.0, 1.0})
     assert label.sum() > 0
+
+
+def test_dataset_releases_readers_after_last_reference(identity_pair):
+    mgr = _make_mgr(
+        image_url=identity_pair.image_url,
+        labels_url=identity_pair.labels_url,
+        transform_url=identity_pair.tform_url,
+        cache_dir=identity_pair.root,
+    )
+    dataset = CrossFrameZarrDataset(mgr, is_training=False)
+    dataset[0]
+    refs = tuple(weakref.ref(obj) for obj in (dataset, dataset._image_array, dataset._labels_array))
+
+    del dataset
+
+    assert all(ref() is None for ref in refs)
 
 
 def test_cache_roundtrip(identity_pair, tmp_path):
