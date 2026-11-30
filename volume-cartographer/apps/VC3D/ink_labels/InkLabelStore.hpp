@@ -112,7 +112,8 @@ inline constexpr const char* kSidecarSchema = "vc3d.ink_labels/1";
 // The .saving record: {"schema", "sidecar": the sidecar being written,
 // "replaces": {kind: {"sha256": hash of the file replaced, or null when the
 // save creates it, and for a checkpoint "aside": the name of the copy of the
-// replaced file kept until the save ends}}}. A kind the save does not touch is not listed; a listed
+// replaced file kept until the save ends; "temp": the new file's temp
+// name}}}. A kind the save does not touch is not listed; a listed
 // kind whose sidecar entry is null is removed by the save.
 inline constexpr const char* kSavingSchema = "vc3d.ink_labels.saving/1";
 inline constexpr int kMaxProvenanceEntries = 1000;

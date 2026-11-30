@@ -697,8 +697,14 @@ SaveOutcome saveLabels(const SaveRequest& request)
         }
         replaces[QLatin1String(kindName(kind))] = entry;
     };
-    for (const Pending* p : ordered)
+    for (const Pending* p : ordered) {
         recordReplaced(p->kind);
+        // The new file's temp name, so a repair can clear one a stopped save
+        // never renamed.
+        QJsonObject entry = replaces.value(QLatin1String(kindName(p->kind))).toObject();
+        entry["temp"] = str(p->temp.filename().string());
+        replaces[QLatin1String(kindName(p->kind))] = entry;
+    }
     if (dropsAutosaveValidation)
         recordReplaced(LabelKind::Validation);
     QJsonObject marker;
@@ -872,6 +878,8 @@ struct SavingRecord {
     std::map<LabelKind, std::pair<std::string, std::string>> touched;
     // Checkpoints: the copy of each replaced file the save kept beside it.
     std::map<LabelKind, fs::path> aside;
+    // The new files' temp names; one the save never renamed stays behind.
+    std::vector<fs::path> temps;
 };
 
 std::optional<SavingRecord> readSavingRecord(const StorePaths& paths, Target target, QString* error)
@@ -906,6 +914,12 @@ std::optional<SavingRecord> readSavingRecord(const StorePaths& paths, Target tar
         if (aside.size() > tempPrefix.size() && aside.compare(0, tempPrefix.size(), tempPrefix) == 0
             && aside.find('/') == std::string::npos && aside.find('\\') == std::string::npos)
             record.aside[kind] = paths.dir / aside;
+        // Temps are written under the trainer file's name for either target.
+        const std::string temp = entry.toObject().value("temp").toString().toStdString();
+        const std::string tempStem = paths.file(kind, Target::Trainer).filename().string() + ".tmp-";
+        if (temp.size() > tempStem.size() && temp.compare(0, tempStem.size(), tempStem) == 0
+            && temp.find('/') == std::string::npos && temp.find('\\') == std::string::npos)
+            record.temps.push_back(paths.dir / temp);
     }
     if (record.touched.empty()) {
         if (error)
@@ -975,6 +989,8 @@ RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QStri
             removeQuietly(savingPath);
             for (const auto& [kind, aside] : record->aside)
                 removeQuietly(aside);
+            for (const fs::path& temp : record->temps)
+                removeQuietly(temp);
             say(QStringLiteral("A save of the labels in %1 was interrupted after its files were written; it was completed.")
                     .arg(pathString(paths.dir)));
             return RepairResult::Finished;
@@ -983,6 +999,8 @@ RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QStri
             removeQuietly(savingPath);
             for (const auto& [kind, aside] : record->aside)
                 removeQuietly(aside);
+            for (const fs::path& temp : record->temps)
+                removeQuietly(temp);
             say(QStringLiteral("A save of the labels in %1 was interrupted before it replaced any file; the previous save is "
                                "unchanged.")
                     .arg(pathString(paths.dir)));
@@ -1038,6 +1056,8 @@ RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QStri
     removeQuietly(savingPath);
     for (const auto& [kind, aside] : record->aside)
         removeQuietly(aside);
+    for (const fs::path& temp : record->temps)
+        removeQuietly(temp);
     say(checkpoint ? QStringLiteral("A checkpoint of the labels in %1 was interrupted part way; the previous checkpoint was "
                                     "put back.")
                          .arg(pathString(paths.dir))
