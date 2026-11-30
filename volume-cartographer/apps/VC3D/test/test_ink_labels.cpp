@@ -275,6 +275,7 @@ private slots:
     void failedSidecarWritePutsFilesBack();
     void failedCheckpointKeepsTheOlderCheckpoint();
     void openRepairsAnInterruptedSave();
+    void interruptedCheckpointRestoresTheLastDraft();
     void flippedGridMovesLabelsOnOpen();
     void turnedGridMovesLabelsOnOpen();
     void flippedGridMovesLabelsInSession();
@@ -283,6 +284,7 @@ private slots:
     void agentUndoKeyHonorsOwnership();
     void workerSaveReadsSnapshot();
     void secondOpenIsReadOnly();
+    void saveAsNewVersionTakesTheLock();
     void keysCollideWithNothing();
     void controllerSaveAndReopen();
     void undoKeyBeatsPanelFocus();
@@ -1118,6 +1120,47 @@ void TestInkLabels::openRepairsAnInterruptedSave()
     QVERIFY(!fs::exists(paths.saving()));
 }
 
+void TestInkLabels::interruptedCheckpointRestoresTheLastDraft()
+{
+    QTemporaryDir dir;
+    const auto canvas = testCanvas({600, 400});
+    const CanvasKey key = canvasKeyFor(canvas);
+    StorePaths paths = storePathsFor(toPath(dir), "seg");
+    TileRaster raster({600, 400});
+    History history;
+    commitTo(raster, history, disc(100, 100, 40), paintOp(PaintClass::Ink, false, false));
+    QVERIFY(saveLabels(saveRequest(raster, paths, key, Target::Trainer, history.stateSerial())).ok);
+
+    // A draft-only version 2: one complete checkpoint, then one stopped after
+    // it replaced the supervision mask but before the ink.
+    paths.version = 2;
+    commitTo(raster, history, disc(300, 200, 40), paintOp(PaintClass::Ink, false, false));
+    QVERIFY(saveLabels(saveRequest(raster, paths, key, Target::Autosave, history.stateSerial())).ok);
+    const auto draftCounts = raster.counts();
+    commitTo(raster, history, disc(450, 300, 60), paintOp(PaintClass::Ink, false, false));
+    SaveRequest stopped = saveRequest(raster, paths, key, Target::Autosave, history.stateSerial());
+    stopped.crashAfterRenamesForTesting = 1;
+    QVERIFY(!saveLabels(stopped).ok);
+    QCOMPARE(saveGeneration(paths, Target::Autosave), SaveGeneration::Mixed);
+
+    // Restore opens the last complete draft, not an empty version.
+    Labeler l;
+    InkLabelController::OpenOptions two;
+    two.version = 2;
+    two.recover = RecoverPolicy::Restore;
+    const auto opened = l.labels->openForTesting(canvas, toPath(dir), "seg", two);
+    QVERIFY2(opened.ok, qPrintable(opened.message));
+    QVERIFY(opened.restoredAutosave);
+    QVERIFY(opened.warnings.join('\n').contains(QStringLiteral("previous checkpoint was put back")));
+    QCOMPARE(l.labels->session()->counts, draftCounts);
+    QVERIFY(!fs::exists(paths.saving(Target::Autosave)));
+    for (const auto& entry : fs::directory_iterator(paths.dir)) {
+        const std::string name = entry.path().filename().string();
+        QVERIFY2(name.find(".tmp-") == std::string::npos, name.c_str());
+        QVERIFY2(name.find(".unusable") == std::string::npos, name.c_str());
+    }
+}
+
 void TestInkLabels::flippedGridMovesLabelsOnOpen()
 {
     QTemporaryDir dir;
@@ -1361,6 +1404,34 @@ void TestInkLabels::secondOpenIsReadOnly()
     QCOMPARE(b.labels->applyShape(disc(100, 100, 20), Actor::User), uint64_t(0));
     QVERIFY(b.labels->session()->readOnly);
     QVERIFY(b.labels->session()->lockReason.contains(QStringLiteral("another VC3D")));
+}
+
+void TestInkLabels::saveAsNewVersionTakesTheLock()
+{
+    // Two VC3Ds open a segment with no label folder; the second takes the
+    // lock by painting. Save as new version in the first must not publish.
+    QTemporaryDir dir;
+    const auto canvas = testCanvas({600, 400});
+    Labeler a, b;
+    QVERIFY(a.labels->openForTesting(canvas, toPath(dir), "seg").ok);
+    QVERIFY(b.labels->openForTesting(canvas, toPath(dir), "seg").ok);
+    QVERIFY(b.labels->applyShape(disc(100, 100, 20), Actor::User) > 0);
+
+    const SaveOutcome refused = a.labels->saveAsNewVersion().result();
+    QVERIFY(!refused.ok);
+    QVERIFY2(refused.error.contains(QStringLiteral("another VC3D")), qPrintable(refused.error));
+    QVERIFY(a.labels->session()->readOnly);
+    StorePaths v2 = storePathsFor(toPath(dir), "seg");
+    v2.version = 2;
+    for (const LabelKind kind : kAllKinds)
+        QVERIFY(!fs::exists(v2.file(kind)));
+    QVERIFY(!fs::exists(v2.sidecar()));
+
+    // The holder still publishes its version.
+    const SaveOutcome published = b.labels->saveAsNewVersion().result();
+    QVERIFY2(published.ok, qPrintable(published.error));
+    settleWrites(*b.labels, b.labels->session()->paths);
+    QVERIFY(fs::exists(v2.file(LabelKind::Ink)));
 }
 
 void TestInkLabels::keysCollideWithNothing()

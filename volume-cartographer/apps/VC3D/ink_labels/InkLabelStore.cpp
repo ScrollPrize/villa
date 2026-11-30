@@ -682,10 +682,19 @@ SaveOutcome saveLabels(const SaveRequest& request)
     // file; that removal is part of the generation too.
     const bool dropsAutosaveValidation = request.target == Target::Autosave && !request.writeValidation;
     QJsonObject replaces;
+    // A checkpoint keeps each file it replaces beside it until the sidecar is
+    // written; the record names that copy so an interrupted checkpoint can be
+    // put back.
+    std::map<LabelKind, fs::path> asideFor;
     const auto recordReplaced = [&](LabelKind kind) {
         const fs::path finalPath = paths.file(kind, request.target);
+        const bool exists = fs::exists(finalPath, ec);
         QJsonObject entry;
-        entry["sha256"] = fs::exists(finalPath, ec) ? QJsonValue(str(fileSha256(finalPath))) : QJsonValue(QJsonValue::Null);
+        entry["sha256"] = exists ? QJsonValue(str(fileSha256(finalPath))) : QJsonValue(QJsonValue::Null);
+        if (exists && request.target == Target::Autosave) {
+            asideFor[kind] = tempPathFor(finalPath);
+            entry["aside"] = str(asideFor[kind].filename().string());
+        }
         replaces[QLatin1String(kindName(kind))] = entry;
     };
     for (const Pending* p : ordered)
@@ -719,12 +728,17 @@ SaveOutcome saveLabels(const SaveRequest& request)
         bool prevCopied = false;
         fs::path aside;         // checkpoint: the replaced file
         bool applied = false;
+        LabelKind kind = LabelKind::Ink;
     };
     std::vector<Step> steps;
-    for (Pending* p : ordered)
+    for (Pending* p : ordered) {
         steps.push_back({paths.file(p->kind, request.target), p->temp});
-    if (dropsAutosaveValidation)
+        steps.back().kind = p->kind;
+    }
+    if (dropsAutosaveValidation) {
         steps.push_back({paths.file(LabelKind::Validation, Target::Autosave), {}});
+        steps.back().kind = LabelKind::Validation;
+    }
     const auto previousOf = [](const fs::path& finalPath) { return fs::path(finalPath.string() + ".prev"); };
 
     const auto rollBack = [&]() -> bool {
@@ -791,7 +805,8 @@ SaveOutcome saveLabels(const SaveRequest& request)
                                 .arg(pathString(step.finalPath.filename()), QString::fromStdString(ec.message())));
             step.prevCopied = true;
         } else if (step.had) {
-            step.aside = tempPathFor(step.finalPath);
+            const auto recorded = asideFor.find(step.kind);
+            step.aside = recorded != asideFor.end() ? recorded->second : tempPathFor(step.finalPath);
             fs::create_hard_link(step.finalPath, step.aside, ec);
             if (ec) {
                 ec.clear();
@@ -855,6 +870,8 @@ struct SavingRecord {
     // Per kind the save touches: the hash after it (empty: the save removes
     // the file) and before it (empty: the file did not exist).
     std::map<LabelKind, std::pair<std::string, std::string>> touched;
+    // Checkpoints: the copy of each replaced file the save kept beside it.
+    std::map<LabelKind, fs::path> aside;
 };
 
 std::optional<SavingRecord> readSavingRecord(const StorePaths& paths, Target target, QString* error)
@@ -883,6 +900,12 @@ std::optional<SavingRecord> readSavingRecord(const StorePaths& paths, Target tar
         const auto after = sidecar->sha256.find(kind);
         record.touched[kind] = {after == sidecar->sha256.end() ? std::string() : after->second,
                                 before.isString() ? before.toString().toStdString() : std::string()};
+        // Only a temp name of the target file in the store's folder.
+        const std::string aside = entry.toObject().value("aside").toString().toStdString();
+        const std::string tempPrefix = paths.file(kind, target).filename().string() + ".tmp-";
+        if (aside.size() > tempPrefix.size() && aside.compare(0, tempPrefix.size(), tempPrefix) == 0
+            && aside.find('/') == std::string::npos && aside.find('\\') == std::string::npos)
+            record.aside[kind] = paths.dir / aside;
     }
     if (record.touched.empty()) {
         if (error)
@@ -950,12 +973,16 @@ RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QStri
                 return RepairResult::Failed;
             }
             removeQuietly(savingPath);
+            for (const auto& [kind, aside] : record->aside)
+                removeQuietly(aside);
             say(QStringLiteral("A save of the labels in %1 was interrupted after its files were written; it was completed.")
                     .arg(pathString(paths.dir)));
             return RepairResult::Finished;
         case SaveGeneration::Previous:
         case SaveGeneration::Settled:
             removeQuietly(savingPath);
+            for (const auto& [kind, aside] : record->aside)
+                removeQuietly(aside);
             say(QStringLiteral("A save of the labels in %1 was interrupted before it replaced any file; the previous save is "
                                "unchanged.")
                     .arg(pathString(paths.dir)));
@@ -963,45 +990,59 @@ RepairResult repairInterruptedSave(const StorePaths& paths, Target target, QStri
         case SaveGeneration::Mixed:
             break;
     }
-    if (target != Target::Trainer) {
-        say(QStringLiteral("An interrupted checkpoint left files of two different states in %1.").arg(pathString(paths.dir)));
-        return RepairResult::Failed;
-    }
-    // Every replaced file must come back from its .prev before any is moved.
+    // Every replaced file must come back, from its .prev (trainer) or the
+    // copy the checkpoint kept aside, before any is moved.
+    const bool checkpoint = target == Target::Autosave;
+    const auto keptCopy = [&](LabelKind kind) -> fs::path {
+        if (!checkpoint)
+            return paths.previous(kind);
+        const auto it = record->aside.find(kind);
+        return it == record->aside.end() ? fs::path() : it->second;
+    };
     std::vector<LabelKind> restore, remove;
     for (const auto& [kind, shas] : record->touched) {
-        const fs::path file = paths.file(kind, Target::Trainer);
+        const fs::path file = paths.file(kind, target);
         const std::string current = currentSha(file);
         if (current == shas.second)
             continue;
+        const fs::path kept = keptCopy(kind);
         if (current == shas.first && shas.second.empty()) {
             remove.push_back(kind);
-        } else if (current == shas.first && currentSha(paths.previous(kind)) == shas.second) {
+        } else if (current == shas.first && !kept.empty() && currentSha(kept) == shas.second) {
             restore.push_back(kind);
         } else {
-            say(QStringLiteral("An interrupted save left files of two different saves in %1, and %2 cannot be put back: it "
-                               "changed since, or its .prev copy is not the previous save. The labels are not read.")
-                    .arg(pathString(paths.dir), pathString(file.filename())));
+            say(checkpoint ? QStringLiteral("An interrupted checkpoint left files of two different states in %1, and %2 "
+                                            "cannot be put back.")
+                                 .arg(pathString(paths.dir), pathString(file.filename()))
+                           : QStringLiteral("An interrupted save left files of two different saves in %1, and %2 cannot be "
+                                            "put back: it changed since, or its .prev copy is not the previous save. The "
+                                            "labels are not read.")
+                                 .arg(pathString(paths.dir), pathString(file.filename())));
             return RepairResult::Failed;
         }
     }
     for (const LabelKind kind : restore) {
-        fs::rename(paths.previous(kind), paths.file(kind, Target::Trainer), ec);
+        fs::rename(keptCopy(kind), paths.file(kind, target), ec);
         if (ec) {
             say(QStringLiteral("Cannot put back %1: %2")
-                    .arg(pathString(paths.file(kind, Target::Trainer)), QString::fromStdString(ec.message())));
+                    .arg(pathString(paths.file(kind, target)), QString::fromStdString(ec.message())));
             return RepairResult::Failed;
         }
     }
     for (const LabelKind kind : remove)
-        fs::remove(paths.file(kind, Target::Trainer), ec);
+        fs::remove(paths.file(kind, target), ec);
     if (classify(paths, target, *record) != SaveGeneration::Previous) {
         say(QStringLiteral("An interrupted save in %1 could not be undone; the labels are not read.").arg(pathString(paths.dir)));
         return RepairResult::Failed;
     }
     removeQuietly(savingPath);
-    say(QStringLiteral("A save of the labels in %1 was interrupted part way; the previous save was put back.")
-            .arg(pathString(paths.dir)));
+    for (const auto& [kind, aside] : record->aside)
+        removeQuietly(aside);
+    say(checkpoint ? QStringLiteral("A checkpoint of the labels in %1 was interrupted part way; the previous checkpoint was "
+                                    "put back.")
+                         .arg(pathString(paths.dir))
+                   : QStringLiteral("A save of the labels in %1 was interrupted part way; the previous save was put back.")
+                         .arg(pathString(paths.dir)));
     return RepairResult::RolledBack;
 }
 

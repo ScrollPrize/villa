@@ -1716,8 +1716,10 @@ QFuture<SaveOutcome> InkLabelController::save(const SaveOptions& options)
 
 QFuture<SaveOutcome> InkLabelController::saveAsNewVersion()
 {
+    // The version is chosen and published under the store lock, the one the
+    // first edit takes: another VC3D that holds it turns this one read-only.
     QString why;
-    if (!canEdit(&why))
+    if (!prepareEdit(&why))
         return readyOutcome(failedOutcome(why));
     finishTransaction();
     if (auto it = _inFlight.find(_session->storeKey()); it != _inFlight.end()) {
