@@ -2,6 +2,7 @@
 
 #include "CState.hpp"
 #include "CommandLineToolRunner.hpp"
+#include "ink_labels/InkLabelStore.hpp"
 #include "overlays/InkDetectionOverlayController.hpp"
 
 #include "vc/core/PointCollections.hpp"
@@ -140,7 +141,18 @@ OpenSource PluginController::openSource() const
         source.annotationVolume = QString::fromStdString(voxels->volume);
         source.scale = voxels->scale;
     }
+    if (const auto store = state->loadedPointCollectionStore()) {
+        source.pointStore = QStringLiteral("%1/%2").arg(QString::fromStdString(store->storeUuid)).arg(store->generation);
+    }
+    source.pointsCurrent = state->pointCollectionsCurrent();
     return source;
+}
+
+QString PluginController::activeSegmentGrid() const
+{
+    CState* state = _host.state;
+    const auto surface = state ? state->activeSurface().lock() : nullptr;
+    return surface ? QString::fromStdString(vc3d::ink_labels::geometrySha256(*surface)) : QString();
 }
 
 PluginContext PluginController::gatherContext() const
@@ -223,6 +235,8 @@ bool PluginController::run(const QString& pluginId)
     if (!QDir().mkpath(outputDir)) return warn(tr("Cannot create the output folder %1").arg(outputDir));
 
     Run run{manifest, program, expansion.args, outputDir, expansion.resultPath, ctx.segmentId, openSource()};
+    // An overlay image is laid out on the segment's grid as it is now.
+    if (manifest.resultKind == ResultKind::InkOverlay) run.source.segmentGrid = activeSegmentGrid();
     writeRecord(run, QStringLiteral("started"));
 
     QPointer<PluginController> guard(this);
@@ -314,6 +328,13 @@ QString PluginController::loadResult(const Run& run)
             if (!state || state->activeSurfaceId() != run.segmentId.toStdString()) {
                 throw std::runtime_error("the active segment changed while the plugin ran");
             }
+            // Checked before the image is shown and selected: prediction-guided
+            // labeling reads the selected overlay at the grid's positions.
+            OpenSource now = openSource();
+            now.segmentGrid = activeSegmentGrid();
+            if (const QString changed = overlayChange(run.source, now); !changed.isEmpty()) {
+                throw std::runtime_error(changed.toStdString());
+            }
             if (!_host.inkOverlay) throw std::runtime_error("the ink detection overlay is not available");
             // Published detections come from the surface catalog; a plugin's
             // image is listed beside them for this session, unpublished.
@@ -325,9 +346,10 @@ QString PluginController::loadResult(const Run& run)
         }
 
         case ResultKind::Points: {
-            // The points are in the voxels of the volume open at the start, and
-            // the collections in memory are the open volume's.
-            if (const QString changed = sourceChange(run.source, openSource()); !changed.isEmpty()) {
+            // The points are in the voxels of the volume open at the start, the
+            // collections in memory are the open volume's, and they are kept
+            // in the store they were kept in at the start.
+            if (const QString changed = pointsChange(run.source, openSource()); !changed.isEmpty()) {
                 throw std::runtime_error(changed.toStdString());
             }
             VCCollection* live = state ? state->pointCollection() : nullptr;

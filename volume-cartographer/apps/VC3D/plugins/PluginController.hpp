@@ -58,6 +58,8 @@ private:
     [[nodiscard]] vc3d::plugins::PluginContext gatherContext() const;
     // The project and volume open now.
     [[nodiscard]] vc3d::plugins::OpenSource openSource() const;
+    // The active segment's grid hash (InkLabelStore's geometrySha256), or empty.
+    [[nodiscard]] QString activeSegmentGrid() const;
     void rebuildMenu();
     void showFolders();
     void finish(const Run& run, bool success, const QString& message);

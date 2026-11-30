@@ -400,3 +400,37 @@ TEST_CASE("A failed point-collection save prevents switching its store")
     CHECK_THROWS(state.closeAll());
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
 }
+
+TEST_CASE("A failed point write on a volume switch keeps the old volume's points apart from the new view")
+{
+    const auto project = vc::test::createTestProject();
+    CState state;
+    state.setVpkg(project.open());
+    const auto store = state.storeFor("point_collection");
+    REQUIRE(store);
+    const auto makeVolume = [](const std::string& name) {
+        const std::filesystem::path root = vc::test::testProjectDirectory() / name;
+        const vcr::zarr::CreateOptions levelZero{.shape = {4, 4, 4}, .chunks = {4, 4, 4}, .compressor = "", .overwrite = true};
+        vcr::zarr::Writer::create(root / "0", levelZero);
+        std::ofstream(root / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", name}, {"name", name}, {"format", "zarr"}, {"width", 4}, {"height", 4}, {"slices", 4}, {"voxelsize", 1.0}}.dump();
+        return Volume::New(root);
+    };
+    const auto first = makeVolume("point-switch-first");
+    const auto second = makeVolume("point-switch-second");
+    state.setCurrentVolume(first);
+    CHECK(state.pointCollectionsCurrent());
+    state.pointCollection()->addPoint("unsaved", {1, 2, 3});
+    // The store goes away with the edit pending, so the switch cannot write it.
+    state.objectStoreSession()->detach(*store);
+    state.setCurrentVolume(second);
+    // The first volume's points stay loaded for the retry, and are not
+    // reported as the open volume's: tools adding points in the second
+    // volume's voxels, the recovery record and plugin imports check this.
+    CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+    CHECK_FALSE(state.pointCollectionsCurrent());
+    CHECK(state.loadedPointCollectionStore() == store);
+    // Back in the first volume, they are the open volume's again.
+    state.setCurrentVolume(first);
+    CHECK(state.pointCollectionsCurrent());
+    CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+}

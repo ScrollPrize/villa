@@ -18,9 +18,12 @@
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <system_error>
 
@@ -31,6 +34,8 @@ const QString kLockFile = QStringLiteral("session.lock");
 const QString kRecordFile = QStringLiteral("session.json");
 const QString kPointsFile = QStringLiteral("points.json");
 constexpr int kRecordVersion = 1;
+// The key under which a points copy names the voxels its points are in.
+constexpr const char* kPointsVoxelsKey = "vc3d_recovery_volume";
 
 std::string localPath(const QString& path)
 {
@@ -111,8 +116,34 @@ struct SessionWrite
 {
     QString directory;
     std::shared_ptr<const PointCollections> points;  // Null: no points to keep
+    // The voxels of the points, written into the copy itself: the copy and
+    // the record are replaced one after the other, and a crash in between
+    // must not pair the points with another volume's voxels.
+    nlohmann::json voxels;
     QByteArray record;
 };
+
+// Adds the voxels to a points copy written by saveToJSON (whose readers
+// ignore other keys).
+bool addVoxels(const std::string& path, const nlohmann::json& voxels)
+{
+    nlohmann::json document;
+    try {
+        std::ifstream in(path);
+        document = nlohmann::json::parse(in);
+    } catch (const std::exception&) {
+        return false;
+    }
+    document[kPointsVoxelsKey] = voxels;
+    std::ofstream out(path, std::ios::trunc);
+    out << document.dump(4);
+    out.flush();
+    if (!out.good()) {
+        return false;
+    }
+    out.close();
+    return !out.fail();
+}
 
 bool writeSession(const SessionWrite& job)
 {
@@ -121,7 +152,7 @@ bool writeSession(const SessionWrite& job)
         // Write beside the copy and rename over it, so a crash mid-write
         // leaves the previous copy intact.
         const QString temporary = pointsPath + QStringLiteral(".tmp");
-        bool saved = job.points->saveToJSON(localPath(temporary));
+        bool saved = job.points->saveToJSON(localPath(temporary)) && addVoxels(localPath(temporary), job.voxels);
         if (saved) {
             std::error_code error;
             std::filesystem::rename(localPath(temporary), localPath(pointsPath), error);
@@ -183,6 +214,26 @@ SessionRecovery::LeftoverSession readLeftover(const QString& directory)
     }
     if (!session.updated.isValid()) {
         session.updated = QFileInfo(directory).lastModified();
+    }
+    // A copy that names its voxels is in those, whatever the record says: the
+    // record may be from the write before it, when VC3D stopped in between.
+    // Copies written before VC3D named them use the record's.
+    if (QFile points(QDir(directory).filePath(kPointsFile)); points.open(QIODevice::ReadOnly)) {
+        const QJsonObject copy = QJsonDocument::fromJson(points.readAll()).object();
+        if (const QJsonValue named = copy.value(QString::fromLatin1(kPointsVoxelsKey)); named.isObject()) {
+            const QJsonObject volume = named.toObject();
+            session.volumeId = volume.value(QStringLiteral("id")).toString();
+            session.annotationVolume = volume.value(QStringLiteral("annotation_volume")).toString();
+            const double scale = volume.value(QStringLiteral("scale")).toDouble(1.0);
+            session.annotationScale = std::isfinite(scale) && scale > 0 ? scale : 1.0;
+            // And it holds what it holds, whatever the record counted.
+            const QJsonObject collections = copy.value(QStringLiteral("collections")).toObject();
+            session.collectionCount = int(collections.size());
+            session.pointCount = 0;
+            for (auto it = collections.constBegin(); it != collections.constEnd(); ++it) {
+                session.pointCount += int(it.value().toObject().value(QStringLiteral("points")).toObject().size());
+            }
+        }
     }
     return session;
 }
@@ -398,9 +449,16 @@ void SessionRecovery::flush()
     }
     record[QStringLiteral("collections")] = _collectionCount;
     record[QStringLiteral("points")] = _pointCount;
+    // The same voxels go into the points copy; empty when none are recorded.
+    nlohmann::json voxels = nlohmann::json::object();
+    if (!_annotationVolume.isEmpty()) {
+        voxels["id"] = _volumeId.toStdString();
+        voxels["annotation_volume"] = _annotationVolume.toStdString();
+        voxels["scale"] = _annotationScale;
+    }
 
-    _write = QtConcurrent::run(writeSession,
-                               SessionWrite{_sessionDir, std::move(points), QJsonDocument(record).toJson()});
+    _write = QtConcurrent::run(writeSession, SessionWrite{_sessionDir, std::move(points), std::move(voxels),
+                                                          QJsonDocument(record).toJson()});
     _writeWatcher->setFuture(_write);
 }
 

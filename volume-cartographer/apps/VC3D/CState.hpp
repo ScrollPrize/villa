@@ -147,6 +147,13 @@ public:
     // The store one of the volume's point collections is kept in; nullopt for
     // a surface's corrections and in windows without their own collections.
     std::optional<vc::objects::AttachmentIdentity> pointCollectionStore(uint64_t collectionId) const;
+    // Whether the volume's point collections in memory are the open volume's,
+    // in its voxels (always in windows without their own collections). False
+    // while the previous volume's edits wait to be written: new points would
+    // be in the wrong voxels, so tools that add points refuse until then.
+    bool pointCollectionsCurrent() const;
+    // The store the volume's point collections in memory are kept in.
+    std::optional<vc::objects::AttachmentIdentity> loadedPointCollectionStore() const;
 
     // --- Teardown ---
     void closeAll(const std::function<void()>& afterSave = {});
@@ -184,6 +191,9 @@ signals:
     void objectStoreObservationFailed(const QString& error);
     // The stores beside the project, or the store a kind is routed to, changed.
     void storeRoutesChanged();
+    // The volume's point collections in memory were reloaded, or
+    // pointCollectionsCurrent() changed.
+    void pointCollectionsLoaded();
     void vpkgChanged(std::shared_ptr<VolumePkg> vpkg);
     // An umbilicus was committed, or a store was attached or detached.
     void umbilicusChanged();

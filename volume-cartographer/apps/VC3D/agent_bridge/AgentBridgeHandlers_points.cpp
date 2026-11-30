@@ -216,6 +216,13 @@ QJsonObject AgentBridgeServer::handlePointsCommit(const QJsonValue& params)
         data["detail"] = "point collection store is unavailable";
         throw AgentBridgeError{-32010, "Internal error", data};
     }
+    // The points are in the open volume's voxels; the collections in memory
+    // may still be the previous volume's while its edits wait to be saved.
+    if (!state->pointCollectionsCurrent()) {
+        QJsonObject data;
+        data["detail"] = "the previous volume's point edits are not saved yet; retry later";
+        throw AgentBridgeError{-32010, "Point collections are not the open volume's", data};
+    }
 
     const std::string col = collection.toStdString();
     QJsonArray pointIds;

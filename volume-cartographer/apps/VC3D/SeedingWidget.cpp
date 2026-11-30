@@ -919,6 +919,15 @@ void SeedingWidget::finalizePathLabelWraps(bool shiftHeld)
         displayPaths();
         return;
     }
+    // The path is in the open volume's voxels; the collections in memory may
+    // still be the previous volume's while its edits wait to be saved.
+    if (_state && !_state->pointCollectionsCurrent()) {
+        isDrawing = false;
+        currentPath.points.clear();
+        displayPaths();
+        infoLabel->setText(tr("Points were not added: the previous volume's point edits are not saved yet."));
+        return;
+    }
 
     if (!usePatchIntersections) {
         // Ensure distance transform available for center-of-band selection.

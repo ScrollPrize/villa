@@ -198,6 +198,29 @@ QString sourceChange(const OpenSource& started, const OpenSource& now)
     return {};
 }
 
+QString overlayChange(const OpenSource& started, const OpenSource& now)
+{
+    if (QString changed = sourceChange(started, now); !changed.isEmpty()) return changed;
+    if (now.segmentGrid != started.segmentGrid) {
+        return QStringLiteral("the active segment's grid changed (for example, it was flipped) while the plugin "
+                              "ran, so the image no longer lines up with it");
+    }
+    return {};
+}
+
+QString pointsChange(const OpenSource& started, const OpenSource& now)
+{
+    if (QString changed = sourceChange(started, now); !changed.isEmpty()) return changed;
+    if (!now.pointsCurrent) {
+        return QStringLiteral("the point collections in memory are still the previous volume's, whose edits "
+                              "are not saved yet");
+    }
+    if (now.pointStore != started.pointStore) {
+        return QStringLiteral("point collections were routed to another store while the plugin ran");
+    }
+    return {};
+}
+
 QString resultKindName(ResultKind kind)
 {
     switch (kind) {

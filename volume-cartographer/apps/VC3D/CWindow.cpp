@@ -835,6 +835,13 @@ CWindow::CWindow(size_t cacheSizeGB) :
     updateProjectNameLabel();
     connect(_state, &CState::poiChanged, this, &CWindow::onFocusPOIChanged);
     connect(_state, &CState::surfaceWillBeDeleted, this, &CWindow::onSurfaceWillBeDeleted);
+    connect(_state, &CState::pointCollectionsLoaded, this, [this]() {
+        if (!_state->pointCollectionsCurrent()) {
+            showStatusBarMessage(tr("The previous volume's point edits could not be saved. Adding points waits "
+                                    "until they are; VC3D keeps retrying."),
+                                 15000);
+        }
+    });
     startDraftRecovery();
 
     _axisAlignedSliceController = std::make_unique<AxisAlignedSliceController>(_state, this);
@@ -1679,16 +1686,21 @@ void CWindow::startSessionRecovery(bool offerLeftovers)
     _sessionRecovery->begin(_state->pointCollection());
     _sessionRecovery->setProject(projectPath());
     _sessionRecovery->setSegment(QString::fromStdString(_state->activeSurfaceId()));
-    // The point collections in memory are the open volume's, in its voxels.
+    // The point collections in memory are the open volume's, in its voxels,
+    // except while the previous volume's edits wait to be written: then they
+    // are still that volume's, and the record keeps naming it.
     const auto currentVoxels = [this]() -> std::optional<SessionRecovery::Voxels> {
         const auto& voxels = _state->annotationVolume();
-        if (!voxels) {
+        if (!voxels || !_state->pointCollectionsCurrent()) {
             return std::nullopt;
         }
         return SessionRecovery::Voxels{QString::fromStdString(_state->currentVolumeId()),
                                        QString::fromStdString(voxels->volume), voxels->scale};
     };
     const auto recordVolume = [this, currentVoxels] {
+        if (!_state->pointCollectionsCurrent()) {
+            return;
+        }
         const auto voxels = currentVoxels().value_or(SessionRecovery::Voxels{});
         _sessionRecovery->setVolume(voxels.volumeId, voxels.annotationVolume, voxels.scale);
     };
@@ -1698,6 +1710,7 @@ void CWindow::startSessionRecovery(bool offerLeftovers)
         recordVolume();
     });
     connect(_state, &CState::volumeChanged, _sessionRecovery, [recordVolume] { recordVolume(); });
+    connect(_state, &CState::pointCollectionsLoaded, _sessionRecovery, [recordVolume] { recordVolume(); });
     connect(_surfacePanel.get(), &SurfacePanelController::surfaceActivated,
             _sessionRecovery, &SessionRecovery::setSegment);
     connect(_surfacePanel.get(), &SurfacePanelController::surfaceActivatedPreserveEditing,
