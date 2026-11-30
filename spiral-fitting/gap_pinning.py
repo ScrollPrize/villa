@@ -96,9 +96,9 @@ class PinTableSettings:
     # fills nodes without pins.
     fill_mode: str = 'smooth'
     refine_iterations: int = 0
-    # 'holes' only: weight of the membrane (2D Dirichlet energy between
-    # adjacent pinned nodes of a sheet, in physical spacing; dimensionless,
-    # relative to one pin's squared misfit) in the refinement's least
+    # 'holes' only: weight of the membrane (a spring on every lattice edge,
+    # along the angle and across rows alike, between two pinned nodes of a
+    # sheet; relative to one pin's squared misfit) in the refinement's least
     # squares. It keeps the problem well posed where a node holds only a
     # sliver of its pins' bilinear weight (see refine_nodes).
     refine_smoothing: float = 0.03
@@ -243,19 +243,17 @@ def sample_nodes(grid, geom, u, z):
     return out
 
 
-def membrane_edges(geom, settings, dr, pinned):
+def membrane_edges(settings, pinned):
     """The membrane of refine_nodes: per u edge (node i to i + 1 of a row on
     the unrolled strip) and z edge (row to row + 1), the weight
-    refine_smoothing * h_z / h_u resp. * h_u / h_z (h_u the node's arc,
-    along_theta_half_width; h_z the row spacing: the discrete 2D Dirichlet
-    energy, so the weight does not depend on the grid spacing), zero unless
-    both ends are pinned. Returns (u weights [Z, num_u - 1], z weights
-    [Z - 1, num_u])."""
-    _, arc = along_theta_half_width(geom, settings, dr)
-    h_z = geom.row_spacing
+    refine_smoothing if both ends are pinned, else zero. Isotropic in lattice
+    units: the same along the angle and across rows, whatever the cells'
+    physical aspect (h_u / h_z ranges from near 0 in the core to about 1 at
+    the outer sheets) and whatever the pin density. Returns (u weights
+    [Z, num_u - 1], z weights [Z - 1, num_u])."""
     lam = float(settings.refine_smoothing)
-    along_u = lam * (h_z / (0.5 * (arc[:-1] + arc[1:])))[None, :] * (pinned[:, :-1] & pinned[:, 1:])
-    along_z = lam * (arc / h_z)[None, :] * (pinned[:-1] & pinned[1:])
+    along_u = lam * (pinned[:, :-1] & pinned[:, 1:]).to(torch.float64)
+    along_z = lam * (pinned[:-1] & pinned[1:]).to(torch.float64)
     return along_u, along_z
 
 
@@ -284,7 +282,7 @@ def membrane_pull(values, along_u, along_z):
     return pull
 
 
-def refine_nodes(num, den, geom, settings, dr, u, z, residual, weight):
+def refine_nodes(num, den, geom, settings, u, z, residual, weight):
     """(values on the pinned nodes, misfit report per iteration): the splat
     mean, then ``refine_iterations`` preconditioned Jacobi steps on
 
@@ -305,16 +303,22 @@ def refine_nodes(num, den, geom, settings, dr, u, z, residual, weight):
     neighbours, with a pull that grows continuously with how far it departs
     from them (no threshold); a node its pins fix barely moves, and where the
     pins ask for one smooth surface the change is of the order of
-    refine_smoothing times its local curvature over the node's pin weight (a
-    constant offset is not changed at all). The membrane's stationary point
-    is a regularised least squares, so more iterations converge instead of
-    running away."""
+    refine_smoothing times its local curvature (in lattice units) over the
+    node's pin weight (a constant offset is not changed at all). A node whose
+    only pin asks a more than its neighbours' pins, at bilinear weight b,
+    settles about b a / (b^2 + refine_smoothing) from a neighbour joined by
+    one edge (a / b unregularised); a row of such nodes under a fiber with n
+    pins per node moves together, about n b a / (n b^2 + refine_smoothing),
+    so the hold weakens as the pins get denser (the edge weight is
+    absolute, the data weight sums over pins).
+    The membrane's stationary point is a regularised least squares, so more
+    iterations converge instead of running away."""
     pinned = den > 1e-12
     values = torch.where(pinned, num / den.clamp(min=1e-300), torch.zeros_like(num))
     iterations = int(settings.refine_iterations)
     smooth = iterations > 0 and float(settings.refine_smoothing) > 0
     if smooth:
-        along_u, along_z = membrane_edges(geom, settings, dr, pinned)
+        along_u, along_z = membrane_edges(settings, pinned)
         stiffness = membrane_stiffness(along_u, along_z)
     report = []
     for step in range(iterations + 1):
@@ -341,7 +345,7 @@ def hole_fill(num, den, geom, settings, dr, u, z, residual, weight):
     decaying confidence; pinned nodes get confidence pinned_stiffness /
     anchor_stiffness."""
     pinned = den > 1e-12
-    values, report = refine_nodes(num, den, geom, settings, dr, u, z, residual, weight)
+    values, report = refine_nodes(num, den, geom, settings, u, z, residual, weight)
     half_u, arc = along_theta_half_width(geom, settings, dr)
     half_z = z_half_width(geom, settings)
     passes = int(settings.fill_passes)

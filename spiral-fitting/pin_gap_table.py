@@ -159,9 +159,10 @@ def build_parser():
                              'nodes against the pins (bilinear splat and sampling), regularised '
                              'by --refine-smoothing')
     parser.add_argument('--refine-smoothing', type=float, default=0.03,
-                        help='with --refine-iterations: weight of a membrane (2D Dirichlet energy '
-                             'between adjacent pinned nodes of a sheet, physical spacing; relative '
-                             "to one pin's squared misfit) in the refinement's least squares. It "
+                        help='with --refine-iterations: weight of a membrane (a spring on every '
+                             'lattice edge between two pinned nodes of a sheet, the same along the '
+                             "angle and across rows; relative to one pin's squared misfit) in the "
+                             "refinement's least squares. It "
                              'stops nodes that hold only a sliver of their pins\' bilinear weight '
                              'from running away where nearby pins disagree (single-node gap spikes); '
                              '0 is the unregularised fit, which diverges at such nodes as the '

@@ -639,38 +639,77 @@ def test_direct_write_moves_only_the_logits_and_reports_limits():
     assert limits['non_conflicting_pins_misfit']['mean'] < 0.1
 
 
-def _conflicting_pins(make, geom, sheet=5, node=20, row=4):
-    # Two pins in one bilinear cell of sheet 5, both on a lattice row and next
-    # to node 20: one on it asking 0, one 0.05 cells along asking +2 voxels.
-    # Node 21 holds only 5% of the second pin's weight: the unregularised
-    # least squares fits that pin by moving node 21 ~40 voxels.
-    theta = torch.tensor([node + 1e-3, node + 0.05]) * 2 * math.pi / geom.T
-    z = torch.full((2,), (row + 1e-3) * geom.row_spacing)
-    sheets = torch.full((2,), sheet)
-    r = pin_radii(make(), theta, z, sheets) + torch.tensor([0.0, 2.0])
-    return {'theta': theta, 'z': z, 'r': r, 'sheet': sheets}
+def _conflicting_pins(make, geom, case, sheet=5, node=20, row=4):
+    # Pins on sheet 5 that disagree by 2 voxels within one bilinear cell: one
+    # set exactly on node 20 / lattice row 4 asking 0, one 0.05 cells off it
+    # asking +2, so the far corner(s) hold only 5% of the second set's weight
+    # and the unregularised least squares fits it by moving them ~40 voxels.
+    # 'u': one pin each, 0.05 cells along theta (node 21 weakly held);
+    # 'z': the same 0.05 rows up (node 20 of row 5 weakly held);
+    # 'ridge': two fibers of 200 pins along theta, one on row 4, one 0.05 rows
+    # above it (all of row 5 under the fiber weakly held, moving together).
+    # Returns the pins and the weak set's pins per node.
+    if case == 'ridge':
+        n, span = 200, 2.5
+        theta = torch.linspace(0.5, 0.5 + span, n)
+        theta = torch.cat([theta, theta + 0.003])
+        rows = torch.cat([torch.full((n,), row + 1e-3), torch.full((n,), row + 0.05)])
+        ask = torch.cat([torch.zeros(n), torch.full((n,), 2.0)])
+        per_node = n / (span * geom.T / (2 * math.pi))
+    else:
+        nodes = torch.tensor([node + 1e-3, node + (0.05 if case == 'u' else 1e-3)])
+        theta = nodes * 2 * math.pi / geom.T
+        rows = torch.tensor([row + 1e-3, row + (0.05 if case == 'z' else 1e-3)])
+        ask = torch.tensor([0.0, 2.0])
+        per_node = 1.0
+    z = rows * geom.row_spacing
+    sheets = torch.full(theta.shape, sheet)
+    r = pin_radii(make(), theta, z, sheets) + ask
+    return {'theta': theta, 'z': z, 'r': r, 'sheet': sheets}, per_node
 
 
-def test_refinement_does_not_run_away_at_weakly_held_nodes():
+def _largest_change(params, make, pins, smoothing, iterations):
+    plan = build_target(make(), pins, _settings(params, fill_mode='holes',
+                                                refine_iterations=iterations,
+                                                refine_smoothing=smoothing))
+    return float(plan.delta.abs().max())
+
+
+@pytest.mark.parametrize('case', ['u', 'z', 'ridge'])
+def test_refinement_does_not_run_away_at_weakly_held_nodes(case):
     params, make = _model()
     geom = StripGeometry(make(), int(params.num_by_winding.max()))
-    pins = _conflicting_pins(make, geom)
-
-    def weak_node_change(smoothing, iterations):
-        plan = build_target(make(), pins, _settings(params, fill_mode='holes',
-                                                    refine_iterations=iterations,
-                                                    refine_smoothing=smoothing))
-        return float(plan.delta[4, 5, 21].abs())
-
+    pins, per_node = _conflicting_pins(make, geom, case)
     # Unregularised: far beyond anything the pins ask (2 voxels), growing
-    # with the iteration count.
-    old10, old30 = weak_node_change(0.0, 10), weak_node_change(0.0, 30)
+    # with the iteration count toward ask / b = 40.
+    old10, old30 = (_largest_change(params, make, pins, 0.0, it) for it in (10, 30))
     assert old10 > 8.0 and old30 > 1.8 * old10
-    # The membrane (the default) keeps it within what the pins ask, and
-    # more iterations converge.
-    default = PinTableSettings(theta_nodes=1).refine_smoothing
-    new10, new30 = weak_node_change(default, 10), weak_node_change(default, 30)
-    assert new10 < 2.0 and abs(new30 - new10) < 0.1
+    # The membrane (the default) bounds it, along the angle, along z and for
+    # a whole row alike. The bound is the one-dimensional regularised least
+    # squares of the weak node(s) against one edge to a neighbour held by the
+    # competing pins: n pins per node at bilinear weight b asking a settle at
+    # n b a / (n b^2 + lambda) (3.1 voxels for one pin; 16.4 for this ridge's
+    # ~8.4 pins per node, where the anisotropic membrane of the lattice's
+    # 0.42 aspect reached 18.8). Iterations converge (to within 1% between
+    # 100 and 1000) instead of running away.
+    lam = PinTableSettings(theta_nodes=1).refine_smoothing
+    b, ask = 0.05, 2.0
+    bound = per_node * b * ask / (per_node * b * b + lam)
+    changes = [_largest_change(params, make, pins, lam, it) for it in (10, 30, 100, 1000)]
+    assert max(changes) < bound
+    assert abs(changes[3] - changes[2]) < 0.01 * changes[3]
+
+
+def test_refinement_membrane_is_isotropic_in_lattice_units():
+    # On this lattice (h_u / h_z = 0.42) a pin 0.05 cells off its node along
+    # the angle and one 0.05 rows off along z move their weak node alike
+    # (the spacing-weighted membrane moved them 1.6 resp. 3.1 voxels).
+    params, make = _model()
+    geom = StripGeometry(make(), int(params.num_by_winding.max()))
+    along_u, along_z = (_largest_change(params, make, _conflicting_pins(make, geom, case)[0],
+                                        PinTableSettings(theta_nodes=1).refine_smoothing, 100)
+                         for case in ('u', 'z'))
+    assert along_u == pytest.approx(along_z, abs=1e-3)
 
 
 def test_refinement_smoothing_leaves_a_consistent_smooth_fit_alone():
@@ -691,3 +730,25 @@ def test_refinement_smoothing_leaves_a_consistent_smooth_fit_alone():
     offset = _pins(make, list(range(2, 9)), 30000, extra=lambda s, t, z: torch.full_like(z, 1.5))
     torch.testing.assert_close(plan(0.03, offset).target, plan(0.0, offset).target, rtol=0,
                                atol=1e-5)
+
+
+def test_refinement_without_smoothing_is_the_previous_least_squares():
+    # --refine-smoothing 0 reproduces the refinement as it was before the
+    # membrane (values recorded from that implementation, 4293f98e7, on this
+    # case).
+    params, make = _model()
+    pins = _pins(make, [3, 4, 5], 400, noise=1.5, seed=11)
+    plan = build_target(make(), pins, _settings(params, fill_mode='holes', refine_iterations=6,
+                                                refine_smoothing=0.0))
+    delta = plan.delta.flatten()
+    assert tuple(plan.delta.shape) == (10, 11, 61)
+    assert float(delta.abs().sum()) == pytest.approx(9679.776135351582, rel=1e-12)
+    assert float((delta * delta).sum()) == pytest.approx(24775.11267946181, rel=1e-12)
+    expected = {3574: -14.008919267986492, 2903: -14.00890996070431, 3575: -14.00890957554635,
+                2965: 11.39829445556487, 2900: 10.995145276848787, 3513: -9.339279511992551}
+    for index, value in expected.items():
+        assert float(delta[index]) == pytest.approx(value, rel=1e-12)
+    misfit = [0.394950253881318, 0.26762045340890656, 0.20533078896469156, 0.16786387962961025,
+              0.14261982465443976, 0.12483963448145258, 0.1117510846414761]
+    assert [r['mean'] for r in plan.report['refinement_misfit_per_iteration']] == \
+        pytest.approx(misfit, rel=1e-12)
