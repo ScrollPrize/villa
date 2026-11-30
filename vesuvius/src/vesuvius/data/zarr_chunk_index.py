@@ -106,9 +106,9 @@ def deserialize_bitmap(blob: bytes, expected_sig: str, expected_grid: Tuple[int,
 
 
 def _read_cache_blob(url: str) -> Optional[bytes]:
-    """Read raw bytes from a cache URL, or None on miss. Never uses anon."""
+    """Read raw bytes from a cache URL, or None on miss. Plain HTTP(S) is read anonymously."""
     try:
-        return _read_url(url)
+        return _read_url(url, anon=url.startswith(("http://", "https://")))
     except Exception as e:
         warnings.warn(f"Failed to read chunk occupancy cache at {url}: {e}")
         return None
