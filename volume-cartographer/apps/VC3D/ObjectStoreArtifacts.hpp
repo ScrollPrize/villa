@@ -1,7 +1,7 @@
 #pragma once
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
 #include <vc_object_store/Uuid.hpp>
-#include "vc/core/util/AtomicFile.hpp"
+#include <vc_reader/zarr.hpp>
 #include <QCryptographicHash>
 #include <QTemporaryDir>
 #include <filesystem>
@@ -19,8 +19,9 @@ inline std::map<std::string, std::filesystem::path> materializeJsonDocuments(
     QCryptographicHash hash(QCryptographicHash::Sha256);
     for (const auto& [uuid, document] : documents) {
         vc::objects::util::canonicalUuid(uuid);
-        hash.addData(QByteArrayView(uuid.data(), qsizetype(uuid.size())));
-        hash.addData(QByteArrayView(document.data(), qsizetype(document.size())));
+        // Qt 6.2 has no QByteArrayView overload.
+        hash.addData(uuid.data(), qsizetype(uuid.size()));
+        hash.addData(document.data(), qsizetype(document.size()));
     }
     if (!temporary) temporary = std::make_shared<QTemporaryDir>();
     if (!temporary->isValid()) throw std::runtime_error("Cannot create object transport directory");
@@ -34,7 +35,7 @@ inline std::map<std::string, std::filesystem::path> materializeJsonDocuments(
             // Named temporary files also work where a sandbox cannot publish
             // Qt's unnamed O_TMPFILE through /proc/self/fd. Keep atomic rename
             // and durability in the shared writer.
-            vc::core::util::atomicWriteString(path, document);
+            vcr::zarr::atomicWrite(path, document, vcr::zarr::Durability::Fsync);
         }
         paths.emplace(uuid, path);
     }

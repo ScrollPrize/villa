@@ -362,6 +362,16 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(
             "the Lasagna bootstrap requires the sibling vc_object_store checkout"
         )
+    vc_reader = project.parent / "vc_reader"
+    if not (vc_reader / "pyproject.toml").is_file():
+        raise SystemExit(
+            "the Lasagna bootstrap requires the sibling vc_reader checkout"
+        )
+    gpu_manager = project.parent / "gpu_manager"
+    if not (gpu_manager / "pyproject.toml").is_file():
+        raise SystemExit(
+            "the Lasagna bootstrap requires the sibling gpu_manager checkout"
+        )
     print(f"PyTorch backend: {backend} ({reason})", flush=True)
     if hint is not None:
         print(hint, flush=True)
@@ -405,9 +415,19 @@ def main(argv: list[str] | None = None) -> int:
         environment=volume_cartographer_build_environment(),
     )
     run(
+        [uv, "pip", "install", "--python", str(venv_python), "-e", str(vc_reader)],
+        dry_run=args.dry_run,
+        environment=volume_cartographer_build_environment(),
+    )
+    run(
         [uv, "pip", "install", "--python", str(venv_python), "-e", str(object_store)],
         dry_run=args.dry_run,
         environment=volume_cartographer_build_environment(),
+    )
+    # Lasagna depends on villa-gpu-manager, which is not on PyPI.
+    run(
+        [uv, "pip", "install", "--python", str(venv_python), "-e", str(gpu_manager)],
+        dry_run=args.dry_run,
     )
     run(
         [uv, "pip", "install", "--python", str(venv_python), "-e", str(project)],

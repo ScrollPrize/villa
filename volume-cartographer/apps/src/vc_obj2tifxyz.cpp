@@ -2,7 +2,6 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/util/StoreSurfaces.hpp"
 #include "vc/core/util/SurfaceMeshing.hpp"
-#include "vc/core/util/Slicing.hpp"
 #include <vc_object_store/Uuid.hpp>
 #include <cctype>
 
@@ -33,20 +32,25 @@ int main(int argc, char *argv[])
         std::cout << std::endl;
         std::cout << "Parameters:" << std::endl;
         std::cout << "  stretch_factor: UV scaling factor (default: 1.0)" << std::endl;
-        std::cout << "  mesh_units    : micrometers per OBJ unit (default: 1.0)" << std::endl;
+        std::cout << "  mesh_units    : micrometers per OBJ unit (default: 1.0). Only used with --uv-non-metric, where the" << std::endl;
+        std::cout << "                  scale is measured from the mesh; ignored otherwise (positions stay in OBJ units)" << std::endl;
         std::cout << "Flags:" << std::endl;
         std::cout << "  --store=<store>     : write a new surface object instead of a directory (prints surface_uuid:)," << std::endl;
         std::cout << "                        with --name=<name>, --tag=<tag> (repeatable), --volume-uuid=<id> and" << std::endl;
         std::cout << "                        --source-surface=<uuid> in place of --tifxyz-source" << std::endl;
-        std::cout << "  --uv-metric         : UVs are metric (default; UV units == OBJ units unless --uv-to-obj is set)" << std::endl;
-        std::cout << "  --uv-non-metric     : Revert to legacy behavior (measure scale from 3D mesh)" << std::endl;
-        std::cout << "  --uv-to-obj=<ratio> : OBJ units per 1 UV unit (default: 1.0). Only used with --uv-metric." << std::endl;
+        std::cout << "  --uv-metric         : UVs are metric (default; UV units == OBJ units unless --uv-to-obj is set). The" << std::endl;
+        std::cout << "                        saved scale (grid cells per OBJ unit) is calibrated to the geometry written, per axis" << std::endl;
+        std::cout << "  --uv-non-metric     : Revert to legacy behavior (scale measured from the 3D mesh, scaled by mesh_units)" << std::endl;
+        std::cout << "  --uv-to-obj=<ratio> : OBJ units per 1 UV unit (default: 1.0). Does not size the grid; only used with --uv-metric"  << std::endl;
+        std::cout << "                        and no source, for the UV-extent scale used when the geometry cannot be measured." << std::endl;
         std::cout << "  --uv-downsample=<f> : Uniform UV decimation factor (>=1.0). Reduces grid by ~f^2." << std::endl;
         std::cout << "  --grid-cap=<pixels> : Upper bound on total grid pixels. Implies extra decimation if needed." << std::endl;
         std::cout << "  --uuid=<id>         : Metadata UUID. Defaults to a fresh random UUID." << std::endl;
         std::cout << "  --tifxyz-source=<dir>: Original tifxyz being flattened. Its meta.json scale sizes the" << std::endl;
         std::cout << "                        output grid to the input sampling density (output scale == input" << std::endl;
-        std::cout << "                        scale). Absent: legacy metric sizing." << std::endl;
+        std::cout << "                        scale, divided by any decimation applied by --uv-downsample or --grid-cap). Takes" << std::endl;
+        std::cout << "                        precedence over --uv-metric and --uv-non-metric, and over mesh_units (a usable directory or"  << std::endl;
+        std::cout << "                        store source supplies the scale). Absent: legacy metric sizing." << std::endl;
         std::cout << std::endl;
         std::cout << "Note: Scale factors are automatically calculated from the mesh grid structure." << std::endl;
         std::cout << "Examples:" << std::endl;
@@ -188,6 +192,7 @@ int main(int argc, char *argv[])
     converter.setUVToObj(uv_to_obj);
     converter.setUVDownsample(uv_downsample);
     converter.setGridCapPixels(grid_cap);
+    converter.setKeepNegativeXY(!store_output.store.empty());
 
     // Load OBJ file
     vc::meshing::UvMesh mesh;
@@ -199,12 +204,15 @@ int main(int argc, char *argv[])
 
     // Source tifxyz (optional): provides the scale that sizes the output grid
     // to the input sampling density. Absent -> legacy metric sizing.
-    utils::Json sourceMeta = utils::Json::object();
+    nlohmann::json sourceMeta = nlohmann::json::object();
+    std::unique_ptr<StoreSurfaces> store;
     if (!tifxyz_source.empty() || !source_surface.empty()) {
         try {
+            if (!source_surface.empty())
+                store = std::make_unique<StoreSurfaces>(store_output.store, "vc_obj2tifxyz");
             std::unique_ptr<QuadSurface> src(source_surface.empty()
                 ? load_quad_from_tifxyz(tifxyz_source)
-                : StoreSurfaces(store_output.store, "vc_obj2tifxyz").load(source_surface));
+                : store->load(source_surface));
             if (src->meta.is_object())
                 sourceMeta = src->meta;
             const cv::Vec2f s = src->scale();
@@ -215,7 +223,11 @@ int main(int argc, char *argv[])
             } else {
                 std::cerr << "warning: source scale invalid; falling back to metric sizing\n";
             }
-        } catch (...) {
+        } catch (const std::exception& error) {
+            if (!source_surface.empty()) {
+                std::cerr << "Error loading source surface: " << error.what() << "\n";
+                return EXIT_FAILURE;
+            }
             std::cerr << "warning: could not load tifxyz source: " << tifxyz_source << "\n";
         }
     }
@@ -234,10 +246,10 @@ int main(int argc, char *argv[])
     if (!store_output.store.empty()) {
         try {
             nlohmann::json parameters = {{"input", obj_path.filename().string()}, {"arguments", std::vector<std::string>(argv + 2, argv + argc)}};
-            StoreSurfaces store(store_output.store, std::filesystem::path(argv[0]).filename().string());
-            const auto uuid = store.create(*surf, store_output.name.empty() ? obj_path.stem().string() : store_output.name,
+            if (!store) store = std::make_unique<StoreSurfaces>(store_output.store, "vc_obj2tifxyz");
+            const auto uuid = store->create(*surf, store_output.name.empty() ? obj_path.stem().string() : store_output.name,
                                            parameters, source_surface.empty() ? std::vector<std::string>{} : std::vector<std::string>{source_surface}, store_output.tags, store_output.volume);
-            store.objects().finish();
+            store->objects().finish();
             std::cout << "surface_uuid: " << uuid << std::endl;
         } catch (const std::exception& e) {
             std::cerr << "Error storing surface: " << e.what() << std::endl;

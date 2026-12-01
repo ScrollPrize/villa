@@ -4,6 +4,7 @@
 #include "intensity.hpp"
 #include "../shared/elastic.hpp"
 #include "../../directional_math.hpp"
+#include "../../sampling_math.hpp"
 
 namespace vcr::transforms {
 using Matrix = std::vector<double>;
@@ -34,7 +35,7 @@ inline Point matvec(const Matrix& m, Point v, std::size_t d) {
 }
 inline std::int64_t nearest_index(double q, int mode) {
     auto lo = std::int64_t(std::floor(q)); auto fraction = q - lo;
-    return mode == 2 ? lo : lo + (fraction > .5 || (fraction == .5 && (mode == 1 || lo % 2 != 0)));
+    return mode == 2 ? lo : lo + nearest_rounds_up(fraction);
 }
 template<std::size_t D = 0, bool Validity = false, class Real, class F> Real linear_value(const Grid& g, std::array<Real,3> q, bool border, double fill, F&& get) {
     std::int64_t lo[3]; Real fraction[3]; const auto d = D ? D : g.shape.size();
@@ -42,7 +43,7 @@ template<std::size_t D = 0, bool Validity = false, class Real, class F> Real lin
         require(std::isfinite(q[a]), "nonfinite sampling coordinate");
         if (border) q[a] = std::clamp(q[a], Real(0), Real(g.shape[a] - 1));
         if (q[a] < -1 || q[a] > Real(g.shape[a])) return fill;
-        lo[a] = std::int64_t(std::floor(q[a])); fraction[a] = q[a] - lo[a];
+        sampling::splitCoordinate(q[a], 0, lo[a], fraction[a]);
     }
     const auto finish = [&](Real value) -> Real {
         if constexpr(std::is_same_v<Real,float>) if(!std::isfinite(value)) {
@@ -179,7 +180,7 @@ inline bool resample_exact(const Array& src, Array& out, const Parameters& p, do
 // General deformations normally fail the check within their first voxel.
 inline std::size_t displacement_axis(const Parameters& p) {
     const auto d = p.shape.size();
-    if (p.field.empty() || !p.border || p.matrix != identity(d) ||
+    if (p.field.empty() || p.matrix != identity(d) ||
         std::any_of(p.offset.begin(), p.offset.end(), [](double v) { return v != 0; })) return d;
     std::size_t chosen = d;
     for (std::size_t i = 0; i < p.field.size(); i += d)
@@ -203,17 +204,19 @@ template<class Real> inline void resample_axis_displacement(const Array& src, Ar
                     std::array<Real,3> q{Real(x) + p.field[i * d + axis], 0, 0};
                     if (nearest) {
                         require(std::isfinite(q[0]), "nonfinite sampling coordinate");
-                        auto at = base + std::size_t(nearest_index(std::clamp(q[0], Real(0), Real(extent - 1)), p.nearest_mode)) * step;
+                        if (p.border) q[0] = std::clamp(q[0], Real(0), Real(extent - 1));
+                        auto at = q[0] < -1 || q[0] > Real(extent) ? -1 : nearest_index(q[0], p.nearest_mode);
                         for (std::size_t c = 0; c < src.shape[0]; ++c)
-                            destination[c * grid.size + i] = source[c * grid.size + at];
+                            if (at >= 0 && at < std::int64_t(extent)) destination[c * grid.size + i] = source[c * grid.size + base + std::size_t(at) * step];
+                            else out.set(c * grid.size + i, fill);
                     } else {
                         for (std::size_t c = 0; c < src.shape[0]; ++c) {
                             // The omitted axes have fraction zero, so their
                             // weights are exactly one. Keep low/high corner
                             // accumulation (including the initial +0) unchanged.
-                            Real value = linear_value<1>(line, q, true, fill, [&](auto at) {
-                                return Real(source[c * grid.size + base + at * step]);
-                            });
+                            // A literal border flag keeps this inlined; a runtime one is ~3x slower.
+                            const auto get = [&](auto at) { return Real(source[c * grid.size + base + at * step]); };
+                            Real value = p.border ? linear_value<1>(line, q, true, fill, get) : linear_value<1>(line, q, false, fill, get);
                             if constexpr (std::is_floating_point_v<T>) destination[c * grid.size + i] = static_cast<T>(value);
                             else out.set(c * grid.size + i, value);
                         }
@@ -449,8 +452,7 @@ inline Parameters sample(const SheetCompression& t, const Sample& s, Random& r) 
             }
     if (smooth > .5) { std::vector<double> sigmas(d, smooth); sigmas[chosen] = 0; gaussian_blur(values, g, sigmas, 6, Boundary::Mirror, true); }
     p.field = std::vector<float>(g.size * d);
-    for (std::size_t i = 0; i < g.size; ++i) p.field[i * d + chosen] = -values[i] * double(g.shape[chosen] - 1) / g.shape[chosen];
-    p.border = true;
+    for (std::size_t i = 0; i < g.size; ++i) p.field[i * d + chosen] = values[i];
     };
     if (image.bytes==4) build.template operator()<float>(); else build.template operator()<double>();
     return p;
@@ -512,7 +514,7 @@ inline void apply(const LowResolution&, Sample& s, const Parameters& p) {
     for (const auto& c : p.channels) {
         auto& a = s.at(c.key).array; Shape shape = a.spatial(); auto n = product(shape); Shape one_shape{1}; one_shape.insert(one_shape.end(), shape.begin(), shape.end());
         Array one(one_shape, a.kind, a.bytes, static_cast<const char*>(std::as_const(a).data()) + c.channel * n * a.bytes);
-        for (std::size_t j = 0; j < shape.size(); ++j) shape[j] = std::max<std::size_t>(1, std::size_t(round_even(shape[j] * c.values[j])));
+        for (std::size_t j = 0; j < shape.size(); ++j) shape[j] = std::max<std::size_t>(1, std::size_t(round_half_even(shape[j] * c.values[j])));
         if (shape == a.spatial()) continue;
         auto restored = resize_array(one, a.spatial(), false, false, &shape);
         if (a.shape[0]==1) a=std::move(restored);
@@ -524,7 +526,7 @@ inline Parameters sample(const ThickSlice& t, const Sample& s, Random& r) {
     auto shape = sample_shape(s); auto allowed = t.axes.empty() ? axes(shape.size()) : t.axes;
     auto a = std::size_t(axis(allowed[r.index(allowed.size())], shape.size()));
     double scale = draw(t.scale, r); require(scale > 0 && scale <= 1, "thick-slice scale must be in (0, 1]");
-    shape[a] = std::max<std::size_t>(1, std::size_t(round_even(shape[a] * scale))); Parameters p; p.shape = shape; return p;
+    shape[a] = std::max<std::size_t>(1, std::size_t(round_half_even(shape[a] * scale))); Parameters p; p.shape = shape; return p;
 }
 template<class Resize>
 inline void apply_resolution(const ThickSlice& t, Sample& s, const Parameters& p, Resize&& resize) {

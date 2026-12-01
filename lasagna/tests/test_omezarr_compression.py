@@ -5,8 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import tensorstore as ts
-import zarr
+from vc_reader.reader import open_zarr
 
 from lasagna.tiled_predict3d import (
     DEFAULT_OME_COMPRESSOR,
@@ -29,28 +28,17 @@ def _metadata(root: Path, level: int) -> dict:
     return json.loads((root / str(level) / ".zarray").read_text(encoding="utf-8"))
 
 
-def _tensorstore_array(root: Path, level: int):
-    return ts.open(
-        {
-            "driver": "zarr",
-            "kvstore": {"driver": "file", "path": str(root / str(level))},
-        },
-        open=True,
-    ).result()
-
-
-def test_new_omezarr_levels_use_exact_shared_zstd_and_open_in_both_readers(tmp_path: Path):
+def test_new_omezarr_levels_use_exact_shared_zstd_and_open(tmp_path: Path):
     root = tmp_path / "fiber.ome.zarr"
     group = _create_omezarr(str(root), (9, 10, 11), 0, 3, 4, "presence")
 
     assert omezarr_compressor_config(DEFAULT_OME_COMPRESSOR) == EXPECTED_ZSTD
     for level in range(3):
         assert _metadata(root, level)["compressor"] == EXPECTED_ZSTD
-        zarr_array = group[str(level)]
-        assert tuple(zarr_array.shape) == tuple(_tensorstore_array(root, level).shape)
+        assert tuple(group[str(level)].shape) == tuple(open_zarr(root / str(level)).shape)
 
     group["0"][0:1, 0:1, 0:1] = np.asarray([[[17]]], dtype=np.uint8)
-    assert int(_tensorstore_array(root, 0)[0, 0, 0].read().result()) == 17
+    assert int(open_zarr(root / "0")[0, 0, 0]) == 17
 
 
 def test_none_override_creates_uncompressed_v2_arrays(tmp_path: Path):
@@ -59,6 +47,19 @@ def test_none_override_creates_uncompressed_v2_arrays(tmp_path: Path):
 
     assert _metadata(root, 0)["compressor"] is None
     assert _metadata(root, 1)["compressor"] is None
+
+
+def test_delta3d_choice_writes_uint8_levels_and_rejects_float32(tmp_path: Path):
+    root = tmp_path / "fiber.ome.zarr"
+    group = _create_omezarr(str(root), (64, 64, 64), 0, 2, 32, "presence", "vc-delta3d")
+    data = np.random.default_rng(0).integers(0, 9, (64, 64, 64)).astype(np.uint8)
+    group["0"][:] = data
+
+    for level in range(2):
+        assert _metadata(root, level)["compressor"] == omezarr_compressor_config("vc-delta3d")
+    np.testing.assert_array_equal(open_zarr(root / "0")[:], data)
+    with pytest.raises(ValueError, match="vc-delta3d"):
+        _create_omezarr(str(tmp_path / "f4"), (32, 32, 32), 0, 1, 32, "width", "vc-delta3d", np.float32)
 
 
 def test_resume_preserves_existing_compressor_and_reports_mismatch(

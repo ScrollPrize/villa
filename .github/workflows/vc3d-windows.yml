@@ -40,7 +40,7 @@ concurrency:
 jobs:
   build-windows:
     name: ${{ github.event_name == 'pull_request' && 'Compile' || 'Build + package' }} (MSYS2 UCRT64)
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 150
     env:
       SCCACHE_GHA_ENABLED: 'true'
@@ -81,6 +81,10 @@ jobs:
 
       - name: Reset compiler cache statistics
         run: '"${SCCACHE_PATH}" --zero-stats'
+
+      - name: Install additional reader dependencies
+        # These dependencies are not included in the pinned prebuilt bundle.
+        run: pacman -S --needed --noconfirm mingw-w64-ucrt-x86_64-concurrentqueue mingw-w64-ucrt-x86_64-blosc2
 
       - name: Configure
         run: >-
@@ -165,6 +169,17 @@ jobs:
         if: always()
         run: '"${SCCACHE_PATH}" --show-stats'
 
+      # The test step above reconfigured this tree with VC_TESTING=ON and built
+      # only one test, so its install rules may name targets that were never
+      # built (#2526: vc_object_import_afv). Package the configuration that the
+      # Build step built in full; ninja is a no-op unless the test config
+      # changed something.
+      - name: Restore packaging configuration
+        if: github.event_name != 'pull_request'
+        run: |
+          cmake --preset ci-windows-mingw -DVC_USE_SCCACHE=ON -DSCCACHE_PROGRAM="${SCCACHE_PATH}" -DVC_TESTING=OFF
+          ninja -C build/ci-windows-mingw
+
       - name: Package (NSIS installer + ZIP)
         if: github.event_name != 'pull_request'
         run: |
@@ -241,7 +256,7 @@ jobs:
     name: Attach Windows package to release
     if: github.event_name == 'release'
     needs: build-windows
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       actions: read

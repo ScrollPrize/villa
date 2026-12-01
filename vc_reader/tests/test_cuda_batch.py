@@ -190,6 +190,58 @@ class CudaBatchTests(unittest.TestCase):
             with self.subTest(transform=repr(transform)):
                 self.compare(transform, {'image': image})
 
+    def test_uint8_valued_order_normalization_matches_cpu(self):
+        # Integer values in [0, 255] take the histogram path on the CPU and in
+        # synchronous CUDA calls, so those return the CPU's bytes.
+        rng = np.random.default_rng(91)
+        tiny = rng.integers(0, 256, (3, 1, 1, 3)).astype(np.float32)  # percentiles interpolate
+        crop = rng.integers(0, 256, (9, 37, 41)).astype(np.float32)
+        skewed = np.clip(np.round(rng.normal(90, 25, crop.shape)), 0, 255).astype(np.float32)
+        sparse = skewed.copy(); sparse[:, :, 30:] = 0  # zeros below half: MAD > 0
+        targets = {'image': A.Image(valid='valid', refill=False), 'valid': A.ValidMask()}
+        for image in (tiny, np.stack([crop, skewed, sparse])[:, None]):
+            valid = rng.random(image.shape) > .3
+            for mode, options in (('robust', {}), ('robust', dict(clip=False)), ('robust', dict(lower=5, upper=95)),
+                                  ('percentile', {}), ('percentile', dict(median=True))):
+                for dtype in (np.float32, np.float64):
+                    x = image.astype(dtype)
+                    for masked in (False, True):
+                        transform = A.Normalize(mode, masked=masked, **options)
+                        sample = {'image': x, 'valid': valid} if masked else {'image': x}
+                        kwargs = dict(targets=targets) if masked else {}
+                        with self.subTest(shape=x.shape, mode=mode, options=options, dtype=dtype, masked=masked):
+                            pipeline = A.Pipeline([transform], backend='cuda', compact=False, **kwargs)
+                            gpu = np.stack([pipeline({k: v[b] for k, v in sample.items()}, seed=0)['image'] for b in range(len(x))])
+                            cpu = transform.batch({k: torch.from_numpy(v.copy()) for k, v in sample.items()}, **kwargs)
+                            self.assertEqual(gpu.tobytes(), cpu['image'].numpy().tobytes())
+                    mixed = x.copy(); mixed[1] += dtype(.25)
+                    with self.subTest(shape=x.shape, mode=mode, options=options, dtype=dtype, mixed=True):
+                        self.compare(A.Normalize(mode, **options), {'image': mixed})
+
+    def test_device_array_batches_match_torch(self):
+        # DeviceArray batches run natively (no Torch), through Pipeline.batch and direct .batch.
+        rng = np.random.default_rng(5)
+        image = rng.random((3, 1, 9, 11), dtype=np.float32)
+        mask = (image > .5).astype(np.int16)
+        pipeline = A.Pipeline([A.GaussianBlur(A.Param('sigma')), A.GaussianNoise(.03)], backend='cuda')
+        sample = {'image': cuda.asarray(image), 'meta': 'kept'}
+        result = pipeline.batch(sample, seeds=[3, 19, 107], params={'sigma': [.5, 1., 2.]})
+        expected = pipeline.batch({'image': torch.from_numpy(image).cuda()}, seeds=[3, 19, 107],
+                                  params={'sigma': [.5, 1., 2.]})
+        self.assertIsInstance(result['image'], cuda.DeviceArray)
+        self.assertEqual(result['meta'], 'kept')
+        np.testing.assert_array_equal(result['image'].numpy(), expected['image'].cpu().numpy())
+        np.testing.assert_array_equal(sample['image'].numpy(), image)
+        uint8 = pipeline.batch({'image': cuda.asarray((image*255).astype(np.uint8))}, seeds=[1, 2, 3],
+                               params={'sigma': [1., 1., 1.]})
+        self.assertEqual(uint8['image'].dtype, np.float32)
+        morphology = A.Morphology(operation='dilate')
+        direct = morphology.batch(cuda.asarray(mask))
+        self.assertIsInstance(direct, cuda.DeviceArray)
+        np.testing.assert_array_equal(direct.numpy(), morphology.batch(mask))
+        with self.assertRaises(ValueError):
+            pipeline.batch({'image': cuda.asarray(image)}, seeds=[1, 2], params={'sigma': [1., 1.]})
+
     def test_failed_parameter_sampling_releases_pending_work(self):
         pipeline = A.Pipeline([A.GaussianBlur(A.Param('sigma'))], backend='cuda')
         image = torch.ones((3, 1, 11, 13), device='cuda')

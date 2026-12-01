@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage:
-  scripts/build_macos.sh [--install-deps] [--ccache|--sccache] [--build-dir DIR] [--jobs N]
+  scripts/build_macos.sh [--install-deps] [--ccache|--sccache] [--quickbuild] [--build-dir DIR] [--jobs N]
 
 Build VC3D natively on macOS with Homebrew LLVM/Clang.
 
@@ -12,6 +12,8 @@ Options:
   --install-deps   Install missing Homebrew formulae before configuring.
   --ccache         Enable ccache (installed when combined with --install-deps).
   --sccache        Enable sccache (installed when combined with --install-deps).
+  --quickbuild     Use QuickBuild (O1, PCH, no LTO) for compile checks.
+                   Defaults to the preset's RelWithDebInfo for packaging.
   --build-dir DIR  Override the default build directory: build-macos
   --jobs N         Parallel build jobs. Defaults to the host CPU count.
 USAGE
@@ -30,6 +32,7 @@ cd "$script_dir/.."
 install_deps=0
 use_ccache=0
 use_sccache=0
+quickbuild=0
 build_dir="build-macos"
 jobs="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 
@@ -45,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --sccache)
       use_sccache=1
+      shift
+      ;;
+    --quickbuild)
+      quickbuild=1
       shift
       ;;
     --build-dir)
@@ -79,6 +86,7 @@ fi
 
 brew_prefix="$(brew --prefix)"
 export HOMEBREW_PREFIX="$brew_prefix"
+deps_started=$SECONDS
 required_formulae=(
   llvm
   # LLVM's Fortran frontend; lives in its own keg (Homebrew's llvm formula
@@ -88,14 +96,25 @@ required_formulae=(
   cmake
   ninja
   pkgconf
-  qt
+  # qtbase includes all linked Qt modules, qmake and macdeployqt. Retain SVG,
+  # image-format plugins and translations without pulling in the entire Qt
+  # suite (WebEngine, Quick3D, Charts, Virtual Keyboard, etc.).
+  qtbase
+  qtsvg
+  qtimageformats
+  qttranslations
   ceres-solver
   eigen
   opencv
-  cgal
   c-blosc
+  c-blosc2
+  concurrentqueue
+  zstd
+  lz4
   boost
   libtiff
+  libpng
+  jpeg-turbo
   curl
   nlohmann-json
   sqlite
@@ -106,6 +125,9 @@ required_formulae=(
   # expects. Accelerate.framework's BLAS hides those symbols when linked
   # with -fuse-ld=lld + thin LTO, so we force PaStiX onto OpenBLAS instead.
   openblas
+  # OpenMP runtime. CMake links this formula rather than the copy in the llvm
+  # keg, because OpenBLAS already loads it and two copies crash the process.
+  libomp
   scotch
   hwloc
   # gcc stays in the deps list: OpenBLAS/lapack carry a libgfortran runtime
@@ -137,6 +159,7 @@ if (( ${#missing[@]} > 0 )); then
     exit 1
   fi
 fi
+echo "macOS build: Homebrew dependency setup: $((SECONDS - deps_started))s"
 
 llvm_bin="$brew_prefix/opt/llvm/bin"
 if [[ ! -x "$llvm_bin/clang++" ]]; then
@@ -157,6 +180,9 @@ if command -v xcrun >/dev/null 2>&1; then
 fi
 
 extra_cmake_args=()
+if (( quickbuild )); then
+  extra_cmake_args+=("-DCMAKE_BUILD_TYPE=QuickBuild" "-DVC_QUICKBUILD_OPT_LEVEL=1")
+fi
 if (( use_ccache )); then
   extra_cmake_args+=("-DVC_USE_CCACHE=ON" "-DVC_USE_SCCACHE=OFF")
   ccache --zero-stats
@@ -178,14 +204,20 @@ fi
 
 # lapack and openblas are keg-only on macOS (Accelerate ships LAPACK but not
 # LAPACKE, which PaStiX requires; openblas would otherwise be masked by
-# Accelerate). openssl@3 is keg-only and needed by vc_object_store. Make them
-# discoverable by pkg-config and cmake's find_package.
-for keg in lapack openblas openssl@3; do
+# Accelerate). openssl@3 is keg-only and needed by vc_object_store. sqlite is
+# keg-only too: without it vc_object_store links the system SQLite, which
+# cannot open a store read-only once its -wal and -shm files are gone (a
+# sealed or copied .vcobj). Make them discoverable by pkg-config and cmake's
+# find_package.
+for keg in lapack openblas openssl@3 sqlite; do
   if [[ -d "$brew_prefix/opt/$keg" ]]; then
     export PKG_CONFIG_PATH="$brew_prefix/opt/$keg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     export CMAKE_PREFIX_PATH="$brew_prefix/opt/$keg${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
   fi
 done
+# Re-find SQLite so build dirs configured before the keg was added drop the
+# cached system copy.
+extra_cmake_args+=("-USQLite3_INCLUDE_DIR" "-USQLite3_LIBRARY")
 # Force PaStiX onto OpenBLAS instead of letting morse_cmake fall back to
 # Accelerate.framework — see openblas note in required_formulae above.
 extra_cmake_args+=("-DBLA_VENDOR=OpenBLAS")
@@ -202,11 +234,15 @@ else
   exit 1
 fi
 
+configure_started=$SECONDS
 cmake --preset macos-homebrew-llvm \
   -B "$build_dir" \
   "${extra_cmake_args[@]}"
+echo "macOS build: CMake configure: $((SECONDS - configure_started))s"
 
-cmake --build "$build_dir" -j "$jobs"
+build_started=$SECONDS
+ninja -C "$build_dir" -j "$jobs"
+echo "macOS build: Ninja build: $((SECONDS - build_started))s"
 
 if (( use_ccache )); then
   ccache --show-stats
