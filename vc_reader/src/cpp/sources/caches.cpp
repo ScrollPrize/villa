@@ -430,17 +430,6 @@ EncodedFiles::Ranges EncodedFiles::readRanges(const std::string& location,
     return out;
 }
 
-bool EncodedFiles::chargeFile(const std::string& location, const std::string& path, std::int64_t bytes)
-{
-    if (!zarr::isRemote(location)) return true;
-    std::vector<fs::path> roots;
-    const auto options = resolve(location, roots);
-    if (roots.empty() || !options.cacheWrites) return true;
-    auto budget = zarr::diskBudget(utf8String(roots.front()), options.cacheMaxBytes);
-    if (options.cacheMinFreeBytes) budget->set_min_free_bytes(*options.cacheMinFreeBytes);
-    return budget->account_file(utf8String(fs::weakly_canonical(utf8Path(path))), bytes);
-}
-
 void EncodedFiles::writeFile(const std::string& location, const std::string& path,
                              const std::function<std::optional<std::int64_t>(const Fits& fits)>& write)
 {

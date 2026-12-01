@@ -191,19 +191,13 @@ public:
                                     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges,
                                     const std::string& version = {});
 
-    // A file the caller keeps under `location`'s cache root and writes itself (a
-    // sparse mirror of part of it, at `path`): charges the `bytes` it occupies to
-    // that root's budget, as open() charges a download, evicting older files to
-    // make room. Called again as it grows. False when it does not fit or would
-    // leave the disk under the floor; true when nothing is budgeted (no cache
-    // root, or a local location).
-    [[nodiscard]] bool chargeFile(const std::string& location, const std::string& path, std::int64_t bytes);
-
-    // Writes to such a file with its budget held: no eviction, no download's
-    // publication and no other writeFile of the budget, in this process or
-    // another, comes between the write and its accounting. `write(fits)` may
-    // write only after fits(total) accepts what the file will then occupy (the
-    // floor and the budget, as chargeFile); it returns what the file at `path`
+    // Writes a file the caller keeps under `location`'s cache root (at `path`),
+    // charged to that root's budget as open() charges a download, with the
+    // budget held: no eviction, no download's publication and no other
+    // writeFile of the budget, in this process or another, comes between the
+    // write and its accounting. `write(fits)` may write only after fits(total)
+    // accepts what the file will then occupy (the disk's free-space floor, and
+    // the budget, older files evicted to make room); it returns what the file at `path`
     // occupies once done, written or not (nullopt: no file there), and that is
     // what the budget charges. `write` must not throw. Without a budget (no
     // cache root, or a local location) fits() accepts anything, and writes to

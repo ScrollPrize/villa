@@ -27,7 +27,13 @@
 #endif
 #ifdef __APPLE__
 #include <dlfcn.h>
-#include <mach-o/dyld.h>
+// The two of dyld's functions used below (from <mach-o/dyld.h>), declared here
+// rather than included: that header declares `struct section`, which clashes
+// with anything of that name in the files that include this one.
+extern "C" {
+std::uint32_t _dyld_image_count(void);
+const char* _dyld_get_image_name(std::uint32_t image_index);
+}
 #endif
 
 namespace vcr {

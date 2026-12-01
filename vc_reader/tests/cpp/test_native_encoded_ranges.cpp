@@ -266,41 +266,6 @@ int main()
         }
     }
 
-    // A file the caller writes itself is charged to the root's budget like a
-    // download: it evicts older cached files, and one larger than the budget is
-    // refused.
-    {
-        const auto budgetRoot = root / "budget";
-        fs::create_directories(budgetRoot);
-        auto limited = [budgetRoot](const std::string& location) {
-            zarr::OpenOptions options;
-            options.access = zarr::resolveAccess(location, zarr::AuthMode::Anonymous);
-            options.cacheDirs = {budgetRoot.string()};
-            options.cacheMaxBytes = 3 << 20;  // the downloaded file (1 MiB) plus 2 MiB
-            return options;
-        };
-        sources::EncodedFiles files(limited);
-        const auto downloaded = zarr::decodedCachePath(budgetRoot, server.url());
-        { auto opened = files.open(server.url()); }
-        CHECK(fs::exists(downloaded));
-        const auto mirror = downloaded.string() + ".partial";
-        {
-            std::ofstream sparse(mirror, std::ios::binary);
-            sparse.seekp((64 << 20) - 1);
-            sparse.put('\0');  // 64 MiB apparent, a few KiB occupied
-        }
-        CHECK(files.chargeFile(server.url(), mirror, 1 << 20));
-        CHECK(fs::exists(downloaded));                    // 2 MiB in all: nothing evicted
-        CHECK(files.chargeFile(server.url(), mirror, (5 << 19)));  // 2.5 MiB: the download goes
-        CHECK(!(fs::exists(downloaded)));
-        CHECK(fs::exists(mirror));
-        CHECK(!files.chargeFile(server.url(), mirror, 4 << 20));  // over the whole budget
-        CHECK(fs::exists(mirror));
-        sources::EncodedFiles again(limited);
-        // Local locations have no budget.
-        CHECK(again.chargeFile((root / "local.bin").string(), (root / "local.bin").string(), 1LL << 40));
-    }
-
     // writeFile holds the budget across a write and its accounting: a writer
     // paused between being admitted and publishing its file is not evicted
     // from under it (the file it then publishes would be on disk unaccounted),

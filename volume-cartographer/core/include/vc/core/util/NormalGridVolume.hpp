@@ -81,9 +81,6 @@ namespace vc::core::util {
         // patch, and the tools that publish results from normal grids check it
         // before they publish.
         uint64_t readFailures() const;
-        // Whether slices are read a part at a time (range reads), so that
-        // readFailures() can count failed reads.
-        bool readsRanges() const;
         double coordinateScale() const;
         double outputSpiralStep() const;
         int level() const;
