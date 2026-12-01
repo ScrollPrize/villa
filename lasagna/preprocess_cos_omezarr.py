@@ -5,6 +5,7 @@ _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 del _os
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
@@ -74,6 +75,7 @@ try:
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
@@ -104,6 +106,7 @@ except ImportError:
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
@@ -174,6 +177,14 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 
 
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
+
+
+class _MPSResumeRequired(ValueError):
+	def __init__(self):
+		super().__init__(
+			"Output was started with MPS 2-D convolution kernels. "
+			"Resume inference on MPS or choose a new output path."
+		)
 
 
 def _conv3d_2d_kernels_for_run(
@@ -277,10 +288,7 @@ class LasagnaCosPredict3DAdapter:
 
 	def run_tile_inference(self, model, tile: torch.Tensor, *, device: torch.device):
 		if self.conv3d_2d_kernels and device.type != "mps":
-			raise ValueError(
-				"Output was started with MPS 2-D convolution kernels. "
-				"Resume inference on MPS or choose a new output path."
-			)
+			raise _MPSResumeRequired()
 		with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
 			output = model(tile)
 		return output["output"] if isinstance(output, dict) else output
@@ -1361,6 +1369,7 @@ def run_preprocess_3d(
 	profile_pipeline: bool = False,
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
+	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
 
@@ -1654,15 +1663,46 @@ def run_preprocess_3d(
 	if output_format == "compact":
 		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
 			n_levels=n_levels, validity_channel="grad_mag")
+	else:
+		output_adapter = OmeZarrOutputAdapter(
+			products=predict_adapter.output_products, n_levels=n_levels,
+		)
+	cos_product = predict_adapter.cos_product
+	normal_product = predict_adapter.normal_product
+	output_regions = {
+		cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
+		normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
+	}
+	output_shapes = {
+		cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
+		normal_product.name: (full_other_z, full_other_y, full_other_x),
+	}
+	# A different backend can reopen stored chunks, but must reject missing
+	# supported chunks before publishing a crop or replacing its provenance.
+	if predict_adapter.conv3d_2d_kernels and any(d.type != "mps" for d in resolved_devices):
+		for product in predict_adapter.model_output_products:
+			z0_out, y0_out, x0_out, z1_out, y1_out, x1_out = output_regions[product.name]
+			shape = output_shapes[product.name]
+			array_exists = output_format != "compact" or (
+				output_adapter.array_path(product) / ".zarray"
+			).is_file()
+			for origin in _iter_chunk_origins_for_region(
+				z0_out, z1_out, y0_out, y1_out, x0_out, x1_out, oc, shape,
+			):
+				if array_exists and output_adapter.product_chunk_complete(product, chunk_origin_zyx=origin):
+					continue
+				if _output_chunk_has_source(origin, oc, shape, product.inference_scaledown, sh, input_level):
+					if owned_input_level:
+						input_level.close()
+					raise _MPSResumeRequired()
+	if on_output_start is not None:
+		on_output_start()
+	if output_format == "compact":
 		output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
 			source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,
 			crop=crop_xyzwhd, provenance="../inference.json")
 		output_groups = None
 	else:
-		output_adapter = OmeZarrOutputAdapter(
-			products=predict_adapter.output_products,
-			n_levels=n_levels,
-		)
 		output_groups = create_product_omezarr_groups(
 			products=predict_adapter.output_products,
 			base_shape_zyx=base_shape_zyx,
@@ -1684,8 +1724,6 @@ def run_preprocess_3d(
 	for group in kernel_groups:
 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
 			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
-	cos_product = predict_adapter.cos_product
-	normal_product = predict_adapter.normal_product
 
 	# Level arrays (3D) for writing
 	if dt_omezarr_path and output_format == "compact":
@@ -1797,14 +1835,8 @@ def run_preprocess_3d(
 			model_adapter=predict_adapter,
 			output_adapter=output_adapter,
 			products=predict_adapter.model_output_products,
-			output_regions_zyx={
-				cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
-				normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
-			},
-			full_output_shapes_zyx={
-				cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
-				normal_product.name: (full_other_z, full_other_y, full_other_x),
-			},
+			output_regions_zyx=output_regions,
+			full_output_shapes_zyx=output_shapes,
 			output_scaledown_base={
 				cos_product.name: effective_cos_sd,
 				normal_product.name: effective_other_sd,
@@ -2754,7 +2786,6 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		},
 		"manifest": output_manifest.name,
 	})
-	write_provenance(provenance_path, provenance)
 	input_level = None
 	try:
 		input_level = InputLevel(
@@ -2823,6 +2854,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_connections=int(args.input_connections),
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
+		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()
 		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
@@ -2831,6 +2863,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
+	except _MPSResumeRequired:
+		raise
 	except BaseException as error:
 		if input_level is not None:
 			input_level.close()

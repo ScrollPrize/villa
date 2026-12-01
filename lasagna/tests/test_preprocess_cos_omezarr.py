@@ -1128,17 +1128,6 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			shutil.copytree(fresh, copied)
 			self.assertTrue(kernels_used(copied), "a copied output keeps its kernel path")
 
-			model = mock.Mock()
-
-			def try_cpu_tile(adapter, *, device):
-				adapter.run_tile_inference(model, torch.zeros(1, 1, 8, 8, 8), device=device)
-
-			with mock.patch.object(
-				LasagnaCosPredict3DAdapter, "load_model", autospec=True, side_effect=try_cpu_tile,
-			):
-				with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
-					self._run_predict3d_until_model_build(input_path=input_path, output_path=copied)
-			model.assert_not_called()
 			shutil.rmtree(fresh)
 			self.assertTrue(kernels_used(fresh))  # interrupted before its first chunk
 			self.assertFalse(kernels_used(fresh, keep_native=True))
@@ -1156,6 +1145,53 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			write_chunk(ny)
 			with self.assertRaises(ValueError):
 				kernels_used(legacy)
+
+	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
+		from lasagna.inference_provenance import validate_portable_bundle
+
+		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
+			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				bundle = root / "bundle"
+				bundle.mkdir()
+				output = bundle / name
+				input_path = _write_zarr_array(root / "input.zarr", (16, 8, 8))
+				checkpoint = root / "fixture.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				args = [
+					"predict3d", "--input", str(input_path), "--base-ref", str(input_path),
+					"--output", str(output), "--output-format", layout,
+					"--unet-checkpoint", str(checkpoint), "--device", "cpu",
+					"--tile-size", "8", "--overlap", "0", "--border", "0",
+					"--cos-scaledown", "1", "--scaledown", "2", "--levels", "2",
+					"--ome-chunk", "4", "--ome-compressor", "blosc-zstd",
+					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
+				]
+				first_crop = ["--crop", "0", "0", "0", "8", "8", "8"]
+				second_crop = ["--crop", "0", "0", "8", "8", "8", "8"]
+				pause = types.ModuleType("gpu_pause")
+				pause.gpu_pause_context = lambda: None
+				model = _ConstantPredict3dModel()
+				with mock.patch.dict(sys.modules, {"gpu_pause": pause}), mock.patch.object(
+					_train_module(), "build_model", return_value=(model, None, None, False),
+				):
+					self.assertEqual(cli_main(args + first_crop), 0)
+					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
+					for store in stores:
+						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
+					validate_portable_bundle(bundle)
+					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+					with mock.patch.object(model, "forward", wraps=model.forward) as forward:
+						with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
+							cli_main(args + second_crop)
+						self.assertEqual(
+							{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()},
+							before,
+						)
+						validate_portable_bundle(bundle)
+						self.assertEqual(cli_main(args + first_crop), 0)
+						forward.assert_not_called()
+					validate_portable_bundle(bundle)
 
 	def test_conv3d_2d_kernels_only_for_fresh_mps_outputs_or_marked_resumes(self):
 		decide = preprocess_wrapper._conv3d_2d_kernels_for_run

@@ -1331,6 +1331,17 @@ def _iter_chunk_origins_for_region(
 				yield z, y, x
 
 
+def _output_chunk_has_source(origin, chunk_size, shape, scale, volume_shape, input_level):
+	"""Check the chunk's input footprint, excluding the model and Gaussian halos."""
+	starts = tuple(int(v) * scale for v in origin)
+	ends = tuple(min((o + chunk_size) * scale, n * scale, v)
+		for o, n, v in zip(origin, shape, volume_shape))
+	bounds = tuple(bound for pair in zip(starts, ends) for bound in pair)
+	return all(start < end for start, end in zip(starts, ends)) and (
+		input_level is None or input_level.region_has_chunks(bounds)
+	)
+
+
 def _omezarr_level_shape(
 	base_shape: tuple[int, int, int], level: int,
 ) -> tuple[int, int, int]:
@@ -3196,19 +3207,8 @@ def run_tiled_inference_3d(
 		"""
 		cache = g["support_cache"]
 		if origin not in cache:
-			# ``origin`` is in the global output lattice, whereas ``g['shape']``
-			# describes only this crop's padded rolling accumulator.  Clip against
-			# the full output volume before mapping the footprint to selected-input
-			# coordinates.
-			shape = g["full_shape"]
-			ends = tuple(min(int(shape[i]), int(origin[i]) + int(g["oc"])) for i in range(3))
-			bounds = (
-				max(0, int(origin[0]) * sd), min(volume_shape[0], int(ends[0]) * sd),
-				max(0, int(origin[1]) * sd), min(volume_shape[1], int(ends[1]) * sd),
-				max(0, int(origin[2]) * sd), min(volume_shape[2], int(ends[2]) * sd),
-			)
-			cache[origin] = all(bounds[i] < bounds[i + 1] for i in (0, 2, 4)) and (
-				input_level.region_has_chunks(bounds) if input_level is not None else True
+			cache[origin] = _output_chunk_has_source(
+				origin, g["oc"], g["full_shape"], sd, volume_shape, input_level,
 			)
 		return bool(cache[origin])
 
