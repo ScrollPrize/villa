@@ -212,7 +212,7 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 
 Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for one model that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
 
-We evaluate submissions on the highest-z third of each [2027 Grand Prize](#2027-grand-prize) scroll volume (the highest 1/3 of that volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
+We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
 
 <details>
 <summary>Submission criteria and requirements</summary>
@@ -227,7 +227,7 @@ We evaluate submissions on the highest-z third of each [2027 Grand Prize](#2027-
 
 **Judging**
 
-The reserved evaluation regions are the highest-z third (the highest 1/3 of the z-voxel range) of each [2027 Grand Prize](#2027-grand-prize) scroll volume, plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. You may run your model on them during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. You may run your model on them during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
 
 We expect a winning model to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
 
