@@ -113,6 +113,10 @@ def restore_training_state(
         if ema_model_state is not None:
             ema_model.load_state_dict(ema_model_state)
             optimizer_step = int(checkpoint.get("ema_optimizer_step", 0))
+        else:
+            # No saved EMA state (EMA newly enabled, or saved without it): start
+            # the EMA from the restored model, not from the pre-restore copy.
+            load_model_state(ema_model, model_state)
     return int(checkpoint["step"]) + 1, optimizer_step
 
 

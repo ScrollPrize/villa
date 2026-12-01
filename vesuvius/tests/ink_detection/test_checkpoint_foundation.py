@@ -265,17 +265,21 @@ def test_full_restore_defaults_missing_ema_optimizer_step_to_zero():
     torch.testing.assert_close(ema_destination.bias, ema_source.bias)
 
 
-def test_full_restore_skips_none_ema_model_state():
+@pytest.mark.parametrize("ema_state", ["none", "absent"])
+def test_full_restore_seeds_ema_from_restored_model_without_ema_state(ema_state):
     source = nn.Linear(2, 1)
+    with torch.no_grad():
+        source.weight.fill_(17.0)
+        source.bias.fill_(-19.0)
     optimizer = torch.optim.SGD(source.parameters(), lr=0.2)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
     payload = _training_payload(source.state_dict())
     payload["optimizer"] = optimizer.state_dict()
     payload["lr_scheduler"] = scheduler.state_dict()
     payload["step"] = 4
-    payload["ema_model"] = None
+    if ema_state == "none":
+        payload["ema_model"] = None
     ema_destination = nn.Linear(2, 1)
-    ema_before = deepcopy(ema_destination.state_dict())
     destination = nn.Linear(2, 1)
     destination_optimizer = torch.optim.SGD(destination.parameters(), lr=0.1)
     destination_scheduler = torch.optim.lr_scheduler.StepLR(
@@ -293,8 +297,8 @@ def test_full_restore_skips_none_ema_model_state():
     )
 
     assert (next_step, ema_step) == (5, 0)
-    for name, tensor in ema_destination.state_dict().items():
-        torch.testing.assert_close(tensor, ema_before[name])
+    torch.testing.assert_close(ema_destination.weight, source.weight)
+    torch.testing.assert_close(ema_destination.bias, source.bias)
 
 
 def test_relative_checkpoint_uses_lexical_symlinked_config_directory(tmp_path):
