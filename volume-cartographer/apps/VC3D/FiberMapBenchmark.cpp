@@ -7,6 +7,8 @@
 // waits for the rebuild to publish. Every run prints one line; the map's own
 // per-stage log line ("fiber map rebuild: ...") is on the same output.
 #include "CWindow.hpp"
+#include "CState.hpp"
+#include "vc/core/types/Volume.hpp"
 #include "FiberMapScaffoldSolve.hpp"
 
 #include <set>
@@ -18,6 +20,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QPushButton>
@@ -85,6 +88,84 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
     }
     // Let the project settle: the stores attach and the catalog lists.
     waitFor([] { return false; }, 3000);
+
+    // BENCH_DUMP_FRAME=1: the project's reference frame and where every
+    // volume lies in it, for checking the placements without a display.
+    // BENCH_ADD_VOLUME="<location>" (BENCH_ADD_VOLUME_TAGS="<tag>;<tag>"): attach
+    // a volume to the open project first, as File > Attach Volume does.
+    if (const auto location = qEnvironmentVariable("BENCH_ADD_VOLUME"); !location.isEmpty()) {
+        auto* state = window.findChild<CState*>();
+        std::vector<std::string> tags;
+        for (const auto& tag : qEnvironmentVariable("BENCH_ADD_VOLUME_TAGS").split(QLatin1Char(';'), Qt::SkipEmptyParts))
+            tags.push_back(tag.toStdString());
+        const bool added = state->vpkg()->addVolumeEntry(location.toStdString(), tags);
+        state->refreshReferenceFrame();
+        std::cout << "bench: volume " << (added ? "added" : "NOT added") << ": " << location.toStdString() << std::endl;
+    }
+    if (qEnvironmentVariableIsSet("BENCH_DUMP_FRAME")) {
+        auto* state = window.findChild<CState*>();
+        const auto frame = state ? state->annotationVolume() : std::nullopt;
+        if (!frame) {
+            std::cerr << "bench: no reference frame" << std::endl;
+            return 2;
+        }
+        std::cout << "reference frame: volume " << frame->volume << ", voxel size "
+                  << (frame->voxelSizeUm ? std::to_string(*frame->voxelSizeUm) + " um" : std::string("unknown"))
+                  << "; main volume " << state->currentVolumeId() << std::endl;
+        for (const auto& id : state->vpkg()->volumeIDs()) {
+            const auto volume = state->vpkg()->volume(id);
+            const auto own = vc::project::annotationVolume(state->vpkg().get(), *volume);
+            const auto placement = state->volumePlacement(*volume);
+            const auto bounds = state->volumeBounds(*volume);
+            const auto shape = volume->shapeXyz();
+            std::cout << "  volume " << id << ": own frame " << own.volume << " x " << own.scale << ", shape xyz "
+                      << shape[0] << " " << shape[1] << " " << shape[2] << ", from reference [";
+            for (int row = 0; row < 3; ++row)
+                for (int column = 0; column < 4; ++column) std::cout << " " << placement.fromReference(row, column);
+            // Whether the open store itself resolves the volume (what object reads use).
+            std::string storeResolves = "no store";
+            if (const auto attachment = state->storeFor("volume_transform"))
+                storeResolves = state->objectStoreSession()->volumeTransforms(*attachment)
+                                    .resolve(frame->volume, own.volume).status == vcr::catalog::TransformStatus::Resolved
+                    ? "yes" : "NO";
+            std::cout << " ], store resolves it: " << storeResolves << ", box in reference " << bounds.low[0] << " " << bounds.low[1] << " " << bounds.low[2]
+                      << " .. " << bounds.high[0] << " " << bounds.high[1] << " " << bounds.high[2]
+                      << (placement.issue.isEmpty() ? std::string() : "; UNPLACED: " + placement.issue.toStdString())
+                      << std::endl;
+        }
+        return 0;
+    }
+
+    // BENCH_SHOT="<file prefix>" with BENCH_SHOT_VOLUMES="<id>;<id>": select
+    // each volume as the main one in turn, without touching the view, and
+    // save the window - the same place must show in every picture.
+    if (const auto prefix = qEnvironmentVariable("BENCH_SHOT"); !prefix.isEmpty()) {
+        auto* selectorWidget = window.findChild<QWidget*>(QStringLiteral("volSelect"));
+        auto* selector = selectorWidget ? selectorWidget->findChild<QComboBox*>() : nullptr;
+        if (selector == nullptr) {
+            std::cerr << "bench: no volume selector" << std::endl;
+            return 2;
+        }
+        for (auto* tabs : window.findChildren<QTabWidget*>())
+            for (int index = 0; index < tabs->count(); ++index)
+                if (tabs->widget(index)->property("workspaceId").toString() == QLatin1String("main"))
+                    tabs->setCurrentIndex(index);
+        int shot = 0;
+        for (const auto& id : qEnvironmentVariable("BENCH_SHOT_VOLUMES").split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            const int row = selector->findData(id);
+            if (row < 0) {
+                std::cerr << "bench: no volume " << id.toStdString() << std::endl;
+                return 2;
+            }
+            selector->setCurrentIndex(row);
+            waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
+            const auto file = QStringLiteral("%1-%2.jpg").arg(prefix).arg(shot++);
+            window.grab().save(file, "JPG", 90);
+            std::cout << "bench shot: " << file.toStdString() << " shows " << id.toStdString() << " ("
+                      << selector->currentText().toStdString() << ")" << std::endl;
+        }
+        return 0;
+    }
 
     auto* update = buttonNamed(map, QStringLiteral("Update"));
     if (update == nullptr) {
