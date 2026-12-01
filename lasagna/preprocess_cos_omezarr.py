@@ -1476,9 +1476,6 @@ def run_preprocess_3d(
 	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
 	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
 	prefix = f"{json_stem}_" if json_stem else ""
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
-	if _removed_tmp > 0:
-		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 
 	# Output dimensions for each resolution
 	cos_sd = max(1, int(cos_scaledown))
@@ -1697,6 +1694,9 @@ def run_preprocess_3d(
 					raise _MPSResumeRequired()
 	if on_output_start is not None:
 		on_output_start()
+	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+	if _removed_tmp > 0:
+		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 	if output_format == "compact":
 		output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
 			source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,

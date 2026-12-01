@@ -1180,6 +1180,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					for store in stores:
 						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
 					validate_portable_bundle(bundle)
+					(bundle / ".predict3d_stale").write_bytes(b"stale scratch")
 					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
 					with mock.patch.object(model, "forward", wraps=model.forward) as forward:
 						with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
