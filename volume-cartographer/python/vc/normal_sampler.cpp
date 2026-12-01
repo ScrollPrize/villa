@@ -72,3 +72,11 @@ void bindNormalSampler(nb::module_& m) {
         .def("sample", &NormalSampler::sample, "points_xyz"_a, "threads"_a=1,
              "Return (unit normals XYZ, validity) through native interpolation.");
 }
+
+#ifdef VC_NORMAL_SAMPLER_MODULE
+NB_MODULE(_normal_sampler, m)
+{
+    bindNormalSampler(m);
+    m.attr("NormalSampler").attr("__module__") = "vc.volume";
+}
+#endif

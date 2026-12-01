@@ -56,7 +56,6 @@ set_target_properties(vc_core vc_lasagna PROPERTIES
 nanobind_add_module(vc_volume
     NOMINSIZE
     vc/volume.cpp
-    vc/normal_sampler.cpp
 )
 set_target_properties(vc_volume PROPERTIES
     OUTPUT_NAME volume
@@ -65,7 +64,24 @@ set_target_properties(vc_volume PROPERTIES
     # site-packages root one level up, so search both.
     INSTALL_RPATH "${VC_PY_RPATH_SELF_AND_PARENT}"
 )
-target_link_libraries(vc_volume PRIVATE vc_core vc_lasagna vc_reader::transforms)
+target_link_libraries(vc_volume PRIVATE vc_reader::transforms)
+if(APPLE)
+    # Keep the training kernels independent of Homebrew OpenMP when used with torch.
+    nanobind_add_module(vc_normal_sampler NOMINSIZE vc/normal_sampler.cpp)
+    set_target_properties(vc_normal_sampler PROPERTIES
+        OUTPUT_NAME _normal_sampler
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/vc"
+        INSTALL_RPATH "${VC_PY_RPATH_SELF_AND_PARENT}")
+    target_link_libraries(vc_normal_sampler PRIVATE vc_lasagna)
+    target_compile_features(vc_normal_sampler PRIVATE cxx_std_23)
+    target_compile_definitions(vc_normal_sampler PRIVATE VC_NORMAL_SAMPLER_MODULE)
+    target_compile_definitions(vc_volume PRIVATE VC_LAZY_NORMAL_SAMPLER)
+    add_dependencies(vc_volume vc_normal_sampler)
+    install(TARGETS vc_normal_sampler LIBRARY DESTINATION vc)
+else()
+    target_sources(vc_volume PRIVATE vc/normal_sampler.cpp)
+    target_link_libraries(vc_volume PRIVATE vc_core vc_lasagna)
+endif()
 target_compile_features(vc_volume PRIVATE cxx_std_23)
 
 nanobind_add_module(vc_grid_raycast
