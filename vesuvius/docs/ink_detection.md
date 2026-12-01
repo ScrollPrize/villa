@@ -71,7 +71,7 @@ Then install PyTorch and torchvision for ROCm, together. The versions below are 
 tested ones, with the `rocm7.2` index.
 
 ```sh
-uv pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/rocm7.2
+uv pip install --python .venv/bin/python torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/rocm7.2
 ```
 
 Then install vc_reader without its GPU part. For ink detection, vc_reader only works on
@@ -80,7 +80,7 @@ runs in PyTorch, on the GPU. It takes about 6 minutes. `CMAKE_BUILD_PARALLEL_LEV
 compiles 2 files at a time, so you do not run out of memory.
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install ../vc_reader -C cmake.define.VC_READER_ENABLE_CUDA=OFF
+CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --python .venv/bin/python ../vc_reader -C cmake.define.VC_READER_ENABLE_CUDA=OFF
 ```
 
 Check that vc_reader is installed and that PyTorch sees the GPU. The command must print
