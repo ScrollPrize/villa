@@ -203,7 +203,7 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 <div className="vc-deadline">Deadline: January 10th, 2027 (11:59pm Pacific)</div>
 <div className="vc-submit">
 
-Submission form coming soon
+[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform)
 
 </div>
 </div>
@@ -237,7 +237,7 @@ We evaluate predictions within a thin slab around the recto, and strongly favour
 
 **Submission**
 
-* Submit via the submission form before the deadline.
+* Submit via the [submission form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform) before the deadline.
 * Include: code, model weights, inference instructions, and a short write-up of your method. List every volume and region used in training, with coordinates, so we can verify none overlaps a reserved region.
 * Your submission does not need to be open source when you submit it, but winners must open-source their code and model weights under a permissive license to receive the prize.
 * The general [Terms and Conditions](#terms-and-conditions) at the bottom of this page also apply.
