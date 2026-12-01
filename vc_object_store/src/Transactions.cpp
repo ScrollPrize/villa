@@ -45,8 +45,9 @@ void Txn::release(bool commit)
         if (const auto pool = activeStatementPools.find(conn); pool != activeStatementPools.end()) {
             // Readers can hold a pinned dependency connection. Never retain
             // such readers after releasing this collection transaction.
-            if (pool->second->referenceSource) pool->second->geometryCache.reset();
+            if (pool->second->referenceSource || pool->second->objectReferenceSource) pool->second->geometryCache.reset();
             pool->second->referenceSource = {};
+            pool->second->objectReferenceSource = {};
             pool->second->objectSource = {};
             pool->second->edgeSource = {};
             pool->second->querySources = {};

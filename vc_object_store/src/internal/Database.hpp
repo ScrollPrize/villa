@@ -50,6 +50,7 @@ struct StatementPool {
     // Shared lookup for immutable records and payloads. Owns no data, aliases
     // or per-record directories; returned connections live for the transaction.
     std::function<sqlite3*(const std::function<bool(sqlite3*)>&)> referenceSource;
+    std::function<sqlite3*(const std::string&,const std::function<bool(sqlite3*)>&)> objectReferenceSource;
     // The optional final argument is a row already selected as live in this
     // same snapshot. Resolution still checks every higher-precedence source.
     std::function<sqlite3*(const std::string&,bool,bool,sqlite3*)> objectSource;
