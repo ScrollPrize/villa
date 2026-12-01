@@ -223,6 +223,7 @@ We evaluate submissions on the highest-z third of each 8–9 µm scroll volume l
 * Inference must not depend on a segmentation, mesh or any information from outside the crop.
 * You may predict intermediate quantities (e.g. surfaces or fibres) from the same crop.
 * Similarly, any post-processing may only use information from within the current crop.
+* The one exception is simple blending of overlapping predictions from adjacent crops during inference (e.g. averaging or weighted tiling), which is allowed.
 * You must submit a single model, with one set of weights and settings, applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
 
 **Judging**
