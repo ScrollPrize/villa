@@ -120,13 +120,24 @@ def test_store_that_cannot_be_listed_visits_every_chunk(tmp_path, monkeypatch, c
                                   open_zarr(str(tmp_path / "unlisted.zarr"))[...])
 
 
-def test_parts_without_stored_chunks(tmp_path, monkeypatch):
-    """--num_parts: a part whose Z range stores nothing visits no chunk and still completes."""
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_store_that_cannot_be_listed_completely_visits_every_chunk(tmp_path, monkeypatch):
+    merged = merged_logits(str(tmp_path / "merged.zarr"))
+    os.chmod(merged, 0o311)  # chunks readable by name, directory not listable
+    try:
+        visited = run(monkeypatch, merged, str(tmp_path / "out.zarr"))
+    finally:
+        os.chmod(merged, 0o755)
+    assert len(visited) == 4 * 4 * 6
+    assert np.count_nonzero(open_zarr(str(tmp_path / "out.zarr"))[...]) > 0
+
+
+def test_parts_visit_every_chunk(tmp_path, monkeypatch):
+    """--num_parts: each part would list the whole store, so parts read every chunk in their Z range."""
     merged = merged_logits(str(tmp_path / "merged.zarr"))
     run(monkeypatch, merged, str(tmp_path / "whole.zarr"))
     visited = [run(monkeypatch, merged, str(tmp_path / "parts.zarr"), num_parts=4, part_id=part)
                for part in range(4)]
-    assert visited[1] == set()  # Z 16-32: no stored chunk
-    assert visited[0] and visited[2] and visited[3]
+    assert all(len(part) == 4 * 6 for part in visited)
     np.testing.assert_array_equal(open_zarr(str(tmp_path / "whole.zarr"))[...],
                                   open_zarr(str(tmp_path / "parts.zarr"))[...])

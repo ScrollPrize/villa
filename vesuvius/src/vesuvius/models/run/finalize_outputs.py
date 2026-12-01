@@ -218,7 +218,7 @@ def chunks_with_input(input_path, input_store, output_chunks, config: FinalizeCo
     visiting only these chunks writes the same output; a `--bbox` run's merged logits have
     the shape of the whole volume but store only the region's chunks. One listing of the
     input store, no chunk data read. Returns None, meaning visit every chunk, when the fill
-    value would not be skipped or the store cannot be listed.
+    value would not be skipped or the store cannot be listed completely.
     """
     num_classes = input_store.shape[0]
     fill = input_store.fill_value
@@ -228,7 +228,14 @@ def chunks_with_input(input_path, input_store, output_chunks, config: FinalizeCo
     with np.errstate(invalid='ignore'):  # a NaN fill warns when cast to uint8
         if not apply_finalization(fill_chunk, num_classes, config)[1]:
             return None
+
+    def fail(error):
+        raise error
+
     try:
+        if os.path.isdir(input_path):  # the store's local listing stops silently at a directory it cannot read
+            for _ in os.walk(input_path, onerror=fail):
+                pass
         stored = ZarrWriter.open(input_path).stored_chunks()
     except Exception as e:
         print(f"Could not list the chunks stored in {input_path} ({type(e).__name__}: {e}); visiting every chunk")
@@ -515,7 +522,8 @@ def finalize_logits(
 
     total_chunks = len(chunk_infos)
     config = FinalizeConfig(mode=mode, threshold=threshold, is_multi_task=is_multi_task, target_info=target_info)
-    with_input = chunks_with_input(input_path, input_store, output_chunks[1:], config)
+    # Every part would list the whole store, so parts read each of their chunks instead.
+    with_input = chunks_with_input(input_path, input_store, output_chunks[1:], config) if num_parts == 1 else None
     if with_input is not None:
         chunk_infos = [chunk_info for chunk_info in chunk_infos if chunk_info['indices'] in with_input]
         print(f"{len(chunk_infos)} of the {total_chunks} chunks overlap chunks stored in the input; "
