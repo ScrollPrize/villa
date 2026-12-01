@@ -1140,8 +1140,9 @@ def merge_inference_outputs(
         # process_cpu_count (Python 3.13+) honours CPU affinity.
         usable = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
         num_workers = max(1, min(mp.cpu_count() // 2, usable))
-    
-    print(f"Using {num_workers} worker processes (half of CPU count for memory efficiency, at most the usable CPUs)")
+        print(f"Using {num_workers} worker processes (half of CPU count for memory efficiency, at most the usable CPUs)")
+    else:
+        print(f"Using {num_workers} worker processes")
 
     # Add partitioning information
     if num_parts > 1:
