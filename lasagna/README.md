@@ -274,6 +274,45 @@ What to expect:
   `WindingNumberAABB<Scalar, Index>`; volume-cartographer pins commit ae8f959e in `cmake/FetchLibigl.cmake`), on every
   platform. Point `LIBIGL_INCLUDE_DIR` and `EIGEN_INCLUDE_DIR` at them. The build needs more than 5.6 GB of RAM.
 
+## Fitting on a published prediction set
+
+A published prediction set's `.lasagna.json` names its Zarr groups by paths relative to the manifest. With only the
+manifest downloaded, `fit.py --input` stops at the first group it opens with `FileNotFoundError: no Zarr array at ...`.
+Put a `lasagna-remote.json` next to the manifest and `fit.py` reads the groups from the published set instead,
+fetching only the chunks the fit needs. For the PHerc0139 predictions:
+
+```bash
+mkdir pherc0139 && cd pherc0139
+aws s3 cp --no-sign-request \
+  s3://vesuvius-challenge-open-data/PHerc0139/representations/predictions/lasagna/20260102150214-lasagna-20260419180421-L2/PHerc0139-20260102150214-lasagna-20260724.lasagna.json .
+```
+
+Then save this as `lasagna-remote.json` in the same directory:
+
+```json
+{
+  "manifest_file": "PHerc0139-20260102150214-lasagna-20260724.lasagna.json",
+  "artifact_url": "s3://vesuvius-challenge-open-data/PHerc0139/representations/predictions/lasagna/20260102150214-lasagna-20260419180421-L2"
+}
+```
+
+`manifest_file` is the manifest's file name and `artifact_url` is the directory of the published set, as an `s3://`
+or `https://` URL. Open data is read without AWS credentials. The fit command itself does not change. For example,
+an Offset fit on the CPU from a start surface `start.tifxyz` in the set's voxel coordinates, run from that directory
+with `ext.json` holding
+`{"args": {"model-init": "ext"}, "external_surfaces": [{"path": "/path/to/start.tifxyz", "offset": 1.0}]}`:
+
+```bash
+python /path/to/villa/lasagna/fit.py /path/to/villa/lasagna/configs/offset.json ext.json \
+  --input PHerc0139-20260102150214-lasagna-20260724.lasagna.json --device cpu \
+  --tifxyz-init /path/to/start.tifxyz --out-dir fit_out --model-output fit_out/model.pt
+```
+
+With a 10×20-vertex start surface this fit (1,500 steps) made about 1,000 chunk requests (27 MB) and took about 75 s
+and 0.8 GB of RAM on an 8-thread laptop CPU. Chunks are held in memory only. The first remote read also downloads the
+open-data catalog (9.4 MB) and caches it (39 MB on disk) in `$VC_READER_CACHE_DIR`, else `$XDG_CACHE_HOME/vc_reader`,
+else `~/.cache/vc_reader`.
+
 ## Design decisions
 
 - Minimal dependencies: PyTorch, tifffile, TensorBoard, single in-repo U-Net implementation.
