@@ -15,9 +15,11 @@ from vc_reader.reader import create_group
 
 from vesuvius.ink_detection.models.checkpoint import (
     config_from_checkpoint,
+    inference_config_from_checkpoint,
     select_inference_weights,
 )
 from vesuvius.ink_detection.inference.inference_runtime import (
+    batch_progress,
     checkpoint_amp_dtype,
     maybe_compile_model,
     parse_gpu_ids,
@@ -251,3 +253,34 @@ def test_root_volume_view_and_level_selection_share_one_open(tmp_path):
     assert tuple(select_volume_level(opened, "0", source=str(root_path)).shape) == (3, 4, 5)
     assert tuple(select_volume_level(opened, "3", source=str(root_path)).shape) == (1, 1, 1)
     assert tuple(open_volume(root_path, 0).shape) == (3, 4, 5)
+
+
+def test_inference_checkpoint_config_ignores_training_only_loss_terms():
+    from .helpers import config_mapping
+
+    authored = config_mapping()
+    authored["loss"] = {"terms": [{"name": "BrierNNPULoss", "alpha": 6.42}]}
+    checkpoint = {"config": authored, "model": {}}
+
+    with pytest.raises(ValueError, match="BrierNNPULoss"):
+        config_from_checkpoint(checkpoint)
+    config = inference_config_from_checkpoint(checkpoint)
+    assert config.data.mode == "flat"
+    assert config.to_mapping() == authored
+    with pytest.raises(KeyError, match="config"):
+        inference_config_from_checkpoint({"model": {}})
+
+
+def test_batch_progress_prints_whole_lines_on_stdout_in_pods(monkeypatch, capsys):
+    monkeypatch.setenv("TQDM_K8S", "1")
+
+    assert list(batch_progress([10, 11, 12], desc="Patches")) == [10, 11, 12]
+
+    # Every update is a whole line: tqdm may lead with "\r", but never
+    # rewrites a line in place, so a pod log shows one line per update.
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    lines = [line.removeprefix("\r") for line in out.split("\n") if line]
+    assert all("\r" not in line for line in lines)
+    assert lines[-1].startswith("Patches: 100%")
+    assert "3/3" in lines[-1]

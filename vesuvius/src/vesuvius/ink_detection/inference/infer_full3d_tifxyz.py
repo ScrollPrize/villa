@@ -33,6 +33,7 @@ from vesuvius.ink_detection.data.normalization import normalize_image
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
     TargetModel,
+    batch_progress,
     flip_spatial,
     iter_mirror_axes,
     parse_gpu_ids,
@@ -40,7 +41,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
     resolve_amp_dtype,
 )
 from vesuvius.ink_detection.models.checkpoint import (
-    config_from_checkpoint,
+    inference_config_from_checkpoint,
     load_checkpoint,
     load_model_state,
 )
@@ -968,7 +969,7 @@ def run_native_inference(
     )
     variants = tta_variants(bool(args.tta))
     with torch.inference_mode(), autocast:
-        for images, metadata in loader:
+        for images, metadata in batch_progress(loader, desc="Patches"):
             # Only CUDA gets non_blocking: on torch 2.11/2.12 an MPS copy can
             # read this host batch after it is freed (pytorch/pytorch#189690).
             images = images.to(
@@ -1012,7 +1013,9 @@ def _open_shared_volume(
 
 def _load_checkpoint_config(checkpoint_path: Path):
     payload = load_checkpoint(checkpoint_path)
-    return payload, config_from_checkpoint(payload, source=checkpoint_path)
+    return payload, inference_config_from_checkpoint(
+        payload, source=checkpoint_path
+    )
 
 
 def _plan_from_args(args):

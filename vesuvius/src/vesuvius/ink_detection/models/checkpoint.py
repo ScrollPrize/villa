@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import torch
 from torch import nn
 
-from vesuvius.ink_detection.config import InkConfig
+from vesuvius.ink_detection.config import InferenceInkConfig, InkConfig
 
 
 def resolve_checkpoint_path(
@@ -146,6 +146,18 @@ def select_inference_weights(
     )
 
 
+def _checkpoint_config_mapping(
+    checkpoint: Mapping[str, Any], *, source: str | Path
+) -> Mapping[str, Any]:
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError(f"Checkpoint {str(source)!r} must contain a mapping")
+    if "config" not in checkpoint:
+        raise KeyError(
+            f"Checkpoint {str(source)!r} is missing required field 'config'"
+        )
+    return checkpoint["config"]
+
+
 def config_from_checkpoint(
     checkpoint: Mapping[str, Any],
     *,
@@ -153,10 +165,18 @@ def config_from_checkpoint(
 ) -> InkConfig:
     """Reconstruct the typed configuration when a checkpoint stores one."""
 
-    if not isinstance(checkpoint, Mapping):
-        raise ValueError(f"Checkpoint {str(source)!r} must contain a mapping")
-    if "config" not in checkpoint:
-        raise KeyError(
-            f"Checkpoint {str(source)!r} is missing required field 'config'"
-        )
-    return InkConfig.from_mapping(checkpoint["config"])
+    return InkConfig.from_mapping(
+        _checkpoint_config_mapping(checkpoint, source=source)
+    )
+
+
+def inference_config_from_checkpoint(
+    checkpoint: Mapping[str, Any],
+    *,
+    source: str | Path = "<memory>",
+) -> InferenceInkConfig:
+    """Reconstruct only what inference needs; training-only sections are not checked."""
+
+    return InkConfig.for_inference(
+        _checkpoint_config_mapping(checkpoint, source=source)
+    )

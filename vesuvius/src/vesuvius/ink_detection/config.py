@@ -635,6 +635,37 @@ class SamplingConfig:
         )
 
 
+def _parse_mode(authored: Mapping[str, Any]) -> InkMode:
+    mode = str(authored.get("mode", "flat")).strip().lower()
+    if mode not in {"flat", "full_3d", "full_3d_single_wrap"}:
+        raise ValueError(
+            "mode must be one of 'flat', 'full_3d', or "
+            f"'full_3d_single_wrap', got {mode!r}"
+        )
+    return mode
+
+
+def _parse_normalization(authored: Mapping[str, Any]) -> "NormalizationConfig":
+    return NormalizationConfig.from_value(authored.get("image_normalization"))
+
+
+@dataclass(frozen=True)
+class InferenceDataConfig:
+    """The part of the data contract that inference needs to rebuild inputs."""
+
+    mode: InkMode
+    normalization: NormalizationConfig
+
+    @classmethod
+    def from_mapping(cls, authored: Mapping[str, Any]) -> "InferenceDataConfig":
+        if not isinstance(authored, Mapping):
+            raise TypeError("ink data config must be an object")
+        return cls(
+            mode=_parse_mode(authored),
+            normalization=_parse_normalization(authored),
+        )
+
+
 @dataclass(frozen=True)
 class InkDataConfig:
     """Resolved data contract consumed by datasets and sampling policies."""
@@ -663,12 +694,7 @@ class InkDataConfig:
     def from_mapping(cls, authored: Mapping[str, Any]) -> "InkDataConfig":
         if not isinstance(authored, Mapping):
             raise TypeError("ink data config must be an object")
-        mode = str(authored.get("mode", "flat")).strip().lower()
-        if mode not in {"flat", "full_3d", "full_3d_single_wrap"}:
-            raise ValueError(
-                "mode must be one of 'flat', 'full_3d', or "
-                f"'full_3d_single_wrap', got {mode!r}"
-            )
+        mode = _parse_mode(authored)
         discovery = str(authored.get("patch_discovery_mode", "labeled")).strip().lower()
         if discovery not in {"labeled", "unlabeled"}:
             raise ValueError(
@@ -727,9 +753,7 @@ class InkDataConfig:
             unlabeled_datasets=unlabeled,
             discovery_mode=discovery,
             patch_finding=PatchFindingConfig.from_mapping(authored),
-            normalization=NormalizationConfig.from_value(
-                authored.get("image_normalization")
-            ),
+            normalization=_parse_normalization(authored),
             jitter=jitter,
             augmentation=AugmentationConfig.from_mapping(authored),
             full_3d=Full3DConfig.from_mapping(authored),
@@ -1139,8 +1163,64 @@ def _normalize_model_config(canonical: dict[str, Any]) -> dict[str, Any]:
     return model_config
 
 
+def _canonical_copy(authored: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(authored, Mapping):
+        raise TypeError("ink config must be an object")
+    return deepcopy(dict(authored))
+
+
+def _parse_targets(canonical: Mapping[str, Any]) -> Mapping[str, TargetConfig]:
+    raw_targets = canonical.get("targets")
+    if not isinstance(raw_targets, Mapping) or not raw_targets:
+        raise ValueError("targets must be a non-empty object containing 'ink'")
+    unknown_targets = [str(name) for name in raw_targets if str(name) != "ink"]
+    if unknown_targets:
+        raise ValueError(
+            f"Unsupported target {unknown_targets[0]!r}; expected 'ink'"
+        )
+    return _FrozenMapping(
+        {
+            "ink": TargetConfig.from_mapping(
+                raw_targets["ink"],
+                model_config=canonical.get("model_config") or {},
+            )
+        }
+    )
+
+
+def _frozen_canonical(canonical: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _FrozenMapping(
+        {str(key): _freeze_json(value) for key, value in canonical.items()}
+    )
+
+
+class _CanonicalMappingView:
+    _canonical: Mapping[str, Any]
+
+    def to_mapping(self) -> dict[str, Any]:
+        """Return an independent JSON-shaped copy in authored key order."""
+
+        return _thaw_json(self._canonical)
+
+
 @dataclass(frozen=True)
-class InkConfig:
+class InferenceInkConfig(_CanonicalMappingView):
+    """What inference needs from a checkpoint config: model, targets, inputs.
+
+    Built by ``InkConfig.for_inference``. Training-only sections (loss terms,
+    dataset sources, patch finding, augmentation, sampling, caches) are kept
+    verbatim in the mapping but not validated, so checkpoints trained with
+    settings this trainer does not support still load for inference.
+    """
+
+    data: InferenceDataConfig
+    model: InkModelConfig
+    targets: Mapping[str, TargetConfig]
+    _canonical: Mapping[str, Any] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class InkConfig(_CanonicalMappingView):
     """Canonical checkpoint mapping with typed data, model, target, and loss views."""
 
     data: InkDataConfig
@@ -1152,9 +1232,21 @@ class InkConfig:
 
     @classmethod
     def from_mapping(cls, authored: Mapping[str, Any]) -> "InkConfig":
-        if not isinstance(authored, Mapping):
-            raise TypeError("ink config must be an object")
-        return cls._from_canonical_mapping(deepcopy(dict(authored)))
+        """Strictly parse a training configuration, every section included."""
+
+        return cls._from_canonical_mapping(_canonical_copy(authored))
+
+    @staticmethod
+    def for_inference(authored: Mapping[str, Any]) -> InferenceInkConfig:
+        """Parse only the sections inference uses (see ``InferenceInkConfig``)."""
+
+        canonical = _canonical_copy(authored)
+        return InferenceInkConfig(
+            data=InferenceDataConfig.from_mapping(canonical),
+            model=InkModelConfig.from_mapping(canonical),
+            targets=_parse_targets(canonical),
+            _canonical=_frozen_canonical(canonical),
+        )
 
     @classmethod
     def _from_canonical_mapping(
@@ -1162,40 +1254,14 @@ class InkConfig:
     ) -> "InkConfig":
         data = InkDataConfig.from_mapping(canonical)
         model = InkModelConfig.from_mapping(canonical)
-        raw_targets = canonical.get("targets")
-        if not isinstance(raw_targets, Mapping) or not raw_targets:
-            raise ValueError("targets must be a non-empty object containing 'ink'")
-        unknown_targets = [str(name) for name in raw_targets if str(name) != "ink"]
-        if unknown_targets:
-            raise ValueError(
-                f"Unsupported target {unknown_targets[0]!r}; expected 'ink'"
-            )
-        targets = _FrozenMapping(
-            {
-                "ink": TargetConfig.from_mapping(
-                    raw_targets["ink"],
-                    model_config=canonical.get("model_config") or {},
-                )
-            }
-        )
         return cls(
             data=data,
             model=model,
-            targets=targets,
+            targets=_parse_targets(canonical),
             loss=LossConfig.from_mapping(canonical),
             checkpoint=CheckpointConfig.from_mapping(canonical),
-            _canonical=_FrozenMapping(
-                {
-                    str(key): _freeze_json(value)
-                    for key, value in canonical.items()
-                }
-            ),
+            _canonical=_frozen_canonical(canonical),
         )
-
-    def to_mapping(self) -> dict[str, Any]:
-        """Return an independent JSON-shaped copy in authored key order."""
-
-        return _thaw_json(self._canonical)
 
 
 @dataclass(frozen=True)

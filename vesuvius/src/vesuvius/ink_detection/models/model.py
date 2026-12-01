@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from vesuvius.ink_detection.config import InkConfig
+from vesuvius.ink_detection.config import InferenceInkConfig, InkConfig
 from vesuvius.ink_detection.models.hybrid_3d2d import Local3DStem2DUNet
 
 
@@ -69,7 +69,7 @@ class SliceChannel2DModel(nn.Module):
         return self.network(image_BCZYX[:, 0])
 
 
-def _base_build_mapping(config: InkConfig) -> dict:
+def _base_build_mapping(config: InkConfig | InferenceInkConfig) -> dict:
     return {
         "crop_size": list(config.model.crop_size),
         "batch_size": config.model.batch_size,
@@ -86,7 +86,7 @@ def _base_build_mapping(config: InkConfig) -> dict:
     }
 
 
-def _make_2p5d_model(config: InkConfig) -> SliceChannel2DModel:
+def _make_2p5d_model(config: InkConfig | InferenceInkConfig) -> SliceChannel2DModel:
     input_depth = config.model.crop_size[0]
     network_config = _base_build_mapping(config)
     network_config["crop_size"] = list(config.model.crop_size[1:])
@@ -116,7 +116,7 @@ def _make_2p5d_model(config: InkConfig) -> SliceChannel2DModel:
     )
 
 
-def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
+def _make_3d_stem_2d_model(config: InkConfig | InferenceInkConfig) -> Local3DStem2DUNet:
     input_depth = config.model.crop_size[0]
     network_config = _base_build_mapping(config)
     source_model_config = dict(network_config["model_config"])
@@ -141,7 +141,7 @@ def _make_3d_stem_2d_model(config: InkConfig) -> Local3DStem2DUNet:
     )
 
 
-def make_model(config: InkConfig) -> nn.Module:
+def make_model(config: InkConfig | InferenceInkConfig) -> nn.Module:
     """Construct the model selected by a validated ink configuration."""
 
     model_type = config.model.model_type

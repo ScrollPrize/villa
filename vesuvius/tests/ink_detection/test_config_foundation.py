@@ -193,3 +193,70 @@ def test_unsupported_loss_names_fail_factually(name):
 
     with pytest.raises(ValueError, match="Unsupported loss term"):
         InkConfig.from_mapping(authored)
+
+
+def _with_training_only_settings_this_trainer_rejects(authored):
+    authored["loss"] = {
+        "terms": [
+            {"name": "BrierNNPULoss", "weight": 1.0, "alpha": 6.42},
+            {"name": "LabelSmoothedDCAndBCELoss", "weight": 1.0},
+        ]
+    }
+    authored["datasets"] = []
+    authored.pop("patch_overlap")
+    authored["patch_discovery_mode"] = "something-newer"
+    return authored
+
+
+def test_inference_parse_ignores_training_only_sections():
+    """Community checkpoints trained with other losses or data setups still load."""
+
+    authored = _with_training_only_settings_this_trainer_rejects(config_mapping())
+    expected = deepcopy(authored)
+
+    config = InkConfig.for_inference(authored)
+
+    assert config.data.mode == "flat"
+    assert config.data.normalization == InkConfig.from_mapping(
+        config_mapping()
+    ).data.normalization
+    assert config.model == InkConfig.from_mapping(config_mapping()).model
+    assert dict(config.targets) == dict(
+        InkConfig.from_mapping(config_mapping()).targets
+    )
+    assert not hasattr(config, "loss")
+    assert config.to_mapping() == expected
+    assert list(config.to_mapping()) == list(expected)
+    assert authored == expected
+
+
+def test_training_parse_still_rejects_what_inference_ignores():
+    authored = config_mapping()
+    authored["loss"] = {"terms": [{"name": "BrierNNPULoss"}]}
+
+    with pytest.raises(ValueError, match="Unsupported loss term 'BrierNNPULoss'"):
+        InkConfig.from_mapping(authored)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("mode", "normal_pooled_3d", "mode"),
+        ("model_type", "transformer", "model_type"),
+        ("image_normalization", "mystery", "normalization"),
+    ],
+)
+def test_inference_parse_keeps_inference_sections_strict(key, value, message):
+    authored = _with_training_only_settings_this_trainer_rejects(config_mapping())
+    authored[key] = value
+
+    with pytest.raises(ValueError, match=message):
+        InkConfig.for_inference(authored)
+
+
+def test_inference_parse_keeps_targets_strict():
+    authored = config_mapping()
+    authored["targets"]["ink"]["out_channels"] = 2
+
+    with pytest.raises(ValueError, match="out_channels"):
+        InkConfig.for_inference(authored)

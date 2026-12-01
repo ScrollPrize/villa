@@ -36,6 +36,7 @@ from vesuvius.ink_detection.config import InkConfig, NormalizationConfig
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
     TargetModel,
+    batch_progress,
     flip_spatial,
     iter_mirror_axes,
     parse_gpu_ids,
@@ -948,7 +949,7 @@ def run_block_inference(
         else nullcontext()
     )
     with torch.inference_mode(), autocast:
-        for images_BCZYX, metadata in loader:
+        for images_BCZYX, metadata in batch_progress(loader, desc="Patches"):
             # The dataset records occupancy on raw patches; normalized all-zero
             # input is not a valid signal for this skip.
             keep = metadata[:, 4] > 0
@@ -1190,7 +1191,7 @@ def configure_single_model(
         raise ValueError(
             f"Inference checkpoint {str(checkpoint)!r} requires a config mapping"
         )
-    config = InkConfig.from_mapping(payload["config"])
+    config = InkConfig.for_inference(payload["config"])
     if config.data.mode != "flat":
         raise ValueError(
             f"Flat inference requires checkpoint mode='flat', got {config.data.mode!r}"
@@ -1546,7 +1547,10 @@ def infer_folder(
     prefix = f"{args.output_prefix}_" if args.output_prefix else ""
     ran_count = 0
     skipped_count = 0
-    for segment_dir in segment_dirs:
+    for segment_index, segment_dir in enumerate(segment_dirs, start=1):
+        LOGGER.info(
+            "Segment %d/%d: %s", segment_index, len(segment_dirs), segment_dir.name
+        )
         try:
             input_zarr = resolve_segment_zarr_path(segment_dir)
         except FileNotFoundError as exc:

@@ -5,16 +5,18 @@ from __future__ import annotations
 import itertools
 import logging
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 from torch import nn
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor.exc import TritonMissing
+from tqdm.auto import tqdm
 
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
 from vesuvius.models.utilities.compilation import has_triton
 from vesuvius.models.utilities.get_accelerator import get_accelerator
+from vesuvius.utils.k8s import get_tqdm_kwargs
 
 
 LOGGER = logging.getLogger(__name__)
@@ -283,3 +285,19 @@ def prepare_model_for_inference(
         mode=compile_mode,
     )
     return model, device
+
+
+def batch_progress(loader: Any, *, desc: str) -> Iterator[Any]:
+    """Wrap a patch-batch loader in a progress bar.
+
+    With TQDM_K8S set (as in cluster pods) the bar is printed as whole lines on
+    stdout every few seconds, so it reads well in a pod log.
+    """
+
+    yield from tqdm(
+        loader,
+        total=len(loader),
+        desc=desc,
+        unit="batch",
+        **get_tqdm_kwargs(),
+    )
