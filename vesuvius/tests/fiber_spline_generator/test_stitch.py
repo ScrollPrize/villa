@@ -493,15 +493,29 @@ def test_main_joins_two_blocks_traces_within_the_catalogues_median_distance(tmp_
     assert spans(zone(tmp_path / "1.6", TWO_BLOCKS, staggered(1.6, bent=False), (1024, 160, 160), trim=False)) == [(300, 541), (482, 760)]
 
 
-def test_the_trim_joins_bent_traces_where_main_joins_straight_ones(tmp_path):
-    # Bent at the borders, the traces fail the overlap test and main writes both. Trimmed, they join as main joins
-    # them straight: at 1.4 voxels, and not at 1.6.
-    for apart, joined in ((1.4, [(300, 760)]), (1.6, [(300, 543), (480, 760)])):
+def test_the_trim_joins_bent_traces_only_as_close_as_two_copies_of_one_fiber(tmp_path):
+    # Bent at the borders, the traces fail the overlap test and main writes both. Trimmed, the catalogue would join
+    # them up to its 1.5 voxels apart; the trim lets it join them only within JOIN_MEDIAN, as two blocks' copies of one
+    # fiber lie. So the review's traces 1.4 voxels apart stay two fibers, and copies a voxel apart or less become one.
+    from vesuvius.fiber_spline_generator.extend.stitch import JOIN_MEDIAN
+
+    assert JOIN_MEDIAN == 1.
+    for apart, joined in ((0., [(300, 760)]), (.5, [(300, 760)]), (.9, [(300, 760)]),
+                          (1.1, [(300, 543), (480, 760)]), (1.4, [(300, 543), (480, 760)])):
         fitted = staggered(apart, bent=True)
         main = zone(tmp_path / f"main-{apart}", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
         assert spans(main) == [(300, 543), (480, 760)]
         trimmed = zone(tmp_path / f"trimmed-{apart}", TWO_BLOCKS, fitted, (1024, 160, 160))
-        assert spans(trimmed) == joined and not uncovered(main, trimmed)
+        assert spans(trimmed) == joined and not uncovered(main, trimmed), apart
+
+
+def test_the_join_distance_is_what_keeps_the_staggered_traces_apart(tmp_path, monkeypatch):
+    # With the catalogue's own 1.5 voxels in its place, the trim writes the review's two traces as one fiber.
+    from vesuvius.fiber_spline_generator.extend import stitch
+
+    monkeypatch.setattr(stitch, "JOIN_MEDIAN", 1.5)
+    trimmed = zone(tmp_path / "trimmed", TWO_BLOCKS, staggered(1.4, bent=True), (1024, 160, 160))
+    assert spans(trimmed) == [(300, 760)]
 
 
 def test_the_trim_keeps_both_traces_where_one_block_fits_both(tmp_path):

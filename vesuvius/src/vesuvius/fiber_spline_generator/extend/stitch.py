@@ -8,6 +8,7 @@ the other side, no obstruction and CT at the join.
 """
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -40,6 +41,11 @@ MATCH_RADIUS = 3.
 MATCH_SHARE = .8
 SHARED_RADIUS = 2.
 KEEP_OVERLAP = MIN_OVERLAP + 4.
+# Two blocks' copies of one fiber lie within a voxel of each other where both
+# read it, but the catalogue joins overlapping traces up to 1.5 voxels apart.
+# Once their bent ends are dropped, two distinct traces that close would join,
+# so a trimmed spline joined over a median distance above JOIN_MEDIAN is restored.
+JOIN_MEDIAN = 1.
 
 
 def _length(points):
@@ -175,6 +181,19 @@ def _uncovered(fibers, written, radius, apart=CUT_END):
     return [fiber for n, fiber in enumerate(fibers) if n in failed]
 
 
+def _distant_joins(catalog, names, changed):
+    """The trimmed splines, as (block, index) of ``changed``, that ``catalog`` joins by an overlap whose median
+    distance exceeds JOIN_MEDIAN. ``names`` gives each block's index by its name."""
+    found = set()
+    for info, job_a, index_a, job_b, index_b in catalog.db.execute(
+            "SELECT c.info, sa.job_id, sa.source_index, sb.job_id, sb.source_index FROM links l "
+            "JOIN candidates c ON c.id = l.id JOIN sources sa ON sa.id = l.a JOIN sources sb ON sb.id = l.b "
+            "WHERE c.kind = 'overlap'"):
+        if json.loads(info)["metrics"]["medianDistance"] > JOIN_MEDIAN:
+            found.update(key for key in ((names[job_a], index_a), (names[job_b], index_b)) if key in changed)
+    return found
+
+
 def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds=4):
     """The fibers the CLI writes from the zone's ``blocks`` with the cut ends trimmed, or None where no trim is kept.
 
@@ -187,7 +206,9 @@ def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds
     ``radius`` voxels of a single written fiber, and no written fiber holds two of them one inside the other, so
     that none is lost, shortened, split or absorbed, whatever the catalogue or the extension then joins.
     Otherwise the trimmed splines near a fiber that fails are restored and the zone is stitched again; after
-    ``rounds`` attempts every trim is dropped.
+    ``rounds`` attempts every trim is dropped. Each time the zone is stitched, a trimmed spline the catalogue
+    joins by an overlap more than JOIN_MEDIAN voxels away at the median is first restored and the zone stitched
+    again.
     """
     boxes = [(np.asarray(low, dtype=int), np.asarray(low, dtype=int) + np.asarray(size, dtype=int))
              for _, low, size, _, _ in blocks]
@@ -202,16 +223,26 @@ def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds
         traces.append(trim_cut_ends(fitted[i], low[::-1], high[::-1], reach_low, reach_high, neighbours))
     changed = [(i, k) for i in range(len(blocks)) for k, ((_, a), (_, b)) in enumerate(zip(fitted[i], traces[i]))
                if len(a) != len(b)]
-    for attempt in range(rounds):
-        if not changed:
-            return None
-        stitcher = Stitcher(Path(root) / f"trim-{attempt}")
-        try:
-            for (name, low, size, _, core), held in zip(blocks, traces):
-                stitcher.add_block(name, low, size, held, core)
-            written = writes(stitcher)
-        finally:
-            stitcher.close()
+    names = {name: i for i, (name, *_rest) in enumerate(blocks)}
+    built = 0
+    for _ in range(rounds):
+        written = None
+        while written is None:
+            if not changed:
+                return None
+            stitcher = Stitcher(Path(root) / f"trim-{built}")
+            built += 1
+            try:
+                for (name, low, size, _, core), held in zip(blocks, traces):
+                    stitcher.add_block(name, low, size, held, core)
+                distant = _distant_joins(stitcher.catalog, names, set(changed))
+                if not distant:
+                    written = writes(stitcher)
+            finally:
+                stitcher.close()
+            for i, k in distant:
+                traces[i][k] = fitted[i][k]
+            changed = [c for c in changed if c not in distant]
         failed = _uncovered(main, written, radius)
         if not failed:
             return written
