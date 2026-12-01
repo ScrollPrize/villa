@@ -23,6 +23,12 @@ prizes:
         amount: 50000
       - name: "4th"
         amount: 50000
+  - id: 3d-ink-detection
+    title: "3D Ink Detection"
+    amount: 150000
+    cadence: "Deadline January 10th, 2027"
+    href: "/prizes#3d-ink-detection-prize"
+    hook: "Detect ink directly in the 3D CT volume, without a segmentation."
   - id: first-letters-2027
     title: "First Letters"
     amount: 500000
@@ -189,6 +195,53 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 * Run the fit, then **inspect the result in VC3D** ([VC3D tutorial](/tutorial_VC3D)) to see how good the unrolling is, and iterate on the constraints. In particular, check if you can visually follow horizontal papyrus fibers across the page -- this is an indication the segmentation is good (and not jumping between sheets).
 
 **Stage 2 — detect ink.** Once you can unroll large areas, render them and try detecting ink on them. This is the same problem as the [First Letters prize](#first-letters-prizes) below — start there — except now you need it to work well across most of the scroll rather than a single 4 cm² patch.
+
+</details>
+
+## 3D Ink Detection Prize {#3d-ink-detection-prize}
+
+<div className="vc-prize-meta">
+<div className="vc-deadline">Deadline: January 10th, 2027 (11:59pm Pacific)</div>
+<div className="vc-submit">
+
+Submission form coming soon
+
+</div>
+</div>
+
+**<span className="vc-money">\$150,000</span> for the best model that detects ink directly in the 3D CT volume, without relying on a segmentation.**
+
+Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for one model that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
+
+We evaluate submissions on the highest-z third of each [2027 Grand Prize](#2027-grand-prize) scroll volume (the highest 1/3 of that volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
+
+<details>
+<summary>Submission criteria and requirements</summary>
+
+**Model requirements**
+
+* Your method must take a single 3D crop of the volume as input, at most 2.5 mm on each side (so 256×256×256 voxels at 9 µm is fine), and output an ink prediction for that crop.
+* Inference must not depend on a segmentation, mesh or any information from outside the crop.
+* You may predict intermediate quantities (e.g. surfaces or fibres) from the same crop.
+* Similarly, any post-processing may only use information from within the current crop.
+* You must submit a single model, with one set of weights and settings, applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
+
+**Judging**
+
+The reserved evaluation regions are the highest-z third (the highest 1/3 of the z-voxel range) of each [2027 Grand Prize](#2027-grand-prize) scroll volume, plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. You may run your model on them during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+
+We expect a winning model to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
+
+Among submissions that meet this bar, the prize goes to the model that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
+
+We evaluate predictions within a thin slab around the recto, and strongly favour ink that is well localised to a single sheet, without bleeding onto neighbouring sheets.
+
+**Submission**
+
+* Submit via the submission form before the deadline.
+* Include: code, model weights, inference instructions, and a short write-up of your method. List every volume and region used in training, with coordinates, so we can verify none overlaps a reserved region.
+* Your submission does not need to be open source when you submit it, but winners must open-source their code and model weights under a permissive license to receive the prize.
+* The general [Terms and Conditions](#terms-and-conditions) at the bottom of this page also apply.
 
 </details>
 
