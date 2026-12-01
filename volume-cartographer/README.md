@@ -352,6 +352,37 @@ continues from generation 8 to 15 (1.41 cm² to 7.02 cm² here) and writes the
 result to a new `auto_grown_<timestamp>/` under the target directory, reading
 the remote volume as before.
 
+The Ceres grower can use a local volume of sheet directions when continuing a
+segment. For example, save the following as `guide.json` and run
+`vc_grow_seg_from_seed -v "$URL" -t out -p guide.json --resume seed --resume-opt skip`.
+
+```json
+{
+  "grow_steps": 6,
+  "direction_weight": 1.0,
+  "direction_fields": [
+    {"dir": "normal", "zarr": "normals.zarr", "scale": 1, "weight": 1.0,
+     "weight_zarr": "confidence.zarr"}
+  ]
+}
+```
+
+Each `dir` can be `horizontal` (along a mesh row), `vertical` (along a
+column), or `normal`. Opposite vector signs give the same alignment. Store
+the XYZ components as matching 3D uint8 Zarr arrays at
+`normals.zarr/{x,y,z}/1`, in Z,Y,X array order. The scale number selects the
+array and sets its voxel spacing to `2^scale` full-resolution voxels. Encode a
+unit-vector component `v` as `round(128 + 127*v)`. The grower samples the
+nearest voxel at each base vertex. Field paths are local.
+
+The optional scalar array at `confidence.zarr/1` scales each residual by its
+byte value divided by 255. Zero switches guidance off at that voxel. With
+neutral XYZ values (128,128,128), positive confidence gives a constant cost
+with no orientation derivative. A positive fill in the confidence array
+therefore differs from zero in an unpopulated part of a sparse field. For
+sparse component arrays use neutral fill 128. Other component fills require a
+zero-fill confidence array and physically present components at guided voxels.
+
 #### Rendering it
 
 ```bash

@@ -567,6 +567,10 @@ vc_add_test(NAME test_growpatch_straight_loss
     LIBS doctest::doctest opencv_core OpenMP::OpenMP_CXX
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+vc_add_test(NAME test_growpatch_direction_field
+    LIBS doctest::doctest vc_core Ceres::ceres Qt6::Core
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
 vc_add_test(NAME test_growth_helpers
     LIBS doctest::doctest vc_tracer
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)

@@ -1,0 +1,260 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "src/GrowPatchDirectionLoss.hpp"
+#include "vc/tracer/DirectionField.hpp"
+
+#include <vc_reader/zarr_write.hpp>
+
+#include <QTemporaryDir>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <string>
+
+namespace {
+namespace fs = std::filesystem;
+using nlohmann::json;
+using vc::DirectionField;
+
+struct DirectionVoxel {
+    vcr::Index zyx;
+    std::array<std::uint8_t, 3> xyz;
+};
+
+vcr::zarr::CreateOptions arrayOptions(std::uint8_t fill)
+{
+    vcr::zarr::CreateOptions options;
+    options.shape = {4, 4, 4};
+    options.chunks = {1, 1, 1};
+    options.fillValue = fill;
+    options.separator = "/";
+    return options;
+}
+
+void writeDirections(const fs::path& root, int scale, std::initializer_list<DirectionVoxel> voxels,
+                     std::uint8_t fill = 128)
+{
+    const auto options = arrayOptions(fill);
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const auto component = root / std::string(1, "xyz"[axis]) / std::to_string(scale);
+        auto writer = vcr::zarr::Writer::create(component, options);
+        for (const auto& voxel : voxels)
+            writer.writeChunk(voxel.zyx, &voxel.xyz[axis], 1);
+    }
+}
+
+json fieldConfig(const fs::path& root, const char* kind, int scale)
+{
+    return {{"zarr", root.string()}, {"dir", kind}, {"scale", scale}};
+}
+
+json parameters(const json& field)
+{
+    return {{"direction_fields", json::array({field})}};
+}
+
+double evaluate(const ceres::CostFunction& loss, std::initializer_list<const double*> points)
+{
+    double residual = -1.0;
+    REQUIRE(loss.Evaluate(points.begin(), &residual, nullptr));
+    return residual;
+}
+} // namespace
+
+TEST_CASE("GrowPatch direction fields select the explicit scale and sample in XYZ")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root = fs::path(temp.path().toStdString()) / "directions";
+    writeDirections(root, 0, {{{1, 2, 3}, {128, 255, 128}}});
+    writeDirections(root, 2, {{{1, 2, 3}, {191, 128, 254}}});
+
+    auto config = fieldConfig(root, "horizontal", 2);
+    config["weight"] = 2.5;
+    const auto fields = vc::loadDirectionFields(parameters(config));
+    REQUIRE(fields.size() == 1);
+    CHECK(fields.front().kind == DirectionField::Kind::Horizontal);
+    CHECK(fields.front().weight == 2.5);
+    cv::Vec3d direction;
+    double localWeight = 0.0;
+    REQUIRE(fields.front().sample({13, 9, 5}, direction, localWeight));
+    CHECK(direction[0] == doctest::Approx(63.0 / 127.0));
+    CHECK(direction[1] == 0.0);
+    CHECK(direction[2] == doctest::Approx(126.0 / 127.0));
+    CHECK(localWeight == 1.0);
+    REQUIRE(fields.front().sample({4, 8, 12}, direction, localWeight));
+    CHECK(direction == cv::Vec3d(0.0, 0.0, 0.0));
+    CHECK(localWeight == 1.0);
+    CHECK_FALSE(fields.front().sample({-4, 8, 4}, direction, localWeight));
+    CHECK_FALSE(fields.front().sample({16, 8, 4}, direction, localWeight));
+    CHECK_FALSE(fields.front().sample({std::numeric_limits<double>::quiet_NaN(), 8, 4},
+                                      direction, localWeight));
+
+    const auto levelZero = vc::loadDirectionFields(parameters(fieldConfig(root, "vertical", 0)));
+    REQUIRE(levelZero.size() == 1);
+    CHECK(levelZero.front().kind == DirectionField::Kind::Vertical);
+    CHECK(levelZero.front().weight == 1.0);
+    REQUIRE(levelZero.front().sample({3, 2, 1}, direction, localWeight));
+    CHECK(direction[0] == 0.0);
+    CHECK(direction[1] == 1.0);
+    CHECK(direction[2] == 0.0);
+}
+
+TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
+{
+    CHECK(vc::loadDirectionFields(json::object()).empty());
+    CHECK(vc::loadDirectionFields({{"direction_weight", "unused"}}).empty());
+    CHECK(vc::loadDirectionFields({{"direction_fields", json::array()}}).empty());
+    CHECK_THROWS(vc::loadDirectionFields({{"direction_fields", json::object()}}));
+
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root = fs::path(temp.path().toStdString()) / "directions";
+    writeDirections(root, 2, {});
+    const auto valid = fieldConfig(root, "normal", 2);
+    REQUIRE(vc::loadDirectionFields(parameters(valid)).size() == 1);
+    auto invalid = valid;
+    invalid.erase("scale");
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+    invalid["scale"] = -1;
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+    invalid["scale"] = 1; // Only level 2 exists.
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+    invalid = valid;
+    invalid["dir"] = "unknown";
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+    invalid = valid;
+    invalid["weight"] = -1.0;
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+    invalid["weight"] = std::numeric_limits<double>::max();
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+
+    auto global = parameters(valid);
+    global["direction_weight"] = 0.0;
+    CHECK(vc::loadDirectionFields(global).size() == 1);
+    for (const auto& badWeight : {json(-1.0), json("bad"), json(nullptr),
+                                  json(std::numeric_limits<double>::infinity()),
+                                  json(std::numeric_limits<double>::max())}) {
+        global["direction_weight"] = badWeight;
+        CHECK_THROWS(vc::loadDirectionFields(global));
+    }
+    invalid = valid;
+    invalid["weight_zarr"] = (root / "missing").string();
+    CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
+}
+
+TEST_CASE("GrowPatch direction fields require stored components for nonneutral fill")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeDirections(root / "directions", 2, {{{1, 2, 3}, {255, 128, 128}}}, 0);
+    auto config = fieldConfig(root / "directions", "horizontal", 2);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+
+    const fs::path confidence = root / "confidence";
+    auto weights = vcr::zarr::Writer::create(confidence / "2", arrayOptions(0));
+    const std::uint8_t full = 255;
+    weights.writeChunk({1, 2, 3}, &full, 1);
+    weights.writeChunk({1, 2, 2}, &full, 1);
+    config["weight_zarr"] = confidence.string();
+    const auto fields = vc::loadDirectionFields(parameters(config));
+    REQUIRE(fields.size() == 1);
+    cv::Vec3d direction;
+    double localWeight = 0.0;
+    REQUIRE(fields.front().sample({12, 8, 4}, direction, localWeight));
+    CHECK(localWeight == 1.0);
+    CHECK_FALSE(fields.front().sample({8, 8, 4}, direction, localWeight));
+}
+
+TEST_CASE("GrowPatch direction fields report corrupt chunks at the reader checkpoint")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeDirections(root, 2, {{{1, 2, 3}, {255, 128, 128}}});
+    const auto writer = vcr::zarr::Writer::open(root / "x" / "2");
+    {
+        std::ofstream corrupt(writer.chunkPath({1, 2, 3}), std::ios::binary | std::ios::trunc);
+        REQUIRE(corrupt.put('\0').good());
+    }
+    const auto fields = vc::loadDirectionFields(parameters(fieldConfig(root, "horizontal", 2)));
+    REQUIRE(fields.size() == 1);
+    cv::Vec3d direction;
+    double localWeight = 0.0;
+    CHECK_FALSE(fields.front().sample({12, 8, 4}, direction, localWeight));
+    CHECK_THROWS(fields.front().rethrowReadError());
+}
+
+TEST_CASE("GrowPatch direction residuals use sampled directions and sparse confidence")
+{
+    using namespace vc::tracer::detail;
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const fs::path confidence = root / "confidence";
+    writeDirections(root / "tangent", 2, {{{1, 2, 3}, {191, 128, 128}},
+                                          {{1, 1, 2}, {255, 128, 128}}});
+    writeDirections(root / "normal", 2, {{{1, 2, 3}, {128, 128, 255}}});
+    auto weights = vcr::zarr::Writer::create(confidence / "2", arrayOptions(128));
+    const std::uint8_t storedWeight = 64, zeroWeight = 0;
+    weights.writeChunk({1, 2, 3}, &storedWeight, 1);
+    weights.writeChunk({1, 1, 2}, &zeroWeight, 1);
+    const fs::path zeroFloor = root / "zero_confidence";
+    vcr::zarr::Writer::create(zeroFloor / "2", arrayOptions(0));
+
+    auto tangentConfig = fieldConfig(root / "tangent", "horizontal", 2);
+    tangentConfig["weight_zarr"] = confidence.string();
+    const auto tangents = vc::loadDirectionFields(parameters(tangentConfig));
+    tangentConfig["weight_zarr"] = zeroFloor.string();
+    const auto zeroFloorTangents = vc::loadDirectionFields(parameters(tangentConfig));
+    const auto normals = vc::loadDirectionFields(parameters(fieldConfig(root / "normal", "normal", 2)));
+    REQUIRE(tangents.size() == 1);
+    REQUIRE(zeroFloorTangents.size() == 1);
+    REQUIRE(normals.size() == 1);
+    CHECK(normals.front().kind == DirectionField::Kind::Normal);
+
+    const std::unique_ptr<ceres::CostFunction> tangent(TangentDirectionLoss::Create(tangents.front(), 2.0));
+    const std::unique_ptr<ceres::CostFunction> normal(NormalDirectionLoss::Create(normals.front(), 2.0));
+    const cv::Vec3d base(12, 8, 4), alongX(13, 8, 4), againstX(11, 8, 4),
+        alongY(12, 9, 4), alongZ(12, 8, 5);
+    const double weighted = 2.0 * 64.0 / 255.0;
+    const double aligned = weighted * (1.0 - 63.0 / 127.0);
+    CHECK(evaluate(*tangent, {base.val, alongX.val}) == doctest::Approx(aligned));
+    CHECK(evaluate(*tangent, {base.val, againstX.val}) == doctest::Approx(aligned));
+    CHECK(evaluate(*tangent, {base.val, alongY.val}) == doctest::Approx(weighted));
+    CHECK(evaluate(*normal, {base.val, alongX.val, alongY.val}) == doctest::Approx(0.0));
+    CHECK(evaluate(*normal, {base.val, againstX.val, alongY.val}) == doctest::Approx(0.0));
+    CHECK(evaluate(*normal, {base.val, alongX.val, alongZ.val}) == doctest::Approx(2.0));
+
+    const cv::Vec3d diagonal(13, 9, 4);
+    const double* points[]{base.val, diagonal.val};
+    double residual = 0.0, neighborGradient[3]{};
+    double* jacobians[]{nullptr, neighborGradient};
+    REQUIRE(tangent->Evaluate(points, &residual, jacobians));
+    CHECK(neighborGradient[0] < 0.0);
+    CHECK(neighborGradient[1] > 0.0);
+
+    // Missing component chunks use neutral vectors. A positive confidence fill
+    // produces a constant cost, while a zero confidence fill turns it off.
+    const cv::Vec3d fillBase(8, 8, 4), fillNeighbor(8, 9, 4);
+    const double* fillPoints[]{fillBase.val, fillNeighbor.val};
+    REQUIRE(tangent->Evaluate(fillPoints, &residual, jacobians));
+    CHECK(residual == doctest::Approx(2.0 * 128.0 / 255.0));
+    CHECK(neighborGradient[0] == 0.0);
+    CHECK(neighborGradient[1] == 0.0);
+    CHECK(neighborGradient[2] == 0.0);
+
+    const std::unique_ptr<ceres::CostFunction> zeroFloorLoss(
+        TangentDirectionLoss::Create(zeroFloorTangents.front(), 2.0));
+    CHECK(evaluate(*zeroFloorLoss, {fillBase.val, fillNeighbor.val}) == 0.0);
+    const cv::Vec3d zeroBase(8, 4, 4), zeroNeighbor(8, 5, 4);
+    CHECK(evaluate(*tangent, {zeroBase.val, zeroNeighbor.val}) == 0.0);
+}
