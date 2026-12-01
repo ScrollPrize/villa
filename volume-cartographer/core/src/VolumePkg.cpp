@@ -1065,13 +1065,6 @@ std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogView(const std
     return opts_.catalog->volumeAt(loaded->second->remoteUrl(), loaded->second->baseScaleLevel());
 }
 
-bool VolumePkg::overlayCompatible(const std::string& baseId, const std::string& overlayId) const
-{
-    const auto base = catalogView(baseId);
-    const auto overlay = catalogView(overlayId);
-    return !base || !overlay || base->sameGrid(*overlay);
-}
-
 bool VolumePkg::isRemote() const
 {
     auto anyRemote = [](const std::vector<vc::project::Entry>& v) {
@@ -1300,6 +1293,35 @@ void VolumePkg::setCurrentVolumeId(const std::string& id)
     if (currentVolumeId_ == id) return;
     currentVolumeId_ = id;
     writeView();
+}
+
+std::vector<std::shared_ptr<Volume>> vc::project::projectVolumes(const VolumePkg& pkg)
+{
+    std::vector<std::shared_ptr<Volume>> volumes;
+    for (const auto& id : pkg.volumeIDs()) {
+        try {
+            if (auto volume = pkg.volume(id)) volumes.push_back(std::move(volume));
+        } catch (const std::exception&) {
+            // An unreadable volume is not part of the frame.
+        }
+    }
+    return volumes;
+}
+
+std::optional<vc::project::AnnotationVolume> vc::project::referenceVolume(
+    const VolumePkg* pkg, const std::vector<std::shared_ptr<Volume>>& volumes)
+{
+    std::optional<AnnotationVolume> reference;
+    for (const auto& volume : volumes) {
+        if (!volume) continue;
+        auto own = annotationVolume(pkg, *volume);
+        if (own.volume.empty()) continue;
+        own.scale = 1;
+        const bool finer = own.voxelSizeUm && (!reference || !reference->voxelSizeUm ||
+                                               *own.voxelSizeUm < *reference->voxelSizeUm);
+        if (!reference || finer) reference = std::move(own);
+    }
+    return reference;
 }
 
 vc::project::AnnotationVolume vc::project::annotationVolume(const VolumePkg* pkg, const Volume& volume)

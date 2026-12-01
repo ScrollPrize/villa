@@ -1380,9 +1380,7 @@ QComboBox* SpiralWorkspace::volumeSelectionControl() const
     return _panel ? _panel->volumeSelectionControl() : nullptr;
 }
 
-void SpiralWorkspace::synchronizeVolume(
-    const std::shared_ptr<Volume>& volume,
-    const std::optional<vcr::catalog::Affine>& navigationTransform)
+void SpiralWorkspace::synchronizeVolume(const std::shared_ptr<Volume>& volume)
 {
     const auto package = _mainState ? _mainState->vpkg() : nullptr;
     if (_state->vpkg() != package) {
@@ -1394,7 +1392,7 @@ void SpiralWorkspace::synchronizeVolume(
         return;
     }
     const bool hadFocus = _state->poi("focus") != nullptr;
-    _viewerManager->switchVolume(volume, navigationTransform);
+    _viewerManager->switchVolume(volume);
     if (volume && !hadFocus) {
         // switchVolume created a volume-center default; prefer the preview
         // focus when one is already loaded.

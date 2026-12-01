@@ -355,6 +355,8 @@ CChunkedVolumeViewer::CChunkedVolumeViewer(CState* state, ViewerManager* manager
     _view->setRenderHint(QPainter::Antialiasing, false);
     _view->setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
 
+    if (_state)
+        connect(_state, &CState::referenceFrameChanged, this, &CChunkedVolumeViewer::onReferenceFrameChanged);
     connect(_view, &CVolumeViewerView::sendVolumeClicked, this, &CChunkedVolumeViewer::onVolumeClicked);
     connect(_view, &CVolumeViewerView::sendZoom, this, &CChunkedVolumeViewer::onZoom);
     connect(_view, &CVolumeViewerView::sendResized, this, &CChunkedVolumeViewer::onResized);
@@ -576,6 +578,30 @@ void CChunkedVolumeViewer::setPinnedSurfaceY(std::optional<float> surfaceY)
     // refreshes the measurement overlay.
     submitRender("camera pinned");
     emit overlaysUpdated();
+}
+
+Rect3D CChunkedVolumeViewer::worldBounds() const
+{
+    if (_volume && _state) return _state->volumeBounds(*_volume);
+    return {};
+}
+
+double CChunkedVolumeViewer::worldVoxelSizeUm() const
+{
+    const auto frame = _state ? _state->annotationVolume() : std::nullopt;
+    return frame && frame->voxelSizeUm ? *frame->voxelSizeUm : 0.0;
+}
+
+void CChunkedVolumeViewer::onReferenceFrameChanged()
+{
+    if (_closing) return;
+    // The volumes' placements moved: sample them where they now lie.
+    openLevels();
+    if (_overlayVolume) setOverlayVolume(_overlayVolume);
+    recalcPyramidLevel();
+    updateContentBounds();
+    _geometryDirty = true;
+    submitRender("reference frame changed");
 }
 
 void CChunkedVolumeViewer::openLevels()
@@ -985,10 +1011,8 @@ void CChunkedVolumeViewer::ensureDefaultSurface()
 {
     if (_surfWeak.lock() || !_volume || !isAxisAlignedView())
         return;
-    const auto shape = _volume->shapeXyz();
-    cv::Vec3f center(static_cast<float>(shape[0]) * 0.5f,
-                     static_cast<float>(shape[1]) * 0.5f,
-                     static_cast<float>(shape[2]) * 0.5f);
+    const auto bounds = worldBounds();
+    const cv::Vec3f center = (bounds.low + bounds.high) * 0.5f;
     cv::Vec3f normal;
     if (_surfName == "xy plane") normal = {0, 0, 1};
     else if (_surfName == "xz plane" || _surfName == "seg xz") normal = {0, 1, 0};
@@ -1013,10 +1037,11 @@ void CChunkedVolumeViewer::updateContentBounds()
     if (!plane)
         return;
 
-    const auto [w, h, d] = _volume->shapeXyz();
+    const auto bounds = worldBounds();
+    const auto &lo = bounds.low, &hi = bounds.high;
     const float corners[][3] = {
-        {0, 0, 0}, {float(w), 0, 0}, {0, float(h), 0}, {float(w), float(h), 0},
-        {0, 0, float(d)}, {float(w), 0, float(d)}, {0, float(h), float(d)}, {float(w), float(h), float(d)}
+        {lo[0], lo[1], lo[2]}, {hi[0], lo[1], lo[2]}, {lo[0], hi[1], lo[2]}, {hi[0], hi[1], lo[2]},
+        {lo[0], lo[1], hi[2]}, {hi[0], lo[1], hi[2]}, {lo[0], hi[1], hi[2]}, {hi[0], hi[1], hi[2]}
     };
     _contentMinU = _contentMinV = std::numeric_limits<float>::max();
     _contentMaxU = _contentMaxV = std::numeric_limits<float>::lowest();
@@ -1046,7 +1071,7 @@ void CChunkedVolumeViewer::updateScalebarScale()
     // No positive voxel size in the volume metadata: fall back to voxel units so
     // the bar still tracks zoom (an early return here would freeze the scalebar
     // at the view's default µm/px forever).
-    double voxel = _volume->voxelSize();
+    double voxel = worldVoxelSizeUm();
     const bool physical = voxel > 0.0;
     if (!physical)
         voxel = 1.0;
@@ -2362,8 +2387,8 @@ void CChunkedVolumeViewer::adjustSurfaceOffset(float delta)
 {
     float maxZ = 10000.0f;
     if (_volume) {
-        const auto [w, h, d] = _volume->shapeXyz();
-        maxZ = static_cast<float>(std::max({w, h, d}));
+        const auto extent = worldBounds().high - worldBounds().low;
+        maxZ = std::max({extent[0], extent[1], extent[2]});
     }
     setZOffset(std::clamp(_zOff + delta, -maxZ, maxZ));
     _geometryDirty = true;
@@ -3437,7 +3462,7 @@ void CChunkedVolumeViewer::refreshMeasurementOverlay()
         const double um = _volume
             ? volumeDistanceMicrometers(_measurement.first->volume,
                                         _measurement.second->volume,
-                                        _volume->voxelSize())
+                                        worldVoxelSizeUm())
             : std::numeric_limits<double>::quiet_NaN();
         if (std::isfinite(um)) {
             const QPointF mid = (*firstScene + *secondScene) * 0.5;

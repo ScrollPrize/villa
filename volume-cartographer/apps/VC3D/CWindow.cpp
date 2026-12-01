@@ -988,6 +988,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
     hostedStatusTimer->setInterval(1000);
     connect(hostedStatusTimer, &QTimer::timeout, this, &CWindow::updateHostedStatus);
     connect(_state, &CState::storeRoutesChanged, this, &CWindow::updateHostedStatus);
+    // The selectors mark volumes no registration places in the reference frame.
+    connect(_state, &CState::referenceFrameChanged, this, [this]() { refreshVolumeSelectionUi(); });
     hostedStatusTimer->start();
 
     _persistentCacheSpaceTimer = new QTimer(this);
@@ -1073,6 +1075,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _axisAlignedSliceController->setViewerManager(_viewerManager.get());
 
     _volumeOverlay = std::make_unique<VolumeOverlayController>(_viewerManager.get(), this);
+    _volumeOverlay->setPlacementIssue([this](const Volume& volume) { return _state->volumePlacement(volume).issue; });
+    connect(_state, &CState::referenceFrameChanged, _volumeOverlay.get(), &VolumeOverlayController::refreshVolumeOptions);
     _volumeOverlay->setViewerManagers(
         {_viewerManager.get(), _spiralWorkspace ? _spiralWorkspace->viewerManager() : nullptr});
     connect(_volumeOverlay.get(), &VolumeOverlayController::requestStatusMessage, this,
@@ -2351,28 +2355,17 @@ void CWindow::clearSurfaceSelection()
 
 void CWindow::setVolume(std::shared_ptr<Volume> newvol)
 {
-    const bool hadVolume = static_cast<bool>(_state->currentVolume());
-    const auto previousVoxels = _state->annotationVolume();
-    // Another volume, or the same at another working level: other voxels.
-    const auto targetVoxels = newvol ? std::optional(vc::project::annotationVolume(_state->vpkg().get(), *newvol))
-                                     : std::nullopt;
-    const auto navigationTransform =
-        (hadVolume && previousVoxels && targetVoxels &&
-         vc::objects::VolumeVoxels(*previousVoxels) != vc::objects::VolumeVoxels(*targetVoxels))
-            ? volumeTransformForSwitch(*previousVoxels, *targetVoxels)
-            : std::optional<vcr::catalog::Affine>{};
-
     // Switch both independent states before revalidating the canonical overlay.
     // This prevents an incompatible base-volume transition from clearing only
     // one viewer fleet while the other still reports the previous coordinates.
     if (_volumeOverlay) _volumeOverlay->beginBaseVolumeUpdate();
     if (_viewerManager) {
-        _viewerManager->switchVolume(newvol, navigationTransform);
+        _viewerManager->switchVolume(newvol);
     } else {
         _state->setCurrentVolume(newvol);
     }
     if (_spiralWorkspace) {
-        _spiralWorkspace->synchronizeVolume(newvol, navigationTransform);
+        _spiralWorkspace->synchronizeVolume(newvol);
     }
     if (_volumeOverlay) _volumeOverlay->endBaseVolumeUpdate();
     if (_state->currentVolume() && !_state->currentVolumeId().empty()) {
@@ -2892,11 +2885,7 @@ void CWindow::CreateWidgets(void)
                     normal = cv::Vec3f(0, 0, 1);
                 }
                 if (auto vol = _state->currentVolume()) {
-                    auto [w, h, d] = vol->shapeXyz();
-                    cv::Vec3f clamped = focusPoint->world;
-                    clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-                    clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-                    clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+                    const cv::Vec3f clamped = _state->clampedToVolume(*vol, focusPoint->world);
                     POI* poi = new POI;
                     poi->p = clamped;
                     poi->n = normal;
@@ -4236,11 +4225,8 @@ void CWindow::updateFiberLengthUnits()
     if (_destroyingWindow) {
         return;
     }
-    // Fiber lengths are in the open volume's voxels.
-    std::optional<double> voxelSizeUm;
-    if (const auto volume = _state ? _state->currentVolume() : nullptr; volume && volume->voxelSize() > 0) {
-        voxelSizeUm = volume->voxelSize();
-    }
+    // Fiber lengths are in reference voxels.
+    const std::optional<double> voxelSizeUm = _state ? _state->referenceVoxelSizeUm() : std::nullopt;
     if (_fiberWidget) {
         _fiberWidget->setAnnotationVoxelSizeUm(voxelSizeUm);
     }
@@ -4264,10 +4250,8 @@ void CWindow::updateLineAnnotationLengthLabel()
         _lineAnnotationLengthLabel->hide();
         return;
     }
-    // Fiber lengths are in the open volume's voxels, as in the Fibers dock.
-    const auto volume = _state->currentVolume();
-    const std::optional<double> voxelSizeUm =
-        volume && volume->voxelSize() > 0 ? std::optional(volume->voxelSize()) : std::nullopt;
+    // Fiber lengths are in reference voxels, as in the Fibers dock.
+    const std::optional<double> voxelSizeUm = _state->referenceVoxelSizeUm();
     _lineAnnotationLengthLabel->setText(
         tr("Fiber length %1").arg(vc3d::fiber_length::formatLength(summary->annotatedLengthVx, voxelSizeUm)));
     _lineAnnotationLengthLabel->show();
@@ -4533,23 +4517,6 @@ void CWindow::rememberCurrentVolumeForPackage(const QString& volumeId) const
     settings.setValue(key, volumeId);
 }
 
-std::optional<vcr::catalog::Affine> CWindow::volumeTransformForSwitch(const vc::objects::VolumeVoxels& from,
-                                                                      const vc::objects::VolumeVoxels& to) const
-{
-    // The store's own resolution: its records, its route choices, and the
-    // registrations it was opened with (CState::registrationGraph - the
-    // catalog's and the project's Lasagna relations). Nothing is assembled
-    // here, so this answers exactly what a fiber read answers. Without a
-    // store, that same graph alone.
-    vc::objects::VolumeTransforms transforms;
-    if (const auto attachment = _state->storeFor("volume_transform")) {
-        transforms = _state->objectStoreSession()->volumeTransforms(*attachment);
-    } else if (const auto graph = _state->registrationGraph()) {
-        transforms.graph = *graph;
-    }
-    return transforms.toVolume(nlohmann::json{{"coordinates", vc::objects::volumeCoordinates(from)}}, to.volume, to.scale);
-}
-
 void CWindow::setVolumeLevel(int level)
 {
     const auto volume = _state->currentVolume();
@@ -4576,23 +4543,9 @@ void CWindow::setVolumeLevel(int level)
         }
         if (_segmentationModule->hasActiveSession()) _segmentationModule->endEditingSession();
     }
-    const auto navigation = _viewerManager ? _viewerManager->captureNavigation() : nullptr;
-    const auto oldVoxels = _state->annotationVolume().value_or(
-        vc::project::annotationVolume(_state->vpkg().get(), *volume));
-    std::optional<SurfaceCatalog::Opened> reopened;
-    std::optional<vcr::catalog::Affine> transform;
+    // The world is the project's reference frame: another working level only
+    // changes which arrays are sampled, so no geometry or view is remapped.
     try {
-        // Prepare geometry before persisting the new level: a failed surface
-        // read must leave both the project and the current view untouched.
-        auto nextVoxels = vc::objects::VolumeVoxels(oldVoxels);
-        nextVoxels.scale *= std::ldexp(1.0, volume->baseScaleLevel() - level);
-        transform = volumeTransformForSwitch(oldVoxels, nextVoxels);
-        if (_surfacePanel && _surfacePanel->opened() && _state->surface("segmentation")) {
-            const auto& opened = *_surfacePanel->opened();
-            reopened = SurfaceCatalog::open(_state->objectStoreSession(), opened.pin.attachment,
-                                            nextVoxels, opened.surface->id,
-                                            opened.current ? std::nullopt : std::optional(opened.pin.reference()));
-        }
         _state->vpkg()->setVolumeLevel(volume->id(), level);
     } catch (const std::exception& error) {
         QMessageBox::warning(this, tr("Working Level"),
@@ -4601,23 +4554,7 @@ void CWindow::setVolumeLevel(int level)
         syncVolumeLevelControl();
         return;
     }
-    // Drop the old-frame draft before changing the frame it is declared in.
-    if (reopened) _state->setSurface("segmentation", nullptr);
     setVolume(_state->vpkg()->volume(volume->id()));
-    if (reopened) {
-        const auto surface = reopened->surface;
-        _surfacePanel->replaceOpenedSurface(std::move(*reopened));
-        _state->setActiveSurface(surface->id, surface);
-        _state->setSurface("segmentation", surface, false, true);
-        if (_segmentationModule) {
-            try { _segmentationModule->onActiveSegmentChanged(surface.get()); }
-            catch (const std::exception& error) {
-                statusBar()->showMessage(tr("Correction editor kept: %1").arg(QString::fromUtf8(error.what())), 8000);
-            }
-        }
-        _axisAlignedSliceController->applyOrientation(surface.get());
-    }
-    if (navigation && transform) _viewerManager->restoreNavigation(navigation, *transform);
     refreshVolumeSelectionUi(QString::fromStdString(volume->id()));
 }
 
@@ -4639,7 +4576,17 @@ QWidget* CWindow::createAnnotationVolumeSelector(QWidget* parent)
         combo->setMinimumWidth(130);
         combo->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         _annotationVolumeSelects.push_back(QPointer<QComboBox>(combo));
-        connectVolumeSelector(combo);
+        // The annotation views' own volume, not the main one.
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, combo](int index) {
+            const auto vpkg = _state->vpkg();
+            if (!vpkg || index < 0 || !_viewerManager) return;
+            try {
+                _viewerManager->setAnnotationDisplayVolume(vpkg->volume(combo->currentData().toString().toStdString()));
+            } catch (const std::out_of_range&) {
+                QMessageBox::warning(this, "Error", "Could not load volume.");
+            }
+            syncVolumeSelectionControls();
+        });
     }
     refreshVolumeSelectionUi();
     return volumeSelector;
@@ -4652,11 +4599,18 @@ void CWindow::syncVolumeSelectionControls(const QString& activeVolumeId)
         targetId = QString::fromStdString(_state->currentVolumeId());
     }
 
+    // The annotation views keep a volume of their own.
+    const auto annotationVolume = _viewerManager ? _viewerManager->annotationDisplayVolume() : nullptr;
+    const QString annotationId = annotationVolume ? QString::fromStdString(annotationVolume->id()) : targetId;
     for (QComboBox* selector : volumeSelectionControls()) {
         if (!selector) {
             continue;
         }
-        const int index = targetId.isEmpty() ? -1 : selector->findData(targetId);
+        const bool annotationSelector =
+            std::any_of(_annotationVolumeSelects.begin(), _annotationVolumeSelects.end(),
+                        [selector](const QPointer<QComboBox>& known) { return known.data() == selector; });
+        const QString& wanted = annotationSelector ? annotationId : targetId;
+        const int index = wanted.isEmpty() ? -1 : selector->findData(wanted);
         if (index >= 0 && selector->currentIndex() != index) {
             const QSignalBlocker blocker(selector);
             selector->setCurrentIndex(index);
@@ -4671,8 +4625,11 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
     if (selectors.empty() || !_state || !_state->vpkg()) {
         return;
     }
+    // Volumes may have been added or removed: place them before listing them.
+    _state->refreshReferenceFrame();
 
     QVector<QPair<QString, QString>> volumeEntries;
+    QHash<QString, QString> placementIssues;  // by volume id
     QVector<QPair<QString, QString>> openDataVolumeIdMap;
     std::set<QString> preferredOpenDataSourceIds;
     std::vector<QString> orderedIds;
@@ -4721,7 +4678,9 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
                 volumeSuffixes.value(idStr));
 
             orderedIds.push_back(idStr);
+            // A volume no registration places in the reference frame is marked.
             volumeEntries.append({idStr, label});
+            placementIssues.insert(idStr, _state->volumePlacement(*vol).issue);
             // A catalog volume id maps to a loaded volume showing it, its
             // own zarr at level 0 first.
             if (const auto view = _state->vpkg()->catalogView(id)) {
@@ -4786,10 +4745,8 @@ void CWindow::refreshVolumeSelectionUi(const QString& preferredVolumeId)
         const QSignalBlocker blocker{selector};
         selector->clear();
         for (const auto& [id, label] : volumeEntries) {
-            selector->addItem(label, QVariant(id));
-            const int row = selector->count() - 1;
-            const auto sourcePath = vc3d::volumeDisplayPath(*_state->vpkg(), id.toStdString());
-            selector->setItemData(row, sourcePath, Qt::ToolTipRole);
+            vc3d::addVolumeComboItem(selector, label, id, vc3d::volumeDisplayPath(*_state->vpkg(), id.toStdString()),
+                                     placementIssues.value(id));
         }
         if (activeCandidate.isEmpty()) {
             if (selector->count() > 0) {
@@ -4991,11 +4948,7 @@ void CWindow::onSurfaceActivated(const QString& surfaceId, const std::shared_ptr
                     && worldCenter[0] >= 0.0f;
                 if (centerValid) {
                     if (auto vol = _state->currentVolume()) {
-                        auto [w, h, d] = vol->shapeXyz();
-                        cv::Vec3f clamped = worldCenter;
-                        clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-                        clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-                        clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+                        const cv::Vec3f clamped = _state->clampedToVolume(*vol, worldCenter);
                         POI* poi = new POI;
                         poi->p = clamped;
                         poi->n = cv::Vec3f(0, 0, 0);
@@ -5182,9 +5135,11 @@ void CWindow::onManualLocationChanged()
     }
 
     // Clamp values to physical volume bounds
-    auto [w, h, d] = _state->currentVolume()->shapeXyz();
-    int cx0 = 0, cy0 = 0, cz0 = 0;
-    int cx1 = w - 1, cy1 = h - 1, cz1 = d - 1;
+    const auto volumeBox = _state->volumeBounds(*_state->currentVolume());
+    const int cx0 = int(std::ceil(volumeBox.low[0])), cy0 = int(std::ceil(volumeBox.low[1])),
+              cz0 = int(std::ceil(volumeBox.low[2]));
+    const int cx1 = int(std::floor(volumeBox.high[0])), cy1 = int(std::floor(volumeBox.high[1])),
+              cz1 = int(std::floor(volumeBox.high[2]));
 
     x = std::max(cx0, std::min(x, cx1));
     y = std::max(cy0, std::min(y, cy1));
@@ -5215,11 +5170,7 @@ void CWindow::refreshFocusBoundsUi()
 
     std::optional<Rect3D> bounds = _state ? _state->focusBounds() : std::nullopt;
     if (!bounds && _state && _state->currentVolume()) {
-        const auto [width, height, depth] = _state->currentVolume()->shapeXyz();
-        bounds = Rect3D{{0.0f, 0.0f, 0.0f},
-                        {static_cast<float>(std::max(0, width - 1)),
-                         static_cast<float>(std::max(0, height - 1)),
-                         static_cast<float>(std::max(0, depth - 1))}};
+        bounds = _state->volumeBounds(*_state->currentVolume());
     }
 
     const QSignalBlocker checkBlocker(ui.chkFocusBBox);
@@ -5276,14 +5227,10 @@ void CWindow::onFocusBoundsEdited()
         return;
     }
 
-    const auto [width, height, depth] = _state->currentVolume()->shapeXyz();
-    const cv::Vec3f volumeHigh{
-        static_cast<float>(std::max(0, width - 1)),
-        static_cast<float>(std::max(0, height - 1)),
-        static_cast<float>(std::max(0, depth - 1))};
+    const auto volumeBox = _state->volumeBounds(*_state->currentVolume());
     for (int axis = 0; axis < 3; ++axis) {
-        (*low)[axis] = std::clamp((*low)[axis], 0.0f, volumeHigh[axis]);
-        (*high)[axis] = std::clamp((*high)[axis], 0.0f, volumeHigh[axis]);
+        (*low)[axis] = std::clamp((*low)[axis], volumeBox.low[axis], volumeBox.high[axis]);
+        (*high)[axis] = std::clamp((*high)[axis], volumeBox.low[axis], volumeBox.high[axis]);
     }
     _state->setFocusBounds(Rect3D{*low, *high});
     refreshFocusBoundsUi();

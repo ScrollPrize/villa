@@ -246,10 +246,6 @@ private slots:
     QString lastVolumeSettingKeyForCurrentPackage() const;
     QString rememberedVolumeIdForCurrentPackage() const;
     void rememberCurrentVolumeForPackage(const QString& volumeId) const;
-    // Volume coordinates of `from` in `to` (the two volumes' store voxels) when
-    // switching volumes or working levels, when the two are related.
-    std::optional<vcr::catalog::Affine> volumeTransformForSwitch(const vc::objects::VolumeVoxels& from,
-                                                                 const vc::objects::VolumeVoxels& to) const;
     // Reopen the current volume at working level `level` (the same volume, its
     // voxels 2^level of its own); refused while a surface is being edited.
     void setVolumeLevel(int level);

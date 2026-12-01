@@ -469,8 +469,8 @@ distance, on both sides) are not counted: they are not annotated fiber, and
 they would swamp a short fiber. This is the store-wide rule for every
 consumer, not only the length: see `vc::geometry::annotatedLineRange` in
 vc_object_store's `typed-geometry.md`. It is shown in centimetres when the
-annotation frame's voxel size is known (the volume package's metadata,
-through `annotationFrame().voxelSizeUm`) and in voxels otherwise; the unit
+reference frame's voxel size is known (`CState::referenceVoxelSizeUm()`,
+the reference volume's metadata) and in voxels otherwise; the unit
 is never guessed. Centimetres show two decimals everywhere. The shared
 formatting lives in `FiberLengthDisplay.hpp`.
 

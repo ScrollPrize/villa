@@ -73,7 +73,40 @@ OpenedVolumes::Level OpenedVolumes::level(const Volume& volume, int level)
     // Level zero is a coordinate frame, not necessarily a stored array: compact
     // predictions often start at /2. A nonzero working base is a retained level.
     const auto working = base == 0 ? vcr::zarr::LevelPlacement{} : open(volume, base)->placement;
-    return {opened, working, std::move(reader), channel};
+    const auto placed = placements_.find(volume.id());
+    return {opened, working, placed == placements_.end() ? vcr::catalog::Affine{} : placed->second,
+            std::move(reader), channel};
+}
+
+void OpenedVolumes::setWorldPlacements(std::map<std::string, vcr::catalog::Affine> placements)
+{
+    std::lock_guard lock(mutex_);
+    placements_ = std::move(placements);
+}
+
+vcr::grid::Level OpenedVolumes::Level::grid(vcr::reader_cuda::Reader* reader) const
+{
+    // index (ZYX) = scale * working (ZYX) + offset, with working = fromWorld * world (XYZ).
+    const auto map = array->placement.indexMapFrom(working);
+    std::array<double, 12> worldToIndex;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int column = 0; column < 4; ++column)
+            worldToIndex[std::size_t(4 * axis + column)] = map.scale[std::size_t(axis)] * fromWorld(2 - axis, column);
+        worldToIndex[std::size_t(4 * axis + 3)] += map.offset[std::size_t(axis)];
+    }
+    auto level = vcr::grid::levelFromMap(*array->array, array->meta.type, worldToIndex);
+    level.cuda = reader;
+    level.channel = channel;
+    return level;
+}
+
+std::array<double, 3> OpenedVolumes::Level::index(const std::array<double, 3>& world) const
+{
+    const auto voxel = fromWorld.apply(world);
+    std::array<double, 3> out;
+    for (int axis = 0; axis < 3; ++axis)
+        out[std::size_t(axis)] = array->placement.fromLevel0(axis, working.toLevel0(axis, voxel[std::size_t(2 - axis)]));
+    return out;
 }
 
 const OpenedVolumes::Pyramid& OpenedVolumes::pyramid(const Volume& volume)

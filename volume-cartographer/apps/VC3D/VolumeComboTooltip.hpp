@@ -20,6 +20,18 @@ protected:
     }
 };
 
+// Add a volume to a selector. `placementIssue` - why no registration places
+// the volume in the project's reference frame (CState::volumePlacement) -
+// marks the item with "!" and leads its tooltip; empty for a placed volume.
+inline void addVolumeComboItem(QComboBox* combo, const QString& label, const QString& id, const QString& sourcePath,
+                               const QString& placementIssue)
+{
+    combo->addItem(placementIssue.isEmpty() ? label : QStringLiteral("! %1").arg(label), QVariant(id));
+    combo->setItemData(combo->count() - 1,
+                       placementIssue.isEmpty() ? sourcePath : QStringLiteral("%1\n\n%2").arg(placementIssue, sourcePath),
+                       Qt::ToolTipRole);
+}
+
 inline void refreshVolumeComboTooltip(QComboBox* combo)
 {
     if (!combo->property("vcVolumePathTooltip").toBool()) {

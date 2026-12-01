@@ -495,7 +495,7 @@ void FiberCollectionController::projectChanged(bool preserveSelection)
         enabled_ = false;
         invalidate();
         publishStatus(tr("Reading fiber catalog metadata…"));
-        nativeVoxelMm_ = volume ? volume->voxelSize()/1000. : 1.;
+        nativeVoxelMm_ = state_->referenceVoxelSizeUm().value_or(1000.) / 1000.;
     }
     const auto rev = revision_;
     background<int64_t>(this,
@@ -1472,8 +1472,11 @@ void FiberCollectionController::createCollection()
         showGeneratorStatus(tr("Open the CT volume first."));
         return;
     }
-    const auto target = state_->annotationVolume();
-    if (!target) {
+    // The generator works in the volume's own voxels; its fibers are stored in
+    // them and read into the reference frame through the registrations.
+    const std::optional<vc::project::AnnotationVolume> target =
+        vc::project::annotationVolume(state_->vpkg().get(), *volume);
+    if (target->volume.empty()) {
         showGeneratorStatus(tr("The current volume has no coordinate binding."));
         return;
     }
@@ -1486,9 +1489,13 @@ void FiberCollectionController::createCollection()
     generatorVolume_ = volume;
     const auto shape = volume->shapeXyz();
     std::array<int, 3> center{shape[0] / 2, shape[1] / 2, shape[2] / 2};
-    if (const auto* focus = state_->poi("focus"))
+    if (const auto* focus = state_->poi("focus")) {
+        // The focus is in reference voxels.
+        const auto own = state_->volumePlacement(*volume).fromReference.apply(
+            {double(focus->p[0]), double(focus->p[1]), double(focus->p[2])});
         for (int i = 0; i < 3; ++i)
-            center[i] = int(std::lround(focus->p[i]));
+            center[i] = int(std::lround(own[std::size_t(i)]));
+    }
     FiberCollectionGeneratorDialog dialog(
         {shape[0], shape[1], shape[2]}, center, volume->voxelSize(), window_);
     connect(&dialog, &FiberCollectionGeneratorDialog::zoneChanged, this, [this, &dialog]() { showGenerationBlocks(dialog.blocks()); });
@@ -1618,7 +1625,9 @@ void FiberCollectionController::finishGenerator(int exitCode, bool crashed)
         showGeneratorStatus(tr("No volume created: %1").arg(message));
         return;
     }
-    const auto target = state_->annotationVolume();
+    const auto generatedOn = generatorVolume_.lock();
+    const auto target = generatedOn && state_->vpkg()
+        ? std::optional(vc::project::annotationVolume(state_->vpkg().get(), *generatedOn)) : std::nullopt;
     if (!target || QString::fromStdString(target->volume) != generatorSpace_) {
         showGeneratorStatus(tr("Created %1. Attach it with the %2 volume.").arg(generatorOutput_, generatorSpace_));
         return;
@@ -1646,8 +1655,10 @@ void FiberCollectionController::closePreview()
 }
 void FiberCollectionController::openPreview(const QString& path)
 {
-    const auto target = state_->annotationVolume();
-    if (state_->currentVolume() != generatorVolume_.lock() || !generatorPreview_ || !path.startsWith(generatorPreview_->path() + '/') ||
+    const auto generatedOn = generatorVolume_.lock();
+    const auto target = generatedOn && state_->vpkg()
+        ? std::optional(vc::project::annotationVolume(state_->vpkg().get(), *generatedOn)) : std::nullopt;
+    if (state_->currentVolume() != generatedOn || !generatorPreview_ || !path.startsWith(generatorPreview_->path() + '/') ||
         !target || QString::fromStdString(target->volume) != generatorSpace_) return;
     try {
         closePreview();

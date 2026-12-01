@@ -318,6 +318,11 @@ private:
     void notifyNormalOffsetChanged();
     void setZOffset(float value);
     void openLevels();
+    // The shown volume's box in the world (the project's reference voxels),
+    // and the size of a world voxel (0 when unknown).
+    Rect3D worldBounds() const;
+    double worldVoxelSizeUm() const;
+    void onReferenceFrameChanged();
     // Starts the background read of what the last frames could not sample from
     // the caches (see ViewerLoad), unless one is running.
     void startPendingLoad();

@@ -764,23 +764,26 @@ struct Fiber3DPanel::Impl {
         options.maximumFibers = size_t(limit->value());
         options.byteBudget = scene3d::memoryBudgetBytes(memoryBudget);
         options.selectedKey = selectedKey;
-        const auto shape = volume->shapeXyz();
+        // The volume's box in the world (reference voxels).
+        const auto volumeBox = state->volumeBounds(*volume);
         Bounds volumeBounds;
-        for (int i = 0; i < 3; ++i)
-            volumeBounds.upper[i] = std::max(0, shape[i] - 1);
+        for (int i = 0; i < 3; ++i) {
+            volumeBounds.lower[i] = volumeBox.low[i];
+            volumeBounds.upper[i] = volumeBox.high[i];
+        }
         if (region->currentIndex() == 0) {
             auto* focus = state->poi("focus");
             Bounds b;
             for (int i = 0; i < 3; ++i) {
-                const double center = focus ? double(focus->p[i]) : volumeBounds.upper[i] / 2;
-                b.lower[i] = std::max(0.0, center - boxWidth->value() / 2.0);
+                const double center = focus ? double(focus->p[i]) : (volumeBounds.lower[i] + volumeBounds.upper[i]) / 2;
+                b.lower[i] = std::max(double(volumeBounds.lower[i]), center - boxWidth->value() / 2.0);
                 b.upper[i] = std::min(volumeBounds.upper[i], center + boxWidth->value() / 2.0);
             }
             options.bounds = b;
         }
         std::optional<StoreSource> source;
         if (storeSource->isChecked() && state->storeFor("fiber") && state->annotationVolume())
-            source = StoreSource{state->objectStoreSession(), *state->storeFor("fiber"), *state->annotationVolume(), volume->voxelSize() / 1000.0, {}};
+            source = StoreSource{state->objectStoreSession(), *state->storeFor("fiber"), *state->annotationVolume(), state->referenceVoxelSizeUm().value_or(0.0) / 1000.0, {}};
         cancelled = std::make_shared<std::atomic_bool>(false);
         status->setText(q->tr("Loading fibers…"));
         const auto token = cancelled;
@@ -981,8 +984,8 @@ void Fiber3DPanel::setLineAnnotationViews(const vc3d::line_annotation::Generated
     d->linePoints = views.linePoints;
     d->lineArcs = vc3d::line_annotation::generatedCumulativeArcLength(d->linePoints);
     auto scene = std::make_shared<Scene>();
-    if (const auto volume = d->state->currentVolume())
-        scene->voxelSizeMm = volume->voxelSize() / 1000.;
+    if (const auto voxelUm = d->state->referenceVoxelSizeUm())
+        scene->voxelSizeMm = *voxelUm / 1000.;
     Fiber fiber = generatedAnnotationFiber(views);
     fiber.key = QStringLiteral("line-annotation:current");
     fiber.label = name;

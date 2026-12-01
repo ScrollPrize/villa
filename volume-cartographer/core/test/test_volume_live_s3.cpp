@@ -111,7 +111,6 @@ TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity"
     const auto view = project->catalogView(coarse->id());
     REQUIRE(view);
     CHECK((view->sampleId == "PHerc0139" && view->volumeId == "20260102150214" && view->level == 2 && view->source));
-    CHECK(project->overlayCompatible(coarse->id(), coarse->id()));
     CHECK(coarse->voxelSize() == doctest::Approx(4 * 2.399));
     // Every working level reads the physical pyramid's one cache.
     CHECK(coarse->remotePersistentCachePath() == levelZeroCache);

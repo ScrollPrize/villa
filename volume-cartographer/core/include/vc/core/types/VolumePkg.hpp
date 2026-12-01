@@ -187,9 +187,6 @@ public:
     [[nodiscard]] const std::shared_ptr<const vcr::catalog::OpenDataManifest>& catalog() const { return opts_.catalog; }
     // What a loaded remote volume shows in that catalog; nullopt for other volumes.
     [[nodiscard]] std::optional<vcr::catalog::OpenDataVolumeView> catalogView(const std::string& volumeId) const;
-    // An overlay samples in the base volume's voxels; refused only when the
-    // catalog places the two on different grids (catalog volume and level).
-    [[nodiscard]] bool overlayCompatible(const std::string& baseId, const std::string& overlayId) const;
 
     [[nodiscard]] bool isRemote() const;
 
@@ -239,4 +236,14 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
+// The reference frame of a set of volumes shown together: the full-resolution
+// voxels (scale 1) of the highest-resolution one - the smallest
+// full-resolution voxel size; among equals, and when none states a voxel
+// size, the first given. Views, queries and new objects are all in this frame,
+// whichever volume is shown; every other volume is placed in it by a
+// registration. Nothing without a volume.
+std::optional<AnnotationVolume> referenceVolume(const VolumePkg* pkg,
+                                                const std::vector<std::shared_ptr<Volume>>& volumes);
+// The readable volumes of a project, by volume id.
+std::vector<std::shared_ptr<Volume>> projectVolumes(const VolumePkg& pkg);
 }

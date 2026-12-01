@@ -91,18 +91,6 @@ cv::Vec3f transformNormal(const cv::Vec3f& normal, const vcr::catalog::Affine& m
     return finiteVec3(out) && cv::norm(out) > 0.0f ? out : normal;
 }
 
-cv::Vec3f clampToVolumeBounds(cv::Vec3f point, const std::shared_ptr<Volume>& volume)
-{
-    if (!volume) {
-        return point;
-    }
-    const auto [w, h, d] = volume->shapeXyz();
-    point[0] = std::clamp(point[0], 0.0f, static_cast<float>(std::max(1, w) - 1));
-    point[1] = std::clamp(point[1], 0.0f, static_cast<float>(std::max(1, h) - 1));
-    point[2] = std::clamp(point[2], 0.0f, static_cast<float>(std::max(1, d) - 1));
-    return point;
-}
-
 std::vector<ViewerManager*>& managerRegistry()
 {
     static std::vector<ViewerManager*> registry;
@@ -151,6 +139,9 @@ ViewerManager::ViewerManager(CState* state,
                 &CState::volumeChanged,
                 this,
                 &ViewerManager::currentVolumeChanged);
+        // After the main volume, a level change or a project change, the
+        // annotation views may have another volume object to show.
+        connect(_state, &CState::volumeChanged, this, &ViewerManager::publishAnnotationDisplayVolume);
         connect(_state,
                 &CState::poiChanged,
                 this,
@@ -237,7 +228,11 @@ VolumeViewerBase* ViewerManager::initializeChunkedViewer(CChunkedVolumeViewer* c
         connect(_state, &CState::surfaceChanged, chunkedViewer, &CChunkedVolumeViewer::onSurfaceChanged);
         connect(_state, &CState::surfaceWillBeDeleted, chunkedViewer, &CChunkedVolumeViewer::onSurfaceWillBeDeleted);
         connect(_state, &CState::poiChanged, chunkedViewer, &CChunkedVolumeViewer::onPOIChanged);
-        connect(_state, &CState::volumeChanged, chunkedViewer, &CChunkedVolumeViewer::OnVolumeChanged);
+        if (role == ViewerRole::Annotation)
+            connect(this, &ViewerManager::annotationDisplayVolumeChanged, chunkedViewer,
+                    &CChunkedVolumeViewer::OnVolumeChanged);
+        else
+            connect(_state, &CState::volumeChanged, chunkedViewer, &CChunkedVolumeViewer::OnVolumeChanged);
         connect(_state, &CState::volumeClosing, chunkedViewer, &CChunkedVolumeViewer::onVolumeClosing);
         connect(_state, &CState::focusBoundsChanged, chunkedViewer,
                 [chunkedViewer]() {
@@ -266,8 +261,8 @@ VolumeViewerBase* ViewerManager::initializeChunkedViewer(CChunkedVolumeViewer* c
     }
 
     baseViewer->setSurface(surfaceName);
-    if (_state->currentVolume()) {
-        chunkedViewer->OnVolumeChanged(_state->currentVolume());
+    if (const auto volume = role == ViewerRole::Annotation ? annotationDisplayVolume() : _state->currentVolume()) {
+        chunkedViewer->OnVolumeChanged(volume);
     }
     baseViewer->setSegmentationCursorMirroring(_mirrorCursorToSegmentation);
 
@@ -375,13 +370,11 @@ bool ViewerManager::resetFocusForVolumeChange(bool resetToCenter,
         return false;
     }
 
-    const auto [w, h, d] = _state->currentVolume()->shapeXyz();
-    const cv::Vec3f hi(static_cast<float>(std::max(1, w) - 1),
-                       static_cast<float>(std::max(1, h) - 1),
-                       static_cast<float>(std::max(1, d) - 1));
-    const auto clampToBounds = [&hi](cv::Vec3f p) {
+    // The volume's box in the world (reference voxels).
+    const auto bounds = _state->volumeBounds(*_state->currentVolume());
+    const auto clampToBounds = [&bounds](cv::Vec3f p) {
         for (int axis = 0; axis < 3; ++axis) {
-            p[axis] = std::clamp(p[axis], 0.0f, hi[axis]);
+            p[axis] = std::clamp(p[axis], bounds.low[axis], bounds.high[axis]);
         }
         return p;
     };
@@ -399,7 +392,7 @@ bool ViewerManager::resetFocusForVolumeChange(bool resetToCenter,
             poi->n = *overrideNormal;
         }
     } else if (createdPoi || resetToCenter) {
-        poi->p = hi * 0.5f;
+        poi->p = (bounds.low + bounds.high) * 0.5f;
     } else {
         poi->p = clampToBounds(poi->p);
     }
@@ -718,132 +711,15 @@ void ViewerManager::setSegmentationResetViewSuppressed(bool suppressed)
     });
 }
 
-struct ViewerManager::ViewerNavigationSnapshot {
-    struct Entry {
-        QPointer<CChunkedVolumeViewer> viewer;
-        CChunkedVolumeViewer::CameraState camera;
-        cv::Vec3f center{0, 0, 0};
-        bool hasCenter{false};
-        std::string surfaceId;
-        std::shared_ptr<Surface> surface;
-        std::optional<cv::Vec2d> grid;
-    };
-    std::vector<Entry> entries;
-};
-
-std::shared_ptr<ViewerManager::ViewerNavigationSnapshot> ViewerManager::captureNavigation() const
-{
-    auto snapshot = std::make_shared<ViewerNavigationSnapshot>();
-    forEachBaseViewer([this, &snapshot](VolumeViewerBase* baseViewer) {
-        auto* viewer = dynamic_cast<CChunkedVolumeViewer*>(baseViewer);
-        if (!viewer || !viewer->graphicsView()) {
-            return;
-        }
-        ViewerNavigationSnapshot::Entry captured;
-        captured.viewer = viewer;
-        captured.camera = viewer->cameraState();
-        if (auto* quad = dynamic_cast<QuadSurface*>(viewer->currentSurface())) {
-            captured.surfaceId = quad->id;
-            captured.surface = _state->surface(viewer->surfName());
-            captured.grid = quad->surfaceToGrid({captured.camera.surfacePtrX, captured.camera.surfacePtrY});
-        }
-        const QSize viewportSize = viewer->graphicsView()->viewport()->size();
-        const QPointF centerScene(
-            static_cast<qreal>(std::max(1, viewportSize.width())) * 0.5,
-            static_cast<qreal>(std::max(1, viewportSize.height())) * 0.5);
-        if (const auto sample = viewer->sampleSceneVolume(centerScene)) {
-            if (finiteVec3(sample->position)) {
-                captured.center = sample->position;
-                captured.hasCenter = true;
-            }
-        }
-        snapshot->entries.push_back(std::move(captured));
-    });
-    return snapshot;
-}
-
-void ViewerManager::restoreNavigation(const std::shared_ptr<ViewerNavigationSnapshot>& snapshot,
-                                      const vcr::catalog::Affine& transform)
-{
-    if (!snapshot || !_state || !_state->currentVolume()) {
-        return;
-    }
-
-    // The camera keeps its on-screen scale through a near-similarity (column
-    // lengths within about 2%); other transforms keep the camera as it was.
-    const auto navigationScale = transform.similarityScale(0.04);
-    for (const auto& captured : snapshot->entries) {
-        CChunkedVolumeViewer* viewer = captured.viewer.data();
-        if (!viewer || viewer->currentVolume() != _state->currentVolume()) {
-            continue;
-        }
-
-        std::optional<cv::Vec3f> transformedCenter;
-        if (captured.hasCenter) {
-            transformedCenter = transformPoint(captured.center, transform);
-        }
-        auto* quad = dynamic_cast<QuadSurface*>(viewer->currentSurface());
-        const bool sameGrid = quad && captured.grid && !captured.surfaceId.empty() &&
-                              quad->id == captured.surfaceId && quad != captured.surface.get();
-        if (!transformedCenter && !sameGrid) {
-            continue;
-        }
-
-        if (!sameGrid)
-            viewer->centerOnVolumePoint(
-                clampToVolumeBounds(*transformedCenter, _state->currentVolume()));
-        auto camera = viewer->cameraState();
-        if (sameGrid) {
-            const auto uv = quad->gridToSurface(*captured.grid);
-            camera.surfacePtrX = float(uv[0]);
-            camera.surfacePtrY = float(uv[1]);
-        }
-        camera.scale = captured.camera.scale;
-        if (navigationScale) {
-            camera.scale = CChunkedVolumeViewer::clampCameraScale(
-                static_cast<float>(static_cast<double>(captured.camera.scale) / *navigationScale));
-        }
-        camera.zOffset = navigationScale
-            ? static_cast<float>(static_cast<double>(captured.camera.zOffset) *
-                                 *navigationScale)
-            : captured.camera.zOffset;
-        viewer->applyCameraState(camera);
-    }
-}
-
-void ViewerManager::switchVolume(std::shared_ptr<Volume> volume,
-                                 const std::optional<vcr::catalog::Affine>& navigationTransform)
+void ViewerManager::switchVolume(std::shared_ptr<Volume> volume)
 {
     if (!_state) {
         return;
     }
     const bool hadVolume = static_cast<bool>(_state->currentVolume());
-
-    std::optional<cv::Vec3f> transformedFocusPoint;
-    std::optional<cv::Vec3f> transformedFocusNormal;
-    std::shared_ptr<ViewerNavigationSnapshot> snapshot;
-    if (navigationTransform) {
-        if (POI* focus = _state->poi("focus"); focus && finiteVec3(focus->p)) {
-            transformedFocusPoint = transformPoint(focus->p, *navigationTransform);
-            if (cv::norm(focus->n) > 0.0f) {
-                const cv::Vec3f normal =
-                    transformNormal(focus->n, *navigationTransform);
-                if (finiteVec3(normal)) {
-                    transformedFocusNormal = normal;
-                }
-            }
-        }
-        snapshot = captureNavigation();
-    }
-
     // CState resolves the volume ID and emits volumeChanged
     _state->setCurrentVolume(std::move(volume));
-
-    resetFocusForVolumeChange(!hadVolume, transformedFocusPoint, transformedFocusNormal);
-
-    if (snapshot && navigationTransform) {
-        restoreNavigation(snapshot, *navigationTransform);
-    }
+    resetFocusForVolumeChange(!hadVolume);
 }
 
 void ViewerManager::registerOverlay(ViewerOverlayControllerBase* overlay)
@@ -938,20 +814,41 @@ void ViewerManager::setIntersectionThickness(float thickness)
     forEachBaseViewer([this](VolumeViewerBase* v) { v->setIntersectionThickness(_intersectionThickness); });
 }
 
-void ViewerManager::setOverlayVolume(std::shared_ptr<Volume> volume, const std::string& volumeId)
+void ViewerManager::setOverlayVolume(std::shared_ptr<Volume> volume, const std::string& /*volumeId*/)
 {
-    if (volume && _state && _state->vpkg()) {
-        if (!_state->vpkg()->overlayCompatible(_state->currentVolumeId(), volumeId)) {
-            Logger()->warn(
-                "Rejected volume overlay '{}' because the catalog places it in another frame than '{}'.",
-                volumeId, _state->currentVolumeId());
-            volume.reset();
-        }
-    }
     _overlayVolume = std::move(volume);
     forEachBaseViewer([this](VolumeViewerBase* v) { v->setOverlayVolume(_overlayVolume); });
 
     emit overlayVolumeAvailabilityChanged(static_cast<bool>(_overlayVolume));
+}
+
+std::shared_ptr<Volume> ViewerManager::annotationDisplayVolume() const
+{
+    if (!_state) return nullptr;
+    const auto pkg = _state->vpkg();
+    if (!_annotationDisplayVolumeId.empty() && pkg && pkg->hasVolume(_annotationDisplayVolumeId)) {
+        try {
+            if (auto volume = pkg->volume(_annotationDisplayVolumeId)) return volume;
+        } catch (const std::exception&) {
+            // Unreadable now: the main volume is shown.
+        }
+    }
+    return _state->currentVolume();
+}
+
+void ViewerManager::setAnnotationDisplayVolume(const std::shared_ptr<Volume>& volume)
+{
+    _annotationDisplayVolumeId = volume ? volume->id() : std::string{};
+    publishAnnotationDisplayVolume();
+}
+
+void ViewerManager::publishAnnotationDisplayVolume()
+{
+    if (_state && !_state->currentVolume()) _annotationDisplayVolumeId.clear();  // the project closed
+    const auto volume = annotationDisplayVolume();
+    if (volume == _annotationDisplayVolumeShown.lock() && volume) return;
+    _annotationDisplayVolumeShown = volume;
+    emit annotationDisplayVolumeChanged(volume);
 }
 
 std::shared_ptr<Volume> ViewerManager::currentVolume() const

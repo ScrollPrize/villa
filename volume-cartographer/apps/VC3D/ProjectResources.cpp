@@ -55,7 +55,9 @@ UmbilicusImportPlan planUmbilicusImport(const CState& state, const std::filesyst
         if (const auto volumeNamed = attachedVolumeByStoreName(*state.vpkg(), *plan.umbilicus.volume)) named = grid(*volumeNamed);
     plan.binding = vc::objects::umbilicusBinding(plan.umbilicus, grid(*volume), named);
     plan.store = *attachment;
-    plan.target = *state.annotationVolume();
+    // The file is in the open volume's voxels: the umbilicus is stored in
+    // them, and read into the reference frame through the registrations.
+    plan.target = vc::project::annotationVolume(state.vpkg().get(), *volume);
     state.objectStoreSession()->readStore(plan.store, [&](const vc::objects::StoreReader& reader, const auto&) {
         plan.replaces = !vc::objects::volumeUmbilici(reader, plan.target.volume).empty();
     });

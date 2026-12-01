@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vc_reader/affine.hpp>
+#include <vc_reader/grid.hpp>
 #include <vc_reader/zarr.hpp>
 
 #include <algorithm>
@@ -24,11 +26,25 @@ public:
     struct Level {
         std::shared_ptr<vcr::zarr::OpenedArray> array;  // the opened physical level
         vcr::zarr::LevelPlacement working;              // placement of the volume's working level 0
+        // World points (the project's reference voxels, XYZ) to the volume's
+        // working level-0 voxels: the volume's world placement.
+        vcr::catalog::Affine fromWorld;
         // Samples the level on the GPU, when the settings turn GPU viewer sampling on
         // and the level is uint8; null otherwise. Every viewer samples through it.
         std::shared_ptr<vcr::reader_cuda::Reader> cuda;
         std::optional<std::int64_t> channel;
+
+        // The level for vcr::grid: world points to its indices, with `cuda`
+        // (this level's reader, or null to sample on the CPU).
+        vcr::grid::Level grid(vcr::reader_cuda::Reader* cuda) const;
+        // The array index (ZYX) of a world point (XYZ).
+        std::array<double, 3> index(const std::array<double, 3>& world) const;
     };
+
+    // Where each volume (by id) lies in the world: world points to its working
+    // level-0 voxels. A volume without an entry lies at the identity. Levels
+    // handed out afterwards carry the new placements.
+    void setWorldPlacements(std::map<std::string, vcr::catalog::Affine> placements);
 
     // gpuCacheBytes > 0 samples on the GPU, keeping up to that many bytes resident in
     // one device cache that every level of every volume shares, as the memory cache
@@ -36,8 +52,8 @@ public:
     explicit OpenedVolumes(std::size_t cacheBytes, std::size_t gpuCacheBytes = 0);
 
     // Working level `level` of `volume` (physical level level + baseScaleLevel()),
-    // opened on first use. Map volume coordinates to the level's indices with
-    // array->placement.fromLevel0(axis, working.toLevel0(axis, c)). Thread-safe.
+    // opened on first use. Map world points to the level's indices with
+    // Level::grid or Level::index. Thread-safe.
     Level level(const Volume& volume, int level);
 
     // What a volume's pyramid holds, from its metadata alone. Working levels: index
@@ -85,5 +101,6 @@ private:
     std::shared_ptr<vcr::reader_cuda::Pool> gpuPool_;  // before readers_: they release into it
     std::map<std::pair<std::string, int>, std::shared_ptr<vcr::zarr::OpenedArray>> levels_;  // (location, level)
     std::map<std::pair<const vcr::Array*, std::optional<std::int64_t>>, std::shared_ptr<vcr::reader_cuda::Reader>> readers_;
+    std::map<std::string, vcr::catalog::Affine> placements_;  // by volume id
     std::map<std::pair<std::string, int>, Pyramid> pyramids_;  // (location, working base): levels are renumbered from the base
 };

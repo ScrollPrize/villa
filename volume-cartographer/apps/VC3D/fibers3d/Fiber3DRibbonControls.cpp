@@ -229,7 +229,7 @@ struct Fiber3DRibbonControls::Impl {
         std::optional<StoreSource> source;
         if (state->storeFor("fiber") && state->annotationVolume())
             source = StoreSource{
-                state->objectStoreSession(), *state->storeFor("fiber"), *state->annotationVolume(), volume->voxelSize() / 1000.0, selected.objectUuid};
+                state->objectStoreSession(), *state->storeFor("fiber"), *state->annotationVolume(), state->referenceVoxelSizeUm().value_or(0.0) / 1000.0, selected.objectUuid};
         const auto cachedFrames = frames;
         const auto surfaceFactory = canonicalSurface;
         const auto previousWarning = warning;

@@ -24,6 +24,7 @@
 #include "vc/fiber_tracer/FiberDisplay.hpp"
 
 #include "CState.hpp"
+#include "SpiralProjectInputs.hpp"
 #include "FiberNameDisplay.hpp"
 #include "FiberSaveBatchTracker.hpp"
 #include "OpenDataLasagna.hpp"
@@ -387,12 +388,22 @@ std::vector<vc::objects::ObjectVersion> currentFiberVersions(const vc::objects::
 
 namespace {
 
+// The extent (ZYX) of the frame annotations are in: the full-resolution shape
+// of the project's reference volume. Nothing when the project knows the
+// volume only at a coarser level.
 std::optional<std::array<std::size_t, 3>> annotationShapeZYX(const CState* state)
 {
-    const auto volume = state ? state->currentVolume() : nullptr;
-    if (!volume) return std::nullopt;
-    const auto shape = volume->shape();
-    return std::array<std::size_t, 3>{std::size_t(shape[0]), std::size_t(shape[1]), std::size_t(shape[2])};
+    const auto frame = state ? state->annotationVolume() : std::nullopt;
+    if (!frame || !state->vpkg()) return std::nullopt;
+    const auto facts = vc3d::spiral::projectVolumeFacts(*state->vpkg());
+    const auto found = facts.find(frame->volume);
+    return found == facts.end() ? std::nullopt : found->second.baseShapeZYX;
+}
+
+// The size of a voxel of that frame; 0 when the reference volume states none.
+double annotationVoxelSizeUm(const CState* state)
+{
+    return state ? state->referenceVoxelSizeUm().value_or(0.0) : 0.0;
 }
 
 // Fiber control-point directions and display normals between frames.
@@ -3463,7 +3474,7 @@ LineAnnotationController::autoLinkFibers(const FiberMapAutoLinkEndpoint& a,
         if (!fiberInVolume(*side.fiber)) {
             return refuse(tr("%1 is not bound to the active volume.").arg(side.name));
         }
-        const double baseVoxelSizeUm = volume->voxelSize();
+        const double baseVoxelSizeUm = annotationVoxelSizeUm(_state);
         if (!(baseVoxelSizeUm > 0.0) || !std::isfinite(baseVoxelSizeUm)) {
             return refuse(tr("The active volume has no usable voxel size."));
         }
@@ -3838,7 +3849,7 @@ void LineAnnotationController::runDialogAutoLink(const DialogAutoLinkCapture& c)
     if (!fiberInVolume(*fiberB)) {
         return refuse(tr("%1 is not bound to the active volume.").arg(nameB));
     }
-    const double voxel = c.volume->voxelSize();
+    const double voxel = annotationVoxelSizeUm(_state);
     if (!(voxel > 0.0) || !std::isfinite(voxel)) {
         return refuse(tr("The active volume has no usable voxel size."));
     }
@@ -4174,7 +4185,7 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
         session->inspectionFrameOnly = !session->normalSampler && !session->modelOnly;
         session->optimizedLine = session->modelOnly
             ? FiberFollowService::instance().lineModel(reopeningFiber.linePoints,
-                _state->currentVolume()->voxelSize())
+                annotationVoxelSizeUm(_state))
             : session->inspectionFrameOnly
             ? vc::lasagna::lineModelForInspection(reopeningFiber.linePoints)
             : lineModelFromPoints(reopeningFiber.linePoints, session->normalSampler.get());
@@ -10924,7 +10935,7 @@ LineAnnotationController::makeFiberModeOptimizationRequest(
     request.traceConfig.traceToBaseScale = session.fiberTraceToBaseScale;
     try {
         if (_state && _state->currentVolume()) {
-            const double voxelSizeUm = _state->currentVolume()->voxelSize();
+            const double voxelSizeUm = annotationVoxelSizeUm(_state);
             if (voxelSizeUm > 0.0 && std::isfinite(voxelSizeUm)) {
                 request.traceConfig.baseVoxelSizeUm = voxelSizeUm;
             }
@@ -11031,7 +11042,7 @@ void LineAnnotationController::installFiberFollowTracer(
     double baseUm = 0.0;
     try {
         if (_state && _state->currentVolume()) {
-            baseUm = _state->currentVolume()->voxelSize();
+            baseUm = annotationVoxelSizeUm(_state);
         }
     } catch (...) {
     }
@@ -12093,9 +12104,15 @@ LineAnnotationController::ensureScrollUmbilicusLoaded()
     if (stored.umbilicus) {
         std::vector<cv::Vec3f> points;
         for (const auto& p : stored.umbilicus->points) points.emplace_back(float(p[0]), float(p[1]), float(p[2]));
-        const auto shape = volume->shape();
+        // Sized to the frame the points are in: the reference volume.
+        const auto frameShape = annotationShapeZYX(_state);
+        const auto bounds = _state->volumeBounds(*volume);
+        const cv::Vec3i shape = frameShape
+            ? cv::Vec3i{int((*frameShape)[0]), int((*frameShape)[1]), int((*frameShape)[2])}
+            : cv::Vec3i{int(std::ceil(bounds.high[2])) + 1, int(std::ceil(bounds.high[1])) + 1,
+                        int(std::ceil(bounds.high[0])) + 1};
         try {
-            _scrollUmbilicus = vc::core::util::Umbilicus::FromPoints(std::move(points), cv::Vec3i{shape[0], shape[1], shape[2]});
+            _scrollUmbilicus = vc::core::util::Umbilicus::FromPoints(std::move(points), shape);
         } catch (const std::exception& error) {
             _umbilicusNotice = tr("no usable umbilicus: %1").arg(QString::fromUtf8(error.what()));
         }
@@ -12113,7 +12130,8 @@ std::function<cv::Vec3f(const cv::Vec3f&)> LineAnnotationController::displayCent
     const auto volume = _state ? _state->currentVolume() : nullptr;
     if (!volume)
         return {};
-    const cv::Vec3f center{float(volume->sliceWidth())*.5f, float(volume->sliceHeight())*.5f, 0.f};
+    const auto bounds = _state->volumeBounds(*volume);
+    const cv::Vec3f center{(bounds.low[0] + bounds.high[0]) * .5f, (bounds.low[1] + bounds.high[1]) * .5f, 0.f};
     return [umbilicus, center](const cv::Vec3f& p) {
         if (umbilicus) {
             try {
@@ -13361,13 +13379,11 @@ void LineAnnotationController::optimizeAndSaveFiberHeadless(
     // of its voxels): the new fiber is bound there.
     nlohmann::json creationBinding;
     {
-        const auto volume = _state->currentVolume();
         const auto& annotation = _state->annotationVolume();
-        if (!volume || !annotation) { fail(tr("An active volume is required to bind a new fiber.")); return; }
-        const auto shape = volume->shape();
-        const double voxel = 1.0 / annotation->scale;
+        const auto frameShape = annotationShapeZYX(_state);
+        if (!annotation || !frameShape) { fail(tr("A reference volume with a known full-resolution shape is required to bind a new fiber.")); return; }
         for (int axis = 0; axis < 3; ++axis)
-            if (std::abs(double((*baseShapeZYX)[2 - axis]) - shape[2 - axis] * voxel) > std::max(1.0, voxel)) {
+            if (std::abs(double((*baseShapeZYX)[2 - axis]) - double((*frameShape)[2 - axis])) > 1.0) {
                 fail(tr("The inference dataset's base grid (%1 x %2 x %3 ZYX) is not volume %4's.")
                          .arg((*baseShapeZYX)[0]).arg((*baseShapeZYX)[1]).arg((*baseShapeZYX)[2])
                          .arg(QString::fromStdString(annotation->volume)));
@@ -13773,9 +13789,8 @@ std::shared_ptr<LineAnnotationController::FiberMapSnapshotDecode> LineAnnotation
     }
 
     // The scroll's z extent in that same volume, so it pairs with voxelSizeUm.
-    if (const auto volume = _state->currentVolume())
-        snapshot.annotationZSlices = static_cast<int>(std::llround(
-            double(volume->numSlices()) / annotation->scale));
+    if (const auto frameShape = annotationShapeZYX(_state))
+        snapshot.annotationZSlices = static_cast<int>((*frameShape)[0]);
 
     // Which catalog volume this is, for the map's winding sense.
     snapshot.catalogVolume = fiberMapCatalogVolume();
@@ -16177,7 +16192,7 @@ bool LineAnnotationController::prepareSessionLineModel(LineAnnotationSession& se
             return false;
         }
         session.optimizedLine = FiberFollowService::instance().lineModel(
-            linePoints, _state->currentVolume()->voxelSize());
+            linePoints, annotationVoxelSizeUm(_state));
     } else {
         session.optimizedLine = lineModelFromPoints(linePoints, session.normalSampler.get());
     }

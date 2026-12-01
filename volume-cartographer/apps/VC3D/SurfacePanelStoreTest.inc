@@ -397,20 +397,11 @@ int runViewerRegressionTests()
             idle->refreshStatus();
             require(!status.join(' ').contains("loading"), "loading clears when the reads finish");
 
-            viewer->applyCameraState({2, -3, 8, 2});
-            const auto camera = viewer->cameraState();
-            const auto snapshot = manager.captureNavigation();
+            // The same surface at half the scale, as a coarser working level would hold it.
             cv::Mat_<cv::Vec3f> scaledPoints = surface->rawPoints() * 0.5f;
             auto scaled = std::make_shared<QuadSurface>(scaledPoints, surface->scale() * 2.f);
             scaled->id = surface->id;
             state.setSurface("segmentation", scaled, false, true);
-            manager.restoreNavigation(snapshot, vcr::catalog::Affine::scale(0.5));
-            const auto restored = viewer->cameraState();
-            const auto beforeGrid = surface->surfaceToGrid({camera.surfacePtrX, camera.surfacePtrY});
-            const auto afterGrid = scaled->surfaceToGrid({restored.surfacePtrX, restored.surfacePtrY});
-            require(cv::norm(beforeGrid - afterGrid) < 1e-5 && restored.scale == camera.scale * 2 &&
-                    restored.zOffset == camera.zOffset * 0.5f,
-                    "reloaded surfaces retain the physical camera center and zoom");
             // Draft intersections honor the declaration's scale and volume ID.
             struct WorkingVolume : Volume {
                 explicit WorkingVolume(const fs::path& path) : Volume(path) { baseScaleLevel_ = 1; }

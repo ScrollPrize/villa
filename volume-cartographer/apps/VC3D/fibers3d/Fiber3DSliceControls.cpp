@@ -231,11 +231,14 @@ struct Fiber3DSliceControls::Impl {
         const auto current = state->currentVolume();
         xyPositionRow->setEnabled(bool(current) && axes[0]->isChecked());
         if (!current) return;
-        const int last = int(std::clamp<double>(double(current->shapeXyz()[2]) - 1, 0, std::numeric_limits<int>::max()));
+        // The volume's Z extent in the world (reference voxels).
+        const auto volumeBox = state->volumeBounds(*current);
+        const int first = int(std::ceil(volumeBox.low[2]));
+        const int last = std::max(first, int(std::floor(volumeBox.high[2])));
         const QSignalBlocker sliderBlock(xyPosition);
         const QSignalBlocker valueBlock(xyPositionValue);
-        xyPosition->setRange(0, last);
-        xyPositionValue->setRange(0, last);
+        xyPosition->setRange(first, last);
+        xyPositionValue->setRange(first, last);
         if (followMain->isChecked())
             xyPositionValue->setValue(mainZ);
         xyPosition->setValue(int(std::lround(xyPositionValue->value())));

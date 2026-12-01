@@ -65,6 +65,23 @@ vc::objects::AttachmentIdentity connectHostedStore(
 // shape scaled down - so without these a fiber cannot be read in one. The
 // graph is built here and nowhere else: every store opened with these options
 // resolves the same edges, whichever reader asks.
+// What the Lasagna relations of catalogTransformSnapshot depend on: the
+// project's volumes, the frame each is in and its tags.
+std::string registrationVolumesKey(const VolumePkg* pkg)
+{
+    std::string key;
+    if (!pkg) return key;
+    for (const auto& volume : vc::project::projectVolumes(*pkg)) {
+        const auto own = vc::project::annotationVolume(pkg, *volume);
+        const auto shape = volume->shape();
+        key += volume->id() + '|' + own.volume + '|' + std::to_string(own.scale) + '|' + std::to_string(shape[0]) +
+               'x' + std::to_string(shape[1]) + 'x' + std::to_string(shape[2]);
+        for (const auto& tag : pkg->volumeTags(volume->id())) key += '|' + tag;
+        key += '\n';
+    }
+    return key;
+}
+
 std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransformSnapshot(const VolumePkg* pkg)
 {
     auto graph=std::make_shared<vcr::catalog::RegistrationGraph>();
@@ -259,11 +276,7 @@ std::unique_ptr<POI> createSegmentationFocusPoi(CState* state, QuadSurface& surf
         return nullptr;
     }
 
-    auto [w, h, d] = vol->shapeXyz();
-    cv::Vec3f clamped = focusPoint->world;
-    clamped[0] = std::clamp(clamped[0], 0.0f, static_cast<float>(w - 1));
-    clamped[1] = std::clamp(clamped[1], 0.0f, static_cast<float>(h - 1));
-    clamped[2] = std::clamp(clamped[2], 0.0f, static_cast<float>(d - 1));
+    const cv::Vec3f clamped = state->clampedToVolume(*vol, focusPoint->world);
 
     auto poi = std::make_unique<POI>();
     poi->p = clamped;
@@ -325,6 +338,11 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         std::make_shared<PlaneSurface>(cv::Vec3f{2000,2000,2000}, cv::Vec3f{0,1,0}));
     setSurface("yz plane",
         std::make_shared<PlaneSurface>(cv::Vec3f{2000,2000,2000}, cv::Vec3f{1,0,0}));
+    // The volumes are placed through the store's registrations.
+    connect(this, &CState::objectStoreChanged, this, [this](const vc::objects::StoreSessionEvent& event) {
+        if (event.touches({"volume_transform", "volume_transform_choice"})) updateReferenceFrame();
+    });
+    connect(this, &CState::storeRoutesChanged, this, &CState::updateReferenceFrame);
     connect(this, &CState::objectStoreChanged, this, [this](const vc::objects::StoreSessionEvent& event) {
         // The umbilicus is read through the store's volume mapping, so a
         // registration change moves it too.
@@ -663,13 +681,16 @@ void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
     }
     _vpkg = std::move(pkg);
     // Before the stores are attached below: they are opened with this graph.
-    if (changed) _registrationGraph = catalogTransformSnapshot(_vpkg.get());
+    if (changed) {
+        _registrationGraph = catalogTransformSnapshot(_vpkg.get());
+        _registrationGraphVolumes = registrationVolumesKey(_vpkg.get());
+    }
     if (changed && !_objectStoreOwner) {
         restoreStoreRoutes();
         pollObjectStoreChanges();
         emit storeRoutesChanged();
     }
-    updateAnnotationVolume();
+    updateReferenceFrame();
     if (changed) {
         // Restore without invoking setters: switching projects must not persist
         // the previous project's bounds into either project.
@@ -701,7 +722,7 @@ void CState::setCurrentVolume(std::shared_ptr<Volume> vol)
         return;
     }
     _currentVolume = std::move(vol);
-    updateAnnotationVolume();
+    updateReferenceFrame();
     // Reopening the project returns to it.
     if (_vpkg && _currentVolume && !_objectStoreOwner) {
         try { _vpkg->setCurrentVolumeId(_currentVolume->id()); } catch (const std::exception&) {}
@@ -714,10 +735,129 @@ void CState::setCurrentVolume(std::shared_ptr<Volume> vol)
     emit focusBoundsChanged();
 }
 
-void CState::updateAnnotationVolume()
+vc::objects::VolumeTransforms CState::volumeTransforms() const
 {
-    _annotationVolume.reset();
-    if (_currentVolume) _annotationVolume = vc::project::annotationVolume(_vpkg.get(), *_currentVolume);
+    vc::objects::VolumeTransforms transforms;
+    if (const auto attachment = storeFor("volume_transform"))
+        transforms = _objectStoreSession->volumeTransforms(*attachment);
+    // A hosted store answers with its recorded registrations alone: the
+    // project's own relations apply to it all the same.
+    if (_registrationGraph) {
+        for (const auto& registration : _registrationGraph->registrations()) {
+            try {
+                transforms.graph.add(registration);
+            } catch (const std::exception&) {
+                // Already there (a local store resolves through this graph).
+            }
+        }
+    }
+    return transforms;
+}
+
+void CState::updateReferenceFrame()
+{
+    const auto previousFrame = _annotationVolume;
+    const auto previousPlacements = _volumePlacements;
+    // The stores resolve through the project's Lasagna relations: rebuild
+    // them when its volumes changed, and hand them to the open stores.
+    bool registrationsRebuilt = false;
+    if (const auto key = registrationVolumesKey(_vpkg.get()); _vpkg && key != _registrationGraphVolumes) {
+        _registrationGraphVolumes = key;
+        _registrationGraph = catalogTransformSnapshot(_vpkg.get());
+        _objectStoreSession->setCatalogTransforms(_registrationGraph);
+        registrationsRebuilt = true;
+    }
+    // The project's volumes, and the shown one when it is not among them.
+    std::vector<std::shared_ptr<Volume>> volumes;
+    if (_vpkg) volumes = vc::project::projectVolumes(*_vpkg);
+    if (_currentVolume && std::none_of(volumes.begin(), volumes.end(), [this](const auto& volume) {
+            return volume->id() == _currentVolume->id();
+        }))
+        volumes.push_back(_currentVolume);
+    _annotationVolume = vc::project::referenceVolume(_vpkg.get(), volumes);
+    _volumePlacements.clear();
+    std::map<std::string, vcr::catalog::Affine> world;
+    if (_annotationVolume) {
+        vc::objects::VolumeTransforms transforms;
+        QString transformsError;
+        try {
+            transforms = volumeTransforms();
+        } catch (const std::exception& error) {
+            transformsError = QString::fromUtf8(error.what());
+        }
+        const auto reference = QString::fromStdString(_annotationVolume->volume);
+        for (const auto& volume : volumes) {
+            const auto id = volume->id();
+            const auto own = vc::project::annotationVolume(_vpkg.get(), *volume);
+            VolumePlacement placement;
+            if (own.volume == _annotationVolume->volume) {
+                placement.fromReference = vcr::catalog::Affine::scale(own.scale);
+            } else if (!transformsError.isEmpty()) {
+                placement.issue = tr("The registrations could not be read (%1), so this volume is shown "
+                                     "unplaced: its voxels are taken as those of the reference volume %2.")
+                                      .arg(transformsError, reference);
+            } else {
+                const auto resolution = transforms.resolve(_annotationVolume->volume, own.volume);
+                if (resolution.status == vcr::catalog::TransformStatus::Resolved) {
+                    placement.fromReference = vcr::catalog::Affine::scale(own.scale) * resolution.resolved().forward;
+                } else if (resolution.status == vcr::catalog::TransformStatus::Ambiguous) {
+                    placement.issue = tr("Several different registrations lead from the reference volume %1 to this "
+                                         "volume. Choose one in Volume Registrations. Until then it is shown "
+                                         "unplaced: its voxels are taken as those of the reference volume.")
+                                          .arg(reference);
+                } else {
+                    placement.issue = tr("No registration links this volume to the reference volume %1. Add one in "
+                                         "Volume Registrations. Until then it is shown unplaced: its voxels are "
+                                         "taken as those of the reference volume.")
+                                          .arg(reference);
+                }
+            }
+            world[id] = placement.fromReference;
+            _volumePlacements[id] = std::move(placement);
+        }
+    }
+    _openedVolumes->setWorldPlacements(std::move(world));
+    const auto same = [](const VolumePlacement& a, const VolumePlacement& b) {
+        return a.fromReference == b.fromReference && a.issue == b.issue;
+    };
+    const bool changed =
+        previousFrame.has_value() != _annotationVolume.has_value() ||
+        (previousFrame && (vc::objects::VolumeVoxels(*previousFrame) != vc::objects::VolumeVoxels(*_annotationVolume) ||
+                           previousFrame->voxelSizeUm != _annotationVolume->voxelSizeUm)) ||
+        !std::equal(previousPlacements.begin(), previousPlacements.end(), _volumePlacements.begin(),
+                    _volumePlacements.end(),
+                    [&](const auto& a, const auto& b) { return a.first == b.first && same(a.second, b.second); });
+    if (changed) emit referenceFrameChanged();
+    // Objects are read through the same registrations.
+    if (registrationsRebuilt) emit storeRoutesChanged();
+}
+
+cv::Vec3f CState::clampedToVolume(const Volume& volume, cv::Vec3f point) const
+{
+    const auto bounds = volumeBounds(volume);
+    for (int axis = 0; axis < 3; ++axis) point[axis] = std::clamp(point[axis], bounds.low[axis], bounds.high[axis]);
+    return point;
+}
+
+CState::VolumePlacement CState::volumePlacement(const Volume& volume) const
+{
+    const auto found = _volumePlacements.find(volume.id());
+    return found == _volumePlacements.end() ? VolumePlacement{} : found->second;
+}
+
+Rect3D CState::volumeBounds(const Volume& volume) const
+{
+    const auto shape = volume.shapeXyz();
+    const auto box = vc::objects::transformBounds(
+        {0, 0, 0, double(std::max(0, shape[0] - 1)), double(std::max(0, shape[1] - 1)),
+         double(std::max(0, shape[2] - 1))},
+        volumePlacement(volume).fromReference.inverse());
+    Rect3D bounds;
+    for (int axis = 0; axis < 3; ++axis) {
+        bounds.low[axis] = float(box[std::size_t(axis)]);
+        bounds.high[axis] = float(box[std::size_t(axis) + 3]);
+    }
+    return bounds;
 }
 
 std::optional<Rect3D> CState::focusBounds() const
