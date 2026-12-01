@@ -175,7 +175,6 @@ All submissions will be assessed by the Review Team, which consists of a Technic
 
 **Additional terms**
 
-* To qualify, you must have registered on the [Vesuvius Challenge Discord](https://discord.gg/V4fJhvtaQn) at the time of the submission.
 * Do not make your discovery public until winning the prize is officially announced. We will work with you to announce your findings.
 * If no team meets the criteria by the deadline, we reserve the right to award the prizes to the teams that came closest. This is not a guarantee — we will only award prizes if we believe the spirit of the prize has substantially been met and if a submission comes very close to the objective threshold. This is entirely at our discretion.
 * We will work with the winners to verify their results, put them in a historical context, and co-publish them in academic venues where applicable.
