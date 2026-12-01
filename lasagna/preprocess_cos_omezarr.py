@@ -269,7 +269,7 @@ class LasagnaCosPredict3DAdapter:
 		)
 		self.output_sigmoid = bool(output_sigmoid)
 		model.eval()
-		if self.conv3d_2d_kernels:
+		if self.conv3d_2d_kernels and device.type == "mps":
 			from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs
 			speed_up_3d_convs(model)
 		return model
