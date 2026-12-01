@@ -40,21 +40,15 @@ def sha256_file(path: Path, *, block: int = 1 << 22) -> str:
             digest.update(data)
 
 
-def sha256_tree(root: Path, *, exclude: Path | None = None) -> dict[str, str]:
-    """SHA-256 of every regular file under ``root``, keyed by POSIX relative path.
-
-    Files under ``exclude`` (the run's own output, when it sits inside ``root``) are skipped.
-    """
+def sha256_tree(root: Path) -> dict[str, str]:
+    """SHA-256 of every regular file under ``root``, keyed by POSIX relative path."""
 
     root = Path(root)
     if root.is_file():
         return {root.name: sha256_file(root)}
-    skip = Path(exclude).resolve() if exclude is not None else None
     digests = {}
     for path in sorted(root.rglob("*")):
         if not path.is_file():
-            continue
-        if skip is not None and (path.resolve() == skip or skip in path.resolve().parents):
             continue
         digests[path.relative_to(root).as_posix()] = sha256_file(path)
     return digests

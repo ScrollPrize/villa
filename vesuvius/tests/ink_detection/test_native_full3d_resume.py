@@ -351,10 +351,29 @@ def test_torn_header_restarts_cleanly(setup):
     assert _files(args.output_zarr) == reference
 
 
+def test_interrupted_start_is_resumed(setup, monkeypatch):
+    reference = _reference(setup)
+    args = setup.make_args("interrupted_start.zarr")
+    create = resume_journal.JournalWriter.create
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resume_journal.JournalWriter, "create", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        native.run_command(args)
+    monkeypatch.setattr(resume_journal.JournalWriter, "create", create)
+    setup.state.model = TinyInk()
+    assert native.run_command(args) == 0
+    assert _files(args.output_zarr) == reference
+
+
 def test_resume_and_overwrite_cannot_be_combined(tmp_path):
     with pytest.raises(SystemExit):
-        native.parse_args([str(tmp_path), str(tmp_path / "m.ckpt"), str(tmp_path / "o.zarr"), "--resume", "--overwrite"])
-    args = native.parse_args([str(tmp_path), str(tmp_path / "m.ckpt"), str(tmp_path / "o.zarr"), "--resume"])
+        native.parse_args([str(tmp_path), str(tmp_path / "m.ckpt"), str(tmp_path / "o.zarr"), "--resume", "--overwrite", "--no-compile"])
+    with pytest.raises(SystemExit):
+        native.parse_args([str(tmp_path), str(tmp_path / "m.ckpt"), str(tmp_path / "o.zarr"), "--resume"])
+    args = native.parse_args([str(tmp_path), str(tmp_path / "m.ckpt"), str(tmp_path / "o.zarr"), "--resume", "--no-compile"])
     assert args.resume and not args.overwrite
 
 
@@ -542,3 +561,93 @@ def test_plain_run_without_overwrite_cannot_touch_a_resumable_output(setup):
     with pytest.raises(FileExistsError):
         native.run_command(setup.make_args("resumable.zarr", resume=False))
     assert _snapshot(args.output_zarr) == before
+
+
+def test_volume_path_is_recorded_without_credentials():
+    assert (
+        native._without_credentials("https://user:pw@host:8080/v.zarr/?token=secret#f")
+        == "https://host:8080/v.zarr/"
+    )
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_plain_run_checks_for_an_output_only_under_the_lock(setup, overwrite):
+    # A resumable run that holds the lock but has not yet published its output must not be
+    # raced: the plain run's existence check and creation happen under the same lock.
+    args = setup.make_args("racing.zarr", resume=False, overwrite=overwrite)
+    args.output_zarr.parent.mkdir(parents=True)
+    holder = _hold_lock(args.output_zarr.with_name(args.output_zarr.name + ".resume.lock"))
+    try:
+        setup.state.model = TinyInk()
+        with pytest.raises(resume_journal.ResumeRefused, match="locked"):
+            native.run_command(args)
+        assert not args.output_zarr.exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_interrupted_start_leaves_no_output_and_no_staging_directory(setup, monkeypatch):
+    args = setup.make_args("start_cleanup.zarr")
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(resume_journal.JournalWriter, "create", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        native.run_command(args)
+    assert not args.output_zarr.exists()
+    assert [p.name for p in args.output_zarr.parent.iterdir()] == [args.output_zarr.name + ".resume.lock"]
+
+
+def test_label_arrays_beside_the_surface_do_not_block_resume(setup):
+    reference = _reference(setup)
+    args = setup.make_args("labels.zarr")
+    setup.state.model = TinyInk(crash_after_calls=20)
+    with pytest.raises(SimulatedCrash):
+        native.run_command(args)
+    # Label work beside the coordinates (not read by inference) changes after the interruption.
+    labels = args.tifxyz_dir / "labels" / "ink.zarr"
+    labels.mkdir(parents=True)
+    (labels / "0.0").write_bytes(b"label-v2")
+    (args.tifxyz_dir / "mask.tif").write_bytes(b"mask-v2")
+    setup.state.model = TinyInk()
+    assert native.run_command(args) == 0
+    assert _files(args.output_zarr) == reference
+
+
+URL = "https://reader:hunter2@example.org:8443/scroll/volume.zarr/?token=s3cr3t-token#frag"
+
+
+def test_volume_credentials_stay_out_of_the_journal_and_its_diagnostics(setup, monkeypatch):
+    url_plan = _plan(URL)
+    config = SimpleNamespace(data=SimpleNamespace(
+        mode="full_3d", normalization=NormalizationConfig.from_value("none"),
+        volume_auth_json=None, volume_cache_dir=None, volume_cache_max_gb=None))
+    monkeypatch.setattr(native, "_plan_from_args", lambda args: (url_plan, object(), config))
+    args = setup.make_args("credentials.zarr")
+    setup.state.model = TinyInk(crash_after_calls=20)
+    with pytest.raises(SimulatedCrash):
+        native.run_command(args)
+    journal = (args.output_zarr / resume_journal.JOURNAL_NAME).read_text()
+    assert "hunter2" not in journal and "s3cr3t" not in journal and "reader@" not in journal
+    assert "https://example.org:8443/scroll/volume.zarr/" in journal
+    # A different volume location is refused, and the message names it without secrets.
+    other = _plan("https://reader:other-pw@other.example.org/volume.zarr?token=other-token")
+    monkeypatch.setattr(native, "_plan_from_args", lambda args: (other, object(), config))
+    with pytest.raises(resume_journal.ResumeRefused, match="volume_path") as refused:
+        native.run_command(args)
+    message = str(refused.value)
+    assert "other-pw" not in message and "other-token" not in message and "hunter2" not in message
+
+
+def test_runtime_record_names_every_selected_gpu(monkeypatch):
+    names = {0: "GPU-A", 1: "GPU-B"}
+    monkeypatch.setattr(native.torch.cuda, "get_device_name", lambda gpu: names[int(getattr(gpu, "index", gpu) or 0)])
+    monkeypatch.setattr(native.torch.backends.cudnn, "version", lambda: 1)
+    bundle = native.NativeModelBundle(model=None, device=torch.device("cuda", 0), amp_dtype=None)
+    first = native._runtime_record(bundle, [0, 1])
+    assert first["accelerator"] == "GPU-A, GPU-B"
+    names[1] = "GPU-C"  # the second selected device changes
+    assert native._runtime_record(bundle, [0, 1])["accelerator"] != first["accelerator"]
+    assert native._runtime_record(bundle, [])["accelerator"] == "GPU-A"

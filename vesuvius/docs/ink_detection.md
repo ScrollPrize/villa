@@ -514,7 +514,7 @@ uv run --extra models python -m vesuvius.ink_detection.inference.infer_full3d_ti
 | `tifxyz_dir checkpoint output_zarr` | Required geometry, config-bearing checkpoint, and output path. |
 | `--resolution` | Scroll-volume pyramid level, default `0`; tifxyz coordinates are scaled accordingly. |
 | `--overwrite` | Replace an existing output; otherwise existing output is refused. |
-| `--resume` | Journal each finished chunk so the same command, rerun after an interruption, continues where it stopped. Cannot be combined with `--overwrite`. |
+| `--resume` | Journal each finished chunk so the same command, rerun after an interruption, continues where it stopped. Cannot be combined with `--overwrite`; requires `--no-compile`. |
 | `--batch-size` | Batch size per selected device, default `1`. |
 | `--num-workers`, `--workers` | DataLoader workers, default `4`. |
 | `--prefetch-factor` | Per-worker prefetch factor, default `2`. |
@@ -543,17 +543,20 @@ array in scroll Z/Y/X coordinates. Five rounded-mean levels are derived from
 it, producing a six-level OME-Zarr pyramid with ceil-halved shapes.
 
 With `--resume`, the output holds `.resume_journal.jsonl`: a header with the
-SHA-256 of the checkpoint and tifxyz files, a sample of the input volume, every
+SHA-256 of the checkpoint and the tifxyz `x.tif`, `y.tif`, `z.tif` and
+`meta.json`, a sample of the input volume, every
 output-defining setting, and the software, hardware and inference-code versions;
 then one line per level-0 chunk after it is written. Rerunning the same command
 re-hashes each journalled chunk, recomputes only the unfinished or damaged ones
 in their original batches, and rebuilds the lower levels from level 0. Changed
 inputs, settings, software or hardware are refused without touching the output,
 as is an output whose journal header is unreadable but which holds predictions.
-A lock file, `<output>.resume.lock`, keeps a second process off the same output;
-`--overwrite` takes the same lock before replacing an existing output, so it
-cannot delete a resumable run that is still writing.
-Without `--resume`, nothing changes.
+Software and hardware are only compared when chunks remain to be predicted: an
+output whose level-0 chunks all verify rebuilds its lower levels without loading
+the model. A lock file, `<output>.resume.lock`, keeps a second process off the
+same output; runs without `--resume` take the same lock while creating or
+replacing an output, so they cannot delete a resumable run that is still writing.
+Without `--resume`, no journal is written.
 
 Limits: only sampled input patches are hashed, so a local edit to the volume
 elsewhere at the same path is not detected; OS file locks on network file systems

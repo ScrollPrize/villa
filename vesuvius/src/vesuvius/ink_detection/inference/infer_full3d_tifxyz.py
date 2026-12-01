@@ -8,6 +8,7 @@ import logging
 import math
 import platform
 import shutil
+import tempfile
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -173,6 +174,10 @@ def parse_args(argv: Sequence[str] | None = None):
         (
             not (args.resume and args.overwrite),
             "--resume and --overwrite cannot be combined",
+        ),
+        (
+            not (args.resume and args.compile_model),
+            "--resume requires --no-compile",
         ),
         (args.batch_size > 0, "--batch-size must be positive"),
         (args.num_workers >= 0, "--num-workers must be >= 0"),
@@ -1140,6 +1145,17 @@ def _json_value(value):
     return str(value)
 
 
+def _without_credentials(source: str) -> str:
+    """``source`` without URL userinfo, query or fragment, which can hold access tokens."""
+
+    if not is_url_like(source):
+        return source
+    parsed = urlparse(source)
+    return parsed._replace(
+        netloc=parsed.netloc.rpartition("@")[2], query="", fragment=""
+    ).geturl()
+
+
 def resume_fingerprint(args, plan: NativePlan) -> dict[str, dict[str, Any]]:
     """Inputs (by content), output-defining settings, and the plan of a native run."""
 
@@ -1170,10 +1186,12 @@ def resume_fingerprint(args, plan: NativePlan) -> dict[str, dict[str, Any]]:
     return {
         "inputs": {
             "checkpoint_sha256": resume_journal.sha256_file(Path(args.checkpoint)),
-            "tifxyz_sha256": resume_journal.sha256_tree(
-                Path(args.tifxyz_dir), exclude=Path(args.output_zarr)
-            ),
-            "volume_path": plan.volume_path,
+            "tifxyz_sha256": {
+                name: resume_journal.sha256_file(path)
+                for name in ("x.tif", "y.tif", "z.tif", "meta.json")
+                if (path := Path(args.tifxyz_dir) / name).is_file()
+            },
+            "volume_path": _without_credentials(plan.volume_path),
             "volume_dtype": str(np.dtype(volume.dtype)),
             "volume_sample_sha256": resume_journal.canonical_digest(sample_digests),
         },
@@ -1195,12 +1213,14 @@ def resume_fingerprint(args, plan: NativePlan) -> dict[str, dict[str, Any]]:
     }
 
 
-def _runtime_record(bundle: NativeModelBundle) -> dict[str, Any]:
+def _runtime_record(bundle: NativeModelBundle, gpu_ids) -> dict[str, Any]:
     """Everything outside the arguments that can change a predicted value."""
 
     device = bundle.device
     if device.type == "cuda":
-        accelerator = torch.cuda.get_device_name(device)
+        accelerator = ", ".join(
+            torch.cuda.get_device_name(gpu) for gpu in (gpu_ids or [device])
+        )
     else:
         accelerator = platform.processor() or platform.machine()
     try:
@@ -1417,20 +1437,36 @@ def _run_resumable_locked(args, plan, payload, config, output_path: Path) -> int
 
     if state.header is None:
         bundle = _load_native_model(payload, config, args)
-        arrays = create_output_zarr(
+        # An output published without its journal would be refused as a plain run's.
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{output_path.name}.", dir=output_path.parent)
+        )
+        try:
+            staged = staging / output_path.name
+            create_output_zarr(
+                staged,
+                shape_zyx=plan.array_shape_zyx,
+                chunks_zyx=plan.chunk_shape_zyx,
+            )
+            resume_journal.JournalWriter.create(
+                staged / resume_journal.JOURNAL_NAME,
+                {
+                    "format": resume_journal.JOURNAL_FORMAT,
+                    **fingerprint,
+                    "runtime": _runtime_record(bundle, args.gpu_ids),
+                },
+            ).close()
+            if output_path.exists():
+                shutil.rmtree(output_path)
+            staged.rename(output_path)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        arrays = open_output_zarr(
             output_path,
             shape_zyx=plan.array_shape_zyx,
             chunks_zyx=plan.chunk_shape_zyx,
-            overwrite=output_path.exists(),
         )
-        writer = resume_journal.JournalWriter.create(
-            journal_path,
-            {
-                "format": resume_journal.JOURNAL_FORMAT,
-                **fingerprint,
-                "runtime": _runtime_record(bundle),
-            },
-        )
+        writer = resume_journal.JournalWriter(journal_path)
         remaining = set(plan.target_chunks)
         patches = list(plan.patches)
         LOGGER.info("Resume journal started: %s", journal_path)
@@ -1466,7 +1502,7 @@ def _run_resumable_locked(args, plan, payload, config, output_path: Path) -> int
             )
         else:
             bundle = _load_native_model(payload, config, args)
-            runtime = _runtime_record(bundle)
+            runtime = _runtime_record(bundle, args.gpu_ids)
             recorded = state.header.get("runtime")
             changes = resume_journal.describe_differences(
                 recorded if isinstance(recorded, dict) else {}, runtime
@@ -1520,14 +1556,10 @@ def run_command(args) -> int:
         return run_resumable(args, plan, payload, config)
     bundle = _load_native_model(payload, config, args)
     output_path = Path(args.output_zarr)
-    replacing = args.overwrite and output_path.exists()
-    # Replacing an output takes the --resume lock, so it cannot delete a resumable
-    # run that another process is writing.
-    with (
-        resume_journal.exclusive_lock(_resume_lock_path(output_path))
-        if replacing
-        else nullcontext()
-    ):
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # The existence check must be under the lock, or a resumable run started after it
+    # could be deleted.
+    with resume_journal.exclusive_lock(_resume_lock_path(output_path)):
         arrays = create_output_zarr(
             output_path,
             shape_zyx=plan.array_shape_zyx,
