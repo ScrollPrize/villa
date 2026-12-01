@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace vc3d::fiber_map {
 
@@ -38,6 +40,10 @@ struct FiberMapDependencies {
     // The orientation the catalog gives that volume (orientationText; empty
     // for other volumes), from which the winding sense follows.
     QString catalogOrientation;
+    // Whether the map is filtered to a seed fiber subset (plus their linked
+    // networks), and the sorted canonical UUIDs of those seed fibers.
+    bool selectedFibersOnly = false;
+    std::vector<std::string> selectedFiberUuids;
 };
 
 // Voxel sizes compare with a relative tolerance, so metadata that round-trips
@@ -71,6 +77,8 @@ struct StaleVerdict {
         Umbilicus,
         // The cached catalog manifest the winding sense is read from moved.
         Catalog,
+        // The selected-fibers filter (All vs Selected, or the chosen seeds) changed.
+        Filter,
     };
     Action action = Action::Fresh;
     Cause cause = Cause::None;
@@ -179,6 +187,14 @@ inline StaleVerdict staleVerdictFor(const FiberMapDependencies& built,
         verdict.action = StaleVerdict::Action::MarkStale;
         verdict.cause = StaleVerdict::Cause::Catalog;
         verdict.reason = QObject::tr("catalog changed — press Update");
+        return verdict;
+    }
+
+    if (current.selectedFibersOnly != built.selectedFibersOnly ||
+        (current.selectedFibersOnly && current.selectedFiberUuids != built.selectedFiberUuids)) {
+        verdict.action = StaleVerdict::Action::MarkStale;
+        verdict.cause = StaleVerdict::Cause::Filter;
+        verdict.reason = QObject::tr("Fiber selection changed — press Update");
         return verdict;
     }
 

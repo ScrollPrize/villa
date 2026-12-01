@@ -488,6 +488,20 @@ struct CanonicalTrace {
     std::vector<double> psi;
     std::vector<double> radius;
     std::vector<double> z;
+    double zMin = 0.0;
+    double zMax = 0.0;
+    std::size_t lastRealSegment = 0;
+    struct SegmentChunk {
+        std::size_t segBegin = 0;
+        std::size_t segEnd = 0;
+        double zMin = 0.0;
+        double zMax = 0.0;
+        double psiMin = 0.0;
+        double psiMax = 0.0;
+        double rMin = 0.0;
+        double maxAbsDeltaPsi = 0.0;
+    };
+    std::vector<SegmentChunk> segmentChunks;
     struct Branch {
         std::vector<double> psi;
         std::vector<double> z;
@@ -506,8 +520,16 @@ struct CanonicalTrace {
         bool forwardAscending = true;
         double psiMin = 0.0;
         double psiMax = 0.0;
+        std::size_t lastRealSegment = 0;
     };
     std::vector<Branch> branches;
+    struct BranchChunk {
+        std::size_t branchBegin = 0;
+        std::size_t branchEnd = 0;
+        double zMin = 0.0;
+        double zMax = 0.0;
+    };
+    std::vector<BranchChunk> branchChunks;
 };
 [[nodiscard]] CanonicalTrace canonicalizeTrace(const FiberTrace& fiber,
                                                int chirality);

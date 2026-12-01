@@ -7,6 +7,7 @@
 #include <initializer_list>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -14,8 +15,11 @@
 #include <map>
 #include <queue>
 #include <set>
+#include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace vc3d::fiber_map
@@ -40,12 +44,57 @@ double median(std::vector<double> values)
     if (values.empty()) {
         return 0.0;
     }
-    std::sort(values.begin(), values.end());
     const std::size_t middle = values.size() / 2;
+    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle),
+                     values.end());
     if (values.size() % 2 == 1) {
         return values[middle];
     }
-    return 0.5 * (values[middle - 1] + values[middle]);
+    const double hi = values[middle];
+    const double lo = *std::max_element(
+        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle));
+    return 0.5 * (lo + hi);
+}
+
+template<typename Fn>
+void parallelFor(std::size_t count, std::size_t minParallel, std::size_t batch, Fn&& fn)
+{
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (count < minParallel || hw <= 1) {
+        for (std::size_t i = 0; i < count; ++i) {
+            fn(i);
+        }
+        return;
+    }
+    const std::size_t nThreads = std::min<std::size_t>(hw, (count + batch - 1) / batch);
+    if (nThreads <= 1) {
+        for (std::size_t i = 0; i < count; ++i) {
+            fn(i);
+        }
+        return;
+    }
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> workers;
+    workers.reserve(nThreads - 1);
+    const auto worker = [&]() {
+        for (;;) {
+            const std::size_t start = next.fetch_add(batch, std::memory_order_relaxed);
+            if (start >= count) {
+                break;
+            }
+            const std::size_t end = std::min(start + batch, count);
+            for (std::size_t i = start; i < end; ++i) {
+                fn(i);
+            }
+        }
+    };
+    for (std::size_t t = 1; t < nThreads; ++t) {
+        workers.emplace_back(worker);
+    }
+    worker();
+    for (std::thread& t : workers) {
+        t.join();
+    }
 }
 
 // np.interp: linear interpolation with clamped ends.
@@ -138,17 +187,32 @@ void smoothPolyline(const std::vector<QPointF>& points, const std::vector<double
     }
     sOut.back() = total;
 
-    std::vector<double> xs(points.size());
-    std::vector<double> ys(points.size());
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        xs[i] = points[i].x();
-        ys[i] = points[i].y();
-    }
     qOut.resize(static_cast<std::size_t>(count));
+    std::size_t hi = 1;
+    const std::size_t rawSize = sRaw.size();
     for (int i = 0; i < count; ++i) {
         const double s = sOut[static_cast<std::size_t>(i)];
-        qOut[static_cast<std::size_t>(i)] =
-            QPointF(interpolate(s, sRaw, xs), interpolate(s, sRaw, ys));
+        if (s <= sRaw.front()) {
+            qOut[static_cast<std::size_t>(i)] = points.front();
+            continue;
+        }
+        if (s >= sRaw.back()) {
+            qOut[static_cast<std::size_t>(i)] = points.back();
+            continue;
+        }
+        while (hi < rawSize && sRaw[hi] <= s) {
+            ++hi;
+        }
+        const std::size_t lo = hi - 1;
+        const double span = sRaw[hi] - sRaw[lo];
+        if (span <= 0.0) {
+            qOut[static_cast<std::size_t>(i)] = points[lo];
+        } else {
+            const double t = (s - sRaw[lo]) / span;
+            qOut[static_cast<std::size_t>(i)] = QPointF(
+                points[lo].x() + t * (points[hi].x() - points[lo].x()),
+                points[lo].y() + t * (points[hi].y() - points[lo].y()));
+        }
     }
     if (sigma <= 0.0) {
         return;
@@ -248,10 +312,38 @@ std::vector<double> unwrappedThetaLine(const std::vector<cv::Vec3d>& linePoints,
     if (radiusOut) {
         radiusOut->resize(linePoints.size());
     }
+    const bool hasUmb = !umbilicus.z.empty();
+    const double zFirst = hasUmb ? umbilicus.z.front() : 0.0;
+    const double zLast = hasUmb ? umbilicus.z.back() : 0.0;
     for (std::size_t i = 0; i < linePoints.size(); ++i) {
         const cv::Vec3d& point = linePoints[i];
-        const double dx = point[0] - interpolate(point[2], umbilicus.z, umbilicus.x);
-        const double dy = point[1] - interpolate(point[2], umbilicus.z, umbilicus.y);
+        double ux = 0.0;
+        double uy = 0.0;
+        if (hasUmb) {
+            const double qz = point[2];
+            if (qz <= zFirst) {
+                ux = umbilicus.x.front();
+                uy = umbilicus.y.front();
+            } else if (qz >= zLast) {
+                ux = umbilicus.x.back();
+                uy = umbilicus.y.back();
+            } else {
+                const auto upper = std::upper_bound(umbilicus.z.begin(), umbilicus.z.end(), qz);
+                const std::size_t hi = static_cast<std::size_t>(upper - umbilicus.z.begin());
+                const std::size_t lo = hi - 1;
+                const double span = umbilicus.z[hi] - umbilicus.z[lo];
+                if (span <= 0.0) {
+                    ux = umbilicus.x[lo];
+                    uy = umbilicus.y[lo];
+                } else {
+                    const double t = (qz - umbilicus.z[lo]) / span;
+                    ux = umbilicus.x[lo] + t * (umbilicus.x[hi] - umbilicus.x[lo]);
+                    uy = umbilicus.y[lo] + t * (umbilicus.y[hi] - umbilicus.y[lo]);
+                }
+            }
+        }
+        const double dx = point[0] - ux;
+        const double dy = point[1] - uy;
         raw[i] = std::atan2(dy, dx);
         if (radiusOut) {
             (*radiusOut)[i] = std::sqrt(dx * dx + dy * dy);
@@ -560,37 +652,114 @@ void snapComponentOffsets(const std::vector<std::size_t>& component,
     }
 }
 
-// The point of a polyline nearest to `point`; `point` itself when the
-// polyline is empty, its single vertex when it has one.
-QPointF nearestPointOnPolyline(const std::vector<QPointF>& polyline, const QPointF& point)
-{
-    if (polyline.empty()) {
-        return point;
-    }
-    QPointF best = polyline.front();
-    double bestDistance = std::numeric_limits<double>::infinity();
-    for (std::size_t i = 0; i + 1 < polyline.size(); ++i) {
-        const QPointF a = polyline[i];
-        const QPointF b = polyline[i + 1];
-        const QPointF ab = b - a;
-        const double length2 = QPointF::dotProduct(ab, ab);
-        double t = 0.0;
-        if (length2 > 0.0) {
-            t = std::clamp(QPointF::dotProduct(point - a, ab) / length2, 0.0, 1.0);
+// Chunked AABB acceleration structure for exact nearest-point queries on a
+// drawn polyline. Preserves bit-identical results and strict `<` tie-breaking
+// by segment index while pruning distant chunks in O(1).
+struct PolylineIndex {
+    struct Chunk {
+        std::size_t segBegin = 0;
+        std::size_t segEnd = 0;
+        double minX = 0.0;
+        double maxX = 0.0;
+        double minY = 0.0;
+        double maxY = 0.0;
+    };
+    const std::vector<QPointF>* polyline = nullptr;
+    std::vector<Chunk> chunks;
+
+    void build(const std::vector<QPointF>& pts)
+    {
+        polyline = &pts;
+        chunks.clear();
+        if (pts.size() < 2) {
+            return;
         }
-        const QPointF candidate = a + t * ab;
-        const QPointF delta = point - candidate;
-        const double distance = QPointF::dotProduct(delta, delta);
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            best = candidate;
+        constexpr std::size_t kChunkSize = 32;
+        const std::size_t segCount = pts.size() - 1;
+        chunks.reserve((segCount + kChunkSize - 1) / kChunkSize);
+        for (std::size_t begin = 0; begin < segCount; begin += kChunkSize) {
+            const std::size_t end = std::min(begin + kChunkSize, segCount);
+            Chunk c;
+            c.segBegin = begin;
+            c.segEnd = end;
+            c.minX = c.maxX = pts[begin].x();
+            c.minY = c.maxY = pts[begin].y();
+            for (std::size_t i = begin + 1; i <= end; ++i) {
+                c.minX = std::min(c.minX, pts[i].x());
+                c.maxX = std::max(c.maxX, pts[i].x());
+                c.minY = std::min(c.minY, pts[i].y());
+                c.maxY = std::max(c.maxY, pts[i].y());
+            }
+            chunks.push_back(c);
         }
     }
-    if (polyline.size() == 1) {
-        return polyline.front();
+
+    static double chunkBoxDist2(const Chunk& c, const QPointF& p)
+    {
+        const double dx = p.x() < c.minX ? c.minX - p.x() : (p.x() > c.maxX ? p.x() - c.maxX : 0.0);
+        const double dy = p.y() < c.minY ? c.minY - p.y() : (p.y() > c.maxY ? p.y() - c.maxY : 0.0);
+        return dx * dx + dy * dy;
     }
-    return best;
-}
+
+    QPointF nearest(const QPointF& point) const
+    {
+        if (polyline == nullptr || polyline->empty()) {
+            return point;
+        }
+        if (polyline->size() == 1) {
+            return polyline->front();
+        }
+        const std::vector<QPointF>& pts = *polyline;
+        const auto scanChunk = [&](const Chunk& c, double& bestDist, QPointF& bestPt) {
+            for (std::size_t i = c.segBegin; i < c.segEnd; ++i) {
+                const QPointF a = pts[i];
+                const QPointF b = pts[i + 1];
+                const QPointF ab = b - a;
+                const double length2 = QPointF::dotProduct(ab, ab);
+                double t = 0.0;
+                if (length2 > 0.0) {
+                    t = std::clamp(QPointF::dotProduct(point - a, ab) / length2, 0.0, 1.0);
+                }
+                const QPointF candidate = a + t * ab;
+                const QPointF delta = point - candidate;
+                const double distance = QPointF::dotProduct(delta, delta);
+                if (distance < bestDist) {
+                    bestDist = distance;
+                    bestPt = candidate;
+                }
+            }
+        };
+        // Find the chunk with smallest AABB distance to obtain a tight upper
+        // bound, then visit only chunks within that bound in ascending segment
+        // order so strict `<` tie-breaking matches a full linear scan bit-for-bit.
+        std::size_t seedIdx = 0;
+        double seedBoxD2 = std::numeric_limits<double>::infinity();
+        for (std::size_t k = 0; k < chunks.size(); ++k) {
+            const double d2 = chunkBoxDist2(chunks[k], point);
+            if (d2 < seedBoxD2) {
+                seedBoxD2 = d2;
+                seedIdx = k;
+                if (d2 == 0.0) {
+                    break;
+                }
+            }
+        }
+        double bound = std::numeric_limits<double>::infinity();
+        QPointF dummy = pts.front();
+        scanChunk(chunks[seedIdx], bound, dummy);
+
+        QPointF best = pts.front();
+        double bestDistance = std::numeric_limits<double>::infinity();
+        for (std::size_t k = 0; k < chunks.size(); ++k) {
+            const double boxD2 = chunkBoxDist2(chunks[k], point);
+            if (boxD2 > bound || boxD2 > bestDistance) {
+                continue;
+            }
+            scanChunk(chunks[k], bestDistance, best);
+        }
+        return best;
+    }
+};
 
 // Unroll one fiber at x = (thetaScale * theta + offsetRad) * rRef, y = z,
 // smooth and resample it, read the control points off the smoothed curve, and
@@ -651,12 +820,38 @@ FiberGeometry buildFiberGeometry(const PreparedFiber& entry, double thetaScale,
                       geo.samples.begin() +
                           static_cast<std::ptrdiff_t>(clipBegin));
     geo.worldSamples.resize(geo.samples.size());
-    std::vector<double> component(fiber.linePoints.size());
-    for (int axis = 0; axis < 3; ++axis) {
-        for (std::size_t i = 0; i < component.size(); ++i)
-            component[i] = fiber.linePoints[i][axis];
-        for (std::size_t i = 0; i < geo.worldSamples.size(); ++i)
-            geo.worldSamples[i][axis] = interpolate(geo.sampleArclength[i], rawArclength, component);
+    const std::size_t rawCount = rawArclength.size();
+    std::size_t wHi = 1;
+    for (std::size_t i = 0; i < geo.worldSamples.size(); ++i) {
+        const double s = geo.sampleArclength[i];
+        if (rawCount == 0) {
+            geo.worldSamples[i] = cv::Vec3d(0.0, 0.0, 0.0);
+            continue;
+        }
+        if (s <= rawArclength.front()) {
+            geo.worldSamples[i] = fiber.linePoints.front();
+            continue;
+        }
+        if (s >= rawArclength.back()) {
+            geo.worldSamples[i] = fiber.linePoints.back();
+            continue;
+        }
+        while (wHi < rawCount && rawArclength[wHi] <= s) {
+            ++wHi;
+        }
+        const std::size_t lo = wHi - 1;
+        const double span = rawArclength[wHi] - rawArclength[lo];
+        if (span <= 0.0) {
+            geo.worldSamples[i] = fiber.linePoints[lo];
+        } else {
+            const double t = (s - rawArclength[lo]) / span;
+            const cv::Vec3d& a = fiber.linePoints[lo];
+            const cv::Vec3d& b = fiber.linePoints[wHi];
+            geo.worldSamples[i] = cv::Vec3d(
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]));
+        }
     }
     return geo;
 }
@@ -931,10 +1126,19 @@ std::vector<cv::Vec3d> displayRunWorldPoints(const PlacedFiber& fiber, std::size
 
 std::vector<const winding::PairDetections*> GlobalLayoutCache::cachedDetections() const
 {
-    std::vector<const winding::PairDetections*> shards;
-    shards.reserve(_pairs.size());
+    std::vector<const std::pair<const PairCacheKey, PairSlot>*> entries;
+    entries.reserve(_pairs.size());
     for (const auto& entry : _pairs) {
-        shards.push_back(&entry.second.detection);
+        entries.push_back(&entry);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto* a, const auto* b) {
+        return std::tie(a->first.h, a->first.v, a->first.chirality) <
+               std::tie(b->first.h, b->first.v, b->first.chirality);
+    });
+    std::vector<const winding::PairDetections*> shards;
+    shards.reserve(entries.size());
+    for (const auto* entry : entries) {
+        shards.push_back(&entry->second.detection);
     }
     return shards;
 }
@@ -1204,6 +1408,13 @@ Result buildLayout(const std::vector<InputFiber>& fibers,
     return result;
 }
 
+GlobalResult buildGlobalLayoutImpl(const std::vector<InputFiber>& fibers,
+                                   const std::vector<cv::Vec3f>& umbilicusCenters,
+                                   const GlobalLayoutParams& params,
+                                   GlobalLayoutCache* cache,
+                                   bool solveOnlyForChirality,
+                                   bool skipSweep);
+
 GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
                                const std::vector<cv::Vec3f>& umbilicusCenters,
                                const GlobalLayoutParams& params,
@@ -1215,25 +1426,23 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         // crossing contradictions (chiralityComparisonDecisive says why the
         // links stay out and what the margin is), the data's vote deciding
         // otherwise; the map is then built in the chosen sense with the
-        // links. Every run is a complete build of its own: the pair shards
-        // are keyed by sense and never read the links, so the deciding runs
-        // leave both senses' shards in the cache and the final run finds its
-        // sense's all there. The products are combined only in the
-        // bookkeeping - the timings sum to the work done, the cache stats
-        // follow the rule on GlobalLayoutCache::Stats.
+        // links. The two deciding runs skip geometry/crossing-projection/sweep
+        // because only their contradiction counts and vote are consulted.
         std::vector<InputFiber> unlinked = fibers;
         for (InputFiber& fiber : unlinked) {
             fiber.links.clear();
         }
         GlobalLayoutParams stated = params;
         stated.solver.chiralityOverride = 1;
-        const GlobalResult forward =
-            buildGlobalLayout(unlinked, umbilicusCenters, stated, cache);
+        const GlobalResult forward = buildGlobalLayoutImpl(
+            unlinked, umbilicusCenters, stated, cache, /*solveOnlyForChirality=*/true,
+            /*skipSweep=*/true);
         const GlobalLayoutCache::Stats forwardStats =
             cache != nullptr ? cache->_stats : GlobalLayoutCache::Stats{};
         stated.solver.chiralityOverride = -1;
-        const GlobalResult backward =
-            buildGlobalLayout(unlinked, umbilicusCenters, stated, cache);
+        const GlobalResult backward = buildGlobalLayoutImpl(
+            unlinked, umbilicusCenters, stated, cache, /*solveOnlyForChirality=*/true,
+            /*skipSweep=*/true);
         const GlobalLayoutCache::Stats backwardStats =
             cache != nullptr ? cache->_stats : GlobalLayoutCache::Stats{};
         // Independent contradictions, not rings: a group conflict rings at
@@ -1248,7 +1457,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         const bool keepForward = decisive ? forwardErrors < backwardErrors
                                           : forward.chiralityVote > 0;
         stated.solver.chiralityOverride = keepForward ? 1 : -1;
-        GlobalResult kept = buildGlobalLayout(fibers, umbilicusCenters, stated, cache);
+        GlobalResult kept = buildGlobalLayoutImpl(
+            fibers, umbilicusCenters, stated, cache, /*solveOnlyForChirality=*/false,
+            /*skipSweep=*/false);
         kept.chiralityBasis = decisive ? ChiralityBasis::Comparison : ChiralityBasis::Vote;
         kept.comparedChiralityErrors = keepForward ? forwardErrors : backwardErrors;
         kept.rejectedChiralityErrors = keepForward ? backwardErrors : forwardErrors;
@@ -1270,7 +1481,17 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         }
         return kept;
     }
+    return buildGlobalLayoutImpl(fibers, umbilicusCenters, params, cache,
+                                 /*solveOnlyForChirality=*/false, /*skipSweep=*/false);
+}
 
+GlobalResult buildGlobalLayoutImpl(const std::vector<InputFiber>& fibers,
+                                   const std::vector<cv::Vec3f>& umbilicusCenters,
+                                   const GlobalLayoutParams& params,
+                                   GlobalLayoutCache* cache,
+                                   bool solveOnlyForChirality,
+                                   bool skipSweep)
+{
     GlobalResult result;
     result.chirality = params.solver.chiralityOverride;
     result.chiralityBasis = ChiralityBasis::Override;
@@ -1279,11 +1500,12 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // build's counts), the duplicate check over the whole input (fileName is
     // the slot identity), and a scope guard that sweeps slots for fileNames
     // absent from the current snapshot on every return.
+    std::unordered_set<std::string_view> presentNames;
     if (cache != nullptr) {
         cache->_stats = GlobalLayoutCache::Stats{};
-        std::set<std::string> names;
+        presentNames.reserve(fibers.size());
         for (const InputFiber& fiber : fibers) {
-            if (!names.insert(fiber.fileName).second) {
+            if (!presentNames.insert(fiber.fileName).second) {
                 qWarning() << "fiber map: duplicate fiber fileName"
                            << QString::fromStdString(fiber.fileName)
                            << "- layout cache disabled for this build";
@@ -1294,28 +1516,24 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     }
     struct CacheSweepGuard {
         GlobalLayoutCache* cache;
-        const std::vector<InputFiber>& fibers;
+        const std::unordered_set<std::string_view>& names;
+        bool skip;
         ~CacheSweepGuard()
         {
-            if (cache == nullptr) {
+            if (cache == nullptr || skip) {
                 return;
-            }
-            std::set<std::string> names;
-            for (const InputFiber& fiber : fibers) {
-                names.insert(fiber.fileName);
             }
             for (auto it = cache->_prep.begin(); it != cache->_prep.end();) {
                 it = names.count(it->first) != 0 ? std::next(it)
                                                  : cache->_prep.erase(it);
             }
             for (auto it = cache->_pairs.begin(); it != cache->_pairs.end();) {
-                it = names.count(std::get<0>(it->first)) != 0 &&
-                             names.count(std::get<1>(it->first)) != 0
+                it = names.count(it->first.h) != 0 && names.count(it->first.v) != 0
                          ? std::next(it)
                          : cache->_pairs.erase(it);
             }
         }
-    } sweepGuard{cache, fibers};
+    } sweepGuard{cache, presentNames, skipSweep};
     if (cache != nullptr) {
         cache->_stats.used = true;
     }
@@ -1358,36 +1576,46 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         indexById.emplace(ordered[i]->id, i);
     }
 
-    const ContentDigest umbDigest = umbilicusDigest(umbilicus);
+    const ContentDigest umbDigest =
+        cache != nullptr ? umbilicusDigest(umbilicus) : ContentDigest{};
     std::vector<ContentDigest> prepKeys(fiberCount);
 
     const auto prepBegin = std::chrono::steady_clock::now();
-    std::vector<PreparedFiber> prepared;
-    prepared.reserve(fiberCount);
-    for (std::size_t i = 0; i < fiberCount; ++i) {
-        if (cache == nullptr) {
-            prepared.push_back(prepareFiber(*ordered[i], umbilicus));
-            continue;
+    std::vector<PreparedFiber> prepared(fiberCount);
+    if (cache == nullptr) {
+        parallelFor(fiberCount, 16, 4, [&](std::size_t i) {
+            prepared[i] = prepareFiber(*ordered[i], umbilicus);
+        });
+    } else {
+        parallelFor(fiberCount, 16, 8, [&](std::size_t i) {
+            prepKeys[i] = combineDigests(
+                0x50E5, {fiberContentDigest(*ordered[i]), umbDigest});
+        });
+        std::vector<std::size_t> missedPrep;
+        missedPrep.reserve(fiberCount);
+        for (std::size_t i = 0; i < fiberCount; ++i) {
+            const auto it = cache->_prep.find(ordered[i]->fileName);
+            if (it != cache->_prep.end() && it->second.key == prepKeys[i]) {
+                PreparedFiber& entry = prepared[i];
+                entry.input = ordered[i];
+                entry.thetaLine = it->second.thetaLine;
+                entry.radius = it->second.radius;
+                entry.controlLineIndex = it->second.controlLineIndex;
+                ++cache->_stats.fibersReused;
+            } else {
+                missedPrep.push_back(i);
+            }
         }
-        prepKeys[i] = combineDigests(
-            0x50E5, {fiberContentDigest(*ordered[i]), umbDigest});
-        GlobalLayoutCache::PrepSlot& slot = cache->_prep[ordered[i]->fileName];
-        if (slot.key == prepKeys[i]) {
-            PreparedFiber entry;
-            entry.input = ordered[i];
-            entry.thetaLine = slot.thetaLine;
-            entry.radius = slot.radius;
-            entry.controlLineIndex = slot.controlLineIndex;
-            prepared.push_back(std::move(entry));
-            ++cache->_stats.fibersReused;
-        } else {
-            prepared.push_back(prepareFiber(*ordered[i], umbilicus));
-            // Value complete before the key is published: a throw during the
-            // copies must never leave a matching key over stale data.
+        parallelFor(missedPrep.size(), 8, 4, [&](std::size_t m) {
+            const std::size_t i = missedPrep[m];
+            prepared[i] = prepareFiber(*ordered[i], umbilicus);
+        });
+        for (const std::size_t i : missedPrep) {
+            GlobalLayoutCache::PrepSlot& slot = cache->_prep[ordered[i]->fileName];
             GlobalLayoutCache::PrepSlot fresh;
-            fresh.thetaLine = prepared.back().thetaLine;
-            fresh.radius = prepared.back().radius;
-            fresh.controlLineIndex = prepared.back().controlLineIndex;
+            fresh.thetaLine = prepared[i].thetaLine;
+            fresh.radius = prepared[i].radius;
+            fresh.controlLineIndex = prepared[i].controlLineIndex;
             fresh.key = prepKeys[i];
             slot = std::move(fresh);
             ++cache->_stats.fibersRecomputed;
@@ -1403,6 +1631,13 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     std::vector<std::size_t> domainBegin(fiberCount, 0);
     std::vector<winding::FiberTrace> traces(fiberCount);
     std::vector<double> allRadii;
+    if (!solveOnlyForChirality) {
+        std::size_t totalPoints = 0;
+        for (std::size_t i = 0; i < fiberCount; ++i) {
+            totalPoints += prepared[i].radius.size();
+        }
+        allRadii.reserve(totalPoints);
+    }
     for (std::size_t i = 0; i < fiberCount; ++i) {
         const PreparedFiber& entry = prepared[i];
         const auto [minIt, maxIt] = std::minmax_element(
@@ -1433,7 +1668,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         for (std::size_t j = begin; j <= end; ++j) {
             trace.z.push_back(ordered[i]->linePoints[j][2]);
         }
-        allRadii.insert(allRadii.end(), trace.radius.begin(), trace.radius.end());
+        if (!solveOnlyForChirality) {
+            allRadii.insert(allRadii.end(), trace.radius.begin(), trace.radius.end());
+        }
     }
 
     const std::vector<LinkRecord> allLinks = collectValidLinks(ordered, indexById);
@@ -1640,10 +1877,11 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     }
 
     std::vector<winding::CanonicalTrace> canonical(fiberCount);
-    for (std::size_t i = 0; i < fiberCount; ++i) {
+    parallelFor(fiberCount, 16, 4, [&](std::size_t i) {
         canonical[i] = winding::canonicalizeTrace(traces[i], chirality);
-    }
-    const ContentDigest detectParams = detectionParamsDigest(solverParams);
+    });
+    const ContentDigest detectParams =
+        cache != nullptr ? detectionParamsDigest(solverParams) : ContentDigest{};
     const ContentDigest chiralityDigest = [&]() {
         ContentDigest digest = seededDigest(0xC819);
         hashU64(digest, static_cast<uint64_t>(static_cast<int64_t>(chirality)));
@@ -1653,48 +1891,159 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // merge, the events, the groups and every reading that depends on
     // annotation, computed for every build from the canonical traces' flags,
     // so a link or tag edit never invalidates a shard.
-    std::deque<winding::PairDetections> freshShards;
-    std::deque<winding::PairCrossings> classified;
-    std::vector<winding::PairDetection> detections;
-    // Per classified pair: its geometry and fibers, for the second pass.
-    std::vector<const winding::PairDetections*> geometryOf;
-    std::map<std::pair<std::size_t, std::size_t>, std::size_t> pairIndexOf;
-    for (std::size_t h = 0; h < fiberCount; ++h) {
-        if (canonical[h].hvTag != 'H' || canonical[h].psi.empty()) {
+    std::vector<std::size_t> hFibers;
+    std::vector<std::size_t> vFibers;
+    std::vector<std::size_t> hSlotOf(fiberCount, fiberCount);
+    std::vector<std::size_t> vSlotOf(fiberCount, fiberCount);
+    hFibers.reserve(fiberCount);
+    vFibers.reserve(fiberCount);
+    bool anyKollesisV = false;
+    for (std::size_t i = 0; i < fiberCount; ++i) {
+        if (canonical[i].psi.empty()) {
             continue;
         }
-        for (std::size_t v = 0; v < fiberCount; ++v) {
-            if (canonical[v].hvTag != 'V' || canonical[v].psi.empty()) {
+        if (canonical[i].hvTag == 'H') {
+            hSlotOf[i] = hFibers.size();
+            hFibers.push_back(i);
+        } else if (canonical[i].hvTag == 'V') {
+            vSlotOf[i] = vFibers.size();
+            vFibers.push_back(i);
+            anyKollesisV = anyKollesisV || canonical[i].onKollesis;
+        }
+    }
+    const std::size_t hCount = hFibers.size();
+    const std::size_t vCount = vFibers.size();
+    const std::size_t pairCount = hCount * vCount;
+
+    std::vector<winding::PairDetections> freshShards;
+    std::vector<const winding::PairDetections*> geometryOf(pairCount, nullptr);
+    if (cache == nullptr) {
+        freshShards.resize(pairCount);
+        parallelFor(pairCount, 64, 32, [&](std::size_t idx) {
+            const std::size_t h = hFibers[idx / vCount];
+            const std::size_t v = vFibers[idx % vCount];
+            freshShards[idx] = winding::detectPairCrossings(
+                canonical[h], canonical[v], solverParams);
+            geometryOf[idx] = &freshShards[idx];
+        });
+    } else {
+        struct MissedPair {
+            std::size_t pairIdx = 0;
+            ContentDigest key;
+        };
+        std::vector<MissedPair> missed;
+        missed.reserve(pairCount);
+        for (std::size_t hi = 0; hi < hCount; ++hi) {
+            const std::size_t h = hFibers[hi];
+            const std::string_view hName = ordered[h]->fileName;
+            const ContentDigest& hPrep = prepKeys[h];
+            for (std::size_t vi = 0; vi < vCount; ++vi) {
+                const std::size_t v = vFibers[vi];
+                const std::size_t idx = hi * vCount + vi;
+                const ContentDigest pairKey = combineDigests(
+                    0x9A18, {hPrep, prepKeys[v], chiralityDigest, detectParams});
+                const GlobalLayoutCache::PairCacheKeyView view{
+                    hName, ordered[v]->fileName, chirality};
+                const auto it = cache->_pairs.find(view);
+                if (it != cache->_pairs.end() && it->second.key == pairKey) {
+                    ++cache->_stats.pairsReused;
+                    geometryOf[idx] = &it->second.detection;
+                } else {
+                    missed.push_back(MissedPair{idx, pairKey});
+                }
+            }
+        }
+        std::vector<winding::PairDetections> computed(missed.size());
+        parallelFor(missed.size(), 64, 16, [&](std::size_t m) {
+            const std::size_t idx = missed[m].pairIdx;
+            const std::size_t h = hFibers[idx / vCount];
+            const std::size_t v = vFibers[idx % vCount];
+            computed[m] = winding::detectPairCrossings(
+                canonical[h], canonical[v], solverParams);
+        });
+        if (!missed.empty()) {
+            cache->_pairs.reserve(cache->_pairs.size() + missed.size());
+        }
+        for (std::size_t m = 0; m < missed.size(); ++m) {
+            const std::size_t idx = missed[m].pairIdx;
+            const std::size_t h = hFibers[idx / vCount];
+            const std::size_t v = vFibers[idx % vCount];
+            GlobalLayoutCache::PairCacheKey key{
+                ordered[h]->fileName, ordered[v]->fileName, chirality};
+            auto& slot = cache->_pairs[std::move(key)];
+            slot.detection = std::move(computed[m]);
+            slot.key = missed[m].key;
+            ++cache->_stats.pairsRecomputed;
+        }
+        // Re-resolve pointers after any rehash of cache->_pairs.
+        if (!missed.empty()) {
+            for (std::size_t hi = 0; hi < hCount; ++hi) {
+                const std::size_t h = hFibers[hi];
+                const std::string_view hName = ordered[h]->fileName;
+                for (std::size_t vi = 0; vi < vCount; ++vi) {
+                    const std::size_t v = vFibers[vi];
+                    const GlobalLayoutCache::PairCacheKeyView view{
+                        hName, ordered[v]->fileName, chirality};
+                    geometryOf[hi * vCount + vi] = &cache->_pairs.find(view)->second.detection;
+                }
+            }
+        }
+    }
+
+    // Pre-index links incident to kollesis V fibers so seamAnchors does not
+    // scan all links for every (H, V) pair.
+    std::unordered_map<std::size_t, std::vector<winding::LinkInput>> kollesisLinksByPair;
+    if (anyKollesisV) {
+        for (const winding::LinkInput& link : linkInputs) {
+            if (link.skip || link.windingOffset != 0) {
                 continue;
             }
-            const winding::PairDetections* geometry = nullptr;
-            if (cache == nullptr) {
-                freshShards.push_back(winding::detectPairCrossings(
-                    canonical[h], canonical[v], solverParams));
-                geometry = &freshShards.back();
+            std::size_t h = fiberCount;
+            std::size_t v = fiberCount;
+            if (hSlotOf[link.fiberA] < hCount && vSlotOf[link.fiberB] < vCount) {
+                h = link.fiberA;
+                v = link.fiberB;
+            } else if (hSlotOf[link.fiberB] < hCount && vSlotOf[link.fiberA] < vCount) {
+                h = link.fiberB;
+                v = link.fiberA;
             } else {
-                const ContentDigest pairKey = combineDigests(
-                    0x9A18, {prepKeys[h], prepKeys[v], chiralityDigest, detectParams});
-                GlobalLayoutCache::PairSlot& slot = cache->_pairs[std::make_tuple(
-                    ordered[h]->fileName, ordered[v]->fileName, chirality)];
-                if (slot.key == pairKey) {
-                    ++cache->_stats.pairsReused;
-                } else {
-                    slot.detection = winding::detectPairCrossings(
-                        canonical[h], canonical[v], solverParams);
-                    slot.key = pairKey;
-                    ++cache->_stats.pairsRecomputed;
-                }
-                geometry = &slot.detection;
+                continue;
             }
-            classified.push_back(winding::classifyPairCrossings(
-                *geometry, canonical[h], canonical[v],
-                winding::seamAnchors(canonical, h, v, linkInputs), {},
-                solverParams));
-            detections.push_back(winding::PairDetection{h, v, &classified.back()});
-            geometryOf.push_back(geometry);
-            pairIndexOf[{h, v}] = classified.size() - 1;
+            if (canonical[v].onKollesis) {
+                kollesisLinksByPair[hSlotOf[h] * vCount + vSlotOf[v]].push_back(link);
+            }
         }
+    }
+    const auto seamAnchorsForPair = [&](std::size_t idx, std::size_t h, std::size_t v) {
+        if (!canonical[v].onKollesis) {
+            return std::vector<winding::SeamAnchor>{};
+        }
+        const auto it = kollesisLinksByPair.find(idx);
+        if (it == kollesisLinksByPair.end()) {
+            return std::vector<winding::SeamAnchor>{};
+        }
+        return winding::seamAnchors(canonical, h, v, it->second);
+    };
+
+    std::vector<winding::PairCrossings> classified(pairCount);
+    parallelFor(pairCount, 128, 64, [&](std::size_t idx) {
+        const winding::PairDetections& geom = *geometryOf[idx];
+        if (geom.raw.empty() && geom.shallow.empty()) {
+            classified[idx].gatedSegmentCount = geom.gatedSegmentCount;
+            classified[idx].tangentialCount = geom.tangentialCount;
+            classified[idx].unresolvedCount = geom.unresolvedCount;
+            return;
+        }
+        const std::size_t h = hFibers[idx / vCount];
+        const std::size_t v = vFibers[idx % vCount];
+        classified[idx] = winding::classifyPairCrossings(
+            geom, canonical[h], canonical[v], seamAnchorsForPair(idx, h, v), {}, solverParams);
+    });
+    std::vector<winding::PairDetection> detections;
+    detections.reserve(pairCount);
+    for (std::size_t idx = 0; idx < pairCount; ++idx) {
+        detections.push_back(
+            winding::PairDetection{hFibers[idx / vCount], vFibers[idx % vCount], &classified[idx]});
     }
     const double detectLoopMs = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - detectBegin)
@@ -1703,22 +2052,10 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         winding::solveWindings(traces, linkInputs, solverParams, chirality,
                                detections);
     // Seam encounters the solve finds (see winding::Crossing::kollesisInferred):
-    // on a V the annotator certified as on a kollesis, an Outside crossing
-    // that lost to the rest of its H fiber's evidence by exactly one turn,
-    // where that H fiber ends within a turn past the V. The glued inner sheet
-    // sits one thickness behind the outer sheet's V and reads exactly so.
-    // The H fiber must end on the side of the V where the inner sheet's
-    // tagged ends lie - the side of the tagged encounters that read Outside
-    // (behind the V), known from the identification itself; a V whose tagged
-    // encounters do not settle that side gets no inferred readings. Those
-    // pairs are classified again with the encounter read Inside, and the
-    // solve repeated, until a pass finds nothing new (each pass adds at
-    // least one of finitely many events, so it ends). Detection shards are
-    // untouched: this is classification.
     double reclassifyMs = 0.0;
     double assemblyMs = solve.detectMs;
     double solveMs = solve.solveMs;
-    {
+    if (anyKollesisV) {
         // Per kollesis V: the side (+1 / -1 in canonical angle) its inner
         // sheet's ends lie on, or 0 when unsettled.
         std::map<std::size_t, int> innerEndSide;
@@ -1765,11 +2102,13 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
                     (event.terminalSides & (side->second > 0 ? 1 : 2)) == 0) {
                     continue;
                 }
-                const auto pair = pairIndexOf.find({event.hFiber, event.vFiber});
-                if (pair == pairIndexOf.end()) {
+                const std::size_t hs = hSlotOf[event.hFiber];
+                const std::size_t vs = vSlotOf[event.vFiber];
+                if (hs >= hCount || vs >= vCount) {
                     continue;
                 }
-                added = inferred[pair->second].insert(event.detection).second || added;
+                const std::size_t pairIdx = hs * vCount + vs;
+                added = inferred[pairIdx].insert(event.detection).second || added;
             }
             if (!added) {
                 break;
@@ -1780,7 +2119,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
                 const std::size_t v = detections[index].vFiber;
                 classified[index] = winding::classifyPairCrossings(
                     *geometryOf[index], canonical[h], canonical[v],
-                    winding::seamAnchors(canonical, h, v, linkInputs),
+                    seamAnchorsForPair(index, h, v),
                     std::vector<std::size_t>(ids.begin(), ids.end()), solverParams);
             }
             reclassifyMs += std::chrono::duration<double, std::milli>(
@@ -1809,6 +2148,22 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     result.detectMs = solve.detectMs;
     result.solveMs = solve.solveMs;
 
+    if (solveOnlyForChirality) {
+        for (const winding::Crossing& crossing : solve.crossings) {
+            if (crossing.status == winding::CrossingStatus::Dropped &&
+                crossing.violationTurns >= solverParams.declarationViolationTurns) {
+                ++result.droppedCrossingCount;
+            }
+        }
+        for (const winding::CrossingGroup& group : solve.groups) {
+            if (group.hasVerdict && group.status == winding::CrossingStatus::Dropped &&
+                group.violationTurns >= solverParams.declarationViolationTurns) {
+                ++result.declaredGroupCount;
+            }
+        }
+        return result;
+    }
+
     // One reference radius for the whole map. It is a display scale, never
     // evidence, so the median over everything is enough.
     double rRefVx = median(std::move(allRadii));
@@ -1824,27 +2179,20 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     const double thetaScale = static_cast<double>(solve.chirality);
 
     const auto geometryBegin = std::chrono::steady_clock::now();
-    double loX = std::numeric_limits<double>::infinity();
-    double hiX = -std::numeric_limits<double>::infinity();
-    double loY = std::numeric_limits<double>::infinity();
-    double hiY = -std::numeric_limits<double>::infinity();
-    std::vector<FiberGeometry> geometry;
+    std::vector<FiberGeometry> geometry(fiberCount);
+    std::vector<GlobalPlacedFiber> builtFibers(fiberCount);
     std::vector<char> drawable(fiberCount, 0);
-    geometry.reserve(fiberCount);
-    result.fibers.reserve(fiberCount);
-    for (std::size_t i = 0; i < fiberCount; ++i) {
+    std::vector<double> fiberLoXs(fiberCount, std::numeric_limits<double>::infinity());
+    std::vector<double> fiberHiXs(fiberCount, -std::numeric_limits<double>::infinity());
+    std::vector<double> fiberLoYs(fiberCount, std::numeric_limits<double>::infinity());
+    std::vector<double> fiberHiYs(fiberCount, -std::numeric_limits<double>::infinity());
+    parallelFor(fiberCount, 16, 4, [&](std::size_t i) {
         const winding::Placement& placement = solve.placements[i];
         const double offsetRad = kTwoPi * placement.turns;
         FiberGeometry geo = buildFiberGeometry(prepared[i], thetaScale, offsetRad,
                                                rRefVx, sigmaVx, resampleStepVx);
         GlobalPlacedFiber placed;
         placed.fiber = makePlacedFiber(*ordered[i], geo);
-        // Geometry too degenerate to draw a single run (a one-point trace,
-        // say) or containing non-finite coordinates is unplaceable, honestly,
-        // rather than a placed fiber the map never shows. Note the fiber's
-        // trace has already informed the winding solve by this point; that is
-        // deliberate - the annotation geometry is real even when it cannot be
-        // drawn.
         double fiberLoX = std::numeric_limits<double>::infinity();
         double fiberHiX = -std::numeric_limits<double>::infinity();
         double fiberLoY = std::numeric_limits<double>::infinity();
@@ -1855,44 +2203,57 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
             fiberLoY = std::min(fiberLoY, point.y());
             fiberHiY = std::max(fiberHiY, point.y());
         }
-        if (placed.fiber.runs.empty() || !std::isfinite(fiberLoX) ||
-            !std::isfinite(fiberHiX) || !std::isfinite(fiberLoY) ||
-            !std::isfinite(fiberHiY)) {
+        if (!placed.fiber.runs.empty() && std::isfinite(fiberLoX) &&
+            std::isfinite(fiberHiX) && std::isfinite(fiberLoY) &&
+            std::isfinite(fiberHiY)) {
+            drawable[i] = 1;
+            fiberLoXs[i] = fiberLoX;
+            fiberHiXs[i] = fiberHiX;
+            fiberLoYs[i] = fiberLoY;
+            fiberHiYs[i] = fiberHiY;
+            placed.meta.linked = placement.linked;
+            placed.meta.networkId = networkIdOf[i];
+            placed.meta.networkSize = networkSizeOf[i];
+            placed.meta.sheetDriftSuspect = placement.sheetDriftSuspect;
+            placed.meta.onKollesis = traces[i].onKollesis;
+            placed.meta.windingLo = placement.windingLo;
+            placed.meta.windingHi = placement.windingHi;
+            switch (placement.anchor) {
+            case winding::ComponentAnchor::Primary:
+                placed.meta.anchor = GlobalAnchor::Primary;
+                break;
+            case winding::ComponentAnchor::Radius:
+                placed.meta.anchor = GlobalAnchor::Radius;
+                break;
+            case winding::ComponentAnchor::AmbiguousRadius:
+                placed.meta.anchor = GlobalAnchor::AmbiguousRadius;
+                break;
+            case winding::ComponentAnchor::Unresolved:
+                placed.meta.anchor = GlobalAnchor::Unresolved;
+                break;
+            }
+            builtFibers[i] = std::move(placed);
+        }
+        geometry[i] = std::move(geo);
+    });
+    double loX = std::numeric_limits<double>::infinity();
+    double hiX = -std::numeric_limits<double>::infinity();
+    double loY = std::numeric_limits<double>::infinity();
+    double hiY = -std::numeric_limits<double>::infinity();
+    result.fibers.reserve(fiberCount);
+    for (std::size_t i = 0; i < fiberCount; ++i) {
+        if (!drawable[i]) {
             result.unplaced.push_back(UnplacedFiber{ordered[i]->id,
                                                     ordered[i]->fileName,
                                                     ordered[i]->label,
                                                     ordered[i]->hvTag});
-            geometry.push_back(std::move(geo));
             continue;
         }
-        drawable[i] = 1;
-        loX = std::min(loX, fiberLoX);
-        hiX = std::max(hiX, fiberHiX);
-        loY = std::min(loY, fiberLoY);
-        hiY = std::max(hiY, fiberHiY);
-        placed.meta.linked = placement.linked;
-        placed.meta.networkId = networkIdOf[i];
-        placed.meta.networkSize = networkSizeOf[i];
-        placed.meta.sheetDriftSuspect = placement.sheetDriftSuspect;
-        placed.meta.onKollesis = traces[i].onKollesis;
-        placed.meta.windingLo = placement.windingLo;
-        placed.meta.windingHi = placement.windingHi;
-        switch (placement.anchor) {
-        case winding::ComponentAnchor::Primary:
-            placed.meta.anchor = GlobalAnchor::Primary;
-            break;
-        case winding::ComponentAnchor::Radius:
-            placed.meta.anchor = GlobalAnchor::Radius;
-            break;
-        case winding::ComponentAnchor::AmbiguousRadius:
-            placed.meta.anchor = GlobalAnchor::AmbiguousRadius;
-            break;
-        case winding::ComponentAnchor::Unresolved:
-            placed.meta.anchor = GlobalAnchor::Unresolved;
-            break;
-        }
-        result.fibers.push_back(std::move(placed));
-        geometry.push_back(std::move(geo));
+        loX = std::min(loX, fiberLoXs[i]);
+        hiX = std::max(hiX, fiberHiXs[i]);
+        loY = std::min(loY, fiberLoYs[i]);
+        hiY = std::max(hiY, fiberHiYs[i]);
+        result.fibers.push_back(std::move(builtFibers[i]));
     }
     if (!(loX <= hiX) || !(loY <= hiY)) {
         // Nothing drew at all; the accounting still owes the caller every
@@ -1953,15 +2314,29 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // the user will look for it: the solver's position is on the raw unrolled
     // trace; the map draws a resampled (and possibly smoothed) curve, so the
     // point is projected onto the drawn polyline of the H fiber it belongs to.
-    result.crossingEvents.reserve(solve.events.size());
-    for (const winding::Crossing& crossing : solve.events) {
-        CrossingEvent event;
+    std::vector<PolylineIndex> polylineIndices(fiberCount);
+    if (!solve.events.empty()) {
+        std::vector<char> needIndex(fiberCount, 0);
+        for (const winding::Crossing& crossing : solve.events) {
+            if (drawable[crossing.hFiber]) {
+                needIndex[crossing.hFiber] = 1;
+            }
+        }
+        parallelFor(fiberCount, 16, 4, [&](std::size_t i) {
+            if (needIndex[i]) {
+                polylineIndices[i].build(geometry[i].samples);
+            }
+        });
+    }
+    result.crossingEvents.resize(solve.events.size());
+    parallelFor(solve.events.size(), 256, 64, [&](std::size_t e) {
+        const winding::Crossing& crossing = solve.events[e];
+        CrossingEvent& event = result.crossingEvents[e];
         const double x =
             (crossing.psiH + kTwoPi * solve.placements[crossing.hFiber].turns) *
             rRefVx;
         event.posVx = drawable[crossing.hFiber]
-            ? nearestPointOnPolyline(geometry[crossing.hFiber].samples,
-                                     QPointF(x, crossing.zVx))
+            ? polylineIndices[crossing.hFiber].nearest(QPointF(x, crossing.zVx))
             : QPointF(x, crossing.zVx);
         event.hFiberId = ordered[crossing.hFiber]->id;
         event.vFiberId = ordered[crossing.vFiber]->id;
@@ -1979,8 +2354,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         event.confidence = crossing.confidence;
         event.violationTurns = crossing.violationTurns;
         event.groupId = crossing.groupIndex;
-        result.crossingEvents.push_back(std::move(event));
-    }
+    });
     result.crossingGroups.reserve(solve.groups.size());
     for (const winding::CrossingGroup& group : solve.groups) {
         CrossingGroupRecord record;

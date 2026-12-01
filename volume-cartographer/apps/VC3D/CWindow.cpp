@@ -918,6 +918,9 @@ CWindow::CWindow(size_t cacheSizeGB) :
                                                                       controlPointIndex);
                 }
             });
+    _fiberMapWorkspace->setExternalSelectionProvider([this]() {
+        return _fiberWidget ? _fiberWidget->selectedFiberIds() : std::vector<uint64_t>{};
+    });
 
     connect(_viewerManager.get(), &ViewerManager::baseViewerCreated, this, [this](VolumeViewerBase* viewer) {
         if (!viewer) {
@@ -3482,6 +3485,18 @@ void CWindow::CreateWidgets(void)
                             return;
                         }
                         _spiralWorkspace->addFibersToCurrentFit(fiberIds);
+                    });
+            connect(widget,
+                    &CFiberWidget::openFibersInFiberMapRequested,
+                    this,
+                    [this](std::vector<uint64_t> fiberIds) {
+                        if (!_fiberMapWorkspace || fiberIds.empty()) {
+                            return;
+                        }
+                        if (_workspaceTabs) {
+                            _workspaceTabs->setCurrentWidget(_fiberMapWorkspace);
+                        }
+                        _fiberMapWorkspace->buildFromSelectedFibers(fiberIds);
                     });
         };
         connect(_lineAnnotationController.get(),

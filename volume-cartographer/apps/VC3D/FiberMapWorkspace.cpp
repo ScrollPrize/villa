@@ -17,6 +17,8 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QColor>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QElapsedTimer>
@@ -34,6 +36,7 @@
 #include <QGraphicsScene>
 #include <QGraphicsSimpleTextItem>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -50,6 +53,7 @@
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QtConcurrent/QtConcurrent>
 
@@ -76,6 +80,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace
@@ -532,8 +537,27 @@ RunKind runKind(const vc3d::fiber_map::Run& run)
 QPainterPath pathForRuns(const vc3d::fiber_map::PlacedFiber& fiber, RunKind kind)
 {
     QPainterPath path;
+    const auto isStyled = [](const vc3d::fiber_map::Run& run) {
+        return run.gap || run.damaged;
+    };
     for (std::size_t runIndex = 0; runIndex < fiber.runs.size(); ++runIndex) {
-        if (runKind(fiber.runs[runIndex]) != kind) {
+        const vc3d::fiber_map::Run& run = fiber.runs[runIndex];
+        if (runKind(run) != kind) {
+            continue;
+        }
+        const bool needsTrim =
+            isStyled(run) ||
+            (runIndex > 0 && isStyled(fiber.runs[runIndex - 1])) ||
+            (runIndex + 1 < fiber.runs.size() && isStyled(fiber.runs[runIndex + 1]));
+        if (!needsTrim) {
+            const std::vector<QPointF>& points = run.points;
+            if (points.size() < 2) {
+                continue;
+            }
+            path.moveTo(points.front());
+            for (std::size_t i = 1; i < points.size(); ++i) {
+                path.lineTo(points[i]);
+            }
             continue;
         }
         const std::vector<QPointF> points = vc3d::fiber_map::displayRunPoints(fiber, runIndex);
@@ -974,6 +998,19 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
            "changed since the last Update, verify the cached result against it.\n"
            "Use that if the map ever looks wrong."));
     toolBar->addWidget(_updateButton);
+    _selectedOnlyCheck = new QCheckBox(tr("Selected only"), toolBar);
+    _selectedOnlyCheck->setObjectName(QStringLiteral("fiberMapSelectedOnlyCheck"));
+    _selectedOnlyCheck->setChecked(false);
+    _selectedOnlyCheck->setToolTip(
+        tr("Build the map only from the selected seed fibers plus their linked networks.\n"
+           "Uncheck to build from all fibers in the volume."));
+    toolBar->addWidget(_selectedOnlyCheck);
+    _selectFibersButton = new QPushButton(tr("Select fibers…"), toolBar);
+    _selectFibersButton->setObjectName(QStringLiteral("fiberMapSelectFibersButton"));
+    _selectFibersButton->setToolTip(
+        tr("Choose which seed fibers to build the Fiber Map from.\n"
+           "All fibers linked to any selected fiber are automatically included."));
+    toolBar->addWidget(_selectFibersButton);
     toolBar->addSeparator();
 
     // The gap heat map controls. The scale's top is entered in centimetres
@@ -1135,6 +1172,10 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     connect(_updateButton, &QPushButton::clicked, this, [this]() {
         requestRebuild(QGuiApplication::keyboardModifiers().testFlag(Qt::ShiftModifier));
     });
+    connect(_selectedOnlyCheck, &QCheckBox::toggled, this,
+            &FiberMapWorkspace::handleSelectedOnlyToggled);
+    connect(_selectFibersButton, &QPushButton::clicked, this,
+            &FiberMapWorkspace::openFiberSelectionDialog);
     connect(_view, &FiberMapView::clicked, this, &FiberMapWorkspace::handleSceneClick);
     connect(_view, &FiberMapView::zoomed, this,
             &FiberMapWorkspace::updateLabelChipVisibility);
@@ -1657,6 +1698,15 @@ void FiberMapWorkspace::clearLayout(const QString& reason)
     _layoutUmbilicusDependency = {};
     _layoutPackageGeneration = 0;
     _layoutUmbilicusGeneration = 0;
+    _layoutSelectedOnly = false;
+    _layoutFilterSeedUuids.clear();
+    _selectedOnlyMode = false;
+    _filterSeedUuids.clear();
+    if (_selectedOnlyCheck) {
+        const QSignalBlocker blocker(_selectedOnlyCheck);
+        _selectedOnlyCheck->setChecked(false);
+    }
+    updateSelectFibersButton();
     _layoutBuilt = false;
     _layoutCache.clear();
     _haveLastDigests = false;
@@ -1710,6 +1760,10 @@ FiberMapWorkspace::currentDependencies() const
         deps.voxelSizeUm = annotation->voxelSizeUm;
     }
     deps.catalogOrientation = catalogOrientationKey(_controller->fiberMapCatalogVolume());
+    deps.selectedFibersOnly = _selectedOnlyMode;
+    if (_selectedOnlyMode) {
+        deps.selectedFiberUuids = _filterSeedUuids;
+    }
     return deps;
 }
 
@@ -1724,6 +1778,10 @@ FiberMapWorkspace::layoutDependencies() const
     deps.annotationVolume = _layoutAnnotationVolume;
     deps.voxelSizeUm = _voxelSizeUm;
     deps.catalogOrientation = _layoutCatalogOrientation;
+    deps.selectedFibersOnly = _layoutSelectedOnly;
+    if (_layoutSelectedOnly) {
+        deps.selectedFiberUuids = _layoutFilterSeedUuids;
+    }
     return deps;
 }
 
@@ -1754,7 +1812,8 @@ bool FiberMapWorkspace::applyStaleVerdict(const StaleVerdict& verdict)
         // unchanged higher-priority reason must still refresh what that suffix
         // names. showStale() is idempotent when nothing moved.
         if ((verdict.cause == StaleVerdict::Cause::Fibers ||
-             verdict.cause == StaleVerdict::Cause::Umbilicus) &&
+             verdict.cause == StaleVerdict::Cause::Umbilicus ||
+             verdict.cause == StaleVerdict::Cause::Filter) &&
             isVisible()) {
             scheduleAutoUpdate();
             // The banner reflects that no user action is needed: the update
@@ -1886,7 +1945,8 @@ void FiberMapWorkspace::scheduleAutoUpdate()
         const StaleVerdict verdict = evaluateDependencies();
         if (verdict.action == StaleVerdict::Action::MarkStale &&
             (verdict.cause == StaleVerdict::Cause::Fibers ||
-             verdict.cause == StaleVerdict::Cause::Umbilicus)) {
+             verdict.cause == StaleVerdict::Cause::Umbilicus ||
+             verdict.cause == StaleVerdict::Cause::Filter)) {
             // requestRebuild coalesces if a build started in the meantime.
             requestRebuild(false, /*automatic=*/true);
         }
@@ -1908,6 +1968,8 @@ struct FiberMapWorkspace::RebuildJobResult {
     vc3d::fiber_map::UmbilicusDependency preReadUmbilicusDependency;
     uint64_t builtPackageGeneration = 0;
     uint64_t builtUmbilicusGeneration = 0;
+    bool selectedOnly = false;
+    std::vector<std::string> filterSeedUuids;
     // Inputs (snapshot fibers are consumed by the worker's conversion).
     LineAnnotationController::FiberMapSnapshot snapshot;
     // Every endpoint's review state, from every link of the inputs
@@ -2167,9 +2229,15 @@ void FiberMapWorkspace::startRebuild(bool fullRebuild, bool automatic)
         // token's contract; a same-size rewrite inside one timestamp tick is
         // beyond it — leaves the recorded token disagreeing with the disk, and
         // the publish-time refresh raises the banner.
+        const bool selectedOnly = _selectedOnlyMode;
+        const std::vector<std::string> filterSeeds = selectedOnly ? _filterSeedUuids
+                                                                  : std::vector<std::string>{};
         _pendingRebuild = PendingRebuild{fullRebuild, automatic, _rebuildQueue.epoch(),
-                                         _controller->umbilicusDependency()};
-        auto decode = _controller->beginFiberMapSnapshot();
+                                         _controller->umbilicusDependency(),
+                                         selectedOnly, filterSeeds};
+        auto decode = _controller->beginFiberMapSnapshot(
+            selectedOnly ? std::optional<std::vector<std::string>>(filterSeeds) : std::nullopt,
+            /*expandLinkedNetworks=*/true);
         _updateButton->setEnabled(false);
         startRebuildProgress(_updateButton);
         _snapshotDecode = decode;
@@ -2209,6 +2277,8 @@ void FiberMapWorkspace::continueRebuild()
         job->automatic = automatic;
         job->epoch = pending.epoch;
         job->preReadUmbilicusDependency = pending.umbilicusDependency;
+        job->selectedOnly = pending.selectedOnly;
+        job->filterSeedUuids = pending.filterSeedUuids;
         QElapsedTimer snapshotTimer;
         snapshotTimer.start();
         // GUI part only: the store reads already ran on the worker.
@@ -2364,7 +2434,9 @@ void FiberMapWorkspace::applyRebuild(const std::shared_ptr<RebuildJobResult>& jo
     if (_controller->fiberDataGeneration() != job->snapshot.generation ||
         _controller->umbilicusGeneration() != job->builtUmbilicusGeneration ||
         _controller->umbilicusDependency() != job->preReadUmbilicusDependency ||
-        current.catalogOrientation != catalogOrientationKey(job->snapshot.catalogVolume)) {
+        current.catalogOrientation != catalogOrientationKey(job->snapshot.catalogVolume) ||
+        current.selectedFibersOnly != job->selectedOnly ||
+        (job->selectedOnly && current.selectedFiberUuids != job->filterSeedUuids)) {
         _layoutCache = std::move(job->cache);
         if (isVisible()) {
             (void)_rebuildQueue.request(job->fullRebuild, job->automatic);
@@ -2416,6 +2488,8 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
     _layoutAnnotationVolume = QString::fromStdString(job.snapshot.annotationVolume);
     _layoutPackageGeneration = job.builtPackageGeneration;
     _layoutUmbilicusGeneration = job.builtUmbilicusGeneration;
+    _layoutSelectedOnly = job.selectedOnly;
+    _layoutFilterSeedUuids = job.filterSeedUuids;
     _layoutBuilt = true;
     _staleReason.clear();
     _latchedReason.clear();
@@ -2468,7 +2542,13 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
 
     QString emptyMessage;
     if (!job.hadFibers) {
-        emptyMessage = tr("no fibers");
+        if (job.selectedOnly) {
+            emptyMessage = job.filterSeedUuids.empty()
+                ? tr("no fibers selected — click Select fibers… or uncheck Selected only")
+                : tr("none of the selected fibers are in this volume");
+        } else {
+            emptyMessage = tr("no fibers");
+        }
     } else if (!job.hadUmbilicus) {
         // The store's reason when it has one: none bound to this volume, or several.
         emptyMessage = job.snapshot.umbilicusMessage.isEmpty()
@@ -2525,6 +2605,9 @@ void FiberMapWorkspace::publishRebuild(RebuildJobResult& job)
     const int errorCount = static_cast<int>(_layout.suspectCrossings.size()) +
                            _layout.suspectLinkCount;
     QString status = errorCount > 0 ? tr("%1 errors").arg(errorCount) : tr("no errors");
+    if (job.selectedOnly) {
+        status += tr(" · selected (%1 seeds)").arg(job.filterSeedUuids.size());
+    }
     status += tr(" · %1 fibers · %2 windings · %3 islands · %4 suspect links")
                   .arg(_layout.fibers.size())
                   .arg(_layout.windings.size())
@@ -2692,8 +2775,431 @@ void FiberMapWorkspace::finishRebuild()
     requestRebuild(full, automatic);
 }
 
+void FiberMapWorkspace::setExternalSelectionProvider(
+    std::function<std::vector<uint64_t>()> provider)
+{
+    _externalSelectionProvider = std::move(provider);
+}
+
+std::vector<std::string> FiberMapWorkspace::uuidsFromFiberIds(
+    const std::vector<uint64_t>& fiberIds) const
+{
+    std::vector<std::string> uuids;
+    if (!_controller || fiberIds.empty()) {
+        return uuids;
+    }
+    uuids.reserve(fiberIds.size());
+    for (const uint64_t id : fiberIds) {
+        if (id == 0) {
+            continue;
+        }
+        std::string uuid = _controller->fiberUuidForId(id);
+        if (!uuid.empty()) {
+            uuids.push_back(std::move(uuid));
+        }
+    }
+    std::sort(uuids.begin(), uuids.end());
+    uuids.erase(std::unique(uuids.begin(), uuids.end()), uuids.end());
+    return uuids;
+}
+
+void FiberMapWorkspace::updateSelectFibersButton()
+{
+    if (!_selectFibersButton) {
+        return;
+    }
+    if (_filterSeedUuids.empty()) {
+        _selectFibersButton->setText(tr("Select fibers…"));
+    } else {
+        _selectFibersButton->setText(
+            tr("Select fibers (%1)…").arg(_filterSeedUuids.size()));
+    }
+}
+
+void FiberMapWorkspace::buildFromSelectedFibers(const std::vector<uint64_t>& fiberIds)
+{
+    if (!_controller) {
+        return;
+    }
+    if (_layoutBuilt && _controller->packageGeneration() != _layoutPackageGeneration) {
+        refreshStaleState();
+    }
+    std::vector<std::string> uuids = uuidsFromFiberIds(fiberIds);
+    if (uuids.empty()) {
+        setOperationStatus(tr("No stored fibers selected to map"));
+        return;
+    }
+    _filterSeedUuids = std::move(uuids);
+    _selectedOnlyMode = true;
+    if (_selectedOnlyCheck) {
+        const QSignalBlocker blocker(_selectedOnlyCheck);
+        _selectedOnlyCheck->setChecked(true);
+    }
+    updateSelectFibersButton();
+    _viewFitted = false;
+    requestRebuild(false);
+}
+
+void FiberMapWorkspace::handleSelectedOnlyToggled(bool checked)
+{
+    if (!_controller) {
+        return;
+    }
+    if (!checked) {
+        _selectedOnlyMode = false;
+        updateSelectFibersButton();
+        _viewFitted = false;
+        if (_layoutBuilt || rebuildInFlight()) {
+            requestRebuild(false);
+        }
+        return;
+    }
+    if (_layoutBuilt && _controller->packageGeneration() != _layoutPackageGeneration) {
+        refreshStaleState();
+    }
+    if (_filterSeedUuids.empty() && _externalSelectionProvider) {
+        _filterSeedUuids = uuidsFromFiberIds(_externalSelectionProvider());
+    }
+    if (_filterSeedUuids.empty()) {
+        openFiberSelectionDialog();
+        if (!_selectedOnlyMode || _filterSeedUuids.empty()) {
+            _selectedOnlyMode = false;
+            if (_selectedOnlyCheck) {
+                const QSignalBlocker blocker(_selectedOnlyCheck);
+                _selectedOnlyCheck->setChecked(false);
+            }
+            updateSelectFibersButton();
+        }
+        return;
+    }
+    _selectedOnlyMode = true;
+    updateSelectFibersButton();
+    _viewFitted = false;
+    requestRebuild(false);
+}
+
+void FiberMapWorkspace::openFiberSelectionDialog()
+{
+    if (!_controller) {
+        return;
+    }
+    if (_layoutBuilt && _controller->packageGeneration() != _layoutPackageGeneration) {
+        refreshStaleState();
+    }
+
+    enum PickerColumn {
+        kPickFiber = 0,
+        kPickHv,
+        kPickLinks,
+        kPickNetwork,
+        kPickLen,
+        kPickAnnotation,
+        kPickColumnCount,
+    };
+    constexpr int kSortKeyRole = Qt::UserRole + 1;
+    class CatalogTreeItem : public QTreeWidgetItem {
+    public:
+        using QTreeWidgetItem::QTreeWidgetItem;
+        bool operator<(const QTreeWidgetItem& other) const override
+        {
+            const int col = treeWidget() ? treeWidget()->sortColumn() : 0;
+            if (col == kPickLinks || col == kPickNetwork || col == kPickLen) {
+                const double a = data(col, kSortKeyRole).toDouble();
+                const double b = other.data(col, kSortKeyRole).toDouble();
+                if (a != b) {
+                    return a < b;
+                }
+            }
+            return QString::compare(text(col), other.text(col), Qt::CaseInsensitive) < 0;
+        }
+    };
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Select Fibers for Fiber Map"));
+    dialog.resize(780, 520);
+
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hintLabel = new QLabel(
+        tr("Choose seed fibers to include in the Fiber Map. Any fibers linked to a "
+           "selected fiber are automatically included."),
+        &dialog);
+    hintLabel->setWordWrap(true);
+    layout->addWidget(hintLabel);
+
+    auto* searchEdit = new QLineEdit(&dialog);
+    searchEdit->setPlaceholderText(tr("Filter by fiber label, H/V, or annotation name"));
+    searchEdit->setClearButtonEnabled(true);
+    layout->addWidget(searchEdit);
+
+    auto* actionRow = new QHBoxLayout();
+    auto* usePanelButton = new QPushButton(tr("Use Fibers panel selection"), &dialog);
+    usePanelButton->setEnabled(false);
+    auto* checkVisibleButton = new QPushButton(tr("Check visible"), &dialog);
+    checkVisibleButton->setEnabled(false);
+    auto* uncheckVisibleButton = new QPushButton(tr("Uncheck visible"), &dialog);
+    uncheckVisibleButton->setEnabled(false);
+    auto* clearAllButton = new QPushButton(tr("Clear all"), &dialog);
+    clearAllButton->setEnabled(false);
+    auto* summaryLabel = new QLabel(tr("Loading fibers…"), &dialog);
+    actionRow->addWidget(usePanelButton);
+    actionRow->addWidget(checkVisibleButton);
+    actionRow->addWidget(uncheckVisibleButton);
+    actionRow->addWidget(clearAllButton);
+    actionRow->addStretch(1);
+    actionRow->addWidget(summaryLabel);
+    layout->addLayout(actionRow);
+
+    auto* pickerTree = new QTreeWidget(&dialog);
+    pickerTree->setColumnCount(kPickColumnCount);
+    pickerTree->setHeaderLabels({tr("Fiber"), tr("H/V"), tr("Links"), tr("Network"),
+                                 vc3d::fiber_length::columnHeader(tr("Len"), _voxelSizeUm),
+                                 tr("Annotation")});
+    pickerTree->setRootIsDecorated(false);
+    pickerTree->setUniformRowHeights(true);
+    pickerTree->setAlternatingRowColors(true);
+    pickerTree->setSortingEnabled(true);
+    pickerTree->header()->setStretchLastSection(true);
+    pickerTree->setEnabled(false);
+    layout->addWidget(pickerTree, 1);
+
+    auto* buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
+                                           &dialog);
+    QPushButton* okButton = buttonBox->button(QDialogButtonBox::Ok);
+    if (okButton) {
+        okButton->setText(tr("Build Map"));
+        okButton->setEnabled(false);
+    }
+    connect(buttonBox, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttonBox);
+
+    bool catalogLoaded = false;
+    bool bulkUpdating = false;
+
+    const auto updateSummary = [&]() {
+        if (!catalogLoaded) {
+            return;
+        }
+        int checkedCount = 0;
+        int visibleCount = 0;
+        const int totalCount = pickerTree->topLevelItemCount();
+        for (int i = 0; i < totalCount; ++i) {
+            QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+            if (item->checkState(kPickFiber) == Qt::Checked) {
+                ++checkedCount;
+            }
+            if (!item->isHidden()) {
+                ++visibleCount;
+            }
+        }
+        summaryLabel->setText(
+            tr("%1 selected · %2 shown / %3 total")
+                .arg(checkedCount)
+                .arg(visibleCount)
+                .arg(totalCount));
+        if (okButton) {
+            okButton->setEnabled(checkedCount > 0);
+        }
+    };
+
+    const auto applyFilter = [&]() {
+        const QString needle = searchEdit->text().trimmed();
+        const int totalCount = pickerTree->topLevelItemCount();
+        pickerTree->setUpdatesEnabled(false);
+        for (int i = 0; i < totalCount; ++i) {
+            QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+            const bool match = needle.isEmpty() ||
+                item->text(kPickFiber).contains(needle, Qt::CaseInsensitive) ||
+                item->text(kPickHv).contains(needle, Qt::CaseInsensitive) ||
+                item->text(kPickAnnotation).contains(needle, Qt::CaseInsensitive);
+            item->setHidden(!match);
+        }
+        pickerTree->setUpdatesEnabled(true);
+        updateSummary();
+    };
+
+    connect(searchEdit, &QLineEdit::textChanged, &dialog, [&](const QString&) {
+        applyFilter();
+    });
+    connect(pickerTree, &QTreeWidget::itemChanged, &dialog,
+            [&](QTreeWidgetItem*, int column) {
+                if (!bulkUpdating && column == kPickFiber) {
+                    updateSummary();
+                }
+            });
+    connect(checkVisibleButton, &QPushButton::clicked, &dialog, [&]() {
+        bulkUpdating = true;
+        pickerTree->setUpdatesEnabled(false);
+        const int totalCount = pickerTree->topLevelItemCount();
+        for (int i = 0; i < totalCount; ++i) {
+            QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+            if (!item->isHidden()) {
+                item->setCheckState(kPickFiber, Qt::Checked);
+            }
+        }
+        pickerTree->setUpdatesEnabled(true);
+        bulkUpdating = false;
+        updateSummary();
+    });
+    connect(uncheckVisibleButton, &QPushButton::clicked, &dialog, [&]() {
+        bulkUpdating = true;
+        pickerTree->setUpdatesEnabled(false);
+        const int totalCount = pickerTree->topLevelItemCount();
+        for (int i = 0; i < totalCount; ++i) {
+            QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+            if (!item->isHidden()) {
+                item->setCheckState(kPickFiber, Qt::Unchecked);
+            }
+        }
+        pickerTree->setUpdatesEnabled(true);
+        bulkUpdating = false;
+        updateSummary();
+    });
+    connect(clearAllButton, &QPushButton::clicked, &dialog, [&]() {
+        bulkUpdating = true;
+        pickerTree->setUpdatesEnabled(false);
+        const int totalCount = pickerTree->topLevelItemCount();
+        for (int i = 0; i < totalCount; ++i) {
+            pickerTree->topLevelItem(i)->setCheckState(kPickFiber, Qt::Unchecked);
+        }
+        pickerTree->setUpdatesEnabled(true);
+        bulkUpdating = false;
+        updateSummary();
+    });
+    connect(usePanelButton, &QPushButton::clicked, &dialog, [&]() {
+        if (!_externalSelectionProvider) {
+            return;
+        }
+        const std::vector<std::string> panelUuids =
+            uuidsFromFiberIds(_externalSelectionProvider());
+        const std::unordered_set<std::string> panelSet(panelUuids.begin(), panelUuids.end());
+        bulkUpdating = true;
+        pickerTree->setUpdatesEnabled(false);
+        const int totalCount = pickerTree->topLevelItemCount();
+        for (int i = 0; i < totalCount; ++i) {
+            QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+            const std::string uuid = item->data(kPickFiber, Qt::UserRole).toString().toStdString();
+            item->setCheckState(kPickFiber,
+                                panelSet.contains(uuid) ? Qt::Checked : Qt::Unchecked);
+        }
+        pickerTree->setUpdatesEnabled(true);
+        bulkUpdating = false;
+        updateSummary();
+    });
+
+    // Load the lightweight fiber catalog off the GUI thread so opening the
+    // picker never stalls on large stores.
+    const auto catalogRead = _controller->beginFiberMapCatalog();
+    auto* catalogWatcher = new QFutureWatcher<LineAnnotationController::FiberMapCatalogResult>(&dialog);
+    const std::unordered_set<std::string> initialSelected(
+        _filterSeedUuids.begin(), _filterSeedUuids.end());
+    connect(catalogWatcher,
+            &QFutureWatcher<LineAnnotationController::FiberMapCatalogResult>::finished,
+            &dialog, [&, catalogWatcher, initialSelected]() {
+                const auto result = catalogWatcher->result();
+                catalogLoaded = true;
+                if (!result.error.isEmpty()) {
+                    summaryLabel->setText(tr("Failed to load fibers: %1").arg(result.error));
+                    return;
+                }
+                pickerTree->setHeaderLabels({
+                    tr("Fiber"), tr("H/V"), tr("Links"), tr("Network"),
+                    vc3d::fiber_length::columnHeader(tr("Len"), result.voxelSizeUm),
+                    tr("Annotation")});
+                bulkUpdating = true;
+                pickerTree->setUpdatesEnabled(false);
+                pickerTree->setSortingEnabled(false);
+                QList<QTreeWidgetItem*> rows;
+                rows.reserve(static_cast<qsizetype>(result.items.size()));
+                for (const auto& entry : result.items) {
+                    const QString lenText = vc3d::fiber_length::formatValue(
+                        entry.lengthVx, result.voxelSizeUm);
+                    auto* item = new CatalogTreeItem(QStringList{
+                        entry.label,
+                        QString(QLatin1Char(entry.hvTag)),
+                        QString::number(entry.linkCount),
+                        QString::number(entry.componentSize),
+                        lenText,
+                        entry.displayName});
+                    item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                    item->setCheckState(
+                        kPickFiber,
+                        initialSelected.contains(entry.uuid) ? Qt::Checked : Qt::Unchecked);
+                    item->setData(kPickFiber, Qt::UserRole, QString::fromStdString(entry.uuid));
+                    item->setData(kPickLinks, kSortKeyRole, static_cast<double>(entry.linkCount));
+                    item->setData(kPickNetwork, kSortKeyRole,
+                                  static_cast<double>(entry.componentSize));
+                    item->setData(kPickLen, kSortKeyRole, entry.lengthVx);
+                    item->setTextAlignment(kPickLinks, Qt::AlignRight | Qt::AlignVCenter);
+                    item->setTextAlignment(kPickNetwork, Qt::AlignRight | Qt::AlignVCenter);
+                    item->setTextAlignment(kPickLen, Qt::AlignRight | Qt::AlignVCenter);
+                    rows.append(item);
+                }
+                pickerTree->addTopLevelItems(rows);
+                for (int col = 0; col < kPickAnnotation; ++col) {
+                    pickerTree->resizeColumnToContents(col);
+                }
+                pickerTree->setSortingEnabled(true);
+                pickerTree->setUpdatesEnabled(true);
+                bulkUpdating = false;
+
+                pickerTree->setEnabled(true);
+                usePanelButton->setEnabled(static_cast<bool>(_externalSelectionProvider));
+                checkVisibleButton->setEnabled(true);
+                uncheckVisibleButton->setEnabled(true);
+                clearAllButton->setEnabled(true);
+                applyFilter();
+            });
+    catalogWatcher->setFuture(QtConcurrent::run([catalogRead]() {
+        return LineAnnotationController::readFiberMapCatalog(*catalogRead);
+    }));
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    std::vector<std::string> chosen;
+    const int totalCount = pickerTree->topLevelItemCount();
+    chosen.reserve(static_cast<std::size_t>(totalCount));
+    for (int i = 0; i < totalCount; ++i) {
+        QTreeWidgetItem* item = pickerTree->topLevelItem(i);
+        if (item->checkState(kPickFiber) == Qt::Checked) {
+            std::string uuid = item->data(kPickFiber, Qt::UserRole).toString().toStdString();
+            if (!uuid.empty()) {
+                chosen.push_back(std::move(uuid));
+            }
+        }
+    }
+    std::sort(chosen.begin(), chosen.end());
+    chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+    if (chosen.empty()) {
+        return;
+    }
+
+    _filterSeedUuids = std::move(chosen);
+    _selectedOnlyMode = true;
+    if (_selectedOnlyCheck) {
+        const QSignalBlocker blocker(_selectedOnlyCheck);
+        _selectedOnlyCheck->setChecked(true);
+    }
+    updateSelectFibersButton();
+    _viewFitted = false;
+    requestRebuild(false);
+}
+
 void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
 {
+    if (_view) {
+        _view->setUpdatesEnabled(false);
+    }
+    _scene->setItemIndexMethod(QGraphicsScene::NoIndex);
+    const auto restoreScene = qScopeGuard([this]() {
+        _scene->setItemIndexMethod(QGraphicsScene::BspTreeIndex);
+        if (_view) {
+            _view->setUpdatesEnabled(true);
+        }
+    });
+
     _entries.clear();
     clearControlPointDots();
     _highlightedFiber = 0;
@@ -2731,13 +3237,20 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         return;
     }
 
+    // Hoist the sheet model once for the entire scene rebuild instead of
+    // copying it per point inside sceneXOf().
+    const vc3d::fiber_map::SheetModel sheetModel = vc3d::fiber_map::sheetModelOf(_layout);
+    const auto fastSceneX = [&sheetModel](double layoutXVx) {
+        return vc3d::fiber_map::sheetDistanceMonotoneVx(sheetModel, layoutXVx);
+    };
+
     // Scene coordinates are (sheet distance, -y) in voxels: x goes through
-    // sceneXOf(), and negating z once here keeps the scroll axis reading
+    // fastSceneX(), and negating z once here keeps the scroll axis reading
     // upward without ever mirroring text.
     const double topY = -_layout.yMaxVx;
     const double bottomY = -_layout.yMinVx;
-    const double leftX = sceneXOf(_layout.x0Vx);
-    const double rightX = sceneXOf(_layout.x1Vx);
+    const double leftX = fastSceneX(_layout.x0Vx);
+    const double rightX = fastSceneX(_layout.x1Vx);
     const double sceneWidth = std::max(rightX - leftX, 1e-6);
     // The one conversion of this rebuild. Every scene-space size below that was
     // chosen as a physical length goes through it, and nothing else does.
@@ -2794,9 +3307,9 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         rulerModel.hasLayout = true;
         rulerModel.windings = _layout.windings;
         for (vc3d::fiber_map::WindingMark& mark : rulerModel.windings) {
-            mark.xVx = sceneXOf(mark.xVx);
+            mark.xVx = fastSceneX(mark.xVx);
         }
-        rulerModel.sheet = vc3d::fiber_map::sheetModelOf(_layout);
+        rulerModel.sheet = sheetModel;
         rulerModel.voxelSizeUm = _voxelSizeUm;
         rulerModel.extentTopSceneY = extentTopY;
         rulerModel.extentBottomSceneY = extentBottomY;
@@ -2831,16 +3344,20 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
     // The winding grid, one line per integer winding. The numbers are the
     // top ruler's, which labels whatever is in view; the scene carries only
     // the gridlines.
+    QPen gridPen(theme.winding);
+    gridPen.setWidthF(0.8);
+    gridPen.setCosmetic(true);
+    gridPen.setStyle(Qt::DotLine);
     for (const vc3d::fiber_map::WindingMark& mark : _layout.windings) {
-        const double x = sceneXOf(mark.xVx);
-        auto* line = _scene->addLine(x, extentTopY, x, extentBottomY);
-        QPen pen(theme.winding);
-        pen.setWidthF(0.8);
-        pen.setCosmetic(true);
-        pen.setStyle(Qt::DotLine);
-        line->setPen(pen);
+        const double x = fastSceneX(mark.xVx);
+        auto* line = new QGraphicsLineItem(x, extentTopY, x, extentBottomY);
+        line->setPen(gridPen);
         line->setZValue(0.0);
+        _scene->addItem(line);
     }
+
+    _entries.reserve(static_cast<qsizetype>(_layout.fibers.size()));
+    _labelChips.reserve(_layout.fibers.size());
 
     for (const vc3d::fiber_map::GlobalPlacedFiber& placed : _layout.fibers) {
         FiberEntry entry;
@@ -2848,11 +3365,11 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         entry.networkId = placed.meta.networkId;
         for (vc3d::fiber_map::Run& run : entry.fiber.runs) {
             for (QPointF& point : run.points) {
-                point = QPointF(sceneXOf(point.x()), -point.y());
+                point = QPointF(fastSceneX(point.x()), -point.y());
             }
         }
         for (QPointF& point : entry.fiber.controlPoints) {
-            point = QPointF(sceneXOf(point.x()), -point.y());
+            point = QPointF(fastSceneX(point.x()), -point.y());
         }
 
         // The path items only carry geometry: clicks resolve through
@@ -2862,29 +3379,29 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         if (!tracedPath.isEmpty()) {
             entry.tracedItem = new FocusPathItem(tracedPath);
             entry.tracedItem->setPen(cosmeticPen(color, kTracedWidth));
-            _scene->addItem(entry.tracedItem);
             entry.tracedItem->setZValue(kFiberZ);
+            _scene->addItem(entry.tracedItem);
         }
         const QPainterPath interpolatedPath = pathForRuns(entry.fiber, RunKind::Interpolated);
         if (!interpolatedPath.isEmpty()) {
             entry.interpolatedItem = new FocusPathItem(interpolatedPath);
             entry.interpolatedItem->setPen(interpolatedPen(tint(color, theme.surface, 0.45), kInterpolatedWidth));
-            _scene->addItem(entry.interpolatedItem);
             entry.interpolatedItem->setZValue(kFiberZ);
+            _scene->addItem(entry.interpolatedItem);
         }
         const QPainterPath gapPath = pathForRuns(entry.fiber, RunKind::Gap);
         if (!gapPath.isEmpty()) {
             entry.gapItem = new FocusPathItem(gapPath);
             entry.gapItem->setPen(gapPen(gapLineColor(255), kTracedWidth));
-            _scene->addItem(entry.gapItem);
             entry.gapItem->setZValue(kFiberZ);
+            _scene->addItem(entry.gapItem);
         }
         const QPainterPath damagedPath = pathForRuns(entry.fiber, RunKind::Damaged);
         if (!damagedPath.isEmpty()) {
             entry.damagedItem = new FocusPathItem(damagedPath);
             entry.damagedItem->setPen(gapPen(damagedColor(255), kTracedWidth));
-            _scene->addItem(entry.damagedItem);
             entry.damagedItem->setZValue(kFiberZ);
+            _scene->addItem(entry.damagedItem);
         }
 
         // Label chip at whichever fiber end sits nearest a map edge
@@ -2984,18 +3501,22 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
                                       /*triangle=*/looks[endpointIndex - 1]
                                           ? looks[endpointIndex - 1]->adjacent
                                           : link.adjacent);
-            _scene->addItem(dot);
             dot->setPos(endpoint);
             // A tagged endpoint sits above its untagged twin where the two
             // overlap zoomed out, so the rim stays visible.
             dot->setZValue(kollesis || breakTag ? 4.1 : 4.0);
+            _scene->addItem(dot);
         }
     };
-    updateFocusBounds();
+    if (_focusBounds) {
+        updateFocusBounds();
+    } else {
+        _focusBoundsDirty = false;
+    }
 
     for (const vc3d::fiber_map::PlacedLink& link : _layout.links) {
-        const QPointF a(sceneXOf(link.a.x()), -link.a.y());
-        const QPointF b(sceneXOf(link.b.x()), -link.b.y());
+        const QPointF a(fastSceneX(link.a.x()), -link.a.y());
+        const QPointF b(fastSceneX(link.b.x()), -link.b.y());
         const QPointF middle = 0.5 * (a + b);
         if (!link.suspect) {
             // A winding-suspect link keeps its own red treatment below;
@@ -3016,9 +3537,10 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
                 endpointLook(link.fiberA, link.cpA), endpointLook(link.fiberB, link.cpB)};
             QPen connectorPen = cosmeticPen(palette.pen, 1.0);
             connectorPen.setStyle(Qt::DotLine);
-            auto* connector = _scene->addLine(QLineF(a, b));
+            auto* connector = new QGraphicsLineItem(QLineF(a, b));
             connector->setPen(connectorPen);
             connector->setZValue(3.9);
+            _scene->addItem(connector);
             drawEndpointDots(link, a, b, looks, palette);
             continue;
         }
@@ -3026,9 +3548,10 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         suspectPen.setWidthF(1.0);
         suspectPen.setCosmetic(true);
         suspectPen.setStyle(Qt::DashLine);
-        auto* line = _scene->addLine(QLineF(a, b));
+        auto* line = new QGraphicsLineItem(QLineF(a, b));
         line->setPen(suspectPen);
         line->setZValue(4.0);
+        _scene->addItem(line);
         {
             // The endpoint markers a suspect link's control points carry
             // (link palettes, tag rims) are the same as every other link's;
@@ -3050,9 +3573,9 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
                 auto* ring = new ScaledDot(QBrush(Qt::NoBrush), cosmeticPen(kSuspect, 1.4),
                                            suspectRingRadius, kMinSuspectRingPx,
                                            kMaxSuspectRingPx, suspectRingBounds);
-                _scene->addItem(ring);
                 ring->setPos(endpoint);
                 ring->setZValue(kSuspectRingZ);
+                _scene->addItem(ring);
             }
         }
         auto* label = _scene->addSimpleText(
@@ -3111,9 +3634,9 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
                                           kollesis ? rim : breakRim, crossingDotRadius,
                                           kMinCrossingDotPx, kMaxCrossingDotPx,
                                           crossingDotBounds, /*triangle=*/look && look->adjacent);
-                _scene->addItem(dot);
                 dot->setPos(fiber.controlPoints[i]);
                 dot->setZValue(4.1);
+                _scene->addItem(dot);
             }
         }
     }
@@ -3124,9 +3647,9 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
         auto* ring = new ScaledDot(QBrush(Qt::NoBrush), cosmeticPen(kSuspect, 1.4),
                                    suspectRingRadius, kMinSuspectRingPx,
                                    kMaxSuspectRingPx, suspectRingBounds);
-        _scene->addItem(ring);
-        ring->setPos(QPointF(sceneXOf(mark.posVx.x()), -mark.posVx.y()));
+        ring->setPos(QPointF(fastSceneX(mark.posVx.x()), -mark.posVx.y()));
         ring->setZValue(kSuspectRingZ);
+        _scene->addItem(ring);
     }
 
     applySceneRect();
@@ -3138,7 +3661,7 @@ void FiberMapWorkspace::rebuildScene(const QString& emptyMessage)
     if (_layout.rRefVx > 0.0) {
         const double narrowestWindingVx = vc3d::fiber_map::ruler::narrowestNeighbourGap(
             _layout.windings.begin(), _layout.windings.end(),
-            [this](const vc3d::fiber_map::WindingMark& mark) { return sceneXOf(mark.xVx); },
+            [&fastSceneX](const vc3d::fiber_map::WindingMark& mark) { return fastSceneX(mark.xVx); },
             -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(),
             2.0 * M_PI * _layout.rRefVx);
         _chipHideScale = kMinChipPixelsPerWinding / narrowestWindingVx;
@@ -3162,6 +3685,22 @@ void FiberMapWorkspace::rebuildTree()
 {
     const bool guard = _syncingSelection;
     _syncingSelection = true;
+    _tree->setUpdatesEnabled(false);
+    // Switching ResizeToContents sections to Fixed while inserting all rows
+    // avoids an O(N^2) column-width recomputation per inserted item; the guard
+    // restores ResizeToContents once the batch is in place.
+    QHeaderView* header = _tree->header();
+    for (int column = 0; column < kTreeAnnotationColumn; ++column) {
+        header->setSectionResizeMode(column, QHeaderView::Fixed);
+    }
+    const auto restoreTree = qScopeGuard([this, header, guard]() {
+        for (int column = 0; column < kTreeAnnotationColumn; ++column) {
+            header->setSectionResizeMode(column, QHeaderView::ResizeToContents);
+        }
+        _tree->setUpdatesEnabled(true);
+        _syncingSelection = guard;
+    });
+
     _tree->clear();
     // The rows carry the map's own colours, so they follow the theme with it;
     // everything else about the tree is the widget palette's business.
@@ -3174,6 +3713,7 @@ void FiberMapWorkspace::rebuildTree()
     std::map<int, std::vector<const vc3d::fiber_map::GlobalPlacedFiber*>> networks;
     std::vector<const vc3d::fiber_map::GlobalPlacedFiber*> individual;
     std::unordered_map<uint64_t, const vc3d::fiber_map::GlobalPlacedFiber*> byId;
+    byId.reserve(_layout.fibers.size());
     for (const vc3d::fiber_map::GlobalPlacedFiber& fiber : _layout.fibers) {
         byId.emplace(fiber.fiber.id, &fiber);
         if (fiber.meta.networkId >= 0) {
@@ -3253,6 +3793,11 @@ void FiberMapWorkspace::rebuildTree()
         const QString stem = vc3d::displayStemForFiberFile(QString::fromStdString(fileName));
         return stem.isEmpty() ? LineAnnotationController::tr("unnamed") : stem;
     };
+
+    QList<QTreeWidgetItem*> topLevelItems;
+    std::vector<QTreeWidgetItem*> spannedGroups;
+    const int columnCount = _tree->columnCount();
+
     const auto addFiberRow = [&](QTreeWidgetItem* parent,
                                  const vc3d::fiber_map::GlobalPlacedFiber* row) {
         const QString annotationName = _controller ? displayNameOf(row->fiber.fileName) : QString();
@@ -3260,14 +3805,17 @@ void FiberMapWorkspace::rebuildTree()
                                   windingText(row->meta), lengthText(row->fiber.id),
                                   anchorText(row->meta), annotationName};
         auto* item = parent != nullptr ? new QTreeWidgetItem(parent, columns)
-                                       : new QTreeWidgetItem(_tree, columns);
+                                       : new QTreeWidgetItem(columns);
         item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(row->fiber.id));
         item->setTextAlignment(kTreeLengthColumn, Qt::AlignRight | Qt::AlignVCenter);
         const QColor color = fiberColor(row->fiber.hvTag, theme);
-        for (int column = 0; column < _tree->columnCount(); ++column) {
+        for (int column = 0; column < columnCount; ++column) {
             item->setForeground(column, color);
         }
         item->setForeground(kTreeAnchorColumn, theme.inkSoft);
+        if (parent == nullptr) {
+            topLevelItems.append(item);
+        }
     };
 
     // Every red mark on the map, as the status line counts them: each suspect
@@ -3283,9 +3831,15 @@ void FiberMapWorkspace::rebuildTree()
         uint64_t fiberB = 0;
         QString kind;
     };
+    const vc3d::fiber_map::SheetModel sheetModel = vc3d::fiber_map::sheetModelOf(_layout);
+    const auto fastSceneX = [&sheetModel](double layoutXVx) {
+        return vc3d::fiber_map::sheetDistanceMonotoneVx(sheetModel, layoutXVx);
+    };
     std::vector<ErrorEntry> errors;
+    errors.reserve(_layout.suspectCrossings.size() +
+                   static_cast<std::size_t>(_layout.suspectLinkCount));
     for (const vc3d::fiber_map::CrossingMark& mark : _layout.suspectCrossings) {
-        const QPointF ring(sceneXOf(mark.posVx.x()), -mark.posVx.y());
+        const QPointF ring(fastSceneX(mark.posVx.x()), -mark.posVx.y());
         errors.push_back(ErrorEntry{QRectF(ring, ring), mark.hFiberId, mark.vFiberId,
                                     tr("crossing")});
     }
@@ -3294,8 +3848,8 @@ void FiberMapWorkspace::rebuildTree()
             continue;
         }
         // The rings sit on the two linked control points.
-        const QPointF ringA(sceneXOf(link.a.x()), -link.a.y());
-        const QPointF ringB(sceneXOf(link.b.x()), -link.b.y());
+        const QPointF ringA(fastSceneX(link.a.x()), -link.a.y());
+        const QPointF ringB(fastSceneX(link.b.x()), -link.b.y());
         errors.push_back(ErrorEntry{
             QRectF(ringA, ringB).normalized(), link.fiberA, link.fiberB,
             link.adjacentDisagrees
@@ -3318,19 +3872,23 @@ void FiberMapWorkspace::rebuildTree()
         }
         return a.fiberB < b.fiberB;
     });
+    topLevelItems.reserve(static_cast<qsizetype>(
+        errors.size() + networks.size() + individual.size() + _layout.unplaced.size()));
+    spannedGroups.reserve(errors.size() + networks.size());
+
     for (std::size_t i = 0; i < errors.size(); ++i) {
         const ErrorEntry& error = errors[i];
         auto* errorItem = new QTreeWidgetItem(
-            _tree, {tr("Error %1 — %2").arg(i + 1).arg(error.kind)});
+            QStringList{tr("Error %1 — %2").arg(i + 1).arg(error.kind)});
         errorItem->setForeground(0, kSuspect);
-        errorItem->setFirstColumnSpanned(true);
         errorItem->setData(0, kErrorExtentRole, error.extent);
         for (const uint64_t fiberId : {error.fiberA, error.fiberB}) {
             if (const auto placed = byId.find(fiberId); placed != byId.end()) {
                 addFiberRow(errorItem, placed->second);
             }
         }
-        errorItem->setExpanded(true);
+        topLevelItems.append(errorItem);
+        spannedGroups.push_back(errorItem);
     }
 
     for (const auto& [id, members] : networks) {
@@ -3339,17 +3897,16 @@ void FiberMapWorkspace::rebuildTree()
             networkLengthVx += lengthOf(row->fiber.id);
         }
         auto* networkItem = new QTreeWidgetItem(
-            _tree, {tr("Network %1 — %2 fibers · %3")
-                        .arg(id + 1)
-                        .arg(members.size())
-                        .arg(vc3d::fiber_length::formatLength(networkLengthVx, _voxelSizeUm))});
+            QStringList{tr("Network %1 — %2 fibers · %3")
+                            .arg(id + 1)
+                            .arg(members.size())
+                            .arg(vc3d::fiber_length::formatLength(networkLengthVx, _voxelSizeUm))});
         networkItem->setForeground(0, theme.inkSoft);
-        // A header across the whole row, so the columns stay narrow.
-        networkItem->setFirstColumnSpanned(true);
         for (const vc3d::fiber_map::GlobalPlacedFiber* row : members) {
             addFiberRow(networkItem, row);
         }
-        networkItem->setExpanded(true);
+        topLevelItems.append(networkItem);
+        spannedGroups.push_back(networkItem);
     }
     for (const vc3d::fiber_map::GlobalPlacedFiber* row : individual) {
         addFiberRow(nullptr, row);
@@ -3367,19 +3924,26 @@ void FiberMapWorkspace::rebuildTree()
     for (const vc3d::fiber_map::UnplacedFiber* unplaced : unplaceable) {
         const QString annotationName = _controller ? displayNameOf(unplaced->fileName) : QString();
         auto* item = new QTreeWidgetItem(
-            _tree, {unplaced->label, QString(QLatin1Char(unplaced->hvTag)),
-                    QStringLiteral("—"), lengthText(unplaced->id), tr("unplaceable"),
-                    annotationName});
+            QStringList{unplaced->label, QString(QLatin1Char(unplaced->hvTag)),
+                        QStringLiteral("—"), lengthText(unplaced->id), tr("unplaceable"),
+                        annotationName});
         item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(unplaced->id));
         item->setTextAlignment(kTreeLengthColumn, Qt::AlignRight | Qt::AlignVCenter);
-        for (int column = 0; column < _tree->columnCount(); ++column) {
+        for (int column = 0; column < columnCount; ++column) {
             item->setForeground(column, theme.inkSoft);
         }
+        topLevelItems.append(item);
+    }
+
+    _tree->addTopLevelItems(topLevelItems);
+    for (QTreeWidgetItem* group : spannedGroups) {
+        // A header across the whole row, so the columns stay narrow.
+        group->setFirstColumnSpanned(true);
+        group->setExpanded(true);
     }
     _tree->setHeaderLabels(treeHeaderLabels());
     updateTotalLengthLabel();
     applyTreeFilter();
-    _syncingSelection = guard;
 }
 
 QStringList FiberMapWorkspace::treeHeaderLabels() const
@@ -3648,28 +4212,33 @@ void FiberMapWorkspace::setFocusBounds(std::optional<Rect3D> bounds)
     if (isVisible()) updateFocusBounds();
 }
 
+void FiberMapWorkspace::updateEntryFocusBounds(FiberEntry& entry)
+{
+    const std::array<QGraphicsPathItem*, 5> items{
+        entry.tracedItem, entry.interpolatedItem, entry.gapItem, entry.damagedItem, entry.glowItem};
+    std::array<vc3d::fiber_map::FocusPaths, 5> paths;
+    if (_focusBounds) {
+        for (std::size_t i = 0; i < entry.fiber.runs.size(); ++i) {
+            auto split = vc3d::fiber_map::focusRunPaths(entry.fiber, i, *_focusBounds);
+            auto& path = paths[static_cast<std::size_t>(runKind(entry.fiber.runs[i]))];
+            path.inside.addPath(split.inside);
+            path.outside.addPath(split.outside);
+            paths.back().inside.addPath(split.inside);
+            paths.back().outside.addPath(split.outside);
+        }
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (auto* item = dynamic_cast<FocusPathItem*>(items[i])) {
+            item->setFocusPaths(_focusBounds
+                ? std::optional{std::move(paths[i])} : std::nullopt);
+        }
+    }
+}
+
 void FiberMapWorkspace::updateFocusBounds()
 {
     for (auto& entry : _entries) {
-        const std::array<QGraphicsPathItem*, 5> items{
-            entry.tracedItem, entry.interpolatedItem, entry.gapItem, entry.damagedItem, entry.glowItem};
-        std::array<vc3d::fiber_map::FocusPaths, 5> paths;
-        if (_focusBounds) {
-            for (std::size_t i = 0; i < entry.fiber.runs.size(); ++i) {
-                auto split = vc3d::fiber_map::focusRunPaths(entry.fiber, i, *_focusBounds);
-                auto& path = paths[static_cast<std::size_t>(runKind(entry.fiber.runs[i]))];
-                path.inside.addPath(split.inside);
-                path.outside.addPath(split.outside);
-                paths.back().inside.addPath(split.inside);
-                paths.back().outside.addPath(split.outside);
-            }
-        }
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            if (auto* item = dynamic_cast<FocusPathItem*>(items[i])) {
-                item->setFocusPaths(_focusBounds
-                    ? std::optional{std::move(paths[i])} : std::nullopt);
-            }
-        }
+        updateEntryFocusBounds(entry);
     }
     _focusBoundsDirty = false;
 }
@@ -3720,9 +4289,9 @@ void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,
             glow.setAlpha(kNetworkGlowAlpha);
             entry.glowItem = new FocusPathItem(path);
             entry.glowItem->setPen(cosmeticPen(glow, kNetworkGlowWidthPx));
-            _scene->addItem(entry.glowItem);
             entry.glowItem->setZValue(kNetworkGlowZ);
-            if (_focusBounds) updateFocusBounds();
+            _scene->addItem(entry.glowItem);
+            if (_focusBounds) updateEntryFocusBounds(entry);
         }
     } else if (entry.glowItem != nullptr) {
         _scene->removeItem(entry.glowItem);

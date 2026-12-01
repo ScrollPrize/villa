@@ -1598,6 +1598,19 @@ void CFiberWidget::showContextMenu(const QPoint& pos)
             emit addFibersToSpiralFitRequested(ids);
         }
     });
+    auto* buildFiberMapAction = menu.addAction(
+        selectedForCollection.size() > 1
+            ? tr("Build Fiber Map from %1 selected fibers (+ linked)").arg(selectedForCollection.size())
+            : tr("Build Fiber Map from selected fiber (+ linked)"));
+    buildFiberMapAction->setEnabled(!selectedForCollection.empty());
+    buildFiberMapAction->setToolTip(
+        tr("Open the Fiber Map built from the selected fiber(s) and their linked networks"));
+    connect(buildFiberMapAction, &QAction::triggered, this, [this]() {
+        const auto ids = selectedFiberIds();
+        if (!ids.empty()) {
+            emit openFibersInFiberMapRequested(ids);
+        }
+    });
     auto* renameAction = createRenameFiberFileAction(&menu);
     menu.addAction(renameAction);
     menu.addSeparator();

@@ -13318,25 +13318,42 @@ struct FiberMapSnapshotDecodeState {
     LineAnnotationController::FiberMapSnapshot snapshot;  // everything but the fibers, from begin
     std::optional<vc::project::AnnotationVolume> annotation;
     uint64_t packageGeneration = 0;
+    std::optional<std::vector<std::string>> seedFiberUuids;
+    bool expandLinkedNetworks = true;
     LineAnnotationController::FiberReadContext read;
     LineAnnotationController::WorkerFiberIds ids;
     std::vector<LineAnnotationController::StoredFiberPtr> fibers;
+    // Built off the GUI thread in decodeFiberMapSnapshot() with worker IDs;
+    // finishFiberMapSnapshot() only remaps IDs and filters links.
+    std::vector<LineAnnotationController::FiberMapFiber> preparedEntries;
     std::string error;
 };
 
-LineAnnotationController::FiberMapSnapshot LineAnnotationController::fiberMapSnapshot() const
+struct FiberMapCatalogReadState {
+    std::shared_ptr<vc::objects::ObjectStoreSession> connection;
+    std::optional<vc::objects::AttachmentIdentity> attachment;
+    std::optional<vc::project::AnnotationVolume> annotation;
+};
+
+LineAnnotationController::FiberMapSnapshot LineAnnotationController::fiberMapSnapshot(
+    const std::optional<std::vector<std::string>>& seedFiberUuids,
+    bool expandLinkedNetworks) const
 {
-    const auto decode = beginFiberMapSnapshot();
+    const auto decode = beginFiberMapSnapshot(seedFiberUuids, expandLinkedNetworks);
     decodeFiberMapSnapshot(*decode);
     return finishFiberMapSnapshot(*decode);
 }
 
-std::shared_ptr<LineAnnotationController::FiberMapSnapshotDecode> LineAnnotationController::beginFiberMapSnapshot() const
+std::shared_ptr<LineAnnotationController::FiberMapSnapshotDecode> LineAnnotationController::beginFiberMapSnapshot(
+    const std::optional<std::vector<std::string>>& seedFiberUuids,
+    bool expandLinkedNetworks) const
 {
     auto decode = std::make_shared<FiberMapSnapshotDecode>();
     auto& snapshot = decode->snapshot;
     snapshot.generation = _fiberDataGeneration;
     decode->packageGeneration = _packageGeneration;
+    decode->seedFiberUuids = seedFiberUuids;
+    decode->expandLinkedNetworks = expandLinkedNetworks;
 
     // The map is laid out in the annotation volume (the catalog volume the
     // current volume shows, every pyramid level alike), at its voxel size.
@@ -13375,7 +13392,117 @@ void LineAnnotationController::decodeFiberMapSnapshot(FiberMapSnapshotDecode& de
     if (!decode.annotation || !decode.read.attachment) return;
     try {
         useWorkerFiberIds(decode.read, decode.ids);
-        decode.fibers = storedFibersInContext(decode.read, std::nullopt, true);
+        std::optional<std::vector<std::string>> requested;
+        if (decode.seedFiberUuids) {
+            if (decode.seedFiberUuids->empty()) {
+                decode.read.idForUuid = {};
+                return;
+            }
+            std::set<std::string> expanded;
+            if (decode.expandLinkedNetworks && decode.read.connection) {
+                decode.read.connection->readStore(
+                    *decode.read.attachment,
+                    [&](const vc::objects::StoreReader& reader, const auto& cancelled) {
+                        for (const auto& seed : *decode.seedFiberUuids) {
+                            if (seed.empty()) continue;
+                            const std::string canonical = vc::objects::util::canonicalUuid(seed);
+                            if (expanded.contains(canonical)) continue;
+                            expanded.insert(canonical);
+                            for (const auto& member : reader.componentOf(canonical, {"fiber_branch"}, &cancelled)) {
+                                expanded.insert(member);
+                            }
+                        }
+                    });
+            } else {
+                for (const auto& seed : *decode.seedFiberUuids) {
+                    if (!seed.empty()) expanded.insert(vc::objects::util::canonicalUuid(seed));
+                }
+            }
+            if (expanded.empty()) {
+                decode.read.idForUuid = {};
+                return;
+            }
+            requested.emplace(expanded.begin(), expanded.end());
+        }
+        decode.fibers = storedFibersInContext(decode.read, requested, true);
+
+        // Pre-build FiberMapFiber entries and transform coordinates into the
+        // annotation volume here on the worker thread so finishFiberMapSnapshot()
+        // never stalls the GUI thread copying/scaling millions of points.
+        const auto targetVolume = vc::objects::VolumeVoxels(*decode.annotation);
+        const auto& annotation = *decode.annotation;
+        decode.preparedEntries.reserve(decode.fibers.size());
+        for (const auto& shared : decode.fibers) {
+            if (!shared) continue;
+            const StoredFiber& fiber = *shared;
+            if (!fiber.editorError.empty() || !decode.read.hasVolume || !fiber.storePin ||
+                !fiber.frame || fiber.frame->volume != targetVolume) {
+                continue;
+            }
+            FiberMapFiber entry;
+            entry.id = fiber.id;
+            // The user part of the label comes from the file name, not the
+            // username field: for some fibers the two disagree and the file name
+            // is what the fiber panel shows.
+            entry.fileName = fiber.fileName;
+            const QString stem =
+                vc3d::displayStemForFiberFile(QString::fromStdString(fiber.fileName));
+            const int separator = stem.indexOf(QLatin1Char('_'));
+            entry.label = QStringLiteral("%1-%2")
+                              .arg(separator >= 0 ? stem.left(separator) : stem)
+                              .arg(fiber.sequence);
+            switch (vc::fiber_tracer::effectiveFiberHvTag(fiber.hvClassification, fiber.manualHvTag)) {
+            case vc::fiber_tracer::FiberHvTag::H:
+                entry.hvTag = 'H';
+                break;
+            case vc::fiber_tracer::FiberHvTag::V:
+                entry.hvTag = 'V';
+                break;
+            case vc::fiber_tracer::FiberHvTag::Unknown:
+            default:
+                entry.hvTag = '?';
+                break;
+            }
+            entry.controlPoints.assign(fiber.controlPoints.begin(), fiber.controlPoints.end());
+            for (auto& point : entry.controlPoints) {
+                point = inAnnotationVolume(annotation, point);
+            }
+            entry.linePoints = fiber.linePoints;
+            for (auto& point : entry.linePoints) {
+                point = inAnnotationVolume(annotation, point);
+            }
+            const size_t spanCount =
+                fiber.controlPoints.empty() ? 0 : fiber.controlPoints.size() - 1;
+            entry.tracedSegments.reserve(spanCount);
+            entry.gapSegments.reserve(spanCount);
+            entry.damagedSegments.reserve(spanCount);
+            for (size_t i = 0; i < spanCount; ++i) {
+                entry.tracedSegments.push_back(vc3d::line_annotation::isAcceptedNativeTrace(
+                    fiber.controlPoints[i].segmentToNext));
+                entry.gapSegments.push_back(
+                    vc3d::line_annotation::spanIsGap(fiber.controlPoints[i].segmentToNext));
+                entry.damagedSegments.push_back(
+                    vc3d::line_annotation::spanIsDamaged(fiber.controlPoints[i].segmentToNext));
+            }
+            entry.kollesisTerminations.reserve(fiber.controlPoints.size());
+            entry.breaks.reserve(fiber.controlPoints.size());
+            for (const auto& control : fiber.controlPoints) {
+                entry.kollesisTerminations.push_back(vc3d::line_annotation::hasControlPointTag(
+                    control.tags, vc3d::line_annotation::kKollesisTerminationTag));
+                entry.breaks.push_back(vc3d::line_annotation::hasControlPointTag(
+                    control.tags, vc3d::line_annotation::kBreakTag));
+            }
+            entry.links.reserve(fiber.branches.size());
+            for (const FiberBranchRef& branch : fiber.branches) {
+                entry.links.push_back(FiberMapLink{branch.controlPointIndex,
+                                                   branch.branchFiberId,
+                                                   branch.branchControlPointIndex,
+                                                   branch.pending,
+                                                   branch.adjacent,
+                                                   branch.autoLink});
+            }
+            decode.preparedEntries.push_back(std::move(entry));
+        }
     } catch (const std::exception& error) {
         decode.error = error.what();
     }
@@ -13397,90 +13524,25 @@ LineAnnotationController::FiberMapSnapshot LineAnnotationController::finishFiber
     // made join the GUI cache like a side-strip query's.
     assignWorkerFiberIds(decode.ids);
     remapWorkerFiberCache(decode.read, decode.ids);
-    auto fibers = std::move(decode.fibers);
-    for (auto& fiber : fibers) {
-        const auto cached = decode.read.cache.find(fiber->uuid);
-        fiber = cached != decode.read.cache.end() ? cached->second : withRuntimeFiberIds(fiber, decode.ids);
-    }
     mergeWorkerFiberRead(decode.read);
     if (decode.read.snapshotsInvalidated) _sideStripStoredSnapshotCache.clear();
 
-    // The map covers every store fiber bound to the current volume.
-    std::erase_if(fibers, [&](const StoredFiberPtr& fiber) { return !fiber->editorError.empty() || !fiberInVolume(*fiber); });
+    auto entries = std::move(decode.preparedEntries);
     std::unordered_set<uint64_t> boundIds;
-    boundIds.reserve(fibers.size());
-    for (const auto& fiber : fibers) boundIds.insert(fiber->id);
-
-    snapshot.fibers.reserve(fibers.size());
-    for (const auto& shared : fibers) {
-        const StoredFiber& fiber = *shared;
-        const StoredFiber& display = fiber;
-        FiberMapFiber entry;
-        entry.id = fiber.id;
-        // The user part of the label comes from the file name, not the
-        // username field: for some fibers the two disagree and the file name
-        // is what the fiber panel shows.
-        entry.fileName = fiber.fileName;
-        const QString stem =
-            vc3d::displayStemForFiberFile(QString::fromStdString(fiber.fileName));
-        const int separator = stem.indexOf(QLatin1Char('_'));
-        entry.label = QStringLiteral("%1-%2")
-                          .arg(separator >= 0 ? stem.left(separator) : stem)
-                          .arg(fiber.sequence);
-        switch (vc::fiber_tracer::effectiveFiberHvTag(fiber.hvClassification, fiber.manualHvTag)) {
-        case vc::fiber_tracer::FiberHvTag::H:
-            entry.hvTag = 'H';
-            break;
-        case vc::fiber_tracer::FiberHvTag::V:
-            entry.hvTag = 'V';
-            break;
-        case vc::fiber_tracer::FiberHvTag::Unknown:
-        default:
-            entry.hvTag = '?';
-            break;
-        }
-        entry.controlPoints.assign(display.controlPoints.begin(), display.controlPoints.end());
-        entry.linePoints = display.linePoints;
-        for (auto& point : entry.controlPoints) point = inAnnotationVolume(*annotation, point);
-        for (auto& point : entry.linePoints) point = inAnnotationVolume(*annotation, point);
-        const size_t spanCount =
-            fiber.controlPoints.empty() ? 0 : fiber.controlPoints.size() - 1;
-        entry.tracedSegments.reserve(spanCount);
-        for (size_t i = 0; i < spanCount; ++i) {
-            entry.tracedSegments.push_back(vc3d::line_annotation::isAcceptedNativeTrace(
-                fiber.controlPoints[i].segmentToNext));
-        }
-        entry.kollesisTerminations.reserve(fiber.controlPoints.size());
-        for (const auto& control : fiber.controlPoints) {
-            entry.kollesisTerminations.push_back(vc3d::line_annotation::hasControlPointTag(
-                control.tags, vc3d::line_annotation::kKollesisTerminationTag));
-        }
-        entry.breaks.reserve(fiber.controlPoints.size());
-        for (const auto& control : fiber.controlPoints) {
-            entry.breaks.push_back(vc3d::line_annotation::hasControlPointTag(
-                control.tags, vc3d::line_annotation::kBreakTag));
-        }
-        entry.gapSegments.reserve(spanCount);
-        entry.damagedSegments.reserve(spanCount);
-        for (size_t i = 0; i < spanCount; ++i) {
-            entry.gapSegments.push_back(
-                vc3d::line_annotation::spanIsGap(fiber.controlPoints[i].segmentToNext));
-            entry.damagedSegments.push_back(
-                vc3d::line_annotation::spanIsDamaged(fiber.controlPoints[i].segmentToNext));
-        }
-        for (const FiberBranchRef& branch : fiber.branches) {
-            if (boundIds.count(branch.branchFiberId) == 0) {
-                continue;
-            }
-            entry.links.push_back(FiberMapLink{branch.controlPointIndex,
-                                               branch.branchFiberId,
-                                               branch.branchControlPointIndex,
-                                               branch.pending,
-                                               branch.adjacent,
-                                               branch.autoLink});
-        }
-        snapshot.fibers.push_back(std::move(entry));
+    boundIds.reserve(entries.size());
+    for (auto& entry : entries) {
+        entry.id = decode.ids.runtimeIds.at(entry.id);
+        boundIds.insert(entry.id);
     }
+    for (auto& entry : entries) {
+        for (auto& link : entry.links) {
+            link.branchFiberId = decode.ids.runtimeIds.at(link.branchFiberId);
+        }
+        std::erase_if(entry.links, [&](const FiberMapLink& link) {
+            return boundIds.count(link.branchFiberId) == 0;
+        });
+    }
+    snapshot.fibers = std::move(entries);
 
     // Which umbilicus resolves, which frame it is in, and what to say about it
     // are one question with several exits, answered by umbilicusForSnapshot()
@@ -13490,6 +13552,114 @@ LineAnnotationController::FiberMapSnapshot LineAnnotationController::finishFiber
     snapshot.umbilicusLabel = std::move(umbilicus.label);
     snapshot.umbilicusCenters = std::move(umbilicus.centers);
     return snapshot;
+}
+
+std::shared_ptr<LineAnnotationController::FiberMapCatalogRead> LineAnnotationController::beginFiberMapCatalog() const
+{
+    auto read = std::make_shared<FiberMapCatalogRead>();
+    if (!_state) return read;
+    read->connection = _state->objectStoreSession();
+    read->attachment = _state->storeFor("fiber");
+    read->annotation = _state->annotationVolume();
+    return read;
+}
+
+LineAnnotationController::FiberMapCatalogResult LineAnnotationController::readFiberMapCatalog(
+    const FiberMapCatalogRead& read)
+{
+    FiberMapCatalogResult result;
+    if (read.annotation) {
+        result.voxelSizeUm = read.annotation->voxelSizeUm;
+    }
+    if (!read.connection || !read.attachment || !read.annotation) {
+        return result;
+    }
+    try {
+        read.connection->readStore(*read.attachment, [&](const vc::objects::StoreReader& reader, const auto&) {
+            vc::objects::ObjectSelection selection;
+            selection.kind = "fiber";
+            selection.orderBy = "length_desc";
+            selection.volume = read.annotation->volume;
+            selection.targetScale = read.annotation->scale;
+            selection.includeUnbound = false;
+            std::vector<vc::objects::ObjectRecord> records =
+                reader.selectObjects(selection, std::vector<std::string>{"name", "fiber", "meta"});
+            if (records.empty()) return;
+
+            std::unordered_map<std::string, std::size_t> indexByUuid;
+            indexByUuid.reserve(records.size());
+            result.items.reserve(records.size());
+            std::vector<std::string> uuids;
+            uuids.reserve(records.size());
+
+            for (auto& record : records) {
+                FiberMapCatalogItem item;
+                item.uuid = record.uuid;
+                item.fileName = record.name + ".json";
+                const QString stem = vc3d::displayStemForFiberFile(QString::fromStdString(item.fileName));
+                item.displayName = stem.isEmpty() ? LineAnnotationController::tr("unnamed") : stem;
+                uint64_t sequence = 0;
+                try {
+                    const auto metadata = nlohmann::json::parse(record.meta);
+                    if (metadata.contains("source") && metadata["source"].is_object()) {
+                        sequence = metadata["source"].value("sequence", uint64_t{0});
+                    }
+                } catch (...) {
+                }
+                const int separator = stem.indexOf(QLatin1Char('_'));
+                item.label = QStringLiteral("%1-%2")
+                                 .arg(separator >= 0 ? stem.left(separator) : stem)
+                                 .arg(sequence);
+                if (record.fiber) {
+                    const std::string& family = record.fiber->family;
+                    if (family == "H") item.hvTag = 'H';
+                    else if (family == "V") item.hvTag = 'V';
+                    const double volLen = record.volumeLength.value_or(record.fiber->length);
+                    item.lengthVx = read.annotation->scale > 0.0
+                        ? volLen / read.annotation->scale
+                        : volLen;
+                }
+                indexByUuid.emplace(item.uuid, result.items.size());
+                uuids.push_back(item.uuid);
+                result.items.push_back(std::move(item));
+            }
+
+            // Compute link counts and connected component sizes in one edge query.
+            vc::objects::EdgeSelection edges;
+            edges.kind = "fiber_branch";
+            edges.endpointUuids = uuids;
+            std::vector<std::size_t> parent(result.items.size());
+            std::vector<int> compSize(result.items.size(), 1);
+            for (std::size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+            auto findRoot = [&](std::size_t x) {
+                while (parent[x] != x) {
+                    parent[x] = parent[parent[x]];
+                    x = parent[x];
+                }
+                return x;
+            };
+            for (const auto& edge : reader.selectEdges(edges, std::vector<std::string>{})) {
+                const auto itA = indexByUuid.find(edge.aUuid);
+                const auto itB = indexByUuid.find(edge.bUuid);
+                if (itA != indexByUuid.end()) ++result.items[itA->second].linkCount;
+                if (itB != indexByUuid.end()) ++result.items[itB->second].linkCount;
+                if (itA != indexByUuid.end() && itB != indexByUuid.end()) {
+                    const std::size_t ra = findRoot(itA->second);
+                    const std::size_t rb = findRoot(itB->second);
+                    if (ra != rb) {
+                        parent[ra] = rb;
+                        compSize[rb] += compSize[ra];
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < result.items.size(); ++i) {
+                result.items[i].componentSize = compSize[findRoot(i)];
+            }
+        });
+    } catch (const std::exception& ex) {
+        result.error = QString::fromUtf8(ex.what());
+    }
+    return result;
 }
 
 

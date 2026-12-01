@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <algorithm>
 #include <map>
-#include <tuple>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -622,12 +624,64 @@ private:
         ContentDigest key;
         winding::PairDetections detection;
     };
-    std::map<std::string, PrepSlot> _prep;
+    struct PairCacheKey {
+        std::string h;
+        std::string v;
+        int chirality = 0;
+    };
+    struct PairCacheKeyView {
+        std::string_view h;
+        std::string_view v;
+        int chirality = 0;
+    };
+    struct PairCacheKeyHash {
+        using is_transparent = void;
+        std::size_t operator()(const PairCacheKey& k) const noexcept
+        {
+            return hashParts(k.h, k.v, k.chirality);
+        }
+        std::size_t operator()(const PairCacheKeyView& k) const noexcept
+        {
+            return hashParts(k.h, k.v, k.chirality);
+        }
+        static std::size_t hashParts(std::string_view h, std::string_view v,
+                                     int chirality) noexcept
+        {
+            std::size_t seed = std::hash<std::string_view>{}(h);
+            seed ^= std::hash<std::string_view>{}(v) + 0x9e3779b97f4a7c15ULL +
+                    (seed << 6) + (seed >> 2);
+            seed ^= std::hash<int>{}(chirality) + 0x9e3779b97f4a7c15ULL +
+                    (seed << 6) + (seed >> 2);
+            return seed;
+        }
+    };
+    struct PairCacheKeyEqual {
+        using is_transparent = void;
+        bool operator()(const PairCacheKey& a, const PairCacheKey& b) const noexcept
+        {
+            return a.chirality == b.chirality && a.h == b.h && a.v == b.v;
+        }
+        bool operator()(const PairCacheKey& a, const PairCacheKeyView& b) const noexcept
+        {
+            return a.chirality == b.chirality && a.h == b.h && a.v == b.v;
+        }
+        bool operator()(const PairCacheKeyView& a, const PairCacheKey& b) const noexcept
+        {
+            return a.chirality == b.chirality && a.h == b.h && a.v == b.v;
+        }
+    };
+    std::unordered_map<std::string, PrepSlot> _prep;
     // One slot per (H file, V file, winding sense): the two senses of one
     // pair are different detections, and a build that solves both must
     // leave both behind or every later build recomputes one of them.
-    std::map<std::tuple<std::string, std::string, int>, PairSlot> _pairs;
+    std::unordered_map<PairCacheKey, PairSlot, PairCacheKeyHash, PairCacheKeyEqual> _pairs;
     Stats _stats;
+    friend GlobalResult buildGlobalLayoutImpl(const std::vector<InputFiber>&,
+                                              const std::vector<cv::Vec3f>&,
+                                              const GlobalLayoutParams&,
+                                              GlobalLayoutCache*,
+                                              bool,
+                                              bool);
 };
 
 // (buildGlobalLayout is declared above the cache class: cache may be nullptr

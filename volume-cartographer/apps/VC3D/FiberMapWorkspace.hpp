@@ -14,6 +14,7 @@
 #include <QStringList>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -125,6 +126,13 @@ public:
     ~FiberMapWorkspace() override;
     // Bounds expressed in the annotation frame, not flattened map coordinates.
     void setFocusBounds(std::optional<Rect3D> bounds);
+    // Switch the map to "Selected only" mode for the given seed fibers (plus
+    // their linked networks) and trigger a rebuild.
+    void buildFromSelectedFibers(const std::vector<uint64_t>& fiberIds);
+    // Supplies the currently selected runtime fiber IDs from the Fibers dock
+    // (CFiberWidget), used when toggling "Selected only" or clicking "Use
+    // Fibers panel selection" in the picker.
+    void setExternalSelectionProvider(std::function<std::vector<uint64_t>()> provider);
 
 signals:
     void openFiberAtControlPointRequested(uint64_t fiberId, int controlPointIndex);
@@ -166,6 +174,12 @@ private:
         // selected.
         QGraphicsPathItem* glowItem = nullptr;
     };
+    void updateEntryFocusBounds(FiberEntry& entry);
+    void handleSelectedOnlyToggled(bool checked);
+    void openFiberSelectionDialog();
+    void updateSelectFibersButton();
+    [[nodiscard]] std::vector<std::string> uuidsFromFiberIds(
+        const std::vector<uint64_t>& fiberIds) const;
 
     // The sole rebuild entry point, for the buttons, the automatic update,
     // and pending-request dispatch alike. full = drop every cache and
@@ -437,6 +451,11 @@ private:
     QTreeWidget* _tree = nullptr;
     QDockWidget* _fiberDock = nullptr;
     QPushButton* _updateButton = nullptr;
+    QCheckBox* _selectedOnlyCheck = nullptr;
+    QPushButton* _selectFibersButton = nullptr;
+    std::function<std::vector<uint64_t>()> _externalSelectionProvider;
+    bool _selectedOnlyMode = false;
+    std::vector<std::string> _filterSeedUuids;
     // The dock's search box: a case-insensitive substring filter over each
     // fiber row's label and annotation name, re-applied after every tree
     // rebuild.
@@ -594,6 +613,8 @@ private:
         bool automatic = false;
         uint64_t epoch = 0;
         vc3d::fiber_map::UmbilicusDependency umbilicusDependency;
+        bool selectedOnly = false;
+        std::vector<std::string> filterSeedUuids;
     };
     std::optional<PendingRebuild> _pendingRebuild;
     QTimer* _progressMarquee = nullptr;
@@ -621,6 +642,8 @@ private:
     // this workspace existing costs annotation work nothing.
     uint64_t _layoutPackageGeneration = 0;
     uint64_t _layoutUmbilicusGeneration = 0;
+    bool _layoutSelectedOnly = false;
+    std::vector<std::string> _layoutFilterSeedUuids;
     // Whether a layout has ever been built. Distinct from "the layout has no
     // fibers": an empty result is still a result, built from dependencies that
     // can go out of date, and conflating the two left a map that had found no

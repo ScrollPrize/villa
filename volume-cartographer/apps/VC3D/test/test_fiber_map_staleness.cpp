@@ -264,6 +264,36 @@ private slots:
         QCOMPARE(result.action, StaleVerdict::Action::MarkStale);
         QCOMPARE(result.cause, StaleVerdict::Cause::Volume);
     }
+
+    // Switching between all fibers and a selected subset, or changing the
+    // selected seed fibers, marks stale under Cause::Filter and reverts cleanly.
+    void fiberSelectionFilterChangeMarksStaleAndReverts()
+    {
+        auto built = baseline();
+        auto current = baseline();
+        current.selectedFibersOnly = true;
+        current.selectedFiberUuids = {"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"};
+        const auto enabled = verdict(built, current);
+        QCOMPARE(enabled.action, StaleVerdict::Action::MarkStale);
+        QCOMPARE(enabled.cause, StaleVerdict::Cause::Filter);
+
+        // Same selection is fresh.
+        QCOMPARE(verdict(current, current).action, StaleVerdict::Action::Fresh);
+
+        // Different seed UUIDs while selectedFibersOnly is enabled marks stale.
+        auto changedSeeds = current;
+        changedSeeds.selectedFiberUuids = {"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"};
+        const auto changed = verdict(current, changedSeeds);
+        QCOMPARE(changed.action, StaleVerdict::Action::MarkStale);
+        QCOMPARE(changed.cause, StaleVerdict::Cause::Filter);
+
+        // Reverting back to the built selection is fresh again.
+        QCOMPARE(verdict(built, built).action, StaleVerdict::Action::Fresh);
+        // Stored seed UUIDs are ignored when selectedFibersOnly is false.
+        auto allFibersWithSavedSeeds = built;
+        allFibersWithSavedSeeds.selectedFiberUuids = {"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"};
+        QCOMPARE(verdict(built, allFibersWithSavedSeeds).action, StaleVerdict::Action::Fresh);
+    }
 };
 
 QTEST_APPLESS_MAIN(TestFiberMapStaleness)

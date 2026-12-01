@@ -64,6 +64,7 @@ namespace vc::fiber_tracer { class FiberPredictionField; }
 
 // LineAnnotationController::beginFiberMapSnapshot's state, opaque to other headers.
 struct FiberMapSnapshotDecodeState;
+struct FiberMapCatalogReadState;
 
 class LineAnnotationController : public QObject
 {
@@ -388,16 +389,44 @@ public:
     // and edited in its voxels. Optionally prompts to bind an unbound fiber.
     bool ensureFiberInVolume(uint64_t id, bool prompt = false);
     [[nodiscard]] bool fiberBoundToVolume(uint64_t fiberId, const std::shared_ptr<Volume>& volume) const;
-    [[nodiscard]] FiberMapSnapshot fiberMapSnapshot() const;
-    // The same snapshot in three steps, so its store reads run off the GUI
-    // thread: begin (GUI: volume, catalog, a seeded read context), decode
-    // (any thread: the store decodes, with temporary ids for new fibers),
-    // finish (GUI: runtime ids, cache merge, conversion, umbilicus). finish
-    // throws when the project or fiber store changed since begin.
+    [[nodiscard]] FiberMapSnapshot fiberMapSnapshot(
+        const std::optional<std::vector<std::string>>& seedFiberUuids = std::nullopt,
+        bool expandLinkedNetworks = true) const;
+    // The same snapshot in three steps, so its store reads and coordinate
+    // conversions run off the GUI thread: begin (GUI: volume, catalog, a
+    // seeded read context), decode (any thread: optional linked-network
+    // expansion, store decodes, and annotation-frame geometry conversion with
+    // temporary ids for new fibers), finish (GUI: runtime ids, cache merge,
+    // link-id remap, umbilicus). finish throws when the project or fiber store
+    // changed since begin.
     using FiberMapSnapshotDecode = ::FiberMapSnapshotDecodeState;
-    [[nodiscard]] std::shared_ptr<FiberMapSnapshotDecode> beginFiberMapSnapshot() const;
+    [[nodiscard]] std::shared_ptr<FiberMapSnapshotDecode> beginFiberMapSnapshot(
+        const std::optional<std::vector<std::string>>& seedFiberUuids = std::nullopt,
+        bool expandLinkedNetworks = true) const;
     static void decodeFiberMapSnapshot(FiberMapSnapshotDecode& decode);
     [[nodiscard]] FiberMapSnapshot finishFiberMapSnapshot(FiberMapSnapshotDecode& decode) const;
+
+    // Lightweight catalog row for the Fiber Map's fiber picker (no geometry
+    // blobs read): enough to search, sort, and display H/V, link count,
+    // linked-network size, and length.
+    struct FiberMapCatalogItem {
+        std::string uuid;
+        std::string fileName;
+        QString label;
+        QString displayName;
+        char hvTag = '?';
+        int linkCount = 0;
+        int componentSize = 1;
+        double lengthVx = 0.0;
+    };
+    struct FiberMapCatalogResult {
+        std::vector<FiberMapCatalogItem> items;
+        std::optional<double> voxelSizeUm;
+        QString error;
+    };
+    using FiberMapCatalogRead = ::FiberMapCatalogReadState;
+    [[nodiscard]] std::shared_ptr<FiberMapCatalogRead> beginFiberMapCatalog() const;
+    static FiberMapCatalogResult readFiberMapCatalog(const FiberMapCatalogRead& read);
     // The current volume's stored umbilicus for a status line only; nothing is
     // cached, so call it on user-visible state changes rather than per frame.
     [[nodiscard]] UmbilicusStatus umbilicusStatus() const;
@@ -1514,6 +1543,7 @@ private:
     [[nodiscard]] static nlohmann::json fiberSourceMetadata(const StoredFiber& fiber);
     friend int runObjectStoreControllerTests();
     friend struct ::FiberMapSnapshotDecodeState;
+    friend struct ::FiberMapCatalogReadState;
     // Runtime handles <-> store identities; cleared with each attachment.
     mutable std::unordered_map<std::string, uint64_t> _fiberIdsByUuid;
     mutable std::unordered_map<uint64_t, std::string> _fiberUuidsById;

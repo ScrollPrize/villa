@@ -136,6 +136,7 @@ signals:
     void fiberSpanOpenRequested(uint64_t fiberId, int firstControlIndex, int secondControlIndex);
     void addFibersToPointCollectionsRequested(std::vector<uint64_t> fiberIds);
     void addFibersToSpiralFitRequested(std::vector<uint64_t> fiberIds);
+    void openFibersInFiberMapRequested(std::vector<uint64_t> fiberIds);
     void renameFiberFileRequested(uint64_t fiberId);
     void generateFibersRequested();
     void importFibersRequested();

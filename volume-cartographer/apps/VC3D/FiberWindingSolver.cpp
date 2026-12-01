@@ -1,6 +1,9 @@
 #include "FiberWindingSolver.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <chrono>
@@ -9,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -75,13 +79,31 @@ double median(std::vector<double> values)
     if (values.empty()) {
         return 0.0;
     }
-    std::sort(values.begin(), values.end());
     const std::size_t middle = values.size() / 2;
+    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle),
+                     values.end());
     if (values.size() % 2 == 1) {
         return values[middle];
     }
-    return 0.5 * (values[middle - 1] + values[middle]);
+    const double hi = values[middle];
+    const double lo = *std::max_element(
+        values.begin(), values.begin() + static_cast<std::ptrdiff_t>(middle));
+    return 0.5 * (lo + hi);
 }
+
+std::size_t lastRealSegmentOf(const std::vector<double>& psi, const std::vector<double>& z)
+{
+    std::size_t last = 0;
+    for (std::size_t i = 0; i + 1 < psi.size(); ++i) {
+        if (psi[i + 1] != psi[i] || z[i + 1] != z[i]) {
+            last = i;
+        }
+    }
+    return last;
+}
+
+constexpr std::size_t kSegmentChunkSize = 32;
+constexpr std::size_t kBranchChunkSize = 16;
 
 // Non-finite coordinates would reach sorts (strict-weak-ordering violation)
 // and float-to-integer casts (UB); a trace carrying any is unusable.
@@ -147,6 +169,7 @@ std::vector<Branch> splitBranches(const std::vector<double>& psi,
         }
         branch.psiMin = *std::min_element(branch.psi.begin(), branch.psi.end());
         branch.psiMax = *std::max_element(branch.psi.begin(), branch.psi.end());
+        branch.lastRealSegment = lastRealSegmentOf(branch.psi, branch.z);
         branches.push_back(std::move(branch));
     };
     for (std::size_t i = 1; i < z.size(); ++i) {
@@ -316,8 +339,56 @@ CanonicalTrace canonicalizeTrace(const FiberTrace& fiber, int chirality)
     }
     trace.radius = fiber.radius;
     trace.z = fiber.z;
+    const auto [zMinIt, zMaxIt] = std::minmax_element(trace.z.begin(), trace.z.end());
+    trace.zMin = *zMinIt;
+    trace.zMax = *zMaxIt;
+    trace.lastRealSegment = lastRealSegmentOf(trace.psi, trace.z);
+    if (trace.hvTag == 'H' && trace.psi.size() >= 2) {
+        const std::size_t segCount = trace.psi.size() - 1;
+        trace.segmentChunks.reserve((segCount + kSegmentChunkSize - 1) / kSegmentChunkSize);
+        for (std::size_t begin = 0; begin < segCount; begin += kSegmentChunkSize) {
+            const std::size_t end = std::min(begin + kSegmentChunkSize, segCount);
+            CanonicalTrace::SegmentChunk chunk;
+            chunk.segBegin = begin;
+            chunk.segEnd = end;
+            chunk.zMin = trace.z[begin];
+            chunk.zMax = trace.z[begin];
+            chunk.psiMin = trace.psi[begin];
+            chunk.psiMax = trace.psi[begin];
+            chunk.rMin = trace.radius[begin];
+            chunk.maxAbsDeltaPsi = 0.0;
+            for (std::size_t i = begin; i < end; ++i) {
+                const double z1 = trace.z[i + 1];
+                const double p1 = trace.psi[i + 1];
+                const double r1 = trace.radius[i + 1];
+                chunk.zMin = std::min(chunk.zMin, z1);
+                chunk.zMax = std::max(chunk.zMax, z1);
+                chunk.psiMin = std::min(chunk.psiMin, p1);
+                chunk.psiMax = std::max(chunk.psiMax, p1);
+                chunk.rMin = std::min(chunk.rMin, r1);
+                chunk.maxAbsDeltaPsi =
+                    std::max(chunk.maxAbsDeltaPsi, std::abs(p1 - trace.psi[i]));
+            }
+            trace.segmentChunks.push_back(chunk);
+        }
+    }
     if (trace.hvTag == 'V') {
         trace.branches = splitBranches(trace.psi, trace.z, trace.radius);
+        const std::size_t bCount = trace.branches.size();
+        trace.branchChunks.reserve((bCount + kBranchChunkSize - 1) / kBranchChunkSize);
+        for (std::size_t begin = 0; begin < bCount; begin += kBranchChunkSize) {
+            const std::size_t end = std::min(begin + kBranchChunkSize, bCount);
+            CanonicalTrace::BranchChunk chunk;
+            chunk.branchBegin = begin;
+            chunk.branchEnd = end;
+            chunk.zMin = trace.branches[begin].z.front();
+            chunk.zMax = trace.branches[begin].z.back();
+            for (std::size_t b = begin + 1; b < end; ++b) {
+                chunk.zMin = std::min(chunk.zMin, trace.branches[b].z.front());
+                chunk.zMax = std::max(chunk.zMax, trace.branches[b].z.back());
+            }
+            trace.branchChunks.push_back(chunk);
+        }
     }
     return trace;
 }
@@ -330,7 +401,10 @@ PairDetections detectPairCrossings(const CanonicalTrace& hTrace,
                                    const SolverParams& params)
 {
     PairDetections result;
-    if (hTrace.psi.empty() || vTrace.psi.empty()) {
+    if (hTrace.psi.empty() || vTrace.psi.empty() || vTrace.branches.empty()) {
+        return result;
+    }
+    if (hTrace.zMax < vTrace.zMin || hTrace.zMin > vTrace.zMax) {
         return result;
     }
     const bool trusted = hTrace.trusted && vTrace.trusted;
@@ -383,17 +457,6 @@ PairDetections detectPairCrossings(const CanonicalTrace& hTrace,
     const std::vector<double>& hPsi = hTrace.psi;
     const std::vector<double>& hZ = hTrace.z;
     const std::vector<double>& hR = hTrace.radius;
-    // The last segment of positive length on each polyline: the one whose end
-    // closes the trace, whatever repeated samples trail it.
-    const auto lastRealSegment = [](const std::vector<double>& psi, const std::vector<double>& z) {
-        std::size_t last = 0;
-        for (std::size_t i = 0; i + 1 < psi.size(); ++i) {
-            if (psi[i + 1] != psi[i] || z[i + 1] != z[i]) {
-                last = i;
-            }
-        }
-        return last;
-    };
     // The nearest sample before/after `index` that differs from it, or npos.
     const auto distinctBefore = [](const std::vector<double>& psi, const std::vector<double>& z,
                                    std::size_t index) {
@@ -413,85 +476,88 @@ PairDetections detectPairCrossings(const CanonicalTrace& hTrace,
         }
         return static_cast<std::size_t>(-1);
     };
-    const std::size_t hLastSegment = lastRealSegment(hPsi, hZ);
-    for (std::size_t branchIndex = 0; branchIndex < vTrace.branches.size(); ++branchIndex) {
-        const Branch& branch = vTrace.branches[branchIndex];
-        const double branchZLo = branch.z.front();
-        const double branchZHi = branch.z.back();
-        const std::size_t branchLastSegment = lastRealSegment(branch.psi, branch.z);
-        // The branch is stored ascending in z; its segments are walked back
-        // in the fiber's own polyline order for the orientation sign.
-        const int branchDirection = branch.forwardAscending ? 1 : -1;
-        for (std::size_t i = 0; i + 1 < hPsi.size(); ++i) {
-            const double zLo = std::min(hZ[i], hZ[i + 1]);
-            const double zHi = std::max(hZ[i], hZ[i + 1]);
-            if (zHi < branchZLo || zLo > branchZHi) {
-                continue;
-            }
-            // Candidate 2*pi translates of this H segment into the branch's
-            // lift window - computed before the gate, because a gated segment
-            // still says which translates it could have met.
-            const double segPsiLo = std::min(hPsi[i], hPsi[i + 1]);
-            const double segPsiHi = std::max(hPsi[i], hPsi[i + 1]);
-            const long long mLo = static_cast<long long>(
-                std::floor((branch.psiMin - segPsiHi) / kTwoPi));
-            const long long mHi = static_cast<long long>(
-                std::ceil((branch.psiMax - segPsiLo) / kTwoPi));
-            if (std::min(hR[i], hR[i + 1]) < params.minUmbilicusRadiusVx ||
-                std::abs(hPsi[i + 1] - hPsi[i]) > maxStep) {
-                ++result.gatedSegmentCount;
-                uncoveredSegments.insert(i);
-                for (long long m = mLo; m <= mHi; ++m) {
-                    const double lo = segPsiLo + kTwoPi * static_cast<double>(m);
-                    const double hi = segPsiHi + kTwoPi * static_cast<double>(m);
-                    if (hi >= branch.psiMin && lo <= branch.psiMax) {
-                        gapTranslates.insert(m);
-                    }
-                }
-                continue;
-            }
-            // V segments overlapping the H segment's z range, found by
-            // binary search on the branch's ascending z.
-            const auto zBegin = std::lower_bound(branch.z.begin(),
-                                                 branch.z.end(), zLo);
-            std::size_t j0 = static_cast<std::size_t>(zBegin - branch.z.begin());
-            j0 = j0 > 0 ? j0 - 1 : 0;
+    const std::size_t hLastSegment = hTrace.lastRealSegment;
+    const auto processHSegment = [&](const Branch& branch, std::size_t branchIndex,
+                                     std::size_t branchLastSegment, int branchDirection,
+                                     double branchZLo, double branchZHi, std::size_t i) {
+        const double zLo = std::min(hZ[i], hZ[i + 1]);
+        const double zHi = std::max(hZ[i], hZ[i + 1]);
+        if (zHi < branchZLo || zLo > branchZHi) {
+            return;
+        }
+        // Candidate 2*pi translates of this H segment into the branch's
+        // lift window - computed before the gate, because a gated segment
+        // still says which translates it could have met.
+        const double segPsiLo = std::min(hPsi[i], hPsi[i + 1]);
+        const double segPsiHi = std::max(hPsi[i], hPsi[i + 1]);
+        const long long mLo = static_cast<long long>(
+            std::floor((branch.psiMin - segPsiHi) / kTwoPi));
+        const long long mHi = static_cast<long long>(
+            std::ceil((branch.psiMax - segPsiLo) / kTwoPi));
+        if (std::min(hR[i], hR[i + 1]) < params.minUmbilicusRadiusVx ||
+            std::abs(hPsi[i + 1] - hPsi[i]) > maxStep) {
+            ++result.gatedSegmentCount;
+            uncoveredSegments.insert(i);
             for (long long m = mLo; m <= mHi; ++m) {
-                const double x0 = hPsi[i] + kTwoPi * static_cast<double>(m);
-                const double x1 = hPsi[i + 1] + kTwoPi * static_cast<double>(m);
-                if (std::max(x0, x1) < branch.psiMin ||
-                    std::min(x0, x1) > branch.psiMax) {
+                const double lo = segPsiLo + kTwoPi * static_cast<double>(m);
+                const double hi = segPsiHi + kTwoPi * static_cast<double>(m);
+                if (hi >= branch.psiMin && lo <= branch.psiMax) {
+                    gapTranslates.insert(m);
+                }
+            }
+            return;
+        }
+        bool haveJ0 = false;
+        std::size_t j0 = 0;
+        for (long long m = mLo; m <= mHi; ++m) {
+            const double x0 = hPsi[i] + kTwoPi * static_cast<double>(m);
+            const double x1 = hPsi[i + 1] + kTwoPi * static_cast<double>(m);
+            const double xLo = std::min(x0, x1);
+            const double xHi = std::max(x0, x1);
+            if (xHi < branch.psiMin || xLo > branch.psiMax) {
+                continue;
+            }
+            if (!haveJ0) {
+                // V segments overlapping the H segment's z range, found by
+                // binary search on the branch's ascending z (deferred until at
+                // least one translate actually meets the branch's psi window).
+                const auto zBegin = std::lower_bound(branch.z.begin(),
+                                                     branch.z.end(), zLo);
+                j0 = static_cast<std::size_t>(zBegin - branch.z.begin());
+                j0 = j0 > 0 ? j0 - 1 : 0;
+                haveJ0 = true;
+            }
+            for (std::size_t j = j0;
+                 j + 1 < branch.z.size() && branch.z[j] <= zHi; ++j) {
+                if (branch.z[j + 1] < zLo) {
                     continue;
                 }
-                for (std::size_t j = j0;
-                     j + 1 < branch.z.size() && branch.z[j] <= zHi; ++j) {
-                    if (branch.z[j + 1] < zLo) {
-                        continue;
+                const double bPsiLo = std::min(branch.psi[j], branch.psi[j + 1]);
+                const double bPsiHi = std::max(branch.psi[j], branch.psi[j + 1]);
+                const bool psiOverlap = xHi >= bPsiLo && xLo <= bPsiHi;
+                if (std::min(branch.r[j], branch.r[j + 1]) <
+                        params.minUmbilicusRadiusVx ||
+                    std::abs(branch.psi[j + 1] - branch.psi[j]) > maxStep) {
+                    ++result.gatedSegmentCount;
+                    if (psiOverlap) {
+                        gapTranslates.insert(m);
+                        uncoveredSegments.insert(i);
                     }
-                    const bool psiOverlap =
-                        std::max(x0, x1) >= std::min(branch.psi[j], branch.psi[j + 1]) &&
-                        std::min(x0, x1) <= std::max(branch.psi[j], branch.psi[j + 1]);
-                    // Overlap of positive length along the coordinate the
-                    // segments extend in (height for near-vertical ones).
-                    // Collinear segments sharing only an endpoint are left to
-                    // the neighbouring segments' own intersections; the
-                    // contact itself is not recorded.
-                    const bool alongZ = std::abs(x1 - x0) < std::abs(hZ[i + 1] - hZ[i]);
-                    const bool overlapProper = alongZ
-                        ? (zHi > std::min(branch.z[j], branch.z[j + 1]) &&
-                           zLo < std::max(branch.z[j], branch.z[j + 1]))
-                        : (std::max(x0, x1) > std::min(branch.psi[j], branch.psi[j + 1]) &&
-                           std::min(x0, x1) < std::max(branch.psi[j], branch.psi[j + 1]));
-                    if (std::min(branch.r[j], branch.r[j + 1]) <
-                            params.minUmbilicusRadiusVx ||
-                        std::abs(branch.psi[j + 1] - branch.psi[j]) > maxStep) {
-                        ++result.gatedSegmentCount;
-                        if (psiOverlap) {
-                            gapTranslates.insert(m);
-                            uncoveredSegments.insert(i);
-                        }
-                        continue;
-                    }
+                    continue;
+                }
+                if (xHi < bPsiLo - 1e-9 || xLo > bPsiHi + 1e-9) {
+                    continue;
+                }
+                // Overlap of positive length along the coordinate the
+                // segments extend in (height for near-vertical ones).
+                // Collinear segments sharing only an endpoint are left to
+                // the neighbouring segments' own intersections; the
+                // contact itself is not recorded.
+                const bool alongZ = std::abs(x1 - x0) < std::abs(hZ[i + 1] - hZ[i]);
+                const bool overlapProper = alongZ
+                    ? (zHi > std::min(branch.z[j], branch.z[j + 1]) &&
+                       zLo < std::max(branch.z[j], branch.z[j + 1]))
+                    : (xHi > bPsiLo && xLo < bPsiHi);
                     const double rx = x1 - x0;
                     const double rz = hZ[i + 1] - hZ[i];
                     const double sx = branch.psi[j + 1] - branch.psi[j];
@@ -950,6 +1016,68 @@ PairDetections detectPairCrossings(const CanonicalTrace& hTrace,
                     raw.push_back(crossing);
                 }
             }
+    };
+    const auto processBranch = [&](std::size_t branchIndex) {
+        const Branch& branch = vTrace.branches[branchIndex];
+        const double branchZLo = branch.z.front();
+        const double branchZHi = branch.z.back();
+        if (hTrace.zMax < branchZLo || hTrace.zMin > branchZHi) {
+            return;
+        }
+        const std::size_t branchLastSegment = branch.lastRealSegment;
+        // The branch is stored ascending in z; its segments are walked back
+        // in the fiber's own polyline order for the orientation sign.
+        const int branchDirection = branch.forwardAscending ? 1 : -1;
+        if (!hTrace.segmentChunks.empty()) {
+            for (const CanonicalTrace::SegmentChunk& chunk : hTrace.segmentChunks) {
+                if (chunk.zMax < branchZLo || chunk.zMin > branchZHi) {
+                    continue;
+                }
+                const bool chunkHasGated =
+                    chunk.rMin < params.minUmbilicusRadiusVx || chunk.maxAbsDeltaPsi > maxStep;
+                if (!chunkHasGated) {
+                    const long long cMLo = static_cast<long long>(
+                        std::floor((branch.psiMin - chunk.psiMax) / kTwoPi));
+                    const long long cMHi = static_cast<long long>(
+                        std::ceil((branch.psiMax - chunk.psiMin) / kTwoPi));
+                    bool psiAny = false;
+                    for (long long m = cMLo; m <= cMHi; ++m) {
+                        const double lift = kTwoPi * static_cast<double>(m);
+                        if (chunk.psiMax + lift >= branch.psiMin &&
+                            chunk.psiMin + lift <= branch.psiMax) {
+                            psiAny = true;
+                            break;
+                        }
+                    }
+                    if (!psiAny) {
+                        continue;
+                    }
+                }
+                for (std::size_t i = chunk.segBegin; i < chunk.segEnd; ++i) {
+                    processHSegment(branch, branchIndex, branchLastSegment, branchDirection,
+                                    branchZLo, branchZHi, i);
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i + 1 < hPsi.size(); ++i) {
+                processHSegment(branch, branchIndex, branchLastSegment, branchDirection,
+                                branchZLo, branchZHi, i);
+            }
+        }
+    };
+    if (!vTrace.branchChunks.empty()) {
+        for (const CanonicalTrace::BranchChunk& bChunk : vTrace.branchChunks) {
+            if (hTrace.zMax < bChunk.zMin || hTrace.zMin > bChunk.zMax) {
+                continue;
+            }
+            for (std::size_t branchIndex = bChunk.branchBegin;
+                 branchIndex < bChunk.branchEnd; ++branchIndex) {
+                processBranch(branchIndex);
+            }
+        }
+    } else {
+        for (std::size_t branchIndex = 0; branchIndex < vTrace.branches.size(); ++branchIndex) {
+            processBranch(branchIndex);
         }
     }
 
@@ -1068,7 +1196,8 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
     result.gatedSegmentCount = detections.gatedSegmentCount;
     result.tangentialCount = detections.tangentialCount;
     result.unresolvedCount = detections.unresolvedCount;
-    if (hTrace.psi.empty() || vTrace.psi.empty()) {
+    if (hTrace.psi.empty() || vTrace.psi.empty() ||
+        (detections.raw.empty() && detections.shallow.empty())) {
         return result;
     }
     const bool trusted = hTrace.trusted && vTrace.trusted;
@@ -1241,10 +1370,6 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
     std::vector<Crossing> raw = detections.raw;
     std::vector<Crossing> shallow = detections.shallow;
     const std::size_t detectionCount = detections.detectionCount;
-    const std::set<long long> gapTranslates(detections.gapTranslates.begin(),
-                                            detections.gapTranslates.end());
-    const std::set<long long> unresolvedTranslates(detections.unresolvedTranslates.begin(),
-                                                   detections.unresolvedTranslates.end());
 
     // Pair-local sort and merge of the transversal detections into the
     // representatives the legacy constraint path is built from, unchanged:
@@ -1803,8 +1928,13 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
                 heightHi = std::max(hZ[event.hSegment], hZ[event.hSegment + 1]);
             }
             bool inBand = counterLimb[event.vBranch];
-            for (const auto& [bandLo, bandHi] : runs[key.second].bands) {
-                inBand = inBand || (heightHi >= bandLo && heightLo <= bandHi);
+            if (!inBand) {
+                for (const auto& [bandLo, bandHi] : runs[key.second].bands) {
+                    if (heightHi >= bandLo && heightLo <= bandHi) {
+                        inBand = true;
+                        break;
+                    }
+                }
             }
             if (inBand) {
                 backStepKeys.insert(key);
@@ -1910,8 +2040,10 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
         }
         group.meanTransversality = transversalitySum / static_cast<double>(members.size());
         group.mixedSigns = anyInside && anyOutside;
-        group.coverageGap = gapTranslates.count(n) != 0;
-        group.unresolved = unresolvedTranslates.count(n) != 0;
+        group.coverageGap = std::binary_search(
+            detections.gapTranslates.begin(), detections.gapTranslates.end(), n);
+        group.unresolved = std::binary_search(
+            detections.unresolvedTranslates.begin(), detections.unresolvedTranslates.end(), n);
         // Completeness of the count is decided where the curtain is: the
         // stretch of the H trace whose lifted angle lies within the run's
         // angular window (its limbs' psi range plus the clearance) at this
@@ -1939,13 +2071,13 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
             bool any = false;
             int sideA = 0;
             int sideB = 0;
-            for (std::size_t i = 0; i + 1 < hPsi.size(); ++i) {
+            const auto checkHSeg = [&](std::size_t i) {
                 const double a = hPsi[i] + lift;
                 const double b = hPsi[i + 1] + lift;
                 const double segLo = std::min(a, b);
                 const double segHi = std::max(a, b);
                 if (segHi < windowLo || segLo > windowHi) {
-                    continue;
+                    return;
                 }
                 // Parameter range of the segment inside the window.
                 double t0 = 0.0;
@@ -1985,6 +2117,20 @@ PairCrossings classifyPairCrossings(const PairDetections& detections,
                     sideB = covered ? sideB : 0;
                 } else {
                     sideB = 0;
+                }
+            };
+            if (!hTrace.segmentChunks.empty()) {
+                for (const CanonicalTrace::SegmentChunk& chunk : hTrace.segmentChunks) {
+                    if (chunk.psiMax + lift < windowLo || chunk.psiMin + lift > windowHi) {
+                        continue;
+                    }
+                    for (std::size_t i = chunk.segBegin; i < chunk.segEnd; ++i) {
+                        checkHSeg(i);
+                    }
+                }
+            } else {
+                for (std::size_t i = 0; i + 1 < hPsi.size(); ++i) {
+                    checkHSeg(i);
                 }
             }
             group.traversalCovered =
@@ -2065,11 +2211,28 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
     const int chirality = inferChirality(fibers, params.chiralityOverride);
     const auto detectBegin = std::chrono::steady_clock::now();
     std::vector<CanonicalTrace> canonical(fibers.size());
-    for (std::size_t f = 0; f < fibers.size(); ++f) {
-        canonical[f] = canonicalizeTrace(fibers[f], chirality);
+    const unsigned hwThreads = std::max(1u, std::thread::hardware_concurrency());
+    if (fibers.size() >= 16 && hwThreads > 1) {
+        const std::size_t nThreads = std::min<std::size_t>(hwThreads, fibers.size());
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(nThreads - 1);
+        const auto runCanon = [&]() {
+            for (;;) {
+                const std::size_t f = next.fetch_add(1, std::memory_order_relaxed);
+                if (f >= fibers.size()) break;
+                canonical[f] = canonicalizeTrace(fibers[f], chirality);
+            }
+        };
+        for (std::size_t t = 1; t < nThreads; ++t) workers.emplace_back(runCanon);
+        runCanon();
+        for (auto& w : workers) w.join();
+    } else {
+        for (std::size_t f = 0; f < fibers.size(); ++f) {
+            canonical[f] = canonicalizeTrace(fibers[f], chirality);
+        }
     }
-    std::deque<PairCrossings> shards;
-    std::vector<PairDetection> detections;
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
     for (std::size_t h = 0; h < fibers.size(); ++h) {
         if (canonical[h].hvTag != 'H' || canonical[h].psi.empty()) {
             continue;
@@ -2078,11 +2241,44 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
             if (canonical[v].hvTag != 'V' || canonical[v].psi.empty()) {
                 continue;
             }
-            shards.push_back(classifyPairCrossings(
-                detectPairCrossings(canonical[h], canonical[v], params), canonical[h],
-                canonical[v], seamAnchors(canonical, h, v, links), {}, params));
-            detections.push_back(PairDetection{h, v, &shards.back()});
+            pairs.emplace_back(h, v);
         }
+    }
+    std::vector<PairCrossings> shards(pairs.size());
+    if (pairs.size() >= 64 && hwThreads > 1) {
+        const std::size_t nThreads = std::min<std::size_t>(hwThreads, pairs.size());
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> workers;
+        workers.reserve(nThreads - 1);
+        constexpr std::size_t kBatch = 16;
+        const auto runPairs = [&]() {
+            for (;;) {
+                const std::size_t start = next.fetch_add(kBatch, std::memory_order_relaxed);
+                if (start >= pairs.size()) break;
+                const std::size_t end = std::min(start + kBatch, pairs.size());
+                for (std::size_t idx = start; idx < end; ++idx) {
+                    const auto [h, v] = pairs[idx];
+                    shards[idx] = classifyPairCrossings(
+                        detectPairCrossings(canonical[h], canonical[v], params), canonical[h],
+                        canonical[v], seamAnchors(canonical, h, v, links), {}, params);
+                }
+            }
+        };
+        for (std::size_t t = 1; t < nThreads; ++t) workers.emplace_back(runPairs);
+        runPairs();
+        for (auto& w : workers) w.join();
+    } else {
+        for (std::size_t idx = 0; idx < pairs.size(); ++idx) {
+            const auto [h, v] = pairs[idx];
+            shards[idx] = classifyPairCrossings(
+                detectPairCrossings(canonical[h], canonical[v], params), canonical[h],
+                canonical[v], seamAnchors(canonical, h, v, links), {}, params);
+        }
+    }
+    std::vector<PairDetection> detections;
+    detections.reserve(pairs.size());
+    for (std::size_t idx = 0; idx < pairs.size(); ++idx) {
+        detections.push_back(PairDetection{pairs[idx].first, pairs[idx].second, &shards[idx]});
     }
     const double detectMs = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - detectBegin)
@@ -2166,9 +2362,20 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
                          return std::tie(a->hFiber, a->vFiber) <
                                 std::tie(b->hFiber, b->vFiber);
                      });
+    std::size_t totalCrossings = 0;
+    std::size_t totalEvents = 0;
+    std::size_t totalGroups = 0;
+    for (const PairDetection* detection : ordered_detections) {
+        totalCrossings += detection->detection->crossings.size();
+        totalEvents += detection->detection->events.size();
+        totalGroups += detection->detection->groups.size();
+    }
     std::vector<Crossing> merged;
+    merged.reserve(totalCrossings);
     std::vector<Crossing>& events = result.events;
+    events.reserve(totalEvents);
     std::vector<CrossingGroup>& groups = result.groups;
+    groups.reserve(totalGroups);
     for (const PairDetection* detection : ordered_detections) {
         result.gatedSegmentCount += detection->detection->gatedSegmentCount;
         result.tangentialCount += detection->detection->tangentialCount;
@@ -2323,14 +2530,99 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
     // --- Repair: while a positive cycle exists, drop the cycle's weakest
     // constraint, discounting by how often a constraint has already sat in a
     // detected cycle.
-    std::vector<int> seen(constraints.size(), 0);
+    // Compact active-edge array (16 bytes/edge when weights fit in int32, vs
+    // 48 bytes for Constraint) plus per-node last-modified pass stamp so edges
+    // whose source was unchanged in the previous and current pass skip x[]
+    // reads completely while preserving exact Gauss-Seidel relaxation order.
+    const std::size_t constraintCount = constraints.size();
+    std::vector<int> seen(constraintCount, 0);
     std::vector<long long> x(count, 0);
     std::vector<long long> pred(count, -1);
+    std::vector<uint32_t> nodeModPass(count, 0);
+    std::vector<uint32_t> visitStamp(count, 0);
+    uint32_t nextStamp = 0;
+    std::vector<std::size_t> cycle;
+
+    // Finds a cycle in the current predecessor graph `pred` in O(count) time.
+    // Every cycle in `pred` is provably a positive-weight cycle (each edge
+    // u->v had x[v] = x[u] + w when set, x is monotonically non-decreasing,
+    // and the most recently relaxed edge strictly increased x[v], so sum(w) > 0).
+    // Returns the cycle entry vertex, or `count` when `pred` is a forest.
+    const auto findPredCycle = [&](std::size_t hint, bool fullScan) -> std::size_t {
+        if (hint < count) {
+            // Fast path: walk back from the most recently relaxed vertex.
+            if (++nextStamp == 0) {
+                std::fill(visitStamp.begin(), visitStamp.end(), 0);
+                nextStamp = 1;
+            }
+            const uint32_t stamp = nextStamp;
+            std::size_t node = hint;
+            while (pred[node] >= 0 && visitStamp[node] != stamp) {
+                visitStamp[node] = stamp;
+                node = constraints[static_cast<std::size_t>(pred[node])].from;
+            }
+            if (pred[node] >= 0 && visitStamp[node] == stamp) {
+                return node;
+            }
+        }
+        if (!fullScan) {
+            return count;
+        }
+        // Full O(count) scan across all vertices; reset stamps cleanly so
+        // earlier-scan marks can short-circuit chains that hit acyclic roots.
+        if (nextStamp > std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(count) - 2) {
+            std::fill(visitStamp.begin(), visitStamp.end(), 0);
+            nextStamp = 0;
+        }
+        const uint32_t scanBase = nextStamp + 1;
+        for (std::size_t start = 0; start < count; ++start) {
+            if (pred[start] < 0 || visitStamp[start] >= scanBase) {
+                continue;
+            }
+            const uint32_t stamp = ++nextStamp;
+            std::size_t node = start;
+            while (pred[node] >= 0) {
+                if (visitStamp[node] == stamp) {
+                    return node;
+                }
+                if (visitStamp[node] >= scanBase) {
+                    break;
+                }
+                visitStamp[node] = stamp;
+                node = constraints[static_cast<std::size_t>(pred[node])].from;
+            }
+        }
+        return count;
+    };
+
+    struct FastEdge {
+        uint32_t from;
+        uint32_t to;
+        long long weight;
+        uint32_t ci;
+    };
+    std::vector<FastEdge> activeEdges;
+    activeEdges.reserve(constraintCount);
+    for (std::size_t ci = 0; ci < constraintCount; ++ci) {
+        activeEdges.push_back(FastEdge{
+            static_cast<uint32_t>(constraints[ci].from),
+            static_cast<uint32_t>(constraints[ci].to),
+            constraints[ci].weight,
+            static_cast<uint32_t>(ci)});
+    }
     const auto dropConstraint = [&](std::size_t ci) {
         constraints[ci].active = false;
-        if (constraints[ci].pair >= 0) {
-            constraints[static_cast<std::size_t>(constraints[ci].pair)].active = false;
+        long long pairIdx = constraints[ci].pair;
+        if (pairIdx >= 0) {
+            constraints[static_cast<std::size_t>(pairIdx)].active = false;
         }
+        activeEdges.erase(
+            std::remove_if(activeEdges.begin(), activeEdges.end(),
+                           [ci, pairIdx](const FastEdge& e) {
+                               return e.ci == ci ||
+                                      (pairIdx >= 0 && e.ci == static_cast<std::size_t>(pairIdx));
+                           }),
+            activeEdges.end());
         const SourceRef source = constraints[ci].source;
         switch (source.kind) {
         case SourceKind::Crossing:
@@ -2349,42 +2641,63 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
     for (;;) {
         std::fill(x.begin(), x.end(), 0);
         std::fill(pred.begin(), pred.end(), -1);
+        std::fill(nodeModPass.begin(), nodeModPass.end(), 0);
         std::size_t relaxed = count;
-        bool changed = true;
-        for (std::size_t pass = 0; pass <= count && changed; ++pass) {
+        std::size_t cycleNode = count;
+        bool changed = false;
+        // Pass 1 (corresponds to pass == 0): x starts at 0, so an edge can
+        // relax only if weight > 0 or its source was already relaxed in pass 1.
+        for (const FastEdge& e : activeEdges) {
+            if (e.weight <= 0 && nodeModPass[e.from] == 0) {
+                continue;
+            }
+            const long long cand = x[e.from] + e.weight;
+            if (cand > x[e.to]) {
+                x[e.to] = cand;
+                pred[e.to] = static_cast<long long>(e.ci);
+                nodeModPass[e.to] = 1;
+                relaxed = e.to;
+                changed = true;
+            }
+        }
+        if (changed) {
+            cycleNode = findPredCycle(relaxed, /*fullScan=*/false);
+        }
+        for (uint32_t pass = 2;
+             pass <= static_cast<uint32_t>(count + 1) && changed && cycleNode == count;
+             ++pass) {
             changed = false;
-            for (std::size_t ci = 0; ci < constraints.size(); ++ci) {
-                const Constraint& constraint = constraints[ci];
-                if (!constraint.active) {
+            const uint32_t prevPass = pass - 1;
+            for (const FastEdge& e : activeEdges) {
+                if (nodeModPass[e.from] < prevPass) {
                     continue;
                 }
-                if (x[constraint.from] + constraint.weight > x[constraint.to]) {
-                    x[constraint.to] = x[constraint.from] + constraint.weight;
-                    pred[constraint.to] = static_cast<long long>(ci);
-                    relaxed = constraint.to;
+                const long long cand = x[e.from] + e.weight;
+                if (cand > x[e.to]) {
+                    x[e.to] = cand;
+                    pred[e.to] = static_cast<long long>(e.ci);
+                    nodeModPass[e.to] = pass;
+                    relaxed = e.to;
                     changed = true;
                 }
             }
+            if (changed) {
+                const bool fullScan =
+                    pass <= 8 || (pass & 7u) == 0u || pass == static_cast<uint32_t>(count + 1);
+                cycleNode = findPredCycle(relaxed, fullScan);
+            }
         }
-        if (!changed) {
+        if (!changed && cycleNode == count) {
             break;
         }
-        // Walk predecessors until a node repeats: that node sits on a
-        // predecessor cycle, which is the positive cycle (or feeds off one).
-        std::vector<char> visited(count, 0);
-        std::size_t node = relaxed;
-        while (pred[node] >= 0 && visited[node] == 0) {
-            visited[node] = 1;
-            node = constraints[static_cast<std::size_t>(pred[node])].from;
-        }
-        std::vector<std::size_t> cycle;
-        if (pred[node] >= 0) {
-            std::size_t walk = node;
+        cycle.clear();
+        if (cycleNode < count && pred[cycleNode] >= 0) {
+            std::size_t walk = cycleNode;
             do {
                 const std::size_t ci = static_cast<std::size_t>(pred[walk]);
                 cycle.push_back(ci);
                 walk = constraints[ci].from;
-            } while (walk != node && cycle.size() <= constraints.size());
+            } while (walk != cycleNode && cycle.size() <= constraintCount);
         } else {
             // Defensive: the chain died before looping. Dropping the edge that
             // performed the final relaxation still makes progress.
@@ -2500,84 +2813,131 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
         blockOf[i] = blockRoot(i);
     }
 
-    // --- Local radial-ordering cost. One z-sorted point set over every fiber;
-    // membership in the comparison set is a flag consulted per query.
-    std::vector<OrdinalPoint> points;
+    // --- Local radial-ordering cost. 2D (angle-bin, z-sorted) point index over
+    // every fiber; membership in the comparison set is a flag consulted per
+    // query. Every ordinal cost accumulates exact dyadic half-integers (0, 0.5,
+    // 1.0), so visiting qualifying neighbours by angular bin produces the exact
+    // same cost and candidate vote counts while pruning non-overlapping angles.
+    std::vector<std::vector<std::size_t>> fiberSamples(count);
+    for (std::size_t f = 0; f < count; ++f) {
+        if (usable(f)) {
+            fiberSamples[f] = sampleIndices(psi[f].size());
+        }
+    }
+    constexpr int kAngleBins = 64;
+    constexpr double kBinWidth = kTwoPi / static_cast<double>(kAngleBins);
+    struct AngleBin {
+        std::vector<OrdinalPoint> pts;
+        std::vector<double> zs;
+        double minR = std::numeric_limits<double>::infinity();
+        double psiLo = std::numeric_limits<double>::infinity();
+        double psiHi = -std::numeric_limits<double>::infinity();
+    };
+    std::array<AngleBin, kAngleBins> angleBins;
     for (std::size_t f = 0; f < count; ++f) {
         if (!usable(f)) {
             continue;
         }
-        for (const std::size_t i : sampleIndices(psi[f].size())) {
-            points.push_back(OrdinalPoint{fibers[f].z[i], psi[f][i],
-                                          fibers[f].radius[i], f});
+        for (const std::size_t i : fiberSamples[f]) {
+            const double pWrap = wrappedDelta(psi[f][i], 0.0);
+            const int b = std::clamp(
+                static_cast<int>(std::floor((pWrap + M_PI) / kBinWidth)),
+                0, kAngleBins - 1);
+            AngleBin& bin = angleBins[static_cast<std::size_t>(b)];
+            const double rVal = fibers[f].radius[i];
+            bin.pts.push_back(OrdinalPoint{fibers[f].z[i], psi[f][i], rVal, f});
+            bin.minR = std::min(bin.minR, rVal);
+            bin.psiLo = std::min(bin.psiLo, pWrap);
+            bin.psiHi = std::max(bin.psiHi, pWrap);
         }
     }
-    std::sort(points.begin(), points.end(),
-              [](const OrdinalPoint& a, const OrdinalPoint& b) { return a.z < b.z; });
-    std::vector<double> pointZ(points.size());
-    for (std::size_t i = 0; i < points.size(); ++i) {
-        pointZ[i] = points[i].z;
+    for (AngleBin& bin : angleBins) {
+        if (bin.pts.empty()) {
+            continue;
+        }
+        std::sort(bin.pts.begin(), bin.pts.end(),
+                  [](const OrdinalPoint& a, const OrdinalPoint& b) { return a.z < b.z; });
+        bin.zs.resize(bin.pts.size());
+        for (std::size_t i = 0; i < bin.pts.size(); ++i) {
+            bin.zs[i] = bin.pts[i].z;
+        }
     }
     std::vector<bool> active(count, false);
     constexpr std::size_t kNoBlock = std::numeric_limits<std::size_t>::max();
 
-    // Ordering violations of fiber f at offset turns kf against the active
-    // set. Neighbouring samples share a ray to within the window, so their
-    // winding difference is near-integer; the tie band says whether the radii
-    // demand the same winding, and a strict order is only asserted once |dr|
-    // clears the crumple-slope allowances for the pair's z and arc
-    // separation - anything in between carries no information. Pairs inside
-    // excludeBlock are skipped: a block evaluating its own move must not
-    // score against members it is about to move with.
-    const auto ordinalCost = [&](std::size_t f, long long kf,
-                                 std::size_t excludeBlock, std::size_t* pairs) {
-        double cost = 0.0;
-        std::size_t pairCount = 0;
-        for (const std::size_t i : sampleIndices(psi[f].size())) {
+    struct OrdinalPair {
+        std::size_t fiber = 0;
+        double wpBase = 0.0;
+        double wqBase = 0.0;
+        bool tie = false;
+        bool outward = false;  // dr > 0 for strict pairs
+    };
+
+    const auto forEachOrdinalNeighbor = [&](std::size_t f, std::size_t excludeBlock, auto&& fn) {
+        for (const std::size_t i : fiberSamples[f]) {
             const double z = fibers[f].z[i];
             const double p = psi[f][i];
             const double r = fibers[f].radius[i];
-            const auto lo = std::lower_bound(pointZ.begin(), pointZ.end(),
-                                             z - params.neighborhoodZVx);
-            const auto hi = std::upper_bound(pointZ.begin(), pointZ.end(),
-                                             z + params.neighborhoodZVx);
-            for (auto it = lo; it != hi; ++it) {
-                const OrdinalPoint& q = points[static_cast<std::size_t>(
-                    it - pointZ.begin())];
-                if (q.fiber == f || !active[q.fiber] ||
-                    (excludeBlock != kNoBlock && blockOf[q.fiber] == excludeBlock)) {
+            const double pWrap = wrappedDelta(p, 0.0);
+            const double zQueryLo = z - params.neighborhoodZVx;
+            const double zQueryHi = z + params.neighborhoodZVx;
+            for (const AngleBin& bin : angleBins) {
+                if (bin.pts.empty()) {
                     continue;
                 }
-                const double arc =
-                    std::abs(wrappedDelta(p, q.psi)) * 0.5 * (r + q.r);
-                if (arc > params.neighborhoodArcVx) {
+                double minDpsi = 0.0;
+                if (pWrap < bin.psiLo || pWrap > bin.psiHi) {
+                    minDpsi = std::min(std::abs(wrappedDelta(pWrap, bin.psiLo)),
+                                       std::abs(wrappedDelta(pWrap, bin.psiHi)));
+                }
+                if (minDpsi > 1e-9 &&
+                    (minDpsi - 1e-9) * 0.5 * (r + bin.minR) > params.neighborhoodArcVx) {
                     continue;
                 }
-                const double wp = p / kTwoPi + static_cast<double>(kf);
-                const double wq = q.psi / kTwoPi +
-                                  static_cast<double>(k[q.fiber]);
-                const long long dw = std::llround(wp - wq);
-                const double dr = r - q.r;
-                const double strictFloor = params.tieBandVx +
-                    params.radialSlopePerZVx * std::abs(z - q.z) +
-                    params.radialSlopePerArcVx * arc;
-                if (std::abs(dr) <= params.tieBandVx) {
-                    ++pairCount;
-                    cost += 0.5 * static_cast<double>(std::min<long long>(
-                                      std::llabs(dw), 2));
-                } else if (std::abs(dr) > strictFloor) {
-                    ++pairCount;
-                    if (dw == 0 || (dw > 0) != (dr > 0.0)) {
-                        cost += 1.0;
+                const auto lo = std::lower_bound(bin.zs.begin(), bin.zs.end(), zQueryLo);
+                const auto hi = std::upper_bound(lo, bin.zs.end(), zQueryHi);
+                const std::size_t idxLo = static_cast<std::size_t>(lo - bin.zs.begin());
+                const std::size_t idxHi = static_cast<std::size_t>(hi - bin.zs.begin());
+                for (std::size_t idx = idxLo; idx < idxHi; ++idx) {
+                    const OrdinalPoint& q = bin.pts[idx];
+                    if (q.fiber == f || !active[q.fiber] ||
+                        (excludeBlock != kNoBlock && blockOf[q.fiber] == excludeBlock)) {
+                        continue;
+                    }
+                    const double arc =
+                        std::abs(wrappedDelta(p, q.psi)) * 0.5 * (r + q.r);
+                    if (arc > params.neighborhoodArcVx) {
+                        continue;
+                    }
+                    const double dr = r - q.r;
+                    const double strictFloor = params.tieBandVx +
+                        params.radialSlopePerZVx * std::abs(z - q.z) +
+                        params.radialSlopePerArcVx * arc;
+                    if (std::abs(dr) <= params.tieBandVx) {
+                        fn(i, p, q, true, false);
+                    } else if (std::abs(dr) > strictFloor) {
+                        fn(i, p, q, false, dr > 0.0);
                     }
                 }
             }
         }
-        if (pairs != nullptr) {
-            *pairs = pairCount;
-        }
-        return cost;
     };
+
+    // Pre-build per-block boundary constraints once (O(E) total instead of
+    // rescanning all constraints on every island's ascend call).
+    std::vector<std::vector<const Constraint*>> boundaryOfBlock(count);
+    for (const Constraint& constraint : constraints) {
+        if (!constraint.active) {
+            continue;
+        }
+        const std::size_t fromBlock = blockOf[constraint.from];
+        const std::size_t toBlock = blockOf[constraint.to];
+        if (fromBlock == toBlock) {
+            continue;
+        }
+        boundaryOfBlock[fromBlock].push_back(&constraint);
+        boundaryOfBlock[toBlock].push_back(&constraint);
+    }
 
     // Slack moves within the feasible interval toward the best local radial
     // ordering, one equality block at a time; constraints internal to the
@@ -2585,12 +2945,8 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
     // neighbours' current values, so feasibility is invariant.
     //
     // Everything k-independent is hoisted out of the pass loop: each block's
-    // boundary constraints (bounds are integer max/min, so subsetting cannot
-    // change them) and each member's ordinal pair list - the neighbourhood
-    // test uses only z and arc, never k, so the pair set, its order, and
-    // each pair's tie/strict classification are fixed for the whole ascent.
-    // The per-candidate cost then evaluates the identical expressions over
-    // the identical pairs in the identical order as the unhoisted form.
+    // boundary constraints and each member's ordinal pair list (built lazily on
+    // the first pass a block actually has slack to move, skipping rigid blocks).
     const auto ascend = [&](const std::vector<std::size_t>& members) {
         std::map<std::size_t, std::vector<std::size_t>> blocks;
         for (const std::size_t f : members) {
@@ -2598,126 +2954,77 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
                 blocks[blockOf[f]].push_back(f);
             }
         }
-        // Boundary constraints per block, in constraint order.
-        std::map<std::size_t, std::vector<const Constraint*>> boundary;
-        for (const Constraint& constraint : constraints) {
-            if (!constraint.active) {
-                continue;
-            }
-            const std::size_t fromBlock = blockOf[constraint.from];
-            const std::size_t toBlock = blockOf[constraint.to];
-            if (fromBlock == toBlock) {
-                continue;
-            }
-            if (blocks.count(fromBlock) != 0) {
-                boundary[fromBlock].push_back(&constraint);
-            }
-            if (blocks.count(toBlock) != 0) {
-                boundary[toBlock].push_back(&constraint);
-            }
-        }
-        // Ordinal pairs per member, in ordinalCost's own iteration order.
-        struct OrdinalPair {
-            std::size_t fiber = 0;
-            double wpBase = 0.0;
-            double wqBase = 0.0;
-            bool tie = false;
-            bool outward = false;  // dr > 0 for strict pairs
-        };
-        std::map<std::size_t, std::vector<OrdinalPair>> pairsOf;
-        for (const auto& [block, blockMembers] : blocks) {
+        std::vector<std::vector<OrdinalPair>> pairsOf(count);
+        std::vector<uint8_t> pairsBuilt(count, 0);
+        const auto ensureBlockPairs = [&](std::size_t block,
+                                          const std::vector<std::size_t>& blockMembers) {
             for (const std::size_t f : blockMembers) {
+                if (pairsBuilt[f]) {
+                    continue;
+                }
+                pairsBuilt[f] = 1;
                 std::vector<OrdinalPair>& list = pairsOf[f];
-                for (const std::size_t i : sampleIndices(psi[f].size())) {
-                    const double z = fibers[f].z[i];
-                    const double p = psi[f][i];
-                    const double r = fibers[f].radius[i];
-                    const auto lo = std::lower_bound(pointZ.begin(), pointZ.end(),
-                                                     z - params.neighborhoodZVx);
-                    const auto hi = std::upper_bound(pointZ.begin(), pointZ.end(),
-                                                     z + params.neighborhoodZVx);
-                    for (auto it = lo; it != hi; ++it) {
-                        const OrdinalPoint& q = points[static_cast<std::size_t>(
-                            it - pointZ.begin())];
-                        if (q.fiber == f || !active[q.fiber] ||
-                            blockOf[q.fiber] == block) {
-                            continue;
-                        }
-                        const double arc =
-                            std::abs(wrappedDelta(p, q.psi)) * 0.5 * (r + q.r);
-                        if (arc > params.neighborhoodArcVx) {
-                            continue;
-                        }
-                        const double dr = r - q.r;
-                        const double strictFloor = params.tieBandVx +
-                            params.radialSlopePerZVx * std::abs(z - q.z) +
-                            params.radialSlopePerArcVx * arc;
-                        if (std::abs(dr) <= params.tieBandVx) {
-                            list.push_back(OrdinalPair{q.fiber, p / kTwoPi,
-                                                       q.psi / kTwoPi, true,
-                                                       false});
-                        } else if (std::abs(dr) > strictFloor) {
-                            list.push_back(OrdinalPair{q.fiber, p / kTwoPi,
-                                                       q.psi / kTwoPi, false,
-                                                       dr > 0.0});
-                        }
-                    }
-                }
+                forEachOrdinalNeighbor(f, block, [&](std::size_t, double p,
+                                                     const OrdinalPoint& q, bool tie,
+                                                     bool outward) {
+                    list.push_back(OrdinalPair{q.fiber, p / kTwoPi, q.psi / kTwoPi, tie, outward});
+                });
             }
-        }
-        const auto pairCost = [&](const std::vector<OrdinalPair>& list,
-                                  long long kf) {
-            double cost = 0.0;
-            for (const OrdinalPair& pair : list) {
-                const double wp = pair.wpBase + static_cast<double>(kf);
-                const double wq = pair.wqBase +
-                                  static_cast<double>(k[pair.fiber]);
-                const long long dw = std::llround(wp - wq);
-                if (pair.tie) {
-                    cost += 0.5 * static_cast<double>(std::min<long long>(
-                                      std::llabs(dw), 2));
-                } else if (dw == 0 || (dw > 0) != pair.outward) {
-                    cost += 1.0;
-                }
-            }
-            return cost;
         };
+        constexpr std::size_t kMaxWindowSpan = static_cast<std::size_t>(2 * kAscentWindow + 1);
         for (int pass = 0; pass < kAscentPasses; ++pass) {
             bool changed = false;
             for (const auto& [block, blockMembers] : blocks) {
                 long long deltaLo = -kAscentWindow;
                 long long deltaHi = kAscentWindow;
-                const auto boundaryIt = boundary.find(block);
-                if (boundaryIt != boundary.end()) {
-                    for (const Constraint* constraint : boundaryIt->second) {
-                        if (blockOf[constraint->to] == block) {
-                            deltaLo = std::max(deltaLo, k[constraint->from] +
-                                                            constraint->weight -
-                                                            k[constraint->to]);
-                        } else {
-                            deltaHi = std::min(deltaHi, k[constraint->to] -
-                                                            constraint->weight -
-                                                            k[constraint->from]);
-                        }
+                for (const Constraint* constraint : boundaryOfBlock[block]) {
+                    if (blockOf[constraint->to] == block) {
+                        deltaLo = std::max(deltaLo, k[constraint->from] +
+                                                        constraint->weight -
+                                                        k[constraint->to]);
+                    } else {
+                        deltaHi = std::min(deltaHi, k[constraint->to] -
+                                                        constraint->weight -
+                                                        k[constraint->from]);
                     }
                 }
                 if (deltaLo > 0 || deltaHi < 0 || deltaLo == deltaHi) {
                     continue;
                 }
-                const auto costAt = [&](long long delta) {
-                    double cost = 0.0;
-                    for (const std::size_t f : blockMembers) {
-                        cost += pairCost(pairsOf[f], k[f] + delta);
+                ensureBlockPairs(block, blockMembers);
+                // Evaluate every candidate delta in [deltaLo, deltaHi] in one
+                // pass over each member's ordinal pairs.
+                const std::size_t span = static_cast<std::size_t>(deltaHi - deltaLo + 1);
+                std::array<double, kMaxWindowSpan> deltaCosts{};
+                for (const std::size_t f : blockMembers) {
+                    const long long kf0 = k[f];
+                    for (const OrdinalPair& pair : pairsOf[f]) {
+                        const double baseDiff =
+                            (pair.wpBase + static_cast<double>(kf0)) -
+                            (pair.wqBase + static_cast<double>(k[pair.fiber]));
+                        const long long baseDw = std::llround(baseDiff);
+                        // Notice (wpBase + (kf0 + delta)) - wq differs from baseDiff + delta
+                        // only by exact integer `delta` (exact in IEEE-754 double since
+                        // |baseDiff|, |delta| << 2^52), so llround shifts by exact `delta`.
+                        for (std::size_t d = 0; d < span; ++d) {
+                            const long long dw = baseDw + (deltaLo + static_cast<long long>(d));
+                            if (pair.tie) {
+                                deltaCosts[d] += 0.5 * static_cast<double>(
+                                    std::min<long long>(std::llabs(dw), 2));
+                            } else if (dw == 0 || (dw > 0) != pair.outward) {
+                                deltaCosts[d] += 1.0;
+                            }
+                        }
                     }
-                    return cost;
-                };
+                }
                 long long best = 0;
-                double bestCost = costAt(0);
-                for (long long delta = deltaLo; delta <= deltaHi; ++delta) {
+                double bestCost = deltaCosts[static_cast<std::size_t>(-deltaLo)];
+                for (std::size_t d = 0; d < span; ++d) {
+                    const long long delta = deltaLo + static_cast<long long>(d);
                     if (delta == 0) {
                         continue;
                     }
-                    const double cost = costAt(delta);
+                    const double cost = deltaCosts[d];
                     if (cost < bestCost ||
                         (cost == bestCost &&
                          std::llabs(delta) < std::llabs(best))) {
@@ -2775,6 +3082,12 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
     // everything anchored so far, then their own slack ascent. Anchored
     // islands join the comparison set, so ordering is defined but
     // deterministic.
+    struct IslandPair {
+        double baseDiff = 0.0;  // (p/2pi + k[f]) - (q.psi/2pi + k[q.fiber])
+        bool tie = false;
+        bool outward = false;
+    };
+    std::vector<IslandPair> islandPairs;
     for (std::size_t c = 0; c < components.size(); ++c) {
         if (c == primaryIndex) {
             continue;
@@ -2784,45 +3097,23 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
         // Candidate shifts implied by neighbouring anchored samples - but
         // only pairs that would actually score (tie or strict) may nominate:
         // a shift suggested by dead-zone geometry would be a guess that every
-        // candidate then scores at zero.
+        // candidate then scores at zero. Collect the exact scoring pairs in the
+        // same pass so candidate evaluation needs zero further spatial queries.
         std::map<long long, std::size_t> candidates;
+        islandPairs.clear();
         for (const std::size_t f : island) {
             if (!usable(f)) {
                 continue;
             }
-            for (const std::size_t i : sampleIndices(psi[f].size())) {
-                const double z = fibers[f].z[i];
-                const double p = psi[f][i];
-                const double r = fibers[f].radius[i];
-                const auto lo = std::lower_bound(pointZ.begin(), pointZ.end(),
-                                                 z - params.neighborhoodZVx);
-                const auto hi = std::upper_bound(pointZ.begin(), pointZ.end(),
-                                                 z + params.neighborhoodZVx);
-                for (auto it = lo; it != hi; ++it) {
-                    const OrdinalPoint& q = points[static_cast<std::size_t>(
-                        it - pointZ.begin())];
-                    if (!active[q.fiber]) {
-                        continue;
-                    }
-                    const double arc =
-                        std::abs(wrappedDelta(p, q.psi)) * 0.5 * (r + q.r);
-                    if (arc > params.neighborhoodArcVx) {
-                        continue;
-                    }
-                    const double dr = r - q.r;
-                    const double strictFloor = params.tieBandVx +
-                        params.radialSlopePerZVx * std::abs(z - q.z) +
-                        params.radialSlopePerArcVx * arc;
-                    if (std::abs(dr) > params.tieBandVx &&
-                        std::abs(dr) <= strictFloor) {
-                        continue;
-                    }
-                    const double wp = windingAt(f, i);
-                    const double wq = q.psi / kTwoPi +
-                                      static_cast<double>(k[q.fiber]);
-                    ++candidates[std::llround(wq - wp)];
-                }
-            }
+            forEachOrdinalNeighbor(f, kNoBlock, [&](std::size_t i, double p,
+                                                    const OrdinalPoint& q, bool tie,
+                                                    bool outward) {
+                const double wp = windingAt(f, i);
+                const double wq = q.psi / kTwoPi + static_cast<double>(k[q.fiber]);
+                ++candidates[std::llround(wq - wp)];
+                islandPairs.push_back(IslandPair{
+                    (p / kTwoPi + static_cast<double>(k[f])) - wq, tie, outward});
+            });
         }
         if (candidates.empty()) {
             // Nothing informative anywhere near: not comparable, not guessed.
@@ -2843,11 +3134,16 @@ SolveResult solveWindings(const std::vector<FiberTrace>& fibers,
             }
         }
         for (auto& [shift, cost] : costs) {
-            for (const std::size_t f : island) {
-                if (usable(f)) {
-                    cost += ordinalCost(f, k[f] + shift, kNoBlock, nullptr);
+            double total = 0.0;
+            for (const IslandPair& pair : islandPairs) {
+                const long long dw = std::llround(pair.baseDiff + static_cast<double>(shift));
+                if (pair.tie) {
+                    total += 0.5 * static_cast<double>(std::min<long long>(std::llabs(dw), 2));
+                } else if (dw == 0 || (dw > 0) != pair.outward) {
+                    total += 1.0;
                 }
             }
+            cost = total;
         }
         long long bestShift = 0;
         double bestCost = std::numeric_limits<double>::infinity();
