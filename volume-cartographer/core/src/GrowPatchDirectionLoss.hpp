@@ -37,6 +37,11 @@ bool directionResidual(const DirectionField& field, double weight, const T* base
 
     using std::abs;
     using std::sqrt;
+    // Byte rounding can put a unit direction outside the unit sphere. Its
+    // squared residual would then favor a tilt away from exact alignment.
+    const double squaredNorm = direction.dot(direction);
+    if (squaredNorm > 1.0)
+        direction *= 1.0 / std::sqrt(squaredNorm);
     const T axis[3]{T(direction[0]), T(direction[1]), T(direction[2])};
     const T length = sqrt(ceres::DotProduct(vector, vector) + T(1e-12));
     residual[0] = T(weight * localWeight) * (T(1) - abs(ceres::DotProduct(vector, axis)) / length);

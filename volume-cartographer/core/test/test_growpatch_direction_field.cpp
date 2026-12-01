@@ -3,12 +3,14 @@
 
 #include "src/GrowPatchDirectionLoss.hpp"
 #include "vc/tracer/DirectionField.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <vc_reader/zarr_write.hpp>
 
 #include <QTemporaryDir>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -172,6 +174,63 @@ TEST_CASE("GrowPatch direction fields require stored components for nonneutral f
     REQUIRE(fields.front().sample({12, 8, 4}, direction, localWeight));
     CHECK(localWeight == 1.0);
     CHECK_FALSE(fields.front().sample({8, 8, 4}, direction, localWeight));
+}
+
+TEST_CASE("GrowPatch rejects active direction fields before connecting to a neural tracer")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    vcr::zarr::Writer::create(root / "ct", arrayOptions(120));
+    auto volume = vcr::zarr::openArray((root / "ct").string(), {}).array;
+    writeDirections(root / "directions", 0, {{{1, 1, 1}, {255, 128, 128}}});
+    auto config = parameters(fieldConfig(root / "directions", "normal", 0));
+    const auto socket = (root / "missing.sock").string();
+    config["neural_socket"] = socket;
+    const auto run = [&] {
+        return std::unique_ptr<QuadSurface>(tracer(*volume, 1.0f, {1, 1, 1}, config));
+    };
+    const doctest::Contains incompatible("active direction_fields cannot be used with neural_socket");
+    CHECK_THROWS_WITH_AS(run(), incompatible, std::invalid_argument);
+    config["pre_neural_generations"] = 2;
+    CHECK_THROWS_WITH_AS(run(), incompatible, std::invalid_argument);
+
+    // Disabled guidance reaches the ordinary connection attempt.
+    const doctest::Contains disconnected("Failed to connect to socket " + socket);
+    config["direction_weight"] = 0.0;
+    CHECK_THROWS_WITH_AS(run(), disconnected, std::runtime_error);
+    config["direction_weight"] = 1.0;
+    config["direction_fields"][0]["weight"] = 0.0;
+    CHECK_THROWS_WITH_AS(run(), disconnected, std::runtime_error);
+}
+
+TEST_CASE("GrowPatch minimizes the alignment loss on the quantized diagonal")
+{
+    using namespace vc::tracer::detail;
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeDirections(root, 0, {{{1, 1, 1}, {218, 218, 128}}});
+    const auto tangents = vc::loadDirectionFields(parameters(fieldConfig(root, "horizontal", 0)));
+    const auto normals = vc::loadDirectionFields(parameters(fieldConfig(root, "normal", 0)));
+    const std::unique_ptr<ceres::CostFunction> tangent(TangentDirectionLoss::Create(tangents.at(0), 1.0));
+    const std::unique_ptr<ceres::CostFunction> normal(NormalDirectionLoss::Create(normals.at(0), 1.0));
+
+    const cv::Vec3d base(1, 1, 1);
+    const cv::Vec3d axis = cv::Vec3d(1, 1, 0) / std::sqrt(2.0);
+    const cv::Vec3d across(-axis[0], axis[1], 0);
+    const auto checkDirection = [&](const cv::Vec3d& direction, double expected) {
+        const cv::Vec3d end = base + 20 * direction;
+        const cv::Vec3d h = base + 20 * across;
+        const cv::Vec3d v = base + 20 * direction.cross(across);
+        REQUIRE(std::abs(evaluate(*tangent, {base.val, end.val}) - expected) < 1e-12);
+        REQUIRE(std::abs(evaluate(*normal, {base.val, h.val, v.val}) - expected) < 1e-12);
+    };
+    checkDirection(axis, 0.0);
+    checkDirection(-axis, 0.0);
+    // Without the length cap this tilted vector would make the residual zero.
+    const double cosine = 127.0 / (90.0 * std::sqrt(2.0));
+    checkDirection(cosine * axis + cv::Vec3d(0, 0, std::sqrt(1.0 - cosine * cosine)), 1.0 - cosine);
 }
 
 TEST_CASE("GrowPatch direction fields report corrupt chunks at the reader checkpoint")

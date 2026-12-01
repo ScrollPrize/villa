@@ -2130,11 +2130,20 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             params.value("disable_grid_expansion", false));
     };
 
+    LossSettings loss_settings;
+    loss_settings.applyJsonWeights(params);
+    if (!fields.empty())
+        loss_settings[DIRECTION] = params.value("direction_weight", 1.0f);
+    const bool guided = loss_settings.w[DIRECTION] > 0.0f &&
+        std::any_of(fields.begin(), fields.end(), [](const auto& field) { return field.weight > 0.0; });
+
     std::unique_ptr<NeuralTracerConnection> neural_tracer;
     int pre_neural_gens = 0, neural_batch_size = 1;
     if (params.contains("neural_socket")) {
         std::string socket_path = params["neural_socket"].get<std::string>();
         if (!socket_path.empty()) {
+            if (guided)
+                throw std::invalid_argument("active direction_fields cannot be used with neural_socket");
             try {
                 neural_tracer = std::make_unique<NeuralTracerConnection>(socket_path);
                 std::cout << "Neural tracer connection enabled on " << socket_path << std::endl;
@@ -2169,13 +2178,6 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                 throw std::runtime_error("resume seed anchor identity changed");
         }
     }
-    LossSettings loss_settings;
-    loss_settings.applyJsonWeights(params);
-    if (!fields.empty())
-        loss_settings[DIRECTION] = params.value("direction_weight", 1.0f);
-    const bool guided = loss_settings.w[DIRECTION] > 0.0f &&
-        std::any_of(fields.begin(), fields.end(), [](const auto& field) { return field.weight > 0.0; });
-
     std::unique_ptr<QuadSurface> reference_surface;
     if (params.contains("reference_surface")) {
         const nlohmann::json& ref_cfg = params["reference_surface"];

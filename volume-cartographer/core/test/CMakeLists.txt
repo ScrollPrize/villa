@@ -568,7 +568,7 @@ vc_add_test(NAME test_growpatch_straight_loss
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 vc_add_test(NAME test_growpatch_direction_field
-    LIBS doctest::doctest vc_core Ceres::ceres Qt6::Core
+    LIBS doctest::doctest vc_tracer Qt6::Core
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 vc_add_test(NAME test_growth_helpers
