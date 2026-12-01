@@ -28,7 +28,9 @@
 #include <QTabWidget>
 #include <QTreeWidget>
 
+#include <fstream>
 #include <functional>
+#include <nlohmann/json.hpp>
 #include <iostream>
 
 namespace
@@ -174,15 +176,17 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
     }
     if (followSolve) {
         auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
-        auto* follow = map->findChild<QCheckBox*>(QStringLiteral("fiberMapFollowSolve"));
-        if (solves == nullptr || follow == nullptr || solves->topLevelItemCount() == 0) {
+        // The list of saved solves is read in the background.
+        if (solves != nullptr) waitFor([solves] { return solves->topLevelItemCount() > 0; }, 120000);
+        if (solves == nullptr || solves->topLevelItemCount() == 0) {
             std::cerr << "bench: no saved solve to follow" << std::endl;
             return 2;
         }
+        // The map follows the selected solve: the Update below lays it out
+        // from that run's windings.
         solves->setCurrentItem(solves->topLevelItem(0));
-        QApplication::processEvents();
-        follow->setChecked(true);
-        // Following a solve asks for a rebuild of its own; let it finish.
+        std::cout << "bench: following solve " << solves->topLevelItem(0)->text(0).toStdString() << std::endl;
+        waitFor([] { return false; }, 3000);
         waitFor([update] { return update->isEnabled(); }, 600000);
     }
 
@@ -303,6 +307,29 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
         std::cout << "bench run " << run << " of " << runs << ": "
                   << (followSolve ? "following a solve" : "the map's own evidence") << ", "
                   << timer.elapsed() << " ms wall" << std::endl;
+    }
+    // BENCH_DUMP_LAYOUT=<file>: the drawn map's fibers as JSON - label, H/V,
+    // network, the winding range each is drawn over and the winding of
+    // each control point - for comparing two
+    // layouts of one store.
+    if (const auto path = qEnvironmentVariable("BENCH_DUMP_LAYOUT"); !path.isEmpty()) {
+        nlohmann::json fibers = nlohmann::json::array();
+        const double turnVx = 2.0 * M_PI * map->publishedMap().rRefVx;
+        for (const auto& placed : map->publishedMap().fibers) {
+            // The winding each control point is drawn at: its x in turns.
+            std::vector<double> controls;
+            for (const auto& point : placed.fiber.controlPoints) controls.push_back(point.x() / turnVx);
+            fibers.push_back({{"file", placed.fiber.fileName}, {"label", placed.fiber.label.toStdString()},
+                              {"hv", std::string(1, placed.fiber.hvTag)}, {"network", placed.meta.networkId},
+                              {"winding_lo", placed.meta.windingLo}, {"winding_hi", placed.meta.windingHi},
+                              {"control_windings", std::move(controls)}});
+        }
+        std::ofstream out(path.toStdString());
+        out << nlohmann::json{{"fibers", std::move(fibers)}}.dump(1);
+        if (!out) {
+            std::cerr << "bench: cannot write " << path.toStdString() << std::endl;
+            return 2;
+        }
     }
     // BENCH_DUMP_FIBERS="<text>": the fiber list's rows after the rebuild -
     // how many there are and those containing the text, with whether the

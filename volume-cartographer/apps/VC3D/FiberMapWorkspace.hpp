@@ -137,6 +137,8 @@ public:
     // own data, so the wait is for clean pool teardown, not for safety of
     // any shared state.
     ~FiberMapWorkspace() override;
+    // The published map, as drawn (headless checks read it).
+    const vc3d::fiber_map::GlobalResult& publishedMap() const { return _layout; }
     // Bounds expressed in the annotation frame, not flattened map coordinates.
     void setFocusBounds(std::optional<Rect3D> bounds);
 
