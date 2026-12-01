@@ -573,6 +573,44 @@ private slots:
                   vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, partial)));
     }
 
+    // The run counts windings from its own seam, the map from its own
+    // angle: fibers the run put a few degrees apart are drawn a few degrees
+    // apart wherever they lie around the scroll, also across the map's own
+    // branch cut (180 degrees) and across the run's seam.
+    void aFollowedSolveIsDrawnInTheSeamItWasSolvedIn()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        const double degree = kTwoPi / 360.0;
+        const double seam = -90.0 * degree;
+        // {angle of the fiber, the run's winding for it}; each pair is 20
+        // degrees apart in the run: within one turn of the seam for the
+        // first pair, one turn on for the second, which straddles the seam.
+        const std::vector<std::pair<double, std::int64_t>> placedAt{
+            {170.0, 4}, {-170.0, 4}, {-100.0, 4}, {-80.0, 5}};
+        std::vector<InputFiber> fibers;
+        GlobalLayoutParams followed = defaultParams();
+        followed.followed.chirality = 1;
+        followed.followed.seamAngle = seam;
+        for (std::size_t i = 0; i < placedAt.size(); ++i) {
+            fibers.push_back(makeFiber(700 + i, QStringLiteral("s-%1").arg(i), 'V',
+                                       verticalPoints(placedAt[i].first * degree, 4000.0, 29000.0, 31000.0, 25.0),
+                                       {0, 40, 80}));
+            followed.followed.windings.emplace(fibers.back().id,
+                                               vc3d::fiber_map::FollowedSolve::Winding{placedAt[i].second, 0});
+        }
+        const GlobalResult placed = vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, followed);
+        std::vector<double> winding;
+        for (const auto& fiber : fibers) {
+            const auto* found = findFiber(placed, fiber.id);
+            QVERIFY(found);
+            winding.push_back(found->meta.windingLo);
+        }
+        QVERIFY(std::abs((winding[1] - winding[0]) - 20.0 / 360.0) < 1e-6);
+        QVERIFY(std::abs((winding[3] - winding[2]) - 20.0 / 360.0) < 1e-6);
+        // 170 degrees to -100 degrees is 90 degrees on, in the same turn.
+        QVERIFY(std::abs((winding[2] - winding[0]) - 90.0 / 360.0) < 1e-6);
+    }
+
     void adjacentLinkPlacesTheVerticalOneWindingInside()
     {
         const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);

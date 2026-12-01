@@ -1,5 +1,7 @@
 #include "FiberNetworkLayout.hpp"
 
+#include "FiberLineGeometry.hpp"
+
 #include <QDebug>
 
 #include <chrono>
@@ -327,6 +329,28 @@ PreparedFiber prepareFiber(const InputFiber& fiber, const UmbilicusInterp& umbil
         for (double& theta : entry.thetaLine) theta -= shift;
     }
     return entry;
+}
+
+// The whole turns between the scaffold solve's count for a fiber and the
+// map's. The solve counts a fiber's winding from the start of its annotated
+// line (its tails are not fiber), in turns of a seam at `seamAngle`
+// (geometry::WindingSeam): that point is at the fiber's winding plus its
+// phase past the seam. The map draws a fiber at turns + chirality * theta /
+// 2pi with theta unwrapped on its own branch. The two differ by a whole turn
+// per fiber, which depends on where the fiber starts, plus the seam's angle
+// itself: one constant for the whole map, left out so the map's turns stay
+// whole.
+std::int64_t seamTurnsToMapTurns(const PreparedFiber& prepared, const InputFiber& fiber,
+                                 const UmbilicusInterp& umbilicus, int chirality, double seamAngle)
+{
+    if (prepared.thetaLine.empty()) return 0;
+    const std::size_t start = vc3d::fiber_line::annotatedLineRange(fiber.linePoints, fiber.controlPoints).begin;
+    const cv::Vec3d& first = fiber.linePoints.at(start);
+    const double raw = std::atan2(first[1] - interpolate(first[2], umbilicus.z, umbilicus.y),
+                                  first[0] - interpolate(first[2], umbilicus.z, umbilicus.x));
+    double phase = std::fmod(raw - seamAngle, kTwoPi);
+    if (phase < 0) phase += kTwoPi;
+    return std::llround(double(chirality) * (phase - (prepared.thetaLine.at(start) - seamAngle)) / kTwoPi);
 }
 
 struct LinkRecord {
@@ -1789,7 +1813,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
             if (found == params.followed.windings.end()) continue;
             coveredByRun[i] = 1;
             auto& placement = fromSolve.placements[i];
-            placement.turns = double(found->second.turns);
+            placement.turns = double(found->second.turns) +
+                              double(seamTurnsToMapTurns(prepared[i], *ordered[i], umbilicus, chirality,
+                                                         params.followed.seamAngle));
             // The run gauged each component on its own, so its windings are
             // as anchored as the solve made them: Primary says exactly that.
             placement.anchor = winding::ComponentAnchor::Primary;
@@ -2554,6 +2580,7 @@ ContentDigest digestGlobalInputs(const std::vector<InputFiber>& fibers,
     }
     // The windings a followed solve places the fibers at are inputs too.
     hashU64(digest, static_cast<uint64_t>(static_cast<int64_t>(params.followed.chirality)));
+    hashDouble(digest, params.followed.seamAngle);
     hashU64(digest, params.followed.windings.size());
     for (const auto& [id, winding] : params.followed.windings) {
         hashU64(digest, id);

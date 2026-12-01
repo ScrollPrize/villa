@@ -90,6 +90,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     };
     std::map<std::string, objects::FiberGraphSetting> settings{
         {"handedness", std::int64_t(graph.handedness)},
+        {"seam_angle", graph.seamAngle},
         {"links_used", options.links.useLinks},
         {"weight_manual", options.links.weight},
         {"link_include_auto", options.links.includeAuto},

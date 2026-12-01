@@ -295,6 +295,9 @@ struct FollowedSolve {
     // again from the geometry would cost two trial builds and could
     // disagree with the windings being drawn.
     int chirality = 0;
+    // The angle of the seam the run counted its windings from
+    // (geometry::WindingSeam), which the map converts to its own angle.
+    double seamAngle = 0.0;
     [[nodiscard]] bool empty() const
     {
         return unusedLinkUuids.empty() && violatedLinkUuids.empty() && windings.empty();

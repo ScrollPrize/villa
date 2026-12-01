@@ -351,6 +351,7 @@ vc_register_ctest(fiber_save_batch_tracker test_fiber_save_batch_tracker)
 add_executable(test_fiber_network_layout
     test_fiber_network_layout.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberLineGeometry.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.hpp)
@@ -365,6 +366,7 @@ target_include_directories(test_fiber_network_layout PRIVATE
 
 target_link_libraries(test_fiber_network_layout PRIVATE
     Qt6::Core
+    vc_object_store::vc_object_geometry
     Qt6::Gui
     Qt6::Test)
 
@@ -467,6 +469,7 @@ vc_register_ctest(fiber_winding_solver test_fiber_winding_solver)
 add_executable(test_fiber_global_layout
     test_fiber_global_layout.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberLineGeometry.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.hpp)
@@ -480,6 +483,7 @@ target_include_directories(test_fiber_global_layout PRIVATE
 
 target_link_libraries(test_fiber_global_layout PRIVATE
     Qt6::Core
+    vc_object_store::vc_object_geometry
     Qt6::Test)
 
 add_test(NAME fiber_global_layout COMMAND test_fiber_global_layout)
@@ -491,6 +495,7 @@ add_executable(test_fiber_map_auto_link
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberMapAutoLink.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberMapAutoLink.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberLineGeometry.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.hpp)
@@ -504,6 +509,7 @@ target_include_directories(test_fiber_map_auto_link PRIVATE
 
 target_link_libraries(test_fiber_map_auto_link PRIVATE
     Qt6::Core
+    vc_object_store::vc_object_geometry
     Qt6::Test
     opencv_core)
 
@@ -516,6 +522,7 @@ add_executable(test_fiber_map_gap_field
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberMapGapField.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberMapGapField.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberLineGeometry.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberNetworkLayout.hpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.cpp
     ${PROJECT_SOURCE_DIR}/apps/VC3D/FiberWindingSolver.hpp)
@@ -529,6 +536,7 @@ target_include_directories(test_fiber_map_gap_field PRIVATE
 
 target_link_libraries(test_fiber_map_gap_field PRIVATE
     Qt6::Core
+    vc_object_store::vc_object_geometry
     Qt6::Test
     opencv_core
     opencv_imgproc)

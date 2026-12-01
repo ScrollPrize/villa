@@ -845,6 +845,15 @@ nothing about, so the map stays a map. Which solve is followed is part of the
 layout's input digest, so selecting another run rebuilds rather than reusing a
 memoized layout.
 
+A run counts each fiber's winding from the start of its annotated line, in
+turns of its own seam (`seam_angle` in the run's settings, -90 degrees by
+default), while the map draws a fiber on its own unwrapped angle. The layout
+converts the one to the other per fiber, so fibers the run put in one winding
+are drawn in one winding wherever they start around the scroll. The seam's
+angle itself is one constant for the whole map and is left out: the map's
+whole windings begin at angle 0, the run's at its seam. A run saved without
+`seam_angle` is not laid out from; the map says so.
+
 ## Measured parity
 
 On the PHerc0332 scaffold store (`objects-v22.vcobj`, 293 fiber records, 292

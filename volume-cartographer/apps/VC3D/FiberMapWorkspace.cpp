@@ -4459,6 +4459,15 @@ void FiberMapWorkspace::updateFollowedSolve()
             const auto handedness = settings.value("handedness", 0);
             followed.chirality = handedness > 0 ? 1 : (handedness < 0 ? -1 : 0);
         }
+        // The seam the run counted its windings from. A run that does not
+        // state it cannot be drawn at its windings: its links are still
+        // marked, and the map says why it is not laid out from the run.
+        const bool statesSeam = settings.is_object() && settings.contains("seam_angle") &&
+                                settings["seam_angle"].is_number();
+        if (statesSeam) followed.seamAngle = settings["seam_angle"].get<double>();
+        else
+            setOperationStatus(tr("This solve was saved without its seam angle: the map cannot be laid out from "
+                                  "it. Solve again."));
         for (const auto& link : _layout.links) {
             if (link.edgeUuid.empty()) continue;
             const bool used = (link.pending ? pending : approved) && (!link.autoLink || automatic);
@@ -4470,6 +4479,7 @@ void FiberMapWorkspace::updateFollowedSolve()
         // solve - each covered fiber at the winding it assigned - instead of
         // solving the windings again from its own crossings.
         for (const auto& [uuid, winding] : view->windings) {
+            if (!statesSeam) break;
             // The controller's runtime id for the store object, not the map's
             // own table: that one is filled at publication, so using it would
             // leave the first Update after selecting a run solving the
@@ -4482,7 +4492,8 @@ void FiberMapWorkspace::updateFollowedSolve()
     }
     if (followed.unusedLinkUuids == _followedSolve.unusedLinkUuids &&
         followed.violatedLinkUuids == _followedSolve.violatedLinkUuids &&
-        followed.windings == _followedSolve.windings && followed.chirality == _followedSolve.chirality)
+        followed.windings == _followedSolve.windings && followed.chirality == _followedSolve.chirality &&
+        followed.seamAngle == _followedSolve.seamAngle)
         return;
     _followedSolve = std::move(followed);
     // A selected solve is shown at once: the map is updated from it, also
