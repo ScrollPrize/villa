@@ -541,6 +541,10 @@ public:
     ~ObjectStore();
     ReadTxn read() const;
     VolumeTransforms volumeTransforms(const Txn&) const;
+    // Replace the registrations this open store resolves through besides its
+    // own records (OpenOptions::catalogTransforms), e.g. after the volumes of
+    // the project using it changed. Reads started afterwards see the new graph.
+    void setCatalogTransforms(std::shared_ptr<const vcr::catalog::RegistrationGraph> graph);
     std::vector<vcr::catalog::TransformResolution> availableTransforms(const Txn&, const std::string& objectUuid) const;
     // Exact polyline length after mapping to target voxels; reads bounded chunks.
     double geometryLengthInVolume(const Txn&, const std::string& objectUuid, const std::string& target, double targetScale=1) const;

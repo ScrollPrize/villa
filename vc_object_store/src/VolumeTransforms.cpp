@@ -197,8 +197,12 @@ VolumeTransforms ObjectStore::volumeTransforms(const Txn& txn) const {
         if(!head)throw std::runtime_error("commit new volume registrations before resolving views");
         registrations.emplace_back(std::move(object),head->uuid);
     }
-    return volumeTransformsFrom(registrations,objectsByKind(txn,"volume_transform_choice"),
-                                impl_->options.catalogTransforms.get());
+    const auto catalog=impl_->catalogTransforms();
+    return volumeTransformsFrom(registrations,objectsByKind(txn,"volume_transform_choice"),catalog.get());
+}
+void ObjectStore::setCatalogTransforms(std::shared_ptr<const vcr::catalog::RegistrationGraph> graph) {
+    std::lock_guard lock(impl_->catalogTransformsMutex);
+    impl_->options.catalogTransforms=std::move(graph);
 }
 std::vector<vcr::catalog::TransformResolution> ObjectStore::availableTransforms(const Txn& txn,const std::string& uuid) const {
     return LocalStoreReader(*this,txn).availableTransforms(uuid);
