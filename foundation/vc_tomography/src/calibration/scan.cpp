@@ -337,13 +337,15 @@ std::int64_t recorded_values(hid_t f, const std::string& e, const std::vector<st
 
 // The frames of a projection entry that its record describes. A fly scan's record can end one exposure short of its
 // frames (PHerc0306B's HA helix: 181 999 angles and heights for 182 000 frames, the last missing): that last frame
-// has no recorded angle or height and is left out. Any other disagreement is an error; before, the motor's one
-// position at the start of the entry silently stood for every frame.
+// has no recorded angle or height and is left out. An entry stopped before its end can record more positions than
+// frames were written (ESRF 2026-12-01, PHerc1482 D_TA: 102 000 angles for 101 998 frames): the frames are the first
+// ones, each at its own position, and the positions past them are of none. Any other disagreement is an error; before,
+// the motor's one position at the start of the entry silently stood for every frame.
 std::int64_t described_frames(hid_t f, const std::string& e, std::int64_t n, std::initializer_list<const std::vector<std::string>*> motors) {
     std::int64_t described = n;
     for (const std::vector<std::string>* names : motors) {
         const std::int64_t recorded = recorded_values(f, e, *names, n);
-        if (recorded < 0 || recorded == n) continue;
+        if (recorded < 0 || recorded >= n) continue;  // (more: the first n are the frames')
         if (recorded != n - 1 || n < 2)
             throw Error("/" + e + ": " + std::to_string(recorded) + " values of " + names->front() + " are recorded for " + std::to_string(n) + " frames");
         described = n - 1;
