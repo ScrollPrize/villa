@@ -42,6 +42,14 @@ struct OmeZarrOptions {
     bool overwrite = false;               // replace whatever is at the path
     int threads = 16;                     // chunk encoding / storing workers
     bool skip_empty = true;
+    // A part of a volume that several runs write, each its own slices, maybe in processes of their own and into
+    // stores of their own that are later merged (copied over each other: every chunk file is written by one part):
+    // this writer stores slices [part[0], part[1]) of level 0 and the chunks of further levels that lie wholly inside
+    // them, and, once closed, a record of the part (vc_tomography_parts/Z0-Z1.json, with the group's attributes);
+    // assemble_parts() then writes the chunks of further levels the parts share, and the group's attributes. Parts
+    // start and end on level 0's z-chunks (the last may end with the volume). {0, 0}: the whole array, one writer.
+    // An existing store at `path` is written into (its arrays must be the ones these options make).
+    std::array<std::int64_t, 2> part{0, 0};
 };
 
 class OmeZarrWriter : public BlockSink {
@@ -77,5 +85,20 @@ class OmeZarrWriter : public BlockSink {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// A volume written in parts (OmeZarrOptions::part) made whole: the parts recorded in the store (closed writers'),
+// checked to be of one volume (their group attributes equal, but for the "vc_tomography" member, the run's own) and
+// not to overlap; every chunk of the further levels that does not lie wholly inside one part written from the level
+// below (level by level), then the group with the first part's attributes and "vc_tomography_parts" (each part's
+// slices and "vc_tomography" member). Only those chunks are read and written: a copy of a store too large to hold
+// needs the records, the arrays' metadata and the levels from first_shared_level - 1 up (plan_only: just say which
+// level that is, from the records and metadata). Slices no part covers are 0; that is an error unless allow_gaps.
+struct AssembledVolume {
+    std::vector<std::array<std::int64_t, 2>> parts, gaps;  // level 0's slices
+    int first_shared_level = 0;  // the lowest level with chunks the parts share (0: none)
+    std::int64_t chunks_written = 0;  // of the further levels (written, or left out as all 0)
+};
+AssembledVolume assemble_parts(const std::string& path, bool allow_gaps = false, bool plan_only = false, int threads = 16,
+                               const std::function<void(const std::string&)>& log = {});
 
 }  // namespace vc_tomography

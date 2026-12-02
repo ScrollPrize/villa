@@ -17,6 +17,11 @@
 //   (float32 OME-Zarr, raw chunks), volume_uint8.zarr with --uint8 (window --u8_window, lossless vc-delta3d chunks,
 //   0 outside the reconstruction disk); empty chunks are not written; or float32/ (and uint8/) TIFF stacks with
 //   --format tiff; manifest.json. --uint8_only writes the uint8 version alone.
+//   --part_of_z A B: the run is one part of a volume of slices [A, B) that several runs write (on machines of their
+//   own, say): its stores are laid out as that volume's, hold its own slices (--z, on z-chunks: multiples of the
+//   zarr chunk from A) and the coarser levels' chunks wholly inside them, and a record of the part. Copied over each
+//   other, the parts' stores make one; vc_tomography_assemble then completes it (the levels' chunks across parts, the
+//   group's attributes). The parts must share calibration, options and window (assemble checks).
 //
 // Units: attenuation in cm^-1 by default; --set mode=legacy_reference gives the reference workflow's units (half of
 // it) and conventions. The default uint8 window is the reference one in the run's units.
@@ -99,7 +104,7 @@ const Spec& option_spec() {
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
                                {"bin", 1, 'i'},
-                               {"fetch_report", 1, 'f'},
+                               {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -116,7 +121,7 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -339,6 +344,18 @@ struct Run {
             fail("range outside the doable view heights [" + std::to_string(lo) + ", " + std::to_string(hi) + ") (z [0, " + std::to_string(hi - lo) + "))");
         const SliceRoi area = roi ? *roi : SliceRoi{0, N, 0, N};
         const int n = h1 - h0, ny = area.y1 - area.y0, nx = area.x1 - area.x0, z0 = h0 - lo;
+        // one part of a volume of slices [vol0, vol1) (--part_of_z); else the volume is this run's slices
+        int vol0 = z0, vol1 = z0 + n;
+        const bool in_parts = a.get("part_of_z") != nullptr;
+        if (in_parts) {
+            const auto pz = a.ints("part_of_z");
+            vol0 = pz[0], vol1 = pz[1];
+            if (a.text("format") != "zarr") fail("--part_of_z writes Zarr stores (--format zarr)");
+            if (!(0 <= vol0 && vol0 <= z0 && z0 + n <= vol1 && vol1 <= hi - lo))
+                fail("--part_of_z " + std::to_string(vol0) + " " + std::to_string(vol1) + ": the volume must hold this run's slices [" + std::to_string(z0) + ", " +
+                     std::to_string(z0 + n) + ") and lie in [0, " + std::to_string(hi - lo) + ")");
+            manifest.put("part_of_z", ints_json({vol0, vol1}));
+        }
         const int chunk = static_cast<int>(a.number("chunk"));
         const std::string format = a.text("format");
         const bool uint8 = a.flag("uint8"), uint8_only = a.flag("uint8_only");
@@ -368,14 +385,15 @@ struct Run {
             }
             const auto options = [&](const char* dtype, const std::string& compression, const std::string& name, const Json& attrs) {
                 OmeZarrOptions o;
-                o.shape = {n, ny, nx};
+                o.shape = {vol1 - vol0, ny, nx};
                 o.dtype = dtype;
                 o.chunks = chunks;
                 o.voxel_size_um = vox;
-                o.origin = {z0, area.y0, area.x0};
+                o.origin = {vol0, area.y0, area.x0};
                 o.levels = static_cast<int>(a.number("levels"));
                 o.compression = compression;
-                o.name = name;
+                o.name = in_parts ? std::string() : name;  // (a part's: the store's, alike in every part)
+                if (in_parts) o.part = {z0 - vol0, z0 + n - vol0};
                 o.attrs_json = attrs.text();
                 o.overwrite = a.flag("overwrite");
                 return o;
@@ -455,7 +473,7 @@ struct Run {
                     const Json* clip = Json::parse(r->parameters()).find("clip_outer_circle");
                     o.u8_zero_outside = clip && clip->is(Json::Bool) && clip->boolean;
                 }
-                o.sink_z = c0 - h0;
+                o.sink_z = c0 - h0 + (z0 - vol0);
                 o.region = bbox;
                 const int next_lo = i + 1 < chunks.size() ? chunks[i + 1].first : 0, next_hi = i + 1 < chunks.size() ? chunks[i + 1].second : 0;
                 rec->reconstruct(c0, c1, o, nullptr, &area, next_lo, next_hi, &bar);
@@ -496,7 +514,7 @@ struct Run {
         }
         if (!writers.empty()) manifest.put("chunks_written", written);
         if (!writers.empty() && a.flag("previews")) {  // the middle slice, as stored
-            const int k = h_mid - h0;
+            const int k = h_mid - h0 + (z0 - vol0);
             mid.ny = ny, mid.nx = nx;
             OmeZarrWriter* w = u8_to ? u8_to : f32_to;
             if (u8_to) {
