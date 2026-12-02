@@ -288,6 +288,24 @@ struct ObjectCollection::Impl {
             }
             return nullptr;
         };
+        std::vector<unsigned char> inScope(nodes.size(),0);
+        for(const auto i:scope)inScope[i]=1;
+        pool->objectReferenceSource=[this,get,inScope=std::move(inScope)](const std::string& uuid,const std::function<bool(sqlite3*)>& matches)->sqlite3*{
+            const auto hash=util::uuidHash64(parseUuid(uuid));
+            uint64_t seenMask=0;
+            std::vector<unsigned char> seenLarge;
+            if(nodes.size()>64)seenLarge.assign(nodes.size(),0);
+            for(const auto& step:readPlan){
+                if(step.objects&&hash%step.objects->first!=step.objects->second)continue;
+                const auto i=step.node;
+                if(!inScope[i]||!nodes[i].objectsMayExist)continue;
+                if(nodes.size()<=64){const uint64_t bit=uint64_t(1)<<i;if(seenMask&bit)continue;seenMask|=bit;}
+                else{if(seenLarge[i])continue;seenLarge[i]=1;}
+                auto* source=get(i);
+                if(matches(source))return source;
+            }
+            return nullptr;
+        };
         pool->objectSource=[this,n,get,scope](const std::string& uuid,bool inherited,bool includeDeleted,sqlite3* knownLiveSource)->sqlite3*{
             const auto found=locateSourceSql({{},uuid},get,0,[&](size_t i){
                 return scope.contains(i)&&(!inherited||i!=n);
@@ -382,7 +400,7 @@ struct CollectionTxn::Impl {
             try{owner->installCallbacks(db,n,[this](size_t i){return ObjectStoreImplAccess::conn(get(i));});
                 if(owner->nodes[n].mutableReference){const auto& pin=owner->nodes[n].member;
                     pool->historicalSnapshot=historicalSnapshot(db,{pin.storeUuid,pin.generation,pin.commitSequence});}}
-            catch(...){pool->referenceSource={};pool->objectSource={};pool->edgeSource={};pool->querySources={};pool->objectSelectionArguments={};configured.erase(pool);throw;}
+            catch(...){pool->referenceSource={};pool->objectReferenceSource={};pool->objectSource={};pool->edgeSource={};pool->querySources={};pool->objectSelectionArguments={};configured.erase(pool);throw;}
         }
         return *txn;
     }
@@ -533,6 +551,7 @@ struct detail::CollectionReadContext {
     std::unique_ptr<StatementPool> rootPool;
     StatementPool* borrowedPool=nullptr;
     std::function<sqlite3*(const std::function<bool(sqlite3*)>&)> previousReferences;
+    std::function<sqlite3*(const std::string&,const std::function<bool(sqlite3*)>&)> previousObjectReferences;
     std::function<sqlite3*(const std::string&,bool,bool,sqlite3*)> previousObjects;
     std::function<sqlite3*(const std::string&,bool,bool,sqlite3*)> previousEdges;
     std::function<std::vector<sqlite3*>()> previousQueries;
@@ -542,7 +561,7 @@ struct detail::CollectionReadContext {
     CollectionReadContext(sqlite3* sql,const std::filesystem::path& path,const OpenOptions& options):root(sql){
         collection.options=readonlyOptions(options);std::set<std::string> visiting;collection.load(path,true,{},visiting,sql);collection.buildReadPlan();
         if(const auto found=activeStatementPools.find(root);found!=activeStatementPools.end()) {
-            borrowedPool=found->second;previousReferences=borrowedPool->referenceSource;previousObjects=borrowedPool->objectSource;
+            borrowedPool=found->second;previousReferences=borrowedPool->referenceSource;previousObjectReferences=borrowedPool->objectReferenceSource;previousObjects=borrowedPool->objectSource;
             previousEdges=borrowedPool->edgeSource;previousQueries=borrowedPool->querySources;
             previousObjectArguments=borrowedPool->objectSelectionArguments;
         } else {
@@ -556,11 +575,11 @@ struct detail::CollectionReadContext {
         const bool borrowedActive=active!=activeStatementPools.end()&&active->second==borrowedPool;
         for(auto* p:configured){
             if(p==borrowedPool&&!borrowedActive)continue; // Lease already returned by commit/rollback.
-            p->geometryCache.reset();p->referenceSource={};p->objectSource={};p->edgeSource={};p->querySources={};p->objectSelectionArguments={};
+            p->geometryCache.reset();p->referenceSource={};p->objectReferenceSource={};p->objectSource={};p->edgeSource={};p->querySources={};p->objectSelectionArguments={};
         }
         if(rootPool)activeStatementPools.erase(root);
         else if(const auto found=activeStatementPools.find(root);found!=activeStatementPools.end()&&found->second==borrowedPool){
-            borrowedPool->referenceSource=std::move(previousReferences);borrowedPool->objectSource=std::move(previousObjects);
+            borrowedPool->referenceSource=std::move(previousReferences);borrowedPool->objectReferenceSource=std::move(previousObjectReferences);borrowedPool->objectSource=std::move(previousObjects);
             borrowedPool->edgeSource=std::move(previousEdges);borrowedPool->querySources=std::move(previousQueries);
             borrowedPool->objectSelectionArguments=std::move(previousObjectArguments);
         }
@@ -579,7 +598,7 @@ struct detail::CollectionReadContext {
             try{collection.installCallbacks(sql,n,[this](size_t i){return get(i);});
                 if(collection.nodes[n].mutableReference){const auto& pin=collection.nodes[n].member;
                     pool->historicalSnapshot=historicalSnapshot(sql,{pin.storeUuid,pin.generation,pin.commitSequence});}}
-            catch(...){pool->referenceSource={};pool->objectSource={};pool->edgeSource={};pool->querySources={};pool->objectSelectionArguments={};configured.erase(pool);throw;}
+            catch(...){pool->referenceSource={};pool->objectReferenceSource={};pool->objectSource={};pool->edgeSource={};pool->querySources={};pool->objectSelectionArguments={};configured.erase(pool);throw;}
         }
         return sql;
     }
