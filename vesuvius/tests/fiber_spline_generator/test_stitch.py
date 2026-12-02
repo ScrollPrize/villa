@@ -341,7 +341,7 @@ REVIEW_CASES = {
     "a neighbour with a bent start": (TWO_BLOCKS, (1024, 160, 160), [
         [("V", straight((429, 537), 48, 12))],
         [("V", hooked(straight((497, 640), 48, 12), 497))]]),
-    # The second review: two blocks fit the trace at x 512, z 60, and block 0 also fits a distinct trace at x 510,
+    # The review of c8c642293: two blocks fit the trace at x 512, z 60, and block 0 also fits a distinct trace at x 510,
     # z 62, 2.83 voxels away over the same y range. Main collapses the two copies and keeps both traces. Cut below
     # the 100 cleanup keeps, the x-512 trace was dropped, and the other counted as its cover.
     "a distinct trace beside the copies": (FOUR_BLOCKS, (1024, 1024, 160), [
@@ -384,9 +384,10 @@ def test_the_absorption_check_is_what_keeps_the_distinct_trace(tmp_path, monkeyp
 
 
 def test_a_trace_that_diverges_late_does_not_cover_its_neighbour_at_the_128_voxel_block_size(tmp_path, monkeypatch):
-    # The second review at VC3D's 128-voxel blocks: blocks 0 and 5 fit a straight trace at x = z = 128 over y 48..150;
-    # block 1 fits a longer one on the same course from y 20 that drifts away in x past y 116, within 3 voxels of the
-    # first all along it. Trimmed below 100 voxels, the first was dropped and the longer trace counted as its cover.
+    # The review of c8c642293 at VC3D's 128-voxel blocks: blocks 0 and 5 fit a straight trace at x = z = 128 over
+    # y 48..150; block 1 fits a longer one on the same course from y 20 that drifts away in x past y 116, within 3
+    # voxels of the first all along it. Trimmed below 100 voxels, the first was dropped and the longer trace counted
+    # as its cover.
     owned = [((x, y, z), (128, 128, 128)) for z in (0, 128) for y in (0, 128) for x in (0, 128)]
     copy = straight(128, (48, 150), 128)
     longer = straight(128, (20, 158), 128)
@@ -430,7 +431,7 @@ def _overlap_extension(traces, minimum=24., lateral=2.):
 
 
 def test_the_trim_keeps_a_continuation_the_extension_makes(tmp_path):
-    # The second review, with --extend: blocks 0 and 2 fit the same trace over x 445..537, bent where block 0's
+    # The review of c8c642293, with --extend: blocks 0 and 2 fit the same trace over x 445..537, bent where block 0's
     # reach ends; block 1 fits its continuation over x 504..700. The extension joins their 33-voxel overlap; trimmed
     # back to x 527 the overlap is 23 voxels, under its 24, and the 82-voxel upstream piece is cleaned away.
     upstream = hooked(straight((445, 537), 512, 60), 537)
@@ -476,8 +477,8 @@ def spans(fibers):
 
 
 def staggered(apart, bent):
-    """The third review: block 0 fits a trace over x 300..541 and block 1 one over x 482..760, ``apart`` voxels to
-    the side through the x range both blocks read; ``bent`` where each block's border cuts it."""
+    """The review of 6be48f2ea: block 0 fits a trace over x 300..541 and block 1 one over x 482..760, ``apart``
+    voxels to the side through the x range both blocks read; ``bent`` where each block's border cuts it."""
     if bent:
         return [[("V", hooked(straight((300, 543), 48, 12), 543))], [("V", hooked(straight((480, 760), 48, 12 + apart), 480))]]
     return [[("V", straight((300, 541), 48, 12))], [("V", straight((482, 760), 48, 12 + apart))]]
