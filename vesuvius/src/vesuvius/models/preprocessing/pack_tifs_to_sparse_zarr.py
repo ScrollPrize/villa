@@ -388,12 +388,16 @@ def create_ome_zarr_group(
             **codec,
         )
 
-        # Add to datasets list for metadata
+        # Add to datasets list for metadata. Downsampling uses strided 0::2
+        # sampling (first voxel of each 2x block), so declare an explicit zero
+        # translation to prevent readers from inferring a block-centre offset.
         scale = [float(scale_factor)] * len(level_shape)
+        translation = [0.0] * len(level_shape)
         datasets.append({
             'path': str(level),
             'coordinateTransformations': [
-                {'type': 'scale', 'scale': scale}
+                {'type': 'scale', 'scale': scale},
+                {'type': 'translation', 'translation': translation},
             ]
         })
 
