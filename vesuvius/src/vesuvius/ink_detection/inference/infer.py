@@ -1721,6 +1721,12 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--gpus")
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
+    parser.add_argument(
+        "--keep-freed-memory",
+        action="store_true",
+        help="On Linux CPU runs, keep freed buffers in the glibc heap for the "
+        "whole process: faster at larger --batch-size, but higher peak RAM",
+    )
     parser.set_defaults(compile_model=True)
     args = parser.parse_args(argv)
     if args.num_workers < 0:
@@ -1750,7 +1756,7 @@ def keep_freed_memory_in_heap() -> bool:
     in the heap, they are reused: byte-identical output, and at --batch-size 8
     CPU inference ran 1.20x faster on Linux than the fastest measured run
     without it (no change at batch 1). The setting is process-wide, so main()
-    applies it only to command-line CPU runs.
+    applies it only to CPU runs given --keep-freed-memory.
     """
 
     if sys.platform != "linux":
@@ -1781,9 +1787,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         compile_model=args.compile_model,
         compile_mode=args.compile_mode,
     )
-    # argv is None only when parsing sys.argv; callers passing argv (tests,
-    # scripts) keep their process allocator settings.
-    if argv is None and device.type == "cpu" and keep_freed_memory_in_heap():
+    if args.keep_freed_memory and device.type == "cpu" and keep_freed_memory_in_heap():
         LOGGER.info("CPU run: keeping freed buffers in the glibc heap")
     configured = replace(configured, model=prepared_model)
     if args.folder is not None:

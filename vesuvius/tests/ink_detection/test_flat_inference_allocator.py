@@ -1,4 +1,4 @@
-"""glibc heap setting for command-line CPU runs of flat inference."""
+"""Opt-in glibc heap setting for CPU runs of flat inference."""
 
 from __future__ import annotations
 
@@ -30,18 +30,17 @@ def test_keep_freed_memory_in_heap_applies_on_linux_only():
     assert result.stdout.strip() == str(sys.platform == "linux")
 
 
-def test_main_applies_it_only_to_command_line_cpu_runs(tmp_path, monkeypatch):
+def test_main_applies_it_only_to_cpu_runs_that_opt_in(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(infer, "keep_freed_memory_in_heap", lambda: calls.append(1) or True)
     surface = _write_surface(tmp_path / "surface.zarr")
     checkpoint = _save_checkpoint(tmp_path / "model.pth")
 
-    def argv(output):
+    def argv(output, *extra):
         return [str(surface), str(checkpoint), str(tmp_path / output),
-                "--workers", "0", "--no-compile", "--device", "cpu"]
+                "--workers", "0", "--no-compile", "--device", "cpu", *extra]
 
-    assert infer.main(argv("library.tif")) == 0
+    assert infer.main(argv("default.tif")) == 0
     assert calls == []
-    monkeypatch.setattr(sys, "argv", ["infer", *argv("cli.tif")])
-    assert infer.main() == 0
+    assert infer.main(argv("opt-in.tif", "--keep-freed-memory")) == 0
     assert calls == [1]
