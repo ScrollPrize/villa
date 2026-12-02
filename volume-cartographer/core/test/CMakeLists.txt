@@ -360,6 +360,12 @@ if(VC_BUILD_APPS)
     set_tests_properties(test_grow_seg_store_mode PROPERTIES
         ENVIRONMENT "VC_GROW_SEG_FROM_SEED_BIN=$<TARGET_FILE:vc_grow_seg_from_seed>")
 
+    vc_add_test(NAME test_growpatch_sparse_guidance LIBS doctest::doctest vc_core Qt6::Core)
+    add_dependencies(test_growpatch_sparse_guidance vc_grow_seg_from_seed)
+    set_tests_properties(test_growpatch_sparse_guidance PROPERTIES
+        ENVIRONMENT "VC_GROW_SEG_FROM_SEED_BIN=$<TARGET_FILE:vc_grow_seg_from_seed>"
+        TIMEOUT 180)
+
     # Outputs of the mesh tools (OBJ export, OBJ rasterization)
     # on small fixed inputs.
     vc_add_test(NAME test_mesh_tool_outputs)

@@ -1389,6 +1389,121 @@ static int conditional_corr_loss(int bit, const cv::Vec2i &p, cv::Mat_<uint16_t>
 
 using DirectionKind = vc::DirectionField::Kind;
 
+class DirectionLosses final : public ceres::IterationCallback {
+public:
+    explicit DirectionLosses(ceres::Problem& problem) : problem_(problem) {}
+
+    bool add(const vc::DirectionField& field, double weight, double* base,
+             double* first, double* second)
+    {
+        auto& loss = losses_.emplace_back(Loss{field, weight, base, first, second});
+        if (loss.supported())
+            loss.addTo(problem_);
+        return loss.block != nullptr;
+    }
+
+    template <typename FixParameters>
+    void solve(const ceres::Solver::Options& options, const vc::tracer::SeedAnchor& anchor,
+               const FixParameters& fixParameters, ceres::Solver::Summary& summary)
+    {
+        anchor.apply(problem_);
+        if (losses_.empty()) {
+            ceres::Solve(options, &problem_, &summary);
+            return;
+        }
+
+        // Ceres requires a fixed residual graph during a solve. Observe moving
+        // bases at accepted iterates and update support between solves. A
+        // dormant field never contributes a row, a cost or a parameter block.
+        auto pass = options;
+        for (;;) {
+            moving_.clear();
+            for (auto& loss : losses_)
+                if (problem_.HasParameterBlock(loss.base) && !problem_.IsParameterBlockConstant(loss.base))
+                    moving_.push_back(&loss);
+
+            pass.callbacks = options.callbacks;
+            pass.update_state_every_iteration = options.update_state_every_iteration;
+            if (!moving_.empty()) {
+                pass.callbacks.push_back(this);
+                pass.update_state_every_iteration = true;
+            }
+            supportChanged_ = false;
+            iterationLimit_ = pass.max_num_iterations;
+            ceres::Solve(pass, &problem_, &summary);
+            if (!supportChanged_ || summary.termination_type != ceres::USER_SUCCESS)
+                return;
+
+            for (auto* loss : moving_) {
+                const bool supported = loss->supported();
+                if (supported && !loss->block) {
+                    loss->addTo(problem_);
+                } else if (!supported && loss->block) {
+                    problem_.RemoveResidualBlock(loss->block);
+                    loss->block = nullptr;
+                }
+            }
+            fixParameters();
+            anchor.apply(problem_);
+
+            // Each restart follows a successful step and spends part of the
+            // original iteration budget, even if support keeps changing.
+            const auto& last = summary.iterations.back();
+            pass.max_num_iterations -= last.iteration;
+            pass.initial_trust_region_radius = std::min(options.initial_trust_region_radius,
+                                                        last.trust_region_radius);
+        }
+    }
+
+private:
+    struct Loss {
+        const vc::DirectionField& field;
+        double weight;
+        double* base;
+        double* first;
+        double* second;
+        ceres::ResidualBlockId block = nullptr;
+
+        bool supported() const
+        {
+            cv::Vec3d direction;
+            double confidence;
+            return field.sample({base[0], base[1], base[2]}, direction, confidence);
+        }
+
+        void addTo(ceres::Problem& problem)
+        {
+            using namespace vc::tracer::detail;
+            if (second) {
+                block = problem.AddResidualBlock(NormalDirectionLoss::Create(field, weight),
+                                                 nullptr, base, first, second);
+            } else {
+                block = problem.AddResidualBlock(TangentDirectionLoss::Create(field, weight),
+                                                 nullptr, base, first);
+            }
+        }
+    };
+
+    ceres::CallbackReturnType operator()(const ceres::IterationSummary& step) override
+    {
+        if (step.iteration == 0 || !step.step_is_successful || step.iteration >= iterationLimit_)
+            return ceres::SOLVER_CONTINUE;
+        for (const auto* loss : moving_) {
+            if (loss->supported() != (loss->block != nullptr)) {
+                supportChanged_ = true;
+                return ceres::SOLVER_TERMINATE_SUCCESSFULLY;
+            }
+        }
+        return ceres::SOLVER_CONTINUE;
+    }
+
+    ceres::Problem& problem_;
+    std::vector<Loss> losses_;
+    std::vector<Loss*> moving_;
+    int iterationLimit_ = 0;
+    bool supportChanged_ = false;
+};
+
 struct DirectionLossSpec {
     DirectionKind kind;
     cv::Vec2i first;
@@ -1405,7 +1520,7 @@ static const std::array<DirectionLossSpec, 4> kDirectionLosses{{
     {DirectionKind::Normal, {0, -1}, {-1, 0}, 14},
 }};
 
-static int gen_direction_loss(ceres::Problem& problem, const cv::Vec2i& base,
+static int gen_direction_loss(DirectionLosses& directions, const cv::Vec2i& base,
                               const DirectionLossSpec& spec, TraceParameters& params,
                               const TraceData& trace_data, const LossSettings& settings,
                               cv::Mat_<uint16_t>* loss_status = nullptr)
@@ -1424,27 +1539,22 @@ static int gen_direction_loss(ceres::Problem& problem, const cv::Vec2i& base,
 
     const double baseWeight = settings(LossType::DIRECTION, base);
     int count = 0;
+    bool registered = false;
     for (const auto& field : trace_data.direction_fields) {
         const double weight = baseWeight * field.weight;
         if (field.kind != spec.kind || !(weight > 0.0) || !std::isfinite(weight))
             continue;
 
-        if (normal) {
-            problem.AddResidualBlock(vc::tracer::detail::NormalDirectionLoss::Create(field, weight),
-                                     nullptr, params.dpoints(base).val, params.dpoints(first).val,
-                                     params.dpoints(second).val);
-        } else {
-            problem.AddResidualBlock(vc::tracer::detail::TangentDirectionLoss::Create(field, weight),
-                                     nullptr, params.dpoints(base).val, params.dpoints(first).val);
-        }
-        ++count;
+        count += directions.add(field, weight, params.dpoints(base).val, params.dpoints(first).val,
+                                normal ? params.dpoints(second).val : nullptr);
+        registered = true;
     }
     if (loss_status)
-        set_loss_mask(spec.bit, base, {0, 0}, *loss_status, count);
+        set_loss_mask(spec.bit, base, {0, 0}, *loss_status, registered);
     return count;
 }
 
-static int add_direction_losses(ceres::Problem& problem, const cv::Vec2i& p, TraceParameters& params,
+static int add_direction_losses(DirectionLosses& directions, const cv::Vec2i& p, TraceParameters& params,
                                const TraceData& trace_data, const LossSettings& settings,
                                cv::Mat_<uint16_t>* loss_status = nullptr)
 {
@@ -1455,10 +1565,10 @@ static int add_direction_losses(ceres::Problem& problem, const cv::Vec2i& p, Tra
     // at a fixed neighbour during single-vertex placement.
     int count = 0;
     for (const auto& spec : kDirectionLosses) {
-        count += gen_direction_loss(problem, p, spec, params, trace_data, settings, loss_status);
-        count += gen_direction_loss(problem, p - spec.first, spec, params, trace_data, settings, loss_status);
+        count += gen_direction_loss(directions, p, spec, params, trace_data, settings, loss_status);
+        count += gen_direction_loss(directions, p - spec.first, spec, params, trace_data, settings, loss_status);
         if (spec.kind == DirectionKind::Normal)
-            count += gen_direction_loss(problem, p - spec.second, spec, params, trace_data, settings, loss_status);
+            count += gen_direction_loss(directions, p - spec.second, spec, params, trace_data, settings, loss_status);
     }
     return count;
 }
@@ -1681,7 +1791,8 @@ static void update_surface_normal(
     }
 }
 
-static int add_missing_losses(ceres::Problem &problem, cv::Mat_<uint16_t> &loss_status, const cv::Vec2i &p,
+static int add_missing_losses(ceres::Problem &problem, DirectionLosses& directions,
+    cv::Mat_<uint16_t> &loss_status, const cv::Vec2i &p,
     TraceParameters &params, TraceData& trace_data,
     const LossSettings &settings)
 {
@@ -1711,7 +1822,7 @@ static int add_missing_losses(ceres::Problem &problem, cv::Mat_<uint16_t> &loss_
     count += conditional_sdirichlet_loss(6, p + cv::Vec2i(-1, 0), loss_status, problem, params, settings, 1e-8, 1e-2);
     count += conditional_sdirichlet_loss(6, p + cv::Vec2i( 0,-1), loss_status, problem, params, settings, 1e-8, 1e-2);
 
-    count += add_direction_losses(problem, p, params, trace_data, settings, &loss_status);
+    count += add_direction_losses(directions, p, params, trace_data, settings, &loss_status);
 
     //gridstore normals
     count += conditional_normal_loss(10, p                   , loss_status, problem, params, trace_data, settings);
@@ -1848,6 +1959,7 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
 static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, LossSettings &settings, int flags)
 {
     ceres::Problem problem;
+    DirectionLosses directions(problem);
 
     for (int y = 2; y < roi.height - 2; ++y) {
         for (int x = 2; x < roi.width - 2; ++x) {
@@ -1865,25 +1977,26 @@ static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask,
         for (int y = 2; y < roi.height - 2; ++y)
             for (int x = 2; x < roi.width - 2; ++x)
                 if (!mask(y, x))
-                    add_direction_losses(problem, {y, x}, local, trace_data, settings, &direction_status);
+                    add_direction_losses(directions, {y, x}, local, trace_data, settings, &direction_status);
     }
 
-    for (int y = 0; y < roi.height; ++y) {
-        for (int x = 0; x < roi.width; ++x) {
-            const bool fixed = mask(y, x) != 0;
-            if (fixed && problem.HasParameterBlock(&params.dpoints.at<cv::Vec3d>(roi.y + y, roi.x + x)[0])) {
-                problem.SetParameterBlockConstant(&params.dpoints.at<cv::Vec3d>(roi.y + y, roi.x + x)[0]);
+    const auto fixParameters = [&] {
+        for (int y = 0; y < roi.height; ++y) {
+            for (int x = 0; x < roi.width; ++x) {
+                double* block = params.dpoints(roi.y + y, roi.x + x).val;
+                if (mask(y, x) != 0 && problem.HasParameterBlock(block))
+                    problem.SetParameterBlockConstant(block);
             }
         }
-    }
+    };
+    fixParameters();
 
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
     options.max_num_iterations = 10000;
     // options.minimizer_progress_to_stdout = true;
     ceres::Solver::Summary summary;
-    trace_data.seed_anchor.apply(problem);
-    ceres::Solve(options, &problem, &summary);
+    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
     // std::cout << "inpaint solve " << summary.BriefReport() << std::endl;
 
@@ -1941,6 +2054,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
     auto t0 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
     ceres::Problem problem;
+    DirectionLosses directions(problem);
     static thread_local cv::Mat_<uint16_t> thread_loss_status;
     if (thread_loss_status.size() != params.state.size()) {
         thread_loss_status.create(params.state.size());
@@ -1959,22 +2073,25 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
         for(int ox=std::max(p[1]-radius,2);ox<=std::min(p[1]+radius,params.dpoints.cols-3);ox++) {
             cv::Vec2i op = {oy, ox};
             if (cv::norm(p-op) <= radius) {
-                add_missing_losses(problem, loss_status, op, params, trace_data, settings);
+                add_missing_losses(problem, directions, loss_status, op, params, trace_data, settings);
             }
         }
 
     auto t1 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
-    for(int oy=std::max(p[0]-r_outer,0);oy<=std::min(p[0]+r_outer,params.dpoints.rows-1);oy++)
-        for(int ox=std::max(p[1]-r_outer,0);ox<=std::min(p[1]+r_outer,params.dpoints.cols-1);ox++) {
-            cv::Vec2i op = {oy, ox};
-            if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
-                continue;
+    const auto fixParameters = [&] {
+        for(int oy=std::max(p[0]-r_outer,0);oy<=std::min(p[0]+r_outer,params.dpoints.rows-1);oy++)
+            for(int ox=std::max(p[1]-r_outer,0);ox<=std::min(p[1]+r_outer,params.dpoints.cols-1);ox++) {
+                cv::Vec2i op = {oy, ox};
+                if (!problem.HasParameterBlock(&params.dpoints(op)[0])) {
+                    continue;
+                }
+                if (cv::norm(p-op) > radius) {
+                    problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
+                }
             }
-            if (cv::norm(p-op) > radius) {
-                problem.SetParameterBlockConstant(&params.dpoints(op)[0]);
-            }
-        }
+    };
+    fixParameters();
 
     auto t4 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
@@ -1998,8 +2115,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     ceres::Solver::Summary summary;
 
-    trace_data.seed_anchor.apply(problem);
-    ceres::Solve(options, &problem, &summary);
+    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
     if (timing) {
         auto t5 = std::chrono::high_resolution_clock::now();
@@ -2012,12 +2128,25 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
-QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                    float voxelsize, QuadSurface* resume_surf,
+                    const std::filesystem::path& tgt_path, const nlohmann::json& meta_params,
+                    const PointCollections& corrections, const cv::Mat* allowed_growth_mask)
+{
+    return tracer(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
+                  corrections, allowed_growth_mask, 0);
+}
+
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
+                    float voxelsize, QuadSurface* resume_surf,
+                    const std::filesystem::path& tgt_path, const nlohmann::json& meta_params,
+                    const PointCollections& corrections, const cv::Mat* allowed_growth_mask, int ctLevel)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
     const auto growthMethod = params.value("growth_method", std::string("default"));
-    auto fields = vc::loadDirectionFields(params);
+    auto fields = vc::loadDirectionFields(params, ctLevel);
     // Field reads can run in OpenMP or Ceres workers. Report any read failure
     // from the calling thread before the result can be saved.
     const auto checkDirectionReads = [&fields] {
@@ -3536,23 +3665,26 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                     trace_params.dpoints(p) = init;
 
                     ceres::Problem problem;
+                    DirectionLosses directions(problem);
                     trace_params.state(p) = STATE_LOC_VALID | STATE_COORD_VALID;
 
                     int flags = LOSS_DIST | LOSS_STRAIGHT;
 
                     add_losses(problem, p, trace_params, trace_data, loss_settings, flags);
-                    add_direction_losses(problem, p, trace_params, trace_data, loss_settings);
+                    add_direction_losses(directions, p, trace_params, trace_data, loss_settings);
 
-                    std::vector<double*> parameter_blocks;
-                    problem.GetParameterBlocks(&parameter_blocks);
-                    for (auto& block : parameter_blocks) {
-                        problem.SetParameterBlockConstant(block);
-                    }
-                    problem.SetParameterBlockVariable(&trace_params.dpoints(p)[0]);
+                    const auto fixParameters = [&] {
+                        std::vector<double*> parameter_blocks;
+                        problem.GetParameterBlocks(&parameter_blocks);
+                        double* candidate = trace_params.dpoints(p).val;
+                        for (auto* block : parameter_blocks)
+                            if (block != candidate)
+                                problem.SetParameterBlockConstant(block);
+                    };
+                    fixParameters();
 
                     ceres::Solver::Summary summary;
-                    trace_data.seed_anchor.apply(problem);
-                    ceres::Solve(options, &problem, &summary);
+                    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
                     local_optimization(1, p, trace_params, trace_data, loss_settings, true, false);
                     if (local_opt_r > 1)

@@ -29,7 +29,7 @@ public:
     Kind kind = Kind::Normal;
     double weight = 1.0;
 
-    // Positions use full-resolution XYZ. Direction and confidence are set on success.
+    // Positions use working CT level XYZ. Direction and confidence are set on success.
     // Read errors are deferred to rethrowReadError() for solver worker threads.
     bool sample(const cv::Vec3d& xyz, cv::Vec3d& direction, double& localWeight) const
     {
@@ -75,10 +75,10 @@ private:
     {
         std::array<std::int64_t, 3> index;
         for (int axis = 0; axis < 3; ++axis) {
-            const double fullRes = xyz[2 - axis];
-            const double coord = fullRes * scale_;
+            const double workingCoord = xyz[2 - axis];
+            const double coord = workingCoord * scale_;
             const double extent = static_cast<double>(components_[0]->spec().shape[axis]);
-            if (!(fullRes >= 0.0 && coord < extent - 0.5))
+            if (!(workingCoord >= 0.0 && coord < extent - 0.5))
                 return false;
             index[axis] = vcr::nearest_index(coord);
         }
@@ -92,11 +92,10 @@ private:
         if (confidence == 0)
             return false;
 
-        cv::Vec3d value;
+        std::array<std::uint8_t, 3> encoded;
         for (int axis = 0; axis < 3; ++axis) {
             auto& array = *components_[axis];
-            std::uint8_t component;
-            if (requireStoredComponents_) {
+            if (array.spec().fill.front() != 128) {
                 // A non-neutral fill must not masquerade as part of a measured vector.
                 vcr::Index chunk(3), offset(3);
                 for (int dim = 0; dim < 3; ++dim) {
@@ -107,17 +106,21 @@ private:
                 const auto data = array.chunk(chunk);
                 if (!data)
                     return false;
-                component = data->data()[vcr::offset_of(offset, strides_[axis])];
+                encoded[axis] = data->data()[vcr::offset_of(offset, strides_[axis])];
             } else {
-                array.read_points(index.data(), 1, &component);
+                array.read_points(index.data(), 1, &encoded[axis]);
             }
             if (array.stats().corrupt.load(std::memory_order_relaxed) != 0)
                 return false;
-            value[axis] = (static_cast<double>(component) - 128.0) / 127.0;
         }
 
-        // Neutral vectors retain positive confidence and give a constant loss.
-        direction = value;
+        // A zero-filled field uses the whole zero triplet as its missing marker.
+        // A stored zero in just one component still contributes to the direction.
+        if (encoded == std::array<std::uint8_t, 3>{128, 128, 128} ||
+            (zeroFill_ && encoded == std::array<std::uint8_t, 3>{0, 0, 0}))
+            return false;
+        for (int axis = 0; axis < 3; ++axis)
+            direction[axis] = (static_cast<double>(encoded[axis]) - 128.0) / 127.0;
         localWeight = static_cast<double>(confidence) / 255.0;
         return true;
     }
@@ -127,12 +130,12 @@ private:
     std::unique_ptr<ReadError> readError_ = std::make_unique<ReadError>();
     std::array<vcr::Index, 3> strides_;
     double scale_ = 1.0;
-    bool requireStoredComponents_ = false;
+    bool zeroFill_ = false;
 
-    friend std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params);
+    friend std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params, int ctLevel);
 };
 
-inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params)
+inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params, int ctLevel = 0)
 {
     const auto entries = params.find("direction_fields");
     if (entries == params.end())
@@ -141,6 +144,8 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
         throw std::invalid_argument("direction_fields must be an array");
     if (entries->empty())
         return {};
+    if (ctLevel < 0)
+        throw std::invalid_argument("CT level must be a nonnegative integer");
 
     // Match the precision used by GrowPatch's LossSettings.
     float directionWeight = 1.0f;
@@ -175,9 +180,11 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                 level.get<double>() > std::numeric_limits<int>::max())
                 throw std::invalid_argument("scale must be a nonnegative integer");
             const int levelNumber = level.get<int>();
-            field.scale_ = std::ldexp(1.0, -levelNumber);
-            if (field.scale_ == 0.0)
+            if (std::ldexp(1.0, -levelNumber) == 0.0)
                 throw std::invalid_argument("scale is too large");
+            field.scale_ = std::ldexp(1.0, ctLevel - levelNumber);
+            if (!std::isfinite(field.scale_))
+                throw std::invalid_argument("CT level is too large for direction field scale");
             field.weight = entry.value("weight", 1.0);
             if (!std::isfinite(field.weight) || field.weight < 0.0)
                 throw std::invalid_argument("weight must be finite and nonnegative");
@@ -208,10 +215,17 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                 return std::move(opened.array);
             };
 
+            bool hasNonNeutralFill = false;
+            field.zeroFill_ = true;
             for (int axis = 0; axis < 3; ++axis) {
                 auto& component = field.components_[axis];
                 component = open(vcr::joinLocation(root, std::string(1, "xyz"[axis])));
-                field.requireStoredComponents_ |= component->spec().fill.front() != 128;
+                const auto fill = component->spec().fill.front();
+                field.zeroFill_ &= fill == 0;
+                if (fill != 128) {
+                    hasNonNeutralFill = true;
+                    field.strides_[axis] = vcr::c_strides(component->spec().chunks, 1);
+                }
             }
             if (entry.contains("weight_zarr")) {
                 const auto confidenceRoot = entry.at("weight_zarr").get<std::string>();
@@ -219,12 +233,10 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                     throw std::invalid_argument("weight_zarr must be a nonempty location");
                 field.confidence_ = open(confidenceRoot);
             }
-            if (field.requireStoredComponents_) {
-                if (!field.confidence_ || field.confidence_->spec().fill.front() != 0)
-                    throw std::invalid_argument("component fills other than 128 require a zero-fill weight_zarr");
-                for (int axis = 0; axis < 3; ++axis)
-                    field.strides_[axis] = vcr::c_strides(field.components_[axis]->spec().chunks, 1);
-            }
+            if (hasNonNeutralFill &&
+                (field.confidence_ ? field.confidence_->spec().fill.front() != 0 : !field.zeroFill_))
+                throw std::invalid_argument("component fills other than 128 require a zero-fill weight_zarr "
+                                            "unless all components use zero fill and weight_zarr is omitted");
             fields.push_back(std::move(field));
         } catch (const std::exception& error) {
             throw std::invalid_argument("direction_fields[" + std::to_string(fields.size()) + "]: " + error.what());

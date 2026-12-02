@@ -91,9 +91,7 @@ TEST_CASE("GrowPatch direction fields select the explicit scale and sample in XY
     CHECK(direction[1] == 0.0);
     CHECK(direction[2] == doctest::Approx(126.0 / 127.0));
     CHECK(localWeight == 1.0);
-    REQUIRE(fields.front().sample({4, 8, 12}, direction, localWeight));
-    CHECK(direction == cv::Vec3d(0.0, 0.0, 0.0));
-    CHECK(localWeight == 1.0);
+    CHECK_FALSE(fields.front().sample({4, 8, 12}, direction, localWeight));
     CHECK_FALSE(fields.front().sample({-4, 8, 4}, direction, localWeight));
     CHECK_FALSE(fields.front().sample({16, 8, 4}, direction, localWeight));
     CHECK_FALSE(fields.front().sample({std::numeric_limits<double>::quiet_NaN(), 8, 4},
@@ -109,6 +107,37 @@ TEST_CASE("GrowPatch direction fields select the explicit scale and sample in XY
     CHECK(direction[2] == 0.0);
 }
 
+TEST_CASE("GrowPatch direction and confidence follow the working CT level")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeDirections(root / "directions", 2, {{{1, 2, 3}, {255, 128, 128}},
+                                             {{0, 1, 1}, {128, 128, 255}}});
+    auto weights = vcr::zarr::Writer::create(root / "confidence" / "2", arrayOptions(0));
+    const std::uint8_t targetWeight = 64, decoyWeight = 32;
+    weights.writeChunk({1, 2, 3}, &targetWeight, 1);
+    weights.writeChunk({0, 1, 1}, &decoyWeight, 1);
+    auto config = fieldConfig(root / "directions", "normal", 2);
+    config["weight_zarr"] = (root / "confidence").string();
+
+    cv::Vec3d direction;
+    double localWeight = 0.0;
+    const auto checkSample = [&](int ctLevel, const cv::Vec3d& working, const cv::Vec3d& expected,
+                                 std::uint8_t confidence) {
+        const auto fields = vc::loadDirectionFields(parameters(config), ctLevel);
+        REQUIRE(fields.size() == 1);
+        REQUIRE(fields.front().sample(working, direction, localWeight));
+        CHECK(direction == expected);
+        CHECK(localWeight == doctest::Approx(confidence / 255.0));
+    };
+    checkSample(0, {12, 8, 4}, {1, 0, 0}, targetWeight);
+    checkSample(0, {3, 2, 1}, {0, 0, 1}, decoyWeight);
+    checkSample(1, {6, 4, 2}, {1, 0, 0}, targetWeight);
+    checkSample(2, {3, 2, 1}, {1, 0, 0}, targetWeight);
+    checkSample(3, {1.5, 1, 0.5}, {1, 0, 0}, targetWeight);
+}
+
 TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
 {
     CHECK(vc::loadDirectionFields(json::object()).empty());
@@ -122,6 +151,7 @@ TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
     writeDirections(root, 2, {});
     const auto valid = fieldConfig(root, "normal", 2);
     REQUIRE(vc::loadDirectionFields(parameters(valid)).size() == 1);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(valid), -1));
     auto invalid = valid;
     invalid.erase("scale");
     CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
@@ -152,18 +182,54 @@ TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
     CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));
 }
 
-TEST_CASE("GrowPatch direction fields require stored components for nonneutral fill")
+TEST_CASE("GrowPatch supports zero-filled direction fields without confidence")
 {
     QTemporaryDir temp;
     REQUIRE(temp.isValid());
     const fs::path root(temp.path().toStdString());
-    writeDirections(root / "directions", 2, {{{1, 2, 3}, {255, 128, 128}}}, 0);
-    auto config = fieldConfig(root / "directions", "horizontal", 2);
+    writeDirections(root / "directions", 2, {{{1, 2, 3}, {0, 191, 128}},
+                                             {{1, 2, 2}, {0, 0, 0}},
+                                             {{1, 2, 1}, {128, 128, 128}},
+                                             {{1, 2, 0}, {255, 128, 64}}}, 0);
+    auto y = vcr::zarr::Writer::open(root / "directions" / "y" / "2");
+    REQUIRE(y.removeChunk({1, 2, 0}));
+    for (const auto* kind : {"horizontal", "vertical"}) {
+        const auto fields = vc::loadDirectionFields(parameters(fieldConfig(root / "directions", kind, 2)));
+        REQUIRE(fields.size() == 1);
+        cv::Vec3d direction;
+        double localWeight = 0.0;
+        REQUIRE(fields.front().sample({12, 8, 4}, direction, localWeight));
+        CHECK(direction == cv::Vec3d(-128.0 / 127.0, 63.0 / 127.0, 0.0));
+        CHECK(localWeight == 1.0);
+        CHECK_FALSE(fields.front().sample({8, 8, 4}, direction, localWeight)); // Stored zero triplet.
+        CHECK_FALSE(fields.front().sample({4, 8, 4}, direction, localWeight)); // Stored neutral triplet.
+        CHECK_FALSE(fields.front().sample({0, 8, 4}, direction, localWeight)); // One component absent.
+        CHECK_FALSE(fields.front().sample({0, 0, 0}, direction, localWeight)); // All components absent.
+        CHECK_NOTHROW(fields.front().rethrowReadError());
+    }
+}
+
+TEST_CASE("GrowPatch requires explicit zero-fill confidence for other nonneutral fills")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const auto directions = root / "directions";
+    auto x = vcr::zarr::Writer::create(directions / "x" / "2", arrayOptions(7));
+    vcr::zarr::Writer::create(directions / "y" / "2", arrayOptions(128));
+    vcr::zarr::Writer::create(directions / "z" / "2", arrayOptions(128));
+    const std::uint8_t full = 255;
+    x.writeChunk({1, 2, 3}, &full, 1);
+    auto config = fieldConfig(directions, "horizontal", 2);
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
+
+    const fs::path denseConfidence = root / "positive_fill_confidence";
+    vcr::zarr::Writer::create(denseConfidence / "2", arrayOptions(128));
+    config["weight_zarr"] = denseConfidence.string();
     CHECK_THROWS(vc::loadDirectionFields(parameters(config)));
 
     const fs::path confidence = root / "confidence";
     auto weights = vcr::zarr::Writer::create(confidence / "2", arrayOptions(0));
-    const std::uint8_t full = 255;
     weights.writeChunk({1, 2, 3}, &full, 1);
     weights.writeChunk({1, 2, 2}, &full, 1);
     config["weight_zarr"] = confidence.string();
@@ -172,6 +238,7 @@ TEST_CASE("GrowPatch direction fields require stored components for nonneutral f
     cv::Vec3d direction;
     double localWeight = 0.0;
     REQUIRE(fields.front().sample({12, 8, 4}, direction, localWeight));
+    CHECK(direction == cv::Vec3d(1, 0, 0));
     CHECK(localWeight == 1.0);
     CHECK_FALSE(fields.front().sample({8, 8, 4}, direction, localWeight));
 }
@@ -238,13 +305,40 @@ TEST_CASE("GrowPatch direction fields report corrupt chunks at the reader checkp
     QTemporaryDir temp;
     REQUIRE(temp.isValid());
     const fs::path root(temp.path().toStdString());
-    writeDirections(root, 2, {{{1, 2, 3}, {255, 128, 128}}});
-    const auto writer = vcr::zarr::Writer::open(root / "x" / "2");
+    for (const std::uint8_t fill : {0, 128}) {
+        CAPTURE(fill);
+        const auto fieldRoot = root / std::to_string(fill);
+        writeDirections(fieldRoot, 2, {{{1, 2, 3}, {255, 128, 128}}}, fill);
+        const auto writer = vcr::zarr::Writer::open(fieldRoot / "x" / "2");
+        {
+            std::ofstream corrupt(writer.chunkPath({1, 2, 3}), std::ios::binary | std::ios::trunc);
+            REQUIRE(corrupt.put('\0').good());
+        }
+        const auto fields = vc::loadDirectionFields(parameters(fieldConfig(fieldRoot, "horizontal", 2)));
+        REQUIRE(fields.size() == 1);
+        cv::Vec3d direction;
+        double localWeight = 0.0;
+        CHECK_FALSE(fields.front().sample({12, 8, 4}, direction, localWeight));
+        CHECK_THROWS(fields.front().rethrowReadError());
+    }
+}
+
+TEST_CASE("GrowPatch reports corrupt confidence chunks")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    writeDirections(root / "directions", 2, {{{1, 2, 3}, {255, 128, 128}}});
+    auto writer = vcr::zarr::Writer::create(root / "confidence" / "2", arrayOptions(0));
+    const std::uint8_t full = 255;
+    writer.writeChunk({1, 2, 3}, &full, 1);
     {
         std::ofstream corrupt(writer.chunkPath({1, 2, 3}), std::ios::binary | std::ios::trunc);
         REQUIRE(corrupt.put('\0').good());
     }
-    const auto fields = vc::loadDirectionFields(parameters(fieldConfig(root, "horizontal", 2)));
+    auto config = fieldConfig(root / "directions", "horizontal", 2);
+    config["weight_zarr"] = (root / "confidence").string();
+    const auto fields = vc::loadDirectionFields(parameters(config));
     REQUIRE(fields.size() == 1);
     cv::Vec3d direction;
     double localWeight = 0.0;
@@ -301,12 +395,11 @@ TEST_CASE("GrowPatch direction residuals use sampled directions and sparse confi
     CHECK(neighborGradient[0] < 0.0);
     CHECK(neighborGradient[1] > 0.0);
 
-    // Missing component chunks use neutral vectors. A positive confidence fill
-    // produces a constant cost, while a zero confidence fill turns it off.
+    // An absent direction supplies no alignment, even with positive confidence.
     const cv::Vec3d fillBase(8, 8, 4), fillNeighbor(8, 9, 4);
     const double* fillPoints[]{fillBase.val, fillNeighbor.val};
     REQUIRE(tangent->Evaluate(fillPoints, &residual, jacobians));
-    CHECK(residual == doctest::Approx(2.0 * 128.0 / 255.0));
+    CHECK(residual == 0.0);
     CHECK(neighborGradient[0] == 0.0);
     CHECK(neighborGradient[1] == 0.0);
     CHECK(neighborGradient[2] == 0.0);

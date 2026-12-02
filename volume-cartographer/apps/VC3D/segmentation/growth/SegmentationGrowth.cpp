@@ -240,8 +240,9 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
         // (the tracer's cache_size parameter, as for vc_grow_seg_from_seed).
         auto options = context.volume->sourceOpenOptions();
         options.memoryCache = std::make_shared<vcr::MemoryCache>(size_t(params.value("cache_size", 1e9)));
+        const int ctLevel = context.volume->baseScaleLevel();
         auto level = vcr::zarr::openPyramidLevel(
-            context.volume->sourceLocation(), context.volume->baseScaleLevel(), options);
+            context.volume->sourceLocation(), ctLevel, options);
         QuadSurface* surface = tracer(*level.array,
                                       1.0f,
                                       origin,
@@ -251,7 +252,8 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
                                       std::filesystem::path(),
                                       nlohmann::json{},
                                       correctionCollection,
-                                      context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask);
+                                      context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask,
+                                      ctLevel);
 
         // Note: the mask channel is preserved inside the tracer
 
