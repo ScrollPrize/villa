@@ -5774,6 +5774,23 @@ def test_native_3d_trace2cp_fusion_partial_advance_without_meeting_reports_no_ov
     assert fusion.raw_gap_voxels == pytest.approx(24.0, abs=1.0e-6)
 
 
+def test_native_3d_trace2cp_fusion_overlap_counts_turns_skipped_by_resampling() -> None:
+    forward = np.asarray(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 11.0], [0.0, 1.0, 10.0], [0.0, 4.0, 8.0]], dtype=np.float32
+    )
+    reverse = np.asarray([[0.0, 0.0, 20.0], [0.0, 0.0, 16.0], [0.0, 0.0, 10.5]], dtype=np.float32)
+
+    fusion = fuse_forward_reverse_traces(
+        forward,
+        reverse,
+        start_zyx=forward[0],
+        target_zyx=reverse[0],
+        step_voxels=4.0,
+    )
+
+    assert fusion.reason != "no_trace_overlap"
+
+
 def test_native_3d_trace2cp_fusion_anchor_only_chord_fallback_reports_no_overlap() -> None:
     start = np.asarray([0.0, 0.0, 0.0], dtype=np.float32)
     target = np.asarray([0.0, 0.0, 20.0], dtype=np.float32)

@@ -5429,19 +5429,19 @@ def fuse_forward_reverse_traces(
         fused[0] = start
         fused[-1] = target
     forward_progress = _trace_progress(
-        forward_points,
+        forward,
         start_zyx=start,
         axis_zyx=axis,
         span_voxels=span,
     )
     reverse_progress = _trace_progress(
-        reverse_points,
+        reverse,
         start_zyx=start,
         axis_zyx=axis,
         span_voxels=span,
     )
-    overlap_lo = max(float(np.min(forward_progress)), float(np.min(reverse_progress)), 0.0)
-    overlap_hi = min(float(np.max(forward_progress)), float(np.max(reverse_progress)), 1.0)
+    overlap_lo = max(float(np.nanmin(forward_progress)), float(np.nanmin(reverse_progress)), 0.0)
+    overlap_hi = min(float(np.nanmax(forward_progress)), float(np.nanmax(reverse_progress)), 1.0)
     has_axis_overlap = bool(
         np.isfinite(overlap_lo)
         and np.isfinite(overlap_hi)
