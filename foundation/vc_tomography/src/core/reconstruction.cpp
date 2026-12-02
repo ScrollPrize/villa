@@ -506,7 +506,14 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     check_reduce(I.options.reduce);
     FrameGrid::of(I.options.reduce, I.options.bin);  // (checks the two)
     if (I.options.reduce && I.options.projection_store.empty()) throw Error("frames read reduced are a projection store's: give the store (vc_tomography_projections_zarr, or the downloader's --zarr)");
-    std::vector<calibration::Scan> found = calibration::discover_scans(projections);
+    std::vector<calibration::Scan> found;
+    if (I.options.scans.empty()) found = calibration::discover_scans(projections);
+    else
+        for (const std::string& name : I.options.scans) {  // only the folders named: a session's RAW_DATA holds many acquisitions
+            std::vector<calibration::Scan> in = calibration::discover_scans(io::join(projections, name));
+            if (in.empty()) throw Error("no scan in " + io::join(projections, name) + " (scans: folders below the projections folder)");
+            for (calibration::Scan& s : in) found.push_back(std::move(s));
+        }
     std::string said;
     for (const int k : calibration::pair_companions(found)) {  // the family: the scan with the axis in its field first
         I.scans.push_back(std::move(found[static_cast<std::size_t>(k)]));

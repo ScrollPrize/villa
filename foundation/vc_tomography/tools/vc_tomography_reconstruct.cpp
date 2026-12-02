@@ -32,6 +32,9 @@
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
 // (default OUT/stream) only while later chunks of the run still read them. While a chunk waits for its frames, a
 // line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
+// --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
+// holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
+// its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
@@ -101,7 +104,7 @@ const Spec& option_spec() {
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
                                {"bin", 1, 'i'},
-                               {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},
+                               {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},      {"scans", -1, 's'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -118,7 +121,7 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B] [--scans NAME ...]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -755,6 +758,8 @@ int run(int argc, char** argv) {
     if (a.get("projection_store")) opt.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) opt.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) opt.bin = static_cast<int>(a.number("bin"));
+    if (const Json* scans = a.get("scans"))
+        for (const Json& s : scans->array) opt.scans.push_back(s.string);
     Reconstruction r(a.text("projections"), parse_settings(sets), opt);
     Run run;
     run.a = a;
@@ -792,9 +797,12 @@ int run(int argc, char** argv) {
     };
     box("roi", run.roi);
     box("bbox", run.bbox);
+    Json scan_names = Json::list();  // the acquisition's scans, the main scan first (with --scans: of those folders)
+    for (const calibration::Scan& sc : r.scans()) scan_names.add(Json::of(sc.name));
     run.manifest = Json::dict()
                        .set("created", Json::of(now_iso()))
                        .set("projections", Json::of(a.text("projections")))
+                       .set("scans", scan_names)
                        .set("device", Json::of(device))
                        .set("mode", Json::of(r.mode()))
                        .set("params", Json::parse(r.parameters()))

@@ -162,9 +162,14 @@ class Reconstruction {
         // (FrameGrid: a binned pixel sits at the middle of its bin); the slices are of the binned frames. No blur field
         // is measured (sharpness_weighting=auto resolves to off), no noise splitting, not with mode legacy_reference.
         int bin = 1;
+        // The folders below `projections` to take the scans from (each searched as `projections` is, for the scans
+        // it holds), when `projections` holds more than this acquisition: a beamline's RAW_DATA of one session,
+        // say, with each scan in a folder of its own. Empty: all scans below `projections`.
+        std::vector<std::string> scans;
     };
-    // projections: the folder holding the scans' folders (two scans, or more: the scan with the rotation axis in
-    // its field and the scans moved sideways beside it); params: changes over the defaults (JSON object text)
+    // projections: the folder holding the scans' folders (one scan, two, or more: the scan with the rotation axis in
+    // its field and the scans moved sideways beside it), or, with options.scans, the folder holding the folders
+    // named there; params: changes over the defaults (JSON object text)
     Reconstruction(const std::string& projections, const std::string& params, Options options);
     ~Reconstruction();
 

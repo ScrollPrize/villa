@@ -20,6 +20,11 @@ by name: `<base>_HA`, `<base>_TA`, `<base>_TA2`, and so on. The `HA` scan, which
 field of view, comes first. A column recorded under another sample name (for example `..._C_TA3` beside
 `..._B_HA`, `..._B_TA`, `..._B_TA2`) joins the family it fits.
 
+A folder that holds more than one acquisition, such as a session's `RAW_DATA` with every scan in a folder of its
+own, is given with the acquisition's scan folders: `--scans <base>_HA <base>_TA` (Python: `scans=[...]`). Only
+those folders are searched, so the other acquisitions' masters are not read. A scan recorded alone (an `HA`
+without companions) is one folder: `--scans <base>_HA`, or that folder as `PROJ`.
+
 **Diamond I12 (NeXus NXtomo).** `PROJ` holds the `<n>.nxs` masters and their frame files, plus a file
 `vc_tomography_acquisition.json` that supplies what the masters do not record:
 
