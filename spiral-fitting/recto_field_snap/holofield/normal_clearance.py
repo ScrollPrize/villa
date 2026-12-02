@@ -281,7 +281,11 @@ def project_exact_3d_normal_clearance(
                     voxel_size_um=orig.voxel_size_um,
                     grid_orientation=orig.grid_orientation,
                     surface_orientation=orig.surface_orientation,
+                    snap_conf=(orig.snap_conf.copy() if orig.snap_conf is not None else None),
+                    winding=(orig.winding.copy() if orig.winding is not None else None),
+                    extra_channels={k: v.copy() for k, v in orig.extra_channels.items()},
                     extra_meta=dict(orig.extra_meta),
+                    inferred_cm2_per_vx2=orig.inferred_cm2_per_vx2,
                 ),
             )
         )

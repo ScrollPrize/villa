@@ -66,7 +66,7 @@ def _load_winding_grids(
         y = read_float32_tiff(entry / "y.tif").astype(np.float64)
         x = read_float32_tiff(entry / "x.tif").astype(np.float64)
         zyx = np.stack([z, y, x], axis=-1)
-        valid = np.isfinite(zyx).all(axis=-1) & np.all(zyx != -1.0, axis=-1) & (zyx[..., 0] > 0.0)
+        valid = np.isfinite(zyx).all(axis=-1) & np.any(zyx != -1.0, axis=-1)
         if coord_scale != 1.0:
             zyx = np.where(valid[..., None], zyx * coord_scale, -1.0)
         out[wid] = (entry.name, zyx, valid)

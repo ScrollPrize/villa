@@ -11,21 +11,25 @@ Implements the exact on-disk `.tifxyz` QuadSurface contract shared across:
 Key Contract Guarantees:
   1. `x.tif`, `y.tif`, `z.tif` are 2D `float32` IEEE-754 grids `(H, W)`.
   2. Invalid / hole vertices are canonically written as `(-1.0, -1.0, -1.0)` across ALL THREE
-     channels (`x = y = z = -1.0`), satisfying BOTH `VC3D` C++ (`z > 0` valid) AND `villa`
-     Python (`any(zyxs != -1)` valid) simultaneously without ambiguity. Valid vertices must
-     be finite and have `z > 0.0` (unless `allow_nonpositive_z=True` for synthetic coordinates).
+     channels (`x = y = z = -1.0`), matching `ScrollPrize/villa/spiral-fitting/tifxyz.py` L42
+     (`np.isfinite(zyxs).all(axis=-1) & np.any(zyxs != -1.0, axis=-1)`). Valid `z == 0.0`
+     first-slice vertices are preserved without truncation.
   3. `meta.json["scale"]` stores the **reciprocal** grid density `[1 / step_y, 1 / step_x]`
      (e.g., `[0.05, 0.05]` for native `20 vx` mesh spacing, never `[20.0, 20.0]`).
   4. `meta.json["bbox"]` stores `[[xmin, ymin, zmin], [xmax, ymax, zmax]]` in `[X, Y, Z]` order.
   5. Supports `grid_orientation` (`z_direction_is_top_to_bottom`) & `surface_orientation`
-     metadata, plus optional `float32` sidecar channels (`snap_conf.tif`, `winding.tif`, etc.).
-  6. Zero-dependency Baseline TIFF (`magic=42`) & BigTIFF (`magic=43`) reader/writer supporting
-     uncompressed (`Compression=1`), Deflate (`Compression=8`), and LZW (`Compression=5`) with
-     IEEE floating-point horizontal differencing (`Predictor=3`).
+     metadata, preserves existing `meta.json` keys and derives/updates `area_cm2` & `area_vx2`
+     even when `voxel_size_um` is omitted, plus optional `float32` sidecar channels.
+  6. Zero-dependency Baseline TIFF (`magic=42`) & BigTIFF (`magic=43`) reader/writer. Writes
+     standard uncompressed (`Compression=1`, `Predictor=1`) float32 TIFFs by default for universal
+     compatibility with `PIL.Image`, `tifffile` without `imagecodecs`, and `VC3D`, while still
+     decoding Deflate (`Compression=8`), LZW (`Compression=5`), and `Predictor=3` inputs cleanly
+     in pure NumPy.
 """
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import json
 import math
@@ -34,7 +38,7 @@ from pathlib import Path
 import shutil
 import struct
 import tempfile
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from uuid import uuid4
 import zlib
 
@@ -43,6 +47,76 @@ import numpy as np
 GRID_ORIENTATION_KEY = "grid_orientation"
 SURFACE_ORIENTATION_KEY = "surface_orientation"
 INVALID_SENTINEL = np.float32(-1.0)
+
+
+def valid_vertex_mask_villa(zyxs: np.ndarray) -> np.ndarray:
+    """Match `ScrollPrize/villa/spiral-fitting/tifxyz.py` L42 valid-vertex rule verbatim.
+
+    A vertex is valid iff all three `(z, y, x)` coordinates are finite and not all equal to `-1.0`.
+    Preserves valid `z == 0.0` first-slice vertices and any non-negative coordinates.
+    """
+    arr = np.asarray(zyxs)
+    return np.isfinite(arr).all(axis=-1) & np.any(arr != INVALID_SENTINEL, axis=-1)
+
+
+def refuse_inplace_band_dir(meshes_dir: str | os.PathLike[str], out_dir: str | os.PathLike[str]) -> None:
+    """Refuse unsafe in-place overwrite when `out_dir` resolves to `meshes_dir`."""
+    src = Path(meshes_dir).resolve()
+    dst = Path(out_dir).resolve()
+    if src == dst:
+        raise ValueError(
+            f"Refusing unsafe in-place overwrite: out_dir ({dst}) must differ from meshes_dir ({src})."
+        )
+
+
+@contextlib.contextmanager
+def atomic_band_publish(
+    out_dir: str | os.PathLike[str],
+    *,
+    meshes_dir: str | os.PathLike[str] | None = None,
+    overwrite: bool = False,
+) -> Iterator[Path]:
+    """Stage all band outputs into a private sibling directory and commit atomically on success.
+
+    - Refuses in-place overwrite (`out_dir.resolve() == meshes_dir.resolve()` -> `ValueError`).
+    - Refuses overwriting an existing `out_dir` unless `overwrite=True` (`FileExistsError`).
+    - If `overwrite=True`, moves existing `out_dir` to a sibling backup first, swaps staging into
+      `out_dir`, restores backup if the final rename fails, and deletes backup only after commit.
+    """
+    if meshes_dir is not None:
+        refuse_inplace_band_dir(meshes_dir, out_dir)
+    dest = Path(out_dir).resolve()
+    if dest.exists() and not overwrite:
+        raise FileExistsError(
+            f"Destination band directory {dest} already exists and overwrite=False "
+            "(pass overwrite=True / --overwrite to replace atomically)."
+        )
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = parent / f".{dest.name}.staging.{os.getpid()}.{uuid4().hex[:10]}"
+    staging.mkdir(mode=0o700, parents=False, exist_ok=False)
+    committed = False
+    try:
+        yield staging
+        if not dest.exists():
+            os.replace(staging, dest)
+            committed = True
+        else:
+            if not overwrite:
+                raise FileExistsError(f"Destination {dest} appeared during staging and overwrite=False.")
+            backup = parent / f".{dest.name}.backup.{os.getpid()}.{uuid4().hex[:10]}"
+            os.replace(dest, backup)
+            try:
+                os.replace(staging, dest)
+                committed = True
+            except Exception:
+                if backup.exists() and not dest.exists():
+                    os.replace(backup, dest)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        if not committed and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 @dataclass(frozen=True)
@@ -91,6 +165,7 @@ class TifxyzSurface:
     winding: np.ndarray | None = None  # optional (H, W) float32 winding map
     extra_channels: dict[str, np.ndarray] = field(default_factory=dict)
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    inferred_cm2_per_vx2: float | None = None
 
     def __post_init__(self) -> None:
         arr = np.asarray(self.zyxs, dtype=np.float32)
@@ -147,11 +222,8 @@ class TifxyzSurface:
 
     @property
     def valid_vertex_mask(self) -> np.ndarray:
-        """True iff `(z, y, x)` is finite, not `-1.0`, and `z > 0.0` (`VC3D` + `villa` union contract)."""
-        finite = np.isfinite(self.zyxs).all(axis=-1)
-        not_sentinel = np.all(self.zyxs != INVALID_SENTINEL, axis=-1)
-        z_pos = self.zyxs[..., 0] > 0.0
-        return finite & not_sentinel & z_pos
+        """True iff `(z, y, x)` is finite and not all `-1.0` (`villa/spiral-fitting/tifxyz.py` L42)."""
+        return valid_vertex_mask_villa(self.zyxs)
 
     @property
     def valid_quad_mask(self) -> np.ndarray:
@@ -167,17 +239,15 @@ class TifxyzSurface:
         sy, sx = self.step_yx
         return float(int(self.valid_quad_mask.sum()) * sy * sx)
 
-    def canonicalize_invalid_inplace(self, *, allow_nonpositive_z: bool = False) -> int:
+    def canonicalize_invalid_inplace(self, *, allow_nonpositive_z: bool = True) -> int:
         """Force every invalid/non-finite vertex to exact `(-1.0, -1.0, -1.0)` across X, Y, Z.
 
-        Returns the number of invalid vertices normalized.
+        By default (`allow_nonpositive_z=True`), matches `villa` L42 exactly and preserves valid
+        `z == 0.0` first-slice vertices. Returns the number of invalid vertices normalized.
         """
-        finite = np.isfinite(self.zyxs).all(axis=-1)
-        any_sentinel = np.any(self.zyxs == INVALID_SENTINEL, axis=-1)
-        if allow_nonpositive_z:
-            valid = finite & (~any_sentinel)
-        else:
-            valid = finite & (~any_sentinel) & (self.zyxs[..., 0] > 0.0)
+        valid = valid_vertex_mask_villa(self.zyxs)
+        if not allow_nonpositive_z:
+            valid = valid & (self.zyxs[..., 0] > 0.0)
         invalid = ~valid
         n_invalid = int(invalid.sum())
         if n_invalid > 0:
@@ -187,10 +257,10 @@ class TifxyzSurface:
                 self.snap_conf[invalid] = INVALID_SENTINEL
         return n_invalid
 
-    def bbox_xyz(self, *, allow_nonpositive_z: bool = False) -> list[list[float]]:
-        finite = np.isfinite(self.zyxs).all(axis=-1)
-        not_sent = np.all(self.zyxs != INVALID_SENTINEL, axis=-1)
-        valid = finite & not_sent if allow_nonpositive_z else (finite & not_sent & (self.zyxs[..., 0] > 0.0))
+    def bbox_xyz(self, *, allow_nonpositive_z: bool = True) -> list[list[float]]:
+        valid = valid_vertex_mask_villa(self.zyxs)
+        if not allow_nonpositive_z:
+            valid = valid & (self.zyxs[..., 0] > 0.0)
         if not np.any(valid):
             return [[-1.0, -1.0, -1.0], [-1.0, -1.0, -1.0]]
         pts_zyx = self.zyxs[valid]
@@ -429,14 +499,19 @@ def write_float32_tiff(
 
 
 def read_float32_tiff_bytes(data: bytes) -> np.ndarray:
-    """Decode a 2D `float32` Classic TIFF (`42`) or BigTIFF (`43`) from in-memory bytes."""
+    """Decode a 2D `float32` Classic TIFF (`42`) or BigTIFF (`43`) from in-memory bytes.
+
+    Uses `tifffile` when available, falling back cleanly to the built-in pure-NumPy reader
+    (including Deflate, LZW, and IEEE `Predictor=3`) whenever `tifffile` is absent or raises
+    `ValueError` / `ImportError` (for example when `imagecodecs` is not installed).
+    """
     try:
         import io
         import tifffile  # type: ignore[import-not-found]
 
         if not getattr(tifffile, "_is_tifxyz_io_shim", False):
             return np.ascontiguousarray(tifffile.imread(io.BytesIO(data)), dtype=np.float32)
-    except ImportError:
+    except (ImportError, ValueError, RuntimeError, OSError):
         pass
 
     if len(data) < 8:
@@ -568,13 +643,15 @@ def save_tifxyz(
     compress: bool = False,
     predictor3: bool = False,
     bigtiff: bool = False,
-    allow_nonpositive_z: bool = False,
+    allow_nonpositive_z: bool = True,
     overwrite: bool = True,
 ) -> Path:
-    """Atomically write a `VC3D` / `render_ink.py` byte-exact `.tifxyz` directory.
+    """Atomically write a `VC3D` / `render_ink.py` / `PIL`-compatible `.tifxyz` directory.
 
-    Enforces canonical `(-1.0, -1.0, -1.0)` invalid sentinels, reciprocal `meta.json.scale`,
-    `[X, Y, Z]` `bbox`, `grid_orientation` / `surface_orientation`, and optional `snap_conf.tif`.
+    Defaults to uncompressed Baseline float32 TIFF (`compress=False, predictor3=False`) so outputs
+    open natively in `PIL.Image`, `tifffile` without `imagecodecs`, and `VC3D`. Enforces canonical
+    `(-1.0, -1.0, -1.0)` invalid sentinels, preserves valid `z=0` vertices, preserves `extra_meta`,
+    and computes updated `area_vx2`, `area_cm2` (whenever physical scale is known), and `bbox`.
     """
     dest = Path(out_dir).resolve()
     if dest.exists() and not overwrite:
@@ -585,6 +662,7 @@ def save_tifxyz(
     parent.mkdir(parents=True, exist_ok=True)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp.", dir=str(parent)))
+    committed = False
     try:
         write_float32_tiff(tmp_dir / "x.tif", surface.x, compress=compress, predictor3=predictor3, bigtiff=bigtiff)
         write_float32_tiff(tmp_dir / "y.tif", surface.y, compress=compress, predictor3=predictor3, bigtiff=bigtiff)
@@ -611,9 +689,17 @@ def save_tifxyz(
                 "source": surface.source,
             }
         )
-        if surface.voxel_size_um is not None:
+        if surface.voxel_size_um is not None and math.isfinite(surface.voxel_size_um) and surface.voxel_size_um > 0.0:
             meta["voxel_size_um"] = float(surface.voxel_size_um)
             meta["area_cm2"] = float(area_vx2 * (surface.voxel_size_um**2) / 1.0e8)
+        elif (
+            surface.inferred_cm2_per_vx2 is not None
+            and math.isfinite(surface.inferred_cm2_per_vx2)
+            and surface.inferred_cm2_per_vx2 > 0.0
+        ):
+            meta["area_cm2"] = float(area_vx2 * surface.inferred_cm2_per_vx2)
+        elif "area_cm2" in surface.extra_meta and isinstance(surface.extra_meta["area_cm2"], (int, float)):
+            meta["area_cm2"] = float(surface.extra_meta["area_cm2"])
         if surface.grid_orientation is not None:
             meta[GRID_ORIENTATION_KEY] = surface.grid_orientation
         if surface.surface_orientation is not None:
@@ -623,22 +709,47 @@ def save_tifxyz(
         meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
         if dest.exists():
-            shutil.rmtree(dest)
-        os.replace(tmp_dir, dest)
-        tmp_dir = Path()
+            backup = parent / f".{dest.name}.bak.{os.getpid()}.{uuid4().hex[:8]}"
+            os.replace(dest, backup)
+            try:
+                os.replace(tmp_dir, dest)
+                committed = True
+            except Exception:
+                if backup.exists() and not dest.exists():
+                    os.replace(backup, dest)
+                raise
+            shutil.rmtree(backup, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, dest)
+            committed = True
         return dest
     finally:
-        if tmp_dir != Path() and tmp_dir.exists():
+        if not committed and tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def read_raw_valid_mask(surface_dir: str | os.PathLike[str]) -> np.ndarray:
+    """Read raw on-disk `x/y/z.tif` and return untouched `villa` valid-vertex mask before any mutation."""
+    root = Path(surface_dir)
+    x = read_float32_tiff(root / "x.tif")
+    y = read_float32_tiff(root / "y.tif")
+    z = read_float32_tiff(root / "z.tif")
+    zyxs = np.stack([z, y, x], axis=-1).astype(np.float32, copy=False)
+    return valid_vertex_mask_villa(zyxs)
 
 
 def load_tifxyz(
     surface_dir: str | os.PathLike[str],
     *,
     canonicalize_invalid: bool = True,
-    allow_nonpositive_z: bool = False,
+    allow_nonpositive_z: bool = True,
 ) -> TifxyzSurface:
-    """Load a `.tifxyz` surface mesh directory (`meta.json`, `x/y/z.tif`, optional sidecars)."""
+    """Load a `.tifxyz` surface mesh directory (`meta.json`, `x/y/z.tif`, optional sidecars).
+
+    Preserves valid `z == 0.0` vertices (`allow_nonpositive_z=True` default) and derives physical
+    `voxel_size_um` from `(area_cm2, area_vx2)` when `voxel_size_um` is omitted so `area_cm2`
+    round-trips accurately for `render_ink.py`.
+    """
     root = Path(surface_dir)
     if not (root / "x.tif").is_file():
         raise FileNotFoundError(f"Missing x.tif in {root}")
@@ -684,18 +795,41 @@ def load_tifxyz(
     }
     extra_meta = {k: v for k, v in meta.items() if k not in reserved_meta}
 
+    voxel_size_um: float | None = None
+    inferred_cm2_per_vx2: float | None = None
+    raw_vs = meta.get("voxel_size_um")
+    if raw_vs is not None and math.isfinite(float(raw_vs)) and float(raw_vs) > 0.0:
+        voxel_size_um = float(raw_vs)
+    else:
+        raw_cm2 = meta.get("area_cm2")
+        if raw_cm2 is not None and math.isfinite(float(raw_cm2)) and float(raw_cm2) > 0.0:
+            extra_meta["area_cm2"] = float(raw_cm2)
+            raw_vx2 = meta.get("area_vx2")
+            ref_vx2: float | None = None
+            if raw_vx2 is not None and math.isfinite(float(raw_vx2)) and float(raw_vx2) > 0.0:
+                ref_vx2 = float(raw_vx2)
+            else:
+                v_tmp = valid_vertex_mask_villa(zyxs)
+                q_tmp = v_tmp[:-1, :-1] & v_tmp[1:, :-1] & v_tmp[:-1, 1:] & v_tmp[1:, 1:]
+                est_vx2 = float(int(q_tmp.sum()) / (scale_yx[0] * scale_yx[1]))
+                if est_vx2 > 0.0:
+                    ref_vx2 = est_vx2
+            if ref_vx2 is not None and ref_vx2 > 0.0:
+                inferred_cm2_per_vx2 = float(raw_cm2) / ref_vx2
+
     surf = TifxyzSurface(
         zyxs=zyxs,
         scale_yx=scale_yx,
         uuid=str(meta.get("uuid", root.name)),
         source=str(meta.get("source", "external")),
-        voxel_size_um=float(meta["voxel_size_um"]) if "voxel_size_um" in meta else None,
+        voxel_size_um=voxel_size_um,
         grid_orientation=meta.get(GRID_ORIENTATION_KEY),
         surface_orientation=meta.get(SURFACE_ORIENTATION_KEY),
         snap_conf=snap_conf,
         winding=winding,
         extra_channels=extra_channels,
         extra_meta=extra_meta,
+        inferred_cm2_per_vx2=inferred_cm2_per_vx2,
     )
     if canonicalize_invalid:
         surf.canonicalize_invalid_inplace(allow_nonpositive_z=allow_nonpositive_z)

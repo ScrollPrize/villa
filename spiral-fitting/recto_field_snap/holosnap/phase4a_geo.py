@@ -40,6 +40,7 @@ from .real_scroll_adapter import (
     project_windings_to_cylindrical_grid,
 )
 from recto_field_snap.s3_zarr_streamer import OMEZarrStreamer, _load_native_libzstd, decode_zarr_chunk  # noqa: E402
+from recto_field_snap.tifxyz_io import atomic_band_publish, refuse_inplace_band_dir  # noqa: E402
 from .subvoxel_refiner import SubVoxelRefineConfig, pava_noncrossing, refine_subvoxel_huber_pava
 
 FUSED_MIN_VAL = -0.30
@@ -451,14 +452,23 @@ def run_holosnap_phase4a_geo(
     coord_scale_zyx: tuple[float, float, float] = (1.0, 1.0, 1.0),
     cfg: Phase4AGeoConfig | None = None,
     fine_cache_npy_path: str | os.PathLike[str] | None = None,
+    spliced: bool = False,
+    overwrite: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Execute `HoloSnap v1.5` (`Phase 4A-Geo`): Coarse `384x8` Ishikawa + Fine `1536x4` Non-Crossing + CT Barrier."""
     if cfg is None:
         cfg = Phase4AGeoConfig()
 
+    refuse_inplace_band_dir(meshes_dir, out_dir)
+    if Path(out_dir).exists() and not overwrite:
+        raise FileExistsError(
+            f"Destination band directory {Path(out_dir).resolve()} already exists and overwrite=False "
+            "(pass overwrite=True / --overwrite to replace atomically)."
+        )
+
     t0 = time.perf_counter()
-    windings = load_band_windings(meshes_dir, include_spliced=False)
+    windings = load_band_windings(meshes_dir, include_spliced=spliced, spliced_only=spliced)
     sample_pts = []
     z_min_actual = float("inf")
     z_max_actual = float("-inf")
@@ -763,42 +773,43 @@ def run_holosnap_phase4a_geo(
 
     # 5. Map fine displacement `d = r_fine_final - r_init_f` onto native `.tifxyz` vertices (`scale=[0.05, 0.05]`)
     t_w0 = time.perf_counter()
-    write_stats = apply_cylindrical_snap_to_windings(
-        windings=windings,
-        umb=umb,
-        z_grid=z_grid_fine,
-        r_init_cyl=r_init_f,
-        r_final_cyl=r_fine_final,
-        out_dir=out_dir,
-        local_pitch_cyl=pitch_f,
-        max_pitch_frac=cfg.max_pitch_frac,
-        max_vertex_move_vx=cfg.max_vertex_move_vx,
-    )
-    t_write_ms = (time.perf_counter() - t_w0) * 1000.0
-    if verbose:
-        print(
-            f"[Phase4A-Geo] Wrote {write_stats['windings_written']} native .tifxyz windings in {t_write_ms/1000:.2f}s "
-            f"(med={write_stats['median_abs_move_vx']:.2f} vx, p95={write_stats['p95_abs_move_vx']:.2f} vx, "
-            f"max={write_stats['max_abs_move_vx']:.2f} vx)",
-            flush=True,
+    with atomic_band_publish(out_dir, meshes_dir=meshes_dir, overwrite=overwrite) as staging_dir:
+        write_stats = apply_cylindrical_snap_to_windings(
+            windings=windings,
+            umb=umb,
+            z_grid=z_grid_fine,
+            r_init_cyl=r_init_f,
+            r_final_cyl=r_fine_final,
+            out_dir=staging_dir,
+            local_pitch_cyl=pitch_f,
+            max_pitch_frac=cfg.max_pitch_frac,
+            max_vertex_move_vx=cfg.max_vertex_move_vx,
         )
+        t_write_ms = (time.perf_counter() - t_w0) * 1000.0
+        if verbose:
+            print(
+                f"[Phase4A-Geo] Wrote {write_stats['windings_written']} native .tifxyz windings in {t_write_ms/1000:.2f}s "
+                f"(med={write_stats['median_abs_move_vx']:.2f} vx, p95={write_stats['p95_abs_move_vx']:.2f} vx, "
+                f"max={write_stats['max_abs_move_vx']:.2f} vx)",
+                flush=True,
+            )
 
-    report = {
-        "solver": "HoloSnap v1.5 (Phase 4A-Geo Coarse-to-Fine + Raw CT Air-Gap Barrier)",
-        "coarse_grid_shape": list(r_init_c.shape),
-        "fine_grid_shape": list(r_fine_final.shape),
-        "min_fine_cylindrical_gap_vx": float(np.min(r_fine_final[1:] - r_fine_final[:-1])),
-        **write_stats,
-        "timings_ms": {
-            "project_cyl_ms": round(t_proj_ms, 1),
-            "zarr_stream_and_ct_fuse_ms": round(t_stream_ms, 1),
-            "coarse_ishikawa_ms": round(t_ish_ms, 1),
-            "fine_noncrossing_refine_ms": round(t_fine_ms, 1),
-            "tifxyz_write_ms": round(t_write_ms, 1),
-            "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        },
-    }
-    (Path(out_dir) / "holosnap_phase4a_geo_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        report = {
+            "solver": "HoloSnap v1.5 (Phase 4A-Geo Coarse-to-Fine + Raw CT Air-Gap Barrier)",
+            "coarse_grid_shape": list(r_init_c.shape),
+            "fine_grid_shape": list(r_fine_final.shape),
+            "min_fine_cylindrical_gap_vx": float(np.min(r_fine_final[1:] - r_fine_final[:-1])),
+            **write_stats,
+            "timings_ms": {
+                "project_cyl_ms": round(t_proj_ms, 1),
+                "zarr_stream_and_ct_fuse_ms": round(t_stream_ms, 1),
+                "coarse_ishikawa_ms": round(t_ish_ms, 1),
+                "fine_noncrossing_refine_ms": round(t_fine_ms, 1),
+                "tifxyz_write_ms": round(t_write_ms, 1),
+                "total_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            },
+        }
+        (staging_dir / "holosnap_phase4a_geo_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
 
 

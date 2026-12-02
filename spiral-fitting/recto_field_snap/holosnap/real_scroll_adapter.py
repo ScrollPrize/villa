@@ -37,8 +37,16 @@ from recto_field_snap.s3_zarr_streamer import (  # noqa: E402
     OMEZarrStreamer,
     _load_native_libzstd,
     decode_zarr_chunk,
+    fetch_safe_coarse_occupancy,
 )
-from recto_field_snap.tifxyz_io import TifxyzSurface, load_tifxyz, save_tifxyz  # noqa: E402
+from recto_field_snap.tifxyz_io import (  # noqa: E402
+    TifxyzSurface,
+    atomic_band_publish,
+    load_tifxyz,
+    read_raw_valid_mask,
+    refuse_inplace_band_dir,
+    save_tifxyz,
+)
 
 from .coupled_sheet_snap import richardson_lucy_radial_1d  # noqa: E402
 from .maxflow_bridge import solve_cylindrical_ishikawa  # noqa: E402
@@ -148,23 +156,45 @@ class RealScrollSnapConfig:
     pava_lambda_z: float = 0.22
 
 
-def load_band_windings(meshes_dir: str | os.PathLike[str], include_spliced: bool = False) -> list[tuple[int, str, TifxyzSurface]]:
-    """Load all wNNN* `.tifxyz` winding folders sorted by integer winding ID."""
+def load_band_windings(
+    meshes_dir: str | os.PathLike[str],
+    include_spliced: bool = False,
+    spliced_only: bool = False,
+) -> list[tuple[int, str, TifxyzSurface]]:
+    """Load wNNN* `.tifxyz` winding folders sorted by integer winding ID.
+
+    - Default (`include_spliced=False, spliced_only=False`): loads unspliced `wNNN*` folders.
+    - `spliced_only=True`: selects only `fit_spiral.py --splice` `wNNN_spliced*` folders.
+    - `include_spliced=True, spliced_only=False`: loads both, preferring `wNNN_spliced*` over
+      unspliced `wNNN*` when both exist for the same winding ID so duplicate IDs are avoided.
+    """
     root = Path(meshes_dir)
-    items: list[tuple[int, str, TifxyzSurface]] = []
+    selected_entries: dict[int, tuple[bool, Path]] = {}
     for entry in sorted(root.iterdir()):
         if not entry.is_dir() or not (entry / "x.tif").is_file():
             continue
         m = _WINDING_DIR_RE.match(entry.name)
         if not m:
             continue
-        if m.group(2) and not include_spliced:
+        is_spliced = bool(m.group(2))
+        if spliced_only and not is_spliced:
             continue
+        if not spliced_only and is_spliced and not include_spliced:
+            continue
+        wid = int(m.group(1))
+        prev = selected_entries.get(wid)
+        if prev is None or (is_spliced and not prev[0]):
+            selected_entries[wid] = (is_spliced, entry)
+
+    if not selected_entries:
+        want = "wNNN_spliced" if spliced_only else "wNNN"
+        raise RuntimeError(f"No valid {want} .tifxyz folders found in {root}")
+
+    items: list[tuple[int, str, TifxyzSurface]] = []
+    for wid in sorted(selected_entries):
+        _, entry = selected_entries[wid]
         surf = load_tifxyz(entry)
-        items.append((int(m.group(1)), entry.name, surf))
-    if not items:
-        raise RuntimeError(f"No valid wNNN .tifxyz folders found in {root}")
-    items.sort(key=lambda t: t[0])
+        items.append((wid, entry.name, surf))
     return items
 
 
@@ -536,25 +566,14 @@ def stream_cylindrical_ray_profiles_zarr(
             sz, sy, sx = coord_scale_zyx
             z_zarr = np.clip(np.rint(z_grid * sz).astype(np.int32), 0, Z_dim - 1)
 
-            # Narrow-Z 16x-coarser occupancy pre-check (fetches ONLY the ~9 coarse chunks overlapping z_grid!)
-            occ_vol: np.ndarray | None = None
-            occ_gz_base = 0
-            occ_ratio = 16
-            try:
-                coarse_lvl = str(int(level) + 4)
-                c_spec = streamer.get_level_spec(level=coarse_lvl)
-                occ_gz_base = max(0, int(np.min(z_zarr)) // occ_ratio - 2)
-                occ_gz_stop = min(c_spec.shape[0], int(np.max(z_zarr)) // occ_ratio + 3)
-                if occ_gz_stop > occ_gz_base:
-                    occ_vol, _ = streamer.stream_subvolume(
-                        slice(occ_gz_base, occ_gz_stop),
-                        slice(0, c_spec.shape[1]),
-                        slice(0, c_spec.shape[2]),
-                        level=coarse_lvl,
-                        max_workers=16,
-                    )
-            except Exception:
-                occ_vol = None
+            # Metadata-validated coarse occupancy pre-check (disabled automatically if scale/translation is missing)
+            occ_vol, occ_gz_base, occ_map = fetch_safe_coarse_occupancy(
+                streamer,
+                spec,
+                int(np.min(z_zarr)),
+                int(np.max(z_zarr)),
+                max_workers=16,
+            )
 
             S = int(math.floor((r_max - r_min) / profile_dr)) + 1
             r_samples = r_min + np.arange(S, dtype=np.float64) * profile_dr
@@ -607,18 +626,20 @@ def stream_cylindrical_ray_profiles_zarr(
                             ] = True
 
                 needed_chunks: list[tuple[int, int, int]] = []
+                z_ck0 = int(cid) * cz_sz
+                z_ck1 = min(Z_dim, z_ck0 + cz_sz)
                 for cy_i in cy_range:
+                    y_ck0 = cy_i * cy_sz
+                    y_ck1 = min(Y_dim, y_ck0 + cy_sz)
                     for cx_i in cx_range:
                         if not ray_touched[cy_i, cx_i]:
                             continue
-                        if occ_vol is not None:
-                            gz0 = max(0, (int(cid) * cz_sz) // occ_ratio - 1 - occ_gz_base)
-                            gz1 = min(occ_vol.shape[0], ((int(cid) + 1) * cz_sz + occ_ratio - 1) // occ_ratio + 1 - occ_gz_base)
-                            gy0 = max(0, (cy_i * cy_sz) // occ_ratio - 1)
-                            gy1 = min(occ_vol.shape[1], ((cy_i + 1) * cy_sz + occ_ratio - 1) // occ_ratio + 1)
-                            gx0 = max(0, (cx_i * cx_sz) // occ_ratio - 1)
-                            gx1 = min(occ_vol.shape[2], ((cx_i + 1) * cx_sz + occ_ratio - 1) // occ_ratio + 1)
-                            if gz0 < gz1 and not np.any(occ_vol[gz0:gz1, gy0:gy1, gx0:gx1] > 0):
+                        if occ_vol is not None and occ_map is not None:
+                            x_ck0 = cx_i * cx_sz
+                            x_ck1 = min(X_dim, x_ck0 + cx_sz)
+                            if not occ_map.chunk_overlaps_occupied(
+                                occ_vol, occ_gz_base, z_ck0, z_ck1, y_ck0, y_ck1, x_ck0, x_ck1
+                            ):
                                 continue
                         needed_chunks.append((int(cid), int(cy_i), int(cx_i)))
 
@@ -934,9 +955,13 @@ def apply_cylindrical_snap_to_windings(
             voxel_size_um=surf.voxel_size_um,
             grid_orientation=surf.grid_orientation,
             surface_orientation=surf.surface_orientation,
+            snap_conf=(surf.snap_conf.copy() if surf.snap_conf is not None else None),
+            winding=(surf.winding.copy() if surf.winding is not None else None),
+            extra_channels={k: v.copy() for k, v in surf.extra_channels.items()},
             extra_meta=dict(surf.extra_meta),
+            inferred_cm2_per_vx2=surf.inferred_cm2_per_vx2,
         )
-        save_tifxyz(out_surf, dest_root / name, compress=True, predictor3=True)
+        save_tifxyz(out_surf, dest_root / name, compress=False, predictor3=False)
 
     all_m = np.concatenate(moves_all) if moves_all else np.zeros(1)
     return {
@@ -1030,14 +1055,24 @@ def run_holosnap_on_real_band(
         [UmbilicusCurve, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None], np.ndarray
     ]
     | None = None,
+    spliced: bool = False,
+    overwrite: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """End-to-end real-scroll Mode-0 / Mode-1 pipeline: load .tifxyz -> stream Zarr -> Ishikawa + PAVA -> save .tifxyz."""
     if cfg is None:
         cfg = RealScrollSnapConfig()
 
+    refuse_inplace_band_dir(meshes_dir, out_dir)
+    if Path(out_dir).exists() and not overwrite:
+        raise FileExistsError(
+            f"Destination band directory {Path(out_dir).resolve()} already exists and overwrite=False "
+            "(pass overwrite=True / --overwrite to replace atomically)."
+        )
+
     t_start = time.perf_counter()
-    windings = load_band_windings(meshes_dir, include_spliced=False)
+    windings = load_band_windings(meshes_dir, include_spliced=spliced, spliced_only=spliced)
+    raw_input_masks = [read_raw_valid_mask(Path(meshes_dir) / name) for _, name, _ in windings]
     if verbose:
         print(f"[HoloSnap] Loaded {len(windings)} windings from {meshes_dir} ({time.perf_counter() - t_start:.2f}s)", flush=True)
 
@@ -1254,42 +1289,48 @@ def run_holosnap_on_real_band(
     t_ref_ms = (time.perf_counter() - t_ref0) * 1000.0
 
     t_write0 = time.perf_counter()
-    write_stats = apply_cylindrical_snap_to_windings(
-        windings=windings,
-        umb=umb,
-        z_grid=z_grid,
-        r_init_cyl=r_init,
-        r_final_cyl=r_final,
-        out_dir=out_dir,
-        local_pitch_cyl=local_pitch,
-        max_pitch_frac=cfg.max_pitch_frac,
-        max_vertex_move_vx=cfg.max_vertex_move_vx,
-    )
-    t_write_ms = (time.perf_counter() - t_write0) * 1000.0
-    if verbose:
-        print(
-            f"[HoloSnap] Wrote {write_stats['windings_written']} native .tifxyz windings in {t_write_ms / 1000.0:.2f}s "
-            f"(med={write_stats['median_abs_move_vx']:.2f} vx, p95={write_stats['p95_abs_move_vx']:.2f} vx, "
-            f"max={write_stats['max_abs_move_vx']:.2f} vx)",
-            flush=True,
+    with atomic_band_publish(out_dir, meshes_dir=meshes_dir, overwrite=overwrite) as staging_dir:
+        write_stats = apply_cylindrical_snap_to_windings(
+            windings=windings,
+            umb=umb,
+            z_grid=z_grid,
+            r_init_cyl=r_init,
+            r_final_cyl=r_final,
+            out_dir=staging_dir,
+            local_pitch_cyl=local_pitch,
+            max_pitch_frac=cfg.max_pitch_frac,
+            max_vertex_move_vx=cfg.max_vertex_move_vx,
         )
+        exact_mask_parity = all(
+            np.array_equal(read_raw_valid_mask(staging_dir / name), raw_m)
+            for (_, name, _), raw_m in zip(windings, raw_input_masks, strict=True)
+        )
+        t_write_ms = (time.perf_counter() - t_write0) * 1000.0
+        if verbose:
+            print(
+                f"[HoloSnap] Wrote {write_stats['windings_written']} native .tifxyz windings in {t_write_ms / 1000.0:.2f}s "
+                f"(med={write_stats['median_abs_move_vx']:.2f} vx, p95={write_stats['p95_abs_move_vx']:.2f} vx, "
+                f"max={write_stats['max_abs_move_vx']:.2f} vx)",
+                flush=True,
+            )
 
-    report = {
-        "umbilicus_scale_applied": umb.scale_applied,
-        "coord_scale_zyx": list(coord_scale_zyx),
-        "cylindrical_grid_shape": list(r_final.shape),
-        "observed_ray_fraction": float(np.mean(present)),
-        "min_cylindrical_gap_vx": float(np.min(r_final[1:] - r_final[:-1])),
-        **write_stats,
-        "timings_ms": {
-            "project_cyl_ms": round(t_proj_ms, 1),
-            "zarr_stream_ms": round(t_stream_ms, 1),
-            "deconv_1d_ms": round(t_deconv_ms, 1),
-            "tiled_ishikawa_2stage_ms": round(t_ish_ms, 1),
-            "global_pava_refine_ms": round(t_ref_ms, 1),
-            "tifxyz_write_ms": round(t_write_ms, 1),
-            "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
-        },
-    }
-    (Path(out_dir) / "holosnap_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        report = {
+            "umbilicus_scale_applied": umb.scale_applied,
+            "coord_scale_zyx": list(coord_scale_zyx),
+            "cylindrical_grid_shape": list(r_final.shape),
+            "observed_ray_fraction": float(np.mean(present)),
+            "min_cylindrical_gap_vx": float(np.min(r_final[1:] - r_final[:-1])),
+            "exact_native_valid_mask_parity": bool(exact_mask_parity),
+            **write_stats,
+            "timings_ms": {
+                "project_cyl_ms": round(t_proj_ms, 1),
+                "zarr_stream_ms": round(t_stream_ms, 1),
+                "deconv_1d_ms": round(t_deconv_ms, 1),
+                "tiled_ishikawa_2stage_ms": round(t_ish_ms, 1),
+                "global_pava_refine_ms": round(t_ref_ms, 1),
+                "tifxyz_write_ms": round(t_write_ms, 1),
+                "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            },
+        }
+        (staging_dir / "holosnap_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report

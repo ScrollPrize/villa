@@ -24,7 +24,13 @@ from recto_field_snap.holosnap.real_scroll_adapter import (
     load_band_windings,
     project_windings_to_cylindrical_grid,
 )
-from recto_field_snap.tifxyz_io import TifxyzSurface, save_tifxyz
+from recto_field_snap.tifxyz_io import (
+    TifxyzSurface,
+    atomic_band_publish,
+    read_raw_valid_mask,
+    refuse_inplace_band_dir,
+    save_tifxyz,
+)
 
 from .cyl_streamer import DEFAULT_P139_CT_S3, DEFAULT_P139_SURF_S3, stream_or_load_raw_cyl_cache
 from .holofield_solver import HoloFieldSolverConfig, run_holofield_solver
@@ -95,6 +101,7 @@ def make_holofield_v2_config(
 def compute_mesh_integrity_stats(
     windings_out: list[tuple[int, str, TifxyzSurface]],
     windings_ref: list[tuple[int, str, TifxyzSurface]] | None = None,
+    raw_ref_masks: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Compute strict geometric integrity metrics (row/col edge lengths, NaN/Inf count, 1:1 valid-mask parity)."""
     row_edges: list[np.ndarray] = []
@@ -128,8 +135,8 @@ def compute_mesh_integrity_stats(
                 exact_grid_parity = False
                 exact_mask_parity = False
             else:
-                ref_vm = ref_s.valid_vertex_mask
-                if not np.array_equal(vm, ref_vm):
+                ref_vm = raw_ref_masks[idx] if (raw_ref_masks is not None and len(raw_ref_masks) == len(windings_out)) else ref_s.valid_vertex_mask
+                if ref_vm.shape != vm.shape or not np.array_equal(vm, ref_vm):
                     exact_mask_parity = False
                 if np.any(vm & ref_vm):
                     sh = np.linalg.norm(zyx[vm & ref_vm] - ref_s.zyxs.astype(np.float64)[vm & ref_vm], axis=-1)
@@ -170,6 +177,8 @@ def run_holofield_on_real_band(
     zarr_level: str = "2",
     cfg: HoloFieldBandConfig | None = None,
     cache_tag: str = "band",
+    spliced: bool = False,
+    overwrite: bool = False,
     run_ct_contrast: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -179,8 +188,15 @@ def run_holofield_on_real_band(
     t0 = time.perf_counter()
     fit_a = Path(meshes_dir)
     out_meshes = Path(out_dir)
+    refuse_inplace_band_dir(fit_a, out_meshes)
+    if out_meshes.exists() and not overwrite:
+        raise FileExistsError(
+            f"Destination band directory {out_meshes.resolve()} already exists and overwrite=False "
+            "(pass overwrite=True / --overwrite to replace atomically)."
+        )
     umb = UmbilicusCurve.from_json(Path(umbilicus_path), scale=float(cfg.umbilicus_scale))
-    ws_a = load_band_windings(fit_a, include_spliced=False)
+    ws_a = load_band_windings(fit_a, include_spliced=spliced, spliced_only=spliced)
+    raw_input_masks = [read_raw_valid_mask(fit_a / name) for _, name, _ in ws_a]
 
     n_z = max(2, int(round((cfg.z1 - cfg.z0) / cfg.dz)) + 1)
     z_grid = np.linspace(float(cfg.z0), float(cfg.z1), n_z, dtype=np.float64)
@@ -239,8 +255,8 @@ def run_holofield_on_real_band(
         gc.collect()
 
         raw_meshes = tmp_p / "raw_holofield"
-        raw_meshes.mkdir(parents=True, exist_ok=True)
         if cfg.export_mode == "native" and r_final.shape[0] == len(ws_a):
+            raw_meshes.mkdir(parents=True, exist_ok=True)
             lp_clean = compute_local_winding_pitch(r_start_clean)
             exp_stats = apply_cylindrical_snap_to_windings(
                 windings=ws_a,
@@ -269,11 +285,14 @@ def run_holofield_on_real_band(
                 spiral_dir=-1,
                 wid_offset=10,
                 tag="holofield",
+                spliced=spliced,
+                voxel_size_um=(ws_a[0][2].voxel_size_um if ws_a else None),
+                overwrite=True,
                 scale_yx=(0.05, 0.05),
             )
             exp_stats["export_mode"] = "remesh"
 
-        ws_raw = load_band_windings(raw_meshes, include_spliced=False)
+        ws_raw = load_band_windings(raw_meshes, include_spliced=spliced, spliced_only=spliced)
         ws_clear, clear_rep = project_exact_3d_normal_clearance(
             ws_raw,
             umb,
@@ -293,13 +312,15 @@ def run_holofield_on_real_band(
         del E_clean, ws_raw
         gc.collect()
 
+        is_native_ref = cfg.export_mode == "native" and len(ws_clear) == len(ws_a)
         mesh_integrity = compute_mesh_integrity_stats(
             ws_clear,
-            windings_ref=(ws_a if cfg.export_mode == "native" and len(ws_clear) == len(ws_a) else None),
+            windings_ref=(ws_a if is_native_ref else None),
+            raw_ref_masks=(raw_input_masks if is_native_ref else None),
         )
-        out_meshes.mkdir(parents=True, exist_ok=True)
-        for _, name, surf in ws_clear:
-            save_tifxyz(surf, out_meshes / name, compress=True, predictor3=True)
+        with atomic_band_publish(out_meshes, meshes_dir=fit_a, overwrite=overwrite) as staging_dir:
+            for _, name, surf in ws_clear:
+                save_tifxyz(surf, staging_dir / name, compress=False, predictor3=False)
 
         ct_res = None
         if run_ct_contrast:
@@ -336,7 +357,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     ap.add_argument("--zarr-level", default="2")
     ap.add_argument("--z0", type=float, default=3200.0)
     ap.add_argument("--z1", type=float, default=4200.0)
-    ap.add_argument("--out", required=True, help="Output directory for snapped .tifxyz meshes")
+    ap.add_argument("--out", required=True, help="Output directory for snapped .tifxyz meshes (must differ from --meshes)")
+    ap.add_argument("--spliced", action="store_true", help="Select fit_spiral.py wNNN_spliced winding folders")
+    ap.add_argument("--overwrite", action="store_true", help="Atomically replace an existing --out directory")
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--run-ct-contrast", action="store_true")
     args = ap.parse_args(argv)
@@ -355,6 +378,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         out_dir=args.out,
         zarr_level=args.zarr_level,
         cfg=cfg,
+        spliced=args.spliced,
+        overwrite=args.overwrite,
         run_ct_contrast=args.run_ct_contrast,
         verbose=True,
     )

@@ -1900,17 +1900,18 @@ checkbox and a voxel distance next to the fibers path.
 
 ## Post-Refinement with `recto_field_snap` (`HoloField v2`)
 
-`recto_field_snap` is a CPU-only MIT post-refiner for per-winding `.tifxyz` bands exported from `fit_spiral.py`. It preserves native `scale = [0.05, 0.05]` grid dimensions and exact valid-vertex masks (`0` holes carved) without PyTorch or GPL `PyMaxflow` dependencies.
+`recto_field_snap` is a CPU-only MIT post-refiner for per-winding `.tifxyz` bands exported from `fit_spiral.py`. It writes standard Baseline uncompressed float32 TIFFs (`PIL` and `tifffile` readable without `imagecodecs`), preserves native `scale = [0.05, 0.05]` grids, `area_cm2` scale metadata, and valid-vertex masks (including `z = 0` slices, `0` holes carved), refuses unsafe in-place overwrites, and publishes output bands atomically.
 
-When `surface-recto` predictions drop tightly packed interior sheets (`33%-35%` missing sheets on `PHerc. 0139`), `recto_field_snap` fuses `surface-recto` medial crests (`+-4.5 vx` halo) with recto-calibrated 1D radial micro-CT DoG and second-derivative (`-d^2I/dr^2`) ridges filtered for 3D tangent coherence (`< 150 MB` working RAM), solves 3 coarse-to-fine C++20 Dinic cylindrical Ishikawa passes (`+-27 vx` reach) plus continuous Huber-PAVA refinement, and runs 12 iterations of evidence-weighted 3D normal clearance (`3.65 vx`).
+Callers should supply `--meshes`, `--umbilicus`, and `--surface-zarr` / `--ct-zarr` at `--surface-level` in the same voxel frame. Pass `--spliced` to refine `wNNN_spliced` meshes for downstream `render_ink.py` consumption.
 
 ```bash
 # Print the frozen 14-parameter v2-holofield configuration
 python -m recto_field_snap --preset v2-holofield --dry-run-config
 
-# Refine a fitted .tifxyz band directly against public S3 OME-Zarr volumes
+# Refine fitted *_spliced windings for render_ink.py directly from public S3 OME-Zarr
 python -m recto_field_snap \
   --preset v2-holofield \
+  --spliced \
   --meshes /path/to/fitted_band \
   --umbilicus /path/to/umbilicus_L2.json \
   --surface-zarr s3://vesuvius-challenge-open-data/PHercParis4/representations/predictions/surfaces/20260411134726-surface-20260413141734-surface-recto-2um-ps256-L0-th0.45.zarr \
@@ -1920,4 +1921,4 @@ python -m recto_field_snap \
   --out /path/to/refined_band
 ```
 
-Full 4-scroll benchmark JSON receipts and figures (`PHerc. Paris 4` 4-band `+39.44 cm^2` / `+15.04%`, `PHerc. 0139` 3-band blind `51.95%-54.62%` `within_2`, `PHerc. 0343` `8.640 um` `18/18` letters, `PHerc. 0841 w00` ROC-AUC `0.92919`) are also archived at `https://github.com/stephen-side/recto-field-snap` (`v2.0.0`).
+The standalone package, full 4-scroll benchmark JSON receipts, and figures are maintained at `https://github.com/stephen-side/recto-field-snap` (`v2.0.1`).

@@ -9,10 +9,12 @@ import hashlib
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -21,18 +23,101 @@ from scipy.sparse.csgraph import maximum_flow
 _CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 _CPP_SRC = _CSRC_DIR / "maxflow_mit.cpp"
 _LIB_CACHE: ctypes.CDLL | None = None
+_PRIVATE_FALLBACK_DIR: Path | None = None
+
+
+def _is_safe_private_dir(path: Path) -> bool:
+    """Verify cache directory is a real directory owned by the current user with 0700 mode on POSIX."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o077) != 0:
+            return False
+    return True
+
+
+def _is_safe_shared_lib(lib_path: Path) -> bool:
+    """Verify compiled shared library and parent directory are owned by current user and non-writable by others."""
+    if not _is_safe_private_dir(lib_path.parent):
+        return False
+    try:
+        st = os.lstat(lib_path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o022) != 0:
+            return False
+    return True
+
+
+def _preferred_cache_root() -> Path:
+    env_dir = os.environ.get("RECTO_FIELD_SNAP_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "recto_field_snap"
+    return Path.home() / ".cache" / "recto_field_snap"
 
 
 def _build_cache_dir() -> Path:
-    cpp_sha = hashlib.sha256(_CPP_SRC.read_bytes()).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f"holosnap_mit_ext_{cpp_sha}"
+    """Return a user-private 0700 build cache directory (`~/.cache/recto_field_snap` or private mkdtemp)."""
+    global _PRIVATE_FALLBACK_DIR
+    cand = _preferred_cache_root()
+    try:
+        if not cand.exists():
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            cand.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "posix" and not cand.is_symlink():
+            os.chmod(cand, 0o700)
+        if _is_safe_private_dir(cand):
+            return cand
+    except OSError:
+        pass
+
+    if _PRIVATE_FALLBACK_DIR is None or not _is_safe_private_dir(_PRIVATE_FALLBACK_DIR):
+        _PRIVATE_FALLBACK_DIR = Path(tempfile.mkdtemp(prefix="recto_field_snap_ext_"))
+        if os.name == "posix":
+            os.chmod(_PRIVATE_FALLBACK_DIR, 0o700)
+    return _PRIVATE_FALLBACK_DIR
 
 
-def _shared_lib_path() -> Path:
+def _compiler_signature() -> str:
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "windows":
+        flags = "cl:/O2:/std:c++20:/EHsc:/LD"
+    else:
+        cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++") or "cxx"
+        flags = f"{Path(cxx).name}:-O3:-std=c++20:-shared:-fPIC"
+    return f"{system}:{machine}:{flags}"
+
+
+def _extension_content_hash() -> str:
+    h = hashlib.sha256()
+    h.update(_CPP_SRC.read_bytes())
+    h.update(b"\0")
+    h.update(_compiler_signature().encode("utf-8"))
+    return h.hexdigest()
+
+
+def _shared_lib_path(cache_dir: Path | None = None) -> Path:
     system = platform.system().lower()
     machine = platform.machine().lower()
     ext = ".dll" if system == "windows" else (".dylib" if system == "darwin" else ".so")
-    return _build_cache_dir() / f"holosnap_mit_{system}_{machine}{ext}"
+    digest = _extension_content_hash()[:16]
+    base_dir = _build_cache_dir() if cache_dir is None else cache_dir
+    return base_dir / f"maxflow_mit_{system}_{machine}_{digest}{ext}"
 
 
 def _find_msvc_vcvars64() -> Path | None:
@@ -63,65 +148,79 @@ def _find_msvc_vcvars64() -> Path | None:
 
 
 def compile_mit_extension(force: bool = False) -> Path:
-    """Compile maxflow_mit.cpp into a native shared library if missing or outdated."""
-    lib_path = _shared_lib_path()
-    if (
-        not force
-        and lib_path.exists()
-        and lib_path.stat().st_mtime >= _CPP_SRC.stat().st_mtime
-    ):
+    """Compile maxflow_mit.cpp into a user-private 0700 content-addressed native library."""
+    build_dir = _build_cache_dir()
+    lib_path = _shared_lib_path(cache_dir=build_dir)
+    if not force and lib_path.exists() and _is_safe_shared_lib(lib_path):
         return lib_path
 
-    build_dir = _build_cache_dir()
-    build_dir.mkdir(parents=True, exist_ok=True)
+    if not _is_safe_private_dir(build_dir):
+        build_dir = Path(tempfile.mkdtemp(prefix="recto_field_snap_ext_"))
+        if os.name == "posix":
+            os.chmod(build_dir, 0o700)
+        lib_path = _shared_lib_path(cache_dir=build_dir)
+
     system = platform.system().lower()
+    ext = lib_path.suffix
+    tag = f"{os.getpid()}_{uuid4().hex[:8]}"
+    tmp_lib = build_dir / f"{lib_path.stem}.tmp.{tag}{ext}"
+    tmp_obj = build_dir / f"maxflow_mit_{tag}.obj"
+    bat_file = build_dir / f"_build_msvc_{tag}.bat"
 
-    if system == "windows":
-        if shutil.which("cl"):
-            cmd = [
-                "cl",
-                "/nologo",
-                "/O2",
-                "/std:c++20",
-                "/EHsc",
-                "/LD",
-                str(_CPP_SRC),
-                f"/Fe:{lib_path}",
-                f"/Fo:{build_dir / 'maxflow_mit.obj'}",
-            ]
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
-        else:
-            vcvars = _find_msvc_vcvars64()
-            if vcvars is None:
-                raise RuntimeError("No MSVC cl.exe or vcvars64.bat found on Windows.")
-            bat_file = build_dir / "_build_msvc.bat"
-            bat_file.write_text(
-                f'@echo off\r\n'
-                f'call "{vcvars}" >nul\r\n'
-                f'if errorlevel 1 exit /b 1\r\n'
-                f'cl /nologo /O2 /std:c++20 /EHsc /LD "{_CPP_SRC}" "/Fe:{lib_path}" "/Fo:{build_dir / "maxflow_mit.obj"}"\r\n',
-                encoding="utf-8",
-            )
-            try:
+    try:
+        if system == "windows":
+            if shutil.which("cl"):
+                cmd = [
+                    "cl",
+                    "/nologo",
+                    "/O2",
+                    "/std:c++20",
+                    "/EHsc",
+                    "/LD",
+                    str(_CPP_SRC),
+                    f"/Fe:{tmp_lib}",
+                    f"/Fo:{tmp_obj}",
+                ]
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+            else:
+                vcvars = _find_msvc_vcvars64()
+                if vcvars is None:
+                    raise RuntimeError("No MSVC cl.exe or vcvars64.bat found on Windows.")
+                bat_file.write_text(
+                    f'@echo off\r\n'
+                    f'call "{vcvars}" >nul\r\n'
+                    f'if errorlevel 1 exit /b 1\r\n'
+                    f'cl /nologo /O2 /std:c++20 /EHsc /LD "{_CPP_SRC}" "/Fe:{tmp_lib}" "/Fo:{tmp_obj}"\r\n',
+                    encoding="utf-8",
+                )
                 res = subprocess.run(["cmd.exe", "/c", str(bat_file)], capture_output=True, text=True, check=False)
-            finally:
-                bat_file.unlink(missing_ok=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"MSVC build failed:\n{res.stdout}\n{res.stderr}")
-        # Clean up MSVC import lib / exp / obj clutter inside temp build cache
-        for ext in (".exp", ".lib", ".obj"):
-            for junk in build_dir.glob(f"*{ext}"):
-                try:
-                    junk.unlink()
-                except OSError:
-                    pass
-    else:
-        cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
-        if cxx is None:
-            raise RuntimeError("No C++20 compiler (g++/clang++) found.")
-        cmd = [cxx, "-O3", "-std=c++20", "-shared", "-fPIC", str(_CPP_SRC), "-o", str(lib_path)]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"MSVC build failed:\n{res.stdout}\n{res.stderr}")
+        else:
+            cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+            if cxx is None:
+                raise RuntimeError("No C++20 compiler (g++/clang++) found.")
+            cmd = [cxx, "-O3", "-std=c++20", "-shared", "-fPIC", str(_CPP_SRC), "-o", str(tmp_lib)]
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            os.chmod(tmp_lib, 0o700)
 
+        os.replace(tmp_lib, lib_path)
+    finally:
+        for junk in (
+            tmp_lib,
+            tmp_obj,
+            bat_file,
+            tmp_lib.with_suffix(".exp"),
+            tmp_lib.with_suffix(".lib"),
+        ):
+            try:
+                if junk.exists():
+                    junk.unlink()
+            except OSError:
+                pass
+
+    if not _is_safe_shared_lib(lib_path):
+        raise PermissionError(f"Refusing to load native extension with unsafe ownership/permissions: {lib_path}")
     return lib_path
 
 
@@ -132,6 +231,8 @@ def get_mit_lib() -> ctypes.CDLL:
         return _LIB_CACHE
 
     lib_path = compile_mit_extension(force=False)
+    if not _is_safe_shared_lib(lib_path):
+        raise PermissionError(f"Refusing to load native extension with unsafe ownership/permissions: {lib_path}")
     lib = ctypes.CDLL(str(lib_path))
 
     i32_p = ctypes.POINTER(ctypes.c_int32)

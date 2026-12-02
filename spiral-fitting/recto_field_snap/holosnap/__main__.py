@@ -70,13 +70,31 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "& evidence-weighted exact 3D normal clearance for Herculaneum scroll .tifxyz meshes."
         ),
     )
-    ap.add_argument("--meshes", help="Input directory containing per-winding wNNN* .tifxyz folders")
-    ap.add_argument("--umbilicus", help="Path to umbilicus.json")
-    ap.add_argument("--umbilicus-scale", type=float, default=1.0, help="Scale factor for umbilicus coordinates (default: 1.0)")
+    ap.add_argument(
+        "--meshes",
+        help="Input directory containing per-winding wNNN* .tifxyz folders (must share voxel frame with --surface-level)",
+    )
+    ap.add_argument(
+        "--umbilicus",
+        help="Path to umbilicus.json (scaled via --umbilicus-scale into the same voxel frame as --meshes and --surface-level)",
+    )
+    ap.add_argument(
+        "--umbilicus-scale",
+        type=float,
+        default=1.0,
+        help="Scale factor mapping umbilicus.json into the --meshes / --surface-level voxel frame (default: 1.0)",
+    )
     ap.add_argument("--surface-zarr", help="S3 or HTTPS URI of OME-Zarr surface-recto volume")
     ap.add_argument("--ct-zarr", help="S3 or HTTPS URI of OME-Zarr micro-CT volume (required for v2-holofield)")
-    ap.add_argument("--surface-level", default="2", help="OME-Zarr pyramid level matching .tifxyz frame (default: 2)")
-    ap.add_argument("--out", help="Destination directory for snapped native [0.05, 0.05] .tifxyz folders")
+    ap.add_argument(
+        "--surface-level",
+        default="2",
+        help="OME-Zarr pyramid level sharing the exact voxel frame of --meshes and scaled --umbilicus (default: 2)",
+    )
+    ap.add_argument(
+        "--out",
+        help="Destination directory for snapped native [0.05, 0.05] .tifxyz folders (must differ from --meshes)",
+    )
     ap.add_argument("--z0", type=float, default=3200.0, help="Band start Z coordinate in fit frame")
     ap.add_argument("--z1", type=float, default=4200.0, help="Band end Z coordinate in fit frame")
     ap.add_argument(
@@ -86,6 +104,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         help="Solver preset: v2-holofield (default flagship multi-modal Surf+CT) or v1-512x8 / fast-384x10 (surface-only)",
     )
     ap.add_argument("--d-min", type=float, default=None, help="Optional perpendicular clearance override (vx)")
+    ap.add_argument("--spliced", action="store_true", help="Select fit_spiral.py wNNN_spliced winding folders")
+    ap.add_argument("--overwrite", action="store_true", help="Atomically replace an existing --out directory")
     ap.add_argument("--workers", type=int, default=16, help="Parallel C++20 Dinic worker threads")
     ap.add_argument("--dry-run-config", action="store_true", help="Print resolved solver config JSON and exit (0 I/O)")
     args = ap.parse_args(argv)
@@ -104,7 +124,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             cfg_dict["pre_smooth"] = list(cfg_dict["pre_smooth"])
         payload: dict[str, Any] = {
             "preset": args.preset,
-            "version": "2.0.0",
+            "version": "2.0.1",
             "license": "MIT",
             "config": cfg_dict,
         }
@@ -127,6 +147,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             out_dir=Path(args.out),
             zarr_level=str(args.surface_level),
             cfg=cfg,
+            spliced=bool(args.spliced),
+            overwrite=bool(args.overwrite),
             verbose=True,
         )
     else:
@@ -141,6 +163,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             out_dir=Path(args.out),
             umbilicus_scale=args.umbilicus_scale,
             cfg=cfg,
+            spliced=bool(args.spliced),
+            overwrite=bool(args.overwrite),
             verbose=True,
         )
     print(json.dumps(rep, indent=2))
