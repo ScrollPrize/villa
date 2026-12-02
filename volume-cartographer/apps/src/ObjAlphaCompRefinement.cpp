@@ -353,8 +353,11 @@ fs::path normalizedPath(const fs::path& p)
 
 // A report-only run writes a plain folder with the three report files and no
 // surface. Refuse any output that is, is inside, or holds a segment, so the
-// run can never rewrite or delete a segment's files. Empty when allowed.
-// publishReport checks the folder again when the report is written.
+// run can never rewrite or delete a segment's files, and any folder that
+// holds files vc_objrefine did not write. Missing parent folders are created
+// here, before the scan, so a fresh path such as reports/my_segment works.
+// Empty when allowed. publishReport checks the folder again when the report
+// is written.
 std::string reportOnlyRefusal(const fs::path& src, const fs::path& dst, bool overwrite)
 {
     const fs::path s = normalizedPath(src);
@@ -363,7 +366,20 @@ std::string reportOnlyRefusal(const fs::path& src, const fs::path& dst, bool ove
     if (!rel.empty() && *rel.begin() != "..") {
         return "the output must not be the source segment or a folder inside it";
     }
-    return vc_objrefine::reportFolderRefusal(d, overwrite, d);
+    if (std::string why = vc_objrefine::reportFolderRefusal(d, overwrite, d); !why.empty()) {
+        return why;
+    }
+    return vc_objrefine::makeReportParents(d);
+}
+
+// A refine with the report replaces the report in <dst>/alphacomp_offset,
+// so that folder may hold only an earlier vc_objrefine report (retired with
+// the old surface) and nothing else. Checked before the scan and again just
+// before the surface is saved, so a conflict never leaves a new surface
+// without the report it asked for. Empty when allowed.
+std::string refineReportRefusal(const fs::path& reportDir)
+{
+    return vc_objrefine::reportFolderRefusal(reportDir, /*overwrite=*/true, reportDir);
 }
 
 // Write the maps and report.json into a fresh staging folder beside `dir`,
@@ -374,7 +390,8 @@ void writeOffsetReport(const fs::path& dir,
                        const cv::Mat_<float>& offsetMap,
                        const cv::Mat_<float>& opacityMap,
                        const nlohmann::json& report,
-                       float dpi)
+                       float dpi,
+                       fs::path* keptAt)
 {
     const std::string warning = vc_objrefine::publishReport(dir, overwrite, [&](const fs::path& tmp) {
         vcr::sources::TiffOptions tiff;
@@ -388,7 +405,7 @@ void writeOffsetReport(const fs::path& dir,
         if (!out) {
             throw std::runtime_error("cannot write " + (tmp / "report.json").string());
         }
-    });
+    }, vc_objrefine::plainRename, keptAt);
     if (!warning.empty()) {
         std::cerr << "warning: " << warning << std::endl;
     }
@@ -484,6 +501,12 @@ int process_tifxyz(const std::filesystem::path& src,
             std::cerr << "offset report: " << why << std::endl;
             return EXIT_FAILURE;
         }
+    } else if (cfg.offset_report) {
+        const std::string why = refineReportRefusal(reportDir);
+        if (!why.empty()) {
+            std::cerr << "offset report: " << why << "; nothing was changed" << std::endl;
+            return EXIT_FAILURE;
+        }
     }
 
     std::unique_ptr<QuadSurface> surf;
@@ -505,44 +528,46 @@ int process_tifxyz(const std::filesystem::path& src,
         outSurf->id = dst.filename().string();
 
         // An earlier report describes the geometry about to be replaced, and
-        // saving over a segment keeps its subfolders. Move it aside first, so
-        // it goes with the old surface: deleted once the new surface is
-        // saved, put back if the save fails. If it cannot be moved, nothing
-        // is saved.
-        fs::path staleReport;
-        if (vc_objrefine::pathExists(reportDir)) {
-            try {
-                staleReport = vc_objrefine::freeSibling(reportDir, "stale");
-                fs::rename(reportDir, staleReport);
-            } catch (const std::exception& e) {
-                std::cerr << "cannot move the earlier offset report " << reportDir
-                          << " aside, so the surface was not saved: " << e.what() << std::endl;
+        // saving over a segment keeps its subfolders. Retire it first, so it
+        // goes with the old surface: deleted once the new surface is saved,
+        // put back if the save fails. Only the files of a report vc_objrefine
+        // wrote move; anything else in that folder stays. If the report
+        // cannot be moved, nothing is saved.
+        if (cfg.offset_report) {
+            // Files may have arrived during the scan; a conflict found now
+            // still leaves the surface unchanged.
+            const std::string why = refineReportRefusal(reportDir);
+            if (!why.empty()) {
+                std::cerr << "offset report: " << why << "; nothing was changed" << std::endl;
                 return EXIT_FAILURE;
             }
+        }
+        std::optional<vc_objrefine::RetiredReport> staleReport;
+        try {
+            staleReport = vc_objrefine::retireReport(reportDir);
+        } catch (const std::exception& e) {
+            std::cerr << "cannot move the earlier offset report in " << reportDir
+                      << " aside, so the surface was not saved: " << e.what() << std::endl;
+            return EXIT_FAILURE;
         }
 
         try {
             outSurf->saveEdited(src, dst, cfg.overwrite);
         } catch (const std::exception& e) {
             std::cerr << "failed to save tifxyz: " << e.what() << std::endl;
-            if (!staleReport.empty()) {
-                std::error_code ec;
-                fs::rename(staleReport, reportDir, ec);
-                if (ec) {
-                    std::cerr << "the earlier offset report could not be put back and is in "
-                              << staleReport << ": " << ec.message() << std::endl;
+            if (staleReport) {
+                const std::string where = vc_objrefine::restoreRetiredReport(*staleReport);
+                if (!where.empty()) {
+                    std::cerr << where << std::endl;
                 }
             }
             return EXIT_FAILURE;
         }
 
-        if (!staleReport.empty()) {
-            std::error_code ec;
-            fs::remove_all(staleReport, ec);
-            if (ec) {
-                std::cerr << "warning: the earlier offset report no longer matches the surface; it was moved"
-                          << " out of the way to " << staleReport << " but could not be deleted: "
-                          << ec.message() << std::endl;
+        if (staleReport) {
+            const std::string warning = vc_objrefine::dropRetiredReport(*staleReport);
+            if (!warning.empty()) {
+                std::cerr << "warning: " << warning << std::endl;
             }
         }
     }
@@ -581,7 +606,11 @@ int process_tifxyz(const std::filesystem::path& src,
             cfg.offset_threshold, cfg.offset_min_opacity);
 
         try {
-            writeOffsetReport(reportDir, cfg.overwrite, offsetMap, opacityMap, report, surf->dpi());
+            // The surface is already saved, so a report that cannot be put
+            // in place is kept beside it rather than lost.
+            fs::path keptAt;
+            writeOffsetReport(reportDir, cfg.overwrite, offsetMap, opacityMap, report, surf->dpi(),
+                              reportOnly ? nullptr : &keptAt);
         } catch (const std::exception& e) {
             if (!reportOnly) {
                 std::cerr << "the surface was saved to " << dst << ", but ";

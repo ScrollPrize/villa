@@ -1,7 +1,9 @@
-// How vc_objrefine puts its offset report in place
+// How vc_objrefine puts its offset report in place, and retires an earlier
+// one when a refine replaces the surface
 // (apps/src/vc_objrefine_report_publish.hpp): files beside or inside the
-// report folder that are not the report are never removed, overwrite is
-// honored when the report is published, and a failed replacement leaves the
+// report folder that are not a report vc_objrefine wrote are never removed
+// or replaced, overwrite is honored when the report is published, a fresh
+// path gets its parent folders, and a failed replacement or save leaves the
 // earlier report whole. The tool's end-to-end runs are in
 // test_objrefine_offset_report_cli.cpp.
 
@@ -23,8 +25,11 @@
 #endif
 
 namespace fs = std::filesystem;
+using vc_objrefine::dropRetiredReport;
 using vc_objrefine::publishReport;
 using vc_objrefine::reportFolderRefusal;
+using vc_objrefine::restoreRetiredReport;
+using vc_objrefine::retireReport;
 
 namespace {
 
@@ -53,23 +58,35 @@ std::string slurp(const fs::path& p)
     return std::string((std::istreambuf_iterator<char>(f)), {});
 }
 
-// Writes a report whose three files all say `tag`.
+// What `tag`'s report holds in `name`: report.json says vc_objrefine wrote
+// it, as the tool's own report.json does.
+std::string reportText(const std::string& name, const std::string& tag)
+{
+    if (name == "report.json")
+        return "{\"tool\": \"vc_objrefine\", \"schema_version\": 1, \"tag\": \"" + tag + "\"}";
+    return tag;
+}
+
+// Writes a report whose three files all carry `tag`.
 std::function<void(const fs::path&)> writer(const std::string& tag)
 {
     return [tag](const fs::path& dir) {
         for (const auto& name : REPORT_FILES)
-            put(dir / name, tag);
+            put(dir / name, reportText(name, tag));
     };
+}
+
+bool holdsReportFiles(const fs::path& dir, const std::string& tag)
+{
+    for (const auto& name : REPORT_FILES)
+        if (!fs::is_regular_file(dir / name) || slurp(dir / name) != reportText(name, tag))
+            return false;
+    return true;
 }
 
 bool holdsReport(const fs::path& dir, const std::string& tag)
 {
-    if (!fs::is_directory(dir) || listing(dir) != REPORT_FILES)
-        return false;
-    for (const auto& name : REPORT_FILES)
-        if (slurp(dir / name) != tag)
-            return false;
-    return true;
+    return fs::is_directory(dir) && listing(dir) == REPORT_FILES && holdsReportFiles(dir, tag);
 }
 
 struct TempDir {
@@ -99,6 +116,54 @@ TEST_CASE("a new report lands whole and leaves its neighbours alone")
     CHECK(holdsReport(dir, "one"));
     CHECK(slurp(tmp.path / ".measured.tmp" / "keep.txt") == "mine");
     CHECK(listing(tmp.path) == std::vector<std::string>{".measured.tmp", "measured", "notes.txt"});
+}
+
+TEST_CASE("a report goes to a fresh path whose parent folders are missing")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "reports" / "nested" / "my_segment";
+    CHECK(reportFolderRefusal(dir, false, dir).empty());
+    CHECK(publishReport(dir, false, writer("one")).empty());
+    CHECK(holdsReport(dir, "one"));
+
+    // A file where a parent folder should be is refused before anything is written.
+    put(tmp.path / "blocked", "a file, not a folder");
+    const fs::path blocked = tmp.path / "blocked" / "my_segment";
+    CHECK_FALSE(vc_objrefine::makeReportParents(blocked).empty());
+    CHECK_THROWS_AS(publishReport(blocked, true, writer("two")), std::runtime_error);
+    CHECK(slurp(tmp.path / "blocked") == "a file, not a folder");
+}
+
+TEST_CASE("files named like a report that vc_objrefine did not write are never replaced")
+{
+    TempDir tmp;
+    // A hand-written report.json alone, as in an analyst's folder.
+    const fs::path handWritten = tmp.path / "hand";
+    put(handWritten / "report.json", "{\"notes\": \"mine\"}");
+    // Map files with no report.json.
+    const fs::path mapsOnly = tmp.path / "maps";
+    put(mapsOnly / "offset.tif", "someone's map");
+    // A report.json that is not JSON at all.
+    const fs::path notJson = tmp.path / "text";
+    put(notJson / "report.json", "plain text");
+    // A report.json from another tool.
+    const fs::path otherTool = tmp.path / "other";
+    put(otherTool / "report.json", "{\"tool\": \"vc_render_tifxyz\"}");
+
+    for (const fs::path& dir : {handWritten, mapsOnly, notJson, otherTool}) {
+        INFO(dir.string());
+        const std::vector<std::string> before = listing(dir);
+        const auto firstFile = dir / before.front();
+        const std::string contents = slurp(firstFile);
+        CHECK_FALSE(reportFolderRefusal(dir, true, dir).empty());
+        CHECK_THROWS_AS(publishReport(dir, true, writer("new")), std::runtime_error);
+        CHECK(listing(dir) == before);
+        CHECK(slurp(firstFile) == contents);
+        // Nothing is moved aside by a refine either.
+        CHECK_FALSE(retireReport(dir).has_value());
+        CHECK(listing(dir) == before);
+    }
+    CHECK(listing(tmp.path) == std::vector<std::string>{"hand", "maps", "other", "text"});
 }
 
 TEST_CASE("an earlier report is replaced only with overwrite")
@@ -231,3 +296,111 @@ TEST_CASE("an old report that cannot be deleted is replaced, never mixed")
     CHECK(oldCopies == 1);
 }
 #endif
+
+TEST_CASE("a refine retires only the report, and keeps every other file")
+{
+    TempDir tmp;
+    // A folder that holds only an earlier report moves whole and is deleted
+    // after the save.
+    const fs::path whole = tmp.path / "whole" / "alphacomp_offset";
+    REQUIRE(publishReport(whole, true, writer("old")).empty());
+    auto retired = retireReport(whole);
+    REQUIRE(retired.has_value());
+    CHECK_FALSE(fs::exists(whole));
+    CHECK(holdsReport(retired->aside, "old"));
+    CHECK(dropRetiredReport(*retired).empty());
+    CHECK(listing(tmp.path / "whole").empty());
+
+    // A note beside the report stays where it is; only the report goes.
+    const fs::path mixed = tmp.path / "mixed" / "alphacomp_offset";
+    REQUIRE(publishReport(mixed, true, writer("old")).empty());
+    put(mixed / "note.txt", "analyst's note");
+    retired = retireReport(mixed);
+    REQUIRE(retired.has_value());
+    CHECK(listing(mixed) == std::vector<std::string>{"note.txt"});
+    CHECK(dropRetiredReport(*retired).empty());
+    CHECK(listing(mixed) == std::vector<std::string>{"note.txt"});
+    CHECK(slurp(mixed / "note.txt") == "analyst's note");
+    CHECK(listing(tmp.path / "mixed") == std::vector<std::string>{"alphacomp_offset"});
+
+    // A folder with only a note and no report is not touched at all.
+    const fs::path noteOnly = tmp.path / "note-only" / "alphacomp_offset";
+    put(noteOnly / "note.txt", "analyst's note");
+    CHECK_FALSE(retireReport(noteOnly).has_value());
+    CHECK(listing(noteOnly) == std::vector<std::string>{"note.txt"});
+
+    // Nothing there: nothing to do.
+    CHECK_FALSE(retireReport(tmp.path / "missing" / "alphacomp_offset").has_value());
+
+#ifndef _WIN32
+    // A link named like the report folder is never followed.
+    const fs::path target = tmp.path / "elsewhere";
+    REQUIRE(publishReport(target, true, writer("theirs")).empty());
+    fs::create_directories(tmp.path / "linked");
+    fs::create_directory_symlink(target, tmp.path / "linked" / "alphacomp_offset");
+    CHECK_FALSE(retireReport(tmp.path / "linked" / "alphacomp_offset").has_value());
+    CHECK(holdsReport(target, "theirs"));
+#endif
+}
+
+TEST_CASE("a failed save puts the retired report back")
+{
+    TempDir tmp;
+    const fs::path whole = tmp.path / "whole" / "alphacomp_offset";
+    REQUIRE(publishReport(whole, true, writer("old")).empty());
+    auto retired = retireReport(whole);
+    REQUIRE(retired.has_value());
+    CHECK(restoreRetiredReport(*retired).empty());
+    CHECK(holdsReport(whole, "old"));
+    CHECK(listing(tmp.path / "whole") == std::vector<std::string>{"alphacomp_offset"});
+
+    const fs::path mixed = tmp.path / "mixed" / "alphacomp_offset";
+    REQUIRE(publishReport(mixed, true, writer("old")).empty());
+    put(mixed / "note.txt", "analyst's note");
+    retired = retireReport(mixed);
+    REQUIRE(retired.has_value());
+    CHECK(restoreRetiredReport(*retired).empty());
+    CHECK(listing(mixed) == std::vector<std::string>{"note.txt", "offset.tif", "opacity.tif", "report.json"});
+    CHECK(holdsReportFiles(mixed, "old"));
+    CHECK(listing(tmp.path / "mixed") == std::vector<std::string>{"alphacomp_offset"});
+}
+
+TEST_CASE("a report file that cannot be moved aside leaves the folder as it was")
+{
+    TempDir tmp;
+    const fs::path mixed = tmp.path / "alphacomp_offset";
+    REQUIRE(publishReport(mixed, true, writer("old")).empty());
+    put(mixed / "note.txt", "analyst's note");
+    const auto failOnReportJson = [](const fs::path& from, const fs::path& to) {
+        if (from.filename() == "report.json")
+            throw std::runtime_error("simulated failure");
+        fs::rename(from, to);
+    };
+    CHECK_THROWS_AS(retireReport(mixed, failOnReportJson), std::runtime_error);
+    CHECK(listing(mixed) == std::vector<std::string>{"note.txt", "offset.tif", "opacity.tif", "report.json"});
+    CHECK(holdsReportFiles(mixed, "old"));
+    CHECK(listing(tmp.path) == std::vector<std::string>{"alphacomp_offset"});
+}
+
+TEST_CASE("a written report that cannot be published can be kept")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "measured";
+    fs::create_directories(dir);
+    const auto write = [&](const fs::path& staged) {
+        put(dir / "added.txt", "someone else's");
+        writer("new")(staged);
+    };
+    fs::path keptAt;
+    CHECK_THROWS_AS(publishReport(dir, true, write, vc_objrefine::plainRename, &keptAt), std::runtime_error);
+    REQUIRE_FALSE(keptAt.empty());
+    CHECK(holdsReport(keptAt, "new"));
+    CHECK(listing(dir) == std::vector<std::string>{"added.txt"});
+
+    // A write that fails keeps nothing, kept or not.
+    fs::path none;
+    const auto failWrite = [](const fs::path&) { throw std::runtime_error("disk full"); };
+    CHECK_THROWS_AS(publishReport(tmp.path / "other", true, failWrite, vc_objrefine::plainRename, &none),
+                    std::runtime_error);
+    CHECK(none.empty());
+}

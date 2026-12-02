@@ -62,15 +62,22 @@ else.
 vc_objrefine volume.zarr paths/my_segment reports/my_segment params.json
 ```
 
-The report folder must be new, empty, or an earlier report (replaced when
-`overwrite` is true). The tool refuses the source segment, a folder inside
-it, and any folder that holds anything but the three report files as regular
-files, such as another segment. It checks this when the run starts and again
-when it writes the report, so a file added during the run is kept and the
-report refused.
+The report folder must be new, empty, or an earlier `vc_objrefine` report
+(replaced when `overwrite` is true). Missing parent folders, such as
+`reports/` above, are created before the scan. An earlier report is one
+whose `report.json` says `"tool": "vc_objrefine"`; files that only share the
+report's names, such as a hand-written `report.json`, are never replaced,
+with or without `overwrite`. The tool refuses the source segment, a folder
+inside it, and any folder that holds anything but the three report files as
+regular files, such as another segment. It checks this when the run starts
+and again when it writes the report, so a file added during the run is kept
+and the report refused.
 
 With `"refine": true` the refined surface is written as usual and the report
-goes into its `alphacomp_offset/` subfolder.
+goes into its `alphacomp_offset/` subfolder. That folder may then hold only
+an earlier `vc_objrefine` report: if it holds other files, the run is refused
+before the scan, and again just before the surface is saved, so the surface
+is never replaced without the report the run asked for.
 
 ### Outputs
 
@@ -97,8 +104,9 @@ earlier report is moved aside whole first and deleted only once the new one
 is in place, so a failed replacement leaves the earlier report, never a mix
 of the two. If its old copy cannot be deleted, the tool warns and names the
 hidden folder that holds it. If writing the report fails after a refine run
-has saved the surface, the tool exits with 1 and says the surface was saved
-without its report.
+has saved the surface, the tool exits with 1, says the surface was saved
+without its report, and names the hidden folder beside `alphacomp_offset/`
+that keeps the new report.
 
 ### Reading the map
 
@@ -119,9 +127,17 @@ without its report.
   whose patch starts at the vertex rather than centering on it (about 8.5
   voxels off with the defaults). With `"refine": true` each vertex moved by
   exactly `offset + border_off`.
+- The offset is where the probe's weighted response lies, not which sheet
+  it came from. An off-center probe can respond strongly to a neighbouring
+  sheet across a gap, so a large offset may point at the next wrap. Before
+  acting on one, check the surrounding geometry in VC3D (the CT slice
+  around the vertex and its neighbours) to see which sheet the vertex
+  should follow.
 
-A later `vc_objrefine` run into the same output moves an old
-`alphacomp_offset/` folder aside before saving and deletes it once the new
-surface is saved, so a report never outlives the geometry it measured. If the
-save fails, the old surface and its report are both kept. If the old folder
-cannot be moved aside, nothing is saved.
+A later `vc_objrefine` run into the same output moves an old report in
+`alphacomp_offset/` aside before saving and deletes it once the new surface
+is saved, so a report never outlives the geometry it measured. Only the three
+files of a `vc_objrefine` report move: other files in `alphacomp_offset/`,
+such as notes, stay where they are, and a folder without such a report is not
+touched. If the save fails, the old surface and its report are both kept. If
+the old report cannot be moved aside, nothing is saved.

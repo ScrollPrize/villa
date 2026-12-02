@@ -7,7 +7,9 @@
 // surface, it refuses an output that is or holds a segment, the maps match
 // the move refine actually makes, the refined surface is the same with and
 // without the report, the default run writes no report, a later save of the
-// folder drops an old report, and bad report parameters are refused.
+// folder drops an old report but keeps every file vc_objrefine did not
+// write, a hand-written report.json is never replaced, a fresh output path
+// gets its parent folders, and bad report parameters are refused.
 //
 // The binary path arrives from CMake as VC_OBJREFINE_BIN.
 
@@ -390,6 +392,80 @@ TEST_CASE("offset report: known offset, grid-aligned maps, surface unchanged")
                     tmp.path) == 0);
     CHECK(listing(reportDir) == REPORT_FILES);
     CHECK(slurp(reportDir / "report.json") == firstReport);
+
+    // Nor over a hand-written report.json: a folder's files count as an
+    // earlier report only when its report.json says vc_objrefine wrote it,
+    // so the default overwrite does not replace someone else's file.
+    const fs::path handWritten = tmp.path / "hand_written";
+    fs::create_directories(handWritten);
+    {
+        std::ofstream f(handWritten / "report.json");
+        f << "{\"notes\": \"mine\"}\n";
+        REQUIRE(f.good());
+    }
+    const std::string handText = slurp(handWritten / "report.json");
+    CHECK(run_cli({vol.string(), src.string(), handWritten.string(),
+                   pReport.string()}) == 1);
+    CHECK(listing(handWritten) == std::vector<std::string>{"report.json"});
+    CHECK(slurp(handWritten / "report.json") == handText);
+    CHECK(hidden_beside(handWritten).empty());
+
+    // The documented report-only command works on a fresh path whose parent
+    // folder does not exist yet.
+    const fs::path fresh = tmp.path / "reports" / "my_segment";
+    REQUIRE_FALSE(fs::exists(fresh.parent_path()));
+    CHECK(run_cli({vol.string(), src.string(), fresh.string(),
+                   pReport.string()}) == 0);
+    CHECK(listing(fresh) == REPORT_FILES);
+    CHECK(hidden_beside(fresh).empty());
+
+    // A refine over a segment keeps files it did not write under
+    // alphacomp_offset/, with or without an earlier report there; only the
+    // report is retired with the old geometry.
+    const fs::path noted = tmp.path / "noted.tifxyz";
+    REQUIRE(run_cli({vol.string(), src.string(), noted.string(),
+                     pPlain.string()}) == 0);
+    const fs::path notedRep = noted / "alphacomp_offset";
+    const auto writeNote = [&] {
+        fs::create_directories(notedRep);
+        std::ofstream f(notedRep / "note.txt");
+        f << "analyst's note\n";
+        REQUIRE(f.good());
+    };
+    writeNote();
+    CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                   pPlain.string()}) == 0);
+    CHECK(listing(notedRep) == std::vector<std::string>{"note.txt"});
+    REQUIRE(run_cli({vol.string(), src.string(), (tmp.path / "noted_report").string(),
+                     pReport.string()}) == 0);
+    for (const auto& name : REPORT_FILES)
+        fs::copy_file(tmp.path / "noted_report" / name, notedRep / name);
+    CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                   pPlain.string()}) == 0);
+    CHECK(listing(notedRep) == std::vector<std::string>{"note.txt"});
+    CHECK(hidden_beside(notedRep).empty());
+
+    // A refine that asks for the report while that folder holds other files
+    // is refused before the surface changes, so the new surface never lacks
+    // its report.
+    std::error_code rmEc;
+    fs::remove_all(noted, rmEc);
+    REQUIRE(run_cli({vol.string(), src.string(), noted.string(),
+                     pPlain.string()}) == 0);
+    writeNote();
+    const std::string notedZ = slurp(noted / "z.tif");
+    const fs::path pShifted = tmp.path / "shifted.json";
+    {
+        std::ofstream p(pShifted);
+        p << "{\"refine\": true, \"offset_report\": true, \"border_off\": " << BORDER_OFF + 1.f
+          << ", \"scale_group\": 0, \"cache_mb\": 64}\n";
+        REQUIRE(p.good());
+    }
+    CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                   pShifted.string()}) == 1);
+    CHECK(slurp(noted / "z.tif") == notedZ);
+    CHECK(listing(notedRep) == std::vector<std::string>{"note.txt"});
+    CHECK(hidden_beside(notedRep).empty());
 
     // Report parameters out of range are refused before anything is written.
     const fs::path pBad = tmp.path / "bad.json";
