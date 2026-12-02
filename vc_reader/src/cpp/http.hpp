@@ -101,34 +101,14 @@ inline CaPaths ca_paths_from_env(GetEnv getenv)
 inline void configure_ca_trust(CURL* h)
 {
     const auto paths = ca_paths_from_env(std::getenv);
-    if (!paths.bundle.empty() || !paths.directory.empty()) {
-        const auto* version = curl_version_info(CURLVERSION_NOW);
-        const bool https_proxy = version && (version->features & CURL_VERSION_HTTPS_PROXY);
-        const auto set_path = [h](CURLoption option, const std::string& path,
-                                  bool allow_unsupported = false) {
-            const auto rc = curl_easy_setopt(h, option, path.c_str());
-            if (rc != CURLE_OK && !(allow_unsupported && rc == CURLE_NOT_BUILT_IN))
-                throw std::runtime_error(std::string("cannot configure TLS trust: ") + curl_easy_strerror(rc));
-        };
-        if (!paths.bundle.empty()) {
-            set_path(CURLOPT_CAINFO, paths.bundle);
-            if (https_proxy) set_path(CURLOPT_PROXY_CAINFO, paths.bundle);
-        }
-        if (!paths.directory.empty()) {
-            // A configured bundle can still verify TLS without directory support.
-            const bool allow_unsupported = !paths.bundle.empty();
-            set_path(CURLOPT_CAPATH, paths.directory, allow_unsupported);
-            if (https_proxy) set_path(CURLOPT_PROXY_CAPATH, paths.directory, allow_unsupported);
-        }
-        return;
-    }
-
 #if defined(_WIN32)
     // MSYS2's OpenSSL-backed libcurl defaults to a CA bundle under /ucrt64
     // that end-user machines lack; verify against the Windows store instead.
-    curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
-    // An HTTPS proxy is verified with its own options.
-    curl_easy_setopt(h, CURLOPT_PROXY_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+    if (paths.bundle.empty()) {
+        curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+        // An HTTPS proxy is verified with its own options.
+        curl_easy_setopt(h, CURLOPT_PROXY_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+    }
 #elif defined(__linux__) && LIBCURL_VERSION_NUM >= 0x075400
     // A portable libcurl (the AppImage's Debian one) looks for its CA bundle at the
     // path it was built with, which Fedora, RHEL and openSUSE do not have. When that
@@ -138,9 +118,31 @@ inline void configure_ca_trust(CURL* h)
         curl_easy_getinfo(h, CURLINFO_CAINFO, &builtin);
         return select_ca_bundle(builtin ? builtin : "");
     }();
-    if (!host_ca_bundle.empty())
+    if (!host_ca_bundle.empty()) {
         curl_easy_setopt(h, CURLOPT_CAINFO, host_ca_bundle.c_str());
+        curl_easy_setopt(h, CURLOPT_PROXY_CAINFO, host_ca_bundle.c_str());
+    }
 #endif
+
+    if (paths.bundle.empty() && paths.directory.empty())
+        return;
+    const auto* version = curl_version_info(CURLVERSION_NOW);
+    const bool https_proxy = version && (version->features & CURL_VERSION_HTTPS_PROXY);
+    const auto set_path = [h](CURLoption option, const std::string& path) {
+        const auto rc = curl_easy_setopt(h, option, path.c_str());
+        // Without directory support, TLS falls back to the other roots; plain HTTP needs none.
+        const bool directory = option == CURLOPT_CAPATH || option == CURLOPT_PROXY_CAPATH;
+        if (rc != CURLE_OK && !(directory && rc == CURLE_NOT_BUILT_IN))
+            throw std::runtime_error(std::string("cannot configure TLS trust: ") + curl_easy_strerror(rc));
+    };
+    if (!paths.bundle.empty()) {
+        set_path(CURLOPT_CAINFO, paths.bundle);
+        if (https_proxy) set_path(CURLOPT_PROXY_CAINFO, paths.bundle);
+    }
+    if (!paths.directory.empty()) {
+        set_path(CURLOPT_CAPATH, paths.directory);
+        if (https_proxy) set_path(CURLOPT_PROXY_CAPATH, paths.directory);
+    }
 }
 
 // The libcurl easy handles of every HttpClient in the process. A handle keeps
