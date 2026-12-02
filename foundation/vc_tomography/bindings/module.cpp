@@ -1591,19 +1591,21 @@ NB_MODULE(_core, m) {
         .def(
             "__init__",
             [](Reconstruction* self, const std::string& projections, const std::string& params, const std::string& cache_dir, const std::string& device,
-               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce, int bin) {
+               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce, int bin,
+               const std::vector<std::string>& scans) {
                 Reconstruction::Options o;
                 o.cache_dir = cache_dir;
                 o.device = parse_device(device);
                 o.progress = progress;
                 o.projection_store = projection_store, o.reduce = reduce, o.bin = bin;
+                o.scans = scans;
                 o.log = vc_tomography::py::python_log(log);
                 o.external_backprojector = python_backprojector;
                 nb::gil_scoped_release nogil;
                 new (self) Reconstruction(projections, params, std::move(o));
             },
             "projections"_a, "params"_a = "{}", "cache_dir"_a = "", "device"_a = "cuda", "log"_a = nb::none(), "progress"_a = false, "projection_store"_a = "",
-            "reduce"_a = 0, "bin"_a = 1,
+            "reduce"_a = 0, "bin"_a = 1, "scans"_a = std::vector<std::string>{},
             "bin b > 1: the frames read in bins of b x b stored pixels, each the bin's mean (a detector's mean binning done on reading); "
             "the slices are of the binned frames")
         .def("set_parameters", [](Reconstruction& r, const std::string& changes) {

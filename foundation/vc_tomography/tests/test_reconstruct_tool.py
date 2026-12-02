@@ -121,6 +121,31 @@ def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
     assert np.corrcoef(ha.ravel(), img.ravel())[0, 1] > 0.99
 
 
+def test_scans_choose_the_acquisition_in_a_session_folder(tmp_path, acquisition):
+    """--scans: the acquisition's scan folders below a folder that holds another acquisition too (a session's RAW_DATA);
+    the slice is the one of the acquisition's own folder"""
+    proj, geometry = acquisition
+    raw = tmp_path / "RAW_DATA"
+    raw.mkdir()
+    for name in ("s_HA", "s_TA"):
+        (raw / name).symlink_to(proj / name, target_is_directory=True)
+    N = 100
+    for name, off in (("o_HA", 20.5), ("o_TA", 90.5)):                         # another acquisition: two turns
+        _write(raw, name, np.arange(2 * N) * 3.6 + 0.3, 150.0 * np.arange(2 * N) / N, off)
+    session = (raw, geometry)
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "all", check=False)
+    assert p.returncode and "expected one HA/TA family, found 2" in p.stderr, p.stderr
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "chosen", "--scans", "s_HA", "s_TA")
+    assert "scans: s_HA_0001 (600 projections) + s_TA_0001 (600)" in p.stdout + p.stderr
+    _run(tmp_path, acquisition, "--fractions", "0.5", "--tag", "own")
+    chosen, own = (tifffile.imread(tmp_path / t / "slice_f0.5000.tiff") for t in ("chosen", "own"))
+    np.testing.assert_array_equal(chosen, own)
+    m = json.loads((tmp_path / "chosen" / "manifest.json").read_text())
+    assert m["scans"] == ["s_HA_0001", "s_TA_0001"]
+    p = _run(tmp_path, session, "--fractions", "0.5", "--tag", "none", "--scans", "s_HA", "x_TA", check=False)
+    assert p.returncode and "no scan in" in p.stderr and "x_TA" in p.stderr, p.stderr
+
+
 def _run(tmp_path, acquisition, *args, check=True):
     proj, geometry = acquisition
     p = subprocess.run([str(TOOL), str(proj), "--set", f"geometry={geometry}", "--device", "cpu", "--cache_dir", str(tmp_path / "cache"),
