@@ -192,9 +192,8 @@ def test_range_outputs(tmp_path, acquisition, fmt, flags, kinds):
                 N = m["provenance"]["reconstructor"]["grid_size"]
                 np.testing.assert_array_equal(u, _core.to_uint8(f, 0, 0.1, (N, 100, 90)))   # 0 outside the reconstruction disk
     else:
-        import zarr
-        for k in kinds:
-            assert zarr.open(str(out / names[k]), mode="r")["0"].shape == (3, 60, 64)
+        for k in kinds:   # (the arrays' own metadata: the test needs no zarr package)
+            assert json.loads((out / names[k] / "0" / ".zarray").read_text())["shape"] == [3, 60, 64]
 
 
 def test_binned_frames(tmp_path, acquisition):
