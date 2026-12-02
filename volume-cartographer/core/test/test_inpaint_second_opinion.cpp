@@ -6,8 +6,8 @@
 #include <cmath>
 #include <vector>
 
-// Expected values come from the Python second-opinion tool (lab.py, inpaint_second_opinion.py)
-// run on the same inputs; see the trust-layer parity notes.
+// Expected values come from the Python tools (lab.py, inpaint_second_opinion.py,
+// fillcheck_v2.py) run on the same inputs.
 
 namespace so = vc::core::util::second_opinion;
 
@@ -26,7 +26,123 @@ public:
     }
 };
 
+// Flat sheets 12 voxels apart (z = 500 + 12 k), 255 exp(-d^2 / 2) across each: the
+// same picture in the CT and in the surface prediction.
+class StackedSheets : public so::VolumeSampler {
+public:
+    void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) override
+    {
+        out.resize(xyz.size());
+        for (size_t i = 0; i < xyz.size(); ++i) {
+            const double d = std::remainder(xyz[i][2] - 500.0, 12.0);
+            out[i] = float(255.0 * std::exp(-d * d / 2.0));
+        }
+    }
+};
+
+struct DriftCase {
+    static constexpr int N = 21;
+    cv::Mat_<cv::Vec3f> surface = cv::Mat_<cv::Vec3f>(N, N);
+    cv::Mat_<uint8_t> filled = cv::Mat_<uint8_t>(N, N, uint8_t(0));
+    // A hole of radius 5 cells in a trace on the sheet z = 500. The fill either stays on
+    // that sheet or rises smoothly onto the next one (z = 512) in the middle of the hole.
+    explicit DriftCase(bool jump)
+    {
+        for (int y = 0; y < N; ++y)
+            for (int x = 0; x < N; ++x) {
+                const double r = std::hypot(y - 10.0, x - 10.0);
+                float z = 500.0f;
+                if (r <= 5.0) {
+                    filled(y, x) = 1;
+                    if (jump) z = float(500.0 + 12.0 * 0.5 * (1.0 + std::cos(3.141592653589793 * std::min(r / 4.0, 1.0))));
+                }
+                surface(y, x) = cv::Vec3f(100.0f + 6.0f * x, 100.0f + 6.0f * y, z);
+            }
+    }
+};
+
 } // namespace
+
+TEST_CASE("drift check: a fill that stays on its sheet has no drift")
+{
+    const DriftCase flat(false);
+    StackedSheets ct, prediction;
+    const so::DriftResult d = so::fillDrift(flat.surface, flat.filled, ct, prediction);
+    CHECK(d.holes == 1);
+    CHECK(d.holesSkipped == 0);
+    CHECK(d.checked == cv::countNonZero(flat.filled));
+    CHECK(d.drifted == 0);
+    for (int y = 0; y < DriftCase::N; ++y)
+        for (int x = 0; x < DriftCase::N; ++x) {
+            if (flat.filled(y, x)) CHECK(d.drift(y, x) < 0.05);
+            else CHECK(std::isnan(d.drift(y, x)));
+        }
+}
+
+TEST_CASE("drift check: a fill that climbs onto the next sheet is measured and vetoed")
+{
+    const DriftCase jump(true);
+    StackedSheets ct, prediction;
+    const so::DriftResult d = so::fillDrift(jump.surface, jump.filled, ct, prediction);
+    REQUIRE(d.holes == 1);
+    // the middle of the hole sits one sheet spacing (12 voxels) across from the rim
+    CHECK(std::abs(d.drift(10, 10) - 12.0) < 0.5);
+    CHECK(std::abs(d.drift(10, 12) - 12.0 * 0.5) < 1.0); // half way up the ramp
+    CHECK(d.drift(10, 15) < 1.0);                        // next to the rim
+    CHECK(d.checked == 81);
+    // The Python reference (fillcheck_v2.py, the rule's frozen code) on the same input.
+    CHECK(d.drifted == 21);
+    CHECK(std::abs(d.drift(10, 10) - 11.99998747747565) < 1e-3);
+    CHECK(std::abs(d.drift(10, 12) - 5.999991142177009) < 1e-3);
+    CHECK(std::abs(d.drift(7, 9) - 1.2524972585773964) < 1e-3);
+    CHECK(std::abs(d.drift(12, 13) - 0.2856405039148879) < 1e-3);
+
+    // every cell is on a sheet or close to one for the tracer: all "trusted" before the veto
+    cv::Mat_<uint8_t> classes = jump.filled.clone();
+    const int moved = so::applyDriftVeto(classes, d.drift);
+    CHECK(moved == d.drifted);
+    CHECK(classes(10, 10) == 2);
+    CHECK(classes(10, 15) == 1);
+    CHECK(classes(0, 0) == 0);
+    // one class per veto, and "do not read" is the floor
+    so::applyDriftVeto(classes, d.drift);
+    so::applyDriftVeto(classes, d.drift);
+    CHECK(classes(10, 10) == 3);
+    CHECK(classes(10, 15) == 1);
+}
+
+TEST_CASE("drift veto updates a second opinion's counts and report, not its fingerprint")
+{
+    so::Result r;
+    r.trust = cv::Mat_<uint8_t>(2, 3, uint8_t(0));
+    r.trust(0, 0) = 1; r.trust(0, 1) = 1; r.trust(0, 2) = 2; r.trust(1, 0) = 2; r.trust(1, 1) = 3;
+    r.filled = 5; r.trusted = 2; r.check = 2; r.doNotRead = 1;
+    cv::Mat_<cv::Vec3f> points(2, 3, cv::Vec3f(1.0f, 2.0f, 3.0f));
+    const nlohmann::json before = so::trustReport(r, points, "prediction.zarr");
+    CHECK(!before.contains("drift"));
+
+    so::DriftResult d;
+    d.drift = cv::Mat_<double>(2, 3, std::nan(""));
+    d.drift(0, 0) = 0.4; d.drift(0, 1) = 2.6; d.drift(0, 2) = 2.5; d.drift(1, 0) = 9.0; d.drift(1, 1) = 30.0;
+    d.checked = 5;
+    so::applyDriftVeto(r, d);
+    CHECK(r.trust(0, 0) == 1);
+    CHECK(r.trust(0, 1) == 2); // trusted -> check
+    CHECK(r.trust(0, 2) == 2); // exactly at the threshold: not drifted
+    CHECK(r.trust(1, 0) == 3); // check -> do not read
+    CHECK(r.trust(1, 1) == 3);
+    CHECK(r.trust(1, 2) == 0); // not filled, not checked
+    CHECK(r.trusted == 1);
+    CHECK(r.check == 2);
+    CHECK(r.doNotRead == 2);
+    const nlohmann::json after = so::trustReport(r, points, "prediction.zarr");
+    CHECK(after.at("fingerprint") == before.at("fingerprint"));
+    CHECK(after.at("drift").at("checked_cells") == 5);
+    CHECK(after.at("drift").at("drifted_cells") == 3);
+    CHECK(after.at("drift").at("trusted_to_check") == 1);
+    CHECK(after.at("drift").at("check_to_do_not_read") == 1);
+    CHECK(after.at("trusted") == 1);
+}
 
 TEST_CASE("second opinion risk matches the Python logistic model")
 {

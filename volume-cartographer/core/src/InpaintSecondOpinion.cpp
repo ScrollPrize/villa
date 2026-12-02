@@ -6,15 +6,21 @@
 #include "vc/core/util/InpaintSecondOpinion.hpp"
 
 #include <vc_reader/array.hpp>
+#include <vc_reader/transforms.hpp>
 #include <vc_reader/zarr.hpp>
 
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
 
+#include <Eigen/Eigenvalues>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <string>
 
 namespace vc::core::util::second_opinion {
 
@@ -673,6 +679,325 @@ Result run(const Field& P, const Mask& v, const Field& T, const Mask& tv, const 
     return res;
 }
 
+// ---------- drift check ----------
+constexpr double kGradientSigma = 1.5, kTensorSigma = 4.0, kTruncate = 3.0, kMaskSigma = 2.0;
+constexpr int kTensorBlock = 128;
+constexpr int kHuberIterations = 6;
+constexpr double kHuberDelta = 1.0;
+
+struct SheetNormal {
+    cv::Vec3d n{0.0, 0.0, 0.0}; // xyz, zero where the tensor is not usable
+    double anisotropy{0.0};      // 1 - l2 / l3
+};
+
+// A dense box of a volume, [lo, lo + shape) in zyx voxels; below voxel 1 reads as 0.
+std::vector<float> readBox(VolumeSampler& vol, const std::array<int, 3>& lo, const std::array<int, 3>& shape)
+{
+    std::vector<float> box;
+    box.reserve(size_t(shape[0]) * shape[1] * shape[2]);
+    std::vector<cv::Vec3d> pts;
+    pts.reserve(size_t(shape[1]) * shape[2]);
+    for (int z = 0; z < shape[0]; ++z) { // slice by slice: the positions are 6x the voxels
+        pts.clear();
+        for (int y = 0; y < shape[1]; ++y)
+            for (int x = 0; x < shape[2]; ++x) pts.emplace_back(lo[2] + x, lo[1] + y, lo[0] + z);
+        const std::vector<float> slice = sampleVolume(vol, pts);
+        box.insert(box.end(), slice.begin(), slice.end());
+    }
+    return box;
+}
+
+// Trilinear value of a zyx field at a local (z, y, x) position inside it.
+double trilinear(const float* f, const std::array<int, 3>& shape, const double q[3])
+{
+    int i[3];
+    double t[3];
+    for (int a = 0; a < 3; ++a) {
+        const double c = std::clamp(q[a], 0.0, double(shape[a] - 1));
+        i[a] = std::min(int(c), shape[a] - 2);
+        t[a] = c - i[a];
+    }
+    const size_t sy = size_t(shape[2]), sz = size_t(shape[1]) * shape[2];
+    const float* p = f + i[0] * sz + i[1] * sy + i[2];
+    const auto lerp = [](double a, double b, double w) { return a + (b - a) * w; };
+    const double c00 = lerp(p[0], p[1], t[2]), c01 = lerp(p[sy], p[sy + 1], t[2]);
+    const double c10 = lerp(p[sz], p[sz + 1], t[2]), c11 = lerp(p[sz + sy], p[sz + sy + 1], t[2]);
+    return lerp(lerp(c00, c01, t[1]), lerp(c10, c11, t[1]), t[0]);
+}
+
+// Structure-tensor sheet normals of a volume at xyz points, computed blockwise.
+// useMask: anisotropy 0 where under half of the smoothed neighbourhood is nonzero.
+std::vector<SheetNormal> sheetNormalsAt(VolumeSampler& vol, const std::vector<cv::Vec3d>& pts, bool useMask)
+{
+    namespace tr = vcr::transforms;
+    std::vector<SheetNormal> out(pts.size());
+    const int margin = int(std::ceil(kTruncate * (kTensorSigma + kGradientSigma))) + 2;
+    std::map<std::array<int, 3>, std::vector<size_t>> blocks;
+    for (size_t i = 0; i < pts.size(); ++i)
+        blocks[{int(std::floor(pts[i][0] / kTensorBlock)), int(std::floor(pts[i][1] / kTensorBlock)),
+                int(std::floor(pts[i][2] / kTensorBlock))}].push_back(i);
+    // Read every block's box first (the sampler is used from one thread), then compute
+    // the tensors of the blocks in parallel: each block only writes its own points.
+    struct Block { const std::vector<size_t>* members; std::array<int, 3> lo, shape; std::vector<float> box; };
+    std::vector<Block> work;
+    for (const auto& [key, members] : blocks) {
+        Block b;
+        b.members = &members;
+        for (int a = 0; a < 3; ++a) {
+            double mn = std::numeric_limits<double>::infinity(), mx = -mn;
+            for (size_t i : members) { mn = std::min(mn, pts[i][2 - a]); mx = std::max(mx, pts[i][2 - a]); }
+            b.lo[a] = int(std::floor(mn)) - margin;
+            b.shape[a] = int(std::ceil(mx)) + margin - b.lo[a];
+        }
+        if (size_t(b.shape[0]) * b.shape[1] * b.shape[2] > size_t(64) << 20) throw std::runtime_error("drift check: block too large");
+        b.box = readBox(vol, b.lo, b.shape);
+        work.push_back(std::move(b));
+    }
+    std::string failure;
+#pragma omp parallel for schedule(dynamic) num_threads(4)
+    for (int bi = 0; bi < int(work.size()); ++bi) {
+        try {
+            Block& block = work[size_t(bi)];
+            const auto& members = *block.members;
+            const auto& lo = block.lo;
+            const auto& shape = block.shape;
+            const size_t voxels = block.box.size();
+            const tr::Shape dims{1, size_t(shape[0]), size_t(shape[1]), size_t(shape[2])};
+            std::vector<float> box = std::move(block.box);
+
+            std::vector<float> inside;
+            if (useMask) {
+                inside.resize(voxels);
+                for (size_t i = 0; i < voxels; ++i) inside[i] = box[i] > 0.0f ? 1.0f : 0.0f;
+                tr::gaussian_blur(inside, tr::Grid(tr::Shape{dims[1], dims[2], dims[3]}),
+                                  std::vector<double>(3, kMaskSigma), kTruncate, tr::Boundary::Reflect, false);
+            }
+
+            tr::Array image(dims, 'f', sizeof(float));
+            std::copy(box.begin(), box.end(), static_cast<float*>(image.data()));
+            std::vector<float>().swap(box);
+            tr::Target target;
+            target.refill = false;
+            tr::Sample sample{{"image", {std::move(image), target}}};
+            tr::StructureTensor st;
+            st.derivative = tr::Derivative::Gaussian;
+            st.sigma = kGradientSigma;
+            st.rho = kTensorSigma;
+            st.truncate = kTruncate;
+            st.boundary = tr::Boundary::Nearest;
+            st.output = "tensor";
+            tr::apply(st, sample, tr::Parameters{});
+            auto& tensor = sample.at("tensor").array; // zz zy zx yy yx xx
+            const float* comps = static_cast<const float*>(tensor.data());
+
+            for (size_t i : members) {
+                const double q[3] = {pts[i][2] - lo[0], pts[i][1] - lo[1], pts[i][0] - lo[2]};
+                double c[6];
+                bool finite = true;
+                for (int k = 0; k < 6; ++k) {
+                    c[k] = trilinear(comps + size_t(k) * voxels, shape, q);
+                    finite = finite && std::isfinite(c[k]);
+                }
+                if (!finite) continue;
+                Eigen::Matrix3d m; // xyz order
+                m << c[5], c[4], c[2],
+                     c[4], c[3], c[1],
+                     c[2], c[1], c[0];
+                const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(m);
+                const auto& w = eig.eigenvalues();
+                const Eigen::Vector3d top = eig.eigenvectors().col(2);
+                SheetNormal& s = out[i];
+                s.n = {top[0], top[1], top[2]};
+                s.anisotropy = 1.0 - w[1] / (w[2] + 1e-9);
+                if (!std::isfinite(s.anisotropy) || !std::isfinite(top[0])) { s = {}; continue; }
+                if (useMask && trilinear(inside.data(), shape, q) < 0.5) s.anisotropy = 0.0;
+            }
+        } catch (const std::exception& e) {
+#pragma omp critical(vc_inpaint_drift_failure)
+            failure = e.what();
+        }
+    }
+    if (!failure.empty()) throw std::runtime_error(failure);
+    return out;
+}
+
+// The fill normals with gaps closed: a cell without a normal (patch edge) borrows
+// from its 3x3 neighbourhood, largest magnitude per component, sign of their sum.
+Field completedNormals(const Field& P, const Mask& use)
+{
+    Field nf = fillNormals(P, use);
+    for (double& a : nf.a) if (!std::isfinite(a)) a = 0.0;
+    Mask bad(P.H, P.W);
+    bool any = false;
+    for (int y = 0; y < P.H; ++y)
+        for (int x = 0; x < P.W; ++x) {
+            bad(y, x) = std::sqrt(nf(y, x, 0) * nf(y, x, 0) + nf(y, x, 1) * nf(y, x, 1) + nf(y, x, 2) * nf(y, x, 2)) < 0.5;
+            any = any || (bad(y, x) && use(y, x));
+        }
+    Field out = nf;
+    if (any) {
+        for (int y = 0; y < P.H; ++y)
+            for (int x = 0; x < P.W; ++x) {
+                if (!bad(y, x)) continue;
+                for (int c = 0; c < 3; ++c) {
+                    double mag = 0.0, sum = 0.0;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const double v = nf(std::clamp(y + dy, 0, P.H - 1), std::clamp(x + dx, 0, P.W - 1), c);
+                            mag = std::max(mag, std::abs(v));
+                            sum += v;
+                        }
+                    out(y, x, c) = mag * (sum > 0.0 ? 1.0 : sum < 0.0 ? -1.0 : 0.0);
+                }
+            }
+    }
+    for (int y = 0; y < P.H; ++y)
+        for (int x = 0; x < P.W; ++x) {
+            const double n = std::sqrt(out(y, x, 0) * out(y, x, 0) + out(y, x, 1) * out(y, x, 1) + out(y, x, 2) * out(y, x, 2)) + 1e-9;
+            for (int c = 0; c < 3; ++c) out(y, x, c) /= n;
+        }
+    return out;
+}
+
+// Integrates the across-sheet steps of T over cells (unknowns) with 0 on rim.
+// N: sheet normals (zero where unknown), w: cell weights. Returns the drift per cell of
+// `cells` in row-major order.
+std::vector<double> integrateDrift(const Field& T, const Mask& cells, const Mask& rim, const Field& N, const Field& w)
+{
+    const int H = cells.H, W = cells.W;
+    std::vector<int> idx(size_t(H) * W, -1);
+    int n = 0;
+    for (size_t i = 0; i < idx.size(); ++i) if (cells.m[i]) idx[i] = n++;
+    struct Edge { int a, b; double g, w; };
+    std::vector<Edge> edges;
+    const int dirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+    for (const auto& d : dirs)
+        for (int y = 0; y + d[0] < H; ++y)
+            for (int x = std::max(0, -d[1]); x < std::min(W, W - d[1]); ++x) {
+                const int yb = y + d[0], xb = x + d[1];
+                const bool ua = cells(y, x) || rim(y, x), ub = cells(yb, xb) || rim(yb, xb);
+                if (!ua || !ub || !(cells(y, x) || cells(yb, xb))) continue;
+                double nm[3], norm = 0.0;
+                for (int c = 0; c < 3; ++c) { nm[c] = N(y, x, c) + N(yb, xb, c); norm += nm[c] * nm[c]; }
+                norm = std::sqrt(norm) + 1e-9;
+                double g = 0.0;
+                for (int c = 0; c < 3; ++c) g += (T(yb, xb, c) - T(y, x, c)) * nm[c] / norm;
+                if (!std::isfinite(g)) continue;
+                edges.push_back({idx[size_t(y) * W + x], idx[size_t(yb) * W + xb], g, std::sqrt(w(y, x) * w(yb, xb)) + 1e-3});
+            }
+    const auto solve = [&](const std::vector<double>& scale) {
+        // Normal equations of rows  w (h_b - h_a) = w g,  plus 1e-6 on the diagonal.
+        std::vector<Eigen::Triplet<double>> triplets;
+        triplets.reserve(edges.size() * 4 + n);
+        Eigen::VectorXd rhs = Eigen::VectorXd::Zero(n);
+        for (size_t e = 0; e < edges.size(); ++e) {
+            const Edge& ed = edges[e];
+            const double ww = ed.w * scale[e], w2 = ww * ww;
+            if (ed.b >= 0) { triplets.emplace_back(ed.b, ed.b, w2); rhs[ed.b] += w2 * ed.g; }
+            if (ed.a >= 0) { triplets.emplace_back(ed.a, ed.a, w2); rhs[ed.a] -= w2 * ed.g; }
+            if (ed.a >= 0 && ed.b >= 0) { triplets.emplace_back(ed.a, ed.b, -w2); triplets.emplace_back(ed.b, ed.a, -w2); }
+        }
+        for (int i = 0; i < n; ++i) triplets.emplace_back(i, i, 1e-6);
+        Eigen::SparseMatrix<double> A(n, n);
+        A.setFromTriplets(triplets.begin(), triplets.end());
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt(A);
+        if (ldlt.info() != Eigen::Success) throw std::runtime_error("drift check: factorization failed");
+        const Eigen::VectorXd h = ldlt.solve(rhs);
+        return std::vector<double>(h.data(), h.data() + n);
+    };
+    std::vector<double> scale(edges.size(), 1.0);
+    std::vector<double> h = solve(scale);
+    for (int it = 0; it < kHuberIterations; ++it) {
+        for (size_t e = 0; e < edges.size(); ++e) {
+            const Edge& ed = edges[e];
+            const double res = std::abs((ed.b >= 0 ? h[ed.b] : 0.0) - (ed.a >= 0 ? h[ed.a] : 0.0) - ed.g);
+            scale[e] = res <= kHuberDelta ? 1.0 : std::sqrt(kHuberDelta / std::max(res, 1e-9));
+        }
+        h = solve(scale);
+    }
+    return h;
+}
+
+DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSampler& ct, VolumeSampler& pr, const DriftOptions& options)
+{
+    const int H = v.H, W = v.W;
+    DriftResult res;
+    res.drift = cv::Mat_<double>(H, W, kNaN);
+    std::vector<int> lab;
+    const int nh = labelComponents(fillHoles(v), lab);
+    std::vector<std::vector<int>> members(nh + 1);
+    for (int i = 0; i < H * W; ++i) if (lab[i]) members[lab[i]].push_back(i);
+    for (int k = 1; k <= nh; ++k) {
+        const auto& cells = members[k];
+        const int size = int(cells.size());
+        if (size < 1 || size > options.maxHoleCells) continue;
+        if (!std::all_of(cells.begin(), cells.end(), [&](int i) { return tv.m[i] != 0; })) continue;
+        ++res.holes;
+        int ymin = H, ymax = 0, xmin = W, xmax = 0;
+        for (int i : cells) { ymin = std::min(ymin, i / W); ymax = std::max(ymax, i / W); xmin = std::min(xmin, i % W); xmax = std::max(xmax, i % W); }
+        const int sy0 = std::max(ymin - 4, 0), sy1 = std::min(ymax + 5, H), sx0 = std::max(xmin - 4, 0), sx1 = std::min(xmax + 5, W);
+        const int h = sy1 - sy0, w = sx1 - sx0;
+        Mask mm(h, w);
+        for (int i : cells) mm(i / W - sy0, i % W - sx0) = 1;
+        const Mask known = v.crop(sy0, sy1, sx0, sx1);
+        // rim: traced cells within 2 steps (4-connected) of the hole
+        Mask near = mm;
+        for (int step = 0; step < 2; ++step) {
+            Mask grown = near;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    if (near(y, x)) {
+                        if (y > 0) grown(y - 1, x) = 1;
+                        if (y + 1 < h) grown(y + 1, x) = 1;
+                        if (x > 0) grown(y, x - 1) = 1;
+                        if (x + 1 < w) grown(y, x + 1) = 1;
+                    }
+            near = grown;
+        }
+        Mask rim(h, w);
+        for (size_t i = 0; i < rim.m.size(); ++i) rim.m[i] = known.m[i] && !mm.m[i] && near.m[i];
+        const Mask use = mm | rim;
+        const Field Ts = T.crop(sy0, sy1, sx0, sx1);
+        const Field nf = completedNormals(Ts, use);
+
+        std::vector<cv::Vec3d> pts;
+        std::vector<int> where;
+        for (int i = 0; i < h * w; ++i)
+            if (use.m[i]) { pts.emplace_back(Ts.a[3 * size_t(i)], Ts.a[3 * size_t(i) + 1], Ts.a[3 * size_t(i) + 2]); where.push_back(i); }
+        std::vector<double> drift;
+        try {
+            const std::vector<SheetNormal> nc = sheetNormalsAt(ct, pts, true), np = sheetNormalsAt(pr, pts, false);
+            Field N(h, w, 3, 0.0), Wt(h, w, 1, 0.0);
+            for (size_t j = 0; j < pts.size(); ++j) {
+                const int y = where[j] / w, x = where[j] % w;
+                const auto aligned = [&](const SheetNormal& s) {
+                    const double dot = s.n[0] * nf(y, x, 0) + s.n[1] * nf(y, x, 1) + s.n[2] * nf(y, x, 2);
+                    return dot < 0.0 ? -s.n : s.n;
+                };
+                const cv::Vec3d mix = 0.5 * nc[j].anisotropy * aligned(nc[j]) + 0.5 * np[j].anisotropy * aligned(np[j]);
+                const double norm = std::sqrt(mix.dot(mix)) + 1e-9;
+                for (int c = 0; c < 3; ++c) N(y, x, c) = mix[c] / norm;
+                Wt(y, x) = 0.5 * nc[j].anisotropy + 0.5 * np[j].anisotropy;
+            }
+            drift = integrateDrift(Ts, mm, rim, N, Wt);
+        } catch (const std::exception& e) {
+            res.log.push_back("hole " + std::to_string(k) + " drift check failed: " + e.what());
+            ++res.holesSkipped;
+            continue;
+        }
+        int j = 0;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                if (!mm(y, x)) continue;
+                const double d = std::abs(drift[j++]);
+                res.drift(sy0 + y, sx0 + x) = d;
+                ++res.checked;
+                if (d > options.threshold) ++res.drifted;
+            }
+    }
+    return res;
+}
+
 void toField(const cv::Mat_<cv::Vec3f>& pts, Field& F, Mask& valid)
 {
     F = Field(pts.rows, pts.cols, 3);
@@ -730,6 +1055,48 @@ Result secondOpinion(const cv::Mat_<cv::Vec3f>& inpainted, const cv::Mat_<uint8_
     return secondOpinion(original, inpainted, support, sampler, model, options);
 }
 
+DriftResult fillDrift(const cv::Mat_<cv::Vec3f>& inpainted, const cv::Mat_<uint8_t>& filledMask,
+                      VolumeSampler& ct, VolumeSampler& prediction, const DriftOptions& options)
+{
+    if (filledMask.size() != inpainted.size()) throw std::invalid_argument("drift check: mask and surface differ in size");
+    Field T;
+    Mask tv;
+    toField(inpainted, T, tv);
+    Mask v = tv;
+    for (int y = 0; y < v.H; ++y)
+        for (int x = 0; x < v.W; ++x)
+            if (filledMask(y, x)) v(y, x) = 0;
+    return runDrift(v, T, tv, ct, prediction, options);
+}
+
+int applyDriftVeto(cv::Mat_<uint8_t>& classes, const cv::Mat_<double>& drift, double threshold)
+{
+    if (classes.size() != drift.size()) throw std::invalid_argument("drift veto: classes and drift differ in size");
+    int moved = 0;
+    for (int y = 0; y < classes.rows; ++y)
+        for (int x = 0; x < classes.cols; ++x) {
+            uint8_t& c = classes(y, x);
+            if ((c == 1 || c == 2) && drift(y, x) > threshold) { ++c; ++moved; } // NaN (not checked) never moves a cell
+        }
+    return moved;
+}
+
+void applyDriftVeto(Result& result, const DriftResult& drift, const DriftOptions& options)
+{
+    if (result.trust.size() != drift.drift.size()) throw std::invalid_argument("drift veto: trust map and drift differ in size");
+    result.driftChecked = drift.checked;
+    result.drifted = result.driftTrustedToCheck = result.driftCheckToDoNotRead = 0;
+    result.driftThreshold = options.threshold;
+    for (int y = 0; y < result.trust.rows; ++y)
+        for (int x = 0; x < result.trust.cols; ++x) {
+            if (!(drift.drift(y, x) > options.threshold)) continue;
+            ++result.drifted;
+            uint8_t& c = result.trust(y, x);
+            if (c == 1) { c = 2; ++result.driftTrustedToCheck; --result.trusted; ++result.check; }
+            else if (c == 2) { c = 3; ++result.driftCheckToDoNotRead; --result.check; ++result.doNotRead; }
+        }
+}
+
 nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted, const std::string& prediction, const Model& model)
 {
     int scored = 0;
@@ -741,7 +1108,7 @@ nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted
                 const cv::Vec3f& p = inpainted(y, x);
                 coordSum += double(p[0]) + double(p[1]) + double(p[2]);
             }
-    return {{"fingerprint", {{"rows", r.trust.rows}, {"cols", r.trust.cols}, {"scored_cells", scored}, {"coord_sum", coordSum}}},
+    nlohmann::json report = {{"fingerprint", {{"rows", r.trust.rows}, {"cols", r.trust.cols}, {"scored_cells", scored}, {"coord_sum", coordSum}}},
             {"filled_cells", r.filled},
             {"trusted", r.trusted},
             {"check", r.check},
@@ -751,6 +1118,13 @@ nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted
             {"prediction", prediction},
             {"target", "polish fill off by > 4 vx"},
             {"engine", "C++ port of inpaint_second_opinion.py (vc_inpaint_trust)"}};
+    if (r.driftChecked >= 0)
+        report["drift"] = {{"threshold", r.driftThreshold},
+                           {"checked_cells", r.driftChecked},
+                           {"drifted_cells", r.drifted},
+                           {"trusted_to_check", r.driftTrustedToCheck},
+                           {"check_to_do_not_read", r.driftCheckToDoNotRead}};
+    return report;
 }
 
 struct ZarrSampler::Impl {
