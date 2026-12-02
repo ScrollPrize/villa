@@ -10,6 +10,7 @@ photogrammetry mesh, puts the 1050 nm frame on the mesh, and renders the fragmen
 | `stack_views.py OUT` | one sheet of every fragment's textured `mesh_views_ir` row | `mesh_views_ir/stacked_mesh_views.{png,jpg}` |
 | `render_case_ir.py ID... --msi MSI --work WORK --cases CASES [--roi ROIS.json] [--mosaic]` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
 | `optimise_mosaic.py ID... --out OUT` | where to put the case on the CT mosaic so the fewest tiles cover the fragment | `mosaic_plan/<id>_mosaic_plan.json` |
+| `fine_mosaic_roi.py ID... --msi MSI --cases CASES --roi ROIS.json` | which columns of a fine mosaic cover the regions of interest, with the case left where the plan above puts it | `fine_mosaic_roi/<id>_fine_mosaic_roi95.{json,png,log}`, `case_views_ir/stacked_fine_mosaic_views_roi95.jpg` |
 
 `MSI` holds one capture folder per fragment (`Raw/*.dng`, `Processed/*.jpg`, named
 `<folder>+<band code>_<sequence no.>`); `WORK` is the photogrammetry work folder; `CASES` holds the
@@ -27,6 +28,8 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
 # optional, for a CT mosaic: mark the important surface (see below), place the mosaic, draw it
 .venv/bin/python optimise_mosaic.py all --out MSI/registration
 .venv/bin/python render_case_ir.py all --msi MSI --work WORK --cases CASES --mosaic
+# optional, after that: the columns of a fine mosaic over the regions of interest
+.venv/bin/python fine_mosaic_roi.py all --msi MSI --cases CASES --roi ROIS.json
 ```
 
 `embreex` supplies the ray caster trimesh needs here; `rawpy` reads the DNGs. `register_ir.py` imports
@@ -136,3 +139,44 @@ meet two requirements. Only the translation is searched: the pattern and its ori
   for one tile more, which buys tolerance.
 - Fragments are independent, so they can be run side by side, e.g.
   `printf '%s\n' 0525 0608 | xargs -P 2 -I{} .venv/bin/python optimise_mosaic.py {} --out OUT`.
+
+## Fine mosaic over regions of interest (`fine_mosaic_roi.py`)
+
+Chooses which columns of a finer mosaic to scan so that they cover each region of interest, without
+moving the case: it stays where the coarse plan of `optimise_mosaic.py` puts it. Nothing about the
+placement is searched; the only choice is which columns to enable.
+
+- **Regions:** the cuboids of the `--roi` file, in the format `render_case_ir.py` draws (case frame, mm;
+  an axis left out takes the fragment's extent). `all` is every id in that file.
+- **Lattice:** a regular hex grid of circular fields of view, `--diameter` (default 8 mm) across with
+  centres `--pitch-ratio` (default 0.85) of that apart, so 6.8 mm; rows along x and pitch x sqrt(3)/2
+  apart in y, odd rows shifted half a pitch towards +x. One column is centred on the mosaic origin,
+  which is the coarse plan's `mosaic_centre_in_case_frame_mm`. The case translation from the mosaic
+  origin is therefore the plan's `move_case_from_centred_mm`, unchanged.
+- **Coarse plan:** read from `OUT/mosaic_plan`, or from `--plans DIR` for a plan kept elsewhere (e.g.
+  one made with `optimise_mosaic.py --target 0.99`); `--tag` then names the outputs after it
+  (`<id>_fine_mosaic_<tag>_roi95`).
+- **Requirements,** both in the xy plane, on the union of the enabled columns' discs:
+  - **Sample in the cuboid:** at least `--target` (default 95%) of the volume of fragment material
+    inside the cuboid, from vertical rays on a 0.05 mm grid over the cuboid's rectangle, each cell
+    weighted by its length of material within the cuboid's z range. Cells of the rectangle with no
+    material there need no column. `--target 1` requires every such cell.
+  - **Important surface in the cuboid:** every point of the pink marking (previous section) that lies
+    inside the cuboid is at least `--margin` (default 1.5 mm) inside the union. The marking outside
+    the cuboid is not constrained.
+- **Choice:** the fewest columns meeting both, by exact set cover (integer program). Ties go to the set
+  holding the most volume; at `--target 1`, to the columns nearest the cuboid's centre.
+- **Numbering:** 0 is the column at the mosaic origin, 1 its neighbour towards +x, then anticlockwise
+  (seen from +z) round the first ring to 6; 7 is the next column towards +x beyond 1, and so on, each
+  ring starting on the +x axis.
+- **Height:** the columns span the cuboid's z range, also given above the base's top face and above
+  the case's underside.
+- **Outputs:** the JSON lists each column's number and centre from the mosaic origin and in the case
+  frame, with the volume share achieved and the important surface's least margin; the log repeats
+  both checks, recomputed from the chosen columns. The sheet has the top view with the columns in
+  pink, a close-up with them numbered over the rest of the lattice in grey (purple outline: sample in
+  the cuboid; green outline: important surface grown by the margin; red fill: sample in the cuboid
+  left outside), the column table, and the two oblique views with the columns drawn over the cuboid's
+  height and the important surface in the cuboid tinted as in the placed-mosaic views. `all` stacks
+  the sheets, each row named.
+- If an id has several cuboids, each is solved separately and its files carry `_box<n>` after the id.
