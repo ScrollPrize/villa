@@ -11386,6 +11386,10 @@ void LineAnnotationController::finishOptimization(const std::string& surfaceName
         session.taskState = LineAnnotationSession::TaskState::Idle;
         session.solveQueue.addPending({},true);
         if (pane->dialog) pane->dialog->setOptimizationBusy(false, false);
+        // A trace's progress strip stops with the solve it belonged to.
+        if (pane->dialog && !task.fiberTraceSummary.isEmpty())
+            pane->dialog->setFiberTraceStatus(
+                tr("Fiber follow: result discarded, the fiber changed"), task.fiberTraceDetails, false, true);
         syncDialogLineSolveActivity(session);
         QTimer::singleShot(0,this,[this] { refreshChangedStoreFibers(); });
         showError(tr("The fiber changed while optimization was running. Its result was discarded; outstanding work will restart from the current revision."),session.suppressErrorDialogs);

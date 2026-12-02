@@ -29,8 +29,11 @@ struct DataActivity {
     }
 };
 
-// One set of meters for the process: every window, workspace and worker
-// reports into the same three, and they outlive any reader.
+// One set of meters for the process: the windows, workspaces and workers
+// that read these streams report into the same three, and they outlive any
+// reader. A reader opened without a meter is simply not shown (today:
+// segmentation growth's own tracer reader, and whatever the external
+// fiber-follow service reads in its process).
 inline const DataActivity& dataActivity()
 {
     static const DataActivity meters;

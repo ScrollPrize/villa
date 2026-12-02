@@ -38,19 +38,29 @@ int main()
                 require(meter.network_active == 2 && meter.network_started == 2, "two requests in flight");
             }
             require(meter.network_active == 0 && meter.network_started == 2, "requests end");
+            const auto startedBefore = meter.network_started.load();
+            // The guarded work fails with its own exception type, so a failed
+            // check in here is not mistaken for it.
+            struct WorkFailed {};
+            bool raised = false;
             try {
                 const vcr::DiskActivity read(&meter);
-                require(meter.disk_active == 1, "a disk read in progress");
-                throw std::runtime_error("read failed");
-            } catch (const std::runtime_error&) {
+                raised = meter.disk_active == 1;
+                throw WorkFailed{};
+            } catch (const WorkFailed&) {
             }
+            require(raised, "a disk read in progress");
+            raised = false;
             try {
                 const vcr::NetworkActivity request(&meter);
-                throw std::runtime_error("request failed");
-            } catch (const std::runtime_error&) {
+                raised = meter.network_active == 1;
+                throw WorkFailed{};
+            } catch (const WorkFailed&) {
             }
+            require(raised, "a request in flight");
             require(meter.disk_active == 0 && meter.network_active == 0, "a failure leaves nothing in progress");
             require(meter.disk_completed == 0, "the guard alone completes nothing");
+            require(meter.network_started == startedBefore + 1, "the failed request was started");
             const vcr::NetworkActivity none(nullptr);
             const vcr::DiskActivity alsoNone(nullptr);
         }
