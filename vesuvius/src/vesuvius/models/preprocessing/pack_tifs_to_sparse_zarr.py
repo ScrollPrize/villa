@@ -23,11 +23,14 @@ Example usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import itertools
 import json
 import logging
 import math
 import re
 import shutil
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -232,6 +235,7 @@ def calculate_layout(
     sample_shape: Tuple[int, ...],
     gap: int,
     chunk_size: int,
+    num_levels: int = 1,
 ) -> LayoutConfig:
     """
     Calculate optimal grid layout for packing samples.
@@ -246,6 +250,8 @@ def calculate_layout(
         Gap size between samples in voxels
     chunk_size : int
         Zarr chunk size per axis
+    num_levels : int
+        Number of resolution levels
 
     Returns
     -------
@@ -258,8 +264,10 @@ def calculate_layout(
     # Calculate grid side length (cube/square root)
     grid_side = math.ceil(num_samples ** (1.0 / ndim))
 
-    # Cell size includes sample + gap
-    cell_size = tuple(s + gap for s in sample_shape)
+    # Cell size includes sample + gap, rounded so every sample starts on the
+    # coarsest level's grid and its strided downsampling matches level 0.
+    align = 2 ** (num_levels - 1)
+    cell_size = tuple(((s + gap + align - 1) // align) * align for s in sample_shape)
 
     # Grid shape
     grid_shape = tuple([grid_side] * ndim)
@@ -516,6 +524,27 @@ def resize_volume(
     return resized.astype(data.dtype)
 
 
+_chunk_locks: Dict[tuple, threading.Lock] = {}
+_chunk_locks_guard = threading.Lock()
+
+
+def _write_region(arr: ZarrWriter, slc: Tuple[slice, ...], data: np.ndarray) -> None:
+    """Write a region while holding the locks of the chunks it touches.
+
+    Neighbouring samples can share chunks, and ZarrWriter rewrites whole chunks.
+    """
+    ranges = [range(s.start // c, (s.stop - 1) // c + 1) for s, c in zip(slc, arr.chunks)]
+    with _chunk_locks_guard:
+        locks = [
+            _chunk_locks.setdefault((arr.path, idx), threading.Lock())
+            for idx in itertools.product(*ranges)
+        ]
+    with contextlib.ExitStack() as stack:
+        for lock in locks:
+            stack.enter_context(lock)
+        arr[slc] = data
+
+
 def write_sample_to_ome_zarr(
     sample: SampleInfo,
     layout: LayoutConfig,
@@ -583,8 +612,8 @@ def write_sample_to_ome_zarr(
                 slc = (slice(z, z + sz), slice(y, y + sy), slice(x, x + sx))
 
             # Write data
-            img_arr[slc] = current_image
-            lbl_arr[slc] = current_label
+            _write_region(img_arr, slc, current_image)
+            _write_region(lbl_arr, slc, current_label)
 
             # Prepare for next level (if any)
             if level < num_levels - 1:
@@ -785,7 +814,7 @@ def main():
     logger.info(f"Sample shape: {sample_shape} ({'2D' if is_2d else '3D'})")
 
     # Calculate layout
-    layout = calculate_layout(len(samples), sample_shape, args.gap, args.chunk_size)
+    layout = calculate_layout(len(samples), sample_shape, args.gap, args.chunk_size, args.num_levels)
     logger.info(f"Grid layout: {layout.grid_shape}")
     logger.info(f"Cell size: {layout.cell_size}")
     logger.info(f"Volume shape: {layout.volume_shape}")
