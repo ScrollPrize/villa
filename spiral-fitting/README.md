@@ -1927,13 +1927,18 @@ recto-field-snap \
   --out /path/to/refined_band
 ```
 
-Then pass `/path/to/refined_band` directly to `render_ink.py` with an ink-prediction OME-Zarr `--volume` (matching `--group-idx` and `--scale-segmentation` to the mesh voxel frame; for example, `--scale-segmentation 4.0` when meshes are in the 4x downsampled level-2 frame and `--volume` is sampled at level 0; see `uv run python render_ink.py --help` and the [Spiral Fitting Tutorial](https://scrollprize.org/tutorial/spiral_fitting)):
+Then pass `/path/to/refined_band` to `render_ink.py` using your configured `spiral-fitting` environment (`uv run --no-sync`, preserving any ROCm or custom PyTorch setup) with `vc_render_tifxyz` on `PATH` (or via `--vc-render-bin`).
+
+Note how `vc_render_tifxyz` handles coordinate frames: `--scale-segmentation` first scales mesh coordinates into the `--volume` pyramid's **base level (`0`) voxel frame**, and `--group-idx` then selects which pyramid level to sample inside `--volume`. For example, with `PHerc. Paris 4` `gen-19` level-2 meshes (`9.6 um`) and the `student-v12A` 3D ink prediction volume (base level `0` at `4.8 um`, group `1` at `9.6 um`), pass `--scale-segmentation 2.0 --group-idx 1`.
+
+By default, `render_ink.py` runs full-scroll Lasagna flattening on CUDA (`--full-scroll --lasagna-device cuda`; requires a CUDA GPU and `lasagna`). On CPU without flattening (only `vc_render_tifxyz` required), pass `--no-full-scroll --strips --no-flatten`:
 
 ```bash
-uv run python render_ink.py /path/to/refined_band \
-  --volume /path/to/ink_volume.zarr \
+uv run --no-sync python render_ink.py /path/to/refined_band \
+  --volume /path/to/student_v12A_ink.zarr \
+  --scale-segmentation 2.0 \
   --group-idx 1 \
-  --scale-segmentation 1.0
+  --no-full-scroll --strips --no-flatten
 ```
 
-Full benchmark receipts, visual proofs, and candid caveats are documented in [`stephen-side/recto-field-snap`](https://github.com/stephen-side/recto-field-snap).
+For full-scroll CUDA flattening, `flatboi` strip flattening, and ink scoring options, see `uv run --no-sync python render_ink.py --help` and the [Rendering ink](https://scrollprize.org/tutorial_spiral#rendering-ink) section of the Spiral Fitting Tutorial. Full benchmark receipts, visual proofs, and candid caveats are documented in [`stephen-side/recto-field-snap`](https://github.com/stephen-side/recto-field-snap).
