@@ -1,4 +1,5 @@
 #include "vc_tomography/calibration/frames.hpp"
+#include "vc_tomography/calibration/intensity.hpp"
 
 #include <omp.h>
 
@@ -182,25 +183,55 @@ FlatField make_flat_field(Frames& frames) {
     ff.rows = frames.rows();
     ff.cols = frames.cols();
     const std::size_t np = static_cast<std::size_t>(ff.rows) * ff.cols;
-    std::vector<double> dark(np, 0.0), flat(np, 0.0);
-    double n_dark = 0, n_flat = 0;
+    std::vector<double> dark(np, 0.0);
+    double n_dark = 0;
+    std::vector<std::size_t> flat_idx;
     for (std::size_t i = 0; i < rec.stretches.size(); ++i) {
         const Role role = rec.stretches[i].role;
         if (role != Role::Dark && role != Role::Flat) continue;
         SeriesStats st = series_stats(frames, static_cast<int>(i));
-        std::vector<double>& acc = role == Role::Dark ? dark : flat;
-        (role == Role::Dark ? n_dark : n_flat) += static_cast<double>(st.n);
-        for (std::size_t p = 0; p < np; ++p) acc[p] += st.mean[p] * static_cast<double>(st.n);
+        if (role == Role::Dark) {
+            n_dark += static_cast<double>(st.n);
+            for (std::size_t p = 0; p < np; ++p) dark[p] += st.mean[p] * static_cast<double>(st.n);
+        } else {
+            flat_idx.push_back(ff.series.size());
+        }
         ff.series.push_back(std::move(st));
         ff.series_stretch.push_back(static_cast<int>(i));
     }
-    if (n_dark == 0 || n_flat == 0) throw Error("the record holds no dark or no flat frames");
+    if (n_dark == 0 || flat_idx.empty()) throw Error("the record holds no dark or no flat frames");
     ff.dark.resize(np);
-    ff.gain.resize(np);
-    for (std::size_t p = 0; p < np; ++p) {
-        ff.dark[p] = static_cast<float>(dark[p] / n_dark);
-        ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] / n_flat - dark[p] / n_dark));
+    for (std::size_t p = 0; p < np; ++p) ff.dark[p] = static_cast<float>(dark[p] / n_dark);
+    // Exclude any flat series occluded by the sample or its case (normalized by ring current when available).
+    std::vector<bool> keep(flat_idx.size(), true);
+    if (flat_idx.size() >= 2) {
+        std::vector<std::vector<float>> norm(flat_idx.size(), std::vector<float>(np));
+        std::vector<const float*> ptrs(flat_idx.size());
+        for (std::size_t k = 0; k < flat_idx.size(); ++k) {
+            const SeriesStats& st = ff.series[flat_idx[k]];
+            const Stretch& stretch = rec.stretches[static_cast<std::size_t>(ff.series_stretch[flat_idx[k]])];
+            double cur = 0.0;
+            std::size_t nc = 0;
+            for (double v : stretch.monitor.current)
+                if (std::isfinite(v) && v > 0.0) cur += v, ++nc;
+            const double scale = nc ? (kNominalCurrentA / (cur / static_cast<double>(nc))) : 1.0;
+            for (std::size_t p = 0; p < np; ++p)
+                norm[k][p] = ff.dark[p] + static_cast<float>((st.mean[p] - ff.dark[p]) * scale);
+            ptrs[k] = norm[k].data();
+        }
+        for (const OccludedFlat& bad : check_occluded_flats(ptrs, ff.dark.data(), np).occluded) keep[bad.index] = false;
     }
+    std::vector<double> flat(np, 0.0);
+    double n_flat = 0;
+    for (std::size_t k = 0; k < flat_idx.size(); ++k) {
+        if (!keep[k]) continue;
+        const SeriesStats& st = ff.series[flat_idx[k]];
+        n_flat += static_cast<double>(st.n);
+        for (std::size_t p = 0; p < np; ++p) flat[p] += st.mean[p] * static_cast<double>(st.n);
+    }
+    ff.gain.resize(np);
+    for (std::size_t p = 0; p < np; ++p)
+        ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] / n_flat - dark[p] / n_dark));
     return ff;
 }
 

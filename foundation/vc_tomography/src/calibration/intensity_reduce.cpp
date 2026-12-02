@@ -90,6 +90,50 @@ std::array<int, 2> lit_rows(const float* flat_less_dark, int rows, int cols, dou
     return {lo, hi};
 }
 
+FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, std::size_t n_px, double min_ratio) {
+    FlatCheck out;
+    if (flats.size() < 2 || n_px == 0) return out;
+    const std::size_t step = std::max<std::size_t>(1, n_px / 65536);
+    const auto quantile = [](std::vector<double>& v, double q) {
+        const std::size_t k = std::min(v.size() - 1, static_cast<std::size_t>(q * static_cast<double>(v.size() - 1)));
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+        return v[k];
+    };
+    double best_med = -1.0;
+    std::vector<double> buf;
+    buf.reserve(n_px / step + 1);
+    for (std::size_t i = 0; i < flats.size(); ++i) {
+        buf.clear();
+        for (std::size_t p = 0; p < n_px; p += step)
+            buf.push_back(static_cast<double>(flats[i][p]) - (dark ? static_cast<double>(dark[p]) : 0.0));
+        if (buf.empty()) continue;
+        const double med = quantile(buf, 0.5);
+        if (med > best_med) best_med = med, out.reference = i;
+    }
+    buf.clear();
+    const float* ref = flats[out.reference];
+    for (std::size_t p = 0; p < n_px; p += step)
+        buf.push_back(static_cast<double>(ref[p]) - (dark ? static_cast<double>(dark[p]) : 0.0));
+    if (buf.empty()) return out;
+    const double thresh = 0.25 * quantile(buf, 0.99);
+    if (!(thresh > 0.0)) return out;
+    for (std::size_t i = 0; i < flats.size(); ++i) {
+        if (i == out.reference) continue;
+        buf.clear();
+        const float* cur = flats[i];
+        for (std::size_t p = 0; p < n_px; p += step) {
+            const double d = dark ? static_cast<double>(dark[p]) : 0.0;
+            const double r = static_cast<double>(ref[p]) - d;
+            if (r >= thresh) buf.push_back((static_cast<double>(cur[p]) - d) / r);
+        }
+        if (buf.size() < 16) continue;
+        const double p5 = quantile(buf, 0.05);
+        const double p95 = quantile(buf, 0.95);
+        if (p95 > 0.0 && p5 < min_ratio * p95) out.occluded.push_back({i, p5, p95});
+    }
+    return out;
+}
+
 ApodisationWidths apodisation_widths(int n_cols, double est_cor_main_offset, double companion_dx, double transition_width_horizontal,
                                      double transition_width_borders) {
     const double r = (n_cols - 1) / 2.0 + est_cor_main_offset;
