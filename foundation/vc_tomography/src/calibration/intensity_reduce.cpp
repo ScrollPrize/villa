@@ -184,4 +184,28 @@ std::vector<float> at_resolution(const double* images, std::size_t n, int rows, 
     return out;
 }
 
+std::vector<float> binned_images(const float* images, std::size_t n, int rows, int cols, int bin, int* out_rows, int* out_cols) {
+    if (bin < 1 || rows < bin || cols < bin) throw Error("binned_images: bins of " + std::to_string(bin) + " x " + std::to_string(bin) + " in images of " + std::to_string(rows) + " x " + std::to_string(cols));
+    const int R = rows / bin, C = cols / bin;
+    if (out_rows) *out_rows = R;
+    if (out_cols) *out_cols = C;
+    std::vector<float> out(n * static_cast<std::size_t>(R) * C);
+    const double scale = 1.0 / (static_cast<double>(bin) * bin);
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t t = 0; t < static_cast<std::ptrdiff_t>(n) * R; ++t) {
+        const std::size_t k = static_cast<std::size_t>(t) / R;
+        const int r = static_cast<int>(t % R);
+        const float* image = images + k * static_cast<std::size_t>(rows) * cols;
+        std::vector<double> sum(static_cast<std::size_t>(C), 0.0);
+        for (int y = 0; y < bin; ++y) {
+            const float* row = image + (static_cast<std::size_t>(r) * bin + y) * cols;
+            for (int c = 0; c < C; ++c)
+                for (int x = 0; x < bin; ++x) sum[c] += row[static_cast<std::size_t>(c) * bin + x];
+        }
+        float* o = out.data() + (k * R + r) * C;
+        for (int c = 0; c < C; ++c) o[c] = static_cast<float>(sum[c] * scale);
+    }
+    return out;
+}
+
 }  // namespace vc_tomography::calibration

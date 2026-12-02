@@ -86,12 +86,14 @@ class HelicalRecon:
     rotation axis in its field and several moved sideways beside it. params: changes over DEFAULTS; cache_dir: the
     calibration cache (geometry.json, calibration_arrays.bin, calibration.json). projection_store, reduce: read the
     frames, darks and flats from a projection store (STORE.zarr) at the level `reduce` (1, 2, 3: a half, a quarter,
-    an eighth) instead of the detector's files; the slices are then of those frames."""
+    an eighth) instead of the detector's files; the slices are then of those frames. bin: b > 1 reads the frames in
+    bins of b x b stored pixels, each the bin's mean (a detector's mean binning done on reading), the darks and flats
+    binned the same way; the slices are then of the binned frames."""
 
-    def __init__(self, projections_dir, cache_dir=None, device="cuda", params=None, log=print, projection_store=None, reduce=0):
+    def __init__(self, projections_dir, cache_dir=None, device="cuda", params=None, log=print, projection_store=None, reduce=0, bin=1):
         self.projections_dir, self.cache_dir, self.device, self.log = projections_dir, cache_dir, device, log
         self._r = _core.Reconstruction(str(projections_dir), _json(dict(params or {})), str(cache_dir or ""), device, log, log is print,
-                                       str(projection_store or ""), int(reduce))
+                                       str(projection_store or ""), int(reduce), int(bin))
         self.scans = [self._r.scan(k) for k in range(self._r.scan_count)]
         self.main, self.companion = self.scans[0], (self.scans[1] if len(self.scans) > 1 else None)
         self._built()

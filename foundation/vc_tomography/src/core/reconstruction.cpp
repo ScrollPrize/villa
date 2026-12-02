@@ -127,14 +127,18 @@ void set_terms(ScanTrajectory& t, const geometry::Terms& g, const geometry::Map&
     t.map = map;
 }
 
-void terms_of_reduced_frames(geometry::Terms& T, int f, int rows_full, double rad_per_row, bool from_middle = false) {
-    const int rows_r = rows_full / f;
-    const double shift = from_middle ? 0.0 : (rad_per_row * (f * (rows_r - 1) / 2.0 - (rows_full - 1) / 2.0)) * (180.0 / M_PI);
+// Terms of stored pixels taken to the frames read on `grid` (FrameGrid): the offsets (displacements) over the factor,
+// the positions the slopes and scales are about to the grid's, and each frame's angle to that of the stored row the
+// middle row read sits at (the rows' timing counts from the stored middle row).
+void terms_of_reduced_frames(geometry::Terms& T, const FrameGrid& grid, int rows_full, double rad_per_row, bool from_middle = false) {
+    const int f = grid.factor;
+    const int rows_r = grid.size(rows_full);
+    const double shift = from_middle ? 0.0 : (rad_per_row * (grid.stored((rows_r - 1) / 2.0) - (rows_full - 1) / 2.0)) * (180.0 / M_PI);
     for (double& a : T.angles_deg) a += shift;
     const float ff = static_cast<float>(f);
     for (float& v : T.row_offset) v /= ff;
     for (float& v : T.col_offset) v /= ff;
-    T.slope_col /= f, T.slope_row /= f, T.scale_col /= f, T.scale_row /= f;
+    T.slope_col = grid.read(T.slope_col), T.slope_row = grid.read(T.slope_row), T.scale_col = grid.read(T.scale_col), T.scale_row = grid.read(T.scale_row);
 }
 
 template <class T>
@@ -197,7 +201,7 @@ void apply_parameters(const Json& params, ReconConfig& cfg, const ExternalBackpr
 
 std::pair<std::string, std::string> geometry_calibration_file(const std::string& given, const std::string& cache_dir, const std::vector<std::string>& masters,
                                                               const std::string& row_time_us, Device device, const Log& log, const GeometryMaker& make,
-                                                              const std::string& projection_store, int reduce) {
+                                                              const std::string& projection_store, int reduce, int bin) {
     if (!given.empty()) return {absolute(given), read_text(given)};
     if (cache_dir.empty())
         throw Error("no geometry calibration: give geometry=PATH (made by vc_tomography_calibration geometry), or a cache directory to make it in and keep it");
@@ -212,20 +216,28 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
                 same = true;
                 for (std::size_t k = 0; k < masters.size(); ++k) same = same && base_name(text_of(scans->array[k])) == base_name(masters[k]);
             }
+            // measured on the frames this run reads: as stored, reduced or binned alike (a file without the entry:
+            // as stored; one without a bin: none)
+            const Json* frames = doc.find("frames");
+            const auto number = [&](const char* key, double otherwise) {
+                const Json* v = frames && frames->is(Json::Object) ? frames->find(key) : nullptr;
+                return v && v->is(Json::Number) ? v->number : otherwise;
+            };
+            same = same && number("reduce", 0) == reduce && number("bin", 1) == bin;
         } catch (const Error&) {
         }
         if (same) {
             say(log, "geometry calibration loaded from " + path);
             return {absolute(path), raw};
         }
-        say(log, "geometry calibration " + path + ": other scans or unreadable, made again");
+        say(log, "geometry calibration " + path + ": other scans, frames read otherwise (reduce, bin) or unreadable, made again");
     }
     say(log, "geometry calibration of the scans (vc_tomography_calibration geometry: layout, rows' timing, comparisons, solve) ...");
     calibration::geometry_calibration::Options opt;
     if (!row_time_us.empty()) opt.row_time = number_of(Json::of(row_time_us), "row_time_us") * 1e-6;
     opt.device = device;
     opt.log = log;
-    opt.projections = projection_store, opt.reduce = reduce;
+    opt.projections = projection_store, opt.reduce = reduce, opt.bin = bin;
     const std::string text = make ? make(masters, opt) : calibration::geometry_calibration::calibrate_geometry(masters, opt);
     std::filesystem::create_directories(cache_dir);
     calibration::geometry_calibration::save_text(text, path);
@@ -260,7 +272,8 @@ struct Reconstruction::Impl {
     int lo = 0, hi = 0;
 
     const calibration::Scan& main() const { return scans[0]; }
-    int factor() const { return 1 << options.reduce; }  // stored pixels per pixel of the frames read
+    FrameGrid grid() const { return FrameGrid::of(options.reduce, options.bin); }  // the frames read against the stored ones
+    int factor() const { return grid().factor; }  // stored pixels per pixel of the frames read
     bool legacy() const { return member(params, "mode").string == "legacy_reference"; }
 
     std::tuple<std::string, double, std::string> geometry_request() const {
@@ -273,14 +286,14 @@ struct Reconstruction::Impl {
         for (const calibration::Scan& sc : scans) masters.push_back(sc.master);
         std::tie(geometry_path, geometry_text) =
             geometry_calibration_file(strip(text_of(member(params, "geometry"))), options.cache_dir, masters, strip(text_of(member(params, "row_time_us"))), options.device,
-                                      options.log, nullptr, options.projection_store, options.reduce);
+                                      options.log, nullptr, options.projection_store, options.reduce, options.bin);
     }
 
     // the geometry calibration, the poses it gives the frames, the merged frame laid out from them, the intensity
     // calibration in that frame and every scan's terms
     void calibrate() {
-        if (legacy() && (options.reduce || !options.projection_store.empty()))
-            throw Error("mode legacy_reference reconstructs the detector's frames as stored, not a projection store's or reduced ones");
+        if (legacy() && (options.reduce || options.bin > 1 || !options.projection_store.empty()))
+            throw Error("mode legacy_reference reconstructs the detector's frames as stored, not a projection store's or reduced or binned ones");
         geometry_file();
         geometry_sha256 = vcr::to_hex(vcr::Sha256::of(geometry_text));
         geometry_doc = Json::parse(geometry_text);
@@ -310,16 +323,17 @@ struct Reconstruction::Impl {
         for (std::size_t k = 0; k < S; ++k) first.push_back(used[k][0]);
         layout = geometry->merged_layout(poses, H, first);
         // the merged frame in the pixels of the frames read
-        const int f = factor();
+        const FrameGrid g = grid();
+        const int f = g.factor;
         geometry::MergedLayout in_frames = layout;
         if (f > 1) {
-            in_frames.cor_main_detector /= f;
+            in_frames.cor_main_detector = g.read(layout.cor_main_detector);
             in_frames.vector = {layout.vector[0] / f, layout.vector[1] / f};
             for (auto& v : in_frames.vectors) v = {v[0] / f, v[1] / f};
         }
         std::vector<const calibration::Scan*> all;
         for (const calibration::Scan& sc : scans) all.push_back(&sc);
-        intensity = calibration::calibrate_intensity(all, in_frames, options.cache_dir, options.log, options.progress, options.projection_store, options.reduce);
+        intensity = calibration::calibrate_intensity(all, in_frames, options.cache_dir, options.log, options.progress, options.projection_store, options.reduce, options.bin);
         const Json& lay = member(geometry_doc, "layout");
         const int rows_stored = static_cast<int>(member(lay, "rows").number);
         // the helix's first frame lies where the record puts it, counted from the first frame given
@@ -333,13 +347,14 @@ struct Reconstruction::Impl {
             if (!whole)
                 for (auto* v : {&given.row, &given.row_per_col, &given.axis, &given.col_per_row, &given.col_scale, &given.row_scale, &given.angle_deg, &given.angle_deg_per_row})
                     *v = part_of(*v, used[k]);
-            terms[k] = geometry::reconstruction_terms(given, whole ? H[k] : part_of(H[k], used[k]), member(lay, "row_sign").number, rows_stored, intensity.rot_center * f,
+            // (the merged frame's axis as a stored position, its scans' offsets as stored lengths)
+            terms[k] = geometry::reconstruction_terms(given, whole ? H[k] : part_of(H[k], used[k]), member(lay, "row_sign").number, rows_stored, g.stored(intensity.rot_center),
                                                       (pl.shift_x - pl.x_readjustment) * f, pl.z_readjustment * f, origin);
-            if (f > 1) terms_of_reduced_frames(terms[k], f, rows_stored, frames_per_row * recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
+            if (f > 1) terms_of_reduced_frames(terms[k], g, rows_stored, frames_per_row * recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
         }
-        map = f > 1 ? geometry->map().reduced(f) : geometry->map();
+        map = f > 1 ? geometry->map().reduced(f, g.origin) : geometry->map();
         // the time from the first row to the last of the frames read, in frame periods
-        rolling_shutter = f > 1 ? frames_per_row * f * (rows_stored / f - 1) : geometry->rolling_shutter();
+        rolling_shutter = f > 1 ? frames_per_row * f * (g.size(rows_stored) - 1) : geometry->rolling_shutter();
         rolling_shutter_from_middle = geometry->rows_from_middle();
         fan = geometry->fan() * f;
         geometry_key = geometry_request();
@@ -356,8 +371,8 @@ struct Reconstruction::Impl {
         ScanTrajectory& t = d.traj;
         t.z_translation_m = whole ? scan.z_translation_m : part_of(scan.z_translation_m, run);
         t.pixel_size_m = scan.pixel_size_m * f;
-        t.det_rows = scan.rows / f;
-        t.det_cols = scan.cols / f;
+        t.det_rows = grid().size(scan.rows);
+        t.det_cols = grid().size(scan.cols);
         t.shift_x = pl.shift_x;
         t.x_readjustment = static_cast<float>(pl.x_readjustment);
         t.z_readjustment = static_cast<float>(pl.z_readjustment);
@@ -379,7 +394,7 @@ struct Reconstruction::Impl {
             source = scan.projections.subset(index);
         }
         if (!store_groups[k].empty()) source = frames_in_projection_store(source, store_groups[k]);
-        d.reader = std::make_shared<RawReader>(source.files, source.dataset, scan.rows, scan.cols, options.reduce);
+        d.reader = std::make_shared<RawReader>(source.files, source.dataset, scan.rows, scan.cols, options.reduce, "uint16", true, "auto", options.bin);
         d.file_index = source.file_index;
         d.frame_index = source.frame_index;
         if (legacy()) {  // the reference: the recorded angles and heights, one axis and one vector (the merged frame)
@@ -487,6 +502,7 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
     I.projections = projections;
     I.options = std::move(options);
     check_reduce(I.options.reduce);
+    FrameGrid::of(I.options.reduce, I.options.bin);  // (checks the two)
     if (I.options.reduce && I.options.projection_store.empty()) throw Error("frames read reduced are a projection store's: give the store (vc_tomography_projections_zarr, or the downloader's --zarr)");
     std::vector<calibration::Scan> found = calibration::discover_scans(projections);
     std::string said;
@@ -504,7 +520,8 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
         else I.store_groups[k] = projection_store_tile_group(I.options.projection_store, I.scans[k].sample_name.empty() ? I.scans[k].name : I.scans[k].sample_name);
     }
     if (!I.options.projection_store.empty())
-        say(I.options.log, "frames from " + I.options.projection_store + " at 1/" + std::to_string(I.factor()) + ", those the geometry calibration was made on");
+        say(I.options.log, "frames from " + I.options.projection_store + " (" + I.grid().text() + "), those the geometry calibration was made on");
+    if (I.options.bin > 1) say(I.options.log, "frames read in bins of " + std::to_string(I.options.bin) + " x " + std::to_string(I.options.bin) + " stored pixels (their mean)");
     I.params = Json::parse(update_parameters(default_parameters(), params.empty() ? "{}" : params));  // (the mode is checked before the calibration)
     I.calibrate();
     I.build();
@@ -527,6 +544,7 @@ const calibration::Scan& Reconstruction::companion() const {
 const std::vector<calibration::Scan>& Reconstruction::scans() const { return impl_->scans; }
 std::pair<std::size_t, std::size_t> Reconstruction::frames(std::size_t scan) const { return {impl_->used.at(scan)[0], impl_->used.at(scan)[1]}; }
 int Reconstruction::reduce() const { return impl_->options.reduce; }
+int Reconstruction::bin() const { return impl_->options.bin; }
 const calibration::IntensityCalibration& Reconstruction::intensity() const { return impl_->intensity; }
 std::shared_ptr<SliceReconstructor> Reconstruction::reconstructor() const { return impl_->rec; }
 std::pair<int, int> Reconstruction::doable() const { return {impl_->lo, impl_->hi}; }
@@ -557,7 +575,7 @@ SliceInfo Reconstruction::slice_info(double fraction) const {
     s.fraction = fraction;
     s.view_height = h;
     s.nabu_index = 999999 - (I.hi - h);
-    s.height_mm = px_mm * ((I.main().rows / I.factor() - 1) / 2.0 - h) - z0 * 1e3;
+    s.height_mm = px_mm * ((I.grid().size(I.main().rows) - 1) / 2.0 - h) - z0 * 1e3;
     return s;
 }
 
@@ -590,6 +608,8 @@ std::string Reconstruction::provenance() const {
     }
     // the frames read, where they are not the detector's own, whole: the store and its level, each scan's frames
     Json frames = Json();
+    const std::string read_pixels = "positions below the geometry's entry are of the frames read (" + I.grid().text() + " of the stored ones: pixel q at the stored position " +
+                                    std::to_string(I.factor()) + " q + " + python_repr(I.grid().origin) + "); the geometry's own are stored pixels";
     if (!I.options.projection_store.empty()) {
         Json per_scan = Json::list();
         for (std::size_t k = 0; k < I.scans.size(); ++k)
@@ -601,8 +621,11 @@ std::string Reconstruction::provenance() const {
         frames = Json::dict()
                      .set("projection_store", Json::of(I.options.projection_store))
                      .set("reduce", Json::whole_number(I.options.reduce))
-                     .set("pixels", Json::of("positions below the geometry's entry are of the frames read (1/" + std::to_string(I.factor()) + " of the stored ones); the geometry's own are stored pixels"))
+                     .set("bin", Json::whole_number(I.options.bin))
+                     .set("pixels", Json::of(read_pixels))
                      .set("scans", per_scan);
+    } else if (I.options.bin > 1) {
+        frames = Json::dict().set("bin", Json::whole_number(I.options.bin)).set("pixels", Json::of(read_pixels));
     }
     const Json geometry = Json::dict()
                               .set("path", Json::of(I.geometry_path))
@@ -645,10 +668,12 @@ std::string Reconstruction::provenance() const {
 
 TileReconstruction tile_reconstructor(const std::string& master, const std::string& description, const std::string& label, const TileOptions& o) {
     check_reduce(o.reduce);
+    const FrameGrid grid = FrameGrid::of(o.reduce, o.bin);
+    if (o.bin > 1 && o.weight) throw Error("tile " + label + ": a weight function takes the stored frames' weight map, and the frames are read binned (the weight map is the binned grid's)");
     const Json cal = Json::parse(description);
     const Json& L = member(cal, "layout");
     TileReconstruction out;
-    out.reduce = o.reduce;
+    out.reduce = o.reduce, out.bin = o.bin;
     out.scan = calibration::open_scan(master);
     const calibration::Scan& scan = out.scan;
     const int rows_full = scan.rows, cols_full = scan.cols;
@@ -709,11 +734,11 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         say(o.log, "[" + label + "] projections from " + o.projections);
     }
     const double axis_column = joined.axis_column(joint_scan);
-    const int f = 1 << o.reduce;
+    const int f = grid.factor;
     // The slice's grid has its centre on a pixel or between two, and the reconstruction puts the axis there: the axis'
     // column is rounded to half a pixel of the reconstruction (the rest goes into every frame's column offset), so
-    // that rot_center is where the axis lies in the slice.
-    double rot_center = f * std::nearbyint(2 * axis_column / f) / 2.0;
+    // that rot_center is where the axis lies in the slice. (Here a stored position: of the frames read below.)
+    double rot_center = grid.stored(std::nearbyint(2 * grid.read(axis_column)) / 2.0);
     // The darks and flats: the detector's files reduced at full resolution; or, where a projection store is given
     // and the detector's dark files are not on disk (a tile kept in the store alone), the store's float images at
     // the level `reduce`, which were taken through the frames' low-pass when the store was made.
@@ -721,23 +746,34 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     const std::size_t px_full = static_cast<std::size_t>(rows_full) * static_cast<std::size_t>(cols_full);
     const bool right = axis_column > (cols_full - 1) / 2.0;
     const double far = right ? 50.0 : std::min(2000.0, axis_column), near = right ? std::min(2000.0, cols_full - axis_column) : 50.0;
-    std::vector<float> w, store_dark, store_flat_series;
-    if (store_flats) {
-        if (o.weight) throw Error("tile " + label + ": a weight function takes the stored frames' weight map, and the darks and flats are a projection store's");
-        say(o.log, "[" + label + "] darks and flats from " + o.projections);
-        const calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
-        store_dark = held.dark, store_flat_series = held.flats;
-        const int rr = held.rows, rc = held.cols;
-        if (rr != rows_full / f || rc != cols_full / f) throw Error("tile " + label + ": the store's darks and flats are not of the level's size");
-        // the weight map formed on the level's grid, its widths divided with the pixels
+    // darks, flats and the weight map on the grid of the frames read (a store's level, or the binned grid), where
+    // they are not the stored frames'
+    const bool on_grid = store_flats || o.bin > 1;
+    std::vector<float> w, grid_dark, grid_flats;
+    const auto weight_on_grid = [&](int rr, int rc) {  // the weight map formed on the grid, its widths divided with the pixels
+        if (rr != grid.size(rows_full) || rc != grid.size(cols_full)) throw Error("tile " + label + ": the darks and flats are not of the frames read's size");
         const std::size_t px = static_cast<std::size_t>(rr) * static_cast<std::size_t>(rc);
         std::vector<const float*> stacks;
-        for (std::size_t s = 0; s < scan.flats.size(); ++s) stacks.push_back(store_flat_series.data() + s * px);
+        for (std::size_t s = 0; s < scan.flats.size(); ++s) stacks.push_back(grid_flats.data() + s * px);
         const std::vector<float> wm = calibration::weight_map(stacks, rr, rc, 15.0 / f, 10.0 / f);
         const std::vector<float> mask = calibration::apodisation_mask(rc, static_cast<float>(far / f), static_cast<float>(near / f), 1e-8f);
         w.resize(px);
         for (std::size_t r = 0; r < static_cast<std::size_t>(rr); ++r)
             for (std::size_t c = 0; c < static_cast<std::size_t>(rc); ++c) w[r * rc + c] = wm[r * rc + c] * mask[c];
+    };
+    if (store_flats) {
+        if (o.weight) throw Error("tile " + label + ": a weight function takes the stored frames' weight map, and the darks and flats are a projection store's");
+        say(o.log, "[" + label + "] darks and flats from " + o.projections);
+        const calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
+        grid_dark = held.dark, grid_flats = held.flats;
+        weight_on_grid(held.rows, held.cols);
+    } else if (o.bin > 1) {
+        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
+        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
+        int rr = 0, rc = 0;
+        grid_dark = calibration::binned_images(out.reduced.dark.data(), 1, rows_full, cols_full, o.bin, &rr, &rc);
+        grid_flats = calibration::binned_images(out.reduced.flats.data(), out.reduced.series(), rows_full, cols_full, o.bin);
+        weight_on_grid(rr, rc);
     } else {
         if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
         out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
@@ -779,13 +815,14 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     geometry::Terms& T = out.terms;
     geometry::Map map = geometry::parse_map(member(cal, "map").text());
     double pixel_size_m = scan.pixel_size_m * f;
-    std::vector<float> dark = store_flats ? store_dark : red.dark, flats = store_flats ? store_flat_series : red.flats;
+    std::vector<float> dark = on_grid ? grid_dark : red.dark, flats = on_grid ? grid_flats : red.flats;
     int rows = rows_full, cols = cols_full;
-    if (o.reduce) {
-        // every position of the stored detector and of the full reconstruction over f; slopes and scales are ratios
-        const int rows_r = rows_full / f, cols_r = cols_full / f;
+    if (f > 1) {
+        // every position p of the stored detector and of the full reconstruction to (p - origin) / f, every length
+        // over f; slopes and scales are ratios
+        const int rows_r = grid.size(rows_full), cols_r = grid.size(cols_full);
         const int wx = (cols_full + f - 1) / f;
-        if (!store_flats) {  // (a store's are of the level already)
+        if (!on_grid) {  // (a store's and binned ones are of the grid already)
             RawReader probe(source.files, source.dataset, rows_full, cols_full);
             const int chunk_rows = probe.storage(file_index[0]).chunk_rows;
             const std::vector<double> d64(dark.begin(), dark.end()), f64(flats.begin(), flats.end());
@@ -798,9 +835,9 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
                 for (int x = 0; x < wx; ++x) wr[static_cast<std::size_t>(y) * wx + x] = w[static_cast<std::size_t>(y * f) * cols_full + x * f];  // the weight of the stored pixel a reduced value sits at
             w = std::move(wr);
         }
-        terms_of_reduced_frames(T, f, rows_full, rad_per_row, rows_from_middle);
-        map = map.reduced(f);
-        rot_center /= f, rad_per_row *= f;
+        terms_of_reduced_frames(T, grid, rows_full, rad_per_row, rows_from_middle);
+        map = map.reduced(f, grid.origin);
+        rot_center = grid.read(rot_center), rad_per_row *= f;
         rows = rows_r, cols = cols_r;
         (void)wx;
     }
@@ -821,7 +858,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     d.flats.resize(flats.size());
     for (std::size_t i = 0; i < flats.size(); ++i) d.flats[i] = flats[i] - dark[i % px];
     d.weight = w;
-    d.reader = std::make_shared<RawReader>(source.files, source.dataset, rows_full, cols_full, o.reduce);
+    d.reader = std::make_shared<RawReader>(source.files, source.dataset, rows_full, cols_full, o.reduce, "uint16", true, "auto", o.bin);
     if (o.cache_gb > 0) d.reader->set_cache_bytes(static_cast<std::size_t>(o.cache_gb * (1ull << 30)));
     d.file_index = file_index;
     d.frame_index = frame_index;

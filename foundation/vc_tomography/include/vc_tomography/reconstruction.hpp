@@ -156,6 +156,12 @@ class Reconstruction {
         // (their pixel 2^reduce times the stored one). Not with mode legacy_reference.
         std::string projection_store;
         int reduce = 0;
+        // b > 1 (with reduce 0): the frames read in bins of b x b stored pixels, each the bins' mean (RawReader's bin:
+        // a detector's mean binning done on reading), the darks and flats binned the same way and the weight map formed
+        // on the binned grid. The geometry calibration stays in stored pixels and is taken to the binned grid here
+        // (FrameGrid: a binned pixel sits at the middle of its bin); the slices are of the binned frames. No blur field
+        // is measured (sharpness_weighting=auto resolves to off), no noise splitting, not with mode legacy_reference.
+        int bin = 1;
     };
     // projections: the folder holding the scans' folders (two scans, or more: the scan with the rotation axis in
     // its field and the scans moved sideways beside it); params: changes over the defaults (JSON object text)
@@ -172,6 +178,7 @@ class Reconstruction {
     const std::vector<calibration::Scan>& scans() const;  // all of them, the main scan first
     std::pair<std::size_t, std::size_t> frames(std::size_t scan) const;  // [first, end) of a scan's projections it is given
     int reduce() const;
+    int bin() const;
     const calibration::IntensityCalibration& intensity() const;
     std::shared_ptr<SliceReconstructor> reconstructor() const;
     std::pair<int, int> doable() const;  // [lo, hi) view heights
@@ -202,12 +209,13 @@ class Reconstruction {
 // (path, text) of the geometry calibration a reconstruction uses: `given` (a path) as it is; else geometry.json of
 // cache_dir, made there by the geometry calibration step (`make`, by default calibration::geometry_calibration::
 // calibrate_geometry, with row_time_us if not "") when it is not there or names other scans than `masters`.
-// projection_store, reduce: where the step reads the frames when it makes the file (its Options::projections, reduce).
+// projection_store, reduce, bin: where and how the step reads the frames when it makes the file (its Options::projections,
+// reduce, bin).
 using GeometryMaker = std::function<std::string(const std::vector<std::string>& masters, const calibration::geometry_calibration::Options&)>;
 std::pair<std::string, std::string> geometry_calibration_file(const std::string& given, const std::string& cache_dir, const std::vector<std::string>& masters,
                                                               const std::string& row_time_us, Device device,
                                                               const std::function<void(const std::string&)>& log = nullptr, const GeometryMaker& make = nullptr,
-                                                              const std::string& projection_store = "", int reduce = 0);
+                                                              const std::string& projection_store = "", int reduce = 0, int bin = 1);
 
 // ---------------------------------------------------------------- one tile of a mosaic
 // A reconstructor of one tile alone: the detector map, the pose and the angle of every frame, the rows' timing, in the
@@ -232,6 +240,10 @@ struct TileOptions {
     // 1, 2 or 3: at a half, a quarter, an eighth, from the codestream's own lower resolutions (RawReader(reduce=)),
     // the darks and flats through the same low-pass (at_resolution) and the whole geometry divided by 2^reduce
     int reduce = 0;
+    // b > 1 (with reduce 0): the frames read in bins of b x b (RawReader's bin), the darks and flats binned the same way
+    // (binned_images), the weight map formed on the binned grid (no `weight` function then), the geometry taken to
+    // the binned grid (FrameGrid)
+    int bin = 1;
     // The tile's group of a projection store (STORE.zarr/<tile>, vc_tomography/projection_store.hpp): the helix frames
     // are read from its level `reduce` instead of the detector's files, which then need not be on disk. The values
     // are the OpenJPH decoder's, which differ from this reader's default decoder by at most one count. Darks and
@@ -248,7 +260,7 @@ struct TileReconstruction {
     geometry::Terms terms;            // as given to the reconstructor (reduced)
     double row_origin = 0;            // stored rows
     calibration::DarksFlats reduced;  // the darks and flats at full resolution (to pass on to another call)
-    int reduce = 0;
+    int reduce = 0, bin = 1;
     calibration::Scan scan;
     std::string parameters;           // the parameters used (JSON object text)
 };

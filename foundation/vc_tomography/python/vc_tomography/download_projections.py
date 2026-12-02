@@ -12,6 +12,7 @@ from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 import hashlib
 import json
 import logging
+import math
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -409,10 +410,26 @@ def _drop_connection():
         _CONNECTION = None
 
 
+def _merged_windows(windows, r0, r1):
+    """Row windows [lo, hi) clipped to [r0, r1), overlapping and touching ones joined, in order."""
+    out = []
+    for lo, hi in sorted((max(lo, r0), min(hi, r1)) for lo, hi in windows):
+        if lo >= hi:
+            continue
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
 def _fetch(sftp, remote_path, local_path, dataset, head, select=None):
     """Copy the HDF5 metadata and the first `head` + last _TAIL bytes of each chunk of `dataset` into a sparse
     local file (None: the whole file). Returns the chunk ranges fetched (None if whole) and bytes transferred.
-    select(chunk_offset, chunk_shape), when given, instead names the chunks to fetch whole (head is ignored)."""
+    select(chunk_offset, chunk_shape), when given, instead names the chunks to fetch (head is ignored): True (or any
+    true value other than a list) fetches the chunk whole; a list of row windows [lo, hi) of the dataset fetches, of
+    a chunk stored as it is (no filter: a plain frame, its rows one after the other) holding one frame, only those
+    rows' bytes, and of any other chunk the chunk whole. A plain chunk's rows not fetched read as zeros."""
     import io
     block = 1 << 16
     with sftp.open(remote_path, "rb") as f:
@@ -450,14 +467,25 @@ def _fetch(sftp, remote_path, local_path, dataset, head, select=None):
             with h5py.File(Metadata(), "r") as h:
                 d = h[dataset].id
                 chunks = [d.get_chunk_info(i) for i in range(d.get_num_chunks())]
-                shape = d.get_create_plist().get_chunk()
+                plist = d.get_create_plist()
+                shape = plist.get_chunk()
+                row_bytes = math.prod(shape[2:]) * d.dtype.itemsize if len(shape) >= 2 else 0
+                # rows of a chunk lie at known bytes: stored without a filter, one frame per chunk
+                plain = plist.get_nfilters() == 0 and len(shape) >= 3 and shape[0] == 1
             for k, data in blocks.items():
                 os.pwrite(out, data, k * block)
             ranges = []
             for c in chunks:
                 if select is not None:
-                    if select(c.chunk_offset, shape):
+                    chosen = select(c.chunk_offset, shape)
+                    if not chosen:
+                        continue
+                    if not isinstance(chosen, list) or not plain or c.size != shape[1] * row_bytes:
                         ranges.append((c.byte_offset, c.size))
+                        continue
+                    r0, r1 = c.chunk_offset[1], c.chunk_offset[1] + shape[1]
+                    for lo, hi in _merged_windows(chosen, r0, r1):
+                        ranges.append((c.byte_offset + (lo - r0) * row_bytes, (hi - lo) * row_bytes))
                     continue
                 ranges.append((c.byte_offset, min(head, c.size)))
                 if c.size > head:

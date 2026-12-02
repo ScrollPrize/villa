@@ -124,7 +124,9 @@ time. An existing folder is an error unless `--overwrite` is given.
   the command line override the file.
 
 The calibration cache defaults to `OUT_ROOT/_calibration`. Pass the same `--cache_dir` to every run on one
-acquisition so the calibrations are made once.
+acquisition so the calibrations are made once. A geometry calibration the cache holds is reused only for the same
+scans read the same way (`--reduce`, `--bin`); otherwise it is made again and replaced. Runs at several
+resolutions should each have their own cache, or share a `--set geometry=FILE`.
 
 Values are linear attenuation in cm⁻¹.
 
@@ -250,7 +252,7 @@ The pairs train the denoiser in `networks/denoising/`.
 - `flats=N` also adds independent noise to each flat, which is the mean of `N` frames. Without it the two runs
   share the flats' noise, which shows as rings.
 
-Not available for reduced frames or in `legacy_reference` mode.
+Not available for reduced or binned frames or in `legacy_reference` mode.
 
 ## Notes by scan type
 
@@ -388,6 +390,34 @@ vc_tomography_reconstruct META --projection_store projections.zarr --reduce 2 \
 The slices have pixels 2^R times the stored size. Only heights covered by the stored frames can be
 reconstructed. `mode=legacy_reference` and `sharpness_weighting=auto` are not available from a store.
 
+## Reconstructing binned frames
+
+`--bin B` reads every frame in bins of B × B stored pixels and uses each bin's mean, as a detector's mean binning
+would, but at reconstruction time. It works on any stored frames: plain or JPEG 2000, local or remote, a single
+scan or a mosaic (`vc_tomography_reconstruct --mosaic ... --bin B`).
+
+```bash
+vc_tomography_reconstruct PROJ --bin 2 --set geometry=geometry.json --z 1000 1032 --uint8 --tag bin2
+```
+
+- Any whole B works. Rows and columns beyond the last whole bin are left out (a 2368 × 4416 frame at B = 3
+  reads as 789 × 1472).
+- uint16 frames give the bin's mean rounded to the nearest count (halves up), as a detector does. Float frames
+  are not rounded. Darks and flats are reduced at full resolution first, then binned the same way (unrounded).
+- Binned pixel q sits at stored position B q + (B − 1) / 2. A geometry calibration in stored pixels is used as it
+  is: positions take this offset, lengths are divided by B. The slices have pixels B times the stored size, and
+  binned slice k covers the stored slices B k to B k + B − 1.
+- The weight map and the apodisation are built on the binned grid, with their widths divided by B.
+- `sharpness_weighting=auto` resolves to off, because the detector's blur field is measured in stored pixels. An
+  explicit field is applied as given, in binned pixels.
+- Not combined with `--reduce`, `noise_split` or `mode=legacy_reference`.
+- The binning is done on the host as the frames are read, so every stored byte is still read and decoded. For
+  JPEG 2000 frames, `--reduce` reads less.
+
+The output's manifest records the bin under `provenance.frames.bin`. From Python: `HelicalRecon(..., bin=B)`; from C++:
+`Reconstruction::Options::bin`, `TileOptions::bin` and `MosaicOptions::bin`; the reader alone:
+`vc_tomography._core.RawReader(..., bin=B)`.
+
 ## Surface composites
 
 `vc_tomography_composite` renders max and mean composites of layers along a tifxyz surface.
@@ -417,8 +447,8 @@ r.set_params(filters="paganin(delta_beta=500)+unsharp(sigma=1.2,coeff=4)")   # k
 vol = r.reconstruct_heights(h, h + 32)                        # 32 slices from view height h
 ```
 
-`HelicalRecon` takes the same parameters as `--set` (`params={...}`) and the same `projection_store` and `reduce`
-options. `vc_tomography.band.BandComposite` computes surface composites from the projections.
+`HelicalRecon` takes the same parameters as `--set` (`params={...}`) and the same `projection_store`, `reduce` and
+`bin` options. `vc_tomography.band.BandComposite` computes surface composites from the projections.
 
 `"PROJ"` may be a remote location (see [Reading the scans from a public S3 bucket](#reading-the-scans-from-a-public-s3-bucket)).
 From Python every remote read is by byte ranges unless the reconstructor is told what will be asked of it:

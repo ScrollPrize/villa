@@ -1510,8 +1510,9 @@ NB_MODULE(_core, m) {
         "tile_reconstructor",
         [](const std::string& master, const std::string& description, const std::string& tile, const std::string& device, const std::string& params,
            std::optional<double> row_origin, nb::object weight, double cache_gb, nb::object reduced, const std::string& cache_dir, int reduce,
-           std::optional<std::function<void(const std::string&)>> log, const std::string& projections) {
+           std::optional<std::function<void(const std::string&)>> log, const std::string& projections, int bin) {
             TileOptions o;
+            o.bin = bin;
             o.projections = projections;
             o.device = parse_device(device);
             o.params = params;
@@ -1554,18 +1555,19 @@ NB_MODULE(_core, m) {
             info["row_origin"] = t.row_origin;
             info["reduced"] = darks_flats_tuple(t.reduced);
             info["reduce"] = t.reduce;
+            info["bin"] = t.bin;
             info["params"] = json_loads(t.parameters);
             return nb::make_tuple(PySliceReconstructor(t.reconstructor), info);
         },
         "master"_a, "description"_a, "tile"_a, "device"_a = "cuda", "params"_a = "{}", "row_origin"_a = nb::none(), "weight"_a = nb::none(), "cache_gb"_a = 0.0,
-        "reduced"_a = nb::none(), "cache_dir"_a = "", "reduce"_a = 0, "log"_a = nb::none(), "projections"_a = "",
-        "A reconstructor of one tile of a mosaic alone -> (SliceReconstructor, dict(rot_center, frames, scan, terms, row_origin, reduced, reduce, params)) "
-        "(vc_tomography::tile_reconstructor)");
+        "reduced"_a = nb::none(), "cache_dir"_a = "", "reduce"_a = 0, "log"_a = nb::none(), "projections"_a = "", "bin"_a = 1,
+        "A reconstructor of one tile of a mosaic alone -> (SliceReconstructor, dict(rot_center, frames, scan, terms, row_origin, reduced, reduce, bin, params)) "
+        "(vc_tomography::tile_reconstructor). bin b > 1: the frames read in bins of b x b stored pixels, their mean.");
     m.def(
         "geometry_calibration_file",
         [](const std::string& given, const std::string& cache_dir, const std::vector<std::string>& masters, const std::string& row_time_us, const std::string& device,
            std::optional<std::function<void(const std::string&)>> log,
-           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string)>> make) {
+           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string)>> make, int reduce, int bin) {
             std::function<void(const std::string&)> say;
             if (log) say = [log](const std::string& line) { (*log)(line); };
             GeometryMaker maker;
@@ -1573,12 +1575,13 @@ NB_MODULE(_core, m) {
                 maker = [make](const std::vector<std::string>& m, const calibration::geometry_calibration::Options& o) {
                     return (*make)(m, std::isnan(o.row_time) ? std::nullopt : std::optional<double>(o.row_time), o.device == Device::CUDA ? "cuda" : "cpu");
                 };
-            const auto r = geometry_calibration_file(given, cache_dir, masters, row_time_us, parse_device(device), say, maker);
+            const auto r = geometry_calibration_file(given, cache_dir, masters, row_time_us, parse_device(device), say, maker, "", reduce, bin);
             return nb::make_tuple(r.first, r.second);
         },
-        "given"_a, "cache_dir"_a, "masters"_a, "row_time_us"_a = "", "device"_a = "cpu", "log"_a = nb::none(), "make"_a = nb::none(),
+        "given"_a, "cache_dir"_a, "masters"_a, "row_time_us"_a = "", "device"_a = "cpu", "log"_a = nb::none(), "make"_a = nb::none(), "reduce"_a = 0, "bin"_a = 1,
         "(path, text) of the geometry calibration: given, or geometry.json of cache_dir made by make(masters, row_time_s, device) (default: the "
-        "geometry calibration step) when absent or of other scans (vc_tomography::geometry_calibration_file)");
+        "geometry calibration step, on the frames read at reduce or in bins of bin) when absent, of other scans or made on frames read otherwise "
+        "(its frames' reduce and bin; vc_tomography::geometry_calibration_file)");
 
     nb::class_<Reconstruction>(m, "Reconstruction",
                                "The reconstruction of an acquisition (a scan pair, or more scans moved sideways) from its raw folders or a "
@@ -1587,19 +1590,21 @@ NB_MODULE(_core, m) {
         .def(
             "__init__",
             [](Reconstruction* self, const std::string& projections, const std::string& params, const std::string& cache_dir, const std::string& device,
-               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce) {
+               std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce, int bin) {
                 Reconstruction::Options o;
                 o.cache_dir = cache_dir;
                 o.device = parse_device(device);
                 o.progress = progress;
-                o.projection_store = projection_store, o.reduce = reduce;
+                o.projection_store = projection_store, o.reduce = reduce, o.bin = bin;
                 o.log = vc_tomography::py::python_log(log);
                 o.external_backprojector = python_backprojector;
                 nb::gil_scoped_release nogil;
                 new (self) Reconstruction(projections, params, std::move(o));
             },
             "projections"_a, "params"_a = "{}", "cache_dir"_a = "", "device"_a = "cuda", "log"_a = nb::none(), "progress"_a = false, "projection_store"_a = "",
-            "reduce"_a = 0)
+            "reduce"_a = 0, "bin"_a = 1,
+            "bin b > 1: the frames read in bins of b x b stored pixels, each the bin's mean (a detector's mean binning done on reading); "
+            "the slices are of the binned frames")
         .def("set_parameters", [](Reconstruction& r, const std::string& changes) {
             nb::gil_scoped_release nogil;
             r.set_parameters(changes);
@@ -1612,6 +1617,7 @@ NB_MODULE(_core, m) {
              "scan k of the acquisition, the main scan first")
         .def("frames", &Reconstruction::frames, "scan"_a, "[first, end) of a scan's projections the reconstruction is given")
         .def_prop_ro("reduce", &Reconstruction::reduce)
+        .def_prop_ro("bin", &Reconstruction::bin)
         .def_prop_ro("intensity", [](Reconstruction& r) -> const calibration::IntensityCalibration& { return r.intensity(); }, nb::rv_policy::reference_internal)
         .def_prop_ro("reconstructor", [](Reconstruction& r) { return PySliceReconstructor(r.reconstructor()); })
         .def_prop_ro("doable", &Reconstruction::doable)
@@ -1676,14 +1682,18 @@ NB_MODULE(_core, m) {
 
     m.def("htj2k_float_frames_supported", &htj2k_float_frames_supported);
     nb::class_<RawReader>(m, "RawReader", "pread-based uint16/float32 HDF5 reader with JPEG 2000 resolution selection")
-        .def(nb::init<std::vector<std::string>, std::string, int, int, int, std::string, bool, std::string>(), "files"_a, "dataset"_a, "rows"_a, "cols"_a, "reduce"_a = 0, "dtype"_a = "uint16", "selective"_a = true, "decoder"_a = "auto",
+        .def(nb::init<std::vector<std::string>, std::string, int, int, int, std::string, bool, std::string, int>(), "files"_a, "dataset"_a, "rows"_a, "cols"_a, "reduce"_a = 0, "dtype"_a = "uint16", "selective"_a = true, "decoder"_a = "auto",
+             "bin"_a = 1,
              "dtype: uint16 detector frames or float32 reconstructed volumes. decoder=openjph enables selective uint16 HTJ2K reads too. "
              "rows, cols: of a frame as stored. reduce 1, 2, 3: frames stored as JPEG 2000 are read at a half, a quarter, an eighth "
              "(the codestream's own lower resolutions: rows, cols and every row index are then the reduced ones; value (j, k) is "
-             "the wavelet's low band at the stored pixel (j, k) * 2**reduce).")
+             "the wavelet's low band at the stored pixel (j, k) * 2**reduce). bin b > 1 (with reduce 0): frames of (rows // b, cols // b), "
+             "value (j, k) the mean of the stored pixels (j b .. j b + b - 1, k b .. k b + b - 1), uint16 rounded to the nearest count "
+             "(a detector's mean binning); every row index is then a binned one.")
         .def_prop_ro("rows", &RawReader::rows)
         .def_prop_ro("cols", &RawReader::cols)
         .def_prop_ro("reduce", &RawReader::reduce)
+        .def_prop_ro("bin", &RawReader::bin)
         .def("keep_whole", &RawReader::keep_whole, "files"_a,
              "Remote files (by index) that will be read again and again: each is fetched whole into the stream directory when it is next read.")
         .def("release", &RawReader::release, "files"_a, "No more reads of these remote files are expected: their whole copies are deleted.")

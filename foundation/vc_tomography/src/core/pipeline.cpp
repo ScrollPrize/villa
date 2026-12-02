@@ -442,7 +442,7 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
                 (I.cfg.noise_split_smooth_share[i] > 0.f && !(I.cfg.noise_split_smooth_spacing[i] >= 1.f && I.cfg.noise_split_smooth_spacing[i] <= 1024.f)))
                 throw Error("noise splitting: a smooth field has a share of the variance that is not negative and a lattice of 1 to 1024 pixels");
         for (const auto& s : I.scans) {
-            if (s.reader && s.reader->reduce() != 0) throw Error("noise splitting is of the frames as stored, not of reduced ones");
+            if (s.reader && (s.reader->reduce() != 0 || s.reader->bin() > 1)) throw Error("noise splitting is of the frames as stored, not of reduced or binned ones");
             std::uint32_t h = 2166136261U;   // FNV-1a of the first file's name without its folder
             if (s.reader && s.reader->n_files()) {
                 const std::string& f = s.reader->file(0);

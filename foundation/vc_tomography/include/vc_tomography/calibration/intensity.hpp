@@ -84,6 +84,12 @@ ApodisationWidths apodisation_widths(int n_cols, double est_cor_main_offset, dou
 std::vector<float> at_resolution(const double* images, std::size_t n, int rows, int cols, int reduce, int chunk_rows,
                                  int* out_rows = nullptr, int* out_cols = nullptr);
 
+// Detector images (darks, flats: n images of (rows, cols)) as RawReader(bin=) gives the frames: the mean of every bin of
+// bin x bin pixels (summed in double), the rows and columns beyond the last whole bin left out. Unrounded: a binned
+// dark or flat is the mean of the stored ones' means, as a detector's mean binning would give it from many frames.
+// Returns n images of (rows / bin, cols / bin); out_rows, out_cols receive that.
+std::vector<float> binned_images(const float* images, std::size_t n, int rows, int cols, int bin, int* out_rows = nullptr, int* out_cols = nullptr);
+
 // ---------------------------------------------------------------- detector blur from the noise of the flats
 // Power spectra of images on a lattice of tiles. img: (n, rows, cols); the tile at (ys[iy], xs[ix]) of every image is
 // multiplied by a Hann window (numpy.hanning along both axes) and transformed; the squared magnitudes are added over
@@ -201,6 +207,7 @@ struct IntensityCalibration {
     int rows = 0, cols = 0;                // of the frames it is of (a projection store's level: that level's)
     std::string projection_store;          // the store its darks and flats are from ("": the detector's files)
     int reduce = 0;                        // and the level
+    int bin = 1;                           // b > 1: of frames read in bins of b x b (RawReader's bin)
     double cor_main_detector = 0;          // the rotation axis in the main scan's columns
     std::array<double, 2> vector{};        // (rows, columns) from the main scan to the second
     std::vector<std::array<double, 2>> vectors;             // from the main scan to every scan after it
@@ -234,8 +241,11 @@ struct IntensityCalibration {
 // each scan's group is projection_store_tile_group of its sample name), and everything is of that level's frames:
 // `layout` is then given in the level's pixels, the weight map's and the apodisation's widths are divided with the
 // pixels, nothing is kept in cache_dir, and no blur field is measured (the noise of reduced flats does not hold it).
+// bin b > 1 (reduce 0, no store): of frames read in bins of b x b (RawReader's bin): each scan's darks and flats are
+// reduced as stored (reduced_darks_flats, kept in cache_dir) and binned (binned_images), and everything else is of the
+// binned frames as for a store's level (layout in binned pixels, FrameGrid; widths divided; nothing else kept; no blur).
 IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, const geometry::MergedLayout& layout, const std::string& cache_dir,
                                          const std::function<void(const std::string&)>& log = nullptr, bool progress = false,
-                                         const std::string& projection_store = "", int reduce = 0);
+                                         const std::string& projection_store = "", int reduce = 0, int bin = 1);
 
 }  // namespace vc_tomography::calibration

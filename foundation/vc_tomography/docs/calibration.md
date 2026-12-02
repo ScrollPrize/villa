@@ -194,6 +194,7 @@ From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, 
 | `--radial-map` | fit the map as one radial distortion |
 | `--patch N` | patch size in stored pixels (default 128) |
 | `--reduce 1\|2` | measure on frames at 1/2 or 1/4 resolution |
+| `--bin B` | measure on frames read in bins of B × B stored pixels (their mean); not with `--reduce` |
 | `--projections STORE.zarr` | read the frames, darks and flats from a projection store |
 | `--threads N`, `--device cpu\|cuda\|auto` | compute resources |
 
@@ -213,6 +214,10 @@ the reading direction. The value is per stored row, whatever `--reduce` is.
 With `--reduce 1` or `--reduce 2` the step reads frames at a half or a quarter of the detector's resolution: from
 the JPEG 2000 files' own lower resolutions or from a projection store. The result is still written in stored
 (full-resolution) pixels. The patches cover the same area of the detector, so they contain fewer pixels.
+
+With `--bin B` the step reads any stored frames in bins of B × B pixels, each the bin's mean, with the darks and
+flats binned the same way. Binned pixel q sits at stored position B q + (B − 1) / 2. The result is written in stored
+pixels, taking that offset into account.
 
 A reduced calibration is consistent between scans but carries a small common offset. On seven Paris4 tiles,
 compared with a full-resolution calibration:

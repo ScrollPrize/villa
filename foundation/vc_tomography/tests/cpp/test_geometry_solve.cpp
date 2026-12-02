@@ -171,6 +171,43 @@ int main() {
             return fail("the residuals and the report were not put into stored pixels");
     }
 
+    // A calibration made on frames read in bins of 2 x 2 (a session's bin): binned pixel q is the mean of stored
+    // pixels 2q and 2q + 1, centred on stored 2q + 0.5, so every position is (p - 0.5) / 2 and the middle row is the
+    // stored middle row (the roll moves nothing); converted with that origin, it is the stored calibration.
+    {
+        const int f = 2;
+        const double origin = 0.5;
+        gc::Acquisition binned = acq;
+        binned.rows = kRows / f, binned.cols = kCols / f;
+        binned.scans[0].mid_height /= f;
+        for (gc::StretchLayout& st : binned.scans[0].stretches)
+            for (double& v : st.course.rows) v /= f;
+        binned.row_time = acq.row_time * f;
+        gc::GeometrySolution b;
+        b.parameters = truth;
+        gc::ScanParameters& r = b.parameters.scans[0];
+        r.axis = (sp.axis - origin) / f, r.d[0] /= f, r.d[1] /= f, r.height /= f;
+        for (double& v : r.stretch_height) v /= f;
+        for (int i = 0; i < 2; ++i) b.parameters.stage.height_once[i] /= f, b.parameters.stage.axis_twice[i] /= f;
+        b.parameters.row_time *= f;
+        const gc::Sighting stored{0, 1, 500.25, 133.0, 402.0}, there{0, 1, 500.25, (133.0 - origin) / f, (402.0 - origin) / f};
+        const gc::Ray want = gc::ray_of(acq, truth, stored), at_bin = gc::ray_of(binned, b.parameters, there);
+        // (across the beam from the axis, which takes the origin; up the sample, z counts the binned volume's
+        // slices: binned slice k is the stored slices 2k and 2k + 1, at stored 2k + 0.5)
+        if (std::fabs(at_bin.s * f - want.s) > 1e-9 || std::fabs(at_bin.z * f + origin - want.z) > 1e-9 || std::fabs(at_bin.angle_deg - want.angle_deg) > 1e-12)
+            return fail("a bin's ray is not half the stored ray");
+        gc::GeometryReport told;
+        told.scans.resize(1);
+        gc::to_stored_pixels(binned, b, told, kRows, kCols, f, origin);
+        const gc::ScanParameters& back = b.parameters.scans[0];
+        if (binned.rows != kRows || binned.cols != kCols || std::fabs(back.axis - sp.axis) > 1e-9 || std::fabs(back.d[1] - sp.d[1]) > 1e-12 ||
+            std::fabs(b.parameters.row_time - truth.row_time) > 1e-15)
+            return fail("the binned calibration was not put into stored pixels");
+        const gc::Ray again = gc::ray_of(binned, b.parameters, stored);
+        if (std::fabs(again.s - want.s) > 1e-9 || std::fabs(again.z - want.z) > 1e-9 || std::fabs(again.angle_deg - want.angle_deg) > 1e-12)
+            return fail("the converted binned calibration's ray is not the stored ray");
+    }
+
     gc::GeometryOptions both;
     both.freed = {"scan0.helix.height"};
     try {

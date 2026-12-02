@@ -418,6 +418,7 @@ std::string IntensityCalibration::json() const {
         d.set("scans", names).set("vectors", places);
     }
     if (!projection_store.empty()) d.set("projection_store", Json::of(projection_store)).set("reduce", count(reduce));
+    if (bin > 1) d.set("bin", count(bin));
     d.set("cor_main_detector", num(cor_main_detector)).set("vector", numbers({vector[0], vector[1]}));
     d.set("rot_center", num(rot_center)).set("merged_width", count(merged_width));
     Json placed = Json::dict(), widths = Json::dict(), motors = Json::dict();
@@ -435,7 +436,7 @@ std::string IntensityCalibration::json() const {
 }
 
 IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, const geometry::MergedLayout& layout, const std::string& cache_dir_given, const Log& log,
-                                         bool progress, const std::string& projection_store, int reduce) {
+                                         bool progress, const std::string& projection_store, int reduce, int bin) {
     if (scans.empty()) throw Error("the intensity calibration takes the scans of one acquisition");
     const Scan& main = *scans[0];
     const std::size_t S = scans.size();
@@ -444,14 +445,16 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
     if (layout.vectors.size() + 1 != S && !(S == 2 && layout.vectors.empty())) throw Error("the merged frame's layout is of another number of scans");
     const bool store = !projection_store.empty();
     if (reduce && !store) throw Error("the intensity calibration of frames read reduced takes its darks and flats from a projection store");
-    if (reduce < 0 || reduce > 3) throw Error("the intensity calibration: reduce is 0, 1, 2 or 3");
-    const int f = 1 << reduce;
-    const std::string cache_dir = store ? std::string() : cache_dir_given;  // (a store's are read in a moment)
+    const FrameGrid grid = FrameGrid::of(reduce, bin);
+    const int f = grid.factor;
+    const bool binned = bin > 1;
+    // (a store's are read in a moment; binned ones are binned from each scan's own cache of darks and flats)
+    const std::string cache_dir = store || binned ? std::string() : cache_dir_given;
     IntensityCalibration cal;
     for (const Scan* sc : scans) cal.scans.push_back(sc->name);
     cal.main = main.name;
     cal.companion = S > 1 ? scans[1]->name : std::string();
-    cal.projection_store = projection_store, cal.reduce = reduce;
+    cal.projection_store = projection_store, cal.reduce = reduce, cal.bin = bin;
     // the cache's names of the scans' arrays: the pair's, and companion2, companion3, .. beyond
     const auto tag = [](std::size_t k) { return k == 0 ? std::string("main") : k == 1 ? std::string("companion") : "companion" + std::to_string(k); };
     cal.reduced.resize(S);
@@ -467,6 +470,17 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             if (cal.reduced[k].rows != main.rows / f || cal.reduced[k].cols != main.cols / f) throw Error(group + ": the store's darks and flats are not of the level's size");
         }
         cal.rows = main.rows / f, cal.cols = main.cols / f;
+    } else if (binned) {
+        // each scan's darks and flats reduced as stored (kept in cache_dir by scan), then binned as the frames are
+        cal.fingerprint = acquisition_fingerprint(scans);
+        for (std::size_t k = 0; k < S; ++k) {
+            const DarksFlats full = reduced_darks_flats(*scans[k], cache_dir_given, log);
+            DarksFlats& d = cal.reduced[k];
+            d.dark = binned_images(full.dark.data(), 1, full.rows, full.cols, bin, &d.rows, &d.cols);
+            d.flats = binned_images(full.flats.data(), full.series(), full.rows, full.cols, bin);
+            say(log, "[" + tag(k) + "] darks and flats of " + scans[k]->name + " binned " + std::to_string(bin) + " x " + std::to_string(bin));
+        }
+        cal.rows = grid.size(main.rows), cal.cols = grid.size(main.cols);
     } else {
         cal.fingerprint = acquisition_fingerprint(scans);
         cal.rows = main.rows, cal.cols = main.cols;
@@ -476,7 +490,7 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
     // the caches, each only if it is of this acquisition and version
     const std::string arrays_path = cache_dir.empty() ? std::string() : join(cache_dir, "calibration_arrays.bin");
     const std::string json_path = cache_dir.empty() ? std::string() : join(cache_dir, "calibration.json");
-    bool have_arrays = store;
+    bool have_arrays = store || binned;
     if (!arrays_path.empty() && exists(arrays_path)) {
         try {
             const ArrayFile a = read_array_file(arrays_path);
@@ -536,7 +550,8 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             for (std::size_t i = 0; i < cal.reduced[k].series(); ++i) flats.push_back(cal.reduced[k].flats.data() + i * R * C);
         // (cropped to the rows the beam lights: where it lights them all, nothing is cropped)
         const int top = cal.lit[0], bottom = cal.rows - cal.lit[1];
-        cal.weight_map = store ? weight_map(flats, cal.rows, cal.cols, 15.0 / f, 10.0 / f, top, bottom) : weight_map(flats, cal.rows, cal.cols, 15.0, 10.0, top, bottom);
+        // (on the grid of the frames read: the widths divided with the pixels)
+        cal.weight_map = f > 1 ? weight_map(flats, cal.rows, cal.cols, 15.0 / f, 10.0 / f, top, bottom) : weight_map(flats, cal.rows, cal.cols, 15.0, 10.0, top, bottom);
         if (!cache_dir.empty()) {
             make_dirs(cache_dir);
             std::vector<NamedArray> arrays;
@@ -598,6 +613,9 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
     if (store) {
         cal.detector_blur.scan = main.name;
         cal.detector_blur.reason = "the frames are a projection store's at 1/" + std::to_string(f) + ": the noise of its flats does not hold the detector's blur";
+    } else if (binned) {
+        cal.detector_blur.scan = main.name;
+        cal.detector_blur.reason = "the frames are read in bins of " + std::to_string(bin) + " x " + std::to_string(bin) + ": the blur field is the stored pixels'";
     } else if (cached_field && cached_field->is(Json::Array)) {
         cal.detector_blur = blur_of(*cached);
         say(log, "calibration loaded from " + cache_dir);

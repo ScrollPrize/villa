@@ -5,8 +5,11 @@ Each helix frame sees a slice on one detector row, which moves down the detector
 codestream, so a band of slices needs only the one or two chunks of each frame that hold its rows. This tool
 fetches the masters whole, the HDF5 metadata of each projection file and those chunks whole into a file of
 the source's size at the source's relative path (the rest of the file stays a hole), and dark and flat files
-whole. The output is laid out like RAW_DATA and is read as one: a chunk that was not fetched holds zeros and
-fails to decode ("not a blosc2 frame") rather than reading as data, and frame files outside the band are absent.
+whole. Frames stored plain (no filter, one chunk per frame: the rows one after the other) need only the band's
+rows: those rows' bytes alone are fetched. The output is laid out like
+RAW_DATA and is read as one: a compressed chunk that was not fetched holds zeros and fails to decode ("not a
+blosc2 frame") rather than reading as data, but a plain frame's rows that were not fetched read as zeros, so
+reconstruct only the slices of the band; frame files outside the band are absent.
 
 Run ``python -m vc_tomography.fetch_band --help``. Rerun the same command to resume: a file is done when its
 ``<file>.band.json`` record exists with this plan's settings.
@@ -148,9 +151,8 @@ def _run_job(job, output, remote, source_root, retries):
         else:
             frames = {int(k): [v] for k, v in job["frames"].items()}
 
-        def select(offset, shape):
-            return any(offset[1] < hi and offset[1] + shape[1] > lo
-                       for lo, hi in frames.get(offset[0], ()))
+        def select(offset, shape):  # the band's windows in this chunk (a plain chunk: only their rows are fetched)
+            return [(lo, hi) for lo, hi in frames.get(offset[0], ()) if offset[1] < hi and offset[1] + shape[1] > lo]
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".partial")
     for attempt in range(retries + 1):

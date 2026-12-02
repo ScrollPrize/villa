@@ -50,6 +50,10 @@ struct Options {
     // Paris4's tiles, against the stored frames: every axis column 0.09 px lower at a half and 0.22 at a quarter,
     // every axial scale 11 and 207 ppm lower, each the same on all tiles to 0.003 and 0.016 px, 7 and 20 ppm.
     int reduce = 0;
+    // b > 1 (reduce 0): measured on the frames read in bins of b x b stored pixels, their mean (calibration::Session's
+    // bin: a detector's mean binning done on reading), with everything else as at a reduced resolution of factor b;
+    // written in stored pixels all the same, a binned pixel at the middle of its bin (to_stored_pixels' origin)
+    int bin = 1;
     // a projection store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, at
     // the level `reduce`, which it must hold; "": the detector's files beside the masters
     std::string projections;
@@ -617,15 +621,16 @@ struct GeometryReport {
 GeometryReport report(const Acquisition& acq, const GeometrySolution& solution, const std::vector<Comparison>& comparisons);
 std::string report_json(const Acquisition& acq, const GeometryReport& r);
 
-// A calibration made on frames read at 1 / f in the pixels of the frames as stored (rows x cols): every position
-// times f (a reduced value sits at the stored pixel of f times its index, nothing added), every ratio of two
-// lengths as it is (the roll, the axial scale, the axis column's slope, a pitch). Two things do not scale: the
-// reduced frames' middle row is the stored row f (reduced rows - 1) / 2, (f - 1) / 2 rows above the stored
-// frames' middle, so each scan's axis column is moved along the roll to the stored middle row; and the rows'
-// timing, counted from the reduced middle row, is left counting from there (a common time of (f - 1) / 2 rows,
-// nothing where the row time is zero; where it counts to both ends, the rows within (f - 1) / 2 of the middle are
-// off by up to that many rows' time). The solution's residuals and the report are converted with it.
-void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryReport& told, int rows, int cols, int f);
+// A calibration made on frames read at 1 / f in the pixels of the frames as stored (rows x cols): every position p
+// to f p + origin (FrameGrid: a reduced value sits at the stored pixel of f times its index, origin 0; a binned one
+// at the middle of its bin, origin (f - 1) / 2), every length times f, every ratio of two lengths as it is (the
+// roll, the axial scale, the axis column's slope, a pitch). Two things do not scale: the middle row read is the
+// stored row f (rows read - 1) / 2 + origin, which is (f - 1) / 2 rows above the stored frames' middle for a reduced
+// resolution (none for a bin of whole bins), so each scan's axis column is moved along the roll to the stored middle
+// row; and the rows' timing, counted from the middle row read, is left counting from there (a common time of that
+// many rows, nothing where the row time is zero; where it counts to both ends, the rows within that many of the
+// middle are off by up to that many rows' time). The solution's residuals and the report are converted with it.
+void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryReport& told, int rows, int cols, int f, double origin = 0);
 
 // ---- small numerics the stages share (as numpy does them)
 

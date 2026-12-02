@@ -120,7 +120,7 @@ def test_calibration_parameters():
 
 def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     """no geometry given: geometry.json of the cache directory, made by the geometry calibration step when it is not
-    there or is other scans', and read from then on; a given file is used as it is and nothing is made
+    there, is other scans' or was made on frames read otherwise (reduced, binned), and read from then on; a given file is used as it is and nothing is made
     (vc_tomography::geometry_calibration_file)"""
     made = []
 
@@ -138,9 +138,19 @@ def test_geometry_calibration_is_made_once_and_kept(tmp_path):
     path2, raw2 = _core.geometry_calibration_file("", cache, other, "-19.87", "cpu", None, step)
     assert path2 == path and json.loads(raw2)["scans"][1] == "/data/TB/TB.h5" and len(made) == 2
     assert made[1][1] == pytest.approx(-19.87e-6)                                 # (row_time_us: only for making it)
+    # made on frames read otherwise (binned, reduced): made again; a file without its frames' entry was made on the stored frames
+    path3, raw3 = _core.geometry_calibration_file("", cache, other, "", "cpu", None, step, bin=2)
+    assert len(made) == 3
+    doc = json.loads(raw3)
+    doc["frames"] = dict(reduce=0, bin=2)
+    (tmp_path / "cache" / "geometry.json").write_text(json.dumps(doc))
+    assert _core.geometry_calibration_file("", cache, other, "", "cpu", None, step, bin=2)[1] == json.dumps(doc) and len(made) == 3
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step)
+    _core.geometry_calibration_file("", cache, other, "", "cpu", None, step, reduce=1)
+    assert len(made) == 5
     given = tmp_path / "given.json"
     given.write_text('{"scans": ["x.h5", "y.h5"]}')
-    assert _core.geometry_calibration_file(str(given), cache, pair, "", "cpu", None, step) == (str(given), given.read_text()) and len(made) == 2
+    assert _core.geometry_calibration_file(str(given), cache, pair, "", "cpu", None, step) == (str(given), given.read_text()) and len(made) == 5
 
 
 # ---------------------------------------------------------------- output scale (attenuation)

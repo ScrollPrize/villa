@@ -337,13 +337,14 @@ def solve_tiles(acquisition_, own, between, places, radial_map=True):
     return out
 
 
-def to_stored_pixels(acquisition_, parameters, rows, cols, f):
-    """The joint model's parameters, found on frames read at 1 / f (a session with reduce), in the pixels of the
-    frames as stored (rows x cols): positions times f, ratios as they are, each axis column moved along the roll to
-    the stored frames' middle row. Returns (the parameters, the layout without its per-frame series) as dicts.
+def to_stored_pixels(acquisition_, parameters, rows, cols, f, origin=0.0):
+    """The joint model's parameters, found on frames read at 1 / f (a session with reduce or bin), in the pixels of the
+    frames as stored (rows x cols): positions p to f p + origin (origin 0 for a reduced resolution, (f - 1) / 2 for a
+    bin), lengths times f, ratios as they are, each axis column moved along the roll to the stored frames' middle
+    row. Returns (the parameters, the layout without its per-frame series) as dicts.
     (vc_tomography::calibration::geometry_calibration::to_stored_pixels)"""
     from . import _core
-    p, layout = _core.geometry_to_stored_pixels(acquisition(acquisition_), _parameters_text(parameters), int(rows), int(cols), int(f))
+    p, layout = _core.geometry_to_stored_pixels(acquisition(acquisition_), _parameters_text(parameters), int(rows), int(cols), int(f), float(origin))
     return json.loads(p), json.loads(layout)
 
 
@@ -425,7 +426,7 @@ def rolling_shutter_of(cal):
 
 # ---------------------------------------------------------------- the step
 
-def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False):
+def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1):
     """The geometry calibration of the scans of one sample. scans: their master files, a scan with the rotation
     axis inside the detector's field first (a pair: the main scan, then the one moved sideways). row_time: seconds
     per stored row (signed), if it is known for this camera configuration (0: not known, done without); otherwise
@@ -437,6 +438,8 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     reduce: 1, 2, 3 to measure on the frames read at a half, a quarter, an eighth (the result is in stored pixels
     all the same; the C++ Options say by how much it then differs from the stored frames'). projections: a projection
     store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, at the level `reduce`.
+    bin: b > 1 to measure on the frames read in bins of b x b stored pixels, their mean (the result in stored pixels
+    all the same, a binned pixel at the middle of its bin).
     A mosaic's tiles (scans at different places on the rotation stage, the reference tile first) are also placed
     against each other: places_from_motors under the orientation whose comparisons register, the neighbours compared
     (plan_tiles), solve_tiles; the dict then holds "tiles" (pairs, blocks, motors_orientation, orientation_scores,
@@ -444,7 +447,7 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     Returns a dict (see `save`): layout, row_time, map, parameters, solution (what is left per kind), report, comparisons.
     (vc_tomography::calibration::geometry_calibration::calibrate_geometry; the same as `vc_tomography_calibration geometry`)"""
     from . import _core
-    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map))
+    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin))
     return json.loads(text)
 
 

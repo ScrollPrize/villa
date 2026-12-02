@@ -13,12 +13,12 @@ model's height z = h + row_origin of the sample as the tile holds it. The pixel 
 is the model's (x, -y) from the tile's rotation axis.
 
 The frames may be a partial copy (only the frames named are read) and stored as JPEG 2000; they can be read at a
-half, a quarter or an eighth (`reduce`).
+half, a quarter or an eighth (`reduce`), or in bins of b x b stored pixels, each the bin's mean (`bin`).
 """
 from __future__ import annotations
 
 
-def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origin=None, weight=None, cache_gb=0.0, reduced=None, log=print, cache_dir=None, reduce=0, projections=None):
+def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origin=None, weight=None, cache_gb=0.0, reduced=None, log=print, cache_dir=None, reduce=0, projections=None, bin=1):
     """A reconstructor (vc_tomography SliceReconstructor) of one tile alone, on a geometry calibration `cal` of the tiles
     ("model": "joint"; label: the tile's name in its layout): the detector map, the pose and the angle of every frame,
     the rows' timing. The tile's own frame: the slice's centre is the tile's rotation axis; only the helix frames on
@@ -43,17 +43,21 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
     projections: the tile's group of a projection store (STORE.zarr/<tile>, made by vc_tomography_projections_zarr): the
     helix frames are read from its level `reduce` instead of the detector's files (values within one count of those). Darks
     and flats are read from the detector's files where those are on disk, and otherwise from the store's level.
-    Returns (reconstructor, dict(rot_center, frames, scan, terms, row_origin, reduced, reduce, params)).
+    bin: b > 1 (reduce 0) reads the frames in bins of b x b stored pixels, each the bin's mean (RawReader(bin=)), the
+    darks and flats binned the same way (calibration.binned_images) and the weight map formed on the binned grid
+    (no `weight` function then). A binned pixel sits at the middle of its bin: the geometry's position p is the
+    binned (p - (b - 1) / 2) / b, so slice h of a binned reconstruction is the full one's slice h b + (b - 1) / 2.
+    Returns (reconstructor, dict(rot_center, frames, scan, terms, row_origin, reduced, reduce, bin, params)).
     (vc_tomography::tile_reconstructor, vc_tomography/reconstruction.hpp)"""
     import json
 
     from . import _core
     return _core.tile_reconstructor(str(master), cal if isinstance(cal, str) else json.dumps(cal, default=float), str(label), device,
                                     json.dumps(params or {}, default=float), row_origin, weight, float(cache_gb), reduced, str(cache_dir or ""),
-                                    int(reduce), log, str(projections or ""))     # vc_tomography::tile_reconstructor
+                                    int(reduce), log, str(projections or ""), int(bin))     # vc_tomography::tile_reconstructor
 
 
-def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=200, levels=True, keep_tiles=False, log=print, rebin_angles="exposure"):
+def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0, projection_store=None, cache_dir=None, taper=200, levels=True, keep_tiles=False, log=print, rebin_angles="exposure", bin=1):
     """Reconstruct the whole mosaic with full-width filtered backprojection.
     Each tile's pipeline supplies measured rows in calibrated coordinates. The default uses all tiles
     for coarse structure and weights their fine detail by the exposure travel at each region's centre.
@@ -63,7 +67,8 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
     or a path.
     projections: the folder of the tiles' scan folders (a master is taken from there when the calibration names it
     elsewhere). params: reconstruction parameters (filters, backprojector="fbp(...)", z_interp, ...). reduce,
-    projection_store: frames at a half, a quarter or an eighth, from a projection store. taper: stored columns at either
+    projection_store: frames at a half, a quarter or an eighth, from a projection store. bin: b > 1 reads every tile's
+    frames in bins of b x b stored pixels, their mean (tile_reconstructor's bin). taper: stored columns at either
     end of a tile's rows over which its weight falls to nothing. levels: one additive level per tile and slice from the
     rays two tiles share. keep_tiles: every tile's reconstructor kept between chunks (faster; each holds device memory).
 
@@ -92,4 +97,4 @@ def canvas_reconstruction(projections, cal, device="cuda", params=None, reduce=0
         text = str(cal)
     return _core.MosaicReconstruction(str(projections), text, device, json.dumps(params or {}, default=float), int(reduce), str(projection_store or ""), str(cache_dir or ""),
                                       int(taper), bool(levels), bool(keep_tiles), log, bool(rebin_angles),
-                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass")
+                                      rebin_angles if isinstance(rebin_angles, str) else "two_pass", int(bin))

@@ -144,6 +144,21 @@ def test_range_outputs(tmp_path, acquisition, fmt, flags, kinds):
             assert zarr.open(str(out / names[k]), mode="r")["0"].shape == (3, 60, 64)
 
 
+def test_binned_frames(tmp_path, acquisition):
+    """--bin 2: the slices of frames read in bins of 2 x 2, as the Python API makes them; refused with --reduce"""
+    proj, geometry = acquisition
+    _run(tmp_path, acquisition, "--bin", "2", "--z", "40", "42", "--format", "tiff", "--tag", "b")
+    m = json.loads((tmp_path / "b" / "manifest.json").read_text())
+    r = HelicalRecon(proj, device="cpu", params=dict(geometry=geometry), log=lambda *a: None, bin=2)
+    assert m["provenance"]["frames"]["bin"] == 2 and m["provenance"]["pixel_size_m"] == pytest.approx(2 * PIXEL_UM * 1e-6)
+    N = r.info["grid_size"]
+    assert m["shape_zyx"] == [2, N, N] and (r.cal.rows, r.cal.cols) == (ROWS // 2, COLS // 2)
+    h = r.lo + 41                                                                   # (z counts from the lowest doable height)
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "b" / "float32" / "z00041.tiff"), r.reconstruct_heights(h, h + 1)[0])
+    p = _run(tmp_path, acquisition, "--bin", "2", "--reduce", "1", "--z", "40", "41", "--tag", "x", check=False)
+    assert p.returncode and "either reduced" in p.stderr
+
+
 def test_reference_volume_masks_the_uint8_output(tmp_path, acquisition):
     proj, geometry = acquisition
     r = HelicalRecon(proj, cache_dir=str(tmp_path / "cache"), device="cpu", params=dict(geometry=geometry), log=lambda *a: None)

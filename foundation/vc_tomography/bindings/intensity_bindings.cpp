@@ -76,6 +76,7 @@ void bind_intensity(nb::module_& m) {
         .def_ro("cols", &IC::cols)
         .def_ro("projection_store", &IC::projection_store)
         .def_ro("reduce", &IC::reduce)
+        .def_ro("bin", &IC::bin)
         .def_ro("cor_main_detector", &IC::cor_main_detector)
         .def_prop_ro("vector", [](const IC& c) { return nb::make_tuple(c.vector[0], c.vector[1]); })
         .def_ro("rot_center", &IC::rot_center)
@@ -125,7 +126,7 @@ void bind_intensity(nb::module_& m) {
         "calibrate_intensity",
         [](const nb::list& scans, double cor_main_detector, const std::vector<std::array<double, 2>>& vectors, const std::string& cache_dir,
            std::optional<std::function<void(const std::string&)>> log, bool progress, const std::string& projection_store, int reduce,
-           double axis_first_scan, const std::vector<std::array<double, 2>>& measured, double quantum) {
+           double axis_first_scan, const std::vector<std::array<double, 2>>& measured, double quantum, int bin) {
             std::vector<calibration::Scan> held;
             for (nb::handle s : scans) held.push_back(scan_of(s));
             std::vector<const calibration::Scan*> all;
@@ -139,10 +140,10 @@ void bind_intensity(nb::module_& m) {
             if (!measured.empty()) layout.axis_second_scan = measured[0][0], layout.second_scan_rows = measured[0][1];
             const auto say = python_log(log);
             nb::gil_scoped_release nogil;
-            return calibration::calibrate_intensity(all, layout, cache_dir, say, progress, projection_store, reduce);
+            return calibration::calibrate_intensity(all, layout, cache_dir, say, progress, projection_store, reduce, bin);
         },
         "scans"_a, "cor_main_detector"_a, "vectors"_a, "cache_dir"_a = "", "log"_a = nb::none(), "progress"_a = false, "projection_store"_a = "", "reduce"_a = 0,
-        "axis_first_scan"_a = 0.0, "measured"_a = std::vector<std::array<double, 2>>(), "quantum"_a = 0.0,
+        "axis_first_scan"_a = 0.0, "measured"_a = std::vector<std::array<double, 2>>(), "quantum"_a = 0.0, "bin"_a = 1,
         "The intensity calibration of any number of scans (the main scan first) in the merged frame of one axis (in the main scan's columns) and a "
         "vector (rows, columns) to every scan after the first: scans beside the main scan on one side of it, and scans at the columns of one of "
         "those at another height (a grid). (vc_tomography::calibration::calibrate_intensity)");
@@ -316,6 +317,22 @@ void bind_intensity(nb::module_& m) {
         },
         "images"_a, "reduce"_a, "chunk_rows"_a,
         "Detector images on the grid of RawReader(reduce=) for frames stored as JPEG 2000. (vc_tomography::calibration::at_resolution)");
+    m.def(
+        "binned_images",
+        [](nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu> images, int bin) {
+            int rows = 0, cols = 0;
+            std::vector<float> r;
+            {
+                nb::gil_scoped_release nogil;
+                r = calibration::binned_images(images.data(), images.shape(0), static_cast<int>(images.shape(1)), static_cast<int>(images.shape(2)), bin, &rows, &cols);
+            }
+            auto out = new_array_t<float>({images.shape(0), static_cast<std::size_t>(rows), static_cast<std::size_t>(cols)});
+            std::copy(r.begin(), r.end(), static_cast<float*>(out.data()));
+            return out;
+        },
+        "images"_a, "bin"_a,
+        "Detector images (n, rows, cols) float32 on the grid of RawReader(bin=): the mean of every bin of bin x bin, unrounded. "
+        "(vc_tomography::calibration::binned_images)");
     m.def("gaussian_filter1d", &gauss<float>, "a"_a, "axis"_a, "sigma"_a, "mode"_a = "reflect", "truncate"_a = 4.0,
           "scipy.ndimage.gaussian_filter1d semantics (reflect | nearest), double accumulation");
     m.def("gaussian_filter1d", &gauss<double>, "a"_a, "axis"_a, "sigma"_a, "mode"_a = "reflect", "truncate"_a = 4.0);

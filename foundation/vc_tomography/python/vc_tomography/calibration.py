@@ -55,6 +55,15 @@ def at_resolution(image, reduce, chunk_rows):
     return out.reshape(x.shape[:-2] + out.shape[-2:])
 
 
+def binned_images(image, bin):
+    """An image of the detector (a dark, a flat: (..., rows, cols)) as RawReader(bin=) gives the frames: the mean of
+    every bin of bin x bin pixels (unrounded), the rows and columns beyond the last whole bin left out.
+    (vc_tomography::calibration::binned_images)"""
+    x = np.asarray(image, np.float32)
+    out = _core.binned_images(np.ascontiguousarray(x.reshape((-1,) + x.shape[-2:])), int(bin))
+    return out.reshape(x.shape[:-2] + out.shape[-2:])
+
+
 def weight_map(flat_stacks, transition_width_vertical=15.0, sigma=10.0, crop_top=0, crop_bottom=0) -> np.ndarray:
     """prepare_weights_double: gaussian_filter(mean(all flats) / max, sigma) * vertical erf border.
     (vc_tomography::calibration::weight_map)"""
@@ -86,7 +95,7 @@ def acquisition_fingerprint(main, companion) -> str:
     return _core.acquisition_fingerprint(main, companion)
 
 
-def calibrate(scans, layout, cache_dir=None, log=print, progress=None, projection_store="", reduce=0):
+def calibrate(scans, layout, cache_dir=None, log=print, progress=None, projection_store="", reduce=0, bin=1):
     """The intensity calibration of the scans, the main scan (the rotation axis in its field) first, in the merged
     frame of `layout` (geometry.merged_layout: cor_main_detector, vectors = [(rows, columns), ..] from the main scan
     to every scan after it, and what it measured). The other scans lie beside the main scan, all on one side of it,
@@ -96,13 +105,15 @@ def calibrate(scans, layout, cache_dir=None, log=print, progress=None, projectio
     cache_dir: the darks / flats reduction and the detector's blur field are cached there, keyed by
     acquisition_fingerprint(); a cache of another acquisition or calibration version is ignored and replaced.
     progress: progress bars for the reduction (default: whenever the log is print).
+    bin: b > 1, of frames read in bins of b x b (RawReader(bin=)): layout in binned pixels, the darks and flats binned
+    from each scan's own (reduced_darks_flats, kept in cache_dir), nothing else cached, no blur field.
     (vc_tomography::calibration::calibrate_intensity)"""
     if progress is None:
         progress = log is print
     cal = _core.calibrate_intensity(list(scans), float(layout["cor_main_detector"]), [tuple(float(x) for x in v) for v in layout["vectors"]],
                                     str(cache_dir or ""), log, bool(progress), str(projection_store), int(reduce),
                                     float(layout.get("axis_first_scan", 0.0)), [tuple(float(x) for x in v) for v in layout.get("measured") or []],
-                                    float(layout.get("quantum", 0.0)))
+                                    float(layout.get("quantum", 0.0)), int(bin))
     return cal, cal.arrays()
 
 

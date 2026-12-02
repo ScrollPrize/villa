@@ -57,12 +57,13 @@ struct Map {
     void source(double x, double y, double& c, double& v) const;
     // a view of the terms in host memory (n, i, j, eu, ev, c0, cs, v0, vs; the rest as given)
     DetectorMapView view() const;
-    // the same map in the pixels of frames read at 1/f (every position and displacement over f)
-    Map reduced(int f) const {
+    // the same map in the pixels of frames read at 1/f whose pixel q sits at the stored position f q + origin
+    // (vc_tomography/raw_reader.hpp, FrameGrid): every displacement and scale over f, every position p to (p - origin) / f
+    Map reduced(int f, double origin = 0) const {
         Map m = *this;
         for (double& v : m.eu) v /= f;
         for (double& v : m.ev) v /= f;
-        m.c0 /= f, m.cs /= f, m.v0 /= f, m.vs /= f;
+        m.c0 = (m.c0 - origin) / f, m.cs /= f, m.v0 = (m.v0 - origin) / f, m.vs /= f;
         return m;
     }
 };

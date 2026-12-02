@@ -203,7 +203,7 @@ bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const Regis
 // ---------------------------------------------------------------- a session: scans kept open for many measurements
 
 struct Session::Impl {
-    int threads = 0, reduce = 0;
+    int threads = 0, reduce = 0, bin = 1;
     std::string store;  // a projection store the frames are read from; "": the detector's files
     std::vector<std::unique_ptr<Record>> records;
     std::vector<std::unique_ptr<Frames>> frames;
@@ -350,10 +350,11 @@ FlatField store_flat_field(const Record& rec, int reduce, int rows, int cols) {
 
 }  // namespace
 
-Session::Session(const std::vector<std::string>& scans, int threads, int reduce, const std::string& store) : impl_(std::make_unique<Impl>()) {
+Session::Session(const std::vector<std::string>& scans, int threads, int reduce, const std::string& store, int bin) : impl_(std::make_unique<Impl>()) {
     if (scans.empty()) throw Error("calibration session: no scan");
     if (reduce < 0 || reduce > 3) throw Error("calibration session: reduce is 0, 1, 2 or 3");
-    impl_->threads = threads, impl_->reduce = reduce, impl_->store = store;
+    const int factor = FrameGrid::of(reduce, bin).factor;
+    impl_->threads = threads, impl_->reduce = reduce, impl_->store = store, impl_->bin = bin;
     for (const std::string& path : scans) {
         // (frames taken from a store: the detector's files are not opened, which a master on a remote mount has
         // by the thousand)
@@ -362,11 +363,11 @@ Session::Session(const std::vector<std::string>& scans, int threads, int reduce,
         impl_->records.push_back(std::make_unique<Record>(read_record(path, store.empty() && !io::source::remote(path))));
         Record& rec = *impl_->records.back();
         if (!store.empty()) frames_from_store(rec, projection_store_tile_group(store, rec.sample_name));
-        impl_->frames.push_back(std::make_unique<Frames>(rec, threads, reduce));
-        if (reduce) {  // the record of a detector whose pixels are 2^reduce times as large
+        impl_->frames.push_back(std::make_unique<Frames>(rec, threads, reduce, bin));
+        if (factor > 1) {  // the record of a detector whose pixels are 2^reduce (or bin) times as large
             const auto size = rec.technique.items.find("scan/sample_pixel_size");
             if (size == rec.technique.items.end()) throw Error("calibration session: the record of " + path + " states no pixel size");
-            for (double& v : size->second.num) v *= static_cast<double>(1 << reduce);
+            for (double& v : size->second.num) v *= static_cast<double>(factor);
         }
         impl_->flats.emplace_back();
     }
@@ -374,6 +375,8 @@ Session::Session(const std::vector<std::string>& scans, int threads, int reduce,
 }
 Session::~Session() = default;
 int Session::reduce() const { return impl_->reduce; }
+int Session::bin() const { return impl_->bin; }
+FrameGrid Session::grid() const { return FrameGrid::of(impl_->reduce, impl_->bin); }
 
 std::size_t Session::size() const { return impl_->records.size(); }
 const Record& Session::record(int scan) const { return *impl_->records.at(static_cast<std::size_t>(scan)); }
@@ -381,6 +384,19 @@ Frames& Session::frames(int scan) { return *impl_->frames.at(static_cast<std::si
 const FlatField& Session::flat_field(int scan) {
     auto& ff = impl_->flats.at(static_cast<std::size_t>(scan));
     if (ff) return *ff;
+    if (impl_->bin > 1) {
+        // binned: the dark and mean flat of the stored frames (of the store's level 0 where the frames are a store's),
+        // binned as the frames are
+        Frames stored(record(scan), impl_->threads);
+        const FlatField full = impl_->store.empty() ? make_flat_field(stored) : store_flat_field(record(scan), 0, stored.rows(), stored.cols());
+        FlatField binned;
+        binned.dark = binned_images(full.dark.data(), 1, full.rows, full.cols, impl_->bin, &binned.rows, &binned.cols);
+        binned.gain = binned_images(full.gain.data(), 1, full.rows, full.cols, impl_->bin);
+        for (float& g : binned.gain) g = std::max(1.0f, g);
+        if (binned.rows != frames(scan).rows() || binned.cols != frames(scan).cols()) throw Error("calibration session: the binned dark and flat are not of the binned frames' size");
+        ff = std::make_unique<FlatField>(std::move(binned));
+        return *ff;
+    }
     if (!impl_->reduce) {
         ff = std::make_unique<FlatField>(make_flat_field(frames(scan)));
         return *ff;

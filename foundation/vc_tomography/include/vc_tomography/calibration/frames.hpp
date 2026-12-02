@@ -26,12 +26,15 @@ class Frames {
     // have none and are refused when read). rows(), cols() and every row below are then the reduced frame's.
     // The record's pieces may name scan groups of a projection store where they would name files
     // (vc_tomography/projection_store.hpp; Session does that): `reduce` is then the store's level.
-    explicit Frames(const Record& rec, int n_threads = 0, int reduce = 0);
+    // bin b > 1 (reduce 0): every frame in bins of b x b stored pixels, their mean (RawReader's bin); rows(), cols() and
+    // every row below are then the binned frame's (a binned pixel sits at the middle of its bin: FrameGrid).
+    explicit Frames(const Record& rec, int n_threads = 0, int reduce = 0, int bin = 1);
     ~Frames();
     const Record& record() const { return *rec_; }
     int rows() const { return rows_; }
     int cols() const { return cols_; }
     int reduce() const { return reduce_; }
+    int bin() const { return bin_; }
 
     // rows [row0[i], row0[i] + nrows) of frame frame[i] of stretch `stretch` -> out (n, nrows, cols).
     // Rows outside the detector are 0.
@@ -76,7 +79,7 @@ class Frames {
   private:
     void locate(int stretch, std::int64_t frame, std::int32_t& file, std::int32_t& index) const;
     const Record* rec_;
-    int rows_ = 0, cols_ = 0, n_threads_ = 0, reduce_ = 0;
+    int rows_ = 0, cols_ = 0, n_threads_ = 0, reduce_ = 0, bin_ = 1;
     std::unique_ptr<RawReader> reader_;
     std::vector<std::vector<std::int32_t>> piece_file_;  // per stretch, per piece: index into the reader's files
 };

@@ -146,7 +146,25 @@ bool htj2k_float_frames_supported() { return j2k::openjph_available(); }
 bool jpeg2000_frames_supported() { return j2k::available(); }
 std::vector<std::uint8_t> jpeg2000_chunk(const std::uint16_t* values, int rows, int cols) { return j2k::encode_chunk(values, cols, rows); }
 
-RawReader::RawReader(std::vector<std::string> files, std::string dataset, int rows, int cols, int reduce, std::string dtype, bool selective, std::string decoder)
+FrameGrid FrameGrid::of(int reduce, int bin) {
+    if (reduce < 0 || reduce > 3) throw Error("reduce is 0 (as stored), 1 (a half), 2 (a quarter) or 3 (an eighth)");
+    if (bin < 1) throw Error("bin is 1 (none) or more: the stored pixels of a side of a bin");
+    if (reduce && bin > 1) throw Error("frames are read either reduced (reduce " + std::to_string(reduce) + ") or binned (bin " + std::to_string(bin) + "), not both");
+    FrameGrid g;
+    if (bin > 1) g.factor = bin, g.origin = (bin - 1) / 2.0;
+    else g.factor = 1 << reduce;
+    return g;
+}
+
+int FrameGrid::size(int n) const { return origin != 0 ? n / factor : (n + factor - 1) / factor; }
+
+std::string FrameGrid::text() const {
+    if (factor == 1) return "as stored";
+    if (origin != 0) return "bin " + std::to_string(factor) + " x " + std::to_string(factor);
+    return "1/" + std::to_string(factor);
+}
+
+RawReader::RawReader(std::vector<std::string> files, std::string dataset, int rows, int cols, int reduce, std::string dtype, bool selective, std::string decoder, int bin)
     : dtype_(std::move(dtype)), sample_bytes_(dtype_ == "float32" ? 4 : 2), selective_(selective), use_openjph_(decoder == "openjph" || (decoder == "auto" && sample_bytes_ == 4)), files_(std::move(files)), dataset_(std::move(dataset)), rows_(rows), cols_(cols), stored_rows_(rows), stored_cols_(cols), reduce_(reduce),
       sync_(std::make_unique<Sync>()), cache_(std::make_unique<Cache>()) {
     if (decoder != "auto" && decoder != "openjph") throw Error("RawReader: decoder must be auto or openjph");
@@ -156,6 +174,10 @@ RawReader::RawReader(std::vector<std::string> files, std::string dataset, int ro
     if (sample_bytes_ == 2 && (rows % (1 << reduce) || cols % (1 << reduce)))
         throw Error("RawReader: frames of " + std::to_string(rows) + " x " + std::to_string(cols) + " cannot be read at 1/" + std::to_string(1 << reduce) + " (not multiples of it)");
     rows_ = 1 + ((rows - 1) >> reduce), cols_ = 1 + ((cols - 1) >> reduce);
+    FrameGrid::of(reduce, bin);  // (checks the two)
+    bin_ = bin, binned_rows_ = rows / bin, binned_cols_ = cols / bin;
+    if (bin > 1 && (binned_rows_ < 1 || binned_cols_ < 1))
+        throw Error("RawReader: frames of " + std::to_string(rows) + " x " + std::to_string(cols) + " hold no whole bin of " + std::to_string(bin) + " x " + std::to_string(bin));
     infos_.resize(files_.size());
     remote_.resize(files_.size());
     whole_.assign(files_.size(), 0);
@@ -692,7 +714,19 @@ void RawReader::set_prefetch_threads(int threads) {
         });
 }
 
-void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n, int nrows) {
+void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0_given, std::size_t n, int nrows_given) {
+    // with a bin: the stored rows of the bins announced
+    std::vector<int32_t> stored_row0;
+    const int32_t* row0 = row0_given;
+    int nrows = nrows_given;
+    if (bin_ > 1) {
+        stored_row0.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const int a = std::max(0, row0_given[i]), b = std::min(binned_rows_, row0_given[i] + nrows_given);
+            stored_row0[i] = b > a ? row0_given[i] * bin_ : -(nrows_given * bin_);  // (nothing of the frame: outside the rows)
+        }
+        row0 = stored_row0.data(), nrows = nrows_given * bin_;
+    }
     // plain frames of remote files read by byte ranges: the rows are requested now, in the background
     try {
         bool on = false;
@@ -847,13 +881,87 @@ RawReader::Storage RawReader::storage(int file) {
 void RawReader::read_rows(const int32_t* files, const int32_t* frames, const int32_t* row0, std::size_t n,
                           int nrows, uint16_t* out, int threads, std::size_t stride) {
     if (sample_bytes_ != 2) throw Error("RawReader: output type does not match reader dtype");
-    read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
+    if (bin_ > 1) read_binned(files, frames, row0, n, nrows, out, threads, stride);
+    else read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
 }
 
 void RawReader::read_rows(const int32_t* files, const int32_t* frames, const int32_t* row0, std::size_t n,
                           int nrows, float* out, int threads, std::size_t stride) {
     if (sample_bytes_ != 4) throw Error("RawReader: output type does not match reader dtype");
-    read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
+    if (bin_ > 1) read_binned(files, frames, row0, n, nrows, out, threads, stride);
+    else read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
+}
+
+namespace {
+
+// rows [0, nrows) of out (stride cols_out) <- the means of bin x bin of `in` (nrows bin rows of cols_in values; the
+// columns beyond cols_out bin left out). uint16: rounded to the nearest count, halves up.
+void bin_rows(const std::uint16_t* in, int nrows, int cols_in, int bin, std::uint16_t* out, int cols_out) {
+    const std::uint32_t n = static_cast<std::uint32_t>(bin) * static_cast<std::uint32_t>(bin), half = n / 2;
+    std::vector<std::uint32_t> sum(static_cast<std::size_t>(cols_out));
+    for (int r = 0; r < nrows; ++r) {
+        std::fill(sum.begin(), sum.end(), 0u);
+        for (int y = 0; y < bin; ++y) {
+            const std::uint16_t* row = in + (static_cast<std::size_t>(r) * bin + y) * static_cast<std::size_t>(cols_in);
+            if (bin == 2)
+                for (int c = 0; c < cols_out; ++c) sum[c] += static_cast<std::uint32_t>(row[2 * c]) + row[2 * c + 1];
+            else
+                for (int c = 0; c < cols_out; ++c)
+                    for (int x = 0; x < bin; ++x) sum[c] += row[static_cast<std::size_t>(c) * bin + x];
+        }
+        std::uint16_t* o = out + static_cast<std::size_t>(r) * cols_out;
+        for (int c = 0; c < cols_out; ++c) o[c] = static_cast<std::uint16_t>((sum[c] + half) / n);
+    }
+}
+
+void bin_rows(const float* in, int nrows, int cols_in, int bin, float* out, int cols_out) {
+    const double n = static_cast<double>(bin) * bin;
+    std::vector<double> sum(static_cast<std::size_t>(cols_out));
+    for (int r = 0; r < nrows; ++r) {
+        std::fill(sum.begin(), sum.end(), 0.0);
+        for (int y = 0; y < bin; ++y) {
+            const float* row = in + (static_cast<std::size_t>(r) * bin + y) * static_cast<std::size_t>(cols_in);
+            for (int c = 0; c < cols_out; ++c)
+                for (int x = 0; x < bin; ++x) sum[c] += row[static_cast<std::size_t>(c) * bin + x];
+        }
+        float* o = out + static_cast<std::size_t>(r) * cols_out;
+        for (int c = 0; c < cols_out; ++c) o[c] = static_cast<float>(sum[c] / n);
+    }
+}
+
+}  // namespace
+
+template <class T>
+void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n, int nrows, T* out,
+                            int n_threads, std::size_t out_stride) {
+    if (nrows < 0) throw Error("RawReader: nrows must be nonnegative");
+    if (nrows == 0 || n == 0) return;
+    const int B = bin_, C = binned_cols_;
+    if (!out_stride) out_stride = static_cast<std::size_t>(nrows) * C;
+    if (out_stride < static_cast<std::size_t>(nrows) * C) throw Error("RawReader: output stride is too small");
+    const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());
+    // the stored rows of every bin of the request, a batch of frames at a time (about 256 MiB of them)
+    const std::size_t stored_frame = static_cast<std::size_t>(nrows) * B * static_cast<std::size_t>(cols_);
+    const std::size_t batch = std::max<std::size_t>(1, (std::size_t{256} << 20) / (stored_frame * sizeof(T)));
+    std::vector<T> stored(std::min(batch, n) * stored_frame);
+    std::vector<int32_t> stored_row0(std::min(batch, n));
+    for (std::size_t i0 = 0; i0 < n; i0 += batch) {
+        const std::size_t m = std::min(batch, n - i0);
+        for (std::size_t j = 0; j < m; ++j) stored_row0[j] = row0[i0 + j] * B;
+        read_rows_impl(file_index + i0, frame_index + i0, stored_row0.data(), m, nrows * B, stored.data(), nt, 0);
+#pragma omp parallel for schedule(static) num_threads(nt)
+        for (std::ptrdiff_t t = 0; t < static_cast<std::ptrdiff_t>(m) * nrows; ++t) {
+            const std::size_t j = static_cast<std::size_t>(t) / nrows;
+            const int r = static_cast<int>(t % nrows);
+            T* o = out + (i0 + j) * out_stride + static_cast<std::size_t>(r) * C;
+            const int binned_row = row0[i0 + j] + r;
+            if (binned_row < 0 || binned_row >= binned_rows_) {  // (beyond the last whole bin: as beyond the frame)
+                std::fill(o, o + C, T(0));
+                continue;
+            }
+            bin_rows(stored.data() + j * stored_frame + static_cast<std::size_t>(r) * B * cols_, 1, cols_, B, o, C);
+        }
+    }
 }
 
 void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n,
@@ -1020,10 +1128,25 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     if (!error.empty()) throw Error(error);
 }
 
-void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_index, std::size_t n, int nrows,
-                             const std::function<void(std::size_t, int, int, const uint16_t*)>& visit, int n_threads) {
+void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_index, std::size_t n, int nrows_given,
+                             const std::function<void(std::size_t, int, int, const uint16_t*)>& visit_given, int n_threads) {
     if (sample_bytes_ != 2) throw Error("RawReader: uint16 visit_frames cannot read float32 data; use read_rows");
-    if (nrows < 1) throw Error("RawReader: visit_frames needs nrows >= 1");
+    if (nrows_given < 1) throw Error("RawReader: visit_frames needs nrows >= 1");
+    // with a bin: the stored frames visited in pieces of whole bins of rows, each piece binned before it is handed on
+    int nrows = nrows_given;
+    std::function<void(std::size_t, int, int, const uint16_t*)> binning;
+    if (bin_ > 1) {
+        nrows = nrows_given * bin_;
+        binning = [this, &visit_given](std::size_t i, int r0, int nr, const uint16_t* data) {
+            const int b0 = r0 / bin_, nb = std::min(nr / bin_, binned_rows_ - b0);  // (r0: a multiple of the piece, of whole bins)
+            if (nb <= 0) return;
+            thread_local std::vector<uint16_t> binned;
+            binned.resize(static_cast<std::size_t>(nb) * binned_cols_);
+            bin_rows(data, nb, cols_, bin_, binned.data(), binned_cols_);
+            visit_given(i, b0, nb, binned.data());
+        };
+    }
+    const auto& visit = bin_ > 1 ? binning : visit_given;
     std::map<int, std::vector<std::size_t>> by_file;
     for (std::size_t i = 0; i < n; ++i) by_file[file_index[i]].push_back(i);
     {
@@ -1152,12 +1275,12 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
 void RawReader::read_frames(const int32_t* file_index, const int32_t* frame_index, std::size_t n, uint16_t* out,
                             int n_threads) {
     std::vector<int32_t> row0(n, 0);
-    read_rows(file_index, frame_index, row0.data(), n, rows_, out, n_threads);
+    read_rows(file_index, frame_index, row0.data(), n, rows(), out, n_threads);
 }
 
 void RawReader::read_frames(const int32_t* files, const int32_t* frames, std::size_t n, float* out, int threads) {
     std::vector<int32_t> row0(n, 0);
-    read_rows(files, frames, row0.data(), n, rows_, out, threads);
+    read_rows(files, frames, row0.data(), n, rows(), out, threads);
 }
 
 }  // namespace vc_tomography

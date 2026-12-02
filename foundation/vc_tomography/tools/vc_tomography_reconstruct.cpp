@@ -31,6 +31,10 @@
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
 // geometry calibration was made on are used.
+// --bin B: the frames read in bins of B x B stored pixels, each the bin's mean (a detector's mean binning, done on
+// reading; any B, the rows and columns beyond the last whole bin left out), the darks and flats binned the same way;
+// the slices are of the binned frames (pixels B times the stored ones). Not with --reduce. A geometry calibration the
+// run makes in its cache is measured on the binned frames too; one given (--set geometry=FILE) is used as it is.
 // A mosaic (--set geometry=FILE names a joint geometry calibration of tiles: scans at several places on the rotation
 // stage, each with its place): the whole mosaic is reconstructed as one slice by one filtered backprojection
 // (vc_tomography::MosaicReconstruction, vc_tomography/mosaic.hpp). Slices are numbered from 0 (--fractions, -n, --z or
@@ -91,6 +95,7 @@ const Spec& option_spec() {
                                {"previews", 0, 'b'},       {"no_preview", 0, 'b'},     {"overwrite", 0, 'b'},       {"set", -2, 's'},
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
+                               {"bin", 1, 'i'},
                                {"fetch_report", 1, 'f'},
                            },
                            {{"-n", "n_slices"}},
@@ -107,7 +112,7 @@ int usage() {
                  "                           [--reference_cache DIR] [--chunk N] [--zarr_chunks CZ CY CX] [--levels N] [--compression none|zlib]\n"
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
-                 "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--keep_tiles]\n"
+                 "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
                  "                           [--stream_dir DIR] [--fetch_report SECONDS]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
@@ -565,6 +570,7 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
     o.log = say;
     if (a.get("projection_store")) o.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) o.reduce = static_cast<int>(a.number("reduce"));
+    if (a.get("bin")) o.bin = static_cast<int>(a.number("bin"));
     MosaicReconstruction r(a.text("projections"), geometry, o);
     const auto [lo, hi] = r.doable();
     const int N = r.size();
@@ -730,6 +736,7 @@ int run(int argc, char** argv) {
     opt.progress = true;
     if (a.get("projection_store")) opt.projection_store = fs::absolute(a.text("projection_store")).lexically_normal().string();
     if (a.get("reduce")) opt.reduce = static_cast<int>(a.number("reduce"));
+    if (a.get("bin")) opt.bin = static_cast<int>(a.number("bin"));
     Reconstruction r(a.text("projections"), parse_settings(sets), opt);
     Run run;
     run.a = a;

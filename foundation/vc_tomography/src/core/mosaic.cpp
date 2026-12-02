@@ -898,7 +898,7 @@ struct MosaicReconstruction::Impl {
         o.params = tile_params;
         if (static_cast<int>(k) != anchor || n_angles) o.row_origin = row_origin + t.pub.height;
         o.cache_dir = options.cache_dir;
-        o.reduce = options.reduce;
+        o.reduce = options.reduce, o.bin = options.bin;
         o.projections = t.projections;
         o.log = options.log;
         if (t.reduced) o.reduced = &*t.reduced;
@@ -920,7 +920,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.collector->rebin_angles = I.options.rebin_angles;
     I.geometry = geometry_text;
     if (I.options.reduce < 0 || I.options.reduce > 3) throw Error("mosaic: reduce is 0, 1, 2 or 3");
-    I.factor = 1 << I.options.reduce;
+    I.factor = FrameGrid::of(I.options.reduce, I.options.bin).factor;
     const Json cal = Json::parse(geometry_text);
     const Json* model = cal.find("model");
     if (!model || !model->is(Json::String) || model->string != "joint") throw Error("mosaic: a joint geometry calibration (vc_tomography_calibration geometry's file) is needed");
@@ -1074,6 +1074,7 @@ std::string MosaicReconstruction::info_json() const {
         .set("columns", Json::whole_number(I.cols))
         .set("pixel_size_m", Json::of(I.pixel_size_m))
         .set("reduce", Json::whole_number(I.options.reduce))
+        .set("bin", Json::whole_number(I.options.bin))
         .set("row_origin", Json::of(I.row_origin))
         .set("anchor", Json::of(I.tiles[static_cast<std::size_t>(I.anchor)].pub.name))
         .set("taper", Json::whole_number(c.taper))

@@ -25,6 +25,14 @@
 // storage() of a group reports codec "projection store (Zarr)", compressed false and the chunk_rows of the files
 // the store was made from.
 //
+// A bin of b x b (bin = b > 1, with reduce 0): frames of (rows / b, cols / b) values (rounded down: the stored rows and
+// columns beyond the last whole bin are left out), value (j, k) the mean of the stored pixels (j b .. j b + b - 1,
+// k b .. k b + b - 1), as a detector's mean binning (Lima Bin_Mean) gives it. uint16 values are rounded to the
+// nearest count (halves up), float32 ones are the mean as it is. Everything below (rows(), cols(), every row index
+// and count) is then in binned values; the stored frames may be of any kind (plain, JPEG 2000 read whole, a
+// projection store's level 0), all of their rows of a bin are read. The binned pixel (j, k) is centred on the
+// stored position (j, k) b + (b - 1) / 2 (FrameGrid, below), not on (j, k) b as a reduced one is.
+//
 // dtype="float32": also reads reconstructed B2JPF32 HTJ2K volumes using OpenJPH
 // (fetched by CMake). Odd frame dimensions round up at lower resolutions. Whole
 // frame chunks may be odd; internal chunk boundaries must align with 2^reduce.
@@ -44,16 +52,37 @@
 
 namespace vc_tomography {
 
+// How the frames read relate to the frames stored: pixel q of a frame read sits at the stored position
+// factor q + origin, the same along rows and columns. A geometry in stored pixels holds for the frames read with
+// every position p taken to (p - origin) / factor and every length (a difference of positions) to length / factor.
+//   reduce r (a JPEG 2000 codestream's lower resolution, a projection store's level): factor 2^r, origin 0 (the
+//            wavelet's low band at the stored pixel factor q)
+//   bin b    (the mean of b x b stored pixels, RawReader's bin): factor b, origin (b - 1) / 2 (the middle of the bin)
+struct FrameGrid {
+    int factor = 1;
+    double origin = 0;
+    // reduce 0 .. 3 and bin >= 1, not both above their first value (an Error otherwise)
+    static FrameGrid of(int reduce, int bin);
+    bool binned() const { return factor > 1 && origin != 0; }
+    double read(double stored) const { return (stored - origin) / factor; }    // a position
+    double stored(double read) const { return factor * read + origin; }
+    // the frames read of frames of n stored rows (or columns): whole bins, or a reduced resolution's (rounded up)
+    int size(int n) const;
+    std::string text() const;  // "1/2^r (reduce r)", "bin b x b", "as stored"
+};
+
 class RawReader {
   public:
     // rows, cols: of a frame as stored
     RawReader(std::vector<std::string> files, std::string dataset, int rows, int cols, int reduce = 0,
-              std::string dtype = "uint16", bool selective = true, std::string decoder = "auto");
+              std::string dtype = "uint16", bool selective = true, std::string decoder = "auto", int bin = 1);
     ~RawReader();
 
-    int rows() const { return rows_; }  // of a frame as it is read (reduced)
-    int cols() const { return cols_; }
+    int rows() const { return bin_ > 1 ? binned_rows_ : rows_; }  // of a frame as it is read (reduced or binned)
+    int cols() const { return bin_ > 1 ? binned_cols_ : cols_; }
     int reduce() const { return reduce_; }
+    int bin() const { return bin_; }
+    FrameGrid grid() const { return FrameGrid::of(reduce_, bin_); }
     const std::string& dtype() const { return dtype_; }
     // Payload bytes requested through pread, including compressed headers. Excludes
     // HDF5 metadata and any read-ahead/caching performed by the filesystem.
@@ -145,6 +174,11 @@ class RawReader {
     void decode_chunk(int fd, int file, const FileInfo& fi, std::size_t at,
                       std::vector<std::uint8_t>& raw, void* tile);
     void read_rows_impl(const int32_t*, const int32_t*, const int32_t*, std::size_t, int, void*, int, std::size_t);
+    // read_rows of a reader with a bin: the stored rows of the bins read through read_rows_impl, a batch of frames at a
+    // time, and averaged
+    template <class T>
+    void read_binned(const int32_t*, const int32_t*, const int32_t*, std::size_t, int, T*, int, std::size_t);
+    int bin_ = 1, binned_rows_ = 0, binned_cols_ = 0;
     std::string dtype_;
     int sample_bytes_;
     bool selective_, use_openjph_;

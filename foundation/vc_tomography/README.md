@@ -33,7 +33,7 @@ it. See [Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-a-
 | `vc_tomography_composite` | Renders max and mean composites along a tifxyz surface, from a reconstructed volume or directly from the projections. |
 | `vc_tomography_download_projections` | Downloads the frames for a slab of a scan, optionally at reduced resolution, optionally straight into a projection store. |
 | `vc_tomography_projections_zarr` | Combines downloaded reduced-resolution copies into one multiscale projection store. |
-| `python -m vc_tomography.fetch_band` | Fetches a thin band of slices at full resolution over SFTP, as a sparse mirror of the scans' raw data (only the frame chunks holding the band's rows). |
+| `python -m vc_tomography.fetch_band` | Fetches a thin band of slices at full resolution over SFTP, as a sparse mirror of the scans' raw data (only the frame chunks holding the band's rows; of plain, uncompressed frames only those rows). |
 
 `networks/denoising/` holds a Noise2Inverse denoiser for reconstructed volumes (needs the `denoise` extra; see
 [Denoising](docs/denoising.md)). `evaluation/` holds scripts that compare reconstruction methods and

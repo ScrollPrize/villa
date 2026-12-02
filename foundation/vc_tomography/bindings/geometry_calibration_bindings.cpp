@@ -454,33 +454,34 @@ void bind_geometry_calibration(nb::module_& m) {
     m.def(
         "calibrate_geometry",
         [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, int order, int threads, int patch,
-           std::optional<std::function<void(const std::string&)>> log, int reduce, const std::string& projections, bool rows_from_middle, bool radial_map) {
+           std::optional<std::function<void(const std::string&)>> log, int reduce, const std::string& projections, bool rows_from_middle, bool radial_map, int bin) {
             gc::Options opt;
             opt.row_time = row_time ? *row_time : std::nan("");
             opt.rows_from_middle = rows_from_middle, opt.radial_map = radial_map;
             opt.device = parse_device(device, true);
-            opt.order = order, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.projections = projections;
+            opt.order = order, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections;
             opt.log = vc_tomography::py::python_log(log);
             nb::gil_scoped_release nogil;
             return gc::calibrate_geometry(scans, opt);
         },
         "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = 3, "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
-        "rows_from_middle"_a = false, "radial_map"_a = false,
+        "rows_from_middle"_a = false, "radial_map"_a = false, "bin"_a = 1,
         "The geometry calibration of the scans of one sample (a scan with the rotation axis inside its field first), as JSON text\n"
         "(vc_tomography::calibration::geometry_calibration::calibrate_geometry; vc_tomography_calibration geometry).");
     m.def(
         "geometry_to_stored_pixels",
-        [](const gc::Acquisition& acq, const std::string& parameters, int rows, int cols, int f) {
+        [](const gc::Acquisition& acq, const std::string& parameters, int rows, int cols, int f, double origin) {
             gc::Acquisition stored = acq;
             gc::GeometrySolution s;
             s.parameters = parameters_of(acq, parameters);
             gc::GeometryReport told;
             told.scans.resize(acq.scans.size());
-            gc::to_stored_pixels(stored, s, told, rows, cols, f);
+            gc::to_stored_pixels(stored, s, told, rows, cols, f, origin);
             return nb::make_tuple(gc::parameters_json(stored, s.parameters), gc::acquisition_json(stored));
         },
-        "acquisition"_a, "parameters"_a, "rows"_a, "cols"_a, "f"_a,
-        "Parameters found on frames read at 1 / f, in the pixels of the frames as stored (rows x cols): (the parameters, the\n"
+        "acquisition"_a, "parameters"_a, "rows"_a, "cols"_a, "f"_a, "origin"_a = 0.0,
+        "Parameters found on frames read at 1 / f whose pixel q sits at the stored position f q + origin (0 for a reduced resolution, (f - 1) / 2\n"
+        "for a bin), in the pixels of the frames as stored (rows x cols): (the parameters, the\n"
         "layout without its per-frame series), each as JSON text. (vc_tomography::calibration::geometry_calibration::to_stored_pixels)");
     m.def("geometry_calibration_save", &gc::save_text, "text"_a, "path"_a, "The text written whole or not at all.");
 }

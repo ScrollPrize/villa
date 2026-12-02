@@ -14,6 +14,7 @@
 #include "vc_tomography/calibration/frames.hpp"
 #include "vc_tomography/calibration/record.hpp"
 #include "vc_tomography/calibration/solve.hpp"
+#include "vc_tomography/raw_reader.hpp"
 
 namespace vc_tomography::calibration {
 
@@ -90,6 +91,12 @@ MeasureTiming measure_timing(bool reset = false);
 // the motors) comes out in reduced pixels wherever it is turned into pixels. The record's stretches keep the
 // stored frame size. The stored position (c, v) is the reduced position (c, v) / 2^reduce, nothing added.
 //
+// bin = b > 1 (reduce 0): the same on a detector whose pixels are the bins of b x b stored ones, the frames read in such
+// bins (their mean: RawReader's bin, a detector's mean binning) from the detector's files or the store's level 0; the
+// dark and mean flat binned the same way (binned_images). As at a reduced resolution everything is then in binned
+// pixels, the record's pixel size that of a binned pixel; the binned pixel (c, v) sits at the stored position
+// (c, v) b + (b - 1) / 2 (FrameGrid).
+//
 // store: a projection store (vc_tomography/projection_store.hpp, made by vc_tomography_projections_zarr) to read the frames
 // from, STORE.zarr: scan k's frames are those of the tile group STORE.zarr/<the record's label>, at the level
 // `reduce`, which the store must hold; its dark and mean flat are the means of the store's own (float images
@@ -97,8 +104,10 @@ MeasureTiming measure_timing(bool reset = false);
 // always and may lie anywhere (the detector's files beside them are not opened).
 class Session {
   public:
-    explicit Session(const std::vector<std::string>& scans, int threads = 0, int reduce = 0, const std::string& store = "");
+    explicit Session(const std::vector<std::string>& scans, int threads = 0, int reduce = 0, const std::string& store = "", int bin = 1);
     int reduce() const;
+    int bin() const;
+    FrameGrid grid() const;  // the frames read against the stored ones
     ~Session();
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;

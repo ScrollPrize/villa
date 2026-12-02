@@ -73,3 +73,32 @@ def test_sparse_copy_holds_the_band_chunks_alone(tmp_path, monkeypatch):
         np.testing.assert_array_equal(sparse.read_rows(*args), full.read_rows(*args))
     with pytest.raises(Exception, match="blosc2"):
         sparse.read_rows(zero, zero, np.array([300], np.int32), 1)
+
+
+def test_plain_frames_fetch_the_band_rows_alone(tmp_path, monkeypatch):
+    """Frames stored without a filter, a chunk per whole frame: only the band's rows are fetched (their bytes in
+    the chunk), overlapping windows once; the frame's other rows read as zeros (away from the metadata's blocks)."""
+    rows, cols = 1000, 256
+    source = tmp_path / "raw" / "scan" / "det.h5"
+    source.parent.mkdir(parents=True)
+    data = np.random.default_rng(2).integers(1, 60000, (3, rows, cols)).astype(np.uint16)
+    with h5py.File(source, "w") as f:
+        f.create_dataset("data", data=data, chunks=(1, rows, cols))
+    sftp = _FakeSFTP()
+    monkeypatch.setattr(fetch_band, "_connect", lambda spec: sftp)
+    job = dict(tile="T", role="projection", entry="5.1", file="scan/det.h5", dataset="data", rows=rows,
+               row_windows={"0": [[400, 410], [405, 420], [990, 1010]], "1": [[500, 501]]}, id="job")
+    out = tmp_path / "out"
+    result = fetch_band._run_job(job, str(out), "esrf:" + str(tmp_path / "raw"), str(tmp_path / "raw"), 0)
+    record = json.loads((out / "scan" / "det.h5.band.json").read_text())
+    with h5py.File(source, "r") as f:
+        chunk = [f["data"].id.get_chunk_info(i).byte_offset for i in range(3)]
+    row = cols * 2
+    assert list(zip(record["fetched"]["offsets"], record["fetched"]["lengths"])) == [
+        (chunk[0] + 400 * row, 20 * row), (chunk[0] + 990 * row, 10 * row), (chunk[1] + 500 * row, row)]
+    assert result["bytes"] < 31 * row + 4 * 65536             # the rows and the metadata's blocks, not two frames
+    with h5py.File(out / "scan" / "det.h5", "r") as f:
+        got = f["data"][:]
+    for frame, lo, hi in ((0, 400, 420), (0, 990, 1000), (1, 500, 501)):
+        np.testing.assert_array_equal(got[frame, lo:hi], data[frame, lo:hi])
+    assert not got[0, 420:990].any() and not got[1, 200:500].any() and not got[1, 501:900].any() and not got[2, 200:900].any()

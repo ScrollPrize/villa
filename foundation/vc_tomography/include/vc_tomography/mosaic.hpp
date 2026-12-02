@@ -195,6 +195,7 @@ struct MosaicOptions {
     // its interpolation, oversampling and ramp window, z_interp, x_interp. rebin_angles takes beam_divergence.
     std::string params = "{}";
     int reduce = 0;                 // 1, 2, 3: frames read at a half, a quarter, an eighth
+    int bin = 1;                    // b > 1 (reduce 0): frames read in bins of b x b stored pixels (TileOptions::bin)
     std::string projection_store;   // STORE.zarr: every tile's frames (and darks and flats where its files are not on disk) from its group
     std::string cache_dir;          // the tiles' reduced darks and flats are kept there
     int taper = 200;                // CanvasConfig::taper in stored pixels

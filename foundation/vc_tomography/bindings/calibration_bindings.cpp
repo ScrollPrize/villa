@@ -103,9 +103,9 @@ using RowList = nb::ndarray<const std::int32_t, nb::ndim<1>, nb::c_contig, nb::d
 // and mean flat, and comparisons of blocks placed by the caller.
 struct PySession {
     std::unique_ptr<Session> s;
-    PySession(const std::vector<std::string>& scans, int threads, int reduce, const std::string& store) {
+    PySession(const std::vector<std::string>& scans, int threads, int reduce, const std::string& store, int bin) {
         nb::gil_scoped_release nogil;
-        s = std::make_unique<Session>(scans, threads, reduce, store);
+        s = std::make_unique<Session>(scans, threads, reduce, store, bin);
     }
     const Stretch& stretch(int scan, int index) const { return s->record(scan).stretches.at(static_cast<std::size_t>(index)); }
 
@@ -402,10 +402,12 @@ void bind_calibration(nb::module_& m) {
     nb::class_<PySession>(m, "CalibrationSession",
                           "The scans of one acquisition kept open (axis inside the field first): what the record states per frame, the raw frames as stored, "
                           "each scan's dark and mean flat, and registrations of blocks placed by the caller. Nothing of the reconstruction's calibration is used.")
-        .def(nb::init<const std::vector<std::string>&, int, int, const std::string&>(), "scans"_a, "threads"_a = 0, "reduce"_a = 0, "store"_a = "",
+        .def(nb::init<const std::vector<std::string>&, int, int, const std::string&, int>(), "scans"_a, "threads"_a = 0, "reduce"_a = 0, "store"_a = "", "bin"_a = 1,
              "reduce = 1, 2, 3: the same acquisition on a detector with pixels 2^reduce times as large, the frames read at a half, a quarter, an eighth from their "
              "JPEG 2000 codestreams: rows, columns, the dark and gain, the pixel size and every measurement are then in reduced pixels (stored position / 2^reduce). "
-             "store: a projection store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, each scan's from the tile group named by its label, at the level `reduce`.")
+             "store: a projection store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, each scan's from the tile group named by its label, at the level `reduce`. "
+             "bin = b > 1 (reduce 0): the frames read in bins of b x b stored pixels, their mean, everything in binned pixels as at a reduced resolution; a binned "
+             "pixel q sits at the stored position b q + (b - 1) / 2.")
         .def("info", &PySession::info, "scan"_a)
         .def("stretches", &PySession::stretches, "scan"_a)
         .def("series", &PySession::series, "scan"_a, "stretch"_a, "name"_a,

@@ -310,9 +310,9 @@ int window_edge(double axis, int cols) { return 2.0 * std::min(axis, cols - 1 - 
 // travels nearly the detector's height per turn, in frames read reduced; the cut then takes what fits beside its
 // margins, 32 rows of 56); 0: none.
 int turn_rows(int rows, double travel, int least) { return rows - travel >= 128 ? 128 : rows - travel >= least ? 48 : 0; }
-// PlanCounts::turn_least of frames read at 1 / 2^reduce: a patch of the registration (128 stored pixels, at least
+// PlanCounts::turn_least of frames read at 1 / factor (reduced or binned): a patch of the registration (128 stored pixels, at least
 // 32 samples) and the margins of its cut
-int turn_least(int reduce) { return reduce ? std::max(32, 128 >> reduce) + 24 : 128; }
+int turn_least(int factor) { return factor > 1 ? std::max(32, 128 / factor) + 24 : 128; }
 
 // the widest window of a scan with its axis at `axis`: a power of two from 32 to 512 inside the strip its opposite
 // views share, with room for the cut's margins (window_edge); 0: none
@@ -503,7 +503,7 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log) {
     // scans that overlap little), it is looked for where the record's motors put it, within 64 stored pixels (the
     // stage across the beam at nothing puts the axis on the detector's middle column: PHerc0343P to 0.5 px,
     // Paris4's tiles to 5, PHercParis4's four scans at 2.4 um to 16), and taken at half the correlation.
-    const double near_motors = std::max(8.0, 64.0 / (1 << session.reduce()));
+    const double near_motors = std::max(8.0, 64.0 / session.grid().factor);
     // per scan the coarse axis column and, from its helix, the sense of the rows
     double sense_sum = 0;
     int senses = 0;
@@ -534,7 +534,7 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log) {
         RowSense found;
         if (helix && helix->end - helix->first > 2 * N + 200) {
             const double travel = std::fabs(helix->course.rows[static_cast<std::size_t>(helix->first + N)] - helix->course.rows[static_cast<std::size_t>(helix->first)]);
-            if (const int shared = turn_rows(rows, travel, turn_least(session.reduce()))) {  // the helix a turn apart shares a patch of rows
+            if (const int shared = turn_rows(rows, travel, turn_least(session.grid().factor))) {  // the helix a turn apart shares a patch of rows
                 std::vector<ViewRequest> reqs;
                 const int W = 512 <= cols - 64 ? 512 : 256;
                 for (const std::int64_t p : whole(linspace(static_cast<double>(helix->first + 64), static_cast<double>(helix->end - N - 128), 3))) {
@@ -982,14 +982,16 @@ std::vector<Comparison> measure(Session& session, const Acquisition& acq, const 
 
 // ---------------------------------------------------------------- the step
 
-void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryReport& told, int rows, int cols, int f) {
+void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryReport& told, int rows, int cols, int f, double origin) {
     if (f < 1) throw Error("geometry: a calibration is at 1 / f of the stored frames, f at least 1");
     if (solution.parameters.scans.size() != acq.scans.size() || told.scans.size() != acq.scans.size()) throw Error("geometry: the solution, the report and the acquisition differ in their scans");
     const double F = f;
+    // the stored rows from the middle row read to the stored middle row: (f - 1) / 2 at a reduced resolution
+    const double to_middle = (rows - 1) / 2.0 - (F * (acq.rows - 1) / 2.0 + origin);
     acq.rows = rows, acq.cols = cols;
     acq.pixel_um /= F, acq.row_time /= F, acq.fan /= F, acq.per_depth /= F, acq.width *= f;
     for (ScanLayout& sc : acq.scans) {
-        sc.mid_height *= F, sc.axis *= F, sc.on_stage[0] *= F, sc.on_stage[1] *= F, sc.across_beam *= F;
+        sc.mid_height *= F, sc.axis = sc.axis * F + origin, sc.on_stage[0] *= F, sc.on_stage[1] *= F, sc.across_beam *= F;
         for (StretchLayout& st : sc.stretches) {
             for (double& v : st.course.rows) v *= F;
             st.blocked = Blocked{};  // (its rows were the reduced frames')
@@ -998,7 +1000,7 @@ void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryRepo
     Parameters& p = solution.parameters;
     for (double& v : p.stage.height_once) v *= F;
     for (double& v : p.stage.axis_twice) v *= F;
-    p.map.c0 *= F, p.map.cs *= F, p.map.v0 *= F, p.map.vs *= F;
+    p.map.c0 = p.map.c0 * F + origin, p.map.cs *= F, p.map.v0 = p.map.v0 * F + origin, p.map.vs *= F;
     {
         GeometrySolution::RadialMap& r = solution.radial_map;
         r.cubic *= F, r.k /= F * F;
@@ -1008,7 +1010,7 @@ void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryRepo
     for (double& v : p.map.eu) v *= F;
     for (double& v : p.map.ev) v *= F;
     for (ScanParameters& q : p.scans) {
-        q.axis = q.axis * F + p.roll * (F - 1.0) / 2.0;
+        q.axis = q.axis * F + origin + p.roll * to_middle;
         q.d[0] *= F, q.d[1] *= F, q.height *= F, q.height_once[0] *= F, q.height_once[1] *= F;
         for (double& v : q.stretch_height) v *= F;
     }
@@ -1025,7 +1027,7 @@ void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryRepo
         r.row_time /= F, r.row_time_error /= F, r.timing_rows_spread *= F;
     }
     told.row_time_between_scans.row_time /= F, told.row_time_between_scans.error /= F;
-    told.axis.range *= F, told.axis.sd *= F, told.axis.mean = told.axis.mean * F + p.roll * (F - 1.0) / 2.0;
+    told.axis.range *= F, told.axis.sd *= F, told.axis.mean = told.axis.mean * F + origin + p.roll * to_middle;
 }
 
 void save_text(const std::string& text, const std::string& path) { io::write_text_atomic(path, text); }
@@ -1172,10 +1174,12 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     const auto t_start = std::chrono::steady_clock::now();
     const auto seconds_since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
     if (options.reduce < 0 || options.reduce > 3) throw Error("geometry calibration: reduce is 0, 1, 2 or 3");
-    Session session(scans, options.threads, options.reduce, options.projections);
-    const int reduced_by = 1 << options.reduce;
-    if (options.reduce || !options.projections.empty())
-        say(log, fmt("frames at 1/%d of the stored ones%s; the lines below up to the solve are in those frames' pixels, what is found and written in stored pixels", reduced_by,
+    const FrameGrid grid = FrameGrid::of(options.reduce, options.bin);
+    Session session(scans, options.threads, options.reduce, options.projections, options.bin);
+    const int reduced_by = grid.factor;
+    if (reduced_by > 1 || !options.projections.empty())
+        say(log, fmt("frames %s%s%s; the lines below up to the solve are in those frames' pixels, what is found and written in stored pixels",
+                     options.bin > 1 ? "read in bins of " : "at ", options.bin > 1 ? fmt("%d x %d stored pixels", options.bin, options.bin).c_str() : fmt("1/%d of the stored ones", reduced_by).c_str(),
                      options.projections.empty() ? "" : (", from " + options.projections).c_str()));
     say(log, "layout");
     Acquisition acq = read_acquisition(session, options.device, log);
@@ -1199,7 +1203,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     auto t = std::chrono::steady_clock::now();
     PlanCounts how_many;
     how_many.angles_per_turn = std::min(48, how_many.angles_per_turn * reduced_by), how_many.max_positions *= reduced_by;
-    how_many.turn_least = turn_least(options.reduce);
+    how_many.turn_least = turn_least(reduced_by);
     const std::vector<Planned> planned = plan(acq, how_many);
     if (options.patch < 32) throw Error("geometry calibration: patches of at least 32 x 32");
     const int patch = std::max(32, options.patch / reduced_by);
@@ -1263,9 +1267,9 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (std::any_of(solution.free.begin(), solution.free.end(), [](const std::string& n) { return n.find(".tilt_") != std::string::npos; }))
         say(log, "  the scans' tilts against the first solved after that, every scan's axial scale kept");
     GeometryReport told = report(acq, solution, comparisons);
-    if (options.reduce) {
+    if (reduced_by > 1) {
         const Stretch& first = session.record(0).stretches.at(static_cast<std::size_t>(acq.scans[0].stretches.at(0).index));
-        to_stored_pixels(acq, solution, told, first.rows, first.cols, reduced_by);
+        to_stored_pixels(acq, solution, told, first.rows, first.cols, reduced_by, grid.origin);
         row_time = acq.row_time * acq.period_s;  // (the same seconds per stored row)
     }
     for (const GeometrySolution::Left& l : solution.left)
@@ -1329,7 +1333,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     Json cal = Json::dict();
     cal.set("step", Json::of(std::string("geometry"))).set("model", Json::of(std::string("joint"))).set("scans", names).set("seconds", num(std::nearbyint(seconds_since(t_start) * 10) / 10));
     // what the frames were that it was measured on (the values below are in stored pixels whatever they were)
-    cal.set("frames", Json::dict().set("reduce", count(options.reduce)).set("projections", Json::of(options.projections)));
+    cal.set("frames", Json::dict().set("reduce", count(options.reduce)).set("bin", count(options.bin)).set("projections", Json::of(options.projections)));
     cal.set("layout", Json::parse(acquisition_json(acq)));
     cal.set("row_time", Json::dict().set("seconds_per_row", num(row_time)).set("frame_period_s", num(acq.period_s)).set("frames_per_row", num(acq.row_time)).set("from_middle", Json::of_bool(acq.rows_from_middle)).set("measured", timing));
     if (radial.is(Json::Object)) cal.set("map_radial", radial);  // (what the map below is the terms of)
