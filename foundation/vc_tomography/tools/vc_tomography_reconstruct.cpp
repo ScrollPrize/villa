@@ -801,6 +801,9 @@ int run(int argc, char** argv) {
                        .set("provenance", Json::parse(r.provenance()))
                        .set("calibration", Json::parse(r.intensity().json()))
                        .set("uint8_window", Json::list().add(Json::of(run.window[0])).add(Json::of(run.window[1])))
+                       // what can be reconstructed: view heights [lo, hi), slices (z) [0, hi - lo)
+                       .set("doable_view_heights", Json::list().add(Json::whole_number(run.lo)).add(Json::whole_number(run.hi)))
+                       .set("doable_z", Json::list().add(Json::whole_number(0)).add(Json::whole_number(run.hi - run.lo)))
                        .set("slices", Json::list());
     if (range_mode) run.range_mode();
     else run.fractions_mode();
