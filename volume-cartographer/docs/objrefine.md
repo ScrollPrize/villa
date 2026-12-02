@@ -89,7 +89,22 @@ report in `alphacomp_offset/`, since it describes the old geometry. Only the
 three report files move, so other files in that folder, including one added
 while the report is moved, are kept. If that `report.json` cannot be read,
 the run stops before the surface is saved rather than leave a report that
-may no longer match it.
+may no longer match it. Putting a report back never replaces a file: if a
+file such as a hand-written `report.json` has taken one of its names, the
+earlier report stays together in its hidden folder beside
+`alphacomp_offset/`, and the tool names that folder.
+
+Only one run at a time changes an output. A run holds a lock on a hidden
+`.<name>.vc_objrefine.lock` file beside the segment (and, for a report-only
+run, beside its report folder), and a second run on the same output is
+refused until the first ends; the lock goes when its run exits, even if it
+is killed. A refine that replaces an existing surface also keeps a journal,
+`.<name>.vc_objrefine-journal.json` beside the segment, until it ends. If
+the run is stopped partway, the next `vc_objrefine` run on that segment
+finishes the job before anything else: if the new surface was saved, it
+keeps the new report and deletes the earlier one; otherwise it removes the
+new report and puts the earlier one back. Either way the surface and its
+report come from the same run.
 
 ### Outputs
 

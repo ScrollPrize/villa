@@ -22,6 +22,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <iostream>
@@ -495,13 +496,61 @@ int process_tifxyz(const std::filesystem::path& src,
     const bool reportOnly = cfg.offset_report && !cfg.refine;
     const std::filesystem::path reportDir =
         reportOnly ? normalizedPath(dst) : dst / "alphacomp_offset";
+    // One run at a time per output (vc_objrefine::RunLock): a refine locks
+    // its segment, a report-only run its report folder and, for a segment's
+    // alphacomp_offset folder, that segment too. A refine that was killed
+    // while it replaced a segment is finished first, so the surface and its
+    // report come from the same run (vc_objrefine::recoverInterruptedRefine).
+    const fs::path dstN = normalizedPath(dst);
+    std::vector<std::unique_ptr<vc_objrefine::RunLock>> locks;
+    const auto lockAndRecover = [&](const fs::path& target, bool segment) -> bool {
+        std::error_code ec;
+        if (!fs::is_directory(target.parent_path(), ec)) {
+            return true;  // nothing there to replace, so nothing to pair or recover
+        }
+        std::string why;
+        auto lock = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(target), why);
+        if (!lock) {
+            std::cerr << why << "; nothing was changed" << std::endl;
+            return false;
+        }
+        locks.push_back(std::move(lock));
+        if (segment) {
+            try {
+                const std::string done = vc_objrefine::recoverInterruptedRefine(target);
+                if (!done.empty()) {
+                    std::cerr << "recovered: " << done << std::endl;
+                }
+            } catch (const std::exception& e) {
+                std::cerr << "cannot finish an interrupted run on " << target << ": " << e.what() << std::endl;
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (reportOnly) {
         const std::string why = reportOnlyRefusal(src, dst, cfg.overwrite);
         if (!why.empty()) {
             std::cerr << "offset report: " << why << std::endl;
             return EXIT_FAILURE;
         }
-    } else if (cfg.offset_report) {
+        if (reportDir.filename() == "alphacomp_offset" && !lockAndRecover(reportDir.parent_path(), true)) {
+            return EXIT_FAILURE;
+        }
+        if (!lockAndRecover(reportDir, false)) {
+            return EXIT_FAILURE;
+        }
+        // Checked again now that no other run can change it.
+        const std::string again = reportOnlyRefusal(src, dst, cfg.overwrite);
+        if (!again.empty()) {
+            std::cerr << "offset report: " << again << std::endl;
+            return EXIT_FAILURE;
+        }
+    } else if (!lockAndRecover(dstN, true)) {
+        return EXIT_FAILURE;
+    }
+    if (!reportOnly && cfg.offset_report) {
         const std::string why = refineReportRefusal(reportDir);
         if (!why.empty()) {
             std::cerr << "offset report: " << why << "; nothing was changed" << std::endl;
@@ -592,9 +641,44 @@ int process_tifxyz(const std::filesystem::path& src,
             return EXIT_FAILURE;
         }
     }
+    // When the save replaces an existing surface (in place, or an existing
+    // output with overwrite), a journal beside it records what this run
+    // changes until it ends, so a run killed in between is finished by the
+    // next one (see lockAndRecover above) and never leaves the earlier
+    // surface beside the new report, or the new surface beside the earlier one.
+    std::error_code dstEc;
+    const bool replacesSurface = fs::exists(fs::symlink_status(dst, dstEc));
+    std::optional<vc_objrefine::RefineJournal> journal;
+    struct JournalEnd {
+        std::optional<vc_objrefine::RefineJournal>* journal;
+        bool keep = false;
+        ~JournalEnd()
+        {
+            if (*journal && !keep) {
+                vc_objrefine::removeJournal((*journal)->surface);
+            }
+        }
+    } journalEnd{&journal};
+    if (replacesSurface) {
+        try {
+            vc_objrefine::RefineJournal j;
+            j.surface = dstN;
+            j.reportDir = dstN / "alphacomp_offset";
+            j.aside = vc_objrefine::freeSibling(j.reportDir, "stale");
+            j.fingerprint = vc_objrefine::surfaceFingerprint(dstN);
+            vc_objrefine::writeJournal(j);
+            journal = std::move(j);
+        } catch (const std::exception& e) {
+            std::cerr << "cannot record this run beside " << dst << ", so nothing was changed: " << e.what()
+                      << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+
     std::optional<vc_objrefine::RetiredReport> staleReport;
     try {
-        staleReport = vc_objrefine::retireReport(reportDir);
+        staleReport = vc_objrefine::retireReport(reportDir, vc_objrefine::plainRename,
+                                                 journal ? &journal->aside : nullptr);
     } catch (const std::exception& e) {
         std::cerr << "cannot move the earlier offset report in " << reportDir
                   << " aside, so nothing was changed: " << e.what() << std::endl;
@@ -609,14 +693,23 @@ int process_tifxyz(const std::filesystem::path& src,
         }
     };
 
-    // When the save replaces an existing surface (in place, or an existing
-    // output with overwrite), the new report is published first: a file that
-    // arrives in the report folder during the scan or the save can then only
-    // stop the run before the surface changes, never leave a replaced
-    // surface without the report it asked for. A save into a new folder
-    // replaces nothing, so its report follows it.
-    std::error_code dstEc;
-    const bool replacesSurface = fs::exists(fs::symlink_status(dst, dstEc));
+    if (journal) {
+        journal->retired = true;
+        try {
+            vc_objrefine::writeJournal(*journal);
+        } catch (const std::exception& e) {
+            std::cerr << "cannot record this run beside " << dst << ", so nothing was changed: " << e.what()
+                      << std::endl;
+            restoreStale();
+            return EXIT_FAILURE;
+        }
+    }
+
+    // When the save replaces an existing surface, the new report is
+    // published first: a file that arrives in the report folder during the
+    // scan or the save can then only stop the run before the surface
+    // changes, never leave a replaced surface without the report it asked
+    // for. A save into a new folder replaces nothing, so its report follows it.
     bool reportPublished = false;
     if (cfg.offset_report && replacesSurface) {
         try {
@@ -647,7 +740,9 @@ int process_tifxyz(const std::filesystem::path& src,
             } catch (const std::exception& retire) {
                 std::cerr << "the new offset report in " << reportDir
                           << " describes a surface that was not saved and could not be removed: "
-                          << retire.what() << std::endl;
+                          << retire.what() << "; the next vc_objrefine run on " << dst
+                          << " tries again" << std::endl;
+                journalEnd.keep = true;
                 return EXIT_FAILURE;
             }
         }

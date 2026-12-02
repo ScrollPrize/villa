@@ -19,6 +19,7 @@
 #include <vc_reader/zarr_write.hpp>
 #include <nlohmann/json.hpp>
 #include "vc/core/util/QuadSurface.hpp"
+#include "../../apps/src/vc_objrefine_report_publish.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -518,6 +519,75 @@ TEST_CASE("offset report: known offset, grid-aligned maps, surface unchanged")
     CHECK(run_cli({vol.string(), src.string(), outBad.string(),
                    pBad.string()}) == 1);
     CHECK_FALSE(fs::exists(outBad));
+}
+
+
+TEST_CASE("offset report: overlapping runs are refused, and a killed run is finished by the next")
+{
+    TempDir tmp;
+    const fs::path src = tmp.path / "sheet.tifxyz";
+    write_tifxyz(src);
+    float normalZ = 0.f;
+    {
+        auto surf = load_quad_from_tifxyz(src.string());
+        cv::Vec3f n;
+        const float grid[]{float(COLS / 2), float(ROWS / 2)};
+        surf->pointSurface()->pointsAt(grid, 1, nullptr, n.val);
+        normalZ = n[2];
+    }
+    const fs::path vol = tmp.path / "vol.zarr";
+    write_volume(vol, normalZ);
+    const fs::path pBoth = tmp.path / "both.json";
+    write_params(pBoth, true, true);
+    const fs::path seg = tmp.path / "seg.tifxyz";
+    REQUIRE(run_cli({vol.string(), src.string(), seg.string(), pBoth.string()}) == 0);
+    const fs::path rep = seg / "alphacomp_offset";
+    const std::string zBefore = slurp(seg / "z.tif");
+    const std::string reportBefore = slurp(rep / "report.json");
+
+    // Another run holds the segment: an in-place refine and a report-only
+    // run into its alphacomp_offset folder are both refused untouched.
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(seg), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), seg.string(), seg.string(), pBoth.string()}) == 1);
+        const fs::path pReport = tmp.path / "report_only.json";
+        write_params(pReport, false, true);
+        CHECK(run_cli({vol.string(), src.string(), rep.string(), pReport.string()}) == 1);
+        CHECK(slurp(seg / "z.tif") == zBefore);
+        CHECK(slurp(rep / "report.json") == reportBefore);
+    }
+
+    // A run killed after it published its new report and before it saved
+    // the surface: the journal beside the segment says so.
+    vc_objrefine::RefineJournal journal;
+    journal.surface = fs::weakly_canonical(seg);
+    journal.reportDir = journal.surface / "alphacomp_offset";
+    journal.aside = vc_objrefine::freeSibling(journal.reportDir, "stale");
+    journal.fingerprint = vc_objrefine::surfaceFingerprint(journal.surface);
+    vc_objrefine::writeJournal(journal);
+    REQUIRE(vc_objrefine::retireReport(journal.reportDir, vc_objrefine::plainRename, &journal.aside));
+    journal.retired = true;
+    vc_objrefine::writeJournal(journal);
+    REQUIRE(vc_objrefine::publishReport(journal.reportDir, true, [](const fs::path& d) {
+        for (const auto& name : REPORT_FILES) {
+            std::ofstream f(d / name);
+            f << (name == "report.json" ? "{\"tool\": \"vc_objrefine\", \"tag\": \"killed\"}" : "killed");
+        }
+    }).empty());
+
+    // The next run on the segment finishes it first (the interrupted run's
+    // report goes, the earlier one comes back), then refines: a plain refine
+    // retires that report, and nothing hidden is left beside either folder.
+    const fs::path pPlain = tmp.path / "plain.json";
+    write_params(pPlain, true, false);
+    REQUIRE(run_cli({vol.string(), seg.string(), seg.string(), pPlain.string()}) == 0);
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(journal.surface)));
+    CHECK_FALSE(fs::exists(journal.aside));
+    CHECK(hidden_beside(seg).empty());
+    CHECK(hidden_beside(rep).empty());
+    CHECK_FALSE(fs::exists(rep / "report.json"));
 }
 
 #endif

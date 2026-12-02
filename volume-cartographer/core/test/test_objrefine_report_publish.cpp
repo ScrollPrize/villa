@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -543,4 +544,149 @@ TEST_CASE("a new report taken back after a failed save restores the earlier one"
     CHECK(restoreRetiredReport(*stale).empty());
     CHECK(holdsReport(dir, "old"));
     CHECK(listing(tmp.path / "seg") == std::vector<std::string>{"alphacomp_offset"});
+}
+
+TEST_CASE("a retired report is never put back over a file that arrived meanwhile")
+{
+    // A failed refine puts the earlier report back. A hand-written
+    // report.json that arrived after the earlier one moved aside is kept,
+    // and the earlier report stays together in its hidden folder.
+    TempDir tmp;
+    const fs::path dir = tmp.path / "seg" / "alphacomp_offset";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    auto stale = retireReport(dir);
+    REQUIRE(stale.has_value());
+    put(dir / "report.json", "{\"note\": \"hand-written\"}");
+    const std::string where = restoreRetiredReport(*stale);
+    CHECK(where.find(stale->aside.string()) != std::string::npos);
+    CHECK(slurp(dir / "report.json") == "{\"note\": \"hand-written\"}");
+    CHECK(listing(dir) == std::vector<std::string>{"report.json"});
+    CHECK(holdsReport(stale->aside, "old"));
+}
+
+TEST_CASE("a restore that loses a race keeps the earlier report together")
+{
+    // A file lands at a report name between the check and the move: the
+    // move refuses to replace it, and what was already restored goes back.
+    TempDir tmp;
+    const fs::path dir = tmp.path / "seg" / "alphacomp_offset";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    auto stale = retireReport(dir);
+    REQUIRE(stale.has_value());
+    int moves = 0;
+    const std::string where = restoreRetiredReport(*stale, [&](const fs::path& from, const fs::path& to) {
+        if (++moves == 2) {
+            put(to, "late");
+        }
+        vc_objrefine::plainRename(from, to);
+    });
+    CHECK_FALSE(where.empty());
+    CHECK(holdsReport(stale->aside, "old"));
+    REQUIRE(fs::is_directory(dir));
+    CHECK(listing(dir).size() == 1);
+    for (const auto& name : listing(dir))
+        CHECK(slurp(dir / name) == "late");
+}
+
+TEST_CASE("a second run on the same output is refused while the first holds its lock")
+{
+    TempDir tmp;
+    const fs::path seg = tmp.path / "seg";
+    const fs::path lockFile = vc_objrefine::lockPathFor(seg);
+    std::string why;
+    {
+        auto first = vc_objrefine::RunLock::acquire(lockFile, why);
+        REQUIRE(first);
+        auto second = vc_objrefine::RunLock::acquire(lockFile, why);
+        CHECK_FALSE(second);
+        CHECK(why.find("another vc_objrefine run") != std::string::npos);
+    }
+    CHECK_FALSE(fs::exists(lockFile));
+    auto again = vc_objrefine::RunLock::acquire(lockFile, why);
+    CHECK(again);
+}
+
+namespace {
+
+// A segment with coordinate files and an earlier report, and a refine of it
+// stopped after it published its new report (the state a killed run leaves).
+struct InterruptedRefine {
+    TempDir tmp;
+    fs::path seg = tmp.path / "seg";
+    fs::path dir = seg / "alphacomp_offset";
+    vc_objrefine::RefineJournal journal;
+
+    explicit InterruptedRefine(bool published = true)
+    {
+        for (const char* name : vc_objrefine::kSurfaceFileNames)
+            put(seg / name, std::string("old ") + name);
+        put(seg / "meta.json", "{}");
+        REQUIRE(publishReport(dir, true, writer("old")).empty());
+        journal.surface = seg;
+        journal.reportDir = dir;
+        journal.aside = vc_objrefine::freeSibling(dir, "stale");
+        journal.fingerprint = vc_objrefine::surfaceFingerprint(seg);
+        vc_objrefine::writeJournal(journal);
+        REQUIRE(retireReport(dir, vc_objrefine::plainRename, &journal.aside).has_value());
+        journal.retired = true;
+        vc_objrefine::writeJournal(journal);
+        if (published)
+            REQUIRE(publishReport(dir, true, writer("new")).empty());
+    }
+    void saveSurface() { put(seg / "z.tif", "new z.tif"); }
+    std::vector<std::string> segListing() { return listing(seg); }
+};
+
+}  // namespace
+
+TEST_CASE("a run killed before its surface was saved gets the earlier report back")
+{
+    InterruptedRefine run;
+    CHECK(holdsReport(run.dir, "new"));
+    const std::string done = vc_objrefine::recoverInterruptedRefine(run.seg);
+    CHECK_FALSE(done.empty());
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    // Nothing more to do the next time.
+    CHECK(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+}
+
+TEST_CASE("a run killed after its surface was saved keeps the new report")
+{
+    InterruptedRefine run;
+    run.saveSurface();
+    CHECK_FALSE(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+    CHECK(holdsReport(run.dir, "new"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
+TEST_CASE("a run killed before publishing gets the earlier report back")
+{
+    InterruptedRefine run(/*published=*/false);
+    CHECK_FALSE(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+}
+
+TEST_CASE("recovery keeps a hand-written report.json and the earlier report together")
+{
+    InterruptedRefine run(/*published=*/false);
+    put(run.dir / "report.json", "{\"note\": \"hand-written\"}");
+    const std::string done = vc_objrefine::recoverInterruptedRefine(run.seg);
+    CHECK(done.find(run.journal.aside.string()) != std::string::npos);
+    CHECK(slurp(run.dir / "report.json") == "{\"note\": \"hand-written\"}");
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
+TEST_CASE("a journal this version cannot read stops recovery and changes nothing")
+{
+    InterruptedRefine run;
+    put(vc_objrefine::journalPathFor(run.seg), "{\"tool\": \"vc_objrefine\"}");
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(holdsReport(run.dir, "new"));
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
 }

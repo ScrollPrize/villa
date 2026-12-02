@@ -16,6 +16,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <vc_reader/publication.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -23,12 +24,30 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace vc_objrefine {
 
@@ -219,9 +238,12 @@ inline std::string removeReportFolder(const report_fs::path& aside)
 
 using RenameFn = std::function<void(const report_fs::path&, const report_fs::path&)>;
 
+// Moves `from` to `to`, which must be free: a file or folder that is already
+// at `to` (one that arrived meanwhile) is never replaced, and the move throws
+// instead (vcr::files::publishPath without overwrite).
 inline void plainRename(const report_fs::path& from, const report_fs::path& to)
 {
-    report_fs::rename(from, to);
+    vcr::files::publishPath(from, to, /*overwrite=*/false);
 }
 
 // Writes a report into `dir` through `write`, which fills the staging folder
@@ -351,8 +373,11 @@ struct RetiredReport {
 // touching nothing, when `dir` or its report.json cannot be read: a report
 // that may be ours must not be left to describe a surface it no longer
 // matches.
+// With `aside`, the hidden sibling is that path (it must be free), so a
+// caller can record it before anything moves (see RefineJournal).
 inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
-                                                 const RenameFn& rename = plainRename)
+                                                 const RenameFn& rename = plainRename,
+                                                 const report_fs::path* aside = nullptr)
 {
     std::error_code ec;
     const auto status = report_fs::symlink_status(dir, ec);
@@ -392,7 +417,7 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
         throw std::runtime_error("cannot read " + dir.string() + ": " + ec.message());
     }
 
-    retired.aside = freeSibling(dir, "stale");
+    retired.aside = aside ? *aside : freeSibling(dir, "stale");
     if (!report_fs::create_directory(retired.aside)) {
         throw std::runtime_error("cannot create " + retired.aside.string());
     }
@@ -454,37 +479,60 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
 }
 
 // Puts a retired report back where it was, making its folder again if it
-// was removed meanwhile. Empty on success; otherwise where it is now.
+// was removed meanwhile. Nothing that is now at a report file's path (a
+// hand-written report.json that arrived meanwhile) is replaced: if any name
+// is taken, or a move fails, the earlier report stays together in its hidden
+// folder, which the message names. Empty on success; otherwise where the
+// earlier report is now and why.
 inline std::string restoreRetiredReport(const RetiredReport& retired,
                                         const RenameFn& rename = plainRename)
 {
-    std::string notes;
+    const auto keptTogether = [&](const std::string& why) {
+        return "the earlier offset report could not be put back in " + retired.dir.string() + " (" + why +
+               "), so it was kept together in " + retired.aside.string() +
+               "; nothing at " + retired.dir.string() + " was replaced";
+    };
     if (retired.wholeFolder) {
+        if (pathExists(retired.dir)) {
+            return keptTogether(retired.dir.string() + " exists again");
+        }
         try {
             rename(retired.aside, retired.dir);
         } catch (const std::exception& e) {
-            notes = "the earlier offset report could not be put back and is in " + retired.aside.string() +
-                    " (" + e.what() + ")";
+            return keptTogether(e.what());
         }
-        return notes;
+        return {};
+    }
+    for (const auto& name : retired.files) {
+        if (pathExists(retired.dir / name)) {
+            return keptTogether((retired.dir / name).string() + " arrived meanwhile");
+        }
     }
     if (!retired.files.empty()) {
         std::error_code ec;
         report_fs::create_directory(retired.dir, ec);
     }
+    std::vector<report_fs::path> restored;
     for (const auto& name : retired.files) {
         try {
             rename(retired.aside / name, retired.dir / name);
         } catch (const std::exception& e) {
-            notes += (notes.empty() ? "" : "; ") + std::string("the earlier ") + name.string() +
-                     " could not be put back and is in " + retired.aside.string() + " (" + e.what() + ")";
+            // Keep the report whole: take back what was already restored.
+            std::string stuck;
+            for (const auto& back : restored) {
+                try {
+                    rename(retired.dir / back, retired.aside / back);
+                } catch (const std::exception& again) {
+                    stuck += "; " + back.string() + " is back in " + retired.dir.string() + " (" + again.what() + ")";
+                }
+            }
+            return keptTogether(e.what()) + stuck;
         }
+        restored.push_back(name);
     }
-    if (notes.empty()) {
-        std::error_code ec;
-        report_fs::remove(retired.aside, ec);
-    }
-    return notes;
+    std::error_code ec;
+    report_fs::remove(retired.aside, ec);
+    return {};
 }
 
 // Deletes a retired report: only the files retireReport moved, then its
@@ -517,6 +565,293 @@ inline std::string dropRetiredReport(const RetiredReport& retired)
         report_fs::remove(retired.dir, rmEc);
     }
     return {};
+}
+
+// One run at a time per output: an exclusive lock on a hidden file beside
+// the path a run changes, ".<name>.vc_objrefine.lock". A second run that
+// would change the same surface or report folder is refused while the first
+// holds it, so two overlapping runs cannot pair one run's surface with the
+// other's report. The lock is released, and its file removed, when the
+// holder exits, also when it is killed (the system drops the lock; a file
+// left behind by a killed run is locked again by the next one).
+inline report_fs::path lockPathFor(const report_fs::path& target)
+{
+    return target.parent_path() / ("." + target.filename().string() + ".vc_objrefine.lock");
+}
+
+class RunLock {
+public:
+    // Locks `lockFile`, or returns nullptr with `why` set: another run holds
+    // it, or it cannot be created.
+    static std::unique_ptr<RunLock> acquire(const report_fs::path& lockFile, std::string& why)
+    {
+#if defined(_WIN32)
+        // No sharing: a second open fails while the first is held, and the
+        // file is deleted when the last handle closes.
+        HANDLE h = ::CreateFileW(lockFile.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                 FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            why = err == ERROR_SHARING_VIOLATION
+                      ? heldMessage(lockFile)
+                      : "cannot create the lock file " + lockFile.string() + ": " +
+                            std::system_category().message(static_cast<int>(err));
+            return nullptr;
+        }
+        return std::unique_ptr<RunLock>(new RunLock(lockFile, h));
+#else
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            const int fd = ::open(lockFile.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            if (fd < 0) {
+                why = "cannot create the lock file " + lockFile.string() + ": " + std::strerror(errno);
+                return nullptr;
+            }
+            if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+                const int err = errno;
+                ::close(fd);
+                why = err == EWOULDBLOCK ? heldMessage(lockFile)
+                                         : "cannot lock " + lockFile.string() + ": " + std::strerror(err);
+                return nullptr;
+            }
+            // The holder before us may have removed the file after we opened
+            // it; then our lock is on a file nobody else will find. Retry.
+            struct stat held{}, named{};
+            if (::fstat(fd, &held) == 0 && ::stat(lockFile.c_str(), &named) == 0 &&
+                held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
+                return std::unique_ptr<RunLock>(new RunLock(lockFile, fd));
+            }
+            ::close(fd);
+        }
+        why = "cannot lock " + lockFile.string() + ": it keeps being replaced";
+        return nullptr;
+#endif
+    }
+
+    ~RunLock()
+    {
+#if defined(_WIN32)
+        ::CloseHandle(handle_);
+#else
+        // Remove while still holding it, so no one locks the old file.
+        ::unlink(path_.c_str());
+        ::close(fd_);
+#endif
+    }
+    RunLock(const RunLock&) = delete;
+    RunLock& operator=(const RunLock&) = delete;
+
+private:
+    static std::string heldMessage(const report_fs::path& lockFile)
+    {
+        return "another vc_objrefine run is changing this output (it holds " + lockFile.string() +
+               "); try again when it has finished";
+    }
+#if defined(_WIN32)
+    RunLock(report_fs::path path, HANDLE h) : path_(std::move(path)), handle_(h) {}
+    report_fs::path path_;
+    HANDLE handle_;
+#else
+    RunLock(report_fs::path path, int fd) : path_(std::move(path)), fd_(fd) {}
+    report_fs::path path_;
+    int fd_;
+#endif
+};
+
+// The coordinate files that identify a surface's geometry.
+inline const char* const kSurfaceFileNames[] = {"x.tif", "y.tif", "z.tif"};
+
+// A fingerprint of the surface at `dir`: the size and FNV-1a hash of each
+// coordinate file. Throws when one cannot be read.
+inline std::string surfaceFingerprint(const report_fs::path& dir)
+{
+    std::string out;
+    std::vector<char> buffer(1 << 20);
+    for (const char* name : kSurfaceFileNames) {
+        std::ifstream in(dir / name, std::ios::binary);
+        if (!in) {
+            throw std::runtime_error("cannot read " + (dir / name).string());
+        }
+        std::uint64_t hash = 1469598103934665603ULL;
+        std::uint64_t size = 0;
+        while (in) {
+            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+            const std::streamsize got = in.gcount();
+            for (std::streamsize i = 0; i < got; ++i) {
+                hash = (hash ^ static_cast<unsigned char>(buffer[static_cast<std::size_t>(i)])) * 1099511628211ULL;
+            }
+            size += static_cast<std::uint64_t>(got);
+        }
+        if (in.bad()) {
+            throw std::runtime_error("cannot read " + (dir / name).string());
+        }
+        char line[96];
+        std::snprintf(line, sizeof line, "%s:%llu:%016llx;", name, static_cast<unsigned long long>(size),
+                      static_cast<unsigned long long>(hash));
+        out += line;
+    }
+    return out;
+}
+
+// What a refine that replaces an existing surface is doing, kept in a hidden
+// file beside the surface, ".<name>.vc_objrefine-journal.json", from before
+// the earlier report moves until the run ends. A run that is killed leaves
+// it, and the next vc_objrefine run on that surface reads it
+// (recoverInterruptedRefine) and pairs the surface with its report again.
+struct RefineJournal {
+    report_fs::path surface;      // the segment being replaced
+    report_fs::path reportDir;    // its alphacomp_offset folder
+    report_fs::path aside;        // where the earlier report moves (may never exist)
+    std::string fingerprint;      // surfaceFingerprint before the save
+    bool retired = false;         // the earlier report has moved: a report of ours in reportDir is the new one
+};
+
+inline report_fs::path journalPathFor(const report_fs::path& surface)
+{
+    return surface.parent_path() / ("." + surface.filename().string() + ".vc_objrefine-journal.json");
+}
+
+// Writes the journal whole (a temporary file renamed over it). Throws.
+inline void writeJournal(const RefineJournal& j)
+{
+    nlohmann::json out = nlohmann::json::object();
+    out["tool"] = "vc_objrefine";
+    out["surface"] = j.surface.string();
+    out["report_dir"] = j.reportDir.string();
+    out["earlier_report_aside"] = j.aside.string();
+    out["surface_fingerprint"] = j.fingerprint;
+    out["earlier_report_moved"] = j.retired;
+    const report_fs::path path = journalPathFor(j.surface);
+    const report_fs::path tmp = freeSibling(path, "tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f << out.dump(2) << "\n";
+        f.flush();
+        if (!f) {
+            std::error_code ec;
+            report_fs::remove(tmp, ec);
+            throw std::runtime_error("cannot write " + tmp.string());
+        }
+    }
+    try {
+        vcr::files::replaceFile(tmp, path);
+    } catch (...) {
+        std::error_code ec;
+        report_fs::remove(tmp, ec);
+        throw;
+    }
+}
+
+inline void removeJournal(const report_fs::path& surface)
+{
+    std::error_code ec;
+    report_fs::remove(journalPathFor(surface), ec);
+}
+
+// Finishes a refine of `surface` that was killed while it replaced the
+// surface, so the surface and its report come from the same run again:
+// the surface writer's own recovery runs first; if the surface is still the
+// earlier one, the new report (if it was published) is removed and the
+// earlier report put back; if the new surface was saved, the earlier report
+// is deleted. Anything at the report's paths that vc_objrefine did not write
+// is kept; if it is in the way, the earlier report stays together in its
+// hidden folder, which the message names. Empty when there was nothing to
+// recover; otherwise what was done. Throws, changing nothing, when the
+// journal cannot be read.
+inline std::string recoverInterruptedRefine(const report_fs::path& surface)
+{
+    const report_fs::path path = journalPathFor(surface);
+    if (!pathExists(path)) {
+        return {};
+    }
+    RefineJournal j;
+    {
+        std::ifstream in(path, std::ios::binary);
+        const nlohmann::json parsed = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+        if (!in.good() && !in.eof()) {
+            throw std::runtime_error("cannot read " + path.string());
+        }
+        if (!parsed.is_object() || parsed.value("tool", "") != "vc_objrefine" ||
+            !parsed.contains("report_dir") || !parsed["report_dir"].is_string() ||
+            !parsed.contains("earlier_report_aside") || !parsed["earlier_report_aside"].is_string() ||
+            !parsed.contains("surface_fingerprint") || !parsed["surface_fingerprint"].is_string() ||
+            !parsed.contains("earlier_report_moved") || !parsed["earlier_report_moved"].is_boolean()) {
+            throw std::runtime_error(path.string() + " is not a vc_objrefine journal this version can read;"
+                                     " nothing was changed");
+        }
+        j.surface = surface;
+        j.reportDir = parsed["report_dir"].get<std::string>();
+        j.aside = parsed["earlier_report_aside"].get<std::string>();
+        j.fingerprint = parsed["surface_fingerprint"].get<std::string>();
+        j.retired = parsed["earlier_report_moved"].get<bool>();
+    }
+
+    if (pathExists(surface)) {
+        vcr::files::recoverDirectory(surface);
+    }
+    std::string now;
+    try {
+        now = surfaceFingerprint(surface);
+    } catch (const std::exception&) {
+        now.clear();
+    }
+
+    // The earlier report, as retireReport left it (all of it when
+    // earlier_report_moved, possibly part of it otherwise).
+    RetiredReport earlier;
+    earlier.dir = j.reportDir;
+    earlier.aside = j.aside;
+    const bool haveEarlier = pathExists(j.aside);
+    if (haveEarlier) {
+        std::error_code ec;
+        for (report_fs::directory_iterator it(j.aside, ec); !ec && it != report_fs::directory_iterator();
+             it.increment(ec)) {
+            std::error_code typeEc;
+            if (it->symlink_status(typeEc).type() == report_fs::file_type::regular && !typeEc &&
+                isReportFileName(it->path().filename())) {
+                earlier.files.push_back(it->path().filename());
+            }
+        }
+        // A whole folder moved aside comes back whole.
+        earlier.wholeFolder = !pathExists(j.reportDir);
+    }
+
+    std::string notes;
+    if (now.empty()) {
+        notes = "an interrupted vc_objrefine run left " + surface.string() + " unreadable, so its reports were left as they are";
+        if (haveEarlier) {
+            notes += "; the earlier offset report is in " + j.aside.string();
+        }
+    } else if (now != j.fingerprint) {
+        notes = "an interrupted vc_objrefine run had saved the refined surface " + surface.string() +
+                "; its offset report was kept";
+        if (haveEarlier) {
+            const std::string why = dropRetiredReport(earlier);
+            notes += why.empty() ? " and the earlier one deleted" : "; " + why;
+        }
+    } else {
+        notes = "an interrupted vc_objrefine run had not saved its surface, so " + surface.string() +
+                " is unchanged";
+        if (j.retired && holdsOwnReport(j.reportDir)) {
+            // Every file of the earlier report had moved aside, so a report
+            // of ours here is the interrupted run's: it describes a surface
+            // that was never saved.
+            try {
+                if (auto fresh = retireReport(j.reportDir)) {
+                    const std::string why = dropRetiredReport(*fresh);
+                    notes += why.empty() ? "; its offset report was removed" : "; " + why;
+                }
+            } catch (const std::exception& e) {
+                throw std::runtime_error(notes + ", but its offset report in " + j.reportDir.string() +
+                                         " could not be removed: " + e.what());
+            }
+        }
+        if (haveEarlier) {
+            const std::string why = restoreRetiredReport(earlier);
+            notes += why.empty() ? "; the earlier offset report was put back" : "; " + why;
+        }
+    }
+    removeJournal(surface);
+    return notes;
 }
 
 }  // namespace vc_objrefine
