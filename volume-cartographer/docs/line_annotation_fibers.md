@@ -868,7 +868,7 @@ controls, branches, focus, and optimization status remain unchanged. Reciprocal
 branch updates for a multi-control collapse are saved only after asynchronous
 optimization and generated-view rebuilding succeed.
 
-The independent **Max extrap CP dist** setting limits how far a new control may
+The independent **Max extrap CP dist** setting (hamburger menu) limits how far a new control may
 be placed beyond the first or last control point. It is measured along the
 optimized polyline in base-volume voxels from the relevant outer control. It
 does not restrict insertion between existing controls, and `0` means unlimited.
@@ -940,9 +940,9 @@ combo box has the keyboard.
 
 The toolbar's hamburger menu owns Auto-reoptimize, Reinit reoptimization,
 Show as mesh, the Lasagna/Fiber dataset submenus, embedded spinbox rows for
-the initial centerline length, the base-voxel extrapolation distance and the
+the initial centerline length, the base-voxel extrapolation distance, the
 break extrapolation (the ray length past a lone break or a kollesis end, see
-above), Mirror cursor across panes, and Reset views. Mirror cursor across panes drives
+above) and Max extrap CP dist (applied as it is edited), Mirror cursor across panes, and Reset views. Mirror cursor across panes drives
 the shared cursor cross between the four generated panes: on by default,
 remembered between sessions, and independent of the global "Sync cursor across
 views" setting, so unchecking it keeps the cross in the hovered pane even while

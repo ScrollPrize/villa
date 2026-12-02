@@ -975,6 +975,52 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     });
     // Reopening the menu discards uncommitted edits (setValue back to the
     // applied values also re-disables the Apply buttons via valueChanged).
+    // Max extrap CP dist: a menu row like the two above, but applied as it is
+    // edited (it only moves a placement limit, nothing is re-solved).
+    auto* maxDistanceRow = new QWidget(annotationMenu);
+    auto* maxDistanceLayout = new QHBoxLayout(maxDistanceRow);
+    maxDistanceLayout->setContentsMargins(28, 3, 12, 3);
+    maxDistanceLayout->setSpacing(8);
+    auto* maxDistanceLabel = new QLabel(tr("Max extrap CP dist"), maxDistanceRow);
+    const QString maxDistanceTooltip = tr(
+        "Maximum optimized-line arclength in base voxels for placing a control "
+        "point beyond either outermost control point; 0 means unlimited.");
+    maxDistanceLabel->setToolTip(maxDistanceTooltip);
+    maxDistanceLayout->addWidget(maxDistanceLabel);
+    maxDistanceLayout->addStretch(1);
+    _maxControlPointExtrapolationDistanceSpin = new QSpinBox(maxDistanceRow);
+    _maxControlPointExtrapolationDistanceSpin->setObjectName(
+        QStringLiteral("lineAnnotationMaxControlDistanceSpinBox"));
+    _maxControlPointExtrapolationDistanceSpin->setRange(0, 1000000);
+    _maxControlPointExtrapolationDistanceSpin->setValue(0);
+    _maxControlPointExtrapolationDistanceSpin->setSuffix(tr(" base vx"));
+    _maxControlPointExtrapolationDistanceSpin->setSpecialValueText(tr("unlimited"));
+    _maxControlPointExtrapolationDistanceSpin->setToolTip(maxDistanceTooltip);
+    {
+        QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+        _maxControlPointExtrapolationDistanceSpin->setValue(
+            settings.value(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
+                           vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX_DEFAULT)
+                .toInt());
+    }
+    maxDistanceLayout->addWidget(_maxControlPointExtrapolationDistanceSpin);
+    {
+        auto* action = new QWidgetAction(annotationMenu);
+        action->setDefaultWidget(maxDistanceRow);
+        annotationMenu->addAction(action);
+    }
+    connect(_maxControlPointExtrapolationDistanceSpin,
+            qOverload<int>(&QSpinBox::valueChanged),
+            this,
+            [this](int value) {
+                QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+                settings.setValue(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
+                                  value);
+                // The allowance also positions the keyboard pan's synthetic
+                // boundary targets; rebase a running pan onto the new ones.
+                rebaseArrowPanTargets();
+                updateGeneratedDynamicOverlaysFast(false, false);
+            });
     connect(annotationMenu, &QMenu::aboutToShow, this,
             [this, lengthApply, extrapolationApply, breakExtrapolationApply]() {
         _initialCenterlineLengthSpin->setValue(_appliedInitialCenterlineLengthVx);
@@ -1106,43 +1152,7 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
         });
     }
 
-    auto* maxDistanceLabel = new QLabel(tr("Max extrap CP dist"), buttonRow);
-    const QString maxDistanceTooltip = tr(
-        "Maximum optimized-line arclength in base voxels for placing a control "
-        "point beyond either outermost control point; 0 means unlimited.");
-    maxDistanceLabel->setToolTip(maxDistanceTooltip);
-    maxDistanceLabel->installEventFilter(this);
-    buttonLayout->addWidget(maxDistanceLabel);
-    _maxControlPointExtrapolationDistanceSpin = new QSpinBox(buttonRow);
-    _maxControlPointExtrapolationDistanceSpin->setObjectName(
-        QStringLiteral("lineAnnotationMaxControlDistanceSpinBox"));
-    _maxControlPointExtrapolationDistanceSpin->setRange(0, 1000000);
-    _maxControlPointExtrapolationDistanceSpin->setValue(0);
-    _maxControlPointExtrapolationDistanceSpin->setSuffix(tr(" base vx"));
-    _maxControlPointExtrapolationDistanceSpin->setSpecialValueText(tr("unlimited"));
-    _maxControlPointExtrapolationDistanceSpin->setToolTip(maxDistanceTooltip);
-    {
-        QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
-        _maxControlPointExtrapolationDistanceSpin->setValue(
-            settings.value(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
-                           vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX_DEFAULT)
-                .toInt());
-    }
-    _maxControlPointExtrapolationDistanceSpin->installEventFilter(this);
-    buttonLayout->addWidget(_maxControlPointExtrapolationDistanceSpin);
     fitToolbarSpinBoxes();
-    connect(_maxControlPointExtrapolationDistanceSpin,
-            qOverload<int>(&QSpinBox::valueChanged),
-            this,
-            [this](int value) {
-                QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
-                settings.setValue(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
-                                  value);
-                // The allowance also positions the keyboard pan's synthetic
-                // boundary targets; rebase a running pan onto the new ones.
-                rebaseArrowPanTargets();
-                updateGeneratedDynamicOverlaysFast(false, false);
-            });
     {
         QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
         const double savedArrowPanSpeed =
@@ -2112,7 +2122,6 @@ void LineAnnotationDialog::enableFibers3D(CState* state, LineAnnotationControlle
     auto* panel = new vc3d::fibers3d::Fiber3DPanel(state, _viewerManager, annotations, automated, dock, true);
     _fibers3D = panel;
     dock->setWidget(panel);
-    addPaneBorder(panel);
     addDockWidget(Qt::LeftDockWidgetArea, dock);
     _fibers3DButton->setEnabled(true);
     connect(_fibers3DButton, &QToolButton::toggled, this, [this, dock](bool visible) {
@@ -2981,13 +2990,24 @@ bool LineAnnotationDialog::setGeneratedLineViews(
         return false;
     }
 
-    auto* outerSplitter = new QSplitter(Qt::Vertical, this);
+    // One frame around the four CT panes. A splitter adopts every child widget
+    // as a pane, so the frame sits on a plain holder around the outer splitter;
+    // the holder's margins keep the ring off the panes.
+    auto* ctPanes = new QWidget(this);
+    ctPanes->setObjectName(QStringLiteral("LineAnnotationCtPanes"));
+    auto* ctPanesLayout = new QVBoxLayout(ctPanes);
+    ctPanesLayout->setContentsMargins(PaneBorder::kWidthPx, PaneBorder::kWidthPx,
+                                      PaneBorder::kWidthPx, PaneBorder::kWidthPx);
+    ctPanesLayout->setSpacing(0);
+    auto* outerSplitter = new QSplitter(Qt::Vertical, ctPanes);
     outerSplitter->setObjectName(QStringLiteral("LineAnnotationOuterSplitter"));
     outerSplitter->setChildrenCollapsible(false);
     outerSplitter->installEventFilter(this);
-    _generatedContainers.push_back(outerSplitter);
+    ctPanesLayout->addWidget(outerSplitter);
+    _generatedContainers.push_back(ctPanes);
     _generatedOuterSplitter = outerSplitter;
-    _layout->addWidget(outerSplitter, 1);
+    _layout->addWidget(ctPanes, 1);
+    addPaneBorder(ctPanes);
 
     auto* topSplitter = new QSplitter(Qt::Horizontal, outerSplitter);
     topSplitter->setObjectName(QStringLiteral("LineAnnotationTopSplitter"));
@@ -3053,7 +3073,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                 }
             });
     topSplitter->addWidget(currentViewer);
-    addPaneBorder(currentViewer);
     _currentCutViewer = currentViewer;
     _panes.push_back(Pane{views.currentCutName, currentViewer, {}});
     connectGeneratedOverlayRefresh(currentViewer);
@@ -3110,7 +3129,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                 }
             });
     topSplitter->addWidget(sideViewer);
-    addPaneBorder(sideViewer);
     _sideCutViewer = sideViewer;
     _panes.push_back(Pane{views.sideCutName, sideViewer, {}});
     connectGeneratedOverlayRefresh(sideViewer);
@@ -3253,7 +3271,6 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                     }
                 });
         stripSplitter->addWidget(viewer);
-        addPaneBorder(viewer);
         _stripViewers.push_back(viewer);
         _stripHoverLocalPos.push_back(std::nullopt);
         _stripHoverDrawn.push_back({});
@@ -6144,7 +6161,6 @@ void LineAnnotationDialog::fitToolbarSpinBoxes()
     // Sized for the values these hold in practice, not their 1e6 limits.
     vc3d::spin_box_fit::fitWidth(_fiberWidthSpin, 0.0, 999.99);
     vc3d::spin_box_fit::fitWidth(_controlAngleSpin, -180.0, 180.0);
-    vc3d::spin_box_fit::fitWidth(_maxControlPointExtrapolationDistanceSpin, 0, 99999);
 }
 
 void LineAnnotationDialog::changeEvent(QEvent* event)
