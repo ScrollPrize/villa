@@ -5428,6 +5428,35 @@ def fuse_forward_reverse_traces(
     if fused.shape[0] >= 1:
         fused[0] = start
         fused[-1] = target
+    forward_progress = _trace_progress(
+        forward_points,
+        start_zyx=start,
+        axis_zyx=axis,
+        span_voxels=span,
+    )
+    reverse_progress = _trace_progress(
+        reverse_points,
+        start_zyx=start,
+        axis_zyx=axis,
+        span_voxels=span,
+    )
+    overlap_lo = max(float(np.min(forward_progress)), float(np.min(reverse_progress)), 0.0)
+    overlap_hi = min(float(np.max(forward_progress)), float(np.max(reverse_progress)), 1.0)
+    has_axis_overlap = bool(
+        np.isfinite(overlap_lo)
+        and np.isfinite(overlap_hi)
+        and overlap_hi + 1.0e-6 >= overlap_lo
+    )
+    has_advanced_meeting = bool(_combined_length > _EPS)
+    if not has_axis_overlap:
+        reached_overlap = False
+        reason = "no_trace_overlap"
+    elif not has_advanced_meeting:
+        reached_overlap = False
+        reason = "anchor_only_chord_fallback"
+    else:
+        reached_overlap = True
+        reason = "pairwise_arc_length_meeting"
     return NativeTraceFusionResult(
         fused_zyx=fused.astype(np.float32),
         closest_progress=float(closest_progress),
@@ -5437,8 +5466,8 @@ def fuse_forward_reverse_traces(
         closest_midpoint_zyx=midpoint.astype(np.float32),
         closest_forward_zyx=closest_forward.astype(np.float32),
         closest_reverse_zyx=closest_reverse.astype(np.float32),
-        reached_overlap=True,
-        reason="pairwise_arc_length_meeting",
+        reached_overlap=reached_overlap,
+        reason=reason,
     )
 
 
