@@ -28,6 +28,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr qreal kInkDetectionZ = 18.0;
@@ -343,7 +344,7 @@ void InkDetectionOverlayController::setColormapId(const std::string& id)
     _colormapId = id;
     if (_selectedImage.singleChannel && !_selectedImage.scalar.empty()) {
         _selectedImage.baseImage = renderSingleChannelImage(_selectedImage.scalar, _colormapId);
-        _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.image = presentImage(_selectedImage.baseImage, _selectedImage.hidden);
     }
     refreshAll();
 }
@@ -355,7 +356,7 @@ void InkDetectionOverlayController::setHorizontalFlip(bool enabled)
     }
     _horizontalFlip = enabled;
     if (!_selectedImage.baseImage.isNull()) {
-        _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.image = presentImage(_selectedImage.baseImage, _selectedImage.hidden);
     }
     emit flipChanged(_horizontalFlip, _verticalFlip);
     refreshAll();
@@ -368,9 +369,21 @@ void InkDetectionOverlayController::setVerticalFlip(bool enabled)
     }
     _verticalFlip = enabled;
     if (!_selectedImage.baseImage.isNull()) {
-        _selectedImage.image = applyImageFlips(_selectedImage.baseImage);
+        _selectedImage.image = presentImage(_selectedImage.baseImage, _selectedImage.hidden);
     }
     emit flipChanged(_horizontalFlip, _verticalFlip);
+    refreshAll();
+}
+
+void InkDetectionOverlayController::setReadSafety(vc3d::inpaint_trust::ReadSafety safety)
+{
+    if (_readSafety == safety) {
+        return;
+    }
+    _readSafety = safety;
+    _selectedImage = {};
+    loadSelectedImage();
+    emit selectionChanged();
     refreshAll();
 }
 
@@ -710,7 +723,20 @@ void InkDetectionOverlayController::loadSelectedImage()
     } else {
         loaded.baseImage = colorMatToImage(src);
     }
-    loaded.image = applyImageFlips(loaded.baseImage);
+
+    // Reading safety: hide the ink where the inpaint trust classes say not to read it.
+    if (auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+        surface && hasRegisteredChannel(*surface, vc3d::inpaint_trust::kChannel)) {
+        namespace trust = vc3d::inpaint_trust;
+        const cv::Mat classes = surface->channel(trust::kChannel, SURF_CHANNEL_NORESIZE);
+        const auto* points = std::as_const(*surface).rawPointsPtr();
+        const cv::Mat_<cv::Vec3f> grid = points ? *points : cv::Mat_<cv::Vec3f>();
+        const bool current = trust::summarize(classes, grid, readSecondOpinionReport(*surface)).current;
+        loaded.trustScored = true;
+        loaded.hidden = trust::hiddenInkCells(classes, current, _readSafety, grid.rows, grid.cols);
+        loaded.hiddenCells = loaded.hidden.empty() ? 0 : cv::countNonZero(loaded.hidden);
+    }
+    loaded.image = presentImage(loaded.baseImage, loaded.hidden);
 
     _selectedImage = std::move(loaded);
 }
@@ -721,6 +747,42 @@ QImage InkDetectionOverlayController::applyImageFlips(const QImage& image) const
         return image;
     }
     return image.mirrored(_horizontalFlip, _verticalFlip);
+}
+
+QImage InkDetectionOverlayController::presentImage(const QImage& image, const cv::Mat_<uint8_t>& hidden) const
+{
+    QImage out = applyImageFlips(image);
+    if (out.isNull() || hidden.empty() || cv::countNonZero(hidden) == 0) {
+        return out;
+    }
+    // The shown image spans the surface grid (see collectPrimitives): pixel x covers
+    // grid columns [x*cols/width, (x+1)*cols/width). Blank it if any of them is hidden.
+    out = out.convertToFormat(QImage::Format_ARGB32);
+    const auto span = [](int i, int pixels, int cells) {
+        const int first = static_cast<int>((static_cast<int64_t>(i) * cells) / pixels);
+        const int last = static_cast<int>(((static_cast<int64_t>(i) + 1) * cells - 1) / pixels);
+        return std::pair<int, int>{first, std::max(first, last)};
+    };
+    std::vector<std::pair<int, int>> cols(out.width());
+    for (int x = 0; x < out.width(); ++x) {
+        cols[x] = span(x, out.width(), hidden.cols);
+    }
+    for (int y = 0; y < out.height(); ++y) {
+        const auto [r0, r1] = span(y, out.height(), hidden.rows);
+        auto* row = reinterpret_cast<QRgb*>(out.scanLine(y));
+        for (int x = 0; x < out.width(); ++x) {
+            bool hide = false;
+            for (int r = r0; r <= r1 && !hide; ++r) {
+                for (int c = cols[x].first; c <= cols[x].second && !hide; ++c) {
+                    hide = hidden(r, c) != 0;
+                }
+            }
+            if (hide) {
+                row[x] = qRgba(0, 0, 0, 0);
+            }
+        }
+    }
+    return out;
 }
 
 QImage InkDetectionOverlayController::renderSingleChannelImage(

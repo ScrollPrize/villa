@@ -126,4 +126,36 @@ inline cv::Vec4b colour(uint8_t cls, bool current)
     }
 }
 
+// Reading safety for ink detections shown on a filled surface.
+enum class ReadSafety : uint8_t {
+    Off = 0,          // show ink on every cell
+    HideDoNotRead,    // hide ink on "do not read" fills
+    HideCheck,        // hide ink on "check" and "do not read" fills
+};
+
+// 255 for the surface grid cells (rows x cols) whose ink must not be shown, else 0.
+// Trust classes that are not current hide every scored cell; a trust map of
+// another grid size cannot be placed, so it hides the whole surface.
+inline cv::Mat_<uint8_t> hiddenInkCells(const cv::Mat& trust, bool current, ReadSafety safety, int rows, int cols)
+{
+    cv::Mat_<uint8_t> hidden(rows, cols, uint8_t(0));
+    if (safety == ReadSafety::Off || trust.empty()) {
+        return hidden;
+    }
+    if (trust.type() != CV_8UC1 || trust.rows != rows || trust.cols != cols) {
+        hidden.setTo(255);
+        return hidden;
+    }
+    const uint8_t lowestHidden = !current ? Trusted : safety == ReadSafety::HideCheck ? Check : DoNotRead;
+    for (int y = 0; y < rows; ++y) {
+        const auto* in = trust.ptr<uint8_t>(y);
+        for (int x = 0; x < cols; ++x) {
+            if (in[x] != None && in[x] >= lowestHidden) {
+                hidden(y, x) = 255;
+            }
+        }
+    }
+    return hidden;
+}
+
 } // namespace vc3d::inpaint_trust

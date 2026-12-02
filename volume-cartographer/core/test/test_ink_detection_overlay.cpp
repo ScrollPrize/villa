@@ -657,6 +657,110 @@ TEST_CASE("inpaint trust report is read from the surface meta, as a store import
     }
 }
 
+TEST_CASE("reading safety hides ink on cells the trust classes say not to read")
+{
+    namespace trust = vc3d::inpaint_trust;
+    TrustFixture f;
+    using RS = trust::ReadSafety;
+    const auto hidden = [&](bool current, RS safety) { return trust::hiddenInkCells(f.trust, current, safety, 3, 3); };
+
+    CHECK(cv::countNonZero(hidden(true, RS::Off)) == 0);
+    CHECK(cv::countNonZero(hidden(false, RS::Off)) == 0); // the setting is off: the user sees everything
+
+    auto h = hidden(true, RS::HideDoNotRead);
+    CHECK(cv::countNonZero(h) == 1);
+    CHECK(h(1, 2) == 255);
+
+    h = hidden(true, RS::HideCheck);
+    CHECK(cv::countNonZero(h) == 2);
+    CHECK(h(1, 1) == 255);
+    CHECK(h(1, 2) == 255);
+    CHECK(h(1, 0) == 0); // trusted: ink stays
+
+    // Out of date: every scored cell is hidden, trusted ones too; traced cells stay.
+    for (const RS safety : {RS::HideDoNotRead, RS::HideCheck}) {
+        h = hidden(false, safety);
+        CHECK(cv::countNonZero(h) == 3);
+        CHECK(h(1, 0) == 255);
+        CHECK(h(0, 0) == 0);
+    }
+
+    // A trust map of another grid size cannot be placed: hide all of it.
+    CHECK(cv::countNonZero(trust::hiddenInkCells(f.trust, true, RS::HideDoNotRead, 4, 3)) == 12);
+}
+
+TEST_CASE("ink detection overlay blanks the ink on fills it should not be read on")
+{
+    namespace trust = vc3d::inpaint_trust;
+    using RS = trust::ReadSafety;
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    CatalogFixture fixture("safety", "prediction.png");
+    // A 6x6 ink detection on the 3x3 surface: 2x2 pixels per cell, all ink.
+    fs::create_directories(fixture.inkFile.parent_path());
+    REQUIRE(cv::imwrite(fixture.inkFile.string(), cv::Mat_<uint8_t>(6, 6, uint8_t(200))));
+
+    // The surface's middle row was filled and scored trusted / check / do not read.
+    auto surface = fixture.surface();
+    cv::Mat_<uint8_t> classes(3, 3, uint8_t(0));
+    classes(1, 0) = trust::Trusted;
+    classes(1, 1) = trust::Check;
+    classes(1, 2) = trust::DoNotRead;
+    surface->setChannel(trust::kChannel, classes);
+    surface->meta[trust::kChannel] = {{"fingerprint", {{"rows", 3}, {"cols", 3}, {"scored_cells", 3}, {"coord_sum", 0.0}}}};
+    fixture.state.setSurface("segmentation", surface, false, false);
+
+    InkDetectionOverlayController overlay(&fixture.state);
+    overlay.setSurfaceCatalog(fixture.catalog.get());
+    REQUIRE(overlay.options().size() == 2); // the ink detection and Inpaint trust
+    REQUIRE(overlay.options().front().surfaceChannel.empty());
+    overlay.setSelectedPath(overlay.options().front().localPath);
+    CHECK(overlay.readSafetyApplies());
+
+    // The alpha of each 2x2 block, one per surface cell, as a 3x3 string of '#' (ink) and '.' (blank).
+    const auto shown = [&]() {
+        const QImage& image = overlay.selectedImageForTesting();
+        REQUIRE(image.width() == 6);
+        std::string cells;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                const bool ink = qAlpha(image.pixel(2 * c, 2 * r)) == 200 && qAlpha(image.pixel(2 * c + 1, 2 * r + 1)) == 200;
+                const bool blank = qAlpha(image.pixel(2 * c, 2 * r)) == 0 && qAlpha(image.pixel(2 * c + 1, 2 * r + 1)) == 0;
+                cells += ink ? '#' : blank ? '.' : '?';
+            }
+            cells += '/';
+        }
+        return cells;
+    };
+    CHECK(shown() == "###/###/###/");
+    CHECK(overlay.hiddenInkCells() == 0);
+
+    overlay.setReadSafety(RS::HideDoNotRead);
+    CHECK(shown() == "###/##./###/");
+    CHECK(overlay.hiddenInkCells() == 1);
+
+    overlay.setReadSafety(RS::HideCheck);
+    CHECK(shown() == "###/#../###/");
+
+    // Flipping the image keeps the blanks on the same surface cells.
+    overlay.setHorizontalFlip(true);
+    CHECK(shown() == "###/#../###/");
+    overlay.setHorizontalFlip(false);
+
+    // The fill changes in place (another Inpaint run): every scored cell is blanked.
+    overlay.setReadSafety(RS::HideDoNotRead);
+    (*surface->rawPointsPtr())(1, 0)[0] += 2.0f;
+    fixture.state.setSurface("segmentation", surface, false, true);
+    CHECK(shown() == "###/.../###/");
+    CHECK(overlay.hiddenInkCells() == 3);
+
+    // Showing the trust classes themselves is never blanked.
+    for (const auto& option : overlay.options())
+        if (option.surfaceChannel == trust::kChannel) overlay.setSelectedPath(option.localPath);
+    CHECK(!overlay.readSafetyApplies());
+    CHECK(qAlpha(overlay.selectedImageForTesting().pixel(0, 1)) == 255);
+}
+
 TEST_CASE("Project stores are peers with independent persistent per-kind selections")
 {
     const auto project = vc::test::createTestProject();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ViewerOverlayControllerBase.hpp"
+#include "InpaintTrust.hpp"
 
 #include <QImage>
 #include <QString>
@@ -47,6 +48,11 @@ public:
     [[nodiscard]] bool verticalFlip() const { return _verticalFlip; }
     [[nodiscard]] bool selectedIsSingleChannel() const { return _selectedImage.singleChannel; }
     [[nodiscard]] bool hasLoadedSelection() const;
+    [[nodiscard]] vc3d::inpaint_trust::ReadSafety readSafety() const { return _readSafety; }
+    // True when an ink detection is shown on a surface with inpaint trust classes.
+    [[nodiscard]] bool readSafetyApplies() const { return _selectedImage.trustScored; }
+    // Surface cells whose ink is hidden by the reading-safety setting.
+    [[nodiscard]] int hiddenInkCells() const { return _selectedImage.hiddenCells; }
 #ifdef VC_TESTING
     [[nodiscard]] const QImage& selectedImageForTesting() const { return _selectedImage.image; }
 #endif
@@ -60,6 +66,7 @@ public slots:
     void setColormapId(const std::string& id);
     void setHorizontalFlip(bool enabled);
     void setVerticalFlip(bool enabled);
+    void setReadSafety(vc3d::inpaint_trust::ReadSafety safety);
 
 signals:
     void availableDetectionsChanged();
@@ -78,6 +85,10 @@ private:
         QImage image;
         cv::Mat_<uint8_t> scalar;
         bool singleChannel{false};
+        // Ink detections only: surface cells whose ink is hidden (inpaint trust).
+        cv::Mat_<uint8_t> hidden;
+        int hiddenCells{0};
+        bool trustScored{false};
     };
 
     void loadSelectedImage();
@@ -85,6 +96,8 @@ private:
     static Option inpaintTrustOption(QuadSurface& surface);
     void refreshSurfaceChannelOption();
     QImage applyImageFlips(const QImage& image) const;
+    // Flips, then blanks the ink on hidden cells.
+    QImage presentImage(const QImage& image, const cv::Mat_<uint8_t>& hidden) const;
     QImage renderSingleChannelImage(const cv::Mat_<uint8_t>& scalar,
                                     const std::string& colormapId) const;
     void refreshOptionsForActiveSurface();
@@ -105,4 +118,5 @@ private:
     std::string _colormapId;
     bool _horizontalFlip{false};
     bool _verticalFlip{false};
+    vc3d::inpaint_trust::ReadSafety _readSafety{vc3d::inpaint_trust::ReadSafety::Off};
 };
