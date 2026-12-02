@@ -188,6 +188,28 @@ def test_a_record_one_exposure_short_leaves_out_the_frame_it_does_not_describe(t
     np.testing.assert_array_equal(s_extra.z_translation_m, whole.z_translation_m)
 
 
+def test_an_entry_stopped_early_keeps_the_frames_it_wrote(tmp_path):
+    """An entry stopped before its end records the positions of every exposure planned but writes fewer frames
+    (PHerc1482 D_TA, ESRF 2026-12-01: 102 000 angles and heights for 101 998 frames; its timer arrays empty): the
+    frames are the first ones, at the first positions."""
+    whole = bliss.open_scan(str(_write_scan(tmp_path / "whole", "sample_HA", heights_mm=np.arange(10) * 0.5)))
+    master = _write_scan(tmp_path / "stopped", "sample_HA", heights_mm=np.arange(10) * 0.5)
+    with h5py.File(master, "r+") as f:
+        e = f["4.1/measurement"]
+        for name, values in (("mrsrot", np.concatenate([ANGLES, ANGLES[-1] + [0.9, 1.8]])), ("mrsz", np.arange(12) * 0.5),
+                             ("mrsrot_delta", np.zeros(0)), ("mrsrot_period", np.zeros(0))):
+            units = e[name].attrs.get("units")
+            del e[name]
+            e[name] = values
+            if units is not None:
+                e[name].attrs["units"] = units
+    s = bliss.open_scan(str(master))
+    assert s.n_proj == 10 and s.entries["4.1"]["n_frames"] == 10
+    np.testing.assert_array_equal(s.angles_deg, whole.angles_deg)
+    np.testing.assert_array_equal(s.z_translation_m, whole.z_translation_m)
+    np.testing.assert_array_equal(s.projections.frame_index, whole.projections.frame_index)
+
+
 def _unfinish(master, whole_files, angles):
     """Turn the scan of _write_scan into one whose projections are still being recorded, as BLISS leaves its master
     until the entry ends: no end time on the sequence and on 4.1, no frame dataset (measurement/det3 links to an
