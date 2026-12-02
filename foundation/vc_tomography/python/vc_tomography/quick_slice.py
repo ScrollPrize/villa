@@ -19,6 +19,9 @@ Steps, each with its time:
   2. the scan's darks and flats, reduced once (DIR/cal).
   3. each slice: DIR/slice_<number>.tiff (float32, 1 / cm) and a .png beside it (0.5 to 99.5 percentile).
 
+A remote scan is not read whole: the calibration and the slices use --turns turns of the helix (default 2.5)
+around the first --slice, taken as a fraction of the helix, and the further slices lie within those turns.
+
 --slice: where in the range of slices that can be made, 0 (first) to 1 (last); default 0.5. The disc is centred
 on the scan's rotation axis. For a mosaic's tile the rows end inside the sample, so the slice carries a slow
 shading; neighbouring tiles are not used (see docs/reconstruction.md, "BM18 mosaic").
@@ -36,6 +39,15 @@ def _say(text):
     print(text, flush=True)
 
 
+def _fetched(before):
+    """what was requested from a remote location since `before` (remote_counts), as text for a step's line"""
+    import vc_tomography
+    after = vc_tomography.remote_counts()
+    if after["requests"] == before["requests"]:
+        return ""
+    return f", {(after['bytes'] - before['bytes']) / 1e9:.2f} GB fetched in {after['requests'] - before['requests']} requests"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("master")
@@ -46,6 +58,7 @@ def main(argv=None):
     ap.add_argument("--measure-row-time", action="store_true", help="measure the rows' timing from a ring refill among the frames")
     ap.add_argument("--filters", default=None, help='a filter chain, e.g. "paganin(delta_beta=200)"; default: the ramp filter alone')
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="a reconstruction parameter (may be repeated)")
+    ap.add_argument("--turns", type=float, default=2.5, help="of a remote scan, the turns of the helix around the first slice that are read at all (0: every turn)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--stream_dir", default=None)
     a = ap.parse_args(argv)
@@ -66,14 +79,34 @@ def main(argv=None):
     _say(f"scan {scan.name}: {scan.n_proj} projections of {scan.frame_shape[0]} x {scan.frame_shape[1]}, pixel {scan.pixel_size_m * 1e6:.4f} um"
          + (", STILL BEING RECORDED (these are its frames so far)" if scan.being_recorded else "") + f"  [{time.time() - t:.1f} s]")
 
+    # A remote scan: only the turns of the helix around the slice are read (and waited for). The other projection
+    # files are left out, as a partial copy on disk would lack them; the slices that can be made are those turns'.
+    if vc_tomography.is_remote(a.master) and a.turns > 0:
+        files = list(scan.projections.files)
+        fi = np.asarray(scan.projections.file_index)
+        z = np.asarray(scan.z_translation_m)
+        ang = np.asarray(scan.unwrapped_angles_deg)
+        moving = np.nonzero(np.abs(np.gradient(z)) > 1e-9)[0]                 # the helix (the rest turns stand still)
+        if moving.size:
+            per_turn = 360.0 / max(abs(float(np.median(np.diff(ang[moving])))), 1e-9)
+            centre = moving[0] + min(max(a.slices[0], 0.0), 1.0) * (moving[-1] - moving[0])
+            half = 0.5 * a.turns * per_turn
+            lo, hi = max(moving[0], centre - half), min(moving[-1], centre + half)
+            lo, hi = (max(moving[0], hi - 2 * half), hi) if hi == moving[-1] else (lo, min(moving[-1], lo + 2 * half))
+            keep = set(fi[int(lo):int(hi) + 1].tolist())
+            hidden = [files[k] for k in range(len(files)) if k not in keep]
+            vc_tomography.hide_remote_files(hidden)
+            _say(f"remote scan: frames {int(lo)} .. {int(hi)} of the projections ({a.turns:g} turns of the helix around the slice, {len(keep)} files) are read; {len(hidden)} files are left out (--turns)")
+
     cal_path = os.path.join(a.out, "geometry.json")
     if not os.path.exists(cal_path):
         t = time.time()
+        before = vc_tomography.remote_counts()
         _say("1. geometry calibration (layout, rows' timing, comparisons, solve) ...")
         cal = geometry.calibrate_geometry([scan.master], row_time=None if a.measure_row_time else a.row_time_us * 1e-6, device="auto" if a.device == "cuda" else a.device,
                                           log=_say, order=a.map_order)
         geometry.save(cal, cal_path)
-        _say(f"1. geometry calibration done in {time.time() - t:.0f} s -> {cal_path}")
+        _say(f"1. geometry calibration done in {time.time() - t:.0f} s{_fetched(before)} -> {cal_path}")
     else:
         _say(f"1. geometry calibration read from {cal_path}")
     cal = json.load(open(cal_path))
@@ -86,10 +119,11 @@ def main(argv=None):
     if a.filters:
         params["filters"] = a.filters
     t = time.time()
+    before = vc_tomography.remote_counts()
     _say("2. darks, flats and the tile's terms ...")
     rec, d = mosaic.tile_reconstructor(scan.master, cal, label, device=a.device, params=params or None, cache_dir=os.path.join(a.out, "cal"), log=_say)
     lo, hi = rec.info["doable"]
-    _say(f"2. done in {time.time() - t:.0f} s: slices {lo} .. {hi - 1} can be made, rotation axis at {d['rot_center']:.2f}")
+    _say(f"2. done in {time.time() - t:.0f} s{_fetched(before)}: slices {lo} .. {hi - 1} can be made, rotation axis at {d['rot_center']:.2f}")
 
     for k, f in enumerate(a.slices):
         h = int(round(lo + min(max(f, 0.0), 1.0) * (hi - 1 - lo)))

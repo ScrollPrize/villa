@@ -55,6 +55,7 @@ struct Shared {
     // whole files in the stream directory: 0 while being fetched, else their bytes
     std::map<std::string, std::int64_t> files;
     std::set<std::string> fetching;
+    std::set<std::string> hidden;  // hide_remote_files
     int in_flight = 0;  // requests
     RemoteCounts counts;
 };
@@ -117,12 +118,62 @@ void sftp_authenticate() {
     });
 }
 
+// Sessions are opened ahead: the first request for a host starts kSftpLogins threads that log in until the pool is
+// full, so that a run has its sessions after some seconds instead of gaining one for every two seconds of work (a
+// login takes about two). The ESRF transfer host resets logins when many arrive at the same moment; a few at once
+// pass, and one that is refused is tried again.
+constexpr std::size_t kSftpLogins = 6;
+
+std::unique_ptr<vcr::sftp::Session> sftp_login(const vcr::sftp::Url& url, std::string& error) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(400 * attempt));
+        try {
+            return std::make_unique<vcr::sftp::Session>(url);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+    }
+    return nullptr;
+}
+
 struct SftpPool {
     std::mutex mutex;
     std::condition_variable available;
     std::vector<std::unique_ptr<vcr::sftp::Session>> idle;
-    std::size_t open = 0;
-    bool logging_in = false;  // one login at a time: the server resets logins that arrive together
+    std::size_t open = 0;      // sessions that exist or are being opened
+    bool warming = false, stop = false;
+    std::vector<std::thread> warmers;
+    ~SftpPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        for (std::thread& t : warmers) t.join();
+    }
+    // (mutex held) the threads that fill the pool
+    void warm(const vcr::sftp::Url& url) {
+        if (warming) return;
+        warming = true;
+        for (std::size_t k = 0; k < kSftpLogins; ++k)
+            warmers.emplace_back([this, url] {
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (stop || open >= kSftpSessions) return;
+                        ++open;
+                    }
+                    std::string error;
+                    std::unique_ptr<vcr::sftp::Session> session = sftp_login(url, error);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (session) idle.push_back(std::move(session));
+                        else --open;
+                    }
+                    available.notify_all();
+                    if (!session) return;  // (the requests' own logins report what is wrong)
+                }
+            });
+    }
 };
 SftpPool& sftp_pool(const vcr::sftp::Url& url) {
     static std::mutex mutex;
@@ -133,37 +184,31 @@ SftpPool& sftp_pool(const vcr::sftp::Url& url) {
     return *p;
 }
 
-// a session of the pool for the time of one piece of work; a new one is opened while there are fewer than
-// kSftpSessions and nobody else is logging in
+// a session of the pool for the time of one piece of work: an idle one, else a new one while there are fewer than
+// kSftpSessions
 class SftpLease {
   public:
     explicit SftpLease(const vcr::sftp::Url& url) : pool_(sftp_pool(url)) {
         sftp_authenticate();
         std::unique_lock<std::mutex> lock(pool_.mutex);
-        pool_.available.wait(lock, [&] { return !pool_.idle.empty() || (pool_.open < kSftpSessions && !pool_.logging_in); });
+        pool_.warm(url);
+        pool_.available.wait(lock, [&] { return !pool_.idle.empty() || pool_.open < kSftpSessions; });
         if (!pool_.idle.empty()) {
             session_ = std::move(pool_.idle.back());
             pool_.idle.pop_back();
             return;
         }
         ++pool_.open;
-        pool_.logging_in = true;
         lock.unlock();
         std::string error;
-        for (int attempt = 0; attempt < 6 && !session_; ++attempt) {
-            if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
-            try {
-                session_ = std::make_unique<vcr::sftp::Session>(url);
-            } catch (const std::exception& e) {
-                error = e.what();
-            }
+        session_ = sftp_login(url, error);
+        if (!session_) {
+            lock.lock();
+            --pool_.open;
+            lock.unlock();
+            pool_.available.notify_all();
+            throw IoError("cannot log in to " + url.authority() + " over SFTP: " + error + " (a password is taken from VC_TOMOGRAPHY_SFTP_PASSWORD)");
         }
-        lock.lock();
-        pool_.logging_in = false;
-        if (!session_) --pool_.open;
-        lock.unlock();
-        pool_.available.notify_all();
-        if (!session_) throw IoError("cannot log in to " + url.authority() + " over SFTP: " + error + " (a password is taken from VC_TOMOGRAPHY_SFTP_PASSWORD)");
     }
     ~SftpLease() {
         {
@@ -484,6 +529,11 @@ std::string normal(const std::string& location) {
 
 bool is_file(const std::string& location) {
     if (!remote(location)) return io::is_file(location);
+    {
+        Shared& s = shared();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.hidden.count(location)) return false;
+    }
     std::shared_ptr<const Folder> keep;
     const Entry* e = entry(location, keep);
     return e && !e->dir;
@@ -669,6 +719,13 @@ void let_go(const std::string& location) {
 }  // namespace io::source
 
 bool is_remote(const std::string& location) { return io::source::remote(location); }
+
+void hide_remote_files(const std::vector<std::string>& locations) {
+    auto& s = io::source::shared();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.hidden.clear();
+    for (const std::string& l : locations) s.hidden.insert(io::source::absolute(l));
+}
 
 void set_stream_directory(const std::string& directory) {
     auto& s = io::source::shared();

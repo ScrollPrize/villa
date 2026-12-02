@@ -21,6 +21,7 @@
 // fetched whole into the stream directory and held until their reader is destroyed.
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace vc_tomography {
 
@@ -34,6 +35,11 @@ bool is_remote(const std::string& location);
 // the folders they leave empty; the directory itself is left in place.
 void set_stream_directory(const std::string& directory);
 std::string stream_directory();
+
+// Remote files left out: from here on they are not there for the readers (their folder does not list them), as the
+// files a partial copy on disk lacks. For work on a part of a scan: a calibration and slices from a few turns of a
+// helix read, and wait for, those turns alone. An empty list brings every file back.
+void hide_remote_files(const std::vector<std::string>& locations);
 
 // What this process has requested from remote locations so far.
 struct RemoteCounts {

@@ -1795,6 +1795,15 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             try {
                 std::vector<std::vector<char>> got(nsc);
                 for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
+                // frames read from a remote location by byte ranges: the chunk's windows are all asked for now, so
+                // that the blocks' reads below do not each wait for their own round of requests
+                for (std::size_t s = 0; s < nsc; ++s) {
+                    const auto& sd = I.scans[s];
+                    const auto& c = chunks[s].cs;
+                    if (c.p1 > c.p0 && sd.reader->remote(sd.file_index[static_cast<std::size_t>(c.p0)]))
+                        sd.reader->prefetch_rows(sd.file_index.data() + c.p0, sd.frame_index.data() + c.p0, chunks[s].win0.data(), static_cast<std::size_t>(c.p1 - c.p0),
+                                                 chunks[s].win_rows);
+                }
                 auto read = [&](std::size_t s, int a0, int e0) {   // the unread projections of [a0, e0)
                     const auto& sd = I.scans[s];
                     const auto& c = chunks[s].cs;

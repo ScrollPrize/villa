@@ -67,6 +67,35 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
   210 MB/s, 85.9 GiB held`. No such line is written while slices are being finished.
 - The manifest's `remote` entry records the requests made, the bytes received and the most held at once.
 
+### Reading the scans over SFTP
+
+A location may also be `sftp://user@host/absolute/path` (the ESRF transfer host: `sftp://USER@dt.esrf.fr/data/visitor/...`).
+It is read like a bucket: masters into memory, frames by byte ranges, nothing written but what a run through a helix
+holds. The client is vc_reader's (the system's `ssh` program, one process per connection, up to 48); the host must
+be among `~/.ssh/known_hosts`. A password is taken from the environment variable `VC_TOMOGRAPHY_SFTP_PASSWORD`
+(else asked on the terminal); keys and the agent work as with `ssh`.
+
+A request costs a round trip to the host whatever its size (120 ms to ESRF), so the readers ask for what they
+will need together and ahead: the row windows of a file go down one connection at once, the connections are opened
+in the background from the first request (six logins at a time), and the calibration and the slice pipeline announce
+their coming reads (`RawReader::prefetch_rows`). The same announcing serves S3 and HTTP locations.
+
+### A quick look at one scan
+
+```bash
+python -m vc_tomography.quick_slice MASTER --out DIR [--slice 0.5 ...] [--turns 2.5] [--filters TEXT]
+```
+
+calibrates one scan alone (a helical scan, or one tile of a mosaic) and writes full-resolution slices of it as TIFF
+and PNG; `MASTER` is on disk or remote. The scan may still be being recorded
+([Calibration](calibration.md)). Of a remote scan only `--turns` turns of the helix around the first slice are read.
+The geometry is kept in `DIR/geometry.json` and the reduced darks and flats in `DIR/cal`, so a second call for
+other slices of the same turns reads the slices' rows alone. The rows' timing is taken as none and no detector map
+is solved (`--row-time-us`, `--measure-row-time`, `--map-order` change that): a look at the data, not the
+calibration of a final volume. Measured on a tile of BM18's 1.7 um mosaic (81 400 frames of 1480 x 2528) from
+ESRF: the first slice of a scan 5 min 22 s (calibration 240 s for 20 GB, darks and flats 61 s for 9 GB), every
+further slice 7 to 9 s (0.85 GB); from a local copy the same calibration and slice take 9 s.
+
 ## Quick start
 
 ```bash

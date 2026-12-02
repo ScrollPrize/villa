@@ -33,6 +33,15 @@ Frames::Frames(const Record& rec, int n_threads, int reduce) : rec_(&rec), n_thr
     reader_ = std::make_unique<RawReader>(std::move(files), dataset, rows_, cols_, reduce);
     rows_ = reader_->rows(), cols_ = reader_->cols();  // of a frame as it is read
     reader_->set_cache_bytes(default_cache_bytes);
+    if (remote()) {  // (a calibration comes to most files, in no order: one round of requests instead of one per file)
+        std::vector<int> present;
+        for (std::size_t st = 0; st < rec_->stretches.size(); ++st)
+            for (std::size_t k = 0; k < rec_->stretches[st].pieces.size(); ++k)
+                if (rec_->stretches[st].pieces[k].present) present.push_back(piece_file_[st][k]);
+        std::sort(present.begin(), present.end());
+        present.erase(std::unique(present.begin(), present.end()), present.end());
+        reader_->locate(present);
+    }
 }
 
 Frames::~Frames() = default;

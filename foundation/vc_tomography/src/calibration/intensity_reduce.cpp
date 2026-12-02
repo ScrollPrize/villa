@@ -19,8 +19,15 @@ std::vector<float> mean_frames(RawReader& reader, const int32_t* file_index, con
     std::vector<uint16_t> buf(std::min(batch, n) * px);
     std::vector<float> acc(px);
     const std::ptrdiff_t P = static_cast<std::ptrdiff_t>(px);
+    // (frames of a remote file: the batches to come are asked for while this one is summed; local ones: nothing)
+    const std::vector<int32_t> from_top(batch, 0);
+    const auto announce = [&](std::size_t s) {
+        if (s < n) reader.prefetch_rows(file_index + s, frame_index + s, from_top.data(), std::min(n, s + batch) - s, reader.rows());
+    };
+    announce(batch), announce(2 * batch);
     for (std::size_t s = 0; s < n; s += batch) {
         const std::size_t e = std::min(n, s + batch);
+        announce(s + 3 * batch);
         reader.read_frames(file_index + s, frame_index + s, e - s, buf.data());
         for (std::size_t k = s; k < e; ++k) {
             const uint16_t* F = buf.data() + (k - s) * px;

@@ -255,8 +255,15 @@ FlatNoise flat_noise_spectra(const Scan& scan, const float* dark, int n_flats, i
     const int batch = 40;
     std::vector<std::uint16_t> raw(static_cast<std::size_t>(batch) * px);
     std::vector<float> fl(static_cast<std::size_t>(batch) * px), diff(static_cast<std::size_t>(batch / 2) * px);
+    // (frames of a remote file: the batches to come are asked for while this one is worked on; local ones: nothing)
+    const std::vector<std::int32_t> from_top(static_cast<std::size_t>(batch), 0);
+    const auto announce = [&](int k0) {
+        if (k0 < n) reader.prefetch_rows(refs.file_index.data() + k0, refs.frame_index.data() + k0, from_top.data(), static_cast<std::size_t>(std::min(n, k0 + batch) - k0), rows);
+    };
+    announce(batch), announce(2 * batch);
     for (int k0 = 0; k0 < n; k0 += batch) {
         const int m = std::min(n, k0 + batch) - k0;
+        announce(k0 + 3 * batch);
         reader.read_frames(refs.file_index.data() + k0, refs.frame_index.data() + k0, static_cast<std::size_t>(m), raw.data());
 #pragma omp parallel for schedule(static)
         for (int k = 0; k < m; ++k) {

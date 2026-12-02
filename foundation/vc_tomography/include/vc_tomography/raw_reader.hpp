@@ -76,6 +76,10 @@ class RawReader {
     // Both are for files of this reader's list by their index; local files are left alone.
     void keep_whole(const std::vector<int>& files);
     void release(const std::vector<int>& files);
+    // Where the frames of these remote files are, found for all of them at once (the requests for their metadata
+    // go out together) instead of file by file at each one's first read. For a reader that will come to most of
+    // its files in no particular order (a calibration); local files are left alone.
+    void locate(const std::vector<int>& files);
     bool remote(int file) const { return file >= 0 && static_cast<std::size_t>(file) < remote_.size() && remote_[file]; }
     std::int64_t stored_bytes(int file) const;  // the file's size
 

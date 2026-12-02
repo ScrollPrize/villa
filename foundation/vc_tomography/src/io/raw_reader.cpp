@@ -65,8 +65,16 @@ struct RawReader::Sync {
     bool rows_ahead = true;
     std::mutex ahead;
     std::condition_variable ahead_done;
-    std::unordered_map<std::uint64_t, std::shared_ptr<Rows>> rows;
-    std::deque<std::uint64_t> rows_order;
+    // (several windows of a frame can be announced: blocks of a calibration share frames at other rows)
+    std::unordered_multimap<std::uint64_t, std::shared_ptr<Rows>> rows;
+    std::deque<std::pair<std::uint64_t, std::shared_ptr<Rows>>> rows_order;
+    // the announced window of frame `key` that holds rows [a, b), if any (under `ahead`)
+    std::shared_ptr<Rows> covering(std::uint64_t key, int a, int b) const {
+        const auto range = rows.equal_range(key);
+        for (auto it = range.first; it != range.second; ++it)
+            if (!it->second->failed && it->second->row0 <= a && b <= it->second->row0 + it->second->nrows) return it->second;
+        return nullptr;
+    }
     std::size_t rows_bytes = 0;
     std::list<std::future<void>> requests;
 };
@@ -250,6 +258,16 @@ std::vector<Span> layout_guess(std::int64_t size) {
 }
 
 }  // namespace
+
+void RawReader::locate(const std::vector<int>& files) {
+    std::vector<int> far;
+    for (const int f : files)
+        if (f >= 0 && static_cast<std::size_t>(f) < files_.size() && remote_[f]) far.push_back(f);
+    if (far.empty()) return;
+    info(far.front());  // (the first of a size says where the others keep their metadata)
+    prepare(far);
+    for (const int f : far) info(f);
+}
 
 void RawReader::prepare(const std::vector<int>& files) {
     std::vector<int> fresh, wholes;
@@ -710,18 +728,20 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
                 item->data.resize(static_cast<std::size_t>(b - a) * row_bytes);
                 {
                     std::lock_guard<std::mutex> lock(sync_->ahead);
-                    const auto it = sync_->rows.find(key);
-                    if (it != sync_->rows.end() && !it->second->failed && it->second->row0 <= a && b <= it->second->row0 + it->second->nrows) continue;  // asked for already
-                    if (it != sync_->rows.end()) sync_->rows_bytes -= it->second->data.size();
-                    else sync_->rows_order.push_back(key);
-                    sync_->rows[key] = item;
+                    if (sync_->covering(key, a, b)) continue;  // asked for already
+                    sync_->rows.emplace(key, item);
+                    sync_->rows_order.push_back({key, item});
                     sync_->rows_bytes += item->data.size();
                     while (sync_->rows_bytes > Sync::kAheadBytes && sync_->rows_order.size() > 1) {
-                        const auto old = sync_->rows.find(sync_->rows_order.front());
+                        const auto old = sync_->rows_order.front();
                         sync_->rows_order.pop_front();
-                        if (old == sync_->rows.end() || old->second == item) continue;
-                        sync_->rows_bytes -= old->second->data.size();
-                        sync_->rows.erase(old);
+                        const auto range = sync_->rows.equal_range(old.first);
+                        for (auto it = range.first; it != range.second; ++it)
+                            if (it->second == old.second) {
+                                sync_->rows_bytes -= old.second->data.size();
+                                sync_->rows.erase(it);
+                                break;
+                            }
                     }
                 }
                 ranges->push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes), item->data.size(), item->data.data()});
@@ -883,9 +903,8 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                     std::shared_ptr<Sync::Rows> ahead;
                     {
                         std::unique_lock<std::mutex> lock(sync_->ahead);
-                        const auto found = sync_->rows.find(Sync::ahead_key(f, k));
-                        if (found != sync_->rows.end() && found->second->row0 <= a && b <= found->second->row0 + found->second->nrows) {
-                            ahead = found->second;
+                        ahead = sync_->covering(Sync::ahead_key(f, k), a, b);
+                        if (ahead) {
                             sync_->ahead_done.wait(lock, [&] { return ahead->done || ahead->failed; });
                             if (ahead->failed) ahead.reset();
                         }

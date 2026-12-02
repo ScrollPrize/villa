@@ -1426,6 +1426,8 @@ NB_MODULE(_core, m) {
           "scale_col, row_scale, scale_row: per projection, pixel (c, v) looks at the ideal column c + Eu + col_scale "
           "(c - scale_col) and the ideal row v + Ev + row_scale (v - scale_row). Lateral parts need x_interp=sinc");
     m.def("is_remote", &is_remote, "location"_a, "Whether a location is remote (http://, https://, s3://) rather than a path on disk.");
+    m.def("hide_remote_files", &hide_remote_files, "locations"_a,
+          "Remote files left out from here on, as the files a partial copy on disk lacks (vc_tomography/remote.hpp); an empty list brings every file back.");
     m.def("set_stream_directory", &set_stream_directory, "directory"_a,
           "Where whole remote frame files are held while a run still needs them (vc_tomography/remote.hpp). '' unsets it.");
     m.def("stream_directory", &stream_directory);
