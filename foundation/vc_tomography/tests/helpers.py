@@ -76,10 +76,13 @@ class s3_server:
     server in this process from answering). For remote locations (vc_tomography/remote.hpp):
     `with s3_server(root) as url:` gives "http://127.0.0.1:PORT", and url + "/sub/folder" is the location of
     root/sub/folder. Listings come in pages of `page` entries. `requests` lists the file requests so far:
-    (path, the Range header or None). `delay`: seconds before each file request is answered."""
+    (path, the Range header or None). `delay`: seconds before each file request is answered.
+    With `bucket`, a private bucket of that name addressed path-style (url + "/" + bucket + "/key"), whose requests
+    must be signed with keys it issues as STS (POST url + "/", AssumeRoleWithWebIdentity), each valid for
+    `key_life` seconds; `signed` lists the access key id of each file request, `issued` the keys issued so far."""
 
-    def __init__(self, root, page=3, delay=0.0):
-        self._root, self._page, self._delay = str(root), page, delay
+    def __init__(self, root, page=3, delay=0.0, bucket="", key_life=3600.0):
+        self._root, self._page, self._delay, self._bucket, self._key_life = str(root), page, delay, bucket, key_life
 
     def __enter__(self):
         import os
@@ -89,14 +92,27 @@ class s3_server:
         fd, self._log = tempfile.mkstemp(suffix=".log")
         os.close(fd)
         self._process = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "s3_server.py"),
-                                          self._root, str(self._page), self._log, str(self._delay)], stdout=subprocess.PIPE, text=True)
+                                          self._root, str(self._page), self._log, str(self._delay)]
+                                         + ([self._bucket, str(self._key_life)] if self._bucket else []), stdout=subprocess.PIPE, text=True)
         return f"http://127.0.0.1:{int(self._process.stdout.readline())}"
 
     @property
     def requests(self):
         import json
         with open(self._log) as f:
-            return [tuple(json.loads(line)) for line in f]
+            return [tuple(json.loads(line))[:2] for line in f if not line.startswith('["sts"')]
+
+    @property
+    def signed(self):
+        import json
+        with open(self._log) as f:
+            return [json.loads(line)[2] for line in f if not line.startswith('["sts"')]
+
+    @property
+    def issued(self):
+        import json
+        with open(self._log) as f:
+            return [json.loads(line)[2] for line in f if line.startswith('["sts"')]
 
     def __exit__(self, *exc):
         import os
