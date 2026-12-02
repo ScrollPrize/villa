@@ -266,8 +266,10 @@ def test_discover_and_pair(tmp_path):
     pair = bliss.pair_companions(scans)
     assert pair["main"].name == "sample_HA_0001" and pair["companion"].name == "sample_TA_0001"
     assert [s.name for s in pair["companions"]] == ["sample_TA_0001"]
-    with pytest.raises(ValueError, match="expected one HA/TA family"):
-        bliss.pair_companions(scans[:1])
+    alone = bliss.pair_companions(scans[:1])                     # a scan alone: itself, without companions
+    assert alone["main"].name == "sample_HA_0001" and alone["companion"] is None and alone["companions"] == []
+    with pytest.raises(ValueError, match="expected one HA/TA family, found 0"):
+        bliss.pair_companions([])
 
 
 def test_discover_masters_copied_without_their_scan_folders_and_a_column_under_another_name(tmp_path):
