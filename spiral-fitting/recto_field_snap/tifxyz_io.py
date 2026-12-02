@@ -714,7 +714,7 @@ def save_tifxyz(
             try:
                 os.replace(tmp_dir, dest)
                 committed = True
-            except Exception:
+            except BaseException:
                 if backup.exists() and not dest.exists():
                     os.replace(backup, dest)
                 raise

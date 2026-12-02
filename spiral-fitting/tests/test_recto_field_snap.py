@@ -439,5 +439,31 @@ class TestRectoFieldSnap(unittest.TestCase):
 
 
 
+    def test_save_tifxyz_overwrite_keyboard_interrupt_restores_dest(self) -> None:
+        """Direct save_tifxyz(..., overwrite=True) restores prior mesh on KeyboardInterrupt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "w010"
+            zyx1 = np.full((4, 4, 3), 10.0, dtype=np.float32)
+            zyx2 = np.full((4, 4, 3), 25.0, dtype=np.float32)
+            save_tifxyz(TifxyzSurface(zyxs=zyx1, scale_yx=(0.05, 0.05)), dest)
+            orig_bytes = (dest / "x.tif").read_bytes()
+
+            real_replace = os.replace
+            calls = {"n": 0}
+
+            def _interrupt_on_second(s_p, d_p):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise KeyboardInterrupt("simulated Ctrl-C during single-mesh swap")
+                return real_replace(s_p, d_p)
+
+            with mock.patch("recto_field_snap.tifxyz_io.os.replace", side_effect=_interrupt_on_second):
+                with self.assertRaises(KeyboardInterrupt):
+                    save_tifxyz(TifxyzSurface(zyxs=zyx2, scale_yx=(0.05, 0.05)), dest, overwrite=True)
+
+            self.assertEqual((dest / "x.tif").read_bytes(), orig_bytes)
+            leftovers = [p.name for p in Path(tmp).iterdir() if ".tmp." in p.name or ".bak." in p.name or ".backup." in p.name]
+            self.assertEqual(leftovers, [])
+
 if __name__ == "__main__":
     unittest.main()
