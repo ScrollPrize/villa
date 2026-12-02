@@ -36,6 +36,10 @@ Local files and ranged HTTP/S3/SFTP sources, including indexed Zarr shards, use 
 
 `Array::stats()` / Python `stats()` expose `channel_read_bytes` and `channel_decoded_bytes` for the selective path. The latter includes unavoidable complete codec blocks. `remote_bytes` includes actual HTTP payload bytes, including probes. These counters measure application I/O, not physical device traffic or page-cache misses.
 
+### Activity meters
+
+`stats()` answers "how much has this array read". An `ActivityMeter` (`vc_reader/activity.hpp`, Python `_reader.ActivityMeter`) answers "is anything being read right now", for any number of arrays at once: the caller creates one per logical stream, hands it to each array of that stream when opening it (`zarr::OpenOptions::activity`, Python `OpenOptions.activity`) and polls it. It holds `network_started` and `network_active` (chunk requests to a remote source: started so far, outstanding now, including waits for a connection and retries) and `disk_completed` and `disk_active` (chunk reads from local files, whether the persistent disk cache of a remote array or a local array; completed counts what `disk_hits` counts). Chunks served from memory, metadata requests and cache writes are not activity. The meter outlives the arrays, so short-lived readers leave their counts behind. Like the stats, it measures logical reads, not device utilisation. An array opened without a meter does no accounting.
+
 ## Lock profiling
 
 ### Shared chunk-load coordination

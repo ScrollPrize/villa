@@ -334,8 +334,23 @@ NB_MODULE(_reader, m)
         .def_ro("budget_root", &CacheLayer::budgetRoot)
         .def("__repr__", [](const CacheLayer& l) { return "CacheLayer('" + l.kind + "', '" + l.root + "')"; });
 
+    nb::class_<vcr::ActivityMeter>(m, "ActivityMeter",
+            "Live read activity of the arrays opened with it (OpenOptions.activity): network requests "
+            "started and in flight, disk reads completed and in progress.")
+        .def(nb::init<>())
+        .def("snapshot", [](const vcr::ActivityMeter& meter) {
+            nb::dict d;
+            d["network_started"] = meter.network_started.load();
+            d["network_active"] = meter.network_active.load();
+            d["disk_completed"] = meter.disk_completed.load();
+            d["disk_active"] = meter.disk_active.load();
+            return d;
+        });
+
     using vcr::zarr::OpenOptions;
     nb::class_<OpenOptions>(m, "OpenOptions")
+        .def_rw("activity", &OpenOptions::activity, nb::arg().none(),
+                "An ActivityMeter that receives the opened array's read activity, or None.")
         .def("__init__", [](OpenOptions* self, Access access, std::vector<std::string> cache_dirs, bool cache_writes,
                             std::optional<std::int64_t> cache_max_bytes, bool compress_cache, bool allow_lossy_cache,
                             std::shared_ptr<vcr::MemoryCache> memory_cache, std::size_t threads, int connections,
