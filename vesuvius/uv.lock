@@ -2598,19 +2598,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pynrrd"
-version = "1.1.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/88/5cf97e319ca11a2983938e6e486011166a4e580678cfe575d980146c74af/pynrrd-1.1.3.tar.gz", hash = "sha256:a331263bc9f05c3168182e61d6098e256a34e0fadbb7427a1d086d8942fbcbe0", size = 21679, upload-time = "2025-01-23T05:13:58.448Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/21/84/34fa17e364f8332021d4b0f75beecd4b95a76a41449e96ed0ddac5a767e0/pynrrd-1.1.3-py3-none-any.whl", hash = "sha256:21f7e370045e7ef8a86841965b2ff3a18937efbb4e2078e346168463f8f34b7e", size = 23486, upload-time = "2025-01-23T05:13:56.716Z" },
-]
-
-[[package]]
 name = "pyopengl"
 version = "3.1.10"
 source = { registry = "https://pypi.org/simple" }
@@ -3635,7 +3622,6 @@ dependencies = [
     { name = "cachetools" },
     { name = "numpy" },
     { name = "pillow" },
-    { name = "pynrrd" },
     { name = "pyyaml" },
 ]
 
@@ -3786,7 +3772,6 @@ requires-dist = [
     { name = "psutil", marker = "extra == 'all'", specifier = ">=7.1.0" },
     { name = "psutil", marker = "extra == 'models'", specifier = ">=7.1.0" },
     { name = "pybind11", marker = "extra == 'all'", specifier = ">=3.0.1" },
-    { name = "pynrrd", specifier = ">=1.1.3" },
     { name = "pyqt6", marker = "extra == 'all'" },
     { name = "pyqt6", marker = "extra == 'gui'" },
     { name = "pytest", marker = "extra == 'all'", specifier = ">=8.4.2" },
