@@ -19,7 +19,9 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
 #include "vc/core/util/NormalGridVolume.hpp"
+#ifndef _WIN32  // the loopback server is POSIX sockets; range reads are not on Windows
 #include "support/LoopbackHttpServer.hpp"
+#endif
 #include <vc_object_store/Uuid.hpp>
 
 #include <opencv2/core.hpp>
@@ -495,6 +497,7 @@ TEST_CASE("Inpaint retains solved coordinates and clears repaired exclusions")
     fs::remove_all(dir, ignored);
 }
 
+#ifndef _WIN32  // range reads, served by the POSIX loopback server
 TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range read")
 {
     // Range reads on a streamed store whose slices the fill needs are absent
@@ -547,6 +550,7 @@ TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
+#endif
 
 TEST_CASE("Coarse Inpaint leaves unsolved off-lattice exclusions masked")
 {
