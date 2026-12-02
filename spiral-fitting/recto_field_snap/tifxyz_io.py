@@ -710,8 +710,8 @@ def save_tifxyz(
 
         if dest.exists():
             backup = parent / f".{dest.name}.bak.{os.getpid()}.{uuid4().hex[:8]}"
-            os.replace(dest, backup)
             try:
+                os.replace(dest, backup)
                 os.replace(tmp_dir, dest)
                 committed = True
             except BaseException:

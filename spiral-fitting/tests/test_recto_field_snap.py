@@ -451,15 +451,22 @@ class TestRectoFieldSnap(unittest.TestCase):
             real_replace = os.replace
             calls = {"n": 0}
 
-            def _interrupt_on_second(s_p, d_p):
-                calls["n"] += 1
-                if calls["n"] == 2:
-                    raise KeyboardInterrupt("simulated Ctrl-C during single-mesh swap")
-                return real_replace(s_p, d_p)
+            for fail_after_first in (True, False):
+                calls["n"] = 0
 
-            with mock.patch("recto_field_snap.tifxyz_io.os.replace", side_effect=_interrupt_on_second):
-                with self.assertRaises(KeyboardInterrupt):
-                    save_tifxyz(TifxyzSurface(zyxs=zyx2, scale_yx=(0.05, 0.05)), dest, overwrite=True)
+                def _interrupt(s_p, d_p, _after_first=fail_after_first):
+                    calls["n"] += 1
+                    if _after_first and calls["n"] == 1:
+                        real_replace(s_p, d_p)
+                        raise KeyboardInterrupt("simulated SIGINT right after backup rename")
+                    if (not _after_first) and calls["n"] == 2:
+                        raise KeyboardInterrupt("simulated SIGINT right before final rename")
+                    return real_replace(s_p, d_p)
+
+                with mock.patch("recto_field_snap.tifxyz_io.os.replace", side_effect=_interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        save_tifxyz(TifxyzSurface(zyxs=zyx2, scale_yx=(0.05, 0.05)), dest, overwrite=True)
+                self.assertEqual((dest / "x.tif").read_bytes(), orig_bytes)
 
             self.assertEqual((dest / "x.tif").read_bytes(), orig_bytes)
             leftovers = [p.name for p in Path(tmp).iterdir() if ".tmp." in p.name or ".bak." in p.name or ".backup." in p.name]
