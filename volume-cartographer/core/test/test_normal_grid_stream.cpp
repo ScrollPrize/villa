@@ -177,6 +177,16 @@ TEST_CASE("Streaming store: low disk space stops caching, is reported, and delet
     CHECK(stats.fetchFailures == 1);
     CHECK(stats.lastFetchError.find("free") != std::string::npos);
     CHECK(stats.lastFetchError.find("nothing cached was removed") != std::string::npos);
+    // The failure stays known once it is cached.
+    bool failed = false;
+    CHECK(starved.get_grid(1, 0, &failed) == nullptr);
+    CHECK(failed);
+    CHECK(starved.get_grid(0, 0, &failed) != nullptr);
+    CHECK_FALSE(failed);
+    std::string error;
+    (void)vc::core::util::sheetSupportDistance(cv::Mat_<cv::Vec3f>(1, 1, cv::Vec3f(5.f, 0.f, 0.f)), starved, 0.5f, {},
+                                               &error);
+    CHECK(error.find("plane 1 slice 0") != std::string::npos);
     }
     CHECK_FALSE(fs::exists(s.dir / "xz" / "000000.grid"));
     CHECK(fs::is_regular_file(s.dir / "xy" / "000000.grid"));
