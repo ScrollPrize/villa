@@ -532,9 +532,15 @@ bool compatible(const Scan& a, const Scan& b) {
     const double ra = a.unwrapped_angles_deg.back() - a.unwrapped_angles_deg.front();
     const double rb = b.unwrapped_angles_deg.back() - b.unwrapped_angles_deg.front();
     const std::size_t na = a.projections.size(), nb = b.projections.size();
-    // (the one frame more is one step more of angular range)
-    const double one_more = na == nb || na < 2 || nb < 2 ? 0.0 : std::max(std::fabs(ra) / static_cast<double>(na - 1), std::fabs(rb) / static_cast<double>(nb - 1));
-    return a.rows == b.rows && a.cols == b.cols && (na > nb ? na - nb : nb - na) <= 1 &&
+    const std::size_t d = na > nb ? na - nb : nb - na;
+    const double step_a = na < 2 ? 0.0 : std::fabs(ra) / static_cast<double>(na - 1);
+    const double step_b = nb < 2 ? 0.0 : std::fabs(rb) / static_cast<double>(nb - 1);
+    // (the one frame more is one step more of angular range). More frames than one apart: a scan stopped a few
+    // frames early (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of 102 000), at the step of the other and
+    // its range short by less than a degree like any companion's; a different step (frames per turn) is not one.
+    const double one_more = d == 0 ? 0.0 : std::max(step_a, step_b);
+    const bool same_step = d <= 1 || (na >= 2 && nb >= 2 && is_close(step_a, step_b, 1e-3, 0.0));
+    return a.rows == b.rows && a.cols == b.cols && same_step &&
            is_close(a.pixel_size_m, b.pixel_size_m, 1e-6, 1e-8) && is_close(a.energy_kev, b.energy_kev, 1e-6, 1e-8) &&
            std::fabs(ra - rb) < 1.0 + one_more;
 }
