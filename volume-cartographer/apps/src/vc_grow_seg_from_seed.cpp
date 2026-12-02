@@ -330,10 +330,11 @@ static int run_main(int argc, char *argv[])
     auto level0_options = volume->sourceOpenOptions();
     level0_options.memoryCache = std::make_shared<vcr::MemoryCache>(size_t(params.value("cache_size", 1e9)));
     // The tracer reads this level only: a sparse pyramid without it fails here.
+    const int ctLevel = volume->baseScaleLevel();
     std::shared_ptr<vcr::zarr::OpenedArray> level0;
     try {
         level0 = std::make_shared<vcr::zarr::OpenedArray>(vcr::zarr::openPyramidLevel(
-            volume->sourceLocation(), volume->baseScaleLevel(), level0_options));
+            volume->sourceLocation(), ctLevel, level0_options));
     } catch (const std::out_of_range& e) {
         std::cerr << "ERROR: the tracer needs the volume's full-resolution level: " << e.what() << std::endl;
         return EXIT_FAILURE;
@@ -1518,7 +1519,8 @@ static int run_main(int argc, char *argv[])
         try {
             refined.reset(tracer(tracing_volume, 1.0, {0, 0, 0}, refine, voxelsize,
                                  out_surf.get(),
-                                 store ? std::filesystem::path() : out_dir, refine_meta, corrections, nullptr));
+                                 store ? std::filesystem::path() : out_dir, refine_meta, corrections,
+                                 nullptr, ctLevel));
         } catch (const std::exception& e) {
             std::cerr << "ERROR: vc_grow_seg_from_seed: neighbor refinement failed: " << e.what() << std::endl;
             return EXIT_FAILURE;
@@ -1530,7 +1532,8 @@ static int run_main(int argc, char *argv[])
 
     QuadSurface *surf = nullptr;
     try {
-        surf = tracer(tracing_volume, 1.0, origin, params, voxelsize, resume_surf.get(), seg_dir, meta_params, corrections, nullptr);
+        surf = tracer(tracing_volume, 1.0, origin, params, voxelsize, resume_surf.get(), seg_dir,
+                      meta_params, corrections, nullptr, ctLevel);
     } catch (const std::exception& e) {
         // A growth failure (e.g. a remote normal-grid store whose metadata
         // could not be fetched) must exit as a normal tool failure, not crash
