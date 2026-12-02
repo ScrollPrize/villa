@@ -558,6 +558,40 @@ per-fiber verdicts (fiber UUID, component, counts, satisfied fraction, target,
 mean signed offset) go to `fiber_satisfied_<suffix>.npz`. With the fiber loss
 off nothing is written.
 
+### Fibers-only fit and gap-table pinning
+
+`configs/fibers_only_single_phase.json` is the override set of the fibers-only
+fit of PHerc0332 (no patches, tracks or shell; fiber weight 150; gap table on
+an 8-voxel lattice; one phase of 30,000 steps with the high-resolution flow
+only). The z range, volume UUID, winding counts, `shell_outer_winding_idx`,
+flow bounds and core radius in it are that scroll's; the rest is the method.
+
+```sh
+FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < configs/fibers_only_single_phase.json)" \
+  python fit_spiral.py --inputs spiral-inputs.json --object-store dataset.vcobj --cache cache-dir
+```
+
+`pin_gap_table.py` then remaps the finished checkpoint's gap table so each
+winding passes through the solve's fibers (largest component, their integer
+winding labels), and writes a checkpoint in the same format, a
+`pinning_report.json` (fiber satisfaction, distances in fit voxels, symmetric
+Dirichlet and gap statistics before and after) and, unless `--no-export`, the
+meshes:
+
+```sh
+python pin_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \
+  --cache cache-dir --out-dir pinned --pin-families HV --v-offset 4.0 --gap-resolution 8 \
+  --fill-mode holes --fill-theta-voxels 8 --fill-z-voxels 48 --refine-iterations 10 \
+  --write-mode direct --direct-steps 200
+```
+
+Pins further than `--reject-turns` (default 0.5) from the fitted surface are
+left out. Without `--write-mode direct` the closed-form table is written as is:
+fewer fibers end within two voxels, slightly more stay within half a winding.
+`--refine-smoothing` (default 0.03) ties neighbouring pinned lattice nodes of a
+sheet together so a node its pins hold only weakly cannot run away; 0 turns it
+off.
+
 ### Frames and units
 
 The fit's unit is the reference-volume voxel (ZYX), whatever the stored
