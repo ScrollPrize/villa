@@ -1,4 +1,5 @@
 #include "SegmentationCommandHandler.hpp"
+#include "ToolOutput.hpp"
 
 #include "CState.hpp"
 #include "SurfacePanelController.hpp"
@@ -393,6 +394,9 @@ std::shared_ptr<QuadSurface> SegmentationCommandHandler::activeSurface(const std
 
 bool SegmentationCommandHandler::publishSurface(QuadSurface* surface, const QString& action)
 {
+    if (_state)
+        if (const auto live = activeSurface(surface->id))
+            _state->setSurface("segmentation", live, false, true, CState::SurfaceDraftMode::Full);
     if (_surfaceSaver && _surfaceSaver(surface)) {
         return true;
     }
@@ -558,14 +562,8 @@ void SegmentationCommandHandler::onRenderSegment(const std::string& segmentId)
     const auto stored = requireStoredSurface(segmentId, false, true);
     if (!stored) return;
 
-    QString artifacts;
-    try {
-        auto* catalog = _surfacePanel->catalog();
-        artifacts = QString::fromStdString(catalog->session()->artifactDirectory(*catalog->attachment(), stored->uuid).string());
-    } catch (const std::exception& e) {
-        QMessageBox::warning(_parentWidget, tr("Error"), tr("No artifact directory for the surface: %1").arg(e.what()));
-        return;
-    }
+    // Renders are local outputs: the surface's export directory by default.
+    const QString artifacts = vc3d::surfaceExportDirectory(QString::fromStdString(stored->uuid));
     const float scale = 1.0f;
     const int resolution = 0;
     const int layers = 31;
@@ -845,15 +843,14 @@ bool SegmentationCommandHandler::startRenderImpl(const std::string& segmentId,
     }
 
     // An explicit output pattern, else one in the output base (relative to the
-    // package, or the surface's artifacts), created if needed.
+    // package, or the surface's export directory), created if needed.
     QString outputPattern = params.outputPattern;
     if (outputPattern.isEmpty()) {
         const std::filesystem::path volpkgPath(_state->projectDirectory().toStdString());
         std::filesystem::path baseDir;
         try {
             if (params.outputDir.isEmpty()) {
-                auto* catalog = _surfacePanel->catalog();
-                baseDir = catalog->session()->artifactDirectory(*catalog->attachment(), stored->uuid);
+                baseDir = vc3d::surfaceExportDirectory(QString::fromStdString(stored->uuid)).toStdString();
             } else {
                 std::filesystem::path requested(params.outputDir.toStdString());
                 baseDir = requested.is_absolute() ? requested : (volpkgPath / requested);
@@ -1570,7 +1567,8 @@ void SegmentationCommandHandler::onConvertToObj(const std::string& segmentId)
         return;
     }
 
-    // The tool writes into the surface's artifact directory and reports the path.
+    // The tool publishes the OBJ as an artifact of the surface version it read;
+    // the runner copies it to the exports folder and reports that path.
     _cmdRunner->setStore(stored->store, stored->voxelScale);
     _cmdRunner->setToObjParams(QString::fromStdString(stored->uuid), objName, stored->volumeUuid);
     _cmdRunner->setNextOmpThreads(dlg.ompThreads());
@@ -1619,6 +1617,8 @@ bool SegmentationCommandHandler::cropSurfaceToValidRegion(const std::string& seg
     const int origCols = points->cols;
     const int origRows = points->rows;
 
+    // Crop is defined by visible geometry, trimming an excluded-only border.
+    // Hidden coordinates and markers inside this ROI are remapped below.
     const auto boundsOpt = computeValidSurfaceBounds(*points);
     if (!boundsOpt) {
         return fail(tr("Surface %1 does not contain any valid vertices to crop.")
@@ -1681,6 +1681,11 @@ bool SegmentationCommandHandler::cropSurfaceToValidRegion(const std::string& seg
 
     // The cropped grid replaces the stored geometry (a dropped channel goes with it).
     croppedPoints.copyTo(*points);
+    QuadSurface::MaskedVertices maskedVertices;
+    for (int y = roi.y; y < roi.br().y; ++y)
+        for (const auto& vertex : surface->maskedVertices.row(y, roi.x, roi.br().x))
+            maskedVertices.set(vertex.cell - roi.tl(), vertex.coords);
+    surface->maskedVertices = std::move(maskedVertices);
     for (const auto& ch : croppedChannels) {
         surface->setChannel(ch.name, ch.data);
     }
@@ -1688,6 +1693,7 @@ bool SegmentationCommandHandler::cropSurfaceToValidRegion(const std::string& seg
         surface->setChannel("generations", cv::Mat());
     }
     surface->invalidateCache();
+    if (_state) _state->setSurface("segmentation", surf, false, true, CState::SurfaceDraftMode::Full);
     if (!_surfaceSaver || !_surfaceSaver(surface)) {
         return fail(tr("Failed to save the cropped surface %1.").arg(QString::fromStdString(segmentId)));
     }

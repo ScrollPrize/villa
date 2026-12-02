@@ -7,6 +7,7 @@
 #include "vc/core/util/Surface.hpp"
 #include <vc_reader/image_write.hpp>
 #include <vc_reader/source_reader.hpp>
+#include <vc_reader/tifxyz.hpp>
 #include "vc/core/util/StreamOperators.hpp"
 
 #include "vc/core/types/Volume.hpp"
@@ -51,6 +52,9 @@ using Affine = vcr::catalog::Affine;
 // Logging infrastructure
 // ============================================================
 
+// Relative difference between a surface's scale and its measured vertex spacing above which it is reported
+// (and, with --strict-scale, not rendered). Keep the --strict-scale help text in step.
+static constexpr double kScaleTolerance = 0.10;
 static FILE* g_logFile = nullptr;       // non-null when --log-path active
 static std::string g_logPrefix;         // e.g. "[part 2/8] " — prepended when logging to file
 static bool g_flipNormals = false;      // negate surface normals (--flip-normals); reverses slice ordering along the normal
@@ -212,6 +216,9 @@ static RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpola
     }
     auto options = surf.gridOptions();
     options.interpolation = interpolation;
+    options.patchNormalFallback = true;  // where a fold leaves the vertex normals undefined
+    // Linear patches interpolate vertex normals across cells instead of jumping at their edges.
+    options.vertexNormals = interpolation == vcr::grid::Interpolation::Linear;
     r.grid = std::make_unique<vcr::grid::Surface>(
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
                             r.vertices.step1(), nullptr, valid.data()},
@@ -237,8 +244,8 @@ static vcr::grid::Result sampleTile(const RenderSurface& surface, const vcr::gri
     return vcr::grid::sample(*surface.grid, raster, request);
 }
 
-// One image of a result: pixels without a value read 0; uint8 truncates and uint16
-// rounds, as the renders always have.
+// One image of a result: pixels without a value read 0; integer intensities
+// round to nearest, ties to even.
 template <typename T>
 static cv::Mat toImage(const vcr::grid::Result& result, int layer)
 {
@@ -248,7 +255,7 @@ static cv::Mat toImage(const vcr::grid::Result& result, int layer)
     if constexpr (std::is_same_v<T, uint16_t>)
         vcr::display::toUint16(v, n, out[0]);
     else if constexpr (std::is_same_v<T, uint8_t>)
-        vcr::display::toUint8(v, n, out[0], nullptr, {1, vcr::display::Rounding::Truncate, true});
+        vcr::display::toUint8(v, n, out[0], nullptr, {1, vcr::display::Rounding::NearestEven, true});
     else
         static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>);
     return out;
@@ -802,6 +809,59 @@ static ResolvedVoxelSize resolveRenderVoxelSize(
     return {};
 }
 
+// An explicit --voxel-size is used as given, but a volume that records its own
+// size is a cheap cross-check: a value that differs by more than 1 % is warned
+// about. The usual cause is passing the size of the level being rendered, where
+// --voxel-size is the size of a level-0 voxel. When the rendered level is scaled
+// equally on every axis and the value is that level's size (within 1 %), the cause
+// is certain, so that case is refused unless the mismatch is allowed.
+static bool checkExplicitVoxelSize(
+    const std::filesystem::path& volPath,
+    const Volume* remoteVolume,
+    double explicitValue,
+    const std::string& explicitUnit,
+    int groupIdx,
+    const cv::Vec3f& levelScale,
+    bool allowMismatch)
+{
+    const auto cli = explicitMicrometerPerVoxel(explicitValue, explicitUnit);
+    const ResolvedVoxelSize own =
+        resolveRenderVoxelSize(volPath, remoteVolume, false, 0.0, {});
+    if (!cli || !own.isUsable() || std::abs(*cli / own.micrometerPerVoxel - 1.0) <= 0.01)
+        return true;
+
+    const double ratio = *cli / own.micrometerPerVoxel;
+    const double meanScale = (levelScale[0] + levelScale[1] + levelScale[2]) / 3.0;
+    const bool levelCause = std::abs(ratio * meanScale - 1.0) <= 0.01;
+    const bool equalAxes = levelScale[0] == levelScale[1] && levelScale[0] == levelScale[2];
+    if (levelCause && equalAxes && !allowMismatch) {
+        // The value to pass is the volume's own size in the caller's unit.
+        const double passValue = own.micrometerPerVoxel / (*explicitMicrometerPerVoxel(1.0, explicitUnit));
+        logPrintf(stderr,
+                  "Error: --voxel-size %g %s is %.4g times the volume's own recorded size (%g micrometer). "
+                  "--voxel-size is the size of a level-0 voxel; with --group-idx %d the renderer scales it "
+                  "itself. Pass --voxel-size %g --voxel-unit %s, or add --allow-voxel-size-mismatch if %g %s "
+                  "really is the level-0 size.\n",
+                  explicitValue, explicitUnit.c_str(), ratio, own.micrometerPerVoxel, groupIdx,
+                  passValue, explicitUnit.c_str(), explicitValue, explicitUnit.c_str());
+        return false;
+    }
+
+    char cause[200] = "";
+    if (levelCause)
+        std::snprintf(cause, sizeof(cause),
+                      " --voxel-size is the size of a level-0 voxel; with --group-idx %d "
+                      "the renderer scales it itself.", groupIdx);
+    else if (std::abs(ratio * 1000.0 - 1.0) <= 0.01 || std::abs(ratio / 1000.0 - 1.0) <= 0.01)
+        std::snprintf(cause, sizeof(cause),
+                      " A factor of 1000 is usually the unit: --voxel-unit is %s.", explicitUnit.c_str());
+    logPrintf(stderr,
+              "Warning: --voxel-size %g micrometer differs from the volume's own metadata "
+              "(%g micrometer) by a factor of %.4g.%s The command-line value is used.\n",
+              *cli, own.micrometerPerVoxel, ratio, cause);
+    return true;
+}
+
 // ============================================================
 // main
 // ============================================================
@@ -819,7 +879,7 @@ int main(int argc, char *argv[])
     optional.add_options()
         ("help,h", "Show this help message")
         ("segmentation,s", po::value<std::string>(), "Path to a single tifxyz segmentation folder")
-        ("cache-gb", po::value<size_t>()->default_value(16), "Memory cache size in GB")
+        ("cache-gb", po::value<size_t>(), "Memory cache size in GB (default: 16, or half the memory available to this process if that is less)")
         ("cuda", po::bool_switch(), "Sample on the GPU (3-D uint8 volumes; fails without a device)")
         ("cuda-cache-gb", po::value<size_t>()->default_value(vc::cuda::kDefaultToolCacheGb), "Device memory for the volume with --cuda, in GB")
         ("log-path", po::value<std::string>(), "Log all output to file instead of stdout/stderr")
@@ -837,8 +897,10 @@ int main(int argc, char *argv[])
         ("affine", po::value<std::vector<std::string>>()->multitoken()->composing(), "Affine JSON files (append :inv to invert)")
         ("affine-invert", po::value<std::vector<int>>()->multitoken()->composing(), "0-based indices to invert")
         ("scale-segmentation", po::value<float>()->default_value(1.0), "Scale segmentation")
-        ("rotate", po::value<double>()->default_value(0.0), "Rotate output (0/90/180/270)")
-        ("flip", po::value<int>()->default_value(-1), "Flip: 0=V, 1=H, 2=Both")
+        ("rotate", po::value<double>()->default_value(0.0),
+            "Rotate output image counter-clockwise (0/90/180/270). Applied to rendered pixels, not the mesh node grid (on an uncropped render, a 180 deg pixel rotation sits one node step, in output pixels, off a node-grid rotation).")
+        ("flip", po::value<int>()->default_value(-1),
+            "Flip output image: 0=V, 1=H, 2=Both. Applied to rendered pixels after --rotate, not the mesh node grid.")
         // The geometric normal is N = dP/dU x dP/dV (as vcr::grid's patch normals),
         // so (U, V, N) is right-handed. With the standard segment orientation (V down-screen
         // aligned with +z, text readable, U winding outside->inside) that normal points toward
@@ -848,13 +910,15 @@ int main(int argc, char *argv[])
         // left-handed frame. So --flip-normals is usually what we want: it negates N so the
         // slice stack grows in front of the sheet rather than behind it.
         ("flip-normals", po::bool_switch()->default_value(false), "Negate surface normals (reverses slice ordering along the normal)")
+        // The output size comes from the surface's scale (meta.json). A surface whose measured vertex spacing is more
+        // than kScaleTolerance off that scale is rendered anyway with a warning; this switch stops with an error instead.
+        ("strict-scale", po::bool_switch()->default_value(false), "Stop with an error instead of rendering a surface whose scale disagrees with its measured vertex spacing by more than 10%")
         // How the surface itself is resampled, as opposed to how the volume is
         // sampled along the normal (trilinear slices, nearest-voxel composites).
         ("surface-interpolation", po::value<std::string>()->default_value("bicubic"),
-            "Surface resampling: bicubic (default, bicubic Hermite positions) or "
-            "linear (bilinear positions). Both derive normals from the same position patch. "
-            "Bicubic keeps derivatives continuous across cells; linear can produce steps "
-            "in offset layers at cell edges. Bicubic may overshoot near sharp bends.")
+            "Surface resampling: bicubic (default: bicubic Hermite positions and patch derived normals, "
+            "continuous across cells, may overshoot near sharp bends) or linear (bilinear positions; "
+            "vertex normals interpolated across each cell for offset sampling).")
         ("zarr-output", po::value<std::string>(), "Output path for .zarr (optional)")
         ("zarr-compressor", po::value<std::string>()->default_value("blosc"), "Zarr compressor: blosc, zstd, gzip, lz4, none")
         ("zarr-compression-level", po::value<int>()->default_value(-1), "Zarr compression level (<=0 = compressor default)")
@@ -885,8 +949,9 @@ int main(int argc, char *argv[])
         ("pyramid", po::value<bool>()->default_value(true), "Build pyramid levels L1-L5 (default: true)")
         ("resume", po::bool_switch()->default_value(false), "Skip chunks that already exist on disk")
         ("pre", po::bool_switch()->default_value(false), "Create zarr + all level datasets")
-        ("voxel-size", po::value<double>(), "Physical voxel size for OME-Zarr scale metadata (reads from volume metadata if omitted)")
-        ("voxel-unit", po::value<std::string>()->default_value("nanometer"), "Unit of the number given to --voxel-size (nanometer, micrometer, millimeter, meter). Sizes read from volume metadata are always declared in micrometer.");
+        ("voxel-size", po::value<double>(), "Physical size of one level-0 voxel of the source volume, whatever --group-idx is; the renderer scales it to the level and --scale it renders at when it writes the OME-Zarr scale metadata (reads from volume metadata if omitted)")
+        ("voxel-unit", po::value<std::string>()->default_value("nanometer"), "Unit of the number given to --voxel-size (nanometer, micrometer, millimeter, meter). Sizes read from volume metadata are always declared in micrometer.")
+        ("allow-voxel-size-mismatch", po::bool_switch()->default_value(false), "Render with --voxel-size although, by the size the volume records, it is the rendered level's voxel size (normally refused: --voxel-size is the size of a level-0 voxel). VC3D allows it by setting VC_RENDER_ALLOW_VOXEL_SIZE_MISMATCH=1");
     StoreToolOptions::add(optional, "Object store holding the --surface to render; with --volume-uuid it is read in "
                                     "that volume's voxels through the store's view of it (its binding or a "
                                     "registration), replacing --affine and --scale-segmentation",
@@ -1089,6 +1154,7 @@ int main(int argc, char *argv[])
     int flip_axis = parsed["flip"].as<int>();
     g_flipNormals = parsed["flip-normals"].as<bool>();
     const bool quickTif = parsed["quick-tif"].as<bool>();
+    const bool strictScale = parsed["strict-scale"].as<bool>();
 
     // --- Load affines ---
     Affine affineTransform;
@@ -1124,10 +1190,22 @@ int main(int argc, char *argv[])
     std::optional<double> tifPixelUm;
 
     // --- Open source volume ---
-    const size_t cache_bytes = parsed["cache-gb"].as<size_t>() * 1024ull * 1024ull * 1024ull;
-    if (const size_t mem = usableMemoryBytes(); mem > 0 && cache_bytes >= mem)
-        logPrintf(stderr, "Warning: --cache-gb %llu is not below the memory available to this process (%.1f GB): the render can stall without any output. Lower --cache-gb.\n",
-                  (unsigned long long)parsed["cache-gb"].as<size_t>(), double(mem) / (1024.0 * 1024.0 * 1024.0));
+    // Without --cache-gb: 16 GB, or half the memory this process can use if that is less.
+    // A cache as large as the memory limit gets the render killed or stalled (#1404), and
+    // VC3D's Render segment never passes --cache-gb.
+    constexpr size_t gib = 1024ull * 1024ull * 1024ull;
+    const size_t mem = usableMemoryBytes();
+    size_t cache_bytes = 16 * gib;
+    if (parsed.count("cache-gb")) {
+        cache_bytes = parsed["cache-gb"].as<size_t>() * gib;
+        if (mem > 0 && cache_bytes >= mem)
+            logPrintf(stderr, "Warning: --cache-gb %llu is not below the memory available to this process (%.1f GB): the render can stall without any output. Lower --cache-gb.\n",
+                      (unsigned long long)parsed["cache-gb"].as<size_t>(), double(mem) / double(gib));
+    } else if (mem > 0 && cache_bytes > mem / 2) {
+        cache_bytes = mem / 2;
+        logPrintf(stdout, "Chunk cache: %.1f GB, half the memory available to this process (%.1f GB). Pass --cache-gb to change it.\n",
+                  double(cache_bytes) / double(gib), double(mem) / double(gib));
+    }
 
     // A remote volume opens through Volume so the renderer shares VC3D's remote
     // cache: the globally configured cache root and the URL-derived source
@@ -1252,6 +1330,13 @@ int main(int argc, char *argv[])
             voxel_unit);
 
         base_voxel_size = resolved.micrometerPerVoxel;
+        const char* allowEnv = std::getenv("VC_RENDER_ALLOW_VOXEL_SIZE_MISMATCH");
+        const bool allowMismatch = parsed["allow-voxel-size-mismatch"].as<bool>() ||
+                                   (allowEnv && std::string(allowEnv) == "1");
+        if (resolved.source == VoxelSizeSource::Cli &&
+            !checkExplicitVoxelSize(vol_path, remoteVolume.get(), explicitVoxelSize, voxel_unit,
+                                    group_idx, levelMap.scale, allowMismatch))
+            return EXIT_FAILURE;
 
         // Emit the number and the unit as a matched pair.
         //
@@ -1271,8 +1356,8 @@ int main(int argc, char *argv[])
         }
 
         if (resolved.isUsable()) {
-            // Log exactly what .zattrs will declare, so the log line can be
-            // checked against the output instead of needing its own conversion.
+            // Log the level-0 size in the unit .zattrs will use. What .zattrs
+            // declares for the rendered level is logged below, once it is known.
             logPrintf(stdout, "Voxel size (%s): %g %s\n",
                       voxelSizeSourceName(resolved.source), zarr_voxel_value,
                       zarr_voxel_unit.c_str());
@@ -1307,6 +1392,13 @@ int main(int argc, char *argv[])
         render_level_voxel_size = ds_scale > 0
             ? zarr_voxel_value / double(ds_scale)
             : zarr_voxel_value;
+
+        if (resolved.isUsable()) {
+            const double px = tgt_scale > 0 ? double(tgt_scale) : 1.0;
+            logPrintf(stdout, "Requested output pixel size (group %d, scale %g): %g %s\n",
+                      group_idx, double(tgt_scale), render_level_voxel_size / px,
+                      zarr_voxel_unit.c_str());
+        }
     }
 
     int rotQuadGlobal = -1;
@@ -1345,12 +1437,64 @@ int main(int argc, char *argv[])
         }
 
         std::unique_ptr<QuadSurface> surf;
+        // The affine the store applied to this surface's stored coordinates (identity for tifxyz input).
+        vcr::catalog::Affine toVolume = vcr::catalog::Affine::identity();
         try {
-            surf = store_mode ? StoreSurfaces(store_options->store, "vc_render_tifxyz").load(seg_folder.string(), true, view_volume)
+            surf = store_mode ? StoreSurfaces(store_options->store, "vc_render_tifxyz").load(seg_folder.string(), true, view_volume, &toVolume)
                               : load_quad_from_tifxyz(seg_folder);
         }
         catch (...) { logPrintf(stderr, "Error loading: %s\n", seg_folder.string().c_str()); return false; }
 
+        // The scale sets the output size below; check it against the grid it describes. Valid vertices are the
+        // ones this renderer uses (not the -1 marker, all coordinates finite). The store adjusts scale together
+        // with the coordinates only for identity and uniformly scaled mappings; under any other registration the
+        // check runs on a copy of these same loaded points mapped back to the surface's own frame, which the stored
+        // scale describes. The surface is not read a second time, so the checked and rendered revisions are one.
+        do {
+            cv::Mat_<cv::Vec3f> ownFrame;
+            const cv::Mat_<cv::Vec3f>* checked = surf->rawPointsPtr();
+            if (!(toVolume == vcr::catalog::Affine::identity()) && !toVolume.similarityScale()) {
+                std::optional<vcr::catalog::Affine> back;
+                try { back = toVolume.inverse(); }
+                catch (const std::invalid_argument&) {}
+                if (!back) {
+                    logPrintf(stdout, "%s: scale check skipped: non-invertible registration\n", seg_folder.string().c_str());
+                    break;
+                }
+                ownFrame = checked->clone();
+                for (auto& p : ownFrame) {
+                    if (p[0] == -1.0f || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                    const auto q = back->apply({double(p[0]), double(p[1]), double(p[2])});
+                    p = {float(q[0]), float(q[1]), float(q[2])};
+                }
+                checked = &ownFrame;
+            }
+            const auto& points = *checked;
+            // QuadSurface keeps scale as (x, y) = (columns, rows); vcr::tifxyz takes (rows, columns).
+            const std::array<double, 2> scale = {double(surf->_scale[1]), double(surf->_scale[0])};
+            vcr::tifxyz::SpacingOptions options;
+            options.invalidMarker = -1.0f;
+            options.requireFinite = true;
+            options.rowStride = points.step1();
+            options.maxPairs = std::int64_t(1) << 20;
+            options.medians = vcr::tifxyz::kSpacingRows | vcr::tifxyz::kSpacingCols;  // the median over both axes is not used here
+            const auto check = vcr::tifxyz::checkScale(reinterpret_cast<const float*>(points.ptr()), points.rows, points.cols, scale, options);
+            const char* names[2] = {"rows", "columns"};
+            const std::optional<double> spacing[2] = {check.measured.rows, check.measured.cols};
+            bool off = false;
+            for (int a = 0; a < 2; ++a)
+                if (check.deviation[a] && std::abs(*check.deviation[a]) > kScaleTolerance) {
+                    off = true;
+                    logPrintf(stderr, "Warning: %s: surface scale %.6g means one vertex every %.3g voxels along %s, "
+                              "but neighbouring vertices are %.3g voxels apart (%+.0f%%); the output will be %s along that axis.\n",
+                              seg_folder.string().c_str(), scale[a], 1.0 / scale[a], names[a], *spacing[a],
+                              100.0 * *check.deviation[a], *check.deviation[a] > 0 ? "squeezed" : "stretched");
+                }
+            if (off && strictScale) {
+                logPrintf(stderr, "Not rendering %s (--strict-scale).\n", seg_folder.string().c_str());
+                return false;
+            }
+        } while (false);
 
         // Replace sentinel -1 with NaN
         auto* raw_points = surf->rawPointsPtr();

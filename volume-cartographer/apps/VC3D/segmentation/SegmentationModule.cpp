@@ -229,7 +229,10 @@ SegmentationModule::SegmentationModule(SegmentationWidget* widget,
     if (_state) {
         connect(_state, &CState::surfaceChanged,
                 this, &SegmentationModule::onSurfaceCollectionChanged);
-        connect(_state, &CState::pointCollectionsSaveRequested, this, &SegmentationModule::saveCorrections);
+        _state->saveSurfaceCorrections = [editor = QPointer<SegmentationModule>(this)] {
+            return !editor || editor->saveCorrections();
+        };
+        connect(_state, &CState::recoveredDraftFound, this, &SegmentationModule::offerRecoveredDraft);
     }
 
     if (_pointCollection) {
@@ -591,6 +594,10 @@ void SegmentationModule::onActiveSegmentChanged(QuadSurface* newSurface)
 {
     qCInfo(lcSegModule) << "Active segment changed";
 
+    // Do not discard the loaded correction state if it cannot be committed.
+    if (_pointCollection && !saveCorrections())
+        throw std::runtime_error("Correction points were not saved; keep the current editor open");
+
     resetManualAddState(true);
 
     if (_surfaceMaskTool) {
@@ -598,15 +605,8 @@ void SegmentationModule::onActiveSegmentChanged(QuadSurface* newSurface)
         _surfaceMaskTool->setActive(_editingEnabled && hasActiveSession() && _drawMaskEnabled);
     }
 
-    // Save corrections for old segment and load for new segment
-    if (_pointCollection) {
-        saveCorrections();
-    }
     // The previous surface's pending saves are done: its store edit ends here.
-    if (_storeEdit && (!newSurface || newSurface->id != _storeEdit->uuid())) {
-        _storeEdit.reset();
-        _editLease = {};
-    }
+    _storeEdit.reset(); // A new selection may be another version of the same UUID.
     if (_pointCollection) {
         loadCorrections(newSurface);
     }
@@ -663,9 +663,9 @@ void SegmentationModule::applyEdits()
         ? _editManager->editedVertices()
         : std::vector<SegmentationEditManager::VertexEdit>{};
 
-    // Capture delta for undo before applyPreview() clears edited vertices
+    // Manual Add repairs change validity as well as the edited coordinates.
     if (hadPendingChanges) {
-        (void)captureUndoDelta();
+        (void)captureUndoDelta(_manualAddMode);
     }
 
     _editManager->applyPreview();
@@ -1309,6 +1309,7 @@ bool SegmentationModule::applyManualAddTracerPreview(QuadSurface* surface)
     if (snapshot.empty() || fill.empty() || !tracedPoints || tracedPoints->empty()) {
         return false;
     }
+    const auto tracedMask = surface->vertexMask();
 
     int offsetCol = 0;
     int offsetRow = 0;
@@ -1355,7 +1356,7 @@ bool SegmentationModule::applyManualAddTracerPreview(QuadSurface* surface)
         }
 
         const cv::Vec3f& point = (*tracedPoints)(srcRow, srcCol);
-        if (!vc::geometry::validSurfacePoint(point)) {
+        if (!vc::geometry::validSurfacePoint(point) || (!tracedMask.empty() && !tracedMask(srcRow, srcCol))) {
             continue;
         }
         rawPreview(key.row, key.col) = point;
@@ -1573,21 +1574,6 @@ bool SegmentationModule::finishManualAdd(bool apply)
             saveCorrections();
         }
         _manualAddGridPadding = {};
-        // Tracer fills went through growth, which already dropped the mask.
-        const bool tracerFill = !extending &&
-            _manualAddTool->config().interpolationMode == ManualAddTool::InterpolationMode::TracerRestrictedToFill;
-        if (!tracerFill && _editManager && _editManager->baseSurface()) {
-            std::vector<cv::Point> cells;
-            cells.reserve(_manualAddTool->changedVertices().size());
-            for (const auto& key : _manualAddTool->changedVertices()) {
-                cells.emplace_back(key.col, key.row);
-            }
-            if (segmentation::markMaskCellsValid(*_editManager->baseSurface(), cells)) {
-                _autosaveFullSurfaceNeeded = true;
-                // The validity changed: the edit's draft follows it.
-                publishEditDraft();
-            }
-        }
         if (_editManager && _editManager->hasPendingChanges()) {
             applyEdits();
         } else if (_autosaveFullSurfaceNeeded) {
@@ -2691,18 +2677,9 @@ void SegmentationModule::performAutosave()
     std::vector<std::string> channels;
     cv::Rect rect;
     if (vertexUpdates.empty() || !snapshot) {
-        snapshot = std::make_shared<QuadSurface>(surfacePtr->rawPoints().clone(), surfacePtr->scale());
-        for (const auto& name : surfacePtr->channelNames()) {
-            if (!surfacePtr->channelLoaded(name)) {
-                continue;
-            }
-            snapshot->setChannel(name, surfacePtr->channel(name, SURF_CHANNEL_NORESIZE).clone());
-            if (vertexUpdates.empty()) {
-                channels.push_back(name);
-            }
-        }
-        snapshot->id = surfacePtr->id;
-        snapshot->meta = surfacePtr->meta;
+        snapshot = SurfaceStoreEdit::snapshotForSave(*surfacePtr);
+        if (vertexUpdates.empty())
+            channels = snapshot->channelNames();
     }
     if (vertexUpdates.empty()) {
         rect = cv::Rect(0, 0, snapshot->rawPointsPtr()->cols, snapshot->rawPointsPtr()->rows);
@@ -2716,10 +2693,12 @@ void SegmentationModule::performAutosave()
     }
 
     const auto autosaveTicket = _autosaveState.startSave();
+    // The draft revision this save holds (edits reach the draft as they are made).
+    const auto draftRevision = _state ? _state->objectStoreSession()->draftRevision(surfacePtr->id) : 0;
 
     emit statusMessageRequested(tr("Saving..."), kStatusShort);
 
-    _saveFuture = QtConcurrent::run([snapshot, storeEdit, rect, channels,
+    _saveFuture = QtConcurrent::run([snapshot, storeEdit, rect, channels, draftRevision,
                                       vertexUpdates = std::move(vertexUpdates)]() mutable -> std::shared_ptr<QuadSurface> {
         auto* points = snapshot->rawPointsPtr();
         if (!points || points->empty()) {
@@ -2735,7 +2714,7 @@ void SegmentationModule::performAutosave()
         if (!vertexUpdates.empty()) {
             snapshot->invalidateCache();
         }
-        storeEdit->save(*snapshot, rect, channels);
+        storeEdit->save(*snapshot, rect, channels, draftRevision);
         return snapshot;
     });
     auto saveFuture = _saveFuture;
@@ -2878,7 +2857,8 @@ std::shared_ptr<SurfaceStoreEdit> SegmentationModule::storeEditFor(QuadSurface* 
     return _storeEdit;
 }
 
-bool SegmentationModule::saveSurface(QuadSurface* surface, bool vertices, const std::vector<std::string>& channels)
+bool SegmentationModule::saveSurface(QuadSurface* surface, bool vertices, const std::vector<std::string>& channels,
+                                     const std::optional<std::string>& geometryRevision)
 {
     const auto storeEdit = surface ? storeEditFor(surface) : nullptr;
     if (!storeEdit) {
@@ -2895,7 +2875,8 @@ bool SegmentationModule::saveSurface(QuadSurface* surface, bool vertices, const 
             _saveFuture.waitForFinished();
         }
         const auto* points = surface->rawPointsPtr();
-        storeEdit->save(*surface, vertices && points ? cv::Rect(0, 0, points->cols, points->rows) : cv::Rect(), loaded);
+        storeEdit->save(*surface, vertices && points ? cv::Rect(0, 0, points->cols, points->rows) : cv::Rect(), loaded,
+                        _state->objectStoreSession()->draftRevision(surface->id), geometryRevision);
         return true;
     } catch (const std::exception& error) {
         qCWarning(lcSegModule) << "Saving surface channels failed:" << error.what();
