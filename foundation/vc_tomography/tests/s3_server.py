@@ -33,7 +33,9 @@ issued = {}  # access key id -> (secret, session token, expiry)
 def _signature(request, secret):
     """the AWS Signature Version 4 of the request, made with `secret`"""
     authorization = request.headers["Authorization"]
-    names = re.search(r"SignedHeaders=([^,]+)", authorization).group(1).split(";")
+    # as S3 does: the canonical headers are the signed ones by their lowercase names, sorted (a client that signs
+    # "Range" as such does not match)
+    names = sorted(n.lower() for n in re.search(r"SignedHeaders=([^,]+)", authorization).group(1).split(";"))
     credential = re.search(r"Credential=[^/]+/(\d+)/([^/]+)/", authorization)
     day, region = credential.group(1), credential.group(2)
     path, _, query = request.path.partition("?")
