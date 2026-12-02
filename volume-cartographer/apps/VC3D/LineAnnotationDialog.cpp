@@ -3947,7 +3947,9 @@ bool LineAnnotationDialog::shiftCurrentLinePositionByScrollSteps(int steps)
         currentLineArclengths());
     // setCurrentLinePosition re-poses the plane on the line (and sees a pending
     // straight-ahead displacement as a change), so no offset reset is needed here.
-    setCurrentLinePosition(position);
+    // Forced: a fractional notch on widely spaced line points is less than the
+    // setter's no-op threshold in index units, and must still accumulate.
+    setCurrentLinePosition(position, false, /*forceApply=*/position != _currentLinePosition);
     return true;
 }
 

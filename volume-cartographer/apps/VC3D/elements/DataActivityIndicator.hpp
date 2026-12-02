@@ -22,9 +22,6 @@ public:
     {
         setFixedSize(18, 16);
         setAccessibleName(streamName());
-        // The icons sit in the main window, which is inactive while the Line
-        // Annotation window is in use; show the tooltip there too.
-        setAttribute(Qt::WA_AlwaysShowToolTips, true);
         updateToolTip();
     }
 

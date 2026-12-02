@@ -1007,6 +1007,10 @@ CWindow::CWindow(size_t cacheSizeGB) :
         }
         group->setFixedWidth(group->sizeHint().width());
         statusBar()->addPermanentWidget(group);
+        // The icons are watched from the Line Annotation window, while this
+        // window is inactive. Qt reads this attribute from the tooltip
+        // widget's window, so it is set here and covers this window's tooltips.
+        setAttribute(Qt::WA_AlwaysShowToolTips, true);
         connect(_viewerManager.get(), &ViewerManager::statusTicked,
                 this, &CWindow::updateDataActivityIndicators);
     }
