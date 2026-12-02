@@ -958,6 +958,100 @@ int main()
                 }
             require(inside > 5000, "the random rows sample inside the volume");
             require(flagged[0] > 500 && flagged[1] > 500, "the random rows have pixels inside and outside");
+
+            // A raster against each of its columns sampled alone, pixels a mask leaves out
+            // unsampled. xyz and normals are W x H points; `wide` sampled them (or their plane).
+            const auto columns = [&](const vcr::grid::Result& wide, const std::vector<float>& xyz, const std::vector<float>& dirs,
+                                     int W, int H, vcr::grid::Request request, const std::vector<std::uint8_t>& mask,
+                                     const std::string& what) {
+                const std::size_t layers = request.offsets.size();
+                request.pixels = nullptr;
+                for (int i = 0; i < W; ++i) {
+                    std::vector<float> a(std::size_t(H * 3)), d(a.size());
+                    for (int j = 0; j < H; ++j) {
+                        std::memcpy(&a[std::size_t(j * 3)], &xyz[std::size_t((j * W + i) * 3)], 3 * sizeof(float));
+                        std::memcpy(&d[std::size_t(j * 3)], &dirs[std::size_t((j * W + i) * 3)], 3 * sizeof(float));
+                    }
+                    const auto one = vcr::grid::sample(vcr::grid::Points{a.data(), d.data(), 1, H}, request);
+                    for (int j = 0; j < H; ++j) {
+                        const std::size_t q = std::size_t(j * W + i);
+                        const bool kept = mask.empty() || mask[q];
+                        for (std::size_t k = 0; k < layers; ++k)
+                            require(kept ? std::memcmp(&one.values[k * H + std::size_t(j)], &wide.values[k * W * H + q], sizeof(float)) == 0
+                                         : std::isnan(wide.values[k * W * H + q]),
+                                    what + " has the bits its columns have alone");
+                        require(wide.level[q] == (kept ? one.level[std::size_t(j)] : vcr::grid::Result::kNone),
+                                what + " reports the levels its columns report alone");
+                        require(!kept || one.inside[std::size_t(j)] == wide.inside[q], what + " reports the inside flags its columns report alone");
+                    }
+                }
+            };
+
+            // Axis-aligned slices on a whole voxel of the level (xy, xz and yz planes), where no
+            // pixel has a full trilinear cell, with layers on and off whole voxels; as planes and
+            // as prepared points, every pixel and one column per 64-column tile. Coordinates are
+            // multiples of 1/4, so the indices are exact whichever way they are computed.
+            for (const auto& [scale, offset] : {std::pair{std::array<double, 3>{1, 1, 1}, std::array<double, 3>{0, 0, 0}},
+                                                std::pair{std::array<double, 3>{0.5, 0.75, 1.25}, std::array<double, 3>{-1.5, 0.25, 2}}})
+                for (int axis = 0; axis < 3; ++axis) {
+                    constexpr int W = 71, H = 9;
+                    const int u = (axis + 1) % 3, v = (axis + 2) % 3, a = 2 - axis;
+                    float whole = 10;  // XYZ coordinate `axis` of the slice: a whole index of the level
+                    while (scale[std::size_t(a)] * whole + offset[std::size_t(a)] != std::floor(scale[std::size_t(a)] * whole + offset[std::size_t(a)]))
+                        ++whole;
+                    vcr::grid::Plane plane;
+                    plane.origin[std::size_t(axis)] = whole;
+                    plane.origin[std::size_t(u)] = 0.25f;
+                    plane.origin[std::size_t(v)] = 1.75f;
+                    plane.dx[std::size_t(u)] = 0.5f;
+                    plane.dy[std::size_t(v)] = 0.25f;
+                    plane.normal[std::size_t(axis)] = 1;
+                    plane.width = W;
+                    plane.height = H;
+                    std::vector<float> xyz(std::size_t(W * H * 3)), dirs(xyz.size());
+                    for (int j = 0; j < H; ++j)
+                        for (int i = 0; i < W; ++i)
+                            for (std::size_t b = 0; b < 3; ++b) {
+                                xyz[std::size_t((j * W + i) * 3) + b] = plane.origin[b] + plane.dy[b] * float(j) + plane.dx[b] * float(i);
+                                dirs[std::size_t((j * W + i) * 3) + b] = plane.normal[b];
+                            }
+                    std::vector<std::uint8_t> sparse(std::size_t(W * H));
+                    for (std::size_t q = 0; q < sparse.size(); ++q)
+                        sparse[q] = q % std::size_t(W) % 64 == 0;
+                    vcr::grid::Request request;
+                    request.levels = {{&volume, u8, scale, offset}};
+                    request.reportInside = true;
+                    for (const auto& offsets : {std::vector<float>{0.0f}, std::vector<float>{-1.0f, 0.0f, 0.5f, 2.0f}})
+                        for (const bool masked : {false, true}) {
+                            request.offsets = offsets;
+                            request.pixels = masked ? sparse.data() : nullptr;
+                            const auto kept = masked ? sparse : std::vector<std::uint8_t>{};
+                            const std::string what = "a slice on a whole voxel (axis " + std::to_string(axis) + ")";
+                            columns(vcr::grid::sample(plane, request), xyz, dirs, W, H, request, kept, what + " as a plane");
+                            columns(vcr::grid::sample(vcr::grid::Points{xyz.data(), dirs.data(), W, H}, request), xyz, dirs, W, H,
+                                    request, kept, what + " as points");
+                        }
+                }
+
+            // A tile whose first row's cells straddle a chunk border in y (index 7.5 in chunks of
+            // 8) and whose other rows lie inside one chunk, off the grid on every axis: the first
+            // row comes back from the batched path and must not stop it for the rows after.
+            {
+                constexpr int W = 64, H = 64;
+                std::vector<float> xyz(std::size_t(W * H * 3)), dirs(xyz.size(), 0.0f);
+                for (int j = 0; j < H; ++j)
+                    for (int i = 0; i < W; ++i) {
+                        float* p = &xyz[std::size_t((j * W + i) * 3)];
+                        p[0] = 0.1f * (float(i) + 0.5f);
+                        p[1] = j ? 0.1f * (float(j) + 0.5f) : 7.5f;
+                        p[2] = 3.3f;
+                    }
+                vcr::grid::Request request;
+                request.levels = {{&volume, u8, {1, 1, 1}, {0, 0, 0}}};
+                request.reportInside = true;
+                columns(vcr::grid::sample(vcr::grid::Points{xyz.data(), nullptr, W, H}, request), xyz, dirs, W, H, request, {},
+                        "a tile below a chunk-border row");
+            }
         }
 
         // A cache-only frame during which the fine level's chunks reach the cache: each
