@@ -116,6 +116,24 @@ def test_frames_by_byte_ranges_and_from_held_files(tmp_path, no_stream_directory
         assert len(server.requests) > n_before
         del a
 
+        # windows of other rows of the same frames (a calibration's blocks in other bands of rows) are held beside
+        # each other: announcing one does not drop the other
+        b = _core.RawReader([f"{url}/scan/det3_{k:04d}.h5" for k in range(4)], name, 96, 128)
+        b.read_rows(fi[:1], fr[:1], row0[:1], 20, 4)
+        b.set_prefetch_threads(2)
+        b.prefetch_rows(fi, fr, row0 - 4, 32)
+        b.prefetch_rows(fi, fr, row0 + 36, 32)
+        n_seen, quiet_since = -1, time.time()
+        while time.time() - quiet_since < 0.5:
+            if len(server.requests) != n_seen:
+                n_seen, quiet_since = len(server.requests), time.time()
+            time.sleep(0.05)
+        n_before = len(server.requests)
+        assert np.array_equal(b.read_rows(fi, fr, row0, 20, 4), want)
+        assert np.array_equal(b.read_rows(fi, fr, row0 + 40, 20, 4), on_disk.read_rows(fi, fr, row0 + 40, 20, 4))
+        assert len(server.requests) == n_before, server.requests[n_before:]
+        del b
+
         # a contiguous dataset, which has no chunk index
         c = _core.RawReader([f"{url}/scan/contiguous.h5"], name, 96, 128)
         assert np.array_equal(c.read_frames(np.zeros(5, np.int32), np.arange(5, dtype=np.int32), 2), contiguous)
