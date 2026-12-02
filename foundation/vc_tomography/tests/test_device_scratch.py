@@ -19,8 +19,17 @@ MB = 1 << 20
 FRAMES = np.zeros((64, 1024, 1024), np.float32)       # the median's scratch: 256 MB
 
 
+def cuda_runtime():
+    """the CUDA runtime vc_tomography loaded (its context), whichever major version it was built with"""
+    with open("/proc/self/maps") as maps:
+        loaded = sorted({line.split()[-1] for line in maps if "/libcudart.so" in line})
+    if not loaded:
+        pytest.skip("no CUDA runtime is loaded")
+    return ctypes.CDLL(loaded[0])
+
+
 def free_bytes():
-    rt = ctypes.CDLL("libcudart.so.13")                # (the runtime vc_tomography already loaded: the same context)
+    rt = cuda_runtime()
     free, total = ctypes.c_size_t(), ctypes.c_size_t()
     assert rt.cudaMemGetInfo(ctypes.byref(free), ctypes.byref(total)) == 0
     return free.value
