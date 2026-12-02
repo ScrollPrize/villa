@@ -276,7 +276,11 @@ Two separate things configure a run: **where the data is** — an object store a
 
 Nothing is discovered from a directory layout: every input is named explicitly.
 
-- **Geometry** — patches, point collections (`abs_winding.json`, `relative_windings.json`, `same_windings.json`), fibers, tracks and the outer shell — is read only from an **object store** (`--object-store scroll.vcobj`). Import the downloaded files into one once with `vc_object_ingest`, as described under [One-time dataset ingest](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#one-time-dataset-ingest); the outer shell is the store surface tagged `spiral-outer-shell`. Every ingested object declares the reference volume its coordinates are in (`--volume-uuid`).
+- **Geometry** — patches, point collections (`abs_winding.json`, `relative_windings.json`, `same_windings.json`), fibers, tracks and the outer shell — is read only from an **object store** (`--object-store scroll.vcobj`). Import the downloaded files into one once with `vc_object_ingest`, as described under [One-time dataset ingest](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#one-time-dataset-ingest); the outer shell is the store surface tagged `spiral-outer-shell`. Every ingested object declares the reference volume its coordinates are in (`--volume-uuid`). A scroll with no geometry yet, fitted on its published umbilicus and Lasagna fields alone, still needs a store that declares its volume; create one whose only object is an empty point collection in that volume (from `spiral-fitting/`), and ingest into the same store later:
+
+  ```bash
+  .venv/bin/python -c 'import sys, vc_object_store as v; s = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); s.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", "meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), v.PointCollection([], []))' scroll.vcobj <volume_uuid> "$USER"
+  ```
 - **Everything else** is named in a JSON **input manifest** (`--inputs spiral-inputs.json`). Relative paths resolve against the manifest's own directory, so the files can be called anything and live anywhere:
 
 ```json

@@ -38,6 +38,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 from collections import Counter
@@ -579,9 +580,27 @@ def infer_fit_volume(records, configured=None):
                 f'{next(iter(declared))} the selected objects declare'])
         return configured, 'configured'
     if not declared:
-        raise ObjectStoreInputError([
-            'no selected object declares a volume; configure fit_volume_uuid'])
+        raise ObjectStoreInputError([undeclared_volume_problem()])
     return next(iter(declared)), 'inferred'
+
+
+def declare_volume_command(volume='VOLUME', store='scroll.vcobj'):
+    """The shell command creating ``store``, a store whose only object is an
+    empty point collection declaring ``volume``: the store a fit on its input
+    manifest's inputs alone (umbilicus and Lasagna fields) starts from. It
+    runs this interpreter, whose environment has vc_object_store."""
+    return (f"{shlex.quote(sys.executable)} -c 'import sys, vc_object_store as v; "
+            's = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); '
+            's.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", '
+            '"meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), '
+            f"v.PointCollection([], []))' {shlex.quote(store)} {shlex.quote(volume)} \"$USER\"")
+
+
+def undeclared_volume_problem(volume='VOLUME'):
+    """The problem of a selection no object of which declares a volume."""
+    return ('no selected object declares a volume; configure fit_volume_uuid, or '
+            'fit with a new store that declares it, created with: '
+            + declare_volume_command(volume))
 
 
 def object_frame(meta, volume_uuid, fit_scale=1):

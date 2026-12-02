@@ -235,6 +235,33 @@ def test_the_cli_fit_refuses_store_objects_of_another_volume(tmp_path, monkeypat
     context(VOLUME).load_host_inputs()
 
 
+def test_the_cli_fit_names_the_command_declaring_its_manifest_volume(tmp_path, monkeypatch):
+    # A store no selected object of which declares a volume is refused with
+    # the command creating one that declares the input manifest's volume.
+    pytest.importorskip('vc_object_store')
+    from vc_object_store import ObjectStore
+    import object_store_inputs as osi
+    import object_store_reference as reference
+    from object_store_fixture import VOLUME
+    from config import FitConfig
+    from fit_spiral import FitContext
+    monkeypatch.setenv('FIT_SPIRAL_DEVICE', 'cpu')
+    store = str(tmp_path / 'empty.vcobj')
+    ObjectStore.create(store, author='ingest', hostname='host').close()
+    umbilicus = str(tmp_path / 'umbilicus.json')
+    reference.write_umbilicus(umbilicus)
+    context = FitContext(
+        FitConfig({**reference.fit_config(), 'object_store_location': store,
+                   'object_store_author': 'cli'}),
+        scroll=reference.scroll_spec(),
+        paths=SpiralInputPaths(volume_uuid=VOLUME, umbilicus=umbilicus),
+        cache_dir=str(tmp_path / 'cache'), out_base_dir=str(tmp_path / 'out'),
+        input_log=lambda line: None)
+    with pytest.raises(osi.ObjectStoreInputError) as error:
+        context.load_host_inputs()
+    assert osi.declare_volume_command(VOLUME) in str(error.value)
+
+
 def test_the_cli_reports_every_missing_input_before_fitting(tmp_path):
     manifest = write_manifest(tmp_path / 'inputs', fiber_directions='absent.npz')
     result = subprocess.run(

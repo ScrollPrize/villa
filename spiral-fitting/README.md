@@ -376,6 +376,21 @@ make it relative, and none make it same-winding. `patch-overlap-pcls.json` is
 not ingested: the store's overlap detector replaces it. Ingest is not repeated
 to update a store; edit objects through the store's API instead.
 
+A scroll with no geometry yet (a fit on its published umbilicus and Lasagna
+fields alone) still needs a store whose selected objects declare the volume,
+or the fit stops with "no selected object declares a volume". Create one whose
+only object is an empty point collection in `VOLUME`, and pass it as
+`--object-store`; later ingests and edits can go into the same store:
+
+```sh
+.venv/bin/python -c 'import sys, vc_object_store as v; s = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); s.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", "meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), v.PointCollection([], []))' scroll.vcobj VOLUME "$USER"
+```
+
+The collection is a point-collection input with no points, so it adds no
+constraint, but it is read only while the fit reads point collections (the
+`input_use_pcl_*` toggles, on by default). Setting `fit_volume_uuid` in the
+configuration also names the volume.
+
 ### Running a fit
 
 The command-line fit reads its inputs from the store named by `--object-store`
