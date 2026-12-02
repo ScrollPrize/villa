@@ -72,6 +72,16 @@ Registration runs on CUDA when a GPU is present (`--device cpu|cuda|auto`).
 - For the row time: a ring refill during a stretch on disk, a grid read from the middle row outward
   (`--rows-from-middle`), or the value given with `--row-time-us`.
 
+A BLISS record can end one exposure short of its frames: every frame has its trigger, and the angle and height
+latched during the exposure are one value fewer (seen in PHerc0306B's `HA` helix, 181 999 values for 182 000
+frames). The last frame of that stretch then has no recorded angle or height and is left out, by the scan reader
+and the calibration alike; the scans of the acquisition may so differ by one projection. Any other difference
+between the number of recorded values and the number of frames is an error.
+
+The scans may be given as remote locations (a public S3 bucket; see
+[Reconstructing a scan](reconstruction.md#reading-the-scans-from-a-public-s3-bucket)): the calibrations then
+request the rows they compare by byte ranges and write no frame to disk.
+
 ### Commands by scan type
 
 #### BM18 helical pair

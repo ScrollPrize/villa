@@ -310,6 +310,12 @@ struct SliceReconstructor::Impl {
     std::thread pf_thread;
     int pf_lo = 0, pf_hi = 0, pf_m = -1;
     std::exception_ptr pf_err;
+    // remote frames (SliceReconstructor::plan): the planned chunks, the files each scan's reader lets go of when a
+    // chunk is done, and the first chunk not done yet
+    std::vector<std::pair<int, int>> plan_chunks;
+    std::vector<std::vector<std::vector<int>>> plan_release;
+    std::size_t plan_at = 0;
+    void chunk_done(int lo, int hi) noexcept;
     void start_prefetch(int lo, int hi, int m);
     bool take_prefetch(int lo, int hi, int m);  // true: pinned now holds that chunk's raw windows
     ~Impl() {
@@ -850,6 +856,87 @@ ChunkScan SliceReconstructor::Impl::chunk_geometry(std::size_t s, int lo, int hi
         }
     }
     return c;
+}
+
+SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::pair<int, int>>& chunks) {
+    Impl& I = *impl_;
+    for (std::size_t j = I.plan_at; j < I.plan_release.size(); ++j)  // what an earlier plan still holds
+        for (std::size_t s = 0; s < I.scans.size(); ++s)
+            if (I.scans[s].reader) I.scans[s].reader->release(I.plan_release[j][s]);
+    I.plan_chunks = chunks;
+    I.plan_release.assign(chunks.size(), std::vector<std::vector<int>>(I.scans.size()));
+    I.plan_at = 0;
+    StreamPlan out;
+    std::vector<std::int64_t> change(chunks.size() + 1, 0);  // bytes held from chunk j on, less those let go before it
+    const int m = I.margin, z_pad = I.z_pad;
+    constexpr std::int64_t request_cost = std::int64_t{1} << 20;  // a request, in bytes of transfer
+    for (std::size_t s = 0; s < I.scans.size(); ++s) {
+        const ScanData& sd = I.scans[s];
+        if (!sd.reader || sd.file_index.empty()) continue;
+        const int n_files = 1 + *std::max_element(sd.file_index.begin(), sd.file_index.end());
+        bool any = false;
+        for (int f = 0; f < n_files && !any; ++f) any = sd.reader->remote(f);
+        if (!any) continue;
+        const int rows = sd.reader->rows();
+        const std::int64_t row_bytes = static_cast<std::int64_t>(sd.reader->cols()) * 2;
+        std::vector<std::pair<int, int>> seen(sd.file_index.size(), {0, 0});  // the rows of each projection read so far [first, second)
+        std::vector<std::int64_t> cost(static_cast<std::size_t>(n_files), 0);
+        std::vector<int> first(static_cast<std::size_t>(n_files), -1), last(static_cast<std::size_t>(n_files), -1);
+        for (std::size_t j = 0; j < chunks.size(); ++j) {
+            const auto [lo, hi] = chunks[j];
+            if (lo < I.doable.first || hi > I.doable.second || hi <= lo) continue;
+            const ChunkScan c = I.chunk_geometry(s, lo, hi, m);
+            const int win = hi - lo + 2 * m + 1 + 2 * z_pad;
+            for (int k = c.p0; k < c.p1; ++k) {
+                const int f = sd.file_index[static_cast<std::size_t>(k)];
+                if (!sd.reader->remote(f)) continue;
+                const int w0 = c.row0[static_cast<std::size_t>(k - c.p0)] - z_pad;
+                const int a = std::max(0, w0), b = std::min(rows, w0 + win);
+                if (b <= a) continue;
+                std::pair<int, int>& have = seen[static_cast<std::size_t>(k)];
+                int fresh = b - a;
+                if (have.second > have.first && a <= have.second && b >= have.first) {
+                    fresh = std::max(0, have.first - a) + std::max(0, b - have.second);
+                    have = {std::min(a, have.first), std::max(b, have.second)};
+                } else {
+                    have = {a, b};
+                }
+                if (first[f] < 0) first[f] = static_cast<int>(j);
+                last[f] = static_cast<int>(j);
+                if (fresh) cost[f] += fresh * row_bytes + request_cost;
+            }
+        }
+        std::vector<int> keep;
+        for (int f = 0; f < n_files; ++f) {
+            if (first[f] < 0) continue;
+            const std::int64_t size = sd.reader->stored_bytes(f);
+            if (cost[f] < size) continue;
+            keep.push_back(f);
+            ++out.files;
+            out.bytes += size;
+            change[static_cast<std::size_t>(first[f])] += size;
+            change[static_cast<std::size_t>(last[f]) + 1] -= size;
+            I.plan_release[static_cast<std::size_t>(last[f])][s].push_back(f);
+        }
+        sd.reader->keep_whole(keep);
+    }
+    std::int64_t held = 0;
+    for (std::size_t j = 0; j < chunks.size(); ++j) out.peak_bytes = std::max(out.peak_bytes, held += change[j]);
+    return out;
+}
+
+// A chunk is done: the files the plan held up to it are let go.
+void SliceReconstructor::Impl::chunk_done(int lo, int hi) noexcept {
+    try {
+        std::size_t j = plan_at;
+        while (j < plan_chunks.size() && plan_chunks[j] != std::make_pair(lo, hi)) ++j;
+        if (j >= plan_chunks.size()) return;
+        for (std::size_t i = plan_at; i <= j; ++i)
+            for (std::size_t s = 0; s < scans.size(); ++s)
+                if (scans[s].reader) scans[s].reader->release(plan_release[i][s]);
+        plan_at = j + 1;
+    } catch (const std::exception&) {
+    }
 }
 
 std::vector<float> SliceReconstructor::nearest_view_angles(int lo, int hi) {
@@ -2025,6 +2112,11 @@ void kept_tiles(const std::uint8_t* mask, int ny, int nx, int fy, int fx, int oy
 void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out, ChunkDebug* dbg, const SliceRoi* roi_in,
                                      int next_lo, int next_hi, ProgressBar* progress) {
     auto& I = *impl_;
+    struct Done {  // (remote frames: what the plan held for this chunk alone is let go when it ends)
+        Impl& I;
+        int lo, hi;
+        ~Done() { I.chunk_done(lo, hi); }
+    } done{I, h_lo, h_hi};
     const int N = I.grid_size;
     const SliceRoi roi = roi_in ? *roi_in : SliceRoi{0, N, 0, N};
     if (!(0 <= roi.x0 && roi.x0 < roi.x1 && roi.x1 <= N && 0 <= roi.y0 && roi.y0 < roi.y1 && roi.y1 <= N))
@@ -2255,6 +2347,11 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
 void SliceReconstructor::reconstruct_band(int h_lo, int h_hi, BandSampler& band, ChunkDebug* dbg,
                                           const std::vector<FilterChain>* sweep, int next_lo, int next_hi) {
     auto& I = *impl_;
+    struct Done {
+        Impl& I;
+        int lo, hi;
+        ~Done() { I.chunk_done(lo, hi); }
+    } done{I, h_lo, h_hi};
     if (band.device() != I.cfg.device) throw Error("reconstruct_band: sampler and reconstructor devices differ");
     if (band.box().n_grid != I.grid_size) throw Error("reconstruct_band: sampler built for another slice size");
     const bool sw = sweep && !sweep->empty();

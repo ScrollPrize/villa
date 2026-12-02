@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "io/source.hpp"
 #include "vc_tomography/common.hpp"
 
 namespace vc_tomography::h5 {
@@ -41,13 +42,28 @@ struct Id {
     explicit operator bool() const { return id >= 0; }
 };
 
+// (once per thread: a thread-safe libhdf5 keeps an error stack, and its printing, for each thread)
 inline void quiet() {
-    static std::once_flag once;
-    std::call_once(once, [] { H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr); });
+    thread_local const bool silenced = H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0;
+    (void)silenced;
 }
 
+// the HDF5 file whose bytes are `image` (copied), named `path` in messages
+inline Id open_image(const std::string& path, const std::string& image) {
+    quiet();
+    Id access(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
+    if (!access || H5Pset_fapl_core(access.id, std::size_t{1} << 20, 0) < 0 ||
+        H5Pset_file_image(access.id, const_cast<char*>(image.data()), image.size()) < 0)
+        throw IoError("cannot open HDF5 file " + path + " from memory");
+    Id f(H5Fopen(path.c_str(), H5F_ACC_RDONLY, access.id), H5Fclose);
+    if (!f) throw IoError("cannot open HDF5 file " + path);
+    return f;
+}
+
+// A remote file (vc_tomography/remote.hpp: a master) is read whole into memory and opened from there.
 inline Id open_file(const std::string& path) {
     quiet();
+    if (io::source::remote(path)) return open_image(path, *io::source::bytes(path));
     Id f(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
     if (!f) throw IoError("cannot open HDF5 file " + path);
     return f;

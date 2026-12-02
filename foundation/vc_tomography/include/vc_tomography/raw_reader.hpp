@@ -67,6 +67,18 @@ class RawReader {
     // HDF5 metadata is read by libhdf5 and is not checked. Set before reading; not thread safe with reads.
     void set_fetched(int file, const std::vector<std::int64_t>& offsets, const std::vector<std::int64_t>& lengths);
 
+    // Remote files (vc_tomography/remote.hpp: the names are https URLs). Plain frames are read by byte ranges, one
+    // request for each frame's rows, and nothing is kept; where a file's frames are is found from its first bytes.
+    // keep_whole: these files will be read again and again (a reconstruction walking through their frames): each is
+    // fetched whole into the stream directory when it is next read, and read from there like a file on disk.
+    // release: no more reads of these files are expected; the copies are deleted, and a later read is by byte ranges
+    // again. The reader's end releases every file. Frames stored compressed are always fetched whole.
+    // Both are for files of this reader's list by their index; local files are left alone.
+    void keep_whole(const std::vector<int>& files);
+    void release(const std::vector<int>& files);
+    bool remote(int file) const { return file >= 0 && static_cast<std::size_t>(file) < remote_.size() && remote_[file]; }
+    std::int64_t stored_bytes(int file) const;  // the file's size
+
     // How a file stores its frames (only headers of the first compressed chunk are read).
     struct Storage {
         bool compressed = false;
@@ -116,6 +128,12 @@ class RawReader {
   private:
     struct FileInfo;
     const FileInfo& info(int file);  // lazily inspects the file (thread safe)
+    std::unique_ptr<FileInfo> inspect(const std::string& local, const std::string& path);  // the HDF5 file `local`, named `path`
+    std::unique_ptr<FileInfo> inspect(std::int64_t file_id, const std::string& path);      // an open HDF5 file (hid_t)
+    std::unique_ptr<FileInfo> inspect_remote(int file);
+    void prepare(const std::vector<int>& files);  // remote files of a coming read, fetched concurrently
+    bool ranged(int file);                        // a remote file read by byte ranges (inspected)
+    std::vector<std::uint8_t> remote_, whole_;    // per file: remote; to be held whole (under Sync::modes)
 
     void decode_chunk(int fd, int file, const FileInfo& fi, std::size_t at,
                       std::vector<std::uint8_t>& raw, void* tile);

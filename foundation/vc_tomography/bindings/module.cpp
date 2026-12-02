@@ -25,6 +25,7 @@
 #include "vc_tomography/reference.hpp"
 #include "vc_tomography/zarr.hpp"
 #include "vc_tomography/reconstruction.hpp"
+#include "vc_tomography/remote.hpp"
 #include "vc_tomography/calibration/scan.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
 #include "conversions.hpp"
@@ -1020,6 +1021,8 @@ class PySliceReconstructor {
         return sec;
     }
 
+    const std::shared_ptr<SliceReconstructor>& native() const { return impl_; }
+
   private:
     std::shared_ptr<SliceReconstructor> impl_;
 };
@@ -1422,7 +1425,25 @@ NB_MODULE(_core, m) {
           "map_c0) / map_cs, y = (v - map_v0) / map_vs; every projection is read on the ideal grid. col_scale, "
           "scale_col, row_scale, scale_row: per projection, pixel (c, v) looks at the ideal column c + Eu + col_scale "
           "(c - scale_col) and the ideal row v + Ev + row_scale (v - scale_row). Lateral parts need x_interp=sinc");
+    m.def("is_remote", &is_remote, "location"_a, "Whether a location is remote (http://, https://, s3://) rather than a path on disk.");
+    m.def("set_stream_directory", &set_stream_directory, "directory"_a,
+          "Where whole remote frame files are held while a run still needs them (vc_tomography/remote.hpp). '' unsets it.");
+    m.def("stream_directory", &stream_directory);
+    m.def("remote_counts", [] {
+        const RemoteCounts c = remote_counts();
+        nb::dict d;
+        d["requests"] = c.requests, d["bytes"] = c.bytes, d["files"] = c.files, d["file_bytes"] = c.file_bytes;
+        d["held_bytes"] = c.held_bytes, d["held_peak"] = c.held_peak;
+        return d;
+    }, "What this process has requested from remote locations: requests, bytes, whole files, and what the stream directory holds.");
     nb::class_<PySliceReconstructor>(m, "SliceReconstructor")
+        .def("plan", [](PySliceReconstructor& r, const std::vector<std::pair<int, int>>& chunks) {
+            const SliceReconstructor::StreamPlan p = r.native()->plan(chunks);
+            nb::dict d;
+            d["files"] = p.files, d["bytes"] = p.bytes, d["peak_bytes"] = p.peak_bytes;
+            return d;
+        }, "chunks"_a, "Remote frames: the chunks (h_lo, h_hi) that will be reconstructed, in order. Frame files the plan reads a good part of "
+           "are fetched whole when first needed and deleted after the last chunk that reads them; the rest is read by byte ranges.")
         .def(nb::init<std::vector<ScanData>, const nb::dict&>(), "scans"_a, "config"_a)
         .def("nearest_view_angles", &PySliceReconstructor::nearest_view_angles, "h_lo"_a, "h_hi"_a)
         .def_prop_ro("info", &PySliceReconstructor::info)
@@ -1661,6 +1682,10 @@ NB_MODULE(_core, m) {
         .def_prop_ro("rows", &RawReader::rows)
         .def_prop_ro("cols", &RawReader::cols)
         .def_prop_ro("reduce", &RawReader::reduce)
+        .def("keep_whole", &RawReader::keep_whole, "files"_a,
+             "Remote files (by index) that will be read again and again: each is fetched whole into the stream directory when it is next read.")
+        .def("release", &RawReader::release, "files"_a, "No more reads of these remote files are expected: their whole copies are deleted.")
+        .def("remote", &RawReader::remote, "file"_a)
         .def("storage", [](RawReader& r, int file) {
             RawReader::Storage s;
             { nb::gil_scoped_release nogil; s = r.storage(file); }

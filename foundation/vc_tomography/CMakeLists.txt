@@ -121,6 +121,7 @@ target_link_libraries(vc_tomography
   PRIVATE PkgConfig::FFTW3F PkgConfig::FFTW3 ${FFTW3F_OMP_LIB} HDF5::HDF5 vc_reader::reader)
 # (vc_reader's headers are not written for -Wextra)
 set_source_files_properties(src/io/projection_store.cpp src/io/reference.cpp src/io/zarr.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
+set_source_files_properties(src/io/source.cpp PROPERTIES COMPILE_OPTIONS "-Wno-extra;-Wno-missing-field-initializers")
 if(VC_TOMOGRAPHY_OPENJPEG AND OPENJP2_FOUND)
   target_link_libraries(vc_tomography PRIVATE PkgConfig::OPENJP2)
   target_compile_definitions(vc_tomography PRIVATE VC_TOMOGRAPHY_WITH_OPENJPEG=1)

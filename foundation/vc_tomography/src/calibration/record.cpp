@@ -156,7 +156,7 @@ void frame_pieces(hid_t file, const std::string& file_path, const std::string& d
         p.first = v.first;
         p.count = v.count;
         p.source_first = v.source_first;
-        p.present = io::is_file(p.file);
+        p.present = io::source::is_file(p.file);  // (a remote file: its folder lists it)
         s.pieces.push_back(std::move(p));
     }
     std::sort(s.pieces.begin(), s.pieces.end(), [](const FramePiece& x, const FramePiece& y) { return x.first < y.first; });
@@ -190,6 +190,41 @@ void read_frame_files(const std::string& detector, Stretch& s) {
         s.files.time_of_frame.insert(s.files.time_of_frame.end(), t.begin(), t.end());
     }
     (void)detector;
+}
+
+// A fly scan's record can end one exposure short of its frames: every frame has its trigger (rot_trig), and the arc
+// swept and the height latched during the exposure (rot_delta, z_center) end one value early. That last frame is
+// then no frame of the stretch (Stretch::frames_without_record). Any other count is an error.
+void leave_out_frames_without_record(Stretch& s) {
+    const std::int64_t n = s.n_frames;
+    if (n < 2 || static_cast<std::int64_t>(s.rot_trig.size()) != n) return;  // not latched per frame
+    bool short_by_one = false;
+    const auto count = [&](const std::vector<double>& v, const char* what) {
+        const std::int64_t m = static_cast<std::int64_t>(v.size());
+        if (m == 0 || m == n) return;
+        if (m != n - 1) throw Error("stretch " + s.entry + ": " + std::to_string(m) + " values of " + what + " are recorded for " + std::to_string(n) + " frames");
+        short_by_one = true;
+    };
+    count(s.rot_delta, "the rotation's arc per exposure");
+    count(s.z_center, "the height per exposure");
+    if (!short_by_one) return;
+    const std::int64_t kept = n - 1;
+    s.n_frames = kept;
+    s.frames_without_record = 1;
+    const auto cut = [](auto& v, std::int64_t most) {
+        if (static_cast<std::int64_t>(v.size()) > most) v.resize(static_cast<std::size_t>(most));
+    };
+    for (std::vector<double>* v : {&s.epoch_trig, &s.timer_trig, &s.timer_delta, &s.timer_period, &s.rot_trig, &s.rot_center, &s.rot_delta, &s.rot_period,
+                                   &s.z_trig, &s.z_center, &s.z_delta, &s.z_period, &s.stat_avg, &s.stat_min, &s.stat_max, &s.stat_std, &s.stat_sum})
+        cut(*v, kept);
+    for (std::vector<std::int32_t>* v : {&s.timer_raw, &s.rot_raw, &s.z_raw}) cut(*v, 2 * kept + 1);
+    std::vector<FramePiece> pieces;
+    for (FramePiece& p : s.pieces) {
+        if (p.first >= kept) continue;
+        p.count = std::min(p.count, kept - p.first);
+        pieces.push_back(std::move(p));
+    }
+    s.pieces = std::move(pieces);
 }
 
 std::pair<int, int> entry_number(const std::string& name) {
@@ -312,6 +347,7 @@ Record read_record(const std::string& h5_path, bool frame_files) {
         if (h5::exists(f.id, companion)) read_monitor(f.id, companion, s.monitor);
         if (s.monitor.entry.empty()) read_monitor(f.id, entry, s.monitor);
 
+        leave_out_frames_without_record(s);
         if (frame_files) read_frame_files(rec.detector, s);
         rec.stretches.push_back(std::move(s));
     }

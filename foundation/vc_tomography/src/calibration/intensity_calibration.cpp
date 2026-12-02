@@ -24,6 +24,7 @@
 #include "io/json.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "common/numpy_sum.hpp"
+#include "io/source.hpp"
 #include "io/text_file.hpp"
 
 namespace vc_tomography::calibration {
@@ -53,17 +54,8 @@ void make_dirs(const std::string& dir) {
     if (ec) throw IoError("cannot make the directory " + dir + ": " + ec.message());
 }
 
-// "<absolute path>|<size>|<time of change in ns>" of a file
-std::string file_state(const std::string& path) {
-    struct stat st;
-    if (::stat(path.c_str(), &st) != 0) throw Error("no such file: " + path);
-#ifdef __APPLE__
-    const long long ns = static_cast<long long>(st.st_mtimespec.tv_sec) * 1000000000LL + st.st_mtimespec.tv_nsec;
-#else
-    const long long ns = static_cast<long long>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
-#endif
-    return std::filesystem::absolute(path).lexically_normal().string() + "|" + std::to_string(static_cast<long long>(st.st_size)) + "|" + std::to_string(ns);
-}
+// "<absolute path>|<size>|<time of change in ns>" of a file ("<URL>|<size>|<ETag>" of a remote one)
+std::string file_state(const std::string& path) { return io::source::state(path); }
 
 template <class T>
 void hash_values(vcr::Sha256& h, const std::vector<T>& v) {

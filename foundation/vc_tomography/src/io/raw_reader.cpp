@@ -4,6 +4,7 @@
 #include <hdf5.h>
 
 #include "io/h5.hpp"
+#include "io/source.hpp"
 #include <omp.h>
 #include <unistd.h>
 
@@ -12,7 +13,9 @@
 #include <cerrno>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -43,6 +46,9 @@ struct RawReader::FileInfo {
 struct RawReader::Sync {
     std::atomic<std::uint64_t> bytes_read{0};
     std::mutex hdf5;  // libhdf5 (serial build) is not thread safe
+    std::mutex modes;  // RawReader::whole_, heads
+    using Fetched = std::pair<std::pair<std::int64_t, std::int64_t>, std::vector<std::uint8_t>>;  // bytes [first, second) of a file
+    std::map<int, std::vector<Fetched>> heads;  // what prepare fetched of remote files not inspected yet
 };
 
 // Decoded chunks of compressed frames, least recently used first out
@@ -123,11 +129,244 @@ RawReader::RawReader(std::vector<std::string> files, std::string dataset, int ro
         throw Error("RawReader: frames of " + std::to_string(rows) + " x " + std::to_string(cols) + " cannot be read at 1/" + std::to_string(1 << reduce) + " (not multiples of it)");
     rows_ = 1 + ((rows - 1) >> reduce), cols_ = 1 + ((cols - 1) >> reduce);
     infos_.resize(files_.size());
+    remote_.resize(files_.size());
+    whole_.assign(files_.size(), 0);
+    for (std::size_t i = 0; i < files_.size(); ++i) remote_[i] = io::source::remote(files_[i]);
     h5::quiet();
 }
 
-RawReader::~RawReader() { set_prefetch_threads(0); }
+RawReader::~RawReader() {
+    set_prefetch_threads(0);
+    for (std::size_t i = 0; i < files_.size(); ++i)
+        if (remote_[i]) io::source::let_go(files_[i]);
+}
 
+void RawReader::keep_whole(const std::vector<int>& files) {
+    std::lock_guard<std::mutex> lock(sync_->modes);
+    for (const int f : files) {
+        if (f < 0 || static_cast<std::size_t>(f) >= files_.size()) throw Error("RawReader: bad file index");
+        if (remote_[f]) whole_[f] = 1;
+    }
+}
+
+void RawReader::release(const std::vector<int>& files) {
+    for (const int f : files) {
+        if (f < 0 || static_cast<std::size_t>(f) >= files_.size()) throw Error("RawReader: bad file index");
+        if (!remote_[f]) continue;
+        {
+            std::lock_guard<std::mutex> lock(sync_->modes);
+            if (whole_[f] != 2) whole_[f] = 0;  // (2: compressed frames, always read from a whole copy)
+        }
+        io::source::let_go(files_[f]);
+    }
+}
+
+std::int64_t RawReader::stored_bytes(int file) const {
+    if (file < 0 || static_cast<std::size_t>(file) >= files_.size()) throw Error("RawReader: bad file index");
+    return io::source::size(files_[file]);
+}
+
+bool RawReader::ranged(int file) {
+    if (!remote_[file] || infos_[file]->chunk_rows || infos_[file]->store.impl) return false;
+    std::lock_guard<std::mutex> lock(sync_->modes);
+    return !whole_[file];
+}
+
+namespace {
+
+// What is read of a remote file to find where its frames are, to begin with.
+constexpr std::int64_t kHead = std::int64_t{256} << 10;
+
+using Span = std::pair<std::int64_t, std::int64_t>;  // bytes [first, second)
+
+void merge(std::vector<Span>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::vector<Span> out;
+    for (const Span& x : spans)
+        if (!out.empty() && x.first <= out.back().second) out.back().second = std::max(out.back().second, x.second);
+        else if (x.second > x.first) out.push_back(x);
+    spans = std::move(out);
+}
+
+// the parts of [0, size) outside `spans` (merged)
+std::vector<Span> outside(const std::vector<Span>& spans, std::int64_t size) {
+    std::vector<Span> out;
+    std::int64_t at = 0;
+    for (const Span& x : spans) {
+        if (x.first > at) out.emplace_back(at, x.first);
+        at = std::max(at, x.second);
+    }
+    if (at < size) out.emplace_back(at, size);
+    return out;
+}
+
+// the parts of `a` outside `b` (both merged)
+std::vector<Span> minus(const std::vector<Span>& a, const std::vector<Span>& b) {
+    std::vector<Span> out;
+    for (Span x : a) {
+        for (const Span& y : b) {
+            if (y.second <= x.first || y.first >= x.second) continue;
+            if (y.first > x.first) out.emplace_back(x.first, y.first);
+            x.first = std::max(x.first, y.second);
+            if (x.first >= x.second) break;
+        }
+        if (x.second > x.first) out.push_back(x);
+    }
+    return out;
+}
+
+int open_source(const std::string& path) { return io::source::remote(path) ? io::source::hold(path) : ::open(path.c_str(), O_RDONLY); }
+
+// Where the metadata of remote frame files of one size lies (every byte outside their frames), as found in a file
+// of that size: a guess of what to fetch of the next one, which inspect_remote then checks.
+std::mutex g_layouts_mutex;
+std::map<std::int64_t, std::vector<Span>> g_layouts;
+
+std::vector<Span> layout_guess(std::int64_t size) {
+    std::lock_guard<std::mutex> lock(g_layouts_mutex);
+    const auto it = g_layouts.find(size);
+    return it != g_layouts.end() ? it->second : std::vector<Span>{{0, std::min(kHead, size)}};
+}
+
+}  // namespace
+
+void RawReader::prepare(const std::vector<int>& files) {
+    std::vector<int> fresh, wholes;
+    {
+        std::lock_guard<std::mutex> lock(sync_->modes);
+        for (const int f : files) {
+            if (f < 0 || static_cast<std::size_t>(f) >= files_.size() || !remote_[f]) continue;
+            if (!infos_[f] && !sync_->heads.count(f)) fresh.push_back(f);
+            if (whole_[f] && !io::source::held(files_[f])) wholes.push_back(f);
+        }
+    }
+    if (!fresh.empty()) {  // what is likely their metadata, of all of them at once
+        std::vector<Sync::Fetched> got;
+        std::vector<int> of;
+        for (const int f : fresh)
+            for (const Span& x : layout_guess(io::source::size(files_[f]))) {
+                got.push_back({x, std::vector<std::uint8_t>(static_cast<std::size_t>(x.second - x.first))});
+                of.push_back(f);
+            }
+        std::vector<io::source::Range> ranges;
+        for (std::size_t i = 0; i < got.size(); ++i) ranges.push_back({&files_[of[i]], got[i].first.first, got[i].second.size(), got[i].second.data()});
+        io::source::read(ranges);
+        std::lock_guard<std::mutex> lock(sync_->modes);
+        for (std::size_t i = 0; i < got.size(); ++i) sync_->heads[of[i]].push_back(std::move(got[i]));
+    }
+    if (!wholes.empty()) {
+        std::string error;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min<int>(8, static_cast<int>(wholes.size())))
+        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(wholes.size()); ++i) {
+            try {
+                ::close(io::source::hold(files_[wholes[i]]));
+            } catch (const std::exception& e) {
+#pragma omp critical(vc_tomography_reader_error)
+                if (error.empty()) error = e.what();
+            }
+        }
+        if (!error.empty()) throw Error(error);
+    }
+}
+
+// Where a remote file's frames are, without the file. HDF5 keeps what says so (its metadata) in small pieces at
+// the file's start and between the frames. The bytes likely to be that metadata (where a file of the same size had
+// it; else the file's start) are written into a sparse local file of the file's size, which HDF5 then reads. Every
+// byte of the file outside the frames HDF5 reports is metadata and must be among the bytes fetched; what is not is
+// fetched and the file read again. Once that holds, HDF5 has read no byte that was not fetched. A file this does not
+// settle (the first of its size, as a rule) is read whole into memory, once, and says where the next ones keep theirs.
+std::unique_ptr<RawReader::FileInfo> RawReader::inspect_remote(int file) {
+    const std::string& url = files_[file];
+    const std::int64_t size = io::source::size(url);
+    const std::int64_t frame_bytes = static_cast<std::int64_t>(stored_rows_) * stored_cols_ * sample_bytes_;
+    const auto frames_of = [&](const FileInfo& fi) {
+        std::vector<Span> frames;
+        for (const std::int64_t at : fi.frame_offset) frames.emplace_back(at, at + frame_bytes);
+        for (std::size_t c = 0; c < fi.chunk_offset.size(); ++c) frames.emplace_back(fi.chunk_offset[c], fi.chunk_offset[c] + fi.chunk_bytes[c]);
+        merge(frames);
+        return frames;
+    };
+    const auto settled = [&](std::unique_ptr<FileInfo> fi, const std::vector<Span>& metadata) {
+        {
+            std::lock_guard<std::mutex> lock(g_layouts_mutex);
+            g_layouts[size] = metadata;  // (the latest of its size)
+        }
+        if (fi->chunk_rows) {  // compressed frames are read from a whole copy
+            std::lock_guard<std::mutex> lock(sync_->modes);
+            whole_[file] = 2;
+        }
+        return fi;
+    };
+    std::vector<Sync::Fetched> given;
+    {
+        std::lock_guard<std::mutex> lock(sync_->modes);
+        const auto it = sync_->heads.find(file);
+        if (it != sync_->heads.end()) given = std::move(it->second), sync_->heads.erase(it);
+    }
+    {
+        std::string tmp = (std::filesystem::temp_directory_path() / "vc_tomography-head-XXXXXX").string();
+        struct Temp {
+            int fd = -1;
+            std::string* path;
+            ~Temp() {
+                if (fd >= 0) ::close(fd), ::unlink(path->c_str());
+            }
+        } t{::mkstemp(tmp.data()), &tmp};
+        if (t.fd < 0 || ::ftruncate(t.fd, size) != 0) throw IoError("RawReader: cannot write " + tmp);
+        std::vector<Span> have;
+        const auto put = [&](const Span& x, const std::uint8_t* p) {
+            std::int64_t at = x.first;
+            std::size_t n = static_cast<std::size_t>(x.second - x.first);
+            while (n > 0) {
+                const ssize_t w = ::pwrite(t.fd, p, n, at);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) throw IoError("RawReader: cannot write " + tmp);
+                p += w, n -= static_cast<std::size_t>(w), at += w;
+            }
+            have.push_back(x);
+            merge(have);
+        };
+        const auto fetch = [&](std::vector<Span> spans) {
+            merge(spans);
+            spans = minus(spans, have);
+            std::vector<std::vector<std::uint8_t>> got(spans.size());
+            std::vector<io::source::Range> ranges;
+            for (std::size_t i = 0; i < spans.size(); ++i) {
+                got[i].resize(static_cast<std::size_t>(spans[i].second - spans[i].first));
+                ranges.push_back({&url, spans[i].first, got[i].size(), got[i].data()});
+            }
+            io::source::read(ranges);
+            for (std::size_t i = 0; i < spans.size(); ++i) put(spans[i], got[i].data());
+        };
+        for (const Sync::Fetched& g : given) put(g.first, g.second.data());
+        if (given.empty()) fetch(layout_guess(size));
+        for (int round = 0; round < 3; ++round) {
+            std::unique_ptr<FileInfo> fi;
+            try {
+                fi = inspect(tmp, url);
+            } catch (const Error&) {
+                break;
+            }
+            const std::vector<Span> frames = frames_of(*fi);
+            if (frames.empty() || frames.front().first < 0 || frames.back().second > size) break;
+            const std::vector<Span> metadata = outside(frames, size), missing = minus(metadata, have);
+            if (missing.empty()) return settled(std::move(fi), metadata);
+            std::int64_t more = 0;
+            for (const Span& x : missing) more += x.second - x.first;
+            if (more > (std::int64_t{16} << 20)) break;
+            fetch(missing);
+        }
+    }
+    const std::string image = io::source::whole(url);
+    std::unique_ptr<FileInfo> fi;
+    {
+        const h5::Id f = h5::open_image(url, image);
+        fi = inspect(static_cast<std::int64_t>(f.id), url);
+    }
+    const std::vector<Span> frames = frames_of(*fi);
+    if (frames.empty() || frames.front().first < 0 || frames.back().second > size) throw Error("RawReader: " + url + ": its frames are not inside the file");
+    return settled(std::move(fi), outside(frames, size));
+}
 void RawReader::set_cache_bytes(std::size_t bytes) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
     cache_->limit = bytes;
@@ -190,8 +429,21 @@ const RawReader::FileInfo& RawReader::info(int file) {
         infos_[file] = std::move(fi);
         return *infos_[file];
     }
-    H5Handle f(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+    infos_[file] = remote_[file] ? inspect_remote(file) : inspect(path, path);
+    return *infos_[file];
+}
+
+std::unique_ptr<RawReader::FileInfo> RawReader::inspect(const std::string& local, const std::string& path) {
+    h5::quiet();  // (a probe of a remote file's layout may fail, by design: inspect_remote)
+    H5Handle f(H5Fopen(local.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
     if (f.id < 0) throw IoError("RawReader: cannot open " + path);
+    return inspect(f.id, path);
+}
+
+std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, const std::string& path) {
+    struct {
+        hid_t id;
+    } f{static_cast<hid_t>(file_id)};
     H5Handle d(H5Dopen2(f.id, dataset_.c_str(), H5P_DEFAULT), H5Dclose);
     if (d.id < 0) throw Error("RawReader: no dataset " + dataset_ + " in " + path);
     H5Handle type(H5Dget_type(d.id), H5Tclose);
@@ -289,8 +541,7 @@ const RawReader::FileInfo& RawReader::info(int file) {
     } else {
         throw Error("RawReader: " + path + ": unsupported layout (virtual datasets must be resolved to source files)");
     }
-    infos_[file] = std::move(fi);
-    return *infos_[file];
+    return fi;
 }
 
 namespace {
@@ -320,7 +571,7 @@ struct OpenFile {
         if (f == file) return fd;
         if (fd >= 0) ::close(fd);
         file = f;
-        fd = ::open(path.c_str(), O_RDONLY);
+        fd = open_source(path);
         if (fd < 0) {
             file = -1;
             throw IoError("RawReader: cannot open " + path);
@@ -501,6 +752,11 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     // group requests by file so each file is opened once
     std::map<int, std::vector<std::size_t>> by_file;
     for (std::size_t i = 0; i < n; ++i) by_file[file_index[i]].push_back(i);
+    {
+        std::vector<int> all;
+        for (const auto& fv : by_file) all.push_back(fv.first);
+        prepare(all);
+    }
     std::vector<std::pair<int, const std::vector<std::size_t>*>> groups;
     for (auto& [f, v] : by_file) {
         info(f);  // inspect serially (HDF5)
@@ -509,6 +765,37 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     const std::size_t row_bytes = static_cast<std::size_t>(cols_) * sample_bytes_;
     const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());
     std::string error;
+    // remote files read by byte ranges: the rows of each frame are one request, all of them made concurrently
+    {
+        std::vector<io::source::Range> ranges;
+        std::size_t asked = 0;
+        for (auto it = groups.begin(); it != groups.end();) {
+            const int f = it->first;
+            if (!ranged(f)) {
+                ++it;
+                continue;
+            }
+            const FileInfo& fi = *infos_[f];
+            for (std::size_t i : *it->second) {
+                const int k = frame_index[i];
+                if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) throw Error("RawReader: frame index out of range in " + files_[f]);
+                std::uint8_t* dst = out + i * out_stride;
+                const int r0 = row0[i];
+                const int a = std::max(0, r0), b = std::min(rows_, r0 + nrows);
+                if (a > r0 || b < r0 + nrows) std::memset(dst, 0, static_cast<std::size_t>(nrows) * row_bytes);
+                if (b > a) {
+                    ranges.push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes),
+                                      static_cast<std::size_t>(b - a) * row_bytes, dst + static_cast<std::size_t>(a - r0) * row_bytes});
+                    asked += ranges.back().length;
+                }
+            }
+            it = groups.erase(it);
+        }
+        if (!ranges.empty()) {
+            io::source::read(ranges);
+            sync_->bytes_read.fetch_add(asked, std::memory_order_relaxed);
+        }
+    }
     // compressed files: one task per chunk a request touches, decoded in parallel
     struct Task {
         std::size_t i;
@@ -572,7 +859,7 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
         const std::string& path = files_[f];
         if (infos_[f]->chunk_rows) continue;  // done above
         try {
-            const int fd = ::open(path.c_str(), O_RDONLY);
+            const int fd = open_source(path);
             if (fd < 0) throw IoError("RawReader: cannot open " + path);
             const FileInfo& fi = *infos_[f];
             try {
@@ -609,14 +896,55 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
     if (nrows < 1) throw Error("RawReader: visit_frames needs nrows >= 1");
     std::map<int, std::vector<std::size_t>> by_file;
     for (std::size_t i = 0; i < n; ++i) by_file[file_index[i]].push_back(i);
-    std::vector<std::pair<int, const std::vector<std::size_t>*>> groups;
+    {
+        std::vector<int> all;
+        for (const auto& fv : by_file) all.push_back(fv.first);
+        prepare(all);
+    }
+    std::vector<std::pair<int, const std::vector<std::size_t>*>> groups, by_ranges;
     for (auto& [f, v] : by_file) {
         info(f);  // inspect serially (HDF5)
-        groups.push_back({f, &v});
+        (ranged(f) ? by_ranges : groups).push_back({f, &v});
     }
     const std::size_t row_bytes = static_cast<std::size_t>(cols_) * 2;
     const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());
     std::string error;
+    // remote files read by byte ranges: whole frames, a few at a time for each file
+    if (!by_ranges.empty()) {
+        const std::size_t frame_values = static_cast<std::size_t>(rows_) * cols_;
+        constexpr std::size_t kTogether = 8;
+#pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> buf;
+#pragma omp for schedule(dynamic, 1)
+            for (std::ptrdiff_t g = 0; g < static_cast<std::ptrdiff_t>(by_ranges.size()); ++g) {
+                const int f = by_ranges[g].first;
+                const FileInfo& fi = *infos_[f];
+                const std::vector<std::size_t>& v = *by_ranges[g].second;
+                try {
+                    for (std::size_t s = 0; s < v.size(); s += kTogether) {
+                        const std::size_t m = std::min(kTogether, v.size() - s);
+                        buf.resize(m * frame_values);
+                        std::vector<io::source::Range> ranges;
+                        for (std::size_t j = 0; j < m; ++j) {
+                            const int k = frame_index[v[s + j]];
+                            if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) throw Error("RawReader: frame index out of range in " + files_[f]);
+                            ranges.push_back({&files_[f], fi.frame_offset[k], frame_values * 2, buf.data() + j * frame_values});
+                        }
+                        io::source::read(ranges);
+                        sync_->bytes_read.fetch_add(m * frame_values * 2, std::memory_order_relaxed);
+                        for (std::size_t j = 0; j < m; ++j)
+                            for (int r0 = 0; r0 < rows_; r0 += nrows)
+                                visit(v[s + j], r0, std::min(nrows, rows_ - r0), buf.data() + j * frame_values + static_cast<std::size_t>(r0) * cols_);
+                    }
+                } catch (const std::exception& e) {
+#pragma omp critical(vc_tomography_reader_error)
+                    if (error.empty()) error = e.what();
+                }
+            }
+        }
+        if (!error.empty()) throw Error(error);
+    }
     // compressed files: one task per frame, the whole frame decoded and handed over in pieces
     std::vector<std::size_t> packed;
     for (auto& [f, v] : by_file)
@@ -661,7 +989,7 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
             const std::string& path = files_[f];
             if (infos_[f]->chunk_rows) continue;  // done above
             try {
-                const int fd = ::open(path.c_str(), O_RDONLY);
+                const int fd = open_source(path);
                 if (fd < 0) throw IoError("RawReader: cannot open " + path);
                 const FileInfo& fi = *infos_[f];
                 try {

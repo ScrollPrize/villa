@@ -13,7 +13,7 @@ from vc_tomography import _core
 from vc_tomography import geometry as G
 from vc_tomography.recon import HelicalRecon
 
-from helpers import find_tool, joint_calibration
+from helpers import find_tool, joint_calibration, s3_server
 
 h5py = pytest.importorskip("h5py")
 tifffile = pytest.importorskip("tifffile")
@@ -212,3 +212,44 @@ def test_one_scan_alone(tmp_path, acquisition):
     assert agree("main", "companion") > 0.99 and agree("main", "") > 0.995 and agree("companion", "") > 0.995
     with pytest.raises(ValueError, match="only_scan must be"):
         r.set_params(only_scan="first")
+
+
+def test_projections_from_a_remote_location(tmp_path, acquisition):
+    """PROJECTIONS as a public S3 location (vc_tomography/remote.hpp): the slices are those of the folder on disk bit
+    for bit. Single slices are read by byte ranges and hold nothing on disk; a range of slices holds the frame files
+    its chunks come back to, and lets go of each when no later chunk reads it, so that nothing is left at the end."""
+    proj, geometry = acquisition
+    single = ("--fractions", "0.3", "0.6", "--roi", "100", "164", "90", "150", "--tag", "single")
+    block = ("--z", "100", "106", "--roi", "100", "164", "90", "150", "--chunk", "2", "--format", "tiff", "--tag", "block")
+    for args in (single, block):
+        _run(tmp_path / "disk", acquisition, *args)
+    with s3_server(proj.parent) as url:
+        # (as a bucket's browser page shows the folder)
+        remote = (url + "/index.html#projections/", geometry)
+        p = _run(tmp_path / "remote", remote, *single)
+        assert "nothing is held" not in p.stdout + p.stderr                      # (said of a range of slices only)
+        assert not (tmp_path / "remote" / "single" / "stream").exists()
+        p = _run(tmp_path / "remote", remote, *block)
+        assert "2 frame files" in p.stdout + p.stderr and "are fetched whole and held while later chunks read them" in p.stdout + p.stderr
+        assert not (tmp_path / "remote" / "block" / "stream").exists()           # every file was let go
+        m = json.loads((tmp_path / "remote" / "block" / "manifest.json").read_text())
+        size = sum(os.path.getsize(proj / n / f"{n}_0001" / "scan0004" / "det3_0000.h5") for n in ("s_HA", "s_TA"))
+        assert m["remote"]["files_held"] == 2 and m["remote"]["bytes_of_files_held"] == m["remote"]["most_bytes_held_at_once"] == size
+        assert m["projections"] == url + "/projections"
+        # where the user names the stream directory, it is used, and left empty too
+        _run(tmp_path / "remote", remote, *block[:-1], "named", "--stream_dir", str(tmp_path / "held"))
+        assert not list((tmp_path / "held").iterdir())
+    # While a chunk waits for its frames the log says what has arrived (--fetch_report): on a slow connection, lines
+    # of the files fetched whole and of the bytes, none of them once the slices come.
+    with s3_server(proj.parent, delay=0.25) as url:
+        p = _run(tmp_path / "remote", (url + "/projections", geometry), *block[:-1], "slow", "--fetch_report", "0.1")
+        lines = [line for line in (p.stdout + p.stderr).splitlines() if line.startswith("fetching: ")]
+        assert lines and all(" of 2 frame files whole, " in line and " GiB received, " in line and line.endswith(" GiB held") for line in lines)
+        p = _run(tmp_path / "remote", (url + "/projections", geometry), *block[:-1], "quiet", "--fetch_report", "0")
+        assert "fetching: " not in p.stdout + p.stderr
+    for tag, names in (("single", ["slice_f0.3000.tiff", "slice_f0.6000.tiff"]), ("block", [f"float32/z{z:05d}.tiff" for z in range(100, 106)]),
+                       ("named", [f"float32/z{z:05d}.tiff" for z in range(100, 106)])):
+        for name in names:
+            a = tifffile.imread(tmp_path / "disk" / ("block" if tag == "named" else tag) / name)
+            assert np.isfinite(a).all() and a.std() > 0.005                      # (a slice with content)
+            np.testing.assert_array_equal(tifffile.imread(tmp_path / "remote" / tag / name), a)

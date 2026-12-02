@@ -34,8 +34,10 @@ ENTRIES = [
 ANGLES = np.array([340.0, 350.5, 1.25, 12.0, 23.5, 34.0, 45.0, 56.0, 67.5, 78.0])  # wraps after the second frame
 
 
-def _write_scan(root, name, yrot_mm=1.5):
-    """root/name/name_0001/name_0001.h5 with its detector files in scan000N/; returns the master's path"""
+def _write_scan(root, name, yrot_mm=1.5, angles_recorded=None, heights_mm=None):
+    """root/name/name_0001/name_0001.h5 with its detector files in scan000N/; returns the master's path.
+    angles_recorded: how many of the projections' angles the record holds (default: all).
+    heights_mm: the height recorded at each projection (measurement/mrsz; default: none, the stage stood still)"""
     d = root / name / f"{name}_0001"
     d.mkdir(parents=True)
     master = d / f"{name}_0001.h5"
@@ -86,8 +88,11 @@ def _write_scan(root, name, yrot_mm=1.5):
                                                  shape=(b - a + 1, ROWS, COLS))[1:]
             e.create_virtual_dataset(f"instrument/det3/image", layout)
             if key == 0:
-                e["measurement/mrsrot"] = ANGLES
+                e["measurement/mrsrot"] = ANGLES[:angles_recorded]
                 e["measurement/mrsrot"].attrs["units"] = "deg"
+                if heights_mm is not None:
+                    e["measurement/mrsz"] = np.asarray(heights_mm, np.float64)
+                    e["measurement/mrsz"].attrs["units"] = "mm"
                 e["measurement/mrsrot_delta"] = np.full(n, -0.9)
                 e["measurement/mrsrot_period"] = np.full(n, 1.0)
     return master
@@ -149,6 +154,32 @@ def test_open_scan(tmp_path):
     assert s.y_translation_m == 1.5 * 1e-3 and s.estimated_cor_from_motor_pix == s.y_translation_m / s.pixel_size_m
     assert s.count_time_s == 30.0 * 1e-3 and s.exposure_arc == 0.9
     assert s.detector_pixel_size_m is None
+
+
+def test_a_record_one_exposure_short_leaves_out_the_frame_it_does_not_describe(tmp_path):
+    """A fly scan's record can end an exposure short of its frames (PHerc0306B's HA helix: 181 999 angles and heights for
+    182 000 frames, the last missing): the frame without an angle is no projection, and the others are what they were."""
+    whole = bliss.open_scan(str(_write_scan(tmp_path / "whole", "sample_HA", heights_mm=np.arange(10) * 0.5)))
+    s = bliss.open_scan(str(_write_scan(tmp_path / "short", "sample_HA", angles_recorded=9, heights_mm=np.arange(9) * 0.5)))
+    assert whole.n_proj == 10 and s.n_proj == 9 and s.entries["4.1"]["n_frames"] == 9 and whole.entries["4.1"]["n_frames"] == 10
+    np.testing.assert_array_equal(s.angles_deg, ANGLES[:9])
+    np.testing.assert_array_equal(s.unwrapped_angles_deg, whole.unwrapped_angles_deg[:9])
+    np.testing.assert_array_equal(s.z_translation_m, whole.z_translation_m[:9])
+    np.testing.assert_array_equal(s.projections.file_index, whole.projections.file_index[:9])
+    np.testing.assert_array_equal(s.projections.frame_index, whole.projections.frame_index[:9])
+    # the frames kept were recorded when they were: the ring current of each is unchanged, and so are darks and flats
+    assert np.array_equal(s.control_A, whole.control_A[:9]) and np.array_equal(s.darks_control_A, whole.darks_control_A)
+    assert all(np.array_equal(a, b) for a, b in zip(s.flats_control_A, whole.flats_control_A))
+    assert [len(f) for f in s.flats] == [4, 4] and len(s.darks) == 3
+    # the two are still one family (their projections differ by one)
+    other = bliss.open_scan(str(_write_scan(tmp_path / "short", "sample_TA", yrot_mm=3.0, heights_mm=np.arange(10) * 0.5)))
+    assert [x.name for x in bliss.pair_companions([s, other])["companions"]] == ["sample_TA_0001"]
+    # the angles short and the heights whole: the frame is left out all the same
+    s = bliss.open_scan(str(_write_scan(tmp_path / "angles", "sample_HA", angles_recorded=9, heights_mm=np.arange(10) * 0.5)))
+    assert s.n_proj == 9 and len(s.z_translation_m) == 9
+    # any other count is an error, where the motor's one position once stood for every frame
+    with pytest.raises(ValueError, match="8 values of mrsrot are recorded for 10 frames"):
+        bliss.open_scan(str(_write_scan(tmp_path / "two", "sample_HA", angles_recorded=8)))
 
 
 def test_missing_detector_file(tmp_path):

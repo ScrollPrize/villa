@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "calibration/util.hpp"
+#include "io/source.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/projection_store.hpp"
 
@@ -356,7 +357,9 @@ Session::Session(const std::vector<std::string>& scans, int threads, int reduce,
     for (const std::string& path : scans) {
         // (frames taken from a store: the detector's files are not opened, which a master on a remote mount has
         // by the thousand)
-        impl_->records.push_back(std::make_unique<Record>(read_record(path, store.empty())));
+        // (what Lima wrote into each frame file is read from files on disk only: of a remote scan it would be a
+        // request per file, for values no calibration step uses)
+        impl_->records.push_back(std::make_unique<Record>(read_record(path, store.empty() && !io::source::remote(path))));
         Record& rec = *impl_->records.back();
         if (!store.empty()) frames_from_store(rec, projection_store_tile_group(store, rec.sample_name));
         impl_->frames.push_back(std::make_unique<Frames>(rec, threads, reduce));

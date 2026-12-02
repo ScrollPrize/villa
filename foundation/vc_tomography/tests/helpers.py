@@ -68,3 +68,39 @@ def joint_calibration(masters, axes, heights, *, rows, cols, frames_per_turn, pi
                                 scans=[dict(name=name, axis=a, axis_slope=0.0, axial_scale=0.0, column_scale=0.0, d=[0.0, 0.0], height=0.0,
                                             stretch_height=dict(helix=0.0), mid_height=mid, height_once=[0.0, 0.0], rotation=[0.0, 0.0, 0.0])
                                         for name, a in zip(names, axes)]))
+
+
+class s3_server:
+    """A local HTTP server that answers like a public S3 bucket whose keys are the files below `root`
+    (tests/s3_server.py, run as a process of its own: an extension call that holds the interpreter lock would keep a
+    server in this process from answering). For remote locations (vc_tomography/remote.hpp):
+    `with s3_server(root) as url:` gives "http://127.0.0.1:PORT", and url + "/sub/folder" is the location of
+    root/sub/folder. Listings come in pages of `page` entries. `requests` lists the file requests so far:
+    (path, the Range header or None). `delay`: seconds before each file request is answered."""
+
+    def __init__(self, root, page=3, delay=0.0):
+        self._root, self._page, self._delay = str(root), page, delay
+
+    def __enter__(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        fd, self._log = tempfile.mkstemp(suffix=".log")
+        os.close(fd)
+        self._process = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "s3_server.py"),
+                                          self._root, str(self._page), self._log, str(self._delay)], stdout=subprocess.PIPE, text=True)
+        return f"http://127.0.0.1:{int(self._process.stdout.readline())}"
+
+    @property
+    def requests(self):
+        import json
+        with open(self._log) as f:
+            return [tuple(json.loads(line)) for line in f]
+
+    def __exit__(self, *exc):
+        import os
+        self._process.terminate()
+        self._process.wait()
+        self._process.stdout.close()
+        os.unlink(self._log)

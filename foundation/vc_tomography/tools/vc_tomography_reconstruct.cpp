@@ -22,6 +22,11 @@
 // it) and conventions. The default uint8 window is the reference one in the run's units.
 // Calibration is computed once and cached (--cache_dir): the geometry calibration (geometry.json; --set
 // geometry=PATH names one made before) and the intensity calibration (calibration_arrays.bin, calibration.json).
+// PROJECTIONS may be a remote location (a public S3 prefix: s3://bucket/prefix, its https address, or the address a
+// bucket's browser page shows; vc_tomography/remote.hpp). Nothing is downloaded beforehand: frames are requested by
+// byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
+// (default OUT/stream) only while later chunks of the run still read them. While a chunk waits for its frames, a
+// line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
 // --projection_store STORE.zarr --reduce R: the frames, darks and flats are read from a projection store at its
 // level R (1, 2, 3: a half, a quarter, an eighth of the detector), PROJECTIONS then holding the scans' master files
 // alone; the slices are of those frames (pixels 2^R times the stored ones), and of each scan the frames the
@@ -36,6 +41,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -44,18 +50,22 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <thread>
 
 #include "vc_tomography/kernels.hpp"
 #include "vc_tomography/mosaic.hpp"
 #include "vc_tomography/progress.hpp"
 #include "vc_tomography/reconstruction.hpp"
 #include "vc_tomography/reference.hpp"
+#include "vc_tomography/remote.hpp"
 #include "vc_tomography/zarr.hpp"
 #include "io/command_line.hpp"
 #include "io/images.hpp"
 #include "io/json.hpp"
+#include "io/source.hpp"
 
 using namespace vc_tomography;
 namespace fs = std::filesystem;
@@ -80,7 +90,8 @@ const Spec& option_spec() {
                                {"u8_compression", 1, 's'}, {"u8_delta3d_preset", 1, 's'}, {"tag", 1, 's'},          {"out_root", 1, 's'},
                                {"previews", 0, 'b'},       {"no_preview", 0, 'b'},     {"overwrite", 0, 'b'},       {"set", -2, 's'},
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
-                               {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"keep_tiles", 0, 'b'},
+                               {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
+                               {"fetch_report", 1, 'f'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -97,6 +108,7 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--keep_tiles]\n"
+                 "                           [--stream_dir DIR] [--fetch_report SECONDS]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -112,6 +124,56 @@ std::string fmt(const char* f, double v) {
 }
 
 
+
+// While a run on remote projections waits for frames its bar stands still. Every `seconds` in which no slice was
+// finished and bytes arrived, this says above the bar what has been fetched: the frame files fetched whole of those
+// the plan holds, the bytes received, their rate over that time, and what the stream directory holds.
+class FetchReport {
+  public:
+    FetchReport(ProgressBar& bar, std::size_t planned_files, double seconds) : bar_(bar), planned_(planned_files) {
+        if (seconds > 0) thread_ = std::thread([this, seconds] { run(seconds); });
+    }
+    ~FetchReport() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+    FetchReport(const FetchReport&) = delete;
+    FetchReport& operator=(const FetchReport&) = delete;
+
+  private:
+    void run(double seconds) {
+        std::uint64_t slices = bar_.count(), bytes = remote_counts().bytes;
+        auto t = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lock(m_);
+        while (!cv_.wait_for(lock, std::chrono::duration<double>(seconds), [this] { return stop_; })) {
+            const RemoteCounts c = remote_counts();
+            const std::uint64_t done = bar_.count();
+            const auto now = std::chrono::steady_clock::now();
+            if (done == slices && c.bytes > bytes) {
+                const double gib = 1 << 30, dt = std::chrono::duration<double>(now - t).count();
+                char line[240];
+                if (planned_)
+                    std::snprintf(line, sizeof line, "fetching: %llu of %zu frame files whole, %.1f GiB received, %.0f MB/s, %.1f GiB held", static_cast<unsigned long long>(c.files),
+                                  planned_, static_cast<double>(c.bytes) / gib, static_cast<double>(c.bytes - bytes) / 1e6 / dt, static_cast<double>(c.held_bytes) / gib);
+                else
+                    std::snprintf(line, sizeof line, "fetching: %.1f GiB received in %llu requests, %.0f MB/s", static_cast<double>(c.bytes) / gib,
+                                  static_cast<unsigned long long>(c.requests), static_cast<double>(c.bytes - bytes) / 1e6 / dt);
+                bar_.write(line);
+            }
+            slices = done, bytes = c.bytes, t = now;
+        }
+    }
+    ProgressBar& bar_;
+    std::size_t planned_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::thread thread_;
+};
 
 // the image's mean over blocks of f x f pixels, f = max(1, rows // size)
 std::vector<float> downsample(const float* img, int ny, int nx, int size, int& oy, int& ox) {
@@ -329,6 +391,27 @@ struct Run {
         auto rec = r->reconstructor();
         std::vector<std::pair<int, int>> chunks;
         for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
+        std::size_t held_files = 0;
+        if (is_remote(a.text("projections"))) {
+            // what of the remote frames this run reads again in a later chunk is held on disk until then
+            const SliceReconstructor::StreamPlan held = rec->plan(chunks);
+            held_files = held.files;
+            const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
+            if (held.files) {
+                char line[400];
+                std::snprintf(line, sizeof line, "streaming: %zu frame files (%.1f GiB) are fetched whole and held while later chunks read them, at most %.1f GiB at once; "
+                              "the rest is read by byte ranges", held.files, gib(held.bytes), gib(held.peak_bytes));
+                say(line);
+                std::error_code ec;
+                fs::create_directories(stream_directory(), ec);
+                const fs::space_info space = fs::space(stream_directory(), ec);
+                if (!ec && static_cast<std::int64_t>(space.available) < held.peak_bytes + (std::int64_t{2} << 30))
+                    fail("the stream directory " + stream_directory() + " has " + std::to_string(space.available >> 30) + " GiB free and the run holds up to " +
+                         std::to_string(held.peak_bytes >> 30) + " GiB of frame files at once: give --stream_dir on a larger disk, or reconstruct fewer slices per run");
+            } else {
+                say("streaming: every frame is read by byte ranges; nothing is held on disk");
+            }
+        }
         // the reference volume's mask of a chunk is read while the chunk before it reconstructs (two buffers in turn)
         const auto read_mask = [&](std::size_t i) {
             return std::async(std::launch::async, [&, i] { return reference->read(chunks[i].first - lo, chunks[i].second - lo, area, static_cast<int>(i % 2)); });
@@ -344,6 +427,7 @@ struct Run {
         const int h_mid = (h0 + h1) / 2;
         {
             ProgressBar bar(static_cast<std::uint64_t>(n), "reconstruct", "slice");
+            const FetchReport fetching(bar, held_files, is_remote(a.text("projections")) ? a.number("fetch_report") : 0.0);
             for (std::size_t i = 0; i < chunks.size(); ++i) {
                 const auto [c0, c1] = chunks[i];
                 SliceOutput o;
@@ -418,6 +502,15 @@ struct Run {
         }
         if (!mid.pixels.empty()) write_png(out + "/preview_mid.png", mid.pixels.data(), mid.ny, mid.nx);
         manifest.put("seconds", Json::of(std::round(since(t_all) * 10) / 10));
+        if (is_remote(a.text("projections"))) {
+            const RemoteCounts c = remote_counts();
+            manifest.put("remote", Json::dict()
+                                       .set("requests", Json::of(static_cast<double>(c.requests)))
+                                       .set("bytes", Json::of(static_cast<double>(c.bytes)))
+                                       .set("files_held", Json::of(static_cast<double>(c.files)))
+                                       .set("bytes_of_files_held", Json::of(static_cast<double>(c.file_bytes)))
+                                       .set("most_bytes_held_at_once", Json::of(static_cast<double>(c.held_peak))));
+        }
         save_manifest();
     }
 };
@@ -565,6 +658,7 @@ int run(int argc, char** argv) {
                              .set("range", Json::list().add(Json::of(1.0 / 6)).add(Json::of(5.0 / 6)))
                              .set("object_extent", Json::list().add(Json::of(0.0)).add(Json::of(1.0)))
                              .set("reference_scale", Json::whole_number(0))
+                             .set("fetch_report", Json::of(30.0))
                              .set("chunk", Json::whole_number(32))
                              .set("levels", Json::whole_number(1))
                              .set("compression", Json::of("none"))
@@ -601,13 +695,27 @@ int run(int argc, char** argv) {
 
     if (!a.get("tag")) merge(Json::dict().set("tag", Json::of(now_tag())));
     merge(Json::dict()
-              .set("projections", Json::of(fs::absolute(a.text("projections")).lexically_normal().string()))
+              .set("projections", Json::of(io::source::absolute(a.text("projections"))))  // (a folder, or a remote location)
               .set("out_root", Json::of(fs::absolute(a.text("out_root")).lexically_normal().string())));
     a.all = all;
     const std::string outdir = a.text("out_root") + "/" + a.text("tag");
     if (fs::exists(outdir) && !a.flag("overwrite")) fail(outdir + " exists (use another --tag or --overwrite)");
     fs::create_directories(outdir);
     write_text(outdir + "/config.json", all.text());  // rerun with: vc_tomography_reconstruct --config config.json
+    // Remote projections (vc_tomography/remote.hpp): the frame files a range of slices comes back to are held in the
+    // stream directory while later chunks of this run still read them, and deleted as soon as none does.
+    struct OwnStreamDirectory {  // the default one is this run's: removed when the run ends (its files are gone by then)
+        std::string path;
+        ~OwnStreamDirectory() {
+            std::error_code ec;
+            if (!path.empty()) fs::remove(path, ec);
+        }
+    } own_stream;
+    if (is_remote(a.text("projections"))) {
+        if (!a.get("stream_dir")) own_stream.path = outdir + "/stream";
+        set_stream_directory(a.get("stream_dir") ? fs::absolute(a.text("stream_dir")).lexically_normal().string() : own_stream.path);
+        say("projections are read from " + a.text("projections") + "; frame files a run comes back to are held in " + stream_directory() + " while it does");
+    }
     const std::string cache = a.get("cache_dir") ? a.text("cache_dir") : a.text("out_root") + "/_calibration";
     std::vector<std::string> sets;
     for (const Json& s : a.get("set")->array) sets.push_back(s.string);

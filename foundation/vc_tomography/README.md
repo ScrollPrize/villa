@@ -20,6 +20,10 @@ bit-reproducible between runs) are noted in [Reconstructing a scan](docs/reconst
 Frames can also be read at 1/2, 1/4 or 1/8 resolution, either from the JPEG 2000 files directly or from a
 projection store (a multiscale Zarr copy of the frames).
 
+The scans can be read straight from a public S3 bucket (`s3://...` or its https address) instead of a folder:
+frames are requested by byte ranges, and a run keeps a frame file on disk only while its later slices still read
+it. See [Reconstructing a scan](docs/reconstruction.md#reading-the-scans-from-a-public-s3-bucket).
+
 ## Apps
 
 | Command | What it does |

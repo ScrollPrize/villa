@@ -7,6 +7,7 @@
 
 #include "calibration/util.hpp"
 #include "vc_tomography/calibration/record_checks.hpp"
+#include "io/source.hpp"
 #include "io/text_file.hpp"
 
 namespace vc_tomography::calibration {
@@ -95,7 +96,7 @@ void check_record(const Record& rec, Report& rep, double eps, double radius_px) 
                 next = p.first + p.count;
                 if (seen.insert(p.file).second) {
                     ++files;
-                    if (!io::is_file(p.file)) ++missing;
+                    if (!io::source::is_file(p.file)) ++missing;
                 }
             }
             if (next != s.n_frames) ++gaps;

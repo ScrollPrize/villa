@@ -34,6 +34,39 @@ whose positions add up to it (`["ss1_y1", "ss1_y3"]` for PHerc0051.04.08, where 
 `propagation_distance_m` is needed for Paganin and the other phase filters.
 `fan_sense` is the sign of the divergence relative to the recorded angle (`-1` at I12, `1` at BM18; default `1`).
 
+### Reading the scans from a public S3 bucket
+
+`PROJ` may be a remote location instead of a folder: `s3://bucket/prefix`, the bucket's https address
+(`https://bucket.s3.region.amazonaws.com/prefix`), or the address the bucket's browser page shows
+(`https://bucket.s3.region.amazonaws.com/index.html#prefix/`). The layout below it is the one above. Nothing is
+downloaded beforehand and nothing has to be mounted:
+
+```bash
+vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/index.html#PHerc0306B/projections/20250510062844/" \
+    --z 8000 8128 --uint8 --tag block
+```
+
+- The location must answer S3 listings (ListObjectsV2), and requests are anonymous: a public bucket. A plain web
+  server is not enough. The Diamond I12 (NeXus) layout is read from disk only.
+- Master files are read into memory. Frames are requested by byte ranges, only the rows that are needed; the
+  calibrations and single slices (`--fractions`, `-n`) read this way and write no frame to disk.
+- A range of slices (`--z`, `--heights`) comes back to the other rows of the same frames chunk after chunk. The
+  tool plans the run first: a frame file whose rows the run reads again and again is fetched whole into the stream
+  directory when it is first needed, and deleted when the last chunk that reads it is done. A file is on disk only
+  while later chunks of the same run still read it, and the stream directory is empty when the run ends (also
+  when it fails). The log says how many files will be held and how much disk they take at most; the run stops at
+  the start if the disk has less.
+- `--stream_dir DIR` sets the stream directory (default `OUT_ROOT/TAG/stream`). A run through a helix holds a few
+  hundred GB at once (the files of every frame that sees the current chunk), so put it on a disk with room.
+- Short ranges are read by byte ranges alone: a file is held only when reading it by ranges would cost more than
+  fetching it, counting each request as a mebibyte of transfer.
+- Uncompressed frames only are read by byte ranges; a file of JPEG 2000 frames is fetched whole.
+- While a chunk waits for its frames the progress bar stands still (the first chunk of a run through a helix
+  fetches the files of every frame that sees it: 14 minutes for PHerc0306B). A line every `--fetch_report SECONDS`
+  (default 30; 0: none) then says what has arrived: `fetching: 152 of 4160 frame files whole, 86.3 GiB received,
+  210 MB/s, 85.9 GiB held`. No such line is written while slices are being finished.
+- The manifest's `remote` entry records the requests made, the bytes received and the most held at once.
+
 ## Quick start
 
 ```bash
@@ -357,6 +390,11 @@ vol = r.reconstruct_heights(h, h + 32)                        # 32 slices from v
 
 `HelicalRecon` takes the same parameters as `--set` (`params={...}`) and the same `projection_store` and `reduce`
 options. `vc_tomography.band.BandComposite` computes surface composites from the projections.
+
+`"PROJ"` may be a remote location (see [Reading the scans from a public S3 bucket](#reading-the-scans-from-a-public-s3-bucket)).
+From Python every remote read is by byte ranges unless the reconstructor is told what will be asked of it:
+`vc_tomography.set_stream_directory(DIR)`, then `SliceReconstructor.plan([(h_lo, h_hi), ...])` with the chunks in
+the order they will be reconstructed. `vc_tomography.remote_counts()` reports the requests made and what is held.
 
 ## Limitations
 

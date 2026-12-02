@@ -279,6 +279,21 @@ class SliceReconstructor {
     // (GHBP computes whole slices and crops; FBP computes only the ROI)
     // [next_lo, next_hi): the chunk that will follow; its raw windows are read in the background (CUDA)
     // progress: advanced by one per slice, with the step in hand ("read", "grid", "backproject") as its postfix
+    // Remote frames (vc_tomography/remote.hpp): the chunks [lo, hi) of view heights the caller is going to
+    // reconstruct, in the order it will. Unplanned, every remote read is by byte ranges and nothing is kept. With a
+    // plan, a frame file is fetched whole into the stream directory when it is first needed, and deleted when the
+    // last planned chunk that reads it is done, if reading it by ranges would cost more: the rows the plan reads of
+    // it, counted once, plus a mebibyte for each request (a frame's rows in a chunk), come to its size or more. A
+    // file is thus held only while later chunks of the same plan are going to read it. The plan steers what is
+    // held, never what is computed: chunks may differ from it, and are then read by ranges where nothing is held.
+    // Returns what will be held: the files, their bytes, and the most bytes held at once. A new plan replaces the
+    // old one (files it held are released).
+    struct StreamPlan {
+        std::size_t files = 0;
+        std::int64_t bytes = 0, peak_bytes = 0;
+    };
+    StreamPlan plan(const std::vector<std::pair<int, int>>& chunks);
+
     void reconstruct(int h_lo, int h_hi, const SliceOutput& out, ChunkDebug* debug = nullptr, const SliceRoi* roi = nullptr,
                      int next_lo = 0, int next_hi = 0, ProgressBar* progress = nullptr);
     void reconstruct(int h_lo, int h_hi, float* out, ChunkDebug* debug = nullptr, const SliceRoi* roi = nullptr,

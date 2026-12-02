@@ -13,12 +13,15 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <initializer_list>
 #include <map>
+#include <numeric>
 #include <regex>
 #include <set>
 
 #include "io/h5.hpp"
 #include "io/paths.hpp"
+#include "io/source.hpp"
 #include "calibration/iso_time.hpp"
 #include "calibration/nxtomo.hpp"
 #include "calibration/unwrap.hpp"
@@ -39,18 +42,11 @@ using io::dirname;
 using io::join;
 using io::normpath;
 
-using io::is_dir;
-using io::is_file;
+// (of a path on disk or of a remote location: io/source.hpp)
+using io::source::is_dir;
+using io::source::is_file;
 
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> names;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec))
-        names.push_back(it->path().filename().string());
-    if (ec) return {};
-    std::sort(names.begin(), names.end());
-    return names;
-}
+std::vector<std::string> list_dir(const std::string& d) { return io::source::list(d); }
 
 // ------------------------------------------------------------------ time stamps (iso_ms: calibration/iso_time.hpp)
 
@@ -295,7 +291,7 @@ FrameList frames_of(hid_t f, const std::string& master, const std::string& maste
     std::set<std::string> datasets;
     for (const h5::VirtualPiece& p : fd.pieces) {
         std::string fn = p.file_name == "." ? master : join(master_dir, p.file_name);
-        fn = normpath(fn);
+        fn = io::source::normal(fn);
         datasets.insert(p.dataset);
         if (!p.whole_frames) throw Error("the virtual mapping of " + path + " is not made of whole frames");
         if (p.count != p.source_count) throw Error("irregular virtual mapping in " + path);
@@ -317,6 +313,41 @@ FrameList frames_of(hid_t f, const std::string& master, const std::string& maste
     out.dataset = *datasets.begin();
     if (out.dataset.empty() || out.dataset[0] != '/') out.dataset = "/" + out.dataset;
     return out;
+}
+
+// How many values the entry's measurement group records of a motor at its n frames: n where one of the motor's names
+// holds a list of n, else n - 1 where one holds that many, else the length of the first list; -1 when it holds no
+// list (the motor then stood still and only its position is recorded).
+std::int64_t recorded_values(hid_t f, const std::string& e, const std::vector<std::string>& names, std::int64_t n) {
+    std::int64_t other = -1;
+    bool one_short = false;
+    for (const std::string& nm : names) {
+        const std::string path = e + "/measurement/" + nm;
+        if (!h5::is_dataset(f, path)) continue;
+        const h5::Shape sh = h5::shape(f, path);
+        if (sh.dims.size() != 1) continue;
+        const std::int64_t m = static_cast<std::int64_t>(sh.dims[0]);
+        if (m == n) return n;
+        if (m == n - 1) one_short = true;
+        else if (other < 0) other = m;
+    }
+    return one_short ? n - 1 : other;
+}
+
+// The frames of a projection entry that its record describes. A fly scan's record can end one exposure short of its
+// frames (PHerc0306B's HA helix: 181 999 angles and heights for 182 000 frames, the last missing): that last frame
+// has no recorded angle or height and is left out. Any other disagreement is an error; before, the motor's one
+// position at the start of the entry silently stood for every frame.
+std::int64_t described_frames(hid_t f, const std::string& e, std::int64_t n, std::initializer_list<const std::vector<std::string>*> motors) {
+    std::int64_t described = n;
+    for (const std::vector<std::string>* names : motors) {
+        const std::int64_t recorded = recorded_values(f, e, *names, n);
+        if (recorded < 0 || recorded == n) continue;
+        if (recorded != n - 1 || n < 2)
+            throw Error("/" + e + ": " + std::to_string(recorded) + " values of " + names->front() + " are recorded for " + std::to_string(n) + " frames");
+        described = n - 1;
+    }
+    return described;
 }
 
 // a motor's value at each of the entry's n frames, and its unit: measurement/<name> (n values) for the first name
@@ -430,7 +461,7 @@ std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& s
 // ------------------------------------------------------------------ the master's location
 
 std::string resolve_master(const std::string& given) {
-    const std::string path = abspath(given);
+    const std::string path = io::source::absolute(given);
     if (is_file(path)) return path;
     if (!is_dir(path)) throw Error("no such file or directory: " + path);
     std::string trimmed = path;
@@ -637,18 +668,34 @@ Scan open_scan(const std::string& path) {
             throw Error(e + ": frames of another shape or type than the first entry's");
         }
         FrameList r = frames_of(f, master, scan.directory, e, det, ds);
+        // the frames the record describes (see described_frames); the others keep their place in the sequence, so
+        // the times of the frames kept are what they were, and are of no kind
+        const std::int64_t described = role == "proj" ? described_frames(f, e, nfr, {&rot_names, &z_names}) : nfr;
+        if (described < nfr) {
+            std::vector<std::int64_t> kept(static_cast<std::size_t>(described));
+            std::iota(kept.begin(), kept.end(), std::int64_t{0});
+            r = r.subset(kept);
+            scan.entries.back().n_frames = described;
+        }
         if (role == "flat") flat_chunks.push_back(r);
         refs[role].push_back(std::move(r));
-        kinds.insert(kinds.end(), static_cast<std::size_t>(nfr), role[0]);
+        kinds.insert(kinds.end(), static_cast<std::size_t>(described), role[0]);
+        kinds.insert(kinds.end(), static_cast<std::size_t>(nfr - described), 'x');
         if (role == "proj") {
-            auto [a, au] = per_frame(f, e, rot_names, nfr, "rotation");
-            auto [z, zu] = per_frame(f, e, z_names, nfr, "translation_z");
+            const auto motor = [&](const std::vector<std::string>& names, const char* kind) {
+                const std::int64_t recorded = recorded_values(f, e, names, nfr);
+                auto values = per_frame(f, e, names, recorded < 0 ? nfr : recorded, kind);
+                values.first.resize(static_cast<std::size_t>(described));
+                return values;
+            };
+            auto [a, au] = motor(rot_names, "rotation");
+            auto [z, zu] = motor(z_names, "translation_z");
             if (!(au.empty() || au == "deg" || au == "degree" || au == "degrees")) throw Error("unexpected rotation unit '" + au + "'");
             to_si(z, zu, length_to_m(), "mm");
             scan.angles_deg.insert(scan.angles_deg.end(), a.begin(), a.end());
             scan.z_translation_m.insert(scan.z_translation_m.end(), z.begin(), z.end());
             const std::int64_t first = static_cast<std::int64_t>(kinds.size()) - nfr;
-            for (std::int64_t k = 0; k < nfr; ++k) proj_index.push_back(first + k);
+            for (std::int64_t k = 0; k < described; ++k) proj_index.push_back(first + k);
             for (const std::string& nm : rot_names) {  // the arc swept during and between exposures, as recorded
                 const std::string d = e + "/measurement/" + nm + "_delta", p = e + "/measurement/" + nm + "_period";
                 if (h5::exists(f, d) && h5::exists(f, p)) {
@@ -754,7 +801,7 @@ Scan open_scan(const std::string& path) {
 }
 
 std::vector<Scan> discover_scans(const std::string& root_given, int max_depth, bool require_files) {
-    const std::string root = abspath(root_given);
+    const std::string root = io::source::absolute(root_given);
     std::vector<std::string> found;
     const std::function<void(const std::string&, int)> walk = [&](const std::string& d, int depth) {
         const auto names = list_dir(d);

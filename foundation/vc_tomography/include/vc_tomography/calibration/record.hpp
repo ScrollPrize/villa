@@ -73,6 +73,10 @@ struct Stretch {
     int image_key = -1;  // 2 dark, 1 flat, 0 projection
     Role role = Role::Unknown;
     std::int64_t n_frames = 0;
+    // Frames at the stretch's end that the detector's files hold and the record does not describe: 1 where a fly
+    // scan's record ends one exposure short (the arc and the height of the last exposure were not latched; seen in
+    // PHerc0306B's HA helix), else 0. They are not among the n_frames, the pieces or the per-frame values below.
+    std::int64_t frames_without_record = 0;
     int rows = 0, cols = 0;
     std::vector<FramePiece> pieces;
 
