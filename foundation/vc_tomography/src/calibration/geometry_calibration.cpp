@@ -15,6 +15,7 @@
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/calibration/refill.hpp"
 #include "vc_tomography/calibration/solve.hpp"
+#include "vc_tomography/remote.hpp"
 #include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
@@ -1660,8 +1661,15 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         say(log, fmt("frames %s%s%s; the lines below up to the solve are in those frames' pixels, what is found and written in stored pixels",
                      options.bin > 1 ? "read in bins of " : "at ", options.bin > 1 ? fmt("%d x %d stored pixels", options.bin, options.bin).c_str() : fmt("1/%d of the stored ones", reduced_by).c_str(),
                      options.projections.empty() ? "" : (", from " + options.projections).c_str()));
+    // what the frames read from a remote location have cost so far (nothing for frames on disk)
+    const auto read_so_far = [&log] {
+        const RemoteCounts c = remote_counts();
+        if (c.requests)
+            say(log, fmt("  read from the remote location so far: %.1f GB in %llu requests", static_cast<double>(c.bytes) * 1e-9, static_cast<unsigned long long>(c.requests)));
+    };
     say(log, "layout");
     Acquisition acq = read_acquisition(session, options.device, log, options.fast, options.check_blocked);
+    read_so_far();
     if (!(acq.period_s > 0)) throw Error("geometry calibration: the record does not hold the frames' period");
     acq.rows_from_middle = options.rows_from_middle;
     double row_time = options.row_time;
@@ -1680,6 +1688,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         row_time *= reduced_by;  // given per stored row: a row of the frames read holds that many
     }
     acq.row_time = row_time / acq.period_s;
+    if (std::isnan(options.row_time)) read_so_far();
     say(log, "comparisons");
     auto t = std::chrono::steady_clock::now();
     PlanCounts how_many = options.fast ? PlanCounts::fast() : PlanCounts{};
@@ -1705,6 +1714,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     for (const auto& [kind, n] : accepted) said += fmt("%s%s %lld", said.empty() ? "" : ", ", kind.c_str(), n);
     say(log, fmt("  %zu blocks planned, %zu patches of %d accepted (%s) in %.0f s (reading %.0f, converting %.0f, registering %.0f)", planned.size(), comparisons.size(), patch, said.c_str(),
                  seconds_since(t), spent.read, spent.integrals, spent.registration));
+    read_so_far();
     const Stretch& first = session.record(0).stretches.at(static_cast<std::size_t>(acq.scans.front().stretches.front().index));
     if (from_views && !acq.rows_from_middle) {
         timing = row_time_from_helix(acq, comparisons, reduced_by, first.rows, log);
