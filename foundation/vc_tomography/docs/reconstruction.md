@@ -139,6 +139,33 @@ are kept there too and shared by every step given the folder (see
 
 Values are linear attenuation in cm⁻¹.
 
+### Writing a volume in parts
+
+A volume too large for one run (or to be made faster on several machines) is written in parts: each run
+reconstructs its own slices into a store laid out as the whole volume's, and the stores are then copied over each
+other and completed once.
+
+```bash
+# on each machine: its slices (here two of the parts of slices 0..15897), on z-chunks of the store (128 slices)
+vc_tomography_reconstruct PROJ --z 0 2048 --part_of_z 0 15897 --uint8_only --tag vol --cache_dir CAL
+vc_tomography_reconstruct PROJ --z 2048 4096 --part_of_z 0 15897 --uint8_only --tag vol --cache_dir CAL
+# every part's OUT_ROOT/vol/volume_uint8.zarr copied into one store (aws s3 sync PART s3://bucket/volume_uint8.zarr), then
+vc_tomography_assemble volume_uint8.zarr
+```
+
+- `--part_of_z A B` names the volume's slices; `--z` gives the run's own, starting and ending on the store's
+  z-chunks counted from `A` (the last part may end at `B`). A run writes its slices of level 0, the chunks of the
+  coarser levels that lie wholly inside them, and a record of the part (`vc_tomography_parts/Z0-Z1.json`). Every
+  chunk file is written by one part only, so the copies do not collide.
+- `vc_tomography_assemble STORE` checks that the parts are of one volume (the same calibration, options and
+  window), do not overlap and leave no slice out (`--allow_gaps` leaves those 0), writes the coarser levels'
+  chunks that lie across parts, and then the group's attributes, with every part's run under
+  `vc_tomography_parts`. A reader finds the volume only then.
+- The parts' chunk files are those one run would write for the whole volume, byte for byte.
+- With parts of 2048 slices, levels 0 to 4 are complete in the parts and only levels 5 and up have chunks across
+  parts. A copy of a store too large to hold needs only the records, the arrays' `.zarray` and the levels from that
+  level less one; `vc_tomography_assemble STORE --plan` prints which level that is.
+
 ## Choosing slices
 
 There are two modes.

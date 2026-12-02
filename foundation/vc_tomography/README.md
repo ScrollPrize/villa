@@ -31,6 +31,7 @@ on disk only while its later slices still read it. See
 |---|---|
 | `vc_tomography_calibration` | Calibrates an acquisition: `geometry` measures the detector distortion and the position of every scan, `intensity` reduces darks and flats and builds the weight maps, `check-record` checks the acquisition record against itself and the frames. |
 | `vc_tomography_reconstruct` | Reconstructs single slices or a range of slices to TIFF or OME-Zarr. |
+| `vc_tomography_assemble` | Completes a volume that several runs wrote in parts (`--part_of_z`). |
 | `vc_tomography_composite` | Renders max and mean composites along a tifxyz surface, from a reconstructed volume or directly from the projections. |
 | `vc_tomography_download_projections` | Downloads the frames for a slab of a scan, optionally at reduced resolution, optionally straight into a projection store. |
 | `vc_tomography_projections_zarr` | Combines downloaded reduced-resolution copies into one multiscale projection store. |
