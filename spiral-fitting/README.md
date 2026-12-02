@@ -1898,18 +1898,24 @@ caches, so no fit rebuild is needed. VC3D's spiral panel exposes them as a
 checkbox and a voxel distance next to the fibers path.
 
 
-## Post-Refinement with `recto_field_snap` (`HoloField v2`)
+## Post-Refinement with `recto-field-snap` (External Tool)
 
-`recto_field_snap` is a CPU-only MIT post-refiner for per-winding `.tifxyz` bands exported from `fit_spiral.py`. It writes standard Baseline uncompressed float32 TIFFs (`PIL` and `tifffile` readable without `imagecodecs`), preserves native `scale = [0.05, 0.05]` grids, `area_cm2` scale metadata, and valid-vertex masks (including `z = 0` slices, `0` holes carved), refuses unsafe in-place overwrites, and publishes output bands atomically.
+[`recto-field-snap`](https://github.com/stephen-side/recto-field-snap) ([`v2.0.2`](https://github.com/stephen-side/recto-field-snap/releases/tag/v2.0.2), MIT License) is a standalone CPU-only post-refiner for per-winding `.tifxyz` bands exported by `fit_spiral.py`. It combines `surface-recto` predictions with micro-CT ridges (`E_clean`), solves cylindrical Ishikawa transport with a C++20 Dinic max-flow module, and applies 3D normal clearance while preserving native `scale = [0.05, 0.05]` grids, valid-vertex masks (including `z = 0` slices, `0` holes carved), and `area_cm2` scale metadata.
 
-Callers should supply `--meshes`, `--umbilicus`, and `--surface-zarr` / `--ct-zarr` at `--surface-level` in the same voxel frame. Pass `--spliced` to refine `wNNN_spliced` meshes for downstream `render_ink.py` consumption.
+It outputs uncompressed Baseline float32 TIFFs readable by `PIL` and `tifffile` without `imagecodecs`, refuses unsafe overwrites of the input fit (including ancestor directories), and publishes output bands atomically.
+
+### Usage and `render_ink.py` Handoff
+
+Install the pinned release in a Python environment (no PyTorch or `PyMaxflow` required):
 
 ```bash
-# Print the frozen 14-parameter v2-holofield configuration
-python -m recto_field_snap --preset v2-holofield --dry-run-config
+pip install "git+https://github.com/stephen-side/recto-field-snap.git@v2.0.2"
+```
 
-# Refine fitted *_spliced windings for render_ink.py directly from public S3 OME-Zarr
-python -m recto_field_snap \
+Supply `--meshes`, `--umbilicus`, and `--surface-zarr` / `--ct-zarr` at `--surface-level` in the **same voxel frame**. Pass `--spliced` to refine the `wNNN_spliced` meshes consumed by `render_ink.py`:
+
+```bash
+recto-field-snap \
   --preset v2-holofield \
   --spliced \
   --meshes /path/to/fitted_band \
@@ -1921,4 +1927,4 @@ python -m recto_field_snap \
   --out /path/to/refined_band
 ```
 
-The standalone package, full 4-scroll benchmark JSON receipts, and figures are maintained at `https://github.com/stephen-side/recto-field-snap` (`v2.0.1`).
+Then pass `/path/to/refined_band` directly as the meshes directory to `render_ink.py` (see the Ink Rendering section above). Full benchmark receipts, visual proofs, and candid caveats are documented in [`stephen-side/recto-field-snap`](https://github.com/stephen-side/recto-field-snap).
