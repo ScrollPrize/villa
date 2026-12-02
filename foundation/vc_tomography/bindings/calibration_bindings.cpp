@@ -408,6 +408,9 @@ void bind_calibration(nb::module_& m) {
              "store: a projection store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, each scan's from the tile group named by its label, at the level `reduce`. "
              "bin = b > 1 (reduce 0): the frames read in bins of b x b stored pixels, their mean, everything in binned pixels as at a reduced resolution; a binned "
              "pixel q sits at the stored position b q + (b - 1) / 2.")
+        .def("set_darks_flats_cache", [](PySession& p, const std::string& directory) { p.s->set_darks_flats_cache(directory); }, "directory"_a,
+             "Take every scan's dark and gain from its reduced darks and flats kept in directory (reduced_darks_flats; reduced and kept there "
+             "first if missing) instead of from every dark and flat frame. Before the first dark(), gain() or measurement.")
         .def("info", &PySession::info, "scan"_a)
         .def("stretches", &PySession::stretches, "scan"_a)
         .def("series", &PySession::series, "scan"_a, "stretch"_a, "name"_a,

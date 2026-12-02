@@ -57,6 +57,10 @@ struct Options {
     // a projection store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, at
     // the level `reduce`, which it must hold; "": the detector's files beside the masters
     std::string projections;
+    // where the scans' reduced darks and flats are kept (calibration::reduced_darks_flats; Session::set_darks_flats_cache):
+    // the session's dark and gain come from there, reduced and kept first if they are not there, so a reconstruction
+    // given the same directory does not read the dark and flat frames again; "": formed from the frames, not kept
+    std::string cache_dir;
     Log log;          // progress, a line at a time (none: silent)
 };
 // scans: the master files of the scans of one sample, a scan with the rotation axis inside its field first: the

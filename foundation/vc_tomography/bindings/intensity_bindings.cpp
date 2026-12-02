@@ -185,6 +185,21 @@ void bind_intensity(nb::module_& m) {
         "scan"_a, "cache_dir"_a = "", "log"_a = nb::none(),
         "reduce_darks_flats(scan), kept in cache_dir as darks_flats_<scan>.bin (vc_tomography::calibration::reduced_darks_flats)");
     m.def(
+        "keep_darks_flats",
+        [](nb::handle scan, const std::string& cache_dir, nb::ndarray<const float, nb::ndim<2>, nb::c_contig, nb::device::cpu> dark,
+           nb::ndarray<const float, nb::ndim<3>, nb::c_contig, nb::device::cpu> flats) {
+            const calibration::Scan s = scan_of(scan);
+            if (flats.shape(1) != dark.shape(0) || flats.shape(2) != dark.shape(1)) throw Error("keep_darks_flats: the flats are not of the dark's shape");
+            calibration::DarksFlats d;
+            d.rows = static_cast<int>(dark.shape(0)), d.cols = static_cast<int>(dark.shape(1));
+            d.dark.assign(dark.data(), dark.data() + dark.size());
+            d.flats.assign(flats.data(), flats.data() + flats.size());
+            calibration::keep_darks_flats(s, cache_dir, d);
+        },
+        "scan"_a, "cache_dir"_a, "dark"_a, "flats"_a,
+        "Darks and flats reduced elsewhere as reduce_darks_flats reduces them (ESRF's ETF dark.h5, flats.h5) kept in cache_dir as "
+        "reduced_darks_flats keeps the scan's own (vc_tomography::calibration::keep_darks_flats)");
+    m.def(
         "placement_from_vectors",
         [](const std::vector<std::array<double, 2>>& vectors, int cols) {
             const calibration::MergedPlacement p = calibration::placement_from_vectors(vectors, cols);

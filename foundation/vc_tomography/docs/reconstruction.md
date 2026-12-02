@@ -126,7 +126,9 @@ time. An existing folder is an error unless `--overwrite` is given.
 The calibration cache defaults to `OUT_ROOT/_calibration`. Pass the same `--cache_dir` to every run on one
 acquisition so the calibrations are made once. A geometry calibration the cache holds is reused only for the same
 scans read the same way (`--reduce`, `--bin`); otherwise it is made again and replaced. Runs at several
-resolutions should each have their own cache, or share a `--set geometry=FILE`.
+resolutions should each have their own cache, or share a `--set geometry=FILE`. The scans' reduced darks and flats
+are kept there too and shared by every step given the folder (see
+[Reduced darks and flats](calibration.md#reduced-darks-and-flats)).
 
 Values are linear attenuation in cm⁻¹.
 

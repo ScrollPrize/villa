@@ -3,7 +3,7 @@
 //   vc_tomography_calibration check-record <scan.h5> [<more scans.h5> ...] [--no-frames] [--checks LIST] [--out DIR]
 //                                    [--inventory DIR] [--json FILE] [--threads N] [--frames N] [--rows N] [--blocks N]
 //                                    [--position-target PX] [--radius PX] [--device cpu|cuda|auto]
-//   vc_tomography_calibration geometry <scan.h5> [<more scans.h5> ...] --out FILE [--row-time-us US] [--rows-from-middle] [--order N | --radial-map] [--patch N] [--reduce N | --bin B] [--projections STORE.zarr]
+//   vc_tomography_calibration geometry <scan.h5> [<more scans.h5> ...] --out FILE [--row-time-us US] [--rows-from-middle] [--order N | --radial-map] [--patch N] [--reduce N | --bin B] [--projections STORE.zarr] [--cache_dir DIR]
 //                                [--threads N] [--device cpu|cuda|auto]
 //   vc_tomography_calibration intensity <scan> <scan> [<more scans> ...] --geometry FILE --out DIR [--no-progress]
 //   vc_tomography_calibration selftest [--device cpu|cuda|auto]
@@ -30,6 +30,8 @@
 // --reduce N: measured on the frames at 1/2^N, from their JPEG 2000 codestreams or a store's level (--projections).
 // --bin B: measured on the frames read in bins of B x B stored pixels, each the bin's mean (any frames: a detector's
 // mean binning done on reading). Either way the file is written in stored pixels.
+// --cache_dir DIR: the scans' reduced darks and flats are taken from DIR (darks_flats_<scan>.bin), reduced and kept
+// there first if missing; a reconstruction given the same --cache_dir then reads no dark or flat frame again.
 // --patch N: the plan's blocks are cut into patches of N x N (default 128), each registered once. It is
 // vc_tomography::calibration::geometry_calibration::calibrate_geometry (vc_tomography/calibration/geometry_calibration.hpp).
 //
@@ -75,7 +77,7 @@ int usage() {
                  "                                   [--columns N (0: full)] [--column-fraction F (0..1)]\n"
                  "                                   [--position-target PX (default 0.01)] [--radius PX] [--inventory-step N] [--device cpu|cuda|auto]\n"
                  "  vc_tomography_calibration geometry <scan.h5> [<more scans.h5> ...] --out FILE [--row-time-us US] [--rows-from-middle] [--order N | --radial-map] [--patch N] [--reduce N | --bin B] [--projections STORE.zarr]\n"
-                 "                               [--threads N] [--device cpu|cuda|auto]\n"
+                 "                               [--cache_dir DIR] [--threads N] [--device cpu|cuda|auto]\n"
                  "  vc_tomography_calibration intensity <scan> <scan> [<more scans> ...] --geometry FILE --out DIR [--no-progress]\n"
                  "  vc_tomography_calibration selftest [--device cpu|cuda|auto]\n");
     return 2;
@@ -85,7 +87,8 @@ int usage() {
 int run_geometry_calibration(int argc, char** argv) {
     namespace gc = vc_tomography::calibration::geometry_calibration;
     const command_line::Spec spec{{{"out", 1, 's'}, {"row_time_us", 1, 'f'}, {"rows_from_middle", 0, 'b'}, {"order", 1, 'i'}, {"radial_map", 0, 'b'},
-                                   {"patch", 1, 'i'}, {"reduce", 1, 'i'}, {"bin", 1, 'i'}, {"projections", 1, 's'}, {"threads", 1, 'i'}, {"device", 1, 's'}},
+                                   {"patch", 1, 'i'}, {"reduce", 1, 'i'}, {"bin", 1, 'i'}, {"projections", 1, 's'}, {"cache_dir", 1, 's'}, {"threads", 1, 'i'},
+                                   {"device", 1, 's'}},
                                   {}, "scans", true};
     const Args a{command_line::parse(argc - 1, argv + 1, spec)};
     const std::vector<std::string> scans = a.texts("scans");
@@ -100,6 +103,7 @@ int run_geometry_calibration(int argc, char** argv) {
     if (a.get("reduce")) opt.reduce = static_cast<int>(a.number("reduce"));
     if (a.get("bin")) opt.bin = static_cast<int>(a.number("bin"));
     if (a.get("projections")) opt.projections = a.text("projections");
+    if (a.get("cache_dir")) opt.cache_dir = a.text("cache_dir");
     if (a.get("threads")) opt.threads = static_cast<int>(a.number("threads"));
     opt.device = parse_device(a.get("device") ? a.text("device") : "auto", true);
     opt.log = say;

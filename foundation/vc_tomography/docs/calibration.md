@@ -196,6 +196,7 @@ From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, 
 | `--reduce 1\|2` | measure on frames at 1/2 or 1/4 resolution |
 | `--bin B` | measure on frames read in bins of B × B stored pixels (their mean); not with `--reduce` |
 | `--projections STORE.zarr` | read the frames, darks and flats from a projection store |
+| `--cache_dir DIR` | read each scan's darks and flats through the cache of reduced darks and flats in `DIR` (see [Reduced darks and flats](#reduced-darks-and-flats)) |
 | `--threads N`, `--device cpu\|cuda\|auto` | compute resources |
 
 ### Row time
@@ -287,6 +288,28 @@ changed are recomputed.
 
 `calibration_arrays.bin` is a single line of JSON naming each array, its shape and byte offset, followed by the
 float32 little-endian values.
+
+### Reduced darks and flats
+
+Every step that needs a scan's darks and flats (the geometry calibration given `--cache_dir`, the intensity
+calibration, the reconstruction and the mosaic reconstruction) reads them through one cache file,
+`darks_flats_<scan>.bin` in the cache folder: the mean dark and each flat series' mean at 0.2 A. It is made from the
+dark and flat frames the first time and read from then on, so steps given the same folder read the frames once. The
+file is valid for the dark and flat files it was made from (path, size, time of change), the frames taken from them
+and the flats' ring currents; when they change it is made again. The geometry calibration's dark and gain are then
+this dark and the mean of the flat series that are not occluded, less the dark.
+
+Darks and flats reduced elsewhere in the same way (ESRF's online pipeline writes them as `dark.h5` and `flats.h5`
+of its ETF folder) can be kept in the cache instead, so that the scan's dark and flat frames are never read:
+
+```python
+from vc_tomography import bliss, calibration
+scan = bliss.open_scan(master)            # the same location the runs will read (local path or sftp://, s3)
+calibration.keep_darks_flats(scan, "CAL", dark, flats)   # (rows, cols) and (series, rows, cols) float32
+```
+
+The arrays must have the scan's frame shape and one flat per flat series of the scan. The file records the scan's
+dark and flat files as they are when it is kept, so open the scan at the location the runs will read.
 
 ## Checking the acquisition record
 

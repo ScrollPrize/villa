@@ -41,6 +41,16 @@ def reduced_darks_flats(scan, cache_dir=None, log=print):
     return _core.reduced_darks_flats(scan, str(cache_dir or ""), log)
 
 
+def keep_darks_flats(scan, cache_dir, dark, flats):
+    """Darks and flats reduced elsewhere as reduce_darks_flats reduces them (ESRF's ETF dark.h5 and flats.h5: the
+    mean dark, each flat series' mean at the nominal ring current) kept in cache_dir as reduced_darks_flats keeps the
+    scan's own, so that every step given that cache_dir (geometry calibration, reconstruction, mosaic) uses them and
+    never reads the scan's dark and flat frames. dark (rows, cols), flats (n_series, rows, cols).
+    (vc_tomography::calibration::keep_darks_flats)"""
+    import numpy as np
+    _core.keep_darks_flats(scan, str(cache_dir), np.ascontiguousarray(dark, np.float32), np.ascontiguousarray(flats, np.float32))
+
+
 def at_resolution(image, reduce, chunk_rows):
     """An image of the detector (a dark, a flat, a weight: (..., rows, cols)) as RawReader(reduce=) gives the
     frames stored as JPEG 2000 in chunks of chunk_rows rows: `reduce` levels of the 9/7 wavelet's low band, each

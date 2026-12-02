@@ -1178,6 +1178,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (options.reduce < 0 || options.reduce > 3) throw Error("geometry calibration: reduce is 0, 1, 2 or 3");
     const FrameGrid grid = FrameGrid::of(options.reduce, options.bin);
     Session session(scans, options.threads, options.reduce, options.projections, options.bin);
+    if (options.projections.empty()) session.set_darks_flats_cache(options.cache_dir);
     const int reduced_by = grid.factor;
     if (reduced_by > 1 || !options.projections.empty())
         say(log, fmt("frames %s%s%s; the lines below up to the solve are in those frames' pixels, what is found and written in stored pixels",

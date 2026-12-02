@@ -149,7 +149,16 @@ DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::si
 // The same kept in cache_dir ("": nothing kept) as darks_flats_<scan>.bin (vc_tomography's array file: io/array_file.hpp),
 // valid for the dark and flat files it was made from (path, size, time of change), the frames taken from them and
 // the flats' ring current. Reducing a scan's 1200 frames takes most of a minute; reading them back a fraction of a second.
-DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const std::function<void(const std::string&)>& log = nullptr);
+// Every step that needs a scan's darks and flats at full resolution (the geometry calibration's session, the
+// intensity calibration, a tile's reconstructor) reads them through this, so with one cache_dir they are reduced once.
+// progress: as reduce_darks_flats' (only when they are reduced).
+DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const std::function<void(const std::string&)>& log = nullptr,
+                               const std::function<void(std::size_t)>& progress = nullptr);
+// Darks and flats reduced elsewhere as reduce_darks_flats reduces them (ESRF's ETF dark.h5 and flats.h5: the mean
+// dark, and each flat series' mean at the nominal ring current) kept in cache_dir as reduced_darks_flats keeps the
+// scan's own, so that the scan's dark and flat frames are never read. Refused unless they are of the scan's frame size
+// and of as many flat series as the scan has.
+void keep_darks_flats(const Scan& scan, const std::string& cache_dir, const DarksFlats& reduced);
 
 // Where a scan lies in the merged frame: its column 0 at merged column shift_x - x_readjustment, its rows
 // z_readjustment rows from the first scan's.

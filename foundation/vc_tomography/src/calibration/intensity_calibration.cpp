@@ -186,8 +186,8 @@ DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::si
     return out;
 }
 
-DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const Log& log) {
-    if (cache_dir.empty()) return reduce_darks_flats(scan);
+DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, const Log& log, const std::function<void(std::size_t)>& progress) {
+    if (cache_dir.empty()) return reduce_darks_flats(scan, progress);
     const std::string fp = darks_flats_fingerprint(scan);
     const std::string path = join(cache_dir, "darks_flats_" + scan.name + ".bin");
     if (exists(path)) {
@@ -199,17 +199,31 @@ DarksFlats reduced_darks_flats(const Scan& scan, const std::string& cache_dir, c
                 DarksFlats out;
                 out.rows = scan.rows, out.cols = scan.cols;
                 out.dark = dark->values, out.flats = flats->values;
+                say(log, "darks and flats of " + scan.name + " read from " + path + (text_of(a.header.find("source")).empty() ? "" : " (" + text_of(a.header.find("source")) + ")"));
                 return out;
             }
         } catch (const Error&) {
         }
         say(log, "darks and flats in " + path + ": of other files, made again");
     }
-    DarksFlats out = reduce_darks_flats(scan);
+    DarksFlats out = reduce_darks_flats(scan, progress);
     make_dirs(cache_dir);
     const std::size_t r = static_cast<std::size_t>(out.rows), c = static_cast<std::size_t>(out.cols);
     write_array_file(path, Json::dict().set("fingerprint", Json::of(fp)), {{"dark", {r, c}, out.dark}, {"flats", {out.series(), r, c}, out.flats}});
     return out;
+}
+
+void keep_darks_flats(const Scan& scan, const std::string& cache_dir, const DarksFlats& reduced) {
+    if (cache_dir.empty()) throw Error("keep_darks_flats: no cache directory");
+    const std::size_t r = static_cast<std::size_t>(scan.rows), c = static_cast<std::size_t>(scan.cols);
+    if (reduced.rows != scan.rows || reduced.cols != scan.cols || reduced.dark.size() != r * c || reduced.flats.size() != reduced.series() * r * c)
+        throw Error("keep_darks_flats: the darks and flats are not of " + scan.name + "'s frames (" + std::to_string(scan.rows) + " x " + std::to_string(scan.cols) + ")");
+    if (reduced.series() != scan.flats.size())
+        throw Error("keep_darks_flats: " + std::to_string(reduced.series()) + " flat series given, " + scan.name + " has " + std::to_string(scan.flats.size()));
+    make_dirs(cache_dir);
+    write_array_file(join(cache_dir, "darks_flats_" + scan.name + ".bin"),
+                     Json::dict().set("fingerprint", Json::of(darks_flats_fingerprint(scan))).set("source", Json::of(std::string("given (keep_darks_flats)"))),
+                     {{"dark", {r, c}, reduced.dark}, {"flats", {reduced.series(), r, c}, reduced.flats}});
 }
 
 // ---------------------------------------------------------------- the merged frame
@@ -524,7 +538,8 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             for (const FrameList& fl : sc.flats) frames += fl.size();
             std::unique_ptr<ProgressBar> bar;
             if (progress) bar = std::make_unique<ProgressBar>(frames, "darks/flats (" + tag(k) + ")", "frame");
-            cal.reduced[k] = reduce_darks_flats(sc, bar ? std::function<void(std::size_t)>([&](std::size_t n) { bar->update(n); }) : nullptr);
+            // (through the scan's own cache in cache_dir, which the geometry step may have filled already)
+            cal.reduced[k] = reduced_darks_flats(sc, cache_dir, log, bar ? std::function<void(std::size_t)>([&](std::size_t n) { bar->update(n); }) : nullptr);
         }
     }
     // Replace any flat series occluded by the sample or its case (e.g. a post-scan flat that did not clear the beam)

@@ -115,6 +115,13 @@ class Session {
     const Record& record(int scan) const;
     Frames& frames(int scan);
     const FlatField& flat_field(int scan);
+    // Where the scans' reduced darks and flats are kept (calibration::reduced_darks_flats: darks_flats_<scan>.bin;
+    // "", the default: nowhere). Set, flat_field takes a scan's dark and gain from there (the dark; the mean of its
+    // flat series at the nominal ring current, an occluded series left out, less the dark), reducing and keeping them
+    // first if they are not there, so the steps that share the directory read the dark and flat frames once. Unset,
+    // the dark and gain are formed from every dark and flat frame (make_flat_field: the flats' means as recorded), and
+    // the series' statistics are kept. Set it before the first flat_field.
+    void set_darks_flats_cache(const std::string& directory);
     // A detector map to be tested (frames.hpp): from then on measure() cuts the blocks on the map's ideal grid.
     // An empty map (the default) cuts them from the frames as stored. The view checks never use one.
     // scan < 0: the same map for every scan (a property of the detector); otherwise for that scan alone (what

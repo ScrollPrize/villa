@@ -238,6 +238,7 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
     opt.device = device;
     opt.log = log;
     opt.projections = projection_store, opt.reduce = reduce, opt.bin = bin;
+    opt.cache_dir = cache_dir;  // (the darks and flats reduced once, for this step and the intensity calibration)
     const std::string text = make ? make(masters, opt) : calibration::geometry_calibration::calibrate_geometry(masters, opt);
     std::filesystem::create_directories(cache_dir);
     calibration::geometry_calibration::save_text(text, path);

@@ -205,6 +205,7 @@ bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const Regis
 struct Session::Impl {
     int threads = 0, reduce = 0, bin = 1;
     std::string store;  // a projection store the frames are read from; "": the detector's files
+    std::string darks_flats_cache;  // set_darks_flats_cache
     std::vector<std::unique_ptr<Record>> records;
     std::vector<std::unique_ptr<Frames>> frames;
     std::vector<std::unique_ptr<FlatField>> flats;
@@ -381,14 +382,50 @@ FrameGrid Session::grid() const { return FrameGrid::of(impl_->reduce, impl_->bin
 std::size_t Session::size() const { return impl_->records.size(); }
 const Record& Session::record(int scan) const { return *impl_->records.at(static_cast<std::size_t>(scan)); }
 Frames& Session::frames(int scan) { return *impl_->frames.at(static_cast<std::size_t>(scan)); }
+void Session::set_darks_flats_cache(const std::string& directory) { impl_->darks_flats_cache = directory; }
+
+namespace {
+// The stored frames' dark and gain from the scan's reduced darks and flats (reduced_darks_flats, in `cache_dir`):
+// the gain the mean of the flat series that are not occluded, less the dark (at least 1, as make_flat_field's).
+FlatField flat_field_of(const DarksFlats& d) {
+    FlatField ff;
+    ff.rows = d.rows, ff.cols = d.cols;
+    const std::size_t np = static_cast<std::size_t>(d.rows) * static_cast<std::size_t>(d.cols), n = d.series();
+    if (!n) throw Error("calibration session: the reduced darks and flats hold no flat");
+    std::vector<bool> keep(n, true);
+    if (n >= 2) {
+        std::vector<const float*> ptrs(n);
+        for (std::size_t k = 0; k < n; ++k) ptrs[k] = d.flats.data() + k * np;
+        for (const OccludedFlat& bad : check_occluded_flats(ptrs, d.dark.data(), np).occluded) keep[bad.index] = false;
+    }
+    ff.dark = d.dark;
+    ff.gain.assign(np, 0.f);
+    double kept = 0;
+    std::vector<double> flat(np, 0.0);
+    for (std::size_t k = 0; k < n; ++k) {
+        if (!keep[k]) continue;
+        kept += 1;
+        for (std::size_t p = 0; p < np; ++p) flat[p] += d.flats[k * np + p];
+    }
+    for (std::size_t p = 0; p < np; ++p) ff.gain[p] = static_cast<float>(std::max(1.0, flat[p] / kept - d.dark[p]));
+    return ff;
+}
+}  // namespace
+
 const FlatField& Session::flat_field(int scan) {
     auto& ff = impl_->flats.at(static_cast<std::size_t>(scan));
     if (ff) return *ff;
+    // the stored frames' dark and gain: from the shared cache of reduced darks and flats where one is set, else
+    // from every dark and flat frame
+    const auto stored_flat_field = [&](Frames& stored) {
+        if (impl_->darks_flats_cache.empty()) return make_flat_field(stored);
+        return flat_field_of(reduced_darks_flats(open_scan(record(scan).path), impl_->darks_flats_cache));
+    };
     if (impl_->bin > 1) {
         // binned: the dark and mean flat of the stored frames (of the store's level 0 where the frames are a store's),
         // binned as the frames are
         Frames stored(record(scan), impl_->threads);
-        const FlatField full = impl_->store.empty() ? make_flat_field(stored) : store_flat_field(record(scan), 0, stored.rows(), stored.cols());
+        const FlatField full = impl_->store.empty() ? stored_flat_field(stored) : store_flat_field(record(scan), 0, stored.rows(), stored.cols());
         FlatField binned;
         binned.dark = binned_images(full.dark.data(), 1, full.rows, full.cols, impl_->bin, &binned.rows, &binned.cols);
         binned.gain = binned_images(full.gain.data(), 1, full.rows, full.cols, impl_->bin);
@@ -398,7 +435,7 @@ const FlatField& Session::flat_field(int scan) {
         return *ff;
     }
     if (!impl_->reduce) {
-        ff = std::make_unique<FlatField>(make_flat_field(frames(scan)));
+        ff = std::make_unique<FlatField>(stored_flat_field(frames(scan)));
         return *ff;
     }
     if (!impl_->store.empty()) {  // a projection store brings its own
@@ -416,7 +453,7 @@ const FlatField& Session::flat_field(int scan) {
     }
     if (!chunk_rows) throw Error("calibration session: no projection stretch of " + rec.path + " is on disk as JPEG 2000: its frames hold no lower resolution");
     Frames stored(rec, impl_->threads);
-    const FlatField full = make_flat_field(stored);
+    const FlatField full = stored_flat_field(stored);
     const std::vector<double> dark(full.dark.begin(), full.dark.end()), gain(full.gain.begin(), full.gain.end());
     FlatField reduced;
     reduced.dark = at_resolution(dark.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows, &reduced.rows, &reduced.cols);
