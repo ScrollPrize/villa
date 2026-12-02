@@ -1,0 +1,830 @@
+// C++ port of the second-opinion tool for tracer-Inpaint fills (see the header).
+// Every step follows the Python reference (lab.py net_fill, inpaint_second_opinion.py)
+// operation by operation, including float32 steps, so the two agree closely; the
+// parity harness and its pass bar are described in the trust-layer experiment notes.
+
+#include "vc/core/util/InpaintSecondOpinion.hpp"
+
+#include <vc_reader/array.hpp>
+#include <vc_reader/zarr.hpp>
+
+#include <Eigen/Sparse>
+#include <Eigen/SparseCholesky>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace vc::core::util::second_opinion {
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// H x W x C doubles, row-major, channel fastest (numpy layout).
+struct Field {
+    int H{0}, W{0}, C{0};
+    std::vector<double> a;
+    Field() = default;
+    Field(int h, int w, int c, double v = 0.0) : H(h), W(w), C(c), a(size_t(h) * w * c, v) {}
+    double& operator()(int y, int x, int c = 0) { return a[(size_t(y) * W + x) * C + c]; }
+    double operator()(int y, int x, int c = 0) const { return a[(size_t(y) * W + x) * C + c]; }
+    Field crop(int y0, int y1, int x0, int x1) const
+    {
+        Field out(y1 - y0, x1 - x0, C);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                for (int c = 0; c < C; ++c) out(y - y0, x - x0, c) = (*this)(y, x, c);
+        return out;
+    }
+};
+
+struct Mask {
+    int H{0}, W{0};
+    std::vector<uint8_t> m;
+    Mask() = default;
+    Mask(int h, int w, uint8_t v = 0) : H(h), W(w), m(size_t(h) * w, v) {}
+    uint8_t& operator()(int y, int x) { return m[size_t(y) * W + x]; }
+    uint8_t operator()(int y, int x) const { return m[size_t(y) * W + x]; }
+    bool any() const { return std::any_of(m.begin(), m.end(), [](uint8_t v) { return v != 0; }); }
+    Mask crop(int y0, int y1, int x0, int x1) const
+    {
+        Mask out(y1 - y0, x1 - x0);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) out(y - y0, x - x0) = (*this)(y, x);
+        return out;
+    }
+};
+
+Mask operator|(const Mask& a, const Mask& b) { Mask o(a.H, a.W); for (size_t i = 0; i < a.m.size(); ++i) o.m[i] = (a.m[i] || b.m[i]); return o; }
+Mask operator&(const Mask& a, const Mask& b) { Mask o(a.H, a.W); for (size_t i = 0; i < a.m.size(); ++i) o.m[i] = (a.m[i] && b.m[i]); return o; }
+Mask operator~(const Mask& a) { Mask o(a.H, a.W); for (size_t i = 0; i < a.m.size(); ++i) o.m[i] = !a.m[i]; return o; }
+
+// ---------- sampling (vol.py Vol.sample) ----------
+// Zero where a point is not finite or below 1 on any axis; refuses a bounding box over 3e9 voxels.
+std::vector<float> sampleVolume(VolumeSampler& sampler, const std::vector<cv::Vec3d>& pts)
+{
+    std::vector<float> out(pts.size(), 0.0f);
+    std::vector<cv::Vec3d> ok;
+    std::vector<size_t> where;
+    ok.reserve(pts.size());
+    double lo[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
+    double hi[3] = {-lo[0], -lo[1], -lo[2]};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const auto& p = pts[i];
+        bool good = true;
+        for (int c = 0; c < 3; ++c) good = good && std::isfinite(p[c]) && p[c] >= 1.0;
+        if (!good) continue;
+        for (int c = 0; c < 3; ++c) { lo[c] = std::min(lo[c], p[c]); hi[c] = std::max(hi[c], p[c]); }
+        ok.push_back(p);
+        where.push_back(i);
+    }
+    if (ok.empty()) return out;
+    double voxels = 1.0;
+    for (int c = 0; c < 3; ++c) voxels *= (std::ceil(hi[c]) + 2.0) - std::floor(lo[c]);
+    if (voxels > 3e9) throw std::runtime_error("sample block too large");
+    std::vector<float> vals;
+    sampler.sample(ok, vals);
+    for (size_t i = 0; i < where.size(); ++i) out[where[i]] = vals[i];
+    return out;
+}
+
+// ---------- geometry ----------
+cv::Vec3d cross(const cv::Vec3d& a, const cv::Vec3d& b)
+{
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+cv::Vec3d normalized(const cv::Vec3d& v)
+{
+    const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    return {v[0] / n, v[1] / n, v[2] / n};
+}
+
+// lab.fill_normals: central differences on cells of use, NaN elsewhere.
+Field fillNormals(const Field& P, const Mask& use)
+{
+    Field n(P.H, P.W, 3, kNaN);
+    auto at = [&](int y, int x) -> cv::Vec3d {
+        if (!use(y, x)) return {kNaN, kNaN, kNaN};
+        return {P(y, x, 0), P(y, x, 1), P(y, x, 2)};
+    };
+    for (int y = 1; y < P.H - 1; ++y)
+        for (int x = 1; x < P.W - 1; ++x) {
+            const cv::Vec3d du = at(y, x + 1) - at(y, x - 1);
+            const cv::Vec3d dv = at(y + 1, x) - at(y - 1, x);
+            const cv::Vec3d c = normalized(cross(du, dv));
+            for (int k = 0; k < 3; ++k) n(y, x, k) = c[k];
+        }
+    return n;
+}
+
+// ---------- lab.plate_fill ----------
+struct Extra { int idx; double w; std::vector<double> t; };
+
+Field plateFill(const Field& P, const Mask& known, const Mask& unk, const std::vector<Extra>& extra = {})
+{
+    const int H = unk.H, W = unk.W, C = P.C;
+    std::vector<int> idx(size_t(H) * W, -1);
+    int n = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (unk(y, x)) idx[size_t(y) * W + x] = n++;
+    Field out = P;
+    if (n == 0) return out;
+    const Mask use = known | unk;
+    std::vector<Eigen::Triplet<double>> trip;
+    std::vector<std::vector<double>> rhs;
+    int r = 0;
+    const int dirs[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+    const double ws[4] = {1.0, 1.0, 0.5, 0.5};
+    for (int d = 0; d < 4; ++d) {
+        const int dy = dirs[d][0], dx = dirs[d][1];
+        const double w = ws[d];
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const int y0 = y - dy, x0 = x - dx, y2 = y + dy, x2 = x + dx;
+                if (!(0 <= y0 && y0 < H && 0 <= y2 && y2 < H && 0 <= x0 && x0 < W && 0 <= x2 && x2 < W)) continue;
+                if (!(use(y0, x0) && use(y, x) && use(y2, x2))) continue;
+                if (!(unk(y0, x0) || unk(y, x) || unk(y2, x2))) continue;
+                std::vector<double> b(C, 0.0);
+                const int yy[3] = {y0, y, y2}, xx[3] = {x0, x, x2};
+                const double cc[3] = {1.0, -2.0, 1.0};
+                for (int k = 0; k < 3; ++k) {
+                    if (unk(yy[k], xx[k])) {
+                        trip.emplace_back(r, idx[size_t(yy[k]) * W + xx[k]], cc[k] * w);
+                    } else {
+                        for (int c = 0; c < C; ++c) {
+                            const double pk = known(yy[k], xx[k]) ? P(yy[k], xx[k], c) : 0.0;
+                            b[c] -= cc[k] * w * pk;
+                        }
+                    }
+                }
+                rhs.push_back(std::move(b));
+                ++r;
+            }
+    }
+    for (const auto& e : extra) {
+        trip.emplace_back(r, e.idx, e.w);
+        std::vector<double> b(C);
+        for (int c = 0; c < C; ++c) b[c] = e.w * e.t[c];
+        rhs.push_back(std::move(b));
+        ++r;
+    }
+    Eigen::SparseMatrix<double> A(r, n);
+    A.setFromTriplets(trip.begin(), trip.end());
+    Eigen::SparseMatrix<double> AtA = A.transpose() * A;
+    Eigen::SparseMatrix<double> I(n, n);
+    I.setIdentity();
+    AtA += 1e-9 * I;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver(AtA);
+    if (solver.info() != Eigen::Success) throw std::runtime_error("plate fill: factorisation failed");
+    for (int c = 0; c < C; ++c) {
+        Eigen::VectorXd b(r);
+        for (int i = 0; i < r; ++i) b[i] = rhs[i][c];
+        const Eigen::VectorXd sol = solver.solve(A.transpose() * b);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (const int i = idx[size_t(y) * W + x]; i >= 0) out(y, x, c) = sol[i];
+    }
+    return out;
+}
+
+// ---------- cubic upsample (scipy map_coordinates order=3, mode='nearest') ----------
+// scipy pads 12 cells by edge value, prefilters with the 'nearest' (= reflect) boundary,
+// then evaluates the B-spline.
+void splineFilter1d(double* c, int n, ptrdiff_t stride)
+{
+    const double z = std::sqrt(3.0) - 2.0;
+    const double gain = (1.0 - z) * (1.0 - 1.0 / z);
+    for (int i = 0; i < n; ++i) c[i * stride] *= gain;
+    const double zn = std::pow(z, n);
+    double zi = z;
+    const double c0 = c[0];
+    double s = c[0] + zn * c[(n - 1) * stride];
+    for (int i = 1; i < n; ++i) {
+        s += zi * (c[i * stride] + zn * c[(n - 1 - i) * stride]);
+        zi *= z;
+    }
+    s *= z / (1.0 - zn * zn);
+    c[0] = s + c0;
+    for (int i = 1; i < n; ++i) c[i * stride] += z * c[(i - 1) * stride];
+    c[(n - 1) * stride] *= z / (z - 1.0);
+    for (int i = n - 2; i >= 0; --i) c[i * stride] = z * (c[(i + 1) * stride] - c[i * stride]);
+}
+
+void bsplineWeights(double t, double w[4])
+{
+    w[0] = (1 - t) * (1 - t) * (1 - t) / 6.0;
+    w[1] = (3 * t * t * t - 6 * t * t + 4) / 6.0;
+    w[2] = (-3 * t * t * t + 3 * t * t + 3 * t + 1) / 6.0;
+    w[3] = t * t * t / 6.0;
+}
+
+Field upsampleGrid(const Field& A, int f)
+{
+    const int H = A.H, W = A.W, pad = 12, Hp = H + 2 * pad, Wp = W + 2 * pad;
+    const int Ho = (H - 1) * f + 1, Wo = (W - 1) * f + 1;
+    Field out(Ho, Wo, A.C);
+    std::vector<double> c(size_t(Hp) * Wp);
+    for (int ch = 0; ch < A.C; ++ch) {
+        for (int y = 0; y < Hp; ++y)
+            for (int x = 0; x < Wp; ++x)
+                c[size_t(y) * Wp + x] = A(std::clamp(y - pad, 0, H - 1), std::clamp(x - pad, 0, W - 1), ch);
+        for (int x = 0; x < Wp; ++x) splineFilter1d(&c[x], Hp, Wp);
+        for (int y = 0; y < Hp; ++y) splineFilter1d(&c[size_t(y) * Wp], Wp, 1);
+        for (int i = 0; i < Ho; ++i) {
+            const double yy = i / double(f) + pad;
+            const int iy = int(std::floor(yy));
+            double wy[4];
+            bsplineWeights(yy - iy, wy);
+            for (int j = 0; j < Wo; ++j) {
+                const double xx = j / double(f) + pad;
+                const int ix = int(std::floor(xx));
+                double wx[4];
+                bsplineWeights(xx - ix, wx);
+                double v = 0.0;
+                for (int a = 0; a < 4; ++a) {
+                    const int ry = std::clamp(iy - 1 + a, 0, Hp - 1);
+                    double row = 0.0;
+                    for (int b = 0; b < 4; ++b) row += wx[b] * c[size_t(ry) * Wp + std::clamp(ix - 1 + b, 0, Wp - 1)];
+                    v += wy[a] * row;
+                }
+                out(i, j, ch) = v;
+            }
+        }
+    }
+    return out;
+}
+
+// ---------- semi-global aggregation with a hard slope band (lab._agg_dir, lab.sgm) ----------
+void aggDir(const std::vector<double>& D, std::vector<double>& out, int H, int W, int L, int dy, int dx, int s, double lam)
+{
+    constexpr double BIG = 1e6;
+    out.assign(D.size(), 0.0);
+    // Walk along x when dx != 0 (predecessor (y-dy, x-dx)), else along y (predecessor (y-dy, x)).
+    const bool alongX = dx != 0;
+    const int lines = alongX ? W : H;
+    const int across = alongX ? H : W;
+    const int step = alongX ? dx : dy;
+    std::vector<double> best(L);
+    for (int t = 0; t < lines; ++t) {
+        const int li = step > 0 ? t : lines - 1 - t;
+        for (int a = 0; a < across; ++a) {
+            const int y = alongX ? a : li, x = alongX ? li : a;
+            const double* d = &D[(size_t(y) * W + x) * L];
+            double* cur = &out[(size_t(y) * W + x) * L];
+            if (t == 0) { std::copy(d, d + L, cur); continue; }
+            const int py = alongX ? y - dy : y - dy, px = alongX ? x - dx : x;
+            if (py < 0 || py >= H || px < 0 || px >= W) { std::copy(d, d + L, cur); continue; }
+            const double* pv = &out[(size_t(py) * W + px) * L];
+            double mn = pv[0];
+            for (int l = 1; l < L; ++l) mn = std::min(mn, pv[l]);
+            for (int l = 0; l < L; ++l) {
+                double b = BIG;
+                for (int dd = -s; dd <= s; ++dd) {
+                    const int k = l - dd;
+                    const double sh = (k >= 0 && k < L) ? pv[k] : BIG;
+                    b = std::min(b, sh + lam * std::abs(dd));
+                }
+                b -= mn;
+                cur[l] = d[l] + std::min(b, BIG);
+            }
+        }
+    }
+}
+
+// lab.net_cut (the SGM version): labels and the uniqueness margin.
+std::vector<int> netCut(const std::vector<double>& D, int H, int W, int L, int s, double lam, std::vector<double>& margin)
+{
+    const std::vector<double> S = detail::sgm(D, H, W, L, s, lam);
+    std::vector<int> lab(size_t(H) * W);
+    margin.assign(size_t(H) * W, 0.0);
+    for (size_t i = 0; i < lab.size(); ++i) {
+        const double* sv = &S[i * L];
+        int best = 0;
+        for (int l = 1; l < L; ++l) if (sv[l] < sv[best]) best = l;
+        lab[i] = best;
+        double far = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < L; ++k) if (std::abs(k - best) >= 6) far = std::min(far, sv[k]);
+        margin[i] = (far - sv[best]) / 8.0;
+    }
+    return lab;
+}
+
+// lab.ridge_refine with win=2, on float32 profiles.
+void ridgeRefine(const std::vector<float>& prof, const std::vector<int>& lab, int n, int L, int Hc,
+                 std::vector<double>& h, std::vector<double>& strength)
+{
+    h.assign(n, 0.0);
+    strength.assign(n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        const float* p = &prof[size_t(i) * L];
+        const int a = std::max(lab[i] - 2, 1), b = std::min(lab[i] + 2, L - 2);
+        int k = a;
+        for (int j = a + 1; j <= b; ++j) if (p[j] > p[k]) k = j;
+        const float y0 = p[k - 1], y1 = p[k], y2 = p[k + 1];
+        const float den = y0 - 2.0f * y1 + y2;
+        const float off = den < 0 ? 0.5f * (y0 - y2) / den : 0.0f;
+        h[i] = double(k - Hc) + double(std::clamp(off, -0.5f, 0.5f));
+        strength[i] = y1;
+    }
+}
+
+struct NetInfo {
+    Mask unkBox;
+    std::vector<double> margin; // full roi, from the first pass
+};
+
+// lab.net_fill with f=5, s=2, lam=0, passes=2, strength_min=60, gap_cost=1, no template.
+Field netFill(const Field& P, const Mask& known, const Mask& unk, VolumeSampler& vol, int Hh, const Field* base0,
+              NetInfo* info, int f = 5, int s = 2, int H2 = 8)
+{
+    const int H = unk.H, W = unk.W;
+    const Mask freeM = ~known;
+    Field base;
+    if (!base0) base = plateFill(P, known, freeM);
+    else if ((freeM & ~unk).any()) base = plateFill(*base0, ~freeM | unk, freeM & ~unk);
+    else base = *base0;
+    int ymin = H, ymax = -1, xmin = W, xmax = -1;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (unk(y, x)) { ymin = std::min(ymin, y); ymax = std::max(ymax, y); xmin = std::min(xmin, x); xmax = std::max(xmax, x); }
+    const int y0 = std::max(ymin - 2, 0), y1 = std::min(ymax + 3, H), x0 = std::max(xmin - 2, 0), x1 = std::min(xmax + 3, W);
+    const Mask kn = known.crop(y0, y1, x0, x1), un = unk.crop(y0, y1, x0, x1);
+    const int bh = y1 - y0, bw = x1 - x0;
+    if (info) info->margin.assign(size_t(H) * W, 0.0);
+    for (int it = 0; it < 2; ++it) {
+        const int Hc = it == 0 ? Hh : H2;
+        const int L = 2 * Hc + 1;
+        const Field b = base.crop(y0, y1, x0, x1);
+        const Field F = upsampleGrid(b, f);
+        const int Fh = F.H, Fw = F.W;
+        // np.gradient (central inside, one-sided at the edges) and n = gx x gy
+        std::vector<cv::Vec3d> n(size_t(Fh) * Fw);
+        auto grad = [&](int y, int x, bool alongY) {
+            cv::Vec3d g;
+            const int N = alongY ? Fh : Fw, i = alongY ? y : x;
+            for (int c = 0; c < 3; ++c) {
+                auto v = [&](int j) { return alongY ? F(j, x, c) : F(y, j, c); };
+                if (N == 1) g[c] = 0.0;
+                else if (i == 0) g[c] = v(1) - v(0);
+                else if (i == N - 1) g[c] = v(N - 1) - v(N - 2);
+                else g[c] = (v(i + 1) - v(i - 1)) / 2.0;
+            }
+            return g;
+        };
+        for (int y = 0; y < Fh; ++y)
+            for (int x = 0; x < Fw; ++x) n[size_t(y) * Fw + x] = normalized(cross(grad(y, x, false), grad(y, x, true)));
+        std::vector<cv::Vec3d> pts(size_t(Fh) * Fw * L);
+        for (int y = 0; y < Fh; ++y)
+            for (int x = 0; x < Fw; ++x) {
+                const size_t i = size_t(y) * Fw + x;
+                const cv::Vec3d p(F(y, x, 0), F(y, x, 1), F(y, x, 2));
+                for (int l = 0; l < L; ++l) {
+                    const double hh = double(l - Hc);
+                    pts[i * L + l] = cv::Vec3d(p[0] + hh * n[i][0], p[1] + hh * n[i][1], p[2] + hh * n[i][2]);
+                }
+            }
+        const std::vector<float> prof = sampleVolume(vol, pts);
+        pts = {};
+        std::vector<double> D(prof.size());
+        for (size_t i = 0; i < prof.size(); ++i) D[i] = double(1.0f - prof[i] / 255.0f);
+        for (int y = 0; y < Fh; ++y)
+            for (int x = 0; x < Fw; ++x) {
+                auto c = [&](int a, int bb) { return kn(std::min((y + a) / f, bh - 1), std::min((x + bb) / f, bw - 1)); };
+                if (c(0, 0) && c(f - 1, f - 1) && c(0, f - 1) && c(f - 1, 0)) {
+                    double* d = &D[(size_t(y) * Fw + x) * L];
+                    for (int l = 0; l < L; ++l) d[l] = 50.0;
+                    d[Hc] = 0.0;
+                }
+            }
+        std::vector<double> margin;
+        const std::vector<int> lab = netCut(D, Fh, Fw, L, s, 0.0, margin);
+        // coarse nodes
+        std::vector<float> pc(size_t(bh) * bw * L);
+        std::vector<int> lc(size_t(bh) * bw);
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x) {
+                const size_t fi = size_t(y * f) * Fw + x * f, ci = size_t(y) * bw + x;
+                std::copy(&prof[fi * L], &prof[fi * L] + L, &pc[ci * L]);
+                lc[ci] = std::clamp(lab[fi], 0, L - 1);
+            }
+        std::vector<double> hr, stg;
+        ridgeRefine(pc, lc, bh * bw, L, Hc, hr, stg);
+        // continuous refine: ridge data where it exists, else stay weakly near the discrete pick
+        const Mask fr = ~kn;
+        std::vector<int> idx(size_t(bh) * bw, -1);
+        int nfr = 0;
+        for (int i = 0; i < bh * bw; ++i) if (fr.m[i]) idx[i] = nfr++;
+        std::vector<Extra> extra;
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x) {
+                const int ci = y * bw + x;
+                if (!un.m[ci]) continue;
+                const double w = stg[ci] >= 60.0 ? std::clamp(stg[ci] / 255.0, 0.0, 1.0) : 0.0;
+                if (w > 0) extra.push_back({idx[ci], w, {hr[ci]}});
+                else extra.push_back({idx[ci], 0.15, {double(lc[ci] - Hc)}});
+            }
+        const Field hf = plateFill(Field(bh, bw, 1, 0.0), kn, fr, extra);
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x) {
+                if (!un(y, x)) continue;
+                const cv::Vec3d& nc = n[size_t(y * f) * Fw + x * f];
+                for (int c = 0; c < 3; ++c) base(y0 + y, x0 + x, c) = b(y, x, c) + hf(y, x, 0) * nc[c];
+            }
+        if (it == 0 && info)
+            for (int y = 0; y < bh; ++y)
+                for (int x = 0; x < bw; ++x) info->margin[size_t(y0 + y) * W + x0 + x] = margin[size_t(y * f) * Fw + x * f];
+    }
+    Field out = P;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x)
+            if (unk(y, x)) for (int c = 0; c < 3; ++c) out(y, x, c) = base(y, x, c);
+    return out;
+}
+
+// scipy.ndimage.label (4-connectivity) of binary_fill_holes(v) & ~v.
+Mask fillHoles(const Mask& v)
+{
+    // background cells 4-connected to the border stay background
+    Mask outside(v.H, v.W);
+    std::vector<std::pair<int, int>> stack;
+    auto push = [&](int y, int x) {
+        if (y < 0 || y >= v.H || x < 0 || x >= v.W || v(y, x) || outside(y, x)) return;
+        outside(y, x) = 1;
+        stack.emplace_back(y, x);
+    };
+    for (int x = 0; x < v.W; ++x) { push(0, x); push(v.H - 1, x); }
+    for (int y = 0; y < v.H; ++y) { push(y, 0); push(y, v.W - 1); }
+    while (!stack.empty()) {
+        auto [y, x] = stack.back();
+        stack.pop_back();
+        push(y + 1, x); push(y - 1, x); push(y, x + 1); push(y, x - 1);
+    }
+    Mask holes(v.H, v.W);
+    for (size_t i = 0; i < v.m.size(); ++i) holes.m[i] = !v.m[i] && !outside.m[i];
+    return holes;
+}
+
+int labelComponents(const Mask& m, std::vector<int>& lab)
+{
+    lab.assign(m.m.size(), 0);
+    int n = 0;
+    std::vector<std::pair<int, int>> stack;
+    for (int y0 = 0; y0 < m.H; ++y0)
+        for (int x0 = 0; x0 < m.W; ++x0) {
+            if (!m(y0, x0) || lab[size_t(y0) * m.W + x0]) continue;
+            ++n;
+            lab[size_t(y0) * m.W + x0] = n;
+            stack.emplace_back(y0, x0);
+            while (!stack.empty()) {
+                auto [y, x] = stack.back();
+                stack.pop_back();
+                const int ny[4] = {y + 1, y - 1, y, y}, nx[4] = {x, x, x + 1, x - 1};
+                for (int k = 0; k < 4; ++k) {
+                    if (ny[k] < 0 || ny[k] >= m.H || nx[k] < 0 || nx[k] >= m.W) continue;
+                    const size_t i = size_t(ny[k]) * m.W + nx[k];
+                    if (m.m[i] && !lab[i]) { lab[i] = n; stack.emplace_back(ny[k], nx[k]); }
+                }
+            }
+        }
+    return n;
+}
+
+// 1D squared distance transform (Felzenszwalb & Huttenlocher), exact on integers.
+void edt1d(const std::vector<double>& f, std::vector<double>& d)
+{
+    const int n = int(f.size());
+    std::vector<int> v(n);
+    std::vector<double> z(n + 1);
+    int k = 0;
+    v[0] = 0; z[0] = -std::numeric_limits<double>::infinity(); z[1] = std::numeric_limits<double>::infinity();
+    for (int q = 1; q < n; ++q) {
+        double s;
+        while (true) {
+            const int p = v[k];
+            s = ((f[q] + double(q) * q) - (f[p] + double(p) * p)) / (2.0 * q - 2.0 * p);
+            if (s <= z[k] && k > 0) --k; else break;
+        }
+        if (s <= z[k]) { v[k] = q; z[k + 1] = std::numeric_limits<double>::infinity(); continue; }
+        ++k; v[k] = q; z[k] = s; z[k + 1] = std::numeric_limits<double>::infinity();
+    }
+    d.assign(n, 0.0);
+    k = 0;
+    for (int q = 0; q < n; ++q) {
+        while (z[k + 1] < q) ++k;
+        d[q] = double(q - v[k]) * (q - v[k]) + f[v[k]];
+    }
+}
+
+double logistic(double z) { return 1.0 / (1.0 + std::exp(-z)); }
+
+// A deterministic stand-in for the Python alignment check (which samples 20 random 8x8
+// patches with numpy's PCG64): 20 patches at evenly spaced positions of the valid cells.
+double alignmentCheck(const Field& P, const Mask& v, VolumeSampler& vol)
+{
+    const Field n = fillNormals(P, v);
+    std::vector<int> cells;
+    for (int y = 0; y < v.H; ++y)
+        for (int x = 0; x < v.W; ++x)
+            if (v(y, x) && std::isfinite(n(y, x, 0)) && std::isfinite(n(y, x, 1)) && std::isfinite(n(y, x, 2)))
+                cells.push_back(y * v.W + x);
+    if (cells.empty()) return 0.0;
+    int hits = 0, total = 0;
+    for (int j = 0; j < 20; ++j) {
+        const int c = cells[(size_t(j) * cells.size()) / 20 + cells.size() / 40];
+        const int py = c / v.W, px = c % v.W;
+        std::vector<cv::Vec3d> pts;
+        for (int y = py; y < std::min(py + 8, v.H); ++y)
+            for (int x = px; x < std::min(px + 8, v.W); ++x) {
+                if (!(v(y, x) && std::isfinite(n(y, x, 0)) && std::isfinite(n(y, x, 1)) && std::isfinite(n(y, x, 2)))) continue;
+                for (int h = -6; h <= 6; ++h)
+                    pts.emplace_back(P(y, x, 0) + h * n(y, x, 0), P(y, x, 1) + h * n(y, x, 1), P(y, x, 2) + h * n(y, x, 2));
+            }
+        const std::vector<float> prof = sampleVolume(vol, pts);
+        for (size_t i = 0; i + 13 <= prof.size(); i += 13) {
+            int best = 0;
+            for (int h = 1; h < 13; ++h) if (prof[i + h] > prof[i + best]) best = h;
+            hits += (std::abs(best - 6) <= 2 && prof[i + best] >= 100.0f) ? 1 : 0;
+            ++total;
+        }
+    }
+    return total ? double(hits) / total : 0.0;
+}
+
+Result run(const Field& P, const Mask& v, const Field& T, const Mask& tv, const cv::Mat_<uint8_t>& support,
+           VolumeSampler& pr, const Model& model, const Options& options)
+{
+    const int H = v.H, W = v.W;
+    Result res;
+    res.features.create(H, W);
+    std::fill(reinterpret_cast<double*>(res.features.data), reinterpret_cast<double*>(res.features.data) + size_t(H) * W * FeatureCount, kNaN);
+    res.fill1.create(H, W);
+    res.fill1.setTo(cv::Scalar::all(kNaN));
+    res.fill2.create(H, W);
+    res.fill2.setTo(cv::Scalar::all(kNaN));
+
+    res.alignment = options.alignmentOverride >= 0 ? options.alignmentOverride : alignmentCheck(P, v, pr);
+
+    std::vector<int> lab;
+    const int nh = labelComponents(fillHoles(v), lab);
+    cv::Mat_<uint8_t> traced(H, W);
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) traced(y, x) = v(y, x);
+    const cv::Mat_<double> rd = detail::distanceToTraced(traced);
+
+    std::vector<std::vector<int>> members(nh + 1);
+    for (int i = 0; i < H * W; ++i) if (lab[i]) members[lab[i]].push_back(i);
+    for (int k = 1; k <= nh; ++k) {
+        const auto& cells = members[k];
+        const int size = int(cells.size());
+        if (size < 1 || size > options.maxHoleCells) continue;
+        if (!std::all_of(cells.begin(), cells.end(), [&](int i) { return tv.m[i] != 0; })) continue;
+        ++res.holes;
+        int ymin = H, ymax = 0, xmin = W, xmax = 0;
+        for (int i : cells) { ymin = std::min(ymin, i / W); ymax = std::max(ymax, i / W); xmin = std::min(xmin, i % W); xmax = std::max(xmax, i % W); }
+        const int sy0 = std::max(ymin - 4, 0), sy1 = std::min(ymax + 5, H), sx0 = std::max(xmin - 4, 0), sx1 = std::min(xmax + 5, W);
+        Mask unk(sy1 - sy0, sx1 - sx0);
+        for (int i : cells) unk(i / W - sy0, i % W - sx0) = 1;
+        const Mask known = v.crop(sy0, sy1, sx0, sx1);
+        const Field Pr = P.crop(sy0, sy1, sx0, sx1), Tin = T.crop(sy0, sy1, sx0, sx1);
+        Field N1, N2;
+        NetInfo info;
+        try {
+            N1 = netFill(Pr, known, unk, pr, 40, nullptr, &info);
+            N2 = netFill(Pr, known, unk, pr, 10, &Tin, nullptr);
+        } catch (const std::exception& e) {
+            res.log.push_back("hole " + std::to_string(k) + " second fill failed: " + e.what());
+            ++res.holesSkipped;
+            continue;
+        }
+        const Mask use = known | unk;
+        Field nT = fillNormals(Tin, use);
+        for (double& a : nT.a) if (std::isnan(a)) a = 0.0;
+        auto dist = [&](const Field& A, const Field& B, int y, int x) {
+            double s = 0.0;
+            for (int c = 0; c < 3; ++c) s += (A(y, x, c) - B(y, x, c)) * nT(y, x, c);
+            return std::abs(s);
+        };
+        auto strength = [&](const Field& A) {
+            std::vector<cv::Vec3d> pts;
+            for (int y = 0; y < unk.H; ++y)
+                for (int x = 0; x < unk.W; ++x)
+                    if (unk(y, x))
+                        for (int h = -1; h <= 1; ++h)
+                            pts.emplace_back(A(y, x, 0) + h * nT(y, x, 0), A(y, x, 1) + h * nT(y, x, 1), A(y, x, 2) + h * nT(y, x, 2));
+            const std::vector<float> s = sampleVolume(pr, pts);
+            std::vector<double> out(s.size() / 3);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = std::max({s[3 * i], s[3 * i + 1], s[3 * i + 2]});
+            return out;
+        };
+        const std::vector<double> sTr = strength(Tin), sPol = strength(N2);
+        int j = 0;
+        for (int y = 0; y < unk.H; ++y)
+            for (int x = 0; x < unk.W; ++x) {
+                if (!unk(y, x)) continue;
+                const int gy = sy0 + y, gx = sx0 + x;
+                auto& f = res.features(gy, gx);
+                const uint8_t sup = support.empty() ? 0 : support(gy, gx);
+                f[Sup] = sup > 0 ? sup : 3;
+                f[DTn] = dist(N1, Tin, y, x);
+                f[RimDist] = rd(gy, gx);
+                f[STr] = sTr[j];
+                f[SPol] = sPol[j];
+                f[DPn] = dist(N2, N1, y, x);
+                f[Size] = size;
+                f[Margin] = info.margin[size_t(y) * unk.W + x];
+                res.fill1(gy, gx) = cv::Vec3d(N1(y, x, 0), N1(y, x, 1), N1(y, x, 2));
+                res.fill2(gy, gx) = cv::Vec3d(N2(y, x, 0), N2(y, x, 1), N2(y, x, 2));
+                ++j;
+            }
+    }
+
+    res.trust = cv::Mat_<uint8_t>(H, W, uint8_t(0));
+    res.riskU8 = cv::Mat_<uint8_t>(H, W, uint8_t(0));
+    res.risk = cv::Mat_<double>(H, W, kNaN);
+    const bool aligned = res.alignment >= options.minAlignment;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const bool filled = !v(y, x) && tv(y, x);
+            if (!filled) continue;
+            ++res.filled;
+            std::array<double, FeatureCount> f;
+            for (int i = 0; i < FeatureCount; ++i) f[i] = res.features(y, x)[i];
+            const bool done = std::isfinite(f[DTn]);
+            res.trust(y, x) = 3;
+            res.riskU8(y, x) = 255;
+            if (!done) continue;
+            ++res.scored;
+            const double p = risk(f, model);
+            res.risk(y, x) = p;
+            res.riskU8(y, x) = uint8_t(std::nearbyint(254.0 * p) + 1); // numpy rounds half to even
+            if (aligned) res.trust(y, x) = trustClass(p, model);
+        }
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            switch (res.trust(y, x)) {
+            case 1: ++res.trusted; break;
+            case 2: ++res.check; break;
+            case 3: ++res.doNotRead; break;
+            default: break;
+            }
+        }
+    return res;
+}
+
+void toField(const cv::Mat_<cv::Vec3f>& pts, Field& F, Mask& valid)
+{
+    F = Field(pts.rows, pts.cols, 3);
+    valid = Mask(pts.rows, pts.cols);
+    for (int y = 0; y < pts.rows; ++y)
+        for (int x = 0; x < pts.cols; ++x) {
+            const cv::Vec3f& p = pts(y, x);
+            for (int c = 0; c < 3; ++c) F(y, x, c) = double(p[c]);
+            valid(y, x) = p[0] != -1.0f;
+        }
+}
+
+} // namespace
+
+double risk(const std::array<double, FeatureCount>& features, const Model& model)
+{
+    double t[FeatureCount];
+    for (int i = 0; i < FeatureCount; ++i) {
+        double x = std::isnan(features[i]) ? 30.0 : features[i];
+        if (i == DTn || i == DPn || i == RimDist || i == Size) x = std::log1p(x);
+        if (i == STr || i == SPol) x /= 255.0;
+        t[i] = x * model.coef[i];
+    }
+    // numpy's pairwise sum of 8 terms
+    const double z = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
+    return logistic(z + model.intercept);
+}
+
+uint8_t trustClass(double p, const Model& model)
+{
+    if (p <= model.trustBelow) return 1;
+    if (p <= model.blockAbove) return 2;
+    return 3;
+}
+
+Result secondOpinion(const cv::Mat_<cv::Vec3f>& original, const cv::Mat_<cv::Vec3f>& inpainted,
+                     const cv::Mat_<uint8_t>& support, VolumeSampler& sampler, const Model& model, const Options& options)
+{
+    if (original.size() != inpainted.size()) throw std::invalid_argument("second opinion: surfaces differ in size");
+    Field P, T;
+    Mask v, tv;
+    toField(original, P, v);
+    toField(inpainted, T, tv);
+    return run(P, v, T, tv, support, sampler, model, options);
+}
+
+Result secondOpinion(const cv::Mat_<cv::Vec3f>& inpainted, const cv::Mat_<uint8_t>& filledMask,
+                     const cv::Mat_<uint8_t>& support, VolumeSampler& sampler, const Model& model, const Options& options)
+{
+    if (filledMask.size() != inpainted.size()) throw std::invalid_argument("second opinion: mask and surface differ in size");
+    cv::Mat_<cv::Vec3f> original = inpainted.clone();
+    for (int y = 0; y < original.rows; ++y)
+        for (int x = 0; x < original.cols; ++x)
+            if (filledMask(y, x)) original(y, x) = cv::Vec3f(-1.0f, -1.0f, -1.0f);
+    return secondOpinion(original, inpainted, support, sampler, model, options);
+}
+
+nlohmann::json trustReport(const Result& r, const cv::Mat_<cv::Vec3f>& inpainted, const std::string& prediction, const Model& model)
+{
+    int scored = 0;
+    double coordSum = 0.0;
+    for (int y = 0; y < r.trust.rows; ++y)
+        for (int x = 0; x < r.trust.cols; ++x)
+            if (r.trust(y, x) != 0) {
+                ++scored;
+                const cv::Vec3f& p = inpainted(y, x);
+                coordSum += double(p[0]) + double(p[1]) + double(p[2]);
+            }
+    return {{"fingerprint", {{"rows", r.trust.rows}, {"cols", r.trust.cols}, {"scored_cells", scored}, {"coord_sum", coordSum}}},
+            {"filled_cells", r.filled},
+            {"trusted", r.trusted},
+            {"check", r.check},
+            {"do_not_read", r.doNotRead},
+            {"alignment", r.alignment},
+            {"thresholds", {model.trustBelow, model.blockAbove}},
+            {"prediction", prediction},
+            {"target", "polish fill off by > 4 vx"},
+            {"engine", "C++ port of inpaint_second_opinion.py (vc_inpaint_trust)"}};
+}
+
+struct ZarrSampler::Impl {
+    vcr::zarr::OpenedArray level;
+};
+
+ZarrSampler::ZarrSampler(const std::string& location, std::size_t memoryCacheBytes)
+    : _impl(std::make_unique<Impl>()), _location(location)
+{
+    vcr::zarr::OpenOptions options;
+    options.access = vcr::zarr::resolveAccess(location);
+    options.memoryCache = std::make_shared<vcr::MemoryCache>(memoryCacheBytes);
+    _impl->level = vcr::zarr::openPyramidLevel(location, 0, options);
+    if (!_impl->level.array || _impl->level.array->ndim() != 3) throw std::invalid_argument("second opinion: " + location + " is not a 3D array");
+}
+
+ZarrSampler::~ZarrSampler() = default;
+
+void ZarrSampler::sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out)
+{
+    std::vector<double> zyx(xyz.size() * 3);
+    for (size_t i = 0; i < xyz.size(); ++i) {
+        zyx[3 * i] = xyz[i][2];
+        zyx[3 * i + 1] = xyz[i][1];
+        zyx[3 * i + 2] = xyz[i][0];
+    }
+    out.resize(xyz.size());
+    if (!xyz.empty()) _impl->level.array->sample_linear(zyx.data(), xyz.size(), _impl->level.meta.type, false, out.data());
+}
+
+namespace detail {
+
+cv::Mat_<double> upsampleCubic(const cv::Mat_<double>& a, int f)
+{
+    Field A(a.rows, a.cols, 1);
+    for (int y = 0; y < a.rows; ++y) for (int x = 0; x < a.cols; ++x) A(y, x) = a(y, x);
+    const Field o = upsampleGrid(A, f);
+    cv::Mat_<double> out(o.H, o.W);
+    for (int y = 0; y < o.H; ++y) for (int x = 0; x < o.W; ++x) out(y, x) = o(y, x);
+    return out;
+}
+
+std::vector<double> sgm(const std::vector<double>& D, int H, int W, int L, int s, double lam)
+{
+    std::vector<double> S(D.size(), 0.0), tmp;
+    const int dirs[8][2] = {{0, 1}, {0, -1}, {1, 0}, {-1, 0}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+    for (const auto& d : dirs) {
+        aggDir(D, tmp, H, W, L, d[0], d[1], s, lam);
+        for (size_t i = 0; i < S.size(); ++i) S[i] += tmp[i];
+    }
+    return S;
+}
+
+cv::Mat_<double> distanceToTraced(const cv::Mat_<uint8_t>& traced)
+{
+    const int H = traced.rows, W = traced.cols;
+    const double INF = 1e20;
+    cv::Mat_<double> g(H, W);
+    std::vector<double> f, d;
+    for (int x = 0; x < W; ++x) {
+        f.assign(H, 0.0);
+        for (int y = 0; y < H; ++y) f[y] = traced(y, x) ? 0.0 : INF;
+        edt1d(f, d);
+        for (int y = 0; y < H; ++y) g(y, x) = d[y];
+    }
+    cv::Mat_<double> out(H, W);
+    for (int y = 0; y < H; ++y) {
+        f.assign(g[y], g[y] + W);
+        edt1d(f, d);
+        for (int x = 0; x < W; ++x) out(y, x) = std::sqrt(d[x]);
+    }
+    return out;
+}
+
+} // namespace detail
+
+} // namespace vc::core::util::second_opinion
