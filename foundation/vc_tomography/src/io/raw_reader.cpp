@@ -64,6 +64,15 @@ struct RawReader::FileInfo {
     }
 };
 
+namespace {
+// where plain frame k lies in its file; a frame its file never received (-1) is an error only when it is read
+std::int64_t written(const std::vector<std::int64_t>& frame_offset, int k, const std::string& path) {
+    const std::int64_t at = frame_offset[static_cast<std::size_t>(k)];
+    if (at < 0) throw Error("RawReader: " + path + ": frame " + std::to_string(k) + " not written");
+    return at;
+}
+}  // namespace
+
 struct RawReader::Sync {
     std::atomic<std::uint64_t> bytes_read{0};
     std::mutex infos_mutex;  // RawReader::infos_
@@ -640,16 +649,17 @@ std::shared_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
         const herr_t rc = H5Dchunk_iter(d.id, H5P_DEFAULT, each, &walk);
         if (walk.bad_size) throw Error("RawReader: " + path + ": bad chunk size");
         if (rc < 0) throw Error("RawReader: " + path + ": the chunks cannot be listed");
-        for (hsize_t k = 0; k < dims[0]; ++k)
-            if (fi->frame_offset[k] < 0) throw Error("RawReader: " + path + ": frame " + std::to_string(k) + " not written");
+        // a frame not written (an entry stopped before its end: PHerc1482 D_TA, ESRF 2026-12-01, the last 2 slots of
+        // its last file) stays at -1, and only a read of it fails (written())
 #else
         for (hsize_t k = 0; k < dims[0]; ++k) {
             hsize_t off[3] = {k, 0, 0};
             unsigned mask = 0;
             haddr_t addr = HADDR_UNDEF;
             hsize_t size = 0;
-            if (H5Dget_chunk_info_by_coord(d.id, off, &mask, &addr, &size) < 0 || addr == HADDR_UNDEF)
-                throw Error("RawReader: " + path + ": frame " + std::to_string(k) + " not written");
+            // a frame not written (an entry stopped before its end: PHerc1482 D_TA, ESRF 2026-12-01, the last 2
+            // slots of its last file) stays at -1, and only a read of it fails (written())
+            if (H5Dget_chunk_info_by_coord(d.id, off, &mask, &addr, &size) < 0 || addr == HADDR_UNDEF) continue;
             if (static_cast<std::int64_t>(size) != frame_bytes) throw Error("RawReader: " + path + ": bad chunk size");
             fi->frame_offset[k] = static_cast<std::int64_t>(addr);
         }
@@ -840,7 +850,11 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
         }
         row0 = stored_row0.data(), nrows = nrows_given * bin_;
     }
-    // plain frames of remote files read by byte ranges: the rows are requested now, in the background
+    // plain frames of remote files read by byte ranges: the rows are requested now, in the background. A window is
+    // held (found by the reads) before its request goes out; if the request never goes out, the windows are failed,
+    // so that a read waiting for one reads its rows itself (and reports what is wrong) instead of waiting forever.
+    auto items = std::make_shared<std::vector<std::shared_ptr<Sync::Rows>>>();
+    bool sent = false;
     try {
         bool on = false;
         {
@@ -859,14 +873,13 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
             }
             const std::size_t row_bytes = static_cast<std::size_t>(cols_) * sample_bytes_;
             auto ranges = std::make_shared<std::vector<io::source::Range>>();
-            auto items = std::make_shared<std::vector<std::shared_ptr<Sync::Rows>>>();
             for (std::size_t i = 0; i < n; ++i) {
                 const int f = file_index[i];
                 if (f < 0 || static_cast<std::size_t>(f) >= files_.size() || !remote_[f]) continue;
                 const FileInfo& fi = info(f);
                 if (!ranged(f)) continue;
                 const int k = frame_index[i];
-                if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) continue;
+                if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size() || fi.frame_offset[k] < 0) continue;
                 const int a = std::max(0, row0[i]), b = std::min(rows_, row0[i] + nrows);
                 if (b <= a) continue;
                 const std::uint64_t key = Sync::ahead_key(f, k);
@@ -884,8 +897,8 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
                     sync_->rows_order.push_back({key, item});
                     sync_->rows_bytes += need;
                 }
+                items->push_back(item);
                 ranges->push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes), need, item->data.data()});
-                items->push_back(std::move(item));
             }
             if (!ranges->empty()) {
                 Sync* const S = sync_.get();
@@ -904,10 +917,18 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
                     }
                     S->ahead_done.notify_all();
                 }));
+                sent = true;
             }
         }
     } catch (const std::exception&) {
         // a file that cannot be inspected: the read reports it
+    }
+    if (!sent && !items->empty()) {
+        {
+            std::lock_guard<std::mutex> lock(sync_->ahead);
+            for (auto& item : *items) item->failed = true;
+        }
+        sync_->ahead_done.notify_all();
     }
     if (!ahead_) return;
     {
@@ -1115,6 +1136,7 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
             for (std::size_t i : *it->second) {
                 const int k = frame_index[i];
                 if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) throw Error("RawReader: frame index out of range in " + files_[f]);
+                written(fi.frame_offset, k, files_[f]);
                 std::uint8_t* dst = out + i * out_stride;
                 const int r0 = row0[i];
                 const int a = std::max(0, r0), b = std::min(rows_, r0 + nrows);
@@ -1260,6 +1282,7 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                     const int k = frame_index[i];
                     if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size())
                         throw Error("RawReader: frame index out of range in " + path);
+                    written(fi.frame_offset, k, path);
                     std::uint8_t* dst = out + i * out_stride;
                     const int r0 = row0[i];
                     const int a = std::max(0, r0), b = std::min(rows_, r0 + nrows);
@@ -1337,7 +1360,7 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
                         for (std::size_t j = 0; j < m; ++j) {
                             const int k = frame_index[v[s + j]];
                             if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) throw Error("RawReader: frame index out of range in " + files_[f]);
-                            ranges.push_back({&files_[f], fi.frame_offset[k], frame_values * 2, buf.data() + j * frame_values});
+                            ranges.push_back({&files_[f], written(fi.frame_offset, k, files_[f]), frame_values * 2, buf.data() + j * frame_values});
                         }
                         io::source::read(ranges);
                         sync_->bytes_read.fetch_add(m * frame_values * 2, std::memory_order_relaxed);
@@ -1407,6 +1430,7 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
                         const int k = frame_index[i];
                         if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size())
                             throw Error("RawReader: frame index out of range in " + path);
+                        written(fi.frame_offset, k, path);
                         for (int r0 = 0; r0 < rows_; r0 += nrows) {
                             const int nr = std::min(nrows, rows_ - r0);
                             pread_all(fd, buf.data(), static_cast<std::size_t>(nr) * row_bytes,

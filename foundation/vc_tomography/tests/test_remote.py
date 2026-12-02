@@ -588,3 +588,58 @@ def test_a_private_bucket_without_credentials_says_so(tmp_path, monkeypatch, no_
         monkeypatch.delenv("AWS_ROLE_ARN")
         with pytest.raises(Exception, match="denied.*unsigned"):
             bliss.discover_scans(f"s3://{bucket}/acq")
+
+
+def test_frames_a_file_never_received_fail_only_when_read(tmp_path, no_stream_directory):
+    """An entry stopped before its end leaves slots in its last detector file that were never written (PHerc1482 D_TA,
+    ESRF 2026-12-01: the last 2 of det3_1019.h5): the frames written are read, on disk and remotely; a frame not
+    written is an error when it is read, not before."""
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    path = bucket / "scan" / "det3_0000.h5"
+    path.parent.mkdir(parents=True)
+    data = np.random.default_rng(3).integers(0, 60000, (8, 96, 128)).astype(np.uint16)
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(name, shape=(10, 96, 128), dtype=np.uint16, chunks=(1, 96, 128))
+        d[:8] = data                                                     # slots 8 and 9: never written
+    fi, fr, row0 = np.zeros(8, np.int32), np.arange(8, dtype=np.int32), np.full(8, 10, np.int32)
+    with s3_server(bucket) as url:
+        for r in (_core.RawReader([str(path)], name, 96, 128), _core.RawReader([f"{url}/scan/det3_0000.h5"], name, 96, 128)):
+            assert np.array_equal(r.read_frames(fi, fr, 2), data)
+            assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), data[:, 10:30])
+            r.prefetch_rows(np.zeros(10, np.int32), np.arange(10, dtype=np.int32), np.zeros(10, np.int32), 32)
+            assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), data[:, 10:30])
+            for read in (lambda: r.read_frames(fi[:1], fr[:1] + 8, 2), lambda: r.read_rows(fi[:1], fr[:1] + 9, row0[:1], 20, 2)):
+                with pytest.raises(ValueError, match="frame [89] not written"):
+                    read()
+
+
+_READ_AFTER_A_FAILED_ANNOUNCEMENT = """
+import sys
+import numpy as np
+from vc_tomography import _core
+url, name = sys.argv[1], sys.argv[2]
+r = _core.RawReader([f"{url}/scan/det3_0000.h5", f"{url}/scan/det3_0001.h5"], name, 96, 128)
+fi, fr, row0 = np.zeros(4, np.int32), np.arange(4, dtype=np.int32), np.full(4, 10, np.int32)
+first = r.read_rows(fi, fr, row0, 20, 2)
+r.prefetch_rows(np.array([0, 0, 0, 0, 1], np.int32), np.arange(5, dtype=np.int32), np.zeros(5, np.int32), 40)
+assert np.array_equal(r.read_rows(fi, fr, row0, 20, 2), first)
+print("read")
+"""
+
+
+def test_rows_announced_with_a_file_that_cannot_be_inspected_are_still_read(tmp_path, no_stream_directory):
+    """Rows announced ahead in one batch with a file that turns out unreadable: the windows of the batch's other
+    frames were held before the batch's request was to go out, and a read of them took them as coming and waited
+    for ever (the D pair's calibration, ESRF 2026-12-01). They are read now (in a process of their own, so that
+    a hang fails the test instead of stopping it)."""
+    import subprocess
+    import sys
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    _frames(bucket / "scan" / "det3_0000.h5", 8, 1)
+    good = (bucket / "scan" / "det3_0000.h5").stat().st_size
+    (bucket / "scan" / "det3_0001.h5").write_bytes(np.random.default_rng(2).integers(0, 256, good, np.uint8).tobytes())
+    with s3_server(bucket) as url:
+        done = subprocess.run([sys.executable, "-c", _READ_AFTER_A_FAILED_ANNOUNCEMENT, url, name], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip() == "read", done.stderr[-2000:]
