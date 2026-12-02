@@ -374,8 +374,11 @@ Record read_record(const std::string& h5_path, bool frame_files) {
         if (h5::exists(f.id, companion)) read_monitor(f.id, companion, s.monitor);
         if (s.monitor.entry.empty()) read_monitor(f.id, entry, s.monitor);
 
-        if (live) cut_to(s, s.n_frames);  // (the lists have grown past the frames taken)
-        else leave_out_frames_without_record(s);
+        // (live: the lists have grown past the frames taken. Ended: an entry stopped before its end records the
+        // positions of every exposure planned and fewer frames, the first ones, at the first positions (PHerc1482
+        // D_TA, ESRF 2026-12-01: 102 000 angles and heights, 101 998 frames, its timers empty); as bliss's scans.)
+        cut_to(s, s.n_frames);
+        if (!live) leave_out_frames_without_record(s);
         if (frame_files) read_frame_files(rec.detector, s);
         rec.stretches.push_back(std::move(s));
     }
