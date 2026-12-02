@@ -34,7 +34,7 @@ whose positions add up to it (`["ss1_y1", "ss1_y3"]` for PHerc0051.04.08, where 
 `propagation_distance_m` is needed for Paganin and the other phase filters.
 `fan_sense` is the sign of the divergence relative to the recorded angle (`-1` at I12, `1` at BM18; default `1`).
 
-### Reading the scans from a public S3 bucket
+### Reading the scans from S3
 
 `PROJ` may be a remote location instead of a folder: `s3://bucket/prefix`, the bucket's https address
 (`https://bucket.s3.region.amazonaws.com/prefix`), or the address the bucket's browser page shows
@@ -46,8 +46,15 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
     --z 8000 8128 --uint8 --tag block
 ```
 
-- The location must answer S3 listings (ListObjectsV2), and requests are anonymous: a public bucket. A plain web
-  server is not enough. The Diamond I12 (NeXus) layout is read from disk only.
+- The location must answer S3 listings (ListObjectsV2). A plain web server is not enough. The Diamond I12 (NeXus)
+  layout is read from disk only.
+- A private bucket is read with the AWS credentials the process has, the way the AWS command-line tools find them:
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (`AWS_SESSION_TOKEN`), the profile `AWS_PROFILE` (or `default`) of
+  `~/.aws`, or, in a Kubernetes pod whose service account has a role (IRSA), `AWS_ROLE_ARN` and
+  `AWS_WEB_IDENTITY_TOKEN_FILE` (and the container credentials endpoint of EKS Pod Identity). Temporary keys are
+  renewed before they run out. The bucket's region is asked of S3; `AWS_ENDPOINT_URL_S3` names another endpoint.
+  Requests are signed for any bucket but the open-data one; without credentials they go unsigned, and a private
+  bucket refuses them with an error that says so. Its https address is taken as `s3://bucket/prefix`.
 - Master files are read into memory. Frames are requested by byte ranges, only the rows that are needed; the
   calibrations and single slices (`--fractions`, `-n`) read this way and write no frame to disk.
 - A range of slices (`--z`, `--heights`) comes back to the other rows of the same frames chunk after chunk. The
@@ -452,7 +459,7 @@ vol = r.reconstruct_heights(h, h + 32)                        # 32 slices from v
 `HelicalRecon` takes the same parameters as `--set` (`params={...}`) and the same `projection_store`, `reduce` and
 `bin` options. `vc_tomography.band.BandComposite` computes surface composites from the projections.
 
-`"PROJ"` may be a remote location (see [Reading the scans from a public S3 bucket](#reading-the-scans-from-a-public-s3-bucket)).
+`"PROJ"` may be a remote location (see [Reading the scans from S3](#reading-the-scans-from-s3)).
 From Python every remote read is by byte ranges unless the reconstructor is told what will be asked of it:
 `vc_tomography.set_stream_directory(DIR)`, then `SliceReconstructor.plan([(h_lo, h_hi), ...])` with the chunks in
 the order they will be reconstructed. `vc_tomography.remote_counts()` reports the requests made and what is held.

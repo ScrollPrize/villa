@@ -93,9 +93,9 @@ opening reads what is there then. A geometry calibration made on a scan in progr
 a reconstruction uses the frames the calibration placed: after the scan has grown, give another `--cache_dir` (or
 remove its `geometry.json`) to use the new frames.
 
-The scans may be given as remote locations (a public S3 bucket; see
-[Reconstructing a scan](reconstruction.md#reading-the-scans-from-a-public-s3-bucket)): the calibrations then
-request the rows they compare by byte ranges and write no frame to disk.
+The scans may be given as remote locations (an S3 bucket; see
+[Reconstructing a scan](reconstruction.md#reading-the-scans-from-s3)): the calibrations then request the rows
+they compare by byte ranges and write no frame to disk.
 
 ### Commands by scan type
 

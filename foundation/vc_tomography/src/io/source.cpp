@@ -18,6 +18,7 @@
 #include <set>
 #include <span>
 #include <thread>
+#include <ctime>
 
 #include "io/paths.hpp"
 #include "io/text_file.hpp"
@@ -369,28 +370,137 @@ std::shared_ptr<Folder> sftp_folder(const std::string& location) {
     return out;
 }
 
-// the origin and the key of a remote location ("https://host/a/b" -> "https://host", "a/b")
-std::pair<std::string, std::string> split(const std::string& location) {
+// ---------------------------------------------------------------- S3 and HTTP
+// An s3:// location (s3://bucket/key, or s3+REGION://bucket/key) is requested from its bucket's endpoint, signed
+// (AWS Signature Version 4) when the process has AWS credentials: keys in the environment, a profile, or the
+// temporary keys of a Kubernetes service account's role (vc_reader's awsCredentials, which refreshes them). Without
+// credentials, or for an http(s):// location, requests go unsigned, as to a public bucket.
+constexpr std::int64_t kKeysChecked = 300;  // ask for the credentials again after this many seconds
+
+struct Bucket {
+    std::string origin;  // the URL objects' keys are appended to (no trailing '/')
+    std::mutex mutex;
+    vcr::zarr::Access access;  // guarded by mutex
+    std::int64_t checked = 0;  // guarded by mutex
+    std::unique_ptr<vcr::http::Session> session;  // signing; null: requests are unsigned
+};
+
+std::string env_text(const char* name, std::string otherwise = {}) {
+    const char* v = std::getenv(name);
+    std::string text = v && *v ? std::string(v) : std::move(otherwise);
+    while (!text.empty() && text.back() == '/') text.pop_back();
+    return text;
+}
+
+std::int64_t now_s() { return static_cast<std::int64_t>(std::time(nullptr)); }
+
+void sign_with(Bucket& b) {  // (b.mutex held)
+    b.session->sign({b.access.auth.user, b.access.auth.secret, b.access.auth.token, b.access.auth.region});
+    b.checked = now_s();
+}
+
+// the bucket's keys asked for again when it is time (or `now`, after a refusal); false when there are none
+bool refresh(Bucket& b, bool now) {
+    if (!b.session) return false;
+    std::lock_guard<std::mutex> lock(b.mutex);
+    const std::int64_t t = now_s();
+    const bool expiring = b.access.auth.expires && b.access.auth.expires - 600 <= t;
+    if (!now && !expiring && t - b.checked < kKeysChecked) return true;
+    try {
+        vcr::zarr::reloadEnvironmentKeys(b.access);
+    } catch (const std::exception& e) {
+        throw IoError(std::string("cannot renew the AWS credentials: ") + e.what());
+    }
+    sign_with(b);
+    return true;
+}
+
+std::pair<std::string, std::string> s3_parts(const std::string& location) {  // s3[+region]://bucket/key -> bucket, key
+    const std::size_t scheme = location.find("://") + 3;
+    const std::size_t slash = location.find('/', scheme);
+    std::string bucket = location.substr(scheme, slash == std::string::npos ? std::string::npos : slash - scheme);
+    std::string key = slash == std::string::npos ? std::string() : location.substr(slash + 1);
+    while (!key.empty() && key.back() == '/') key.pop_back();
+    if (bucket.empty()) throw Error("no bucket in " + location);
+    return {bucket, key};
+}
+
+Bucket& bucket(const std::string& location) {
+    static std::mutex mutex;
+    static std::map<std::string, std::unique_ptr<Bucket>> buckets;
+    const std::size_t scheme = location.find("://");
+    const auto [name, key] = s3_parts(location);
+    const std::string id = location.substr(0, scheme) + "://" + name;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& b = buckets[id];
+    if (b) return *b;
+    b = std::make_unique<Bucket>();
+    vcr::zarr::Access access;
+    try {
+        access = vcr::zarr::resolveAccess("s3://" + name, vcr::zarr::AuthMode::Auto);  // (the bucket's own region)
+    } catch (const std::exception& e) {
+        throw IoError("cannot get AWS credentials for " + id + ": " + e.what());
+    }
+    if (access.kind == vcr::zarr::Access::Kind::S3) {
+        b->origin = access.url("s3://" + name + "/");
+        b->access = std::move(access);
+        b->session = std::make_unique<vcr::http::Session>([] {
+            vcr::http::Options o;
+            o.connections = kConnections;
+            return o;
+        }());
+        std::lock_guard<std::mutex> keys(b->mutex);
+        sign_with(*b);
+    } else if (const std::string endpoint = env_text("AWS_ENDPOINT_URL_S3", env_text("AWS_ENDPOINT_URL")); !endpoint.empty()) {
+        b->origin = endpoint + "/" + name;  // unsigned, path-style at the endpoint given
+    } else {  // unsigned: the bucket's own regional endpoint
+        std::string regional = location.substr(0, scheme) + "://" + name;
+        if (regional.rfind("s3://", 0) == 0)
+            if (const auto region = vcr::zarr::bucketRegion(name)) regional = "s3+" + *region + "://" + name;
+        b->origin = vcr::zarr::httpUrl(regional);
+    }
+    while (!b->origin.empty() && b->origin.back() == '/') b->origin.pop_back();
+    return *b;
+}
+
+// where a remote location is requested: the origin and key ("https://host/a/b" -> "https://host", "a/b") and,
+// for an s3:// location, its bucket
+struct Where {
+    std::string origin, key;
+    Bucket* bucket = nullptr;
+};
+Where where(const std::string& location) {
+    if (location.rfind("s3://", 0) == 0 || location.rfind("s3+", 0) == 0) {
+        Bucket& b = bucket(location);
+        return {b.origin, s3_parts(location).second, &b};
+    }
     const auto p = vcr::s3::splitPrefixUrl(location);
     if (!p) throw Error("not a remote location: " + location);
     std::string key = p->key;
     while (!key.empty() && key.back() == '/') key.pop_back();
-    return {p->origin, key};
+    return {p->origin, key, nullptr};
 }
 
-std::string request_url(const std::string& location) {
-    const auto [origin, key] = split(location);
-    return vcr::s3::objectUrl(origin, key);
-}
-
-vcr::http::Response get(const std::string& url, const vcr::http::Headers& headers = {}) {
+vcr::http::Response get(const Where& w, const std::string& url, const vcr::http::Headers& headers = {}) {
     Slot slot;
     vcr::http::Response r;
+    const bool signing = w.bucket && refresh(*w.bucket, false);
+    vcr::http::Session& through = signing ? *w.bucket->session : session();
     try {
-        r = session().request("GET", url, {}, headers);
+        r = through.request("GET", url, {}, headers);
+        // refused or expired keys: renewed once (a role's keys can run out between two checks)
+        if (signing && (r.status == 403 || (r.status == 400 && r.body.find("ExpiredToken") != std::string::npos))) {
+            refresh(*w.bucket, true);
+            r = through.request("GET", url, {}, headers);
+        }
+    } catch (const IoError&) {
+        throw;
     } catch (const std::exception& e) {
         throw IoError("cannot read " + url + ": " + e.what());
     }
+    if (r.status == 401 || r.status == 403)
+        throw IoError("access to " + url + " denied (HTTP " + std::to_string(r.status) + ", " +
+                      (signing ? "signed with the AWS credentials found)" : "unsigned: give an s3:// location and AWS credentials for a private bucket)"));
     Shared& s = shared();
     std::lock_guard<std::mutex> lock(s.mutex);
     ++s.counts.requests;
@@ -398,16 +508,20 @@ vcr::http::Response get(const std::string& url, const vcr::http::Headers& header
     return r;
 }
 
-// Stream bytes [offset, offset + length) of a remote HTTP/S3 object directly into `dst` (zero-copy).
+// Stream bytes [offset, offset + length) of a remote HTTP/S3 object directly into `dst` (zero-copy). Signed as get()
+// signs: through the bucket's session, and a refusal or an expired token renews the keys and retries once.
 void http_get_range_into(const std::string& location, std::int64_t offset, std::size_t length, char* dst) {
     if (length == 0) return;
     Slot slot;
     const std::string range = "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + static_cast<std::int64_t>(length) - 1);
-    const std::string url = request_url(location);
+    const Where w = where(location);
+    const std::string url = vcr::s3::objectUrl(w.origin, w.key);
+    const bool signing = w.bucket && refresh(*w.bucket, false);
+    vcr::http::Session& through = signing ? *w.bucket->session : session();
     std::size_t written = 0;
     long status = 0;
-    try {
-        status = session().get_stream(
+    const auto attempt = [&] {
+        return through.get_stream(
             url,
             [&] { written = 0; },
             [&](const char* p, std::size_t n) {
@@ -417,7 +531,23 @@ void http_get_range_into(const std::string& location, std::int64_t offset, std::
             },
             {{"Range", range}, {"Accept-Encoding", "identity"}},
             206);
+    };
+    // (get_stream throws for a refusal: "GET url: HTTP 403: ...", an expired token's 400 naming ExpiredToken)
+    const auto denied = [](const std::string& what) { return what.find("HTTP 401") != std::string::npos || what.find("HTTP 403") != std::string::npos; };
+    const auto expired = [](const std::string& what) { return what.find("HTTP 400") != std::string::npos && what.find("ExpiredToken") != std::string::npos; };
+    try {
+        try {
+            status = attempt();
+        } catch (const std::exception& e) {
+            if (!signing || !(denied(e.what()) || expired(e.what()))) throw;
+            refresh(*w.bucket, true);
+            status = attempt();
+        }
+    } catch (const IoError&) {
+        throw;
     } catch (const std::exception& e) {
+        if (denied(e.what()))
+            throw IoError("access to " + url + " denied (" + (signing ? "signed with the AWS credentials found)" : "unsigned: give an s3:// location and AWS credentials for a private bucket)") + ": " + e.what());
         throw IoError("cannot read " + url + ": " + e.what());
     }
     {
@@ -492,12 +622,12 @@ std::shared_ptr<const Folder> folder(const std::string& location) {
         std::lock_guard<std::mutex> lock(s.mutex);
         return s.folders.emplace(location, std::move(listed)).first->second;
     }
-    const auto [origin, key] = split(location);
-    const vcr::s3::Prefix prefix{origin, key.empty() ? std::string() : key + "/"};
+    const Where w = where(location);
+    const vcr::s3::Prefix prefix{w.origin, w.key.empty() ? std::string() : w.key + "/"};
     auto out = std::make_shared<Folder>();
     std::string token;
     do {
-        const vcr::http::Response r = get(vcr::s3::listUrl(prefix, "/", token));
+        const vcr::http::Response r = get(w, vcr::s3::listUrl(prefix, "/", token));
         vcr::s3::ListPage page;
         try {
             if (r.status != 200) throw std::runtime_error("status " + std::to_string(r.status));
@@ -600,10 +730,15 @@ std::string absolute(const std::string& given) {
         while (url.size() > 8 && url.back() == '/') url.pop_back();
         return url;
     }
-    std::string url = vcr::zarr::httpUrl(given);  // s3://bucket/key -> https://bucket.s3.amazonaws.com/key
+    // a public bucket's objects as https://bucket.s3.amazonaws.com/key (requested unsigned, as before); any other
+    // bucket's, however given, as s3://bucket/key: requested signed when there are AWS credentials
+    std::string url = given;
+    if (vcr::zarr::isPublicLocation(url)) url = vcr::zarr::httpUrl(url);
     // the address a bucket's browser page shows: .../index.html#key/
     if (const std::size_t at = url.find("/index.html#"); at != std::string::npos) url = url.substr(0, at) + "/" + url.substr(at + 12);
     if (const std::size_t at = url.find_first_of("?#"); at != std::string::npos) url.erase(at);
+    if (url.rfind("http", 0) == 0 && !vcr::zarr::isPublicLocation(url))
+        if (const auto s3 = vcr::zarr::s3Location(url)) url = *s3;
     return normal(url);
 }
 
