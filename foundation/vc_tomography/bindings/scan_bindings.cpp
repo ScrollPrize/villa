@@ -122,8 +122,8 @@ void bind_scan(nb::module_& m) {
             nb::list companions;
             for (std::size_t k = 1; k < g.size(); ++k) companions.append(scans[static_cast<std::size_t>(g[k])]);
             nb::dict d;
-            d["main"] = scans[static_cast<std::size_t>(g[0])], d["companion"] = companions[0], d["companions"] = companions;
+            d["main"] = scans[static_cast<std::size_t>(g[0])], d["companion"] = companions.size() ? nb::object(companions[0]) : nb::none(), d["companions"] = companions;
             return d;
         },
-        "scans"_a, "The one family of an extended field of view among `scans`: {main, companion, companions}");
+        "scans"_a, "The one family of an extended field of view among `scans`: {main, companion, companions}; a scan alone: companion None");
 }

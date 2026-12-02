@@ -128,7 +128,7 @@ std::optional<TetraName> parse_tetra_name(const std::string& name);
 std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans);
 
 // The one family among `scans` (throws when there are none or several, or when its members are not compatible):
-// indices of the main scan first, then its companions.
+// indices of the main scan first, then its companions. `scans` of one scan without a family: that scan alone ({0}).
 std::vector<int> pair_companions(const std::vector<Scan>& scans);
 
 }  // namespace vc_tomography::calibration

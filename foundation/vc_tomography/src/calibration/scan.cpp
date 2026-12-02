@@ -1020,6 +1020,8 @@ std::vector<std::vector<int>> group_companions(const std::vector<Scan>& scans) {
 
 std::vector<int> pair_companions(const std::vector<Scan>& scans) {
     const auto groups = group_companions(scans);
+    // a scan alone (a folder of one acquisition without companions): itself; its axis must lie in its field
+    if (groups.empty() && scans.size() == 1) return {0};
     if (groups.size() != 1) {
         std::string list;
         for (const auto& g : groups) {
