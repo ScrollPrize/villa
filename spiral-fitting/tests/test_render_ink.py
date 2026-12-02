@@ -17,11 +17,13 @@ import render_ink
 
 
 class RenderInkPathTests(unittest.TestCase):
-    def _invoke_render(self, array, extra_args=(), *, stale_outputs=False, render_failure=False):
+    def _invoke_render(self, array, extra_args=(), *, stale_outputs=False, render_failure=False,
+                       windings=(1,)):
         meshes_dir = Path("meshes")
-        mesh = meshes_dir / "w001_spliced"
-        mesh.mkdir(parents=True, exist_ok=True)
-        (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz"}))
+        for winding in windings:
+            mesh = meshes_dir / f"w{winding:03d}_spliced"
+            mesh.mkdir(parents=True, exist_ok=True)
+            (mesh / "meta.json").write_text(json.dumps({"format": "tifxyz"}))
         commands = []
 
         def fake_build_full_concat(*_args):
@@ -53,6 +55,8 @@ class RenderInkPathTests(unittest.TestCase):
             Image.fromarray(array.astype(np.uint8)).save(output_dir / "slice.tif")
 
         with patch.object(render_ink, "read_step_and_voxel", return_value=(1, 1.0)), \
+             patch.object(render_ink, "concat_meshes", return_value=(np.ones((4, 10, 3)), None)), \
+             patch.object(render_ink, "save_tifxyz"), \
              patch.object(
                  render_ink,
                  "build_full_concat",
@@ -78,6 +82,99 @@ class RenderInkPathTests(unittest.TestCase):
                 ],
             )
         return result, commands, meshes_dir
+
+    def test_cache_gb_rejects_non_positive_and_non_integer_values(self):
+        for value in ("0", "-1", "1.5", "invalid"):
+            with self.subTest(value=value), CliRunner().isolated_filesystem():
+                result, commands, _ = self._invoke_render(
+                    np.ones((4, 10), dtype=np.uint8), ("--cache-gb", value),
+                )
+                self.assertEqual(result.exit_code, 2)
+                self.assertIn("Invalid value for '--cache-gb'", result.output)
+                self.assertFalse(commands)
+
+    def test_explicit_cache_gb_is_passed_to_every_strip(self):
+        with CliRunner().isolated_filesystem(), \
+             patch.object(render_ink, "usable_memory_bytes", side_effect=AssertionError):
+            result, commands, _ = self._invoke_render(
+                np.ones((4, 10), dtype=np.uint8),
+                ("--strips", "--no-full-scroll", "--no-flatten", "-j", "2", "--cache-gb", "3"),
+                windings=(1, 19),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual([cmd[cmd.index("--cache-gb") + 1] for cmd in commands], ["3", "3"])
+
+    def test_auto_cache_divides_default_by_actual_concurrency(self):
+        args = ("--strips", "--no-full-scroll", "--no-flatten", "-j", "7")
+        for memory, expected in ((14, "3"), (64, "8")):
+            with self.subTest(memory=memory), CliRunner().isolated_filesystem(), \
+                 patch.object(render_ink, "usable_memory_bytes", return_value=memory * (1 << 30)):
+                result, commands, _ = self._invoke_render(
+                    np.ones((4, 10), dtype=np.uint8), args, windings=(1, 19),
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn(f"{expected} GiB per worker across 2 concurrent", result.output)
+                self.assertEqual([cmd[cmd.index("--cache-gb") + 1] for cmd in commands],
+                                 [expected, expected])
+
+    def test_single_render_keeps_the_native_cache_default(self):
+        flags = ("--strips", "--no-full-scroll", "--no-flatten")
+        for workers, windings in (("1", (1, 19)), ("7", (1,))):
+            with self.subTest(workers=workers), CliRunner().isolated_filesystem(), \
+                 patch.object(render_ink, "usable_memory_bytes", side_effect=AssertionError):
+                result, commands, _ = self._invoke_render(
+                    np.ones((4, 10), dtype=np.uint8), (*flags, "-j", workers), windings=windings,
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(len(commands), len(windings))
+                self.assertTrue(all("--cache-gb" not in cmd for cmd in commands))
+
+    def test_low_or_unknown_memory_falls_back_to_one_renderer(self):
+        for memory in (0, 3 << 30):
+            with self.subTest(memory=memory), CliRunner().isolated_filesystem(), \
+                 patch.object(render_ink, "usable_memory_bytes", return_value=memory), \
+                 patch.object(render_ink, "ThreadPoolExecutor", wraps=render_ink.ThreadPoolExecutor) as pool:
+                result, commands, _ = self._invoke_render(
+                    np.ones((4, 10), dtype=np.uint8),
+                    ("--strips", "--no-full-scroll", "--no-flatten", "-j", "2"), windings=(1, 19),
+                )
+                self.assertEqual(result.exit_code, 0, result.output)
+                pool.assert_called_once_with(max_workers=1)
+                self.assertEqual(len(commands), 2)
+                self.assertTrue(all("--cache-gb" not in cmd for cmd in commands))
+
+    def test_auto_cache_reduces_concurrency_to_keep_the_minimum_within_budget(self):
+        with CliRunner().isolated_filesystem(), \
+             patch.object(render_ink, "usable_memory_bytes", return_value=6 << 30), \
+             patch.object(render_ink, "ThreadPoolExecutor", wraps=render_ink.ThreadPoolExecutor) as pool:
+            result, commands, _ = self._invoke_render(
+                np.ones((4, 10), dtype=np.uint8),
+                ("--strips", "--no-full-scroll", "--no-flatten", "-j", "7"),
+                windings=(1, 19, 29, 37, 44),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        pool.assert_called_once_with(max_workers=3)
+        self.assertEqual([cmd[cmd.index("--cache-gb") + 1] for cmd in commands], ["1"] * 5)
+
+    def test_cgroup_limits_include_v1_v2_mount_ancestors(self):
+        with CliRunner().isolated_filesystem():
+            path = Path.cwd()
+            v1, v2 = path / "controller", path / "mounted subtree"
+            (v1 / "job").mkdir(parents=True)
+            (v2 / "job").mkdir(parents=True)
+            (v1 / "job/memory.limit_in_bytes").write_text(str(9223372036854771712))
+            (v1 / "memory.limit_in_bytes").write_text(str(6 << 30))
+            (v2 / "job/memory.max").write_text("max")
+            (v2 / "memory.max").write_text(str(4 << 30))
+            (path / "cgroup").write_text("0::/container/job\n5:memory:/job\n")
+            escaped_v2 = str(v2).replace(" ", r"\040")
+            (path / "mountinfo").write_text(
+                f"1 0 0:1 / {v1} rw - cgroup cgroup rw,memory\n"
+                f"2 0 0:2 /container {escaped_v2} rw - cgroup2 cgroup rw\n"
+            )
+            limits = set(render_ink.linux_cgroup_memory_limits(path))
+            self.assertTrue({4 << 30, 6 << 30}.issubset(limits))
+            self.assertNotIn(9223372036854771712, limits)
 
     def test_default_lasagna_dir_is_sibling_of_spiral_fitting(self):
         script = Path("/checkout/spiral-fitting/render_ink.py")
