@@ -1900,7 +1900,7 @@ checkbox and a voxel distance next to the fibers path.
 
 ## Post-Refinement with `recto-field-snap` (External Tool)
 
-[`recto-field-snap`](https://github.com/stephen-side/recto-field-snap) ([`v2.0.2`](https://github.com/stephen-side/recto-field-snap/releases/tag/v2.0.2), MIT License) is a standalone CPU-only post-refiner for per-winding `.tifxyz` bands exported by `fit_spiral.py`. It combines `surface-recto` predictions with micro-CT ridges (`E_clean`), solves cylindrical Ishikawa transport with a C++20 Dinic max-flow module, and applies 3D normal clearance while preserving native `scale = [0.05, 0.05]` grids, valid-vertex masks (including `z = 0` slices, `0` holes carved), and `area_cm2` scale metadata.
+[`recto-field-snap`](https://github.com/stephen-side/recto-field-snap) ([`v2.0.3`](https://github.com/stephen-side/recto-field-snap/releases/tag/v2.0.3), MIT License) is a standalone CPU-only post-refiner for per-winding `.tifxyz` bands exported by `fit_spiral.py`. It combines `surface-recto` predictions with micro-CT ridges (`E_clean`), solves cylindrical Ishikawa transport with a C++20 Dinic max-flow module (compiled on first use; requires a C++20 compiler), and applies 3D normal clearance while preserving native `scale = [0.05, 0.05]` grids, valid-vertex masks (including `z = 0` slices, `0` holes carved), and `area_cm2` scale metadata.
 
 It outputs uncompressed Baseline float32 TIFFs readable by `PIL` and `tifffile` without `imagecodecs`, refuses unsafe overwrites of the input fit (including ancestor directories), and publishes output bands atomically.
 
@@ -1909,7 +1909,7 @@ It outputs uncompressed Baseline float32 TIFFs readable by `PIL` and `tifffile` 
 Install the pinned release in a Python environment (no PyTorch or `PyMaxflow` required):
 
 ```bash
-pip install "git+https://github.com/stephen-side/recto-field-snap.git@v2.0.2"
+pip install "git+https://github.com/stephen-side/recto-field-snap.git@v2.0.3"
 ```
 
 Supply `--meshes`, `--umbilicus`, and `--surface-zarr` / `--ct-zarr` at `--surface-level` in the **same voxel frame**. Pass `--spliced` to refine the `wNNN_spliced` meshes consumed by `render_ink.py`:
@@ -1927,4 +1927,13 @@ recto-field-snap \
   --out /path/to/refined_band
 ```
 
-Then pass `/path/to/refined_band` directly as the meshes directory to `render_ink.py` (see the Ink Rendering section above). Full benchmark receipts, visual proofs, and candid caveats are documented in [`stephen-side/recto-field-snap`](https://github.com/stephen-side/recto-field-snap).
+Then pass `/path/to/refined_band` directly to `render_ink.py` with an ink-prediction OME-Zarr `--volume` (matching `--group-idx` and `--scale-segmentation` to the mesh voxel frame; for example, `--scale-segmentation 4.0` when meshes are in the 4x downsampled level-2 frame and `--volume` is sampled at level 0; see `uv run python render_ink.py --help` and the [Spiral Fitting Tutorial](https://scrollprize.org/tutorial/spiral_fitting)):
+
+```bash
+uv run python render_ink.py /path/to/refined_band \
+  --volume /path/to/ink_volume.zarr \
+  --group-idx 1 \
+  --scale-segmentation 1.0
+```
+
+Full benchmark receipts, visual proofs, and candid caveats are documented in [`stephen-side/recto-field-snap`](https://github.com/stephen-side/recto-field-snap).
