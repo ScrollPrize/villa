@@ -25,9 +25,12 @@ ORG = np.array([0.0, 0.0, 0.0])
 DATA = Path(__file__).resolve().parent / "data" / "offset_ct_snap" / "pherc0139_lot4_23_w027"
 REAL_CT = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/volumes/20260102150214-2.399um-0.2m-78keV-masked.zarr/0"
 REAL_ROI = ["12025.289", "15121.054", "15915.914", "12531.616", "15587.34", "16474.97"]
-REAL_SHA = {"x.tif": "bc2b734839ffecb0c2add4d8cf64b6bc9459fc547a84da6fc88f9e094692326c", "y.tif": "19b1bd602c93849e06c6c67c7ef88e58bac045381cbcd8641b38f64087e6c2dd",
+SUBMITTED_REAL_SHA = {"x.tif": "bc2b734839ffecb0c2add4d8cf64b6bc9459fc547a84da6fc88f9e094692326c", "y.tif": "19b1bd602c93849e06c6c67c7ef88e58bac045381cbcd8641b38f64087e6c2dd",
             "z.tif": "69649090db7e4660e250f586659ddfb32623606a1dd892440edd6aac2169ce19", "snap_state.tif": "e90ed50e795846a056a7f9fab2b1e5fb5d2f22cd7d4f0ba543b57fdcc8b8d7f9"}
-REAL_REPORT = {"verdict": 1, "accepted": True, "vertices_in_domain": 19704, "delivered": 19452, "anchored": 3097, "lifted": 15637, "recovered": 718, "not_delivered": 252}
+SUBMITTED_REAL_REPORT = {"verdict": 1, "accepted": True, "vertices_in_domain": 19704, "delivered": 19452, "anchored": 3097, "lifted": 15637, "recovered": 718, "not_delivered": 252}
+# Exact-ROI/final-mesh contract replay, same consumed public crop, 2026-11-22.
+REAL_SHA = {'x.tif': '28e7799e05f604ecf66f0aa571a7c0db33693630aa9f6353544de5a9e75260f2', 'y.tif': '1a8a58bf332542d51c7eb5e6e0e73135b2140ed09aef596327f3a64874d1c829', 'z.tif': 'ac5fc2aaf9d96d506b2f8aeb0fa22774dab1e2a1d66ad83efbeaaacf5ba58969', 'snap_state.tif': '2690c93014bd2302363abade3a56753d9b8516d0a507852357bff8da2b8605e7'}
+REAL_REPORT = {'verdict': 1, 'accepted': True, 'vertices_in_domain': 12793, 'delivered': 12631, 'anchored': 2744, 'lifted': 9381, 'recovered': 506, 'not_delivered': 162}
 
 
 def block(hole: bool = False) -> np.ndarray:
@@ -103,6 +106,11 @@ def test_undecided_verdict_when_too_few_rays_are_valid():
     p = dict(ocs.PARAMS, dense_step_vox=60)
     r = ocs.snap_offset_surface(grid(WINDINGS_Z[0], n=2), grid(WINDINGS_Z[1], n=2), block(), ORG, +1, params=p)
     assert r["verdict"] == -1 and not r["accepted"] and int(r["state"].sum()) == 0
+    ev = r["evidence"]
+    assert 0 < r["valid_rays"] < p["min_valid_rays"]
+    assert ev["gap_votes_cast"] == ev["forward_gap_samples"] == 0
+    assert ev["sampled_gap_counts"] == [0, 0, 0]
+    assert ev["nonforward_unsampled"] is None and ev["one_gap_reclassified_as_two"] is None
 
 
 def test_tie_between_one_gap_and_two_gaps_is_refused():
@@ -243,7 +251,7 @@ def test_deterministic_and_stage_export_changes_nothing():
     stages = {}
     a, b = run(gap_fit()), ocs.snap_offset_surface(grid(WINDINGS_Z[0]), gap_fit(), block(), ORG, +1, stages=stages)
     assert np.array_equal(a["state"], b["state"]) and np.array_equal(a["xyz"], b["xyz"])
-    assert [e["stage"] for e in stages["events"]] == ["grids_densified", "start_snapped", "fit_snapped", "rays_marched", "surface_checked", "vertices_recovered", "surface_delivered"]
+    assert [e["stage"] for e in stages["events"]] == ["grids_densified", "start_snapped", "fit_snapped", "rays_marched", "surface_checked", "vertices_recovered", "surface_delivered", "delivery_contract_checked"]
 
 
 def test_acceptance_needs_a_lead_of_the_one_gap_rays_and_says_so():
@@ -282,7 +290,7 @@ def test_touching_windings_are_refused_by_default_and_delivered_as_the_fit_sheet
     start, fit, vol = grid(WINDINGS_Z[0]), grid(TOUCH_Z), touching_block()
     r = ocs.snap_offset_surface(start, fit, vol, ORG, +1)
     assert r["verdict"] == 0 and not r["accepted"] and int(r["state"].sum()) == 0 and r["delivery_basis"] is None
-    assert "touch without air" in r["refusal_reason"] and r["fallback_refused"] is None
+    assert "no-gap class leads" in r["refusal_reason"] and not r["winding_verified"] and r["fallback_refused"] is None
     f = ocs.snap_offset_surface(start, fit, vol, ORG, +1, allow_march_fallback=True)
     placed = f["domain"] & (f["state"] > 0)
     assert f["verdict"] == 0 and not f["accepted"] and f["fallback_marched"] and f["delivery_basis"] == "fit_sheet"
@@ -303,7 +311,9 @@ def test_fit_sheet_never_delivers_the_start_winding():
     short = grid(WINDINGS_Z[0] + 10, tilt=7.0)                       # median move 10 voxels, its high edge near z = 167
     assert ocs.PARAMS["min_forward_vox"] <= 10 < ocs.PARAMS["fit_sheet_min_step_vox"]
     r = ocs.snap_offset_surface(start, short, vol, ORG, +1, allow_march_fallback=True)
-    assert not r["fallback_marched"] and int(r["state"].sum()) == 0 and "less than one sheet thickness" in r["refusal_reason"]
+    assert not r["fallback_marched"] and int(r["state"].sum()) == 0
+    assert "fit_sheet_min_step_vox" in r["refusal_reason"] and "sheet thickness" not in r["refusal_reason"]
+    assert "start winding" not in r["refusal_reason"] and "start rays" in r["refusal_reason"]
 
 
 def test_fit_sheet_never_keeps_a_vertex_on_the_start_side():
@@ -395,7 +405,8 @@ def test_command_writes_a_readable_tifxyz(world):
 def test_command_refusal_and_errors(world, capsys):
     assert cli.main(args(world, fit="stay", out="refused.tifxyz")) == 2
     err = capsys.readouterr().err                                                                         # the refusal says why
-    assert "refused, verdict 0" in err and "#2418" in err and "offset.json" in err
+    assert "refused, verdict 0" in err and "no-gap class leads" in err
+    assert "#2418" not in err and "offset.json" not in err
     assert cli.main(args(world, fit="fit", out="wrong_sign.tifxyz", offset="-1")) == 2
     err_sign = capsys.readouterr().err                                                                    # opposite move points to --offset / transposed grid
     assert "refused, verdict 0" in err_sign and "--offset" in err_sign
@@ -433,11 +444,12 @@ def test_command_delivers_the_fit_sheet_with_exit_code_4_and_says_on_what_basis(
     w = {"ct": str(tmp_path / "ct.zarr"), "tmp": tmp_path, "start": write_grid(tmp_path / "start.tifxyz", grid(WINDINGS_Z[0])), "fit": write_grid(tmp_path / "fit.tifxyz", grid(TOUCH_Z))}
     assert cli.main(args(w, out="refused.tifxyz")) == 2
     rep = json.loads((tmp_path / "refused.tifxyz" / "snap_report.json").read_text())
-    assert rep["delivery_basis"] is None and "touch without air" in rep["refusal_reason"] and rep["delivered"] == 0
+    assert rep["delivery_basis"] is None and "no-gap class leads" in rep["refusal_reason"] and not rep["winding_verified"] and rep["delivered"] == 0
     capsys.readouterr()
     assert cli.main(args(w, out="sheet.tifxyz") + ["--fallback-march"]) == 4
     err = capsys.readouterr().err
-    assert "NOT accepted" in err and "fit_sheet" in err and "rests on the Offset fit alone" in err
+    assert "NOT accepted" in err and "fit_sheet" in err and "winding identity remains unverified" in err
+    assert "on the sheet the fit itself sits on" not in err
     rep = json.loads((tmp_path / "sheet.tifxyz" / "snap_report.json").read_text())
     state = np.asarray(images.read(str(tmp_path / "sheet.tifxyz" / "snap_state.tif")))
     assert rep["delivery_basis"] == "fit_sheet" and rep["fallback_marched"] and rep["marched"] == 0 and rep["delivered"] == int((state > 0).sum()) > 0
@@ -476,11 +488,85 @@ def test_command_refuses_degenerate_requests(world):
 
 
 @pytest.mark.skipif(not os.environ.get("LASAGNA_OFFSET_CT_SNAP_REAL"), reason="set LASAGNA_OFFSET_CT_SNAP_REAL=1 to run on the published PHerc0139 scan")
-def test_real_window_of_pherc0139(tmp_path):
+def test_real_window_of_pherc0139(tmp_path, monkeypatch):
+    from scipy.ndimage import map_coordinates
+
+    # Sample the exact CT consumed by the public command, with a single read.
+    captured = {}
+    load_crop = cli.ct_crop
+
+    def remember_crop(*args, **kwargs):
+        volume, origin, identity = load_crop(*args, **kwargs)
+        captured.update(volume=volume, origin=origin)
+        return volume, origin, identity
+
+    monkeypatch.setattr(cli, "ct_crop", remember_crop)
     out = tmp_path / "snapped.tifxyz"
     ct_src = os.environ.get("LASAGNA_OFFSET_CT_SNAP_CT_OVERRIDE", REAL_CT)
     assert cli.main(["--start", str(DATA / "start.tifxyz"), "--fit", str(DATA / "fit.tifxyz"), "--offset", "1", "--ct", ct_src, "--roi", *REAL_ROI, "--out", str(out)]) == 0
     report = json.loads((out / "snap_report.json").read_text())
     assert {k: report[k] for k in REAL_REPORT} == REAL_REPORT
-    for name, digest in REAL_SHA.items():
-        assert hashlib.sha256(np.ascontiguousarray(np.asarray(images.read(str(out / name)))).tobytes()).hexdigest() == digest, name
+    assert report["winding_verified"] is False and report["registration_verified"] is False
+    assert report["ct_identity"]["checked_against"] == ["--start", "--fit"]
+    surface = tifxyz.read(out, mask=True)
+    points = np.asarray(surface.xyz)[surface.valid]
+    roi = np.array(REAL_ROI, float).reshape(2, 3)
+    assert ((points >= roi[0]) & (points < roi[1])).all()
+    assert report["delivered"] / report["vertices_in_domain"] >= ocs.PARAMS["min_delivered_fraction"]
+    # Replay rc6's decoded array hashes after putting back its one dark vertex.
+    # This pins the signed change on the real scan and every other coordinate.
+    assert report["ct_identity"]["crop_sha256"] == "44597d084f63c5ceea01732097527302b98abefcd3f10d29df0887ea26c2ff7b"
+    index = (91, 194)
+    rc6_xyz = np.array([12215.341796875, 15342.14453125, 16256.03515625])
+    assert surface.valid[index]
+    moved_xyz = np.asarray(surface.xyz[index], dtype=np.float64)
+    assert np.linalg.norm(moved_xyz - rc6_xyz) == pytest.approx(0.125, abs=0.001)
+
+    def native_grey(xyz):
+        zyx = (np.asarray(xyz, dtype=np.float64) - captured["origin"])[:, ::-1].T
+        # All eight interpolation voxels must be inside the recorded scan.
+        assert (zyx >= 0).all() and (zyx < np.asarray(captured["volume"].shape)[:, None] - 1).all()
+        return map_coordinates(captured["volume"], zyx, order=1, prefilter=False, output=np.uint8)
+
+    assert report["evidence"]["native_material"]["paper_threshold_uint8"] == 80
+    np.testing.assert_array_equal(native_grey([rc6_xyz, moved_xyz]), [80, 81])
+    assert (native_grey(points) > 80).all()
+    for coordinate, name in enumerate(("x.tif", "y.tif", "z.tif", "snap_state.tif")):
+        restored = np.array(images.read(str(out / name)), copy=True, order="C")
+        if coordinate < 3:
+            restored[index] = rc6_xyz[coordinate]
+        assert hashlib.sha256(restored.tobytes()).hexdigest() == REAL_SHA[name], name
+
+def test_parallel_march_keeps_each_rays_events_in_input_order():
+    z, y, x = np.indices((108, 11, 12))
+    # Two ridges with a visible slope and one-column holes. Include clipped rays.
+    vol = np.where((z % 32 >= 21) & (z % 32 <= 26) & (x != 6), 180, 27).astype(np.uint8)
+    direction = np.array([[0.0, 0.0, 1.0], [0.008, 0.0, 1.0], [0.0, 0.0, -1.0]])
+    rng = np.random.default_rng(237)
+    dirs = direction[rng.integers(0, 3, size=6419)]
+    starts = np.column_stack((rng.uniform(1, 9, len(dirs)), rng.uniform(2, 8, len(dirs)),
+                              np.where(dirs[:, 2] < 0, 82., 17.)))
+    options = dict(ocs.PARAMS, march_max_vox=76, _roi_bounds_xyz=np.array([[1., 1., 4.], [10., 9., 100.]]))
+    together = ocs.march_rays(starts, dirs, vol, np.zeros(3), 85., options)
+    parts = [ocs.march_rays(a, b, vol, np.zeros(3), 85., options)
+             for a, b in zip(np.array_split(starts, 6), np.array_split(dirs, 6))]
+    np.testing.assert_array_equal(together[1], np.concatenate([v[1] for v in parts]))
+    np.testing.assert_array_equal(together[2], np.concatenate([v[2] for v in parts]))
+    expect = [event for v in parts for event in v[0]]
+    assert len(expect) == len(together[0]) == len(starts)
+    assert any(len(ridge) > 0 for ridge, _ in expect)
+    for got, wanted in zip(together[0], expect):
+        assert got[0].dtype == wanted[0].dtype == np.float32
+        assert got[0].tobytes() == wanted[0].tobytes()
+        assert got[1].tobytes() == wanted[1].tobytes()
+
+
+def test_contrast_witness_on_strided_volume_with_one_unsampled_voxel():
+    backing = np.full((89, 143, 67), 21, dtype=np.uint8)
+    volume = backing[::-1, 1::2, :]
+    points = grid(12., n=2)
+    with pytest.raises(ValueError, match="single grey level"):
+        ocs._check_inputs(points, points, volume, ORG, +1)
+    volume[1, 1, 1] = 22
+    ocs._check_inputs(points, points, volume, ORG, +1)
+

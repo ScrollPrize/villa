@@ -11,50 +11,50 @@ verdict for the surface as a whole. It needs NumPy, SciPy and `vc_reader`; no GP
    the largest continuous patch is kept.
 2. **Check.** Rays are marched from the start winding along the offset direction. The surface is **accepted** only if
    the rays that crossed exactly one air gap lead both rivals (no gap, two gaps) by more than 5 % of the rays
-   (`accept_margin_share`) and at least 55 % of vertices in the domain were placed. A surface that stayed on the start
-   winding, went two windings away, is a near tie, or kept too few vertices is **refused**: by default, it is reported
-   with its reason (`refusal_reason`) and nothing is delivered.
+   (`accept_margin_share`) and at least 55 % of eligible vertices in the final exported mesh survive all post-filters
+   and ROI bounds (`min_delivered_fraction`). A surface that stayed on the start winding, went two windings away, is an
+   exact tie or near tie, or falls below 55 % final coverage is **refused**: by default, it is reported with its exact
+   `refusal_reason` and nothing is delivered.
 3. **Recover.** On an accepted surface, vertices the snap left out although a ridge exists are hooked if that ridge is
    within 12 voxels of the median move of their placed neighbours.
-4. **Filter.** Vertices that remained on the start winding are removed.
+4. **Filter & certify.** Vertices that remained on the start winding, lie outside the exact `--roi` bounds, or fail the
+   native trilinear CT material check (float and exported float32 coordinates) are removed before the final coverage gate.
 5. **Opt-in modes.** Off by default. **All of them are experimental: they were designed and measured on development
-   surfaces and on a diagnostic set of public windows; see "What was measured" for what is and is not validated.**
-   - `--smooth-within-paper`: smooths normal offsets toward their 5 x 5 spatial median, clamped to +/- 4 voxels and
-     restricted to positions that stay strictly above the paper threshold in the CT. It lowers neighbour jumps.
-   - `--fallback-march`: delivers a surface the air-gap check did not accept, when other evidence supports it. It never
-     looks for a winding the fit does not point to, and it never modifies an accepted surface. Two cases:
-     - **the sheet the fit sits on** (`delivery_basis: fit_sheet`). Where two windings touch, there is no air gap to
-       count: the check refuses a fit that sits on the right sheet, and a march to "the first sheet beyond the air"
-       lands one winding too far. If the fit moved at least one sheet thickness (`fit_sheet_min_step_vox` = 18 voxels)
-       and still lies partly inside the start packet (the raw fit is above the top of that packet on fewer than 80 % of
-       the rays), the fit is snapped again with every ridge closer to the start than one sheet thickness excluded, and
-       that sheet is delivered. Vertices closer to the start than half the step are left out. No air gap confirms this
-       step: which winding it is rests on the Offset fit alone, and the report says so.
-     - **a march to the first sheet beyond the air** (`delivery_basis: ct_march`, `snap_state` 4), the V6-F march, only
-       when the raw fit went past the middle of the first air gap on at least half of the rays
-       (`march_min_past_mid_gap_share`): a fit floating in the lower half of that gap is nearer the start than the next
-       sheet and gives a march nothing to rely on. Heights come from the CT dark-gap consensus, or from the projected fit
-       when the start drifted or a blister was detected (`fallback_height_from`).
-     Neither runs when the fit did not move forward (wrong `--offset` sign, fit left on the start), when the check was
-     undecided (verdict -1), or when fewer than 55 % of the domain would be placed. A delivered surface exits with code
-     **4** and a warning on stderr; a refusal is explained in `refusal_reason` / `fallback_refused`.
-   - `--repair-start-pockets`: on an **accepted** surface with a detected start-winding pocket, re-places the trapped
-     vertices past the gap. **Transactional**: before and after are compared, and a repaired vertex is kept only if it was
-     a depression (lower than 0.6 x the level set locally by the vertices that crossed one air gap) and is brought back
-     to that level (within 30 % of it, at least 12 voxels). A vertex that was already at the level of the accepted
-     surface was not trapped; moving it by about one winding is rolled back. If what is kept adds steps longer than
-     8 voxels to the surface, everything is rolled back. The report gives `start_pockets_repaired` (kept) and
-     `start_pockets_rolled_back`; the command still exits 0 and says on stderr what it kept and undid.
+   surfaces and on diagnostic public windows; see "What was measured" for what is and is not validated.**
+   - `--smooth-within-paper`: smooths normal offsets toward their 5 x 5 spatial median, strictly clamped to <= 4 voxels
+     (including after float32 export and while preserving tangential offsets of marched inputs) and checked against the
+     exact trilinear segment minimum (`segment_min_ct`) so no move crosses a dark sample.
+   - `--fallback-march`: delivers a surface the air-gap check did not accept, when other provisional evidence supports
+     it. It never looks for a winding the fit does not point to, and it never modifies an accepted surface. Two cases:
+     - **fitted-ridge fallback** (`delivery_basis: fit_sheet`). When no air gap was counted (which can happen when
+       windings touch, though absence of a counted gap does not prove touching windings), if the fit moved at least one
+       sheet thickness (`fit_sheet_min_step_vox` = 18 voxels) and still lies partly inside the start packet (the raw fit
+       is above the top of that packet on fewer than 80 % of the rays), the fit is snapped again with ridges closer to
+       the start than one sheet thickness excluded. Winding identity remains unverified; the report says so.
+     - **CT march** (`delivery_basis: ct_march`, `snap_state` 4), only when the raw fit went past the middle of the
+       first air gap on at least half of the rays (`march_min_past_mid_gap_share`). Heights come from the CT dark-gap
+       consensus, or from the projected fit when the start drifted or a blister was detected (`fallback_height_from`).
+     Neither runs when the fit did not move forward, when the check was undecided (verdict -1), or when fewer than 55 %
+     of the final eligible domain survives. A delivered surface exits with code **4** and a warning on stderr; a refusal
+     is explained in `refusal_reason` / `fallback_refused`.
+   - `--repair-start-pockets`: on an **accepted** surface with a detected low pocket, re-places depressed vertices past
+     the gap. **Transactional**: a repaired vertex is kept only if it was below 0.6 x the local one-gap level and is
+     brought back within 30 % of it (at least 12 voxels), and the repair adds **zero** new edges longer than 8 voxels.
+     Any violation rolls back the repair.
    - `--auto-orient`: flips `--offset` when the fit moved strongly to the opposite side of the start grid's row x column
      normal (for example on a transposed `tifxyz` grid). **With `--fallback-march`, it disables the sign guard**, since
      the sign is then taken from the fit; the report and the stderr warning say so.
+   - **Optional regional & periodic continuation (`periodic_winding_continuation.py`)**: available from Python when both
+     an oriented winding field (`winding_field`) and a registered cosine `PeriodicField` (`periodic_field`) are provided.
+     Applies regional morphology transfer with reciprocal closure and monotone-coverage native CT triangle certification
+     (pure Python/NumPy built in; optional native shared-library acceleration via `LASAGNA_NATIVE_LIB_DIR`).
 
-**The report states what the delivery rests on.** `snap_report.json` gives `delivery_basis` (`air_gap`, `fit_sheet`,
-`ct_march` or null), `refusal_reason`, and `evidence`: the shares of rays that crossed no, one or two air gaps and the
-lead of "one gap" (`acceptance_margin`), the median move of the fit, the share of rays where the raw fit left the start
-packet or went past the middle of the first air gap, and the step height of the delivered surface. Confidence that the
-vertices are on papyrus (states, counts) and confidence in which sheet was reached (`delivery_basis`, shares) are two
-different things; only an accepted surface has the second confirmed by the CT.
+**The report states provisional evidence only.** `snap_report.json` gives `delivery_basis` (`air_gap`, `fit_sheet`,
+`ct_march`, `ct_field_roundtrip`, or null), `winding_verified` (always `false`), `refusal_reason`, and `evidence`
+(gap-vote counts, `acceptance_margin`, `final_candidate_vertices`, `final_candidate_fraction`, `native_material`,
+`mesh_integrity`, and `intensity_recipe`). Delamination can open a gap within a winding, while compression can obscure
+the interface between windings: local placement on bright CT material and gap-vote leads are provisional evidence and do
+not prove which winding was reached.
 
 **Recommended experimental command** (the configuration measured below as "full"):
 `--fallback-march --repair-start-pockets --smooth-within-paper`. Check every surface that exits with code 4.
@@ -72,7 +72,7 @@ lasagna-offset-ct-snap --start START.tifxyz --fit FIT.tifxyz --offset 1 --ct /pa
 | `--offset` | `+1` or `-1`: the side of the start surface to look on. `+1` is the side of cross(d/d row, d/d column) of the `--start` grid; pass `--auto-orient` to orient from the fit when a grid is transposed |
 | `--ct` | CT Zarr array, uint8, at the level the surfaces are expressed in; local path or `http(s)` / `s3` URL |
 | `--out` | output tifxyz folder; must not exist — an existing surface is never overwritten |
-| `--roi x0 y0 z0 x1 y1 z1` | optional: only load the CT inside this box |
+| `--roi x0 y0 z0 x1 y1 z1` | optional: exact half-open `[x0, x1) × [y0, y1) × [z0, z1)` delivery and profile bounds (independent of 128-voxel I/O block padding) |
 | `--smooth-within-paper` | optional: regularize normal displacements strictly inside the CT papyrus layer |
 | `--fallback-march` | optional, experimental: deliver a refused fit on other evidence (the sheet the fit sits on, or a march to the first sheet beyond the air); exit code 4 when it delivers |
 | `--repair-start-pockets` | optional, experimental: bring back vertices of an accepted surface left in a start-winding pocket; transactional (unjustified repairs are rolled back) |
@@ -105,8 +105,17 @@ python -c "import json; c = json.load(open('lasagna/configs/offset_snap.json'));
 
 It prints the effective `pred_dt` weight of each stage (the `base` weight times the stage factor); the `snap` stage must show `0.0`. When a surface is refused, the command says why on stderr (verdict 0, 2 or -1), distinguishing a fit that did not move from one that moved to the opposite side of the start normal.
 
-**Which CT was read.** `snap_report.json` names it under `ct_identity`: location, shape, chunks, dtype and the SHA-256
-of the block that was loaded. When a surface states the volume it was made in (`base_shape_zyx` in its `meta.json`, the
+**Credentials, masks, and atomic publication.**
+- Remote CT URLs (`http(s)` / `s3`) are redacted to scheme + host (`[private-locator]`) in stdout, `snap_report.json`,
+  `meta.json`, and error messages; remote exception bodies are never echoed.
+- Explicit `mask.tif` holes in `--start` or `--fit` are respected as invalid vertices (dense-input contract refuses
+  masked holes with exit code 3).
+- Output is staged in a sibling temporary directory with an active-writer lock; all four TIFFs are written before
+  `snap_report.json` and `meta.json` (published last), then atomically renamed. An interrupted run (SIGTERM/SIGKILL)
+  never publishes a partial directory and allows a clean retry, while existing destinations are never overwritten.
+
+**Which CT was read.** `snap_report.json` names it under `ct_identity`: redacted location, shape, chunks, dtype and the
+SHA-256 of the block that was loaded. When a surface states the volume it was made in (`base_shape_zyx` in its `meta.json`, the
 shape of the volume its coordinates are in, at any `export_coordinate_scale`) and `--ct` has another shape, the run stops with exit code 3: coordinates of one
 volume are not snapped onto the grey levels of another. A surface that does not state its volume cannot be checked;
 the report says so (`checked_against`). The command keeps no CT cache of its own.
@@ -129,12 +138,31 @@ dict collects the arrays and the wall-clock time of each pass for viewers and do
 ## Tests
 
 ```bash
-PYTHONPATH=lasagna:. python -m pytest -q lasagna/tests/test_offset_ct_snap.py                                   # fast tests, synthetic block
-LASAGNA_OFFSET_CT_SNAP_REAL=1 PYTHONPATH=lasagna:. python -m pytest -q lasagna/tests/test_offset_ct_snap.py     # + one real window of PHerc0139
+PYTHONPATH=lasagna/tests:lasagna:. python -m pytest --noconftest -q \
+  lasagna/tests/test_offset_ct_snap.py \
+  lasagna/tests/test_review_contract.py \
+  lasagna/tests/test_publication_and_sampling.py \
+  lasagna/tests/test_mesh_integrity.py \
+  lasagna/tests/test_controle_matiere.py \
+  lasagna/tests/test_crown_repair.py \
+  lasagna/tests/test_front_filter_equivalence.py \
+  lasagna/tests/test_identite_locale.py \
+  lasagna/tests/test_lot2_field_pipeline.py \
+  lasagna/tests/test_orientation.py \
+  lasagna/tests/test_regional_placement.py \
+  lasagna/tests/test_spatial_winding_vote.py \
+  lasagna/tests/test_winding_field_io.py \
+  lasagna/tests/test_periodic_winding_continuation.py
+
+# + real public PHerc0139 w027 fixture (12,631 / 12,793 delivered inside exact ROI, 0 dark)
+LASAGNA_OFFSET_CT_SNAP_REAL=1 PYTHONPATH=lasagna/tests:lasagna:. python -m pytest --noconftest -q lasagna/tests/test_offset_ct_snap.py
 ```
 
-Run them from the repository root (`lasagna/tests/conftest.py` also needs `torch`).
+Run them from the repository root (`--noconftest` skips `lasagna/tests/conftest.py` when PyTorch is not installed).
 The real test reads about 200 MB of the published PHerc0139 volume and checks the output against recorded hashes.
+Intensity verification uses native trilinear CT sampling at the exported float32 XYZ coordinates (with `uint8 == 0`
+treated as missing CT). With exact `--roi` enforcement, the default mode delivers **12,631 of 12,793** eligible vertices
+inside the requested ROI with **0** dark vertices.
 The two input surfaces are in `tests/data/offset_ct_snap/` (10 x 20 vertices each). They are derived from Vesuvius
 Challenge open data and stay under its CC BY-NC 4.0 license, not MIT; source, selection and hashes are in `provenance.json`.
 
@@ -222,6 +250,20 @@ The image uses the public PHerc0139 scan at 2.399 µm and the w027 window record
 On 24 windows (IND3), the full experimental mode placed 73.33% of the scored domain on paper nearest the target trace, versus 59.14% for the earlier march. It delivered 93.04% of the domain. Among delivered vertices for which the winding could be scored unambiguously, 87.91% were correct (window-bootstrap 95% interval 80.26–93.91%). Four default-mode acceptances had a majority on the wrong side under the protocol's whole-domain scoring rule. IND3 missed its preregistered acceptance criteria.
 
 In a later draw (IND4), this exact module was a frozen comparison arm. Of 221,003 scored vertices across three windows, the input Offset fit had 75,817 correct. The full mode had 146,396 correct, 44,086 on the wrong side, four dark and 30,517 undelivered. It delivered 86.19% of the domain. The observed ratio of correct counts was 1.931. The draw yielded three windows from two neighboring starting windings on the same scroll. The protocol required at least 16 windows to reach a conclusion.
+
+### Paired 9-window R150 PHerc0139 benchmark (413,135 scored vertices)
+
+Measured on the same 9 historical PHerc0139 windows (413,135 vertices) with native CT material guard (`0` dark) and
+export geometry guard (`0` new edges > 8 voxels, `0` new normal inversions):
+
+| Pipeline | Correct sheet | Wrong turn | Dark | Not delivered | Precision among delivered |
+|---|---:|---:|---:|---:|---:|
+| Raw Lasagna Offset fit (#2418) | 138,917 | 135,146 | 139,072 | 0 | 33.63 % |
+| PR 1.1 core (`0.2.0rc6+lot2.1`) | 254,567 | 111,564 | 0 | 47,004 | 69.53 % |
+| PR 1.1 + periodic continuation (`continuite_ct`, `0.2.0rc7`) | **275,352** | **101,273** | **0** | **36,510** | **73.11 %** |
+
+These are paired historical diagnostic measurements on one scroll (PHerc0139) and do not constitute a general winding
+verification proof.
 
 ## Limits
 
