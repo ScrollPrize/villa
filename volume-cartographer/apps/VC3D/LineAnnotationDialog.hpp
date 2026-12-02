@@ -698,6 +698,7 @@ private:
     QColor paneBorderColor() const;
     void updatePaneBorders(bool repaintNow = false);
     void fitToolbarSpinBoxes();
+    double shiftScrollVoxelsPerNotch() const;
     bool _lineSolvePending = false;
     // Set by every geometry/controls publish, cleared by the controller's
     // next setLineSolveActivity report: the overview bar adopts a layout as

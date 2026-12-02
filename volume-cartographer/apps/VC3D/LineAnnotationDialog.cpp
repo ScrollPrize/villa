@@ -3904,6 +3904,14 @@ void LineAnnotationDialog::setCurrentLinePosition(double position,
     rebuildGeneratedDynamicOverlays(updateCurrentCutOverlay, false);
 }
 
+double LineAnnotationDialog::shiftScrollVoxelsPerNotch() const
+{
+    // The Viewer Controls' Z-scroll sensitivity, unrounded: the same base
+    // voxels per wheel notch in every pane of this tab.
+    return vc3d::line_annotation::shiftScrollStepVoxels(
+        _viewerManager ? _viewerManager->zScrollSensitivity() : 1.0);
+}
+
 bool LineAnnotationDialog::shiftCurrentLinePositionByScrollSteps(int steps)
 {
     if (!_hasGeneratedViews || _generatedViews.linePoints.empty()) {
@@ -3912,15 +3920,13 @@ bool LineAnnotationDialog::shiftCurrentLinePositionByScrollSteps(int steps)
     // The scroll supersedes a running keyboard pan: stepping past its stop
     // target would otherwise make the next tick snap the position backward.
     cancelArrowPan();
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
-    // Arclength units: one notch is one strip column of base voxels wherever
-    // the dense line's vertex spacing happens to be (see LineAnnotationShiftScroll.hpp).
+    // Arclength units: one notch is the Z-scroll sensitivity in base voxels
+    // wherever the dense line's vertex spacing happens to be (see
+    // LineAnnotationShiftScroll.hpp).
     const double position = vc3d::line_annotation::shiftedLinePositionByArclength(
         _currentLinePosition,
         steps,
-        sliceStepSize,
+        shiftScrollVoxelsPerNotch(),
         currentLineArclengths());
     // setCurrentLinePosition re-poses the plane on the line (and sees a pending
     // straight-ahead displacement as a change), so no offset reset is needed here.
@@ -3943,16 +3949,13 @@ bool LineAnnotationDialog::shiftCurrentCutStraightAheadByScrollSteps(int steps)
     if (_lineUpdateTimer) {
         _lineUpdateTimer->stop();
     }
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
     // The geometry is computed and validated before any of it is applied, so a
     // degenerate plane cannot leave the marker advanced with the plane in place.
     const auto& arclengths = currentLineArclengths();
     const double newPosition = vc3d::line_annotation::shiftedLinePositionByArclength(
         _currentLinePosition,
         steps,
-        sliceStepSize,
+        shiftScrollVoxelsPerNotch(),
         arclengths);
     const double distanceVx = vc3d::line_annotation::straightAheadDistanceForShiftScroll(
         _currentLinePosition, newPosition, arclengths);
@@ -4441,9 +4444,7 @@ bool LineAnnotationDialog::shiftCutPlaneNormalOffsetByScrollSteps(PlaneSurface* 
     if (!_hasGeneratedViews || !plane || steps == 0) {
         return true;
     }
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
+    const double voxelsPerNotch = shiftScrollVoxelsPerNotch();
     const cv::Vec3f origin = plane->origin();
     const cv::Vec3f normal = plane->normal({0.0f, 0.0f, 0.0f});
     const float normalNorm = cv::norm(normal);
@@ -4455,13 +4456,12 @@ bool LineAnnotationDialog::shiftCutPlaneNormalOffsetByScrollSteps(PlaneSurface* 
         vc3d::line_annotation::shiftedPlaneOriginAlongNormal(origin,
                                                              normal,
                                                              steps,
-                                                             sliceStepSize);
+                                                             voxelsPerNotch);
     if (!finitePoint(shiftedOrigin)) {
         return true;
     }
     plane->setFromNormalAndUp(shiftedOrigin, normal, plane->basisY());
-    offsetVx += static_cast<double>(steps) *
-                static_cast<double>(vc3d::line_annotation::shiftScrollLineStepSize(sliceStepSize));
+    offsetVx += static_cast<double>(steps) * voxelsPerNotch;
     if (!normalOffsetActive(offsetVx)) {
         offsetVx = 0.0;
     }
