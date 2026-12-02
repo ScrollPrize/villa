@@ -104,7 +104,7 @@ def main(argv=None):
                 hidden.extend(files[k] for k in range(len(files)) if k not in keep)
                 _say(f"remote scan: frames {int(lo)} .. {int(hi)} of the projections ({a.turns:g} turns of the helix around the slice, {len(keep)} files) are read; {len(hidden)} files are left out (--turns)")
         if os.path.exists(os.path.join(cal_dir, f"darks_flats_{scan.name}.bin")):
-            hidden.extend(list(scan.darks.files) + list(scan.flats.files))
+            hidden.extend(list(scan.darks.files) + [f for fl in scan.flats for f in fl.files])
         if hidden:
             vc_tomography.hide_remote_files(hidden)
 

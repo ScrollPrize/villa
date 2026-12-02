@@ -1597,7 +1597,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
 
     // ---------------------------------------------------------------- per-scan chunk geometry
     const bool measured_only = cfg.external && cfg.external->measured_only();
-    const int fm = measured_only ? -1 : filter_rows;   // (measured data: every step its own margin)
+    const int fm = (measured_only && I.cfg.margin < 0) ? -1 : filter_rows;   // (measured data: every step its own margin unless cfg.margin overrides it)
     std::vector<ScanChunk> chunks(I.scans.size());
     for (std::size_t s = 0; s < I.scans.size(); ++s) {
         chunks[s].cs = I.chunk_geometry(s, h_lo, h_hi, m);

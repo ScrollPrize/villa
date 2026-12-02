@@ -426,3 +426,12 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         assert np.isfinite(sub_slice).all()
         assert np.abs(sub_slice - local_slice).max() < 0.05 * np.abs(local_slice).max()
 
+        # Explicit preview margin override on MosaicReconstruction (measured_only=True) must not throw
+        marg_rec = mosaic.canvas_reconstruction(
+            f"{url}/mosaic", remote_cal, device="cpu", taper=4,
+            params={"angle_subset": "0/2", "filters": "paganin(delta_beta=1000)+unsharp(sigma=1.2,coeff=4)", "margin": 4},
+            log=None,
+        )
+        marg_slice = marg_rec.reconstruct(mid, mid + 1)
+        assert np.isfinite(marg_slice).all()
+
