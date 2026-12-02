@@ -1366,7 +1366,7 @@ def _run_flatten_mode(
 	if model_cfg.model_input is not None:
 		raise ValueError("model-init=flatten must not set --model-input")
 
-	device = torch.device(str(getattr(args, "device", "cuda")))
+	device = torch.device(cli_data.resolve_device(getattr(args, "device", None)))
 	from tifxyz_io import load_tifxyz
 	xyz, valid, meta = load_tifxyz(
 		ext0["path"], device=device, store=args.store, volume=args.volume_uuid, target_scale=args.voxel_scale)
@@ -2236,6 +2236,8 @@ def main(argv: list[str] | None = None, *, lifecycle_fn=None,
 		cfg,
 		init_mode=model_cfg.init_mode if model_init == "seed" else None,
 	)
+	# fail before the data loads, not at the first backward
+	optimizer.require_device_support(stages, device)
 	print("[fit] optimizer stages:", flush=True)
 	for i, st in enumerate(stages):
 		if st.children:
