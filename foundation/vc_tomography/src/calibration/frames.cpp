@@ -34,15 +34,6 @@ Frames::Frames(const Record& rec, int n_threads, int reduce, int bin) : rec_(&re
     reader_ = std::make_unique<RawReader>(std::move(files), dataset, rows_, cols_, reduce, "uint16", true, "auto", bin);
     rows_ = reader_->rows(), cols_ = reader_->cols();  // of a frame as it is read
     reader_->set_cache_bytes(default_cache_bytes);
-    if (remote()) {  // (a calibration comes to most files, in no order: one round of requests instead of one per file)
-        std::vector<int> present;
-        for (std::size_t st = 0; st < rec_->stretches.size(); ++st)
-            for (std::size_t k = 0; k < rec_->stretches[st].pieces.size(); ++k)
-                if (rec_->stretches[st].pieces[k].present) present.push_back(piece_file_[st][k]);
-        std::sort(present.begin(), present.end());
-        present.erase(std::unique(present.begin(), present.end()), present.end());
-        reader_->locate(present);
-    }
 }
 
 Frames::~Frames() = default;
@@ -152,10 +143,12 @@ SeriesStats series_stats(Frames& frames, int stretch) {
     // frames read from a remote location: the chunks to come are asked for while this one is summed, so that the
     // requests follow each other without a pause (a connection that pauses starts slowly again)
     const std::int64_t ahead = frames.remote() ? 6 : 0;
+    std::int64_t announced = chunk;
     for (std::int64_t f0 = 0; f0 < s.n_frames; f0 += chunk) {
         const std::int64_t n = std::min(chunk, s.n_frames - f0);
-        for (std::int64_t k = 1; k <= ahead; ++k)
-            if (f0 + k * chunk < s.n_frames) frames.prefetch_rows(stretch, f0 + k * chunk, std::min(chunk, s.n_frames - f0 - k * chunk), 0, frames.rows());
+        const std::int64_t want_announced = std::min(s.n_frames, f0 + (ahead + 1) * chunk);
+        for (; announced < want_announced; announced += chunk)
+            frames.prefetch_rows(stretch, announced, std::min(chunk, s.n_frames - announced), 0, frames.rows());
         frames.read(stretch, f0, n, buf.data());
 #pragma omp parallel for schedule(static)
         for (std::ptrdiff_t p = 0; p < static_cast<std::ptrdiff_t>(np); ++p) {

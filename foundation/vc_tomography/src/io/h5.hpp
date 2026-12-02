@@ -7,8 +7,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +19,23 @@
 #include "vc_tomography/common.hpp"
 
 namespace vc_tomography::h5 {
+
+// Process-global mutex serialising all libhdf5 calls (serial libhdf5 is not thread safe).
+std::recursive_mutex& mutex();
+
+constexpr std::int64_t kVfdBlockSize = std::int64_t{64} << 10;  // 64 KiB aligned blocks
+
+// Read-only block-cached state backing the remote HDF5 VFD (src/io/h5_vfd.cpp).
+struct RemoteVfdState {
+    std::string url;
+    std::int64_t size = 0;
+    std::map<std::int64_t, std::vector<std::uint8_t>> blocks;  // aligned offset -> bytes
+    std::set<std::int64_t> accessed;                           // aligned block offsets read by HDF5
+    std::uint64_t bytes_fetched = 0;                           // bytes fetched on demand inside VFD
+    std::string error;
+    // Optional custom range reader (for tests / local files); when empty, io::source::read is used.
+    std::function<void(const std::vector<io::source::Range>&)> read_fn;
+};
 
 struct Id {
     hid_t id = -1;
@@ -36,20 +56,28 @@ struct Id {
     Id& operator=(const Id&) = delete;
     ~Id() { reset(); }
     void reset() {
-        if (id >= 0 && close) close(id);
+        if (id >= 0 && close) {
+            std::lock_guard<std::recursive_mutex> lock(mutex());
+            close(id);
+        }
         id = -1;
     }
     explicit operator bool() const { return id >= 0; }
 };
 
+// Open an HDF5 file read-only through the 64 KiB block-cached VFD.
+Id open_remote(const std::shared_ptr<RemoteVfdState>& state);
+
 // (once per thread: a thread-safe libhdf5 keeps an error stack, and its printing, for each thread)
 inline void quiet() {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     thread_local const bool silenced = H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr) >= 0;
     (void)silenced;
 }
 
 // the HDF5 file whose bytes are `image` (copied), named `path` in messages
 inline Id open_image(const std::string& path, const std::string& image) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     quiet();
     Id access(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
     if (!access || H5Pset_fapl_core(access.id, std::size_t{1} << 20, 0) < 0 ||
@@ -62,8 +90,12 @@ inline Id open_image(const std::string& path, const std::string& image) {
 
 // A remote file (vc_tomography/remote.hpp: a master) is read whole into memory and opened from there.
 inline Id open_file(const std::string& path) {
+    if (io::source::remote(path)) {
+        const auto data = io::source::bytes(path);  // fetch outside h5::mutex()
+        return open_image(path, *data);
+    }
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     quiet();
-    if (io::source::remote(path)) return open_image(path, *io::source::bytes(path));
     Id f(H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
     if (!f) throw IoError("cannot open HDF5 file " + path);
     return f;
@@ -71,6 +103,7 @@ inline Id open_file(const std::string& path) {
 
 // true when `path` (relative to `loc`) names an object; every component is tested, so a missing parent is "false"
 inline bool exists(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     std::size_t i = 0;
     while (i < path.size()) {
         std::size_t j = path.find('/', i);
@@ -85,6 +118,7 @@ inline bool exists(hid_t loc, const std::string& path) {
 }
 
 inline bool is_group(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     if (!exists(loc, path)) return false;
 #if H5_VERSION_GE(1, 12, 0)
     H5O_info2_t info;
@@ -96,6 +130,7 @@ inline bool is_group(hid_t loc, const std::string& path) {
 }
 
 inline bool is_dataset(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     if (!exists(loc, path)) return false;
 #if H5_VERSION_GE(1, 12, 0)
     H5O_info2_t info;
@@ -108,6 +143,7 @@ inline bool is_dataset(hid_t loc, const std::string& path) {
 }
 
 inline std::vector<std::string> children(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     std::vector<std::string> names;
     Id g(H5Gopen2(loc, path.c_str(), H5P_DEFAULT), H5Gclose);
     if (!g) return names;
@@ -139,6 +175,7 @@ struct Shape {
 };
 
 inline Shape shape(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     Id d(H5Dopen2(loc, path.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + path);
     Id s(H5Dget_space(d.id), H5Sclose);
@@ -157,6 +194,7 @@ inline Shape shape(hid_t loc, const std::string& path) {
 
 // integer, float and enum (h5py bool) datasets of any shape, flattened, as double
 inline std::vector<double> read_doubles(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     Id d(H5Dopen2(loc, path.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + path);
     Id s(H5Dget_space(d.id), H5Sclose);
@@ -191,6 +229,7 @@ inline std::vector<double> read_doubles(hid_t loc, const std::string& path) {
 }
 
 inline std::vector<std::int32_t> read_int32(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     Id d(H5Dopen2(loc, path.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + path);
     Id s(H5Dget_space(d.id), H5Sclose);
@@ -206,6 +245,7 @@ inline std::vector<std::int32_t> read_int32(hid_t loc, const std::string& path) 
 
 // string datasets (variable or fixed length) of any shape, flattened
 inline std::vector<std::string> read_strings(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     Id d(H5Dopen2(loc, path.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + path);
     Id s(H5Dget_space(d.id), H5Sclose);
@@ -252,6 +292,7 @@ inline double read_double(hid_t loc, const std::string& path) {
 
 // the first value of the string attribute `name` of the object at `path`; "" when there is none or it is not text
 inline std::string attribute_text(hid_t loc, const std::string& path, const std::string& name) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     if (H5Aexists_by_name(loc, path.c_str(), name.c_str(), H5P_DEFAULT) <= 0) return std::string();
     Id a(H5Aopen_by_name(loc, path.c_str(), name.c_str(), H5P_DEFAULT, H5P_DEFAULT), H5Aclose);
     if (!a) return std::string();
@@ -289,6 +330,7 @@ inline std::string attribute_text(hid_t loc, const std::string& path, const std:
 // sides select every pixel of their frames (no strides or gaps).
 // a dataset's element type as numpy names it ("uint16", "int32", "float32", ...); "unknown" for other classes
 inline std::string dtype_name(hid_t loc, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     const Id d(H5Dopen2(loc, path.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + path);
     const Id t(H5Dget_type(d.id), H5Tclose);
@@ -312,6 +354,7 @@ struct FrameDataset {
 };
 
 inline std::string virtual_name(hid_t dcpl, std::size_t i, ssize_t (*get)(hid_t, size_t, char*, size_t)) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     const ssize_t len = get(dcpl, i, nullptr, 0);
     if (len < 0) throw IoError("cannot read a virtual dataset mapping");
     std::string s(static_cast<std::size_t>(len) + 1, '\0');
@@ -321,6 +364,7 @@ inline std::string virtual_name(hid_t dcpl, std::size_t i, ssize_t (*get)(hid_t,
 }
 
 inline FrameDataset frame_dataset(hid_t loc, const std::string& dataset) {
+    std::lock_guard<std::recursive_mutex> lock(mutex());
     Id d(H5Dopen2(loc, dataset.c_str(), H5P_DEFAULT), H5Dclose);
     if (!d) throw Error("no dataset " + dataset);
     Id space(H5Dget_space(d.id), H5Sclose);

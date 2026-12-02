@@ -327,3 +327,40 @@ def test_pixels_whose_flat_is_zero_do_not_spoil_the_sinogram(tmp_path, device):
         held = np.asarray(clean["weights"]) > 1e-6
         assert held.any() and (np.asarray(stamped["weights"]) > 1e-6)[held].all()
         np.testing.assert_allclose(np.asarray(stamped["sino"])[held], np.asarray(clean["sino"])[held], atol=1e-6)
+
+
+def test_angle_subsets_with_rolling_shutter(tmp_path, device):
+    """rolling_shutter with angle_subsets > 1 applies the exact same physical angular shift per row as full rate
+    (no 4x scaling bias)."""
+    h = 7
+    scan = pattern_scan(tmp_path, 0.0)
+    for from_middle in (False, True):
+        for s in (0.5, -1.0):
+            full = recon(scan, device, backprojector="fbp", rolling_shutter=s, rolling_shutter_from_middle=from_middle)
+            full_angles = full.reconstruct(h, h + 1, debug=True)["angles"][0]
+            for subsets in (2, 4):
+                sub = recon(scan, device, n_grid=0, backprojector="fbp", angle_subsets=subsets, angle_subset=0,
+                            rolling_shutter=s, rolling_shutter_from_middle=from_middle)
+                sub_angles = sub.reconstruct(h, h + 1, debug=True)["angles"][0]
+                np.testing.assert_allclose(sub_angles, full_angles[::subsets], atol=2e-5)
+
+
+def test_preview_margin_override_truncates_filters_cleanly(tmp_path, device):
+    """Explicit margin >= 0 overrides the filter chain's default margin without clamping up or throwing,
+    truncating Paganin / MtfPaganin / Wiener kernels cleanly for fast previews while keeping default margin exact."""
+    scan, *_ = helical_scan(tmp_path)
+    pag = [{"type": "paganin", "delta_beta": 1000.0}]
+    full = recon(scan, device, backprojector="fbp", filters=pag, pixel_size_m=1e-5, distance_m=1.0, energy_kev=100.0)
+    assert full.info["margin"] > 8
+    preview = recon(scan, device, backprojector="fbp", filters=pag, margin=8, pixel_size_m=1e-5, distance_m=1.0, energy_kev=100.0)
+    assert preview.info["margin"] == 8
+    a = full.reconstruct(6, 9)
+    b = preview.reconstruct(6, 9)
+    assert np.isfinite(b).all()
+    assert np.abs(b - a).max() < 0.05 * np.abs(a).max()
+    # Multi-step chain (paganin@intensity + unsharp@log) with explicit smaller margin
+    multi = [{"type": "paganin", "delta_beta": 1000.0, "stage": "intensity"}, {"type": "unsharp", "sigma": 1.2, "coeff": 0.5, "stage": "log"}]
+    preview_multi = recon(scan, device, backprojector="fbp", filters=multi, margin=6, pixel_size_m=1e-5, distance_m=1.0, energy_kev=100.0)
+    assert preview_multi.info["margin"] == 6
+    assert np.isfinite(preview_multi.reconstruct(6, 9)).all()
+

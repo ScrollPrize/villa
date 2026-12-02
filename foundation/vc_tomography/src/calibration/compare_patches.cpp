@@ -88,7 +88,7 @@ struct State {
 }  // namespace
 
 void measure_patches(const Pairing& P, const BlockPlan& plan, const std::vector<Cut>& patches, const RegistrationOptions& ropt, Device device, std::vector<Measured>& result,
-                     const Cut* whole) {
+                     const Cut* whole, RawStripCache* strip_cache) {
     result.assign(patches.size(), Measured{});
     if (patches.empty()) return;
     const Size sr = patches[0].rows, sc = patches[0].cols;
@@ -203,11 +203,17 @@ void measure_patches(const Pairing& P, const BlockPlan& plan, const std::vector<
         line_integrals_mapped(*P.A.frames, *P.A.ff, *P.map, P.sa, frame.data(), ra_lo, n0, RA, ca_lo, CA, false, a_block.data());
         view_timing().integrals += seconds_since(t0);
     } else {
-        raw.resize(static_cast<std::size_t>(n0) * RA * cols);
-        P.A.frames->read_rows(P.sa, frame.data(), row0.data(), n0, RA, raw.data());
-        view_timing().read += seconds_since(t0);
+        const std::uint16_t* raw_a = nullptr;
+        if (strip_cache) {
+            raw_a = strip_cache->read(*P.A.frames, P.sa, plan.p0, n0, ra_lo, RA, raw, view_timing().read);
+        } else {
+            raw.resize(static_cast<std::size_t>(n0) * RA * cols);
+            P.A.frames->read_rows(P.sa, frame.data(), row0.data(), n0, RA, raw.data());
+            view_timing().read += seconds_since(t0);
+            raw_a = raw.data();
+        }
         t0 = std::chrono::steady_clock::now();
-        line_integrals(*P.A.ff, raw.data(), row0.data(), n0, RA, ca_lo, CA, false, a_block.data());
+        line_integrals(*P.A.ff, raw_a, row0.data(), n0, RA, ca_lo, CA, false, a_block.data());
         view_timing().integrals += seconds_since(t0);
     }
     ++view_timing().blocks;
@@ -281,11 +287,17 @@ void measure_patches(const Pairing& P, const BlockPlan& plan, const std::vector<
             if (modelled_b) {
                 line_integrals_mapped(*P.B.frames, *P.B.ff, *map_b, P.sb, frame.data(), rb_lo, FB, RB, cb_lo - pad, nw, pad ? false : P.mirror, first);
             } else {
-                raw.resize(static_cast<std::size_t>(FB) * RB * cols);
-                P.B.frames->read_rows(P.sb, frame.data(), row0.data(), FB, RB, raw.data());
-                view_timing().read += seconds_since(t0);
+                const std::uint16_t* raw_b = nullptr;
+                if (strip_cache) {
+                    raw_b = strip_cache->read(*P.B.frames, P.sb, fb_lo, FB, rb_lo, RB, raw, view_timing().read);
+                } else {
+                    raw.resize(static_cast<std::size_t>(FB) * RB * cols);
+                    P.B.frames->read_rows(P.sb, frame.data(), row0.data(), FB, RB, raw.data());
+                    view_timing().read += seconds_since(t0);
+                    raw_b = raw.data();
+                }
                 t0 = std::chrono::steady_clock::now();
-                line_integrals(*P.B.ff, raw.data(), row0.data(), FB, RB, cb_lo - pad, nw, pad ? false : P.mirror, first);
+                line_integrals(*P.B.ff, raw_b, row0.data(), FB, RB, cb_lo - pad, nw, pad ? false : P.mirror, first);
             }
             if (pad) shift_columns(wide.data(), FB, RB, CB, pad, window.part.data(), P.mirror, b_block.data(), P.sway_row_deg != 0.0 ? window.per_row.data() : nullptr, rb_lo - row_ref, P.sway_rows_from_middle);
             view_timing().integrals += seconds_since(t0);
@@ -394,7 +406,7 @@ void measure_patches(const Pairing& P, const BlockPlan& plan, const std::vector<
             if (registrars().device != device) registrars().items.clear();
             registrars().device = device;
             out[k] = Measured{};
-            measure(P, plan, cuts[k], ropt, vopt, out[k]);
+            measure(P, plan, cuts[k], ropt, vopt, out[k], strip_cache);
         }
     finish();
 }

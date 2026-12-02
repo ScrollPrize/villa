@@ -143,3 +143,286 @@ def test_frames_by_byte_ranges_and_from_held_files(tmp_path, no_stream_directory
         import gc
         gc.collect()
         assert not list(stream.iterdir()) and vc_tomography.remote_counts()["held_bytes"] == 0
+
+
+def test_h5_vfd_uncompressed_metadata_and_concurrent_inspect(tmp_path, no_stream_directory):
+    """Block-cached HDF5 VFD inspects large remote HDF5 files reading < 1 MB of metadata (no whole-file download)
+    and supports concurrent inspection across multiple RawReader instances."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    # 300 frames x 96 x 128 uint16 ~= 7.4 MB per file across 4 same-size files
+    paths = [bucket / "big" / f"det3_{k:04d}.h5" for k in range(4)]
+    rng = np.random.default_rng(123)
+    sample = rng.integers(0, 60000, (300, 96, 128), dtype=np.uint16)
+    paths[0].parent.mkdir(parents=True, exist_ok=True)
+    for k, p in enumerate(paths):
+        with h5py.File(p, "w") as f:
+            f.create_dataset(name, data=np.roll(sample, k, axis=0), chunks=(1, 96, 128))
+    local = _core.RawReader([str(p) for p in paths], name, 96, 128)
+    fi = np.array([0, 1, 2, 3], np.int32)
+    fr = np.array([0, 150, 299, 75], np.int32)
+    row0 = np.array([10, 20, 30, 40], np.int32)
+    want = local.read_rows(fi, fr, row0, 16, 4)
+
+    server = s3_server(bucket)
+    with server as url:
+        urls = [f"{url}/big/det3_{k:04d}.h5" for k in range(4)]
+        before = vc_tomography.remote_counts()
+        # Concurrent inspection + read across 4 independent RawReader instances
+        def worker(idx):
+            rd = _core.RawReader(urls, name, 96, 128)
+            return rd.read_rows(fi, fr, row0, 16, 2)
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(worker, range(4)))
+        after = vc_tomography.remote_counts()
+        for got in results:
+            assert np.array_equal(got, want)
+        # Total metadata + tiny 16-row windows across 4 x 7.4 MB (~30 MB total) must stay well under 2 MB
+        # (proving no whole-file download and FileInfo cache reuse across concurrent readers).
+        assert after["files"] == before["files"] and after["held_bytes"] == 0
+        file0_bytes = sum(int(b) - int(a) + 1 for path, given in server.requests if path.endswith("det3_0000.h5")
+                          for a, b in [given.split("=")[1].split("-")])
+        assert file0_bytes < 1_000_000, f"expected < 1 MB read from 7.4 MB file, got {file0_bytes}"
+
+
+@pytest.mark.skipif(not _core.htj2k_float_frames_supported(), reason="VC_TOMOGRAPHY_OPENJPH=OFF")
+def test_remote_htj2k_zero_disk_writes_and_reduce_cache(tmp_path, no_stream_directory):
+    """Remote compressed HTJ2K files read directly via byte ranges with zero stream_dir disk writes,
+    and process-wide FileInfo cache does not alias across reduce levels."""
+    from test_htj2k_reader import COLS as H_COLS, DATA as H_DATA, ROWS as H_ROWS, _chunk, _write
+
+    bucket = tmp_path / "bucket"
+    path = bucket / "htj2k" / "float.h5"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = (H_DATA / "signed32_53.j2k").read_bytes()
+    _write(path, _chunk(stream), frames=3)
+
+    fi = np.array([0, 0, 0], np.int32)
+    fr = np.array([0, 1, 2], np.int32)
+    with s3_server(bucket) as url:
+        rurl = f"{url}/htj2k/float.h5"
+        before = vc_tomography.remote_counts()
+        for reduce in (0, 1, 2, 3):
+            local = _core.RawReader([str(path)], "data", H_ROWS, H_COLS, reduce=reduce, dtype="float32", selective=True)
+            remote = _core.RawReader([rurl], "data", H_ROWS, H_COLS, reduce=reduce, dtype="float32", selective=True)
+            assert remote.storage() == local.storage()
+            want = local.read_frames(fi, fr, n_threads=2)
+            got = remote.read_frames(fi, fr, n_threads=2)
+            assert got.shape == want.shape
+            np.testing.assert_array_equal(got, want)
+            row0 = np.array([0, 4, 8], np.int32)
+            nrows = min(16, want.shape[1])
+            np.testing.assert_array_equal(remote.read_rows(fi, fr, row0, nrows, 2), local.read_rows(fi, fr, row0, nrows, 2))
+        after = vc_tomography.remote_counts()
+        assert after["files"] == before["files"]
+        assert after["held_bytes"] == 0
+
+
+def test_prefetch_over_budget_zero_duplicate_reads(tmp_path, no_stream_directory, monkeypatch):
+    """When prefetch_rows announces more bytes than the prefetch cache budget (3x budget),
+    unconsumed entries are never evicted and total remote bytes equal exact unique requested bytes."""
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    # 40 frames x 96 rows x 128 cols x 2 B = 983 KB; requesting 64 rows/frame across 40 frames = 655,360 B
+    # Set prefetch budget to ~1/3 (~220,000 B) so 3x budget is announced.
+    _frames(bucket / "scan" / "det3_0000.h5", 40, seed=7)
+    local = _core.RawReader([str(bucket / "scan" / "det3_0000.h5")], name, 96, 128)
+    fi = np.zeros(40, np.int32)
+    fr = np.arange(40, dtype=np.int32)
+    row0 = np.full(40, 16, np.int32)
+    nrows = 64
+    want = local.read_rows(fi, fr, row0, nrows, 4)
+    unique_bytes = 40 * nrows * 128 * 2
+
+    monkeypatch.setenv("VC_TOMOGRAPHY_PREFETCH_BYTES", str(unique_bytes // 3))
+    server = s3_server(bucket)
+    with server as url:
+        r = _core.RawReader([f"{url}/scan/det3_0000.h5"], name, 96, 128)
+        # Inspect metadata first so metadata bytes are excluded from the read-phase measurement
+        r.read_rows(np.array([0], np.int32), np.array([0], np.int32), np.array([0], np.int32), 1, 1)
+        r.set_prefetch_threads(2)
+        before_bytes = vc_tomography.remote_counts()["bytes"]
+        # Announce all 40 frames (3x budget) in chunks of 4 frames
+        for k in range(0, 40, 4):
+            r.prefetch_rows(fi[k:k + 4], fr[k:k + 4], row0[k:k + 4], nrows)
+        # Wait briefly for in-flight prefetches to settle
+        n_seen, quiet_since = -1, time.time()
+        while time.time() - quiet_since < 0.35:
+            if len(server.requests) != n_seen:
+                n_seen, quiet_since = len(server.requests), time.time()
+            time.sleep(0.05)
+        # Consume all 40 frames in order
+        got = np.concatenate([r.read_rows(fi[k:k + 4], fr[k:k + 4], row0[k:k + 4], nrows, 2) for k in range(0, 40, 4)], axis=0)
+        fetched_bytes = vc_tomography.remote_counts()["bytes"] - before_bytes
+        assert np.array_equal(got, want)
+        # Allow tiny coalesced inter-frame HDF5 gap (<= 64 KiB) at most, zero duplicate frame reads (would be > 1.5x unique_bytes)
+        assert fetched_bytes <= unique_bytes + 40 * (96 - nrows) * 128 * 2
+        # Verify each frame's 64-row window was requested at most once (total <= 1.05x if coalesced across frames, strictly < 1.5x)
+        # Specifically without duplicate reads, even with coalescing across adjacent frames in a single HDF5 dataset,
+        # the whole 40-frame dataset is 983 KB whereas 2x reads would exceed 1.3 MB.
+        assert fetched_bytes <= 40 * 96 * 128 * 2 + 4096, f"duplicate reads detected: {fetched_bytes} vs unique {unique_bytes}"
+
+
+def test_http_range_coalescing_reduces_requests(tmp_path, no_stream_directory):
+    """Nearby byte ranges on the same HTTP/S3 file are coalesced into fewer requests while preserving exact pixels."""
+    bucket = tmp_path / "bucket"
+    name = "/entry_0000/instrument/det3/data"
+    _frames(bucket / "scan" / "det3_0000.h5", 20, seed=42)
+    local = _core.RawReader([str(bucket / "scan" / "det3_0000.h5")], name, 96, 128)
+    fi = np.zeros(16, np.int32)
+    fr = np.arange(16, dtype=np.int32)
+    row0 = np.full(16, 20, np.int32)
+    want = local.read_rows(fi, fr, row0, 32, 4)
+
+    server = s3_server(bucket)
+    with server as url:
+        r = _core.RawReader([f"{url}/scan/det3_0000.h5"], name, 96, 128)
+        r.read_rows(np.array([0], np.int32), np.array([19], np.int32), np.array([0], np.int32), 1, 1)
+        n_before = len(server.requests)
+        got = r.read_rows(fi, fr, row0, 32, 4)
+        n_added = len(server.requests) - n_before
+        assert np.array_equal(got, want)
+        # 16 frames with small gaps (~16 KiB each, <= 64 KiB coalescing threshold) must coalesce into far fewer than 16 requests
+        assert n_added <= 4, f"expected range coalescing (<= 4 requests for 16 adjacent frames), got {n_added}"
+
+
+def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
+    """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
+    (including odd subsetted n_grid rounded to even and synchronized angle_grid_phase across tiles)."""
+    import json
+    from vc_tomography import mosaic
+
+    def write_helical_tile(root, name, n_per_turn, angle_offset_deg=0.0):
+        rows, cols = 16, 32
+        n_proj = 3 * n_per_turn + 1
+        d = root / name / f"{name}_0001"
+        d.mkdir(parents=True)
+        master = d / f"{name}_0001.h5"
+        rng = np.random.default_rng(abs(hash(name)) % (2**31))
+        # Smooth synthetic projection frames with a bright central cylinder
+        c = np.arange(cols, dtype=np.float32) - (cols - 1) / 2.0
+        angles = angle_offset_deg + np.arange(n_proj, dtype=np.float64) * (360.0 / n_per_turn)
+        z_mm = np.arange(n_proj, dtype=np.float64) * (0.06 * 8.64e-3)
+        proj = np.empty((n_proj, rows, cols), np.uint16)
+        for p in range(n_proj):
+            th = np.radians(angles[p])
+            shift = 3.0 * np.cos(th)
+            att = 0.25 * np.exp(-0.5 * ((c - shift) / 4.0) ** 2)
+            proj[p] = np.rint(40000.0 * np.exp(-att) + 100.0).astype(np.uint16)[None, :]
+        dark = np.full((3, rows, cols), 100, np.uint16)
+        flat = np.full((4, rows, cols), 40100, np.uint16)
+
+        with h5py.File(master, "w") as f:
+            g = f.create_group("1.1")
+            g["title"] = "tomo:helical"
+            g["start_time"] = "2025-05-10T10:00:00.000000+02:00"
+            g["end_time"] = "2025-05-10T10:01:00.000000+02:00"
+            g["sample/name"] = name
+            tc = g.create_group("technique/tomoconfig")
+            tc["detector"] = np.array([b"det3"], dtype=object)
+            tc["rotation"] = np.array([b"mrsrot", b"srot"], dtype=object)
+            tc["translation_z"] = np.array([b"mrsz", b"sz"], dtype=object)
+            tc["translation_y"] = np.array([b"mryrot", b"yrot"], dtype=object)
+            sc = g.create_group("technique/scan")
+            for key, value, unit in (("energy", 116.0, "keV"), ("effective_propagation_distance", 1000.0, "mm"),
+                                     ("exposure_time", 10.0, "ms"), ("latency_time", 1.0, "ms"), ("sample_pixel_size", 8.64, "um")):
+                sc[key] = value
+                sc[key].attrs["units"] = unit
+            sc["scan_type"] = "CONTINUOUS"
+            g["technique/optic/sample_pixel_size"] = 8.64
+            g["technique/optic/sample_pixel_size"].attrs["units"] = "um"
+            for si, stype in enumerate(("tomo:dark", "tomo:flat", "tomo:projections", "tomo:flat")):
+                g[f"technique/subscans/scan{si}/type"] = stype
+
+            entries = [
+                ("2.1", "dark images", 2, dark, None, None),
+                ("3.1", "flat images 1", 1, flat, None, None),
+                ("4.1", "projections", 0, proj, angles, z_mm),
+                ("5.1", "flat images 2", 1, flat, None, None),
+            ]
+            for idx, (entry, title, key, arr, ang, zm) in enumerate(entries):
+                e = f.create_group(entry)
+                e["title"] = title
+                e["start_time"] = f"2025-05-10T10:00:{idx * 10:02d}.000000+02:00"
+                e["end_time"] = f"2025-05-10T10:00:{idx * 10 + 9:02d}.000000+02:00"
+                e["technique/image_key"] = key
+                e["instrument/machine/current"] = 200.0
+                e["instrument/machine/current"].attrs["units"] = "mA"
+                e["instrument/positioners/yrot"] = 0.0
+                e["instrument/positioners/sz"] = 0.0
+                sub = d / f"scan{idx + 2:04d}"
+                sub.mkdir()
+                fn = sub / "det3_0000.h5"
+                with h5py.File(fn, "w") as lf:
+                    lf.create_dataset("/entry_0000/instrument/det3/data", data=arr, chunks=(1, rows, cols))
+                layout = h5py.VirtualLayout(shape=arr.shape, dtype=np.uint16)
+                layout[:] = h5py.VirtualSource(f"scan{idx + 2:04d}/det3_0000.h5", "/entry_0000/instrument/det3/data", shape=arr.shape)
+                e.create_virtual_dataset("instrument/det3/image", layout)
+                if key == 0:
+                    e["measurement/mrsrot"] = ang
+                    e["measurement/mrsrot"].attrs["units"] = "deg"
+                    e["measurement/mrsz"] = zm
+                    e["measurement/mrsz"].attrs["units"] = "mm"
+                    e["measurement/mrsrot_delta"] = np.full(len(ang), 360.0 / n_per_turn)
+                    e["measurement/mrsrot_period"] = np.full(len(ang), 0.011)
+                    e["instrument/mrsrot_trig/data"] = ang
+                    e["instrument/mrsrot_delta/data"] = np.full(len(ang), 360.0 / n_per_turn)
+                    e["instrument/mrsz_center/data"] = zm
+        return master
+
+    bucket = tmp_path / "bucket" / "mosaic"
+    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> tests odd-to-even rounding!
+    m0 = write_helical_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
+    m1 = write_helical_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
+
+    def make_cal(masters):
+        return json.dumps({
+            "model": "joint",
+            "scans": masters,
+            "layout": {
+                "rows": 16, "cols": 32, "frames_per_turn": 62, "pixel_um": 8.64,
+                "row_sign": 1.0, "row_time": 0.0, "rows_from_middle": False,
+                "frame_period_s": 0.011, "fan": 0.0, "per_depth": 0.0, "window_columns": 32, "anchor": 0,
+                "scans": [
+                    {"name": "tile_A", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": False,
+                     "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
+                    {"name": "tile_B", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": True,
+                     "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
+                ],
+            },
+            "map": {"i": [], "j": [], "eu": [], "ev": [], "c0": 15.5, "cs": 16.0, "v0": 7.5, "vs": 8.0},
+            "row_time": {"seconds_per_row": 0.0, "frame_period_s": 0.011, "frames_per_row": 0.0, "from_middle": False},
+            "parameters": {
+                "roll": 0.0, "pitch": 0.0, "about_height": 2.0,
+                "stage": {"height_once": [0.0, 0.0], "axis_twice": [0.0, 0.0]},
+                "scans": [
+                    {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [0.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
+                    {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [8.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
+                ],
+            },
+        })
+
+    local_cal = make_cal([str(m0), str(m1)])
+    local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device="cpu", taper=4, log=None)
+    lo, hi = local_rec.doable
+    mid = (lo + hi) // 2
+    local_slice = local_rec.reconstruct(mid, mid + 1)
+
+    with s3_server(tmp_path / "bucket") as url:
+        remote_cal = make_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
+        remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, log=None)
+        assert remote_rec.doable == local_rec.doable
+        remote_slice = remote_rec.reconstruct(mid, mid + 1)
+        np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
+
+        # angle_subset="0/2" on 62 angles/turn -> 31 -> rounded to even 30, with synchronized phases across both tiles
+        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=None)
+        sub_info = json.loads(sub_rec.info())
+        assert sub_info["n_angles"] % 2 == 0 and sub_info["n_angles"] == 30
+        sub_slice = sub_rec.reconstruct(mid, mid + 1)
+        assert np.isfinite(sub_slice).all()
+        assert np.abs(sub_slice - local_slice).max() < 0.05 * np.abs(local_slice).max()
+

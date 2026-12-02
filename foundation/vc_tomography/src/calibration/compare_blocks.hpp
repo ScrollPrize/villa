@@ -3,6 +3,9 @@
 // at whole frames, rows and columns (view_plan.hpp), converted to line integrals with the scan's own dark and
 // mean flat (frames.hpp), and registered (registration.hpp), cutting B again by whole samples until less than a
 // sample is left. check_views (check_overlapping_views.cpp) and Session::measure (session.hpp) both measure through this.
+#include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -86,8 +89,70 @@ ViewTiming& view_timing();
 
 void keep_registration(const Registration& r, Measured& m);
 
+// Small LRU cache of contiguous full-width raw row strips shared across consecutive column windows
+// (exact numerics: returns the exact same uint16 pixels without re-reading the same rows 3-6x).
+struct RawStripCache {
+    struct Entry {
+        const Frames* frames = nullptr;
+        int stretch = -1;
+        std::int64_t f0 = 0;
+        int count = 0, row0 = 0, nrows = 0, cols = 0;
+        std::vector<std::uint16_t> raw;
+    };
+    static constexpr std::size_t kMaxEntries = 8;
+    std::vector<Entry> entries;  // most recent first
+
+    const std::uint16_t* read(Frames& frames, int stretch, std::int64_t f0, int count, int row0, int nrows,
+                              std::vector<std::uint16_t>& scratch, double& read_seconds) {
+        const int cols = frames.cols();
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const Entry& e = entries[i];
+            if (e.frames == &frames && e.stretch == stretch && e.cols == cols &&
+                f0 >= e.f0 && f0 + count <= e.f0 + e.count &&
+                row0 >= e.row0 && row0 + nrows <= e.row0 + e.nrows) {
+                if (i) std::rotate(entries.begin(), entries.begin() + static_cast<std::ptrdiff_t>(i),
+                                   entries.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+                const Entry& hit = entries.front();
+                if (f0 == hit.f0 && count == hit.count && row0 == hit.row0 && nrows == hit.nrows)
+                    return hit.raw.data();
+                scratch.resize(static_cast<std::size_t>(count) * static_cast<std::size_t>(nrows) * static_cast<std::size_t>(cols));
+                for (int q = 0; q < count; ++q) {
+                    const std::size_t src_off = (static_cast<std::size_t>(f0 - hit.f0 + q) * static_cast<std::size_t>(hit.nrows) +
+                                                 static_cast<std::size_t>(row0 - hit.row0)) * static_cast<std::size_t>(cols);
+                    const std::size_t dst_off = static_cast<std::size_t>(q) * static_cast<std::size_t>(nrows) * static_cast<std::size_t>(cols);
+                    std::memcpy(scratch.data() + dst_off, hit.raw.data() + src_off,
+                                static_cast<std::size_t>(nrows) * static_cast<std::size_t>(cols) * sizeof(std::uint16_t));
+                }
+                return scratch.data();
+            }
+        }
+        Entry fresh;
+        if (entries.size() >= kMaxEntries) {
+            fresh = std::move(entries.back());
+            entries.pop_back();
+        }
+        fresh.frames = &frames;
+        fresh.stretch = stretch;
+        fresh.f0 = f0;
+        fresh.count = count;
+        fresh.row0 = row0;
+        fresh.nrows = nrows;
+        fresh.cols = cols;
+        fresh.raw.resize(static_cast<std::size_t>(count) * static_cast<std::size_t>(nrows) * static_cast<std::size_t>(cols));
+        std::vector<std::int64_t> fr(static_cast<std::size_t>(count));
+        std::vector<std::int32_t> r0(static_cast<std::size_t>(count), row0);
+        for (int q = 0; q < count; ++q) fr[static_cast<std::size_t>(q)] = f0 + q;
+        const auto t0 = std::chrono::steady_clock::now();
+        frames.read_rows(stretch, fr.data(), r0.data(), static_cast<std::size_t>(count), nrows, fresh.raw.data());
+        read_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        entries.insert(entries.begin(), std::move(fresh));
+        return entries.front().raw.data();
+    }
+};
+
 // cut both blocks, register, and cut B again by whole samples until less than a sample is left
-bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const RegistrationOptions& ropt, const ViewOptions& opt, Measured& m);
+bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const RegistrationOptions& ropt, const ViewOptions& opt, Measured& m,
+             RawStripCache* strip_cache = nullptr);
 
 // Many small blocks (patches) of one pair of views, all of one size and on one plan: each is measured as measure()
 // measures it (the same cut, the same registration, the same re-cuts), but the frames are read once for all of
@@ -95,6 +160,6 @@ bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const Regis
 // CUDA). A patch that needs frames or rows beyond what was read is measured by measure() itself. out: one per cut.
 // whole: the block as one cut; it is registered first and the patches start where it ends (see the function).
 void measure_patches(const Pairing& P, const BlockPlan& plan, const std::vector<Cut>& cuts, const RegistrationOptions& ropt, Device device, std::vector<Measured>& out,
-                     const Cut* whole = nullptr);
+                     const Cut* whole = nullptr, RawStripCache* strip_cache = nullptr);
 
 }  // namespace vc_tomography::calibration

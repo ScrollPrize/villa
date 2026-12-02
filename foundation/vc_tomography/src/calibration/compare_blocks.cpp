@@ -6,7 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <set>
 #include <thread>
+#include <tuple>
 
 #include "calibration/util.hpp"
 #include "io/source.hpp"
@@ -78,7 +81,8 @@ void keep_registration(const Registration& r, Measured& m) {
     std::copy(c, c + 6, m.curvature);
 }
 
-bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const RegistrationOptions& ropt, const ViewOptions& opt, Measured& m) {
+bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const RegistrationOptions& ropt, const ViewOptions& opt, Measured& m,
+             RawStripCache* strip_cache) {
     // Crop corresponding rays, keeping the mirror centre unchanged for opposite views.
     // This changes only the measurement support, never the raw images or trajectory.
     if (opt.columns && opt.columns < cut.cols.n) {
@@ -114,10 +118,16 @@ bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const Regis
         line_integrals_mapped(*P.A.frames, *P.A.ff, *P.map, P.sa, frame.data(), cut.row_a, n[0], n[1], cut.col_a, n[2], false, a);
         view_timing().integrals += seconds_since(t0);
     } else {
-        P.A.frames->read_rows(P.sa, frame.data(), row0.data(), n[0], n[1], raw.data());
-        view_timing().read += seconds_since(t0);
+        const std::uint16_t* raw_a = nullptr;
+        if (strip_cache) {
+            raw_a = strip_cache->read(*P.A.frames, P.sa, plan.p0, n[0], cut.row_a, n[1], raw, view_timing().read);
+        } else {
+            P.A.frames->read_rows(P.sa, frame.data(), row0.data(), n[0], n[1], raw.data());
+            view_timing().read += seconds_since(t0);
+            raw_a = raw.data();
+        }
         t0 = std::chrono::steady_clock::now();
-        line_integrals(*P.A.ff, raw.data(), row0.data(), n[0], n[1], cut.col_a, n[2], false, a);
+        line_integrals(*P.A.ff, raw_a, row0.data(), n[0], n[1], cut.col_a, n[2], false, a);
         view_timing().integrals += seconds_since(t0);
     }
     ++view_timing().blocks;
@@ -162,20 +172,32 @@ bool measure(const Pairing& P, const BlockPlan& first_plan, Cut cut, const Regis
             if (modelled_b) {
                 line_integrals_mapped(*P.B.frames, *P.B.ff, *map_b, P.sb, frame.data(), row_b, L[0], L[1], col_b - pad, nw, false, wide.data());
             } else {
-                raw.resize(static_cast<std::size_t>(L[0]) * L[1] * cols);
-                P.B.frames->read_rows(P.sb, frame.data(), row0.data(), L[0], L[1], raw.data());
-                view_timing().read += seconds_since(t0);
+                const std::uint16_t* raw_b = nullptr;
+                if (strip_cache) {
+                    raw_b = strip_cache->read(*P.B.frames, P.sb, plan.j0 - mg[0], L[0], row_b, L[1], raw, view_timing().read);
+                } else {
+                    raw.resize(static_cast<std::size_t>(L[0]) * L[1] * cols);
+                    P.B.frames->read_rows(P.sb, frame.data(), row0.data(), L[0], L[1], raw.data());
+                    view_timing().read += seconds_since(t0);
+                    raw_b = raw.data();
+                }
                 t0 = std::chrono::steady_clock::now();
-                line_integrals(*P.B.ff, raw.data(), row0.data(), L[0], L[1], col_b - pad, nw, false, wide.data());
+                line_integrals(*P.B.ff, raw_b, row0.data(), L[0], L[1], col_b - pad, nw, false, wide.data());
             }
             shift_columns(wide.data(), L[0], L[1], L[2], pad, sway.data(), P.mirror, b, P.sway_row_deg != 0.0 ? sway_per_row.data() : nullptr, row_b - row_ref, P.sway_rows_from_middle);
         } else if (modelled_b) {
             line_integrals_mapped(*P.B.frames, *P.B.ff, *map_b, P.sb, frame.data(), row_b, L[0], L[1], col_b, L[2], P.mirror, b);
         } else {
-            P.B.frames->read_rows(P.sb, frame.data(), row0.data(), L[0], L[1], raw.data());
-            view_timing().read += seconds_since(t0);
+            const std::uint16_t* raw_b = nullptr;
+            if (strip_cache) {
+                raw_b = strip_cache->read(*P.B.frames, P.sb, plan.j0 - mg[0], L[0], row_b, L[1], raw, view_timing().read);
+            } else {
+                P.B.frames->read_rows(P.sb, frame.data(), row0.data(), L[0], L[1], raw.data());
+                view_timing().read += seconds_since(t0);
+                raw_b = raw.data();
+            }
             t0 = std::chrono::steady_clock::now();
-            line_integrals(*P.B.ff, raw.data(), row0.data(), L[0], L[1], col_b, L[2], P.mirror, b);
+            line_integrals(*P.B.ff, raw_b, row0.data(), L[0], L[1], col_b, L[2], P.mirror, b);
         }
         shear_frames(b, L[0], L[1], L[2], P.frame_shear);
         view_timing().integrals += seconds_since(t0);
@@ -356,6 +378,28 @@ Session::Session(const std::vector<std::string>& scans, int threads, int reduce,
     if (reduce < 0 || reduce > 3) throw Error("calibration session: reduce is 0, 1, 2 or 3");
     const int factor = FrameGrid::of(reduce, bin).factor;
     impl_->threads = threads, impl_->reduce = reduce, impl_->store = store, impl_->bin = bin;
+    // Fetch all remote master files concurrently before parsing serially under h5::mutex().
+    {
+        std::vector<std::string> remote_masters;
+        for (const std::string& p : scans)
+            if (io::source::remote(p)) remote_masters.push_back(p);
+        if (remote_masters.size() > 1) {
+            std::mutex err_m;
+            std::string err;
+            std::vector<std::thread> workers;
+            for (const std::string& url : remote_masters)
+                workers.emplace_back([&, url] {
+                    try {
+                        io::source::bytes(url);
+                    } catch (const std::exception& e) {
+                        std::lock_guard<std::mutex> lock(err_m);
+                        if (err.empty()) err = e.what();
+                    }
+                });
+            for (auto& th : workers) th.join();
+            if (!err.empty()) throw IoError(err);
+        }
+    }
     for (const std::string& path : scans) {
         // (frames taken from a store: the detector's files are not opened, which a master on a remote mount has
         // by the thousand)
@@ -416,16 +460,25 @@ const FlatField& Session::flat_field(int scan) {
     auto& ff = impl_->flats.at(static_cast<std::size_t>(scan));
     if (ff) return *ff;
     // the stored frames' dark and gain: from the shared cache of reduced darks and flats where one is set, else
-    // from every dark and flat frame
-    const auto stored_flat_field = [&](Frames& stored) {
-        if (impl_->darks_flats_cache.empty()) return make_flat_field(stored);
-        return flat_field_of(reduced_darks_flats(open_scan(record(scan).path), impl_->darks_flats_cache));
+    // from every dark and flat frame (constructing a full-resolution Frames only when actually reading raw darks/flats)
+    const auto stored_flat_field = [&](Frames* stored) {
+        if (!impl_->darks_flats_cache.empty())
+            return flat_field_of(reduced_darks_flats(open_scan(record(scan).path), impl_->darks_flats_cache));
+        if (stored) return make_flat_field(*stored);
+        Frames full_frames(record(scan), impl_->threads);
+        return make_flat_field(full_frames);
     };
     if (impl_->bin > 1) {
         // binned: the dark and mean flat of the stored frames (of the store's level 0 where the frames are a store's),
         // binned as the frames are
-        Frames stored(record(scan), impl_->threads);
-        const FlatField full = impl_->store.empty() ? stored_flat_field(stored) : store_flat_field(record(scan), 0, stored.rows(), stored.cols());
+        const Record& rec = record(scan);
+        int stored_rows = 0, stored_cols = 0;
+        for (const Stretch& s : rec.stretches)
+            if (s.rows > 0 && s.cols > 0) {
+                stored_rows = s.rows, stored_cols = s.cols;
+                break;
+            }
+        const FlatField full = impl_->store.empty() ? stored_flat_field(nullptr) : store_flat_field(rec, 0, stored_rows, stored_cols);
         FlatField binned;
         binned.dark = binned_images(full.dark.data(), 1, full.rows, full.cols, impl_->bin, &binned.rows, &binned.cols);
         binned.gain = binned_images(full.gain.data(), 1, full.rows, full.cols, impl_->bin);
@@ -435,7 +488,7 @@ const FlatField& Session::flat_field(int scan) {
         return *ff;
     }
     if (!impl_->reduce) {
-        ff = std::make_unique<FlatField>(stored_flat_field(frames(scan)));
+        ff = std::make_unique<FlatField>(stored_flat_field(&frames(scan)));
         return *ff;
     }
     if (!impl_->store.empty()) {  // a projection store brings its own
@@ -452,8 +505,7 @@ const FlatField& Session::flat_field(int scan) {
         if (how.on_disk && how.compressed) chunk_rows = how.chunk_rows;
     }
     if (!chunk_rows) throw Error("calibration session: no projection stretch of " + rec.path + " is on disk as JPEG 2000: its frames hold no lower resolution");
-    Frames stored(rec, impl_->threads);
-    const FlatField full = stored_flat_field(stored);
+    const FlatField full = stored_flat_field(nullptr);
     const std::vector<double> dark(full.dark.begin(), full.dark.end()), gain(full.gain.begin(), full.gain.end());
     FlatField reduced;
     reduced.dark = at_resolution(dark.data(), 1, full.rows, full.cols, impl_->reduce, chunk_rows, &reduced.rows, &reduced.cols);
@@ -510,6 +562,15 @@ std::vector<ViewMeasurement> Session::measure(const std::vector<ViewRequest>& re
         else if (!place_rows(rows, pl.plan.row_offset, pl.cut.rows, pl.cut.row_a)) continue;
         pl.planned = true;
     }
+    const auto announce_bytes = [&](std::size_t i) -> std::size_t {
+        if (i >= requests.size() || !placed[i].planned) return 0;
+        const ViewRequest& q = requests[i];
+        const Placed& pl = placed[i];
+        const std::size_t row_bytes = static_cast<std::size_t>(frames(q.scan_a).cols()) * 2;
+        const int pad = 8;
+        return (static_cast<std::size_t>(pl.plan.n) * (pl.cut.rows.n + 2 * pad) +
+                static_cast<std::size_t>(pl.plan.n + 2 * pl.plan.margin) * (pl.cut.rows.total() + 2 * pad)) * row_bytes;
+    };
     const auto announce = [&](std::size_t i) {
         if (i >= requests.size() || !placed[i].planned || !impl_->read_ahead) return;
         const ViewRequest& q = requests[i];
@@ -521,14 +582,47 @@ std::vector<ViewMeasurement> Session::measure(const std::vector<ViewRequest>& re
     };
     std::vector<ViewMeasurement> out;
     out.reserve(requests.size());
+    RawStripCache strip_cache;
+    constexpr std::size_t kRemoteLookaheadBytes = std::size_t{1} << 30;
+    using GroupKey = std::tuple<int, int, std::int64_t, int, int, int, std::int64_t, int>;
+    const auto group_key = [&](std::size_t idx) -> GroupKey {
+        const ViewRequest& rq = requests[idx];
+        const Placed& pl = placed[idx];
+        return {rq.scan_a, rq.stretch_a, pl.plan.p0, pl.cut.row_a, rq.scan_b, rq.stretch_b, pl.plan.j0, pl.plan.row_offset};
+    };
+    std::set<GroupKey> announced_groups;
+    std::size_t announced = 1;
+    std::size_t ahead_bytes = 0;
     for (std::size_t i = 0; i < requests.size(); ++i) {
         const ViewRequest& q = requests[i];
         ViewMeasurement r;
         r.label = q.label;
         out.push_back(r);
         ViewMeasurement& res = out.back();
-        // (local frames: two blocks decoded ahead; remote ones: more, their requests wait on the network together)
-        for (std::size_t ahead = 1; ahead <= (frames(q.scan_a).remote() ? std::size_t{32} : std::size_t{2}); ++ahead) announce(i + ahead);
+        // Prime lookahead once and advance strictly forward, budgeted by unique (frame, row) bytes for remote scans.
+        const bool is_remote = frames(q.scan_a).remote() || frames(q.scan_b).remote();
+        const std::size_t max_ahead = is_remote ? std::size_t{32} : std::size_t{2};
+        if (announced <= i) announced = i + 1;
+        while (announced < requests.size() && announced <= i + max_ahead) {
+            if (!placed[announced].planned) { ++announced; continue; }
+            const GroupKey gk = group_key(announced);
+            if (!announced_groups.count(gk)) {
+                const std::size_t b = announce_bytes(announced);
+                if (is_remote && announced > i + 1 && ahead_bytes + b > kRemoteLookaheadBytes) break;
+                announce(announced);
+                announced_groups.insert(gk);
+                ahead_bytes += b;
+            }
+            ++announced;
+        }
+        if (placed[i].planned) {
+            const GroupKey gk = group_key(i);
+            const bool last_in_group = (i + 1 >= requests.size() || !placed[i + 1].planned || group_key(i + 1) != gk);
+            if (last_in_group && announced_groups.erase(gk)) {
+                const std::size_t cur_bytes = announce_bytes(i);
+                ahead_bytes = ahead_bytes > cur_bytes ? ahead_bytes - cur_bytes : 0;
+            }
+        }
         if (!placed[i].planned) continue;
         const Trajectory& ta = traj(q.scan_a, q.stretch_a);
         const Trajectory& tb = traj(q.scan_b, q.stretch_b);
@@ -538,7 +632,7 @@ std::vector<ViewMeasurement> Session::measure(const std::vector<ViewRequest>& re
                         &impl_->maps[static_cast<std::size_t>(q.scan_b)], q.frame_shear, q.sway_px, q.sway_phase_deg, q.sway_row_deg, q.sway_rows_from_middle};
         res.planned = true;
         Measured m;
-        calibration::measure(P, placed[i].plan, placed[i].cut, ropt, vopt, m);
+        calibration::measure(P, placed[i].plan, placed[i].cut, ropt, vopt, m, &strip_cache);
         fill(res, m, ta);
     }
     return out;
@@ -599,20 +693,63 @@ std::vector<PatchMeasurement> Session::measure_patches(const std::vector<ViewReq
             pl.has_whole = pl.whole.rows.n && pl.whole.cols.n;
         }
     }
+    const auto announce_bytes = [&](std::size_t i) -> std::size_t {
+        if (i >= requests.size() || !placed[i].planned) return 0;
+        const ViewRequest& q = requests[i];
+        const Placed& pl = placed[i];
+        const std::size_t row_bytes = static_cast<std::size_t>(frames(q.scan_a).cols()) * 2;
+        const int pad = 8, m = pl.cuts.front().rows.m;
+        return (static_cast<std::size_t>(pl.plan.n) * (pl.row_n + 2 * pad) +
+                static_cast<std::size_t>(pl.plan.n + 2 * pl.plan.margin + 2) * (pl.row_n + 2 * m + 2 * pad)) * row_bytes;
+    };
     const auto announce = [&](std::size_t i) {
         if (i >= requests.size() || !placed[i].planned || !impl_->read_ahead) return;
         const ViewRequest& q = requests[i];
         const Placed& pl = placed[i];
+        // Include kSlack[0] = 1 frame on each side of B so measure_patches gets 100% boundary hits.
         const int pad = 8, m = pl.cuts.front().rows.m;
         frames(q.scan_a).prefetch_rows(q.stretch_a, pl.plan.p0, pl.plan.n, pl.row_lo - pad, pl.row_n + 2 * pad);
-        frames(q.scan_b).prefetch_rows(q.stretch_b, pl.plan.j0 - pl.plan.margin, pl.plan.n + 2 * pl.plan.margin, pl.row_lo + pl.plan.row_offset - m - pad, pl.row_n + 2 * m + 2 * pad);
+        frames(q.scan_b).prefetch_rows(q.stretch_b, pl.plan.j0 - pl.plan.margin - 1, pl.plan.n + 2 * pl.plan.margin + 2,
+                                       pl.row_lo + pl.plan.row_offset - m - pad, pl.row_n + 2 * m + 2 * pad);
     };
     std::vector<PatchMeasurement> out;
     std::vector<Measured> measured;
+    RawStripCache strip_cache;
+    constexpr std::size_t kRemoteLookaheadBytes = std::size_t{1} << 30;
+    using GroupKey = std::tuple<int, int, std::int64_t, int, int, int, std::int64_t, int>;
+    const auto group_key = [&](std::size_t idx) -> GroupKey {
+        const ViewRequest& rq = requests[idx];
+        const Placed& pl = placed[idx];
+        return {rq.scan_a, rq.stretch_a, pl.plan.p0, pl.row_lo, rq.scan_b, rq.stretch_b, pl.plan.j0, pl.plan.row_offset};
+    };
+    std::set<GroupKey> announced_groups;
+    std::size_t announced = 1;
+    std::size_t ahead_bytes = 0;
     for (std::size_t i = 0; i < requests.size(); ++i) {
         const ViewRequest& q = requests[i];
-        // (local frames: two blocks decoded ahead; remote ones: more, their requests wait on the network together)
-        for (std::size_t ahead = 1; ahead <= (frames(q.scan_a).remote() ? std::size_t{32} : std::size_t{2}); ++ahead) announce(i + ahead);
+        const bool is_remote = frames(q.scan_a).remote() || frames(q.scan_b).remote();
+        const std::size_t max_ahead = is_remote ? std::size_t{32} : std::size_t{2};
+        if (announced <= i) announced = i + 1;
+        while (announced < requests.size() && announced <= i + max_ahead) {
+            if (!placed[announced].planned) { ++announced; continue; }
+            const GroupKey gk = group_key(announced);
+            if (!announced_groups.count(gk)) {
+                const std::size_t b = announce_bytes(announced);
+                if (is_remote && announced > i + 1 && ahead_bytes + b > kRemoteLookaheadBytes) break;
+                announce(announced);
+                announced_groups.insert(gk);
+                ahead_bytes += b;
+            }
+            ++announced;
+        }
+        if (placed[i].planned) {
+            const GroupKey gk = group_key(i);
+            const bool last_in_group = (i + 1 >= requests.size() || !placed[i + 1].planned || group_key(i + 1) != gk);
+            if (last_in_group && announced_groups.erase(gk)) {
+                const std::size_t cur_bytes = announce_bytes(i);
+                ahead_bytes = ahead_bytes > cur_bytes ? ahead_bytes - cur_bytes : 0;
+            }
+        }
         if (!placed[i].planned) {
             PatchMeasurement r;
             r.request = static_cast<int>(i);
@@ -626,7 +763,7 @@ std::vector<PatchMeasurement> Session::measure_patches(const std::vector<ViewReq
                         {&record(q.scan_b), &frames(q.scan_b), &flat_field(q.scan_b)},
                         q.stretch_a, q.stretch_b, &ta, &tb, q.angle_offset_deg, q.mirror, &impl_->maps[static_cast<std::size_t>(q.scan_a)],
                         &impl_->maps[static_cast<std::size_t>(q.scan_b)], q.frame_shear, q.sway_px, q.sway_phase_deg, q.sway_row_deg, q.sway_rows_from_middle};
-        calibration::measure_patches(P, placed[i].plan, placed[i].cuts, ropt, device, measured, placed[i].has_whole ? &placed[i].whole : nullptr);
+        calibration::measure_patches(P, placed[i].plan, placed[i].cuts, ropt, device, measured, placed[i].has_whole ? &placed[i].whole : nullptr, &strip_cache);
         for (std::size_t k = 0; k < measured.size(); ++k) {
             PatchMeasurement r;
             r.request = static_cast<int>(i);

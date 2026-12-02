@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -24,16 +26,26 @@
 namespace vcr::sftp {
 namespace {
 constexpr uint32_t kMaxPacket = 16 * 1024 * 1024;
-constexpr uint32_t kChunk = 32768;          // per READ/WRITE request; every server accepts it
-constexpr size_t kReadsInFlight = 64;  // 2 MiB per round trip (16 gave about 1 MB/s to a host 120 ms away)
+constexpr uint32_t kChunk = 32768;                  // fallback READ/WRITE size; every server accepts it
+constexpr uint32_t kMaxReadChunk = 256 * 1024;      // upper cap when limits@openssh.com permits larger reads
+constexpr size_t kTargetReadInFlightBytes = 4 * 1024 * 1024;
+constexpr size_t kReadsInFlight = 64;               // 2 MiB per round trip at 32 KiB chunks
 constexpr size_t kWritesInFlight = 64;
 
 enum Type : uint8_t {
     Init = 1, Version = 2, Open = 3, Close = 4, ReadRequest = 5, WriteRequest = 6, Lstat = 7, Fstat = 8,
     Setstat = 9, Fsetstat = 10, Opendir = 11, Readdir = 12, Remove = 13, Mkdir = 14, Rmdir = 15, Realpath = 16, Stat = 17,
     Rename = 18, StatusReply = 101, HandleReply = 102, DataReply = 103, NameReply = 104, AttrsReply = 105,
-    Extended = 200,
+    Extended = 200, ExtendedReply = 201,
 };
+
+inline uint32_t readU32Be(const std::byte* p)
+{
+    return (uint32_t(std::to_integer<uint8_t>(p[0])) << 24) |
+           (uint32_t(std::to_integer<uint8_t>(p[1])) << 16) |
+           (uint32_t(std::to_integer<uint8_t>(p[2])) << 8) |
+           uint32_t(std::to_integer<uint8_t>(p[3]));
+}
 enum AttributeFlags : uint32_t { SizeFlag = 1, OwnerFlag = 2, PermissionsFlag = 4, TimesFlag = 8, ExtendedFlag = 0x80000000u };
 
 std::mutex authenticatorMutex;
@@ -110,13 +122,18 @@ struct Packet {
         const uint64_t hi = integer();
         return (hi << 32) | integer();
     }
-    std::string string()
+    std::string_view stringView()
     {
         const auto n = integer();
         if (n > bytes.size() - pos) throw std::runtime_error("invalid SFTP string length");
-        auto out = bytes.substr(pos, n);
+        const std::string_view out(bytes.data() + pos, n);
         pos += n;
         return out;
+    }
+    std::string string()
+    {
+        const auto view = stringView();
+        return std::string(view);
     }
     bool done() const { return pos >= bytes.size(); }
 };
@@ -327,6 +344,9 @@ struct Session::Impl {
     Options options;
     std::unique_ptr<detail::SshProcess> process;
     uint32_t serial = 0;
+    uint32_t readChunkSize = kChunk;
+    uint64_t maxOpenHandles = 0;
+    size_t maxReadsInFlight = kReadsInFlight;
     std::map<uint32_t, Packet> replies;
     std::map<std::string, std::string, std::less<>> extensions;
     std::deque<uint32_t> writes;  // unacknowledged WRITE requests, oldest first
@@ -343,38 +363,74 @@ struct Session::Impl {
             throw std::runtime_error("SSH connection failed or stalled: " + process->diagnostics() +
                                      " Verify login and host trust using ssh from a terminal.");
     }
+    void readExactInto(std::span<std::byte> out)
+    {
+        for (size_t have = 0; have < out.size();) {
+            check();
+            const auto got = process->read(out.subspan(have), std::chrono::milliseconds(100));
+            if (got) { have += got; lastActivity = std::chrono::steady_clock::now(); }
+        }
+    }
+    void skipExact(size_t n)
+    {
+        std::byte scratch[4096];
+        while (n > 0) {
+            const size_t step = std::min(n, sizeof(scratch));
+            readExactInto(std::span<std::byte>(scratch, step));
+            n -= step;
+        }
+    }
     std::string readExact(size_t n)
     {
         std::string out(n, '\0');
-        for (size_t have = 0; have < n;) {
-            check();
-            const auto got = process->read(std::as_writable_bytes(std::span(out).subspan(have)), std::chrono::milliseconds(100));
-            if (got) { have += got; lastActivity = std::chrono::steady_clock::now(); }
-        }
+        readExactInto(std::as_writable_bytes(std::span(out)));
         return out;
     }
     Packet packet()
     {
-        Packet header{readExact(4)};
-        const auto size = header.integer();
+        std::byte lenBuf[4];
+        readExactInto(lenBuf);
+        const auto size = readU32Be(lenBuf);
         if (!size || size > kMaxPacket) throw std::runtime_error("invalid SFTP packet size");
         return {readExact(size)};
+    }
+    void sendRaw(std::string_view framed)
+    {
+        lastActivity = std::chrono::steady_clock::now();
+        process->write(std::as_bytes(std::span(framed)), [this] { check(); });
     }
     void send(const std::string& body)
     {
         std::string framed;
+        framed.reserve(4 + body.size());
         u32(framed, uint32_t(body.size()));
         framed += body;
-        lastActivity = std::chrono::steady_clock::now();
-        process->write(std::as_bytes(std::span(framed)), [this] { check(); });
+        sendRaw(framed);
+    }
+    uint32_t appendReadRequest(std::string& burst, std::string_view handle, uint64_t offset, uint32_t size)
+    {
+        const auto id = ++serial;
+        if (id == 0) throw std::runtime_error("SFTP request IDs exhausted; reconnecting");
+        const uint32_t bodyLen = uint32_t(1 + 4 + 4 + handle.size() + 8 + 4);
+        u32(burst, bodyLen);
+        burst += char(ReadRequest);
+        u32(burst, id);
+        str(burst, handle);
+        u64(burst, offset);
+        u32(burst, size);
+        return id;
     }
     uint32_t request(uint8_t type, const std::string& payload)
     {
         const auto id = ++serial;
         if (id == 0) throw std::runtime_error("SFTP request IDs exhausted; reconnecting");
-        std::string b(1, char(type));
-        u32(b, id);
-        send(b + payload);
+        std::string framed;
+        framed.reserve(9 + payload.size());
+        u32(framed, uint32_t(5 + payload.size()));
+        framed += char(type);
+        u32(framed, id);
+        framed += payload;
+        sendRaw(framed);
         return id;
     }
     // Replies to pipelined requests may arrive in any order.
@@ -385,7 +441,7 @@ struct Session::Impl {
             incoming.pos = 1;
             const auto responseId = incoming.integer();
             incoming.pos = 0;
-            if (responseId == 0 || responseId > serial || replies.size() > kReadsInFlight + kWritesInFlight ||
+            if (responseId == 0 || responseId > serial || replies.size() > maxReadsInFlight + kWritesInFlight ||
                 !replies.emplace(responseId, std::move(incoming)).second)
                 throw std::runtime_error("Invalid SFTP response ID");
         }
@@ -442,6 +498,24 @@ Session::Session(const Url& destination, Options options) : impl_(std::make_uniq
         impl_->extensions[std::move(name)] = version.string();
     }
     impl_->process->authenticated();
+    if (supports("limits@openssh.com")) {
+        try {
+            std::string b;
+            str(b, "limits@openssh.com");
+            auto lim = impl_->call(Extended, b, ExtendedReply);
+            const uint64_t maxPacket = lim.large();
+            const uint64_t maxRead = lim.large();
+            (void)lim.large();  // max_write_len
+            impl_->maxOpenHandles = lim.large();
+            uint64_t chunk = maxRead ? maxRead : kChunk;
+            if (maxPacket > 64) chunk = std::min(chunk, maxPacket - 64);
+            chunk = std::clamp<uint64_t>(chunk, kChunk, kMaxReadChunk);
+            impl_->readChunkSize = uint32_t(chunk);
+            impl_->maxReadsInFlight = std::max<size_t>(16, std::min<size_t>(128, kTargetReadInFlightBytes / impl_->readChunkSize));
+        } catch (const StatusError&) {
+            // Keep conservative defaults if the server refuses limits@openssh.com.
+        }
+    }
 }
 
 Session::~Session() = default;
@@ -453,6 +527,8 @@ void Session::setOptions(Options options)
 }
 const Url& Session::destination() const { return impl_->url; }
 bool Session::supports(std::string_view extension) const { return impl_->extensions.find(extension) != impl_->extensions.end(); }
+uint32_t Session::readChunkSize() const { return impl_->readChunkSize; }
+uint64_t Session::maxOpenHandles() const { return impl_->maxOpenHandles; }
 bool Session::transportClosed() const { return impl_->process->closed(); }
 
 Attributes Session::stat(const std::string& path)
@@ -567,40 +643,81 @@ void Session::fsync(const Handle& handle)
 size_t Session::read(const Handle& handle, uint64_t offset, std::span<std::byte> out)
 {
     impl_->flush();
-    struct Pending { uint32_t id, size; uint64_t offset; };
-    std::deque<Pending> pending;
+    struct Pending { uint32_t size; uint64_t relOffset; };
+    std::unordered_map<uint32_t, Pending> active;
+    const uint32_t chunkSize = impl_->readChunkSize;
+    const size_t maxInFlight = impl_->maxReadsInFlight;
+    std::string burst;
+    burst.reserve(maxInFlight * (32 + handle.size()));
     uint64_t submitted = 0, end = out.size();
-    auto submit = [&](uint64_t from, uint32_t size) {
-        auto b = impl_->pathPayload(handle);
-        u64(b, offset + from);
-        u32(b, size);
-        pending.push_back({impl_->request(ReadRequest, b), size, from});
+    auto queueReq = [&](uint64_t rel, uint32_t size) {
+        const uint32_t id = impl_->appendReadRequest(burst, handle, offset + rel, size);
+        active.emplace(id, Pending{size, rel});
     };
-    while (submitted < end || !pending.empty()) {
-        while (submitted < end && pending.size() < kReadsInFlight) {
-            const auto n = uint32_t(std::min<uint64_t>(kChunk, end - submitted));
-            submit(submitted, n);
+    auto flushBurst = [&] {
+        if (!burst.empty()) { impl_->sendRaw(burst); burst.clear(); }
+    };
+    auto drain = [&] {
+        while (!active.empty()) {
+            std::byte hdr[9];
+            impl_->readExactInto(hdr);
+            const uint32_t pktLen = readU32Be(hdr);
+            if (pktLen < 5 || pktLen > kMaxPacket) break;
+            const uint32_t id = readU32Be(hdr + 5);
+            impl_->skipExact(pktLen - 5);
+            active.erase(id);
+        }
+    };
+    while (submitted < end || !active.empty()) {
+        while (submitted < end && active.size() < maxInFlight) {
+            const auto n = uint32_t(std::min<uint64_t>(chunkSize, end - submitted));
+            queueReq(submitted, n);
             submitted += n;
         }
-        const auto r = pending.front();
-        pending.pop_front();
-        Packet p;
-        try {
-            p = impl_->response(r.id, DataReply);
-        } catch (const StatusError& error) {
-            if (error.status != Eof) {
-                for (const auto& rest : pending) try { impl_->response(rest.id, DataReply); } catch (const StatusError&) {}
-                throw;
+        flushBurst();
+        if (active.empty()) break;
+        std::byte hdr[9];
+        impl_->readExactInto(hdr);
+        const uint32_t pktLen = readU32Be(hdr);
+        if (pktLen < 5 || pktLen > kMaxPacket) throw std::runtime_error("invalid SFTP packet size");
+        const uint8_t type = std::to_integer<uint8_t>(hdr[4]);
+        const uint32_t id = readU32Be(hdr + 5);
+        const auto it = active.find(id);
+        if (it == active.end()) {
+            impl_->skipExact(pktLen - 5);
+            throw std::runtime_error("Invalid SFTP response ID");
+        }
+        const Pending r = it->second;
+        active.erase(it);
+        if (type == DataReply) {
+            if (pktLen < 9) { drain(); throw std::runtime_error("truncated SFTP packet"); }
+            std::byte dlenBuf[4];
+            impl_->readExactInto(dlenBuf);
+            const uint32_t dataLen = readU32Be(dlenBuf);
+            if (dataLen == 0 || dataLen > r.size || uint64_t(9) + dataLen > pktLen) {
+                if (pktLen > 9) impl_->skipExact(pktLen - 9);
+                drain();
+                throw std::runtime_error("Invalid SFTP read length");
             }
-            end = std::min(end, r.offset);  // the file ends here
+            impl_->readExactInto(out.subspan(size_t(r.relOffset), dataLen));
+            if (pktLen > 9 + dataLen) impl_->skipExact(pktLen - 9 - dataLen);
+            if (dataLen < r.size && r.relOffset + dataLen < end)
+                queueReq(r.relOffset + dataLen, uint32_t(std::min<uint64_t>(r.size - dataLen, end - r.relOffset - dataLen)));
             continue;
         }
-        const auto data = p.string();
-        if (data.empty() || data.size() > r.size) throw std::runtime_error("Invalid SFTP read length");
-        std::copy_n(reinterpret_cast<const std::byte*>(data.data()), data.size(), out.begin() + ptrdiff_t(r.offset));
-        // Servers may return short reads: request the remainder separately.
-        if (data.size() < r.size && r.offset + data.size() < end)
-            submit(r.offset + data.size(), uint32_t(std::min<uint64_t>(r.size - data.size(), end - r.offset - data.size())));
+        Packet body{impl_->readExact(pktLen - 5)};
+        if (type == StatusReply) {
+            const auto status = body.integer();
+            const auto message = body.string();
+            if (status == Eof) {
+                end = std::min(end, r.relOffset);
+                continue;
+            }
+            drain();
+            throw StatusError(status, message);
+        }
+        drain();
+        throw std::runtime_error("Unexpected SFTP response type");
     }
     return size_t(end);
 }
@@ -608,43 +725,81 @@ size_t Session::read(const Handle& handle, uint64_t offset, std::span<std::byte>
 void Session::read(const Handle& handle, std::span<const ReadRange> ranges)
 {
     impl_->flush();
-    struct Pending { uint32_t id, size; uint64_t offset; std::byte* out; };
-    std::deque<Pending> pending;
-    auto submit = [&](uint64_t offset, uint32_t size, std::byte* out) {
-        auto b = impl_->pathPayload(handle);
-        u64(b, offset);
-        u32(b, size);
-        pending.push_back({impl_->request(ReadRequest, b), size, offset, out});
+    struct Pending { uint32_t size; uint64_t offset; std::byte* out; };
+    std::unordered_map<uint32_t, Pending> active;
+    const uint32_t chunkSize = impl_->readChunkSize;
+    const size_t maxInFlight = impl_->maxReadsInFlight;
+    std::string burst;
+    burst.reserve(maxInFlight * (32 + handle.size()));
+    auto queueReq = [&](uint64_t offset, uint32_t size, std::byte* out) {
+        const uint32_t id = impl_->appendReadRequest(burst, handle, offset, size);
+        active.emplace(id, Pending{size, offset, out});
+    };
+    auto flushBurst = [&] {
+        if (!burst.empty()) { impl_->sendRaw(burst); burst.clear(); }
+    };
+    auto drain = [&] {
+        while (!active.empty()) {
+            std::byte hdr[9];
+            impl_->readExactInto(hdr);
+            const uint32_t pktLen = readU32Be(hdr);
+            if (pktLen < 5 || pktLen > kMaxPacket) break;
+            const uint32_t id = readU32Be(hdr + 5);
+            impl_->skipExact(pktLen - 5);
+            active.erase(id);
+        }
     };
     size_t range = 0;
     uint64_t within = 0;  // bytes of ranges[range] already asked for
-    auto drain = [&] {
-        for (const auto& rest : pending) try { impl_->response(rest.id, DataReply); } catch (const StatusError&) {}
-    };
     for (;;) {
-        while (pending.size() < kReadsInFlight && range < ranges.size()) {
+        while (active.size() < maxInFlight && range < ranges.size()) {
             const auto& r = ranges[range];
             if (within >= r.out.size()) { ++range; within = 0; continue; }
-            const auto n = uint32_t(std::min<uint64_t>(kChunk, r.out.size() - within));
-            submit(r.offset + within, n, r.out.data() + within);
+            const auto n = uint32_t(std::min<uint64_t>(chunkSize, r.out.size() - within));
+            queueReq(r.offset + within, n, r.out.data() + within);
             within += n;
         }
-        if (pending.empty()) break;
-        const auto r = pending.front();
-        pending.pop_front();
-        Packet p;
-        try {
-            p = impl_->response(r.id, DataReply);
-        } catch (const StatusError& error) {
-            drain();
-            if (error.status == Eof) throw std::runtime_error("SFTP file ended inside a requested range");
-            throw;
+        flushBurst();
+        if (active.empty()) break;
+        std::byte hdr[9];
+        impl_->readExactInto(hdr);
+        const uint32_t pktLen = readU32Be(hdr);
+        if (pktLen < 5 || pktLen > kMaxPacket) throw std::runtime_error("invalid SFTP packet size");
+        const uint8_t type = std::to_integer<uint8_t>(hdr[4]);
+        const uint32_t id = readU32Be(hdr + 5);
+        const auto it = active.find(id);
+        if (it == active.end()) {
+            impl_->skipExact(pktLen - 5);
+            throw std::runtime_error("Invalid SFTP response ID");
         }
-        const auto data = p.string();
-        if (data.empty() || data.size() > r.size) { drain(); throw std::runtime_error("Invalid SFTP read length"); }
-        std::copy_n(reinterpret_cast<const std::byte*>(data.data()), data.size(), r.out);
-        // Servers may return short reads: request the remainder separately.
-        if (data.size() < r.size) submit(r.offset + data.size(), uint32_t(r.size - data.size()), r.out + data.size());
+        const Pending r = it->second;
+        active.erase(it);
+        if (type == DataReply) {
+            if (pktLen < 9) { drain(); throw std::runtime_error("truncated SFTP packet"); }
+            std::byte dlenBuf[4];
+            impl_->readExactInto(dlenBuf);
+            const uint32_t dataLen = readU32Be(dlenBuf);
+            if (dataLen == 0 || dataLen > r.size || uint64_t(9) + dataLen > pktLen) {
+                if (pktLen > 9) impl_->skipExact(pktLen - 9);
+                drain();
+                throw std::runtime_error("Invalid SFTP read length");
+            }
+            impl_->readExactInto(std::span<std::byte>(r.out, dataLen));
+            if (pktLen > 9 + dataLen) impl_->skipExact(pktLen - 9 - dataLen);
+            // Servers may return short reads: request the remainder separately.
+            if (dataLen < r.size) queueReq(r.offset + dataLen, r.size - dataLen, r.out + dataLen);
+            continue;
+        }
+        Packet body{impl_->readExact(pktLen - 5)};
+        if (type == StatusReply) {
+            const auto status = body.integer();
+            const auto message = body.string();
+            drain();
+            if (status == Eof) throw std::runtime_error("SFTP file ended inside a requested range");
+            throw StatusError(status, message);
+        }
+        drain();
+        throw std::runtime_error("Unexpected SFTP response type");
     }
 }
 

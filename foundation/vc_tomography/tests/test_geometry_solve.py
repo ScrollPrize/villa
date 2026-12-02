@@ -1567,3 +1567,9 @@ def test_unknowns_the_lens_hardly_tells_apart_are_listed():
     scans = _tiles(rng)
     wide = G.solve_geometry(_acquisition(*scans), [], start=dict(about_height=120.0, scans=[dict(d=list(HEX[k])) for k in range(7)]), lens=_lens_patches(rng, scans, _edges(scans)))
     assert wide["correlated"] == []
+
+
+def test_calibrate_geometry_preset_validation():
+    with pytest.raises(ValueError, match="preset must be 'default' or 'fast'"):
+        G.calibrate_geometry(["unused.h5"], preset="invalid", device="cpu")
+

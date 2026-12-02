@@ -61,6 +61,11 @@ struct Options {
     // the session's dark and gain come from there, reduced and kept first if they are not there, so a reconstruction
     // given the same directory does not read the dark and flat frames again; "": formed from the frames, not kept
     std::string cache_dir;
+    // Sparse/approximate preview calibration preset: uses PlanCounts::fast(), subsampled blocked-row detection, and
+    // early-stopping tile orientation search (orientation 0 tried first). Exact/default mode leaves this false.
+    bool fast = false;
+    // Scan frames for rows blocked across the whole width (holder/mount). Set false to skip blocked-row reads.
+    bool check_blocked = true;
     Log log;          // progress, a line at a time (none: silent)
 };
 // scans: the master files of the scans of one sample, a scan with the rotation axis inside its field first: the
@@ -239,7 +244,7 @@ bool axis_in_field(const ScanLayout& scan, int cols);
 // the beam and different heights register at equal frames; scans all at one height have no sense to find, and it
 // is left at -1. A record that states no source distance gives no fan (Acquisition::fan 0); one that states
 // scan/fan_sense -1 gives the fan the other sign.
-Acquisition read_acquisition(Session& session, Device device, const Log& log = {});
+Acquisition read_acquisition(Session& session, Device device, const Log& log = {}, bool fast = false, bool check_blocked = true);
 // Seconds per stored row from a refill in one of the acquisition's stretches, as the step saves it (JSON text;
 // "null" if no stretch on disk holds one): the frames around the refill are found and reduced to the rows' levels
 // here, the dips are fitted by calibration::fit_refill_shots (vc_tomography/calibration/refill.hpp).
@@ -263,9 +268,30 @@ std::string acquisition_json(const Acquisition& acq);
 struct PlanCounts {
     int angles_per_turn = 12, max_positions = 48, n_rest = 16, n_turn = 12, pair_positions = 24, n_pair_rest = 12;
     int turn_least = 128;  // the rows a turn's travel must leave in common for the helix to be compared a turn on
+    int bands = 5, windows = 5, pair_windows = 6;
+    int block_frames = 32;
     // plan_tiles: positions along the helix per pair of scans (at tile_angles angles a turn), and at each the
     // most bands of rows and windows of columns
     int tile_positions = 48, tile_angles = 24, tile_bands = 3, tile_windows = 4;
+
+    static PlanCounts fast() {
+        PlanCounts c;
+        c.angles_per_turn = 8;
+        c.max_positions = 16;
+        c.n_rest = 8;
+        c.n_turn = 6;
+        c.pair_positions = 8;
+        c.n_pair_rest = 6;
+        c.bands = 2;
+        c.windows = 2;
+        c.pair_windows = 2;
+        c.block_frames = 16;
+        c.tile_positions = 16;
+        c.tile_angles = 8;
+        c.tile_bands = 1;
+        c.tile_windows = 2;
+        return c;
+    }
 };
 std::vector<Planned> plan(const Acquisition& acq, const PlanCounts& counts = {});
 

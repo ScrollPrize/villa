@@ -77,7 +77,7 @@ int usage() {
                  "                                   [--columns N (0: full)] [--column-fraction F (0..1)]\n"
                  "                                   [--position-target PX (default 0.01)] [--radius PX] [--inventory-step N] [--device cpu|cuda|auto]\n"
                  "  vc_tomography_calibration geometry <scan.h5> [<more scans.h5> ...] --out FILE [--row-time-us US] [--rows-from-middle] [--order N | --radial-map] [--patch N] [--reduce N | --bin B] [--projections STORE.zarr]\n"
-                 "                               [--cache_dir DIR] [--threads N] [--device cpu|cuda|auto]\n"
+                 "                               [--cache_dir DIR] [--preset default|fast | --fast] [--no-check-blocked] [--threads N] [--device cpu|cuda|auto]\n"
                  "  vc_tomography_calibration intensity <scan> <scan> [<more scans> ...] --geometry FILE --out DIR [--no-progress]\n"
                  "  vc_tomography_calibration selftest [--device cpu|cuda|auto]\n");
     return 2;
@@ -88,7 +88,7 @@ int run_geometry_calibration(int argc, char** argv) {
     namespace gc = vc_tomography::calibration::geometry_calibration;
     const command_line::Spec spec{{{"out", 1, 's'}, {"row_time_us", 1, 'f'}, {"rows_from_middle", 0, 'b'}, {"order", 1, 'i'}, {"radial_map", 0, 'b'},
                                    {"patch", 1, 'i'}, {"reduce", 1, 'i'}, {"bin", 1, 'i'}, {"projections", 1, 's'}, {"cache_dir", 1, 's'}, {"threads", 1, 'i'},
-                                   {"device", 1, 's'}},
+                                   {"preset", 1, 's'}, {"fast", 0, 'b'}, {"no_check_blocked", 0, 'b'}, {"device", 1, 's'}},
                                   {}, "scans", true};
     const Args a{command_line::parse(argc - 1, argv + 1, spec)};
     const std::vector<std::string> scans = a.texts("scans");
@@ -105,6 +105,14 @@ int run_geometry_calibration(int argc, char** argv) {
     if (a.get("projections")) opt.projections = a.text("projections");
     if (a.get("cache_dir")) opt.cache_dir = a.text("cache_dir");
     if (a.get("threads")) opt.threads = static_cast<int>(a.number("threads"));
+    if (a.get("preset")) {
+        const std::string preset = a.text("preset");
+        if (preset == "fast") opt.fast = true;
+        else if (preset != "default" && !preset.empty())
+            throw Error("geometry calibration: preset must be 'default' or 'fast', not '" + preset + "'");
+    }
+    if (a.flag("fast")) opt.fast = true;
+    if (a.flag("no_check_blocked")) opt.check_blocked = false;
     opt.device = parse_device(a.get("device") ? a.text("device") : "auto", true);
     opt.log = say;
     const std::string cal = gc::calibrate_geometry(scans, opt);

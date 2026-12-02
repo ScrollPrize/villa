@@ -7,10 +7,13 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 #include "common/interp_core.hpp"
 #include "io/json.hpp"
+#include "io/source.hpp"
 #include "vc_tomography/accumulate.hpp"
 #include "vc_tomography/calibration/solve.hpp"
 #include "vc_tomography/fourier.hpp"
@@ -884,6 +887,8 @@ struct MosaicReconstruction::Impl {
     std::vector<MosaicTile> listing;  // every tile's `pub`, as tiles() gives them
     int anchor = 0, n_angles = 0, cols = 0, factor = 1;
     double row_origin = 0, pixel_size_m = 0;
+    std::optional<double> angle_subset_phase;
+    std::optional<double> angle_grid_phase;
     std::pair<int, int> doable{0, 0};
     std::shared_ptr<Collector> collector = std::make_shared<Collector>();
     std::unique_ptr<MosaicCanvas> canvas;
@@ -901,6 +906,8 @@ struct MosaicReconstruction::Impl {
         o.reduce = options.reduce, o.bin = options.bin;
         o.projections = t.projections;
         o.log = options.log;
+        o.angle_subset_phase = angle_subset_phase;
+        o.angle_grid_phase = angle_grid_phase;
         if (t.reduced) o.reduced = &*t.reduced;
         std::shared_ptr<Collector> c = collector;
         o.external_backprojector = [c](const FilterParams&) { return std::static_pointer_cast<ExternalBackprojector>(c); };
@@ -909,13 +916,13 @@ struct MosaicReconstruction::Impl {
         return *t.open;
     }
     void close(std::size_t k) {
-        if (!options.keep_tiles) tiles[k].open.reset();
+        if (!options.keep_tiles && tiles[k].open && tiles[k].open->reconstructor)
+            tiles[k].open->reconstructor->release_device();
     }
 };
 
 MosaicReconstruction::MosaicReconstruction(const std::string& projections, const std::string& geometry_text, MosaicOptions options) : impl_(std::make_unique<Impl>()) {
     Impl& I = *impl_;
-    namespace fs = std::filesystem;
     I.options = std::move(options);
     I.collector->rebin_angles = I.options.rebin_angles;
     I.geometry = geometry_text;
@@ -932,18 +939,55 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.anchor = static_cast<int>(member(L, "anchor").number);
     if (I.anchor < 0 || I.anchor >= static_cast<int>(masters.size())) throw Error("mosaic: the geometry calibration's anchor is not one of its scans");
     bool placed = masters.size() == 1;
+    const auto join_last3 = [](const std::string& base, const std::string& named) {
+        std::vector<std::string> parts;
+        for (std::size_t pos = 0; pos < named.size();) {
+            while (pos < named.size() && named[pos] == '/') ++pos;
+            const std::size_t end = named.find('/', pos);
+            if (pos < named.size()) parts.push_back(named.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        std::string out = base;
+        while (out.size() > 1 && out.back() == '/') out.pop_back();
+        for (std::size_t i = parts.size() > 3 ? parts.size() - 3 : 0; i < parts.size(); ++i) out += "/" + parts[i];
+        return io::source::normal(out);
+    };
+    std::vector<std::string> candidate_local(masters.size());
+    for (std::size_t k = 0; k < masters.size(); ++k)
+        if (!projections.empty()) candidate_local[k] = join_last3(projections, masters[k].string);
+    // Resolve master paths and pre-fetch remote master bytes concurrently across tiles.
+    std::vector<std::string> resolved_master(masters.size());
+    {
+        std::mutex err_m;
+        std::string err;
+        std::vector<std::thread> workers;
+        const auto resolve_one = [&](std::size_t k) {
+            try {
+                const std::string& named = masters[k].string;
+                const std::string& local = candidate_local[k];
+                const std::string chosen = !local.empty() && io::source::is_file(local) ? local : named;
+                if (!io::source::is_file(chosen))
+                    throw Error("mosaic: tile " + member(names[k], "name").string + "'s master is neither at " + named + " nor at " + local);
+                resolved_master[k] = chosen;
+                if (io::source::remote(chosen)) io::source::bytes(chosen);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(err_m);
+                if (err.empty()) err = e.what();
+            }
+        };
+        if (masters.size() > 1 && (io::source::remote(projections) || io::source::remote(masters[0].string))) {
+            for (std::size_t k = 0; k < masters.size(); ++k) workers.emplace_back(resolve_one, k);
+            for (auto& th : workers) th.join();
+        } else {
+            for (std::size_t k = 0; k < masters.size(); ++k) resolve_one(k);
+        }
+        if (!err.empty()) throw Error(err);
+    }
     for (std::size_t k = 0; k < masters.size(); ++k) {
         Impl::Tile t;
         t.pub.name = member(names[k], "name").string;
-        // the master: the calibration's, or the one of the same folders under `projections`
-        const fs::path named(masters[k].string);
-        fs::path local = fs::path(projections);
-        {
-            std::vector<fs::path> parts(named.begin(), named.end());
-            for (std::size_t i = parts.size() > 3 ? parts.size() - 3 : 0; i < parts.size(); ++i) local /= parts[i];
-        }
-        t.pub.master = !projections.empty() && fs::exists(local) ? local.string() : named.string();
-        if (!fs::exists(t.pub.master)) throw Error("mosaic: tile " + t.pub.name + "'s master is neither at " + named.string() + " nor at " + local.string());
+        t.pub.master = resolved_master[k];
         const auto& d = member(places[k], "d").array;
         if (d.size() != 2) throw Error("mosaic: a tile's place is two numbers");
         t.pub.ax = -d[0].number / I.factor, t.pub.ay = d[1].number / I.factor;
@@ -979,7 +1023,9 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
             const calibration::Scan scan = calibration::open_scan(t.pub.master);
             t.projections = projection_store_tile_group(I.options.projection_store, scan.sample_name);
         }
-    // the anchor first: its numbering of the slices and its angles are everyone's
+    const Json* subset_j = I.params.find("angle_subset");
+    const bool has_angle_subset = subset_j && subset_j->is(Json::String) && !subset_j->string.empty();
+    // the anchor first: its numbering of the slices and its angles are everyone's (kept open, no redundant reopen)
     {
         const std::size_t a = static_cast<std::size_t>(I.anchor);
         TileReconstruction& t = I.open(a);
@@ -987,9 +1033,17 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         I.n_angles = t.reconstructor->n_grid();
         I.cols = t.reconstructor->merged_width();
         I.pixel_size_m = t.reconstructor->config().pixel_size_m;
-        if (I.n_angles % 2) throw Error("mosaic: the tiles' turn must have an even number of angles");
+        if (has_angle_subset) I.angle_subset_phase = t.reconstructor->angle_subset_phase();
+        if (I.n_angles % 2) {
+            if (!has_angle_subset || I.n_angles < 2)
+                throw Error("mosaic: the tiles' turn must have an even number of angles");
+            I.n_angles &= ~1;
+            I.tile_params = for_tiles(I.n_angles);
+            I.tiles[a].open.reset();
+            I.open(a);
+        }
+        if (has_angle_subset) I.angle_grid_phase = I.tiles[a].open->reconstructor->angle_grid_phase();
         I.tile_params = for_tiles(I.n_angles);
-        I.tiles[a].open.reset();   // (opened again below with every tile's parameters)
     }
     I.collector->n_angles = I.n_angles, I.collector->cols = I.cols;
     std::vector<CanvasTile> on_canvas;
@@ -1112,6 +1166,8 @@ void MosaicReconstruction::reconstruct(int h_lo, int h_hi, float* out, const Sli
         const SliceRoi one{0, 1, 0, 1};
         for (std::size_t k = 0; k < I.tiles.size(); ++k) {
             TileReconstruction& t = I.open(k);
+            // Cross-tile I/O pipelining: begin fetching tile k+1's first angle block while tile k finishes GPU work.
+            if (k + 1 < I.tiles.size()) I.open(k + 1).reconstructor->prefetch_start(lo, lo + n);
             I.collector->tile = static_cast<int>(k), I.collector->h_lo = lo;
             t.reconstructor->reconstruct(lo, lo + n, own.data(), nullptr, &one);
             I.close(k);

@@ -86,7 +86,7 @@ inline std::string select_ca_bundle(const std::string& builtin)
 // the previous request's options, credentials included.
 class CurlHandles {
 public:
-    static constexpr std::size_t kMaxIdle = 64;
+    static constexpr std::size_t kMaxIdle = 128;
 
     // This process's pool. A forked child gets a new, empty one: the parent's
     // handles share the parent's connections, and its lock may have been held

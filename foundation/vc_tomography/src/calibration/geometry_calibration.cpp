@@ -37,9 +37,8 @@ std::vector<float> integrals(Session& session, int scan, int stretch, std::int64
     return out;
 }
 
-// the columns' profile of 256 rows of a frame, less its running mean over 31 columns
-std::vector<double> profile(Session& session, int scan, int stretch, std::int64_t frame, int row0, int nrows, int cols) {
-    const std::vector<float> p = integrals(session, scan, stretch, frame, row0, nrows);
+// the columns' profile of nrows rows of a frame from already-read line integrals (nrows x cols), less its running mean over 31 columns
+std::vector<double> profile_from_integrals(const float* p, int nrows, int cols) {
     std::vector<float> mean(static_cast<std::size_t>(cols), 0.0f);
     for (int r = 0; r < nrows; ++r)
         for (int c = 0; c < cols; ++c) mean[static_cast<std::size_t>(c)] += p[static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) + static_cast<std::size_t>(c)];
@@ -51,6 +50,21 @@ std::vector<double> profile(Session& session, int scan, int stretch, std::int64_
         for (int j = -half; j <= half; ++j) s += static_cast<double>(mean[static_cast<std::size_t>(std::clamp(c + j, 0, cols - 1))]) * (1.0 / k);
         out[static_cast<std::size_t>(c)] = static_cast<double>(mean[static_cast<std::size_t>(c)]) - s;
     }
+    return out;
+}
+
+// batch-read column profiles for a list of (frame, row0) strips of one scan/stretch in a single read_rows call
+std::vector<std::vector<double>> profiles_batch(Session& session, int scan, int stretch, const std::vector<std::int64_t>& frames,
+                                                const std::vector<std::int32_t>& row0s, int nrows, int cols) {
+    std::vector<std::vector<double>> out(frames.size());
+    if (frames.empty()) return out;
+    const std::size_t plane = static_cast<std::size_t>(nrows) * static_cast<std::size_t>(cols);
+    std::vector<std::uint16_t> raw(frames.size() * plane);
+    session.frames(scan).read_rows(stretch, frames.data(), row0s.data(), frames.size(), nrows, raw.data());
+    std::vector<float> integ(frames.size() * plane);
+    line_integrals(session.flat_field(scan), raw.data(), row0s.data(), frames.size(), nrows, 0, cols, false, integ.data());
+    for (std::size_t i = 0; i < frames.size(); ++i)
+        out[i] = profile_from_integrals(integ.data() + i * plane, nrows, cols);
     return out;
 }
 
@@ -147,12 +161,12 @@ std::vector<std::int64_t> end_bands_of(int Nr, int nr, int L0, int L1) {
 // a block of `frames` frames, rows x cols, of scan_a's stretch_a at frame_a against scan_b's stretch_b (frame_a +
 // hint), at the rows row_a and the columns col_a, col_b
 ViewRequest block_request(int scan_a, int stretch_a, int scan_b, int stretch_b, std::int64_t frame_a, std::int64_t hint, int rows, int cols,
-                          int row_a, int col_a, int col_b) {
+                          int row_a, int col_a, int col_b, int frames = 32) {
     ViewRequest q;
     q.scan_a = scan_a, q.scan_b = scan_b;
     q.stretch_a = stretch_a, q.stretch_b = stretch_b;
     q.frame_a = frame_a, q.frame_hint = hint;
-    q.frames = 32, q.rows = rows, q.cols = cols;
+    q.frames = frames, q.rows = rows, q.cols = cols;
     q.row_a = row_a, q.col_a = col_a, q.col_b = col_b;
     return q;
 }
@@ -172,50 +186,142 @@ bool Blocked::holds(double frame, int row_lo, int row_hi) const {
 
 namespace {
 
-// Rows that hold something across the whole width in frames [first, end) of a stretch, sampled 16 times a turn:
-// the mean of the lowest columns of a row is not air there. Nothing found: no frames. label: the stretch, for the log.
-// lit: the rows the beam lights, [first, end) (Acquisition::lit_rows): the others are neither looked at nor marked.
-Blocked blocked_rows(Session& session, int scan, int stretch, std::int64_t first, std::int64_t end, int per_turn, const int lit[2], const std::string& label, const Log& log) {
-    const int rows = session.frames(scan).rows(), cols = session.frames(scan).cols();
-    const int few = std::max(8, cols / 50);
+std::vector<std::int64_t> blocked_sample_frames(std::int64_t first, std::int64_t end, int per_turn, bool fast = false) {
     const std::int64_t n = end - first;
-    const int samples = static_cast<int>(std::max<std::int64_t>(8, n / std::max(1, per_turn / 16)));
+    const int samples = fast ? 8 : static_cast<int>(std::max<std::int64_t>(8, n / std::max(1, per_turn / 16)));
     std::vector<std::int64_t> frames = whole(linspace(static_cast<double>(first), static_cast<double>(end - 1), samples));
     frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+    return frames;
+}
+
+// Fast subsampled row-strip layout for blocked_rows: up to 16 evenly spaced 8-row strips across [lit0, lit1).
+struct BlockedFastStrips {
+    std::vector<std::int32_t> row0s;
+    int band_rows = 8;
+};
+
+BlockedFastStrips blocked_fast_strips(const int lit[2]) {
+    BlockedFastStrips s;
+    const int lit_h = lit[1] - lit[0];
+    if (lit_h <= 128) {
+        s.band_rows = lit_h;
+        s.row0s.push_back(static_cast<std::int32_t>(lit[0]));
+        return s;
+    }
+    s.band_rows = 8;
+    const int n_bands = std::min(16, std::max(1, (lit_h + 15) / 16));
+    const std::vector<std::int64_t> starts = whole(linspace(static_cast<double>(lit[0]), static_cast<double>(lit[1] - s.band_rows), n_bands));
+    for (std::int64_t r : starts) s.row0s.push_back(static_cast<std::int32_t>(r));
+    s.row0s.erase(std::unique(s.row0s.begin(), s.row0s.end()), s.row0s.end());
+    return s;
+}
+
+// Rows that hold something across the whole width in frames [first, end) of a stretch, sampled 16 times a turn
+// (or 8 frames x strided 8-row bands in fast mode):
+// the mean of the lowest columns of a row is not air there. Nothing found: no frames. label: the stretch, for the log.
+// lit: the rows the beam lights, [first, end) (Acquisition::lit_rows): the others are neither looked at nor marked.
+Blocked blocked_rows(Session& session, int scan, int stretch, std::int64_t first, std::int64_t end, int per_turn, const int lit[2], const std::string& label, const Log& log, bool fast = false) {
+    const int rows = session.frames(scan).rows(), cols = session.frames(scan).cols();
+    const int few = std::max(8, cols / 50);
+    const std::vector<std::int64_t> frames = blocked_sample_frames(first, end, per_turn, fast);
     Blocked b;
     b.frames = frames;
     b.mask.assign(frames.size() * static_cast<std::size_t>(rows), 0);
     std::vector<std::pair<int, int>> spans;
-    {  // (frames read from a remote location are asked for together, not one after the other)
-        const std::vector<std::int32_t> from_top(frames.size(), 0);
-        session.frames(scan).prefetch_rows(stretch, frames.data(), from_top.data(), frames.size(), rows);
-    }
-    for (std::size_t i = 0; i < frames.size(); ++i) {
-        const std::vector<float> p = integrals(session, scan, stretch, frames[i], 0, rows);
-        std::vector<float> q(static_cast<std::size_t>(rows));
+    if (fast) {
+        const BlockedFastStrips strips = blocked_fast_strips(lit);
+        const std::size_t nb = strips.row0s.size();
+        const int bh = strips.band_rows;
+        std::vector<std::int64_t> req_frames;
+        std::vector<std::int32_t> req_rows;
+        req_frames.reserve(frames.size() * nb);
+        req_rows.reserve(frames.size() * nb);
+        for (std::int64_t fr : frames)
+            for (std::int32_t r0 : strips.row0s) req_frames.push_back(fr), req_rows.push_back(r0);
+        session.frames(scan).prefetch_rows(stretch, req_frames.data(), req_rows.data(), req_frames.size(), bh);
+        const std::size_t strip_px = static_cast<std::size_t>(bh) * static_cast<std::size_t>(cols);
+        std::vector<std::uint16_t> raw(nb * strip_px);
+        std::vector<float> integ(nb * strip_px);
+        std::vector<std::int64_t> f_one(nb);
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            std::fill(f_one.begin(), f_one.end(), frames[i]);
+            session.frames(scan).read_rows(stretch, f_one.data(), strips.row0s.data(), nb, bh, raw.data());
+            line_integrals(session.flat_field(scan), raw.data(), strips.row0s.data(), nb, bh, 0, cols, false, integ.data());
+            std::vector<float> q(static_cast<std::size_t>(rows), 0.0f);
+            std::vector<int> sampled_rows;
+            sampled_rows.reserve(nb * static_cast<std::size_t>(bh));
+            std::vector<float> sampled_q(nb * static_cast<std::size_t>(bh));
 #pragma omp parallel for schedule(static)
-        for (int r = 0; r < rows; ++r) {
-            std::vector<float> line(p.begin() + static_cast<std::ptrdiff_t>(r) * cols, p.begin() + static_cast<std::ptrdiff_t>(r + 1) * cols);
-            std::nth_element(line.begin(), line.begin() + few, line.end());
-            float s = 0;
-            for (int c = 0; c < few; ++c) s += line[static_cast<std::size_t>(c)];
-            q[static_cast<std::size_t>(r)] = s / static_cast<float>(few);
+            for (std::size_t s = 0; s < nb * static_cast<std::size_t>(bh); ++s) {
+                const float* row_p = integ.data() + s * static_cast<std::size_t>(cols);
+                std::vector<float> line(row_p, row_p + cols);
+                std::nth_element(line.begin(), line.begin() + few, line.end());
+                float acc = 0;
+                for (int c = 0; c < few; ++c) acc += line[static_cast<std::size_t>(c)];
+                sampled_q[s] = acc / static_cast<float>(few);
+            }
+            for (std::size_t bi = 0; bi < nb; ++bi)
+                for (int dr = 0; dr < bh; ++dr) {
+                    const int r = strips.row0s[bi] + dr;
+                    sampled_rows.push_back(r);
+                    q[static_cast<std::size_t>(r)] = sampled_q[bi * static_cast<std::size_t>(bh) + static_cast<std::size_t>(dr)];
+                }
+            // Nearest-neighbor fill of unsampled lit rows so the +-24 halo behaves consistently.
+            for (int r = lit[0]; r < lit[1]; ++r) {
+                auto it = std::lower_bound(sampled_rows.begin(), sampled_rows.end(), r);
+                int nearest = (it == sampled_rows.end()) ? sampled_rows.back()
+                            : (it == sampled_rows.begin()) ? *it
+                            : (std::abs(*it - r) < std::abs(*(it - 1) - r) ? *it : *(it - 1));
+                q[static_cast<std::size_t>(r)] = q[static_cast<std::size_t>(nearest)];
+            }
+            std::vector<float> sorted = sampled_q;
+            std::sort(sorted.begin(), sorted.end());
+            const std::size_t m = sorted.size() / 2;
+            const float med = sorted.size() % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2.0f;
+            const float limit = med + 0.1f;
+            int lo = -1, hi = -1;
+            for (int r = lit[0]; r < lit[1]; ++r) {
+                bool hit = false;
+                for (int j = std::max(lit[0], r - 24); j <= std::min(lit[1] - 1, r + 24) && !hit; ++j) hit = q[static_cast<std::size_t>(j)] > limit;
+                if (!hit) continue;
+                b.mask[i * static_cast<std::size_t>(rows) + static_cast<std::size_t>(r)] = 1;
+                if (lo < 0) lo = r;
+                hi = r;
+            }
+            if (lo >= 0) spans.emplace_back(lo, hi);
         }
-        std::vector<float> sorted(q.begin() + lit[0], q.begin() + lit[1]);
-        std::sort(sorted.begin(), sorted.end());
-        const std::size_t m = sorted.size() / 2;
-        const float med = sorted.size() % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2.0f;
-        const float limit = med + 0.1f;
-        int lo = -1, hi = -1;
-        for (int r = lit[0]; r < lit[1]; ++r) {
-            bool hit = false;  // with 24 rows around a row that holds something
-            for (int j = std::max(lit[0], r - 24); j <= std::min(lit[1] - 1, r + 24) && !hit; ++j) hit = q[static_cast<std::size_t>(j)] > limit;
-            if (!hit) continue;
-            b.mask[i * static_cast<std::size_t>(rows) + static_cast<std::size_t>(r)] = 1;
-            if (lo < 0) lo = r;
-            hi = r;
+    } else {
+        {  // (frames read from a remote location are asked for together, not one after the other)
+            const std::vector<std::int32_t> from_top(frames.size(), 0);
+            session.frames(scan).prefetch_rows(stretch, frames.data(), from_top.data(), frames.size(), rows);
         }
-        if (lo >= 0) spans.emplace_back(lo, hi);
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            const std::vector<float> p = integrals(session, scan, stretch, frames[i], 0, rows);
+            std::vector<float> q(static_cast<std::size_t>(rows));
+#pragma omp parallel for schedule(static)
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> line(p.begin() + static_cast<std::ptrdiff_t>(r) * cols, p.begin() + static_cast<std::ptrdiff_t>(r + 1) * cols);
+                std::nth_element(line.begin(), line.begin() + few, line.end());
+                float s = 0;
+                for (int c = 0; c < few; ++c) s += line[static_cast<std::size_t>(c)];
+                q[static_cast<std::size_t>(r)] = s / static_cast<float>(few);
+            }
+            std::vector<float> sorted(q.begin() + lit[0], q.begin() + lit[1]);
+            std::sort(sorted.begin(), sorted.end());
+            const std::size_t m = sorted.size() / 2;
+            const float med = sorted.size() % 2 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2.0f;
+            const float limit = med + 0.1f;
+            int lo = -1, hi = -1;
+            for (int r = lit[0]; r < lit[1]; ++r) {
+                bool hit = false;  // with 24 rows around a row that holds something
+                for (int j = std::max(lit[0], r - 24); j <= std::min(lit[1] - 1, r + 24) && !hit; ++j) hit = q[static_cast<std::size_t>(j)] > limit;
+                if (!hit) continue;
+                b.mask[i * static_cast<std::size_t>(rows) + static_cast<std::size_t>(r)] = 1;
+                if (lo < 0) lo = r;
+                hi = r;
+            }
+            if (lo >= 0) spans.emplace_back(lo, hi);
+        }
     }
     if (spans.empty()) return Blocked{};
     std::set<std::pair<int, int>> distinct(spans.begin(), spans.end());
@@ -261,20 +367,29 @@ namespace {
 struct CoarseAxis {
     double axis = std::nan(""), score = 0;
 };
-CoarseAxis coarse_axis(Session& session, int scan, const StretchLayout& st, int per_turn, double sense, double near = std::nan(""), double within = 0) {
-    const int rows = session.frames(scan).rows(), cols = session.frames(scan).cols(), N = per_turn, band = 256;
-    if (rows < band) throw Error("geometry calibration: the detector has fewer than 256 rows");
-    std::vector<double> cc(2 * static_cast<std::size_t>(cols), 0.0);
+struct CoarseProfile {
+    std::vector<double> cc;
     int pairs = 0;
+};
+struct AxisPairSpec {
+    std::int64_t fa = 0, fb = 0;
+    std::int32_t ra = 0, rb = 0;
+};
+constexpr int kCoarseBand = 256;
+
+std::vector<AxisPairSpec> coarse_axis_pairs(int rows, const StretchLayout& st, int per_turn, double sense) {
+    if (rows < kCoarseBand) throw Error("geometry calibration: the detector has fewer than 256 rows");
+    const int N = per_turn;
+    std::vector<AxisPairSpec> specs;
     for (const std::int64_t offset : whole(linspace(N / 20, N / 2 - N / 20, 8))) {
         const std::int64_t p = st.first + offset;
         if (p + N / 2 >= st.end) continue;
         const int D = static_cast<int>(std::lround(sense * (st.course.rows[static_cast<std::size_t>(p + N / 2)] - st.course.rows[static_cast<std::size_t>(p)])));
-        const int lo = std::max(0, -D), hi = rows - band - std::max(0, D);
+        const int lo = std::max(0, -D), hi = rows - kCoarseBand - std::max(0, D);
         if (hi < lo) return {};  // half a turn's travel leaves no rows in common
         // the rows nearest the middle that hold nothing across the whole width in either frame
         int r0 = (lo + hi) / 2;
-        const auto is_free = [&](int r) { return !st.blocked.holds(static_cast<double>(p), r, r + band) && !st.blocked.holds(static_cast<double>(p + N / 2), r + D, r + D + band); };
+        const auto is_free = [&](int r) { return !st.blocked.holds(static_cast<double>(p), r, r + kCoarseBand) && !st.blocked.holds(static_cast<double>(p + N / 2), r + D, r + D + kCoarseBand); };
         if (!is_free(r0)) {
             int best = -1;
             for (int r = lo; r <= hi; r += 16)
@@ -282,22 +397,45 @@ CoarseAxis coarse_axis(Session& session, int scan, const StretchLayout& st, int 
             if (best < 0) continue;
             r0 = best;
         }
-        const std::vector<double> a = profile(session, scan, st.index, p, r0, band, cols);
-        std::vector<double> b = profile(session, scan, st.index, p + N / 2, r0 + D, band, cols);
-        std::reverse(b.begin(), b.end());
-        add_lag(a, b, cc, least_in_common(cols));
-        ++pairs;
+        specs.push_back({p, p + N / 2, static_cast<std::int32_t>(r0), static_cast<std::int32_t>(r0 + D)});
     }
-    if (!pairs) return {};
+    return specs;
+}
+
+CoarseProfile coarse_axis_profile(Session& session, int scan, const StretchLayout& st, const std::vector<AxisPairSpec>& specs) {
+    const int cols = session.frames(scan).cols();
+    CoarseProfile cp;
+    if (specs.empty()) return cp;
+    cp.cc.assign(2 * static_cast<std::size_t>(cols), 0.0);
+    std::vector<std::int64_t> frames;
+    std::vector<std::int32_t> row0s;
+    frames.reserve(specs.size() * 2);
+    row0s.reserve(specs.size() * 2);
+    for (const AxisPairSpec& s : specs) {
+        frames.push_back(s.fa), row0s.push_back(s.ra);
+        frames.push_back(s.fb), row0s.push_back(s.rb);
+    }
+    std::vector<std::vector<double>> profs = profiles_batch(session, scan, st.index, frames, row0s, kCoarseBand, cols);
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        std::vector<double>& b = profs[2 * i + 1];
+        std::reverse(b.begin(), b.end());
+        add_lag(profs[2 * i], b, cp.cc, least_in_common(cols));
+        ++cp.pairs;
+    }
+    return cp;
+}
+
+CoarseAxis pick_coarse_axis(const CoarseProfile& cp, int cols, double near = std::nan(""), double within = 0) {
+    if (!cp.pairs || cp.cc.empty()) return {};
     const auto axis_at = [&](std::size_t k) { return (cols - 1 - (static_cast<double>(k) - cols)) / 2.0; };
-    std::size_t k = argmax(cc);
+    std::size_t k = argmax(cp.cc);
     if (std::isfinite(near)) {
         bool any = false;
-        for (std::size_t j = 0; j < cc.size(); ++j)
-            if (std::fabs(axis_at(j) - near) <= within && (!any || cc[j] > cc[k])) k = j, any = true;
+        for (std::size_t j = 0; j < cp.cc.size(); ++j)
+            if (std::fabs(axis_at(j) - near) <= within && (!any || cp.cc[j] > cp.cc[k])) k = j, any = true;
         if (!any) return {};
     }
-    return {axis_at(k), cc[k] / pairs};
+    return {axis_at(k), cp.cc[k] / cp.pairs};
 }
 
 // How far the windows of a scan with its axis at `axis` keep from the ends of the strip its opposite views share.
@@ -325,24 +463,24 @@ int window_width(double axis, int cols) {
 }
 
 // the first columns of A's windows of width W whose mirror image about `axis` lies on the detector with a margin:
-// up to three, or none
-std::vector<std::int64_t> mirrored_windows(double axis, int cols, int W) {
+// up to max_windows (default 3), or none
+std::vector<std::int64_t> mirrored_windows(double axis, int cols, int W, int max_windows = 3) {
     const int axis2 = static_cast<int>(std::nearbyint(2 * axis)), edge = window_edge(axis, cols);
     const int lo = std::max(0, axis2 - (W - 1) - (cols - W)) + edge, hi = std::min(cols - W, axis2 - (W - 1)) - edge;
     if (hi < lo) return {};
-    const int count = std::clamp(1 + (hi - lo) / W, 1, 3);
+    const int count = std::clamp(1 + (hi - lo) / W, 1, std::max(1, max_windows));
     if (count == 1) return {(lo + hi) / 2};
     return whole(linspace(lo, hi, count));
 }
 
-ViewRequest opposite_request(const StretchLayout& st, int scan, std::int64_t frame, int per_turn, double axis, int W, std::int64_t col_a, int rows, int row_a, double fan) {
+ViewRequest opposite_request(const StretchLayout& st, int scan, std::int64_t frame, int per_turn, double axis, int W, std::int64_t col_a, int rows, int row_a, double fan, int frames = 32) {
     ViewRequest q;
     q.label = "opposite";
     q.scan_a = q.scan_b = scan;
     q.stretch_a = q.stretch_b = st.index;
     q.frame_a = frame, q.frame_hint = per_turn / 2;
     q.angle_offset_deg = 180.0, q.mirror = true;
-    q.frames = 32, q.rows = rows, q.cols = W;
+    q.frames = frames, q.rows = rows, q.cols = W;
     q.row_a = row_a, q.col_a = static_cast<int>(col_a);
     q.col_b = static_cast<int>(std::nearbyint(2 * axis)) - (W - 1) - static_cast<int>(col_a);
     q.frame_shear = 2 * fan;  // the opposite view of a ray at the fan angle g lies half a turn and 2 g on
@@ -356,8 +494,7 @@ struct CoarseMove {
     int move = 0;
     double score = 0;
 };
-// near, within: only moves within `within` of `near` are looked at (what the record's motors say the stage moved).
-CoarseMove coarse_move(Session& session, const Acquisition& acq, int j, int k, double near = std::nan(""), double within = 0) {
+CoarseProfile coarse_move_profile(Session& session, const Acquisition& acq, int j, int k) {
     const ScanLayout& A = acq.scans[static_cast<std::size_t>(j)];
     const ScanLayout& B = acq.scans[static_cast<std::size_t>(k)];
     const int rows = acq.rows, cols = acq.cols, band = 256;
@@ -369,35 +506,49 @@ CoarseMove coarse_move(Session& session, const Acquisition& acq, int j, int k, d
                 if (!sa && a.helix == helix && a.name == b.name && std::min(a.end, b.end) - std::max(a.first, b.first) > 64) sa = &a, sb = &b;
     if (!sa) return {};
     const std::int64_t first = std::max(sa->first, sb->first), end = std::min(sa->end, sb->end);
-    std::vector<double> cc(2 * static_cast<std::size_t>(cols), 0.0);
-    int pairs = 0;
+    std::vector<std::int64_t> frames;
+    std::vector<std::int32_t> row0s;
     for (const std::int64_t p : whole(linspace(static_cast<double>(first + (end - first) / 10), static_cast<double>(first + (end - first) / 2), 4))) {
-        // the rows nearest the middle that hold nothing across the whole width in either scan
         int r0 = -1;
         for (int r = 0; r + band <= rows; r += 16)
             if (!sa->blocked.holds(static_cast<double>(p), r, r + band) && !sb->blocked.holds(static_cast<double>(p), r, r + band) &&
                 (r0 < 0 || std::abs(r - (rows - band) / 2) < std::abs(r0 - (rows - band) / 2)))
                 r0 = r;
         if (r0 < 0) continue;
-        add_lag(profile(session, j, sa->index, p, r0, band, cols), profile(session, k, sb->index, p, r0, band, cols), cc, least_in_common(cols));
-        ++pairs;
+        frames.push_back(p);
+        row0s.push_back(static_cast<std::int32_t>(r0));
     }
-    if (!pairs) return {};
-    std::size_t at = argmax(cc);
+    if (frames.empty()) return {};
+    session.frames(j).prefetch_rows(sa->index, frames.data(), row0s.data(), frames.size(), band);
+    session.frames(k).prefetch_rows(sb->index, frames.data(), row0s.data(), frames.size(), band);
+    const auto pa = profiles_batch(session, j, sa->index, frames, row0s, band, cols);
+    const auto pb = profiles_batch(session, k, sb->index, frames, row0s, band, cols);
+    CoarseProfile cp;
+    cp.cc.assign(2 * static_cast<std::size_t>(cols), 0.0);
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        add_lag(pa[i], pb[i], cp.cc, least_in_common(cols));
+        ++cp.pairs;
+    }
+    return cp;
+}
+
+CoarseMove pick_coarse_move(const CoarseProfile& cp, int cols, double near = std::nan(""), double within = 0) {
+    if (!cp.pairs || cp.cc.empty()) return {};
+    std::size_t at = argmax(cp.cc);
     if (std::isfinite(near)) {
         bool any = false;
-        for (std::size_t i = 0; i < cc.size(); ++i)
-            if (std::fabs(static_cast<double>(i) - cols - near) <= within && (!any || cc[i] > cc[at])) at = i, any = true;
+        for (std::size_t i = 0; i < cp.cc.size(); ++i)
+            if (std::fabs(static_cast<double>(i) - cols - near) <= within && (!any || cp.cc[i] > cp.cc[at])) at = i, any = true;
         if (!any) return {};
     }
-    return {static_cast<int>(at) - cols, cc[at] / pairs};
+    return {static_cast<int>(at) - cols, cp.cc[at] / cp.pairs};
 }
 
 }  // namespace
 
 bool axis_in_field(const ScanLayout& scan, int cols) { return !std::isnan(scan.axis) && window_width(scan.axis, cols) > 0; }
 
-Acquisition read_acquisition(Session& session, Device device, const Log& log) {
+Acquisition read_acquisition(Session& session, Device device, const Log& log, bool fast, bool check_blocked) {
     Acquisition acq;
     const int S = static_cast<int>(session.size());
     acq.rows = session.frames(0).rows(), acq.cols = session.frames(0).cols();
@@ -484,10 +635,33 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log) {
         if (acq.lit_rows[1] - acq.lit_rows[0] < 128) throw Error("geometry calibration: the scans' flats light fewer than 128 rows in common");
         say(log, fmt("  the beam lights rows %d..%d of %d (the flats' rows above %.2f of the brightest): the comparisons are kept inside them", acq.lit_rows[0], acq.lit_rows[1] - 1, rows, kLitShare));
     }
-    // rows that hold something across the whole width, among those the beam lights
-    for (int k = 0; k < S; ++k)
-        for (StretchLayout& st : acq.scans[static_cast<std::size_t>(k)].stretches)
-            st.blocked = blocked_rows(session, k, st.index, st.first, st.end, N, acq.lit_rows, fmt("scan %d %s", k, st.name.c_str()), log);
+    // rows that hold something across the whole width, among those the beam lights: prefetch all tiles concurrently first
+    if (check_blocked) {
+        if (fast) {
+            const BlockedFastStrips strips = blocked_fast_strips(acq.lit_rows);
+            for (int k = 0; k < S; ++k)
+                for (const StretchLayout& st : acq.scans[static_cast<std::size_t>(k)].stretches) {
+                    const std::vector<std::int64_t> sample_frames = blocked_sample_frames(st.first, st.end, N, true);
+                    std::vector<std::int64_t> req_frames;
+                    std::vector<std::int32_t> req_rows;
+                    req_frames.reserve(sample_frames.size() * strips.row0s.size());
+                    req_rows.reserve(sample_frames.size() * strips.row0s.size());
+                    for (std::int64_t fr : sample_frames)
+                        for (std::int32_t r0 : strips.row0s) req_frames.push_back(fr), req_rows.push_back(r0);
+                    session.frames(k).prefetch_rows(st.index, req_frames.data(), req_rows.data(), req_frames.size(), strips.band_rows);
+                }
+        } else {
+            for (int k = 0; k < S; ++k)
+                for (const StretchLayout& st : acq.scans[static_cast<std::size_t>(k)].stretches) {
+                    const std::vector<std::int64_t> sample_frames = blocked_sample_frames(st.first, st.end, N, false);
+                    const std::vector<std::int32_t> from_top(sample_frames.size(), 0);
+                    session.frames(k).prefetch_rows(st.index, sample_frames.data(), from_top.data(), sample_frames.size(), rows);
+                }
+        }
+        for (int k = 0; k < S; ++k)
+            for (StretchLayout& st : acq.scans[static_cast<std::size_t>(k)].stretches)
+                st.blocked = blocked_rows(session, k, st.index, st.first, st.end, N, acq.lit_rows, fmt("scan %d %s", k, st.name.c_str()), log, fast);
+    }
     // what the motors say of each scan's place
     const double px_mm = acq.pixel_um * 1e-3;
     for (int k = 0; k < S; ++k) {
@@ -506,29 +680,69 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log) {
     // stage across the beam at nothing puts the axis on the detector's middle column: PHerc0343P to 0.5 px,
     // Paris4's tiles to 5, PHercParis4's four scans at 2.4 um to 16), and taken at half the correlation.
     const double near_motors = std::max(8.0, 64.0 / session.grid().factor);
+    // Precompute and prefetch coarse_axis strips across all tiles and both senses concurrently before processing.
+    struct ScanAxisPlan {
+        const StretchLayout* helix = nullptr;
+        const StretchLayout* rest = nullptr;
+        std::vector<AxisPairSpec> specs[2];
+    };
+    std::vector<ScanAxisPlan> axis_plans(static_cast<std::size_t>(S));
+    for (int k = 0; k < S; ++k) {
+        ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
+        ScanAxisPlan& ap = axis_plans[static_cast<std::size_t>(k)];
+        for (const StretchLayout& t : sc.stretches) {
+            if (t.helix) ap.helix = &t;
+            else if (!ap.rest && t.end - t.first > N / 2 + N / 10) ap.rest = &t;
+        }
+        const StretchLayout* target = ap.rest ? ap.rest : ap.helix;
+        if (!target) continue;
+        std::vector<std::int64_t> pframes;
+        std::vector<std::int32_t> prow0s;
+        if (ap.rest) {
+            ap.specs[0] = coarse_axis_pairs(rows, *ap.rest, N, 1.0);
+            for (const AxisPairSpec& s : ap.specs[0]) {
+                pframes.push_back(s.fa), prow0s.push_back(s.ra);
+                pframes.push_back(s.fb), prow0s.push_back(s.rb);
+            }
+        } else {
+            ap.specs[0] = coarse_axis_pairs(rows, *ap.helix, N, -1.0);
+            ap.specs[1] = coarse_axis_pairs(rows, *ap.helix, N, 1.0);
+            for (int si = 0; si < 2; ++si)
+                for (const AxisPairSpec& s : ap.specs[si]) {
+                    pframes.push_back(s.fa), prow0s.push_back(s.ra);
+                    pframes.push_back(s.fb), prow0s.push_back(s.rb);
+                }
+        }
+        if (!pframes.empty()) session.frames(k).prefetch_rows(target->index, pframes.data(), prow0s.data(), pframes.size(), kCoarseBand);
+    }
     // per scan the coarse axis column and, from its helix, the sense of the rows
     double sense_sum = 0;
     int senses = 0;
     std::string said;
     for (int k = 0; k < S; ++k) {
         ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
-        const StretchLayout* helix = nullptr;
-        const StretchLayout* rest = nullptr;
-        for (const StretchLayout& t : sc.stretches) {
-            if (t.helix) helix = &t;
-            else if (!rest && t.end - t.first > N / 2 + N / 10) rest = &t;
-        }
+        const ScanAxisPlan& ap = axis_plans[static_cast<std::size_t>(k)];
+        const StretchLayout* helix = ap.helix;
+        const StretchLayout* rest = ap.rest;
         // a rest turn's opposite views lie on the same rows whatever the rows' sense; a helix' do not: both tried
+        CoarseProfile cp[2];
         CoarseAxis axis[2];  // by the sense: -1, +1
-        if (rest) axis[0] = axis[1] = coarse_axis(session, k, *rest, N, 1.0);
-        else if (helix) axis[0] = coarse_axis(session, k, *helix, N, -1.0), axis[1] = coarse_axis(session, k, *helix, N, 1.0);
+        if (rest) {
+            cp[0] = coarse_axis_profile(session, k, *rest, ap.specs[0]);
+            axis[0] = axis[1] = pick_coarse_axis(cp[0], cols);
+        } else if (helix) {
+            cp[0] = coarse_axis_profile(session, k, *helix, ap.specs[0]);
+            cp[1] = coarse_axis_profile(session, k, *helix, ap.specs[1]);
+            axis[0] = pick_coarse_axis(cp[0], cols);
+            axis[1] = pick_coarse_axis(cp[1], cols);
+        }
         double bar = 0.2;  // the correlation an axis column is taken at
         const double motors = (cols - 1) / 2.0 + sc.across_beam;
         if (!(std::max(axis[0].score, axis[1].score) >= bar && window_width((axis[1].score > axis[0].score ? axis[1] : axis[0]).axis, cols) > 0) && std::isfinite(motors) &&
             window_width(motors, cols) > 0) {
             bar = 0.1;
-            if (rest) axis[0] = axis[1] = coarse_axis(session, k, *rest, N, 1.0, motors, near_motors);
-            else if (helix) axis[0] = coarse_axis(session, k, *helix, N, -1.0, motors, near_motors), axis[1] = coarse_axis(session, k, *helix, N, 1.0, motors, near_motors);
+            if (rest) axis[0] = axis[1] = pick_coarse_axis(cp[0], cols, motors, near_motors);
+            else if (helix) axis[0] = pick_coarse_axis(cp[0], cols, motors, near_motors), axis[1] = pick_coarse_axis(cp[1], cols, motors, near_motors);
         }
         const CoarseAxis& likely = axis[1].score > axis[0].score ? axis[1] : axis[0];
         const bool in_field = likely.score >= bar && window_width(likely.axis, cols) > 0;
@@ -681,9 +895,10 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log) {
         }
         const ScanLayout& other = acq.scans[static_cast<std::size_t>(ref)];
         const double motors = sc.across_beam - other.across_beam;
-        CoarseMove found = coarse_move(session, acq, ref, k);
+        const CoarseProfile move_cp = coarse_move_profile(session, acq, ref, k);
+        CoarseMove found = pick_coarse_move(move_cp, cols);
         double bar = 0.2;
-        if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = coarse_move(session, acq, ref, k, motors, near_motors);
+        if (found.score < bar && std::isfinite(motors)) bar = 0.1, found = pick_coarse_move(move_cp, cols, motors, near_motors);
         if (found.score < bar) {
             say(log, fmt("  scan %d (%s): its content was not found in scan %d (profiles at equal frames correlate %.2f): its axis column is not known", k, sc.name.c_str(), ref, found.score));
             continue;
@@ -748,17 +963,17 @@ std::vector<Planned> plan(const Acquisition& acq, const PlanCounts& n) {
     // many bands as fit side by side, up to five.
     // (inside the rows the beam lights, where it lights a part of the detector: L0, L1)
     const int L0 = acq.lit_rows[1] > acq.lit_rows[0] ? acq.lit_rows[0] : 0, L1 = acq.lit_rows[1] > acq.lit_rows[0] ? acq.lit_rows[1] : R;
-    const auto bands = [&](int Nr, int nr) { return bands_of(Nr, nr, L0, L1, 5); };
-    const std::vector<std::int64_t> across = whole(linspace(13, C - W - 13, std::clamp((C - 26) / W, 1, 5)));
+    const auto bands = [&](int Nr, int nr) { return bands_of(Nr, nr, L0, L1, std::max(1, n.bands)); };
+    const std::vector<std::int64_t> across = whole(linspace(13, C - W - 13, std::clamp((C - 26) / W, 1, std::max(1, n.windows))));
     const auto same_columns = [&](const StretchLayout& a, const StretchLayout& b, int scan, std::int64_t frame, std::int64_t hint, std::int64_t col, int rows_, int row_a) {
-        return block_request(scan, a.index, scan, b.index, frame, hint, rows_, W, row_a, static_cast<int>(col), static_cast<int>(col));
+        return block_request(scan, a.index, scan, b.index, frame, hint, rows_, W, row_a, static_cast<int>(col), static_cast<int>(col), n.block_frames);
     };
     for (int k = 0; k < static_cast<int>(acq.scans.size()); ++k) {
         const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
         const int helix = helix_of(sc);
         // opposite views
         if (axis_in_field(sc, C)) {
-            const std::vector<std::int64_t> windows = mirrored_windows(sc.axis, C, W);
+            const std::vector<std::int64_t> windows = mirrored_windows(sc.axis, C, W, std::min(3, std::max(1, n.windows)));
             if (windows.empty()) throw Error("the rotation axis of scan " + sc.name + " is too close to the detector's edge for opposite views");
             for (int a = 0; a < static_cast<int>(sc.stretches.size()); ++a) {
                 const StretchLayout& st = sc.stretches[static_cast<std::size_t>(a)];
@@ -767,7 +982,7 @@ std::vector<Planned> plan(const Acquisition& acq, const PlanCounts& n) {
                 for (const std::int64_t p : around(p_lo, p_hi, n.max_positions)) {
                     const int Nr = static_cast<int>(std::lround(st.course.rows[static_cast<std::size_t>(p + 16 + N / 2)] - st.course.rows[static_cast<std::size_t>(p + 16)]));
                     for (const std::int64_t row_a : bands(Nr, nrows))
-                        for (const std::int64_t ca : windows) add("opposite", k, a, a, opposite_request(st, k, p, N, sc.axis, W, ca, nrows, static_cast<int>(row_a), acq.fan), st.helix);
+                        for (const std::int64_t ca : windows) add("opposite", k, a, a, opposite_request(st, k, p, N, sc.axis, W, ca, nrows, static_cast<int>(row_a), acq.fan, n.block_frames), st.helix);
                 }
             }
         }
@@ -808,7 +1023,7 @@ std::vector<Planned> plan(const Acquisition& acq, const PlanCounts& n) {
             const int move = static_cast<int>(std::lround(B.axis - A.axis));  // B holds A's content this many columns higher
             const int lo = std::max(0, -move) + 13, hi = std::min(C - W, C - W - move) - 13;
             if (hi < lo) continue;
-            const std::vector<std::int64_t> windows = whole(linspace(lo, hi, std::clamp((hi - lo + 2 * W - 1) / W, 1, 6)));
+            const std::vector<std::int64_t> windows = whole(linspace(lo, hi, std::clamp((hi - lo + 2 * W - 1) / W, 1, std::max(1, n.pair_windows))));
             for (int a = 0; a < static_cast<int>(A.stretches.size()); ++a)
                 for (int b = 0; b < static_cast<int>(B.stretches.size()); ++b) {
                     const StretchLayout& sa = A.stretches[static_cast<std::size_t>(a)];
@@ -829,7 +1044,7 @@ std::vector<Planned> plan(const Acquisition& acq, const PlanCounts& n) {
                         for (const std::int64_t row_a : rows_a)
                             for (const std::int64_t ca : windows)
                                 add_between("pair", j, a, k, b,
-                                            block_request(j, sa.index, k, sb.index, p, 0, nr, W, static_cast<int>(row_a), static_cast<int>(ca), static_cast<int>(ca) + move),
+                                            block_request(j, sa.index, k, sb.index, p, 0, nr, W, static_cast<int>(row_a), static_cast<int>(ca), static_cast<int>(ca) + move, n.block_frames),
                                             true);
                     }
                 }
@@ -895,7 +1110,7 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
                             Planned t;
                             t.kind = "tiles", t.scan_a = j, t.scan_b = k, t.a = ha, t.b = hb, t.from_block = true;
                             t.request = block_request(j, sa.index, k, sb.index, p, shift, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
-                                                      static_cast<int>(ca) + static_cast<int>(std::lround(pb.axis - pa.axis)));
+                                                      static_cast<int>(ca) + static_cast<int>(std::lround(pb.axis - pa.axis)), n.block_frames);
                             ViewRequest& q = t.request;
                             q.label = t.kind;
                             q.sway_px = apart, q.sway_phase_deg = phase_deg;
@@ -917,7 +1132,7 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
                         t.kind = "tiles_opposite", t.scan_a = j, t.scan_b = k, t.a = ha, t.b = hb, t.from_block = true;
                         // (the sway is of B's own angle, half a turn on: there it is +(d_k - d_j) . n, the same statement)
                         t.request = block_request(j, sa.index, k, sb.index, p, shift + half, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
-                                                  static_cast<int>(std::lround(pa.axis + pb.axis)) - (W - 1) - static_cast<int>(ca));
+                                                  static_cast<int>(std::lround(pa.axis + pb.axis)) - (W - 1) - static_cast<int>(ca), n.block_frames);
                         ViewRequest& q = t.request;
                         q.label = t.kind;
                         q.angle_offset_deg = 180.0, q.mirror = true;
@@ -1070,32 +1285,53 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     for (const auto& e : edges)
         if (e[0] == acq.anchor || e[1] == acq.anchor) trial.push_back(e);
     if (trial.empty()) trial.assign(edges.begin(), edges.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(edges.size(), 6)));
-    PlanCounts few;
-    few.tile_positions = 8, few.tile_bands = 1, few.tile_windows = 1;
-    std::string said;
-    for (int o = 0; o < kMotorOrientations; ++o) {
-        const Parameters p = placed(o);
-        found.scores.push_back(measure(session, acq, plan_tiles(acq, p, trial, few), options.device, patch).size());
-        said += fmt("%s%zu", o ? ", " : "", found.scores.back());
-    }
-    found.orientation = static_cast<int>(std::max_element(found.scores.begin(), found.scores.end()) - found.scores.begin());
-    // the next best that puts a tile elsewhere (tiles in one line along a motor lie the same under two orientations)
-    const Parameters best = placed(found.orientation);
-    std::size_t next = 0;
-    for (int o = 0; o < kMotorOrientations; ++o) {
-        const Parameters p = placed(o);
-        double apart = 0;
-        for (std::size_t k = 0; k < n; ++k) apart = std::max(apart, std::hypot(p.scans[k].d[0] - best.scans[k].d[0], p.scans[k].d[1] - best.scans[k].d[1]));
-        if (apart > 1.0) next = std::max(next, found.scores[static_cast<std::size_t>(o)]);
-    }
+    PlanCounts few = options.fast ? PlanCounts::fast() : PlanCounts{};
+    few.tile_positions = options.fast ? 6 : 8, few.tile_bands = 1, few.tile_windows = 1;
     static const char* const kNamed[kMotorOrientations] = {"(v, -u)", "(v, u)", "(-v, u)", "(-v, -u)", "(u, v)", "(u, -v)", "(-u, v)", "(-u, -v)"};
-    say(log, fmt("  the motors' plane in the model's: of the eight orientations the patches accepted between the anchor and its neighbours are %s; taken: d = %s of the motors' (u, v)", said.c_str(),
-                 kNamed[found.orientation]));
-    const std::size_t most = found.scores[static_cast<std::size_t>(found.orientation)];
-    if (most < 16 || most < 2 * next)
-        throw Error("geometry calibration: the tiles do not register with their neighbours where the record's motors put them under any orientation of the motors' plane (accepted patches: " + said + ")");
-    const Parameters& places = best;
-    const std::vector<Planned> planned = plan_tiles(acq, places, edges);
+    bool fast_accepted = false;
+    if (options.fast) {
+        found.scores.assign(kMotorOrientations, 0);
+        found.scores[0] = measure(session, acq, plan_tiles(acq, placed(0), trial, few), options.device, patch).size();
+        if (found.scores[0] >= 32) {
+            found.orientation = 0;
+            fast_accepted = true;
+            say(log, fmt("  the motors' plane in the model's (fast): orientation 0 (%s) accepted with %zu patches; skipping remaining orientations", kNamed[0], found.scores[0]));
+        }
+    }
+    if (!fast_accepted) {
+        std::string said;
+        if (options.fast) {
+            said = fmt("%zu", found.scores[0]);
+            for (int o = 1; o < kMotorOrientations; ++o) {
+                found.scores[static_cast<std::size_t>(o)] = measure(session, acq, plan_tiles(acq, placed(o), trial, few), options.device, patch).size();
+                said += fmt(", %zu", found.scores[static_cast<std::size_t>(o)]);
+            }
+        } else {
+            for (int o = 0; o < kMotorOrientations; ++o) {
+                const Parameters p = placed(o);
+                found.scores.push_back(measure(session, acq, plan_tiles(acq, p, trial, few), options.device, patch).size());
+                said += fmt("%s%zu", o ? ", " : "", found.scores.back());
+            }
+        }
+        found.orientation = static_cast<int>(std::max_element(found.scores.begin(), found.scores.end()) - found.scores.begin());
+        // the next best that puts a tile elsewhere (tiles in one line along a motor lie the same under two orientations)
+        const Parameters best_check = placed(found.orientation);
+        std::size_t next = 0;
+        for (int o = 0; o < kMotorOrientations; ++o) {
+            const Parameters p = placed(o);
+            double apart = 0;
+            for (std::size_t k = 0; k < n; ++k) apart = std::max(apart, std::hypot(p.scans[k].d[0] - best_check.scans[k].d[0], p.scans[k].d[1] - best_check.scans[k].d[1]));
+            if (apart > 1.0) next = std::max(next, found.scores[static_cast<std::size_t>(o)]);
+        }
+        say(log, fmt("  the motors' plane in the model's: of the eight orientations the patches accepted between the anchor and its neighbours are %s; taken: d = %s of the motors' (u, v)", said.c_str(),
+                     kNamed[found.orientation]));
+        const std::size_t most = found.scores[static_cast<std::size_t>(found.orientation)];
+        if (most < 16 || most < 2 * next)
+            throw Error("geometry calibration: the tiles do not register with their neighbours where the record's motors put them under any orientation of the motors' plane (accepted patches: " + said + ")");
+    }
+    const Parameters places = placed(found.orientation);
+    const PlanCounts tile_plan_counts = options.fast ? PlanCounts::fast() : PlanCounts{};
+    const std::vector<Planned> planned = plan_tiles(acq, places, edges, tile_plan_counts);
     found.blocks = planned.size();
     measure_timing(true);
     const auto t = std::chrono::steady_clock::now();
@@ -1185,7 +1421,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
                      options.bin > 1 ? "read in bins of " : "at ", options.bin > 1 ? fmt("%d x %d stored pixels", options.bin, options.bin).c_str() : fmt("1/%d of the stored ones", reduced_by).c_str(),
                      options.projections.empty() ? "" : (", from " + options.projections).c_str()));
     say(log, "layout");
-    Acquisition acq = read_acquisition(session, options.device, log);
+    Acquisition acq = read_acquisition(session, options.device, log, options.fast, options.check_blocked);
     if (!(acq.period_s > 0)) throw Error("geometry calibration: the record does not hold the frames' period");
     double row_time = options.row_time;
     Json timing;
@@ -1204,8 +1440,12 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     acq.rows_from_middle = options.rows_from_middle;
     say(log, "comparisons");
     auto t = std::chrono::steady_clock::now();
-    PlanCounts how_many;
-    how_many.angles_per_turn = std::min(48, how_many.angles_per_turn * reduced_by), how_many.max_positions *= reduced_by;
+    PlanCounts how_many = options.fast ? PlanCounts::fast() : PlanCounts{};
+    // Only multiply angles/positions when reading cheap pyramid levels (options.reduce > 0), not when CPU-binning plain frames (options.bin > 1).
+    if (!options.fast && options.reduce > 0) {
+        how_many.angles_per_turn = std::min(48, how_many.angles_per_turn * reduced_by);
+        how_many.max_positions *= reduced_by;
+    }
     how_many.turn_least = turn_least(reduced_by);
     const std::vector<Planned> planned = plan(acq, how_many);
     if (options.patch < 32) throw Error("geometry calibration: patches of at least 32 x 32");

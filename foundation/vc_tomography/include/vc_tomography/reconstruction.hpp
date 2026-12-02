@@ -252,6 +252,9 @@ struct TileOptions {
     std::string projections;
     std::function<void(const std::string&)> log;
     ExternalBackprojectorFactory external_backprojector;
+    // Optional fixed phases passed into ReconConfig so MosaicReconstruction keeps every tile's subsetted angles and bins aligned.
+    std::optional<double> angle_subset_phase;
+    std::optional<double> angle_grid_phase;
 };
 struct TileReconstruction {
     std::shared_ptr<SliceReconstructor> reconstructor;

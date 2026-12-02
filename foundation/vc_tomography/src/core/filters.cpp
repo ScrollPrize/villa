@@ -261,8 +261,9 @@ class Paganin final : public ProjectionFilter {
         if (db_ <= 0) return;
         if (!ctx_.legacy) {
             // the real-space kernel on a fixed reference height (independent of the chunk), rows [-m, m], unit sum,
-            // embedded in the step's (N0, N1) grid
-            const int m = own_margin(), Nr = next_smooth_power(std::max(64, 16 * m));
+            // embedded in the step's (N0, N1) grid. An explicit smaller margin truncates the kernel cleanly for fast previews.
+            const int m = margin >= 0 ? std::min(own_margin(), margin) : own_margin();
+            const int Nr = next_smooth_power(std::max(64, 16 * m));
             if (N0 < 2 * m + 1) throw Error("paganin: padded stack height below the kernel support 2 x margin + 1");
             const auto Q = fixed_kernel_spectrum(response(Nr, N1), Nr, N0, N1, m);
             for (std::size_t k = 0; k < K.size(); ++k) K[k] *= Q[k];
@@ -448,8 +449,9 @@ class MtfPaganin final : public ProjectionFilter {
         return dmargin_ = std::min(last + 1, 64);
     }
     int margin_rows() const override { return pag_.own_margin() + deblur_margin(); }
-    void multiply_response(std::vector<cplx>& K, int N0, int N1, int) const override {
-        const int m = margin_rows(), Nr = next_smooth_power(std::max(64, 16 * m));
+    void multiply_response(std::vector<cplx>& K, int N0, int N1, int margin) const override {
+        const int m = margin >= 0 ? std::min(margin_rows(), margin) : margin_rows();
+        const int Nr = next_smooth_power(std::max(64, 16 * m));
         if (N0 < 2 * m + 1) throw Error("mtf_paganin: padded stack height below the kernel support 2 x margin + 1");
         auto F = pag_.response(Nr, N1);
         const auto D = deblur_response(Nr, N1);
@@ -616,8 +618,9 @@ class Wiener final : public ProjectionFilter {
         }
         return margin_ = margin;
     }
-    void multiply_response(std::vector<cplx>& K, int N0, int N1, int) const override {
-        const int m = margin_rows(), Nr = next_smooth_power(std::max(64, 16 * m));
+    void multiply_response(std::vector<cplx>& K, int N0, int N1, int margin) const override {
+        const int m = margin >= 0 ? std::min(margin_rows(), margin) : margin_rows();
+        const int Nr = next_smooth_power(std::max(64, 16 * m));
         if (N0 < 2 * m + 1) throw Error("wiener: padded stack height below the kernel support 2 x margin + 1");
         const auto Q = fixed_kernel_spectrum(response(Nr, N1), Nr, N0, N1, m);
         for (std::size_t k = 0; k < K.size(); ++k) K[k] *= Q[k];

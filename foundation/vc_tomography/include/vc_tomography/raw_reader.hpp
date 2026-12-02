@@ -164,15 +164,19 @@ class RawReader {
   private:
     struct FileInfo;
     const FileInfo& info(int file);  // lazily inspects the file (thread safe)
-    std::unique_ptr<FileInfo> inspect(const std::string& local, const std::string& path);  // the HDF5 file `local`, named `path`
-    std::unique_ptr<FileInfo> inspect(std::int64_t file_id, const std::string& path);      // an open HDF5 file (hid_t)
-    std::unique_ptr<FileInfo> inspect_remote(int file);
+    void validate_info(const FileInfo& fi, const std::string& path) const;
+    int chunk_rows_of(const FileInfo& fi) const;
+    std::shared_ptr<FileInfo> inspect(const std::string& local, const std::string& path);  // the HDF5 file `local`, named `path`
+    std::shared_ptr<FileInfo> inspect(std::int64_t file_id, const std::string& path);      // an open HDF5 file (hid_t)
+    std::shared_ptr<FileInfo> inspect_remote(int file);
     void prepare(const std::vector<int>& files);  // remote files of a coming read, fetched concurrently
     bool ranged(int file);                        // a remote file read by byte ranges (inspected)
+    bool is_whole(int file);                      // a remote file explicitly held whole (keep_whole)
     std::vector<std::uint8_t> remote_, whole_;    // per file: remote; to be held whole (under Sync::modes)
 
     void decode_chunk(int fd, int file, const FileInfo& fi, std::size_t at,
-                      std::vector<std::uint8_t>& raw, void* tile);
+                      std::vector<std::uint8_t>& raw, void* tile,
+                      const std::uint8_t* preloaded = nullptr, std::size_t preloaded_bytes = 0);
     void read_rows_impl(const int32_t*, const int32_t*, const int32_t*, std::size_t, int, void*, int, std::size_t);
     // read_rows of a reader with a bin: the stored rows of the bins read through read_rows_impl, a batch of frames at a
     // time, and averaged
@@ -186,7 +190,7 @@ class RawReader {
     std::string dataset_;
     int rows_, cols_;  // as read
     int stored_rows_, stored_cols_, reduce_;
-    std::vector<std::unique_ptr<FileInfo>> infos_;
+    std::vector<std::shared_ptr<const FileInfo>> infos_;
     std::vector<std::vector<std::pair<std::int64_t, std::int64_t>>> fetched_;  // per file: sorted, merged [begin, end)
     void require_fetched(int file, std::int64_t offset, std::size_t n) const;
     struct Sync;

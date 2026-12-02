@@ -33,34 +33,62 @@ namespace vc_tomography {
 
 struct RawReader::FileInfo {
     std::vector<std::int64_t> frame_offset;  // byte offset of each frame in the file (plain values)
-    // Compressed frames (io/j2k_chunk.hpp): chunks of chunk_rows rows, each one JPEG 2000 codestream.
-    int chunk_rows = 0;                      // 0: plain values. Rows of a chunk as read (at the reader's resolution)
-    int stored_chunk_rows = 0;
+    // Compressed frames (io/j2k_chunk.hpp): reduce-independent stored layout; reader derives chunk_rows via reduce_.
+    int stored_chunk_rows = 0;               // 0: plain values
     int chunks_per_frame = 0;
     std::vector<std::int64_t> chunk_offset;  // (frame, chunk)
     std::vector<std::uint32_t> chunk_bytes;
-    // A scan group of a projection store (vc_tomography/projection_store.hpp): chunks of chunk_rows rows of its level
+    // A scan group of a projection store (vc_tomography/projection_store.hpp): chunks of store.chunk_rows rows of its level
     ProjectionStoreLevel store;
-    std::size_t frames() const { return store.impl ? static_cast<std::size_t>(store.frames) : chunk_rows ? chunk_offset.size() / static_cast<std::size_t>(chunks_per_frame) : frame_offset.size(); }
+    std::size_t frames() const { return store.impl ? static_cast<std::size_t>(store.frames) : stored_chunk_rows ? chunk_offset.size() / static_cast<std::size_t>(chunks_per_frame) : frame_offset.size(); }
+
+    static std::mutex& cache_mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::unordered_map<std::string, std::shared_ptr<const FileInfo>>& cache_map() {
+        static std::unordered_map<std::string, std::shared_ptr<const FileInfo>> c;
+        return c;
+    }
+    static std::shared_ptr<const FileInfo> cache_lookup(const std::string& key) {
+        if (key.empty()) return nullptr;
+        std::lock_guard<std::mutex> lock(cache_mutex());
+        const auto& m = cache_map();
+        const auto it = m.find(key);
+        return it != m.end() ? it->second : nullptr;
+    }
+    static void cache_store(const std::string& key, const std::shared_ptr<const FileInfo>& fi) {
+        if (key.empty() || !fi || fi->store.impl) return;
+        std::lock_guard<std::mutex> lock(cache_mutex());
+        cache_map().emplace(key, fi);
+    }
 };
 
 struct RawReader::Sync {
     std::atomic<std::uint64_t> bytes_read{0};
-    std::mutex hdf5;  // libhdf5 (serial build) is not thread safe
-    std::mutex modes;  // RawReader::whole_, heads
-    using Fetched = std::pair<std::pair<std::int64_t, std::int64_t>, std::vector<std::uint8_t>>;  // bytes [first, second) of a file
-    std::map<int, std::vector<Fetched>> heads;  // what prepare fetched of remote files not inspected yet
+    std::mutex infos_mutex;  // RawReader::infos_
+    std::mutex modes;        // RawReader::whole_, vfd_blocks
+    std::map<int, std::map<std::int64_t, std::vector<std::uint8_t>>> vfd_blocks;  // pre-fetched 64 KiB metadata blocks per file
 
     // Rows of plain frames of remote files requested ahead (prefetch_rows): of each frame the rows of one window,
     // requested in the background while the caller works on the block before. A read of rows within the window
-    // takes them from here, waiting for a request still under way. The oldest go when more than kAheadBytes are
-    // held; a frame is read again where its rows are gone.
+    // takes them from here, waiting for a request still under way. Unconsumed / in-flight entries are never evicted;
+    // consumed entries are freed first when ahead_limit is reached, and prefetch stops announcing once unconsumed
+    // bytes fill ahead_limit (preventing eviction thrashing and duplicate downloads).
     struct Rows {
         int row0 = 0, nrows = 0;  // as stored: within the frame
         std::vector<std::uint8_t> data;
-        bool done = false, failed = false;
+        bool done = false, failed = false, used = false;
     };
-    static constexpr std::size_t kAheadBytes = std::size_t{4} << 30;
+    static constexpr std::size_t kDefaultAheadBytes = std::size_t{2} << 30;
+    std::size_t ahead_limit = [] {
+        if (const char* env = std::getenv("VC_TOMOGRAPHY_PREFETCH_BYTES"); env && *env) {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(env, &end, 10);
+            if (end != env && v > 0) return static_cast<std::size_t>(v);
+        }
+        return kDefaultAheadBytes;
+    }();
     static std::uint64_t ahead_key(int file, int frame) { return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(file)) << 32) | static_cast<std::uint32_t>(frame); }
     bool rows_ahead = true;
     std::mutex ahead;
@@ -74,6 +102,28 @@ struct RawReader::Sync {
         for (auto it = range.first; it != range.second; ++it)
             if (!it->second->failed && it->second->row0 <= a && b <= it->second->row0 + it->second->nrows) return it->second;
         return nullptr;
+    }
+    // Free consumed (used && done) or failed entries until rows_bytes + need <= ahead_limit (under `ahead`).
+    void evict_used(std::size_t need) {
+        if (rows_bytes + need <= ahead_limit) return;
+        std::deque<std::pair<std::uint64_t, std::shared_ptr<Rows>>> kept;
+        while (!rows_order.empty()) {
+            auto entry = std::move(rows_order.front());
+            rows_order.pop_front();
+            const bool reclaimable = (entry.second->used && entry.second->done) || entry.second->failed;
+            if (reclaimable && rows_bytes + need > ahead_limit) {
+                const auto range = rows.equal_range(entry.first);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (it->second == entry.second) {
+                        rows_bytes -= entry.second->data.size();
+                        rows.erase(it);
+                        break;
+                    }
+            } else {
+                kept.push_back(std::move(entry));
+            }
+        }
+        rows_order = std::move(kept);
     }
     std::size_t rows_bytes = 0;
     std::list<std::future<void>> requests;
@@ -206,7 +256,7 @@ void RawReader::release(const std::vector<int>& files) {
         if (!remote_[f]) continue;
         {
             std::lock_guard<std::mutex> lock(sync_->modes);
-            if (whole_[f] != 2) whole_[f] = 0;  // (2: compressed frames, always read from a whole copy)
+            whole_[f] = 0;
         }
         io::source::let_go(files_[f]);
     }
@@ -217,66 +267,47 @@ std::int64_t RawReader::stored_bytes(int file) const {
     return io::source::size(files_[file]);
 }
 
+bool RawReader::is_whole(int file) {
+    std::lock_guard<std::mutex> lock(sync_->modes);
+    return whole_[file] != 0;
+}
+
 bool RawReader::ranged(int file) {
-    if (!remote_[file] || infos_[file]->chunk_rows || infos_[file]->store.impl) return false;
+    if (!remote_[file] || infos_[file]->stored_chunk_rows || infos_[file]->store.impl) return false;
     std::lock_guard<std::mutex> lock(sync_->modes);
     return !whole_[file];
 }
 
+int RawReader::chunk_rows_of(const FileInfo& fi) const {
+    if (fi.store.impl) return fi.store.chunk_rows;
+    return fi.stored_chunk_rows ? 1 + ((fi.stored_chunk_rows - 1) >> reduce_) : 0;
+}
+
+void RawReader::validate_info(const FileInfo& fi, const std::string& path) const {
+    if (fi.store.impl) return;
+    if (reduce_ && !fi.stored_chunk_rows)
+        throw Error("RawReader: " + path + ": a reduced resolution is read from frames stored as JPEG 2000 only; these are plain values");
+    if (fi.stored_chunk_rows) {
+        if (fi.stored_chunk_rows % (1 << reduce_) && (sample_bytes_ == 2 || fi.stored_chunk_rows != stored_rows_))
+            throw Error("RawReader: " + path + ": chunks of " + std::to_string(fi.stored_chunk_rows) + " rows cannot be read at 1/" + std::to_string(1 << reduce_));
+        if (use_openjph_ && !j2k::openjph_available())
+            throw Error("RawReader: HTJ2K with OpenJPH needs a build with VC_TOMOGRAPHY_OPENJPH=ON");
+        if (!use_openjph_ && !j2k::available())
+            throw Error("RawReader: " + path + ": the frames are stored as JPEG 2000; build vc_tomography with OpenJPEG (libopenjp2 >= 2.5: apt install libopenjp2-7-dev, brew install openjpeg)");
+    }
+}
+
 namespace {
-
-// What is read of a remote file to find where its frames are, to begin with.
-constexpr std::int64_t kHead = std::int64_t{256} << 10;
-
-using Span = std::pair<std::int64_t, std::int64_t>;  // bytes [first, second)
-
-void merge(std::vector<Span>& spans) {
-    std::sort(spans.begin(), spans.end());
-    std::vector<Span> out;
-    for (const Span& x : spans)
-        if (!out.empty() && x.first <= out.back().second) out.back().second = std::max(out.back().second, x.second);
-        else if (x.second > x.first) out.push_back(x);
-    spans = std::move(out);
-}
-
-// the parts of [0, size) outside `spans` (merged)
-std::vector<Span> outside(const std::vector<Span>& spans, std::int64_t size) {
-    std::vector<Span> out;
-    std::int64_t at = 0;
-    for (const Span& x : spans) {
-        if (x.first > at) out.emplace_back(at, x.first);
-        at = std::max(at, x.second);
-    }
-    if (at < size) out.emplace_back(at, size);
-    return out;
-}
-
-// the parts of `a` outside `b` (both merged)
-std::vector<Span> minus(const std::vector<Span>& a, const std::vector<Span>& b) {
-    std::vector<Span> out;
-    for (Span x : a) {
-        for (const Span& y : b) {
-            if (y.second <= x.first || y.first >= x.second) continue;
-            if (y.first > x.first) out.emplace_back(x.first, y.first);
-            x.first = std::max(x.first, y.second);
-            if (x.first >= x.second) break;
-        }
-        if (x.second > x.first) out.push_back(x);
-    }
-    return out;
-}
 
 int open_source(const std::string& path) { return io::source::remote(path) ? io::source::hold(path) : ::open(path.c_str(), O_RDONLY); }
 
-// Where the metadata of remote frame files of one size lies (every byte outside their frames), as found in a file
-// of that size: a guess of what to fetch of the next one, which inspect_remote then checks.
+// Recorded 64 KiB block offsets HDF5 accessed when inspecting a remote file of a given size,
+// used to pre-seed subsequent files of the same size in one parallel range-read round trip.
 std::mutex g_layouts_mutex;
-std::map<std::int64_t, std::vector<Span>> g_layouts;
+std::map<std::int64_t, std::vector<std::int64_t>> g_layouts;
 
-std::vector<Span> layout_guess(std::int64_t size) {
-    std::lock_guard<std::mutex> lock(g_layouts_mutex);
-    const auto it = g_layouts.find(size);
-    return it != g_layouts.end() ? it->second : std::vector<Span>{{0, std::min(kHead, size)}};
+std::string file_info_key(const std::string& path, const std::string& dataset, const std::string& dtype, int stored_rows, int stored_cols) {
+    return io::source::state(path) + "|" + dataset + "|" + dtype + "|" + std::to_string(stored_rows) + "x" + std::to_string(stored_cols);
 }
 
 }  // namespace
@@ -286,34 +317,86 @@ void RawReader::locate(const std::vector<int>& files) {
     for (const int f : files)
         if (f >= 0 && static_cast<std::size_t>(f) < files_.size() && remote_[f]) far.push_back(f);
     if (far.empty()) return;
-    info(far.front());  // (the first of a size says where the others keep their metadata)
     prepare(far);
     for (const int f : far) info(f);
 }
 
 void RawReader::prepare(const std::vector<int>& files) {
     std::vector<int> fresh, wholes;
-    {
-        std::lock_guard<std::mutex> lock(sync_->modes);
-        for (const int f : files) {
-            if (f < 0 || static_cast<std::size_t>(f) >= files_.size() || !remote_[f]) continue;
-            if (!infos_[f] && !sync_->heads.count(f)) fresh.push_back(f);
-            if (whole_[f] && !io::source::held(files_[f])) wholes.push_back(f);
+    for (const int f : files) {
+        if (f < 0 || static_cast<std::size_t>(f) >= files_.size() || !remote_[f]) continue;
+        bool has_info = false;
+        {
+            std::lock_guard<std::mutex> lock(sync_->infos_mutex);
+            has_info = static_cast<bool>(infos_[f]);
         }
-    }
-    if (!fresh.empty()) {  // what is likely their metadata, of all of them at once
-        std::vector<Sync::Fetched> got;
-        std::vector<int> of;
-        for (const int f : fresh)
-            for (const Span& x : layout_guess(io::source::size(files_[f]))) {
-                got.push_back({x, std::vector<std::uint8_t>(static_cast<std::size_t>(x.second - x.first))});
-                of.push_back(f);
+        if (!has_info && !is_projection_store_scan(files_[f])) {
+            std::shared_ptr<const FileInfo> cached;
+            try {
+                cached = FileInfo::cache_lookup(file_info_key(files_[f], dataset_, dtype_, stored_rows_, stored_cols_));
+            } catch (const std::exception&) {
             }
-        std::vector<io::source::Range> ranges;
-        for (std::size_t i = 0; i < got.size(); ++i) ranges.push_back({&files_[of[i]], got[i].first.first, got[i].second.size(), got[i].second.data()});
-        io::source::read(ranges);
+            if (cached) {
+                validate_info(*cached, files_[f]);
+                {
+                    std::lock_guard<std::mutex> lock(sync_->infos_mutex);
+                    if (!infos_[f]) infos_[f] = cached;
+                }
+                has_info = true;
+            }
+        }
         std::lock_guard<std::mutex> lock(sync_->modes);
-        for (std::size_t i = 0; i < got.size(); ++i) sync_->heads[of[i]].push_back(std::move(got[i]));
+        if (!has_info && !is_projection_store_scan(files_[f]) && !sync_->vfd_blocks.count(f)) fresh.push_back(f);
+        if (whole_[f] && !io::source::held(files_[f])) wholes.push_back(f);
+    }
+    if (!fresh.empty()) {
+        // Discover block layout once per unseen file size (via block-cached VFD), then pre-seed all remaining files in 1 parallel RTT.
+        std::vector<std::pair<int, std::int64_t>> sizes;
+        sizes.reserve(fresh.size());
+        for (const int f : fresh) sizes.emplace_back(f, io::source::size(files_[f]));
+        std::vector<std::pair<int, std::int64_t>> to_seed;
+        for (const auto& [f, sz] : sizes) {
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(g_layouts_mutex);
+                known = g_layouts.count(sz) > 0;
+            }
+            if (!known) {
+                info(f);  // populates g_layouts[sz] with the exact 64 KiB block offsets HDF5 reads
+            } else {
+                to_seed.emplace_back(f, sz);
+            }
+        }
+        if (!to_seed.empty()) {
+            struct PendingBlock {
+                int file;
+                std::int64_t offset;
+                std::vector<std::uint8_t> data;
+            };
+            std::vector<PendingBlock> blocks;
+            for (const auto& [f, sz] : to_seed) {
+                std::vector<std::int64_t> offsets;
+                {
+                    std::lock_guard<std::mutex> lock(g_layouts_mutex);
+                    const auto it = g_layouts.find(sz);
+                    if (it != g_layouts.end()) offsets = it->second;
+                }
+                if (offsets.empty() && sz > 0) offsets.push_back(0);
+                for (const std::int64_t off : offsets) {
+                    if (off < 0 || off >= sz) continue;
+                    const std::size_t len = static_cast<std::size_t>(std::min<std::int64_t>(h5::kVfdBlockSize, sz - off));
+                    blocks.push_back({f, off, std::vector<std::uint8_t>(len)});
+                }
+            }
+            if (!blocks.empty()) {
+                std::vector<io::source::Range> ranges;
+                ranges.reserve(blocks.size());
+                for (auto& b : blocks) ranges.push_back({&files_[b.file], b.offset, b.data.size(), b.data.data()});
+                io::source::read(ranges);
+                std::lock_guard<std::mutex> lock(sync_->modes);
+                for (auto& b : blocks) sync_->vfd_blocks[b.file].emplace(b.offset, std::move(b.data));
+            }
+        }
     }
     if (!wholes.empty()) {
         std::string error;
@@ -330,103 +413,38 @@ void RawReader::prepare(const std::vector<int>& files) {
     }
 }
 
-// Where a remote file's frames are, without the file. HDF5 keeps what says so (its metadata) in small pieces at
-// the file's start and between the frames. The bytes likely to be that metadata (where a file of the same size had
-// it; else the file's start) are written into a sparse local file of the file's size, which HDF5 then reads. Every
-// byte of the file outside the frames HDF5 reports is metadata and must be among the bytes fetched; what is not is
-// fetched and the file read again. Once that holds, HDF5 has read no byte that was not fetched. A file this does not
-// settle (the first of its size, as a rule) is read whole into memory, once, and says where the next ones keep theirs.
-std::unique_ptr<RawReader::FileInfo> RawReader::inspect_remote(int file) {
+// Inspect a remote HDF5 file on demand via the 64 KiB block-cached VFD: never creates temp files or downloads whole files.
+std::shared_ptr<RawReader::FileInfo> RawReader::inspect_remote(int file) {
     const std::string& url = files_[file];
     const std::int64_t size = io::source::size(url);
-    const std::int64_t frame_bytes = static_cast<std::int64_t>(stored_rows_) * stored_cols_ * sample_bytes_;
-    const auto frames_of = [&](const FileInfo& fi) {
-        std::vector<Span> frames;
-        for (const std::int64_t at : fi.frame_offset) frames.emplace_back(at, at + frame_bytes);
-        for (std::size_t c = 0; c < fi.chunk_offset.size(); ++c) frames.emplace_back(fi.chunk_offset[c], fi.chunk_offset[c] + fi.chunk_bytes[c]);
-        merge(frames);
-        return frames;
-    };
-    const auto settled = [&](std::unique_ptr<FileInfo> fi, const std::vector<Span>& metadata) {
-        {
-            std::lock_guard<std::mutex> lock(g_layouts_mutex);
-            g_layouts[size] = metadata;  // (the latest of its size)
-        }
-        if (fi->chunk_rows) {  // compressed frames are read from a whole copy
-            std::lock_guard<std::mutex> lock(sync_->modes);
-            whole_[file] = 2;
-        }
-        return fi;
-    };
-    std::vector<Sync::Fetched> given;
+    auto state = std::make_shared<h5::RemoteVfdState>();
+    state->url = url;
+    state->size = size;
     {
         std::lock_guard<std::mutex> lock(sync_->modes);
-        const auto it = sync_->heads.find(file);
-        if (it != sync_->heads.end()) given = std::move(it->second), sync_->heads.erase(it);
-    }
-    {
-        std::string tmp = (std::filesystem::temp_directory_path() / "vc_tomography-head-XXXXXX").string();
-        struct Temp {
-            int fd = -1;
-            std::string* path;
-            ~Temp() {
-                if (fd >= 0) ::close(fd), ::unlink(path->c_str());
-            }
-        } t{::mkstemp(tmp.data()), &tmp};
-        if (t.fd < 0 || ::ftruncate(t.fd, size) != 0) throw IoError("RawReader: cannot write " + tmp);
-        std::vector<Span> have;
-        const auto put = [&](const Span& x, const std::uint8_t* p) {
-            std::int64_t at = x.first;
-            std::size_t n = static_cast<std::size_t>(x.second - x.first);
-            while (n > 0) {
-                const ssize_t w = ::pwrite(t.fd, p, n, at);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) throw IoError("RawReader: cannot write " + tmp);
-                p += w, n -= static_cast<std::size_t>(w), at += w;
-            }
-            have.push_back(x);
-            merge(have);
-        };
-        const auto fetch = [&](std::vector<Span> spans) {
-            merge(spans);
-            spans = minus(spans, have);
-            std::vector<std::vector<std::uint8_t>> got(spans.size());
-            std::vector<io::source::Range> ranges;
-            for (std::size_t i = 0; i < spans.size(); ++i) {
-                got[i].resize(static_cast<std::size_t>(spans[i].second - spans[i].first));
-                ranges.push_back({&url, spans[i].first, got[i].size(), got[i].data()});
-            }
-            io::source::read(ranges);
-            for (std::size_t i = 0; i < spans.size(); ++i) put(spans[i], got[i].data());
-        };
-        for (const Sync::Fetched& g : given) put(g.first, g.second.data());
-        if (given.empty()) fetch(layout_guess(size));
-        for (int round = 0; round < 3; ++round) {
-            std::unique_ptr<FileInfo> fi;
-            try {
-                fi = inspect(tmp, url);
-            } catch (const Error&) {
-                break;
-            }
-            const std::vector<Span> frames = frames_of(*fi);
-            if (frames.empty() || frames.front().first < 0 || frames.back().second > size) break;
-            const std::vector<Span> metadata = outside(frames, size), missing = minus(metadata, have);
-            if (missing.empty()) return settled(std::move(fi), metadata);
-            std::int64_t more = 0;
-            for (const Span& x : missing) more += x.second - x.first;
-            if (more > (std::int64_t{16} << 20)) break;
-            fetch(missing);
+        const auto it = sync_->vfd_blocks.find(file);
+        if (it != sync_->vfd_blocks.end()) {
+            state->blocks = std::move(it->second);
+            sync_->vfd_blocks.erase(it);
         }
     }
-    const std::string image = io::source::whole(url);
-    std::unique_ptr<FileInfo> fi;
+    std::shared_ptr<FileInfo> fi;
     {
-        const h5::Id f = h5::open_image(url, image);
-        fi = inspect(static_cast<std::int64_t>(f.id), url);
+        std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
+        try {
+            const h5::Id f = h5::open_remote(state);
+            fi = inspect(static_cast<std::int64_t>(f.id), url);
+        } catch (const std::exception&) {
+            if (!state->error.empty()) throw IoError("RawReader: " + url + ": " + state->error);
+            throw;
+        }
     }
-    const std::vector<Span> frames = frames_of(*fi);
-    if (frames.empty() || frames.front().first < 0 || frames.back().second > size) throw Error("RawReader: " + url + ": its frames are not inside the file");
-    return settled(std::move(fi), outside(frames, size));
+    if (!state->accessed.empty()) {
+        std::vector<std::int64_t> offsets(state->accessed.begin(), state->accessed.end());
+        std::lock_guard<std::mutex> lock(g_layouts_mutex);
+        g_layouts[size] = std::move(offsets);
+    }
+    return fi;
 }
 void RawReader::set_cache_bytes(std::size_t bytes) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
@@ -473,35 +491,56 @@ void RawReader::cache_counts(std::uint64_t& hits, std::uint64_t& decoded) const 
 }
 
 const RawReader::FileInfo& RawReader::info(int file) {
-    std::lock_guard<std::mutex> lock(sync_->hdf5);
     if (file < 0 || static_cast<std::size_t>(file) >= files_.size()) throw Error("RawReader: bad file index");
-    if (infos_[file]) return *infos_[file];
+    {
+        std::lock_guard<std::mutex> lock(sync_->infos_mutex);
+        if (infos_[file]) return *infos_[file];
+    }
     const std::string& path = files_[file];
     if (is_projection_store_scan(path)) {
-        auto fi = std::make_unique<FileInfo>();
+        auto fi = std::make_shared<FileInfo>();
         fi->store = open_projection_store(path, reduce_);
         const ProjectionStoreLevel& s = fi->store;
         if (s.dtype != dtype_) throw Error("RawReader: " + path + ": values are not " + dtype_);
         if (s.stored_rows != stored_rows_ || s.stored_cols != stored_cols_ || s.rows != rows_ || s.cols != cols_)
             throw Error("RawReader: " + path + ": unexpected frame shape");
-        fi->chunk_rows = s.chunk_rows;
         fi->stored_chunk_rows = s.source_chunk_rows;
         fi->chunks_per_frame = (rows_ + s.chunk_rows - 1) / s.chunk_rows;
-        infos_[file] = std::move(fi);
+        std::lock_guard<std::mutex> lock(sync_->infos_mutex);
+        if (!infos_[file]) infos_[file] = std::move(fi);
         return *infos_[file];
     }
-    infos_[file] = remote_[file] ? inspect_remote(file) : inspect(path, path);
+    std::string key;
+    try {
+        key = file_info_key(path, dataset_, dtype_, stored_rows_, stored_cols_);
+    } catch (const std::exception&) {
+    }
+    std::shared_ptr<const FileInfo> fi = FileInfo::cache_lookup(key);
+    if (!fi) {
+        std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
+        fi = FileInfo::cache_lookup(key);
+        if (!fi) {
+            auto fresh = remote_[file] ? inspect_remote(file) : inspect(path, path);
+            FileInfo::cache_store(key, fresh);
+            fi = std::move(fresh);
+        }
+    }
+    validate_info(*fi, path);
+    std::lock_guard<std::mutex> lock(sync_->infos_mutex);
+    if (!infos_[file]) infos_[file] = std::move(fi);
     return *infos_[file];
 }
 
-std::unique_ptr<RawReader::FileInfo> RawReader::inspect(const std::string& local, const std::string& path) {
-    h5::quiet();  // (a probe of a remote file's layout may fail, by design: inspect_remote)
+std::shared_ptr<RawReader::FileInfo> RawReader::inspect(const std::string& local, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
+    h5::quiet();
     H5Handle f(H5Fopen(local.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
     if (f.id < 0) throw IoError("RawReader: cannot open " + path);
     return inspect(f.id, path);
 }
 
-std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, const std::string& path) {
+std::shared_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, const std::string& path) {
+    std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
     struct {
         hid_t id;
     } f{static_cast<hid_t>(file_id)};
@@ -517,13 +556,11 @@ std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
     if (static_cast<int>(dims[1]) != stored_rows_ || static_cast<int>(dims[2]) != stored_cols_)
         throw Error("RawReader: " + path + ": unexpected frame shape");
     H5Handle plist(H5Dget_create_plist(d.id), H5Pclose);
-    auto fi = std::make_unique<FileInfo>();
-    fi->frame_offset.resize(dims[0], -1);
-    const std::int64_t frame_bytes = static_cast<std::int64_t>(rows_) * cols_ * sample_bytes_;
+    auto fi = std::make_shared<FileInfo>();
+    const std::int64_t frame_bytes = static_cast<std::int64_t>(stored_rows_) * stored_cols_ * sample_bytes_;
     const H5D_layout_t layout = H5Pget_layout(plist.id);
-    if (reduce_ && !(layout == H5D_CHUNKED && H5Pget_nfilters(plist.id) != 0))
-        throw Error("RawReader: " + path + ": a reduced resolution is read from frames stored as JPEG 2000 only; these are plain values");
     if (layout == H5D_CONTIGUOUS) {
+        fi->frame_offset.resize(dims[0], -1);
         const haddr_t base = H5Dget_offset(d.id);
         if (base == HADDR_UNDEF) throw Error("RawReader: " + path + ": contiguous dataset without storage");
         for (hsize_t k = 0; k < dims[0]; ++k) fi->frame_offset[k] = static_cast<std::int64_t>(base) + k * frame_bytes;
@@ -537,14 +574,7 @@ std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
             throw Error("RawReader: " + path + ": compressed data is not supported, but for JPEG 2000 chunks of the blosc2 filter (32026)");
         if (cdims[0] != 1 || cdims[1] < 1 || static_cast<int>(cdims[2]) != stored_cols_)
             throw Error("RawReader: " + path + ": compressed chunks must be whole rows of one frame");
-        if (cdims[1] % (1u << reduce_) && (sample_bytes_ == 2 || cdims[1] != dims[1]))
-            throw Error("RawReader: " + path + ": chunks of " + std::to_string(cdims[1]) + " rows cannot be read at 1/" + std::to_string(1 << reduce_));
-        if (use_openjph_ && !j2k::openjph_available())
-            throw Error("RawReader: HTJ2K with OpenJPH needs a build with VC_TOMOGRAPHY_OPENJPH=ON");
-        if (!use_openjph_ && !j2k::available())
-            throw Error("RawReader: " + path + ": the frames are stored as JPEG 2000; build vc_tomography with OpenJPEG (libopenjp2 >= 2.5: apt install libopenjp2-7-dev, brew install openjpeg)");
         fi->stored_chunk_rows = static_cast<int>(cdims[1]);
-        fi->chunk_rows = 1 + ((fi->stored_chunk_rows - 1) >> reduce_);
         fi->chunks_per_frame = (stored_rows_ + fi->stored_chunk_rows - 1) / fi->stored_chunk_rows;
         fi->chunk_offset.resize(dims[0] * fi->chunks_per_frame);
         fi->chunk_bytes.resize(dims[0] * fi->chunks_per_frame);
@@ -587,8 +617,32 @@ std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
     } else if (layout == H5D_CHUNKED) {
         hsize_t cdims[3];
         H5Pget_chunk(plist.id, 3, cdims);
-        if (cdims[0] != 1 || static_cast<int>(cdims[1]) != rows_ || static_cast<int>(cdims[2]) != cols_)
+        if (cdims[0] != 1 || static_cast<int>(cdims[1]) != stored_rows_ || static_cast<int>(cdims[2]) != stored_cols_)
             throw Error("RawReader: " + path + ": chunks must be one whole frame");
+        fi->frame_offset.resize(dims[0], -1);
+#if H5_VERSION_GE(1, 14, 0)
+        struct Walk {
+            FileInfo* fi;
+            hsize_t frames;
+            std::int64_t frame_bytes;
+            bool bad_size = false;
+        } walk{fi.get(), dims[0], frame_bytes};
+        const H5D_chunk_iter_op_t each = [](const hsize_t* off, unsigned, haddr_t addr, hsize_t size, void* data) -> int {
+            Walk& w = *static_cast<Walk*>(data);
+            if (off[0] >= w.frames || off[1] != 0 || off[2] != 0 || addr == HADDR_UNDEF) return 0;
+            if (static_cast<std::int64_t>(size) != w.frame_bytes) {
+                w.bad_size = true;
+                return 1;
+            }
+            w.fi->frame_offset[off[0]] = static_cast<std::int64_t>(addr);
+            return 0;
+        };
+        const herr_t rc = H5Dchunk_iter(d.id, H5P_DEFAULT, each, &walk);
+        if (walk.bad_size) throw Error("RawReader: " + path + ": bad chunk size");
+        if (rc < 0) throw Error("RawReader: " + path + ": the chunks cannot be listed");
+        for (hsize_t k = 0; k < dims[0]; ++k)
+            if (fi->frame_offset[k] < 0) throw Error("RawReader: " + path + ": frame " + std::to_string(k) + " not written");
+#else
         for (hsize_t k = 0; k < dims[0]; ++k) {
             hsize_t off[3] = {k, 0, 0};
             unsigned mask = 0;
@@ -599,6 +653,7 @@ std::unique_ptr<RawReader::FileInfo> RawReader::inspect(std::int64_t file_id, co
             if (static_cast<std::int64_t>(size) != frame_bytes) throw Error("RawReader: " + path + ": bad chunk size");
             fi->frame_offset[k] = static_cast<std::int64_t>(addr);
         }
+#endif
     } else {
         throw Error("RawReader: " + path + ": unsupported layout (virtual datasets must be resolved to source files)");
     }
@@ -641,20 +696,72 @@ struct OpenFile {
     }
 };
 
+// Buffered on-demand byte-range reader over a single remote compressed chunk (zero stream_dir disk writes).
+struct RemoteChunkView {
+    const std::string* url = nullptr;
+    std::int64_t chunk_off = 0;
+    std::size_t chunk_len = 0;
+    std::size_t min_fetch = 4096;
+    std::atomic<std::uint64_t>* bytes_read = nullptr;
+    std::vector<std::pair<std::size_t, std::vector<std::uint8_t>>> spans;  // [off, off + data.size())
+
+    void read(void* dst, std::size_t n, std::size_t offset) {
+        if (offset > chunk_len || n > chunk_len - offset) throw Error("RawReader: read outside compressed chunk");
+        if (n == 0) return;
+        for (const auto& [s_off, s_data] : spans) {
+            if (offset >= s_off && offset + n <= s_off + s_data.size()) {
+                std::memcpy(dst, s_data.data() + (offset - s_off), n);
+                return;
+            }
+        }
+        const std::size_t want = std::min(chunk_len - offset, std::max(n, min_fetch));
+        std::vector<std::uint8_t> buf(want);
+        io::source::read({io::source::Range{url, chunk_off + static_cast<std::int64_t>(offset), want, buf.data()}});
+        if (bytes_read) bytes_read->fetch_add(want, std::memory_order_relaxed);
+        std::memcpy(dst, buf.data(), n);
+        spans.emplace_back(offset, std::move(buf));
+    }
+};
+
 }  // namespace
 
 void RawReader::decode_chunk(int fd, int file, const FileInfo& fi, std::size_t at,
-                             std::vector<std::uint8_t>& raw, void* tile) {
+                             std::vector<std::uint8_t>& raw, void* tile,
+                             const std::uint8_t* preloaded, std::size_t preloaded_bytes) {
+    const int cr = chunk_rows_of(fi);
     if (fi.store.impl) {
         fi.store.read_chunk(static_cast<std::int64_t>(at / fi.chunks_per_frame), static_cast<int>(at % fi.chunks_per_frame), tile);
-        sync_->bytes_read.fetch_add(static_cast<std::size_t>(fi.chunk_rows) * cols_ * sample_bytes_, std::memory_order_relaxed);  // decoded bytes
+        sync_->bytes_read.fetch_add(static_cast<std::size_t>(cr) * cols_ * sample_bytes_, std::memory_order_relaxed);  // decoded bytes
         return;
     }
-    (void)fd;
     const auto bytes = fi.chunk_bytes[at];
     const auto nbytes = static_cast<std::size_t>(fi.stored_chunk_rows) * stored_cols_ * sample_bytes_;
+    RemoteChunkView remote_view;
+    const bool remote_ranged = fd < 0 && remote_[file];
+    if (remote_ranged && !preloaded && (!use_openjph_ || !selective_ || reduce_ == 0)) {
+        raw.resize(bytes);
+        io::source::read({io::source::Range{&files_[file], fi.chunk_offset[at], bytes, raw.data()}});
+        sync_->bytes_read.fetch_add(bytes, std::memory_order_relaxed);
+        preloaded = raw.data();
+        preloaded_bytes = bytes;
+    } else if (remote_ranged && !preloaded) {
+        remote_view.url = &files_[file];
+        remote_view.chunk_off = fi.chunk_offset[at];
+        remote_view.chunk_len = bytes;
+        remote_view.min_fetch = std::size_t{64} << 10;
+        remote_view.bytes_read = &sync_->bytes_read;
+    }
     const j2k::ReadAt read = [&](void* dst, std::size_t n, std::size_t offset) {
         if (offset > bytes || n > bytes - offset) throw Error("RawReader: read outside compressed chunk");
+        if (preloaded) {
+            if (offset + n > preloaded_bytes) throw Error("RawReader: read outside preloaded chunk");
+            std::memcpy(dst, preloaded + offset, n);
+            return;
+        }
+        if (remote_ranged) {
+            remote_view.read(dst, n, offset);
+            return;
+        }
         require_fetched(file, fi.chunk_offset[at] + static_cast<std::int64_t>(offset), n);
         pread_all(fd, dst, n, fi.chunk_offset[at] + offset, files_[file]);
         sync_->bytes_read.fetch_add(n, std::memory_order_relaxed);
@@ -662,9 +769,13 @@ void RawReader::decode_chunk(int fd, int file, const FileInfo& fi, std::size_t a
     if (use_openjph_) {
         j2k::decode_htj2k(read, bytes, nbytes, sample_bytes_, stored_cols_, fi.stored_chunk_rows, reduce_, tile, selective_);
     } else {
-        raw.resize(bytes);
-        read(raw.data(), bytes, 0);
-        j2k::decode(j2k::codestream_of_chunk(raw.data(), bytes, nbytes), cols_, fi.chunk_rows, static_cast<std::uint16_t*>(tile), reduce_);
+        const std::uint8_t* src = preloaded;
+        if (!src) {
+            raw.resize(bytes);
+            read(raw.data(), bytes, 0);
+            src = raw.data();
+        }
+        j2k::decode(j2k::codestream_of_chunk(src, bytes, nbytes), cols_, cr, static_cast<std::uint16_t*>(tile), reduce_);
     }
 }
 
@@ -698,9 +809,11 @@ void RawReader::set_prefetch_threads(int threads) {
                 const std::uint64_t key = Cache::key(job.file, job.frame, job.chunk);
                 try {
                     const FileInfo& fi = *infos_[job.file];
+                    const int cr = chunk_rows_of(fi);
                     const std::size_t at = static_cast<std::size_t>(job.frame) * fi.chunks_per_frame + job.chunk;
-                    auto fresh = std::make_shared<Cache::Buffer>(static_cast<std::size_t>(fi.chunk_rows) * cols_, sample_bytes_);
-                    decode_chunk(of.get(job.file, files_[job.file]), job.file, fi, at, raw, fresh->data());
+                    auto fresh = std::make_shared<Cache::Buffer>(static_cast<std::size_t>(cr) * cols_, sample_bytes_);
+                    const int fd = (!remote_[job.file] || is_whole(job.file)) ? of.get(job.file, files_[job.file]) : -1;
+                    decode_chunk(fd, job.file, fi, at, raw, fresh->data());
                     cache_->put(key, fresh);
                 } catch (const std::exception&) {
                     // the read that needs the chunk decodes it again and reports what is wrong with it
@@ -757,28 +870,21 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
                 const int a = std::max(0, row0[i]), b = std::min(rows_, row0[i] + nrows);
                 if (b <= a) continue;
                 const std::uint64_t key = Sync::ahead_key(f, k);
-                auto item = std::make_shared<Sync::Rows>();
-                item->row0 = a, item->nrows = b - a;
-                item->data.resize(static_cast<std::size_t>(b - a) * row_bytes);
+                const std::size_t need = static_cast<std::size_t>(b - a) * row_bytes;
+                std::shared_ptr<Sync::Rows> item;
                 {
                     std::lock_guard<std::mutex> lock(sync_->ahead);
-                    if (sync_->covering(key, a, b)) continue;  // asked for already
+                    if (sync_->covering(key, a, b)) continue;  // check BEFORE allocating!
+                    sync_->evict_used(need);
+                    if (sync_->rows_bytes + need > sync_->ahead_limit) continue;  // never evict unconsumed rows
+                    item = std::make_shared<Sync::Rows>();
+                    item->row0 = a, item->nrows = b - a;
+                    item->data.resize(need);
                     sync_->rows.emplace(key, item);
                     sync_->rows_order.push_back({key, item});
-                    sync_->rows_bytes += item->data.size();
-                    while (sync_->rows_bytes > Sync::kAheadBytes && sync_->rows_order.size() > 1) {
-                        const auto old = sync_->rows_order.front();
-                        sync_->rows_order.pop_front();
-                        const auto range = sync_->rows.equal_range(old.first);
-                        for (auto it = range.first; it != range.second; ++it)
-                            if (it->second == old.second) {
-                                sync_->rows_bytes -= old.second->data.size();
-                                sync_->rows.erase(it);
-                                break;
-                            }
-                    }
+                    sync_->rows_bytes += need;
                 }
-                ranges->push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes), item->data.size(), item->data.data()});
+                ranges->push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes), need, item->data.data()});
                 items->push_back(std::move(item));
             }
             if (!ranges->empty()) {
@@ -813,11 +919,12 @@ void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_in
         for (std::size_t i = 0; i < n; ++i) {
             const int f = file_index[i];
             const FileInfo& fi = info(f);
-            if (!fi.chunk_rows) continue;  // plain frames are read, not decoded
+            const int cr = chunk_rows_of(fi);
+            if (!cr) continue;  // plain frames are read, not decoded
             const int k = frame_index[i];
             if (k < 0 || static_cast<std::size_t>(k) >= fi.frames()) continue;
             const int a = std::max(0, row0[i]), b = std::min(rows_, row0[i] + nrows);
-            for (int c = a / fi.chunk_rows; b > a && c <= (b - 1) / fi.chunk_rows; ++c) jobs.push_back({f, k, c});
+            for (int c = a / cr; b > a && c <= (b - 1) / cr; ++c) jobs.push_back({f, k, c});
         }
         std::size_t added = 0;
         for (const Ahead::Job& j : jobs) {
@@ -855,16 +962,22 @@ RawReader::Storage RawReader::storage(int file) {
     st.frames = static_cast<std::int64_t>(fi.frames());
     st.bytes_per_frame = static_cast<double>(stored_rows_) * stored_cols_ * sample_bytes_;
     st.bit_depth = sample_bytes_ * 8;
-    if (!fi.chunk_rows || fi.chunk_offset.empty()) return st;
+    if (!fi.stored_chunk_rows || fi.chunk_offset.empty()) return st;
     st.compressed = true;
     st.chunk_rows = fi.stored_chunk_rows;
     double total = 0;
     for (std::uint32_t b : fi.chunk_bytes) total += b;
     st.bytes_per_frame = total / static_cast<double>(st.frames);
     const std::string& path = files_[file];
+    const bool remote_ranged = remote_[file] && !is_whole(file);
     OpenFile of;
-    const int fd = of.get(file, path);
+    const int fd = remote_ranged ? -1 : of.get(file, path);
+    RemoteChunkView remote_view{&path, fi.chunk_offset[0], fi.chunk_bytes[0], 4096, &sync_->bytes_read, {}};
     const j2k::ReadAt read = [&](void* dst, std::size_t n, std::size_t offset) {
+        if (remote_ranged) {
+            remote_view.read(dst, n, offset);
+            return;
+        }
         require_fetched(file, fi.chunk_offset[0] + static_cast<std::int64_t>(offset), n);
         pread_all(fd, dst, n, fi.chunk_offset[0] + offset, path);
         sync_->bytes_read.fetch_add(n, std::memory_order_relaxed);
@@ -1020,6 +1133,10 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                     if (ahead) {
                         std::memcpy(dst + static_cast<std::size_t>(a - r0) * row_bytes, ahead->data.data() + static_cast<std::size_t>(a - ahead->row0) * row_bytes,
                                     static_cast<std::size_t>(b - a) * row_bytes);
+                        {
+                            std::lock_guard<std::mutex> lock(sync_->ahead);
+                            ahead->used = true;
+                        }
                         continue;
                     }
                     ranges.push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes),
@@ -1042,16 +1159,47 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     std::vector<Task> tasks;
     for (auto& [f, v] : by_file) {
         const FileInfo& fi = *infos_[f];
-        if (!fi.chunk_rows) continue;
+        const int cr = chunk_rows_of(fi);
+        if (!cr) continue;
         for (std::size_t i : v) {
             const int k = frame_index[i];
             if (k < 0 || static_cast<std::size_t>(k) >= fi.frames()) throw Error("RawReader: frame index out of range in " + files_[f]);
             const int a = std::max(0, row0[i]), b = std::min(rows_, row0[i] + nrows);
             if (a > row0[i] || b < row0[i] + nrows) std::memset(out + i * out_stride, 0, static_cast<std::size_t>(nrows) * row_bytes);
-            for (int c = a / fi.chunk_rows; b > a && c <= (b - 1) / fi.chunk_rows; ++c) tasks.push_back({i, c});
+            for (int c = a / cr; b > a && c <= (b - 1) / cr; ++c) tasks.push_back({i, c});
         }
     }
     if (!tasks.empty()) {
+        // Batch-fetch remote non-whole compressed chunks in one parallel range read when full chunks are needed.
+        std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> preloaded_chunks;
+        if (!use_openjph_ || !selective_ || reduce_ == 0) {
+            std::vector<io::source::Range> chunk_ranges;
+            std::size_t chunk_bytes_total = 0;
+            for (const Task& tk : tasks) {
+                const int f = file_index[tk.i], k = frame_index[tk.i], c = tk.chunk;
+                const FileInfo& fi = *infos_[f];
+                if (!remote_[f] || fi.store.impl || is_whole(f)) continue;
+                const std::uint64_t key = Cache::key(f, k, c);
+                if (preloaded_chunks.count(key)) continue;
+                {
+                    std::lock_guard<std::mutex> lock(cache_->mutex);
+                    if (cache_->held.count(key)) continue;
+                }
+                if (ahead_) {
+                    std::lock_guard<std::mutex> lock(ahead_->mutex);
+                    if (ahead_->pending.count(key)) continue;
+                }
+                const std::size_t at = static_cast<std::size_t>(k) * fi.chunks_per_frame + c;
+                auto& buf = preloaded_chunks[key];
+                buf.resize(fi.chunk_bytes[at]);
+                chunk_ranges.push_back({&files_[f], fi.chunk_offset[at], buf.size(), buf.data()});
+                chunk_bytes_total += buf.size();
+            }
+            if (!chunk_ranges.empty()) {
+                io::source::read(chunk_ranges);
+                sync_->bytes_read.fetch_add(chunk_bytes_total, std::memory_order_relaxed);
+            }
+        }
 #pragma omp parallel num_threads(nt)
         {
             OpenFile of;
@@ -1062,6 +1210,7 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                     const std::size_t i = tasks[t].i;
                     const int f = file_index[i], c = tasks[t].chunk;
                     const FileInfo& fi = *infos_[f];
+                    const int cr = chunk_rows_of(fi);
                     const std::size_t at = static_cast<std::size_t>(frame_index[i]) * fi.chunks_per_frame + c;
                     const std::uint64_t key = Cache::key(f, frame_index[i], c);
                     Cache::Tile tile = cache_->get(key);
@@ -1074,15 +1223,21 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                         }
                     }
                     if (!tile) {
-                        auto fresh = std::make_shared<Cache::Buffer>(static_cast<std::size_t>(fi.chunk_rows) * cols_, sample_bytes_);
-                        decode_chunk(of.get(f, files_[f]), f, fi, at, raw, fresh->data());
+                        auto fresh = std::make_shared<Cache::Buffer>(static_cast<std::size_t>(cr) * cols_, sample_bytes_);
+                        const auto pre = preloaded_chunks.find(key);
+                        if (pre != preloaded_chunks.end()) {
+                            decode_chunk(-1, f, fi, at, raw, fresh->data(), pre->second.data(), pre->second.size());
+                        } else {
+                            const int fd = (!remote_[f] || fi.store.impl || is_whole(f)) ? (fi.store.impl ? -1 : of.get(f, files_[f])) : -1;
+                            decode_chunk(fd, f, fi, at, raw, fresh->data());
+                        }
                         tile = fresh;
                         cache_->put(key, tile);
                     }
-                    const int a = std::max({0, row0[i], c * fi.chunk_rows}), b = std::min({rows_, row0[i] + nrows, (c + 1) * fi.chunk_rows});
+                    const int a = std::max({0, row0[i], c * cr}), b = std::min({rows_, row0[i] + nrows, (c + 1) * cr});
                     if (b > a)
                         std::memcpy(out + i * out_stride + static_cast<std::size_t>(a - row0[i]) * row_bytes,
-                                    static_cast<const std::uint8_t*>(tile->data()) + static_cast<std::size_t>(a - c * fi.chunk_rows) * row_bytes, static_cast<std::size_t>(b - a) * row_bytes);
+                                    static_cast<const std::uint8_t*>(tile->data()) + static_cast<std::size_t>(a - c * cr) * row_bytes, static_cast<std::size_t>(b - a) * row_bytes);
                 } catch (const std::exception& e) {
 #pragma omp critical(vc_tomography_reader_error)
                     if (error.empty()) error = e.what();
@@ -1095,7 +1250,7 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
     for (std::ptrdiff_t g = 0; g < static_cast<std::ptrdiff_t>(groups.size()); ++g) {
         const int f = groups[g].first;
         const std::string& path = files_[f];
-        if (infos_[f]->chunk_rows) continue;  // done above
+        if (chunk_rows_of(*infos_[f])) continue;  // done above
         try {
             const int fd = open_source(path);
             if (fd < 0) throw IoError("RawReader: cannot open " + path);
@@ -1201,7 +1356,7 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
     // compressed files: one task per frame, the whole frame decoded and handed over in pieces
     std::vector<std::size_t> packed;
     for (auto& [f, v] : by_file)
-        if (infos_[f]->chunk_rows) {
+        if (chunk_rows_of(*infos_[f])) {
             for (std::size_t i : v)
                 if (frame_index[i] < 0 || static_cast<std::size_t>(frame_index[i]) >= infos_[f]->frames()) throw Error("RawReader: frame index out of range in " + files_[f]);
             packed.insert(packed.end(), v.begin(), v.end());
@@ -1218,11 +1373,13 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
                     const std::size_t i = packed[t];
                     const int f = file_index[i];
                     const FileInfo& fi = *infos_[f];
-                    frame.resize(static_cast<std::size_t>(fi.chunks_per_frame) * fi.chunk_rows * cols_);
+                    const int cr = chunk_rows_of(fi);
+                    frame.resize(static_cast<std::size_t>(fi.chunks_per_frame) * cr * cols_);
                     for (int c = 0; c < fi.chunks_per_frame; ++c) {
                         const std::size_t at = static_cast<std::size_t>(frame_index[i]) * fi.chunks_per_frame + c;
-                        decode_chunk(of.get(f, files_[f]), f, fi, at, raw,
-                                     frame.data() + static_cast<std::size_t>(c) * fi.chunk_rows * cols_);
+                        const int fd = (!remote_[f] || fi.store.impl || is_whole(f)) ? (fi.store.impl ? -1 : of.get(f, files_[f])) : -1;
+                        decode_chunk(fd, f, fi, at, raw,
+                                     frame.data() + static_cast<std::size_t>(c) * cr * cols_);
                     }
                     for (int r0 = 0; r0 < rows_; r0 += nrows) visit(i, r0, std::min(nrows, rows_ - r0), frame.data() + static_cast<std::size_t>(r0) * cols_);
                 } catch (const std::exception& e) {
@@ -1240,7 +1397,7 @@ void RawReader::visit_frames(const int32_t* file_index, const int32_t* frame_ind
         for (std::ptrdiff_t g = 0; g < static_cast<std::ptrdiff_t>(groups.size()); ++g) {
             const int f = groups[g].first;
             const std::string& path = files_[f];
-            if (infos_[f]->chunk_rows) continue;  // done above
+            if (chunk_rows_of(*infos_[f])) continue;  // done above
             try {
                 const int fd = open_source(path);
                 if (fd < 0) throw IoError("RawReader: cannot open " + path);

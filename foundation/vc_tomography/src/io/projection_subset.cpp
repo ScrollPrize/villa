@@ -90,6 +90,7 @@ struct UncompressedFrameWriter::Impl {
             static_cast<std::uint64_t>(first) > frames || static_cast<std::uint64_t>(count) > frames - first)
             throw Error("uncompressed frame writer: invalid write range, dtype, or closed file");
         if (!count) return;
+        std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
         hsize_t offset[3] = {static_cast<hsize_t>(first), 0, 0}, shape[3] = {static_cast<hsize_t>(count), rows, cols};
         const h5::Id fs(H5Dget_space(dataset.id), H5Sclose), ms(H5Screate_simple(3, shape, nullptr), H5Sclose);
         bool ok = fs && ms && H5Sselect_hyperslab(fs.id, H5S_SELECT_SET, offset, nullptr, shape, nullptr) >= 0;
@@ -101,6 +102,7 @@ UncompressedFrameWriter::UncompressedFrameWriter(const std::string& path, const 
         std::int64_t frames, int rows, int cols, const std::string& dtype) : impl_(std::make_unique<Impl>()) {
     if (frames < 1 || rows < 1 || cols < 1 || (dtype != "uint16" && dtype != "float32"))
         throw Error("uncompressed frame writer: invalid shape or dtype");
+    std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
     auto& p = *impl_; p.frames = frames; p.rows = rows; p.cols = cols; p.floating = dtype == "float32";
     p.file = h5::Id(H5Fcreate(path.c_str(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT), H5Fclose);
     if (!p.file) throw Error("uncompressed frame writer: cannot create " + path);
@@ -116,6 +118,7 @@ int UncompressedFrameWriter::cols() const { return static_cast<int>(impl_->cols)
 void UncompressedFrameWriter::write(std::int64_t first, std::int64_t count, const std::uint16_t* data) { impl_->write(first, count, data, false); }
 void UncompressedFrameWriter::write(std::int64_t first, std::int64_t count, const float* data) { impl_->write(first, count, data, true); }
 void UncompressedFrameWriter::close() {
+    std::lock_guard<std::recursive_mutex> h5_lock(h5::mutex());
     auto& p = *impl_;
     bool ok = true;
     // (closed here, not by the handles, to learn whether the file was written out)

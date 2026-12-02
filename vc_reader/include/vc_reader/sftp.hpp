@@ -122,6 +122,8 @@ public:
     void setOptions(Options options);
     const Url& destination() const;
     bool supports(std::string_view extension) const;  // e.g. "fsync@openssh.com"
+    uint32_t readChunkSize() const;                   // negotiated READ chunk size (32 KiB .. 256 KiB)
+    uint64_t maxOpenHandles() const;                  // limits@openssh.com max-open-handles (0 if unknown)
     // Best-effort local EOF check, without a network request. False does not
     // prove the server is reachable; normal request deadlines still apply.
     bool transportClosed() const;

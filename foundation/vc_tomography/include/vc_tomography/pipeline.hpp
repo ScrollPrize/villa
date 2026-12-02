@@ -113,6 +113,10 @@ struct ReconConfig {
     // and share everything else (flats, calibration, geometry); exposure_arc stays the fraction of the recorded
     // step. The doable heights are those of the whole scan.
     int angle_subsets = 1, angle_subset = 0;
+    // Optional fixed phases for angle_subset and nearest_angle_bins (none: derive from the first scan's angles).
+    // MosaicReconstruction passes the anchor tile's phases so every tile selects identical subsetted angles and bins.
+    std::optional<double> angle_subset_phase;
+    std::optional<double> angle_grid_phase;
     // Noise splitting (0: none): two reconstructions with independent noise from every projection. The frames' noise
     // is independent from pixel to pixel and frame to frame with a variance that follows the level, gain x (counts
     // above the dark) + floor [counts^2]. A run adds to every raw sample noise_split_scale x that standard deviation
@@ -267,6 +271,8 @@ class SliceReconstructor {
     // Nearest-bin FBP directions [rad], height-major, from trajectory and detector weights alone.
     std::vector<float> nearest_view_angles(int h_lo, int h_hi);
     std::string angle_interp() const;          // the angular gridding in use: "views", "nearest" or "linear"
+    double angle_subset_phase() const;         // phase used by angle_subset (0 when angle_subsets == 1)
+    double angle_grid_phase() const;           // phase used by nearest_angle_bins (0 when not nearest)
     std::string z_interp() const;              // the vertical kernel in use
     std::vector<int> projection_counts() const;   // projections in use, per scan (a subset: fewer than recorded)
     const ReconConfig& config() const;
@@ -302,6 +308,11 @@ class SliceReconstructor {
         o.f32 = out;
         reconstruct(h_lo, h_hi, o, debug, roi, next_lo, next_hi);
     }
+    // Release heavy GPU device buffers (dark/flats/weights/scratch) while keeping CPU state (trajectory, RawReader,
+    // FileInfo) intact; the next reconstruct() call re-uploads them lazily.
+    void release_device();
+    // Kick off background remote reads for the first angle block of [h_lo, h_hi) (used for cross-tile I/O pipelining).
+    void prefetch_start(int h_lo, int h_hi);
     // same chunk, but only the band of pixels the sampler's points need, with the exact backprojector; the
     // sampler accumulates its point samples (call with contiguous, increasing chunks)
     // `sweep`: several filter chains (CUDA): everything before the filters is computed once per chunk and the

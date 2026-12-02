@@ -19,6 +19,7 @@
 #include "io/json.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "io/paths.hpp"
+#include "io/source.hpp"
 #include "io/text_file.hpp"
 #include "io/json_values.hpp"
 
@@ -743,7 +744,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     // The darks and flats: the detector's files reduced at full resolution; or, where a projection store is given
     // and the detector's dark files are not on disk (a tile kept in the store alone), the store's float images at
     // the level `reduce`, which were taken through the frames' low-pass when the store was made.
-    const bool store_flats = !o.projections.empty() && !o.reduced && (scan.darks.files.empty() || !std::filesystem::exists(scan.darks.files[0]));
+    const bool store_flats = !o.projections.empty() && !o.reduced && (scan.darks.files.empty() || !io::source::is_file(scan.darks.files[0]));
     const std::size_t px_full = static_cast<std::size_t>(rows_full) * static_cast<std::size_t>(cols_full);
     const bool right = axis_column > (cols_full - 1) / 2.0;
     const double far = right ? 50.0 : std::min(2000.0, axis_column), near = right ? std::min(2000.0, cols_full - axis_column) : 50.0;
@@ -891,6 +892,8 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.rolling_shutter = rad_per_row / (step_deg * (M_PI / 180.0)) * (rows - 1);
     cfg.rolling_shutter_from_middle = rows_from_middle;
     cfg.fan_per_column = truth(member(p, "beam_divergence")) ? joined.fan() * f : 0.0;
+    cfg.angle_subset_phase = o.angle_subset_phase;
+    cfg.angle_grid_phase = o.angle_grid_phase;
     std::vector<ScanData> scans;
     scans.push_back(std::move(d));
     out.reconstructor = std::make_shared<SliceReconstructor>(std::move(scans), cfg);

@@ -222,6 +222,8 @@ struct SliceReconstructor::Impl {
     std::vector<float> arc_taps;
     double arc_bins = 0;
     double recorded_step = 0;   // degrees between consecutive recorded projections of the main scan
+    double subset_phase = 0;    // phase used by angle_subset (0 when angle_subsets == 1)
+    double grid_phase = 0;      // phase used by nearest_angle_bins (0 when not nearest)
     std::vector<float> arc_h;
     // context rows gridded from every projection that sees them (prepare_chunk_scan); the legacy reference grids
     // them from the projections of the chunk's own heights, as the reference does
@@ -408,6 +410,58 @@ struct SliceReconstructor::Impl {
     cuda::DeviceBuffer<float> Icache;   // sweeps: pre-filter intensity of the chunk, or (one Fourier step) its spectra
     cuda::DeviceBuffer<float> d_z_lut;
     cuda::DeviceBuffer<int32_t> d_opposite;   // slice_opposite
+    void ensure_device() {
+        if (cfg.device != Device::CUDA || !dev.empty()) return;
+        for (const auto& s : scans) {
+            DevScan d;
+            d.dark.upload(s.dark.data(), s.dark.size());
+            d.flats.upload(s.flats.data(), s.flats.size());
+            if (!z_lut.empty() && d_z_lut.size() == 0) d_z_lut.upload(z_lut.data(), z_lut.size());
+            d.weight.upload(s.weight.data(), s.weight.size());
+            if (sharp) d.weight2.upload(weight2[dev.size()].data(), weight2[dev.size()].size());
+            const ScanMap& sm = maps[dev.size()];
+            d.map = sm.host;
+            if (sm.host.n > 0) {
+                d.map_i.upload(s.traj.map.i.data(), s.traj.map.i.size());
+                d.map_j.upload(s.traj.map.j.data(), s.traj.map.j.size());
+                d.map_eu.upload(s.traj.map.eu.data(), s.traj.map.eu.size());
+                d.map_ev.upload(s.traj.map.ev.data(), s.traj.map.ev.size());
+                if (!sm.ev_f.empty()) d.map_ev_f.upload(sm.ev_f.data(), sm.ev_f.size());
+                d.map.i = d.map_i.data();
+                d.map.j = d.map_j.data();
+                d.map.eu = d.map_eu.data();
+                d.map.ev = d.map_ev.data();
+                d.map.ev_f = sm.ev_f.empty() ? nullptr : d.map_ev_f.data();
+            }
+            dev.push_back(std::move(d));
+        }
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    void release_device() {
+        if (pf_thread.joinable()) pf_thread.join();
+        pf_m = -1;
+        held.m = -1;
+        dev.clear();
+        for (int r = 0; r < 2; ++r) {
+            d_raw[r].clear();
+            d_slot[r].clear();
+        }
+        pinned.clear();
+        pinned_next.clear();
+        R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
+        row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
+        R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
+        Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
+        slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
+        ghbp.reset();
+        copy.reset();
+        start_d.reset(); start_wd.reset(); start_img_d.reset();
+        up_d.reset(); Icache.reset(); d_z_lut.reset(); d_opposite.reset();
+        band2d.reset();
+        band1d.reset();
+        band2d_h = 0;
+        if (cfg.device == Device::CUDA) release_device_scratch();
+    }
 #endif
 };
 
@@ -496,7 +550,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         for (const auto& s : I.scans) whole.push_back(make_span_info(s.traj, I.cfg.angular_tolerance_steps));
         whole_doable = doable_span(whole, I.place);
         const int full = grid_angle_count(I.scans[0].traj.angles_deg);
-        const double phase = angle_grid_phase(I.scans[0].traj.angles_deg, full);
+        const double phase = I.cfg.angle_subset_phase ? *I.cfg.angle_subset_phase : vc_tomography::angle_grid_phase(I.scans[0].traj.angles_deg, full);
+        I.subset_phase = phase;
         for (auto& s : I.scans) {
             const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
@@ -527,9 +582,9 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         I.spans.push_back(make_span_info(s.traj, I.cfg.angular_tolerance_steps));
     }
     I.doable = doable_span(I.spans, I.place);
-    if (I.cfg.angle_subsets != 1) {   // (a subset's wider angular tolerance may reach a few heights further)
+    if (I.cfg.angle_subsets != 1) {   // (a subset's wider angular tolerance may reach a few heights further, or lose a boundary slice on short scans)
         I.doable = {std::max(I.doable.first, whole_doable.first), std::min(I.doable.second, whole_doable.second)};
-        if (I.doable != whole_doable) throw Error("angle_subset: the subset cannot reconstruct every height of the scan");
+        if (I.doable.second <= I.doable.first) throw Error("angle_subset: the subset has no reconstructable heights");
     }
     const auto& m = I.scans[0].traj;
     I.fctx = FilterContext{I.cfg.energy_kev, I.cfg.distance_m, I.cfg.pixel_size_m, m.det_rows, m.det_cols,
@@ -537,10 +592,12 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     I.margin = I.filter_margin = I.cfg.margin >= 0 ? I.cfg.margin : I.pipeline(I.cfg.filters)->margin_rows();
     // Sequential operations need the sum of their supports: filter context must itself
     // have a full luminosity window. Keep this separate from each filter's kernel support.
+    // When cfg.margin >= 0 the caller explicitly requested a preview margin override, so keep it without clamping up.
     // (The legacy reference clips the luminosity window to the chunk, as the reference does.)
     if (!I.cfg.legacy_reference || (I.cfg.external && I.cfg.external->measured_only())) {
         I.lum_margin = I.scans.size() >= 2 && I.cfg.luminosity_repartition != 0.f ? I.lum.radius : 0;
-        I.margin = std::max(I.margin, I.pipeline(I.cfg.filters)->margin_rows() + I.lum_margin);
+        if (I.cfg.margin >= 0) I.margin = I.cfg.margin + I.lum_margin;
+        else I.margin = std::max(I.margin, I.pipeline(I.cfg.filters)->margin_rows() + I.lum_margin);
     }
     I.measured = I.cfg.external && I.cfg.external->measured_only();
     I.full_context = I.measured || !I.cfg.legacy_reference;
@@ -645,7 +702,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     I.views = I.nearest && I.cfg.angle_interp == "views" && I.cfg.backprojector == "fbp";
     I.chunk_rows = I.n_grid;
     if (I.nearest) {
-        const double phase = angle_grid_phase(m.angles_deg, I.n_grid);
+        const double phase = I.cfg.angle_grid_phase ? *I.cfg.angle_grid_phase : vc_tomography::angle_grid_phase(m.angles_deg, I.n_grid);
+        I.grid_phase = phase;
         for (const auto& s : I.scans) {
             I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase));
             std::vector<double> prof(s.traj.det_rows, 0.0);
@@ -765,38 +823,58 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         I.glare_maps.resize(I.scans.size());
     }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
-    if (I.cfg.device == Device::CUDA) {
-        for (const auto& s : I.scans) {
-            Impl::DevScan d;
-            d.dark.upload(s.dark.data(), s.dark.size());
-            d.flats.upload(s.flats.data(), s.flats.size());
-            if (!I.z_lut.empty() && I.d_z_lut.size() == 0) I.d_z_lut.upload(I.z_lut.data(), I.z_lut.size());
-            d.weight.upload(s.weight.data(), s.weight.size());
-            if (I.sharp) d.weight2.upload(I.weight2[I.dev.size()].data(), I.weight2[I.dev.size()].size());
-            const ScanMap& sm = I.maps[I.dev.size()];
-            d.map = sm.host;
-            if (sm.host.n > 0) {
-                d.map_i.upload(s.traj.map.i.data(), s.traj.map.i.size());
-                d.map_j.upload(s.traj.map.j.data(), s.traj.map.j.size());
-                d.map_eu.upload(s.traj.map.eu.data(), s.traj.map.eu.size());
-                d.map_ev.upload(s.traj.map.ev.data(), s.traj.map.ev.size());
-                if (!sm.ev_f.empty()) d.map_ev_f.upload(sm.ev_f.data(), sm.ev_f.size());
-                d.map.i = d.map_i.data();
-                d.map.j = d.map_j.data();
-                d.map.eu = d.map_eu.data();
-                d.map.ev = d.map_ev.data();
-                d.map.ev_f = sm.ev_f.empty() ? nullptr : d.map_ev_f.data();
-            }
-            I.dev.push_back(std::move(d));
-        }
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaDeviceSynchronize());
-    }
+    // Device buffers (dark, flats, weight, map) are uploaded lazily on first CUDA run() via ensure_device(),
+    // allowing lightweight CPU-only setup and release_device() between tiles in a mosaic.
 #else
     if (I.cfg.device == Device::CUDA) throw Error("built without CUDA");
 #endif
 }
 
 SliceReconstructor::~SliceReconstructor() = default;
+
+void SliceReconstructor::release_device() {
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+    impl_->release_device();
+#endif
+}
+
+void SliceReconstructor::prefetch_start(int h_lo, int h_hi) {
+    auto& I = *impl_;
+    if (h_hi <= h_lo || h_lo < I.doable.first || h_hi > I.doable.second) return;
+    const int DY = h_hi - h_lo, m = I.margin, H = DY + 2 * m;
+    const int BL = std::max(1, std::min(I.cfg.block_angles, std::max(16, kBlockRows / std::max(1, H))));
+    const int NR = I.n_grid;
+    constexpr std::size_t kMaxBytes = std::size_t{512} << 20;
+    for (std::size_t s = 0; s < I.scans.size(); ++s) {
+        const auto& sd = I.scans[s];
+        if (!sd.reader) continue;
+        ChunkScan c = prepare_chunk_scan(sd.traj, I.spans[s], sd.control_A, sd.flat_info, h_lo, h_hi, m, I.n_grid,
+                                         0.2, I.full_context, !I.measured, I.rows_of_scans);
+        const int n = c.p1 - c.p0;
+        if (n <= 0 || !sd.reader->remote(sd.file_index[static_cast<std::size_t>(c.p0)])) continue;
+        if (I.nearest) {
+            for (int k = 0; k < n; ++k) {
+                c.j0[k] = static_cast<int32_t>(I.bins[s].bin[c.p0 + k] % I.n_grid);
+                c.alpha[k] = 0.f;
+            }
+        }
+        const int win_rows = H + 1 + 2 * I.z_pad;
+        const std::vector<int32_t> win0 = window_rows(c, I.z_pad);
+        const ContributorList contrib = make_contributors(c.j0.data(), n, NR, 0, std::min(NR, BL), !I.nearest);
+        std::vector<char> used(static_cast<std::size_t>(n), 0);
+        for (int32_t k : contrib.proj) used[static_cast<std::size_t>(k)] = 1;
+        const std::size_t bytes_per_proj = static_cast<std::size_t>(win_rows) * static_cast<std::size_t>(sd.traj.det_cols) * 2;
+        const std::size_t max_proj = std::max<std::size_t>(1, kMaxBytes / std::max<std::size_t>(1, bytes_per_proj));
+        std::vector<int32_t> fi, fr, r0;
+        for (int k = 0; k < n && fi.size() < max_proj; ++k) {
+            if (!used[static_cast<std::size_t>(k)]) continue;
+            fi.push_back(sd.file_index[static_cast<std::size_t>(c.p0 + k)]);
+            fr.push_back(sd.frame_index[static_cast<std::size_t>(c.p0 + k)]);
+            r0.push_back(win0[static_cast<std::size_t>(k)]);
+        }
+        if (!fi.empty()) sd.reader->prefetch_rows(fi.data(), fr.data(), r0.data(), fi.size(), win_rows);
+    }
+}
 
 std::pair<int, int> SliceReconstructor::doable() const { return impl_->doable; }
 int SliceReconstructor::margin() const { return impl_->margin; }
@@ -841,6 +919,8 @@ double SliceReconstructor::rolling_shutter() const { return impl_->nearest ? imp
 double SliceReconstructor::fan_per_column() const { return impl_->fan.empty() ? 0.0 : impl_->cfg.fan_per_column; }
 const std::vector<float>& SliceReconstructor::fan_of_columns() const { return impl_->fan; }
 std::string SliceReconstructor::angle_interp() const { return impl_->views ? "views" : impl_->nearest ? "nearest" : "linear"; }
+double SliceReconstructor::angle_subset_phase() const { return impl_->subset_phase; }
+double SliceReconstructor::angle_grid_phase() const { return impl_->grid_phase; }
 std::string SliceReconstructor::z_interp() const {
     return z_kernel_name(impl_->z_kernel);
 }
@@ -1108,7 +1188,8 @@ void SliceReconstructor::Impl::apply_filters(const FilterPipeline& P, FilterStag
     for (std::size_t s = 0; s < steps.size(); ++s) {
         if (steps[s].stage != stage) continue;
         if (steps[s].fourier) {
-            const auto& spec = P.step_spec(s, H, W, steps.size() == 1 ? m : -1);
+            const int step_m = steps.size() == 1 ? m : (cfg.margin >= 0 ? std::min(steps[s].margin, m) : -1);
+            const auto& spec = P.step_spec(s, H, W, step_m);
             fft_for(static_cast<int>(s), spec)->apply(R, R, L);
         } else {
             for (auto* f : steps[s].members) f->apply(R, L, H, W, cfg.device);
@@ -1680,6 +1761,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     // ================================================================ CUDA
+    I.ensure_device();
     // raw windows of the whole chunk -> pinned host memory; then, per block of grid angles, only the projections
     // contributing to that block go to the GPU (ring of two buffers: block b + 1 uploads while block b computes)
     const std::size_t nsc = I.scans.size();
@@ -1795,15 +1877,8 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             try {
                 std::vector<std::vector<char>> got(nsc);
                 for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
-                // frames read from a remote location by byte ranges: the chunk's windows are all asked for now, so
-                // that the blocks' reads below do not each wait for their own round of requests
-                for (std::size_t s = 0; s < nsc; ++s) {
-                    const auto& sd = I.scans[s];
-                    const auto& c = chunks[s].cs;
-                    if (c.p1 > c.p0 && sd.reader->remote(sd.file_index[static_cast<std::size_t>(c.p0)]))
-                        sd.reader->prefetch_rows(sd.file_index.data() + c.p0, sd.frame_index.data() + c.p0, chunks[s].win0.data(), static_cast<std::size_t>(c.p1 - c.p0),
-                                                 chunks[s].win_rows);
-                }
+                // Stream each block's projections directly into pinned[s] on this background thread (no duplicate
+                // prefetch_rows buffer or extra host-to-host memcpy).
                 auto read = [&](std::size_t s, int a0, int e0) {   // the unread projections of [a0, e0)
                     const auto& sd = I.scans[s];
                     const auto& c = chunks[s].cs;
