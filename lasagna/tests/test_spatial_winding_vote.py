@@ -182,7 +182,7 @@ class ReciprocalWindingVote(unittest.TestCase):
             heights = np.full(selected.shape, np.nan)
             heights[selected] = (target[0, 0, 2] - source[selected, 2]) / axis[selected, 2]
             return heights, None
-        vote.check_default_vote(prior, False, start, fit, self.normal, self.normal,
+        vote.check_default_vote(prior, start, fit, self.normal, self.normal,
                                 self.domain, self.domain, self.domain, np.full(self.domain.shape, 56.),
                                 self.volume, np.zeros(3), 80., params, height_to_plane)
         self.assertFalse(prior["accepted"])
@@ -190,15 +190,13 @@ class ReciprocalWindingVote(unittest.TestCase):
         self.assertIn("extra separator", prior["refusal_reason"])
         self.assertEqual(prior["evidence"]["gap_vote_counts"], [0, 25, 0])
 
-    def test_complete_mode_and_prior_refusals_are_untouched(self):
-        for full_mode, accepted in ((True, True), (True, False), (False, False)):
-            prior = {"accepted": accepted, "verdict": 1 if accepted else 0,
-                     "evidence": {"prior": 1}, "refusal_reason": None if accepted else "original"}
-            unchanged = {**prior, "evidence": dict(prior["evidence"])}
-            vote.check_default_vote(prior, full_mode, start=None, fitted=None, start_axis=None,
-                                    fit_axis=None, start_mask=None, fit_mask=None, domain=None, fit_height=None,
-                                    volume=None, origin=None, threshold=None, params=None, project=None)
-            self.assertEqual(prior, unchanged)
+    def test_prior_refusals_are_untouched(self):
+        prior = {"accepted": False, "verdict": 0, "evidence": {"prior": 1}, "refusal_reason": "original"}
+        unchanged = {**prior, "evidence": dict(prior["evidence"])}
+        vote.check_default_vote(prior, start=None, fitted=None, start_axis=None,
+                                fit_axis=None, start_mask=None, fit_mask=None, domain=None, fit_height=None,
+                                volume=None, origin=None, threshold=None, params=None, project=None)
+        self.assertEqual(prior, unchanged)
 
     def test_nonzero_corner_outside_requested_roi_cannot_supply_an_air_witness(self):
         x = np.array([[1.5, 1., 12.]])
@@ -248,7 +246,7 @@ class PublicOffsetSurfaceIntegration(unittest.TestCase):
         self.assertTrue(default["accepted"])
         self.assertTrue(complete["accepted"])
         self.assertGreater(default["evidence"]["reciprocal_winding"]["one_separator_both"], 0)
-        self.assertNotIn("reciprocal_winding", complete["evidence"])
+        self.assertEqual(default["evidence"]["reciprocal_winding"], complete["evidence"]["reciprocal_winding"])
         for name in ("xyz", "state", "domain"):
             np.testing.assert_array_equal(default[name], complete[name])
 
@@ -261,5 +259,7 @@ class PublicOffsetSurfaceIntegration(unittest.TestCase):
         self.assertFalse(default["accepted"])
         self.assertEqual(default["verdict"], -1)
         self.assertFalse(np.any(default["state"]))
-        self.assertTrue(complete["accepted"])
-        self.assertNotIn("reciprocal_winding", complete["evidence"])
+        self.assertFalse(complete["accepted"])
+        self.assertFalse(complete["fallback_marched"])
+        self.assertFalse(np.any(complete["state"]))
+        self.assertEqual(complete["refusal_reason"], default["refusal_reason"])

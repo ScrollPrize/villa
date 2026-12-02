@@ -190,3 +190,17 @@ def test_compact_normals_keep_equivalent_opposite_axes_at_the_seam(tmp_path):
         assert supported.item()
         np.testing.assert_allclose(direction, incoming, atol=1e-6)
         assert magnitude.item() == pytest.approx(.025)
+
+
+def test_local_sidecar_withholds_remote_array_errors(tmp_path, monkeypatch):
+    import vc_reader.reader as reader
+
+    def fail(location):
+        raise RuntimeError(f"GET {location} -> secret-body")
+    monkeypatch.setattr(reader, "open_zarr", fail)
+    p = tmp_path / "field.lasagna.json"
+    p.write_text(json.dumps({"version": 2, "groups": {"grad_mag": {
+        "zarr": "https://user:token@example.invalid/density?sig=x", "scaledown": 0, "channels": ["grad_mag"]}}}))
+    with pytest.raises(ValueError) as error:
+        phase.WindingDensity(p, [0, 0, 0], [3, 3, 3])
+    assert str(error.value) == "Cannot read remote Lasagna winding field (RuntimeError)"

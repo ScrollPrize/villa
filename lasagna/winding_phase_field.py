@@ -34,6 +34,10 @@ def _split_location(location):
     return str(path), str(path.parent), path.name
 
 
+def _is_remote(location):
+    return urlsplit(os.fspath(location)).scheme in ("s3", "http", "https")
+
+
 def _array_location(root, path):
     if urlsplit(path).scheme or Path(path).is_absolute():
         return path
@@ -111,10 +115,11 @@ class WindingDensity:
     def __init__(self, manifest, lo_xyz, hi_xyz, *, normals=False):
         # Downstream exceptions may contain a signed URL or a remote response.
         # Keep schema diagnostics readable while never returning the locator.
+        self._remote = _is_remote(manifest)
         try:
             self._read(manifest, np.asarray(lo_xyz), np.asarray(hi_xyz), normals)
         except Exception as exc:
-            if urlsplit(os.fspath(manifest)).scheme in ("s3", "http", "https"):
+            if self._remote:
                 raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
             raise
 
@@ -167,6 +172,7 @@ class WindingDensity:
         for group_name, selections in requested.items():
             group = groups[group_name]
             path = _array_location(root, group["zarr"])
+            self._remote |= _is_remote(path)
             with ExitStack() as stack:
                 reader = open_zarr(path)
                 stack.callback(reader.close)

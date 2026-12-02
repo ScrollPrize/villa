@@ -147,3 +147,24 @@ def test_continue_surface_respects_strict_roi_bounds():
     )
     if st[2, 2] > 0:
         assert q[2, 2, 2] < 13.0
+
+
+def test_stage_certificate_rejects_dark_face_interiors_and_long_edges():
+    vol = np.zeros((30, 40, 40), np.uint8)
+    vol[8:17] = 200
+    r, c = np.indices((3, 3))
+    ref = np.stack([10 + 6. * c, 10 + 6. * r, np.full(r.shape, 12.)], -1)
+    state = np.ones((3, 3), np.int8)
+    added = state.copy()
+    added[0, 0] = 0
+
+    def certified(volume, xyz, before):
+        return pwc._certified(xyz, state, ref, before, ref, ref, volume, np.zeros(3), None, 80., 80)
+
+    assert certified(vol, ref, added)
+    pore = vol.copy()
+    pore[:, 12, 12] = 0  # inside the new face, more than a voxel from its bright edges
+    assert not certified(pore, ref, added)
+    long = ref.copy()
+    long[1, 1, 0] += 3.5
+    assert not certified(vol, long, state)

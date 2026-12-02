@@ -273,6 +273,8 @@ def run(args) -> int:
 		raise InputError("--offset must be +1 or -1")
 	start, start_meta = read_surface(args.start)
 	fit, meta = read_surface(args.fit)
+	if getattr(args, "winding_field", None) and any(float(m.get("export_coordinate_scale", 1.0)) != 1.0 for m in (start_meta, meta)):
+		raise InputError("--winding-field is sampled in Lasagna base voxels: export --start and --fit with export_coordinate_scale 1")
 	pts = np.concatenate([start.reshape(-1, 3), fit.reshape(-1, 3)])
 	if args.roi:
 		lo, hi = np.array(args.roi[:3]), np.array(args.roi[3:])

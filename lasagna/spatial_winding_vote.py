@@ -219,11 +219,11 @@ def assess(start, fitted, start_axis, fit_axis, start_mask, fit_mask, domain, fi
     return evidence
 
 
-def check_default_vote(outcome, allow_march_fallback, start, fitted, start_axis, fit_axis,
+def check_default_vote(outcome, start, fitted, start_axis, fit_axis,
                        start_mask, fit_mask, domain, fit_height, volume, origin, threshold,
                        params, project):
-    """Add reciprocal evidence only to an accepted default-mode fit, before delivery."""
-    if allow_march_fallback or not outcome["accepted"]:
+    """Add reciprocal evidence to an accepted fit, before delivery or any fallback."""
+    if not outcome["accepted"]:
         return
     spatial = assess(start, fitted, start_axis, fit_axis, start_mask, fit_mask, domain, fit_height,
                      volume, origin, threshold, params, project)

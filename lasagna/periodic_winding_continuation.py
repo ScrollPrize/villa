@@ -1045,6 +1045,28 @@ def continue_surface(start: np.ndarray, fit: np.ndarray, xyz: np.ndarray, state:
     return g, st, count
 
 
+def _certified(q, st, ref_q, ref_st, start, fit, vol, org, roi, threshold, native):
+    """Whether every primitive touching an edit passes the absolute export checks at float32."""
+    if __package__:
+        from . import mesh_integrity, regional_placement
+    else:
+        import mesh_integrity
+        import regional_placement
+    xyz = np.asarray(q, np.float32).reshape(-1, 3).astype(float)
+    live = np.asarray(st).ravel() > 0
+    ref = np.asarray(ref_q, np.float32).reshape(-1, 3)
+    changed = live & ((np.asarray(ref_st).ravel() == 0) | np.any(xyz != ref, axis=1))
+    if not changed.any():
+        return True
+    if not mesh_integrity._material_valid(xyz[changed], vol, org, threshold, native, roi).all():
+        return False
+    topology = mesh_integrity._Mesh(live.reshape(np.shape(st)), np.asarray(start, float).reshape(-1, 3),
+                                    np.asarray(fit, np.float32).reshape(-1, 3).astype(float), xyz, live, False)
+    joined = np.flatnonzero(changed & (topology.incident < len(topology.vertices)).any(1))
+    return not len(joined) or regional_placement._certify(
+        topology, xyz, joined, vol, org, threshold, native, roi) is None
+
+
 # ---------------------------------------------------------------------------
 # Integrated two-stage pipeline entry point for offset_ct_snap
 # ---------------------------------------------------------------------------
@@ -1083,6 +1105,13 @@ def apply_regional_and_periodic_continuation(
     ):
         return out
 
+    if roi_bounds_xyz is not None:
+        box = np.asarray(roi_bounds_xyz, float).reshape(2, 3) - np.asarray(org, float)
+        lo = np.clip(np.floor(box[0]).astype(int), 0, None)
+        hi = np.minimum(np.ceil(box[1]).astype(int) + 1, vol.shape[::-1])
+        vol = np.ascontiguousarray(vol[lo[2]:hi[2], lo[1]:hi[1], lo[0]:hi[0]])
+        org = np.asarray(org, float) + lo
+
     f = extract_regional_features(
         start_dense, fit_dense, out, vol, org, offset_sign, winding_field, step_normal_fn, use_native=use_native
     )
@@ -1120,6 +1149,10 @@ def apply_regional_and_periodic_continuation(
         exported = q.astype(np.float32)
         if np.any((st > 0) & ~((exported >= lo) & (exported < hi)).all(-1)):
             return dict(out, evidence=dict(out["evidence"], regional_roi_fallback=True))
+    threshold = out["paper_threshold"]
+    native = out["evidence"]["native_material"]["paper_threshold_uint8"]
+    if not _certified(q, st, old, out["state"], start_dense, fit_dense, vol, org, roi_bounds_xyz, threshold, native):
+        return dict(out, evidence=dict(out["evidence"], regional_certificate_fallback=True))
 
     result = dict(
         out,
@@ -1157,6 +1190,8 @@ def apply_regional_and_periodic_continuation(
         start_dense, fit_dense, q, st, goal, active, out["domain"], f["normal"],
         vol, org_f, roi, paper, use_native=use_native,
     )
+    if not _certified(q2, st2, q, st, start_dense, fit_dense, vol, org_f, roi, threshold, native):
+        return dict(result, evidence=dict(result["evidence"], periodic_certificate_fallback=True))
     n2 = int((st2 > 0).sum())
     p_stats.update(
         mode=periodic_mode,

@@ -1010,7 +1010,10 @@ def _snap_offset_surface_impl(
 	_mark(stages, "fit_snapped", fit_snapped=s1.snapped, fit_state_after_snap=s1.state, fit_shift_after_snap=s1.shift, fit_normals=s1.normals, fit_inside=s1.inside)
 	thr = 0.5 * (s0.threshold + s1.threshold)
 	U0 = step_normal(P0, offset_sign)
-	raw_move = float(np.median(np.einsum("ijk,ijk->ij", P1 - P0, U0)))
+	move = np.einsum("ijk,ijk->ij", P1 - P0, U0)
+	if "_roi_bounds_xyz" in p and (s0.inside & s1.inside).any():
+		move = move[s0.inside & s1.inside]
+	raw_move = float(np.median(move))
 	auto_oriented = False
 	if auto_orient and raw_move <= -2.0 * p["min_forward_vox"]:
 		U0 = -U0
@@ -1127,7 +1130,7 @@ def _snap_offset_surface_impl(
 		"paper_threshold": float(thr),
 		"winding_verified": False,
 	}
-	check_default_vote(out, allow_march_fallback, s0.snapped, s1.snapped, U0, s1.normals,
+	check_default_vote(out, s0.snapped, s1.snapped, U0, s1.normals,
 		mask0, mask1, domain, h_map, vol, org, thr, p, project_on_rays)
 	verdict = out["verdict"]
 	_mark(stages, "surface_checked", verdict=verdict, domain=domain, valid_rays=n_valid)
@@ -1146,7 +1149,7 @@ def _snap_offset_surface_impl(
 		if not mask0.any():
 			return refuse("no start vertex met the local CT ridge criteria")
 		if verdict == -1:
-			return refuse(vote_reason)
+			return refuse(out["refusal_reason"] or vote_reason)
 		if raw_move < p["min_forward_vox"]:
 			return refuse(f"fit did not move forward far enough along the start normal: median {raw_move:+.1f} voxels, "
 			              f"minimum min_forward_vox = {p['min_forward_vox']:g} voxels")
