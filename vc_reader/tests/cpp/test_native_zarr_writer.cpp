@@ -812,6 +812,18 @@ void signsAwsPutExample()
             "AWS PUT signature: " + headers.back().second);
 }
 
+void signsAwsGetExampleWithARange()
+{
+    // AWS's GET Object example; the Range header given as clients name it ("Range"): signed by its lowercase name
+    const vcr::S3Key key{"AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "", "us-east-1"};
+    const auto headers =
+        vcr::sigv4_headers("GET", "https://examplebucket.s3.amazonaws.com/test.txt", key, "20130524T000000Z", {{"Range", "bytes=0-9"}});
+    require(headers.back().first == "authorization" &&
+                headers.back().second.find("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,") != std::string::npos &&
+                headers.back().second.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
+            "AWS GET signature: " + headers.back().second);
+}
+
 int main()
 {
     const auto root = fs::temp_directory_path() /
@@ -840,6 +852,7 @@ int main()
             mutableChunks(dir, version);
         }
         signsAwsPutExample();
+        signsAwsGetExampleWithARange();
         durableWrites(root);
         v3Metadata(root);
         codecs(root / "sharded-codecs", 3, true);
