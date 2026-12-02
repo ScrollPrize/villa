@@ -897,8 +897,17 @@ class ThreadedBatchLoader:
     copies here release the GIL, so threads overlap them with GPU work.
     """
 
-    def __init__(self, dataset: Dataset, *, batch_size: int, num_threads: int, prefetch_batches: int) -> None:
+    def __init__(
+        self,
+        dataset: Dataset,
+        *,
+        batch_size: int,
+        num_threads: int,
+        prefetch_batches: int,
+        pin_memory: bool,
+    ) -> None:
         self.dataset = dataset
+        self.pin_memory = pin_memory
         self.batch_size = int(batch_size)
         self.num_threads = max(1, int(num_threads))
         self.prefetch_batches = max(1, int(prefetch_batches))
@@ -913,7 +922,7 @@ class ThreadedBatchLoader:
         ]
         images, metadata = zip(*items)
         images_BCZYX = torch.stack(images)
-        if torch.cuda.is_available():
+        if self.pin_memory:
             images_BCZYX = images_BCZYX.pin_memory()
         return images_BCZYX, torch.stack(metadata)
 
@@ -1437,6 +1446,7 @@ def infer_single_zarr(
             batch_size=effective_batch_size,
             num_threads=patch_loading.loader_threads,
             prefetch_batches=args.prefetch_factor,
+            pin_memory=loader_kwargs["pin_memory"],
         )
     else:
         loader = DataLoader(**loader_kwargs)
