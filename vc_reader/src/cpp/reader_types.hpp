@@ -61,6 +61,7 @@ struct Auth {
     std::string secret;  // basic: password; s3: secret access key
     std::string token;   // s3: session token (may be empty)
     std::string region;  // s3: the bucket's region
+    std::int64_t expires = 0;  // s3: when temporary keys run out (seconds since 1970); 0: not known to
 };
 
 // 401/403: the request was not allowed (missing, wrong or expired credentials).
