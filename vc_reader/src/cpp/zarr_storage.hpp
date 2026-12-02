@@ -1118,11 +1118,15 @@ private:
                     if (const auto* existing = indexes_.peek(path); existing && (*existing)->epoch < my_flight->epoch)
                         indexes_.erase(path);
                 } else {
-                    const auto cost = fetched->bytes.capacity() + fetched->etag.capacity() +
+                    const auto index_bytes = fetched->bytes.capacity();
+                    const auto cost = index_bytes + fetched->etag.capacity() +
                                       fetched->modified.capacity() + 2 * path.capacity() + sizeof(IndexData);
                     const auto* existing = indexes_.peek(path);
-                    if (cost <= indexes_.limit() && (!existing || (*existing)->epoch < my_flight->epoch)) {
+                    if (index_bytes <= retained_index_bytes && (!existing || (*existing)->epoch < my_flight->epoch)) {
                         indexes_.erase(path);
+                        // Indexes and their bookkeeping share the 8 MiB budget, except that one index of
+                        // at most 8 MiB is always retained alone, with its own bookkeeping.
+                        indexes_.set_limit(std::max(retained_index_bytes, cost));
                         indexes_.put(path, fetched, cost);
                         if (still_current) active_fresh_ = ActiveFreshVisit{path, fetched, my_flight->epoch};
                     }
@@ -1153,6 +1157,7 @@ private:
     ActiveFreshVisit active_fresh_;
     std::string pending_fetch_path_;
     std::unordered_map<std::string, std::vector<std::shared_ptr<InFlightIndex>>> active_fetches_;
-    Lru<std::shared_ptr<const IndexData>> indexes_{8 << 20};
+    static constexpr std::size_t retained_index_bytes = 8 << 20;
+    Lru<std::shared_ptr<const IndexData>> indexes_{retained_index_bytes};
 };
 } // namespace vcr

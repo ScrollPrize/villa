@@ -2025,6 +2025,49 @@ class V3RemoteTests(RemoteFixtureCase):
 
         self.server.request_hook = None
 
+    def test_retains_one_index_of_at_most_eight_mib(self):
+        # The retained-index budget counts bookkeeping, but one index of at most 8 MiB is still
+        # kept across visits, as on main. Larger indexes are reread for each visit.
+        limit = 8 << 20
+        for entries in (limit // 16 - 1, limit // 16, limit // 16 + 1):
+            index_bytes = 16 * entries
+            with self.subTest(index_bytes=index_bytes):
+                name = f'index{entries}'
+                (self.root / name / 'c').mkdir(parents=True)
+                (self.root / name / 'zarr.json').write_text(json.dumps({
+                    'zarr_format': 3, 'node_type': 'array', 'shape': [entries], 'data_type': 'uint8',
+                    'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [entries]}},
+                    'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+                    'fill_value': 0,
+                    'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                        'chunk_shape': [1],
+                        'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                        'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                        'index_location': 'end'}}],
+                }))
+                table = bytearray(b'\xff' * index_bytes)
+                for i in range(4):
+                    struct.pack_into('<QQ', table, 16 * i, i, 1)
+                (self.root / name / 'c' / '0').write_bytes(bytes([1, 2, 3, 4]) + bytes(table))
+                index_reads = []
+
+                def capture(handler, path=f'/{name}/c/0'):
+                    if handler.path == path and handler.headers.get('Range', '').startswith('bytes=-'):
+                        index_reads.append(handler.headers['Range'])
+                    return False
+
+                self.server.request_hook = capture
+                try:
+                    with ZarrReader.open(self.url + '/' + name, memory_cache=None, threads=1) as reader:
+                        self.assertEqual([int(reader[i]) for i in range(4)], [1, 2, 3, 4])
+                        stats = reader.stats()
+                finally:
+                    self.server.request_hook = None
+                retained = index_bytes <= limit
+                self.assertEqual(len(index_reads), 1 if retained else 4)
+                self.assertEqual(stats['shard_index_bytes'], index_bytes if retained else 0)
+                self.assertLessEqual(stats['peak_shard_index_bytes'], index_bytes)
+
     def test_bounded_shard_index_memory_and_eviction_reacquisition(self):
         # Synthetic 64^3 chunks in 1024^3 shards (4096 inner chunks => 65,540 B index per shard).
         # 1) Cold 200-shard read_many (~12.5 MiB raw index bytes > 8 MiB LRU) keeps live and peak

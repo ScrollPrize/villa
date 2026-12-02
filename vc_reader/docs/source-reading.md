@@ -220,8 +220,10 @@ A strong ETag binds payload ranges to the index version. Missing inner chunks
 retain the normal fill/cache behavior. Decoded inner chunks use the existing
 v2 disk-cache representation, including offline reads and shared budgets.
 
-Index working storage is limited to 64 MiB. The remote reader retains up to 8 MiB
-of shard indexes across visits; larger indexes are reread within the working limit.
+Index working storage is limited to 64 MiB. The remote reader retains shard indexes
+across visits within an 8 MiB budget that also counts their bookkeeping. One index
+of at most 8 MiB is always retained, alone and with its bookkeeping, as before.
+Larger indexes are reread within the working limit.
 For remote whole-chunk reads of sharded arrays, adjacent or overlapping inner-chunk
 misses from the same shard are coalesced into a single HTTP Range request (up to
 512 KiB and 16 chunks per batch window) when the shard index carries a strong ETag.
