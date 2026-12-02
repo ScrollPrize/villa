@@ -94,6 +94,19 @@ def acquisition(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
+def lone_scan(tmp_path_factory):
+    """a projections folder of one scan alone (an HA without a TA: its axis in its field), as `acquisition`'s"""
+    root = tmp_path_factory.mktemp("lone")
+    N = 100
+    H = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    master = _write(root / "projections", "s_HA", np.arange(6 * N) * 3.6 + 0.3, H, 20.5)
+    cal = joint_calibration([master], [(COLS - 1) / 2 + 20.5], H, rows=ROWS, cols=COLS, frames_per_turn=N, pixel_um=PIXEL_UM)
+    path = root / "geometry.json"
+    path.write_text(json.dumps(cal, default=float))
+    return root / "projections", str(path)
+
+
+@pytest.fixture(scope="module")
 def short_companion(tmp_path_factory):
     """`acquisition` with its TA stopped two frames before its end (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames
     of the HA's 102 000), and its geometry calibration"""
@@ -120,6 +133,21 @@ def test_a_companion_stopped_two_frames_early(tmp_path, short_companion, acquisi
     assert short.shape == whole.shape and np.isfinite(short).all() and short.max() > 1
     np.testing.assert_array_equal(tifffile.imread(tmp_path / "short" / "slice_f0.5000.tiff"), short)
     assert np.corrcoef(short.ravel(), whole.ravel())[0, 1] > 0.9999
+
+
+def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
+    """a folder of one scan without companions is that scan alone; the slice is the HA of a pair's, reconstructed alone"""
+    p = _run(tmp_path, lone_scan, "--fractions", "0.5", "--tag", "lone")
+    assert "scans: s_HA_0001 (600 projections)" in p.stdout + p.stderr
+    m = json.loads((tmp_path / "lone" / "manifest.json").read_text())
+    img = tifffile.imread(tmp_path / "lone" / "slice_f0.5000.tiff")
+    assert np.isfinite(img).all() and img.max() > 1
+    proj, geometry = acquisition
+    vh = m["slices"][0]["view_height"]
+    r = HelicalRecon(proj, cache_dir=str(tmp_path / "pair"), device="cpu", params=dict(geometry=geometry, only_scan="HA"), log=lambda *a: None)
+    ha = r.reconstruct_heights(vh, vh + 1)[0]
+    assert ha.shape == img.shape
+    assert np.corrcoef(ha.ravel(), img.ravel())[0, 1] > 0.99
 
 
 def test_scans_choose_the_acquisition_in_a_session_folder(tmp_path, acquisition):
