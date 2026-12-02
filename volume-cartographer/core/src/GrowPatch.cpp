@@ -2243,10 +2243,17 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     auto normal_grid_read_failures = [&]() -> uint64_t { return ngv ? ngv->readFailures() : 0; };
     // However this returns (a grown patch, --inpaint, any later path), the
     // count is reported to tracer(), which refuses the patch.
+    // Failures `excused` are not counted: reads after the patch's geometry is
+    // final (inpaint's support scoring) that cannot change it.
     struct ReportReadFailures {
         const vc::core::util::NormalGridVolume* volume;
         uint64_t& out;
-        ~ReportReadFailures() { out = volume ? volume->readFailures() : 0; }
+        uint64_t excused = 0;
+        ~ReportReadFailures()
+        {
+            const uint64_t all = volume ? volume->readFailures() : 0;
+            out = all > excused ? all - excused : 0;
+        }
     } report_read_failures{ngv.get(), normal_read_failures};
     std::atomic<bool> skipped_snapshot_reported{false};
     auto snapshot_allowed = [&]() {
@@ -2594,8 +2601,13 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             use_growth_scale ? growth_scale_factor : 1,
             exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
         if (trace_data.ngv) {
+            // The fill is final: a read that fails while scoring its support
+            // cannot change it. Scoring withholds the flags then (not_scored, as
+            // main does for a slice it cannot read), and the fill is kept.
+            const uint64_t before_scoring = normal_grid_read_failures();
             score_inpaint_support(*output, inpaint_repairs, *trace_data.ngv,
                                   use_growth_scale ? growth_scale_factor : 1);
+            report_read_failures.excused += normal_grid_read_failures() - before_scoring;
         }
         return output;
     }

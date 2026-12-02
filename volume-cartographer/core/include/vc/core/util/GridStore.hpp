@@ -51,6 +51,10 @@ public:
 
     void add(const std::vector<cv::Point>& points);
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect) const;
+    // As get(query_rect); `read_failed` tells whether this query's own read
+    // failed (a remote store's region that could not be fetched: its paths
+    // are then missing from the answer), whatever other queries meet.
+    std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect, bool* read_failed) const;
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Point2f& center, float radius) const;
     void forEach(const cv::Rect& query_rect,
                  QueryScratch& scratch,

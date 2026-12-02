@@ -624,6 +624,41 @@ TEST_CASE("Range reads: support scoring and cached lookups tell a failed read fr
     (void)distance;
 }
 
+TEST_CASE("Range reads: a query tells its own failed read, not another query's on the same slice")
+{
+    // A slice's generation() is shared by all its queries (parallel ones on
+    // other rows too); get(rect, &read_failed) tells only whether this query's
+    // own read failed, so a complete answer is not discarded for another's.
+    Streamed s;
+    RangeReads on;
+    {
+        vc::core::util::GridStore big(cv::Rect(0, 0, 4000, 3000), 32);
+        for (int y = 5; y < 3000; y += 37)
+            for (int x = 5; x < 4000; x += 41) big.add({cv::Point(x, y), cv::Point(x + 6, y + 3), cv::Point(x + 12, y + 1)});
+        big.save((s.store / "xy" / gridName(5)).string());
+    }
+    std::atomic<bool> outage{false};
+    s.server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (request.path != "/ng/xy/" + gridName(5) || !outage) return std::nullopt;
+        return LoopbackHttpServer::Response{503, "down", {}, false};
+    });
+    vc::core::util::GridStore whole((s.store / "xy" / gridName(5)).string());
+    NormalGridVolume volume(s.dir.string());
+    const auto grid = volume.get_grid(0, 5);
+    REQUIRE(grid != nullptr);
+    const cv::Rect read(100, 100, 200, 200), unread(3000, 2000, 300, 300);
+    bool failed = true;
+    CHECK(points(grid->get(read, &failed)) == points(whole.get(read)));
+    CHECK_FALSE(failed);
+    outage = true;
+    const auto generation = grid->generation();
+    CHECK(grid->get(unread, &failed).empty());
+    CHECK(failed);  // this query's own read failed
+    CHECK(grid->generation() != generation);
+    CHECK(points(grid->get(read, &failed)) == points(whole.get(read)));
+    CHECK_FALSE(failed);  // complete: its region was read before
+}
+
 TEST_CASE("Range reads: a slice that failed is reported as failed by later lookups, one not stored is not")
 {
     // As main reports a whole-file fetch that failed, also from the cache.

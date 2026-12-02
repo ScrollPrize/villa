@@ -1402,14 +1402,15 @@ cv::Mat_<float> sheetSupportDistance(const cv::Mat_<cv::Vec3f>& points,
                             const float in_plane = static_cast<float>(in_plane_grid / scale);
                             best = std::min(best, std::sqrt(in_plane * in_plane + offset * offset));
                         };
-                        // A slice read a part at a time can fail after it opened: its
+                        // A slice read a part at a time can fail after it opened: this
                         // query then answers with no paths for the region it could not
-                        // read, which is not a region without sheets. generation()
-                        // changes when that happens (GridStore), so this slice counts
-                        // as one that could not be read, at its offset.
-                        const uint64_t generation = grid->generation();
-                        const auto paths = grid->get(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1));
-                        if (grid->generation() != generation) {
+                        // read, which is not a region without sheets, so the slice
+                        // counts as one that could not be read, at its offset. (The
+                        // query's own failure: another row's, on the same slice, does
+                        // not make this answer incomplete.)
+                        bool read_failed = false;
+                        const auto paths = grid->get(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1), &read_failed);
+                        if (read_failed) {
                             if (offset < unread) {
                                 unread = offset;
                                 unread_error = "plane " + std::to_string(plane) + " slice " +

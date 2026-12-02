@@ -136,7 +136,9 @@ public:
         return range;
     }
 
-    void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch) const {
+    void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch,
+                               bool* read_failed = nullptr) const {
+        if (read_failed) *read_failed = false;
         scratch.ids.clear();
         scratch.results.clear();
         const QueryBucketRange range = queryBucketRange(query_rect);
@@ -151,7 +153,10 @@ public:
                 bool failed = false;
                 fetch_or_fail([&] { remote_->ensureBuckets(range.startX, range.startY, range.endX, range.endY); },
                               &failed);
-                if (failed) return;
+                if (failed) {
+                    if (read_failed) *read_failed = true;
+                    return;
+                }
             }
             for (int y = range.startY; y <= range.endY; ++y) {
                 for (int x = range.startX; x <= range.endX; ++x) {
@@ -198,9 +203,9 @@ public:
         }
     }
 
-    std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect) const {
+    std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect, bool* read_failed = nullptr) const {
         GridStore::QueryScratch scratch;
-        collect_query_results(query_rect, scratch);
+        collect_query_results(query_rect, scratch, read_failed);
         return std::move(scratch.results);
     }
 
@@ -1009,6 +1014,10 @@ void GridStore::add(const std::vector<cv::Point>& points) {
 
 std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Rect& query_rect) const {
     return pimpl_->get(query_rect);
+}
+
+std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Rect& query_rect, bool* read_failed) const {
+    return pimpl_->get(query_rect, read_failed);
 }
 
 std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Point2f& center, float radius) const {

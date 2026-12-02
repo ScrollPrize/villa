@@ -18,10 +18,13 @@
 #include <fstream>
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/tracer/Tracer.hpp"
+#include "vc/core/util/NormalGridVolume.hpp"
+#include "support/LoopbackHttpServer.hpp"
 #include <vc_object_store/Uuid.hpp>
 
 #include <opencv2/core.hpp>
 
+#include <atomic>
 #include <cstdlib>
 #include <regex>
 #include <sstream>
@@ -488,6 +491,59 @@ TEST_CASE("Inpaint retains solved coordinates and clears repaired exclusions")
     CHECK_FALSE(vc::geometry::validSurfacePoint(result->rawPointsPtr()->at<cv::Vec3f>(2, 2)));
     CHECK(result->vertexMask()(2, 2) == 0);
     CHECK(result->channel("growth_exclusions").at<uint8_t>(2, 2) == 255);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("Inpaint keeps its fill when only support scoring meets a failed range read")
+{
+    // Range reads on a streamed store whose slices the fill needs are absent
+    // (no normals there, not a failure), and whose xy slice 67, three voxels
+    // from the sheet, fails: only support scoring, which looks up to the weak
+    // distance (4 voxels) away, reads it, after the fill is final. The fill is
+    // kept with its flags withheld (not_scored), as main keeps it when scoring
+    // cannot read a slice; a failure the solve meets is what stops a patch.
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-inpaint-scoring-" + util::newUuid());
+    writeSheets(dir, {64});
+    const cv::Point hole(8, 8);
+    writeMaskedPlane(dir / "source", hole, 84.f, {21, 21});
+    fs::create_directories(dir / "ng-store");
+    std::ofstream(dir / "ng-store" / "metadata.json") << R"({"sparse-volume": 1, "spiral-step": 20.0})";
+    vc::test::LoopbackHttpServer server;
+    server.sendETags();
+    server.serveDirectory(dir / "ng-store", "/ng");
+    std::atomic<int> refused{0};
+    server.setHandler([&](const vc::test::LoopbackHttpServer::Request& request)
+                          -> std::optional<vc::test::LoopbackHttpServer::Response> {
+        if (request.path != "/ng/xy/000067.grid") return std::nullopt;
+        ++refused;
+        return vc::test::LoopbackHttpServer::Response{503, "down", {}, false};
+    });
+    const std::string url = server.url() + "/ng";
+    const fs::path marker = vcr::zarr::decodedCachePath(dir / "cache", url);
+    fs::create_directories(marker);
+    REQUIRE(vc::core::util::writeNormalGridsRemoteMarker(marker, url));
+    fs::create_directories(dir / "config");
+    std::ofstream(dir / "config" / "VC3D.ini") << "[perf]\nremote_cache_min_free_gib=0\n";
+    setenv("VC3D_CONFIG_DIR", (dir / "config").c_str(), 1);
+    setenv("VC_NORMAL_GRID_RANGE_READS", "1", 1);
+
+    auto source = load_quad_from_tifxyz(dir / "source");
+    vcr::zarr::OpenOptions openOptions;
+    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+    auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, openOptions);
+    const nlohmann::json params{{"generations", 3}, {"inpaint", true}, {"resume_opt", "skip"},
+                                {"thread_limit", 1}, {"min_area_cm", 0},
+                                {"normal_grid_path", marker.string()}};
+    std::unique_ptr<QuadSurface> result;
+    CHECK_NOTHROW(result.reset(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get())));
+    unsetenv("VC_NORMAL_GRID_RANGE_READS");
+    REQUIRE(result);
+    CHECK(refused > 0);  // scoring did ask for it
+    CHECK(vc::geometry::validSurfacePoint(result->rawPointsPtr()->at<cv::Vec3f>(hole)));
+    REQUIRE(result->meta.contains(INPAINT_SUPPORT_CHANNEL));
+    CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("status", "") == "not_scored");
+    CHECK(result->meta[INPAINT_SUPPORT_CHANNEL].value("reason", "").find("slice 67") != std::string::npos);
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
