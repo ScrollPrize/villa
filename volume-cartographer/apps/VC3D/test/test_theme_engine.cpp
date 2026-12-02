@@ -109,6 +109,38 @@ ThemeProblems styleSheetProblems(const QString& folder, const QByteArray& qss)
     return problems;
 }
 
+// Records the warnings that match a pattern, passing every message on.
+// QTest::failOnWarning would do this, but it first appears in Qt 6.3 and
+// the project also builds with Ubuntu 22.04's Qt 6.2.
+class WarningRecorder
+{
+public:
+    explicit WarningRecorder(const QRegularExpression& pattern)
+    {
+        s_pattern = pattern;
+        s_hits.clear();
+        s_previous = qInstallMessageHandler(&WarningRecorder::handle);
+    }
+    ~WarningRecorder() { qInstallMessageHandler(s_previous); }
+    WarningRecorder(const WarningRecorder&) = delete;
+    WarningRecorder& operator=(const WarningRecorder&) = delete;
+
+    QStringList hits() const { return s_hits; }
+
+private:
+    static void handle(QtMsgType type, const QMessageLogContext& context, const QString& message)
+    {
+        if (type == QtWarningMsg && s_pattern.match(message).hasMatch())
+            s_hits << message;
+        if (s_previous)
+            s_previous(type, context, message);
+    }
+
+    static inline QRegularExpression s_pattern;
+    static inline QStringList s_hits;
+    static inline QtMessageHandler s_previous = nullptr;
+};
+
 QStringList entriesIn(const QString& folder)
 {
     QStringList entries =
@@ -997,6 +1029,35 @@ private slots:
         QCOMPARE(file.readAll(), installed);
     }
 
+    void importRefusesTokensQtCannotParse()
+    {
+        // A token value enters the built-in template; with no extra style
+        // sheet of its own, the theme's rendered sheet must still parse.
+        QTemporaryDir source;
+        QTemporaryDir user;
+        ThemeRegistry registry;
+        writeFile(source.filePath("good/mono.vc3dtheme"),
+                  themeJson("Mono", "modern-dark", "'tokens': {'mono': 'monospace'}"));
+        ImportResult result = importTheme(source.filePath("good/mono.vc3dtheme"), user.path(), false, registry);
+        QVERIFY2(result.ok, qPrintable(formatProblems(result.problems)));
+        const QByteArray installed = [&] {
+            QFile file(user.filePath("mono.vc3dtheme"));
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        }();
+        QVERIFY(installed.contains("monospace"));
+
+        writeFile(source.filePath("bad/mono.vc3dtheme"),
+                  themeJson("Mono", "modern-dark", "'tokens': {'mono': 'Mono('}"));
+        result = importTheme(source.filePath("bad/mono.vc3dtheme"), user.path(), true, registry);
+        QVERIFY(!result.ok);
+        QVERIFY2(containsMessage(result.problems, QStringLiteral("Qt cannot parse"), false),
+                 qPrintable(formatProblems(result.problems)));
+        QCOMPARE(entriesIn(user.path()), QStringList{"mono.vc3dtheme"});
+        QFile file(user.filePath("mono.vc3dtheme"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), installed);
+    }
+
     void importKeepsWhatIsNotATheme()
     {
         QTemporaryDir source;
@@ -1079,7 +1140,7 @@ private slots:
         // A sheet that breaks a restriction never reaches Qt's probe, which
         // would apply its rules: no "Could not parse" line from the probe,
         // and the restriction is the reported reason.
-        QTest::failOnWarning(QRegularExpression(QStringLiteral("vc3dStyleSheetProbe")));
+        WarningRecorder probeWarnings(QRegularExpression(QStringLiteral("vc3dStyleSheetProbe")));
         QTemporaryDir dir;
         ThemeProblems problems = styleSheetProblems(
             dir.filePath("restricted"), "QPushButton { qproperty-text: \"Save\"; }\nQLabel, { color: red; }");
@@ -1107,6 +1168,7 @@ private slots:
         QVERIFY(!checkRendering(*theme, &problems));
         QVERIFY(containsMessage(problems, QStringLiteral("larger than"), false));
         QVERIFY(!containsMessage(problems, QStringLiteral("Qt cannot parse"), false));
+        QVERIFY2(probeWarnings.hits().isEmpty(), qPrintable(probeWarnings.hits().join(QLatin1Char('\n'))));
     }
 
     void startupClassicSkipsUserThemes()

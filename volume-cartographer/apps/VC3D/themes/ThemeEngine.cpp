@@ -1275,9 +1275,13 @@ QString renderStyleSheet(const ResolvedTheme& theme, const QString& iconKey,
         problems->append({theme.filePath, QStringLiteral("the rendered style sheet is larger than %1 KiB")
                                               .arg(kMaxStyleSheetChars / 1024)});
     }
-    // Each part may parse alone and still not together; a built-in sheet
-    // alone is trusted and not checked again.
-    if (anyUntrusted && !rejectedPart && !tooLarge && qtParsesStyleSheet(styleSheet) == false)
+    // Each part may parse alone and still not together, and a user theme's
+    // token values enter the built-in template, so the whole sheet is
+    // checked whenever a user theme shaped it; only a built-in theme alone
+    // is trusted and not checked again.
+    const bool userTokens = theme.usesTemplate() && theme.source != ThemeSource::Builtin;
+    if ((anyUntrusted || userTokens) && !rejectedPart && !tooLarge &&
+        qtParsesStyleSheet(styleSheet) == false)
         problems->append({theme.filePath, kQtRejectsStyleSheet});
     return styleSheet;
 }

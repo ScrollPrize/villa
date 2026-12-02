@@ -467,6 +467,45 @@ TEST_CASE("offset report: known offset, grid-aligned maps, surface unchanged")
     CHECK(listing(notedRep) == std::vector<std::string>{"note.txt"});
     CHECK(hidden_beside(notedRep).empty());
 
+    // A refine over an earlier report whose report.json cannot be read
+    // stops before the surface changes: the report may be one vc_objrefine
+    // wrote, and would no longer match the new geometry.
+    if (::geteuid() != 0) {
+        fs::remove_all(noted, rmEc);
+        REQUIRE(run_cli({vol.string(), src.string(), noted.string(),
+                         pPlain.string()}) == 0);
+        const std::string plainZ = slurp(noted / "z.tif");
+        // In place over an existing segment: the report is published
+        // before the save, and both land.
+        REQUIRE(run_cli({vol.string(), src.string(), noted.string(),
+                         pShifted.string()}) == 0);
+        const std::string shiftedZ = slurp(noted / "z.tif");
+        CHECK(shiftedZ != plainZ);
+        CHECK(listing(notedRep) == REPORT_FILES);
+        CHECK(hidden_beside(notedRep).empty());
+        const std::string shiftedJson = slurp(notedRep / "report.json");
+
+        fs::permissions(notedRep / "report.json", fs::perms::all, fs::perm_options::remove);
+        CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                       pPlain.string()}) == 1);
+        CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                       pShifted.string()}) == 1);
+        fs::permissions(notedRep / "report.json", fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::add);
+        CHECK(slurp(noted / "z.tif") == shiftedZ);
+        CHECK(listing(notedRep) == REPORT_FILES);
+        CHECK(slurp(notedRep / "report.json") == shiftedJson);
+        CHECK(hidden_beside(notedRep).empty());
+
+        // Readable again, a plain refine retires the report with the old
+        // geometry and removes its now empty folder.
+        CHECK(run_cli({vol.string(), src.string(), noted.string(),
+                       pPlain.string()}) == 0);
+        CHECK(slurp(noted / "z.tif") == plainZ);
+        CHECK_FALSE(fs::exists(notedRep));
+        CHECK(hidden_beside(notedRep).empty());
+    }
+
     // Report parameters out of range are refused before anything is written.
     const fs::path pBad = tmp.path / "bad.json";
     {

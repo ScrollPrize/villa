@@ -17,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -43,29 +44,56 @@ inline bool isReportFileName(const report_fs::path& name)
 // Largest report.json read when checking who wrote it; a real one is a few KiB.
 inline constexpr std::uintmax_t kMaxReportJsonBytes = 1024 * 1024;
 
-// True when `dir`/report.json is a regular file (not a link) holding a JSON
-// object whose "tool" is "vc_objrefine": a report this tool wrote.
-inline bool holdsOwnReport(const report_fs::path& dir)
+// Who wrote the report files in a folder, judged by its report.json.
+enum class ReportOwner {
+    Own,      // a regular file (not a link) holding a JSON object whose "tool" is "vc_objrefine"
+    Foreign,  // missing, not a regular file, too large, or readable and not ours
+    Unknown,  // it could not be read, so nobody can tell
+};
+
+// Who wrote `dir`/report.json. A read that fails (no permission, an I/O
+// error) is Unknown, never Foreign: callers must stop rather than treat a
+// report they cannot read as someone else's and leave it stale.
+inline ReportOwner reportOwner(const report_fs::path& dir)
 {
     const report_fs::path json = dir / "report.json";
     std::error_code ec;
-    if (report_fs::symlink_status(json, ec).type() != report_fs::file_type::regular || ec) {
-        return false;
+    const auto status = report_fs::symlink_status(json, ec);
+    if (ec) {
+        return ec == std::errc::no_such_file_or_directory ? ReportOwner::Foreign : ReportOwner::Unknown;
+    }
+    if (status.type() != report_fs::file_type::regular) {
+        return ReportOwner::Foreign;
     }
     const auto size = report_fs::file_size(json, ec);
-    if (ec || size > kMaxReportJsonBytes) {
-        return false;
+    if (ec) {
+        return ReportOwner::Unknown;
+    }
+    if (size > kMaxReportJsonBytes) {
+        return ReportOwner::Foreign;
     }
     std::ifstream in(json, std::ios::binary);
     if (!in) {
-        return false;
+        return ReportOwner::Unknown;
     }
-    const nlohmann::json parsed = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+    std::string text(static_cast<std::size_t>(size), '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (in.bad() || static_cast<std::uintmax_t>(in.gcount()) != size) {
+        return ReportOwner::Unknown;
+    }
+    const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
     if (!parsed.is_object()) {
-        return false;
+        return ReportOwner::Foreign;
     }
     const auto tool = parsed.find("tool");
-    return tool != parsed.end() && tool->is_string() && tool->get<std::string>() == "vc_objrefine";
+    const bool own = tool != parsed.end() && tool->is_string() && tool->get<std::string>() == "vc_objrefine";
+    return own ? ReportOwner::Own : ReportOwner::Foreign;
+}
+
+// True when `dir` holds a report vc_objrefine wrote (reportOwner is Own).
+inline bool holdsOwnReport(const report_fs::path& dir)
+{
+    return reportOwner(dir) == ReportOwner::Own;
 }
 
 // Why `dir` may not receive a report, or empty when it may: it must be
@@ -105,7 +133,12 @@ inline std::string reportFolderRefusal(const report_fs::path& dir, bool overwrit
     if (ec) {
         return "cannot read " + shown.string() + ": " + ec.message();
     }
-    if (hasReport && !holdsOwnReport(dir)) {
+    const ReportOwner owner = hasReport ? reportOwner(dir) : ReportOwner::Foreign;
+    if (hasReport && owner == ReportOwner::Unknown) {
+        return "cannot read " + (shown / "report.json").string() +
+               " to tell whether vc_objrefine wrote it; nothing was changed";
+    }
+    if (hasReport && owner != ReportOwner::Own) {
         return shown.string() + " holds files named like a report that vc_objrefine did not write"
                " (its report.json is missing or does not say \"tool\": \"vc_objrefine\"); they were kept;"
                " write the report to a new or empty folder";
@@ -156,6 +189,32 @@ inline std::string makeReportParents(const report_fs::path& dir)
                (ec ? ": " + ec.message() : std::string(": a file is in the way"));
     }
     return {};
+}
+
+// Deletes a moved-aside report folder `aside`: only its regular files named
+// like a report, then the folder itself, never recursively, so a file that
+// reached it some other way is kept. Empty on success; otherwise why, and
+// where what is left now is.
+inline std::string removeReportFolder(const report_fs::path& aside)
+{
+    std::string why;
+    for (const char* name : kReportFileNames) {
+        const report_fs::path file = aside / name;
+        std::error_code ec;
+        if (report_fs::symlink_status(file, ec).type() != report_fs::file_type::regular) {
+            continue;
+        }
+        report_fs::remove(file, ec);
+        if (ec && why.empty()) {
+            why = ec.message();
+        }
+    }
+    std::error_code ec;
+    report_fs::remove(aside, ec);
+    if (ec && why.empty()) {
+        why = ec.message();
+    }
+    return why.empty() ? std::string() : aside.string() + " could not be deleted: " + why;
 }
 
 using RenameFn = std::function<void(const report_fs::path&, const report_fs::path&)>;
@@ -260,11 +319,8 @@ inline std::string publishReport(const report_fs::path& dir, bool overwrite,
                                  keptNote);
     }
     if (!aside.empty()) {
-        std::error_code ec;
-        report_fs::remove_all(aside, ec);
-        if (ec) {
-            return "the earlier report was replaced, but its old copy in " + aside.string() +
-                   " could not be deleted: " + ec.message();
+        if (std::string why = removeReportFolder(aside); !why.empty()) {
+            return "the earlier report was replaced, but its old copy in " + why;
         }
     }
     return {};
@@ -272,34 +328,56 @@ inline std::string publishReport(const report_fs::path& dir, bool overwrite,
 
 // An earlier report moved out of the way of a refine; see retireReport.
 struct RetiredReport {
-    report_fs::path dir;    // where the report was
-    report_fs::path aside;  // hidden sibling of `dir` that now holds it
-    bool wholeFolder = false;           // `dir` itself was moved (it held only the report)
-    std::vector<report_fs::path> files;  // otherwise, the report files moved out of `dir`
+    report_fs::path dir;                 // where the report was
+    report_fs::path aside;               // hidden sibling of `dir` that now holds its files
+    std::vector<report_fs::path> files;  // the report files moved out of `dir`
+    bool onlyReport = false;             // `dir` held nothing but the report when it was retired
+    bool wholeFolder = false;            // `dir` itself was moved to `aside` (see retireReport)
 };
 
 // A refine replaces the geometry an earlier report in `dir` describes, so
 // that report must not survive the new surface; but it must survive a save
-// that fails. retireReport moves the earlier report to a hidden sibling of
-// `dir`; restoreRetiredReport puts it back after a failed save, and
-// dropRetiredReport deletes it after a successful one. Only a report
-// vc_objrefine wrote (holdsOwnReport) is moved, and only its three files:
-// anything else in `dir` (an analyst's note, say) stays where it is, and a
-// `dir` that holds only the report moves whole. Nothing to retire (no
-// folder, a link, or not our report) gives std::nullopt and touches nothing.
-// Throws, with everything put back, when a move fails.
+// that fails. retireReport moves the earlier report's files, one by one, to
+// a hidden sibling of `dir`; restoreRetiredReport puts them back after a
+// failed save, and dropRetiredReport deletes them after a successful one.
+// Only a report vc_objrefine wrote (reportOwner is Own) is moved, and only
+// the report files listed when it is retired: `dir` itself never moves, so
+// anything else in it, including a file that arrives while the report is
+// being moved, stays where it is and is never deleted. Nothing to retire (no
+// folder, a link, or not our report) gives std::nullopt and touches
+// nothing. A folder whose files cannot be moved one by one (it is
+// read-only) and that held only the report moves whole instead, and only if
+// it still holds nothing else once moved; otherwise it is moved back. Throws, with everything put back, when a move fails, and,
+// touching nothing, when `dir` or its report.json cannot be read: a report
+// that may be ours must not be left to describe a surface it no longer
+// matches.
 inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
                                                  const RenameFn& rename = plainRename)
 {
     std::error_code ec;
     const auto status = report_fs::symlink_status(dir, ec);
-    if (ec || !report_fs::is_directory(status) || !holdsOwnReport(dir)) {
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            return std::nullopt;
+        }
+        throw std::runtime_error("cannot read " + dir.string() + ": " + ec.message());
+    }
+    if (!report_fs::is_directory(status)) {
         return std::nullopt;
+    }
+    switch (reportOwner(dir)) {
+    case ReportOwner::Own:
+        break;
+    case ReportOwner::Foreign:
+        return std::nullopt;
+    case ReportOwner::Unknown:
+        throw std::runtime_error("cannot read " + (dir / "report.json").string() +
+                                 " to tell whether it is an earlier vc_objrefine report");
     }
     RetiredReport retired;
     retired.dir = dir;
+    retired.onlyReport = true;
     std::vector<report_fs::path> reportFiles;
-    bool onlyReport = true;
     report_fs::directory_iterator it(dir, ec);
     for (; !ec && it != report_fs::directory_iterator(); it.increment(ec)) {
         std::error_code typeEc;
@@ -307,7 +385,7 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
         if (!typeEc && regular && isReportFileName(it->path().filename())) {
             reportFiles.push_back(it->path().filename());
         } else {
-            onlyReport = false;
+            retired.onlyReport = false;
         }
     }
     if (ec) {
@@ -315,11 +393,6 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
     }
 
     retired.aside = freeSibling(dir, "stale");
-    if (onlyReport) {
-        rename(dir, retired.aside);
-        retired.wholeFolder = true;
-        return retired;
-    }
     if (!report_fs::create_directory(retired.aside)) {
         throw std::runtime_error("cannot create " + retired.aside.string());
     }
@@ -327,6 +400,40 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
         try {
             rename(dir / name, retired.aside / name);
         } catch (const std::exception& e) {
+            if (retired.files.empty() && retired.onlyReport) {
+                // Read-only: try the folder whole. Nothing can be added to
+                // a folder its owner cannot write, but check anyway.
+                std::error_code rmEc;
+                report_fs::remove(retired.aside, rmEc);
+                try {
+                    rename(dir, retired.aside);
+                } catch (const std::exception& whole) {
+                    throw std::runtime_error("cannot move " + (dir / name).string() + " aside: " + e.what() +
+                                             "; nor the folder whole: " + whole.what());
+                }
+                std::vector<report_fs::path> now;
+                std::error_code listEc;
+                for (report_fs::directory_iterator moved(retired.aside, listEc);
+                     !listEc && moved != report_fs::directory_iterator(); moved.increment(listEc)) {
+                    now.push_back(moved->path().filename());
+                }
+                std::sort(now.begin(), now.end());
+                std::vector<report_fs::path> expected = reportFiles;
+                std::sort(expected.begin(), expected.end());
+                if (listEc || now != expected) {
+                    std::string where;
+                    try {
+                        rename(retired.aside, dir);
+                    } catch (const std::exception& back) {
+                        where = "; it is in " + retired.aside.string() + " (" + back.what() + ")";
+                    }
+                    throw std::runtime_error(dir.string() + " changed while its earlier report was moved"
+                                             " aside, so it was left as it was" + where);
+                }
+                retired.wholeFolder = true;
+                retired.files = reportFiles;
+                return retired;
+            }
             std::string notes;
             for (const auto& moved : retired.files) {
                 try {
@@ -346,8 +453,8 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
     return retired;
 }
 
-// Puts a retired report back where it was. Empty on success; otherwise
-// where it is now.
+// Puts a retired report back where it was, making its folder again if it
+// was removed meanwhile. Empty on success; otherwise where it is now.
 inline std::string restoreRetiredReport(const RetiredReport& retired,
                                         const RenameFn& rename = plainRename)
 {
@@ -360,6 +467,10 @@ inline std::string restoreRetiredReport(const RetiredReport& retired,
                     " (" + e.what() + ")";
         }
         return notes;
+    }
+    if (!retired.files.empty()) {
+        std::error_code ec;
+        report_fs::create_directory(retired.dir, ec);
     }
     for (const auto& name : retired.files) {
         try {
@@ -376,14 +487,34 @@ inline std::string restoreRetiredReport(const RetiredReport& retired,
     return notes;
 }
 
-// Deletes a retired report. Empty on success; otherwise a warning.
+// Deletes a retired report: only the files retireReport moved, then its
+// hidden folder, never recursively. A report folder that held nothing else
+// is removed too, but only while it is still empty. Empty on success;
+// otherwise a warning.
 inline std::string dropRetiredReport(const RetiredReport& retired)
 {
+    std::string why;
+    for (const auto& name : retired.files) {
+        std::error_code ec;
+        report_fs::remove(retired.aside / name, ec);
+        if (ec && why.empty()) {
+            why = ec.message();
+        }
+    }
     std::error_code ec;
-    report_fs::remove_all(retired.aside, ec);
-    if (ec) {
+    report_fs::remove(retired.aside, ec);
+    if (ec && why.empty()) {
+        why = ec.message();
+    }
+    if (!why.empty()) {
         return "the earlier offset report no longer matches the surface; it was moved out of the way to " +
-               retired.aside.string() + " but could not be deleted: " + ec.message();
+               retired.aside.string() + " but could not be deleted: " + why;
+    }
+    if (retired.onlyReport && !retired.wholeFolder) {
+        // Fails, harmlessly, when the folder is not empty (a new report or
+        // a file that arrived meanwhile).
+        std::error_code rmEc;
+        report_fs::remove(retired.dir, rmEc);
     }
     return {};
 }

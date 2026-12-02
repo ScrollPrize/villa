@@ -76,8 +76,20 @@ and the report refused.
 With `"refine": true` the refined surface is written as usual and the report
 goes into its `alphacomp_offset/` subfolder. That folder may then hold only
 an earlier `vc_objrefine` report: if it holds other files, the run is refused
-before the scan, and again just before the surface is saved, so the surface
-is never replaced without the report the run asked for.
+before the scan, and again just before the surface is saved. When the save
+replaces an existing surface (refining in place, or into an existing output
+with `overwrite`), the new report is put in place before the surface, so a
+file that arrives in the folder during the run stops the run with the
+original surface unchanged; if the save then fails, the new report is taken
+back and the earlier one restored. A refine into a new folder writes the
+report after the surface.
+
+A refine, with or without the report, retires an earlier `vc_objrefine`
+report in `alphacomp_offset/`, since it describes the old geometry. Only the
+three report files move, so other files in that folder, including one added
+while the report is moved, are kept. If that `report.json` cannot be read,
+the run stops before the surface is saved rather than leave a report that
+may no longer match it.
 
 ### Outputs
 

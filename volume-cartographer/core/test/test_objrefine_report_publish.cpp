@@ -300,13 +300,13 @@ TEST_CASE("an old report that cannot be deleted is replaced, never mixed")
 TEST_CASE("a refine retires only the report, and keeps every other file")
 {
     TempDir tmp;
-    // A folder that holds only an earlier report moves whole and is deleted
-    // after the save.
+    // A folder that holds only an earlier report is emptied, and deleted
+    // with the report after the save.
     const fs::path whole = tmp.path / "whole" / "alphacomp_offset";
     REQUIRE(publishReport(whole, true, writer("old")).empty());
     auto retired = retireReport(whole);
     REQUIRE(retired.has_value());
-    CHECK_FALSE(fs::exists(whole));
+    CHECK(listing(whole).empty());
     CHECK(holdsReport(retired->aside, "old"));
     CHECK(dropRetiredReport(*retired).empty());
     CHECK(listing(tmp.path / "whole").empty());
@@ -403,4 +403,144 @@ TEST_CASE("a written report that cannot be published can be kept")
     CHECK_THROWS_AS(publishReport(tmp.path / "other", true, failWrite, vc_objrefine::plainRename, &none),
                     std::runtime_error);
     CHECK(none.empty());
+}
+
+TEST_CASE("files that arrive while a report is retired are kept")
+{
+    TempDir tmp;
+    // A note added just before the report moves, after the folder was
+    // listed, stays in the folder, and the folder is not deleted.
+    const fs::path dir = tmp.path / "seg" / "alphacomp_offset";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    bool added = false;
+    const auto addNote = [&](const fs::path& from, const fs::path& to) {
+        if (!added) {
+            put(dir / "note.txt", "analyst's note");
+            added = true;
+        }
+        fs::rename(from, to);
+    };
+    auto retired = retireReport(dir, addNote);
+    REQUIRE(retired.has_value());
+    CHECK(dropRetiredReport(*retired).empty());
+    CHECK(listing(dir) == std::vector<std::string>{"note.txt"});
+    CHECK(slurp(dir / "note.txt") == "analyst's note");
+    CHECK(listing(tmp.path / "seg") == std::vector<std::string>{"alphacomp_offset"});
+
+    // A partial report, and an unrelated offset.tif that arrives at the
+    // vacant name while it moves: the map and a note are both kept.
+    const fs::path partial = tmp.path / "partial" / "alphacomp_offset";
+    put(partial / "report.json", reportText("report.json", "old"));
+    put(partial / "opacity.tif", "old");
+    added = false;
+    const auto addMap = [&](const fs::path& from, const fs::path& to) {
+        if (!added) {
+            put(partial / "offset.tif", "someone else's map");
+            put(partial / "note.txt", "analyst's note");
+            added = true;
+        }
+        fs::rename(from, to);
+    };
+    retired = retireReport(partial, addMap);
+    REQUIRE(retired.has_value());
+    CHECK(dropRetiredReport(*retired).empty());
+    CHECK(listing(partial) == std::vector<std::string>{"note.txt", "offset.tif"});
+    CHECK(slurp(partial / "offset.tif") == "someone else's map");
+    CHECK(listing(tmp.path / "partial") == std::vector<std::string>{"alphacomp_offset"});
+
+    // The same arrivals, then a failed save: the earlier report comes back
+    // and the arrivals stay.
+    const fs::path back = tmp.path / "back" / "alphacomp_offset";
+    REQUIRE(publishReport(back, true, writer("old")).empty());
+    added = false;
+    const auto addNoteBack = [&](const fs::path& from, const fs::path& to) {
+        if (!added) {
+            put(back / "note.txt", "analyst's note");
+            added = true;
+        }
+        fs::rename(from, to);
+    };
+    retired = retireReport(back, addNoteBack);
+    REQUIRE(retired.has_value());
+    CHECK(restoreRetiredReport(*retired).empty());
+    CHECK(listing(back) == std::vector<std::string>{"note.txt", "offset.tif", "opacity.tif", "report.json"});
+    CHECK(holdsReportFiles(back, "old"));
+    CHECK(listing(tmp.path / "back") == std::vector<std::string>{"alphacomp_offset"});
+}
+
+TEST_CASE("a replaced report's old copy is deleted file by file")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "measured";
+    REQUIRE(publishReport(dir, true, writer("one")).empty());
+    // A file that reaches the old copy after it was checked is kept, and
+    // named in the warning, instead of deleted with it.
+    std::string arrived;
+    const auto addToAside = [&](const fs::path& from, const fs::path& to) {
+        fs::rename(from, to);
+        if (to == dir) {
+            for (const auto& e : fs::directory_iterator(tmp.path)) {
+                if (e.path().filename().string().rfind(".measured.old-", 0) == 0) {
+                    put(e.path() / "note.txt", "analyst's note");
+                    arrived = e.path().string();
+                }
+            }
+        }
+    };
+    const std::string warning = publishReport(dir, true, writer("two"), addToAside);
+    REQUIRE_FALSE(arrived.empty());
+    CHECK(holdsReport(dir, "two"));
+    CHECK(warning.find(arrived) != std::string::npos);
+    CHECK(listing(arrived) == std::vector<std::string>{"note.txt"});
+}
+
+#ifndef _WIN32
+TEST_CASE("a report whose writer cannot be read is neither retired nor replaced")
+{
+    if (::geteuid() == 0) {
+        MESSAGE("skipped: permissions do not bind root");
+        return;
+    }
+    TempDir tmp;
+    const fs::path dir = tmp.path / "seg" / "alphacomp_offset";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    fs::permissions(dir / "report.json", fs::perms::all, fs::perm_options::remove);
+    // A refine must stop before the surface changes rather than leave a
+    // report that may be its own describing the old geometry.
+    CHECK_THROWS_AS(retireReport(dir), std::runtime_error);
+    CHECK(listing(dir) == REPORT_FILES);
+    const std::string why = reportFolderRefusal(dir, true, dir);
+    CHECK(why.find("cannot read") != std::string::npos);
+    CHECK_THROWS_AS(publishReport(dir, true, writer("new")), std::runtime_error);
+    CHECK(listing(dir) == REPORT_FILES);
+    CHECK(listing(tmp.path / "seg") == std::vector<std::string>{"alphacomp_offset"});
+    fs::permissions(dir / "report.json", fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::add);
+    CHECK(holdsReport(dir, "old"));
+
+    // A folder that cannot be listed is not retired either.
+    fs::permissions(dir, fs::perms::owner_exec, fs::perm_options::remove);
+    CHECK_THROWS_AS(retireReport(dir), std::runtime_error);
+    fs::permissions(dir, fs::perms::owner_exec, fs::perm_options::add);
+    CHECK(holdsReport(dir, "old"));
+}
+#endif
+
+TEST_CASE("a new report taken back after a failed save restores the earlier one")
+{
+    // The refine's rollback: the earlier report was retired, the new one
+    // published, then the save failed. Taking the new one back empties and
+    // removes the folder; the earlier report still comes back whole.
+    TempDir tmp;
+    const fs::path dir = tmp.path / "seg" / "alphacomp_offset";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    auto stale = retireReport(dir);
+    REQUIRE(stale.has_value());
+    REQUIRE(publishReport(dir, true, writer("new")).empty());
+    CHECK(holdsReport(dir, "new"));
+    auto fresh = retireReport(dir);
+    REQUIRE(fresh.has_value());
+    CHECK(dropRetiredReport(*fresh).empty());
+    CHECK(restoreRetiredReport(*stale).empty());
+    CHECK(holdsReport(dir, "old"));
+    CHECK(listing(tmp.path / "seg") == std::vector<std::string>{"alphacomp_offset"});
 }
