@@ -897,6 +897,21 @@ def test_plan_of_scans_side_by_side_in_narrow_strips():
     assert "turn" not in {p["kind"] for p in G.plan_comparisons(acq)}
 
 
+def test_plan_of_binned_half_acquisition_pair():
+    """PHerc0125 (binmean_2): 1104 x 2208 detector, HA axis 73.5 columns from the edge (147-column strip), TA
+    moved by 2061 columns (147-column overlap), helical travel 110.3 rows short of the detector's height."""
+    rows, cols, N, move = 1104, 2208, 13000, 2061
+    f = np.arange(3 * N + 400)
+    helix = dict(name="helix", helix=True, angle_deg=f * (360.0 / N), rows=-f * (993.7 / N), first=0, end=len(f))
+    axes = [2133.5, 2133.5 + move]
+    acq = G.acquisition(dict(rows=rows, cols=cols, per_turn=N, row_sign=-1.0, fan=1e-5, width=32,
+                             scans=[dict(name=n, axis=a, stretches=[helix]) for n, a in zip(("HA", "TA"), axes)]))
+    plan = G.plan_comparisons(acq, turn_least=88)
+    assert {p["kind"] for p in plan} == {"opposite", "turn", "pair"}
+    assert all(p["rows"] == 48 for p in plan if p["kind"] == "turn")
+    assert all(p["cols"] == 32 for p in plan if p["kind"] in ("opposite", "pair"))
+
+
 def test_plan_with_rest_turns():
     """343P's layout: a rest turn, a helix, a rest turn; the axis well inside the field."""
     rows, cols, N = 1200, 2528, 8000

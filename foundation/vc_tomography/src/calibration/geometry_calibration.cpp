@@ -74,10 +74,11 @@ void add_lag(const std::vector<double>& a, const std::vector<double>& b, std::ve
     }
 }
 
-// the columns two profiles must have in common for a lag to count: 256 on a detector as stored, a sixteenth of the
-// width on a narrower one (frames read at a quarter leave the opposite views of a Paris4 tile 150 columns, and
-// two scans moved sideways by all but 378 columns of 4416 leave each other 94)
-long least_in_common(int cols) { return cols >= 2048 ? 256 : std::max(32, cols / 16); }
+// the columns two profiles must have in common for a lag to count: a twentieth of the detector width, in [32, 256]
+// (a 2x2-binned 2208-column BM18 scan like PHerc0125 leaves 147 columns in common for opposite views and HA/TA;
+// frames read at a quarter leave the opposite views of a Paris4 tile 150 columns and two scans moved sideways by
+// all but 378 columns of 4416 leave each other 94)
+long least_in_common(int cols) { return std::clamp(cols / 20, 32, 256); }
 
 std::size_t argmax(const std::vector<double>& v) { return static_cast<std::size_t>(std::max_element(v.begin(), v.end()) - v.begin()); }
 
@@ -310,9 +311,10 @@ int window_edge(double axis, int cols) { return 2.0 * std::min(axis, cols - 1 - 
 // travels nearly the detector's height per turn, in frames read reduced; the cut then takes what fits beside its
 // margins, 32 rows of 56); 0: none.
 int turn_rows(int rows, double travel, int least) { return rows - travel >= 128 ? 128 : rows - travel >= least ? 48 : 0; }
-// PlanCounts::turn_least of frames read at 1 / factor (reduced or binned): a patch of the registration (128 stored pixels, at least
-// 32 samples) and the margins of its cut
-int turn_least(int factor) { return factor > 1 ? std::max(32, 128 / factor) + 24 : 128; }
+// PlanCounts::turn_least of frames read at 1 / factor (reduced: 2^reduce; binned: the bin): 88 at full resolution up
+// to a half (a 48-row block plus its cut's margins, so a 2x2-binned 1104-row detector like PHerc0125 with ~110 rows
+// of turn overlap still registers), 56 at a quarter or less (a 32-row cut and its margins)
+int turn_least(int factor) { return factor >= 4 ? 56 : 88; }
 
 // the widest window of a scan with its axis at `axis`: a power of two from 32 to 512 inside the strip its opposite
 // views share, with room for the cut's margins (window_edge); 0: none

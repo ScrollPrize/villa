@@ -97,3 +97,31 @@ def test_reduced_darks_flats_cache(tmp_path):
     assert any("made again" in line for line in lines)
     for a, b in zip(made, again):
         np.testing.assert_array_equal(a, b)
+
+
+def test_occluded_flat_series_is_replaced(tmp_path):
+    """When a post-scan flat series fails to clear the sample or case (spatially non-uniform attenuation >10%
+    relative to the open-beam flat, as in PHerc0125), calibrate() replaces it with the clean reference flat and
+    rebuilds the weight map — while leaving uniform intensity drift untouched."""
+    main, comp = _pair(tmp_path)
+
+    def fill(frame_list, value):
+        for fi in sorted(set(frame_list.file_index)):
+            with h5py.File(frame_list.files[fi], "r+") as f:
+                ds = f[frame_list.dataset]
+                arr = np.broadcast_to(np.asarray(value, dtype=np.uint16), ds.shape)
+                ds[...] = arr
+
+    for sc in (main, comp):
+        fill(sc.darks, 100)
+        fill(sc.flats[0], 20100)
+    occluded = np.full((1, ROWS, COLS), 20100, dtype=np.uint16)
+    occluded[:, :, COLS // 2:] = 15100  # 25% shadow over half the detector
+    fill(main.flats[1], occluded)
+    fill(comp.flats[1], 19500)  # uniform ~3% drift, no occlusion
+    main, comp = bliss.open_scan(main.master), bliss.open_scan(comp.master)
+    lines = []
+    _, arrays = calibration.calibrate([main, comp], LAYOUT, cache_dir=str(tmp_path / "cache"), log=lines.append)
+    assert any("flat series 1" in line and "occluded" in line for line in lines), lines
+    np.testing.assert_array_equal(arrays["main_flats"][1], arrays["main_flats"][0])
+    assert not np.allclose(arrays["companion_flats"][1], arrays["companion_flats"][0])

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(vc_tomography VERSION 0.1.0 LANGUAGES CXX)
+project(vc_tomography VERSION 0.1.0 LANGUAGES C CXX)
 
 # ---------------------------------------------------------------- options
 option(VC_TOMOGRAPHY_PYTHON "Build the nanobind Python module" ON)

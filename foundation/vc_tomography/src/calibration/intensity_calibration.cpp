@@ -527,6 +527,26 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             cal.reduced[k] = reduce_darks_flats(sc, bar ? std::function<void(std::size_t)>([&](std::size_t n) { bar->update(n); }) : nullptr);
         }
     }
+    // Replace any flat series occluded by the sample or its case (e.g. a post-scan flat that did not clear the beam)
+    // with the unoccluded open-beam reference series, and recompute the weight map if any cached flat was repaired.
+    bool repaired_flats = false;
+    for (std::size_t k = 0; k < S; ++k) {
+        DarksFlats& d = cal.reduced[k];
+        const std::size_t n = d.series();
+        if (n < 2) continue;
+        std::vector<const float*> ptrs(n);
+        for (std::size_t i = 0; i < n; ++i) ptrs[i] = d.flats.data() + i * R * C;
+        const FlatCheck chk = check_occluded_flats(ptrs, d.dark.data(), R * C);
+        for (const OccludedFlat& bad : chk.occluded) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "[%s] flat series %zu of %s is occluded (ratio to series %zu: p5=%.3f, p95=%.3f); replaced by series %zu",
+                          tag(k).c_str(), bad.index, scans[k]->name.c_str(), chk.reference, bad.p5, bad.p95, chk.reference);
+            say(log, msg);
+            std::copy_n(d.flats.data() + chk.reference * R * C, R * C, d.flats.data() + bad.index * R * C);
+            repaired_flats = true;
+        }
+    }
+    if (repaired_flats) cal.weight_map.clear();
     // the rows the beam lights, in every scan: of each scan's flats (their mean) less its dark
     cal.lit = {0, cal.rows};
     for (std::size_t k = 0; k < S; ++k) {

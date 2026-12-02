@@ -61,6 +61,20 @@ std::vector<float> weight_map(const std::vector<const float*>& flats, int rows, 
 inline constexpr double kLitShare = 0.12;
 std::array<int, 2> lit_rows(const float* flat_less_dark, int rows, int cols, double share = kLitShare);
 
+// Flat series occluded by the sample or its mount (e.g. a post-scan flat taken without clearing the beam): among
+// `flats` (each `n_px` pixels, optional `dark`), the brightest series (highest median above dark) is the open-beam
+// reference, and any other series whose 5th-to-95th percentile ratio over lit pixels (>25% of reference's 99th
+// percentile) falls below `min_ratio` (default 0.90: >10% spatially non-uniform attenuation) is reported as occluded.
+struct OccludedFlat {
+    std::size_t index = 0;
+    double p5 = 1.0, p95 = 1.0;
+};
+struct FlatCheck {
+    std::size_t reference = 0;
+    std::vector<OccludedFlat> occluded;
+};
+FlatCheck check_occluded_flats(const std::vector<const float*>& flats, const float* dark, std::size_t n_px, double min_ratio = 0.90);
+
 // The horizontal apodisation widths (left, right) of the main scan and of the companion, as
 // prepare_weights_double --is_tetra writes them: on the main scan a slope beyond the rotation axis
 // (min(2 transition_width_horizontal, distance from the axis to the edge)) on the axis' side and a border taper

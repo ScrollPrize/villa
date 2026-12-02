@@ -1064,3 +1064,66 @@ def test_ceres_peak_curvature_inactive_axis_and_no_texture(device):
     assert result["function_evaluations"] >= result["evaluations"]
     for field in [np.zeros(shape,np.float32), np.ones(shape,np.float32)]:
         assert not reg.run(field[:,16:-16,16:-16].copy(),field)["converged"]
+
+
+def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
+    """A 2x2-binned 2208-column BM18 pair (PHerc0125 geometry): HA's rotation axis is 73.5 px from the detector's
+    edge (147-column opposite-view strip) and TA overlaps HA by 147 columns. least_in_common(2208) must not skip
+    lags with < 256 columns in common, so read_acquisition finds both HA's coarse axis and TA's lateral offset."""
+    import sys
+    module = sys.modules[__name__]
+    rows, cols, n = 256, 2208, 66
+    axis_ha, move = 2133.5, 2061
+    axis_ta = axis_ha + move
+    monkeypatch.setattr(module, "ROWS", rows)
+    monkeypatch.setattr(module, "COLS", cols)
+    monkeypatch.setattr(module, "PER_TURN", n)
+    rng = np.random.default_rng(77)
+    angles = np.arange(n, dtype=np.float64) * (2 * np.pi / n)
+    # Parallel-beam scatterers distributed across the full sample disk (no artificial hollow ring in TA)
+    r_inner = rng.uniform(8.0, 68.0, 40)
+    p_inner = rng.uniform(0.0, 2 * np.pi, 40)
+    r_disk = np.sqrt(rng.uniform(0.0, 1.0, 400)) * 3800.0
+    p_disk = rng.uniform(0.0, 2 * np.pi, 400)
+    xs = np.concatenate([r_inner * np.cos(p_inner), r_disk * np.cos(p_disk)])
+    ys = np.concatenate([r_inner * np.sin(p_inner), r_disk * np.sin(p_disk)])
+    ws = rng.uniform(0.08, 0.20, len(xs))
+    cols_idx = np.arange(cols, dtype=np.float64)
+
+    dark_img = np.full((4, rows, cols), 290, dtype=np.uint16)
+    flat_img = np.full((4, rows, cols), 20290, dtype=np.uint16)
+
+    def make_scan(subdir, label, axis, yrot_mm):
+        d = tmp_path / subdir
+        d.mkdir()
+        s = cols_idx[None, :] - axis
+        proj = np.zeros((n, cols), dtype=np.float32)
+        for fi, th in enumerate(angles):
+            centers = xs * np.cos(th) + ys * np.sin(th)
+            # Gaussian bumps of width 2.5 px in parallel-beam coordinate s
+            diff = s[0, :, None] - centers[None, :]
+            proj[fi] = (ws[None, :] * np.exp(-0.5 * (diff / 2.5) ** 2)).sum(axis=1)
+        raw_1d = 290.0 + 20000.0 * np.exp(-proj)
+        rest = np.clip(np.round(raw_1d[:, None, :] + rng.normal(0.0, 20.0, (n, rows, cols))), 1, 65535).astype(np.uint16)
+        # Keep helix and rest2 off disk so read_acquisition exercises circular rest1 coarse_axis + coarse_move quickly
+        master = _write_record(d, rng, name="sample_" + label, frames={
+            "2.1": dark_img, "3.1": flat_img, "7.1": flat_img,
+            "4.1": rest, "5.1": np.zeros((1, rows, cols), np.uint16), "6.1": np.zeros((1, rows, cols), np.uint16),
+        })
+        with h5py.File(master, "r+") as f:
+            for e in ("4.1", "5.1", "6.1"):
+                for where in ("positioners_start", "positioners_end"):
+                    f[f"{e}/instrument/{where}/yrot"][...] = yrot_mm
+        (d / "scan0005" / "det3_0000.h5").unlink()
+        (d / "scan0006" / "det3_0000.h5").unlink()
+        return master
+
+    px_mm = 8.0e-3
+    ha = make_scan("HA", "HA", axis_ha, (axis_ha - (cols - 1) / 2.0) * px_mm)
+    ta = make_scan("TA", "TA", axis_ta, (axis_ta - (cols - 1) / 2.0) * px_mm)
+    sess = _core.CalibrationSession([str(ha), str(ta)])
+    acq = _core.geometry_read_acquisition(sess, "cpu")
+    summary = json.loads(acq.summary)
+    assert summary["anchor"] == 0 and summary["window_columns"] == 32
+    assert summary["scans"][0]["axis_in_field"] and summary["scans"][0]["coarse_axis"] == pytest.approx(axis_ha, abs=1.0)
+    assert not summary["scans"][1]["axis_in_field"] and summary["scans"][1]["coarse_axis"] == pytest.approx(axis_ta, abs=2.0)
