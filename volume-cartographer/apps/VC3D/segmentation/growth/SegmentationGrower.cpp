@@ -1264,6 +1264,19 @@ QString secondOpinionPrediction()
     return settings.value(QStringLiteral("segmentation/second_opinion_prediction")).toString();
 }
 
+// The CT volume of the same scan, for the drift check (has a fill climbed onto a
+// neighbouring sheet?): VC3D_SECOND_OPINION_CT, else segmentation/second_opinion_ct.
+// Empty: the drift check is not run.
+QString secondOpinionCt()
+{
+    const QString env = qEnvironmentVariable("VC3D_SECOND_OPINION_CT");
+    if (!env.isEmpty()) {
+        return env;
+    }
+    const QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+    return settings.value(QStringLiteral("segmentation/second_opinion_ct")).toString();
+}
+
 bool samePoints(const cv::Mat_<cv::Vec3f>& a, const cv::Mat_<cv::Vec3f>& b)
 {
     return a.size() == b.size() && a.isContinuous() && b.isContinuous() &&
@@ -1289,6 +1302,7 @@ void SegmentationGrower::startSecondOpinion(const std::shared_ptr<QuadSurface>& 
     }
     const cv::Mat_<cv::Vec3f> points = surface->rawPointsPtr()->clone();
     const cv::Mat_<uint8_t> flags = support.clone();
+    const QString ct = secondOpinionCt();
     const int run = ++_secondOpinionRuns;
     if (_callbacks.showStatus) {
         _callbacks.showStatus(tr("Second opinion on the fills running..."), kStatusMedium);
@@ -1345,19 +1359,29 @@ void SegmentationGrower::startSecondOpinion(const std::shared_ptr<QuadSurface>& 
         const auto& r = outcome.result;
         QString text = tr("Second opinion: %1 trusted, %2 check, %3 do not read (Ink Detection > Inpaint trust).")
                            .arg(r.trusted).arg(r.check).arg(r.doNotRead);
+        if (r.driftChecked >= 0) {
+            text += tr(" Drift check moved %1 fills down a class.").arg(r.driftTrustedToCheck + r.driftCheckToDoNotRead);
+        }
         if (r.alignment < so::Options{}.minAlignment) {
             text = tr("Second opinion: the prediction volume does not fit this trace (alignment %1); every fill is marked do not read.")
                        .arg(r.alignment, 0, 'f', 2);
         }
         status(text);
     });
-    watcher->setFuture(QtConcurrent::run([points, flags, prediction]() {
+    watcher->setFuture(QtConcurrent::run([points, flags, prediction, ct]() {
         SecondOpinionOutcome outcome;
         try {
             so::ZarrSampler sampler(prediction.toStdString());
             const cv::Mat_<uint8_t> filled = flags > 0;
             outcome.result = so::secondOpinion(points, filled, flags, sampler);
+            if (!ct.isEmpty()) {
+                so::ZarrSampler ctSampler(ct.toStdString(), std::size_t(1) << 30);
+                so::applyDriftVeto(outcome.result, so::fillDrift(points, filled, ctSampler, sampler));
+            }
             outcome.report = so::trustReport(outcome.result, points, prediction.toStdString());
+            if (!ct.isEmpty()) {
+                outcome.report["drift"]["ct"] = ct.toStdString();
+            }
         } catch (const std::exception& e) {
             outcome.error = QString::fromStdString(e.what());
         }
