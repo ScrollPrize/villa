@@ -46,6 +46,11 @@ class Frames {
     // that are not on disk are left to the read to report.
     void set_prefetch_threads(int threads);
     void prefetch_rows(int stretch, std::int64_t first, std::int64_t count, int row0, int nrows);
+    // the same for frames that do not follow each other, each with its own first row
+    void prefetch_rows(int stretch, const std::int64_t* frame, const std::int32_t* row0, std::size_t n, int nrows);
+    // whether the frames are read from a remote location (vc_tomography/remote.hpp): a read is then a matter of
+    // round trips, and the blocks to come are worth announcing further ahead
+    bool remote() const;
     // frames [first, first + count) of a stretch, whole
     void read(int stretch, std::int64_t first, std::int64_t count, std::uint16_t* out);
     // visit(frame, data): every frame in [first, first + count), whole, from the reading threads in any order

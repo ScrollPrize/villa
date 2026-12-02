@@ -146,6 +146,15 @@ public:
     // Reads up to out.size() bytes with several requests in flight; returns
     // fewer only at end of file.
     size_t read(const Handle& handle, uint64_t offset, std::span<std::byte> out);
+    // Reads every range in full, the requests of all ranges in flight together
+    // (one round trip does not wait for the one before: many small ranges of a
+    // file cost about what one read of their total size costs). Throws when the
+    // file ends inside a range.
+    struct ReadRange {
+        uint64_t offset = 0;
+        std::span<std::byte> out;
+    };
+    void read(const Handle& handle, std::span<const ReadRange> ranges);
     // Streams [offset, offset + length) to sink in order; stops early at end of
     // file and returns the number of bytes delivered.
     uint64_t read(const Handle& handle, uint64_t offset, uint64_t length,

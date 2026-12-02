@@ -474,8 +474,8 @@ std::vector<ViewMeasurement> Session::measure(const std::vector<ViewRequest>& re
         r.label = q.label;
         out.push_back(r);
         ViewMeasurement& res = out.back();
-        announce(i + 1);
-        announce(i + 2);
+        // (local frames: two blocks decoded ahead; remote ones: more, their requests wait on the network together)
+        for (std::size_t ahead = 1; ahead <= (frames(q.scan_a).remote() ? std::size_t{12} : std::size_t{2}); ++ahead) announce(i + ahead);
         if (!placed[i].planned) continue;
         const Trajectory& ta = traj(q.scan_a, q.stretch_a);
         const Trajectory& tb = traj(q.scan_b, q.stretch_b);
@@ -558,8 +558,8 @@ std::vector<PatchMeasurement> Session::measure_patches(const std::vector<ViewReq
     std::vector<Measured> measured;
     for (std::size_t i = 0; i < requests.size(); ++i) {
         const ViewRequest& q = requests[i];
-        announce(i + 1);
-        announce(i + 2);
+        // (local frames: two blocks decoded ahead; remote ones: more, their requests wait on the network together)
+        for (std::size_t ahead = 1; ahead <= (frames(q.scan_a).remote() ? std::size_t{12} : std::size_t{2}); ++ahead) announce(i + ahead);
         if (!placed[i].planned) {
             PatchMeasurement r;
             r.request = static_cast<int>(i);

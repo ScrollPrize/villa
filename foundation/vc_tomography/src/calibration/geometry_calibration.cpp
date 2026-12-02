@@ -185,6 +185,10 @@ Blocked blocked_rows(Session& session, int scan, int stretch, std::int64_t first
     b.frames = frames;
     b.mask.assign(frames.size() * static_cast<std::size_t>(rows), 0);
     std::vector<std::pair<int, int>> spans;
+    {  // (frames read from a remote location are asked for together, not one after the other)
+        const std::vector<std::int32_t> from_top(frames.size(), 0);
+        session.frames(scan).prefetch_rows(stretch, frames.data(), from_top.data(), frames.size(), rows);
+    }
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const std::vector<float> p = integrals(session, scan, stretch, frames[i], 0, rows);
         std::vector<float> q(static_cast<std::size_t>(rows));

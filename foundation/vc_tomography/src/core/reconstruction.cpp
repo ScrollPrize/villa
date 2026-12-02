@@ -495,6 +495,9 @@ Reconstruction::Reconstruction(const std::string& projections, const std::string
         said += (said.empty() ? "" : " + ") + I.scans.back().name + " (" + std::to_string(I.scans.back().unwrapped_angles_deg.size()) + (said.empty() ? " projections)" : ")");
     }
     say(I.options.log, "scans: " + said);
+    for (const calibration::Scan& sc : I.scans)
+        if (sc.being_recorded)
+            say(I.options.log, "  " + sc.name + " is still being recorded: these are its frames so far (a later run reads more; a geometry calibration made now places only these)");
     I.store_groups.assign(I.scans.size(), std::string());
     for (std::size_t k = 0; k < I.scans.size(); ++k) {
         if (I.options.projection_store.empty()) I.scans[k].check_files();

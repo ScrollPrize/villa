@@ -69,6 +69,18 @@ void Frames::prefetch_rows(int stretch, std::int64_t first, std::int64_t count, 
     }
     if (!file.empty()) reader_->prefetch_rows(file.data(), idx.data(), r0.data(), file.size(), nrows);
 }
+void Frames::prefetch_rows(int stretch, const std::int64_t* frame, const std::int32_t* row0, std::size_t n, int nrows) {
+    std::vector<std::int32_t> file, idx, r0;
+    const Stretch& s = rec_->stretches.at(stretch);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (frame[i] < 0 || frame[i] >= s.n_frames || !s.on_disk(frame[i])) continue;
+        std::int32_t a = 0, b = 0;
+        locate(stretch, frame[i], a, b);
+        file.push_back(a), idx.push_back(b), r0.push_back(row0[i]);
+    }
+    if (!file.empty()) reader_->prefetch_rows(file.data(), idx.data(), r0.data(), file.size(), nrows);
+}
+bool Frames::remote() const { return reader_->n_files() > 0 && reader_->remote(0); }
 void Frames::cache_counts(std::uint64_t& hits, std::uint64_t& decoded) const { reader_->cache_counts(hits, decoded); }
 
 void Frames::read(int stretch, std::int64_t first, std::int64_t count, std::uint16_t* out) {
@@ -127,8 +139,13 @@ SeriesStats series_stats(Frames& frames, int stretch) {
     std::vector<double> sum(np, 0.0), sumsq(np, 0.0);
     const std::int64_t chunk = 16;
     std::vector<std::uint16_t> buf(static_cast<std::size_t>(chunk) * np);
+    // frames read from a remote location: the chunks to come are asked for while this one is summed, so that the
+    // requests follow each other without a pause (a connection that pauses starts slowly again)
+    const std::int64_t ahead = frames.remote() ? 6 : 0;
     for (std::int64_t f0 = 0; f0 < s.n_frames; f0 += chunk) {
         const std::int64_t n = std::min(chunk, s.n_frames - f0);
+        for (std::int64_t k = 1; k <= ahead; ++k)
+            if (f0 + k * chunk < s.n_frames) frames.prefetch_rows(stretch, f0 + k * chunk, std::min(chunk, s.n_frames - f0 - k * chunk), 0, frames.rows());
         frames.read(stretch, f0, n, buf.data());
 #pragma omp parallel for schedule(static)
         for (std::ptrdiff_t p = 0; p < static_cast<std::ptrdiff_t>(np); ++p) {

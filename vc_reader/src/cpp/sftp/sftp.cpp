@@ -25,7 +25,7 @@ namespace vcr::sftp {
 namespace {
 constexpr uint32_t kMaxPacket = 16 * 1024 * 1024;
 constexpr uint32_t kChunk = 32768;          // per READ/WRITE request; every server accepts it
-constexpr size_t kReadsInFlight = 16;
+constexpr size_t kReadsInFlight = 64;  // 2 MiB per round trip (16 gave about 1 MB/s to a host 120 ms away)
 constexpr size_t kWritesInFlight = 64;
 
 enum Type : uint8_t {
@@ -603,6 +603,49 @@ size_t Session::read(const Handle& handle, uint64_t offset, std::span<std::byte>
             submit(r.offset + data.size(), uint32_t(std::min<uint64_t>(r.size - data.size(), end - r.offset - data.size())));
     }
     return size_t(end);
+}
+
+void Session::read(const Handle& handle, std::span<const ReadRange> ranges)
+{
+    impl_->flush();
+    struct Pending { uint32_t id, size; uint64_t offset; std::byte* out; };
+    std::deque<Pending> pending;
+    auto submit = [&](uint64_t offset, uint32_t size, std::byte* out) {
+        auto b = impl_->pathPayload(handle);
+        u64(b, offset);
+        u32(b, size);
+        pending.push_back({impl_->request(ReadRequest, b), size, offset, out});
+    };
+    size_t range = 0;
+    uint64_t within = 0;  // bytes of ranges[range] already asked for
+    auto drain = [&] {
+        for (const auto& rest : pending) try { impl_->response(rest.id, DataReply); } catch (const StatusError&) {}
+    };
+    for (;;) {
+        while (pending.size() < kReadsInFlight && range < ranges.size()) {
+            const auto& r = ranges[range];
+            if (within >= r.out.size()) { ++range; within = 0; continue; }
+            const auto n = uint32_t(std::min<uint64_t>(kChunk, r.out.size() - within));
+            submit(r.offset + within, n, r.out.data() + within);
+            within += n;
+        }
+        if (pending.empty()) break;
+        const auto r = pending.front();
+        pending.pop_front();
+        Packet p;
+        try {
+            p = impl_->response(r.id, DataReply);
+        } catch (const StatusError& error) {
+            drain();
+            if (error.status == Eof) throw std::runtime_error("SFTP file ended inside a requested range");
+            throw;
+        }
+        const auto data = p.string();
+        if (data.empty() || data.size() > r.size) { drain(); throw std::runtime_error("Invalid SFTP read length"); }
+        std::copy_n(reinterpret_cast<const std::byte*>(data.data()), data.size(), r.out);
+        // Servers may return short reads: request the remainder separately.
+        if (data.size() < r.size) submit(r.offset + data.size(), uint32_t(r.size - data.size()), r.out + data.size());
+    }
 }
 
 uint64_t Session::read(const Handle& handle, uint64_t offset, uint64_t length,

@@ -83,6 +83,11 @@ struct Scan {
     std::optional<double> exposure_arc;
     std::string detector;  // "det3"
     std::string sample_name, start_time, end_time;
+    // The sequence has not ended: the scan is still being recorded (its master has no end time). What is read is
+    // what is finished so far, and of projections being recorded the frames of the detector's whole files that the
+    // record already describes; darks and flats being recorded are not among the frames until their entry ends.
+    // A scan opened later holds more.
+    bool being_recorded = false;
     std::vector<ScanEntry> entries;  // of the tomo sequence, in the reference's order
 
     // every detector file the scan's frames are read from, each once: the projections', the darks', then the flats'

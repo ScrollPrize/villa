@@ -78,6 +78,21 @@ frames). The last frame of that stretch then has no recorded angle or height and
 and the calibration alike; the scans of the acquisition may so differ by one projection. Any other difference
 between the number of recorded values and the number of frames is an error.
 
+A scan that is still being recorded can be read. Until an entry of a BLISS master ends, the master holds the
+entry's latched values so far (angles, heights, times: lists that grow) and no frame dataset. What is read:
+
+- every entry that has ended, as usual (a scan whose last flats are not there yet has one flat series);
+- of projections being recorded, the frames of the detector's whole files that the record already describes: the
+  files `scanNNNN/<prefix>XXXX.h5` of the entry's number, counted from 0 without a gap and without the last one
+  (it may be the one being written), a fixed number of frames in each as the finished entries show, and no more
+  frames than the shortest of the entry's lists;
+- darks and flats being recorded are left out until their entry ends.
+
+`Scan::being_recorded` (Python `being_recorded`) says so, and the reconstruction's log names such a scan. Each
+opening reads what is there then. A geometry calibration made on a scan in progress places the frames it saw, and
+a reconstruction uses the frames the calibration placed: after the scan has grown, give another `--cache_dir` (or
+remove its `geometry.json`) to use the new frames.
+
 The scans may be given as remote locations (a public S3 bucket; see
 [Reconstructing a scan](reconstruction.md#reading-the-scans-from-a-public-s3-bucket)): the calibrations then
 request the rows they compare by byte ranges and write no frame to disk.

@@ -2,6 +2,7 @@
 written the way BLISS / Lima write one: a virtual frame dataset per entry over the detector's files, the projections'
 monitors in a frame-less companion entry, wrapped angles, two flat series. The expectations are the reference
 conversion's rules (nxtomomill h52nx, nx2etf) written out with numpy."""
+import os
 from datetime import datetime, timezone
 
 import numpy as np
@@ -180,6 +181,66 @@ def test_a_record_one_exposure_short_leaves_out_the_frame_it_does_not_describe(t
     # any other count is an error, where the motor's one position once stood for every frame
     with pytest.raises(ValueError, match="8 values of mrsrot are recorded for 10 frames"):
         bliss.open_scan(str(_write_scan(tmp_path / "two", "sample_HA", angles_recorded=8)))
+
+
+def _unfinish(master, whole_files, angles):
+    """Turn the scan of _write_scan into one whose projections are still being recorded, as BLISS leaves its master
+    until the entry ends: no end time on the sequence and on 4.1, no frame dataset (measurement/det3 links to an
+    image that is not there yet), latched lists of the angles so far, nothing after the entry, and in scan0004 the
+    detector's files of 2 frames each, `whole_files` whole ones and one more that is being written."""
+    with h5py.File(master, "a") as f:
+        del f["5.1"], f["1.1/end_time"], f["4.1/end_time"], f["4.2/end_time"], f["4.1/instrument/det3/image"]
+        e = f["4.1"]
+        e.require_group("instrument/det3")["description"] = "camera"
+        e["measurement/det3"] = h5py.SoftLink("/4.1/instrument/det3/image")
+        for name in ("mrsrot", "mrsz", "mrsrot_delta", "mrsrot_period"):
+            del e["measurement/" + name]
+        e["measurement/mrsrot"] = ANGLES[:angles]
+        e["measurement/mrsz"] = np.arange(angles + 2) * 0.5          # (flushed a little later than the angles)
+        e["measurement/mrsz"].attrs["units"] = "mm"
+        e["measurement/mrsrot_raw"] = np.zeros(2 * (angles + 1) + 1, np.int32)
+        e["measurement/epoch_trig"] = 1746864009.5 + 2.0 * np.arange(angles + 1)
+    sub = master.parent / "scan0004"
+    for old in sub.iterdir():
+        old.unlink()
+    for i in range(whole_files + 1):
+        with h5py.File(sub / f"det3_{i:04d}.h5", "w") as lf:
+            lf.create_dataset("/entry_0000/instrument/det3/data", data=np.full((2 if i < whole_files else 1, ROWS, COLS), 100 + i, np.uint16))
+
+
+def test_projections_still_being_recorded(tmp_path):
+    """A scan in progress: until its projections' entry ends the master holds the angles and heights so far and no
+    frame dataset. The projections are then the frames of the detector's whole files (the last file there may be
+    the one being written) that the record already describes."""
+    whole = bliss.open_scan(str(_write_scan(tmp_path / "whole", "sample_HA", heights_mm=np.arange(10) * 0.5)))
+    assert not whole.being_recorded
+    # 7 angles recorded, 4 whole files of 2 frames and a fifth being written: 7 frames (the record is the shorter)
+    master = _write_scan(tmp_path / "live", "sample_HA", heights_mm=np.arange(10) * 0.5)
+    _unfinish(master, whole_files=4, angles=7)
+    s = bliss.open_scan(str(master))
+    assert s.being_recorded and s.end_time == "" and s.n_proj == 7 and s.entries["4.1"]["n_frames"] == 7
+    np.testing.assert_array_equal(s.angles_deg, ANGLES[:7])
+    np.testing.assert_array_equal(s.z_translation_m, whole.z_translation_m[:7])
+    assert [os.path.basename(f) for f in s.projections.files] == [f"det3_{i:04d}.h5" for i in range(4)]
+    np.testing.assert_array_equal(s.projections.file_index, [0, 0, 1, 1, 2, 2, 3])
+    np.testing.assert_array_equal(s.projections.frame_index, [0, 1, 0, 1, 0, 1, 0])
+    assert s.projections.dataset == "/entry_0000/instrument/det3/data"
+    s.check_files()
+    # what is finished is what it was: the darks, the first flats (the second series is not there yet)
+    assert len(s.darks) == 3 and [len(f) for f in s.flats] == [4]
+    assert np.array_equal(s.darks_control_A, whole.darks_control_A) and np.array_equal(s.flats_control_A[0], whole.flats_control_A[0])
+    # the ring current of each frame so far, from the monitors recorded so far, over the time the entry has run
+    assert np.isfinite(s.control_A).all() and 0.0812 < s.control_A.min() and s.control_A.max() < 0.0902
+    # 9 angles recorded and 3 whole files: 6 frames (the files are the shorter), and the fourth file is not read
+    master = _write_scan(tmp_path / "files", "sample_HA", heights_mm=np.arange(10) * 0.5)
+    _unfinish(master, whole_files=3, angles=9)
+    s = bliss.open_scan(str(master))
+    assert s.n_proj == 6 and len(s.projections.files) == 3 and len(s.z_translation_m) == 6
+    # nothing whole yet: no projections, as before
+    master = _write_scan(tmp_path / "none", "sample_HA", heights_mm=np.arange(10) * 0.5)
+    _unfinish(master, whole_files=0, angles=1)
+    with pytest.raises(ValueError, match="no projection frames"):
+        bliss.open_scan(str(master))
 
 
 def test_missing_detector_file(tmp_path):

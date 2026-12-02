@@ -3,6 +3,7 @@ S3 bucket (helpers.s3_server): the scan reader's answers are those of the same f
 byte ranges with nothing written to disk; files a reader is told it will come back to are held in the stream
 directory until it lets go of them."""
 import os
+import time
 
 import numpy as np
 import pytest
@@ -94,6 +95,26 @@ def test_frames_by_byte_ranges_and_from_held_files(tmp_path, no_stream_directory
         size = os.path.getsize(bucket / "scan" / "det3_0003.h5")
         asked = [int(b) - int(a) + 1 for path, given in server.requests if path.endswith("det3_0003.h5") for a, b in [given.split("=")[1].split("-")]]
         assert max(asked) < size // 2 and sum(asked) < 0.6 * size, (asked, size)
+
+        # rows announced ahead (a calibration's coming blocks) are requested in the background, and a read of rows
+        # within the announced window takes them from there without asking the server again
+        a = _core.RawReader([f"{url}/scan/det3_{k:04d}.h5" for k in range(4)], name, 96, 128)
+        a.read_rows(fi[:1], fr[:1], row0[:1], 20, 4)                       # (the files' layout is known from here on)
+        a.set_prefetch_threads(2)
+        a.prefetch_rows(fi, fr, row0 - 4, 32)
+        n_seen, quiet_since = -1, time.time()                              # (until the background requests are in)
+        while time.time() - quiet_since < 0.5:
+            if len(server.requests) != n_seen:
+                n_seen, quiet_since = len(server.requests), time.time()
+            time.sleep(0.05)
+        n_before = len(server.requests)
+        assert np.array_equal(a.read_rows(fi, fr, row0, 20, 4), want)
+        assert np.array_equal(a.read_rows(fi, fr, row0 + 7, 20, 4), want_next)
+        assert len(server.requests) == n_before, server.requests[n_before:]
+        # rows outside the window are read as before
+        assert np.array_equal(a.read_rows(fi, fr, row0 + 40, 20, 4), on_disk.read_rows(fi, fr, row0 + 40, 20, 4))
+        assert len(server.requests) > n_before
+        del a
 
         # a contiguous dataset, which has no chunk index
         c = _core.RawReader([f"{url}/scan/contiguous.h5"], name, 96, 128)

@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 
 #include "io/h5.hpp"
 #include "calibration/nxtomo.hpp"
+#include "calibration/recording.hpp"
+#include "io/source.hpp"
 #include "io/text_file.hpp"
 
 namespace vc_tomography::calibration {
@@ -192,6 +195,25 @@ void read_frame_files(const std::string& detector, Stretch& s) {
     (void)detector;
 }
 
+// the stretch as its first `kept` frames: every per-frame list and the pieces
+void cut_to(Stretch& s, std::int64_t kept) {
+    s.n_frames = kept;
+    const auto cut = [](auto& v, std::int64_t most) {
+        if (static_cast<std::int64_t>(v.size()) > most) v.resize(static_cast<std::size_t>(most));
+    };
+    for (std::vector<double>* v : {&s.epoch_trig, &s.timer_trig, &s.timer_delta, &s.timer_period, &s.rot_trig, &s.rot_center, &s.rot_delta, &s.rot_period,
+                                   &s.z_trig, &s.z_center, &s.z_delta, &s.z_period, &s.stat_avg, &s.stat_min, &s.stat_max, &s.stat_std, &s.stat_sum})
+        cut(*v, kept);
+    for (std::vector<std::int32_t>* v : {&s.timer_raw, &s.rot_raw, &s.z_raw}) cut(*v, 2 * kept + 1);
+    std::vector<FramePiece> pieces;
+    for (FramePiece& p : s.pieces) {
+        if (p.first >= kept) continue;
+        p.count = std::min(p.count, kept - p.first);
+        pieces.push_back(std::move(p));
+    }
+    s.pieces = std::move(pieces);
+}
+
 // A fly scan's record can end one exposure short of its frames: every frame has its trigger (rot_trig), and the arc
 // swept and the height latched during the exposure (rot_delta, z_center) end one value early. That last frame is
 // then no frame of the stretch (Stretch::frames_without_record). Any other count is an error.
@@ -208,23 +230,8 @@ void leave_out_frames_without_record(Stretch& s) {
     count(s.rot_delta, "the rotation's arc per exposure");
     count(s.z_center, "the height per exposure");
     if (!short_by_one) return;
-    const std::int64_t kept = n - 1;
-    s.n_frames = kept;
+    cut_to(s, n - 1);
     s.frames_without_record = 1;
-    const auto cut = [](auto& v, std::int64_t most) {
-        if (static_cast<std::int64_t>(v.size()) > most) v.resize(static_cast<std::size_t>(most));
-    };
-    for (std::vector<double>* v : {&s.epoch_trig, &s.timer_trig, &s.timer_delta, &s.timer_period, &s.rot_trig, &s.rot_center, &s.rot_delta, &s.rot_period,
-                                   &s.z_trig, &s.z_center, &s.z_delta, &s.z_period, &s.stat_avg, &s.stat_min, &s.stat_max, &s.stat_std, &s.stat_sum})
-        cut(*v, kept);
-    for (std::vector<std::int32_t>* v : {&s.timer_raw, &s.rot_raw, &s.z_raw}) cut(*v, 2 * kept + 1);
-    std::vector<FramePiece> pieces;
-    for (FramePiece& p : s.pieces) {
-        if (p.first >= kept) continue;
-        p.count = std::min(p.count, kept - p.first);
-        pieces.push_back(std::move(p));
-    }
-    s.pieces = std::move(pieces);
 }
 
 std::pair<int, int> entry_number(const std::string& name) {
@@ -277,7 +284,13 @@ Record read_record(const std::string& h5_path, bool frame_files) {
 
     for (const std::string& entry : entries) {
         const std::string image = entry + "/instrument/" + rec.detector + "/image";
-        if (!h5::is_dataset(f.id, image)) continue;
+        // projections still being recorded: their frames so far, from the detector's whole files (recording.hpp)
+        std::optional<Recording> live;
+        if (!h5::is_dataset(f.id, image)) {
+            const std::string type = rec.technique.text("subscans/scan" + std::to_string(rec.stretches.size()) + "/type");
+            if (type.rfind("tomo:", 0) == 0 && type != "tomo:dark" && type != "tomo:flat") live = frames_being_recorded(f.id, directory_of(h5_path), entry, rec.detector);
+            if (!live) continue;
+        }
         Stretch s;
         s.entry = entry;
         s.title = string_if(f.id, entry + "/title");
@@ -296,7 +309,21 @@ Record read_record(const std::string& h5_path, bool frame_files) {
             else if (type == "tomo:flat") s.role = Role::Flat;
             else if (type.rfind("tomo:", 0) == 0) s.role = Role::Projection;
         }
-        frame_pieces(f.id, h5_path, image, s);
+        if (live) {
+            s.n_frames = live->frames;
+            s.rows = live->rows, s.cols = live->cols;
+            for (std::size_t k = 0; k < live->files.size(); ++k) {
+                FramePiece p;
+                p.file = live->files[k];
+                p.dataset = live->dataset;
+                p.first = static_cast<std::int64_t>(k) * live->per_file;
+                p.count = std::min(live->per_file, s.n_frames - p.first);
+                p.present = io::source::is_file(p.file);
+                s.pieces.push_back(std::move(p));
+            }
+        } else {
+            frame_pieces(f.id, h5_path, image, s);
+        }
 
         const std::string i = entry + "/instrument/";
         s.timer_raw = int32_if(f.id, i + "timer_raw/data");
@@ -347,7 +374,8 @@ Record read_record(const std::string& h5_path, bool frame_files) {
         if (h5::exists(f.id, companion)) read_monitor(f.id, companion, s.monitor);
         if (s.monitor.entry.empty()) read_monitor(f.id, entry, s.monitor);
 
-        leave_out_frames_without_record(s);
+        if (live) cut_to(s, s.n_frames);  // (the lists have grown past the frames taken)
+        else leave_out_frames_without_record(s);
         if (frame_files) read_frame_files(rec.detector, s);
         rec.stretches.push_back(std::move(s));
     }

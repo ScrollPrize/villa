@@ -24,6 +24,7 @@
 #include "io/source.hpp"
 #include "calibration/iso_time.hpp"
 #include "calibration/nxtomo.hpp"
+#include "calibration/recording.hpp"
 #include "calibration/unwrap.hpp"
 #include "vc_tomography/common.hpp"
 #include "io/text_file.hpp"
@@ -350,15 +351,23 @@ std::int64_t described_frames(hid_t f, const std::string& e, std::int64_t n, std
     return described;
 }
 
-// a motor's value at each of the entry's n frames, and its unit: measurement/<name> (n values) for the first name
-// that has one, else the entry's scalar instrument/positioners/<name>
+// a motor's value at each of the entry's n frames, and its unit: measurement/<name> (n values; with first_of_more
+// the first n of a longer list) for the first name that has one, else the entry's scalar
+// instrument/positioners/<name>
 std::pair<std::vector<double>, std::string> per_frame(hid_t f, const std::string& e, const std::vector<std::string>& names, std::int64_t n,
-                                                      const std::string& kind) {
+                                                      const std::string& kind, bool first_of_more = false) {
     for (const std::string& nm : names) {
         const std::string path = e + "/measurement/" + nm;
         if (!h5::is_dataset(f, path)) continue;
         const h5::Shape sh = h5::shape(f, path);
-        if (sh.dims.size() == 1 && static_cast<std::int64_t>(sh.dims[0]) == n) return {h5::read_doubles(f, path), units(f, path)};
+        if (sh.dims.size() != 1) continue;
+        const std::int64_t m = static_cast<std::int64_t>(sh.dims[0]);
+        if (m == n) return {h5::read_doubles(f, path), units(f, path)};
+        if (first_of_more && m > n) {  // (an entry being recorded: the list has grown past the frames taken)
+            std::vector<double> v = h5::read_doubles(f, path);
+            v.resize(static_cast<std::size_t>(n));
+            return {std::move(v), units(f, path)};
+        }
     }
     for (const std::string& nm : names) {
         const std::string path = e + "/instrument/positioners/" + nm;
@@ -414,6 +423,20 @@ struct SequenceEntry {
     std::int64_t n_frames = 0;
 };
 
+// Until when an entry that has not ended (it is being recorded) has run: its start plus the span of the first
+// `count` of its recorded times (measurement/epoch_trig, else epoch) [ms]; none without a start or two such times
+std::optional<std::int64_t> end_so_far(hid_t f, const std::string& e, std::optional<std::int64_t> start, std::size_t count) {
+    if (!start) return std::nullopt;
+    for (const char* name : {"/measurement/epoch_trig", "/measurement/epoch"}) {
+        if (!h5::is_dataset(f, e + name)) continue;
+        const std::vector<double> t = h5::read_doubles(f, e + name);
+        const std::size_t n = std::min(count, t.size());
+        if (n < 2) continue;
+        return *start + static_cast<std::int64_t>(std::llround((t[n - 1] - t[0]) * 1000.0));
+    }
+    return std::nullopt;
+}
+
 // the current at every frame of the sequence's entries, in order
 std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& sequence) {
     std::map<std::int64_t, double> known;
@@ -422,6 +445,8 @@ std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& s
         std::optional<std::int64_t> st, en;
         if (h5::exists(f, s.name + "/start_time")) st = iso_ms(text(f, s.name + "/start_time"));
         if (h5::exists(f, s.name + "/end_time")) en = iso_ms(text(f, s.name + "/end_time"));
+        const auto cur = entry_currents(f, s.name);
+        if (!en) en = end_so_far(f, s.name, st, s.n_frames ? static_cast<std::size_t>(s.n_frames) : cur ? cur->size() : 0);
         if (s.n_frames) {
             if (!st || !en) {
                 const auto t = st ? st : en;
@@ -432,7 +457,6 @@ std::vector<double> machine_current(hid_t f, const std::vector<SequenceEntry>& s
                 frame_t.insert(frame_t.end(), t.begin(), t.end());
             }
         }
-        const auto cur = entry_currents(f, s.name);
         if (!cur || cur->empty()) continue;
         std::map<std::int64_t, double> fresh;
         if (!st || !en) {
@@ -653,24 +677,40 @@ Scan open_scan(const std::string& path) {
     for (const std::string& e : steps) {
         const std::string ds = frame_dataset_path(f, e, det);
         const std::string& role = roles[e];
+        // projections still being recorded have no frame dataset yet: their frames so far are the detector's whole
+        // files (calibration/recording.hpp). Darks and flats being recorded are left out until their entry ends.
+        std::optional<Recording> live;
+        if (ds.empty() && role == "proj") live = frames_being_recorded(f, scan.directory, e, det);
         std::int64_t nfr = 0;
         if (!ds.empty()) nfr = static_cast<std::int64_t>(h5::shape(f, ds).dims[0]);
+        else if (live) nfr = live->frames;
         sequence.push_back({e, nfr});
         scan.entries.push_back({e, role, optional_text(f, e + "/title"), nfr});
         if (!nfr) continue;
-        const h5::Shape sh = h5::shape(f, ds);
-        const std::string dtype = dtype_name(f, ds);
+        const int rows_e = live ? live->rows : static_cast<int>(h5::shape(f, ds).dims[1]);
+        const int cols_e = live ? live->cols : static_cast<int>(h5::shape(f, ds).dims[2]);
+        const std::string dtype = live ? live->dtype : dtype_name(f, ds);
         if (scan.rows == 0) {
-            scan.rows = static_cast<int>(sh.dims[1]);
-            scan.cols = static_cast<int>(sh.dims[2]);
+            scan.rows = rows_e;
+            scan.cols = cols_e;
             scan.dtype = dtype;
-        } else if (static_cast<int>(sh.dims[1]) != scan.rows || static_cast<int>(sh.dims[2]) != scan.cols || dtype != scan.dtype) {
+        } else if (rows_e != scan.rows || cols_e != scan.cols || dtype != scan.dtype) {
             throw Error(e + ": frames of another shape or type than the first entry's");
         }
-        FrameList r = frames_of(f, master, scan.directory, e, det, ds);
+        FrameList r;
+        if (live) {
+            r.files = live->files;
+            r.dataset = live->dataset;
+            for (std::int64_t k = 0; k < nfr; ++k) {
+                r.file_index.push_back(static_cast<std::int32_t>(k / live->per_file));
+                r.frame_index.push_back(static_cast<std::int32_t>(k % live->per_file));
+            }
+        } else {
+            r = frames_of(f, master, scan.directory, e, det, ds);
+        }
         // the frames the record describes (see described_frames); the others keep their place in the sequence, so
         // the times of the frames kept are what they were, and are of no kind
-        const std::int64_t described = role == "proj" ? described_frames(f, e, nfr, {&rot_names, &z_names}) : nfr;
+        const std::int64_t described = role == "proj" && !live ? described_frames(f, e, nfr, {&rot_names, &z_names}) : nfr;
         if (described < nfr) {
             std::vector<std::int64_t> kept(static_cast<std::size_t>(described));
             std::iota(kept.begin(), kept.end(), std::int64_t{0});
@@ -683,6 +723,7 @@ Scan open_scan(const std::string& path) {
         kinds.insert(kinds.end(), static_cast<std::size_t>(nfr - described), 'x');
         if (role == "proj") {
             const auto motor = [&](const std::vector<std::string>& names, const char* kind) {
+                if (live) return per_frame(f, e, names, nfr, kind, true);
                 const std::int64_t recorded = recorded_values(f, e, names, nfr);
                 auto values = per_frame(f, e, names, recorded < 0 ? nfr : recorded, kind);
                 values.first.resize(static_cast<std::size_t>(described));
@@ -797,6 +838,7 @@ Scan open_scan(const std::string& path) {
     scan.sample_name = optional_text(f, init + "/sample/name");
     scan.start_time = optional_text(f, init + "/start_time");
     scan.end_time = optional_text(f, init + "/end_time");
+    scan.being_recorded = being_recorded(f, init);
     return scan;
 }
 

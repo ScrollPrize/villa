@@ -72,6 +72,7 @@ void bind_scan(nb::module_& m) {
         .def_ro("sample_name", &hc::Scan::sample_name)
         .def_ro("start_time", &hc::Scan::start_time)
         .def_ro("end_time", &hc::Scan::end_time)
+        .def_ro("being_recorded", &hc::Scan::being_recorded)
         .def_prop_ro("entries", [](const hc::Scan& s) {
             nb::dict out;
             for (const auto& e : s.entries) {

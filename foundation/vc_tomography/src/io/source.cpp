@@ -15,12 +15,14 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <thread>
 
 #include "io/paths.hpp"
 #include "io/text_file.hpp"
 #include "vc_reader/http.hpp"
 #include "vc_reader/s3_listing.hpp"
+#include "vc_reader/sftp.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_tomography/common.hpp"
 #include "vc_tomography/remote.hpp"
@@ -88,6 +90,183 @@ struct Slot {
     }
 };
 
+// ---------------------------------------------------------------- SFTP (sftp://[user@]host[:port]/absolute/path)
+// vc_reader's SFTP client (one `ssh -s HOST sftp` process per session) with a pool of sessions per host. A request
+// costs a round trip to the server whatever its size, so what sets the speed is how many sessions answer at once
+// and how few requests are made: the ranges of one file are read through one open handle.
+bool sftp_location(const std::string& location) { return location.rfind("sftp://", 0) == 0; }
+
+constexpr std::size_t kSftpSessions = 48;  // (what the ESRF transfer host takes from one client)
+// A session that keeps sending moves about 15 MB/s from ESRF (a stream there needs a second or two to get up to
+// speed, and falls back when it pauses), so a file's ranges go down one session together, pipelined, and only what
+// is long enough to be worth a second stream is split: batches of about kSftpBatchBytes, long ranges in pieces.
+constexpr std::size_t kSftpBatch = 4096;
+constexpr std::size_t kSftpBatchBytes = std::size_t{8} << 20;
+constexpr std::size_t kSftpPiece = std::size_t{4} << 20;
+
+// ssh's questions: a password (or passphrase) is answered from VC_TOMOGRAPHY_SFTP_PASSWORD, else asked on the
+// terminal when there is one; a host that is not among the known hosts is refused.
+void sftp_authenticate() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        vcr::sftp::setAuthenticator([terminal = vcr::sftp::terminalAuthenticator()](const vcr::sftp::Prompt& prompt) -> std::optional<std::string> {
+            if (prompt.confirmation) return std::nullopt;
+            if (const char* given = std::getenv("VC_TOMOGRAPHY_SFTP_PASSWORD"); given && *given) return std::string(given);
+            return terminal ? terminal(prompt) : std::nullopt;
+        });
+    });
+}
+
+struct SftpPool {
+    std::mutex mutex;
+    std::condition_variable available;
+    std::vector<std::unique_ptr<vcr::sftp::Session>> idle;
+    std::size_t open = 0;
+    bool logging_in = false;  // one login at a time: the server resets logins that arrive together
+};
+SftpPool& sftp_pool(const vcr::sftp::Url& url) {
+    static std::mutex mutex;
+    static std::map<std::string, std::unique_ptr<SftpPool>> pools;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& p = pools[url.authority()];
+    if (!p) p = std::make_unique<SftpPool>();
+    return *p;
+}
+
+// a session of the pool for the time of one piece of work; a new one is opened while there are fewer than
+// kSftpSessions and nobody else is logging in
+class SftpLease {
+  public:
+    explicit SftpLease(const vcr::sftp::Url& url) : pool_(sftp_pool(url)) {
+        sftp_authenticate();
+        std::unique_lock<std::mutex> lock(pool_.mutex);
+        pool_.available.wait(lock, [&] { return !pool_.idle.empty() || (pool_.open < kSftpSessions && !pool_.logging_in); });
+        if (!pool_.idle.empty()) {
+            session_ = std::move(pool_.idle.back());
+            pool_.idle.pop_back();
+            return;
+        }
+        ++pool_.open;
+        pool_.logging_in = true;
+        lock.unlock();
+        std::string error;
+        for (int attempt = 0; attempt < 6 && !session_; ++attempt) {
+            if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
+            try {
+                session_ = std::make_unique<vcr::sftp::Session>(url);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+        }
+        lock.lock();
+        pool_.logging_in = false;
+        if (!session_) --pool_.open;
+        lock.unlock();
+        pool_.available.notify_all();
+        if (!session_) throw IoError("cannot log in to " + url.authority() + " over SFTP: " + error + " (a password is taken from VC_TOMOGRAPHY_SFTP_PASSWORD)");
+    }
+    ~SftpLease() {
+        {
+            std::lock_guard<std::mutex> lock(pool_.mutex);
+            if (session_ && healthy_) pool_.idle.push_back(std::move(session_));
+            else --pool_.open;
+        }
+        pool_.available.notify_all();
+    }
+    vcr::sftp::Session& operator*() { return *session_; }
+    void broken() { healthy_ = false; }
+
+  private:
+    SftpPool& pool_;
+    std::unique_ptr<vcr::sftp::Session> session_;
+    bool healthy_ = true;
+};
+
+// work(session) on a session of the location's host; a session whose transport failed is dropped and the work
+// tried again on another (three times), an answer of the server (no such file) is passed on
+template <class Work>
+auto with_sftp(const std::string& location, Work&& work) {
+    const vcr::sftp::Url url = vcr::sftp::parseUrl(location);
+    for (int attempt = 0;; ++attempt) {
+        SftpLease lease(url);
+        try {
+            return work(*lease, url.path);
+        } catch (const vcr::sftp::StatusError&) {
+            throw;
+        } catch (const std::exception& e) {
+            lease.broken();
+            if (attempt >= 3) throw IoError("cannot read " + location + ": " + e.what());
+        }
+    }
+}
+
+struct SftpRange {
+    std::int64_t offset = 0;
+    std::size_t length = 0;
+    char* out = nullptr;
+};
+
+// ranges of one file, through one open handle
+void sftp_read(const std::string& location, const SftpRange* ranges, std::size_t n) {
+    Slot slot;
+    std::uint64_t got = 0;
+    try {
+        with_sftp(location, [&](vcr::sftp::Session& session, const std::string& path) {
+            got = 0;
+            const auto handle = session.open(path, vcr::sftp::Read);
+            try {
+                // every range's requests in flight together: the ranges cost a transfer of their total size,
+                // not a round trip each
+                std::vector<vcr::sftp::Session::ReadRange> all(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    all[i] = {static_cast<std::uint64_t>(ranges[i].offset), std::span<std::byte>(reinterpret_cast<std::byte*>(ranges[i].out), ranges[i].length)};
+                    got += ranges[i].length;
+                }
+                session.read(handle, all);
+            } catch (...) {
+                try {
+                    session.close(handle);
+                } catch (...) {
+                }
+                throw;
+            }
+            session.close(handle);
+            return 0;
+        });
+    } catch (const vcr::sftp::StatusError& e) {
+        throw IoError(e.status == vcr::sftp::NoSuchFile ? "no such remote file: " + location : "cannot read " + location + ": " + e.what());
+    }
+    Shared& s = shared();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.counts.requests += n;
+    s.counts.bytes += got;
+}
+
+// what a folder on the host holds
+std::shared_ptr<Folder> sftp_folder(const std::string& location) {
+    auto out = std::make_shared<Folder>();
+    Slot slot;
+    try {
+        with_sftp(location, [&](vcr::sftp::Session& session, const std::string& path) {
+            out->clear();
+            for (const vcr::sftp::DirectoryEntry& e : session.list(path)) {
+                if (e.name == "." || e.name == "..") continue;
+                vcr::sftp::Attributes a = e.attributes;
+                if (a.symlink() || !a.permissions) a = session.stat(path + "/" + e.name);
+                (*out)[e.name] = {a.directory(), static_cast<std::int64_t>(a.size.value_or(0)), std::to_string(a.modified.value_or(0))};
+            }
+            return 0;
+        });
+    } catch (const vcr::sftp::StatusError& e) {
+        if (e.status != vcr::sftp::NoSuchFile) throw IoError("cannot list " + location + ": " + e.what());
+        out->clear();  // no such folder
+    }
+    Shared& s = shared();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    ++s.counts.requests;
+    return out;
+}
+
 // the origin and the key of a remote location ("https://host/a/b" -> "https://host", "a/b")
 std::pair<std::string, std::string> split(const std::string& location) {
     const auto p = vcr::s3::splitPrefixUrl(location);
@@ -120,6 +299,16 @@ vcr::http::Response get(const std::string& url, const vcr::http::Headers& header
 // bytes [offset, offset + length) of a remote file
 std::string get_range(const std::string& location, std::int64_t offset, std::size_t length) {
     if (length == 0) return {};
+    if (sftp_location(location)) {
+        std::string body(length, '\0');
+        if (length > kSftpPiece) {  // (in pieces, over the sessions)
+            read({Range{&location, offset, length, body.data()}});
+            return body;
+        }
+        const SftpRange range{offset, length, body.data()};
+        sftp_read(location, &range, 1);
+        return body;
+    }
     const std::string range = "bytes=" + std::to_string(offset) + "-" + std::to_string(offset + static_cast<std::int64_t>(length) - 1);
     vcr::http::Response r = get(request_url(location), {{"Range", range}, {"Accept-Encoding", "identity"}});
     if (r.status == 404) throw IoError("no such remote file: " + location);
@@ -166,6 +355,11 @@ std::shared_ptr<const Folder> folder(const std::string& location) {
         std::lock_guard<std::mutex> lock(s.mutex);
         const auto it = s.folders.find(location);
         if (it != s.folders.end()) return it->second;
+    }
+    if (sftp_location(location)) {
+        auto listed = sftp_folder(location);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        return s.folders.emplace(location, std::move(listed)).first->second;
     }
     const auto [origin, key] = split(location);
     const vcr::s3::Prefix prefix{origin, key.empty() ? std::string() : key + "/"};
@@ -264,11 +458,17 @@ void fetch(const std::string& location, const std::string& path, std::int64_t by
 }  // namespace
 
 bool remote(const std::string& location) {
-    return location.rfind("https://", 0) == 0 || location.rfind("http://", 0) == 0 || location.rfind("s3://", 0) == 0 || location.rfind("s3+", 0) == 0;
+    return location.rfind("https://", 0) == 0 || location.rfind("http://", 0) == 0 || location.rfind("s3://", 0) == 0 || location.rfind("s3+", 0) == 0 ||
+           sftp_location(location);
 }
 
 std::string absolute(const std::string& given) {
     if (!remote(given)) return abspath(given);
+    if (sftp_location(given)) {
+        std::string url = normal(given);
+        while (url.size() > 8 && url.back() == '/') url.pop_back();
+        return url;
+    }
     std::string url = vcr::zarr::httpUrl(given);  // s3://bucket/key -> https://bucket.s3.amazonaws.com/key
     // the address a bucket's browser page shows: .../index.html#key/
     if (const std::size_t at = url.find("/index.html#"); at != std::string::npos) url = url.substr(0, at) + "/" + url.substr(at + 12);
@@ -356,6 +556,10 @@ std::string whole(const std::string& location) {
     const std::int64_t n = size(location);
     std::string out(static_cast<std::size_t>(n), '\0');
     const std::size_t pieces = static_cast<std::size_t>((n + kPiece - 1) / kPiece);
+    if (sftp_location(location)) {  // (read() splits it over the sessions)
+        if (n) read({Range{&location, 0, static_cast<std::size_t>(n), out.data()}});
+        return out;
+    }
     each(pieces, 16, [&](std::size_t i) {
         const std::int64_t at = static_cast<std::int64_t>(i) * kPiece;
         const std::string body = get_range(location, at, static_cast<std::size_t>(std::min(kPiece, n - at)));
@@ -365,6 +569,28 @@ std::string whole(const std::string& location) {
 }
 
 void read(const std::vector<Range>& ranges) {
+    // SFTP: the ranges of a file in batches, each through one open handle of one session
+    if (!ranges.empty() && sftp_location(*ranges.front().location)) {
+        std::map<std::string, std::vector<SftpRange>> files;
+        for (const Range& r : ranges)
+            for (std::size_t at = 0; at < r.length; at += kSftpPiece)
+                files[*r.location].push_back({r.offset + static_cast<std::int64_t>(at), std::min(kSftpPiece, r.length - at), static_cast<char*>(r.out) + at});
+        struct Batch {
+            const std::string* location;
+            const SftpRange* first;
+            std::size_t count;
+        };
+        std::vector<Batch> batches;
+        for (const auto& [location, list] : files)
+            for (std::size_t i = 0; i < list.size();) {
+                std::size_t n = 0, bytes = 0;
+                while (i + n < list.size() && n < kSftpBatch && (n == 0 || bytes + list[i + n].length <= kSftpBatchBytes)) bytes += list[i + n].length, ++n;
+                batches.push_back({&location, list.data() + i, n});
+                i += n;
+            }
+        each(batches.size(), static_cast<int>(kSftpSessions), [&](std::size_t i) { sftp_read(*batches[i].location, batches[i].first, batches[i].count); });
+        return;
+    }
     each(ranges.size(), kPerCall, [&](std::size_t i) {
         const Range& r = ranges[i];
         const std::string body = get_range(*r.location, r.offset, r.length);

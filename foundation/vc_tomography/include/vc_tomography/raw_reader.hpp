@@ -112,6 +112,9 @@ class RawReader {
     // takes them from there, waiting for one that is being decoded. Nothing is announced twice. Needs the cache.
     void set_prefetch_threads(int threads);
     // the rows of a coming read_rows (same arguments); returns at once. Errors are left to the read itself.
+    // Plain frames of remote files read by byte ranges need neither the cache nor the workers: their rows are
+    // requested at once in the background, all of a call together, and a read of rows within an announced window
+    // takes them from there (up to 4 GiB of announced rows are held, the oldest dropped first).
     void prefetch_rows(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n, int nrows);
 
     // Whole frames: out (n, rows, cols)

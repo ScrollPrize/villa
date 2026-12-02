@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -49,6 +50,25 @@ struct RawReader::Sync {
     std::mutex modes;  // RawReader::whole_, heads
     using Fetched = std::pair<std::pair<std::int64_t, std::int64_t>, std::vector<std::uint8_t>>;  // bytes [first, second) of a file
     std::map<int, std::vector<Fetched>> heads;  // what prepare fetched of remote files not inspected yet
+
+    // Rows of plain frames of remote files requested ahead (prefetch_rows): of each frame the rows of one window,
+    // requested in the background while the caller works on the block before. A read of rows within the window
+    // takes them from here, waiting for a request still under way. The oldest go when more than kAheadBytes are
+    // held; a frame is read again where its rows are gone.
+    struct Rows {
+        int row0 = 0, nrows = 0;  // as stored: within the frame
+        std::vector<std::uint8_t> data;
+        bool done = false, failed = false;
+    };
+    static constexpr std::size_t kAheadBytes = std::size_t{4} << 30;
+    static std::uint64_t ahead_key(int file, int frame) { return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(file)) << 32) | static_cast<std::uint32_t>(frame); }
+    bool rows_ahead = true;
+    std::mutex ahead;
+    std::condition_variable ahead_done;
+    std::unordered_map<std::uint64_t, std::shared_ptr<Rows>> rows;
+    std::deque<std::uint64_t> rows_order;
+    std::size_t rows_bytes = 0;
+    std::list<std::future<void>> requests;
 };
 
 // Decoded chunks of compressed frames, least recently used first out
@@ -137,6 +157,7 @@ RawReader::RawReader(std::vector<std::string> files, std::string dataset, int ro
 
 RawReader::~RawReader() {
     set_prefetch_threads(0);
+    for (std::future<void>& r : sync_->requests) r.wait();
     for (std::size_t i = 0; i < files_.size(); ++i)
         if (remote_[i]) io::source::let_go(files_[i]);
 }
@@ -654,6 +675,80 @@ void RawReader::set_prefetch_threads(int threads) {
 }
 
 void RawReader::prefetch_rows(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n, int nrows) {
+    // plain frames of remote files read by byte ranges: the rows are requested now, in the background
+    try {
+        bool on = false;
+        {
+            std::lock_guard<std::mutex> lock(sync_->ahead);
+            on = sync_->rows_ahead;
+        }
+        const bool any_remote = on && std::any_of(remote_.begin(), remote_.end(), [](std::uint8_t r) { return r != 0; });
+        if (any_remote) {
+            {
+                std::vector<int> all;
+                for (std::size_t i = 0; i < n; ++i)
+                    if (file_index[i] >= 0 && static_cast<std::size_t>(file_index[i]) < files_.size() && remote_[file_index[i]]) all.push_back(file_index[i]);
+                std::sort(all.begin(), all.end());
+                all.erase(std::unique(all.begin(), all.end()), all.end());
+                prepare(all);
+            }
+            const std::size_t row_bytes = static_cast<std::size_t>(cols_) * sample_bytes_;
+            auto ranges = std::make_shared<std::vector<io::source::Range>>();
+            auto items = std::make_shared<std::vector<std::shared_ptr<Sync::Rows>>>();
+            for (std::size_t i = 0; i < n; ++i) {
+                const int f = file_index[i];
+                if (f < 0 || static_cast<std::size_t>(f) >= files_.size() || !remote_[f]) continue;
+                const FileInfo& fi = info(f);
+                if (!ranged(f)) continue;
+                const int k = frame_index[i];
+                if (k < 0 || static_cast<std::size_t>(k) >= fi.frame_offset.size()) continue;
+                const int a = std::max(0, row0[i]), b = std::min(rows_, row0[i] + nrows);
+                if (b <= a) continue;
+                const std::uint64_t key = Sync::ahead_key(f, k);
+                auto item = std::make_shared<Sync::Rows>();
+                item->row0 = a, item->nrows = b - a;
+                item->data.resize(static_cast<std::size_t>(b - a) * row_bytes);
+                {
+                    std::lock_guard<std::mutex> lock(sync_->ahead);
+                    const auto it = sync_->rows.find(key);
+                    if (it != sync_->rows.end() && !it->second->failed && it->second->row0 <= a && b <= it->second->row0 + it->second->nrows) continue;  // asked for already
+                    if (it != sync_->rows.end()) sync_->rows_bytes -= it->second->data.size();
+                    else sync_->rows_order.push_back(key);
+                    sync_->rows[key] = item;
+                    sync_->rows_bytes += item->data.size();
+                    while (sync_->rows_bytes > Sync::kAheadBytes && sync_->rows_order.size() > 1) {
+                        const auto old = sync_->rows.find(sync_->rows_order.front());
+                        sync_->rows_order.pop_front();
+                        if (old == sync_->rows.end() || old->second == item) continue;
+                        sync_->rows_bytes -= old->second->data.size();
+                        sync_->rows.erase(old);
+                    }
+                }
+                ranges->push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes), item->data.size(), item->data.data()});
+                items->push_back(std::move(item));
+            }
+            if (!ranges->empty()) {
+                Sync* const S = sync_.get();
+                std::lock_guard<std::mutex> lock(S->ahead);
+                S->requests.remove_if([](std::future<void>& r) { return r.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+                S->requests.push_back(std::async(std::launch::async, [S, ranges, items] {
+                    bool failed = false;
+                    try {
+                        io::source::read(*ranges);
+                    } catch (const std::exception&) {
+                        failed = true;  // the read itself asks again and reports
+                    }
+                    {
+                        std::lock_guard<std::mutex> done(S->ahead);
+                        for (auto& item : *items) item->done = !failed, item->failed = failed;
+                    }
+                    S->ahead_done.notify_all();
+                }));
+            }
+        }
+    } catch (const std::exception&) {
+        // a file that cannot be inspected: the read reports it
+    }
     if (!ahead_) return;
     {
         std::lock_guard<std::mutex> lock(cache_->mutex);
@@ -784,6 +879,22 @@ void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_i
                 const int a = std::max(0, r0), b = std::min(rows_, r0 + nrows);
                 if (a > r0 || b < r0 + nrows) std::memset(dst, 0, static_cast<std::size_t>(nrows) * row_bytes);
                 if (b > a) {
+                    // rows requested ahead (prefetch_rows) are taken from there, once they have arrived
+                    std::shared_ptr<Sync::Rows> ahead;
+                    {
+                        std::unique_lock<std::mutex> lock(sync_->ahead);
+                        const auto found = sync_->rows.find(Sync::ahead_key(f, k));
+                        if (found != sync_->rows.end() && found->second->row0 <= a && b <= found->second->row0 + found->second->nrows) {
+                            ahead = found->second;
+                            sync_->ahead_done.wait(lock, [&] { return ahead->done || ahead->failed; });
+                            if (ahead->failed) ahead.reset();
+                        }
+                    }
+                    if (ahead) {
+                        std::memcpy(dst + static_cast<std::size_t>(a - r0) * row_bytes, ahead->data.data() + static_cast<std::size_t>(a - ahead->row0) * row_bytes,
+                                    static_cast<std::size_t>(b - a) * row_bytes);
+                        continue;
+                    }
                     ranges.push_back({&files_[f], fi.frame_offset[k] + static_cast<std::int64_t>(a) * static_cast<std::int64_t>(row_bytes),
                                       static_cast<std::size_t>(b - a) * row_bytes, dst + static_cast<std::size_t>(a - r0) * row_bytes});
                     asked += ranges.back().length;
