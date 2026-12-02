@@ -1,0 +1,125 @@
+#pragma once
+
+// Second opinion on a tracer-Inpaint fill: a C++ port of the Python tool
+// (hole-filling/improve: inpaint_second_opinion.py, lab.py net_fill, confidence_model.json).
+//
+// For every hole the tracer filled it
+//   1. fills the hole again, independently of the tracer: a thin-plate base, a cost
+//      volume along the base normals from the surface-prediction volume, 8-direction
+//      semi-global aggregation with a hard slope limit, sub-voxel ridge refine and a
+//      second, narrower pass ("N1");
+//   2. runs the same refine started from the tracer's fill ("N2");
+//   3. turns 8 per-cell features into the probability that the tracer's fill is more
+//      than 4 voxels off the sheet (logistic model), and a trust class.
+// Nothing in the surface is changed.
+
+#include <opencv2/core.hpp>
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace vc::core::util::second_opinion {
+
+// Trilinear samples of the surface-prediction volume (uint8 scale 0..255) at
+// xyz voxel positions. Positions handed to it are finite and >= 1 on every axis.
+class VolumeSampler {
+public:
+    virtual ~VolumeSampler() = default;
+    virtual void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) = 0;
+};
+
+// The logistic model of confidence_model.json.
+struct Model {
+    // names: sup d_tn rimdist s_tr s_pol d_pn size margin
+    std::array<double, 8> coef{0.18027117434373235, 0.4430494108395469, 0.6278333513804952,
+                               0.03796133589905493, -1.3743053366651425, 0.5131423125007012,
+                               0.28253364469827996, -0.6700257233950745};
+    double intercept{-2.75937767947869};
+    double trustBelow{0.07};  // p <= this: trusted
+    double blockAbove{0.30};  // p > this: do not read
+};
+
+enum Feature : int { Sup = 0, DTn, RimDist, STr, SPol, DPn, Size, Margin, FeatureCount };
+
+// Probability that a fill cell is > 4 vx off the sheet, from its 8 features
+// (NaN features count as 30, as in the Python tool).
+double risk(const std::array<double, FeatureCount>& features, const Model& model = {});
+
+// Trust class from p: 1 trusted, 2 check, 3 do not read.
+uint8_t trustClass(double p, const Model& model = {});
+
+// Level 0 of a Zarr array or pyramid (local or remote, e.g. the Open Data surface-prediction
+// zarr), sampled with vc_reader's trilinear sampling; outside the array reads as 0.
+class ZarrSampler : public VolumeSampler {
+public:
+    explicit ZarrSampler(const std::string& location, std::size_t memoryCacheBytes = std::size_t(2) << 30);
+    ~ZarrSampler() override;
+    void sample(const std::vector<cv::Vec3d>& xyz, std::vector<float>& out) override;
+    [[nodiscard]] const std::string& location() const { return _location; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+    std::string _location;
+};
+
+struct Options {
+    int maxHoleCells{2500};
+    // Alignment check: below this share of traced cells near a predicted sheet the
+    // prediction volume does not fit the trace and every fill is "do not read".
+    double minAlignment{0.6};
+    // Use this alignment value instead of measuring it (< 0: measure).
+    double alignmentOverride{-1.0};
+};
+
+struct Result {
+    cv::Mat_<uint8_t> trust;       // 0 not filled, 1 trusted, 2 check, 3 do not read
+    cv::Mat_<uint8_t> riskU8;      // 0 not filled, else round(254 p) + 1 (255 when not scored)
+    cv::Mat_<double> risk;         // NaN where not scored
+    cv::Mat_<cv::Vec<double, 8>> features; // NaN where not scored
+    cv::Mat_<cv::Vec3d> fill1;     // independent fill (N1), NaN outside scored holes
+    cv::Mat_<cv::Vec3d> fill2;     // fill started from the tracer's (N2)
+    double alignment{0.0};
+    int filled{0}, scored{0}, trusted{0}, check{0}, doNotRead{0};
+    int holes{0}, holesSkipped{0};
+    std::vector<std::string> log;
+};
+
+// inpainted: the surface after Inpaint (x == -1 marks invalid cells).
+// filledMask: nonzero where Inpaint filled a cell (e.g. the inpaint_support channel > 0).
+// support: tracer support flag per cell (1 supported, 2 weak, 3 unsupported, 0 none); may be empty.
+Result secondOpinion(const cv::Mat_<cv::Vec3f>& inpainted,
+                     const cv::Mat_<uint8_t>& filledMask,
+                     const cv::Mat_<uint8_t>& support,
+                     VolumeSampler& sampler,
+                     const Model& model = {},
+                     const Options& options = {});
+
+// Same, given the surface before Inpaint (Python's interface): traced cells are the
+// valid cells of original, filled cells those valid only in inpainted.
+Result secondOpinion(const cv::Mat_<cv::Vec3f>& original,
+                     const cv::Mat_<cv::Vec3f>& inpainted,
+                     const cv::Mat_<uint8_t>& support,
+                     VolumeSampler& sampler,
+                     const Model& model = {},
+                     const Options& options = {});
+
+// The summary a viewer checks the trust map against (as the Python tool writes it into
+// second_opinion.json and the tifxyz meta.json "inpaint_trust"): counts, alignment,
+// thresholds, the prediction volume and a fingerprint of the scored cells (grid size,
+// number of scored cells, sum of their float32 coordinates) of `inpainted`.
+nlohmann::json trustReport(const Result& result, const cv::Mat_<cv::Vec3f>& inpainted,
+                           const std::string& prediction, const Model& model = {});
+
+namespace detail {
+// Exposed for tests and the parity harness.
+cv::Mat_<double> upsampleCubic(const cv::Mat_<double>& a, int f); // scipy map_coordinates order 3, mode nearest
+std::vector<double> sgm(const std::vector<double>& D, int H, int W, int L, int s, double lam);
+cv::Mat_<double> distanceToTraced(const cv::Mat_<uint8_t>& traced); // exact Euclidean (scipy distance_transform_edt)
+} // namespace detail
+
+} // namespace vc::core::util::second_opinion

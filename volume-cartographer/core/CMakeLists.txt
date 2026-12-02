@@ -126,6 +126,10 @@ endif()
 add_library(vc_inpaint src/InpaintSurface.cpp)
 target_link_libraries(vc_inpaint PUBLIC vc_core PRIVATE Ceres::ceres)
 
+# Second opinion on tracer-Inpaint fills (port of the Python trust tool).
+add_library(vc_inpaint_trust src/InpaintSecondOpinion.cpp)
+target_link_libraries(vc_inpaint_trust PUBLIC vc_core PRIVATE Eigen3::Eigen)
+
 add_library(vc_lasagna
     src/lasagna/ChannelSampler.cpp
     src/lasagna/Catalog.cpp

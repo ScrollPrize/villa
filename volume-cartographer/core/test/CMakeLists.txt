@@ -67,6 +67,7 @@ endfunction()
 
 
 vc_add_test(NAME test_fiber_view LIBS doctest::doctest vc_fiber_view)
+vc_add_test(NAME test_inpaint_second_opinion LIBS doctest::doctest vc_inpaint_trust)
 vc_add_test(NAME test_fiber_constraint_geometry LIBS doctest::doctest vc_object_store::vc_object_geometry)
 
 vc_add_test(NAME test_omp_thread_point_collection)
