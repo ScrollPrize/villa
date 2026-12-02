@@ -271,6 +271,10 @@ def run_holofield_on_real_band(
             )
             exp_stats["export_mode"] = "native_1to1_armA_grid"
         else:
+            src = ws_a[0][2] if ws_a else None
+            voxel_size_um = src.voxel_size_um if src else None
+            if voxel_size_um is None and src is not None and src.inferred_cm2_per_vx2:
+                voxel_size_um = math.sqrt(src.inferred_cm2_per_vx2 * 1.0e8)
             exp_stats = export_cylindrical_windings_tifxyz(
                 r_grid=r_final,
                 umb=umb,
@@ -286,7 +290,7 @@ def run_holofield_on_real_band(
                 wid_offset=10,
                 tag="holofield",
                 spliced=spliced,
-                voxel_size_um=(ws_a[0][2].voxel_size_um if ws_a else None),
+                voxel_size_um=voxel_size_um,
                 overwrite=True,
                 scale_yx=(0.05, 0.05),
             )
@@ -318,21 +322,21 @@ def run_holofield_on_real_band(
             windings_ref=(ws_a if is_native_ref else None),
             raw_ref_masks=(raw_input_masks if is_native_ref else None),
         )
+        ct_res = None
         with atomic_band_publish(out_meshes, meshes_dir=fit_a, overwrite=overwrite) as staging_dir:
             for _, name, surf in ws_clear:
                 save_tifxyz(surf, staging_dir / name, compress=False, predictor3=False)
-
-        ct_res = None
-        if run_ct_contrast:
-            ct_res = evaluate_ct_normal_contrast(
-                {"Arm_A": fit_a, "HoloField_v2": out_meshes},
-                ct_zarr_uri=ct_zarr_uri,
-                ct_level=int(zarr_level),
-                umbilicus_l2_path=Path(umbilicus_path),
-                z0=float(cfg.z0),
-                z1=float(cfg.z1),
-                edge=20.0,
-            )
+            if run_ct_contrast:
+                ct_res = evaluate_ct_normal_contrast(
+                    {"Arm_A": fit_a, "HoloField_v2": staging_dir},
+                    ct_zarr_uri=ct_zarr_uri,
+                    ct_level=int(zarr_level),
+                    umbilicus_l2_path=Path(umbilicus_path),
+                    z0=float(cfg.z0),
+                    z1=float(cfg.z1),
+                    edge=20.0,
+                    spliced=spliced,
+                )
 
     return {
         "preset": "v2-holofield",

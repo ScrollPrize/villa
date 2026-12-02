@@ -60,12 +60,12 @@ def valid_vertex_mask_villa(zyxs: np.ndarray) -> np.ndarray:
 
 
 def refuse_inplace_band_dir(meshes_dir: str | os.PathLike[str], out_dir: str | os.PathLike[str]) -> None:
-    """Refuse unsafe in-place overwrite when `out_dir` resolves to `meshes_dir`."""
+    """Refuse an `out_dir` that is or contains `meshes_dir`, since replacing it would remove the input."""
     src = Path(meshes_dir).resolve()
     dst = Path(out_dir).resolve()
-    if src == dst:
+    if src == dst or dst in src.parents:
         raise ValueError(
-            f"Refusing unsafe in-place overwrite: out_dir ({dst}) must differ from meshes_dir ({src})."
+            f"Refusing unsafe overwrite: out_dir ({dst}) must not be or contain meshes_dir ({src})."
         )
 
 
@@ -78,7 +78,7 @@ def atomic_band_publish(
 ) -> Iterator[Path]:
     """Stage all band outputs into a private sibling directory and commit atomically on success.
 
-    - Refuses in-place overwrite (`out_dir.resolve() == meshes_dir.resolve()` -> `ValueError`).
+    - Refuses an `out_dir` that is or contains `meshes_dir` (`ValueError`).
     - Refuses overwriting an existing `out_dir` unless `overwrite=True` (`FileExistsError`).
     - If `overwrite=True`, moves existing `out_dir` to a sibling backup first, swaps staging into
       `out_dir`, restores backup if the final rename fails, and deletes backup only after commit.
@@ -105,11 +105,11 @@ def atomic_band_publish(
             if not overwrite:
                 raise FileExistsError(f"Destination {dest} appeared during staging and overwrite=False.")
             backup = parent / f".{dest.name}.backup.{os.getpid()}.{uuid4().hex[:10]}"
-            os.replace(dest, backup)
             try:
+                os.replace(dest, backup)
                 os.replace(staging, dest)
                 committed = True
-            except Exception:
+            except BaseException:
                 if backup.exists() and not dest.exists():
                     os.replace(backup, dest)
                 raise

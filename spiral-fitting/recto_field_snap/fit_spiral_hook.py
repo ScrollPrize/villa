@@ -36,7 +36,7 @@ def refine_fit_spiral_band_with_holofield(
 ) -> dict[str, Any]:
     """Refine `fit_spiral.py` winding meshes and atomically publish them into `out_windings_dir`.
 
-    Refuses in-place overwrites where `out_windings_dir` resolves to `fitted_windings_dir`.
+    Refuses an `out_windings_dir` that is or contains `fitted_windings_dir`.
     When `ct_zarr_uri` is supplied (recommended), runs `v2-holofield` (Zero-Sidelobe Multi-Modal
     Surf+CT `E_clean` + `+-27 vx` Global Elastic Transport + Exact 3D Normal Clearance).
     When `ct_zarr_uri` is None, automatically runs surface-only `v1-512x8`.

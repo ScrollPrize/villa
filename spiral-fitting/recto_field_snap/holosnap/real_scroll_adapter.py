@@ -37,7 +37,6 @@ from recto_field_snap.s3_zarr_streamer import (  # noqa: E402
     OMEZarrStreamer,
     _load_native_libzstd,
     decode_zarr_chunk,
-    fetch_safe_coarse_occupancy,
 )
 from recto_field_snap.tifxyz_io import (  # noqa: E402
     TifxyzSurface,
@@ -532,7 +531,7 @@ def stream_cylindrical_ray_profiles_zarr(
     """Stream S3 OME-Zarr via GIL-free parallel HTTP+zstd per Z-slab -> (N_theta, N_z, S).
 
     Every active S3 chunk is downloaded AT MOST ONCE; skips empty air/corner/core chunks using
-    both narrow-Z coarse Level+4 occupancy and exact ray-annulus footprint pruning.
+    exact ray-annulus footprint pruning.
     """
     N_theta = thetas.size
     N_z = z_grid.size
@@ -565,15 +564,6 @@ def stream_cylindrical_ray_profiles_zarr(
 
             sz, sy, sx = coord_scale_zyx
             z_zarr = np.clip(np.rint(z_grid * sz).astype(np.int32), 0, Z_dim - 1)
-
-            # Metadata-validated coarse occupancy pre-check (disabled automatically if scale/translation is missing)
-            occ_vol, occ_gz_base, occ_map = fetch_safe_coarse_occupancy(
-                streamer,
-                spec,
-                int(np.min(z_zarr)),
-                int(np.max(z_zarr)),
-                max_workers=16,
-            )
 
             S = int(math.floor((r_max - r_min) / profile_dr)) + 1
             r_samples = r_min + np.arange(S, dtype=np.float64) * profile_dr
@@ -626,21 +616,10 @@ def stream_cylindrical_ray_profiles_zarr(
                             ] = True
 
                 needed_chunks: list[tuple[int, int, int]] = []
-                z_ck0 = int(cid) * cz_sz
-                z_ck1 = min(Z_dim, z_ck0 + cz_sz)
                 for cy_i in cy_range:
-                    y_ck0 = cy_i * cy_sz
-                    y_ck1 = min(Y_dim, y_ck0 + cy_sz)
                     for cx_i in cx_range:
                         if not ray_touched[cy_i, cx_i]:
                             continue
-                        if occ_vol is not None and occ_map is not None:
-                            x_ck0 = cx_i * cx_sz
-                            x_ck1 = min(X_dim, x_ck0 + cx_sz)
-                            if not occ_map.chunk_overlaps_occupied(
-                                occ_vol, occ_gz_base, z_ck0, z_ck1, y_ck0, y_ck1, x_ck0, x_ck1
-                            ):
-                                continue
                         needed_chunks.append((int(cid), int(cy_i), int(cx_i)))
 
                 slices_2d = np.zeros((b_indices.size, y_hi - y_lo, x_hi - x_lo), dtype=spec.dtype)

@@ -14,13 +14,7 @@ from recto_field_snap import _http_compat as httpx
 import numpy as np
 
 from recto_field_snap.holosnap.real_scroll_adapter import UmbilicusCurve, _fast_decode_blosc_zstd_u8
-from recto_field_snap.s3_zarr_streamer import (
-    CoarseOccupancyMap,
-    OMEZarrStreamer,
-    _load_native_libzstd,
-    decode_zarr_chunk,
-    fetch_safe_coarse_occupancy,
-)
+from recto_field_snap.s3_zarr_streamer import OMEZarrStreamer, _load_native_libzstd, decode_zarr_chunk
 
 DEFAULT_P139_SURF_S3 = (
     "s3://vesuvius-challenge-open-data/PHerc0139/representations/predictions/surfaces/"
@@ -122,20 +116,12 @@ def stream_or_load_raw_cyl_cache(
             x_lo = max(0, int(math.floor(float(np.min(cx_arr)) - r_max - 8.0)))
             x_hi = min(X_dim, int(math.ceil(float(np.max(cx_arr)) + r_max + 8.0)) + 1)
 
-            # Metadata-validated per-volume coarse occupancy (disables pruning if scale/translation is missing or ambiguous)
-            z_min_i = int(np.min(z_zarr))
-            z_max_i = int(np.max(z_zarr))
-            occ_surf = fetch_safe_coarse_occupancy(st_surf, sp_s, z_min_i, z_max_i, max_workers=16)
-            occ_ct = fetch_safe_coarse_occupancy(st_ct, sp_c, z_min_i, z_max_i, max_workers=16)
-
             def _fetch_slab(
                 st_obj: OMEZarrStreamer,
                 sp_obj: Any,
-                occ_bundle: tuple[np.ndarray | None, int, CoarseOccupancyMap | None],
                 b_indices: np.ndarray,
                 z_indices: np.ndarray,
             ) -> tuple[np.ndarray, int]:
-                occ_vol, occ_gz_base, occ_map = occ_bundle
                 Zs, Ys, Xs = sp_obj.shape[-3], sp_obj.shape[-2], sp_obj.shape[-1]
                 cz_c, cy_c, cx_c = sp_obj.chunks[-3], sp_obj.chunks[-2], sp_obj.chunks[-1]
                 ny_g, nx_g = sp_obj.grid_shape[-2], sp_obj.grid_shape[-1]
@@ -169,22 +155,11 @@ def stream_or_load_raw_cyl_cache(
                 for scid in np.unique(sub_cids):
                     kl = np.flatnonzero(sub_cids == scid)
                     zr = z_cl[kl] - int(scid) * cz_c
-                    z_ck0 = int(scid) * cz_c
-                    z_ck1 = min(Zs, z_ck0 + cz_c)
                     coords = []
                     for cy_i in cy_rng:
-                        y_ck0 = cy_i * cy_c
-                        y_ck1 = min(Ys, y_ck0 + cy_c)
                         for cx_i in cx_rng:
                             if not ray_touched[cy_i, cx_i]:
                                 continue
-                            if occ_vol is not None and occ_map is not None:
-                                x_ck0 = cx_i * cx_c
-                                x_ck1 = min(Xs, x_ck0 + cx_c)
-                                if not occ_map.chunk_overlaps_occupied(
-                                    occ_vol, occ_gz_base, z_ck0, z_ck1, y_ck0, y_ck1, x_ck0, x_ck1
-                                ):
-                                    continue
                             coords.append((int(scid), int(cy_i), int(cx_i)))
                     n_ck += len(coords)
 
@@ -220,7 +195,7 @@ def stream_or_load_raw_cyl_cache(
             for idx_s, cid in enumerate(np.unique(chunk_ids)):
                 t_s = time.perf_counter()
                 b_idx = np.flatnonzero(chunk_ids == cid)
-                s_2d, ns_ck = _fetch_slab(st_surf, sp_s, occ_surf, b_idx, z_zarr[b_idx])
+                s_2d, ns_ck = _fetch_slab(st_surf, sp_s, b_idx, z_zarr[b_idx])
                 surf_u8[:, b_idx, :] = _sample_2d_to_rays(s_2d, cy_arr[b_idx], cx_arr[b_idx], r_samples, sin_t, cos_t, y_lo, x_lo)
                 for z_want in sample_2d_zs:
                     diffs = np.abs(z_grid[b_idx] - z_want)
@@ -229,7 +204,7 @@ def stream_or_load_raw_cyl_cache(
                         slices_2d_saved[f"surf2d_z{z_want}"] = s_2d[k_best].copy()
                         slices_2d_saved[f"z_actual_z{z_want}"] = np.array([z_grid[b_idx[k_best]], y_lo, x_lo], dtype=np.float64)
                 del s_2d
-                c_2d, nc_ck = _fetch_slab(st_ct, sp_c, occ_ct, b_idx, z_zarr[b_idx])
+                c_2d, nc_ck = _fetch_slab(st_ct, sp_c, b_idx, z_zarr[b_idx])
                 ct_u8[:, b_idx, :] = _sample_2d_to_rays(c_2d, cy_arr[b_idx], cx_arr[b_idx], r_samples, sin_t, cos_t, y_lo, x_lo)
                 for z_want in sample_2d_zs:
                     diffs = np.abs(z_grid[b_idx] - z_want)

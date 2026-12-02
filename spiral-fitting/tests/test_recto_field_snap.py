@@ -40,11 +40,6 @@ from recto_field_snap.holosnap import (  # noqa: E402
     load_band_windings,
     maxflow_bridge,
 )
-from recto_field_snap.s3_zarr_streamer import (  # noqa: E402
-    OMEZarrStreamer,
-    ZarrLevelSpec,
-    plan_coarse_occupancy_mapping,
-)
 from recto_field_snap.tifxyz_io import (  # noqa: E402
     TifxyzSurface,
     atomic_band_publish,
@@ -343,124 +338,6 @@ class TestRectoFieldSnap(unittest.TestCase):
                 np.testing.assert_array_equal(read_raw_valid_mask(out_dir / name), rm)
                 self.assertAlmostEqual(float(np.min(s_out.z[rm])), 0.0, places=5)
 
-    def test_fix4_level_aware_translated_and_padded_coarse_occupancy(self) -> None:
-        """Level-aware coarse occupancy handles odd ceil/floor padding, translated origins, and missing metadata."""
-        # Case A: Odd ceil-padded pyramid (65 L0 slices -> 3 L5 slices, ratio 32x)
-        t_spec = ZarrLevelSpec(
-            level="0", zarr_format=2, shape=(65, 64, 64), chunks=(64, 64, 64),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=(1.0, 1.0, 1.0), voxel_translation_zyx=(0.0, 0.0, 0.0),
-        )
-        c_ceil = ZarrLevelSpec(
-            level="5", zarr_format=2, shape=(3, 2, 2), chunks=(3, 2, 2),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=(32.0, 32.0, 32.0), voxel_translation_zyx=(0.0, 0.0, 0.0),
-        )
-        omap_ceil = plan_coarse_occupancy_mapping(t_spec, c_ceil)
-        self.assertIsNotNone(omap_ceil)
-        assert omap_ceil is not None
-        occ_ceil = np.zeros((3, 2, 2), dtype=np.uint8)
-        occ_ceil[2, 0, 0] = 255  # Matter ONLY in slice 64 -> coarse index 2!
-        self.assertTrue(omap_ceil.chunk_overlaps_occupied(occ_ceil, 0, 64, 65, 0, 64, 0, 64))
-        self.assertFalse(omap_ceil.chunk_overlaps_occupied(occ_ceil, 0, 0, 32, 0, 64, 0, 64))
-
-        # Case B: Odd floor-truncated pyramid (65 L0 slices -> 2 L5 slices): unrepresented slice 64 MUST be kept!
-        c_floor = ZarrLevelSpec(
-            level="5", zarr_format=2, shape=(2, 2, 2), chunks=(2, 2, 2),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=(32.0, 32.0, 32.0), voxel_translation_zyx=(0.0, 0.0, 0.0),
-        )
-        omap_floor = plan_coarse_occupancy_mapping(t_spec, c_floor)
-        self.assertIsNotNone(omap_floor)
-        assert omap_floor is not None
-        occ_empty = np.zeros((2, 2, 2), dtype=np.uint8)
-        self.assertTrue(omap_floor.chunk_overlaps_occupied(occ_empty, 0, 64, 65, 0, 64, 0, 64))
-
-        # Case C: Translated coarse origin (coarse z starts at physical coordinate 128.0)
-        t_big = ZarrLevelSpec(
-            level="0", zarr_format=2, shape=(256, 64, 64), chunks=(64, 64, 64),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=(1.0, 1.0, 1.0), voxel_translation_zyx=(0.0, 0.0, 0.0),
-        )
-        c_trans = ZarrLevelSpec(
-            level="5", zarr_format=2, shape=(4, 2, 2), chunks=(4, 2, 2),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=(32.0, 32.0, 32.0), voxel_translation_zyx=(128.0, 0.0, 0.0),
-        )
-        omap_tr = plan_coarse_occupancy_mapping(t_big, c_trans)
-        self.assertIsNotNone(omap_tr)
-        assert omap_tr is not None
-        occ_tr = np.zeros((4, 2, 2), dtype=np.uint8)
-        occ_tr[2, 0, 0] = 128  # Physical z=[192, 224)
-        self.assertTrue(omap_tr.chunk_overlaps_occupied(occ_tr, 0, 0, 64, 0, 64, 0, 64))     # Outside -> keep!
-        self.assertTrue(omap_tr.chunk_overlaps_occupied(occ_tr, 0, 192, 256, 0, 64, 0, 64))  # Occupied -> keep!
-        self.assertFalse(omap_tr.chunk_overlaps_occupied(occ_tr, 0, 128, 160, 0, 64, 0, 64)) # Empty -> prune!
-
-        # Case D: Missing scale metadata disables pruning safely
-        c_nometa = ZarrLevelSpec(
-            level="5", zarr_format=2, shape=(2, 2, 2), chunks=(2, 2, 2),
-            dtype=np.dtype("uint8"), fill_value=0, order="C", dimension_separator="/",
-            compressor=None, voxel_scale_zyx=None, voxel_translation_zyx=None,
-        )
-        self.assertIsNone(plan_coarse_occupancy_mapping(t_spec, c_nometa))
-
-        # Case E: OMEZarrStreamer.inspect_root() parses both scale and translation from OME-Zarr metadata
-        fake_zattrs = json.dumps(
-            {
-                "multiscales": [
-                    {
-                        "datasets": [
-                            {
-                                "path": "0",
-                                "coordinateTransformations": [
-                                    {"type": "scale", "scale": [1.0, 1.0, 1.0]},
-                                    {"type": "translation", "translation": [0.0, 0.0, 0.0]},
-                                ],
-                            },
-                            {
-                                "path": "5",
-                                "coordinateTransformations": [
-                                    {"type": "scale", "scale": [32.0, 32.0, 32.0]},
-                                    {"type": "translation", "translation": [128.0, 0.0, 0.0]},
-                                ],
-                            },
-                        ]
-                    }
-                ]
-            }
-        ).encode("utf-8")
-        fake_zarray_0 = json.dumps(
-            {"zarr_format": 2, "shape": [256, 64, 64], "chunks": [64, 64, 64], "dtype": "|u1", "fill_value": 0, "order": "C", "compressor": None}
-        ).encode("utf-8")
-        fake_zarray_5 = json.dumps(
-            {"zarr_format": 2, "shape": [4, 2, 2], "chunks": [4, 2, 2], "dtype": "|u1", "fill_value": 0, "order": "C", "compressor": None}
-        ).encode("utf-8")
-        fake_http = {
-            ".zgroup": b'{"zarr_format": 2}',
-            ".zattrs": fake_zattrs,
-            "0/.zarray": fake_zarray_0,
-            "5/.zarray": fake_zarray_5,
-        }
-        st = OMEZarrStreamer("https://example.invalid/mock.zarr")
-        try:
-            with mock.patch.object(
-                st,
-                "_http_get_bytes",
-                side_effect=lambda rel, allow_404=False: (fake_http.get(rel), rel in fake_http),
-            ):
-                sp0 = st.get_level_spec("0")
-                sp5 = st.get_level_spec("5")
-        finally:
-            st.close()
-        self.assertEqual(sp0.voxel_scale_zyx, (1.0, 1.0, 1.0))
-        self.assertEqual(sp0.voxel_translation_zyx, (0.0, 0.0, 0.0))
-        self.assertEqual(sp5.voxel_scale_zyx, (32.0, 32.0, 32.0))
-        self.assertEqual(sp5.voxel_translation_zyx, (128.0, 0.0, 0.0))
-        omap_parsed = plan_coarse_occupancy_mapping(sp0, sp5)
-        self.assertIsNotNone(omap_parsed)
-        assert omap_parsed is not None
-        self.assertEqual(omap_parsed.coarse_translation_zyx, (128.0, 0.0, 0.0))
-
     def test_fix5_atomic_band_publish_refuses_inplace_and_rolls_back_on_error(self) -> None:
         """Band publishing refuses in-place overwrite, guards overwrite=False, and rolls back cleanly on failure."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -473,6 +350,8 @@ class TestRectoFieldSnap(unittest.TestCase):
             # Refuse in-place overwrite immediately (both helper & villa hook)
             with self.assertRaises(ValueError):
                 refuse_inplace_band_dir(src, src)
+            with self.assertRaises(ValueError):
+                refuse_inplace_band_dir(src, root)
             with self.assertRaises(ValueError):
                 refine_fit_spiral_band_with_holofield(
                     fitted_windings_dir=src,
@@ -501,11 +380,11 @@ class TestRectoFieldSnap(unittest.TestCase):
             def _flaky_replace(s_p, d_p):
                 calls["n"] += 1
                 if calls["n"] == 2:
-                    raise OSError("simulated mid-swap crash")
+                    raise KeyboardInterrupt
                 return real_replace(s_p, d_p)
 
             with mock.patch("recto_field_snap.tifxyz_io.os.replace", side_effect=_flaky_replace):
-                with self.assertRaises(OSError):
+                with self.assertRaises(KeyboardInterrupt):
                     with atomic_band_publish(dest, meshes_dir=src, overwrite=True) as st:
                         (st / "w010_new.txt").write_text("v2", encoding="utf-8")
 
