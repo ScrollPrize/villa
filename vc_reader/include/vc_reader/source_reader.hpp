@@ -192,16 +192,19 @@ public:
                                     const std::string& version = {});
 
     // Writes a file the caller keeps under `location`'s cache root (at `path`),
-    // charged to that root's budget as open() charges a download, with the
-    // budget held: no eviction, no download's publication and no other
-    // writeFile of the budget, in this process or another, comes between the
-    // write and its accounting. `write(fits)` may write only after fits(total)
-    // accepts what the file will then occupy (the disk's free-space floor, and
-    // the budget, older files evicted to make room); it returns what the file at `path`
-    // occupies once done, written or not (nullopt: no file there), and that is
-    // what the budget charges. `write` must not throw. Without a budget (no
-    // cache root, or a local location) fits() accepts anything, and writes to
-    // one path in this process are still made one at a time.
+    // charged to that root's budget as open() charges a download. The caller
+    // owns the file: it alone writes it (a range-read pack is owned through
+    // vcr::ownFile), and the cache does not evict it meanwhile. `write(fits)`
+    // may write only after fits(total) accepts what the file will then occupy
+    // (the disk's free-space floor, and the budget, older files evicted to make
+    // room); the growth that accepts is reserved in the budget until the write
+    // is accounted, so other writers and downloads, in this process or another,
+    // can go on meanwhile without being given that room. `write` returns what
+    // the file at `path` occupies once done, written or not (nullopt: no file
+    // there), and that is what the budget charges, the reservation released.
+    // `write` must not throw. Without a budget (no cache root, or a local
+    // location) fits() accepts anything, and writes to one path in this
+    // process are still made one at a time.
     using Fits = std::function<bool(std::int64_t total)>;
     void writeFile(const std::string& location, const std::string& path,
                    const std::function<std::optional<std::int64_t>(const Fits& fits)>& write);

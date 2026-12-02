@@ -4,6 +4,7 @@
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 using namespace vc::objects;
 
@@ -188,6 +189,21 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
             if (auto edit = quad_rect_edit(view, surface, rect, replaced,
                     clearMaskedCoordinates.empty() ? nullptr : &clearMaskedCoordinates))
                 request.operations.push_back(std::move(*edit));
+        }
+        // Surface meta VC3D computes and keeps with the channels it describes:
+        // tracer inpaint's summary of its support flags. Written when it differs
+        // from the stored value, and cleared when the surface dropped it.
+        for (const char* key : {INPAINT_SUPPORT_CHANNEL}) {
+            const auto current = reader.currentObject(_uuid);
+            const auto stored = current && !current->record.meta.empty()
+                                    ? nlohmann::json::parse(current->record.meta, nullptr, false)
+                                    : nlohmann::json::object();
+            const bool hasStored = stored.is_object() && stored.contains(key) && !stored.at(key).is_null();
+            const bool has = surface.meta.is_object() && surface.meta.contains(key) && !surface.meta.at(key).is_null();
+            if (has && (!hasStored || stored.at(key) != surface.meta.at(key)))
+                request.operations.push_back(SetMetaOp{_uuid, key, surface.meta.at(key).dump()});
+            else if (!has && hasStored)
+                request.operations.push_back(SetMetaOp{_uuid, key, "null"});
         }
         // Revalidate under the writer lock, including newly added registrations
         // and route choices that a list of existing record versions cannot guard.

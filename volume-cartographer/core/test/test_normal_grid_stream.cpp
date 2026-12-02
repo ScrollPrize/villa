@@ -200,6 +200,16 @@ TEST_CASE("Streaming store: low disk space stops caching, is reported, and delet
     CHECK(stats.fetchFailures == 1);
     CHECK(stats.lastFetchError.find("free") != std::string::npos);
     CHECK(stats.lastFetchError.find("nothing cached was removed") != std::string::npos);
+    // The failure stays known once it is cached.
+    bool failed = false;
+    CHECK(starved.get_grid(1, 0, &failed) == nullptr);
+    CHECK(failed);
+    CHECK(starved.get_grid(0, 0, &failed) != nullptr);
+    CHECK_FALSE(failed);
+    std::string error;
+    (void)vc::core::util::sheetSupportDistance(cv::Mat_<cv::Vec3f>(1, 1, cv::Vec3f(5.f, 0.f, 0.f)), starved, 0.5f, {},
+                                               &error);
+    CHECK(error.find("plane 1 slice 0") != std::string::npos);
     }
     CHECK_FALSE(fs::exists(s.dir / "xz" / "000000.grid"));
     CHECK(fs::is_regular_file(s.dir / "xy" / "000000.grid"));
@@ -577,6 +587,61 @@ TEST_CASE("Range reads: a slice read whole for want of an exact version is count
     CHECK(reader.get_grid(0, 4) != nullptr);
     CHECK(reader.get_grid(0, 40) == nullptr);  // not on the server: empty, not a failure
     CHECK(reader.readFailures() == 1);
+}
+
+TEST_CASE("Range reads: support scoring and cached lookups tell a failed read from a slice without sheets")
+{
+    // A slice read a part at a time can fail after it opened: its query then
+    // answers with no paths where it could not read, which sheetSupportDistance
+    // must not take for a region the scan predicts no sheet in (inpaint's
+    // support flags would be wrong). And a slice that failed is reported as a
+    // failed fetch by later lookups too, as one the store lacks is not.
+    Streamed s;
+    RangeReads on;
+    {
+        vc::core::util::GridStore big(cv::Rect(0, 0, 4000, 3000), 32);
+        for (int y = 5; y < 3000; y += 37)
+            for (int x = 5; x < 4000; x += 41) big.add({cv::Point(x, y), cv::Point(x + 6, y + 3), cv::Point(x + 12, y + 1)});
+        big.save((s.store / "xy" / gridName(5)).string());
+    }
+    std::atomic<bool> outage{false};
+    s.server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (request.path != "/ng/xy/" + gridName(5) || !outage) return std::nullopt;
+        return LoopbackHttpServer::Response{503, "down", {}, false};
+    });
+    NormalGridVolume volume(s.dir.string());
+    bool failed = true;
+    REQUIRE(volume.get_grid(0, 5, &failed) != nullptr);  // opened: its header read
+    CHECK_FALSE(failed);
+    outage = true;
+    // A cell on slice 5 (z = 5), in a region not read yet: the sheets there
+    // are within a voxel, but that region cannot be read now.
+    std::string error;
+    const auto distance = vc::core::util::sheetSupportDistance(
+        cv::Mat_<cv::Vec3f>(1, 1, cv::Vec3f(3006.f, 2005.f, 5.f)), volume, 8.f, {}, &error);
+    CHECK(error.find("plane 0 slice 5") != std::string::npos);
+    CHECK(volume.readFailures() >= 1);
+    (void)distance;
+}
+
+TEST_CASE("Range reads: a slice that failed is reported as failed by later lookups, one not stored is not")
+{
+    // As main reports a whole-file fetch that failed, also from the cache.
+    Streamed s;
+    RangeReads on;
+    s.server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (request.path != "/ng/xy/" + gridName(6)) return std::nullopt;
+        return LoopbackHttpServer::Response{503, "down", {}, false};
+    });
+    NormalGridVolume volume(s.dir.string());
+    bool failed = false;
+    CHECK(volume.get_grid(0, 6, &failed) == nullptr);
+    CHECK(failed);
+    failed = false;
+    CHECK(volume.get_grid(0, 6, &failed) == nullptr);
+    CHECK(failed);
+    CHECK(volume.get_grid(0, 40, &failed) == nullptr);
+    CHECK_FALSE(failed);
 }
 
 TEST_CASE("Range reads: in an outage a region that cannot be read is counted, not taken as empty, and reads after it")

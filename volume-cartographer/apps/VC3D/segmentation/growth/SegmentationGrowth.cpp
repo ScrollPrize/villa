@@ -230,8 +230,11 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
         }
         qCInfo(lcSegGrowth) << "  params:" << QString::fromStdString(params.dump());
 
+        // Inpaint-only runs keep all threads: holes are solved in parallel and
+        // written back in a fixed order, so the result does not depend on the
+        // thread count.
         std::optional<ScopedOmpThreadLimit> regularTracerOmpLimit;
-        if (request.method == SegmentationGrowthMethod::Tracer) {
+        if (request.method == SegmentationGrowthMethod::Tracer && !request.inpaintOnly) {
             regularTracerOmpLimit.emplace(1);
             qCInfo(lcSegGrowth) << "  regular tracer OpenMP threads forced to 1";
         }
