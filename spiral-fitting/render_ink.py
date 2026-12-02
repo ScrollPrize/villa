@@ -707,13 +707,14 @@ def main(meshes_dir, volume, remote_url, vc_render_bin, scale, scale_segmentatio
     render_items = chunks + full_items
     render_workers = max(1, min(num_processes, len(render_items)))
     if cache_gb is None and render_workers > 1:
-        # One renderer defaults to at most 16 GiB, or half its usable memory.
+        # One renderer defaults to at most 16 GiB, or half its usable memory when known.
         # Keep the combined decoded cache within that same budget.
-        budget_gb = min(RENDERER_DEFAULT_CACHE_GIB, usable_memory_bytes() // (2 * GIB))
+        memory = usable_memory_bytes()
+        budget_gb = min(RENDERER_DEFAULT_CACHE_GIB, memory // (2 * GIB)) if memory else RENDERER_DEFAULT_CACHE_GIB
         if budget_gb < 2:
             render_workers = 1
-            click.echo('Using one renderer because usable memory is unknown or the shared cache '
-                       'budget is below 2 GiB. Set --cache-gb to override.', err=True)
+            click.echo('Using one renderer because the shared cache budget is below 2 GiB. '
+                       'Set --cache-gb to override.', err=True)
         else:
             render_workers = min(render_workers, budget_gb)
             cache_gb = budget_gb // render_workers

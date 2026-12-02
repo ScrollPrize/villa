@@ -106,7 +106,7 @@ class RenderInkPathTests(unittest.TestCase):
 
     def test_auto_cache_divides_default_by_actual_concurrency(self):
         args = ("--strips", "--no-full-scroll", "--no-flatten", "-j", "7")
-        for memory, expected in ((14, "3"), (64, "8")):
+        for memory, expected in ((14, "3"), (64, "8"), (0, "8")):
             with self.subTest(memory=memory), CliRunner().isolated_filesystem(), \
                  patch.object(render_ink, "usable_memory_bytes", return_value=memory * (1 << 30)):
                 result, commands, _ = self._invoke_render(
@@ -129,19 +129,18 @@ class RenderInkPathTests(unittest.TestCase):
                 self.assertEqual(len(commands), len(windings))
                 self.assertTrue(all("--cache-gb" not in cmd for cmd in commands))
 
-    def test_low_or_unknown_memory_falls_back_to_one_renderer(self):
-        for memory in (0, 3 << 30):
-            with self.subTest(memory=memory), CliRunner().isolated_filesystem(), \
-                 patch.object(render_ink, "usable_memory_bytes", return_value=memory), \
-                 patch.object(render_ink, "ThreadPoolExecutor", wraps=render_ink.ThreadPoolExecutor) as pool:
-                result, commands, _ = self._invoke_render(
-                    np.ones((4, 10), dtype=np.uint8),
-                    ("--strips", "--no-full-scroll", "--no-flatten", "-j", "2"), windings=(1, 19),
-                )
-                self.assertEqual(result.exit_code, 0, result.output)
-                pool.assert_called_once_with(max_workers=1)
-                self.assertEqual(len(commands), 2)
-                self.assertTrue(all("--cache-gb" not in cmd for cmd in commands))
+    def test_low_memory_falls_back_to_one_renderer(self):
+        with CliRunner().isolated_filesystem(), \
+             patch.object(render_ink, "usable_memory_bytes", return_value=3 << 30), \
+             patch.object(render_ink, "ThreadPoolExecutor", wraps=render_ink.ThreadPoolExecutor) as pool:
+            result, commands, _ = self._invoke_render(
+                np.ones((4, 10), dtype=np.uint8),
+                ("--strips", "--no-full-scroll", "--no-flatten", "-j", "2"), windings=(1, 19),
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        pool.assert_called_once_with(max_workers=1)
+        self.assertEqual(len(commands), 2)
+        self.assertTrue(all("--cache-gb" not in cmd for cmd in commands))
 
     def test_auto_cache_reduces_concurrency_to_keep_the_minimum_within_budget(self):
         with CliRunner().isolated_filesystem(), \
@@ -167,9 +166,9 @@ class RenderInkPathTests(unittest.TestCase):
             (v2 / "job/memory.max").write_text("max")
             (v2 / "memory.max").write_text(str(4 << 30))
             (path / "cgroup").write_text("0::/container/job\n5:memory:/job\n")
-            escaped_v2 = str(v2).replace(" ", r"\040")
+            escaped_v1, escaped_v2 = (str(p).replace(" ", r"\040") for p in (v1, v2))
             (path / "mountinfo").write_text(
-                f"1 0 0:1 / {v1} rw - cgroup cgroup rw,memory\n"
+                f"1 0 0:1 / {escaped_v1} rw - cgroup cgroup rw,memory\n"
                 f"2 0 0:2 /container {escaped_v2} rw - cgroup2 cgroup rw\n"
             )
             limits = set(render_ink.linux_cgroup_memory_limits(path))
