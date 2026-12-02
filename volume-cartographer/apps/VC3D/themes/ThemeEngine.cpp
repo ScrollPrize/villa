@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <utility>
 
 namespace vc3d::theme {
 namespace {
@@ -549,18 +550,6 @@ void checkUserStyleSheet(const QString& qss, const ThemeStylesheetPart& part, Th
 
 constexpr auto kStyleSheetProbeName = "vc3dStyleSheetProbe";
 
-QtMessageHandler gPreviousMessageHandler = nullptr;
-
-// Qt reports a style sheet it cannot parse only with a log line naming the
-// widget; the probe's line is the expected outcome of a failed check.
-void probeMessageHandler(QtMsgType type, const QMessageLogContext& context, const QString& message)
-{
-    if (message.contains(QLatin1String(kStyleSheetProbeName)))
-        return;
-    if (gPreviousMessageHandler)
-        gPreviousMessageHandler(type, context, message);
-}
-
 }  // namespace
 
 // Qt stops at the first error its parser cannot recover from (a selector
@@ -568,18 +557,19 @@ void probeMessageHandler(QtMsgType type, const QMessageLogContext& context, cons
 // with at most a log line. So the sheet is applied to a hidden probe widget
 // with a marker rule after it: the marker takes effect only when Qt parsed
 // the sheet to its end. Its id selector outranks any rule a theme could
-// write for the probe.
+// write for the probe. Polishing applies the sheet's rules to the probe, so
+// callers run it only on a sheet that already passed checkUserStyleSheet and
+// the size limit (renderStyleSheet does). Qt's own "Could not parse" warning
+// for a rejected sheet is logged as usual: the message handler is never
+// swapped, so other threads' logging is never touched.
 std::optional<bool> qtParsesStyleSheet(const QString& qss)
 {
     auto* app = qobject_cast<QApplication*>(QCoreApplication::instance());
     if (!app || QThread::currentThread() != app->thread())
         return std::nullopt;
+    if (qss.size() > kMaxStyleSheetChars)
+        return false;
     static const QColor marker(0x12, 0x34, 0x56);
-    gPreviousMessageHandler = qInstallMessageHandler(probeMessageHandler);
-    const auto restore = qScopeGuard([] {
-        qInstallMessageHandler(gPreviousMessageHandler);
-        gPreviousMessageHandler = nullptr;
-    });
     QWidget probe;
     probe.setObjectName(QLatin1String(kStyleSheetProbeName));
     probe.setAttribute(Qt::WA_DontShowOnScreen);
@@ -645,6 +635,36 @@ bool writeNewFile(const QString& path, const QByteArray& contents)
     if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
         return false;
     return file.write(contents) == contents.size() && file.flush();
+}
+
+// What sits at an install target in the user themes folder. Only an
+// installed theme may be replaced: a single-file theme is a regular file
+// <id>.vc3dtheme, and a folder theme a real folder <id> whose
+// theme.vc3dtheme is a regular file. Anything else at those names (a notes
+// folder, a link, a folder named like a theme file) belongs to someone else
+// and is never moved or deleted.
+enum class InstallTarget { Free, Theme, Other };
+
+InstallTarget installTarget(const QString& path, bool folderForm)
+{
+    const QFileInfo info(path);
+    if (!info.exists() && !info.isSymLink())
+        return InstallTarget::Free;
+    if (info.isSymLink())
+        return InstallTarget::Other;
+    if (!folderForm)
+        return info.isFile() ? InstallTarget::Theme : InstallTarget::Other;
+    if (!info.isDir())
+        return InstallTarget::Other;
+    const QFileInfo main(QDir(path).filePath(QLatin1String(kFolderThemeFileName)));
+    return main.isFile() && !main.isSymLink() ? InstallTarget::Theme : InstallTarget::Other;
+}
+
+QString notAThemeMessage(const QString& path)
+{
+    return QStringLiteral("%1 is in the themes folder but is not an installed theme, so it was kept; "
+                          "move or rename it to install this theme")
+        .arg(QDir::toNativeSeparators(path));
 }
 
 void removeInstalled(const QString& path)
@@ -1209,6 +1229,7 @@ QString renderStyleSheet(const ResolvedTheme& theme, const QString& iconKey,
     }
     bool anyUntrusted = false;
     bool rejectedPart = false;
+    qsizetype renderedChars = 0;
     static const QString kQtRejectsStyleSheet =
         QStringLiteral("Qt cannot parse the style sheet and would drop it whole; check each selector "
                        "and declaration, for example for a selector list that ends in a comma");
@@ -1229,10 +1250,19 @@ QString renderStyleSheet(const ResolvedTheme& theme, const QString& iconKey,
             problems->append({part.file, QStringLiteral("the style sheet uses unknown tokens: @%1@")
                                              .arg(unknown.join(QStringLiteral("@, @")))});
         }
+        renderedChars += rendered.size();
         if (!part.trusted) {
-            checkUserStyleSheet(rendered, part, problems);
             anyUntrusted = true;
-            if (qtParsesStyleSheet(rendered) == false) {
+            // The restrictions and the size limit come first: Qt's probe
+            // applies the rules it parses, so it only ever sees a sheet that
+            // passed them.
+            ThemeProblems restrictions;
+            checkUserStyleSheet(rendered, part, &restrictions);
+            const bool restricted = hasErrors(restrictions) || !unknown.isEmpty();
+            problems->append(restrictions);
+            if (restricted || renderedChars > kMaxStyleSheetChars) {
+                rejectedPart = true;
+            } else if (qtParsesStyleSheet(rendered) == false) {
                 problems->append({part.file, kQtRejectsStyleSheet});
                 rejectedPart = true;
             }
@@ -1240,14 +1270,15 @@ QString renderStyleSheet(const ResolvedTheme& theme, const QString& iconKey,
         parts << rendered;
     }
     const QString styleSheet = parts.join(QStringLiteral("\n\n"));
-    // Each part may parse alone and still not together; a built-in sheet
-    // alone is trusted and not checked again.
-    if (anyUntrusted && !rejectedPart && qtParsesStyleSheet(styleSheet) == false)
-        problems->append({theme.filePath, kQtRejectsStyleSheet});
-    if (styleSheet.size() > kMaxStyleSheetChars) {
+    const bool tooLarge = styleSheet.size() > kMaxStyleSheetChars;
+    if (tooLarge) {
         problems->append({theme.filePath, QStringLiteral("the rendered style sheet is larger than %1 KiB")
                                               .arg(kMaxStyleSheetChars / 1024)});
     }
+    // Each part may parse alone and still not together; a built-in sheet
+    // alone is trusted and not checked again.
+    if (anyUntrusted && !rejectedPart && !tooLarge && qtParsesStyleSheet(styleSheet) == false)
+        problems->append({theme.filePath, kQtRejectsStyleSheet});
     return styleSheet;
 }
 
@@ -1806,10 +1837,16 @@ ImportResult importTheme(const QString& location, const QString& userFolder,
         if (!canonicalSource.isEmpty() && QFileInfo(target).canonicalFilePath() == canonicalSource)
             installedSelf = target;
     }
+    // Only an installed theme counts as one: a notes folder or any other
+    // file that shares the id is never offered for replacement or removed.
+    const InstallTarget fileKind = installTarget(fileTarget, false);
+    const InstallTarget folderKind = installTarget(folderTarget, true);
+    if (installedSelf.isEmpty() && folderTheme && folderKind == InstallTarget::Other)
+        return fail(folderTarget, notAThemeMessage(folderTarget));
     if (installedSelf.isEmpty() && !overwrite &&
-        (QFileInfo::exists(fileTarget) || QFileInfo::exists(folderTarget))) {
+        (fileKind == InstallTarget::Theme || folderKind == InstallTarget::Theme)) {
         result.alreadyExists = true;
-        result.installedPath = QFileInfo::exists(folderTarget) ? folderTarget : fileTarget;
+        result.installedPath = folderKind == InstallTarget::Theme ? folderTarget : fileTarget;
         return fail(result.installedPath,
                     QStringLiteral("a theme with the id %1 is already installed").arg(quoted(id)));
     }
@@ -1898,11 +1935,16 @@ ImportResult importTheme(const QString& location, const QString& userFolder,
     const bool asFolder = folderTheme || !definition->stylesheetFile.isEmpty();
     const QString target = asFolder ? folderTarget : fileTarget;
     const QString staged = asFolder ? staging : stagedFile;
+    // Checked again now, on what is there: the target must be free or an
+    // installed theme.
+    if (installTarget(target, asFolder) == InstallTarget::Other)
+        return fail(target, notAThemeMessage(target));
     if (!asFolder && !QFile::rename(stagedTheme, stagedFile))
         return fail(target, QStringLiteral("cannot install the theme"));
 
-    // An installed theme with this id is moved aside first and put back if
-    // the new one cannot be moved in.
+    // An installed theme with this id, in either form, is moved aside first
+    // and put back if the new one cannot be moved in. Whatever else shares
+    // the id stays where it is.
     QList<QPair<QString, QString>> backups;
     const auto restore = [&]() {
         for (const auto& [installed, backup] : backups) {
@@ -1912,10 +1954,10 @@ ImportResult importTheme(const QString& location, const QString& userFolder,
             }
         }
     };
-    for (const QString& installed : {fileTarget, folderTarget}) {
-        const QFileInfo info(installed);
-        if (!info.exists() && !info.isSymLink())
+    for (const auto& [installed, folderForm] : {std::pair{fileTarget, false}, std::pair{folderTarget, true}}) {
+        if (installTarget(installed, folderForm) != InstallTarget::Theme)
             continue;
+        const QFileInfo info(installed);
         const QString backup = user.filePath(QStringLiteral(".backup-%1-%2").arg(info.fileName()).arg(pid));
         removeInstalled(backup);
         if (!QDir().rename(installed, backup)) {

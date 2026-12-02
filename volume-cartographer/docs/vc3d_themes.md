@@ -48,7 +48,11 @@ The Theme submenu also has:
 - **Reload Themes** rescans the folders and lists any theme that has problems.
 
 VC3D asks before an import replaces a theme you already have with the same
-id, and keeps the installed one if the new one cannot be installed.
+id, and keeps the installed one if the new one cannot be installed. Only an
+installed theme is ever replaced: a file `<id>.vc3dtheme`, or a folder
+`<id>` that holds `theme.vc3dtheme`. Anything else in the themes folder with
+that name, such as a notes folder, is left alone, and an import that would
+need its place is refused until you move or rename it.
 
 ## Where themes live
 
@@ -110,8 +114,11 @@ pick another theme or remove the bad one from your themes folder:
 VC3D --theme classic
 ```
 
-`VC3D_THEME=classic` works the same, and deleting the `theme=` line under
-`[appearance]` in `VC3D.ini` makes Classic the saved choice again.
+`VC3D_THEME=classic` works the same. Either one applies Classic before any
+user theme is read or checked, so the Theme menu lists only the built-in
+themes until you choose **View > Theme > Reload Themes**. Deleting the
+`theme=` line under `[appearance]` in `VC3D.ini` makes Classic the saved
+choice again.
 
 ## Making a theme
 
@@ -361,9 +368,11 @@ A theme can add its own Qt style sheet, from a file (`stylesheet`) or inline
 Extra style sheets of base themes are kept, in order, so a theme based on
 yours looks like yours plus its own changes. Qt ignores a style sheet from
 the first error it cannot recover from, so VC3D checks that braces, comments
-and strings are closed and names the line of the first problem, then has Qt's
-own parser read the sheet (on a hidden widget) and refuses it if Qt stops
-early, for example at a selector list that ends in a comma. An import, a
+and strings are closed and names the line of the first problem, then, once the sheet has passed every other
+check below (including the rendered-size limit), has Qt's own parser read it
+(on a hidden widget) and refuses it if Qt stops early, for example at a
+selector list that ends in a comma. Qt logs its usual "Could not parse" line
+for such a sheet. An import, a
 theme switch and a live reload all refuse such a sheet and keep the working
 one. An unknown placeholder is an error; text inside comments is not
 checked. A style sheet may only style widgets: `qproperty-*` is refused, and

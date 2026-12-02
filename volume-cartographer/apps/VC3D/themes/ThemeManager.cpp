@@ -196,9 +196,6 @@ ThemeProblems ThemeManager::rescan(ThemeRegistry* registry) const
 void ThemeManager::initialize(const QString& settingsFile, const QString& overrideTheme)
 {
     _settingsFile = settingsFile;
-    _discoveryProblems = rescan(&_registry);
-    for (const auto& problem : _discoveryProblems)
-        qWarning("VC3D theme: %s", qPrintable(formatProblems({problem})));
 
     QList<QPair<QString, QString>> choices;
     const QString override = overrideTheme.trimmed().isEmpty() ? _startupOverride : overrideTheme.trimmed();
@@ -207,6 +204,25 @@ void ThemeManager::initialize(const QString& settingsFile, const QString& overri
     const QString environment = qEnvironmentVariable("VC3D_THEME").trimmed();
     if (!environment.isEmpty())
         choices.append({QStringLiteral("VC3D_THEME"), environment});
+
+    // --theme classic (or VC3D_THEME=classic) is the way out of a theme
+    // that makes VC3D hard to use, so it is handled before any user theme is
+    // read or checked: only the built-in themes are listed until View >
+    // Theme > Reload Themes.
+    if (!choices.isEmpty() && normalizeThemeId(choices.front().second) == QLatin1String(kClassicId)) {
+        _discoveryProblems = {{QString(),
+                               QStringLiteral("user themes were not loaded because %1 asked for Classic; "
+                                              "choose View > Theme > Reload Themes to load them")
+                                   .arg(choices.front().first),
+                               true}};
+        qWarning("VC3D theme: %s", qPrintable(formatProblems(_discoveryProblems)));
+        if (setTheme(QString::fromLatin1(kClassicId), false))
+            return;
+    }
+
+    _discoveryProblems = rescan(&_registry);
+    for (const auto& problem : _discoveryProblems)
+        qWarning("VC3D theme: %s", qPrintable(formatProblems({problem})));
     if (!_settingsFile.isEmpty()) {
         QSettings settings(_settingsFile, QSettings::IniFormat);
         const QString saved = settings.value(vc3d::settings::appearance::THEME,

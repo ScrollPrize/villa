@@ -422,7 +422,9 @@ void MenuActionController::importThemeFrom(const QString& path)
     if (!outcome.ok && outcome.alreadyExists) {
         const auto answer = QMessageBox::question(
             _window, QObject::tr("Import Theme"),
-            QObject::tr("A theme with the id \"%1\" is already installed. Replace it?").arg(outcome.id));
+            QObject::tr("A theme with the id \"%1\" is already installed at\n%2\n\nReplace it? "
+                        "Only that theme is replaced.")
+                .arg(outcome.id, QDir::toNativeSeparators(outcome.installedPath)));
         if (answer != QMessageBox::Yes) {
             return;
         }

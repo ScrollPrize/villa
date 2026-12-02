@@ -997,6 +997,145 @@ private slots:
         QCOMPARE(file.readAll(), installed);
     }
 
+    void importKeepsWhatIsNotATheme()
+    {
+        QTemporaryDir source;
+        QTemporaryDir user;
+        ThemeRegistry registry;
+        const auto read = [](const QString& path) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+
+        // A notes folder that shares the id is not an installed theme: the
+        // import neither asks to replace it nor touches it.
+        writeFile(user.filePath("ocean-night/notes.txt"), "my notes");
+        writeFile(source.filePath("Ocean Night.vc3dtheme"), themeJson("Ocean Night"));
+        ImportResult result = importTheme(source.filePath("Ocean Night.vc3dtheme"), user.path(), false, registry);
+        QVERIFY2(result.ok, qPrintable(formatProblems(result.problems)));
+        QVERIFY(!result.alreadyExists);
+        QCOMPARE(read(user.filePath("ocean-night/notes.txt")), QByteArray("my notes"));
+
+        // Replacing the installed single-file theme keeps the notes too.
+        result = importTheme(source.filePath("Ocean Night.vc3dtheme"), user.path(), false, registry);
+        QVERIFY(result.alreadyExists);
+        QCOMPARE(result.installedPath, user.filePath("ocean-night.vc3dtheme"));
+        result = importTheme(source.filePath("Ocean Night.vc3dtheme"), user.path(), true, registry);
+        QVERIFY2(result.ok, qPrintable(formatProblems(result.problems)));
+        QCOMPARE(read(user.filePath("ocean-night/notes.txt")), QByteArray("my notes"));
+
+        // A folder theme cannot take the notes folder's place, even with
+        // overwrite; the installed theme and the notes both stay.
+        writeFile(source.filePath("folders/ocean-night/theme.vc3dtheme"), themeJson("Ocean Night"));
+        const QByteArray fileTheme = read(user.filePath("ocean-night.vc3dtheme"));
+        result = importTheme(source.filePath("folders/ocean-night"), user.path(), true, registry);
+        QVERIFY(!result.ok);
+        QVERIFY(!result.alreadyExists);
+        QVERIFY(containsMessage(result.problems, QStringLiteral("not an installed theme"), false));
+        QCOMPARE(read(user.filePath("ocean-night.vc3dtheme")), fileTheme);
+        QCOMPARE(read(user.filePath("ocean-night/notes.txt")), QByteArray("my notes"));
+        QCOMPARE(entriesIn(user.path()), (QStringList{"ocean-night", "ocean-night.vc3dtheme"}));
+
+        // Nor can a single file that installs as a folder (it has its own
+        // style sheet).
+        writeFile(source.filePath("sheet/ocean-night.vc3dtheme"),
+                  themeJson("Ocean Night", {}, "'stylesheet': 'extra.qss'"));
+        writeFile(source.filePath("sheet/extra.qss"), "QLabel { color: @text@; }");
+        result = importTheme(source.filePath("sheet/ocean-night.vc3dtheme"), user.path(), true, registry);
+        QVERIFY(!result.ok);
+        QVERIFY(containsMessage(result.problems, QStringLiteral("not an installed theme"), false));
+        QCOMPARE(read(user.filePath("ocean-night.vc3dtheme")), fileTheme);
+        QCOMPARE(entriesIn(user.path()), (QStringList{"ocean-night", "ocean-night.vc3dtheme"}));
+        QCOMPARE(entriesIn(user.filePath("ocean-night")), QStringList{"notes.txt"});
+
+        // A folder named like a single-file theme is not one either.
+        QVERIFY(QDir(user.path()).mkpath("tide.vc3dtheme"));
+        writeFile(user.filePath("tide.vc3dtheme/keep.txt"), "keep");
+        writeFile(source.filePath("tide.vc3dtheme"), themeJson("Tide"));
+        result = importTheme(source.filePath("tide.vc3dtheme"), user.path(), true, registry);
+        QVERIFY(!result.ok);
+        QVERIFY(containsMessage(result.problems, QStringLiteral("not an installed theme"), false));
+        QCOMPARE(read(user.filePath("tide.vc3dtheme/keep.txt")), QByteArray("keep"));
+
+        // A genuine installed theme can still change format: the folder
+        // version replaces the single file.
+        writeFile(source.filePath("grain.vc3dtheme"), themeJson("Grain"));
+        result = importTheme(source.filePath("grain.vc3dtheme"), user.path(), false, registry);
+        QVERIFY2(result.ok, qPrintable(formatProblems(result.problems)));
+        writeFile(source.filePath("folders/grain/theme.vc3dtheme"), themeJson("Grain"));
+        result = importTheme(source.filePath("folders/grain"), user.path(), false, registry);
+        QVERIFY(result.alreadyExists);
+        result = importTheme(source.filePath("folders/grain"), user.path(), true, registry);
+        QVERIFY2(result.ok, qPrintable(formatProblems(result.problems)));
+        QVERIFY(!QFileInfo::exists(user.filePath("grain.vc3dtheme")));
+        QVERIFY(QFileInfo(user.filePath("grain/theme.vc3dtheme")).isFile());
+        // No backups or staging copies are left behind.
+        for (const QString& entry : entriesIn(user.path()))
+            QVERIFY2(!entry.startsWith(QLatin1Char('.')), qPrintable(entry));
+    }
+
+    void restrictionsComeBeforeQtSeesTheSheet()
+    {
+        // A sheet that breaks a restriction never reaches Qt's probe, which
+        // would apply its rules: no "Could not parse" line from the probe,
+        // and the restriction is the reported reason.
+        QTest::failOnWarning(QRegularExpression(QStringLiteral("vc3dStyleSheetProbe")));
+        QTemporaryDir dir;
+        ThemeProblems problems = styleSheetProblems(
+            dir.filePath("restricted"), "QPushButton { qproperty-text: \"Save\"; }\nQLabel, { color: red; }");
+        QVERIFY(containsMessage(problems, QStringLiteral("\"qproperty-text\""), false));
+        QVERIFY(!containsMessage(problems, QStringLiteral("Qt cannot parse"), false));
+
+        // The rendered size is checked before the probe too: tokens can
+        // expand a sheet within the file limit past the rendered limit.
+        const QString folder = dir.filePath("expanding");
+        const QString mono(kMaxTokenValueChars, QLatin1Char('a'));
+        writeFile(QDir(folder).filePath("theme.vc3dtheme"),
+                  themeJson("Expanding", {},
+                            QStringLiteral("'stylesheet': 'extra.qss', 'tokens': {'mono': '%1'}").arg(mono)));
+        QByteArray qss;
+        while (qss.size() < 60 * 1024)
+            qss += "QLabel { font-family: @mono@; }\n";
+        qss += "QLabel, { color: red; }\n";
+        writeFile(QDir(folder).filePath("extra.qss"), qss);
+        problems.clear();
+        const auto definition = loadTheme(folder, ThemeSource::User, &problems);
+        QVERIFY2(definition, qPrintable(formatProblems(problems)));
+        ThemeRegistry registry;
+        const auto theme = registry.resolve(*definition, &problems);
+        QVERIFY(theme);
+        QVERIFY(!checkRendering(*theme, &problems));
+        QVERIFY(containsMessage(problems, QStringLiteral("larger than"), false));
+        QVERIFY(!containsMessage(problems, QStringLiteral("Qt cannot parse"), false));
+    }
+
+    void startupClassicSkipsUserThemes()
+    {
+        // --theme classic is the way out of a bad theme, so no user theme is
+        // read or checked before it applies.
+        QTemporaryDir user;
+        QTemporaryDir cache;
+        writeFile(user.filePath("broken.vc3dtheme"), "{ not json");
+        writeFile(user.filePath("fine.vc3dtheme"), themeJson("Fine", "modern-dark"));
+        ThemeManager manager;
+        manager.setUserThemesDirectory(user.path());
+        manager.setIconCacheDirectory(cache.path());
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("user themes were not loaded")));
+        manager.initialize(QString(), QStringLiteral("classic"));
+        QCOMPARE(manager.currentThemeId(), QStringLiteral("classic"));
+        for (const auto& info : manager.themes())
+            QVERIFY2(info.id != QLatin1String("fine"), "user themes are not listed until a reload");
+        QVERIFY(!containsMessage(manager.discoveryProblems(), QStringLiteral("broken"), false));
+
+        // Reload Themes loads them.
+        manager.reloadThemes();
+        bool listed = false;
+        for (const auto& info : manager.themes())
+            listed = listed || info.id == QLatin1String("fine");
+        QVERIFY(listed);
+        QCOMPARE(manager.currentThemeId(), QStringLiteral("classic"));
+    }
+
     void importChecksFilesBeforeCopying()
     {
         QTemporaryDir source;
