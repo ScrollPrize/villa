@@ -6,6 +6,7 @@
 #include "vc/ui/VCCollection.hpp"
 #include "SurfaceCatalog.hpp"
 #include "overlays/InkDetectionOverlayController.hpp"
+#include "overlays/InpaintTrust.hpp"
 #include "vc/core/types/Volume.hpp"
 #include <nlohmann/json.hpp>
 #include <vc_reader/zarr.hpp>
@@ -491,6 +492,171 @@ TEST_CASE("ink detection overlay flips the displayed image")
     CHECK(qRed(overlay.selectedImageForTesting().pixel(2, 1)) == 30);
 }
 
+namespace {
+
+// A 3x3 surface whose middle row was filled, scored trusted / check / do not read.
+struct TrustFixture {
+    fs::path root = tempRoot("trust");
+    std::shared_ptr<QuadSurface> surface;
+    cv::Mat_<uint8_t> trust = cv::Mat_<uint8_t>(3, 3, uint8_t(0));
+
+    TrustFixture()
+    {
+        cv::Mat_<cv::Vec3f> points(3, 3);
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+                points(y, x) = cv::Vec3f(100.0f + x, 200.0f + y, 300.0f);
+        surface = std::make_shared<QuadSurface>(points, cv::Vec2f(1.0f, 1.0f));
+        surface->id = "filled";
+        surface->path = root;
+        trust(1, 0) = vc3d::inpaint_trust::Trusted;
+        trust(1, 1) = vc3d::inpaint_trust::Check;
+        trust(1, 2) = vc3d::inpaint_trust::DoNotRead;
+        surface->setChannel(vc3d::inpaint_trust::kChannel, trust);
+    }
+
+    // What the second-opinion tool writes for the surface as it is now.
+    nlohmann::json report() const
+    {
+        double sum = 0.0;
+        for (int x = 0; x < 3; ++x) {
+            const cv::Vec3f p = (*surface->rawPointsPtr())(1, x);
+            sum += double(p[0]) + double(p[1]) + double(p[2]);
+        }
+        return {{"fingerprint", {{"rows", 3}, {"cols", 3}, {"scored_cells", 3}, {"coord_sum", sum}}}};
+    }
+    void writeReport(const nlohmann::json& body) const
+    {
+        writeFile(root / vc3d::inpaint_trust::kReportFile, body.dump());
+    }
+};
+
+} // namespace
+
+TEST_CASE("inpaint trust classes are only current for the fill they were scored on")
+{
+    namespace trust = vc3d::inpaint_trust;
+    TrustFixture f;
+    const auto report = f.report();
+    const cv::Mat_<cv::Vec3f> points = f.surface->rawPointsPtr()->clone();
+
+    auto summary = trust::summarize(f.trust, points, report);
+    CHECK(summary.current);
+    CHECK(summary.trusted == 1);
+    CHECK(summary.check == 1);
+    CHECK(summary.doNotRead == 1);
+
+    // A filled cell moved by a tenth of a voxel (e.g. another Inpaint run).
+    cv::Mat_<cv::Vec3f> moved = points.clone();
+    moved(1, 1)[2] += 0.1f;
+    summary = trust::summarize(f.trust, moved, report);
+    CHECK(!summary.current);
+    CHECK(summary.reason == "filled cells moved since scoring");
+
+    // A scored cell removed from the surface.
+    cv::Mat_<cv::Vec3f> removed = points.clone();
+    removed(1, 0) = cv::Vec3f(-1.0f, -1.0f, -1.0f);
+    CHECK(!trust::summarize(f.trust, removed, report).current);
+
+    // Regrown to another grid size, a report without fingerprint, or no report.
+    CHECK(!trust::summarize(f.trust, cv::Mat_<cv::Vec3f>(4, 3, cv::Vec3f(1, 1, 1)), report).current);
+    CHECK(!trust::summarize(f.trust, points, nlohmann::json{{"filled_cells", 3}}).current);
+    CHECK(!trust::summarize(f.trust, points, nlohmann::json()).current);
+
+    // Out-of-date classes never draw a fill as trusted or check.
+    CHECK(trust::colour(trust::Trusted, false) == trust::colour(trust::DoNotRead, true));
+    CHECK(trust::colour(trust::Check, false) == trust::colour(trust::DoNotRead, true));
+    CHECK(trust::colour(trust::None, false)[3] == 0);
+    CHECK(trust::colour(trust::Trusted, true) != trust::colour(trust::DoNotRead, true));
+}
+
+TEST_CASE("ink detection overlay offers and draws the inpaint trust classes")
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    TrustFixture f;
+    f.writeReport(f.report());
+
+    CState state;
+    state.setSurface("segmentation", f.surface, false, false);
+    InkDetectionOverlayController overlay(&state);
+    overlay.refreshAvailableDetections();
+
+    const auto trustOption = [&]() -> const InkDetectionOverlayController::Option* {
+        for (const auto& option : overlay.options())
+            if (option.surfaceChannel == vc3d::inpaint_trust::kChannel) return &option;
+        return nullptr;
+    };
+    REQUIRE(trustOption() != nullptr);
+    CHECK(trustOption()->label.startsWith("Inpaint trust: 1 trusted (green), 1 check (yellow), 1 do not read (red)"));
+
+    overlay.setSelectedPath(trustOption()->localPath);
+    const QImage& image = overlay.selectedImageForTesting();
+    REQUIRE(!image.isNull());
+    CHECK(qAlpha(image.pixel(0, 0)) == 0); // traced cell: clear
+    CHECK(qGreen(image.pixel(0, 1)) > qRed(image.pixel(0, 1))); // trusted: green
+    CHECK(qRed(image.pixel(1, 1)) > 200);
+    CHECK(qGreen(image.pixel(1, 1)) > 150); // check: yellow
+    CHECK(qRed(image.pixel(2, 1)) > 200);
+    CHECK(qGreen(image.pixel(2, 1)) < 60); // do not read: red
+
+    // The fill changes in place (another Inpaint run): the classes go out of date
+    // and every scored cell turns red.
+    (*f.surface->rawPointsPtr())(1, 0)[0] += 2.0f;
+    state.setSurface("segmentation", f.surface, false, true);
+    REQUIRE(trustOption() != nullptr);
+    CHECK(trustOption()->label.startsWith("Inpaint trust OUT OF DATE (filled cells moved since scoring)"));
+    overlay.setSelectedPath(trustOption()->localPath);
+    const QImage& stale = overlay.selectedImageForTesting();
+    REQUIRE(!stale.isNull());
+    CHECK(qGreen(stale.pixel(0, 1)) < 60);
+    CHECK(qGreen(stale.pixel(1, 1)) < 60);
+    CHECK(qRed(stale.pixel(0, 1)) > 200);
+}
+
+TEST_CASE("inpaint trust report is read from the surface meta, as a store import keeps it")
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    const auto labelOf = [](InkDetectionOverlayController& overlay) {
+        for (const auto& option : overlay.options())
+            if (option.surfaceChannel == vc3d::inpaint_trust::kChannel) return option.label;
+        return QString();
+    };
+    {
+        // No report anywhere: shown, but out of date.
+        TrustFixture f;
+        CState state;
+        state.setSurface("segmentation", f.surface, false, false);
+        InkDetectionOverlayController overlay(&state);
+        overlay.refreshAvailableDetections();
+        CHECK(labelOf(overlay).startsWith("Inpaint trust OUT OF DATE (no fingerprint"));
+    }
+    {
+        TrustFixture f;
+        f.surface->path.clear();
+        f.surface->meta = nlohmann::json::object();
+        f.surface->meta[vc3d::inpaint_trust::kChannel] = f.report();
+        CState state;
+        state.setSurface("segmentation", f.surface, false, false);
+        InkDetectionOverlayController overlay(&state);
+        overlay.refreshAvailableDetections();
+        CHECK(labelOf(overlay).startsWith("Inpaint trust: 1 trusted"));
+    }
+    {
+        // A store import keeps the tifxyz meta.json under "source".
+        TrustFixture f;
+        f.surface->path.clear();
+        f.surface->meta = nlohmann::json::object();
+        f.surface->meta["source"][vc3d::inpaint_trust::kChannel] = f.report();
+        CState state;
+        state.setSurface("segmentation", f.surface, false, false);
+        InkDetectionOverlayController overlay(&state);
+        overlay.refreshAvailableDetections();
+        CHECK(labelOf(overlay).startsWith("Inpaint trust: 1 trusted"));
+    }
+}
+
 TEST_CASE("Project stores are peers with independent persistent per-kind selections")
 {
     const auto project = vc::test::createTestProject();
@@ -639,4 +805,62 @@ TEST_CASE("inpaint support flags are drawn on their own vertices under a non-aff
     CHECK(!unsupported.front().contains(vertexToScene(1, 1)));
     CHECK(!unsupported.front().contains(vertexToScene(1, 2)));
     CHECK(!unsupported.front().contains(vertexToScene(2, 0)));
+}
+
+TEST_CASE("inpaint trust classes are drawn on their own vertices, and all red when out of date")
+{
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    int argc = 0;
+    QApplication app(argc, nullptr);
+    CState state;
+    namespace trust = vc3d::inpaint_trust;
+
+    TrustFixture f;
+    f.surface->meta[trust::kChannel] = f.report();
+    SupportProbeOverlay overlay(&state);
+    state.setSurface("segmentation", f.surface, false, false);
+    const auto select = [&]() {
+        for (const auto& option : overlay.options())
+            if (option.surfaceChannel == trust::kChannel) overlay.setSelectedPath(option.localPath);
+    };
+    select();
+    // Published-image flips do not move classes that belong to vertices.
+    overlay.setHorizontalFlip(true);
+
+    SupportFakeViewer viewer;
+    viewer.setCurrentSurface(f.surface);
+    const cv::Vec3f center = f.surface->center();
+    auto vertexToScene = [&](int row, int col) {
+        return viewer.surfaceCoordsToScene(float(col) - center[0], float(row) - center[1]);
+    };
+    const auto colourAt = [&](int row, int col) {
+        QColor found; // invalid: nothing drawn there
+        for (const auto& primitive : overlay.primitivesFor(&viewer)) {
+            const auto* path = std::get_if<ViewerOverlayControllerBase::PainterPathPrimitive>(&primitive);
+            REQUIRE(path != nullptr);
+            if (path->path.contains(vertexToScene(row, col))) found = path->style.brushColor;
+        }
+        return found;
+    };
+    const auto is = [](const QColor& colour, trust::Class cls) {
+        const cv::Vec4b c = trust::colour(cls, true);
+        return colour.isValid() && colour.red() == c[2] && colour.green() == c[1] && colour.blue() == c[0];
+    };
+    CHECK(is(colourAt(1, 0), trust::Trusted));
+    CHECK(is(colourAt(1, 1), trust::Check));
+    CHECK(is(colourAt(1, 2), trust::DoNotRead));
+    CHECK(!colourAt(0, 0).isValid()); // traced cells stay clear
+    CHECK(!colourAt(2, 2).isValid());
+
+    // The fill moved after scoring: every scored cell is drawn "do not read".
+    (*f.surface->rawPointsPtr())(1, 0)[2] += 5.0f;
+    state.setSurface("segmentation", nullptr, false, false);
+    state.setSurface("segmentation", f.surface, false, false);
+    select();
+    CHECK(is(colourAt(1, 0), trust::DoNotRead));
+    CHECK(is(colourAt(1, 1), trust::DoNotRead));
+    CHECK(is(colourAt(1, 2), trust::DoNotRead));
+    CHECK(!colourAt(0, 0).isValid());
 }

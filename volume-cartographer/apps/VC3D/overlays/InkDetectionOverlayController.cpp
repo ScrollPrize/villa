@@ -14,9 +14,13 @@
 #include "vc/tracer/Tracer.hpp"
 #include <QPolygonF>
 #include <QPainterPath>
+#include "InpaintTrust.hpp"
+#include <nlohmann/json.hpp>
+#include <fstream>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <iterator>
@@ -71,6 +75,76 @@ cv::Mat inpaintSupportFlags(QuadSurface& surface)
         return {};
     }
     return support;
+}
+
+// The second opinion's trust classes: trusted green, check yellow, do not read red.
+// Classes that no longer match the surface are all drawn red.
+QImage inpaintTrustImage(const cv::Mat& trust, bool current)
+{
+    if (trust.empty() || trust.type() != CV_8UC1) {
+        return {};
+    }
+    QImage image(trust.cols, trust.rows, QImage::Format_ARGB32);
+    for (int y = 0; y < trust.rows; ++y) {
+        auto* out = reinterpret_cast<QRgb*>(image.scanLine(y));
+        const auto* in = trust.ptr<uint8_t>(y);
+        for (int x = 0; x < trust.cols; ++x) {
+            const cv::Vec4b c = vc3d::inpaint_trust::colour(in[x], current);
+            out[x] = qRgba(c[2], c[1], c[0], c[3]);
+        }
+    }
+    return image;
+}
+
+bool hasRegisteredChannel(const QuadSurface& surface, const std::string& name)
+{
+    const auto names = surface.channelNames();
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+// The second opinion's trust classes as stored with the surface (loaded from
+// the store if needed), or empty when there are none. They may describe an
+// older fill or another grid: summarize() decides whether they are current.
+cv::Mat inpaintTrustClasses(QuadSurface& surface)
+{
+    if (!hasRegisteredChannel(surface, vc3d::inpaint_trust::kChannel)) {
+        return {};
+    }
+    try {
+        return surface.channel(vc3d::inpaint_trust::kChannel, SURF_CHANNEL_NORESIZE);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+// The second opinion's report, written into the tifxyz meta.json: found in the
+// surface's meta, under "source" once imported into a store, else read from
+// second_opinion.json beside a tifxyz directory.
+nlohmann::json readSecondOpinionReport(const QuadSurface& surface)
+{
+    const auto fromMeta = [](const nlohmann::json& meta) -> const nlohmann::json* {
+        if (meta.is_object() && meta.contains(vc3d::inpaint_trust::kChannel) &&
+            meta.at(vc3d::inpaint_trust::kChannel).is_object()) {
+            return &meta.at(vc3d::inpaint_trust::kChannel);
+        }
+        return nullptr;
+    };
+    if (const auto* report = fromMeta(surface.meta)) {
+        return *report;
+    }
+    if (surface.meta.is_object() && surface.meta.contains("source")) {
+        if (const auto* report = fromMeta(surface.meta.at("source"))) {
+            return *report;
+        }
+    }
+    if (surface.path.empty()) {
+        return {};
+    }
+    std::ifstream in(surface.path / vc3d::inpaint_trust::kReportFile);
+    if (!in) {
+        return {};
+    }
+    return nlohmann::json::parse(in, nullptr, false);
 }
 
 cv::Mat_<uint8_t> toU8Scalar(const cv::Mat& src)
@@ -343,19 +417,35 @@ void InkDetectionOverlayController::collectPrimitives(
         // Each flag is a cell centred on its own vertex, its corners mapped one
         // by one, so it stays on the scored vertex under any projection of the
         // grid (flipped or rotated axes, perspective).
-        const cv::Mat support = inpaintSupportFlags(*surface);
-        if (support.empty()) {
-            return;
+        const bool isTrust = selectedOption->surfaceChannel == vc3d::inpaint_trust::kChannel;
+        const cv::Mat flags = isTrust ? inpaintTrustClasses(*surface) : inpaintSupportFlags(*surface);
+        // One colour per flag value; an invalid colour leaves the cell clear.
+        std::array<QColor, 4> colours;
+        if (isTrust) {
+            if (flags.empty() || flags.type() != CV_8UC1 || flags.size() != points->size()) {
+                return; // classes of another grid cannot be placed on this one
+            }
+            const bool current = vc3d::inpaint_trust::summarize(
+                flags, *points, readSecondOpinionReport(*surface)).current;
+            for (uint8_t cls = 1; cls < colours.size(); ++cls) {
+                const cv::Vec4b c = vc3d::inpaint_trust::colour(cls, current);
+                colours[cls] = QColor(c[2], c[1], c[0]);
+            }
+        } else {
+            if (flags.empty()) {
+                return;
+            }
+            colours[INPAINT_WEAK] = QColor(255, 200, 0);
+            colours[INPAINT_UNSUPPORTED] = QColor(230, 30, 30);
         }
         auto cellToScene = [&](float row, float col) -> QPointF {
             return viewer->surfaceCoordsToScene(col / surfScale[0] - center[0], row / surfScale[1] - center[1]);
         };
-        QPainterPath weak;
-        QPainterPath unsupported;
-        for (int r = 0; r < support.rows; ++r) {
-            const auto* flags = support.ptr<uint8_t>(r);
-            for (int c = 0; c < support.cols; ++c) {
-                if (flags[c] != INPAINT_WEAK && flags[c] != INPAINT_UNSUPPORTED) continue;
+        std::array<QPainterPath, 4> paths;
+        for (int r = 0; r < flags.rows; ++r) {
+            const auto* row = flags.ptr<uint8_t>(r);
+            for (int c = 0; c < flags.cols; ++c) {
+                if (row[c] >= colours.size() || !colours[row[c]].isValid()) continue;
                 if ((*points)(r, c)[0] == -1.f) continue;
                 const QPolygonF cell{cellToScene(r - 0.5f, c - 0.5f), cellToScene(r - 0.5f, c + 0.5f),
                                      cellToScene(r + 0.5f, c + 0.5f), cellToScene(r + 0.5f, c - 0.5f)};
@@ -364,9 +454,8 @@ void InkDetectionOverlayController::collectPrimitives(
                     })) {
                     continue;
                 }
-                QPainterPath& path = flags[c] == INPAINT_WEAK ? weak : unsupported;
-                path.addPolygon(cell);
-                path.closeSubpath();
+                paths[row[c]].addPolygon(cell);
+                paths[row[c]].closeSubpath();
             }
         }
         const int alpha = std::clamp(static_cast<int>(std::lround(_opacity * 255.0 / 100.0)), 0, 255);
@@ -374,13 +463,11 @@ void InkDetectionOverlayController::collectPrimitives(
         style.penStyle = Qt::NoPen;
         style.penColor = Qt::transparent;
         style.z = kInkDetectionZ;
-        if (!weak.isEmpty()) {
-            style.brushColor = QColor(255, 200, 0, alpha);
-            builder.addPainterPath(weak, style);
-        }
-        if (!unsupported.isEmpty()) {
-            style.brushColor = QColor(230, 30, 30, alpha);
-            builder.addPainterPath(unsupported, style);
+        for (size_t value = 0; value < paths.size(); ++value) {
+            if (paths[value].isEmpty()) continue;
+            style.brushColor = colours[value];
+            style.brushColor.setAlpha(alpha);
+            builder.addPainterPath(paths[value], style);
         }
         return;
     }
@@ -441,6 +528,10 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
             quad && !inpaintSupportFlags(*quad).empty()) {
             next.push_back(inpaintSupportOption());
         }
+        if (const auto quad = std::dynamic_pointer_cast<QuadSurface>(surface);
+            quad && hasRegisteredChannel(*quad, vc3d::inpaint_trust::kChannel)) {
+            next.push_back(inpaintTrustOption(*quad));
+        }
     }
 
     std::filesystem::path nextSelectedPath;
@@ -457,7 +548,7 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
 
     const bool sameOptions = next.size() == _options.size() &&
         std::equal(next.begin(), next.end(), _options.begin(), [](const Option& a, const Option& b) {
-            return a.localPath == b.localPath;
+            return a.localPath == b.localPath && a.label == b.label;
         });
     if (nextSegmentKey == _selectedSegmentKey && sameOptions && nextSelectedPath == _selectedPath) {
         return;
@@ -492,8 +583,41 @@ InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintSupp
     return option;
 }
 
+InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintTrustOption(QuadSurface& surface)
+{
+    namespace trust = vc3d::inpaint_trust;
+    const auto* points = std::as_const(surface).rawPointsPtr();
+    const auto summary = trust::summarize(inpaintTrustClasses(surface),
+                                          points ? *points : cv::Mat_<cv::Vec3f>(),
+                                          readSecondOpinionReport(surface));
+    Option option;
+    if (summary.current) {
+        option.label = tr("Inpaint trust: %1 trusted (green), %2 check (yellow), %3 do not read (red)")
+                           .arg(summary.trusted).arg(summary.check).arg(summary.doNotRead);
+    } else {
+        option.label = tr("Inpaint trust OUT OF DATE (%1): all %2 scored fills shown red, re-run the second opinion")
+                           .arg(QString::fromStdString(summary.reason)).arg(summary.scored());
+    }
+    option.localPath = std::filesystem::path("surface-channel") / trust::kChannel;
+    option.surfaceChannel = trust::kChannel;
+    return option;
+}
+
 void InkDetectionOverlayController::refreshSurfaceChannelOption()
 {
+    auto trustSurface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+    if (trustSurface && hasRegisteredChannel(*trustSurface, vc3d::inpaint_trust::kChannel)) {
+        // The fill changed in place: the trust classes may no longer apply.
+        const auto existing = std::find_if(_options.begin(), _options.end(), [](const Option& option) {
+            return option.surfaceChannel == vc3d::inpaint_trust::kChannel;
+        });
+        if (existing == _options.end() || existing->label != inpaintTrustOption(*trustSurface).label) {
+            _selectedSegmentKey.clear();
+            refreshOptionsForActiveSurface();
+            return;
+        }
+    }
+
     auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
     const bool hasChannel = surface && !inpaintSupportFlags(*surface).empty();
     const auto existing = std::find_if(_options.begin(), _options.end(), [](const Option& option) {
@@ -530,7 +654,15 @@ void InkDetectionOverlayController::loadSelectedImage()
         // vertices from the surface itself (collectPrimitives), so published
         // ink flips and the image placement do not apply to them.
         LoadedImage loaded;
-        loaded.baseImage = inpaintSupportImage(inpaintSupportFlags(*surface));
+        if (selectedOption->surfaceChannel == vc3d::inpaint_trust::kChannel) {
+            const cv::Mat trust = inpaintTrustClasses(*surface);
+            const auto* points = std::as_const(*surface).rawPointsPtr();
+            const bool current = vc3d::inpaint_trust::summarize(
+                trust, points ? *points : cv::Mat_<cv::Vec3f>(), readSecondOpinionReport(*surface)).current;
+            loaded.baseImage = inpaintTrustImage(trust, current);
+        } else {
+            loaded.baseImage = inpaintSupportImage(inpaintSupportFlags(*surface));
+        }
         loaded.image = loaded.baseImage;
         _selectedImage = std::move(loaded);
         return;

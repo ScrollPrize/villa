@@ -82,6 +82,7 @@ private:
 
     void loadSelectedImage();
     static Option inpaintSupportOption();
+    static Option inpaintTrustOption(QuadSurface& surface);
     void refreshSurfaceChannelOption();
     QImage applyImageFlips(const QImage& image) const;
     QImage renderSingleChannelImage(const cv::Mat_<uint8_t>& scalar,
