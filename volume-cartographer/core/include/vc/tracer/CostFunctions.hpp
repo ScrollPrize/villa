@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <utility>
 
 
@@ -330,7 +331,19 @@ struct NormalConstraintPlane {
      };
  
      // Caching for nearby paths
-     using PathCachePayload = std::vector<std::vector<cv::Point>>;
+     // The runs of consecutive grid segments near the edge, and for each of their
+     // segments, in the same order, the values that every evaluation needs: the
+     // middle of the segment and its unit normal. They depend on the segment only,
+     // so they are made once when the cache is filled.
+     struct SegGeom {
+         cv::Point2f mid;
+         cv::Point2f normal;
+     };
+     struct PathCachePayload {
+         std::vector<std::vector<cv::Point>> paths;
+         std::vector<SegGeom> segs;
+         bool empty() const { return paths.empty(); }
+     };
      mutable std::array<PointPairCache<PathCachePayload>, 2> path_caches_;
  
      // Caching for snapping loss results
@@ -540,34 +553,82 @@ struct NormalConstraintPlane {
         return dx * dx + dy * dy;
     }
 
-    PathCachePayload filter_and_split_paths(const std::vector<std::shared_ptr<std::vector<cv::Point>>>& raw_paths, const cv::Point2f& p1, const cv::Point2f& p2) const {
-        PathCachePayload filtered_paths;
-        for (const std::shared_ptr<std::vector<cv::Point>>& path_ptr : raw_paths) {
-            const std::vector<cv::Point>& path = *path_ptr;
-            if (path.size() < 2) continue;
+    // The segments of the stored paths whose middle lies within the query radius of
+    // the middle of the edge p1-p2, as runs of consecutive segments of one path, with
+    // the per-segment values of SegGeom.
+    PathCachePayload filter_and_split_paths(const vc::core::util::GridStore::QueryPaths& raw, const cv::Point2f& p1, const cv::Point2f& p2) const {
+        return filter_paths(raw, p1, p2, query_radius_);
+    }
 
-            std::vector<cv::Point> current_sub_path;
-            for (size_t i = 0; i < path.size() - 1; ++i) {
-                const cv::Point2f& p_a = path[i];
-                const cv::Point2f& p_b = path[i+1];
+    static PathCachePayload filter_paths(const vc::core::util::GridStore::QueryPaths& raw, const cv::Point2f& p1, const cv::Point2f& p2, float query_radius) {
+        PathCachePayload filtered;
+        // The middle of the edge is the same for every segment: take it once.
+        const cv::Point2f edge_mid = 0.5*(p1+p2);
+        const float radius_sq = query_radius * query_radius;
+        // A span of segments can be passed over when its box is farther than the
+        // radius from the middle of the edge: the middle of each of its segments lies
+        // in the box. One voxel of margin keeps the float rounding of the exact test
+        // below on the safe side, so that test is still made for every segment that
+        // can pass it.
+        const double skip_sq = (double(query_radius) + 1.0) * (double(query_radius) + 1.0);
 
-                if (seg_dist_sq_appx(p1, p2, p_a, p_b) <= query_radius_ * query_radius_) {
-                    if (current_sub_path.empty()) {
-                        current_sub_path.push_back(p_a);
+        std::vector<cv::Point> run;
+        run.reserve(64);
+        // Close the current run: kept if it holds a segment, as before.
+        auto close_run = [&]() {
+            if (run.size() > 1) {
+                filtered.paths.emplace_back(run.begin(), run.end());
+            }
+            run.clear();
+        };
+
+        const std::vector<cv::Point>* path = nullptr;
+        uint32_t path_idx = std::numeric_limits<uint32_t>::max();
+        for (const vc::core::util::GridStore::QueryPaths::Span& span : raw.spans) {
+            if (span.path != path_idx) {
+                // A run never continues into the next path.
+                close_run();
+                path_idx = span.path;
+                path = raw.paths[path_idx].get();
+            }
+            const double dx = std::max({double(span.min_x) - edge_mid.x, 0.0, double(edge_mid.x) - span.max_x});
+            const double dy = std::max({double(span.min_y) - edge_mid.y, 0.0, double(edge_mid.y) - span.max_y});
+            if (dx * dx + dy * dy > skip_sq) {
+                // No segment of this span is in range.
+                close_run();
+                continue;
+            }
+            for (uint32_t i = span.begin; i < span.end; ++i) {
+                const cv::Point& p_a = (*path)[i];
+                const cv::Point& p_b = (*path)[i+1];
+                if (mid_dist_sq(edge_mid, p_a, p_b) <= radius_sq) {
+                    if (run.empty()) {
+                        run.push_back(p_a);
                     }
-                    current_sub_path.push_back(p_b);
+                    run.push_back(p_b);
                 } else {
-                    if (current_sub_path.size() > 1) {
-                        filtered_paths.push_back(current_sub_path);
-                    }
-                    current_sub_path.clear();
+                    close_run();
                 }
             }
-            if (current_sub_path.size() > 1) {
-                filtered_paths.push_back(current_sub_path);
+        }
+        close_run();
+
+        size_t num_segs = 0;
+        for (const std::vector<cv::Point>& kept : filtered.paths) num_segs += kept.size() - 1;
+        filtered.segs.reserve(num_segs);
+        for (const std::vector<cv::Point>& kept : filtered.paths) {
+            for (size_t i = 0; i + 1 < kept.size(); ++i) {
+                const cv::Point2f p_a = kept[i];
+                const cv::Point2f p_b = kept[i+1];
+                cv::Point2f tangent = p_b - p_a;
+                float length = cv::norm(tangent);
+                if (length > 0) {
+                    tangent /= length;
+                }
+                filtered.segs.push_back({0.5*(p_a+p_b), cv::Point2f(-tangent.y, tangent.x)});
             }
         }
-        return filtered_paths;
+        return filtered;
     }
 
     template <typename T>
@@ -590,8 +651,10 @@ struct NormalConstraintPlane {
 
         if (!path_cache.valid(p1_cv, p2_cv, cache_radius_normal_, &normal_grid_volume, current_grid)) {
             cv::Point2f midpoint_cv = 0.5f * (p1_cv + p2_cv);
-            auto raw_paths = normal_grid.get(midpoint_cv, query_radius_);
-            auto filtered_paths = filter_and_split_paths(raw_paths, p1_cv, p2_cv);
+            // The store shares a query result between the loss terms that ask for the
+            // same bucket range; a local solve builds many terms around one place.
+            const auto raw_paths = normal_grid.getShared(midpoint_cv, query_radius_);
+            auto filtered_paths = filter_and_split_paths(*raw_paths, p1_cv, p2_cv);
             path_cache.put(p1_cv, p2_cv, std::move(filtered_paths), &normal_grid_volume, current_grid);
             // Invalidate snapping cache whenever the path cache is updated
             snap_loss_caches_[grid_idx] = {};
@@ -605,36 +668,25 @@ struct NormalConstraintPlane {
         T total_weighted_dot_loss = T(0.0);
         T total_weight = T(0.0);
 
-        for (const std::vector<cv::Point>& path : nearby_paths) {
-            if (path.size() < 2) continue;
+        const cv::Point2f edge_mid_cv = 0.5*(p1_cv+p2_cv);
+        for (const SegGeom& seg : nearby_paths.segs) {
+            float dist_sq = point_dist_sq(edge_mid_cv, seg.mid);
+            if (dist_sq > roi_radius_*roi_radius_)
+                continue;
 
-            for (size_t i = 0; i < path.size() - 1; ++i) {
-                cv::Point2f p_a = path[i];
-                cv::Point2f p_b = path[i+1];
+            dist_sq = std::max(10.0f, dist_sq);
 
-                float dist_sq = seg_dist_sq_appx(p1_cv, p2_cv, p_a, p_b);
-                if (dist_sq > roi_radius_*roi_radius_)
-                    continue;
+            T weight_n = T(1.0 / dist_sq);
 
-                dist_sq = std::max(10.0f, dist_sq);
+            const cv::Point2f& normal = seg.normal;
 
-                T weight_n = T(1.0 / dist_sq);
-
-                cv::Point2f tangent = p_b - p_a;
-                float length = cv::norm(tangent);
-                if (length > 0) {
-                    tangent /= length;
-                }
-                cv::Point2f normal(-tangent.y, tangent.x);
-
-                T dot_product = edge_normal_x * T(normal.x) + edge_normal_y * T(normal.y);
-                if (!direction_aware_) {
-                    dot_product = ceres::abs(dot_product);
-                }
-
-                total_weighted_dot_loss += weight_n*(T(1.0) - dot_product);
-                total_weight += weight_n;
+            T dot_product = edge_normal_x * T(normal.x) + edge_normal_y * T(normal.y);
+            if (!direction_aware_) {
+                dot_product = ceres::abs(dot_product);
             }
+
+            total_weighted_dot_loss += weight_n*(T(1.0) - dot_product);
+            total_weight += weight_n;
         }
 
         T normal_loss = T(0.0);
@@ -652,8 +704,8 @@ struct NormalConstraintPlane {
             SnapLossPayload payload;
             float closest_dist_norm = std::numeric_limits<float>::max();
  
-             for (int path_idx = 0; path_idx < nearby_paths.size(); ++path_idx) {
-                 const auto& path = nearby_paths[path_idx];
+             for (int path_idx = 0; path_idx < nearby_paths.paths.size(); ++path_idx) {
+                 const auto& path = nearby_paths.paths[path_idx];
                  if (path.size() < 2) continue;
  
                  for (int i = 0; i < path.size() - 1; ++i) {
@@ -693,7 +745,7 @@ struct NormalConstraintPlane {
         T snapping_loss = T(0.0);
 
         if (snap_payload.best_path_idx != -1) {
-            const auto& best_path = nearby_paths[snap_payload.best_path_idx];
+            const auto& best_path = nearby_paths.paths[snap_payload.best_path_idx];
             const auto& seg2_p1 = best_path[snap_payload.best_seg_idx];
             const auto& seg2_p2 = best_path[snap_payload.best_seg_idx + 1];
 
@@ -732,6 +784,21 @@ struct NormalConstraintPlane {
     {
         cv::Point2f p = 0.5*(p1+p2);
         cv::Point2f s = 0.5*(p3+p4);
+        cv::Point2f d = p-s;
+        return d.x*d.x+d.y*d.y;
+    }
+
+    // seg_dist_sq_appx() with the middle of the first segment given, and with both
+    // middles given: the same operations on the same values, so the same result.
+    static float mid_dist_sq(cv::Point2f p, cv::Point2f p3, cv::Point2f p4)
+    {
+        cv::Point2f s = 0.5*(p3+p4);
+        cv::Point2f d = p-s;
+        return d.x*d.x+d.y*d.y;
+    }
+
+    static float point_dist_sq(cv::Point2f p, cv::Point2f s)
+    {
         cv::Point2f d = p-s;
         return d.x*d.x+d.y*d.y;
     }

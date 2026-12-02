@@ -437,6 +437,9 @@ vc_add_test(NAME test_normal_grid_volume)
 vc_add_test(NAME test_normal_grid_stream)
 vc_add_test(NAME test_normal_grid_generate)
 
+vc_add_test(NAME test_normal_path_filter
+    LIBS doctest::doctest vc_core Ceres::ceres)
+
 vc_add_test(NAME test_normal_constraint_grid_change
     SOURCES test_normal_constraint_grid_change.cpp
             normal_constraint_grid_change_fixture.cpp

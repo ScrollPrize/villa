@@ -1,6 +1,8 @@
 #include "vc/core/util/GridStore.hpp"
 #include "vc/core/util/LineSegList.hpp"
 
+#include <array>
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -191,6 +193,55 @@ public:
         GridStore::QueryScratch scratch;
         collect_query_results(query_rect, scratch);
         return std::move(scratch.results);
+    }
+
+    std::shared_ptr<const GridStore::QueryPaths> make_query_paths(const cv::Rect& query_rect) const {
+        auto result = std::make_shared<GridStore::QueryPaths>();
+        result->paths = get(query_rect);
+        const size_t span = GridStore::QueryPaths::kSpan;
+        size_t num_spans = 0;
+        for (const auto& path_ptr : result->paths) {
+            if (path_ptr->size() >= 2) num_spans += (path_ptr->size() - 1 + span - 1) / span;
+        }
+        result->spans.reserve(num_spans);
+        for (size_t path_idx = 0; path_idx < result->paths.size(); ++path_idx) {
+            const std::vector<cv::Point>& path = *result->paths[path_idx];
+            for (size_t begin = 0; begin + 1 < path.size(); begin += span) {
+                const size_t end = std::min(begin + span, path.size() - 1);
+                int min_x = path[begin].x, max_x = min_x, min_y = path[begin].y, max_y = min_y;
+                for (size_t i = begin + 1; i <= end; ++i) {
+                    min_x = std::min(min_x, path[i].x); max_x = std::max(max_x, path[i].x);
+                    min_y = std::min(min_y, path[i].y); max_y = std::max(max_y, path[i].y);
+                }
+                result->spans.push_back({float(min_x), float(min_y), float(max_x), float(max_y),
+                                         uint32_t(path_idx), uint32_t(begin), uint32_t(end)});
+            }
+        }
+        return result;
+    }
+
+    std::shared_ptr<const GridStore::QueryPaths> get_shared(const cv::Rect& query_rect) const {
+        // A store that can still take add() has no stable answer to remember.
+        if (!read_only_) {
+            return make_query_paths(query_rect);
+        }
+        // collect_query_results() reads the rectangle only through this range.
+        const QueryBucketRange range = queryBucketRange(query_rect);
+        {
+            std::lock_guard<std::mutex> lock(query_memo_mutex_);
+            for (const QueryMemoEntry& entry : query_memo_) {
+                if (entry.result && entry.range.empty == range.empty &&
+                    (range.empty || (entry.range.startX == range.startX && entry.range.endX == range.endX &&
+                                     entry.range.startY == range.startY && entry.range.endY == range.endY))) {
+                    return entry.result;
+                }
+            }
+        }
+        auto result = make_query_paths(query_rect);
+        std::lock_guard<std::mutex> lock(query_memo_mutex_);
+        query_memo_[query_memo_next_] = QueryMemoEntry{range, result};
+        query_memo_next_ = (query_memo_next_ + 1) % query_memo_.size();
+        return result;
     }
 
     void forEach(
@@ -878,6 +929,16 @@ private:
     uint32_t paths_offset_in_file_;
     uint32_t buckets_offset_in_file_;
     std::unique_ptr<MmappedData> mmapped_data_;
+    // Last few query results of a read-only store, by bucket range (see
+    // GridStore::getShared). An entry keeps its decoded paths alive, so the
+    // memo is small and fixed in size.
+    struct QueryMemoEntry {
+        QueryBucketRange range;
+        std::shared_ptr<const GridStore::QueryPaths> result;
+    };
+    mutable std::mutex query_memo_mutex_;
+    mutable std::array<QueryMemoEntry, 8> query_memo_;
+    mutable size_t query_memo_next_ = 0;
     mutable std::mutex bucket_mutex_;
     mutable std::mutex seglist_mutex_;
     mutable std::unordered_map<size_t, SegCacheEntry> seglist_cache_;
@@ -930,6 +991,14 @@ std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Po
     int y = static_cast<int>(center.y - radius);
     int size = static_cast<int>(radius * 2);
     return get(cv::Rect(x, y, size, size));
+}
+
+std::shared_ptr<const GridStore::QueryPaths> GridStore::getShared(const cv::Point2f& center, float radius) const {
+    // The same rectangle as get(center, radius).
+    int x = static_cast<int>(center.x - radius);
+    int y = static_cast<int>(center.y - radius);
+    int size = static_cast<int>(radius * 2);
+    return pimpl_->get_shared(cv::Rect(x, y, size, size));
 }
 
 void GridStore::forEach(

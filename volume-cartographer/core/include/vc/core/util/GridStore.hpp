@@ -39,6 +39,27 @@ public:
     void add(const std::vector<cv::Point>& points);
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect) const;
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Point2f& center, float radius) const;
+    // A query result that callers can share: the paths of get(center, radius), in
+    // the same order, and the bounding boxes of their points in runs of kSpan
+    // segments, so that a caller can pass over the parts of a long path that lie
+    // far from its place. The spans are in path order, and a span covers the
+    // segments [begin, end) of its path, that is its points [begin, end].
+    struct QueryPaths {
+        static constexpr uint32_t kSpan = 16;
+        struct Span {
+            float min_x, min_y, max_x, max_y;
+            uint32_t path;
+            uint32_t begin;
+            uint32_t end;
+        };
+        std::vector<std::shared_ptr<std::vector<cv::Point>>> paths;
+        std::vector<Span> spans;
+    };
+    // For a mapped (read-only) store a query result depends only on the range of
+    // buckets that the query rectangle covers, so the store keeps its last few
+    // results by bucket range and returns them again without a new bucket walk,
+    // sort and per-path lookup. Thread-safe.
+    std::shared_ptr<const QueryPaths> getShared(const cv::Point2f& center, float radius) const;
     void forEach(const cv::Rect& query_rect,
                  QueryScratch& scratch,
                  const std::function<void(const std::shared_ptr<std::vector<cv::Point>>&)>& visitor) const;
