@@ -584,11 +584,12 @@ def infer_fit_volume(records, configured=None):
     return next(iter(declared)), 'inferred'
 
 
-def declare_volume_command(volume='VOLUME', store='scroll.vcobj'):
-    """The shell command creating ``store``, a store whose only object is an
-    empty point collection declaring ``volume``: the store a fit on its input
-    manifest's inputs alone (umbilicus and Lasagna fields) starts from. It
-    runs this interpreter, whose environment has vc_object_store."""
+def declare_volume_command(volume='VOLUME', store='NEW_STORE.vcobj'):
+    """The POSIX-shell command (Bash, zsh) creating ``store``, which must not
+    exist yet: a store whose only object is an empty point collection
+    declaring ``volume``, the store a fit on its input manifest's inputs alone
+    (umbilicus and Lasagna fields) starts from. It runs this interpreter,
+    whose environment has vc_object_store."""
     return (f"{shlex.quote(sys.executable)} -c 'import sys, vc_object_store as v; "
             's = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); '
             's.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", '
@@ -596,11 +597,26 @@ def declare_volume_command(volume='VOLUME', store='scroll.vcobj'):
             f"v.PointCollection([], []))' {shlex.quote(store)} {shlex.quote(volume)} \"$USER\"")
 
 
-def undeclared_volume_problem(volume='VOLUME'):
-    """The problem of a selection no object of which declares a volume."""
-    return ('no selected object declares a volume; configure fit_volume_uuid, or '
-            'fit with a new store that declares it, created with: '
-            + declare_volume_command(volume))
+def undeclared_volume_problem(volume='VOLUME', every_pcl_selected=None):
+    """The problem of a selection no object of which declares a volume.
+
+    It names fit_volume_uuid, which keeps the selection and needs no shell,
+    and, unless ``every_pcl_selected`` is False (the fit selects point
+    collections by UUID or tag, or none: it would not read a new store's
+    collection), the command creating a store that declares the volume."""
+    problem = ('no selected object declares a volume; configure fit_volume_uuid: '
+               f'set it to {volume} in the configuration (this keeps the object '
+               'selection and works in any shell)')
+    if every_pcl_selected is False:
+        return problem + ('; a store declaring the volume with an empty point '
+                          'collection would not help: this fit selects point '
+                          'collections by UUID or tag (object_store_pcl_uuids, '
+                          'object_store_pcl_tags) or none (input_use_pcl_* off)')
+    return problem + ('; or, in a POSIX shell such as Bash, create a store at an '
+                      'unused path whose only object is an empty point collection '
+                      'declaring the volume, read while the fit selects every point '
+                      'collection (the default), and pass that same path as '
+                      '--object-store: ' + declare_volume_command(volume))
 
 
 def object_frame(meta, volume_uuid, fit_scale=1):

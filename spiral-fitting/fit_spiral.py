@@ -1716,7 +1716,8 @@ class FitContext:
         """Refresh and freeze this fit's object-store inputs
         (object_store_inputs.load_fit_inputs) and report them."""
         from object_store_inputs import (
-            ObjectStoreInputError, load_fit_inputs, undeclared_volume_problem)
+            ObjectStoreInputError, load_fit_inputs, request_from_config,
+            undeclared_volume_problem)
         # The link refresh reads the normals pack: one that may be built is
         # built first.
         source = self.lasagna_source
@@ -1735,12 +1736,14 @@ class FitContext:
                 cache_directory=self.cache_path, log=self.input_log,
                 pins=self._resume_input_pins())
         except ObjectStoreInputError as error:
-            # Name the input manifest's volume in the command that declares it.
+            # Name the input manifest's volume, and drop the store command when
+            # this selection would not read the store's point collection.
             # Under torchrun a problem may carry a 'rank N: ' prefix.
             volume, undeclared = getattr(self.paths, 'volume_uuid', None), undeclared_volume_problem()
             if not volume or not any(undeclared in problem for problem in error.problems):
                 raise
-            raise type(error)([problem.replace(undeclared, undeclared_volume_problem(volume))
+            every_pcl = request_from_config(self.config).selector('point_collection').is_default
+            raise type(error)([problem.replace(undeclared, undeclared_volume_problem(volume, every_pcl))
                                for problem in error.problems]) from None
 
     def _resume_input_pins(self):
