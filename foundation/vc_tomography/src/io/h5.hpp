@@ -86,14 +86,24 @@ inline bool exists(hid_t loc, const std::string& path) {
 
 inline bool is_group(hid_t loc, const std::string& path) {
     if (!exists(loc, path)) return false;
+#if H5_VERSION_GE(1, 12, 0)
     H5O_info2_t info;
     return H5Oget_info_by_name3(loc, path.c_str(), &info, H5O_INFO_BASIC, H5P_DEFAULT) >= 0 && info.type == H5O_TYPE_GROUP;
+#else
+    H5O_info_t info;
+    return H5Oget_info_by_name2(loc, path.c_str(), &info, H5O_INFO_BASIC, H5P_DEFAULT) >= 0 && info.type == H5O_TYPE_GROUP;
+#endif
 }
 
 inline bool is_dataset(hid_t loc, const std::string& path) {
     if (!exists(loc, path)) return false;
+#if H5_VERSION_GE(1, 12, 0)
     H5O_info2_t info;
     if (H5Oget_info_by_name3(loc, path.c_str(), &info, H5O_INFO_BASIC, H5P_DEFAULT) < 0) return false;
+#else
+    H5O_info_t info;
+    if (H5Oget_info_by_name2(loc, path.c_str(), &info, H5O_INFO_BASIC, H5P_DEFAULT) < 0) return false;
+#endif
     return info.type == H5O_TYPE_DATASET;
 }
 
@@ -101,11 +111,19 @@ inline std::vector<std::string> children(hid_t loc, const std::string& path) {
     std::vector<std::string> names;
     Id g(H5Gopen2(loc, path.c_str(), H5P_DEFAULT), H5Gclose);
     if (!g) return names;
+#if H5_VERSION_GE(1, 12, 0)
     auto cb = [](hid_t, const char* name, const H5L_info2_t*, void* data) -> herr_t {
         static_cast<std::vector<std::string>*>(data)->push_back(name);
         return 0;
     };
     H5Literate2(g.id, H5_INDEX_NAME, H5_ITER_INC, nullptr, cb, &names);
+#else
+    auto cb = [](hid_t, const char* name, const H5L_info_t*, void* data) -> herr_t {
+        static_cast<std::vector<std::string>*>(data)->push_back(name);
+        return 0;
+    };
+    H5Literate(g.id, H5_INDEX_NAME, H5_ITER_INC, nullptr, cb, &names);
+#endif
     return names;
 }
 
@@ -204,7 +222,11 @@ inline std::vector<std::string> read_strings(hid_t loc, const std::string& path)
         if (H5Dread(d.id, mem.id, H5S_ALL, H5S_ALL, H5P_DEFAULT, ptr.data()) < 0) throw IoError("cannot read " + path);
         for (std::size_t i = 0; i < out.size(); ++i)
             if (ptr[i]) out[i] = ptr[i];
+#if H5_VERSION_GE(1, 12, 0)
         H5Treclaim(mem.id, s.id, H5P_DEFAULT, ptr.data());
+#else
+        H5Dvlen_reclaim(mem.id, s.id, H5P_DEFAULT, ptr.data());
+#endif
     } else {
         const std::size_t size = H5Tget_size(t.id);
         std::vector<char> raw(out.size() * size);
@@ -246,7 +268,11 @@ inline std::string attribute_text(hid_t loc, const std::string& path, const std:
         std::vector<char*> ptr(static_cast<std::size_t>(n), nullptr);
         if (H5Aread(a.id, mem.id, ptr.data()) < 0) return std::string();
         if (ptr[0]) out = ptr[0];
+#if H5_VERSION_GE(1, 12, 0)
         H5Treclaim(mem.id, s.id, H5P_DEFAULT, ptr.data());
+#else
+        H5Dvlen_reclaim(mem.id, s.id, H5P_DEFAULT, ptr.data());
+#endif
     } else {
         const std::size_t size = H5Tget_size(t.id);
         std::vector<char> raw(static_cast<std::size_t>(n) * size);

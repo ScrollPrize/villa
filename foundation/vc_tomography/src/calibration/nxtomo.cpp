@@ -151,8 +151,13 @@ std::string run_name(Role role, int nth) {
 
 // where the frames are: the target of an external link, or the dataset in the master itself
 void locate_frames(hid_t f, Master& m, const std::string& path) {
+#if H5_VERSION_GE(1, 12, 0)
     H5L_info2_t info;
     if (H5Lget_info2(f, path.c_str(), &info, H5P_DEFAULT) < 0) throw Error(m.path + ": no frames at " + path);
+#else
+    H5L_info_t info;
+    if (H5Lget_info(f, path.c_str(), &info, H5P_DEFAULT) < 0) throw Error(m.path + ": no frames at " + path);
+#endif
     if (info.type == H5L_TYPE_EXTERNAL) {
         std::vector<char> value(info.u.val_size);
         const char* file = nullptr;
