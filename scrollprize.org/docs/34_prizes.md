@@ -23,6 +23,12 @@ prizes:
         amount: 50000
       - name: "4th"
         amount: 50000
+  - id: 3d-ink-detection
+    title: "3D Ink Detection"
+    amount: 150000
+    cadence: "Deadline January 10th, 2027"
+    href: "/prizes#3d-ink-detection-prize"
+    hook: "Detect ink directly in the 3D CT volume, without a segmentation."
   - id: first-letters-2027
     title: "First Letters"
     amount: 500000
@@ -136,7 +142,7 @@ Prizes will be awarded to any team or individual that fully digitally unrolls an
 
 **Submitting your result**
 
-If you have a qualifying result, submit it for consideration by sending an email to [grandprize@scrollprize.org](mailto:grandprize@scrollprize.org) and provide the following:
+A submission must include the following:
 
 * **Meshes.** The submission must contain a set of meshes in tifxyz format whose union corresponds to the totality of the scroll surface to be virtually unwrapped. Each tifxyz must already include a low-distortion isometric 2D parametrization (flattening). At most one mesh per full column of text (plus its margins) will be accepted; smaller meshes are not considered valid unless they localize regions where the papyrus is broken, or detached patches. Name each mesh with a sequential column number (e.g. `column_01.tifxyz`, `column_02.tifxyz`, ...) following the order of the windings, so every mesh is identifiable by its column.
 * **Images.** Submissions must include images of the virtually unwrapped papyrus, showing visible and legible text.
@@ -147,7 +153,7 @@ If you have a qualifying result, submit it for consideration by sending an email
   * Also include a single banner image spanning the full unrolled scroll, showing ink detection results across all columns, with each column's number overlaid on it — so the whole submission can be checked against the numbered meshes and images at a glance.
 * **Methodology.** A detailed technical description of how your solution works. We need to be able to reproduce your work, so please make this as easy as possible:
   * Please create a Docker image that we can easily run to reproduce your work, and please include system requirements.
-  * Attach your code/video directly to the email, or include an easily accessible link from which we can download it.
+  * Please include an easily accessible link from which we can download it.
 * **False-positive mitigation.** If there is any risk of your model producing spurious patterns — apparent letterforms that are not actually supported by the data — please let us know how you mitigated that risk. Tell us why you are confident that the results you are getting are real.
   * The larger your model's window size, the easier it is for it to invent plausible letterforms instead of recovering real ink. Large windows are fine, but you must demonstrate that the text is not hallucinated — for example by finding plausible text on held-out regions.
 * **Held-out validation.** Run your method on the public input renders/volumes with known ground truth (using k-fold validation if you trained on them) and include the results. We may also run your method, following your instructions, on held-out data with known ground truth.
@@ -169,7 +175,6 @@ All submissions will be assessed by the Review Team, which consists of a Technic
 
 **Additional terms**
 
-* To qualify, you must have registered on the [Vesuvius Challenge Discord](https://discord.gg/V4fJhvtaQn) at the time of the submission.
 * Do not make your discovery public until winning the prize is officially announced. We will work with you to announce your findings.
 * If no team meets the criteria by the deadline, we reserve the right to award the prizes to the teams that came closest. This is not a guarantee — we will only award prizes if we believe the spirit of the prize has substantially been met and if a submission comes very close to the objective threshold. This is entirely at our discretion.
 * We will work with the winners to verify their results, put them in a historical context, and co-publish them in academic venues where applicable.
@@ -192,6 +197,54 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 
 </details>
 
+## 3D Ink Detection Prize {#3d-ink-detection-prize}
+
+<div className="vc-prize-meta">
+<div className="vc-deadline">Deadline: January 10th, 2027 (11:59pm Pacific)</div>
+<div className="vc-submit">
+
+[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform)
+
+</div>
+</div>
+
+**<span className="vc-money">\$150,000</span> for the best model that detects ink directly in the 3D CT volume, without relying on a segmentation.**
+
+Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for one model that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
+
+We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
+
+<details>
+<summary>Submission criteria and requirements</summary>
+
+**Model requirements**
+
+* Your method must take a single 3D crop of the volume as input, at most 2.5 mm on each side (so 256×256×256 voxels at 9 µm is fine), and output an ink prediction for that crop.
+* Inference must not depend on a segmentation, mesh or any information from outside the crop.
+* You may predict intermediate quantities (e.g. surfaces or fibres) from the same crop.
+* Similarly, any post-processing may only use information from within the current crop.
+* The one exception is simple blending of overlapping predictions from adjacent crops during inference (e.g. averaging or weighted tiling), which is allowed.
+* You must submit a single model, with one set of weights and settings, applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
+
+**Judging**
+
+The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The one exception is the [DINOVOL](https://github.com/ScrollPrize/villa/tree/main/dinovol) checkpoints released by the Vesuvius Challenge team on [Hugging Face](https://huggingface.co/scrollprize): you may use them in any of these ways even if they were trained on reserved regions. You may run your model on the reserved regions during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+
+We expect a winning model to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
+
+Among submissions that meet this bar, the prize goes to the model that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
+
+We evaluate predictions within a thin slab around the recto, and strongly favour ink that is well localised to a single sheet, without bleeding onto neighbouring sheets.
+
+**Submission**
+
+* Submit via the [submission form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform) before the deadline.
+* Include: code, model weights, a script that runs inference on a whole volume or on a z-range of one (z-ROI), instructions for running it, and a short write-up of your method. List every volume and region used in training, with coordinates, so we can verify none overlaps a reserved region.
+* Your submission does not need to be open source when you submit it, but to be eligible, your code, model weights and training data must be publicly released under an open license by the deadline.
+* The general [Terms and Conditions](#terms-and-conditions) at the bottom of this page also apply.
+
+</details>
+
 ## First Letters Prizes {#first-letters-prizes}
 
 <div className="vc-prize-meta">
@@ -207,7 +260,7 @@ One of the frontiers of Vesuvius Challenge is finding techniques that work acros
 While we’ve discovered text in some of our scrolls, others have not yet produced legible findings.
 For these prizes, your mission is to prove that ink detection works on scrolls where nothing has been read yet. The review bar is deliberately high — we’d rather be slow than wrong.
 
-**First Letters: <span className="vc-money">\$50,000</span> per scroll, for any of the eligible scroll volumes listed below.** <span className="vc-money">\$50,000</span> to the first team that uncovers 10 letters within a single 4 cm² area of that scroll — and open sources their code, data, model weights and results (after winning the prize). First Letters prizes will be awarded for a maximum of 8 more scrolls — up to <span className="vc-money">\$400,000</span> in total.
+**First Letters: <span className="vc-money">\$50,000</span> per scroll, for any of the eligible scroll volumes listed below.** <span className="vc-money">\$50,000</span> to the first team that uncovers 10 letters within a single 4 cm² area of that scroll — and open sources their code, data, model weights and results (after winning the prize). First Letters prizes will be awarded for a maximum of 5 more scrolls — up to <span className="vc-money">\$250,000</span> in total.
 
 Note the eligible set here is different than the [2027 Grand Prize](#2027-grand-prize) set: it includes several other scrolls where no text has been read yet, and excludes those where letters have now been found.
 

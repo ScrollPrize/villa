@@ -307,6 +307,14 @@ if(NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "QuickBuild")
     # and macro definitions that no automated test job consumes.
     set(_dbg -g1 -fno-omit-frame-pointer -fasynchronous-unwind-tables)
 endif()
+# Builds nobody debugs (static analysis, throwaway compile checks) can drop debug
+# info: -g3 makes up a large share of compile time and peak memory for the
+# template-heavy sources. -g0 last also overrides CMake's -g for Debug.
+option(VC_DEBUG_INFO "Emit debug info (GCC/Clang); OFF for analysis-only builds" ON)
+if(NOT VC_DEBUG_INFO AND NOT MSVC)
+    list(FILTER _dbg EXCLUDE REGEX "^-g|^-fstandalone-debug$|^-fno-eliminate-unused-debug-types$")
+    list(APPEND _dbg -g0)
+endif()
 if(MSVC)
     add_compile_options(${_dbg})
 else()
@@ -573,18 +581,50 @@ if(VC_BUILD_PYTHON)
     find_package(nanobind CONFIG REQUIRED)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR MSVC)
-    # Clang and MSVC both use the no-op OpenMP shim: -fopenmp / -openmp is never
-    # enabled, so every `#pragma omp` is ignored and the omp_*() runtime calls
-    # resolve to the inline stubs in core/openmp_stub/omp.h. These builds run the
-    # parallel regions serially, which is why the ignored `critical`/`atomic`
-    # pragmas remain correct. Only the GCC build links real OpenMP. (MSVC
-    # silences the resulting unknown-pragma C4068 in the compiler-family block.)
+# The no-op OpenMP shim as a target of its own, so a target that must stay
+# serial in a build with real OpenMP (the macOS Python modules) can link it
+add_library(openmp_stub INTERFACE)
+target_include_directories(openmp_stub INTERFACE ${CMAKE_SOURCE_DIR}/core/openmp_stub)
+
+if((CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT APPLE) OR MSVC)
+    # Clang off macOS and MSVC use the no-op OpenMP shim: -fopenmp / -openmp is
+    # never enabled, so every `#pragma omp` is ignored and the omp_*() runtime
+    # calls resolve to the inline stubs in core/openmp_stub/omp.h. These builds
+    # run the parallel regions serially, which is why the ignored
+    # `critical`/`atomic` pragmas remain correct. GCC and the macOS Homebrew LLVM
+    # build link real OpenMP. (MSVC silences the resulting unknown-pragma C4068
+    # in the compiler-family block.)
     include_directories(${CMAKE_SOURCE_DIR}/core/openmp_stub)
-    add_library(openmp_stub INTERFACE)
     add_library(OpenMP::OpenMP_CXX ALIAS openmp_stub)
     add_library(OpenMP::OpenMP_C  ALIAS openmp_stub)
 else()
+    if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # Homebrew's llvm keg ships its own libomp.dylib, and a plain
+        # `clang -fopenmp` link picks it. Homebrew's OpenBLAS (and through it
+        # OpenCV) links the separate libomp formula instead, and a process that
+        # loads both copies crashes in the OpenMP runtime. Point FindOpenMP at
+        # the formula, the one copy every dependency already loads; the cache
+        # entries also reach FetchContent subprojects that look up OpenMP.
+        # /usr/local is Homebrew's prefix on Intel Macs, for builds run without
+        # HOMEBREW_PREFIX set.
+        find_path(VC_LIBOMP_INCLUDE_DIR omp.h
+            HINTS "$ENV{HOMEBREW_PREFIX}/opt/libomp/include" "/opt/homebrew/opt/libomp/include"
+            "/usr/local/opt/libomp/include"
+            NO_DEFAULT_PATH)
+        find_library(VC_LIBOMP_LIBRARY omp
+            HINTS "$ENV{HOMEBREW_PREFIX}/opt/libomp/lib" "/opt/homebrew/opt/libomp/lib"
+            "/usr/local/opt/libomp/lib"
+            NO_DEFAULT_PATH)
+        if(NOT VC_LIBOMP_INCLUDE_DIR OR NOT VC_LIBOMP_LIBRARY)
+            message(FATAL_ERROR "OpenMP on macOS needs Homebrew's libomp: brew install libomp")
+        endif()
+        foreach(_vc_omp_lang C CXX)
+            set(OpenMP_${_vc_omp_lang}_FLAGS "-fopenmp" CACHE STRING "")
+            set(OpenMP_${_vc_omp_lang}_LIB_NAMES "omp" CACHE STRING "")
+            set(OpenMP_${_vc_omp_lang}_INCLUDE_DIR "${VC_LIBOMP_INCLUDE_DIR}" CACHE PATH "")
+        endforeach()
+        set(OpenMP_omp_LIBRARY "${VC_LIBOMP_LIBRARY}" CACHE FILEPATH "")
+    endif()
     find_package(OpenMP REQUIRED)
 endif()
 
@@ -692,6 +732,13 @@ foreach(_dir IN LISTS _vc_install_dirs)
                  PROPERTY BUILDSYSTEM_TARGETS)
     foreach(_tgt IN LISTS _dir_targets)
         get_target_property(_tgt_type ${_tgt} TYPE)
+        # EXCLUDE_FROM_ALL targets (developer benchmarks, ad-hoc tests) are not
+        # built by the default build, so installing them would make cpack fail
+        # on a missing file.
+        get_target_property(_tgt_excluded ${_tgt} EXCLUDE_FROM_ALL)
+        if(_tgt_excluded)
+            continue()
+        endif()
         if(_tgt_type STREQUAL "EXECUTABLE" OR _tgt_type STREQUAL "SHARED_LIBRARY")
             if(WIN32)
                 # Register each binary in a dependency set so the packaging

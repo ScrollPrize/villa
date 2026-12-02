@@ -71,6 +71,10 @@ vc_add_test(NAME test_fiber_constraint_geometry LIBS doctest::doctest vc_object_
 
 vc_add_test(NAME test_omp_thread_point_collection)
 
+# Repeated pool construction/destruction; hung on Windows before the
+# destructor held the pool mutex around request_stop() (#1686).
+vc_add_test(NAME test_thread_pool_lifecycle)
+
 vc_add_test(NAME test_surface_area_units)
 
 
@@ -275,6 +279,14 @@ vc_add_test(NAME test_fiber_trace3d
 vc_add_test(NAME test_fiber_anchors LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_json LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_trace_winding_bp LIBS doctest::doctest vc_fiber_tracer)
+
+# The native constraint-store regression shares the app's import adapter.
+# Register it after the common test-target helpers are available.
+if(TARGET test_fiber_normal_publication)
+    add_test(NAME test_fiber_normal_publication COMMAND test_fiber_normal_publication)
+    vc_register_test_target(test_fiber_normal_publication)
+    vc_register_ctest(test_fiber_normal_publication test_fiber_normal_publication)
+endif()
 vc_add_test(NAME test_lasagna_normal_alignment LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_prediction_channels LIBS doctest::doctest vc_fiber_tracer)
 vc_add_test(NAME test_fiber_reference_replay_benchmark LIBS doctest::doctest vc_fiber_tracer)
@@ -329,6 +341,8 @@ vc_add_test(NAME test_post_process SOURCES test_post_process.cpp
     INCLUDES ${PROJECT_SOURCE_DIR}/apps/VC3D)
 
 vc_add_test(NAME test_surface_meshing)
+vc_add_test(NAME test_mesh_scale_convention)
+vc_add_test(NAME test_inpaint_surface LIBS doctest::doctest vc_inpaint)
 
 # These spawn the built command-line tools, so they only exist in
 # configurations that build the apps -- the test shards configure with
@@ -341,7 +355,7 @@ if(VC_BUILD_APPS)
         TIMEOUT 180)
 
     # Spawns the built vc_grow_seg_from_seed on a synthetic sheet in store mode.
-    vc_add_test(NAME test_grow_seg_store_mode)
+    vc_add_test(NAME test_grow_seg_store_mode LIBS doctest::doctest vc_core vc_tracer vc_object_store::vc_object_geometry)
     add_dependencies(test_grow_seg_store_mode vc_grow_seg_from_seed)
     set_tests_properties(test_grow_seg_store_mode PROPERTIES
         ENVIRONMENT "VC_GROW_SEG_FROM_SEED_BIN=$<TARGET_FILE:vc_grow_seg_from_seed>")
@@ -447,6 +461,9 @@ vc_add_test(NAME test_load_json)
 
 vc_add_test(NAME test_lasagna_manifest LIBS doctest::doctest vc_lasagna)
 vc_add_test(NAME test_lasagna_project_volumes LIBS doctest::doctest vc_lasagna)
+# Live S3: a published Lasagna array cached whole as a directory Zarr.
+vc_add_test(NAME test_lasagna_cache_live_s3 LIBS doctest::doctest vc_lasagna)
+set_property(TEST test_lasagna_cache_live_s3 APPEND PROPERTY LABELS network)
 
 vc_add_test(NAME test_open_data_manifest
     SOURCES test_open_data_manifest.cpp
@@ -516,6 +533,12 @@ if(TARGET vc_render_tifxyz)
             $<TARGET_FILE:vc_render_tifxyz>)
     set_tests_properties(test_render_tifxyz_logging PROPERTIES TIMEOUT 90)
     vc_register_ctest(test_render_tifxyz_logging vc_render_tifxyz)
+    add_test(NAME test_render_tifxyz_normals
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/test_render_tifxyz_normals.py"
+            $<TARGET_FILE:vc_render_tifxyz>)
+    set_tests_properties(test_render_tifxyz_normals PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    vc_register_ctest(test_render_tifxyz_normals vc_render_tifxyz)
     vc_add_test(NAME test_render_zarr_output)
     add_dependencies(test_render_zarr_output vc_render_tifxyz)
     set_tests_properties(test_render_zarr_output PROPERTIES
@@ -527,6 +550,7 @@ vc_add_test(NAME test_fiber_side_strip_intersections LIBS doctest::doctest vc_fi
 
 vc_add_test(NAME test_remote_url)
 vc_add_test(NAME test_loopback_http_server)
+vc_add_test(NAME test_http_handle_pool)
 vc_add_test(NAME test_remote_cache_settings)
 
 vc_add_test(NAME test_logging)
@@ -552,6 +576,10 @@ vc_add_test(NAME test_quadsurface_save_paths)
 
 vc_add_test(NAME test_growth_config
     LIBS doctest::doctest vc_tracer
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
+vc_add_test(NAME test_growpatch_straight_loss
+    LIBS doctest::doctest opencv_core OpenMP::OpenMP_CXX
     INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 vc_add_test(NAME test_growth_helpers

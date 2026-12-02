@@ -341,6 +341,9 @@ vc::objects::HostedSessionOptions CState::hostedOptions(const QString& author)
     options.cacheDirectory = vc::settings::remoteCachePath();
     options.diskCacheBytes = vc::settings::remoteCacheMaxBytes();
     options.minFreeBytes = vc::settings::remoteCacheMinFreeBytes();
+    // Tests that interleave other clients' writes hold the background poll.
+    if (const auto poll = qEnvironmentVariableIntValue("VC3D_HOSTED_POLL_MS"); poll > 0)
+        options.pollInterval = std::chrono::milliseconds(poll);
     return options;
 }
 
@@ -451,7 +454,7 @@ void CState::detachStoreReference(const std::string& id)
     auto data = _vpkg->document().data();
     auto& stores = data["stores"];
     if (stores.size() <= 1) throw std::runtime_error("A project must reference at least one store");
-    if (prepareStoreSwitch && !prepareStoreSwitch()) throw StoreSwitchRefused("Store switch cancelled: pending edits could not be saved");
+    if (!prepareStoreSwitchForKinds(kindsSelecting(id))) throw StoreSwitchRefused("Store switch cancelled: pending edits could not be saved");
     if (_pointCollectionSync && !_pointCollectionSync->flush())
         throw StoreSwitchRefused("Pending point-collection edits could not be saved");
     stores.erase(std::remove_if(stores.begin(), stores.end(), [&](const auto& entry) { return entry.at("id") == id; }), stores.end());
@@ -476,7 +479,7 @@ void CState::replaceStoreReference(const std::string& id, const std::filesystem:
     if (entry == data["stores"].end()) throw std::invalid_argument("Unknown store reference");
     if (vc::project::ProjectDocument::hostedStore(*entry))
         throw std::invalid_argument("A hosted store has no file to locate; detach it and attach its endpoint again");
-    if (prepareStoreSwitch && !prepareStoreSwitch()) throw StoreSwitchRefused("Store switch cancelled");
+    if (!prepareStoreSwitchForKinds(kindsSelecting(id))) throw StoreSwitchRefused("Store switch cancelled");
     if (_pointCollectionSync && !_pointCollectionSync->flush())
         throw StoreSwitchRefused("Pending point-collection edits could not be saved");
     const auto existing = attachedAt(path);
@@ -516,6 +519,21 @@ void CState::setStoreFor(const std::string& kind, const std::optional<vc::object
     if (const auto id = storeReferenceId(*store)) { setStoreSelection(kind, *id); return; }
     throw std::invalid_argument("Store is not attached to this project");
 }
+bool CState::prepareStoreSwitchForKinds(const std::set<std::string>& kinds)
+{
+    if (prepareStoreKindsSwitch) return prepareStoreKindsSwitch(kinds);
+    return !prepareStoreSwitch || prepareStoreSwitch();
+}
+std::set<std::string> CState::kindsSelecting(const std::string& id) const
+{
+    std::set<std::string> kinds;
+    if (!_vpkg) return kinds;
+    const auto data = _vpkg->document().data();
+    if (data.contains("selections"))
+        for (const auto& [kind, selected] : data.at("selections").items())
+            if (selected.is_string() && selected.get<std::string>() == id) kinds.insert(kind);
+    return kinds;
+}
 void CState::setStoreSelection(const std::string& kind, const std::string& id)
 {
     if (_objectStoreOwner) { _objectStoreOwner->setStoreSelection(kind, id); return; }
@@ -524,7 +542,7 @@ void CState::setStoreSelection(const std::string& kind, const std::string& id)
     if (!data["selections"].contains(kind)) throw std::invalid_argument("Unknown object kind");
     const nlohmann::json selected = id.empty() ? nlohmann::json(nullptr) : nlohmann::json(id);
     if (data["selections"][kind] == selected) return;
-    if (prepareStoreSwitch && !prepareStoreSwitch()) throw StoreSwitchRefused("Store switch cancelled: pending edits could not be saved");
+    if (!prepareStoreSwitchForKinds({kind})) throw StoreSwitchRefused("Store switch cancelled: pending edits could not be saved");
     if (_pointCollectionSync && !_pointCollectionSync->flush())
         throw StoreSwitchRefused("Pending point-collection edits could not be saved");
     data["selections"][kind] = selected;
@@ -768,12 +786,14 @@ void CState::savePointCollections()
 {
     if (_pointCollectionSync && !_pointCollectionSync->flush())
         throw std::runtime_error("Pending point-collection edits could not be saved");
-    emit pointCollectionsSaveRequested();
+    if (saveSurfaceCorrections && !saveSurfaceCorrections())
+        throw std::runtime_error("Pending surface corrections could not be saved");
 }
 
-void CState::closeAll()
+void CState::closeAll(const std::function<void()>& afterSave)
 {
     savePointCollections();
+    if (afterSave) afterSave();
     emit volumeClosing();
 
     clearActiveSurface();
@@ -798,11 +818,13 @@ void CState::closeAll()
 
 // --- Surface methods (from CSurfaceCollection) ---
 
-void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate)
+void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate,
+                        SurfaceDraftMode draftMode)
 {
+    const bool fullDraft = draftMode == SurfaceDraftMode::Full;
     auto it = _surfs.find(name);
     const bool sameSurface = it != _surfs.end() && it->second == surf;
-    if (sameSurface && !isEditUpdate && surf != nullptr) {
+    if (sameSurface && !isEditUpdate && !fullDraft && surf != nullptr) {
         return;
     }
     if (_surfaceBatchDepth == 0 && it != _surfs.end() && it->second &&
@@ -830,9 +852,13 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 
     _surfs[name] = surf;
-    if (name == "segmentation" && (!sameSurface || (isEditUpdate && !_activeSurfaceEditing))) {
-        // A surface newly set without an edit is the one opened from its store.
-        draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !sameSurface && !isEditUpdate);
+    if (name == "segmentation") {
+        if (!sameSurface || draftMode != SurfaceDraftMode::Automatic)
+            _segmentationPreviewOnly = draftMode == SurfaceDraftMode::KeepExisting;
+        if (fullDraft || !sameSurface || (isEditUpdate && !_activeSurfaceEditing)) {
+            // A new surface without an edit is the one opened from its store.
+            draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !fullDraft && !sameSurface && !isEditUpdate, fullDraft);
+        }
     }
     if (!sameSurface) {
         // Edit updates re-set the same pointer every frame; only a mapping
@@ -856,10 +882,11 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 }
 
-void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved)
+void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved, bool fullChannels)
 {
+    // Display-only previews must also survive volume changes without replacing a draft.
     // Workspaces sharing the main session draft their own surfaces.
-    if (_objectStoreOwner || !_objectStoreSession) {
+    if (_segmentationPreviewOnly || _objectStoreOwner || !_objectStoreSession) {
         return;
     }
     if (!_activeSurfaceDraft.empty() && (!surface || surface->id != _activeSurfaceDraft)) {
@@ -876,7 +903,7 @@ void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, boo
         QMetaObject::invokeMethod(this, [this, uuid] { emit recoveredDraftFound(uuid); }, Qt::QueuedConnection);
         return;
     }
-    _objectStoreSession->setDraft(surface->id, quad_surface_grid(*surface),
+    _objectStoreSession->setDraft(surface->id, SessionDrafts::surfaceForDraft(*surface, fullChannels),
                                   vc::objects::volumeCoordinates(*_annotationVolume));
     if (saved) _objectStoreSession->markDraftSaved(surface->id, _objectStoreSession->draftRevision(surface->id));
     _activeSurfaceDraft = surface->id;

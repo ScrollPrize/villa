@@ -169,10 +169,10 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _removeUmbilicusAct = new QAction(QObject::tr("Remove Um&bilicus"), this);
     connect(_removeUmbilicusAct, &QAction::triggered, this, &MenuActionController::removeUmbilicus);
 
-    _attachLasagnaManifestAct = new QAction(QObject::tr("Attach Lasagna Manifest..."), this);
+    _attachLasagnaManifestAct = new QAction(QObject::tr("Attach Lasagna / Compound Dataset..."), this);
     connect(_attachLasagnaManifestAct, &QAction::triggered, this, &MenuActionController::attachLasagnaManifest);
 
-    _attachRemoteLasagnaManifestAct = new QAction(QObject::tr("Attach Remote Lasagna Manifest..."), this);
+    _attachRemoteLasagnaManifestAct = new QAction(QObject::tr("Attach Remote Lasagna / Compound Dataset..."), this);
     connect(_attachRemoteLasagnaManifestAct, &QAction::triggered, this, &MenuActionController::attachRemoteLasagnaManifest);
 
     _detachEntryAct = new QAction(QObject::tr("&Detach..."), this);
@@ -223,6 +223,31 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
         _mirrorCursorAct->setChecked(qWindow->segmentationCursorMirroringEnabled());
     }
     connect(_mirrorCursorAct, &QAction::toggled, this, &MenuActionController::toggleCursorMirroring);
+
+    // Measurement overlays for the slice views, off by default each session.
+    const auto makeHudAction = [this](const QString& text, const QString& tip) {
+        auto* action = new QAction(text, this);
+        action->setCheckable(true);
+        action->setToolTip(tip);
+        connect(action, &QAction::toggled, this, &MenuActionController::applyMeasurementOverlays);
+        return action;
+    };
+    _hudHistogramAct = makeHudAction(
+        QObject::tr("Histogram"),
+        QObject::tr("Histogram of the gray values in each slice view, with 1st and 99th percentiles and the share clipped to black or white"));
+    _hudLineProfileAct = makeHudAction(
+        QObject::tr("Line Profile"),
+        QObject::tr("Plots the 8-bit samples along the profile line, before the display window; peaks mark bright crossings such as papyrus layers. Draw the line with Draw Profile Line."));
+    _hudDrawProfileAct = new QAction(QObject::tr("Draw Profile Line"), this);
+    _hudDrawProfileAct->setToolTip(
+        QObject::tr("The next left drag in a slice view draws the profile line (a click clears it, Escape cancels); other clicks stay with the active tool"));
+    connect(_hudDrawProfileAct, &QAction::triggered, this, [] { ViewerManager::armFleetProfileLine(); });
+    _hudGridAct = makeHudAction(
+        QObject::tr("Coordinate Grid"),
+        QObject::tr("Labeled lines at round volume coordinates on plane views"));
+    _hudLoupeAct = makeHudAction(
+        QObject::tr("Loupe"),
+        QObject::tr("Magnified pixels under the cursor, with the value and volume position"));
 
     _surfaceFromSelectionAct = new QAction(QObject::tr("Surface from Selection"), this);
     connect(_surfaceFromSelectionAct, &QAction::triggered, this, &MenuActionController::surfaceFromSelection);
@@ -282,6 +307,13 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _viewMenu = new QMenu(QObject::tr("&View"), qWindow);
     qWindow->populateDockToggleMenu(_viewMenu);
     _viewMenu->addAction(_mirrorCursorAct);
+    _measurementMenu = _viewMenu->addMenu(QObject::tr("Measurement Overlays"));
+    _measurementMenu->setToolTipsVisible(true);
+    _measurementMenu->addAction(_hudHistogramAct);
+    _measurementMenu->addAction(_hudLineProfileAct);
+    _measurementMenu->addAction(_hudDrawProfileAct);
+    _measurementMenu->addAction(_hudGridAct);
+    _measurementMenu->addAction(_hudLoupeAct);
     _viewMenu->addSeparator();
     _viewMenu->addAction(_resetViewsAct);
     _viewMenu->addSeparator();
@@ -318,6 +350,25 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     menuBar->addMenu(_actionsMenu);
     menuBar->addMenu(_selectionMenu);
     menuBar->addMenu(_helpMenu);
+
+    // Keep the menu in step when an agent or script changes the overlays.
+    if (_window->_viewerManager) {
+        connect(_window->_viewerManager.get(), &ViewerManager::hudOptionsChanged, this,
+                [this](const vc3d::hud::Options& options) {
+                    const std::pair<QAction*, bool> actions[] = {
+                        {_hudHistogramAct, options.histogram},
+                        {_hudLineProfileAct, options.lineProfile},
+                        {_hudGridAct, options.grid},
+                        {_hudLoupeAct, options.loupe},
+                    };
+                    for (const auto& [action, on] : actions) {
+                        if (action && action->isChecked() != on) {
+                            QSignalBlocker blocker(action);
+                            action->setChecked(on);
+                        }
+                    }
+                });
+    }
 
     registerCommands();
     refreshRecentMenu();
@@ -812,7 +863,7 @@ void MenuActionController::resetOpenDataProject()
             for (const auto& store : original->document().data().at("stores")) data["stores"].push_back(store);
             original->document().replace(std::move(data));
             auto package = VolumePkg::open(original->path(), {.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)))});
-            _window->CloseVolume();
+            if (!_window->CloseVolume()) throw std::runtime_error("Pending edits prevented reset");
             _window->_state->setVpkg(std::move(package));
             _window->refreshCurrentVolumePackageUi();
         } catch (const std::exception& error) {
@@ -1179,7 +1230,13 @@ void MenuActionController::finishOpenDataSampleOpen(OpenDataOpenTaskResult task,
         // active surface alive beside this sample's package. With nothing
         // open, CloseVolume() is a no-op.
         cancelOpenDataVolumePrefills();
-        _window->CloseVolume();
+        if (!_window->CloseVolume()) {
+            if (outcomeOut) {
+                outcomeOut->success = false;
+                outcomeOut->error = tr("Pending edits prevented closing the current project");
+            }
+            return;
+        }
         _window->_state->setVpkg(pkg);
     }
     if (!pkg->path().empty()) {
@@ -1546,6 +1603,11 @@ void MenuActionController::registerCommands()
     catalog->add(QStringLiteral("sync_cursor"), _mirrorCursorAct, view);
     catalog->add(QStringLiteral("reset_segmentation_views"), _resetViewsAct, view);
     catalog->add(QStringLiteral("show_console_output"), _showConsoleAct, view);
+    catalog->add(QStringLiteral("hud_histogram"), _hudHistogramAct, view);
+    catalog->add(QStringLiteral("hud_line_profile"), _hudLineProfileAct, view);
+    catalog->add(QStringLiteral("hud_draw_profile_line"), _hudDrawProfileAct, view);
+    catalog->add(QStringLiteral("hud_coordinate_grid"), _hudGridAct, view);
+    catalog->add(QStringLiteral("hud_loupe"), _hudLoupeAct, view);
 
     const QString actions = QObject::tr("Actions");
     catalog->add(QStringLiteral("draw_bbox"), _drawBBoxAct, actions);
@@ -1634,6 +1696,17 @@ void MenuActionController::toggleDrawBBox(bool enabled)
             }
         }
     });
+}
+
+void MenuActionController::applyMeasurementOverlays()
+{
+    // Same scope as viewer.set_hud: every manager's viewers, keeping the grid step.
+    vc3d::hud::Options options = ViewerManager::fleetHudOptions();
+    options.histogram = _hudHistogramAct && _hudHistogramAct->isChecked();
+    options.lineProfile = _hudLineProfileAct && _hudLineProfileAct->isChecked();
+    options.grid = _hudGridAct && _hudGridAct->isChecked();
+    options.loupe = _hudLoupeAct && _hudLoupeAct->isChecked();
+    ViewerManager::setFleetHudOptions(options);
 }
 
 void MenuActionController::toggleCursorMirroring(bool enabled)
@@ -1732,6 +1805,13 @@ void MenuActionController::beginRotateSurfaceTransform()
         QMessageBox::information(_window,
                                  QObject::tr("Rotate Surface"),
                                  QObject::tr("Select a segmentation surface before rotating."));
+        return;
+    }
+    // Rotate shows an unsaved preview: an edit session's autosave would publish it outside Apply.
+    if (_window->_segmentationModule && _window->_segmentationModule->editingEnabled()) {
+        QMessageBox::information(_window,
+                                 QObject::tr("Rotate Surface"),
+                                 QObject::tr("Turn off segmentation editing before rotating the segment."));
         return;
     }
     // Rotation saves back to the store the surface was opened from.
@@ -2087,7 +2167,7 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
     QString location;
     if (remote) {
         location =
-            promptLocation(QObject::tr("Attach Remote Lasagna Manifest"), QObject::tr("Pick a remote .lasagna.json manifest."), QStringLiteral("s3://"), {QStringLiteral("*.lasagna.json")}, true, false, false);
+            promptLocation(QObject::tr("Attach Remote Lasagna / Compound Dataset"), QObject::tr("Pick a remote .lasagna.json manifest or compound .zarr directory."), QStringLiteral("s3://"), {QStringLiteral("*.lasagna.json")}, true, true, false);
         if (location.isEmpty())
             return;
         if (!vcr::zarr::isRemote(location.toStdString())) {
@@ -2095,12 +2175,16 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
             return;
         }
     } else {
-        location = QFileDialog::
-            getOpenFileName(_window, QObject::tr("Attach Lasagna Manifest"), settings.value(vc3d::settings::project::DEFAULT_PATH).toString(), QObject::tr("Lasagna manifests (*.lasagna.json);;JSON files (*.json)"));
+        location = promptLocation(QObject::tr("Attach Lasagna / Compound Dataset"),
+            QObject::tr("Select a .lasagna.json manifest or compound .zarr directory; use Fiber inference for AFV predictions."),
+            settings.value(vc3d::settings::project::DEFAULT_PATH).toString(),
+            {QStringLiteral("*.json")}, true, true, false);
         if (location.isEmpty())
             return;
-        location = QFileInfo(location).absoluteFilePath();
-        settings.setValue(vc3d::settings::project::DEFAULT_PATH, QFileInfo(location).absolutePath());
+        if (!vcr::zarr::isRemote(location.toStdString())) {
+            location = QFileInfo(location).absoluteFilePath();
+            settings.setValue(vc3d::settings::project::DEFAULT_PATH, QFileInfo(location).absolutePath());
+        }
     }
 
     bool roleAccepted = false;
@@ -2207,7 +2291,7 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
                 throw std::runtime_error("regular Lasagna data requires grad_mag, nx, and ny normal channels");
             for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
                      dataset, persistedLocation)) {
-                result.volumes.push_back({std::move(prepared.location), std::move(prepared.tags), std::move(prepared.volume)});
+                result.volumes.push_back(std::move(prepared));
             }
         } catch (const std::exception& error) {
             result.error = QString::fromUtf8(error.what());

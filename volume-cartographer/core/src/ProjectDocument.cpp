@@ -65,6 +65,15 @@ void ProjectDocument::validate(const nlohmann::json& data) {
         for (const auto& entry : data.at(key)) {
             if (entry.at("location").get<std::string>().empty()) throw std::invalid_argument("Empty resource location");
             (void)entry.at("tags").get<std::vector<std::string>>();
+            if (entry.contains("channels")) {
+                if (std::string_view(key) != "volumes")
+                    throw std::invalid_argument("Only volume entries can declare display channels");
+                const auto channels = entry.at("channels").get<std::vector<std::string>>();
+                std::set<std::string> names;
+                for (const auto& name : channels)
+                    if (name.empty() || !names.insert(name).second)
+                        throw std::invalid_argument("Empty or duplicate volume channel name");
+            }
         }
     }
     if (!data.at("view").is_object()) throw std::invalid_argument("Project view must be an object");
@@ -141,6 +150,9 @@ ProjectDocument ProjectDocument::saveAs(const std::filesystem::path& destination
     for (const auto* key : {"selected_lasagna_dataset", "selected_fiber_inference_dataset"})
         if (data["view"].contains(key) && !data["view"][key].get<std::string>().empty())
             data["view"][key] = rebase(data["view"][key]);
+    if (data["view"].contains("lasagna_normal_choices"))
+        for (auto& location : data["view"]["lasagna_normal_choices"])
+            if (!location.get<std::string>().empty()) location = rebase(location);
     std::filesystem::create_directories(copy.path_.parent_path());
     copy.replace(std::move(data));
     return copy;
