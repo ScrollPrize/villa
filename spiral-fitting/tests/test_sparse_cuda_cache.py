@@ -321,6 +321,27 @@ def test_packer_writes_a_manifest_s_packs_into_the_cache(tmp_path):
     assert json.loads((Path(built[0]) / 'meta.json').read_text())['lasagna_identity'] == identity
 
 
+def test_source_document_is_written_under_a_cache_path_past_260_characters(tmp_path):
+    """The identity is in both the directory and the file name, so a cache
+    that is not shallow puts lasagna-<identity>.json past Windows' 260
+    characters; the document must still be written, and read back."""
+    from lasagna_source import load_lasagna_source, write_lasagna_source
+
+    identity = 'sha256-' + 'ab' * 32
+    source = LasagnaSource(identity=identity, location='/data/s.lasagna.json', group='4',
+                           stores={'normal_x': '/data/nx', 'normal_y': '/data/ny'})
+    cache = tmp_path / ('a-cache-directory-that-is-not-shallow-' * 3) / 'cache'
+    directory = cache / 'lasagna' / identity
+    assert len(str(directory / f'lasagna-{identity}.json')) > 260
+
+    written = write_lasagna_source(directory, source)
+
+    assert Path(written).name == f'lasagna-{identity}.json'
+    assert Path(written).is_file()
+    assert load_lasagna_source(written) == source
+    assert not list(Path(written).parent.glob('*.tmp'))
+
+
 def test_arrays_that_are_not_the_fit_volume_s_downsampling_are_refused(tmp_path):
     """The fit volume's shape cross-checks lasagna_scale before any pool
     loads."""
