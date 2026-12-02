@@ -141,6 +141,9 @@ set(srcs
     elements/ViewerStatsBar.cpp
     elements/ViewerStatsBar.hpp
     elements/GrowOnlyLabel.hpp
+    elements/PaneBorder.hpp
+    elements/DataActivityIndicator.hpp
+    elements/SpinBoxFit.hpp
     elements/ViewerSplitGrid.cpp
     elements/ViewerSplitGrid.hpp
     SettingsDialog.cpp

@@ -1,5 +1,7 @@
 #include "LineAnnotationDialog.hpp"
 #include "fibers3d/Fiber3DPanel.hpp"
+#include "elements/PaneBorder.hpp"
+#include "elements/SpinBoxFit.hpp"
 #include <QDockWidget>
 #include "vc/fiber_tracer/FiberDisplay.hpp"
 
@@ -1128,6 +1130,7 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     }
     _maxControlPointExtrapolationDistanceSpin->installEventFilter(this);
     buttonLayout->addWidget(_maxControlPointExtrapolationDistanceSpin);
+    fitToolbarSpinBoxes();
     connect(_maxControlPointExtrapolationDistanceSpin,
             qOverload<int>(&QSpinBox::valueChanged),
             this,
@@ -1251,6 +1254,7 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     _mdiArea = new QMdiArea(content);
     _mdiArea->installEventFilter(this);
     _layout->addWidget(_mdiArea);
+    addPaneBorder(_mdiArea);
 
     restoreWindowGeometry();
     restoreGeneratedViewStateSettings();
@@ -1658,9 +1662,11 @@ void LineAnnotationDialog::setGeneratedControlPoints(
     if (_closing || !_hasGeneratedViews) {
         return;
     }
+    const auto previousControls = std::move(_generatedViews.controlPoints);
     _generatedViews.controlPoints = std::move(controlPoints);
     invalidateStripContextIndex();
     rebaseProvisionalControlArcLengths();
+    noteFibers3DControlsChanged(previousControls);
     _generatedViews.spanAlignmentMetrics.clear();
     _generatedControlIndex =
         vc3d::line_annotation::buildGeneratedControlPointLinePositionIndex(
@@ -1670,6 +1676,7 @@ void LineAnnotationDialog::setGeneratedControlPoints(
     // refreshes leave the pan running.
     rebaseArrowPanTargets();
     rebuildGeneratedOverlays();
+    syncFibers3D();
 }
 
 void LineAnnotationDialog::setGeneratedBranchOverlayData(
@@ -1682,6 +1689,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
     if (_closing || !_hasGeneratedViews) {
         return;
     }
+    const auto previousControls = _generatedViews.controlPoints;
     vc3d::line_annotation::replaceGeneratedBranchOverlayData(
         _generatedViews,
         std::move(controlPoints),
@@ -1690,6 +1698,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
         std::move(spanAlignmentMetrics));
     invalidateStripContextIndex();
     rebaseProvisionalControlArcLengths();
+    noteFibers3DControlsChanged(previousControls);
     _generatedControlIndex =
         vc3d::line_annotation::buildGeneratedControlPointLinePositionIndex(
             _generatedViews.controlPoints);
@@ -1698,6 +1707,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
     // healthy pans; re-selecting the targets handles deleted ones.
     rebaseArrowPanTargets();
     rebuildGeneratedOverlays(requestSideStripIntersections);
+    syncFibers3D();
 }
 
 
@@ -1813,31 +1823,68 @@ void LineAnnotationDialog::setOptimizationBusy(bool busy, bool blockInput)
         overlay->hide();
         _optimizationOverlay = overlay;
     }
-    if (!_optimizationBadge) {
-        // Passive counterpart of the overlay: a top-center pill that never
-        // takes input, for solves the user may keep editing through.
-        auto* badge = new QLabel(tr("Optimizing…"), content);
-        badge->setObjectName(QStringLiteral("lineAnnotationOptimizationBadge"));
-        badge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        badge->setAttribute(Qt::WA_StyledBackground, true);
-        badge->setAlignment(Qt::AlignCenter);
-        badge->setStyleSheet(QStringLiteral(
-            "#lineAnnotationOptimizationBadge {"
-            " background-color: rgba(32, 32, 32, 190); color: white;"
-            " font-weight: 600; border-radius: 4px; padding: 3px 12px; }"));
-        badge->hide();
-        _optimizationBadge = badge;
-    }
     updateOptimizationOverlayGeometry();
+    // Only the input-blocking solve dims the panes; a solve the user may keep
+    // editing through shows in the pane frames alone (updatePaneBorders).
     const bool showOverlay = busy && blockInput;
-    const bool showBadge = busy && !blockInput && !_fiberTraceRunning;
     _optimizationOverlay->setVisible(showOverlay);
-    _optimizationBadge->setVisible(showBadge);
     if (showOverlay) {
         _optimizationOverlay->raise();
     }
-    if (showBadge) {
-        _optimizationBadge->raise();
+}
+
+void LineAnnotationDialog::noteLineSolveStopped()
+{
+    _paneActivity.noteSolveStopped();
+    updatePaneBorders();
+}
+
+void LineAnnotationDialog::setFiberModelPreparing(bool preparing)
+{
+    _paneActivity.setModelPreparing(preparing);
+    updatePaneBorders();
+}
+
+LineAnnotationDialog::SynchronousSolveScope::SynchronousSolveScope(LineAnnotationDialog* dialog)
+    : _dialog(dialog)
+{
+    if (_dialog) {
+        _dialog->_paneActivity.enterSynchronousSolve();
+        // The GUI thread is about to block in the solve: paint now.
+        _dialog->updatePaneBorders(true);
+    }
+}
+
+LineAnnotationDialog::SynchronousSolveScope::~SynchronousSolveScope()
+{
+    if (_dialog) {
+        _dialog->_paneActivity.leaveSynchronousSolve();
+        _dialog->updatePaneBorders();
+    }
+}
+
+void LineAnnotationDialog::addPaneBorder(QWidget* pane)
+{
+    if (!pane) {
+        return;
+    }
+    std::erase_if(_paneBorders, [](const QPointer<PaneBorder>& border) { return !border; });
+    _paneBorders.emplace_back(new PaneBorder(pane, paneBorderColor()));
+}
+
+QColor LineAnnotationDialog::paneBorderColor() const
+{
+    // Green: the "optimized" status colour. Grey: idle.
+    return _paneActivity.active() ? QColor(40, 220, 120) : QColor(110, 110, 110);
+}
+
+void LineAnnotationDialog::updatePaneBorders(bool repaintNow)
+{
+    const QColor color = paneBorderColor();
+    for (const auto& border : _paneBorders) {
+        if (border) {
+            border->setColor(color, repaintNow);
+        }
     }
 }
 
@@ -1865,8 +1912,6 @@ void LineAnnotationDialog::setFiberTraceStatus(const QString& summary, const QSt
         : QStringLiteral("#fiberTraceStatus { background: rgba(50, 130, 180, 35); }"));
     setFiberTraceProgress(summary);
     _fiberTraceStatus->show();
-    if (running && _optimizationBadge)
-        _optimizationBadge->hide();
 }
 
 void LineAnnotationDialog::setFiberTraceProgress(const QString& summary)
@@ -1889,6 +1934,8 @@ void LineAnnotationDialog::setLineSolveActivity(bool running, bool pending)
     const bool changed = _lineSolveRunning != running || _lineSolvePending != pending;
     _lineSolveRunning = running;
     _lineSolvePending = pending;
+    _paneActivity.setSolveRunning(running);
+    updatePaneBorders();
     // Every geometry publish arrives BEFORE the controller's report on it
     // (a placement publishes its spliced controls, then queues the solve;
     // a landing publishes, then reports the solve finished), so a publish
@@ -2065,6 +2112,7 @@ void LineAnnotationDialog::enableFibers3D(CState* state, LineAnnotationControlle
     auto* panel = new vc3d::fibers3d::Fiber3DPanel(state, _viewerManager, annotations, automated, dock, true);
     _fibers3D = panel;
     dock->setWidget(panel);
+    addPaneBorder(panel);
     addDockWidget(Qt::LeftDockWidgetArea, dock);
     _fibers3DButton->setEnabled(true);
     connect(_fibers3DButton, &QToolButton::toggled, this, [this, dock](bool visible) {
@@ -2096,6 +2144,17 @@ void LineAnnotationDialog::enableFibers3D(CState* state, LineAnnotationControlle
         resizeDocks({dock}, {std::max(300, width()/3)}, Qt::Horizontal);
     });
     syncFibers3D();
+}
+
+void LineAnnotationDialog::noteFibers3DControlsChanged(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& previousControls)
+{
+    // The 3D snapshot takes its tails, spans and markers from the control
+    // points; refreshes that leave those as they were (links, metrics) keep it.
+    if (!vc3d::line_annotation::generatedControls3DEqual(previousControls,
+                                                         _generatedViews.controlPoints)) {
+        _fibers3DDirty = true;
+    }
 }
 
 void LineAnnotationDialog::syncFibers3D()
@@ -2994,6 +3053,7 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                 }
             });
     topSplitter->addWidget(currentViewer);
+    addPaneBorder(currentViewer);
     _currentCutViewer = currentViewer;
     _panes.push_back(Pane{views.currentCutName, currentViewer, {}});
     connectGeneratedOverlayRefresh(currentViewer);
@@ -3050,6 +3110,7 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                 }
             });
     topSplitter->addWidget(sideViewer);
+    addPaneBorder(sideViewer);
     _sideCutViewer = sideViewer;
     _panes.push_back(Pane{views.sideCutName, sideViewer, {}});
     connectGeneratedOverlayRefresh(sideViewer);
@@ -3192,6 +3253,7 @@ bool LineAnnotationDialog::setGeneratedLineViews(
                     }
                 });
         stripSplitter->addWidget(viewer);
+        addPaneBorder(viewer);
         _stripViewers.push_back(viewer);
         _stripHoverLocalPos.push_back(std::nullopt);
         _stripHoverDrawn.push_back({});
@@ -6077,9 +6139,21 @@ void LineAnnotationDialog::keyReleaseEvent(QKeyEvent* event)
     QMainWindow::keyReleaseEvent(event);
 }
 
+void LineAnnotationDialog::fitToolbarSpinBoxes()
+{
+    // Sized for the values these hold in practice, not their 1e6 limits.
+    vc3d::spin_box_fit::fitWidth(_fiberWidthSpin, 0.0, 999.99);
+    vc3d::spin_box_fit::fitWidth(_controlAngleSpin, -180.0, 180.0);
+    vc3d::spin_box_fit::fitWidth(_maxControlPointExtrapolationDistanceSpin, 0, 99999);
+}
+
 void LineAnnotationDialog::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
+    if (event && (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange ||
+                  event->type() == QEvent::LocaleChange)) {
+        fitToolbarSpinBoxes();
+    }
     if (event && event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         stopArrowPanForFocusLoss();
     }
@@ -6924,18 +6998,6 @@ void LineAnnotationDialog::updateOptimizationOverlayGeometry()
         _optimizationOverlay->setGeometry(centralWidget()->rect());
         if (_optimizationOverlay->isVisible()) {
             _optimizationOverlay->raise();
-        }
-    }
-    if (_optimizationBadge) {
-        const QSize badgeSize = _optimizationBadge->sizeHint();
-        const QRect content = centralWidget()->rect();
-        _optimizationBadge->setGeometry(
-            content.center().x() - badgeSize.width() / 2,
-            content.top() + 8,
-            badgeSize.width(),
-            badgeSize.height());
-        if (_optimizationBadge->isVisible()) {
-            _optimizationBadge->raise();
         }
     }
 }
