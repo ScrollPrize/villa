@@ -511,3 +511,62 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         assert np.isfinite(f32_arr).all()
 
 
+def _role_environment(monkeypatch, tmp_path, url):
+    """the environment of a pod whose service account has a role (IRSA), with STS and S3 at the local server"""
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+                 "AWS_ENDPOINT_URL", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"):
+        monkeypatch.delenv(name, raising=False)
+    token = tmp_path / "token"
+    token.write_text("a-service-account-token\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-credentials"))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no-config"))
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("AWS_ROLE_ARN", f"arn:aws:iam::123456789012:role/{tmp_path.name}")   # (keys are kept per role)
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token))
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", url)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", url)
+
+
+def test_a_private_bucket_is_read_signed_with_a_roles_keys(tmp_path, monkeypatch, no_stream_directory):
+    root = tmp_path / "data" / "acq"
+    root.mkdir(parents=True)
+    for name, yrot in (("sample_HA", 1.5), ("sample_TA", 3.0)):
+        _write_scan(root, name, yrot_mm=yrot)
+    local = bliss.discover_scans(str(root))
+    bucket = "private-" + tmp_path.name.lower().replace("_", "-")[-40:]     # (buckets are kept for the process)
+    server = s3_server(tmp_path / "data", bucket=bucket)
+    with server as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        # an s3:// location stays one (it is not turned into an unsigned https:// one)
+        remote = bliss.discover_scans(f"s3://{bucket}/acq")
+        assert [s.name for s in remote] == [s.name for s in local]
+        for r, l in zip(remote, local):
+            assert r.master == f"s3://{bucket}/acq/" + os.path.relpath(l.master, root)
+            assert np.array_equal(r.angles_deg, l.angles_deg)
+            r.check_files()
+        assert server.issued and set(server.signed) <= set(server.issued) and None not in server.signed
+
+
+def test_a_roles_keys_are_renewed_before_they_run_out(tmp_path, monkeypatch, no_stream_directory):
+    bucket = "renew-" + tmp_path.name.lower().replace("_", "-")[-40:]
+    name = "/entry_0000/instrument/det3/data"
+    data = _frames(tmp_path / "data" / "scan" / "det3_0000.h5", 40, 1)
+    fi, fr = np.zeros(3, np.int32), np.array([0, 7, 39], np.int32)
+    server = s3_server(tmp_path / "data", bucket=bucket, key_life=1.0)      # keys within 10 min of their end: renewed
+    with server as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        r = _core.RawReader([f"s3://{bucket}/scan/det3_0000.h5"], name, 96, 128)
+        assert np.array_equal(r.read_frames(fi, fr, 2), data[fr])
+        time.sleep(1.2)                                                     # the keys of the first reads have expired
+        assert np.array_equal(r.read_frames(fi, fr[::-1].copy(), 2), data[fr[::-1]])
+        assert len(server.issued) >= 2 and None not in server.signed
+
+
+def test_a_private_bucket_without_credentials_says_so(tmp_path, monkeypatch, no_stream_directory):
+    bucket = "nokeys-" + tmp_path.name.lower().replace("_", "-")[-40:]
+    (tmp_path / "data" / "acq").mkdir(parents=True)
+    with s3_server(tmp_path / "data", bucket=bucket) as url:
+        _role_environment(monkeypatch, tmp_path, url)
+        monkeypatch.delenv("AWS_ROLE_ARN")
+        with pytest.raises(Exception, match="denied.*unsigned"):
+            bliss.discover_scans(f"s3://{bucket}/acq")
