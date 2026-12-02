@@ -17,6 +17,10 @@
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/InpaintSecondOpinion.hpp"
+#include "vc/tracer/Tracer.hpp"
+#include "../../VCSettings.hpp"
+#include <QSettings>
 
 #include <QtConcurrent/QtConcurrent>
 
@@ -1232,5 +1236,128 @@ void SegmentationGrower::onFutureFinished()
     }
     showStatus(message, kStatusLong);
 
+    if (request.inpaintOnly && inpaintSupportSummary && request.segmentationSurface) {
+        // The flags as they sit on the updated surface: they mark the filled cells.
+        cv::Mat flags;
+        try {
+            flags = request.segmentationSurface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+        } catch (const std::exception&) {
+        }
+        if (!flags.empty()) {
+            startSecondOpinion(request.segmentationSurface, flags);
+        }
+    }
+
     finalize(true);
+}
+
+namespace {
+// The surface-prediction volume the second opinion reads (a local path or s3:// / https://
+// zarr): VC3D_SECOND_OPINION_PREDICTION, else the setting segmentation/second_opinion_prediction.
+QString secondOpinionPrediction()
+{
+    const QString env = qEnvironmentVariable("VC3D_SECOND_OPINION_PREDICTION");
+    if (!env.isEmpty()) {
+        return env;
+    }
+    const QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+    return settings.value(QStringLiteral("segmentation/second_opinion_prediction")).toString();
+}
+
+bool samePoints(const cv::Mat_<cv::Vec3f>& a, const cv::Mat_<cv::Vec3f>& b)
+{
+    return a.size() == b.size() && a.isContinuous() && b.isContinuous() &&
+           std::memcmp(a.data, b.data, a.total() * a.elemSize()) == 0;
+}
+
+struct SecondOpinionOutcome {
+    vc::core::util::second_opinion::Result result;
+    nlohmann::json report;
+    QString error;
+};
+} // namespace
+
+void SegmentationGrower::startSecondOpinion(const std::shared_ptr<QuadSurface>& surface, const cv::Mat& support)
+{
+    namespace so = vc::core::util::second_opinion;
+    const QString prediction = secondOpinionPrediction();
+    if (prediction.isEmpty() || support.type() != CV_8UC1 || !surface->rawPointsPtr() ||
+        support.size() != surface->rawPointsPtr()->size()) {
+        qCInfo(lcSegGrowth) << "Second opinion not run: no surface-prediction volume set"
+                            << "(VC3D_SECOND_OPINION_PREDICTION or segmentation/second_opinion_prediction)";
+        return;
+    }
+    const cv::Mat_<cv::Vec3f> points = surface->rawPointsPtr()->clone();
+    const cv::Mat_<uint8_t> flags = support.clone();
+    const int run = ++_secondOpinionRuns;
+    if (_callbacks.showStatus) {
+        _callbacks.showStatus(tr("Second opinion on the fills running..."), kStatusMedium);
+    }
+    auto* watcher = new QFutureWatcher<SecondOpinionOutcome>(this);
+    connect(watcher, &QFutureWatcher<SecondOpinionOutcome>::finished, this, [this, watcher, surface, points, run, prediction]() {
+        watcher->deleteLater();
+        SecondOpinionOutcome outcome = watcher->result();
+        auto status = [this](const QString& text) {
+            if (_callbacks.showStatus) {
+                _callbacks.showStatus(text, kStatusLong);
+            }
+        };
+        if (!outcome.error.isEmpty()) {
+            status(tr("Second opinion failed: %1").arg(outcome.error));
+            return;
+        }
+        // Only attach the classes to the fill they were computed on: a newer run, an edit
+        // or a regrow since then would make them describe another surface.
+        if (run != _secondOpinionRuns || !surface->rawPointsPtr() || !samePoints(*surface->rawPointsPtr(), points)) {
+            status(tr("Second opinion discarded: the surface changed while it ran."));
+            return;
+        }
+        // The segmentation surface and an edit session's base surface share the fill.
+        std::vector<std::shared_ptr<QuadSurface>> targets{surface};
+        if (_context.module && _context.module->hasActiveSession()) {
+            auto base = _context.module->activeBaseSurfaceShared();
+            if (base && base != surface && base->rawPointsPtr() && samePoints(*base->rawPointsPtr(), points)) {
+                targets.push_back(base);
+            }
+        }
+        for (const auto& target : targets) {
+            target->setChannel("inpaint_trust", outcome.result.trust);
+            target->setChannel("inpaint_risk", outcome.result.riskU8);
+            if (!target->meta.is_object()) {
+                target->meta = nlohmann::json::object();
+            }
+            target->meta["inpaint_trust"] = outcome.report;
+        }
+        const bool sessionActive = _context.module && _context.module->hasActiveSession();
+        if (_context.module) {
+            if (sessionActive) {
+                _context.module->requestAutosaveFromGrowth();
+            } else if (!_context.module->saveSurface(surface.get())) {
+                qCWarning(lcSegGrowth) << "Could not save the second opinion's trust classes";
+            }
+        }
+        if (_context.state && _context.state->surface("segmentation") == surface) {
+            _context.state->setSurface("segmentation", surface, false, true);
+        }
+        const auto& r = outcome.result;
+        QString text = tr("Second opinion: %1 trusted, %2 check, %3 do not read (Ink Detection > Inpaint trust).")
+                           .arg(r.trusted).arg(r.check).arg(r.doNotRead);
+        if (r.alignment < so::Options{}.minAlignment) {
+            text = tr("Second opinion: the prediction volume does not fit this trace (alignment %1); every fill is marked do not read.")
+                       .arg(r.alignment, 0, 'f', 2);
+        }
+        status(text);
+    });
+    watcher->setFuture(QtConcurrent::run([points, flags, prediction]() {
+        SecondOpinionOutcome outcome;
+        try {
+            so::ZarrSampler sampler(prediction.toStdString());
+            const cv::Mat_<uint8_t> filled = flags > 0;
+            outcome.result = so::secondOpinion(points, filled, flags, sampler);
+            outcome.report = so::trustReport(outcome.result, points, prediction.toStdString());
+        } catch (const std::exception& e) {
+            outcome.error = QString::fromStdString(e.what());
+        }
+        return outcome;
+    }));
 }

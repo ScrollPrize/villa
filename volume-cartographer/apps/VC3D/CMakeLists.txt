@@ -429,6 +429,7 @@ target_link_libraries(vc3d_app PUBLIC
     vc_lasagna
     vc_fiber_tracer
     vc_tracer
+    vc_inpaint_trust
     Ceres::ceres
     Qt6::Core
     Qt6::Concurrent

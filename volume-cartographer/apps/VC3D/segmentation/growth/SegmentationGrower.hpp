@@ -99,6 +99,9 @@ private:
 
     void finalize(bool ok);
     void onFutureFinished();
+    // After Inpaint: score the fills with the second opinion in the background and
+    // attach its trust classes (inpaint_trust channel + fingerprint in meta).
+    void startSecondOpinion(const std::shared_ptr<QuadSurface>& surface, const cv::Mat& support);
 
     Context _context;
     UiCallbacks _callbacks;
@@ -106,4 +109,5 @@ private:
     bool _running{false};
     std::unique_ptr<QFutureWatcher<TracerGrowthResult>> _watcher;
     std::optional<ActiveRequest> _activeRequest;
+    int _secondOpinionRuns{0};
 };
