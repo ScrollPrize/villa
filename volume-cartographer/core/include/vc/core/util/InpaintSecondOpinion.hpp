@@ -87,6 +87,10 @@ struct Result {
     int filled{0}, scored{0}, trusted{0}, check{0}, doNotRead{0};
     int holes{0}, holesSkipped{0};
     std::vector<std::string> log;
+    // Set by applyDriftVeto(Result&, ...): cells checked for drift, cells over the
+    // threshold, and how many of those left "trusted" / left "check". -1: not run.
+    int driftChecked{-1}, drifted{0}, driftTrustedToCheck{0}, driftCheckToDoNotRead{0};
+    double driftThreshold{0.0};
 };
 
 // inpainted: the surface after Inpaint (x == -1 marks invalid cells).
@@ -107,6 +111,51 @@ Result secondOpinion(const cv::Mat_<cv::Vec3f>& original,
                      VolumeSampler& sampler,
                      const Model& model = {},
                      const Options& options = {});
+
+// ---- Drift check: has a fill climbed onto a neighbouring sheet? ----
+//
+// A fill that slid onto the next wrap still lies on a sheet, so neither the tracer's
+// support flag nor a per-cell look at the scan notices it. What does: follow the sheet
+// direction from the traced rim into the hole and add up how far the fill has moved
+// across the sheets. Each step between neighbouring cells is projected on the local
+// sheet normal; the steps are integrated over the 4 grid directions (incl. diagonals)
+// with the drift fixed at 0 on the traced rim (traced cells within 2 cells of the hole),
+// first by least squares, then with 6 Huber re-weightings (delta 1 voxel).
+// The sheet normal is the anisotropy-weighted mean of two structure-tensor normals
+// (vc_reader StructureTensor, Gaussian derivative sigma 1.5, integration sigma 4,
+// truncated at 3 sigma): one of the CT, one of the surface prediction, both
+// sign-aligned to the fill normal. CT counts 0 where under half of its (sigma 2)
+// neighbourhood is inside the scan mask.
+struct DriftOptions {
+    int maxHoleCells{2500};
+    // Rule: a filled cell with more drift than this (voxels) is "drifted".
+    double threshold{2.5};
+};
+
+struct DriftResult {
+    cv::Mat_<double> drift; // |drift| in voxels per checked filled cell, NaN elsewhere
+    int holes{0}, holesSkipped{0};
+    int checked{0}, drifted{0};
+    std::vector<std::string> log;
+};
+
+// inpainted, filledMask: as for secondOpinion. ct and prediction sample the CT volume
+// and the surface-prediction volume of the same scan, in the surface's voxels.
+// Holes over maxHoleCells or not fully filled are not checked. Nothing is changed.
+DriftResult fillDrift(const cv::Mat_<cv::Vec3f>& inpainted,
+                      const cv::Mat_<uint8_t>& filledMask,
+                      VolumeSampler& ct,
+                      VolumeSampler& prediction,
+                      const DriftOptions& options = {});
+
+// The veto: a drifted cell moves down one class (1 -> 2, 2 -> 3; 3 stays), so it is
+// never "trusted" and, on tracer support flags, never "supported". Works on trust
+// classes and on inpaint_support flags alike. Returns the number of cells moved.
+int applyDriftVeto(cv::Mat_<uint8_t>& classes, const cv::Mat_<double>& drift, double threshold = DriftOptions{}.threshold);
+
+// The same on a second opinion's result: its trust map and counts are updated and the
+// drift summary is kept for trustReport.
+void applyDriftVeto(Result& result, const DriftResult& drift, const DriftOptions& options = {});
 
 // The summary a viewer checks the trust map against (as the Python tool writes it into
 // second_opinion.json and the tifxyz meta.json "inpaint_trust"): counts, alignment,
