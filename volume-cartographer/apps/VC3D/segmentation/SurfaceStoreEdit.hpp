@@ -38,6 +38,9 @@ public:
     // With `geometryRevision` (the geometry `surface` was derived from), the
     // save is refused unless this edit is still at that geometry, also when a
     // previous save committed or was resolved meanwhile.
+    // The surface's "inpaint_trust" meta (the trust report and fingerprint of
+    // a second opinion on its fills) is written too when it differs from the
+    // stored one, so the trust classes still match the fill after a reopen.
     void save(QuadSurface& surface, const cv::Rect& rect, const std::vector<std::string>& channels = {},
               std::optional<uint64_t> draftRevision = std::nullopt,
               const std::optional<std::string>& geometryRevision = std::nullopt);

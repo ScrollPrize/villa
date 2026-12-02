@@ -1303,12 +1303,14 @@ void SegmentationGrower::startSecondOpinion(const std::shared_ptr<QuadSurface>& 
             }
         };
         if (!outcome.error.isEmpty()) {
+            qCWarning(lcSegGrowth) << "Second opinion failed:" << outcome.error << "(prediction volume" << prediction << ")";
             status(tr("Second opinion failed: %1").arg(outcome.error));
             return;
         }
         // Only attach the classes to the fill they were computed on: a newer run, an edit
         // or a regrow since then would make them describe another surface.
         if (run != _secondOpinionRuns || !surface->rawPointsPtr() || !samePoints(*surface->rawPointsPtr(), points)) {
+            qCInfo(lcSegGrowth) << "Second opinion discarded: the surface changed while it ran";
             status(tr("Second opinion discarded: the surface changed while it ran."));
             return;
         }
@@ -1331,7 +1333,8 @@ void SegmentationGrower::startSecondOpinion(const std::shared_ptr<QuadSurface>& 
         const bool sessionActive = _context.module && _context.module->hasActiveSession();
         if (_context.module) {
             if (sessionActive) {
-                _context.module->requestAutosaveFromGrowth();
+                // A full save: a vertex-only autosave would drop the new channels and meta.
+                _context.module->requestFullAutosaveFromGrowth();
             } else if (!_context.module->saveSurface(surface.get())) {
                 qCWarning(lcSegGrowth) << "Could not save the second opinion's trust classes";
             }

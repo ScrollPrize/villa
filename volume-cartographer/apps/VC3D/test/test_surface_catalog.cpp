@@ -14,6 +14,7 @@
 #include "segmentation/SurfaceGridEdit.hpp"
 #include "overlays/SurfaceRotationTransform.hpp"
 #include "segmentation/SegmentationUndoHistory.hpp"
+#include "overlays/InpaintTrust.hpp"
 #include "SessionDrafts.hpp"
 #ifdef VC3D_TEST_HOSTED
 #include <vc_object_store/server/Server.hpp>
@@ -289,6 +290,71 @@ void checkCorrectionSnapshots(const fs::path& directory)
                 " phase=" + phase + ": " + error.what());
         }
     }
+}
+
+// The inpaint trust report (with the fingerprint of the scored fill) is surface
+// meta VC3D computes after Inpaint. It must be saved with the trust channels, or a
+// reopened surface shows every scored fill as out of date.
+void checkInpaintTrustSurvivesReopen(const fs::path& directory)
+{
+    namespace trust = vc3d::inpaint_trust;
+    const auto path = directory / "inpaint-trust.vcobj";
+    OpenOptions options; options.author = "trust-test";
+    auto store = ObjectStore::create(path, options);
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto attachment = session->attach(path, options);
+    cv::Mat_<cv::Vec3f> points(3, 3);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) points(r, c) = {100.f + c, 200.f + r, 300.5f};
+    QuadSurface grid(points, {1.f, 1.f});
+    ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+    record.meta = nlohmann::json{{"coordinates", volumeCoordinates("vol", 1)}}.dump();
+    storeSurface(*session, attachment, record, quad_surface_geometry(grid));
+
+    auto opened = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    // A second opinion scored two filled cells: (1,1) trusted, (2,1) do not read.
+    cv::Mat_<uint8_t> classes(3, 3, uint8_t{trust::None});
+    classes(1, 1) = trust::Trusted;
+    classes(2, 1) = trust::DoNotRead;
+    const auto& shown = *opened.surface->rawPointsPtr();
+    double coordSum = 0;
+    for (const auto& cell : {cv::Point(1, 1), cv::Point(1, 2)}) {
+        const auto& p = shown(cell.y, cell.x);
+        coordSum += double(p[0]) + double(p[1]) + double(p[2]);
+    }
+    const nlohmann::json report = {{"trusted", 1}, {"check", 0}, {"do_not_read", 1},
+                                   {"fingerprint", {{"rows", 3}, {"cols", 3}, {"scored_cells", 2}, {"coord_sum", coordSum}}}};
+    opened.surface->setChannel(trust::kChannel, classes);
+    opened.surface->meta["inpaint_trust"] = report;
+    require(trust::summarize(classes, shown, report).current, "trust classes are current before saving");
+
+    SurfaceStoreEdit edit(session, opened.pin, opened.view);
+    edit.save(*opened.surface, cv::Rect(0, 0, 3, 3), {trust::kChannel});
+    const auto saved = edit.pin().reference();
+
+    auto reopened = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    require(reopened.surface->meta.contains("inpaint_trust") && reopened.surface->meta.at("inpaint_trust") == report,
+            "the trust report is stored with the surface");
+    require(reopened.surface->meta.contains("coordinates"), "other surface meta is kept");
+    const cv::Mat stored = reopened.surface->channel(trust::kChannel, SURF_CHANNEL_NORESIZE);
+    require(!stored.empty() && cv::countNonZero(stored != classes) == 0, "the trust channel is stored");
+    const auto summary = trust::summarize(stored, *reopened.surface->rawPointsPtr(), reopened.surface->meta.at("inpaint_trust"));
+    require(summary.current && summary.trusted == 1 && summary.doNotRead == 1,
+            "a reopened surface shows its trust classes as current, not out of date");
+
+    // Saving again with the same report writes nothing new for it.
+    SurfaceStoreEdit again(session, reopened.pin, reopened.view);
+    again.save(*reopened.surface, cv::Rect(), {});
+    require(again.pin().reference().version == saved.version, "an unchanged trust report is not written again");
+
+    // An edit of a scored fill after reopening is still caught by the fingerprint.
+    (*reopened.surface->rawPointsPtr())(1, 1)[2] += 3.f;
+    again.save(*reopened.surface, cv::Rect(1, 1, 1, 1), {});
+    auto edited = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    const auto stale = trust::summarize(edited.surface->channel(trust::kChannel, SURF_CHANNEL_NORESIZE),
+                                        *edited.surface->rawPointsPtr(), edited.surface->meta.at("inpaint_trust"));
+    require(!stale.current, "a fill edited after scoring reads as out of date after reopening");
+    std::cout << "inpaint trust report survives reopen: ok\n";
 }
 
 void checkHistoryGenerationSaves(const fs::path& directory)
@@ -1385,6 +1451,7 @@ int main(int argc, char** argv)
     try {
         QTemporaryDir dir;
         checkHistoryGenerationSaves(fs::path(dir.path().toStdString()));
+        checkInpaintTrustSurvivesReopen(fs::path(dir.path().toStdString()));
         checkReferencedSurfaceSelections(fs::path(dir.path().toStdString()));
         checkCorrectionSnapshots(fs::path(dir.path().toStdString()));
         checkToolMappingGuards(fs::path(dir.path().toStdString()));
