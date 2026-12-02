@@ -11,12 +11,17 @@
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#define VCR_GRID_ROWS 1  // sampleEightPixels: AVX2, when the CPU has it
+#elif defined(__aarch64__) && defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#define VCR_GRID_ROWS 1  // sampleEightPixels: NEON
 #endif
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <memory>
@@ -549,6 +554,126 @@ __attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L,
     }
     return sampleEightAt(L, m, at, want, out);
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+// The AVX2 sampleEightAt above for arm64: the same eight lanes, in two NEON halves of four
+// (at[h] are lanes 4h to 4h + 3), with each lane's float operations in the same order.
+// NEON has no gather: each lane's eight voxels are read as four pairs of bytes, the
+// voxel and its +x neighbour.
+template <class Load>
+inline unsigned sampleEightAt(ChunkLookup<Load>& L, const LevelMap& m, const float32x4_t (&at)[2][3], unsigned want, float* out)
+{
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t inf = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const uint32x4_t bit = {1, 2, 4, 8};
+    float32x4_t frac[2][3];
+    alignas(16) std::int32_t chunks[3][8], offset[8];
+    const int s0 = int(L.stride[0]), s1 = int(L.stride[1]);
+    unsigned left = 0;
+    for (int h = 0; h < 2; ++h) {
+        uint32x4_t ok = vdupq_n_u32(~0u), good = ok;
+        for (int b = 0; b < 3; ++b)
+            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(at[h][b]), inf));
+        int32x4_t within[3];
+        for (int a = 0; a < 3; ++a) {
+            const float32x4_t c = vaddq_f32(vmulq_f32(vdupq_n_f32(m.scale[a]), vsubq_f32(at[h][2 - a], vdupq_n_f32(m.ref[2 - a]))),
+                                            vdupq_n_f32(m.local[a]));
+            ok = vandq_u32(ok, vcgtq_f32(c, vdupq_n_f32(float(-1 - m.base[a]))));
+            ok = vandq_u32(ok, vcltq_f32(c, vdupq_n_f32(float(L.shape[a] - m.base[a]))));
+            const float32x4_t low = vrndmq_f32(c);
+            frac[h][a] = vsubq_f32(c, low);
+            ok = vandq_u32(ok, vorrq_u32(vcltq_f32(frac[h][a], zero), vcgtq_f32(frac[h][a], zero)));  // != 0, ordered
+            const int32x4_t lo = vaddq_s32(vdupq_n_s32(int(m.base[a])), vcvtq_s32_f32(low));
+            good = vandq_u32(good, vcgtq_s32(lo, vdupq_n_s32(-1)));
+            good = vandq_u32(good, vcgtq_s32(vdupq_n_s32(int(L.shape[a]) - 1), lo));
+            within[a] = vandq_s32(lo, vdupq_n_s32(int(L.block[a]) - 1));
+            good = vandq_u32(good, vcgtq_s32(vdupq_n_s32(int(L.block[a]) - 1), within[a]));
+            vst1q_s32(chunks[a] + 4 * h, vshlq_s32(lo, vdupq_n_s32(-L.shift[a])));
+        }
+        vst1q_s32(offset + 4 * h, vaddq_s32(vaddq_s32(vmulq_s32(within[0], vdupq_n_s32(s0)), vmulq_s32(within[1], vdupq_n_s32(s1))),
+                                            within[2]));
+        left |= vaddvq_u32(vandq_u32(vandq_u32(ok, good), bit)) << (4 * h);
+    }
+    left &= want;
+    if (!left)
+        return 0;
+    // Corner pairs at +0, +s0, +s1 and +s0 + s1: lane l's voxel in byte 2l, its +x neighbour in 2l + 1.
+    alignas(16) std::uint8_t pairs[4][16]{};
+    const int step[4]{0, s0, s1, s0 + s1};
+    unsigned done = 0;
+    while (left) {  // one round per chunk the remaining lanes are in
+        const int l = std::countr_zero(left);
+        const std::int64_t c[3]{chunks[0][l], chunks[1][l], chunks[2][l]};
+        unsigned lanes = 0;
+        for (unsigned rest = left; rest; rest &= rest - 1) {
+            const int k = std::countr_zero(rest);
+            if (chunks[0][k] == chunks[0][l] && chunks[1][k] == chunks[1][l] && chunks[2][k] == chunks[2][l])
+                lanes |= 1u << k;
+        }
+        left &= ~lanes;
+        const std::int64_t key = L.keyOffset + (c[0] * L.grid[1] + c[1]) * L.grid[2] + c[2];
+        const auto& slot = L.slots[L.last].key == key ? L.slots[L.last] : L.find(key, c);
+        if (!slot.available || !slot.chunk)
+            continue;
+        // A lane reads up to offset + s0 + s1 + 1.
+        const std::int64_t room = std::int64_t(slot.chunk->size()) - L.channelOffset - s0 - s1 - 1;
+        const unsigned char* data = slot.chunk->data() + L.channelOffset;
+        for (int k = 0; k < 8; ++k)
+            if (offset[k] >= room)
+                lanes &= ~(1u << k);
+        for (int k = 0; k < 8; ++k)
+            if (lanes >> k & 1)
+                for (int q = 0; q < 4; ++q)
+                    std::memcpy(&pairs[q][2 * k], data + offset[k] + step[q], 2);
+        done |= lanes;
+    }
+    if (!done)
+        return 0;
+    // z y x: v[q][x][h] is corner pair q's voxel (x 0) or +x neighbour (x 1), lanes of half h.
+    float32x4_t v[4][2][2];
+    for (int q = 0; q < 4; ++q) {
+        const uint8x8x2_t bytes = vld2_u8(pairs[q]);
+        for (int x = 0; x < 2; ++x) {
+            const uint16x8_t wide = vmovl_u8(bytes.val[x]);
+            v[q][x][0] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(wide)));
+            v[q][x][1] = vcvtq_f32_u32(vmovl_high_u16(wide));
+        }
+    }
+    // sampling::trilinear, term by term.
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (int h = 0; h < 2; ++h) {
+        const float32x4_t* f = frac[h];
+        const float32x4_t g0 = vsubq_f32(one, f[0]), g1 = vsubq_f32(one, f[1]), g2 = vsubq_f32(one, f[2]);
+        const float32x4_t w00 = vmulq_f32(g0, g1), w10 = vmulq_f32(f[0], g1), w01 = vmulq_f32(g0, f[1]), w11 = vmulq_f32(f[0], f[1]);
+        float32x4_t s = zero;
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w00, g2), v[0][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w10, g2), v[1][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w01, g2), v[2][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w11, g2), v[3][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w00, f[2]), v[0][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w10, f[2]), v[1][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w01, f[2]), v[2][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w11, f[2]), v[3][1][h]));
+        vst1q_f32(out + 4 * h, s);
+    }
+    return done;
+}
+
+// As the AVX2 sampleEightPixels above.
+template <class Load>
+unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* p, const float* n, float off, unsigned want,
+                           float* out)
+{
+    float32x4_t at[2][3];
+    for (int h = 0; h < 2; ++h) {
+        const float32x4x3_t point = vld3q_f32(p + 12 * h);  // four XYZ points, split by axis
+        float32x4x3_t normal{};
+        if (off != 0)
+            normal = vld3q_f32(n + 12 * h);
+        for (int b = 0; b < 3; ++b)
+            at[h][b] = vaddq_f32(point.val[b], off != 0 ? vmulq_f32(normal.val[b], vdupq_n_f32(off)) : vdupq_n_f32(0.0f));
+    }
+    return sampleEightAt(L, m, at, want, out);
+}
 #endif
 
 // Samples a raster tile by tile, each tile on one thread of the first level's pool:
@@ -592,14 +717,18 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
         for (const auto& L : request.levels)
             lookups.emplace_back(L, load, request.cachedOnly, request.cancel);
         std::vector<float> xyz(std::size_t(w) * h * 3), nrm(needNormals ? xyz.size() : 0);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef VCR_GRID_ROWS
         // Whether sampleEightPixels applies: trilinear, layer by layer, 8-bit voxels in
         // power-of-two chunks, indices that fit its 32-bit lanes, a row of eight pixels.
         // reportInside stays eligible: lanes the vectorized path takes are inside by construction,
         // and pixels it hands back to the scalar path test their footprint there.
-        static const bool avx2 = __builtin_cpu_supports("avx2");
+#if defined(__x86_64__)
+        static const bool simd = __builtin_cpu_supports("avx2");
+#else
+        constexpr bool simd = true;  // NEON
+#endif
         constexpr bool bytes = !General && std::is_same_v<std::invoke_result_t<Load, const std::uint8_t*>, std::uint8_t>;
-        bool rows = bytes && avx2 && w >= 8 && request.order != 0 && !request.composite &&
+        bool rows = bytes && simd && w >= 8 && request.order != 0 && !request.composite &&
                     lookups[0].stride[2] == 1 &&
                     lookups[0].block[0] * lookups[0].stride[0] < INT32_MAX;
         for (int a = 0; a < 3 && rows; ++a)
@@ -629,7 +758,7 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
             }
             return int(li);
         };
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef VCR_GRID_ROWS
         if constexpr (bytes) {
             if (rows) {
                 // Layer by layer, eight pixels of a row at a time from the finest level; a row's

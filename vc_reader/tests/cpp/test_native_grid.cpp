@@ -868,6 +868,98 @@ int main()
                     "pixels a mask leaves out read no chunk");
         }
 
+        // The same on random voxels and points, against each column sampled alone (one pixel
+        // wide, so one by one). Rows of 8 to 71 pixels, so groups overlap and the last tile is
+        // narrower than eight; 37^3 voxels in chunks of 8^3, so the last chunks are partly
+        // outside the volume; points inside, outside, near chunk borders and the volume's far
+        // edge, on grid planes, NaN, infinite or far away; unit and non-unit level maps, with
+        // and without normals; with reportInside, the inside flags too.
+        {
+            constexpr int n = 37;
+            const auto noisy = path / "noisy";
+            fs::create_directories(noisy);
+            std::uint32_t seed = 12345;
+            const auto next = [&seed] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+            const auto uniform = [&](float lo, float hi) { return lo + (hi - lo) * float(next() % 65536) / 65535.0f; };
+            for (int cz = 0; cz < (n + 7) / 8; ++cz)
+                for (int cy = 0; cy < (n + 7) / 8; ++cy)
+                    for (int cx = 0; cx < (n + 7) / 8; ++cx) {
+                        std::vector<std::uint8_t> chunk(512);
+                        for (auto& v : chunk)
+                            v = std::uint8_t(next());
+                        std::ofstream o(noisy / (std::to_string(cz) + "." + std::to_string(cy) + "." + std::to_string(cx)),
+                                        std::ios::binary);
+                        o.write(reinterpret_cast<const char*>(chunk.data()), 512);
+                    }
+            vcr::ArraySpec spec;
+            spec.shape = {n, n, n};
+            spec.chunks = {8, 8, 8};
+            spec.fill = {7};
+            spec.identity = noisy.string();
+            spec.layers.push_back({"array", noisy.string(), "", "", false});
+            vcr::Array volume(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
+            const float special[]{NAN, INFINITY, -INFINITY, 1e9f, -1e9f, 2147483648.0f};
+            const auto coordinate = [&](float extent) {
+                switch (next() % 8) {
+                case 0: return float(int(next() % (n + 4)) - 2);                        // on a grid plane
+                case 1: return 8.0f * float(next() % 5) + uniform(-1.0f, 1.0f);           // near a chunk border
+                case 2: return extent - uniform(0.0f, 2.0f);                              // near the far edge
+                case 3: return next() % 4 ? uniform(-3.0f, 0.5f) : special[next() % 6];   // below the volume, or bad
+                default: return uniform(-2.0f, extent + 2.0f);
+                }
+            };
+            std::size_t inside = 0, flagged[2]{};
+            for (const auto& [scale, offset] : {std::pair{std::array<double, 3>{1, 1, 1}, std::array<double, 3>{0, 0, 0}},
+                                                std::pair{std::array<double, 3>{0.5, 0.75, 1.25}, std::array<double, 3>{-1.5, 0.25, 2}}})
+                for (const int W : {8, 9, 15, 16, 17, 23, 71}) {
+                    const int H = 5;
+                    std::vector<float> at(std::size_t(W * H * 3)), normals(at.size());
+                    for (std::size_t q = 0; q < at.size(); q += 3)
+                        for (int b = 0; b < 3; ++b) {
+                            // XYZ points: the level index along ZYX axis 2 - b is scale * p + offset.
+                            const double s = scale[std::size_t(2 - b)], o = offset[std::size_t(2 - b)];
+                            at[q + std::size_t(b)] = float((coordinate(float(n)) - o) / s);
+                            normals[q + std::size_t(b)] = next() % 64 ? uniform(-1.0f, 1.0f) : NAN;
+                        }
+                    vcr::grid::Request request;
+                    request.levels = {{&volume, u8, scale, offset}};
+                    for (const int mode : {0, 1, 2, 3}) {
+                        const bool layered = mode < 2, reported = mode % 2 == 1;
+                        request.offsets = layered ? std::vector<float>{-2.5f, -1.0f, 0.0f, 0.75f, 3.0f} : std::vector<float>{0.0f};
+                        request.reportInside = reported;
+                        const float* nrm = layered ? normals.data() : nullptr;
+                        const std::size_t layers = request.offsets.size();
+                        const auto wide = vcr::grid::sample(vcr::grid::Points{at.data(), nrm, W, H}, request);
+                        for (const float v : wide.values)
+                            inside += std::isfinite(v) && v != 7.0f;
+                        for (const auto f : wide.inside)
+                            flagged[f != 0] += 1;
+                        for (int i = 0; i < W; ++i) {
+                            std::vector<float> a(std::size_t(H * 3)), d(a.size());
+                            for (int j = 0; j < H; ++j) {
+                                std::memcpy(&a[std::size_t(j * 3)], &at[std::size_t((j * W + i) * 3)], 3 * sizeof(float));
+                                std::memcpy(&d[std::size_t(j * 3)], &normals[std::size_t((j * W + i) * 3)], 3 * sizeof(float));
+                            }
+                            const auto one = vcr::grid::sample(vcr::grid::Points{a.data(), layered ? d.data() : nullptr, 1, H}, request);
+                            for (int j = 0; j < H; ++j) {
+                                for (std::size_t k = 0; k < layers; ++k)
+                                    require(std::memcmp(&one.values[k * H + std::size_t(j)],
+                                                        &wide.values[k * W * H + std::size_t(j * W + i)], sizeof(float)) == 0,
+                                            "random rows sampled eight at a time have the bits they have one by one");
+                                require(one.level[std::size_t(j)] == wide.level[std::size_t(j * W + i)],
+                                        "random rows sampled eight at a time report the level they report one by one");
+                                require(one.inside.size() == (reported ? std::size_t(H) : 0) &&
+                                            wide.inside.size() == (reported ? std::size_t(W * H) : 0) &&
+                                            (!reported || one.inside[std::size_t(j)] == wide.inside[std::size_t(j * W + i)]),
+                                        "random rows sampled eight at a time report the inside flag they report one by one");
+                            }
+                        }
+                    }
+                }
+            require(inside > 5000, "the random rows sample inside the volume");
+            require(flagged[0] > 500 && flagged[1] > 500, "the random rows have pixels inside and outside");
+        }
+
         // A cache-only frame during which the fine level's chunks reach the cache: each
         // pixel's value must come from the level the frame reports for it. Nine pixels in
         // a row, so the row's last group of eight overlaps the first by seven. The coarse
@@ -878,9 +970,9 @@ int main()
         // crosses a chunk border on every axis, so it is sampled one voxel at a time on
         // either path and touches eight other chunks, which pushes that entry out of the
         // eight slots, so
-        // pixels 3 to 8 read fine, and a second visit to pixel 1 would too: with AVX2 the
-        // row's last group must not make that visit. Without AVX2 only the scalar path
-        // is checked.
+        // pixels 3 to 8 read fine, and a second visit to pixel 1 would too: with AVX2 or on
+        // arm64 the row's last group must not make that visit. Elsewhere only the scalar
+        // path is checked.
         {
             const auto small = path / "small";  // 16^3 in chunks of 4^3, value = x + 2y + 3z
             fs::create_directories(small);
