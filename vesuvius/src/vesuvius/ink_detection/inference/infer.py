@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
-from vc_reader.reader import ZarrWriter
+from vc_reader.reader import MemoryCache, ZarrWriter
 
 from vesuvius.ink_detection.models.checkpoint import (
     load_checkpoint,
@@ -55,6 +55,9 @@ from vesuvius.utils.cli import HyphenUnderscoreParser
 LOGGER = logging.getLogger(__name__)
 DEFAULT_OCCUPANCY_SCAN_LEVEL = "3"
 DEFAULT_OVERLAP = 0.5
+DEFAULT_NUM_WORKERS = 4
+# Byte budget of the decoded-chunk cache that a remote input's patch reads share.
+REMOTE_CHUNK_CACHE_BYTES = 512 << 20
 
 
 @dataclass(frozen=True)
@@ -452,9 +455,11 @@ class FlatPatchReader:
         output_depth: int,
         preprocessing: str,
         chunk_cache_size: int = 0,
+        memory_cache: MemoryCache | None = None,
     ) -> None:
         self.input_path = input_path
         self.chunk_cache_size = max(0, int(chunk_cache_size))
+        self.memory_cache = memory_cache
         self._chunk_cache: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
         self._chunk_inflight: dict[tuple[int, int], Future[np.ndarray]] = {}
         self._chunk_lock = threading.Lock()
@@ -500,7 +505,9 @@ class FlatPatchReader:
 
     def _ensure_array(self):
         if self._array is None:
-            self._array = open_volume(self.input_path, self.resolution)
+            self._array = open_volume(
+                self.input_path, self.resolution, memory_cache=self.memory_cache
+            )
         return self._array
 
     def _cached_chunk(self, array, row: int, col: int) -> np.ndarray:
@@ -1241,6 +1248,51 @@ def _volume_axes(array: Any) -> tuple[bool, int, int, int, int, int]:
     return depth_first, depth, height, width, chunk_h, chunk_w
 
 
+@dataclass(frozen=True)
+class PatchLoading:
+    """How one input's patches are read: spawned workers or threads, and caches."""
+
+    num_workers: int
+    loader_threads: int
+    chunk_cache_size: int
+    memory_cache: MemoryCache | None = None
+
+
+def resolve_patch_loading(
+    args: argparse.Namespace, input_zarr: str | Path
+) -> PatchLoading:
+    """Apply explicit loader flags, otherwise the local or remote default.
+
+    Spawned workers each open an uncached single-thread reader, so every patch
+    fetches again the remote chunks it shares with overlapping patches. Without
+    explicit flags, a remote input is therefore read on loader threads through
+    one bounded chunk cache, which every direction of the input shares.
+    """
+
+    flags = (args.num_workers, args.loader_threads, args.chunk_cache_size)
+    if _is_url(input_zarr) and all(flag is None for flag in flags):
+        LOGGER.info(
+            "Remote input: reading patches on %d loader threads through one "
+            "%d MiB chunk cache (pass --num-workers, --loader-threads or "
+            "--chunk-cache-size to choose instead)",
+            DEFAULT_NUM_WORKERS,
+            REMOTE_CHUNK_CACHE_BYTES >> 20,
+        )
+        return PatchLoading(
+            num_workers=0,
+            loader_threads=DEFAULT_NUM_WORKERS,
+            chunk_cache_size=0,
+            memory_cache=MemoryCache(REMOTE_CHUNK_CACHE_BYTES),
+        )
+    return PatchLoading(
+        num_workers=(
+            DEFAULT_NUM_WORKERS if args.num_workers is None else args.num_workers
+        ),
+        loader_threads=args.loader_threads or 0,
+        chunk_cache_size=args.chunk_cache_size or 0,
+    )
+
+
 def infer_single_zarr(
     *,
     args: argparse.Namespace,
@@ -1249,9 +1301,12 @@ def infer_single_zarr(
     device: torch.device,
     output_tiff: Path,
     layer_direction: str = "forward",
+    patch_loading: PatchLoading | None = None,
 ) -> None:
     """Run one direction over one surface-volume input and replace a TIFF."""
 
+    if patch_loading is None:
+        patch_loading = resolve_patch_loading(args, input_zarr)
     root = open_volume_root(input_zarr)
     resolution = "0" if hasattr(root, "shape") else str(args.resolution)
     volume = select_volume_level(root, resolution, source=str(input_zarr))
@@ -1306,7 +1361,8 @@ def infer_single_zarr(
         layer_indices=layer_indices,
         output_depth=configured_model.input_depth,
         preprocessing=configured_model.preprocessing,
-        chunk_cache_size=args.chunk_cache_size,
+        chunk_cache_size=patch_loading.chunk_cache_size,
+        memory_cache=patch_loading.memory_cache,
     )
     mask = (
         None
@@ -1365,21 +1421,21 @@ def infer_single_zarr(
         "dataset": dataset,
         "batch_size": effective_batch_size,
         "shuffle": False,
-        "num_workers": args.num_workers,
+        "num_workers": patch_loading.num_workers,
         "pin_memory": device.type == "cuda",
         "drop_last": False,
     }
-    if args.num_workers > 0:
+    if patch_loading.num_workers > 0:
         loader_kwargs.update(
             persistent_workers=True,
             prefetch_factor=args.prefetch_factor,
             multiprocessing_context="spawn",
         )
-    if args.loader_threads > 0:
+    if patch_loading.loader_threads > 0:
         loader = ThreadedBatchLoader(
             dataset,
             batch_size=effective_batch_size,
-            num_threads=args.loader_threads,
+            num_threads=patch_loading.loader_threads,
             prefetch_batches=args.prefetch_factor,
         )
     else:
@@ -1656,7 +1712,12 @@ def parse_args(argv: Sequence[str] | None = None):
     )
     parser.add_argument("--resolution", default="0")
     parser.add_argument(
-        "--num-workers", "--workers", dest="num_workers", type=int, default=4
+        "--num-workers",
+        "--workers",
+        dest="num_workers",
+        type=int,
+        help=f"Spawned DataLoader workers (default: {DEFAULT_NUM_WORKERS}; a "
+        "remote input without loader flags reads on threads instead)",
     )
     parser.add_argument("--prefetch-factor", type=int, default=2)
     parser.add_argument(
@@ -1669,14 +1730,15 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument(
         "--loader-threads",
         type=int,
-        default=0,
         help="Read patches with this many threads instead of spawned "
-        "--num-workers processes (avoids per-worker import cost on Windows)",
+        "--num-workers processes (avoids per-worker import cost on Windows; "
+        f"default: 0, or {DEFAULT_NUM_WORKERS} sharing a "
+        f"{REMOTE_CHUNK_CACHE_BYTES >> 20} MiB chunk cache for a remote input "
+        "without loader flags)",
     )
     parser.add_argument(
         "--chunk-cache-size",
         type=int,
-        default=0,
         help="Decoded source chunks kept per loader worker so overlapping "
         "patches reuse reads (default: 0, disabled); RAM use scales with "
         "chunk dimensions, dtype, selected depth, and worker count",
@@ -1721,13 +1783,13 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
     parser.set_defaults(compile_model=True)
     args = parser.parse_args(argv)
-    if args.num_workers < 0:
+    if args.num_workers is not None and args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
     if args.prefetch_factor <= 0:
         parser.error("--prefetch-factor must be positive")
-    if args.loader_threads < 0:
+    if args.loader_threads is not None and args.loader_threads < 0:
         parser.error("--loader-threads must be nonnegative")
-    if args.chunk_cache_size < 0:
+    if args.chunk_cache_size is not None and args.chunk_cache_size < 0:
         parser.error("--chunk-cache-size must be nonnegative")
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
@@ -1762,6 +1824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.folder is not None:
         infer_folder(args, configured, device=device)
     else:
+        patch_loading = resolve_patch_loading(args, args.input_zarr)
         for direction in resolve_run_directions(args.direction):
             infer_single_zarr(
                 args=args,
@@ -1774,6 +1837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     requested_direction=args.direction,
                 ),
                 layer_direction=direction,
+                patch_loading=patch_loading,
             )
     return 0
 
