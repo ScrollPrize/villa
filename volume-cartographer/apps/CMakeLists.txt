@@ -74,6 +74,10 @@ target_link_libraries(vc_grow_seg_from_segments vc_core vc_tracer Boost::program
 add_executable(vc_tifxyz2obj src/vc_tifxyz2obj.cpp)
 target_link_libraries(vc_tifxyz2obj vc_core vc_inpaint opencv_imgproc)
 
+# Second opinion on tracer-Inpaint fills (C++ port of inpaint_second_opinion.py)
+add_executable(vc_inpaint_second_opinion src/vc_inpaint_second_opinion.cpp)
+target_link_libraries(vc_inpaint_second_opinion vc_core vc_inpaint_trust opencv_imgcodecs)
+
 add_executable(vc_obj2tifxyz src/vc_obj2tifxyz.cpp)
 target_link_libraries(vc_obj2tifxyz vc_core)
 
@@ -102,7 +106,7 @@ target_link_libraries(vc_thinning vc_core vc_reader::thinning)
 # executable here so the CLI shard cannot silently omit a newly added tool.
 set(VC_CLI_TARGETS
     vc_render_tifxyz vc_objrefine vc_grow_seg_from_seed
-    vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz
+    vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz vc_inpaint_second_opinion
     vc_obj2tifxyz_legacy
     vc_fiber_trace_metric vc_cache_root vc_fiber_bake_annotations vc_fiber_constraints
 
