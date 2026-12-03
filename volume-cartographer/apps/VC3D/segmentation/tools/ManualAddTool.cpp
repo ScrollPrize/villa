@@ -1,6 +1,7 @@
 #include "ManualAddTool.hpp"
 
 #include "ThinPlateSpline3d.hpp"
+#include "vc/core/util/FoldBridgeWalk.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
 #include "vc/core/util/PlaneSurface.hpp"
@@ -216,8 +217,10 @@ ManualAddTool::Config ManualAddTool::sanitize(Config config)
         config.sheetWalk.maxStep = 0;
     if (config.sheetWalk.maxStep > 0)
         config.sheetWalk.maxStep = std::clamp(config.sheetWalk.maxStep, 0.01, 10000.0);
-    config.sheetWalk.mode = static_cast<SheetWalkMode>(std::clamp(static_cast<int>(config.sheetWalk.mode), 0, 1));
+    config.sheetWalk.mode = static_cast<SheetWalkMode>(std::clamp(static_cast<int>(config.sheetWalk.mode), 0, 2));
     config.sheetWalk.integrator = static_cast<SheetIntegrator>(std::clamp(static_cast<int>(config.sheetWalk.integrator), 0, 2));
+    config.sheetWalk.foldBridgePreset =
+        static_cast<FoldBridgePreset>(std::clamp(static_cast<int>(config.sheetWalk.foldBridgePreset), 0, 2));
     config.maxPreviewSpan = std::clamp(config.maxPreviewSpan, 4, 4096);
     config.boundaryBand = std::clamp(config.boundaryBand, 1, 20);
     config.regularization = std::clamp(config.regularization, 0.0, 1.0);
@@ -1284,10 +1287,22 @@ void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
                                        std::vector<cv::Vec3f>& guess,
                                        unsigned workers)
 {
+    walkSheetExtension(walk, fill, normal, guess, workers, nullptr);
+}
+
+void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
+                                       const std::vector<SegmentationEditManager::GridKey>& fill,
+                                       const SheetNormalFn& normal,
+                                       std::vector<cv::Vec3f>& guess,
+                                       unsigned workers,
+                                       vcr::Array* volume)
+{
     if (walk.cells < 1 || walk.steps.size() != walk.origins.size() ||
         fill.size() != walk.origins.size() * static_cast<std::size_t>(walk.cells) ||
         guess.size() != fill.size())
         throw std::invalid_argument("Sheet growth edge and grid dimensions disagree.");
+    if (walk.options.mode == SheetWalkMode::FoldBridge && !volume)
+        throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
     std::size_t begin = 0;
     while (begin < walk.origins.size()) {
         std::size_t end = begin + 1;
@@ -1304,7 +1319,11 @@ void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         strip.origins.assign(walk.origins.begin() + begin, walk.origins.begin() + end);
         strip.steps.assign(walk.steps.begin() + begin, walk.steps.begin() + end);
         std::vector<cv::Vec3f> grown((end - begin) * walk.cells);
-        vc::sheet::walkSheetStrip(strip, normal, grown, workers);
+        if (walk.options.mode == SheetWalkMode::FoldBridge) {
+            vc::sheet::walkSheetStripFoldBridge(strip, *volume, grown, workers);
+        } else {
+            vc::sheet::walkSheetStrip(strip, normal, grown, workers);
+        }
         std::copy(grown.begin(), grown.end(), guess.begin() + begin * walk.cells);
         begin = end;
     }

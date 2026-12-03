@@ -7,6 +7,7 @@
 #include <vector>
 
 class QuadSurface;
+namespace vcr { class Array; }
 
 namespace segmentation
 {
@@ -55,7 +56,8 @@ struct AutoExtendResult
 std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                                                   const ManualAddTool::SheetNormalFn& normal,
                                                   const AutoExtendOptions& options,
-                                                  std::string* status = nullptr);
+                                                  std::string* status = nullptr,
+                                                  vcr::Array* volume = nullptr);
 
 const char* extendSideName(ManualAddTool::ExtendSide side);
 std::optional<ManualAddTool::ExtendSide> extendSideFromName(const std::string& name);

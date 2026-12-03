@@ -12,6 +12,7 @@
 #include <vector>
 
 class PlaneSurface;
+namespace vcr { class Array; }
 
 class ManualAddTool
 {
@@ -60,6 +61,7 @@ public:
 
     using SheetWalkMode = vc::sheet::SheetWalkMode;
     using SheetIntegrator = vc::sheet::SheetIntegrator;
+    using FoldBridgePreset = vc::sheet::FoldBridgePreset;
     using SheetWalkOptions = vc::sheet::SheetWalkOptions;
 
     struct Config
@@ -192,6 +194,14 @@ public:
                                    const SheetNormalFn& normal,
                                    std::vector<cv::Vec3f>& guess,
                                    unsigned workers);
+    // Overload accepting an optional 3D uint8 volume required when
+    // walk.options.mode == SheetWalkMode::FoldBridge.
+    static void walkSheetExtension(const SheetWalk& walk,
+                                   const std::vector<SegmentationEditManager::GridKey>& fill,
+                                   const SheetNormalFn& normal,
+                                   std::vector<cv::Vec3f>& guess,
+                                   unsigned workers,
+                                   vcr::Array* volume);
     bool applySheetWalk(std::uint64_t extensionId, std::vector<cv::Vec3f> guess, std::string* status = nullptr);
     [[nodiscard]] bool extensionFollowsSheet() const { return _extension && _extension->guided; }
 

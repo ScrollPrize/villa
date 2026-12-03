@@ -1,0 +1,308 @@
+#include "vc/core/util/FoldBridgeWalk.hpp"
+#include "vc/core/util/FoldBridgeCore.hpp"
+
+#include <vc_reader/array.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace vc::sheet {
+namespace {
+
+namespace fb = vc::sheet::foldbridge;
+
+bool isFiniteVec(const cv::Vec3f& v) noexcept
+{
+    return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+void writeStraightFallback(const SheetWalk& walk,
+                           std::vector<cv::Vec3f>& guess,
+                           const SheetWalkProgress& vertexCompleted)
+{
+    const std::size_t count = walk.origins.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        for (int k = 0; k < walk.cells; ++k) {
+            guess[i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k)] =
+                walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
+            if (vertexCompleted) {
+                vertexCompleted();
+            }
+        }
+    }
+}
+
+// Pick the canonical slice world axis (0=X, 1=Y, 2=Z) most aligned with the
+// strip front so that each line marches in an orthogonal 2D plane.
+// For standard Left/Right scroll edges (rows along Z), sliceAxis = 2 (axial XY).
+int chooseSliceWorldAxis(const std::vector<cv::Vec3f>& origins)
+{
+    if (origins.size() < 2) {
+        return 2;
+    }
+    const cv::Vec3f edge = origins.back() - origins.front();
+    const float ax = std::abs(edge[0]);
+    const float ay = std::abs(edge[1]);
+    const float az = std::abs(edge[2]);
+    if (az >= ax && az >= ay) {
+        return 2;
+    }
+    if (ax >= ay) {
+        return 0;
+    }
+    return 1;
+}
+
+// Auto-detect sparse surface-prediction volumes (e.g. surface-m7 / surface-recto)
+// where background voxels are predominantly zero vs dense raw CT volumes.
+fb::FoldBridgeConfig resolveFoldBridgeConfig(FoldBridgePreset preset,
+                                             const std::vector<fb::Slice2D>& slicesL1)
+{
+    if (preset == FoldBridgePreset::RawCT) {
+        return fb::FoldBridgeConfig::forRawCT();
+    }
+    if (preset == FoldBridgePreset::SurfacePrediction) {
+        return fb::FoldBridgeConfig::forSurfaceM7();
+    }
+    std::size_t sampled = 0;
+    std::size_t nearZero = 0;
+    for (const auto& sl : slicesL1) {
+        const std::size_t n = sl.data.size();
+        const std::size_t stride = std::max<std::size_t>(1, n / 2048);
+        for (std::size_t idx = 0; idx < n; idx += stride) {
+            ++sampled;
+            if (sl.data[idx] <= 0.5f) {
+                ++nearZero;
+            }
+        }
+    }
+    const double zeroFrac = sampled > 0 ? static_cast<double>(nearZero) / static_cast<double>(sampled) : 0.0;
+    return zeroFrac >= 0.60 ? fb::FoldBridgeConfig::forSurfaceM7() : fb::FoldBridgeConfig::forRawCT();
+}
+
+} // namespace
+
+void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
+                                         const std::array<std::int64_t, 3>& shapeZyx,
+                                         const FoldBridgeSlabReader& readSlabs,
+                                         std::vector<cv::Vec3f>& guess,
+                                         unsigned workers,
+                                         const SheetWalkProgress& vertexCompleted)
+{
+    const std::size_t count = walk.origins.size();
+    if (count == 0) {
+        return;
+    }
+    if (walk.cells < 1 || walk.steps.size() != count ||
+        guess.size() != count * static_cast<std::size_t>(walk.cells)) {
+        throw std::invalid_argument("FoldBridge sheet walk edge and output dimensions disagree.");
+    }
+    if (shapeZyx[0] <= 0 || shapeZyx[1] <= 0 || shapeZyx[2] <= 0 || !readSlabs) {
+        throw std::invalid_argument("FoldBridge sheet walk requires a non-empty 3D volume.");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!isFiniteVec(walk.origins[i]) || !isFiniteVec(walk.steps[i])) {
+            throw std::invalid_argument("FoldBridge sheet walk requires finite origins and steps.");
+        }
+    }
+
+    // World coordinates are (x, y, z) = axes (0, 1, 2); volume indices are {z, y, x}.
+    // Always order uWorldAxis > vWorldAxis so (uZyxAxis < vZyxAxis), guaranteeing
+    // every 2D slab read from vcr::Array is contiguous row-major [u * vLen + v].
+    const int sliceWorldAxis = chooseSliceWorldAxis(walk.origins);
+    int uWorldAxis = 1;
+    int vWorldAxis = 0;
+    if (sliceWorldAxis == 2) {
+        uWorldAxis = 1; // Y
+        vWorldAxis = 0; // X
+    } else if (sliceWorldAxis == 1) {
+        uWorldAxis = 2; // Z
+        vWorldAxis = 0; // X
+    } else {
+        uWorldAxis = 2; // Z
+        vWorldAxis = 1; // Y
+    }
+    const int sliceZyxAxis = 2 - sliceWorldAxis;
+    const int uZyxAxis = 2 - uWorldAxis;
+    const int vZyxAxis = 2 - vWorldAxis;
+
+    const std::int64_t shapeSlice = shapeZyx[static_cast<std::size_t>(sliceZyxAxis)];
+    const std::int64_t shapeU = shapeZyx[static_cast<std::size_t>(uZyxAxis)];
+    const std::int64_t shapeV = shapeZyx[static_cast<std::size_t>(vZyxAxis)];
+
+    float minU = std::numeric_limits<float>::infinity();
+    float maxU = -std::numeric_limits<float>::infinity();
+    float minV = std::numeric_limits<float>::infinity();
+    float maxV = -std::numeric_limits<float>::infinity();
+    float maxReachL0 = 0.0f;
+
+    std::vector<float> cellStepL1(count, 0.0f);
+    std::vector<fb::Vec2f> outwardTan(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float ou = walk.origins[i][uWorldAxis];
+        const float ov = walk.origins[i][vWorldAxis];
+        const float du = walk.steps[i][uWorldAxis];
+        const float dv = walk.steps[i][vWorldAxis];
+        const float inPlaneStep = std::hypot(du, dv);
+        const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
+        if (inPlaneStep < 1e-4f || fullStep < 1e-4f) {
+            writeStraightFallback(walk, guess, vertexCompleted);
+            return;
+        }
+        cellStepL1[i] = 0.5f * fullStep;
+        outwardTan[i] = fb::Vec2f{du / inPlaneStep, dv / inPlaneStep};
+
+        const float reach = fullStep * static_cast<float>(walk.cells);
+        maxReachL0 = std::max(maxReachL0, reach);
+
+        const float eu = ou + outwardTan[i].y * reach;
+        const float ev = ov + outwardTan[i].x * reach;
+        minU = std::min({minU, ou, eu});
+        maxU = std::max({maxU, ou, eu});
+        minV = std::min({minV, ov, ev});
+        maxV = std::max({maxV, ov, ev});
+    }
+
+    // Pad around straight-line reach so high-curvature folds stay inside the slab,
+    // capped to avoid excessive slab reads on very large single-shot extensions.
+    const float padL0 = std::clamp(0.45f * maxReachL0 + 64.0f, 96.0f, 384.0f);
+    std::int64_t u0 = static_cast<std::int64_t>(std::floor(minU - padL0));
+    std::int64_t u1 = static_cast<std::int64_t>(std::ceil(maxU + padL0));
+    std::int64_t v0 = static_cast<std::int64_t>(std::floor(minV - padL0));
+    std::int64_t v1 = static_cast<std::int64_t>(std::ceil(maxV + padL0));
+
+    // Align to even L0 coordinates for exact center-aligned 2x2 L1 downsampling.
+    u0 = std::clamp<std::int64_t>((u0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeU - 2));
+    v0 = std::clamp<std::int64_t>((v0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeV - 2));
+    u1 = std::clamp<std::int64_t>(((u1 + 1) / 2) * 2, u0 + 2, (shapeU / 2) * 2);
+    v1 = std::clamp<std::int64_t>(((v1 + 1) / 2) * 2, v0 + 2, (shapeV / 2) * 2);
+
+    const int uLenL0 = static_cast<int>(u1 - u0);
+    const int vLenL0 = static_cast<int>(v1 - v0);
+    const int hL1 = uLenL0 / 2;
+    const int wL1 = vLenL0 / 2;
+    if (hL1 < 18 || wL1 < 18) {
+        writeStraightFallback(walk, guess, vertexCompleted);
+        return;
+    }
+
+    // Single batched read of all `count` thin 2D L0 slabs.
+    std::vector<std::array<std::int64_t, 3>> starts(count);
+    std::vector<std::array<std::int64_t, 3>> sizes(count);
+    const std::size_t slabBytes = static_cast<std::size_t>(uLenL0) * static_cast<std::size_t>(vLenL0);
+    std::vector<std::uint8_t> slabPool(count * slabBytes, 0);
+    std::vector<std::uint8_t*> outs(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::int64_t sIdx = std::clamp<std::int64_t>(
+            static_cast<std::int64_t>(std::llround(walk.origins[i][sliceWorldAxis])),
+            0, shapeSlice - 1);
+        std::array<std::int64_t, 3> st{0, 0, 0};
+        std::array<std::int64_t, 3> sz{1, 1, 1};
+        st[static_cast<std::size_t>(sliceZyxAxis)] = sIdx;
+        st[static_cast<std::size_t>(uZyxAxis)] = u0;
+        st[static_cast<std::size_t>(vZyxAxis)] = v0;
+        sz[static_cast<std::size_t>(sliceZyxAxis)] = 1;
+        sz[static_cast<std::size_t>(uZyxAxis)] = uLenL0;
+        sz[static_cast<std::size_t>(vZyxAxis)] = vLenL0;
+        starts[i] = st;
+        sizes[i] = sz;
+        outs[i] = slabPool.data() + i * slabBytes;
+    }
+
+    readSlabs(starts, sizes, outs);
+
+    // Exact center-aligned 2x2 block downsample from L0 uint8 slabs -> L1 float32 Slice2D.
+    std::vector<fb::Slice2D> slicesL1(count);
+    fb::detail::parallelForIndex(count, std::max(1U, workers), [&](std::size_t i) {
+        fb::Slice2D sl(hL1, wL1);
+        const std::uint8_t* raw = outs[i];
+        for (int y1 = 0; y1 < hL1; ++y1) {
+            const std::uint8_t* r0 = raw + static_cast<std::size_t>(2 * y1) * static_cast<std::size_t>(vLenL0);
+            const std::uint8_t* r1 = raw + static_cast<std::size_t>(2 * y1 + 1) * static_cast<std::size_t>(vLenL0);
+            float* dst = sl.data.data() + static_cast<std::size_t>(y1) * static_cast<std::size_t>(wL1);
+            for (int x1 = 0; x1 < wL1; ++x1) {
+                const int x0 = 2 * x1;
+                dst[x1] = 0.25f * static_cast<float>(
+                    static_cast<int>(r0[x0]) + static_cast<int>(r0[x0 + 1]) +
+                    static_cast<int>(r1[x0]) + static_cast<int>(r1[x0 + 1]));
+            }
+        }
+        slicesL1[i] = std::move(sl);
+    });
+
+    const float originUL1 = static_cast<float>(u0 / 2);
+    const float originVL1 = static_cast<float>(v0 / 2);
+    std::vector<fb::Vec2f> anchorLocalL1(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        anchorLocalL1[i] = fb::Vec2f{
+            (walk.origins[i][uWorldAxis] - 0.5f) * 0.5f - originUL1,
+            (walk.origins[i][vWorldAxis] - 0.5f) * 0.5f - originVL1,
+        };
+    }
+
+    const fb::FoldBridgeConfig cfg = resolveFoldBridgeConfig(walk.options.foldBridgePreset, slicesL1);
+
+    fb::OneSidedExtensionResult ext;
+    try {
+        ext = fb::runOneSidedEdgeExtensionL1(
+            slicesL1, anchorLocalL1, outwardTan, cellStepL1, walk.cells, cfg, std::max(1U, workers));
+    } catch (const std::runtime_error&) {
+        // Zero-variance / out-of-volume edge: match ManualAdd's straight continuation fallback.
+        writeStraightFallback(walk, guess, vertexCompleted);
+        return;
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+        // Keep each traced line strictly in the exact 2D slice plane it was tracked in
+        // (adding an out-of-plane drift pushes tilted sheets off-lamella onto adjacent wraps).
+        const float baseSlice = walk.origins[i][sliceWorldAxis];
+        for (int k = 0; k < walk.cells; ++k) {
+            const std::size_t idx = i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
+            const fb::Vec2f& pL1 = ext.points_l1_yx[idx];
+            cv::Vec3f world(0.0f, 0.0f, 0.0f);
+            world[uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
+            world[vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
+            world[sliceWorldAxis] = baseSlice;
+            guess[idx] = world;
+            if (vertexCompleted) {
+                vertexCompleted();
+            }
+        }
+    }
+}
+
+void walkSheetStripFoldBridge(const SheetWalk& walk,
+                              vcr::Array& volume,
+                              std::vector<cv::Vec3f>& guess,
+                              unsigned workers,
+                              const SheetWalkProgress& vertexCompleted)
+{
+    if (volume.ndim() != 3 || volume.itemsize() != 1) {
+        throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
+    }
+    const auto& specShape = volume.spec().shape;
+    const std::array<std::int64_t, 3> shapeZyx{
+        static_cast<std::int64_t>(specShape[0]),
+        static_cast<std::int64_t>(specShape[1]),
+        static_cast<std::int64_t>(specShape[2]),
+    };
+    const FoldBridgeSlabReader reader = [&](const std::vector<std::array<std::int64_t, 3>>& startsZyx,
+                                            const std::vector<std::array<std::int64_t, 3>>& sizesZyx,
+                                            const std::vector<std::uint8_t*>& outs) {
+        std::vector<vcr::Index> vStarts;
+        std::vector<vcr::Index> vSizes;
+        vStarts.reserve(startsZyx.size());
+        vSizes.reserve(sizesZyx.size());
+        for (std::size_t i = 0; i < startsZyx.size(); ++i) {
+            vStarts.push_back(vcr::Index{startsZyx[i][0], startsZyx[i][1], startsZyx[i][2]});
+            vSizes.push_back(vcr::Index{sizesZyx[i][0], sizesZyx[i][1], sizesZyx[i][2]});
+        }
+        volume.read_many(vStarts, vSizes, outs);
+    };
+    walkSheetStripFoldBridgeWithSampler(walk, shapeZyx, reader, guess, workers, vertexCompleted);
+}
+
+} // namespace vc::sheet

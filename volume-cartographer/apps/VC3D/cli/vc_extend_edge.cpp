@@ -63,8 +63,11 @@ int main(int argc, char** argv)
         ("threads", po::value<int>()->default_value(0), "worker threads for the walk (0: all cores)")
         ("normal-step", po::value<double>()->default_value(0),
          "maximum internal step in voxels (0: one step per output vertex; positive minimum 0.01)")
-        ("walk-mode", po::value<std::string>()->default_value("projection"), "projection or streamline")
+        ("walk-mode", po::value<std::string>()->default_value("projection"),
+         "projection, streamline, or foldbridge")
         ("integrator", po::value<std::string>()->default_value("midpoint"), "streamline method: midpoint, heun, rk4")
+        ("foldbridge-preset", po::value<std::string>()->default_value("auto"),
+         "foldbridge scoring preset: auto, ct, or m7")
         ("overwrite", po::bool_switch(), "replace --output if it exists")
         ("json", po::bool_switch(), "print the report as JSON")
         ("report", po::value<std::string>(), "also write the JSON report to this file");
@@ -89,18 +92,24 @@ int main(int argc, char** argv)
     options.sheetWalk.maxStep = vm["normal-step"].as<double>();
     const auto mode = vm["walk-mode"].as<std::string>();
     const auto integrator = vm["integrator"].as<std::string>();
+    const auto fbPreset = vm["foldbridge-preset"].as<std::string>();
     if (!std::isfinite(options.sheetWalk.maxStep) || options.sheetWalk.maxStep < 0 ||
         options.sheetWalk.maxStep > 10000 ||
         (options.sheetWalk.maxStep > 0 && options.sheetWalk.maxStep < 0.01) ||
-        (mode != "projection" && mode != "streamline") ||
-        (integrator != "midpoint" && integrator != "heun" && integrator != "rk4")) {
-        std::cerr << "error: invalid normal-step, walk-mode or integrator\n";
+        (mode != "projection" && mode != "streamline" && mode != "foldbridge") ||
+        (integrator != "midpoint" && integrator != "heun" && integrator != "rk4") ||
+        (fbPreset != "auto" && fbPreset != "ct" && fbPreset != "m7")) {
+        std::cerr << "error: invalid normal-step, walk-mode, integrator, or foldbridge-preset\n";
         return 2;
     }
-    options.sheetWalk.mode = mode == "streamline" ? ManualAddTool::SheetWalkMode::Streamline
-                                                  : ManualAddTool::SheetWalkMode::Projection;
+    options.sheetWalk.mode = mode == "foldbridge" ? ManualAddTool::SheetWalkMode::FoldBridge
+        : mode == "streamline" ? ManualAddTool::SheetWalkMode::Streamline
+                               : ManualAddTool::SheetWalkMode::Projection;
     options.sheetWalk.integrator = integrator == "rk4" ? ManualAddTool::SheetIntegrator::RK4
         : integrator == "heun" ? ManualAddTool::SheetIntegrator::Heun : ManualAddTool::SheetIntegrator::Midpoint;
+    options.sheetWalk.foldBridgePreset = fbPreset == "ct" ? ManualAddTool::FoldBridgePreset::RawCT
+        : fbPreset == "m7" ? ManualAddTool::FoldBridgePreset::SurfacePrediction
+                           : ManualAddTool::FoldBridgePreset::Auto;
     options.sides.clear();
     {
         std::stringstream list(vm["sides"].as<std::string>());
@@ -136,15 +145,22 @@ int main(int argc, char** argv)
     const cv::Size before = surface->rawPointsPtr()->size();
 
     std::optional<SheetNormalField> normals;
-    try {
-        normals.emplace(volume);
-    } catch (const std::exception& e) {
-        std::cerr << "error: " << e.what() << '\n';
-        return 1;
+    if (options.sheetWalk.mode != ManualAddTool::SheetWalkMode::FoldBridge) {
+        try {
+            normals.emplace(volume);
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << '\n';
+            return 1;
+        }
     }
     std::string status;
+    const ManualAddTool::SheetNormalFn normalFn = normals
+        ? ManualAddTool::SheetNormalFn([&](const cv::Vec3f& world) {
+              return normals->normalAt(world, options.sheetWalk.continuousNormals());
+          })
+        : ManualAddTool::SheetNormalFn{};
     const auto result = segmentation::autoExtendSurface(
-        *surface, [&](const cv::Vec3f& world) { return normals->normalAt(world, options.sheetWalk.continuousNormals()); }, options, &status);
+        *surface, normalFn, options, &status, volume.get());
     if (!result) {
         std::cerr << "error: " << status << '\n';
         return 1;
@@ -168,6 +184,9 @@ int main(int argc, char** argv)
         report["normal_step"] = options.sheetWalk.maxStep;
         report["walk_mode"] = mode;
         report["integrator"] = integrator;
+        if (mode == "foldbridge") {
+            report["foldbridge_preset"] = fbPreset;
+        }
         report["cells"] = options.cells;
         report["rounds"] = options.rounds;
         report["grid_before"] = nlohmann::json::array();

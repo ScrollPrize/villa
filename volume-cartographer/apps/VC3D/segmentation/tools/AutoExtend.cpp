@@ -37,7 +37,8 @@ std::optional<ManualAddTool::ExtendSide> extendSideFromName(const std::string& n
 std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                                                   const ManualAddTool::SheetNormalFn& normal,
                                                   const AutoExtendOptions& options,
-                                                  std::string* status)
+                                                  std::string* status,
+                                                  vcr::Array* volume)
 {
     auto fail = [&](const std::string& message) -> std::optional<AutoExtendResult> {
         if (status) {
@@ -100,7 +101,8 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                 return n;
             };
             try {
-                ManualAddTool::walkSheetExtension(*walk, fill, counted, guess, static_cast<unsigned>(threads));
+                ManualAddTool::walkSheetExtension(
+                    *walk, fill, counted, guess, static_cast<unsigned>(threads), volume);
             } catch (...) {
                 // No guessed vertices have been published. Undo this step's
                 // padding as well before returning the error to the CLI.
