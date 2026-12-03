@@ -24,17 +24,17 @@ vesuvius.label_topology_audit --label before.tif --after refined.tif --out audit
 # a folder with labels/*.tif (and optional images/*.tif)
 vesuvius.label_topology_audit --batch DATA_DIR --out audit_out
 
-# a window of a zarr prediction mask (local path or URL), split into 256-voxel cubes
+# a window of a local zarr prediction mask, split into 256-voxel cubes
 vesuvius.label_topology_audit \
-  --label https://dl.ash2txt.org/community-uploads/yupeng/herc_PHerc1447_th0.3.zarr \
+  --label herc_PHerc1447_th0.3.zarr \
   --threshold 1 --roi 12288:13056,3840:4608,3584:4352 --tile 256 --out audit_out
 ```
 
 ## Input formats
 
 `--label`, `--after` and `--image` accept a `.tif` file or a zarr array or
-OME-Zarr group, given as a local path or an `http(s)://` URL (a name ending in
-`.zarr`, a URL, or a directory holding `.zarray`, `.zattrs` or `zarr.json`).
+OME-Zarr group on local disk (a name ending in `.zarr`, or a directory holding
+`.zarray`, `.zattrs` or `zarr.json`). URLs are refused; download the volume first.
 For a group, `--level` picks the multiscale level (default `0`, the full
 resolution; the pyramid levels of a binary mask are max-pooled and not
 meaningful for topology). Zarr input is read lazily, so:
@@ -110,7 +110,9 @@ vesuvius.label_topology_audit --batch DATA_DIR --hole-masks --out audit_out
 python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --out review --limit 20
 #    writes review/verdicts.csv (every call), review/veto.csv (the CUT holes, in the
 #    format fix_holes.py --veto reads), review/tiles/<crop>_<n>.png, and
-#    review/fix_in/<crop>/ (label + hole mask, the layout fix_holes.py --in-dir reads)
+#    review/fix_in/<crop>/ (label + hole mask, the layout fix_holes.py --in-dir reads).
+#    Both CSVs are replaced whole after each call, and a crop is staged before its
+#    first verdict, so a killed session never leaves a veto without its folder.
 
 # 2b. or review in 3D: stage the top crops (label, hole mask, CT, hole list, rank
 #    order) and open them in the napari viewer. Its Review panel steps through the
@@ -130,9 +132,10 @@ python src/vesuvius/scripts/fix_holes.py --in-dir review/fix_in --veto review/ve
 #    --predictions DIR adds the surface model's output per crop (DIR/<crop>.tif) as a
 #    pred cube, so each example holds what the model drew, the label, and the call;
 #    provenance.json records inputs, reviewer and time. The same cubes also go out
-#    as images/<id>.tif + labels/<id>_<target>.tif (docs/data_formatting.md layout,
-#    --target, default surface) with the verdict applied: FILL hole -> 1, CUT -> 0,
-#    UNCLEAR -> --ignore-value (2), so the folder is a trainer input as it stands.
+#    as images/<id>.zarr + labels/<id>_<target>.zarr (the layout the trainer's
+#    zarr dataset discovers; --target, default surface) with the verdict applied to
+#    that hole only: FILL -> 1, CUT -> 0, UNCLEAR -> --ignore-value (2). A neighbour
+#    hole inside the same cube keeps its label value.
 python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --out review \
   --export-training review/train --predictions predictions/
 

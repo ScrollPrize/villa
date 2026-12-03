@@ -9,6 +9,9 @@ resumable: holes already in ``verdicts.csv`` are not asked again.
 Writes under ``--out``:
   verdicts.csv   crop,center_zyx,voxels,interior,verdict   (every call)
   veto.csv       crop,center_zyx                           (CUT rows, for ``fix_holes.py --veto``)
+  Both are rewritten atomically after every call, and veto.csv is always rebuilt from
+  verdicts.csv. A crop is staged before its first verdict is recorded, so every verdict
+  has its staged crop even if the session is killed.
   fix_in/<crop>/<crop>_surf.tif + hole_mask.tif            (reviewed crops, ``fix_holes.py --in-dir`` layout)
   fix_in/<crop>/<crop>_img.tif + holes.json, fix_in/order.txt (CT, hole list and rank order for hole_viewer.py)
 
@@ -17,7 +20,9 @@ Writes under ``--out``:
 
 ``--export-training DIR`` turns ``verdicts.csv`` into training examples: one ``.npz``
 per verdict with the CT, label and hole-mask cube around the hole and the verdict,
-plus ``index.csv`` and ``provenance.json`` (inputs, reviewer, time). The cubes are
+plus ``index.csv``, ``provenance.json`` (inputs, reviewer, time) and the trainer layout
+``images/<id>.zarr`` + ``labels/<id>_<target>.zarr``. A verdict changes only its own
+hole (the mask component nearest its centre), never a neighbour that shares the cube. The cubes are
 ``--half`` voxels on a side. ``--predictions DIR`` adds the surface model's output
 (``DIR/<crop>.tif``) as a ``pred`` cube, so each example holds what the model drew, what
 the label says, and what the reviewer called.
@@ -31,6 +36,8 @@ import argparse
 import csv
 import getpass
 import json
+import io
+import os
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -38,7 +45,10 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-import tifffile
+from vc_reader import images
+from vc_reader.reader import ZarrWriter, atomic_write
+
+from vesuvius.scripts.fix_holes import label_holes, nearest_components
 
 VERDICTS = {"f": "FILL", "c": "CUT", "u": "UNCLEAR"}
 FIELDS = ["crop", "center_zyx", "voxels", "interior", "verdict"]
@@ -63,37 +73,48 @@ def load_verdicts(path: Path) -> Dict[Tuple[str, str], dict]:
         return {(r["crop"], r["center_zyx"]): r for r in csv.DictReader(fh)}
 
 
+def _write_csv(path: Path, fields: List[str], rows: List[dict]) -> None:
+    buf = io.StringIO(newline="")
+    w = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+    atomic_write(path, buf.getvalue().encode())
+
+
 def write_outputs(out: Path, verdicts: Dict[Tuple[str, str], dict]) -> None:
+    """Rewrite verdicts.csv, then veto.csv built from it; each file is replaced whole or not at all."""
     rows = list(verdicts.values())
-    with open(out / "verdicts.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=FIELDS)
-        w.writeheader()
-        w.writerows(rows)
-    with open(out / "veto.csv", "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["crop", "center_zyx"])
-        for r in rows:
-            if r["verdict"] == "CUT":
-                w.writerow([r["crop"], r["center_zyx"]])
+    _write_csv(out / "verdicts.csv", FIELDS, rows)
+    _write_csv(out / "veto.csv", ["crop", "center_zyx"], [r for r in rows if r["verdict"] == "CUT"])
 
 
 def stage_crop(data: Path, audit: Path, out: Path, crop: str) -> Path:
-    """Copy label + hole mask into the ``fix_holes.py --in-dir`` layout."""
-    d = out / "fix_in" / crop
-    d.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(data / "labels" / f"{crop}.tif", d / f"{crop}_surf.tif")
-    mask = audit / f"{crop}.hole_mask.tif"
-    if not mask.exists():
-        sys.exit(f"{mask} missing: rerun the audit with --hole-masks")
-    shutil.copyfile(mask, d / "hole_mask.tif")
-    img = data / "images" / f"{crop}.tif"
-    if img.exists():
-        shutil.copyfile(img, d / f"{crop}_img.tif")
-    (d / "holes.json").write_text(json.dumps(crop_holes(audit, crop)))
-    order = out / "fix_in" / "order.txt"
+    """Copy label + hole mask into the ``fix_holes.py --in-dir`` layout.
+
+    The folder is built under ``out/.staging`` and renamed into ``fix_in`` in one step, so
+    ``fix_in/<crop>`` is either complete or absent. An already staged crop is left as is.
+    """
+    fix_in = out / "fix_in"
+    d = fix_in / crop
+    if not d.exists():
+        mask = audit / f"{crop}.hole_mask.tif"
+        if not mask.exists():
+            sys.exit(f"{mask} missing: rerun the audit with --hole-masks")
+        tmp = out / ".staging" / crop
+        shutil.rmtree(tmp, ignore_errors=True)        # a partial copy from a killed run
+        tmp.mkdir(parents=True)
+        shutil.copyfile(data / "labels" / f"{crop}.tif", tmp / f"{crop}_surf.tif")
+        shutil.copyfile(mask, tmp / "hole_mask.tif")
+        img = data / "images" / f"{crop}.tif"
+        if img.exists():
+            shutil.copyfile(img, tmp / f"{crop}_img.tif")
+        (tmp / "holes.json").write_text(json.dumps(crop_holes(audit, crop)))
+        fix_in.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp, d)
+    order = fix_in / "order.txt"
     seen = order.read_text().split() if order.exists() else []
     if crop not in seen:
-        order.write_text("\n".join(seen + [crop]) + "\n")
+        atomic_write(order, ("\n".join(seen + [crop]) + "\n").encode())
     return d
 
 
@@ -117,12 +138,18 @@ def _cube(arr: np.ndarray, center, half: int) -> np.ndarray:
     return out
 
 
+def _write_zarr(path: Path, arr: np.ndarray) -> None:
+    w = ZarrWriter.create(path, shape=arr.shape, chunks=arr.shape, dtype=arr.dtype, overwrite=True)
+    w[...] = arr
+
+
 def write_trainer_pair(dest: Path, stem: str, ct: np.ndarray, label: np.ndarray, target: str) -> None:
-    """Write one example in the villa trainer layout: ``images/<stem>.tif`` and ``labels/<stem>_<target>.tif``."""
+    """Write one example in the layout the villa trainer discovers (``models/datasets/zarr_dataset.py``):
+    ``images/<stem>.zarr`` and ``labels/<stem>_<target>.zarr``."""
     (dest / "images").mkdir(parents=True, exist_ok=True)
     (dest / "labels").mkdir(parents=True, exist_ok=True)
-    tifffile.imwrite(dest / "images" / f"{stem}.tif", ct)
-    tifffile.imwrite(dest / "labels" / f"{stem}_{target}.tif", label)
+    _write_zarr(dest / "images" / f"{stem}.zarr", ct)
+    _write_zarr(dest / "labels" / f"{stem}_{target}.zarr", label)
 
 
 def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 16,
@@ -130,9 +157,11 @@ def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 
                     target: str = "surface", ignore_value: int = 2) -> List[dict]:
     """Write one ``.npz`` (ct, label, mask, center_zyx, verdict, pred with ``predictions``)
     per verdict, plus ``index.csv`` and ``provenance.json``, and the same cubes in the
-    layout the villa trainer reads (``docs/data_formatting.md``): ``images/<id>.tif`` (CT)
-    and ``labels/<id>_<target>.tif`` (the label with the verdict applied: a FILL hole set
-    to 1, a CUT hole left 0, an UNCLEAR hole set to ``ignore_value``).
+    layout the villa trainer reads: ``images/<id>.zarr`` (CT) and ``labels/<id>_<target>.zarr``
+    (the label with the verdict applied to that one hole: a FILL hole set to 1, a CUT hole
+    left 0, an UNCLEAR hole set to ``ignore_value``). The hole is the hole-mask component
+    nearest the verdict's centre; a verdict with no component within reach is skipped and
+    counted in provenance as ``unmatched``.
 
     This is the labelled set a FILL/CUT model would train on: the reviewer's call with the
     CT it was made from, and the surface model's own output there when ``predictions`` holds
@@ -140,22 +169,29 @@ def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 
     """
     rows = list(load_verdicts(out / "verdicts.csv").values())
     dest.mkdir(parents=True, exist_ok=True)
-    index, cache = [], {}
+    index, cache, components, unmatched = [], {}, {}, []
     for i, r in enumerate(rows):
         crop = r["crop"]
         if crop not in cache:
-            vols = {"ct": tifffile.imread(data / "images" / f"{crop}.tif"),
-                    "label": tifffile.imread(data / "labels" / f"{crop}.tif"),
-                    "mask": tifffile.imread(audit / f"{crop}.hole_mask.tif")}
+            vols = {"ct": images.read(data / "images" / f"{crop}.tif"),
+                    "label": images.read(data / "labels" / f"{crop}.tif"),
+                    "mask": images.read(audit / f"{crop}.hole_mask.tif")}
             if predictions is not None:
-                vols["pred"] = tifffile.imread(predictions / f"{crop}.tif")
+                vols["pred"] = images.read(predictions / f"{crop}.tif")
             cache[crop] = vols
+            components[crop] = label_holes(vols["mask"])
         center = json.loads(r["center_zyx"])
+        lbl, n = components[crop]
+        hole_id = nearest_components(lbl, n, [center])[0]
+        if not hole_id:
+            print(f"[WARN] {crop} {center}: no hole-mask component near the verdict, skipped", file=sys.stderr)
+            unmatched.append({"crop": crop, "center_zyx": center})
+            continue
         stem = f"{crop}_{i:04d}"
         cubes = {k: _cube(v, center, half) for k, v in cache[crop].items()}
         np.savez_compressed(dest / f"{stem}.npz", center_zyx=np.array(center), verdict=r["verdict"], **cubes)
         corrected = cubes["label"].copy()
-        hole = cubes["mask"] > 0
+        hole = _cube(lbl, center, half) == hole_id
         if r["verdict"] == "FILL":
             corrected[hole] = 1
         elif r["verdict"] != "CUT":
@@ -169,7 +205,7 @@ def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 
     prov = {"data": str(data), "audit": str(audit), "verdicts": str(out / "verdicts.csv"),
             "predictions": str(predictions) if predictions else None, "cube": 2 * half,
             "target": target, "ignore_value": ignore_value,
-            "reviewer": reviewer, "n": len(index),
+            "reviewer": reviewer, "n": len(index), "unmatched": unmatched,
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     (dest / "provenance.json").write_text(json.dumps(prov, indent=1))
     return index
@@ -178,9 +214,9 @@ def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 
 def render_hole(data: Path, audit: Path, crop: str, hole: dict, png: Path, half: int) -> Path:
     from vesuvius.label_processing.label_topology_audit import hole_tiles
 
-    img = tifffile.imread(data / "images" / f"{crop}.tif").astype(np.float32)
-    lab = tifffile.imread(data / "labels" / f"{crop}.tif")
-    mask = tifffile.imread(audit / f"{crop}.hole_mask.tif").astype(bool)
+    img = images.read(data / "images" / f"{crop}.tif").astype(np.float32)
+    lab = images.read(data / "labels" / f"{crop}.tif")
+    mask = images.read(audit / f"{crop}.hole_mask.tif").astype(bool)
     png.parent.mkdir(parents=True, exist_ok=True)
     hole_tiles(img, lab, [hole], mask, png, half=half, limit=1)
     return png
@@ -212,12 +248,16 @@ def review(data: Path, audit: Path, out: Path, ask: Callable[[Path, str], str],
            limit: Optional[int] = None, half: int = 32) -> Dict[Tuple[str, str], dict]:
     out.mkdir(parents=True, exist_ok=True)
     verdicts = load_verdicts(out / "verdicts.csv")
+    # recover from a killed session: every crop with a verdict gets its staged folder, and
+    # veto.csv is rebuilt from verdicts.csv
+    for crop in dict.fromkeys(r["crop"] for r in verdicts.values()):
+        stage_crop(data, audit, out, crop)
+    write_outputs(out, verdicts)
     crops = ranked_crops(audit)[:limit]
     for rank, crop in enumerate(crops, 1):
         holes = crop_holes(audit, crop)
         if not holes:
             continue
-        touched = False
         for i, h in enumerate(holes, 1):
             key = (crop, json.dumps(h["center_zyx"]))
             if key in verdicts:
@@ -227,19 +267,13 @@ def review(data: Path, audit: Path, out: Path, ask: Callable[[Path, str], str],
             png = render_hole(data, audit, crop, h, out / "tiles" / f"{crop}_{i:02d}.png", half)
             k = ask(png, prompt)
             if k == "q":
-                if touched:
-                    stage_crop(data, audit, out, crop)
-                write_outputs(out, verdicts)
                 return verdicts
             if k == "s":
                 continue
+            stage_crop(data, audit, out, crop)          # before the verdict, so no verdict lacks its crop
             verdicts[key] = {"crop": crop, "center_zyx": key[1], "voxels": h["voxels"],
                              "interior": int(bool(h.get("interior"))), "verdict": VERDICTS[k]}
-            touched = True
             write_outputs(out, verdicts)
-        if touched:
-            stage_crop(data, audit, out, crop)
-    write_outputs(out, verdicts)
     return verdicts
 
 
@@ -254,12 +288,12 @@ def main(argv=None):
     ap.add_argument("--stage-only", action="store_true",
                     help="stage the top crops into OUT/fix_in for hole_viewer.py and ask nothing")
     ap.add_argument("--export-training", type=Path, metavar="DIR",
-                    help="write OUT/verdicts.csv as training cubes (.npz + index.csv, plus images/ and labels/ in the trainer layout) into DIR and ask nothing")
+                    help="write OUT/verdicts.csv as training cubes (.npz + index.csv, plus images/*.zarr and labels/*.zarr in the trainer layout) into DIR and ask nothing")
     ap.add_argument("--predictions", type=Path, metavar="DIR",
                     help="with --export-training: surface model output per crop (DIR/<crop>.tif), stored as pred")
     ap.add_argument("--reviewer", default=getpass.getuser(), help="who made the calls (provenance)")
     ap.add_argument("--target", default="surface",
-                    help="with --export-training: target name in labels/<id>_<target>.tif (trainer layout)")
+                    help="with --export-training: target name in labels/<id>_<target>.zarr (trainer layout)")
     ap.add_argument("--ignore-value", type=int, default=2,
                     help="with --export-training: label value written into UNCLEAR holes")
     a = ap.parse_args(argv)

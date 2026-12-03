@@ -319,6 +319,26 @@ def _load_veto(path: Optional[Path]) -> dict:
     return out
 
 
+def label_holes(hole_mask: np.ndarray) -> Tuple[np.ndarray, int]:
+    """26-connected components of a hole mask: (labels, count)."""
+    return ndi.label(hole_mask.astype(bool), structure=np.ones((3, 3, 3), bool))
+
+
+def nearest_components(lbl: np.ndarray, n: int, centers, max_dist: float = 8.0) -> List[int]:
+    """For each centre, the id of the component in ``lbl`` whose centre of mass is nearest,
+    or 0 when none lies within ``max_dist`` voxels. Shared by the veto here and by
+    review_holes.py, which applies one verdict to one hole."""
+    if n == 0:
+        return [0] * len(centers)
+    cents = np.asarray(ndi.center_of_mass(np.ones(lbl.shape, bool), lbl, range(1, n + 1)))
+    ids = []
+    for c in centers:
+        d = np.linalg.norm(cents - np.asarray(c, dtype=float), axis=1)
+        k = int(np.argmin(d))
+        ids.append(k + 1 if d[k] <= max_dist else 0)
+    return ids
+
+
 def _apply_veto(hole_mask: np.ndarray, centers, max_dist: float = 8.0) -> Tuple[np.ndarray, np.ndarray, int, list]:
     """Split off the 26-connected hole-mask component nearest each vetoed centre (within max_dist voxels).
 
@@ -330,21 +350,12 @@ def _apply_veto(hole_mask: np.ndarray, centers, max_dist: float = 8.0) -> Tuple[
     protected = np.zeros_like(hole_mask)
     if not centers:
         return hole_mask, protected, 0, []
-    lbl, n = ndi.label(hole_mask, structure=np.ones((3, 3, 3), bool))
-    if n == 0:
-        return hole_mask, protected, 0, list(centers)
-    cents = np.asarray(ndi.center_of_mass(np.ones(lbl.shape, bool), lbl, range(1, n + 1)))
-    drop = set()
-    missed = []
-    for c in centers:
-        d = np.linalg.norm(cents - np.asarray(c, dtype=float), axis=1)
-        k = int(np.argmin(d))
-        if d[k] <= max_dist:
-            drop.add(k + 1)
-        else:
-            missed.append(tuple(c))
+    lbl, n = label_holes(hole_mask)
+    ids = nearest_components(lbl, n, centers, max_dist)
+    drop = sorted({i for i in ids if i})
+    missed = [tuple(c) for c, i in zip(centers, ids) if not i]
     if drop:
-        protected = np.isin(lbl, sorted(drop))
+        protected = np.isin(lbl, drop)
     return hole_mask & ~protected, protected, len(drop), missed
 
 

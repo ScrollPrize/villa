@@ -34,7 +34,7 @@ Usage:
       --roi 12288:13312,4096:5120,3584:4608 --tile 512 --out DIR
 
 ``--label``, ``--after`` and ``--image`` take a ``.tif`` file or a zarr array or
-OME-Zarr group (local path or http(s) URL; ``--level`` picks the pyramid level).
+OME-Zarr group on local disk (``--level`` picks the pyramid level).
 ``--roi z0:z1,y0:y1,x0:x1`` reads a window of it, ``--tile N`` splits the window
 into N-voxel cubes audited as separate crops (``<name>_z<z0>_y<y0>_x<x0>``), and
 ``--threshold T[,T2,...]`` binarises an image or probability volume as ``value >= T``;
@@ -385,21 +385,16 @@ def flat_keys() -> list[str]:
 
 def _is_zarr(src: str) -> bool:
     s = str(src)
-    if "://" in s:  # a URL is zarr unless its path names a tif
-        return not s.split("?", 1)[0].lower().endswith((".tif", ".tiff"))
     return s.rstrip("/").endswith(".zarr") or (Path(s) / ".zarray").exists() \
         or (Path(s) / ".zattrs").exists() or (Path(s) / "zarr.json").exists()
 
 
 def open_volume(src: str, level: str = "0"):
-    """Return an array-like with .shape/.ndim/__getitem__ for a .tif file or a zarr array/group."""
+    """Return an array-like with .shape/.ndim/__getitem__ for a local .tif file or zarr array/group."""
+    if "://" in str(src):
+        raise SystemExit(f"{src}: inputs must be local paths; download the volume first")
     if not _is_zarr(src):
         import tifffile
-        if "://" in str(src):  # a tif URL: fetch it whole, tifffile reads paths and file objects only
-            import io
-            from urllib.request import urlopen
-            with urlopen(str(src)) as r:
-                return tifffile.imread(io.BytesIO(r.read()))
         return tifffile.imread(src)
     try:
         import zarr
@@ -495,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="vesuvius.label_topology_audit",
         description="Audit topology (components, Betti numbers, thickness, fusion) of 3D surface labels.",
     )
-    ap.add_argument("--label", help="label volume: .tif file, zarr array/group directory or URL")
+    ap.add_argument("--label", help="label volume: .tif file, zarr array/group directory (local paths only)")
     ap.add_argument("--image", help="matching image volume (same formats); only needed for --plot")
     ap.add_argument("--batch", type=Path, help="directory with labels/*.tif (and optional images/)")
     ap.add_argument("--after",

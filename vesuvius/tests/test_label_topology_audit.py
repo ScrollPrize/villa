@@ -483,28 +483,12 @@ def test_empty_crop_cannot_reach_a_gate_with_a_missing_value(tmp_path):
     assert all(flat[k] is not None for k in lta.flat_keys())
 
 
-def test_url_input_is_zarr_unless_it_names_a_tif():
-    from vesuvius.label_processing.label_topology_audit import _is_zarr
-    assert _is_zarr("https://host/vol.zarr")
-    assert _is_zarr("s3://bucket/vol")
-    assert not _is_zarr("https://host/label.tif")
-    assert not _is_zarr("https://host/label.TIFF")
-
-
-def test_tif_url_is_fetched_and_decoded(monkeypatch, tmp_path):
-    import io
-    arr = (np.arange(27, dtype=np.uint8) % 2).reshape(3, 3, 3)
-    tifffile.imwrite(tmp_path / "x.tif", arr)
-    payload = (tmp_path / "x.tif").read_bytes()
-    seen = []
-
-    class Resp(io.BytesIO):
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-
-    monkeypatch.setattr("urllib.request.urlopen", lambda url: (seen.append(url), Resp(payload))[1])
-    out = lta.open_volume("https://host/label.tif?x=1")
-    assert seen == ["https://host/label.tif?x=1"] and np.array_equal(out, arr)
+def test_url_input_is_refused_before_any_fetch():
+    """Inputs are local only: a URL must stop with a message, not open a connection."""
+    import pytest
+    for url in ("https://host/vol.zarr", "https://host/label.tif", "s3://bucket/vol"):
+        with pytest.raises(SystemExit, match="local paths"):
+            lta.open_volume(url)
 
 
 def test_threshold_values_that_share_a_crop_name_are_refused():
