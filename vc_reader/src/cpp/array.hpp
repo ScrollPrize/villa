@@ -792,6 +792,8 @@ public:
     std::size_t chunk_bytes() const noexcept { return chunk_bytes_; }
 
     const Stats& stats() const noexcept { return stats_; }
+    std::size_t shard_index_bytes() const noexcept { return source_ ? source_->live_index_bytes() : 0; }
+    std::size_t peak_shard_index_bytes() const noexcept { return source_ ? source_->peak_index_bytes() : 0; }
     // offline_fill: the chunk-grid indices read as fill because no layer held them,
     // sorted, each once.
     std::vector<Index> offline_misses() const
@@ -893,8 +895,24 @@ private:
                 if (!cancelled())
                     hint(work[i]);
             });
+        std::optional<ZarrStorage::ReadSession> session;
+        bool session_planned = false;
+        if (!cancel && !stream && (!op || !op->miss) && work.size() > 1 &&
+            source_ && source_->can_batch() && chunk_bytes_ <= ZarrStorage::max_merged_bytes &&
+            !spec_.caller_thread_only && !channel_policy_->enabled.load(std::memory_order_acquire)) {
+            for (std::span<const Work> todo(work); !todo.empty();) {
+                const auto n = std::min(todo.size(), ZarrStorage::max_batch_chunks);
+                run_sharded(todo.first(n), todo.subspan(n), out_strides, op, output, session, session_planned);
+                todo = todo.subspan(n);
+            }
+            return;
+        }
+        if (source_ && source_->is_remote_sharded() &&
+            (work.size() > 1 || channel_policy_->enabled.load(std::memory_order_acquire)))
+            session.emplace();
+        ZarrStorage::ReadSession* active_session = session ? &*session : nullptr;
         if (!cancel) {
-            pool_->parallel_for(work.size(), [&](std::size_t i) { resolve(work[i], out_strides, op, output, stream); });
+            pool_->parallel_for(work.size(), [&](std::size_t i) { resolve(work[i], out_strides, op, output, stream, active_session); });
             return;
         }
         std::vector<std::uint8_t> local;
@@ -903,7 +921,7 @@ private:
         pool_->parallel_for(work.size(), [&](std::size_t i) {
             if (cancelled())
                 return;
-            resolve(work[i], out_strides, op, output, stream);
+            resolve(work[i], out_strides, op, output, stream, active_session);
             done[i] = 1;
         });
         if (std::find(done.begin(), done.end(), 0) != done.end())
@@ -1576,14 +1594,16 @@ private:
         return out;
     }
 
-    std::shared_ptr<const ChunkLoad> chunk_result(bool available,ChunkPtr whole=nullptr) {
+    std::shared_ptr<const ChunkLoad> chunk_result(bool available,ChunkPtr whole=nullptr,ShardRevision rev={}) {
         auto result=std::make_shared<ChunkLoad>();result->available=available;
-        result->complete=true;result->whole=std::move(whole);result->cache=cache_;return result;
+        result->complete=true;result->whole=std::move(whole);result->cache=cache_;
+        result->shard_revision=std::move(rev);return result;
     }
 
     // Called only by the producer for this exact physical/cache-quality key.
     std::shared_ptr<const ChunkLoad> selected_now(const Index& idx,const std::string& k,
-        const std::string& ck,std::size_t plane,const std::vector<std::size_t>& missing,bool cached_only)
+        const std::string& ck,std::size_t plane,const std::vector<std::size_t>& missing,bool cached_only,
+        ZarrStorage::ReadSession* session=nullptr)
     {
         std::vector<std::size_t> relevant;
         {
@@ -1652,6 +1672,7 @@ private:
             offline_miss(idx);
             decoded = split(nullptr);
         }
+        ShardRevision fetched_rev;
         if (!decoded) {
             if (spec_.compute) decoded = split(compute_now(idx,k));
             else if (source_ || http_) {
@@ -1660,12 +1681,12 @@ private:
                 // compressed chunk under a full-chunk disk-cache key.
                 const bool random_access = remote_codec_ == Codec::Raw || remote_codec_ == Codec::Blosc;
                 if (!random_access || missing.size() == std::size_t(spec_.chunks[0]))
-                    decoded = split(fetch_now(k));
+                    decoded = split(fetch_now(k, session, &fetched_rev));
                 else try {
                     if (source_) {
                         // A source without a client is a local store: a disk read.
                         const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
-                        decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
+                        decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant,session,&fetched_rev);
                     } else {
                         ZarrStorage remote(spec_.remote_url,"",spec_.separator,{},true,false,chunk_bytes_,
                                            http_.get(),stats_.remote_fetches,stats_.remote_bytes,spec_.activity.get());
@@ -1690,14 +1711,16 @@ private:
         stats_.channel_decoded_bytes += decoded->bytesDecoded;
 
         auto result=std::make_shared<ChunkLoad>();result->cache=cache_;
-        result->channels=std::move(decoded->channels);return result;
+        result->channels=std::move(decoded->channels);
+        result->shard_revision=std::move(fetched_rev);return result;
     }
     // The result spans first..last requested channel. Gaps are not read/decoded
     // and are never addressed by the work that requested this span. A single
     // channel returns its cache buffer directly, with no assembly/copy.
     std::pair<bool, ChunkPtr> selected_span(const Index& idx,
         const std::vector<std::size_t>& requested, bool cached_only,
-        std::vector<ChunkPtr>* planes = nullptr,const std::shared_ptr<const ChunkLoad>& seed = {})
+        std::vector<ChunkPtr>* planes = nullptr,const std::shared_ptr<const ChunkLoad>& seed = {},
+        ZarrStorage::ReadSession* session = nullptr)
     {
         const auto plane=std::size_t(chunk_strides_[0]);
         const auto k=key(idx),ck=spec_.identity+"|"+k;
@@ -1728,7 +1751,7 @@ private:
                     for(auto c:requested)result->channels.push_back({c,channels[c]});
                     return result;
                 }
-                return selected_now(idx,k,ck,plane,missing,cached_only);
+                return selected_now(idx,k,ck,plane,missing,cached_only,session);
             };
             std::shared_ptr<const ChunkLoad> loaded;
             if(spec_.caller_thread_only)loaded=produce();
@@ -1741,6 +1764,8 @@ private:
                 if(cached_only)return {false,nullptr};
                 continue; // A cache-only producer could not consult the source.
             }
+            if(session&&loaded->shard_revision.valid)
+                session->verify_or_bind_committed(loaded->shard_revision);
             if(loaded->complete) {
                 for(auto c:missing) {
                     channels[c]=loaded->whole?std::make_shared<const Chunk>(
@@ -1914,6 +1939,11 @@ private:
         File f = File::open_read(path);
         if (!f)
             return Found::NotCached;
+        platform::FileStat st;
+        if (platform::fstat(f.fd(), st) != 0)
+            throw std::system_error(errno, std::generic_category(), "stat " + path);
+        if (st.size < 0 || static_cast<std::size_t>(st.size) != chunk_bytes_)
+            throw std::runtime_error(path + ": chunk file has the wrong size");
         thread_local std::vector<std::uint8_t> scratch;
         if (scratch.size() < chunk_bytes_)
             scratch.resize(chunk_bytes_);
@@ -1982,8 +2012,39 @@ private:
         last_corrupt_ = where + ": " + error.what();
     }
 
+    bool try_raw_layers(const Work& w, const std::string& k, bool cached_only,
+                        const std::vector<Index>& out_strides, const PointOp* op, const BoxOutput* output)
+    {
+        for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
+            const auto& l = spec_.layers[li];
+            if (cached_only && l.kind == "array") continue;
+            if (codecs_[li] != Codec::Raw) break;
+            Found found;
+            try {
+                const DiskActivity disk(spec_.activity.get());
+                found = read_raw_pieces(l.root + "/" + k, w, out_strides, op, output);
+            } catch (const std::runtime_error& error) {  // the wrong size: corrupt
+                corrupt(l.root + "/" + k, error);
+                if (l.kind == "array") {
+                    fill_pieces(w, out_strides, op, output);
+                    return true;
+                }
+                continue;
+            }
+            if (found == Found::Copied) {
+                disk_hit();
+                return true;
+            }
+            if (l.kind == "array" || exists(marker_path(l, k))) {
+                fill_pieces(w, out_strides, op, output);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void resolve(const Work& w, const std::vector<Index>& out_strides, const PointOp* op, const BoxOutput* output,
-                 bool stream = false)
+                 bool stream = false, ZarrStorage::ReadSession* session = nullptr)
     {
         if (channel_policy_->enabled.load(std::memory_order_acquire)) {
             std::set<std::size_t> needed;
@@ -2002,14 +2063,14 @@ private:
             }
             if (needed.empty()) {
                 // A null-output region is an explicit full-chunk prefill.
-                selected_span(w.idx,all_channels(),false);
+                selected_span(w.idx,all_channels(),false,nullptr,{},session);
                 return;
             }
             const std::vector<std::size_t> channels(needed.begin(), needed.end());
             const bool sparse=op && op->read_channels && w.pieces.empty();
             const bool direct = sparse || !w.has_points() || (op && op->reach == std::int64_t(spec_.itemsize) && w.runs.empty());
             std::vector<ChunkPtr> planes;
-            auto [found, data] = selected_span(w.idx, channels, op && bool(op->miss), direct ? &planes : nullptr);
+            auto [found, data] = selected_span(w.idx, channels, op && bool(op->miss), direct ? &planes : nullptr, {}, session);
             if (!found) { op->miss(w); return; }
             if (!data) { fill_pieces(w, out_strides, op, output); return; }
             if(sparse){op->read_channels(planes,w);return;}
@@ -2066,35 +2127,9 @@ private:
         const bool cached_only=op&&bool(op->miss);
         // Explicit uncached raw streaming keeps bounded range I/O: there is no
         // decoder or whole chunk to coalesce, and no full allocation is needed.
-        if(!cache_||stream)for(std::size_t li=0;li<spec_.layers.size();++li) {
-            const auto& l=spec_.layers[li];
-            if(cached_only&&l.kind=="array")continue;
-            if(codecs_[li]!=Codec::Raw)break;
-            {
-                Found found;
-                try {
-                    const DiskActivity disk(spec_.activity.get());
-                    found = read_raw_pieces(l.root + "/" + k, w, out_strides, op, output);
-                } catch (const std::runtime_error& error) {  // the wrong size: corrupt
-                    corrupt(l.root + "/" + k, error);
-                    if (l.kind == "array") {
-                        fill_pieces(w, out_strides, op, output);
-                        return;
-                    }
-                    continue;
-                }
-                if (found == Found::Copied) {
-                    disk_hit();
-                    return;
-                }
-                if (l.kind == "array" || exists(marker_path(l, k))) {
-                    fill_pieces(w, out_strides, op, output);
-                    return;
-                }
-                continue;
-            }
-        }
-        const auto [found,chunk]=full_span(w.idx,cached_only);
+        if ((!cache_ || stream) && try_raw_layers(w, k, cached_only, out_strides, op, output))
+            return;
+        const auto [found,chunk]=full_span(w.idx,cached_only,{},session);
         if(!found){op->miss(w);return;}
         apply(chunk,w,out_strides,op,output);
     }
@@ -2107,67 +2142,215 @@ private:
             ++stats_.offline_misses;
     }
 
+    std::optional<ChunkPtr> cached_whole(const Index& idx, const std::string& k, const std::string& ck)
+    {
+        if (cache_) {
+            auto [found, chunk] = cache_->get(ck);
+            if (found) { ++stats_.memory_hits; return chunk; }
+        }
+        if (spec_.offline) {
+            std::lock_guard lock(miss_mutex_);
+            if (misses_.contains(idx)) return ChunkPtr{};
+        }
+        if (writes_) {
+            auto [found, chunk] = writes_->pending(k);
+            if (found) { ++stats_.pending_hits; return chunk; }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<ChunkPtr> disk_whole(const std::string& k, const std::string& ck, bool cached_only, bool& skipped_store)
+    {
+        for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
+            if (cached_only && spec_.layers[li].kind == "array") { skipped_store = true; continue; }
+            if (auto value = [&] { const DiskActivity disk(spec_.activity.get()); return read_layer_chunk(li, k); }()) {
+                disk_hit();
+                if (cache_) cache_->put(ck, *value);
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Claim remote misses before planning any ranges, preserving partial raw-cache I/O
+    // and isolating every chunk's errors to its own SingleFlight claim.
+    void run_sharded(std::span<const Work> work, std::span<const Work> remaining,
+                     const std::vector<Index>& out_strides, const PointOp* op, const BoxOutput* output,
+                     std::optional<ZarrStorage::ReadSession>& session, bool& session_planned)
+    {
+        using Claim = SingleFlight<std::shared_ptr<const ChunkLoad>>::Claim;
+        struct BatchSlot {
+            std::string key;
+            std::optional<Claim> claim;
+            std::exception_ptr error;
+        };
+        std::array<BatchSlot, ZarrStorage::max_batch_chunks> batch_slots;
+        const auto fail_claim = [](BatchSlot& slot, std::exception_ptr err) {
+            slot.error = err;
+            if (slot.claim && slot.claim->owner()) {
+                try {
+                    slot.claim->resolve([&]() -> std::shared_ptr<const ChunkLoad> { std::rethrow_exception(err); });
+                } catch (...) {}
+                slot.claim.reset();
+            }
+        };
+
+        pool_->parallel_for(work.size(), [&](std::size_t i) {
+            auto& slot = batch_slots[i];
+            const auto& item = work[i];
+            try {
+                slot.key = key(item.idx);
+                std::string ck;
+                if (cache_) {
+                    ck = spec_.identity + "|" + slot.key;
+                    if (auto value = cached_whole(item.idx, slot.key, ck)) {
+                        apply(*value, item, out_strides, op, output);
+                        return;
+                    }
+                } else {
+                    if (auto value = cached_whole(item.idx, slot.key, ck)) {
+                        apply(*value, item, out_strides, op, output);
+                        return;
+                    }
+                    if (try_raw_layers(item, slot.key, false, out_strides, op, output))
+                        return;
+                    ck = spec_.identity + "|" + slot.key;
+                }
+                auto& claim = slot.claim.emplace(channel_policy_->reads.acquire(flight_key(ck)));
+                if (!claim.owner()) return;
+                auto value = cached_whole(item.idx, slot.key, ck);
+                if (!value) {
+                    bool skipped_store = false;
+                    value = disk_whole(slot.key, ck, false, skipped_store);
+                }
+                if (!value) return;
+                claim.resolve([&] { return chunk_result(true, *value); });
+                slot.claim.reset();
+                apply(*value, item, out_strides, op, output);
+            } catch (...) {
+                fail_claim(slot, std::current_exception());
+            }
+        });
+
+        std::vector<std::string> keys;
+        std::vector<std::size_t> owners;
+        bool has_joined = false;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            if (!batch_slots[i].claim) continue;
+            if (batch_slots[i].claim->owner()) {
+                keys.push_back(batch_slots[i].key);
+                owners.push_back(i);
+            } else {
+                has_joined = true;
+            }
+        }
+        if (!keys.empty() || has_joined) {
+            if (!session) session.emplace();
+        }
+        if (!keys.empty()) {
+            if (!remaining.empty() && !session_planned) {
+                session_planned = true;
+                for (const auto& item : remaining) {
+                    auto [sp, inner] = source_->locate_chunk(item.idx);
+                    session->plan_position(std::move(sp), inner);
+                }
+            }
+            try {
+                source_->read_batch(keys, *pool_, [&](std::size_t j, ZarrStorage::BatchChunkResult res) {
+                    const auto i = owners[j];
+                    auto& slot = batch_slots[i];
+                    if (res.error) {
+                        fail_claim(slot, res.error);
+                        return;
+                    }
+                    try {
+                        const auto loaded = slot.claim->resolve([&] {
+                            auto value = finish_fetch(slot.key, std::move(res.body), res.found);
+                            if (cache_) cache_->put(spec_.identity + "|" + slot.key, value);
+                            return chunk_result(true, std::move(value), std::move(res.revision));
+                        });
+                        slot.claim.reset();
+                        apply(loaded->whole, work[i], out_strides, op, output);
+                    } catch (...) {
+                        fail_claim(slot, std::current_exception());
+                    }
+                }, &*session);
+            } catch (...) {
+                auto err = std::current_exception();
+                for (auto i : owners)
+                    if (batch_slots[i].claim && batch_slots[i].claim->owner())
+                        fail_claim(batch_slots[i], err);
+            }
+        }
+        if (has_joined) {
+            pool_->parallel_for(work.size(), [&](std::size_t i) {
+                auto& slot = batch_slots[i];
+                if (!slot.claim) return;
+                try {
+                    const auto loaded = slot.claim->resolve([]() -> std::shared_ptr<const ChunkLoad> {
+                        throw std::logic_error("shard batch producer did not complete");
+                    });
+                    slot.claim.reset();
+                    apply(full_span(work[i].idx, false, loaded, session ? &*session : nullptr).second,
+                          work[i], out_strides, op, output);
+                } catch (...) {
+                    slot.claim.reset();
+                    slot.error = std::current_exception();
+                }
+            });
+        }
+        for (std::size_t i = 0; i < work.size(); ++i)
+            if (batch_slots[i].error) std::rethrow_exception(batch_slots[i].error);
+    }
+
     // All whole-chunk loads, including local decoded layers, share the same
     // per-key producer as selected-plane loads. Hot hits bypass coordination.
-    std::pair<bool,ChunkPtr> full_span(const Index& idx,bool cached_only)
+    std::pair<bool,ChunkPtr> full_span(const Index& idx, bool cached_only,
+                                       std::shared_ptr<const ChunkLoad> loaded = {},
+                                       ZarrStorage::ReadSession* session = nullptr)
     {
         const auto k=key(idx),ck=spec_.identity+"|"+k;
-        const auto cached=[&]()->std::optional<ChunkPtr> {
-            if(cache_) {
-                auto entry=cache_->get(ck);
-                if(entry.first){++stats_.memory_hits;return entry.second;}
-            }
-            if(spec_.offline){
-                std::lock_guard lock(miss_mutex_);
-                if(misses_.contains(idx))return ChunkPtr{};
-            }
-            if(writes_) {
-                auto entry=writes_->pending(k);
-                if(entry.first){++stats_.pending_hits;return entry.second;}
-            }
-            return std::nullopt;
-        };
-        if(auto value=cached())return {true,*value};
+        if (!loaded)
+            if (auto value = cached_whole(idx, k, ck)) return {true, *value};
         for(;;) {
-            const auto produce=[&]()->std::shared_ptr<const ChunkLoad> {
-                if(auto value=cached())return chunk_result(true,*value);
-                bool skipped_store=false;
-                for(std::size_t li=0;li<spec_.layers.size();++li) {
-                    if(cached_only&&spec_.layers[li].kind=="array"){skipped_store=true;continue;}
-                    if(auto value=[&]{const DiskActivity disk(spec_.activity.get());return read_layer_chunk(li,k);}()) {
-                        disk_hit();
-                        if(cache_)cache_->put(ck,*value);
-                        return chunk_result(true,*value);
+            if (!loaded) {
+                const auto produce=[&]()->std::shared_ptr<const ChunkLoad> {
+                    if (auto value = cached_whole(idx, k, ck)) return chunk_result(true, *value);
+                    bool skipped_store = false;
+                    if (auto value = disk_whole(k, ck, cached_only, skipped_store))
+                        return chunk_result(true, *value);
+                    if(cached_only&&(skipped_store||http_||source_||spec_.compute||spec_.offline))
+                        return chunk_result(false);
+                    if(spec_.offline) {
+                        if(spec_.offline_fill){offline_miss(idx);return chunk_result(true);}
+                        throw CacheMiss("chunk "+k+" of "+spec_.identity+" is not in the disk cache (offline)");
                     }
+                    if(!http_&&!source_&&!spec_.compute)return chunk_result(true);
+                    ShardRevision fetched_rev;
+                    auto value=spec_.compute?compute_now(idx,k):fetch_now(k,session,&fetched_rev);
+                    if(cache_)cache_->put(ck,value);
+                    return chunk_result(true,std::move(value),std::move(fetched_rev));
+                };
+                if(spec_.caller_thread_only)loaded=produce();
+                else {
+                    auto claim=channel_policy_->reads.acquire(flight_key(ck));
+                    if(cached_only&&!claim.owner())return {false,nullptr};
+                    loaded=claim.resolve(produce);
                 }
-                if(cached_only&&(skipped_store||http_||source_||spec_.compute||spec_.offline))
-                    return chunk_result(false);
-                if(spec_.offline) {
-                    if(spec_.offline_fill){offline_miss(idx);return chunk_result(true);}
-                    throw CacheMiss("chunk "+k+" of "+spec_.identity+" is not in the disk cache (offline)");
-                }
-                if(!http_&&!source_&&!spec_.compute)return chunk_result(true);
-                auto value=spec_.compute?compute_now(idx,k):fetch_now(k);
-                if(cache_)cache_->put(ck,value);
-                return chunk_result(true,std::move(value));
-            };
-            std::shared_ptr<const ChunkLoad> loaded;
-            if(spec_.caller_thread_only)loaded=produce();
-            else {
-                auto claim=channel_policy_->reads.acquire(flight_key(ck));
-                if(cached_only&&!claim.owner())return {false,nullptr};
-                loaded=claim.resolve(produce);
             }
             if(!loaded->available) {
                 if(cached_only)return {false,nullptr};
+                loaded.reset();
                 continue;
             }
+            if(session&&loaded->shard_revision.valid)
+                session->verify_or_bind_committed(loaded->shard_revision);
             if(!loaded->complete) {
                 // Channel selection was enabled during an earlier whole read.
                 // Reuse the selected result and request only the missing planes.
                 if(cache_&&cache_.get()!=loaded->cache.get())
                     for(const auto& c:loaded->channels)if(c.bytes||!spec_.offline)cache_->put(ck+"|channel="+std::to_string(c.index),c.bytes);
-                return selected_span(idx,all_channels(),cached_only,nullptr,loaded);
+                return selected_span(idx,all_channels(),cached_only,nullptr,loaded,session);
             }
             if(cache_&&cache_.get()!=loaded->cache.get()&&(loaded->whole||!spec_.offline))cache_->put(ck,loaded->whole);
             return {true,loaded->whole};
@@ -2181,7 +2364,8 @@ private:
         if (auto* meter = spec_.activity.get()) ++meter->disk_completed;
     }
 
-    ChunkPtr fetch_now(const std::string& k)
+    ChunkPtr fetch_now(const std::string& k, ZarrStorage::ReadSession* session = nullptr,
+                       ShardRevision* out_revision = nullptr)
     {
         std::vector<std::uint8_t> body;
         bool found;
@@ -2189,7 +2373,7 @@ private:
             // A source without a client is a local store: a disk read. A remote
             // one accounts for its own requests.
             const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
-            found = source_->read(k, body);
+            found = source_->read(k, body, out_revision, session);
             if (!http_ && found) disk_hit();
         } else {
             ++stats_.remote_fetches;
@@ -2197,6 +2381,11 @@ private:
             found = http_->get(joinLocation(spec_.remote_url, k), body, chunk_bytes_);
             stats_.remote_bytes += body.size();
         }
+        return finish_fetch(k, std::move(body), found);
+    }
+
+    ChunkPtr finish_fetch(const std::string& k, std::vector<std::uint8_t> body, bool found)
+    {
         if (!found) {
             ++stats_.remote_missing;
             queue_write(k, nullptr, 64, [this, k] { store_missing(k); });

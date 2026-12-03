@@ -12,6 +12,7 @@
 #include "single_flight.hpp"
 #include "memory_cache.hpp"
 #include "channel_decode.hpp"
+#include "shard_index.hpp"
 
 namespace vcr {
 struct ChunkLoad {
@@ -19,6 +20,7 @@ struct ChunkLoad {
     ChunkPtr whole;
     std::vector<DecodedChannel> channels;
     std::shared_ptr<MemoryCache> cache;
+    ShardRevision shard_revision;
 };
 struct ChannelPolicy {
     std::atomic<bool> enabled{false};
