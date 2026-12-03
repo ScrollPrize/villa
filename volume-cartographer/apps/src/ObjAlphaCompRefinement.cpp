@@ -341,10 +341,17 @@ namespace fs = std::filesystem;
 
 fs::path normalizedPath(const fs::path& p)
 {
+    // Absolute first: weakly_canonical leaves a fresh bare name ("out",
+    // "alphacomp_offset") relative, which would compare as unrelated to an
+    // absolute source and have no parent folder to lock in.
     std::error_code ec;
-    fs::path c = fs::weakly_canonical(p, ec);
+    fs::path abs = fs::absolute(p, ec);
+    if (ec) {
+        abs = p;
+    }
+    fs::path c = fs::weakly_canonical(abs, ec);
     if (ec || c.empty()) {
-        c = fs::absolute(p).lexically_normal();
+        c = abs.lexically_normal();
     }
     if (!c.has_filename() && c.has_parent_path() && c != c.root_path()) {
         c = c.parent_path();
@@ -494,8 +501,11 @@ int process_tifxyz(const std::filesystem::path& src,
 {
     // Report-only: measure the source and write only the report, no surface.
     const bool reportOnly = cfg.offset_report && !cfg.refine;
+    // Every path below is absolute and normalized, however the output was
+    // spelled (bare, ./, a trailing slash, through a link), so the same output
+    // always gets the same lock, journal and containment checks.
     const std::filesystem::path reportDir =
-        reportOnly ? normalizedPath(dst) : dst / "alphacomp_offset";
+        reportOnly ? normalizedPath(dst) : normalizedPath(dst) / "alphacomp_offset";
     // One run at a time per output (vc_objrefine::RunLock): a refine locks
     // its segment, a report-only run its report folder and, for a segment's
     // alphacomp_offset folder, that segment too. A refine that was killed
@@ -508,7 +518,8 @@ int process_tifxyz(const std::filesystem::path& src,
         // when it is missing (the save would make it anyway): an output that
         // does not exist yet is locked from the start too, and a second run
         // to it waits its turn rather than racing the first to it.
-        // A bare name has no parent in the path; it is the current folder.
+        // Targets are absolute (normalizedPath), so a bare name's parent is
+        // the current folder.
         std::error_code ec;
         const fs::path parent = fs::absolute(target, ec).parent_path();
         if (!ec) {
@@ -546,6 +557,10 @@ int process_tifxyz(const std::filesystem::path& src,
             std::cerr << "offset report: " << why << std::endl;
             return EXIT_FAILURE;
         }
+        // A folder named alphacomp_offset may be (or become) a segment's
+        // report folder: lock its parent as a segment too, so a refine that
+        // writes that segment cannot overlap. Recovery there does nothing
+        // unless a refine of it was interrupted.
         if (reportDir.filename() == "alphacomp_offset" && !lockAndRecover(reportDir.parent_path(), true)) {
             return EXIT_FAILURE;
         }
@@ -634,7 +649,7 @@ int process_tifxyz(const std::filesystem::path& src,
         return EXIT_SUCCESS;
     }
 
-    outSurf->id = dst.filename().string();
+    outSurf->id = dstN.filename().string();  // also for "out/" or "."
 
     // An earlier report describes the geometry about to be replaced, and
     // saving over a segment keeps its subfolders. Retire it first, so it
@@ -658,7 +673,7 @@ int process_tifxyz(const std::filesystem::path& src,
     // next one (see lockAndRecover above) and never leaves the earlier
     // surface beside the new report, or the new surface beside the earlier one.
     // An existing folder without a surface in it is written like a new one.
-    const bool replacesSurface = vc_objrefine::holdsSurface(dst);
+    const bool replacesSurface = vc_objrefine::holdsSurface(dstN);
     std::optional<vc_objrefine::RefineJournal> journal;
     struct JournalEnd {
         std::optional<vc_objrefine::RefineJournal>* journal;

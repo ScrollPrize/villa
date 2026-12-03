@@ -68,7 +68,8 @@ The report folder must be new, empty, or an earlier `vc_objrefine` report
 whose `report.json` says `"tool": "vc_objrefine"`; files that only share the
 report's names, such as a hand-written `report.json`, are never replaced,
 with or without `overwrite`. The tool refuses the source segment, a folder
-inside it, and any folder that holds anything but the three report files as
+inside it (however either path is spelled: a bare name, `./`, `..`, a
+trailing slash or a link all resolve first), and any folder that holds anything but the three report files as
 regular files, such as another segment. It checks this when the run starts
 and again when it writes the report, so a file added during the run is kept
 and the report refused.

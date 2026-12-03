@@ -655,6 +655,26 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
     }
     CHECK(hidden_beside(work / "out.tifxyz").empty());
 
+    // Report-only from inside the source, the source given as ".": a fresh
+    // destination inside it is refused before any write, however it is
+    // spelled; outside it, a fresh standalone alphacomp_offset works bare.
+    const fs::path inner = tmp.path / "inner.tifxyz";
+    write_tifxyz(inner);
+    const auto innerListing = listing(inner);
+    for (const std::string name : {"inside_bare", "./inside_prefixed", "sub/../inside_dotdot", "inside_slash/"}) {
+        CHECK(run_cli({vol.string(), ".", name, pReport.string()}, inner) == 1);
+    }
+    CHECK(listing(inner) == innerListing);
+    CHECK(run_cli({vol.string(), src.string(), "alphacomp_offset", pReport.string()}, work) == 0);
+    CHECK(fs::exists(work / "alphacomp_offset" / "report.json"));
+    CHECK(run_cli({vol.string(), src.string(), "./alphacomp_offset", pReport.string()}, work) == 0);
+
+    // A trailing slash names the same output.
+    CHECK(run_cli({vol.string(), src.string(), "slash.tifxyz/", pPlain.string()}, work) == 0);
+    CHECK(fs::exists(work / "slash.tifxyz" / "x.tif"));
+    CHECK(run_cli({vol.string(), src.string(), "slash.tifxyz/", pPlain.string()}, work) == 0);
+    CHECK(hidden_beside(work / "slash.tifxyz").empty());
+
     // Replacing an existing surface writes this run's save id to meta.json,
     // and the journal is gone once the run ends.
     CHECK(run_cli({vol.string(), src.string(), deep.string(), pBoth.string()}) == 0);
