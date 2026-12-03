@@ -249,4 +249,11 @@ TEST_CASE("second opinion refills a hole on a synthetic sheet like the Python to
     options.alignmentOverride = 0.1;
     const so::Result bad = so::secondOpinion(inpainted, filled, support, sheet, {}, options);
     CHECK(bad.doNotRead == 29);
+    // The limit is 0.5: just under it everything is refused, at it the classes are kept.
+    options.alignmentOverride = 0.49;
+    CHECK(so::secondOpinion(inpainted, filled, support, sheet, {}, options).doNotRead == 29);
+    options.alignmentOverride = 0.5;
+    const so::Result edge = so::secondOpinion(inpainted, filled, support, sheet, {}, options);
+    CHECK(edge.trusted == r.trusted);
+    CHECK(edge.doNotRead == r.doNotRead);
 }

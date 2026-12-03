@@ -71,7 +71,9 @@ struct Options {
     int maxHoleCells{2500};
     // Alignment check: below this share of traced cells near a predicted sheet the
     // prediction volume does not fit the trace and every fill is "do not read".
-    double minAlignment{0.6};
+    // A trace up to 3 voxels off its prediction reads 0.2 to 0.6 and keeps a trusted class
+    // as clean as a well-fitting one, only smaller; another scroll's volume reads under 0.2.
+    double minAlignment{0.5};
     // Use this alignment value instead of measuring it (< 0: measure).
     double alignmentOverride{-1.0};
     // Traced cells sampled for the alignment check, evenly spaced over the surface.
