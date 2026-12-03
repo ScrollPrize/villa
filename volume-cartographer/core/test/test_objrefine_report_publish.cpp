@@ -625,7 +625,7 @@ struct InterruptedRefine {
         journal.surface = seg;
         journal.reportDir = dir;
         journal.aside = vc_objrefine::freeSibling(dir, "stale");
-        journal.fingerprint = vc_objrefine::surfaceFingerprint(seg);
+        journal.saveId = "run-1";
         vc_objrefine::writeJournal(journal);
         REQUIRE(retireReport(dir, vc_objrefine::plainRename, &journal.aside).has_value());
         journal.retired = true;
@@ -633,7 +633,13 @@ struct InterruptedRefine {
         if (published)
             REQUIRE(publishReport(dir, true, writer("new")).empty());
     }
-    void saveSurface() { put(seg / "z.tif", "new z.tif"); }
+    // The surface writer commits meta.json, with this run's save id, last.
+    void saveSurface(bool sameCoordinates = false)
+    {
+        if (!sameCoordinates)
+            put(seg / "z.tif", "new z.tif");
+        put(seg / "meta.json", "{\"vc_objrefine_save\": \"run-1\"}");
+    }
     std::vector<std::string> segListing() { return listing(seg); }
 };
 
@@ -689,4 +695,76 @@ TEST_CASE("a journal this version cannot read stops recovery and changes nothing
     CHECK(holdsReport(run.dir, "new"));
     CHECK(holdsReport(run.journal.aside, "old"));
     CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
+TEST_CASE("a committed save with byte-identical coordinates keeps the new report")
+{
+    InterruptedRefine run;
+    run.saveSurface(/*sameCoordinates=*/true);
+    CHECK_FALSE(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+    CHECK(holdsReport(run.dir, "new"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
+TEST_CASE("an id from an earlier save does not count as this run's")
+{
+    InterruptedRefine run;
+    put(run.seg / "meta.json", "{\"vc_objrefine_save\": \"run-0\"}");
+    CHECK_FALSE(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+    CHECK(holdsReport(run.dir, "old"));
+}
+
+TEST_CASE("recovery stopped after it put the earlier report back keeps that report")
+{
+    InterruptedRefine run;
+    // What recovery has done by then: the interrupted run's report removed,
+    // the journal updated, the earlier report back; only the journal is left.
+    {
+        auto fresh = retireReport(run.dir);
+        REQUIRE(fresh.has_value());
+        CHECK(vc_objrefine::dropRetiredReport(*fresh).empty());
+    }
+    run.journal.retired = false;
+    vc_objrefine::writeJournal(run.journal);
+    vc_objrefine::RetiredReport earlier;
+    earlier.dir = run.dir;
+    earlier.aside = run.journal.aside;
+    for (const char* name : vc_objrefine::kReportFileNames)
+        earlier.files.push_back(name);
+    REQUIRE(vc_objrefine::restoreRetiredReport(earlier).empty());
+    REQUIRE(holdsReport(run.dir, "old"));
+
+    vc_objrefine::recoverInterruptedRefine(run.seg);
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
+TEST_CASE("only an existing coordinate file or meta.json makes a folder a surface")
+{
+    TempDir tmp;
+    const fs::path out = tmp.path / "out";
+    CHECK_FALSE(vc_objrefine::holdsSurface(out));
+    fs::create_directories(out);
+    CHECK_FALSE(vc_objrefine::holdsSurface(out));
+    put(out / "notes.txt", "x");
+    CHECK_FALSE(vc_objrefine::holdsSurface(out));
+    put(out / "meta.json", "{}");
+    CHECK(vc_objrefine::holdsSurface(out));
+}
+
+TEST_CASE("the save id is read from meta.json, and an unreadable one is told apart")
+{
+    TempDir tmp;
+    const fs::path seg = tmp.path / "seg";
+    fs::create_directories(seg);
+    CHECK(vc_objrefine::surfaceSaveId(seg) == std::optional<std::string>(""));
+    put(seg / "meta.json", "{\"uuid\": \"u\"}");
+    CHECK(vc_objrefine::surfaceSaveId(seg) == std::optional<std::string>(""));
+    put(seg / "meta.json", "{\"vc_objrefine_save\": \"abc\"}");
+    CHECK(vc_objrefine::surfaceSaveId(seg) == std::optional<std::string>("abc"));
+    put(seg / "meta.json", "not json");
+    CHECK_FALSE(vc_objrefine::surfaceSaveId(seg).has_value());
+    CHECK(vc_objrefine::newSaveId().size() == 32);
+    CHECK(vc_objrefine::newSaveId() != vc_objrefine::newSaveId());
 }

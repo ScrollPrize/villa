@@ -660,36 +660,57 @@ private:
 // The coordinate files that identify a surface's geometry.
 inline const char* const kSurfaceFileNames[] = {"x.tif", "y.tif", "z.tif"};
 
-// A fingerprint of the surface at `dir`: the size and FNV-1a hash of each
-// coordinate file. Throws when one cannot be read.
-inline std::string surfaceFingerprint(const report_fs::path& dir)
+// Whether `dir` holds a surface a save would replace: any coordinate file or
+// meta.json. An existing folder without them (one made ready for the output)
+// is written like a new one.
+inline bool holdsSurface(const report_fs::path& dir)
 {
-    std::string out;
-    std::vector<char> buffer(1 << 20);
     for (const char* name : kSurfaceFileNames) {
-        std::ifstream in(dir / name, std::ios::binary);
-        if (!in) {
-            throw std::runtime_error("cannot read " + (dir / name).string());
+        if (pathExists(dir / name)) {
+            return true;
         }
-        std::uint64_t hash = 1469598103934665603ULL;
-        std::uint64_t size = 0;
-        while (in) {
-            in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            const std::streamsize got = in.gcount();
-            for (std::streamsize i = 0; i < got; ++i) {
-                hash = (hash ^ static_cast<unsigned char>(buffer[static_cast<std::size_t>(i)])) * 1099511628211ULL;
-            }
-            size += static_cast<std::uint64_t>(got);
-        }
-        if (in.bad()) {
-            throw std::runtime_error("cannot read " + (dir / name).string());
-        }
-        char line[96];
-        std::snprintf(line, sizeof line, "%s:%llu:%016llx;", name, static_cast<unsigned long long>(size),
-                      static_cast<unsigned long long>(hash));
-        out += line;
     }
+    return pathExists(dir / "meta.json");
+}
+
+// The meta.json key a refine that replaces a surface sets to an id of its
+// own, so the next run can tell whether that save committed even when the
+// new coordinates are byte-identical to the old ones. The surface writer
+// publishes meta.json last and its recovery rolls a save back whole, so the
+// id is there exactly when the new surface is.
+inline constexpr const char* kSaveIdKey = "vc_objrefine_save";
+
+// A new random save id (128 bits, hex).
+inline std::string newSaveId()
+{
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    char out[33];
+    std::snprintf(out, sizeof out, "%016llx%016llx", static_cast<unsigned long long>(rng()),
+                  static_cast<unsigned long long>(rng()));
     return out;
+}
+
+// The save id in the surface's meta.json: empty when there is no meta.json
+// or no id, std::nullopt when meta.json cannot be read or parsed.
+inline std::optional<std::string> surfaceSaveId(const report_fs::path& dir)
+{
+    const report_fs::path meta = dir / "meta.json";
+    if (!pathExists(meta)) {
+        return std::string();
+    }
+    std::ifstream in(meta, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
+    }
+    const nlohmann::json parsed = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+    if (!parsed.is_object()) {
+        return std::nullopt;
+    }
+    const auto it = parsed.find(kSaveIdKey);
+    if (it == parsed.end() || !it->is_string()) {
+        return std::string();
+    }
+    return it->get<std::string>();
 }
 
 // What a refine that replaces an existing surface is doing, kept in a hidden
@@ -701,7 +722,7 @@ struct RefineJournal {
     report_fs::path surface;      // the segment being replaced
     report_fs::path reportDir;    // its alphacomp_offset folder
     report_fs::path aside;        // where the earlier report moves (may never exist)
-    std::string fingerprint;      // surfaceFingerprint before the save
+    std::string saveId;           // the kSaveIdKey this run's save writes to meta.json
     bool retired = false;         // the earlier report has moved: a report of ours in reportDir is the new one
 };
 
@@ -718,7 +739,7 @@ inline void writeJournal(const RefineJournal& j)
     out["surface"] = j.surface.string();
     out["report_dir"] = j.reportDir.string();
     out["earlier_report_aside"] = j.aside.string();
-    out["surface_fingerprint"] = j.fingerprint;
+    out["save_id"] = j.saveId;
     out["earlier_report_moved"] = j.retired;
     const report_fs::path path = journalPathFor(j.surface);
     const report_fs::path tmp = freeSibling(path, "tmp");
@@ -773,7 +794,7 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
         if (!parsed.is_object() || parsed.value("tool", "") != "vc_objrefine" ||
             !parsed.contains("report_dir") || !parsed["report_dir"].is_string() ||
             !parsed.contains("earlier_report_aside") || !parsed["earlier_report_aside"].is_string() ||
-            !parsed.contains("surface_fingerprint") || !parsed["surface_fingerprint"].is_string() ||
+            !parsed.contains("save_id") || !parsed["save_id"].is_string() ||
             !parsed.contains("earlier_report_moved") || !parsed["earlier_report_moved"].is_boolean()) {
             throw std::runtime_error(path.string() + " is not a vc_objrefine journal this version can read;"
                                      " nothing was changed");
@@ -781,19 +802,15 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
         j.surface = surface;
         j.reportDir = parsed["report_dir"].get<std::string>();
         j.aside = parsed["earlier_report_aside"].get<std::string>();
-        j.fingerprint = parsed["surface_fingerprint"].get<std::string>();
+        j.saveId = parsed["save_id"].get<std::string>();
         j.retired = parsed["earlier_report_moved"].get<bool>();
     }
 
     if (pathExists(surface)) {
         vcr::files::recoverDirectory(surface);
     }
-    std::string now;
-    try {
-        now = surfaceFingerprint(surface);
-    } catch (const std::exception&) {
-        now.clear();
-    }
+    // The save committed exactly when meta.json carries this run's id.
+    const std::optional<std::string> saved = surfaceSaveId(surface);
 
     // The earlier report, as retireReport left it (all of it when
     // earlier_report_moved, possibly part of it otherwise).
@@ -816,12 +833,12 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
     }
 
     std::string notes;
-    if (now.empty()) {
+    if (!saved) {
         notes = "an interrupted vc_objrefine run left " + surface.string() + " unreadable, so its reports were left as they are";
         if (haveEarlier) {
             notes += "; the earlier offset report is in " + j.aside.string();
         }
-    } else if (now != j.fingerprint) {
+    } else if (!j.saveId.empty() && *saved == j.saveId) {
         notes = "an interrupted vc_objrefine run had saved the refined surface " + surface.string() +
                 "; its offset report was kept";
         if (haveEarlier) {
@@ -843,6 +860,17 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
             } catch (const std::exception& e) {
                 throw std::runtime_error(notes + ", but its offset report in " + j.reportDir.string() +
                                          " could not be removed: " + e.what());
+            }
+        }
+        if (j.retired) {
+            // From here a report of ours in reportDir is the earlier one
+            // coming back: record that first, so recovery stopped while it
+            // puts that report back never takes it for the interrupted run's.
+            j.retired = false;
+            try {
+                writeJournal(j);
+            } catch (const std::exception& e) {
+                throw std::runtime_error(notes + ", but " + path.string() + " could not be updated: " + e.what());
             }
         }
         if (haveEarlier) {

@@ -98,13 +98,22 @@ Only one run at a time changes an output. A run holds a lock on a hidden
 `.<name>.vc_objrefine.lock` file beside the segment (and, for a report-only
 run, beside its report folder), and a second run on the same output is
 refused until the first ends; the lock goes when its run exits, even if it
-is killed. A refine that replaces an existing surface also keeps a journal,
-`.<name>.vc_objrefine-journal.json` beside the segment, until it ends. If
-the run is stopped partway, the next `vc_objrefine` run on that segment
+is killed. When the output's parent folder does not exist yet, the run makes
+it first, so a new output is locked from the start too. An existing output
+folder with no surface in it (no `x.tif`, `y.tif`, `z.tif` or `meta.json`)
+is written like a new one. A refine that replaces an existing surface also
+keeps a journal, `.<name>.vc_objrefine-journal.json` beside the segment,
+until it ends, and writes an id of its own to the new surface's `meta.json`
+as `vc_objrefine_save`. The surface writer publishes `meta.json` last and
+rolls a stopped save back whole, so that id tells whether the save
+committed even when the new coordinates match the old ones byte for byte.
+If the run is stopped partway, the next `vc_objrefine` run on that segment
 finishes the job before anything else: if the new surface was saved, it
 keeps the new report and deletes the earlier one; otherwise it removes the
-new report and puts the earlier one back. Either way the surface and its
-report come from the same run.
+new report and puts the earlier one back, recording in the journal that it
+has removed the new report before it does so, so that recovery stopped
+partway never mistakes the earlier report for the new one. Either way the
+surface and its report come from the same run.
 
 ### Outputs
 

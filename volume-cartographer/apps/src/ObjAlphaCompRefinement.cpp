@@ -504,9 +504,16 @@ int process_tifxyz(const std::filesystem::path& src,
     const fs::path dstN = normalizedPath(dst);
     std::vector<std::unique_ptr<vc_objrefine::RunLock>> locks;
     const auto lockAndRecover = [&](const fs::path& target, bool segment) -> bool {
+        // The lock file sits beside the target, so its parent is made first
+        // when it is missing (the save would make it anyway): an output that
+        // does not exist yet is locked from the start too, and a second run
+        // to it waits its turn rather than racing the first to it.
         std::error_code ec;
-        if (!fs::is_directory(target.parent_path(), ec)) {
-            return true;  // nothing there to replace, so nothing to pair or recover
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) {
+            std::cerr << "cannot create " << target.parent_path() << ": " << ec.message()
+                      << "; nothing was changed" << std::endl;
+            return false;
         }
         std::string why;
         auto lock = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(target), why);
@@ -646,8 +653,8 @@ int process_tifxyz(const std::filesystem::path& src,
     // changes until it ends, so a run killed in between is finished by the
     // next one (see lockAndRecover above) and never leaves the earlier
     // surface beside the new report, or the new surface beside the earlier one.
-    std::error_code dstEc;
-    const bool replacesSurface = fs::exists(fs::symlink_status(dst, dstEc));
+    // An existing folder without a surface in it is written like a new one.
+    const bool replacesSurface = vc_objrefine::holdsSurface(dst);
     std::optional<vc_objrefine::RefineJournal> journal;
     struct JournalEnd {
         std::optional<vc_objrefine::RefineJournal>* journal;
@@ -665,7 +672,7 @@ int process_tifxyz(const std::filesystem::path& src,
             j.surface = dstN;
             j.reportDir = dstN / "alphacomp_offset";
             j.aside = vc_objrefine::freeSibling(j.reportDir, "stale");
-            j.fingerprint = vc_objrefine::surfaceFingerprint(dstN);
+            j.saveId = vc_objrefine::newSaveId();
             vc_objrefine::writeJournal(j);
             journal = std::move(j);
         } catch (const std::exception& e) {
@@ -673,6 +680,18 @@ int process_tifxyz(const std::filesystem::path& src,
                       << std::endl;
             return EXIT_FAILURE;
         }
+    }
+
+    // The save carries this run's id in meta.json when it replaces a surface,
+    // so recovery can tell a committed save from a rolled-back one even when
+    // the coordinates are identical; a stale id from an earlier run is dropped.
+    if (journal) {
+        if (!outSurf->meta.is_object()) {
+            outSurf->meta = nlohmann::json::object();
+        }
+        outSurf->meta[vc_objrefine::kSaveIdKey] = journal->saveId;
+    } else if (outSurf->meta.is_object()) {
+        outSurf->meta.erase(vc_objrefine::kSaveIdKey);
     }
 
     std::optional<vc_objrefine::RetiredReport> staleReport;

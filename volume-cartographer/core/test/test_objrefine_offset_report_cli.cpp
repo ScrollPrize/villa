@@ -565,7 +565,7 @@ TEST_CASE("offset report: overlapping runs are refused, and a killed run is fini
     journal.surface = fs::weakly_canonical(seg);
     journal.reportDir = journal.surface / "alphacomp_offset";
     journal.aside = vc_objrefine::freeSibling(journal.reportDir, "stale");
-    journal.fingerprint = vc_objrefine::surfaceFingerprint(journal.surface);
+    journal.saveId = vc_objrefine::newSaveId();
     vc_objrefine::writeJournal(journal);
     REQUIRE(vc_objrefine::retireReport(journal.reportDir, vc_objrefine::plainRename, &journal.aside));
     journal.retired = true;
@@ -588,6 +588,64 @@ TEST_CASE("offset report: overlapping runs are refused, and a killed run is fini
     CHECK(hidden_beside(seg).empty());
     CHECK(hidden_beside(rep).empty());
     CHECK_FALSE(fs::exists(rep / "report.json"));
+}
+
+TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locked and written as new")
+{
+    TempDir tmp;
+    const fs::path src = tmp.path / "sheet.tifxyz";
+    write_tifxyz(src);
+    const fs::path vol = tmp.path / "vol.zarr";
+    write_volume(vol, 1.f);
+    const fs::path pPlain = tmp.path / "plain.json";
+    write_params(pPlain, true, false);
+    const fs::path pBoth = tmp.path / "both.json";
+    write_params(pBoth, true, true);
+
+    // A plain refine into an empty folder made for it, as main allows.
+    const fs::path empty = tmp.path / "empty.tifxyz";
+    fs::create_directories(empty);
+    CHECK(run_cli({vol.string(), src.string(), empty.string(), pPlain.string()}) == 0);
+    CHECK(fs::exists(empty / "x.tif"));
+    CHECK(fs::exists(empty / "meta.json"));
+    CHECK(hidden_beside(empty).empty());
+    {
+        std::ifstream in(empty / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        CHECK_FALSE(meta.contains(vc_objrefine::kSaveIdKey));
+    }
+
+    // With the report, into an empty folder too.
+    const fs::path emptyReport = tmp.path / "empty_report.tifxyz";
+    fs::create_directories(emptyReport);
+    CHECK(run_cli({vol.string(), src.string(), emptyReport.string(), pBoth.string()}) == 0);
+    CHECK(fs::exists(emptyReport / "alphacomp_offset" / "report.json"));
+
+    // An output whose parent does not exist: the parent is made, and the
+    // output is locked from the start, so a second run to it is refused.
+    const fs::path deep = tmp.path / "missing" / "parent" / "out.tifxyz";
+    CHECK(run_cli({vol.string(), src.string(), deep.string(), pBoth.string()}) == 0);
+    CHECK(fs::exists(deep / "alphacomp_offset" / "report.json"));
+    const fs::path fresh = tmp.path / "missing2" / "out.tifxyz";
+    fs::create_directories(fresh.parent_path());
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(fresh), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), src.string(), fresh.string(), pBoth.string()}) == 1);
+        CHECK_FALSE(fs::exists(fresh));
+    }
+
+    // Replacing an existing surface writes this run's save id to meta.json,
+    // and the journal is gone once the run ends.
+    CHECK(run_cli({vol.string(), src.string(), deep.string(), pBoth.string()}) == 0);
+    {
+        std::ifstream in(deep / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        CHECK(meta.contains(vc_objrefine::kSaveIdKey));
+    }
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(fs::weakly_canonical(deep))));
+    CHECK(hidden_beside(deep).empty());
 }
 
 #endif
