@@ -20,6 +20,7 @@
 #include <QDateTime>
 #include <QEvent>
 #include <QComboBox>
+#include <QSignalBlocker>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFutureWatcher>
@@ -326,7 +327,9 @@ void ScaffoldSolveController::selectRun(const std::string& runUuid)
             view.flips = readScaffoldNormalFlips(reader, runUuid);
             view.crossings = readScaffoldCrossings(reader, runUuid);
             view.continuations = readScaffoldContinuations(reader, runUuid);
+            view.constraints = readScaffoldConstraints(reader, runUuid);
             view.windings = readScaffoldWindings(reader, runUuid);
+            view.uv = readScaffoldUv(reader, runUuid);
         });
     } catch (const std::exception& problem) {
         _lastError = tr("The solve could not be read: %1").arg(QString::fromUtf8(problem.what()));
@@ -807,6 +810,24 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                     stages.flips = &flips;
                     stages.flipReport = &flipReport;
                 }
+                // The layout on the unrolled sheet, at the windings just
+                // solved. A scaffold it cannot be solved for (a fiber broken
+                // onto two windings, no crossing within one winding) keeps
+                // its run and says why it has no layout.
+                ScaffoldUvLayout uvLayout;
+                QString uvProblem;
+                if (job->request.uvLayout) {
+                    job->monitor.enter("UV layout");
+                    try {
+                        const auto input = prepareScaffoldUv(graph, geometry, result, 1000., job->request.workers);
+                        const auto solved = vc::fiber_tracer::solveFiberUv(input.problem, scaffoldUvLayoutOptions());
+                        uvLayout = scaffoldUvLayout(input, solved);
+                        stages.uv = &uvLayout;
+                    } catch (const std::invalid_argument& problem) {
+                        uvProblem = QString::fromUtf8(problem.what());
+                    }
+                    lap("UV layout");
+                }
                 record.input = {graph.source.storeUuid, graph.source.generation, graph.source.commitSequence};
                 job->rows = scaffoldSolveRunRows(graph, result, options, record, stages);
                 job->runUuid = record.runUuid;
@@ -821,6 +842,16 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                                    .arg(result.brokenContinuations)
                                    .arg(result.continuationLinks)
                                    .arg(result.seconds, 0, 'f', 3);
+                if (stages.uv)
+                    job->summary += QObject::tr("; UV layout of %1 fibers in %2 s: %3 same-winding crossings lie \n"
+                                                "%4 vx apart on average, at most %5 vx")
+                                        .arg(uvLayout.lines.size())
+                                        .arg(uvLayout.seconds, 0, 'f', 1)
+                                        .arg(uvLayout.sameWinding)
+                                        .arg(uvLayout.meanMismatch, 0, 'f', 1)
+                                        .arg(uvLayout.maxMismatch, 0, 'f', 0);
+                else if (job->request.uvLayout)
+                    job->summary += QObject::tr("; no UV layout: %1").arg(uvProblem);
                 if (job->request.profile.measureCrossings)
                     job->summary += QObject::tr("; %1 crossings, %2 measured relations, %3 enclosures, %4 signs from \n"
                                                 "crossings")
@@ -1147,6 +1178,13 @@ ScaffoldSolverPanel::ScaffoldSolverPanel(ScaffoldSolveController* controller, QW
                                  "approved normals), continuation links at weight 10, normals from the\n"
                                  "full-volume neighbours."));
     form->addRow(tr("Profile"), _profileCombo);
+    _uvCheck = new QCheckBox(tr("UV layout"), this);
+    _uvCheck->setObjectName(QStringLiteral("fiberMapSolveUvLayout"));
+    _uvCheck->setToolTip(tr("Also lay the largest component out on the unrolled sheet at the solved\n"
+                            "windings: every fiber at its own length, bending and stretching a little\n"
+                            "between support points so that crossing fibers meet. Saved with the run;\n"
+                            "the map draws a run that has a layout from it. Adds about half a minute."));
+    form->addRow(QString(), _uvCheck);
     layout->addLayout(form);
 
     auto* buttons = new QWidget(this);
@@ -1288,6 +1326,7 @@ ScaffoldSolveRequest ScaffoldSolverPanel::request() const
     request.fallbackHandedness = _fallbackHandedness;
     request.workers = std::size_t(std::max(1, QThread::idealThreadCount()));
     request.restricted = false;
+    request.uvLayout = _uvCheck && _uvCheck->isChecked();
     return request;
 }
 
@@ -1466,6 +1505,31 @@ ScaffoldApprovalPanel::ScaffoldApprovalPanel(ScaffoldSolveController* controller
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(3);
 
+    auto* strategyRow = new QWidget(this);
+    auto* strategyLayout = new QHBoxLayout(strategyRow);
+    strategyLayout->setContentsMargins(0, 0, 0, 0);
+    strategyLayout->addWidget(new QLabel(tr("List"), strategyRow));
+    _strategyCombo = new QComboBox(strategyRow);
+    _strategyCombo->setObjectName(QStringLiteral("fiberMapApprovalStrategy"));
+    _strategyCombo->addItem(tr("violated stretches"), int(Strategy::Stretches));
+    _strategyCombo->addItem(tr("cycles by cost"), int(Strategy::Cycles));
+    _strategyCombo->addItem(tr("flat cycles by cost (by raw constraints)"), int(Strategy::StatedFlatCycles));
+    _strategyCombo->addItem(tr("flat cycles by cost (by solved windings)"), int(Strategy::SolvedFlatCycles));
+    _strategyCombo->setToolTip(tr("violated stretches: the stretches of fiber the solve's violated constraints accuse,\n"
+                                  "each with its share of their cost.\n"
+                                  "cycles by cost: loops of sign constraints, direct neighbours and links that\n"
+                                  "cannot all hold - each with the stretches of fiber it runs along and its relations.\n"
+                                  "Its cost is what the solve pays along the whole loop (every relation and every\n"
+                                  "continuation link it broke there); the loops listed are those with the most cost\n"
+                                  "per voxel through each broken relation.\n"
+                                  "flat cycles by cost (by raw constraints): loops whose relations all say their two fibers are\n"
+                                  "on one winding. Such a loop cannot contradict itself; it is listed when the solve\n"
+                                  "pays on it anyway.\n"
+                                  "flat cycles by cost (by solved windings): contradictory loops the solve laid flat - across\n"
+                                  "each relation it put the two fibers on one winding."));
+    strategyLayout->addWidget(_strategyCombo, 1);
+    layout->addWidget(strategyRow);
+
     auto* fadeRow = new QWidget(this);
     auto* fadeLayout = new QHBoxLayout(fadeRow);
     fadeLayout->setContentsMargins(0, 0, 0, 0);
@@ -1559,7 +1623,13 @@ ScaffoldApprovalPanel::ScaffoldApprovalPanel(ScaffoldSolveController* controller
     _errorLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(_errorLabel);
 
-    for (auto* combo : {_orderCombo, _componentCombo})
+    // Cycles are searched for their cost per voxel: that is their order.
+    connect(_strategyCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        if (Strategy(_strategyCombo->currentData().toInt()) == Strategy::Stretches) return;
+        const QSignalBlocker blocker(_orderCombo);
+        _orderCombo->setCurrentIndex(_orderCombo->findData(int(ScaffoldApprovalOrder::Density)));
+    });
+    for (auto* combo : {_strategyCombo, _orderCombo, _componentCombo})
         connect(combo, &QComboBox::currentIndexChanged, this, [this]() {
             if (_rebuilding) return;
             rebuild();
@@ -1569,7 +1639,7 @@ ScaffoldApprovalPanel::ScaffoldApprovalPanel(ScaffoldSolveController* controller
     _tree->setMouseTracking(true);
     _tree->viewport()->installEventFilter(this);
     connect(_tree, &QTreeWidget::itemEntered, this,
-            [this](QTreeWidgetItem* item, int) { emit hoverRequested(highlightOf(item)); });
+            [this](QTreeWidgetItem* item, int) { emit hoverRequested(ownHighlightOf(item)); });
     connect(_tree, &QTreeWidget::itemDoubleClicked, this,
             [this](QTreeWidgetItem* item, int) { activateRow(item); });
     connect(_fadeCombo, &QComboBox::currentIndexChanged, this, [this]() {
@@ -1597,13 +1667,6 @@ void ScaffoldApprovalPanel::setLabelLookup(LabelLookup lookup)
 {
     _labels = std::move(lookup);
     rebuild();
-}
-
-std::array<ScaffoldAnchorSpan, 2> ScaffoldApprovalPanel::coveringSpans(const ScaffoldStoredResidual& residual) const
-{
-    if (!_controller) return {};
-    return {_controller->anchorSpan(residual.fiberA, residual.arcA),
-            _controller->anchorSpan(residual.fiberB, residual.arcB)};
 }
 
 void ScaffoldApprovalPanel::rebuild()
@@ -1755,7 +1818,113 @@ void ScaffoldApprovalPanel::rebuild()
         vc::fiber_graph::scaffoldStretches(stretchFibers, stretchPlaces, stretchViolations, {}, stretchReport);
     std::map<std::string, std::vector<ScaffoldFiberCrossing>> crossingsOfFiber;
     const QString check = QStringLiteral("\u2713");
+    const auto strategy = Strategy(_strategyCombo->currentData().toInt());
+    // How much of a stretch is approved, per aspect, 0 to 1.
+    const auto approvedShares = [&](const std::string& uuid, double arcFrom, double arcTo) {
+        std::array<double, 2> approved{0., 0.};
+        const auto found = approvals.find(uuid);
+        if (found == approvals.end()) return approved;
+        for (std::size_t aspect = 0; aspect < 2; ++aspect) {
+            double covered = 0;
+            for (const auto& [first, last] : found->second.approvedArcs[aspect])
+                covered += std::max(0., std::min(arcTo, last) - std::max(arcFrom, first));
+            approved[aspect] = std::min(1., covered / std::max(arcTo - arcFrom, 1.));
+        }
+        return approved;
+    };
+    vc::fiber_graph::ScaffoldCycleReport cycleReport;
+    vc::fiber_graph::ScaffoldCycleOptions cycleOptions;
+    cycleOptions.goal = strategy == Strategy::StatedFlatCycles   ? vc::fiber_graph::ScaffoldCycleGoal::StatedFlat
+                        : strategy == Strategy::SolvedFlatCycles ? vc::fiber_graph::ScaffoldCycleGoal::SolvedFlat
+                                                                 : vc::fiber_graph::ScaffoldCycleGoal::Contradictory;
+    if (strategy != Strategy::Stretches && !view->constraints.empty()) {
+        std::vector<std::string> cycleFibers;
+        const auto cycles = vc::fiber_graph::scaffoldContradictoryCycles(
+            view->constraints, cycleOptions, std::size_t(std::max(1, QThread::idealThreadCount())), cycleReport,
+            cycleFibers);
+        for (const auto& cycle : cycles) {
+            Entry entry;
+            entry.row.kind = Row::Kind::Cycle;
+            // What the solve pays along the whole cycle, and that per voxel
+            // as the search ranked it.
+            entry.row.keys.cost = cycle.solvedCost;
+            entry.row.keys.cycle = std::int64_t(cycle.constraints.size());
+            entry.row.keys.length = cycle.length;
+            entry.row.keys.density = cycle.density;
+            std::int64_t signs = 0, signsBroken = 0, steps = 0, stepsBroken = 0, continuations = 0, continuationsBroken = 0;
+            QStringList names;
+            double approvedLength[2] = {0., 0.};
+            for (const auto& piece : cycle.pieces) {
+                const auto& uuid = cycleFibers[std::size_t(piece.fiber)];
+                const double from = std::min(piece.arcFrom, piece.arcTo), to = std::max(piece.arcFrom, piece.arcTo);
+                QString where;
+                auto child = stretchEntry(uuid, from, to, where);
+                child.row.approvedShare = approvedShares(uuid, from, to);
+                for (std::size_t aspect = 0; aspect < 2; ++aspect)
+                    approvedLength[aspect] += child.row.approvedShare[aspect] * (to - from);
+                std::int64_t on = 0, broken = 0;
+                for (const auto& link : view->continuations) {
+                    if (link.fiber != uuid || link.arc <= from || link.arc > to) continue;
+                    ++on;
+                    if (link.residual > 0) ++broken;
+                }
+                continuations += on;
+                continuationsBroken += broken;
+                child.row.continuationsBroken = double(broken);
+                const auto whole = [&](double share) { return share * (to - from) >= (to - from) - 0.5 ? check : QString(); };
+                child.text << whole(child.row.approvedShare[0]) << whole(child.row.approvedShare[1]) << QString()
+                           << QString() << QString() << tr("%1/%2").arg(broken).arg(on) << where << QString()
+                           << QString() << QString::number(to - from, 'f', 0) << label(uuid);
+                if (!names.contains(label(uuid))) names << label(uuid);
+                if (entry.row.fiberUuid.empty()) entry.row.fiberUuid = uuid;
+                entry.children.emplace_back(std::move(child.row), std::move(child.text));
+            }
+            for (const auto at : cycle.constraints) {
+                const auto& constraint = view->constraints[std::size_t(at)];
+                const bool sign = constraint.kind == std::int64_t(ScaffoldConstraintKind::SignAtLeast) ||
+                                  constraint.kind == std::int64_t(ScaffoldConstraintKind::SignAtMost);
+                ++(sign ? signs : steps);
+                if (constraint.residual > 0) ++(sign ? signsBroken : stepsBroken);
+                Row row;
+                row.kind = Row::Kind::Relation;
+                row.fiberUuid = constraint.fiberA;
+                row.otherUuid = constraint.fiberB;
+                row.arcFrom = constraint.arcA;
+                row.arcTo = constraint.arcB;
+                row.keys.cost = constraint.weight * constraint.residual;
+                row.violated = sign ? 0. : constraint.residual;
+                row.signViolated = sign ? constraint.residual : 0.;
+                const QString state = constraint.residual > 0 ? tr("violated") : tr("held");
+                QStringList text;
+                text << QString() << QString() << QString() << (sign ? QString() : state) << (sign ? state : QString())
+                     << QString()
+                     << tr("%1%2, weight %3")
+                            .arg(constraint.edgeUuid.empty() ? QString() : tr("link, "))
+                            .arg(kindName(constraint.kind))
+                            .arg(constraint.weight, 0, 'g', 3)
+                     << QString::number(row.keys.cost, 'f', 3) << QString() << QString()
+                     << tr("%1 x %2").arg(label(constraint.fiberA), label(constraint.fiberB));
+                entry.children.emplace_back(std::move(row), std::move(text));
+            }
+            for (std::size_t aspect = 0; aspect < 2; ++aspect)
+                entry.row.approvedShare[aspect] = approvedLength[aspect] / std::max(cycle.length, 1.);
+            entry.row.violated = double(stepsBroken);
+            entry.row.signViolated = double(signsBroken);
+            entry.row.continuationsBroken = double(continuationsBroken);
+            const auto whole = [&](double share) { return share * cycle.length >= cycle.length - 0.5 ? check : QString(); };
+            entry.text << whole(entry.row.approvedShare[0]) << whole(entry.row.approvedShare[1]) << QString()
+                       << tr("%1/%2").arg(stepsBroken).arg(steps) << tr("%1/%2").arg(signsBroken).arg(signs)
+                       << tr("%1/%2").arg(continuationsBroken).arg(continuations)
+                       << (strategy == Strategy::StatedFlatCycles
+                               ? tr("%1 relations").arg(cycle.constraints.size())
+                               : tr("%1 relations, off by %2").arg(cycle.constraints.size()).arg(cycle.violation))
+                       << QString::number(cycle.solvedCost, 'f', 3) << QString::number(1000. * entry.row.keys.density, 'f', 3)
+                       << QString::number(cycle.length, 'f', 0) << names.join(QStringLiteral(", "));
+            entries.push_back(std::move(entry));
+        }
+    }
     for (const auto& computed : stretches) {
+        if (strategy != Strategy::Stretches) break;
         // The row's values under the names the columns below read.
         struct {
             std::string fiberA, fiberB;
@@ -1792,15 +1961,7 @@ void ScaffoldApprovalPanel::rebuild()
             ++(sign ? signViolated : windingViolated);
         }
         if (_controller) {
-            const auto found = _controller->approvals().find(stretch.fiberA);
-            if (found != _controller->approvals().end()) {
-                for (std::size_t aspect = 0; aspect < 2; ++aspect) {
-                    double covered = 0;
-                    for (const auto& [first, last] : found->second.approvedArcs[aspect])
-                        covered += std::max(0., std::min(piece.arcTo, last) - std::max(piece.arcFrom, first));
-                    approved[aspect] = std::min(1., covered / std::max(piece.arcTo - piece.arcFrom, 1.));
-                }
-            }
+            approved = approvedShares(stretch.fiberA, piece.arcFrom, piece.arcTo);
             auto list = crossingsOfFiber.find(stretch.fiberA);
             if (list == crossingsOfFiber.end())
                 list = crossingsOfFiber.emplace(stretch.fiberA, _controller->crossingsOf(stretch.fiberA)).first;
@@ -1891,9 +2052,34 @@ void ScaffoldApprovalPanel::rebuild()
         _rows.push_back(row);
         return item;
     };
-    for (const auto& entry : entries) append(nullptr, entry.row, entry.text);
+    for (const auto& entry : entries) {
+        auto* item = append(nullptr, entry.row, entry.text);
+        for (const auto& [row, text] : entry.children) append(item, row, text);
+    }
     _tree->setSortingEnabled(true);
     for (int column = 0; column < kColumnCount - 1; ++column) _tree->resizeColumnToContents(column);
+    if (strategy != Strategy::Stretches) {
+        const QString what = strategy == Strategy::StatedFlatCycles   ? tr("cycles flat by their raw constraints that the solve pays on")
+                             : strategy == Strategy::SolvedFlatCycles ? tr("contradictory cycles the solve laid flat")
+                                                                      : tr("contradictory cycles");
+        _summaryLabel->setText(
+            view->constraints.empty()
+                ? tr("The selected solve was saved without its constraints, so its cycles cannot be searched. "
+                     "Press Solve in the scaffold solver dock.")
+                : tr("%1 %8%2 among %3 sign constraints, %4 direct neighbours and %5 links, "
+                     "searched from the %6 of them the solve broke%7")
+                      .arg(entries.size())
+                      .arg(filter >= 0 ? tr(" in component %1").arg(filter) : QString())
+                      .arg(cycleReport.signs).arg(cycleReport.direct).arg(cycleReport.links)
+                      .arg(cycleReport.searched)
+                      .arg(cycleReport.truncated > 0
+                               ? tr("; %1 searches gave up early and list the best cycle they had").arg(cycleReport.truncated)
+                               : QString())
+                      .arg(what));
+        _rebuilding = false;
+        applySelection();
+        return;
+    }
     _summaryLabel->setText(filter >= 0
         ? tr("%1 stretches to approve in component %2; the solve left %3 constraints violated")
               .arg(entries.size()).arg(filter).arg(view->residuals.size())
@@ -1942,6 +2128,22 @@ std::vector<std::pair<double, double>> ScaffoldApprovalPanel::stretchArcs(const 
 
 ScaffoldHighlight ScaffoldApprovalPanel::highlightOf(const QTreeWidgetItem* item) const
 {
+    auto highlight = ownHighlightOf(item);
+    // A stretch or a relation of a cycle is shown with the whole cycle.
+    const auto* parent = item ? rowOf(item->parent()) : nullptr;
+    if (!parent || parent->kind != Row::Kind::Cycle) return highlight;
+    auto whole = ownHighlightOf(item->parent());
+    whole.focus = highlight.spans;
+    for (const auto& uuid : highlight.fiberUuids)
+        if (std::find(whole.fiberUuids.begin(), whole.fiberUuids.end(), uuid) == whole.fiberUuids.end())
+            whole.fiberUuids.push_back(uuid);
+    whole.spans.insert(whole.spans.end(), highlight.spans.begin(), highlight.spans.end());
+    whole.errors.insert(whole.errors.end(), highlight.errors.begin(), highlight.errors.end());
+    return whole;
+}
+
+ScaffoldHighlight ScaffoldApprovalPanel::ownHighlightOf(const QTreeWidgetItem* item) const
+{
     ScaffoldHighlight highlight;
     const auto* row = rowOf(item);
     if (!row) return highlight;
@@ -1963,12 +2165,27 @@ ScaffoldHighlight ScaffoldApprovalPanel::highlightOf(const QTreeWidgetItem* item
             highlight.errors.push_back(tr("stretch at arc %1-%2 vx: %3")
                                            .arg(row->arcFrom, 0, 'f', 0).arg(row->arcTo, 0, 'f', 0).arg(why).toStdString());
         }
-    } else if (residual) {
+    } else if (row->kind == Row::Kind::Cycle) {
+        // A cycle is drawn as its stretches.
+        highlight.fiberUuids.clear();
+        for (int at = 0; at < item->childCount(); ++at) {
+            const auto* child = rowOf(item->child(at));
+            if (!child || child->kind != Row::Kind::Piece) continue;
+            const auto part = ownHighlightOf(item->child(at));
+            highlight.fiberUuids.insert(highlight.fiberUuids.end(), part.fiberUuids.begin(), part.fiberUuids.end());
+            highlight.spans.insert(highlight.spans.end(), part.spans.begin(), part.spans.end());
+            highlight.errors.insert(highlight.errors.end(), part.errors.begin(), part.errors.end());
+        }
+    } else if (residual || row->kind == Row::Kind::Relation) {
         // A constraint is drawn as the two pieces its anchors lie on, which
         // is what makes it visible on the map at all.
-        const auto spans = coveringSpans(*residual);
-        const std::array<std::string, 2> uuids{residual->fiberA, residual->fiberB};
-        const std::array<double, 2> arcs{residual->arcA, residual->arcB};
+        const std::array<std::string, 2> uuids{residual ? residual->fiberA : row->fiberUuid,
+                                               residual ? residual->fiberB : row->otherUuid};
+        const std::array<double, 2> arcs{residual ? residual->arcA : row->arcFrom,
+                                         residual ? residual->arcB : row->arcTo};
+        const std::array<ScaffoldAnchorSpan, 2> spans{
+            _controller ? _controller->anchorSpan(uuids[0], arcs[0]) : ScaffoldAnchorSpan{},
+            _controller ? _controller->anchorSpan(uuids[1], arcs[1]) : ScaffoldAnchorSpan{}};
         for (std::size_t side = 0; side < 2; ++side) {
             if (spans[side].known) {
                 highlight.spans.push_back({uuids[side], spans[side].controlFrom, spans[side].controlTo});

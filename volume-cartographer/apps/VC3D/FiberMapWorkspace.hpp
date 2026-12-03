@@ -198,6 +198,10 @@ private:
     // Selects the row's fibers and remembers its control range for the
     // overlay.
     void showScaffoldHighlight(const vc3d::fiber_map::ScaffoldHighlight& highlight);
+    // Move the view to what a selection names, and only when it has to: not
+    // at all when every part is in view already, or when the parts cannot
+    // all fit and one of them is in view. The zoom stays the user's.
+    void panIntoView(const std::vector<QRectF>& parts);
     // The approval row under the mouse: drawn in a style of its own, without
     // selecting anything or moving the view.
     void showScaffoldHover(const vc3d::fiber_map::ScaffoldHighlight& highlight);
@@ -498,7 +502,11 @@ private:
     void handleControlPointMenu(const QPointF& scenePos, const QPoint& globalPos);
     // Right-click on a fiber row of the dock: selects the row, then offers
     // the same Delete.
-    void handleTreeContextMenu(const QPoint& pos);
+    void handleTreeContextMenu(QTreeWidget* tree, const QPoint& pos);
+    // The fibers the map could not place, each with the reason, in their own
+    // dock.
+    void rebuildUnplacedTree();
+    [[nodiscard]] QString fiberLengthText(uint64_t fiberId) const;
     // The confirmed delete both menus end in. Runs outside the menus' nested
     // event loops; the fiber must still be loaded under the same id and file
     // name after the confirmation dialog, and nothing happens if the map's
@@ -529,6 +537,8 @@ private:
     QGraphicsScene* _scene = nullptr;
     QTreeWidget* _tree = nullptr;
     QDockWidget* _fiberDock = nullptr;
+    QTreeWidget* _unplacedTree = nullptr;
+    QDockWidget* _unplacedDock = nullptr;
     // The scaffold solve: the solver dock, the list of solves saved in the
     // store, and the controller that runs and reads them. The solve is the
     // native library's, run on its own worker; nothing about it is in the

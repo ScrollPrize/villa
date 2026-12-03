@@ -265,6 +265,29 @@ std::vector<double> unwrappedThetaLine(const std::vector<cv::Vec3d>& linePoints,
     return unwrapAngles(raw);
 }
 
+// A fiber on a run's UV layout: every line point at its arc along the fiber,
+// counted from line point `start` as the layout counts it.
+std::vector<QPointF> uvLinePoints(const std::vector<cv::Vec3d>& linePoints, const std::size_t start,
+                                  const UvLine& line)
+{
+    std::vector<QPointF> placed(linePoints.size());
+    if (linePoints.empty() || line.arc.size() < 2) return placed;
+    std::vector<double> arc(linePoints.size(), 0.0);
+    const std::size_t from = std::min(start, linePoints.size() - 1);
+    for (std::size_t i = from + 1; i < linePoints.size(); ++i) arc[i] = arc[i - 1] + cv::norm(linePoints[i] - linePoints[i - 1]);
+    for (std::size_t i = from; i > 0; --i) arc[i - 1] = arc[i] - cv::norm(linePoints[i] - linePoints[i - 1]);
+    const std::size_t last = line.arc.size() - 1;
+    for (std::size_t i = 0; i < linePoints.size(); ++i) {
+        // The segment the arc lies on; the end segments carry on past the ends.
+        std::size_t k = std::size_t(std::upper_bound(line.arc.begin(), line.arc.end(), arc[i]) - line.arc.begin());
+        k = std::clamp<std::size_t>(k, 1, last) - 1;
+        const double span = line.arc[k + 1] - line.arc[k];
+        const double t = span > 0.0 ? (arc[i] - line.arc[k]) / span : 0.0;
+        placed[i] = QPointF(line.u[k] + t * (line.u[k + 1] - line.u[k]), line.v[k] + t * (line.v[k + 1] - line.v[k]));
+    }
+    return placed;
+}
+
 // The drawn plane: x = (thetaScale * theta + offsetRad) * rRef, y = z.
 std::vector<QPointF> unrollLinePoints(const std::vector<double>& thetaLine,
                                       const std::vector<cv::Vec3d>& linePoints,
@@ -419,6 +442,8 @@ struct FiberGeometry {
     std::vector<QPointF> controlPoints;
     double thetaScale = 1.0;
     double offsetRad = 0.0;
+    UvLine uvLine;
+    std::size_t uvLineStart = 0;
     std::vector<cv::Vec3d> worldSamples;
 };
 
@@ -644,13 +669,22 @@ QPointF nearestPointOnPolyline(const std::vector<QPointF>& polyline, const QPoin
 // curve.
 FiberGeometry buildFiberGeometry(const PreparedFiber& entry, double thetaScale,
                                  double offsetRad, double rRefVx, double sigmaVx,
-                                 double resampleStepVx)
+                                 double resampleStepVx, const UvLine* uvLine = nullptr)
 {
     const InputFiber& fiber = *entry.input;
+    // On a run's UV layout the fiber lies where the layout put it; otherwise
+    // it is unrolled by its angle about the umbilicus.
+    const std::size_t uvLineStart =
+        uvLine ? vc3d::fiber_line::annotatedLineRange(fiber.linePoints, fiber.controlPoints).begin : 0;
     const std::vector<QPointF> unrolled =
-        unrollLinePoints(entry.thetaLine, fiber.linePoints, thetaScale, offsetRad, rRefVx);
+        uvLine ? uvLinePoints(fiber.linePoints, uvLineStart, *uvLine)
+               : unrollLinePoints(entry.thetaLine, fiber.linePoints, thetaScale, offsetRad, rRefVx);
 
     FiberGeometry geo;
+    if (uvLine) {
+        geo.uvLine = *uvLine;
+        geo.uvLineStart = uvLineStart;
+    }
     geo.thetaScale = thetaScale;
     geo.offsetRad = offsetRad;
     const std::vector<double> rawArclength = arclengths(unrolled);
@@ -738,6 +772,8 @@ PlacedFiber makePlacedFiber(const InputFiber& fiber, const FiberGeometry& geo)
     placedFiber.controlArclength = geo.controlArclength;
     placedFiber.thetaScale = geo.thetaScale;
     placedFiber.offsetRad = geo.offsetRad;
+    placedFiber.uvLine = geo.uvLine;
+    placedFiber.uvLineStart = geo.uvLineStart;
     placedFiber.controlWorldPoints = fiber.controlPoints;
     // Per-point flags are copied only when they line up with the controls; a
     // mismatched vector is ignored rather than read misaligned.
@@ -1451,7 +1487,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         // whole input is unplaceable, not silently absent.
         for (const InputFiber& fiber : fibers) {
             result.unplaced.push_back(
-                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag});
+                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag, UnplacedReason::NoUmbilicus});
         }
         sortUnplaced();
         return result;
@@ -1459,7 +1495,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     for (const InputFiber& fiber : fibers) {
         if (fiber.controlPoints.empty() || fiber.linePoints.empty()) {
             result.unplaced.push_back(
-                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag});
+                UnplacedFiber{fiber.id, fiber.fileName, fiber.label, fiber.hvTag, UnplacedReason::NoGeometry});
         }
     }
     const UmbilicusInterp umbilicus = interpolateUmbilicus(umbilicusCenters);
@@ -1800,6 +1836,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // the fibers that solve did not cover.
     std::optional<winding::SolveResult> solveFromRun;
     std::vector<char> coveredByRun(fiberCount, 0);
+    std::vector<UnplacedReason> outsideRun(fiberCount, UnplacedReason::NotInSolve);
     // Laid out FROM a solve: the run already decided every winding, so the
     // map places its fibers at them and runs no detection and no solve of its
     // own. The fibers the run did not cover are not drawn - the map is of the
@@ -1811,6 +1848,11 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         for (std::size_t i = 0; i < fiberCount; ++i) {
             const auto found = params.followed.windings.find(ordered[i]->id);
             if (found == params.followed.windings.end()) continue;
+            // A map on the run's UV layout shows the fibers the layout holds.
+            if (params.followed.placesByUv() && params.followed.uvLines.count(ordered[i]->id) == 0) {
+                outsideRun[i] = UnplacedReason::NotOnUvLayout;
+                continue;
+            }
             coveredByRun[i] = 1;
             auto& placement = fromSolve.placements[i];
             placement.turns = double(found->second.turns) +
@@ -2054,8 +2096,13 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     std::vector<decltype(GlobalPlacedFiber{}.fiber)> builtFibers(fiberCount);
     parallelOverFibers(fiberCount, [&](std::size_t i) {
         if (placedFromRun && !coveredByRun[i]) return;
+        const UvLine* uvLine = nullptr;
+        if (params.followed.placesByUv()) {
+            const auto found = params.followed.uvLines.find(ordered[i]->id);
+            if (found != params.followed.uvLines.end() && found->second.arc.size() >= 2) uvLine = &found->second;
+        }
         builtGeometry[i] = buildFiberGeometry(prepared[i], thetaScale, kTwoPi * solve.placements[i].turns,
-                                              rRefVx, sigmaVx, resampleStepVx);
+                                              rRefVx, sigmaVx, resampleStepVx, uvLine);
         builtFibers[i] = makePlacedFiber(*ordered[i], builtGeometry[i]);
     });
     double loX = std::numeric_limits<double>::infinity();
@@ -2072,7 +2119,7 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
             // reported unplaced rather than drawn at a winding nobody
             // assigned it.
             result.unplaced.push_back(
-                UnplacedFiber{ordered[i]->id, ordered[i]->fileName, ordered[i]->label, ordered[i]->hvTag});
+                UnplacedFiber{ordered[i]->id, ordered[i]->fileName, ordered[i]->label, ordered[i]->hvTag, outsideRun[i]});
             geometry.push_back(FiberGeometry{});
             continue;
         }
@@ -2341,13 +2388,24 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
     // One gridline per integer winding across the padded extent; the mark
     // number IS the winding coordinate (innermost anchored winding = 0).
     const double circumference = kTwoPi * rRefVx;
-    const long long first =
-        static_cast<long long>(std::ceil(result.x0Vx / circumference));
-    const long long last =
-        static_cast<long long>(std::floor(result.x1Vx / circumference));
-    for (long long mark = first; mark <= last; ++mark) {
-        result.windings.push_back(WindingMark{
-            static_cast<double>(mark) * circumference, static_cast<int>(mark)});
+    if (params.followed.placesByUv()) {
+        // On a UV layout the windings have the widths the layout gave them:
+        // a mark at every winding's lower border, numbered as the run does.
+        double border = 0.0;
+        for (const auto& [number, width] : params.followed.uvWidths) {
+            if (border >= result.x0Vx && border <= result.x1Vx)
+                result.windings.push_back(WindingMark{border, static_cast<int>(number)});
+            border += width;
+        }
+    } else {
+        const long long first =
+            static_cast<long long>(std::ceil(result.x0Vx / circumference));
+        const long long last =
+            static_cast<long long>(std::floor(result.x1Vx / circumference));
+        for (long long mark = first; mark <= last; ++mark) {
+            result.windings.push_back(WindingMark{
+                static_cast<double>(mark) * circumference, static_cast<int>(mark)});
+        }
     }
 
     // The sheet model: least squares of umbilicus radius against the winding
@@ -2391,7 +2449,9 @@ GlobalResult buildGlobalLayout(const std::vector<InputFiber>& fibers,
         constexpr double kMinWindingSpanForPitch = 0.5;
         result.sheetRadius0Vx = rRefVx;
         result.sheetPitchVx = 0.0;
-        if (count >= 2.0 && maxW - minW >= kMinWindingSpanForPitch) {
+        // On a UV layout x already is the distance along the sheet: the
+        // model stays the identity, so nothing re-scales the map by a radius.
+        if (!params.followed.placesByUv() && count >= 2.0 && maxW - minW >= kMinWindingSpanForPitch) {
             const double denominator = count * sumWW - sumW * sumW;
             if (denominator > 0.0) {
                 const double pitch = (count * sumWR - sumW * sumR) / denominator;
@@ -2587,6 +2647,18 @@ ContentDigest digestGlobalInputs(const std::vector<InputFiber>& fibers,
         hashU64(digest, static_cast<uint64_t>(winding.turns));
         hashU64(digest, static_cast<uint64_t>(winding.component));
     }
+    hashU64(digest, params.followed.uvLines.size());
+    for (const auto& [id, line] : params.followed.uvLines) {
+        hashU64(digest, id);
+        hashU64(digest, line.arc.size());
+        for (const auto* values : {&line.arc, &line.u, &line.v})
+            for (const double value : *values) hashDouble(digest, value);
+    }
+    hashU64(digest, params.followed.uvWidths.size());
+    for (const auto& [number, width] : params.followed.uvWidths) {
+        hashU64(digest, static_cast<uint64_t>(number));
+        hashDouble(digest, width);
+    }
     return digest;
 }
 
@@ -2777,6 +2849,7 @@ ContentDigest digestGlobalResult(const GlobalResult& result)
     hashU64(digest, result.unplaced.size());
     for (const UnplacedFiber& fiber : result.unplaced) {
         hashU64(digest, fiber.id);
+        hashU64(digest, static_cast<uint64_t>(fiber.reason));
         hashString(digest, fiber.fileName);
         hashU64(digest, static_cast<uint64_t>(fiber.label.size()));
         hashBytes(digest, fiber.label.constData(),
@@ -2845,6 +2918,15 @@ std::vector<double> unrolledLineArclengths(const std::vector<cv::Vec3d>& linePoi
     const UmbilicusInterp umbilicus = interpolateUmbilicus(umbilicusCenters);
     const std::vector<double> thetaLine = unwrappedThetaLine(linePoints, umbilicus, nullptr);
     return arclengths(unrollLinePoints(thetaLine, linePoints, thetaScale, offsetRad, rRefVx));
+}
+
+std::vector<double> unrolledLineArclengths(const std::vector<cv::Vec3d>& linePoints,
+                                           const std::vector<cv::Vec3f>& umbilicusCenters,
+                                           const PlacedFiber& placed,
+                                           double rRefVx)
+{
+    if (!placed.uvLine.empty()) return arclengths(uvLinePoints(linePoints, placed.uvLineStart, placed.uvLine));
+    return unrolledLineArclengths(linePoints, umbilicusCenters, placed.thetaScale, placed.offsetRad, rRefVx);
 }
 
 } // namespace vc3d::fiber_map

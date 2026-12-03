@@ -6,6 +6,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <array>
+#include <map>
 #include <stdexcept>
 
 namespace vc::fiber_graph {
@@ -209,6 +213,30 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     }
     add(FiberGraphTable::FiberResults, std::move(fibers));
 
+    if (stages.uv) {
+        std::vector<ExtensionRow> widths, positions;
+        for (std::size_t k = 0; k < stages.uv->widths.size(); ++k)
+            widths.push_back(objects::fiberGraphSolveRow(FiberGraphTable::Widths,
+                {{"run_uuid", uuidValue(record.runUuid)},
+                 {"winding", stages.uv->firstWinding + std::int64_t(k)},
+                 {"width_vx", stages.uv->widths[k]}}).values);
+        for (const auto& line : stages.uv->lines)
+            for (std::size_t node = 0; node < line.arc.size(); ++node)
+                positions.push_back(objects::fiberGraphSolveRow(FiberGraphTable::Positions,
+                    {{"fiber_uuid", uuidValue(graph.fibers.at(std::size_t(line.fiber)).uuid)},
+                     {"run_uuid", uuidValue(record.runUuid)},
+                     {"layer", std::int64_t(objects::FiberGraphLayer::Final)},
+                     {"hypothesis", std::int64_t(0)},
+                     {"node_index", std::int64_t(node)},
+                     // A line starts at its fiber's start; rounding may leave
+                     // the first arc a hair below zero.
+                     {"arc", std::max(0., line.arc[node])},
+                     {"u_vx", line.u[node]},
+                     {"v_vx", line.v[node]}}).values);
+        add(FiberGraphTable::Widths, std::move(widths));
+        add(FiberGraphTable::Positions, std::move(positions));
+    }
+
     std::vector<ExtensionRow> metrics;
     const auto metric = [&](const char* name, double value, const char* units) {
         metrics.push_back(objects::fiberGraphSolveRow(FiberGraphTable::Metrics,
@@ -259,6 +287,15 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     count("encounters_ambiguous", result.encounterReport.ambiguous, "encounters");
     count("crossings_replaced_by_crossings", result.encounterReport.droppedCrossings, "crossings");
     metric("encounter_max_shift", result.encounterReport.maxShift, "voxels");
+    if (stages.uv) {
+        count("uv_fibers", std::int64_t(stages.uv->lines.size()), "fibers");
+        count("uv_same_winding_crossings", stages.uv->sameWinding, "crossings");
+        count("uv_iterations", stages.uv->iterations, "steps");
+        count("uv_converged", stages.uv->converged ? 1 : 0, "flag");
+        metric("uv_mean_mismatch", stages.uv->meanMismatch, "voxels");
+        metric("uv_max_mismatch", stages.uv->maxMismatch, "voxels");
+        metric("uv_seconds", stages.uv->seconds, "seconds");
+    }
     if (stages.flipReport) {
         count("normal_order_links_checked", stages.flipReport->checked, "links");
         count("normal_order_links_agreed", stages.flipReport->agreed, "links");
@@ -495,6 +532,42 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     }
     add(FiberGraphTable::Residuals, std::move(residuals));
     add(FiberGraphTable::ResidualPieces, std::move(pieces));
+    {
+        // Every constraint with what the solve made of it.
+        const auto count = result.constraints.size();
+        if (result.constraintResidual.size() != count || result.constraintNodeA.size() != count ||
+            result.constraintNodeB.size() != count || result.constraintWindingA.size() != count ||
+            result.constraintWindingB.size() != count)
+            throw std::invalid_argument("scaffold run: the solve does not state what it made of its constraints");
+        std::vector<ExtensionRow> constraints;
+        constraints.reserve(count);
+        for (std::size_t at = 0; at < count; ++at) {
+            const auto& constraint = result.constraints[at];
+            constraints.push_back(objects::fiberGraphSolveRow(FiberGraphTable::RunConstraints,
+                {{"run_uuid", uuidValue(record.runUuid)},
+                 {"constraint_index", std::int64_t(at)},
+                 {"kind", std::int64_t(constraint.kind)},
+                 {"fiber_a", uuidValue(graph.fibers[std::size_t(constraint.a)].uuid)},
+                 {"fiber_b", uuidValue(graph.fibers[std::size_t(constraint.b)].uuid)},
+                 {"arc_a", constraint.arcA},
+                 {"arc_b", constraint.arcB},
+                 {"step", constraint.step},
+                 {"target", constraint.target},
+                 {"weight", constraint.weight},
+                 {"residual", result.constraintResidual[at]},
+                 {"node_a", result.constraintNodeA[at]},
+                 {"node_b", result.constraintNodeB[at]},
+                 {"winding_a", result.constraintWindingA[at]},
+                 {"winding_b", result.constraintWindingB[at]},
+                 {"edge_uuid",
+                  constraint.link >= 0 ? uuidValue(graph.links[std::size_t(constraint.link)].uuid) : nullValue()},
+                 {"event", constraint.event >= 0 ? ExtensionValue{constraint.event} : nullValue()},
+                 {"winding_distance", std::isfinite(constraint.windingDistance)
+                                          ? ExtensionValue{constraint.windingDistance}
+                                          : nullValue()}}).values);
+        }
+        add(FiberGraphTable::RunConstraints, std::move(constraints));
+    }
     return out;
 }
 
@@ -596,6 +669,81 @@ std::vector<ScaffoldStoredCrossing> readScaffoldCrossings(const objects::StoreRe
     return out;
 }
 
+std::vector<ScaffoldStoredConstraint> readScaffoldConstraints(const objects::StoreReader& reader,
+                                                              const std::string& runUuid)
+{
+    if (runUuid.empty()) throw std::invalid_argument("scaffold run: a run UUID is required");
+    const Columns columns(FiberGraphTable::RunConstraints);
+    std::vector<ScaffoldStoredConstraint> out;
+    scanRun(reader, FiberGraphTable::RunConstraints, runUuid, [&](const ExtensionRow& row) {
+        ScaffoldStoredConstraint entry;
+        entry.index = columns.integer(row, "constraint_index");
+        entry.kind = columns.integer(row, "kind");
+        entry.fiberA = columns.uuid(row, "fiber_a");
+        entry.fiberB = columns.uuid(row, "fiber_b");
+        entry.arcA = columns.real(row, "arc_a");
+        entry.arcB = columns.real(row, "arc_b");
+        entry.step = columns.integer(row, "step");
+        entry.target = columns.integer(row, "target");
+        entry.weight = columns.real(row, "weight");
+        entry.residual = columns.real(row, "residual");
+        entry.nodeA = columns.integer(row, "node_a");
+        entry.nodeB = columns.integer(row, "node_b");
+        entry.windingA = columns.integer(row, "winding_a");
+        entry.windingB = columns.integer(row, "winding_b");
+        entry.edgeUuid = columns.uuid(row, "edge_uuid");
+        entry.event = columns.optionalInteger(row, "event").value_or(-1);
+        const auto& distance = columns.at(row, "winding_distance");
+        entry.distance = std::holds_alternative<std::monostate>(distance) ? std::numeric_limits<double>::quiet_NaN()
+                                                                          : std::get<double>(distance);
+        out.push_back(std::move(entry));
+    });
+    std::sort(out.begin(), out.end(),
+              [](const ScaffoldStoredConstraint& x, const ScaffoldStoredConstraint& y) { return x.index < y.index; });
+    return out;
+}
+
+std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldStoredConstraint> stored,
+                                                       const ScaffoldCycleOptions& options, const std::size_t workers,
+                                                       ScaffoldCycleReport& report, std::vector<std::string>& fibers)
+{
+    fibers.clear();
+    std::map<std::string, std::int64_t> fiberIndex, linkIndex;
+    const auto fiberOf = [&](const std::string& uuid) {
+        const auto [found, fresh] = fiberIndex.emplace(uuid, std::int64_t(fibers.size()));
+        if (fresh) fibers.push_back(uuid);
+        return found->second;
+    };
+    std::vector<ScaffoldConstraint> constraints;
+    std::vector<std::int64_t> partA, partB, windingA, windingB;
+    std::int64_t nodes = 0;
+    for (const auto& entry : stored) {
+        ScaffoldConstraint constraint;
+        if (entry.kind < 1 || std::size_t(entry.kind) >= kScaffoldConstraintKinds)
+            throw std::runtime_error("scaffold run: a stored constraint has an unknown kind");
+        constraint.kind = ScaffoldConstraintKind(int(entry.kind));
+        constraint.a = fiberOf(entry.fiberA);
+        constraint.b = fiberOf(entry.fiberB);
+        constraint.arcA = entry.arcA;
+        constraint.arcB = entry.arcB;
+        constraint.step = entry.step;
+        constraint.target = entry.target;
+        constraint.weight = entry.weight;
+        constraint.event = entry.event;
+        constraint.windingDistance = entry.distance;
+        if (!entry.edgeUuid.empty())
+            constraint.link = linkIndex.emplace(entry.edgeUuid, std::int64_t(linkIndex.size())).first->second;
+        constraints.push_back(constraint);
+        partA.push_back(entry.nodeA);
+        partB.push_back(entry.nodeB);
+        windingA.push_back(entry.windingA);
+        windingB.push_back(entry.windingB);
+        nodes = std::max({nodes, entry.nodeA + 1, entry.nodeB + 1});
+    }
+    return scaffoldContradictoryCycles(constraints, partA, partB, std::size_t(nodes), windingA, windingB, options,
+                                       workers, report);
+}
+
 std::vector<ScaffoldStoredContinuation> readScaffoldContinuations(const objects::StoreReader& reader,
                                                                   const std::string& runUuid)
 {
@@ -665,6 +813,45 @@ std::vector<double> readScaffoldRunFiberNormals(const objects::StoreReader& read
     std::vector<double> normals(linePoints * 3);
     std::memcpy(normals.data(), row.normals.data(), row.normals.size());
     return normals;
+}
+
+ScaffoldStoredUv readScaffoldUv(const objects::StoreReader& reader, const std::string& runUuid)
+{
+    if (runUuid.empty()) throw std::invalid_argument("scaffold run: a run UUID is required");
+    ScaffoldStoredUv out;
+    const Columns widths(FiberGraphTable::Widths);
+    scanRun(reader, FiberGraphTable::Widths, runUuid, [&](const ExtensionRow& row) {
+        out.widths[widths.integer(row, "winding")] = widths.real(row, "width_vx");
+    });
+    // The position table is keyed by fiber first, so a run prefix does not
+    // apply: filter the run out of the scan.
+    const auto table = objects::fiberGraphSolveTable(FiberGraphTable::Positions);
+    const Columns columns(FiberGraphTable::Positions);
+    std::map<std::string, std::map<std::int64_t, std::array<double, 3>>> nodes;
+    try {
+        reader.scanExtensionRows(table.name, [&](const ExtensionRow& row) {
+            if (columns.uuid(row, "run_uuid") != runUuid ||
+                columns.integer(row, "layer") != std::int64_t(objects::FiberGraphLayer::Final))
+                return true;
+            const auto& u = columns.at(row, "u_vx");
+            const auto& v = columns.at(row, "v_vx");
+            if (std::holds_alternative<std::monostate>(u) || std::holds_alternative<std::monostate>(v)) return true;
+            nodes[columns.uuid(row, "fiber_uuid")][columns.integer(row, "node_index")] = {
+                columns.real(row, "arc"), std::get<double>(u), std::get<double>(v)};
+            return true;
+        });
+    } catch (const std::invalid_argument&) {
+        // No position table: no run of this store solved a layout.
+    }
+    for (const auto& [fiber, byIndex] : nodes) {
+        auto& line = out.lines[fiber];
+        for (const auto& [index, node] : byIndex) {
+            line.arc.push_back(node[0]);
+            line.u.push_back(node[1]);
+            line.v.push_back(node[2]);
+        }
+    }
+    return out;
 }
 
 std::map<std::string, ScaffoldStoredWinding> readScaffoldWindings(const objects::StoreReader& reader,

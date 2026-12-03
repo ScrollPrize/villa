@@ -196,6 +196,10 @@ struct ScaffoldHighlight {
     };
     std::vector<std::string> fiberUuids;
     std::vector<Span> spans;
+    // The part of `spans` the row itself is about, when it is drawn within
+    // something larger (a stretch or a relation of a cycle, drawn with the
+    // whole cycle): what the view is brought to. Empty: all of `spans`.
+    std::vector<Span> focus;
     std::vector<std::string> errors;
     // Nothing selected: the map clears its highlight.
     [[nodiscard]] bool empty() const { return fiberUuids.empty() && spans.empty() && errors.empty(); }

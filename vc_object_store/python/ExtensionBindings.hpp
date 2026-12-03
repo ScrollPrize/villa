@@ -29,7 +29,7 @@ vo::FiberGraphTable fiberGraphTableFromPy(const std::string& name)
         {"fibers", Table::FiberResults}, {"samples", Table::Samples}, {"hypotheses", Table::Hypotheses},
         {"widths", Table::Widths}, {"positions", Table::Positions}, {"relations", Table::ConstraintResults},
         {"metrics", Table::Metrics}, {"residuals", Table::Residuals},
-        {"residual_pieces", Table::ResidualPieces}};
+        {"residual_pieces", Table::ResidualPieces}, {"run_constraints", Table::RunConstraints}};
     const auto found = names.find(name);
     if (found == names.end()) throw std::invalid_argument("unknown fiber graph table role: " + name);
     return found->second;

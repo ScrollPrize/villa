@@ -127,6 +127,19 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
         table.primaryKey = {"run_uuid", "residual_index", "member_index"};
         table.indexes = {{{"run_uuid", "fiber_uuid"}, false}};
         break;
+    case FiberGraphTable::RunConstraints:
+        table.name = std::string(kFiberGraphSolveExtension) + "_run_constraints";
+        table.columns = {required("run_uuid", Type::Blob), required("constraint_index", Type::Integer),
+            required("kind", Type::Integer), required("fiber_a", Type::Blob), required("fiber_b", Type::Blob),
+            required("arc_a", Type::Real), required("arc_b", Type::Real),
+            required("step", Type::Integer), required("target", Type::Integer), required("weight", Type::Real),
+            required("residual", Type::Real), required("node_a", Type::Integer), required("node_b", Type::Integer),
+            required("winding_a", Type::Integer), required("winding_b", Type::Integer),
+            optional("edge_uuid", Type::Blob), optional("event", Type::Integer),
+            optional("winding_distance", Type::Real)};
+        table.primaryKey = {"run_uuid", "constraint_index"};
+        table.indexes = {{{"run_uuid", "fiber_a"}, false}, {{"run_uuid", "fiber_b"}, false}};
+        break;
     case FiberGraphTable::Metrics:
         table.name = std::string(kFiberGraphSolveExtension) + "_metrics";
         table.columns = {required("run_uuid", Type::Blob), required("iteration", Type::Integer),
@@ -222,11 +235,12 @@ void validateFiberGraphField(const ExtensionColumn& column,const ExtensionValue&
     if(column.name=="iteration"||column.name=="commit_sequence"||column.name=="count"||
        column.name=="node_index"||column.name=="sample_index"||column.name=="evaluation_index"||
        column.name=="residual_index"||column.name=="member_index"||column.name=="kind"||
+       column.name=="constraint_index"||column.name=="node_a"||column.name=="node_b"||column.name=="event"||
        column.name=="control_from"||column.name=="control_to")
         if(std::get<int64_t>(value)<0)throw std::invalid_argument("fiber graph: negative count/index");
     if(column.name=="arc"||column.name=="anchor_arc"||column.name=="winding_sigma"||
        column.name=="arc_a"||column.name=="arc_b"||column.name=="arc_from"||column.name=="arc_to"||
-       column.name=="cycle_piece_length"||column.name=="score")
+       column.name=="cycle_piece_length"||column.name=="score"||column.name=="winding_distance")
         if(std::get<double>(value)<0)throw std::invalid_argument("fiber graph: negative arc/uncertainty");
     // A residual is a count of windings; a cycle has at least two
     // constraints, and a cycle found at all has at least one alternative.

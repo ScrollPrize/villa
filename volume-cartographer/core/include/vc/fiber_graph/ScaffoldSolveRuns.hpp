@@ -11,6 +11,7 @@
 // caller submits them (VC3D through its checked request, the CLI through its
 // own transaction). Reading goes through any StoreReader.
 #include "vc/fiber_graph/ScaffoldConstraints.hpp"
+#include "vc/fiber_graph/ScaffoldUv.hpp"
 #include "vc/fiber_graph/ScaffoldWindingSolve.hpp"
 #include "vc_object_store/objects/FiberGraphSolveExtension.hpp"
 
@@ -65,6 +66,10 @@ struct ScaffoldRunStages {
     const ScaffoldNormalFlipReport* flipReport = nullptr;
     // The perpendicular crossings the run assembled (scaffoldMeasuredConstraints).
     const std::vector<ScaffoldCrossing>* crossings = nullptr;
+    // The UV layout solved at the run's windings (ScaffoldUv.hpp): its
+    // fibers' lines are the run's position rows (final layer), its widths the
+    // run's width rows.
+    const ScaffoldUvLayout* uv = nullptr;
 };
 
 // A normal flip suspect is stored beside the residuals, as a row of this kind
@@ -148,6 +153,31 @@ struct ScaffoldStoredCrossing {
     bool signKnown = false, separation = false;
 };
 std::vector<ScaffoldStoredCrossing> readScaffoldCrossings(const objects::StoreReader&, const std::string& runUuid);
+// Every constraint the run was asked to satisfy (ext_fiber_graph_solve_run_constraints),
+// in the solve's order, with what the run made of it: what an analysis of the
+// run's relations reads instead of assembling them again. Empty for a run
+// saved before the table existed.
+struct ScaffoldStoredConstraint {
+    std::int64_t index = 0, kind = 0; // ScaffoldConstraintKind
+    std::string fiberA, fiberB, edgeUuid;
+    double arcA = 0, arcB = 0;
+    std::int64_t step = 0, target = 0;
+    double weight = 0;
+    double residual = 0; // windings the solve left of it; 0: satisfied
+    // The solve's part of each end, and the winding it gave that part.
+    std::int64_t nodeA = 0, nodeB = 0, windingA = 0, windingB = 0;
+    std::int64_t event = -1;
+    double distance = 0; // measured turns; NaN when none was measured
+};
+std::vector<ScaffoldStoredConstraint> readScaffoldConstraints(const objects::StoreReader&,
+                                                              const std::string& runUuid);
+// The cycles whose relations contradict each other (scaffoldContradictoryCycles),
+// from a run's stored constraints. The cycles' constraints are indices into
+// `constraints`, their pieces' fibers indices into `fibers` (filled here, the
+// UUIDs in order of first appearance).
+std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldStoredConstraint> constraints,
+                                                       const ScaffoldCycleOptions&, std::size_t workers,
+                                                       ScaffoldCycleReport&, std::vector<std::string>& fibers);
 
 // The strip normals a run used for one fiber (XYZ per annotated line point),
 // by the run's own reference to its normals row - never a search among a
@@ -164,5 +194,20 @@ struct ScaffoldStoredWinding {
 };
 std::map<std::string, ScaffoldStoredWinding> readScaffoldWindings(const objects::StoreReader&,
                                                                   const std::string& runUuid);
+
+// The UV layout of one run: per fiber UUID its line on the unrolled sheet
+// (ascending arcs along the fiber from its line start, and U, V in voxels at
+// each), and the width of every winding by the run's winding number. Empty
+// for a run that solved none.
+struct ScaffoldStoredUv {
+    struct Line {
+        std::vector<double> arc, u, v;
+        bool operator==(const Line&) const = default;
+    };
+    std::map<std::string, Line> lines;
+    std::map<std::int64_t, double> widths;
+    [[nodiscard]] bool empty() const { return lines.empty(); }
+};
+ScaffoldStoredUv readScaffoldUv(const objects::StoreReader&, const std::string& runUuid);
 
 } // namespace vc::fiber_graph

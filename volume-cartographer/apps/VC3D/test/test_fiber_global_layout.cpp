@@ -567,6 +567,7 @@ private slots:
         QVERIFY(!findFiber(half, fibers[1].id));
         QCOMPARE(half.unplaced.size(), std::size_t(1));
         QCOMPARE(half.unplaced.front().id, fibers[1].id);
+        QCOMPARE(half.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NotInSolve);
 
         // The windings are an input: another run is another layout.
         QVERIFY(!(vc3d::fiber_map::digestGlobalInputs(fibers, umbilicus, followed) ==
@@ -609,6 +610,52 @@ private slots:
         QVERIFY(std::abs((winding[3] - winding[2]) - 20.0 / 360.0) < 1e-6);
         // 170 degrees to -100 degrees is 90 degrees on, in the same turn.
         QVERIFY(std::abs((winding[2] - winding[0]) - 90.0 / 360.0) < 1e-6);
+    }
+
+    // A run with a UV layout: the map draws the fibers the layout holds
+    // where it put them, and the windings at the widths it gave them.
+    void aFollowedSolveWithAUvLayoutIsDrawnOnIt()
+    {
+        const std::vector<cv::Vec3f> umbilicus = straightUmbilicus(40000);
+        std::vector<InputFiber> fibers;
+        GlobalLayoutParams followed = defaultParams();
+        followed.followed.chirality = 1;
+        for (std::size_t i = 0; i < 2; ++i) {
+            fibers.push_back(makeFiber(720 + i, QStringLiteral("uv-%1").arg(i), 'V',
+                                       verticalPoints(0.5 + 0.1 * double(i), 4000.0, 29000.0, 31000.0, 25.0),
+                                       {0, 40, 80}));
+            followed.followed.windings.emplace(fibers.back().id, vc3d::fiber_map::FollowedSolve::Winding{3, 0});
+        }
+        // The first fiber only: 2000 voxels long, laid out leaning a little.
+        followed.followed.uvLines.emplace(fibers[0].id,
+                                          vc3d::fiber_map::UvLine{{0.0, 2000.0}, {5000.0, 5100.0}, {100.0, 2100.0}});
+        followed.followed.uvWidths = {{-1, 4000.0}, {0, 4500.0}, {1, 5000.0}};
+        const GlobalResult placed = vc3d::fiber_map::buildGlobalLayout(fibers, umbilicus, followed);
+        const auto* drawn = findFiber(placed, fibers[0].id);
+        QVERIFY(drawn);
+        QVERIFY(!findFiber(placed, fibers[1].id));
+        QCOMPARE(placed.unplaced.size(), std::size_t(1));
+        QCOMPARE(placed.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NotOnUvLayout);
+        QCOMPARE(drawn->fiber.controlPoints.size(), std::size_t(3));
+        const auto near = [](const QPointF& point, double x, double y) {
+            return std::abs(point.x() - x) < 1.0 && std::abs(point.y() - y) < 1.0;
+        };
+        QVERIFY(near(drawn->fiber.controlPoints[0], 5000.0, 100.0));
+        QVERIFY(near(drawn->fiber.controlPoints[1], 5050.0, 1100.0));
+        QVERIFY(near(drawn->fiber.controlPoints[2], 5100.0, 2100.0));
+        // A mark at every winding's lower border, numbered as the run does.
+        QCOMPARE(placed.windings.size(), std::size_t(3));
+        QCOMPARE(placed.windings[1].number, 0);
+        QVERIFY(std::abs(placed.windings[1].xVx - 4000.0) < 1e-9);
+        QVERIFY(std::abs(placed.windings[2].xVx - 8500.0) < 1e-9);
+        // x is the distance along the sheet already: no radius re-scales it.
+        QCOMPARE(placed.sheetPitchVx, 0.0);
+        QCOMPARE(vc3d::fiber_map::sheetDistanceMonotoneVx(vc3d::fiber_map::sheetModelOf(placed), 5000.0), 5000.0);
+        // A drawn point maps back to its source line point by the same layout.
+        const std::vector<double> raw = vc3d::fiber_map::unrolledLineArclengths(
+            fibers[0].linePoints, umbilicus, drawn->fiber, placed.rRefVx);
+        QCOMPARE(raw.size(), fibers[0].linePoints.size());
+        QVERIFY(std::abs(raw.back() - std::hypot(100.0, 2000.0)) < 1.0);
     }
 
     void adjacentLinkPlacesTheVerticalOneWindingInside()
@@ -1655,6 +1702,7 @@ private slots:
             {empty, whole}, {}, defaultParams());
         QVERIFY(result.fibers.empty());
         QCOMPARE(result.unplaced.size(), std::size_t{2});
+        QCOMPARE(result.unplaced.front().reason, vc3d::fiber_map::UnplacedReason::NoUmbilicus);
     }
 
     // Geometry too degenerate to draw is unplaceable too: a one-point trace

@@ -219,6 +219,7 @@ add_library(vc_fiber_graph_solve
     src/fiber_graph/ScaffoldWindingSolve.cpp
     src/fiber_graph/ScaffoldUv.cpp
     src/fiber_graph/CrossingPlanes.cpp
+    src/fiber_graph/ScaffoldCycles.cpp
     src/fiber_graph/ScaffoldSolveRuns.cpp
 )
 target_include_directories(vc_fiber_graph_solve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

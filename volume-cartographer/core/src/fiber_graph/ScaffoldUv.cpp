@@ -197,4 +197,54 @@ ScaffoldUvInput prepareScaffoldUv(const ScaffoldGraph& graph, const ScaffoldGeom
     return out;
 }
 
+ScaffoldUvLayout scaffoldUvLayout(const ScaffoldUvInput& input, const fiber_tracer::FiberUvResult& solved)
+{
+    const std::size_t fibers = input.fibers.size();
+    if (solved.lineArc.size() != fibers || solved.lineU.size() != fibers || solved.lineV.size() != fibers)
+        throw std::invalid_argument("scaffold UV: the solved layout does not cover the problem's fibers");
+    ScaffoldUvLayout layout;
+    layout.lines.resize(fibers);
+    for (std::size_t i = 0; i < fibers; ++i) {
+        auto& line = layout.lines[i];
+        line.fiber = input.fibers[i];
+        // The problem's arcs carry the fiber's direction; along the fiber
+        // itself they ascend one way or the other.
+        const double direction = input.direction[i];
+        const std::size_t count = solved.lineArc[i].size();
+        for (std::size_t k = 0; k < count; ++k) {
+            const std::size_t at = direction < 0 ? count - 1 - k : k;
+            line.arc.push_back(solved.lineArc[i][at] * direction);
+            line.u.push_back(solved.lineU[i][at]);
+            line.v.push_back(solved.lineV[i][at]);
+        }
+    }
+    layout.firstWinding = -input.windingShift;
+    layout.widths = solved.widths;
+    double sum = 0.0;
+    for (std::size_t e = 0; e < input.problem.a.size(); ++e) {
+        if (input.problem.parallel[e] || input.problem.target[e] != 0) continue;
+        const double distance = std::hypot(solved.eventU[e], solved.eventV[e]);
+        ++layout.sameWinding;
+        sum += distance;
+        layout.maxMismatch = std::max(layout.maxMismatch, distance);
+    }
+    if (layout.sameWinding > 0) layout.meanMismatch = sum / double(layout.sameWinding);
+    layout.seconds = solved.seconds;
+    layout.iterations = solved.iterations;
+    layout.converged = solved.converged;
+    return layout;
+}
+
+fiber_tracer::FiberUvOptions scaffoldUvLayoutOptions()
+{
+    fiber_tracer::FiberUvOptions options;
+    options.backend = fiber_tracer::FiberUvBackend::Ceres;
+    options.rotation = true;
+    options.rotationWeight = 100.0;
+    options.supportSpacing = 2500.0;
+    options.stretch = true;
+    options.stretchWeight = 1000.0;
+    return options;
+}
+
 } // namespace vc::fiber_graph

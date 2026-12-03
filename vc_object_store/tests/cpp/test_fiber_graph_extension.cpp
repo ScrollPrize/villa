@@ -16,9 +16,9 @@ const std::string sourceUuid = "10000000-0000-4000-8000-000000000001";
 const std::string lineageUuid = "20000000-0000-4000-8000-000000000001";
 const std::array<std::string,2> runUuids{
     "30000000-0000-4000-8000-000000000001", "30000000-0000-4000-8000-000000000002"};
-const std::array<Table,11> tables{Table::Runs, Table::Inputs, Table::FiberResults, Table::Samples,
+const std::array<Table,12> tables{Table::Runs, Table::Inputs, Table::FiberResults, Table::Samples,
     Table::Hypotheses, Table::Widths, Table::Positions, Table::ConstraintResults, Table::Metrics,
-    Table::Residuals, Table::ResidualPieces};
+    Table::Residuals, Table::ResidualPieces, Table::RunConstraints};
 
 size_t column(Table kind, const std::string& name)
 {

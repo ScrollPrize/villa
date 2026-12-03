@@ -16,7 +16,11 @@ enum class FiberGraphTable {
     // One row per violated constraint of a winding run, and the fiber
     // stretches its shortest cycle runs along. Written by scaffold solves so
     // the approval tools and Python read the same ranking.
-    Residuals, ResidualPieces
+    Residuals, ResidualPieces,
+    // Every constraint a winding run was asked to satisfy, with what the run
+    // made of it: enough to analyse the run's relations afterwards without
+    // assembling them again.
+    RunConstraints
 };
 enum class FiberGraphLayer : int64_t { Shared = 0, Intermediate = 1, Final = 2, Refined = 3 };
 

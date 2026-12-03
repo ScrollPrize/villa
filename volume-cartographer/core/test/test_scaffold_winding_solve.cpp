@@ -17,6 +17,8 @@
 #include <vc_object_store/objects/StoreReader.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <filesystem>
 #include <string>
 
@@ -565,6 +567,165 @@ TEST_CASE("a sign constraint bounds the step from one side and costs only when b
     }
 }
 
+TEST_CASE("contradictory cycles are found among signs and direct neighbours, whatever the solve does")
+{
+    Builder builder;
+    const auto a = builder.fiber(ScaffoldFamily::Horizontal, 100.);
+    const auto b = builder.fiber(ScaffoldFamily::Vertical, 110.);
+    const auto c = builder.fiber(ScaffoldFamily::Horizontal, 120.);
+    const ScaffoldGeometry geometry(builder.graph);
+    ScaffoldSolveOptions options;
+    options.links.useLinks = false;
+    options.links.approvalStates.clear();
+    const auto relation = [](ScaffoldConstraintKind kind, std::size_t from, std::size_t to, std::int64_t target,
+                             double weight, double distance, std::int64_t event) {
+        ScaffoldConstraint constraint;
+        constraint.kind = kind;
+        constraint.a = std::int64_t(from);
+        constraint.b = std::int64_t(to);
+        constraint.arcA = 100. + 20. * double(event);
+        constraint.arcB = 150. + 20. * double(event);
+        constraint.target = target;
+        constraint.weight = weight;
+        constraint.windingDistance = distance;
+        constraint.event = event;
+        return constraint;
+    };
+    // a and b, b and c are direct neighbours on one winding; a sign says c
+    // lies at least a winding outside a. A separation of 2.5 turns between a
+    // and c says they are on one winding: it is not a direct neighbour.
+    std::vector<ScaffoldConstraint> measured{
+        relation(ScaffoldConstraintKind::Perpendicular, a, b, 0, 1., 0.5, 0),
+        relation(ScaffoldConstraintKind::Perpendicular, b, c, 0, 2., 0.5, 1),
+        relation(ScaffoldConstraintKind::SignAtLeast, a, c, 1, 3., 2.5, 2),
+        relation(ScaffoldConstraintKind::Perpendicular, a, c, 0, 0.5, 2.5, 2),
+    };
+    ScaffoldCycleOptions search;
+    ScaffoldCycleReport report;
+    {
+        const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        const auto cycles = scaffoldContradictoryCycles(result, search, 1, report);
+        CHECK(report.signs == 1);
+        CHECK(report.direct == 2);
+        CHECK(report.links == 0);
+        REQUIRE(cycles.size() == 1);
+        const auto& cycle = cycles.front();
+        CHECK(cycle.violation == 1);
+        CHECK(cycle.weight == doctest::Approx(1.));
+        CHECK(cycle.cost == doctest::Approx(1.));
+        // The solve pays for it on one of its relations.
+        CHECK(cycle.solvedCost >= cycle.cost);
+        auto members = cycle.constraints;
+        std::sort(members.begin(), members.end());
+        CHECK(members == std::vector<std::int64_t>{0, 1, 2});
+        REQUIRE(cycle.pieces.size() == 3);
+        // Each stretch lies between the two relations around it, on a fiber
+        // both name.
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& piece = cycle.pieces[i];
+            CHECK(piece.constraintFrom == cycle.constraints[i]);
+            CHECK(piece.constraintTo == cycle.constraints[(i + 1) % 3]);
+            const auto& before = result.constraints[std::size_t(piece.constraintFrom)];
+            CHECK((piece.fiber == before.a || piece.fiber == before.b));
+        }
+    }
+    {
+        // A bound the two neighbours keep: nothing contradicts.
+        measured[2].target = 0;
+        const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        CHECK(scaffoldContradictoryCycles(result, search, 1, report).empty());
+    }
+    {
+        // Two windings out: the cycle is off by two, and a cycle longer than
+        // the limit is not looked for.
+        measured[2].target = 2;
+        const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        auto cycles = scaffoldContradictoryCycles(result, search, 1, report);
+        REQUIRE(cycles.size() == 1);
+        CHECK(cycles.front().violation == 2);
+        CHECK(cycles.front().cost == doctest::Approx(2.));
+        search.maxHops = 2;
+        CHECK(scaffoldContradictoryCycles(result, search, 1, report).empty());
+    }
+}
+
+TEST_CASE("flat cycles: as the relations state them, and as the solve laid them out")
+{
+    Builder builder;
+    const auto a = builder.fiber(ScaffoldFamily::Horizontal, 100.);
+    const auto b = builder.fiber(ScaffoldFamily::Vertical, 110.);
+    const auto c = builder.fiber(ScaffoldFamily::Horizontal, 120.);
+    const ScaffoldGeometry geometry(builder.graph);
+    ScaffoldSolveOptions options;
+    options.links.useLinks = false;
+    options.links.approvalStates.clear();
+    // The relations below are stated as they are: two of one fiber pair are
+    // not one encounter to be merged.
+    options.encounters.merge = false;
+    const auto relation = [](ScaffoldConstraintKind kind, std::size_t from, std::size_t to, std::int64_t target,
+                             double weight, std::int64_t event) {
+        ScaffoldConstraint constraint;
+        constraint.kind = kind;
+        constraint.a = std::int64_t(from);
+        constraint.b = std::int64_t(to);
+        constraint.arcA = 100. + 20. * double(event);
+        constraint.arcB = 150. + 20. * double(event);
+        constraint.step = constraint.target = target;
+        constraint.weight = weight;
+        constraint.windingDistance = 0.5;
+        constraint.event = event;
+        return constraint;
+    };
+    ScaffoldCycleReport report;
+    {
+        // Three direct neighbours, two on one winding and one a winding out:
+        // the cycle is contradictory, and the solve breaks the lightest.
+        const std::vector<ScaffoldConstraint> measured{
+            relation(ScaffoldConstraintKind::Perpendicular, a, b, 0, 2., 0),
+            relation(ScaffoldConstraintKind::Perpendicular, b, c, 0, 2., 1),
+            relation(ScaffoldConstraintKind::Perpendicular, a, c, 1, 1., 2),
+        };
+        const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        REQUIRE(result.constraintResidual[2] == doctest::Approx(1.));
+        ScaffoldCycleOptions search;
+        CHECK(scaffoldContradictoryCycles(result, search, 1, report).size() == 1);
+        // One relation states a step: the cycle is not stated flat.
+        search.goal = ScaffoldCycleGoal::StatedFlat;
+        CHECK(scaffoldContradictoryCycles(result, search, 1, report).empty());
+        CHECK(report.direct == 2);
+        // The solve put all three on one winding: it laid the cycle flat.
+        search.goal = ScaffoldCycleGoal::SolvedFlat;
+        const auto flat = scaffoldContradictoryCycles(result, search, 1, report);
+        REQUIRE(flat.size() == 1);
+        CHECK(flat.front().violation == 1);
+        CHECK(flat.front().solvedCost == doctest::Approx(1.));
+    }
+    {
+        // Three relations that all state one winding, and a heavy bound from
+        // elsewhere that a and b are a winding apart: the solve breaks the
+        // flat triangle, which is listed although it cannot contradict itself.
+        const std::vector<ScaffoldConstraint> measured{
+            relation(ScaffoldConstraintKind::Perpendicular, a, b, 0, 1., 0),
+            relation(ScaffoldConstraintKind::Perpendicular, b, c, 0, 2., 1),
+            relation(ScaffoldConstraintKind::Perpendicular, a, c, 0, 2., 2),
+            relation(ScaffoldConstraintKind::SignAtLeast, a, b, 1, 50., 3),
+        };
+        const auto result = solveScaffoldWinding(builder.graph, geometry, options, measured);
+        ScaffoldCycleOptions search;
+        search.goal = ScaffoldCycleGoal::StatedFlat;
+        const auto flat = scaffoldContradictoryCycles(result, search, 1, report);
+        // The bound admits no step of zero: it is not among the flat relations.
+        CHECK(report.signs == 0);
+        CHECK(report.direct == 3);
+        REQUIRE(flat.size() == 1);
+        CHECK(flat.front().constraints.size() == 3);
+        CHECK(flat.front().solvedCost > 0);
+        // The solve moved a fiber a winding out, so it did not lay it flat.
+        search.goal = ScaffoldCycleGoal::SolvedFlat;
+        CHECK(scaffoldContradictoryCycles(result, search, 1, report).empty());
+    }
+}
+
 TEST_CASE("broken geometry splits a fiber: its parts take their own winding")
 {
     Builder builder;
@@ -726,7 +887,17 @@ TEST_CASE("a solve round-trips through the store's extension tables")
     ScaffoldRunRecord record;
     record.runUuid = util::newUuid();
     record.input = {util::newUuid(), util::newUuid(), 7};
-    const auto rows = scaffoldSolveRunRows(builder.graph, result, options, record);
+    // A UV layout of the run: two fibers' lines and three windings' widths.
+    ScaffoldUvLayout layout;
+    layout.lines = {{std::int64_t(h), {0., 40., 90.}, {1000., 1040., 1089.5}, {500., 502., 498.}},
+                    {std::int64_t(v), {0., 60.}, {1045., 1044.}, {470., 530.}}};
+    layout.firstWinding = -2;
+    layout.widths = {900., 950., 1010.};
+    layout.sameWinding = 1;
+    layout.maxMismatch = layout.meanMismatch = 3.5;
+    ScaffoldRunStages stages;
+    stages.uv = &layout;
+    const auto rows = scaffoldSolveRunRows(builder.graph, result, options, record, stages);
     CHECK(rows.tables.size() == rows.rows.size());
 
     const fs::path dir = fs::temp_directory_path() / ("vc-scaffold-run-" + util::newUuid());
@@ -775,6 +946,52 @@ TEST_CASE("a solve round-trips through the store's extension tables")
     }
     CHECK(score == doctest::Approx(stored.front().residual * result.constraints.front().weight));
 
+    // Every constraint comes back with what the solve made of it, and the
+    // contradictory triangle is found from the stored rows as from the solve.
+    const auto constraints = readScaffoldConstraints(reader, record.runUuid);
+    REQUIRE(constraints.size() == result.constraints.size());
+    double left = 0;
+    for (std::size_t i = 0; i < constraints.size(); ++i) {
+        const auto& constraint = result.constraints[i];
+        CHECK(constraints[i].index == std::int64_t(i));
+        CHECK(constraints[i].kind == std::int64_t(constraint.kind));
+        CHECK(constraints[i].step == constraint.step);
+        CHECK(constraints[i].target == constraint.target);
+        CHECK(constraints[i].weight == doctest::Approx(constraint.weight));
+        CHECK(constraints[i].fiberA == builder.graph.fibers[std::size_t(constraint.a)].uuid);
+        CHECK(constraints[i].arcB == doctest::Approx(constraint.arcB));
+        CHECK(constraints[i].edgeUuid.empty() == (constraint.link < 0));
+        CHECK(std::isnan(constraints[i].distance));
+        CHECK(constraints[i].event == -1);
+        CHECK(constraints[i].nodeA == result.constraintNodeA[i]);
+        // The stored windings state the residual: the step the solve realized
+        // against the target.
+        CHECK(std::abs(double(constraints[i].windingB - constraints[i].windingA - constraints[i].target)) ==
+              doctest::Approx(constraints[i].residual));
+        left += constraints[i].residual;
+    }
+    CHECK(left == doctest::Approx(1.));
+    ScaffoldCycleReport fromSolve, fromStore;
+    const auto cycles = scaffoldContradictoryCycles(result, {}, 1, fromSolve);
+    std::vector<std::string> cycleFibers;
+    const auto storedCycles = scaffoldContradictoryCycles(constraints, {}, 1, fromStore, cycleFibers);
+    REQUIRE(cycles.size() == 1);
+    REQUIRE(storedCycles.size() == 1);
+    CHECK(fromSolve.links == 3);
+    CHECK(fromStore.links == 3);
+    CHECK(cycleFibers.size() == 3);
+    CHECK(storedCycles.front().constraints == cycles.front().constraints);
+    CHECK(storedCycles.front().violation == 1);
+    CHECK(storedCycles.front().cost == doctest::Approx(100.));
+    CHECK(storedCycles.front().solvedCost == doctest::Approx(100.));
+    REQUIRE(storedCycles.front().pieces.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto& piece = storedCycles.front().pieces[i];
+        CHECK(cycleFibers[std::size_t(piece.fiber)] ==
+              builder.graph.fibers[std::size_t(cycles.front().pieces[i].fiber)].uuid);
+        CHECK(piece.arcFrom == doctest::Approx(cycles.front().pieces[i].arcFrom));
+    }
+
     const auto windings = readScaffoldWindings(reader, record.runUuid);
     REQUIRE(windings.size() == 3);
     for (std::size_t i = 0; i < builder.graph.fibers.size(); ++i) {
@@ -784,6 +1001,20 @@ TEST_CASE("a solve round-trips through the store's extension tables")
         CHECK(entry.family.value_or(-1) == std::int64_t(builder.graph.fibers[i].family));
     }
     CHECK(readScaffoldResiduals(reader, util::newUuid()).empty());
+
+    const auto uv = readScaffoldUv(reader, record.runUuid);
+    REQUIRE(uv.lines.size() == 2);
+    const auto& line = uv.lines.at(builder.graph.fibers[h].uuid);
+    CHECK(line.arc == layout.lines[0].arc);
+    CHECK(line.u == layout.lines[0].u);
+    CHECK(line.v == layout.lines[0].v);
+    CHECK(uv.lines.at(builder.graph.fibers[v].uuid).v == layout.lines[1].v);
+    REQUIRE(uv.widths.size() == 3);
+    CHECK(uv.widths.at(-2) == 900.);
+    CHECK(uv.widths.at(0) == 1010.);
+    CHECK(runs.front().counts.at("uv_fibers") == 2);
+    CHECK(runs.front().metrics.at("uv_max_mismatch") == doctest::Approx(3.5));
+    CHECK(readScaffoldUv(reader, util::newUuid()).empty());
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }

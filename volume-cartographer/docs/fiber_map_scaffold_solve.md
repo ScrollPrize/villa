@@ -554,6 +554,7 @@ vc_scaffold_solve config.json
 | `approvals` | `true` | `false` solves as if nothing had been approved, marked broken or reviewed |
 | `constraints_output` | — | the relations the solve was asked to satisfy, as columns: the two fibers (indices into `ids`), their arcs, kind, step, weight, measured separation, the point of each fiber there |
 | `crossing_planes.output` (with `sigma_vx`, `spacing_vx`, `direction_scale_vx`, `iterations`, `tolerance_vx`) | — | every crossing of two perpendicular fibers located again by a plane per fiber, as columns in the order of `constraints_output`: arcs, points, plane normals, sheet normal, gap, plane angle, residuals |
+| `uv_layout` | `false` | with `persist_run`: the saved run also states its UV layout (the fibers' lines as position rows of the final layer, the windings' widths as width rows), solved at the Fiber Map's options (`scaffoldUvLayoutOptions`). The Fiber Map draws a run that has one on it; the solver dock's "UV layout" box does the same |
 | `uv` | — | lay the largest component out on the unrolled sheet at the windings just solved (`FiberUvSolve.hpp`, `ScaffoldUv.hpp`): every fiber a segment of its own length, H along U and V along height, one width per winding. `uv.output` takes the anchors, the fibers as laid out (`line_u_vx`, `line_v_vx`), the widths and every crossing's mismatch; `scripts/plot_scaffold_uv.py` draws it |
 | `uv.backend`, `.ceres_linear_solver` | `ceres`, `sparse_normal_cholesky` | the solver (`gauss_newton` solves the rigid model only) |
 | `uv.rotation`, `.rotation_weight` | `false`, `1000` | let a fiber turn about its anchor, at this cost per squared radian |
@@ -563,6 +564,7 @@ vc_scaffold_solve config.json
 | `uv.winding_distance_weight` | `none` | `inverse_square` weighs a crossing's winding and vertical terms by its measured separation |
 | `uv.distance_weight`, `.metric_weight`, `.vertical_scale`, `.meeting_weight`, `.meeting_scale`, `.prior_weight`, `.vertical_prior_weight`, `.width_smooth`, `.prior_spacing` | `1`, `1`, `1000`, `1`, `128`, `0.000625`, `0.01`, `0.01`, `1000` | the terms of the objective, as the reference GPU stage has them |
 | `uv.iterations`, `.tolerance`, `.cg_iterations`, `.cg_tolerance`, `.threads` | `1000`, `1e-9`, `100`, `1e-6`, `1` | the solver's limits |
+| `cycles` (with `goal`, `max_hops`, `direct_maximum_distance`, `links`, `relation_length_vx`, `max_steps`) | absent; `contradictory` (or `stated_flat`, `solved_flat`), `6`, `1.0`, `true`, `100`, `20000000` | when present, the summary lists the contradictory cycles of the solve's relations (`cycles`, `cycle_search`), as the approval dock's cycle lists find them |
 | `layout_output`, `layout_spacing_vx` | —, `64` | the map of the solve: per fiber part its line as `u` = winding + turns along the fiber + turn fraction around the umbilicus, `v` = height |
 
 The summary holds the input and link counts, the solve metrics, the
@@ -575,8 +577,13 @@ the piece ranking.
 of the existing `ext_fiber_graph_solve` family: the run and its scalar settings
 (`_runs`), the solved store state (`_inputs`), every fiber's winding, component
 and family (`_fibers`), the run metrics (`_metrics`), the ranked violated
-constraints (`_residuals`) and the cycle stretches they accuse
-(`_residual_pieces`). There is no result store: a scaffold solve is recorded
+constraints (`_residuals`), the cycle stretches they accuse
+(`_residual_pieces`) and every constraint the run was asked to satisfy with
+what it made of it (`_run_constraints`: kind, fibers, anchors, step, target,
+weight, residual, the run's part of each end and its winding, the link or
+crossing it came from and the measured separation). The last is what an
+analysis of a run's relations reads afterwards (`readScaffoldConstraints`):
+it needs no part of the solve to be run again. There is no result store: a scaffold solve is recorded
 where the scaffold lives, and the fiber map's solves list is the set of run
 rows. `scaffoldSolveRunRows` builds the rows and the caller submits them, so
 VC3D writes them through its own checked request.
@@ -788,7 +795,36 @@ Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
   are those that moved against the neighbours they share a component with in
   both runs; a pure gauge shift or a renumbered component counts as no
   difference.
-- **Fiber and piece approval.** The stretches to approve, and nothing else.
+- **Fiber and piece approval.** The first dropdown, *List*, chooses what
+  the dock groups and ranks. Both lists are derived in the dock from the
+  selected run; neither is part of a solve.
+  *Cycles by cost* lists the loops of relations that cannot all hold,
+  whatever a solve does (`scaffoldContradictoryCycles`, read from the run's
+  stored constraints). The relations read are the sign constraints, the
+  direct neighbours (measured separations below one turn: the same winding
+  or the next, by which fiber lies outside) and the map links; separations
+  of fibers farther apart are left out. The search optimizes for where a
+  look settles the most: the cost the solve pays along the whole cycle
+  (every relation of it the solve broke, and every continuation link it
+  broke on the cycle's stretches) per voxel of those stretches, each
+  relation counting as 100 voxels. From every relation the solve broke it
+  walks every cycle of at most 6 relations that passes no fiber and no
+  crossing twice and keeps the contradictory one with the highest such
+  density; cycles through the same crossings are one. A row is a cycle -
+  how many windings it is off by, that cost, the cost per 1000 voxels, its
+  stretches' length - and its children are the stretches of fiber it runs
+  along (double-click opens one for approval) and its relations with what
+  the solve made of each. A run
+  saved before solves kept their constraints lists none: solve again.
+  *Flat cycles by cost* are two narrower lists of the same search
+  (`ScaffoldCycleGoal`). *By raw constraints*: loops whose relations all say their
+  two fibers are on one winding - equations with a step of zero at their
+  anchors and bounds that admit zero. Such a loop cannot contradict itself,
+  so every one the solve pays on is listed. *By solved windings*: contradictory loops
+  the solve laid flat, its windings at the two anchors of every relation
+  being the same.
+  *Violated stretches* is the list described next.
+  The stretches to approve, and nothing else.
   A stretch is not part of a solve: the list is derived here
   (`scaffoldStretches`) from what the selected run left violated (its
   residual rows and its stored crossings) and from the approval layers as

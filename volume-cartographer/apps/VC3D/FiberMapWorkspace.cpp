@@ -1202,6 +1202,41 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     addDockWidget(Qt::LeftDockWidgetArea, _fiberDock);
     resizeDocks({_fiberDock}, {360}, Qt::Horizontal);
 
+    _unplacedTree = new QTreeWidget(this);
+    _unplacedTree->setObjectName(QStringLiteral("fiberMapUnplacedTree"));
+    _unplacedTree->setHeaderLabels({tr("fiber"), tr("H/V"), tr("len"), tr("why"), tr("annotation")});
+    _unplacedTree->setRootIsDecorated(false);
+    _unplacedTree->setUniformRowHeights(true);
+    _unplacedTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    _unplacedTree->setToolTip(tr("Fibers the map does not show. Double-click opens the fiber in the volume."));
+    _unplacedDock = new QDockWidget(tr("Unplaced fibers"), this);
+    _unplacedDock->setObjectName(QStringLiteral("fiberMapUnplacedDock"));
+    _unplacedDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                               QDockWidget::DockWidgetClosable);
+    _unplacedDock->setWidget(_unplacedTree);
+    addDockWidget(Qt::LeftDockWidgetArea, _unplacedDock);
+    resizeDocks({_fiberDock, _unplacedDock}, {600, 200}, Qt::Vertical);
+    _unplacedTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(_unplacedTree, &QTreeWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { handleTreeContextMenu(_unplacedTree, pos); });
+    connect(_unplacedTree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item || !_controller) return;
+        const uint64_t fiberId = item->data(0, Qt::UserRole).toULongLong();
+        const std::string fileName = item->data(0, Qt::UserRole + 1).toString().toStdString();
+        // Deferred: the gate can clear this very list.
+        QMetaObject::invokeMethod(
+            this,
+            [this, fiberId, fileName]() {
+                if (refreshStaleState() || !_controller) return;
+                if (!_controller->storedFiberHasFileName(fiberId, fileName)) {
+                    markStale(tr("Fibers changed — press Update"));
+                    return;
+                }
+                emit openFiberAtControlPointRequested(fiberId, 0);
+            },
+            Qt::QueuedConnection);
+    });
+
     // The scaffold solve. The dock only collects settings and shows the run
     // report; the solve runs in the native library on its own worker and is
     // saved in the store it solved.
@@ -1529,8 +1564,8 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     connect(_searchEdit, &QLineEdit::textChanged, this,
             [this](const QString&) { applyTreeFilter(); });
     _tree->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(_tree, &QTreeWidget::customContextMenuRequested,
-            this, &FiberMapWorkspace::handleTreeContextMenu);
+    connect(_tree, &QTreeWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { handleTreeContextMenu(_tree, pos); });
     connect(_tree, &QTreeWidget::currentItemChanged, this,
             [this](QTreeWidgetItem* current, QTreeWidgetItem*) {
                 if (_syncingSelection || !current) {
@@ -1579,18 +1614,13 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                                          Qt::KeepAspectRatio);
                         updateLabelChipVisibility();
                     } else {
-                        _view->centerOn(extent.center());
+                        panIntoView({extent});
                     }
                     return;
                 }
                 setHighlightedFiber(fiberId);
                 const auto entry = _entries.constFind(fiberId);
-                if (entry != _entries.constEnd()) {
-                    const QRectF bounds = fiberBounds(entry->fiber);
-                    if (!bounds.isNull()) {
-                        _view->centerOn(bounds.center());
-                    }
-                }
+                if (entry != _entries.constEnd()) panIntoView({fiberBounds(entry->fiber)});
             });
 
     // Nothing is connected to the controller or to CState on purpose. A workspace
@@ -2094,6 +2124,7 @@ void FiberMapWorkspace::clearLayout(const QString& reason)
         // The store's fibers are still there even when the map is not.
         rebuildStoreTree();
     }
+    rebuildUnplacedTree();
     updateTotalLengthLabel();
     rebuildScene(reason);
     _restingReason = reason;
@@ -3872,13 +3903,7 @@ void FiberMapWorkspace::rebuildTree()
     };
     // The fiber's line length as the len column shows it (its header names
     // the unit); a fiber the snapshot did not measure reads as a dash.
-    const auto lengthText = [this](uint64_t fiberId) {
-        const auto it = _fiberLengthVx.find(fiberId);
-        return vc3d::fiber_length::formatValue(
-            it != _fiberLengthVx.end() ? it->second
-                                       : std::numeric_limits<double>::quiet_NaN(),
-            _voxelSizeUm);
-    };
+    const auto lengthText = [this](uint64_t fiberId) { return fiberLengthText(fiberId); };
     const auto lengthOf = [this](uint64_t fiberId) {
         const auto it = _fiberLengthVx.find(fiberId);
         return it != _fiberLengthVx.end() && std::isfinite(it->second) ? it->second : 0.0;
@@ -4007,28 +4032,7 @@ void FiberMapWorkspace::rebuildTree()
     for (const vc3d::fiber_map::GlobalPlacedFiber* row : individual) {
         addFiberRow(nullptr, row);
     }
-    std::vector<const vc3d::fiber_map::UnplacedFiber*> unplaceable;
-    unplaceable.reserve(_layout.unplaced.size());
-    for (const vc3d::fiber_map::UnplacedFiber& unplaced : _layout.unplaced) {
-        unplaceable.push_back(&unplaced);
-    }
-    std::sort(unplaceable.begin(), unplaceable.end(),
-              [&labelLess](const vc3d::fiber_map::UnplacedFiber* a,
-                           const vc3d::fiber_map::UnplacedFiber* b) {
-                  return labelLess(a->label, b->label, a->id, b->id);
-              });
-    for (const vc3d::fiber_map::UnplacedFiber* unplaced : unplaceable) {
-        const QString annotationName = _controller ? displayNameOf(unplaced->fileName) : QString();
-        auto* item = new QTreeWidgetItem(
-            _tree, {unplaced->label, QString(QLatin1Char(unplaced->hvTag)),
-                    QStringLiteral("—"), lengthText(unplaced->id), tr("unplaceable"),
-                    annotationName});
-        item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(unplaced->id));
-        item->setTextAlignment(kTreeLengthColumn, Qt::AlignRight | Qt::AlignVCenter);
-        for (int column = 0; column < _tree->columnCount(); ++column) {
-            item->setForeground(column, theme.inkSoft);
-        }
-    }
+    rebuildUnplacedTree();
     _tree->setHeaderLabels(treeHeaderLabels());
     flatMs = treeTimer.restart();
     updateTotalLengthLabel();
@@ -4039,6 +4043,44 @@ void FiberMapWorkspace::rebuildTree()
                    clearMs, errors.size(), errorsMs, networkCount, networksMs, flatMs, totalLengthMs,
                    treeTimer.elapsed());
     _syncingSelection = guard;
+}
+
+QString FiberMapWorkspace::fiberLengthText(uint64_t fiberId) const
+{
+    const auto it = _fiberLengthVx.find(fiberId);
+    return vc3d::fiber_length::formatValue(
+        it != _fiberLengthVx.end() ? it->second : std::numeric_limits<double>::quiet_NaN(), _voxelSizeUm);
+}
+
+void FiberMapWorkspace::rebuildUnplacedTree()
+{
+    if (!_unplacedTree) return;
+    _unplacedTree->clear();
+    const auto why = [](vc3d::fiber_map::UnplacedReason reason) {
+        switch (reason) {
+        case vc3d::fiber_map::UnplacedReason::NoGeometry: return tr("no line");
+        case vc3d::fiber_map::UnplacedReason::NoUmbilicus: return tr("no umbilicus");
+        case vc3d::fiber_map::UnplacedReason::NotInSolve: return tr("no winding in the solve");
+        case vc3d::fiber_map::UnplacedReason::NotOnUvLayout: return tr("not on the UV layout");
+        case vc3d::fiber_map::UnplacedReason::NotDrawable: return tr("nothing to draw");
+        }
+        return QString();
+    };
+    // The layout keeps them sorted by label.
+    for (const vc3d::fiber_map::UnplacedFiber& unplaced : _layout.unplaced) {
+        const QString stem = vc3d::displayStemForFiberFile(QString::fromStdString(unplaced.fileName));
+        const QString annotationName = stem.isEmpty() ? LineAnnotationController::tr("unnamed") : stem;
+        auto* item = new QTreeWidgetItem(_unplacedTree, {unplaced.label, QString(QLatin1Char(unplaced.hvTag)),
+                                                         fiberLengthText(unplaced.id), why(unplaced.reason),
+                                                         annotationName});
+        item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(unplaced.id));
+        item->setData(0, Qt::UserRole + 1, QString::fromStdString(unplaced.fileName));
+        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+    }
+    for (int column = 0; column < _unplacedTree->columnCount(); ++column) _unplacedTree->resizeColumnToContents(column);
+    if (_unplacedDock)
+        _unplacedDock->setWindowTitle(_layout.unplaced.empty() ? tr("Unplaced fibers")
+                                                               : tr("Unplaced fibers (%1)").arg(_layout.unplaced.size()));
 }
 
 QStringList FiberMapWorkspace::treeHeaderLabels() const
@@ -4489,11 +4531,20 @@ void FiberMapWorkspace::updateFollowedSolve()
             followed.windings.emplace(id,
                                       vc3d::fiber_map::FollowedSolve::Winding{winding.winding, winding.component});
         }
+        // The run's UV layout, when it solved one: the map is then drawn on it.
+        for (const auto& [uuid, line] : view->uv.lines) {
+            if (!statesSeam) break;
+            const auto id = _controller ? _controller->fiberIdForUuid(uuid) : 0;
+            if (id == 0) continue;
+            followed.uvLines.emplace(id, vc3d::fiber_map::UvLine{line.arc, line.u, line.v});
+        }
+        if (!followed.uvLines.empty()) followed.uvWidths = view->uv.widths;
     }
     if (followed.unusedLinkUuids == _followedSolve.unusedLinkUuids &&
         followed.violatedLinkUuids == _followedSolve.violatedLinkUuids &&
         followed.windings == _followedSolve.windings && followed.chirality == _followedSolve.chirality &&
-        followed.seamAngle == _followedSolve.seamAngle)
+        followed.seamAngle == _followedSolve.seamAngle && followed.uvLines == _followedSolve.uvLines &&
+        followed.uvWidths == _followedSolve.uvWidths)
         return;
     _followedSolve = std::move(followed);
     // A selected solve is shown at once: the map is updated from it, also
@@ -4501,9 +4552,13 @@ void FiberMapWorkspace::updateFollowedSolve()
     if (_layoutBuilt || !_followedSolve.empty()) {
         setOperationStatus(_followedSolve.empty()
                                ? tr("Following the map's own evidence again — rebuilding")
-                               : tr("Laying the map out from the selected solve: %1 fibers placed at its "
-                                    "windings, %2 links left out, %3 violated — rebuilding")
-                                     .arg(_followedSolve.windings.size())
+                               : (_followedSolve.placesByUv()
+                                      ? tr("Laying the map out on the selected solve's UV layout: %1 fibers, "
+                                           "%2 links left out, %3 violated — rebuilding")
+                                      : tr("Laying the map out from the selected solve: %1 fibers placed at its "
+                                           "windings, %2 links left out, %3 violated — rebuilding"))
+                                     .arg(_followedSolve.placesByUv() ? _followedSolve.uvLines.size()
+                                                                      : _followedSolve.windings.size())
                                      .arg(_followedSolve.unusedLinkUuids.size())
                                      .arg(_followedSolve.violatedLinkUuids.size()));
         requestRebuild(false, false);
@@ -4578,16 +4633,38 @@ void FiberMapWorkspace::showScaffoldHighlight(const vc3d::fiber_map::ScaffoldHig
     setSelectedFibers(fibers, true);
     rebuildHighlightOverlay();
     reportScaffoldHighlightErrors(errors);
-    // Bring the drawn spans into view. Focus only: the view is centred on
-    // them and the zoom is the user's.
-    QRectF extent;
-    for (const auto& span : _highlightSpans) {
-        const auto entry = _entries.find(span.fiber);
-        if (entry == _entries.end()) continue;
-        const auto bounds = pathOfSpan(entry->fiber, span).boundingRect();
-        extent = extent.isNull() ? bounds : extent.united(bounds);
+    // Bring what the row itself is about into view: its part of the drawn
+    // spans when it is shown within something larger, else all of them.
+    auto focused = _highlightSpans;
+    if (!highlight.focus.empty()) {
+        vc3d::fiber_map::ScaffoldHighlight own;
+        own.spans = highlight.focus;
+        QStringList ignored;
+        focused = resolveScaffoldHighlight(own, ignored);
     }
-    if (_view && !extent.isNull()) _view->centerOn(extent.center());
+    std::vector<QRectF> parts;
+    for (const auto& span : focused) {
+        const auto entry = _entries.find(span.fiber);
+        if (entry != _entries.end()) parts.push_back(pathOfSpan(entry->fiber, span).boundingRect());
+    }
+    panIntoView(parts);
+}
+
+void FiberMapWorkspace::panIntoView(const std::vector<QRectF>& parts)
+{
+    if (!_view) return;
+    QRectF extent;
+    for (const auto& part : parts)
+        if (!part.isNull()) extent = extent.isNull() ? part : extent.united(part);
+    if (extent.isNull()) return;
+    const QRectF visible = _view->mapToScene(_view->viewport()->rect()).boundingRect();
+    if (visible.contains(extent)) return;
+    // Too large to show whole at this zoom: looking at one of its parts is
+    // looking at it.
+    if (extent.width() > visible.width() || extent.height() > visible.height())
+        for (const auto& part : parts)
+            if (!part.isNull() && visible.intersects(part)) return;
+    _view->centerOn(extent.center());
 }
 
 void FiberMapWorkspace::showScaffoldHover(const vc3d::fiber_map::ScaffoldHighlight& highlight)
@@ -5615,8 +5692,7 @@ void FiberMapWorkspace::startAutoLink(uint64_t subjectId, uint64_t otherId, QPoi
             return std::nullopt;
         }
         const std::vector<double> raw = vc3d::fiber_map::unrolledLineArclengths(
-            *linePoints, _layoutUmbilicusCenters, placed.thetaScale, placed.offsetRad,
-            _layout.rRefVx);
+            *linePoints, _layoutUmbilicusCenters, placed, _layout.rRefVx);
         return vc3d::fiber_map::autolink::sourcePositionAtArclength(raw, arclength);
     };
     const auto positionA = sourcePosition(subjectId, subjectEntry->fiber,
@@ -5672,12 +5748,12 @@ void FiberMapWorkspace::startAutoLink(uint64_t subjectId, uint64_t otherId, QPoi
     refreshStaleState();
 }
 
-void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
+void FiberMapWorkspace::handleTreeContextMenu(QTreeWidget* tree, const QPoint& pos)
 {
-    if (!_tree || !_controller) {
+    if (!tree || !_controller) {
         return;
     }
-    QTreeWidgetItem* item = _tree->itemAt(pos);
+    QTreeWidgetItem* item = tree->itemAt(pos);
     if (!item) {
         return;
     }
@@ -5691,8 +5767,8 @@ void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
     }
     // The row is selected first, so the fiber the menu names is the fiber
     // highlighted on the map - the same rule as the map's own menu.
-    if (_tree->currentItem() != item) {
-        _tree->setCurrentItem(item);
+    if (tree->currentItem() != item) {
+        tree->setCurrentItem(item);
     }
     std::string fileName;
     if (const auto entry = _entries.constFind(fiberId); entry != _entries.constEnd()) {
@@ -5723,7 +5799,7 @@ void FiberMapWorkspace::handleTreeContextMenu(const QPoint& pos)
                     },
                     Qt::QueuedConnection);
             });
-    menu.exec(_tree->viewport()->mapToGlobal(pos));
+    menu.exec(tree->viewport()->mapToGlobal(pos));
 }
 
 void FiberMapWorkspace::confirmAndDeleteFiber(

@@ -201,6 +201,16 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
             std::cerr << "bench: no solves or approval list" << std::endl;
             return 2;
         }
+        // BENCH_APPROVAL_STRATEGY=<index>: what the list groups by (the
+        // dock's first dropdown).
+        if (const auto strategy = qEnvironmentVariable("BENCH_APPROVAL_STRATEGY"); !strategy.isEmpty()) {
+            auto* combo = panel->findChild<QComboBox*>(QStringLiteral("fiberMapApprovalStrategy"));
+            if (combo == nullptr || strategy.toInt() < 0 || strategy.toInt() >= combo->count()) {
+                std::cerr << "bench: no such approval strategy" << std::endl;
+                return 2;
+            }
+            combo->setCurrentIndex(strategy.toInt());
+        }
         const auto needles = wanted.split(QLatin1Char(';'), Qt::SkipEmptyParts);
         for (int run = 0; run < solves->topLevelItemCount(); ++run) {
             solves->setCurrentItem(solves->topLevelItem(run));
@@ -318,14 +328,28 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
         for (const auto& placed : map->publishedMap().fibers) {
             // The winding each control point is drawn at: its x in turns.
             std::vector<double> controls;
-            for (const auto& point : placed.fiber.controlPoints) controls.push_back(point.x() / turnVx);
+            nlohmann::json controlPositions = nlohmann::json::array();
+            for (const auto& point : placed.fiber.controlPoints) {
+                controls.push_back(point.x() / turnVx);
+                controlPositions.push_back({point.x(), point.y()});
+            }
             fibers.push_back({{"file", placed.fiber.fileName}, {"label", placed.fiber.label.toStdString()},
                               {"hv", std::string(1, placed.fiber.hvTag)}, {"network", placed.meta.networkId},
                               {"winding_lo", placed.meta.windingLo}, {"winding_hi", placed.meta.windingHi},
-                              {"control_windings", std::move(controls)}});
+                              {"control_windings", std::move(controls)},
+                              {"control_positions_vx", std::move(controlPositions)},
+                              {"on_uv_layout", !placed.fiber.uvLine.empty()}});
         }
         std::ofstream out(path.toStdString());
-        out << nlohmann::json{{"fibers", std::move(fibers)}}.dump(1);
+        // The rows of the unplaced-fibers dock, as shown.
+        auto unplaced = nlohmann::json::array();
+        if (const auto* tree = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapUnplacedTree")))
+            for (int row = 0; row < tree->topLevelItemCount(); ++row) {
+                const auto* item = tree->topLevelItem(row);
+                unplaced.push_back({{"label", item->text(0).toStdString()}, {"hv", item->text(1).toStdString()},
+                                    {"why", item->text(3).toStdString()}});
+            }
+        out << nlohmann::json{{"fibers", std::move(fibers)}, {"unplaced", std::move(unplaced)}}.dump(1);
         if (!out) {
             std::cerr << "bench: cannot write " << path.toStdString() << std::endl;
             return 2;

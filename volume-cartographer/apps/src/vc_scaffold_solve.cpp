@@ -895,6 +895,21 @@ int run(const std::string& configPath)
             stages.flips = &flips;
             stages.flipReport = &flipReport;
         }
+        // uv_layout: the run also states the layout on the unrolled sheet the Fiber Map draws it
+        // on (ScaffoldUv.hpp, at the map's own options).
+        std::optional<vc::fiber_graph::ScaffoldUvLayout> uvLayout;
+        if (cfg.value("uv_layout", false)) {
+            const auto input = vc::fiber_graph::prepareScaffoldUv(graph, geometry, result, 1000., options.workers);
+            const auto solved = vc::fiber_tracer::solveFiberUv(input.problem, vc::fiber_graph::scaffoldUvLayoutOptions());
+            uvLayout = vc::fiber_graph::scaffoldUvLayout(input, solved);
+            stages.uv = &*uvLayout;
+            summary["uv_layout"] = Json{{"fibers", uvLayout->lines.size()},
+                                        {"same_winding_crossings", uvLayout->sameWinding},
+                                        {"mean_mismatch_vx", uvLayout->meanMismatch},
+                                        {"max_mismatch_vx", uvLayout->maxMismatch},
+                                        {"seconds", uvLayout->seconds}, {"iterations", uvLayout->iterations},
+                                        {"converged", uvLayout->converged}};
+        }
         const auto rows = scaffoldSolveRunRows(graph, result, options, record, stages);
         auto txn = store.write();
         for (const auto& table : rows.tables) store.createExtensionTable(txn, table);
@@ -940,6 +955,49 @@ int run(const std::string& configPath)
         pieces.push_back(std::move(value));
     }
     summary["pieces"] = pieces;
+    // The contradictory cycles of the solve's relations: an analysis run on
+    // the solve, as the approval dock runs it.
+    if (cfg.contains("cycles")) {
+        const auto& section = cfg.at("cycles");
+        vc::fiber_graph::ScaffoldCycleOptions cycleOptions;
+        cycleOptions.maxHops = section.value("max_hops", cycleOptions.maxHops);
+        cycleOptions.directMaximumDistance =
+            section.value("direct_maximum_distance", cycleOptions.directMaximumDistance);
+        cycleOptions.links = section.value("links", cycleOptions.links);
+        const auto goal = section.value("goal", std::string("contradictory"));
+        if (goal == "contradictory") cycleOptions.goal = vc::fiber_graph::ScaffoldCycleGoal::Contradictory;
+        else if (goal == "stated_flat") cycleOptions.goal = vc::fiber_graph::ScaffoldCycleGoal::StatedFlat;
+        else if (goal == "solved_flat") cycleOptions.goal = vc::fiber_graph::ScaffoldCycleGoal::SolvedFlat;
+        else throw std::invalid_argument("cycles.goal is contradictory, stated_flat or solved_flat");
+        cycleOptions.relationLength = section.value("relation_length_vx", cycleOptions.relationLength);
+        cycleOptions.maxSteps = section.value("max_steps", cycleOptions.maxSteps);
+        vc::fiber_graph::ScaffoldCycleReport cycleReport;
+        const auto found = vc::fiber_graph::scaffoldContradictoryCycles(result, cycleOptions, options.workers, cycleReport);
+        Json cycles = Json::array();
+        for (const auto& cycle : found) {
+            Json value{{"violation_turns", cycle.violation}, {"weight", cycle.weight},    {"cost", cycle.cost},
+                       {"solved_cost", cycle.solvedCost},    {"length_vx", cycle.length}, {"constraints", Json::array()},
+                       {"solved_cost_per_vx", cycle.density},
+                       {"pieces", Json::array()}};
+            for (const auto at : cycle.constraints) {
+                auto constraint = constraintJson(graph, result.constraints[std::size_t(at)]);
+                constraint["index"] = at;
+                value["constraints"].push_back(std::move(constraint));
+            }
+            for (const auto& piece : cycle.pieces) value["pieces"].push_back(pieceJson(graph, piece));
+            cycles.push_back(std::move(value));
+        }
+        summary["cycles"] = cycles;
+        summary["cycle_search"] = Json{{"sign_relations", cycleReport.signs},
+                                       {"direct_relations", cycleReport.direct},
+                                       {"link_relations", cycleReport.links},
+                                       {"searched_from", cycleReport.searched},
+                                       {"cycles", cycleReport.cycles},
+                                       {"gave_up", cycleReport.truncated},
+                                       {"goal", goal},
+                                       {"max_hops", cycleOptions.maxHops},
+                                       {"seconds", cycleReport.seconds}};
+    }
 
     if (normals) {
         Json rows = Json::array();
@@ -1236,6 +1294,7 @@ int run(const std::string& configPath)
     Json line = summary;
     line.erase("residuals");
     line.erase("pieces");
+    line.erase("cycles");
     std::cout << line.dump() << '\n';
     return 0;
 }

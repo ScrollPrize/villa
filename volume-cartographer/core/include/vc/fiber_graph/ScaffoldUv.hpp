@@ -55,4 +55,35 @@ ScaffoldUvInput prepareScaffoldUv(const ScaffoldGraph&, const ScaffoldGeometry&,
                                   double spacing = 1000.0, std::size_t workers = 1,
                                   bool weighByWindingDistance = false, RepeatedCrossings repeated = RepeatedCrossings::Each);
 
+// A solved UV layout as a run states it: every fiber of the problem as a
+// polyline on the unrolled sheet, and the width of every winding.
+struct ScaffoldUvLayout {
+    struct Line {
+        std::int64_t fiber = 0;      // index in the graph
+        // Ascending arcs along the fiber from the start of its line, and the
+        // position (U, V) in voxels at each. The fiber is straight between
+        // two of them.
+        std::vector<double> arc, u, v;
+    };
+    std::vector<Line> lines;
+    // The width in voxels of the windings from `firstWinding` on, in the
+    // run's own winding numbers. U = 0 is the lower border of the first.
+    std::int64_t firstWinding = 0;
+    std::vector<double> widths;
+    // Perpendicular crossings within one winding, and how far apart their
+    // two fibers lie in the layout, in voxels.
+    std::int64_t sameWinding = 0;
+    double meanMismatch = 0, maxMismatch = 0;
+    double seconds = 0;
+    std::int64_t iterations = 0;
+    bool converged = false;
+};
+
+ScaffoldUvLayout scaffoldUvLayout(const ScaffoldUvInput&, const fiber_tracer::FiberUvResult&);
+
+// The options the Fiber Map's layout is solved with: Ceres, every fiber free
+// to turn, support points every 2500 voxels and segments that may change
+// their length a little.
+fiber_tracer::FiberUvOptions scaffoldUvLayoutOptions();
+
 } // namespace vc::fiber_graph

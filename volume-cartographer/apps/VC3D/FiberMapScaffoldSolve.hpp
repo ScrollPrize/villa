@@ -73,6 +73,10 @@ struct ScaffoldSolveRequest {
     // the whole scaffold.
     bool restricted = false;
     std::vector<std::string> fiberSubset;
+    // Also lay the largest component out on the unrolled sheet at the solved
+    // windings (vc/fiber_graph/ScaffoldUv.hpp) and save that with the run:
+    // the map then draws the run from it.
+    bool uvLayout = false;
 };
 
 // One stored run with everything the docks show, read back from the store.
@@ -86,7 +90,12 @@ struct ScaffoldRunView {
     std::vector<vc::fiber_graph::ScaffoldStoredCrossing> crossings;
     // The run's continuation links: where a fiber may break, and whether it did.
     std::vector<vc::fiber_graph::ScaffoldStoredContinuation> continuations;
+    // Every constraint of the run with what it made of it; empty for a run
+    // saved before solves kept them.
+    std::vector<vc::fiber_graph::ScaffoldStoredConstraint> constraints;
     std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding> windings;
+    // The run's UV layout; empty for a run that solved none.
+    vc::fiber_graph::ScaffoldStoredUv uv;
     // The accused stretches, highest score first (rankScaffoldPieces).
     std::vector<ScaffoldRankedPiece> pieces;
 };
@@ -282,6 +291,7 @@ private:
 
     ScaffoldSolveController* _controller = nullptr;
     QComboBox* _profileCombo = nullptr;
+    QCheckBox* _uvCheck = nullptr;
     QPushButton* _runButton = nullptr;
     QPushButton* _cancelButton = nullptr;
     QLabel* _statusLabel = nullptr;
@@ -362,6 +372,8 @@ public:
 
 public:
     // What a row names on the map: the stretches drawn, or why one cannot be.
+    // A stretch or a relation of a cycle is drawn with the whole cycle, and
+    // named as the highlight's focus.
     [[nodiscard]] ScaffoldHighlight highlightOf(const QTreeWidgetItem*) const;
     // The listed stretches of one fiber, as arc ranges of the selected solve.
     [[nodiscard]] std::vector<std::pair<double, double>> stretchArcs(const std::string& fiberUuid) const;
@@ -406,7 +418,10 @@ private:
     // children, which are rows of their own: that is what has to be approved
     // before the constraint can be.
     struct Row {
-        enum class Kind { Constraint, Piece };
+        // Cycle: a contradictory cycle, whose children are its stretches
+        // (Piece) and its relations (Relation: `fiberUuid` / `otherUuid` and
+        // their anchors in `arcFrom` / `arcTo`).
+        enum class Kind { Constraint, Piece, Cycle, Relation };
         Kind kind = Kind::Constraint;
         // Index into the selected run's residuals, -1 for a stretch or a
         // covering piece.
@@ -431,16 +446,20 @@ private:
     void activateRow(QTreeWidgetItem* item);
     // The row an item names, or null when the item is stale.
     [[nodiscard]] const Row* rowOf(const QTreeWidgetItem*) const;
+    // What the row alone names.
+    [[nodiscard]] ScaffoldHighlight ownHighlightOf(const QTreeWidgetItem*) const;
     bool eventFilter(QObject* watched, QEvent* event) override;
     // The residual a row names, when the row is a constraint of the selected
     // run; null for a stretch or a row of another run.
     [[nodiscard]] const vc::fiber_graph::ScaffoldStoredResidual* residualOf(const QTreeWidgetItem*) const;
-    // The two covering pieces of a measured constraint, in the order of its
-    // fibers; `known` is false when a fiber's spans could not place the arc.
-    [[nodiscard]] std::array<ScaffoldAnchorSpan, 2> coveringSpans(
-        const vc::fiber_graph::ScaffoldStoredResidual&) const;
 
     ScaffoldSolveController* _controller = nullptr;
+    // What the list groups and ranks: the stretches the violated constraints
+    // accuse, or the contradictory cycles of the solve's relations.
+    // (ScaffoldCycleGoal: all of them, or the flat ones as the relations
+    // state them or as the solve laid them out).
+    enum class Strategy { Stretches, Cycles, StatedFlatCycles, SolvedFlatCycles };
+    QComboBox* _strategyCombo = nullptr;
     QComboBox* _fadeCombo = nullptr;
     QComboBox* _orderCombo = nullptr;
     QComboBox* _componentCombo = nullptr;

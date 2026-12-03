@@ -238,6 +238,7 @@ Every following table name begins with `ext_fiber_graph_solve`. Multiple runs sh
 | `_metrics` | `run_uuid, iteration, scope, name` | One floating value or integer count, with units |
 | `_residuals` | `run_uuid, residual_index` | One violated constraint of a winding run: kind, both fibers and anchor arcs, optional link UUID, target, weight, residual, and the shortest cycle it lies on (hops, total piece length, how many edge-disjoint alternatives were found) |
 | `_residual_pieces` | `run_uuid, residual_index, member_index` | A fiber stretch that residual's cycle runs along: fiber UUID, arc range, optional control-point range and the piece's share of the violated costs |
+| `_run_constraints` | `run_uuid, constraint_index` | One constraint a winding run was asked to satisfy, satisfied or not: kind, both fibers and anchor arcs, the step asserted at the anchors and the whole-fiber target, weight, the residual the run left, the run's node of each end and its solved winding, and optionally the link UUID, the crossing it was measured at and the measured separation in turns |
 
 Fiber-owned tables route with object UUIDs and relation results with edge UUIDs. Run-oriented tables are not object aliases; each run/input/width/metric record is stored once in a chosen database and found by ordinary collection scans. Run-to-fiber and run-to-edge indexes support lookup from the result as well as from its source entity.
 
@@ -289,7 +290,7 @@ with results.write() as tx:
 
 The Python table roles are the suffixes without their underscore: `runs`,
 `inputs`, `fibers`, `samples`, `hypotheses`, `widths`, `positions`,
-`relations`, `metrics`, `residuals` and `residual_pieces`.
+`relations`, `metrics`, `residuals`, `residual_pieces` and `run_constraints`.
 
 Use a new run UUID for another independently saved result/checkpoint. Metric progression can be appended under the same run UUID at distinct iterations. The definitions provision the full data path; existing solver/checkpoint producers are not automatically migrated to these new tables.
 

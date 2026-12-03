@@ -228,11 +228,10 @@ struct PathSearch {
     }
 };
 
-// The fiber stretches a cycle (the violated constraint plus `path`) runs
-// along, in cycle order.
-std::vector<ScaffoldPiece> cyclePieces(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
-                                       const std::vector<ScaffoldConstraint>& constraints, std::int64_t violated,
-                                       const std::vector<std::int64_t>& path)
+} // namespace
+
+std::vector<ScaffoldPiece> scaffoldCyclePieces(std::span<const ScaffoldConstraint> constraints, std::int64_t violated,
+                                               std::span<const std::int64_t> path)
 {
     std::vector<ScaffoldPiece> pieces;
     if (path.empty()) return pieces;
@@ -246,7 +245,6 @@ std::vector<ScaffoldPiece> cyclePieces(const ScaffoldGraph& graph, const Scaffol
         piece.arcTo = arcOf(constraint, node);
         piece.constraintFrom = incoming;
         piece.constraintTo = next;
-        controlRange(graph, geometry, piece);
         pieces.push_back(piece);
         node = otherEnd(constraint, node);
         incoming = next;
@@ -257,11 +255,9 @@ std::vector<ScaffoldPiece> cyclePieces(const ScaffoldGraph& graph, const Scaffol
     last.arcTo = arcOf(closing, node);
     last.constraintFrom = incoming;
     last.constraintTo = violated;
-    controlRange(graph, geometry, last);
     pieces.push_back(last);
     return pieces;
 }
-} // namespace
 
 const char* scaffoldConstraintKindName(ScaffoldConstraintKind kind)
 {
@@ -934,7 +930,8 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
         const auto path = search.shortest(constraint.a, constraint.b, constraint, blocked);
         if (path.empty()) return;
         entry.cycleHops = std::int64_t(path.size()) + 1;
-        entry.pieces = cyclePieces(graph, geometry, result.constraints, std::int64_t(i), path);
+        entry.pieces = scaffoldCyclePieces(result.constraints, std::int64_t(i), path);
+        for (auto& piece : entry.pieces) controlRange(graph, geometry, piece);
         for (const auto& piece : entry.pieces) entry.cyclePieceLength += piece.length();
         entry.joint = entry.cost / double(entry.cycleHops);
         entry.redundancy = 1;
@@ -974,6 +971,16 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
                      [](const ScaffoldResidual& x, const ScaffoldResidual& y) { return x.cost > y.cost; });
     std::stable_sort(result.pieces.begin(), result.pieces.end(),
                      [](const ScaffoldPieceScore& x, const ScaffoldPieceScore& y) { return x.score > y.score; });
+    result.constraintResidual = residual;
+    result.nodes = std::int64_t(nodes);
+    result.constraintNodeA.reserve(noded.size());
+    result.constraintNodeB.reserve(noded.size());
+    for (const auto& constraint : noded) {
+        result.constraintNodeA.push_back(constraint.a);
+        result.constraintNodeB.push_back(constraint.b);
+        result.constraintWindingA.push_back(result.winding[std::size_t(constraint.a)]);
+        result.constraintWindingB.push_back(result.winding[std::size_t(constraint.b)]);
+    }
     // The parts of the split fibers with their own windings; the per-fiber
     // columns hold each fiber's longest part.
     for (std::size_t i = 0; i < fibers; ++i) {

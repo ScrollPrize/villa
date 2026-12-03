@@ -214,6 +214,118 @@ struct ScaffoldPiece {
 // Fill a piece's controlFrom / controlTo from its arcs.
 void scaffoldPieceControls(const ScaffoldGraph&, const ScaffoldGeometry&, ScaffoldPiece&);
 
+// The fiber stretches a cycle runs along, in cycle order: the cycle is the
+// constraint `closing` from its fiber a to its fiber b, and `path` the
+// constraints that lead from a back to b. The control ranges are left unset
+// (scaffoldPieceControls).
+std::vector<ScaffoldPiece> scaffoldCyclePieces(std::span<const ScaffoldConstraint> constraints, std::int64_t closing,
+                                               std::span<const std::int64_t> path);
+
+// Cycles whose relations contradict each other, whatever a solve makes of
+// them: an analysis of a solve's relations, run after it. The relations read
+// are the ones stated at a crossing itself:
+//   - a sign constraint: the step is at least, or at most, its target;
+//   - a direct neighbour: a measured separation below
+//     `directMaximumDistance`, whose step is its target (the same winding or
+//     the next one, by which fiber lies outside);
+//   - a map link (the same statement, made by an annotator).
+// Measured separations of fibers farther apart are left out.
+//
+// Around a cycle the steps add up to zero. Each relation bounds its step from
+// below in one direction (an equation in both), so a cycle is contradictory
+// when the bounds along it add up to more than zero: by that many windings,
+// its `violation`.
+//
+// What the search optimizes is where a look settles the most: the cost the
+// solve pays along the whole cycle - every relation of it the solve broke and
+// every continuation link it broke on the cycle's stretches - per voxel of
+// those stretches. Every contradictory cycle holds a relation the solve
+// broke; for each of those the search walks every cycle through it of at most
+// `maxHops` relations that passes no fiber and no crossing twice, and keeps
+// the contradictory one with the highest such density. The relations of one
+// crossing (its sign and its separation) say nothing about each other, and
+// cycles through the same crossings are one.
+// Which cycles the search lists.
+enum class ScaffoldCycleGoal {
+    // The contradictory cycles of all the relations read.
+    Contradictory,
+    // Cycles of relations that state one winding: equations whose step at the
+    // anchors is zero and bounds that admit a step of zero. Such a cycle
+    // cannot contradict itself, so every one the solve pays on is listed: a
+    // flat patch the solve could not keep flat.
+    StatedFlat,
+    // Contradictory cycles the solve laid flat: across each of their
+    // relations the solve's windings at the two anchors are the same. (A
+    // stretch of fiber between two of them is not checked for going around.)
+    SolvedFlat,
+};
+
+struct ScaffoldCycleOptions {
+    ScaffoldCycleGoal goal = ScaffoldCycleGoal::Contradictory;
+    // Every cycle up to this many relations is walked: on a scaffold of
+    // some hundred fibers 6 takes about a second, 8 does not finish.
+    std::int64_t maxHops = 6;
+    double directMaximumDistance = 1.0; // turns
+    bool links = true;
+    // Every relation counts as this many voxels of cycle beside its
+    // stretches: a contradiction between two relations at one place has a
+    // finite density, and of two cycles of equal stretch the one with fewer
+    // relations is the denser.
+    double relationLength = 100.0;
+    // Relations one search may try before it gives up and keeps the best
+    // cycle it has (counted in the report).
+    std::int64_t maxSteps = 20'000'000;
+};
+
+struct ScaffoldCycle {
+    // In cycle order: pieces[i] is the fiber stretch between constraints[i]
+    // and the next one (the last piece closes to constraints[0]).
+    std::vector<std::int64_t> constraints;
+    std::vector<ScaffoldPiece> pieces;
+    std::int64_t violation = 0;
+    // The smallest weight among its relations and the continuation links on
+    // its stretches, and violation * weight: the least any solve pays for it.
+    double weight = 0, cost = 0;
+    // What the solve pays on its relations and on those continuation links.
+    double solvedCost = 0;
+    double length = 0; // of its stretches, voxels
+    // solvedCost per voxel of the stretches and the relations' own length
+    // (ScaffoldCycleOptions::relationLength): what the search maximized.
+    double density = 0;
+};
+
+struct ScaffoldCycleReport {
+    // Relations the search read, by what they are.
+    std::int64_t signs = 0, direct = 0, links = 0;
+    // Broken relations a cycle was searched from, and the cycles kept.
+    std::int64_t searched = 0, cycles = 0;
+    // Searches that gave up at ScaffoldCycleOptions::maxSteps.
+    std::int64_t truncated = 0;
+    double seconds = 0;
+};
+
+// Whether the cycle search reads a constraint at all (its goal may leave out
+// more of them).
+bool scaffoldCycleRelation(const ScaffoldConstraint&, const ScaffoldCycleOptions&);
+
+// `constraints` name fibers, the continuation links among them (a == b, arcB
+// the place the fiber may break). `nodeA` / `nodeB`: the solve's part each
+// end lies on; the parts a continuation link ties together are one node of
+// a cycle, so only broken geometry separates a fiber. `windingA` /
+// `windingB`: the winding the solve gave those parts. Highest density first,
+// ties by fewer relations and shorter stretches.
+std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldConstraint> constraints,
+                                                       std::span<const std::int64_t> nodeA,
+                                                       std::span<const std::int64_t> nodeB, std::size_t nodes,
+                                                       std::span<const std::int64_t> windingA,
+                                                       std::span<const std::int64_t> windingB,
+                                                       const ScaffoldCycleOptions&, std::size_t workers,
+                                                       ScaffoldCycleReport&);
+struct ScaffoldSolveResult;
+// The cycles of a solve as it stands in memory.
+std::vector<ScaffoldCycle> scaffoldContradictoryCycles(const ScaffoldSolveResult&, const ScaffoldCycleOptions&,
+                                                       std::size_t workers, ScaffoldCycleReport&);
+
 struct ScaffoldResidual {
     std::int64_t constraint = 0;
     double residual = 0; // |k_b - k_a - target| in windings; for a sign constraint, how far past its bound
@@ -308,6 +420,12 @@ struct ScaffoldSolveResult {
     std::int64_t splitFibers = 0, continuationLinks = 0, brokenContinuations = 0;
     std::vector<ScaffoldResidual> residuals; // violated constraints, worst cost first
     std::vector<ScaffoldPieceScore> pieces;  // highest score first
+    // Per constraint: what the solve left of it, in windings (0: satisfied),
+    // the node of each of its two ends among the solve's parts, and the
+    // winding the solve gave each of those nodes.
+    std::vector<double> constraintResidual;
+    std::vector<std::int64_t> constraintNodeA, constraintNodeB, constraintWindingA, constraintWindingB;
+    std::int64_t nodes = 0;
     double objective = 0, maxResidual = 0;
     std::int64_t violatedConstraints = 0, violatedArcs = 0;
     geometry::WindingFlowQuantization quantization;
