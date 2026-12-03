@@ -209,7 +209,9 @@ def test_an_entry_stopped_early_keeps_the_frames_it_wrote(tmp_path):
 
 def test_a_companion_stopped_a_few_frames_early_is_one(tmp_path):
     """A TA stopped two frames before its end (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of 102 000) is still
-    the HA's companion, at the HA's step; one of as few frames over the same range (another step) is not."""
+    the HA's companion, at the HA's step; one of as few frames over the same range (another step) is not, nor one
+    that stopped degrees and more than a hundredth of its frames early. (Stopped early by a hundredth of its frames
+    or less, whatever the degrees: tests/test_reconstruct_tool.py.)"""
     step = 0.05
     ha = bliss.open_scan(str(_write_scan(tmp_path / "a", "sample_HA", angles=300 + step * np.arange(10))))
     short = bliss.open_scan(str(_write_scan(tmp_path / "a", "sample_TA", yrot_mm=10.9, angles=300 + step * np.arange(8))))
@@ -218,6 +220,10 @@ def test_a_companion_stopped_a_few_frames_early_is_one(tmp_path):
     coarse = bliss.open_scan(str(_write_scan(tmp_path / "b", "sample_TA", yrot_mm=10.9, angles=np.linspace(300, 300 + 9 * step, 8))))
     with pytest.raises(ValueError, match="not compatible companions"):
         bliss.pair_companions([ha, coarse])
+    wide = bliss.open_scan(str(_write_scan(tmp_path / "c", "sample_HA", angles=300 + 10.0 * np.arange(10))))
+    stopped = bliss.open_scan(str(_write_scan(tmp_path / "c", "sample_TA", yrot_mm=10.9, angles=300 + 10.0 * np.arange(8))))
+    with pytest.raises(ValueError, match="not compatible companions"):                 # 20 deg and 2 of 10 frames short
+        bliss.pair_companions([wide, stopped])
 
 
 def _unfinish(master, whole_files, angles):
