@@ -319,6 +319,10 @@ struct GeneratedViews {
     // Line-position ranges drawn dimmed in the strips and cuts
     // (LineAnnotationDialog::setLineRangeDisplay).
     std::vector<std::pair<double, double>> dimmedLineRanges;
+    // A line joined from stretches of several lines (a cycle's approval
+    // window): the points after which the next line starts. Between such a
+    // point and the next one lies a gap that belongs to no line.
+    std::vector<size_t> lineBreaks;
     // Fit the complete line in both strips once instead of restoring saved zooms.
     bool initialFitWholeLine = false;
     bool initialCurrentCutFollowsStripMouse = true;
@@ -341,6 +345,35 @@ inline void replaceGeneratedBranchOverlayData(
     views.fiberIntersections.clear();
     views.spanAlignmentMetrics = std::move(spanAlignmentMetrics);
 }
+
+// What an approval window shows of the approval layer and the crossings of
+// the line it is on (LineAnnotationDialog::setApprovalDisplay).
+struct ApprovalDisplay {
+    std::optional<std::pair<double, double>> selection;  // line positions
+    std::vector<std::pair<double, double>> approvedGeometry, approvedNormals, broken, stale;
+    // State of the selection per aspect: 0 undefined, 1 approved, 2 broken, -1 mixed.
+    int geometryState = 0, normalsState = 0;
+    int normalPoints = 0;
+    // The fiber's crossings with other fibers, in line order: a dropdown
+    // each between the two strips, at the crossing's position.
+    struct Crossing {
+        double linePosition = 0;
+        QString other;
+        int estimateHalves = 0;  // 1: 0.5 windings, 3: 1.5, ...; 0: not measured
+        bool signKnown = false;
+        int state = 0;  // 0 undefined, 1 direct neighbour, 2 distant neighbour
+        // Where the other fiber crosses (volume); NaN when unknown.
+        cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        // A relation of the cycle this window was opened for: drawn in a
+        // colour of its own, fatter, and placed before the others.
+        bool cycle = false;
+        // Not a crossing with a neighbour state (a map link of the
+        // cycle): shown as a named mark, without the dropdown.
+        bool marker = false;
+        QString kind;  // what a marker is, e.g. "link"
+    };
+    std::vector<Crossing> crossings;
+};
 
 struct GeneratedControlPointLinePositionIndex {
     std::vector<size_t> sortedControlIndices;
@@ -3324,6 +3357,15 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                           QuadSurface* surface,
                                           double linePosition,
                                           const vc::lasagna::LineStripPositionMap* positionMap = nullptr);
+// Where a volume point lies in the strip's cross-section at a line position:
+// the strip's own column there, at the point's offset along the strip's rows.
+// Unlike a search for the point on the whole strip this never leaves the
+// column, so it holds on a strip joined from several lines, where the point
+// may lie on another stretch of the same strip. Nothing where the strip has
+// no surface.
+std::optional<QPointF> generatedStripCrossSectionPointToScene(
+    CChunkedVolumeViewer* viewer, QuadSurface* surface, double linePosition,
+    const vc::lasagna::LineStripPositionMap* positionMap, const cv::Vec3f& volumePoint);
 double generatedLinePositionFromStripScene(CChunkedVolumeViewer* viewer,
                                            const QPointF& scenePoint,
                                            const vc::lasagna::LineStripPositionMap* positionMap = nullptr);

@@ -164,9 +164,6 @@ private:
     void switchToLasagnaWorkspace();
     void switchToMainWorkspace();
     void openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QString& title);
-    // Shows `widget` as a workspace tab (adding it first): Escape closes it, and
-    // when it is gone the fiber map (`backToFiberMap`) or the main workspace shows.
-    void showWorkspaceTab(QWidget* widget, const QString& title, bool backToFiberMap);
     void repeatLastLasagnaAction();
     void selectLasagnaOutputSurface(const QString& surfaceUuid);
     // List the current Open Data volume's catalog surfaces beside the user's.

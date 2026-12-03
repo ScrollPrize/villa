@@ -127,6 +127,25 @@ std::vector<cv::Vec3f> orientedLineNormals(
 LineViewSurfaces buildLineViewSurfaces(const LineModel& line,
                                        const LineViewConfig& config = {});
 
+// Stretches of several lines shown as one: the views of each part's line
+// points [firstPoint, lastPoint], end to end in the order given, with
+// `gapBaseVoxels` of blank strip between two parts. Nothing is rebuilt: the
+// strips are the parts' own columns, and the gap's columns hold no surface.
+//   - Point `i` of part `k` is point `partOffsets[k] + i - firstPoint` of the
+//     joined line; lineUpVectors and stripPositionMap are indexed like that.
+//   - A position between the last point of one part and the first of the next
+//     lies in the gap: it belongs to neither line.
+// The parts need both ribbons, of the same rows and scale.
+struct LineViewPart {
+    const LineViewSurfaces* views = nullptr;
+    size_t firstPoint = 0, lastPoint = 0;
+};
+struct JoinedLineViews {
+    LineViewSurfaces views;
+    std::vector<size_t> partOffsets;
+};
+JoinedLineViews joinLineViewParts(const std::vector<LineViewPart>& parts, double gapBaseVoxels);
+
 // Display-only frame for an already traced curve without sampled sheet normals.
 // Reuses the ribbon builder's parallel transport; positions are copied exactly.
 // The resulting normals describe a viewing frame, not a measured sheet field,

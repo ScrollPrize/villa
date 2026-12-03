@@ -51,7 +51,6 @@
 
 class CState;
 class FiberSaveBatchTracker;
-class LineAnnotationCycleHost;
 class LineAnnotationDialog;
 class QEvent;
 class QPoint;
@@ -382,10 +381,12 @@ public:
     void openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo, int controlFrom,
                            int controlTo);
     struct ApprovalCycleStretch;
-    // Opens a cycle of the solve `runUuid` for approval in one tab: the
-    // stretches side by side in the order given, each in an approval window
-    // of its own fiber, with the cycle's relations marked in it. Every fiber
-    // needs its solve normals handed over, as for openFiberApproval.
+    // Opens a cycle of the solve `runUuid` for approval in one approval
+    // window: its strips run along the stretches in the order given, one
+    // fiber after the other with a blank gap between two, and the cycle's
+    // relations are marked. Every fiber needs its solve normals handed over,
+    // as for openFiberApproval; every change is stored in the layer of the
+    // fiber it is made on.
     void openCycleApproval(const std::string& runUuid, const std::vector<ApprovalCycleStretch>& stretches);
     // Whether the fiber has a current approval layer (stretch states or
     // normal points) that editing it would invalidate.
@@ -464,6 +465,16 @@ public:
     // the fraction of the way to the next one.
     [[nodiscard]] std::optional<double> storedLinePositionAtArc(uint64_t fiberId, double arc,
                                                                 double frameLength = 0.0) const;
+    // A stored fiber's annotated line with its arc lengths, read once: what
+    // the lookups above answer from, for a caller with many arcs of a fiber.
+    struct StoredLineArcs {
+        size_t begin = 0;                // line point index of points[0]
+        std::vector<cv::Vec3d> points;   // the annotated line
+        std::vector<double> walked;      // arc length at each of them
+        [[nodiscard]] std::optional<double> position(double arc, double frameLength = 0.0) const;
+        [[nodiscard]] std::optional<cv::Vec3f> point(double arc, double frameLength = 0.0) const;
+    };
+    [[nodiscard]] std::optional<StoredLineArcs> storedLineArcs(uint64_t fiberId) const;
     // The stored line point there (same arguments).
     [[nodiscard]] std::optional<cv::Vec3f> storedLinePointAtArc(uint64_t fiberId, double arc,
                                                                double frameLength = 0.0) const;
@@ -641,9 +652,6 @@ signals:
     void fiberApprovalChanged(QString fiberUuid);
     void volumeOverlayToggleRequested();
     void lineAnnotationWorkspaceRequested(LineAnnotationDialog* dialog, const QString& title);
-    // A tab that holds line annotation windows of its own (the cycle
-    // approval tab): shown like a window's tab, closing back to the fiber map.
-    void lineAnnotationHostRequested(QWidget* host, const QString& title);
     // Store fibers changed: a commit, an external change or a new attachment.
     void fibersChanged();
     void fiberAlignmentMetricsUpdated(
@@ -683,12 +691,10 @@ private:
         // and a fraction: a stretch's ends are not rounded to line points).
         double lineFrom = -1, lineTo = -1;
         int controlFrom = -1, controlTo = -1;
-        // A stretch of a cycle: the tab its window joins instead of taking
-        // one of its own (the other windows then stay open), at this width
-        // under this heading, with the cycle's relations on this fiber.
-        LineAnnotationCycleHost* host = nullptr;
-        int hostWidth = 0;
-        QString hostHeading;
+        // A stretch of a cycle (openCycleApproval): the session is prepared
+        // and handed back here instead of getting a window of its own, with
+        // the cycle's relations on this fiber.
+        std::shared_ptr<LineAnnotationSession>* prepared = nullptr;
         std::vector<ApprovalCrossing> cycleRelations;
     };
     struct FiberMetricsTaskResult;
@@ -865,6 +871,25 @@ private:
     bool saveApprovalLayer(LineAnnotationSession& session);
     bool refreshApprovalViews(LineAnnotationSession& session);
     void pushApprovalDisplay(LineAnnotationSession& session);
+    // What an approval session shows of its own fiber's layer and crossings.
+    [[nodiscard]] vc3d::line_annotation::ApprovalDisplay approvalDisplayOf(LineAnnotationSession& session);
+    // The edits behind the window's requests, on the session of the fiber
+    // they are about (in a cycle's window: the stretch under the position).
+    void approvalPlaceNormalPointOn(const std::shared_ptr<LineAnnotationSession>& session, double linePosition,
+                                    std::optional<cv::Vec3d> normal);
+    // Sets the state of the session's selected stretch; false with `error`
+    // when it was not stored.
+    bool approvalApplyState(LineAnnotationSession& session, int aspect, int state, QString& error);
+    // A cycle's window (LineAnnotationSession::cycleParts): the stretch
+    // holding a position of the joined line, and the views of all of them.
+    struct CycleTarget {
+        std::shared_ptr<LineAnnotationSession> session;
+        double linePosition = 0;
+    };
+    [[nodiscard]] std::optional<CycleTarget> cycleTargetAt(const LineAnnotationSession& window,
+                                                           double joinedPosition) const;
+    bool materializeCycleViews(LineAnnotationSession& window, const std::function<bool()>& stillValid,
+                               const LineAnnotationSession* changed);
     // seedTags: per-control-point tags the seed keeps (a reopened
     // single-point fiber's stored tags); empty for a new placement.
     void handleLineSeed(const std::string& surfaceName,
@@ -1356,6 +1381,12 @@ private:
         const LineAnnotationSession& session, const std::vector<cv::Vec3f>& orientedNormals) const;
     // stillValid (optional): the normal-reset warning inside is modal;
     // false right after it returns false without publishing anything.
+    struct SessionLineViews;
+    [[nodiscard]] std::optional<SessionLineViews> buildSessionLineViews(LineAnnotationSession& session,
+                                                                        const std::function<bool()>& stillValid);
+    bool installGeneratedViews(LineAnnotationSession& session, vc3d::line_annotation::GeneratedViews generatedViews);
+    // Unwrapped winding angle of each line point about the scroll center.
+    [[nodiscard]] std::vector<double> generatedWindingAngles(const std::vector<cv::Vec3f>& linePoints) const;
     bool materializeGeneratedViews(LineAnnotationSession& session,
                                    const std::function<bool()>& stillValid = {});
     void handleShowAsMesh(const std::string& surfaceName);
@@ -1898,6 +1929,15 @@ private:
     uint64_t _fiberDataGeneration = 1;
     // See packageGeneration(); starts at 1 for the same reason.
     uint64_t _packageGeneration = 1;
+    // The normal sources opened in this package, by location, volume and
+    // scale: sessions that read the same one share its dataset and sampler
+    // instead of each opening it again. Dropped with the package.
+    struct NormalSource {
+        std::shared_ptr<vc::lasagna::LasagnaDataset> dataset;
+        std::shared_ptr<vc::lasagna::LasagnaNormalSampler> sampler;
+        std::filesystem::path manifestPath;
+    };
+    std::map<std::string, NormalSource> _normalSources;
     // Invalidates structural-edit captures when the store attachment changes.
     uint64_t _attachmentSequence = 0;
     // Total failed save jobs; callers compare before/after a

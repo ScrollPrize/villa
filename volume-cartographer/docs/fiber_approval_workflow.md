@@ -27,20 +27,22 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   bar underlines approved geometry green and broken stretches amber and dims everything outside the selection.
 - Every change is stored at once as a new generation of the layer, together with the normals shown.
 
-## Cycle approval tab
+## Cycle approval window
 
-- A double-click on a cycle row of the approval list opens the whole cycle in one tab, "Cycle Approval"; a
-  double-click on one of its stretches still opens that stretch alone.
-- The cycle's stretches lie side by side in the order the cycle runs, each in an approval window of its own fiber,
-  under a heading (stretch k of n, fiber, length). The tab scrolls left to right through them.
-- A stretch is shown from 100 voxels before to 100 voxels after the cycle's relations on its fiber, and that range
-  is its selected stretch. It fills its window: 2.5 pixels per voxel, the window between 900 and 4,000 pixels wide.
-- The cycle's relations are marked in every window: the crossing's dropdown has a magenta frame and a fat magenta
-  line to the crossing point, and takes its place before the other crossings where they would overlap. A map
-  link of the cycle is a framed "link" mark without a dropdown.
-- Everything else is the approval window's: states, normal points and neighbour states are stored at once.
-- Escape, or closing the tab, closes all its windows; one solve follows if anything was changed. A window closed
-  alone leaves the others open.
+- A double-click on a cycle row of the approval list opens the whole cycle in one approval window, "Cycle
+  Approval"; a double-click on one of its stretches still opens that stretch alone.
+- The window is the fiber approval window. Its strips run along the cycle's stretches in the order the cycle runs:
+  one fiber's stretch, 96 voxels of blank strip where that fiber is cut off, then the next fiber's stretch.
+- A stretch is shown from 100 voxels before to 100 voxels after the cycle's relations on its fiber.
+- The selected stretch is a range of the joined line, at first all of it. A state set on it is stored for every
+  fiber it reaches, each on its own part; the combo boxes show one state, or nothing where the fibers differ.
+- A normal point, a neighbour state or a deletion belongs to the fiber under it and is stored in that fiber's
+  layer. A position in a gap belongs to no fiber and is refused.
+- The cycle's relations are marked: the crossing's dropdown has a magenta frame and a fat magenta line to the
+  crossing point, and keeps its place before other crossings where they would overlap. A map link of the cycle
+  is a framed "link" mark without a dropdown.
+- The fibers of the cycle are not marked as intersections on the strip: every one of them lies on it.
+- Closing the window starts one solve if anything was changed on any of the fibers.
 
 ## Neighbour state of a crossing
 

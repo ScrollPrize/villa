@@ -18,6 +18,8 @@
 
 #include "vc/core/util/Logging.hpp"
 
+#include "LineAnnotationDialog.hpp"
+
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -25,8 +27,6 @@
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QPointer>
-#include <QScrollArea>
-#include <QScrollBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QTabWidget>
@@ -196,8 +196,8 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
 
     // BENCH_OPEN_CYCLE=<row> with BENCH_APPROVAL_STRATEGY=<a cycle list>: open
     // that cycle of the newest solve for approval, as a double-click on its
-    // row does, report the stretches and the relations marked in each, and
-    // with BENCH_CYCLE_SHOT=<file prefix> save a picture of every stretch.
+    // row does, report the relations marked in its window, and with
+    // BENCH_CYCLE_SHOT=<file prefix> save pictures along the cycle.
     if (const auto wanted = qEnvironmentVariable("BENCH_OPEN_CYCLE"); !wanted.isEmpty()) {
         auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
         auto* panel = map->findChild<vc3d::fiber_map::ScaffoldApprovalPanel*>();
@@ -233,47 +233,90 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
             QElapsedTimer timer;
             timer.start();
             emit list->itemDoubleClicked(row, 0);
-            QPointer<QWidget> host;
-            for (auto* candidate : window.findChildren<QWidget*>(QStringLiteral("lineAnnotationCycleHost")))
-                if (candidate->isVisible()) host = candidate;
-            std::cout << "bench cycle: open returned after " << timer.elapsed() << " ms, tab "
-                      << (host ? "present" : "MISSING") << std::endl;
-            if (!host) return 3;
+            QPointer<LineAnnotationDialog> dialog;
+            for (auto* candidate : window.findChildren<LineAnnotationDialog*>())
+                if (candidate->approvalMode() && candidate->isVisible()) dialog = candidate;
+            std::cout << "bench cycle: open returned after " << timer.elapsed() << " ms, window "
+                      << (dialog ? "present" : "MISSING") << std::endl;
+            if (!dialog) return 3;
             waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
-            const auto stretches = host->findChildren<QWidget*>(QStringLiteral("lineAnnotationCycleStretch"));
-            auto* scroll = host->findChild<QScrollArea*>();
             int relations = 0, pieces = 0;
             for (int child = 0; child < row->childCount(); ++child)
                 ++(row->child(child)->text(10).contains(QLatin1String(" x ")) ? relations : pieces);
-            std::cout << "bench cycle: " << stretches.size() << " stretches shown of " << pieces << " listed, "
-                      << relations << " relations listed, host " << host->width() << "x" << host->height() << " px"
-                      << std::endl;
-            int shot = 0;
-            for (auto* stretch : stretches) {
-                auto* heading = stretch->findChild<QLabel*>();
-                int marked = 0, links = 0, unmatched = 0, boxes = 0;
-                for (auto* box : stretch->findChildren<QWidget*>()) {
-                    if (box->objectName() == QLatin1String("approvalCycleCrossing")) ++marked;
-                    if (box->objectName() == QLatin1String("approvalCycleMark"))
-                        ++(box->property("relationKind").toString() == QLatin1String("link") ? links : unmatched);
-                    if (qobject_cast<QComboBox*>(box) && box->parentWidget() &&
-                        box->parentWidget()->toolTip().contains(QLatin1String("Crossing with fiber")))
-                        ++boxes;
-                }
-                std::cout << "  stretch: " << (heading ? heading->text().toStdString() : std::string("?")) << ", "
-                          << stretch->width() << " px wide, " << boxes << " crossing dropdowns, " << marked
-                          << " marked as the cycle's, " << links << " link marks, " << unmatched
-                          << " relations WITHOUT a crossing" << std::endl;
-                if (prefix.isEmpty()) continue;
-                if (scroll) scroll->horizontalScrollBar()->setValue(stretch->x());
-                waitFor([] { return false; }, 1500);
-                const auto file = QStringLiteral("%1-%2-%3.jpg").arg(prefix, entry).arg(shot++);
-                stretch->grab().save(file, "JPG", 90);
-                std::cout << "  bench shot: " << file.toStdString() << std::endl;
+            int marked = 0, links = 0, unmatched = 0, boxes = 0;
+            for (auto* box : dialog->findChildren<QWidget*>()) {
+                if (box->objectName() == QLatin1String("approvalCycleCrossing")) ++marked;
+                if (box->objectName() == QLatin1String("approvalCycleMark"))
+                    ++(box->property("relationKind").toString() == QLatin1String("link") ? links : unmatched);
+                if (qobject_cast<QComboBox*>(box) && box->parentWidget() &&
+                    box->parentWidget()->toolTip().contains(QLatin1String("Crossing with fiber")))
+                    ++boxes;
             }
-            host->close();
+            const auto points = dialog->generatedLinePointCount();
+            std::cout << "bench cycle: " << pieces << " stretches and " << relations << " relations listed; the window's "
+                      << "line has " << points << " points, " << boxes << " crossing dropdowns, " << marked
+                      << " marked as the cycle's, " << links << " link marks, " << unmatched
+                      << " relations WITHOUT a crossing" << std::endl;
+            if (!prefix.isEmpty() && points > 1) {
+                // The whole cycle, then four quarters of it.
+                for (int shot = 0; shot < 5; ++shot) {
+                    const double last = double(points - 1);
+                    if (shot == 0) dialog->showLineRange(0.0, last);
+                    else dialog->showLineRange(last * (shot - 1) / 4.0, last * shot / 4.0);
+                    waitFor([] { return false; }, 2500);
+                    const auto file = QStringLiteral("%1-%2-%3.jpg").arg(prefix, entry).arg(shot);
+                    dialog->grab().save(file, "JPG", 90);
+                    std::cout << "  bench shot: " << file.toStdString() << std::endl;
+                }
+            }
+            // BENCH_CYCLE_EDIT=1: approve the geometry of the whole cycle and
+            // state the first crossing a direct neighbour, as the window's
+            // controls do, and report what the window and the list then show.
+            if (qEnvironmentVariableIntValue("BENCH_CYCLE_EDIT") == 1) {
+                const QString fibers = row->text(10);
+                QElapsedTimer edit;
+                edit.start();
+                emit dialog->approvalStateRequested(0, 1);
+                const auto stateMs = edit.restart();
+                emit dialog->approvalCrossingStateRequested(0, 1);
+                const auto crossingMs = edit.restart();
+                waitFor([] { return false; }, 1500);
+                QStringList combos;
+                for (auto* combo : dialog->findChildren<QComboBox*>())
+                    if (combo->count() == 3 && combo->itemText(1) == QLatin1String("approved"))
+                        combos << combo->currentText();
+                int direct = 0;
+                for (auto* combo : dialog->findChildren<QComboBox*>())
+                    if (combo->count() == 3 && combo->itemText(1) == QLatin1String("direct") &&
+                        combo->currentIndex() == 1)
+                        ++direct;
+                std::cout << "bench cycle edit: geometry state took " << stateMs << " ms, crossing state " << crossingMs
+                          << " ms; window states [" << combos.join(QStringLiteral(", ")).toStdString() << "], "
+                          << direct << " crossings direct" << std::endl;
+            }
+            dialog->close();
             waitFor([] { return false; }, 1000);
-            std::cout << "bench cycle: closed, tab " << (host && host->isVisible() ? "STILL SHOWN" : "gone") << std::endl;
+            std::cout << "bench cycle: closed, window " << (dialog && dialog->isVisible() ? "STILL SHOWN" : "gone")
+                      << std::endl;
+            if (qEnvironmentVariableIntValue("BENCH_CYCLE_EDIT") == 1) {
+                // The list takes the approvals in when the window closes.
+                const QString fibers = columns.at(10);
+                waitFor([] { return false; }, 3000);
+            QString listed = QStringLiteral("row not found");
+            for (int at = 0; at < list->topLevelItemCount(); ++at)
+                if (list->topLevelItem(at)->text(10) == fibers) {
+                    auto* again = list->topLevelItem(at);
+                    listed = QStringLiteral("geometry '%1' normals '%2'").arg(again->text(0), again->text(1));
+                    int approved = 0, stretchRows = 0;
+                    for (int child = 0; child < again->childCount(); ++child) {
+                        if (again->child(child)->text(10).contains(QLatin1String(" x "))) continue;
+                        ++stretchRows;
+                        if (!again->child(child)->text(0).isEmpty()) ++approved;
+                    }
+                    listed += QStringLiteral(", %1 of %2 stretch rows approved for geometry").arg(approved).arg(stretchRows);
+                }
+                std::cout << "bench cycle edit: list after closing: " << listed.toStdString() << std::endl;
+            }
         }
         return 0;
     }

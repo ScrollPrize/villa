@@ -5,6 +5,7 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -1132,6 +1133,86 @@ LineViewFrameDiagnostics diagnoseLineViewFrames(const LineModel& line, const Lin
         }
     }
     return diagnostics;
+}
+
+JoinedLineViews joinLineViewParts(const std::vector<LineViewPart>& parts, double gapBaseVoxels)
+{
+    if (parts.empty()) throw std::invalid_argument("joinLineViewParts: no parts");
+    if (!(gapBaseVoxels > 0.0)) throw std::invalid_argument("joinLineViewParts: the gap needs a length");
+    const cv::Vec3f blank{-1.f, -1.f, -1.f};
+    JoinedLineViews joined;
+    auto& map = joined.views.stripPositionMap;
+    // Per ribbon (surface, side slice): the columns of every part and gap.
+    std::array<std::vector<cv::Mat_<cv::Vec3f>>, 2> columns;
+    std::array<cv::Vec2f, 2> scale;
+    std::array<int, 2> rows{0, 0};
+    double offset = 0.0;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        const auto& part = parts[k];
+        if (!part.views || !part.views->lineSurface || !part.views->lineSideSlice ||
+            !part.views->stripPositionMap.valid())
+            throw std::invalid_argument("joinLineViewParts: a part has no views");
+        const auto& source = part.views->stripPositionMap;
+        if (part.lastPoint <= part.firstPoint || part.lastPoint >= source.originalArclengths.size() ||
+            part.views->lineUpVectors.size() != source.originalArclengths.size())
+            throw std::invalid_argument("joinLineViewParts: a part's points are not on its line");
+        const std::array<QuadSurface*, 2> ribbons{part.views->lineSurface.get(), part.views->lineSideSlice.get()};
+        const double start = source.originalArclengths[part.firstPoint];
+        const double end = source.originalArclengths[part.lastPoint];
+        if (!(end - start > kEpsilon)) throw std::invalid_argument("joinLineViewParts: a part has no length");
+        if (k > 0) {
+            // The gap: blank columns at the strips' spacing, strictly inside it.
+            const int count = std::max(1, static_cast<int>(std::lround(gapBaseVoxels / map.stripGridSpacingBaseVoxels)) - 1);
+            for (int column = 1; column <= count; ++column) {
+                map.stripGridArclengths.push_back(offset - gapBaseVoxels + gapBaseVoxels * column / (count + 1));
+                for (size_t ribbon = 0; ribbon < 2; ++ribbon)
+                    columns[ribbon].emplace_back(rows[ribbon], 1, blank);
+            }
+        } else {
+            map.stripGridSpacingBaseVoxels = source.stripGridSpacingBaseVoxels;
+        }
+        if (std::abs(source.stripGridSpacingBaseVoxels - map.stripGridSpacingBaseVoxels) > kEpsilon)
+            throw std::invalid_argument("joinLineViewParts: the parts' strips differ in spacing");
+        for (size_t ribbon = 0; ribbon < 2; ++ribbon) {
+            const auto* points = ribbons[ribbon]->rawPointsPtr();
+            if (!points || points->cols != static_cast<int>(source.stripGridColumnCount))
+                throw std::invalid_argument("joinLineViewParts: a part's strip does not match its position map");
+            if (k == 0) {
+                rows[ribbon] = points->rows;
+                scale[ribbon] = ribbons[ribbon]->scale();
+            } else if (points->rows != rows[ribbon] || cv::norm(ribbons[ribbon]->scale() - scale[ribbon]) > 1.0e-6) {
+                throw std::invalid_argument("joinLineViewParts: the parts' strips differ in rows or scale");
+            }
+        }
+        // The part's own columns: the ones on its stretch.
+        for (size_t column = 0; column < source.stripGridColumnCount; ++column) {
+            const double arclength = source.stripGridArclengths[column];
+            if (arclength < start - kEpsilon || arclength > end + kEpsilon) continue;
+            map.stripGridArclengths.push_back(offset + arclength - start);
+            for (size_t ribbon = 0; ribbon < 2; ++ribbon)
+                columns[ribbon].push_back(ribbons[ribbon]->rawPointsPtr()->col(static_cast<int>(column)).clone());
+        }
+        joined.partOffsets.push_back(map.originalArclengths.size());
+        for (size_t point = part.firstPoint; point <= part.lastPoint; ++point) {
+            map.originalArclengths.push_back(offset + source.originalArclengths[point] - start);
+            joined.views.lineUpVectors.push_back(part.views->lineUpVectors[point]);
+        }
+        offset += end - start + gapBaseVoxels;
+    }
+    map.totalArclength = map.originalArclengths.back();
+    map.stripGridColumnCount = map.stripGridArclengths.size();
+    if (!map.valid()) throw std::invalid_argument("joinLineViewParts: the parts have no strip columns");
+    const auto ribbonOf = [&](size_t ribbon) {
+        cv::Mat_<cv::Vec3f> points(rows[ribbon], static_cast<int>(columns[ribbon].size()));
+        for (int column = 0; column < points.cols; ++column)
+            columns[ribbon][static_cast<size_t>(column)].copyTo(points.col(column));
+        auto surface = std::make_shared<QuadSurface>(points, scale[ribbon]);
+        surface->setInterpolation(vcr::grid::Interpolation::Linear);
+        return surface;
+    };
+    joined.views.lineSurface = ribbonOf(0);
+    joined.views.lineSideSlice = ribbonOf(1);
+    return joined;
 }
 
 } // namespace vc::lasagna

@@ -255,8 +255,7 @@ double stripCameraLinePosition(const CChunkedVolumeViewer::CameraState& camera,
 std::optional<float> generatedStripScaleForLinePositionRange(
     CChunkedVolumeViewer* viewer,
     const std::optional<std::pair<double, double>>& range,
-    const vc::lasagna::LineStripPositionMap* positionMap,
-    double viewWidth = static_cast<double>(kNominalGeneratedRowWidth))
+    const vc::lasagna::LineStripPositionMap* positionMap)
 {
     if (!range) {
         return std::nullopt;
@@ -282,7 +281,7 @@ std::optional<float> generatedStripScaleForLinePositionRange(
     }
     constexpr double kViewportFill = 0.82;
     const double focusedScale =
-        (viewWidth * kViewportFill) / surfaceSpan;
+        (static_cast<double>(kNominalGeneratedRowWidth) * kViewportFill) / surfaceSpan;
     if (!std::isfinite(focusedScale)) {
         return std::nullopt;
     }
@@ -2347,7 +2346,7 @@ void LineAnnotationDialog::showLinePosition(double linePosition)
     centerStripsOnLinePosition(linePosition, true);
 }
 
-void LineAnnotationDialog::showLineRange(double from, double to, std::optional<int> viewWidth)
+void LineAnnotationDialog::showLineRange(double from, double to)
 {
     if (!_hasGeneratedViews || !(to > from)) return;
     const double middle = 0.5 * (from + to);
@@ -2358,8 +2357,7 @@ void LineAnnotationDialog::showLineRange(double from, double to, std::optional<i
         auto camera = stripViewer->cameraState();
         if (const auto scale = generatedStripScaleForLinePositionRange(
                 stripViewer, std::optional<std::pair<double, double>>(std::pair{from, to}),
-                &_generatedViews.stripPositionMap,
-                viewWidth ? double(*viewWidth) : double(kNominalGeneratedRowWidth)))
+                &_generatedViews.stripPositionMap))
             camera.scale = *scale;
         stripViewer->applyCameraState(camera);
     }
@@ -2604,7 +2602,13 @@ void LineAnnotationDialog::layoutApprovalCrossingBar()
         if (onLine.x() < area.left() || onLine.x() > area.right()) continue;
         // The other fiber's crossing point in this strip decides the edge.
         QPoint target = onLine;
-        if (std::isfinite(crossing.otherPoint[0])) {
+        if (std::isfinite(crossing.otherPoint[0]) && !_generatedViews.lineBreaks.empty()) {
+            // A joined line: the other fiber may be a stretch of this same
+            // strip, so its point is placed in this crossing's cross-section.
+            if (const auto scene = vc3d::line_annotation::generatedStripCrossSectionPointToScene(
+                    viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap, crossing.otherPoint))
+                target = toParent(*scene);
+        } else if (std::isfinite(crossing.otherPoint[0])) {
             const QPointF scene = viewer->volumeToScene(crossing.otherPoint);
             if (std::isfinite(scene.x()) && std::isfinite(scene.y())) target = toParent(scene);
         }

@@ -1037,6 +1037,41 @@ void FiberMapView::mouseReleaseEvent(QMouseEvent* event)
     }
 }
 
+// What opening stretches reads of the store's fibers: the stored lines
+// relations are placed on, and the solve's normals handed to the approval
+// window (by fiber uuid, of the solve `run`). Each is read once for as long
+// as the store's fibers stay as they are.
+struct FiberMapWorkspace::ScaffoldOpenCache {
+    uint64_t generation = 0;
+    std::map<uint64_t, std::optional<LineAnnotationController::StoredLineArcs>> lines;
+    std::string run;
+    std::map<std::string, std::shared_ptr<const LineAnnotationController::SolverLineNormals>> normals;
+    const LineAnnotationController::StoredLineArcs* line(const LineAnnotationController& controller, uint64_t fiberId)
+    {
+        auto found = lines.find(fiberId);
+        if (found == lines.end()) found = lines.emplace(fiberId, controller.storedLineArcs(fiberId)).first;
+        return found->second ? &*found->second : nullptr;
+    }
+};
+
+FiberMapWorkspace::ScaffoldOpenCache& FiberMapWorkspace::scaffoldOpenCache() const
+{
+    if (!_scaffoldOpenCache) _scaffoldOpenCache = std::make_shared<ScaffoldOpenCache>();
+    auto& cache = *_scaffoldOpenCache;
+    const std::string run = _solveController && _solveController->selected()
+        ? _solveController->selected()->run.runUuid : std::string();
+    if (cache.generation != _controller->fiberDataGeneration()) {
+        cache.lines.clear();
+        cache.normals.clear();
+        cache.generation = _controller->fiberDataGeneration();
+    }
+    if (cache.run != run) {
+        cache.normals.clear();
+        cache.run = run;
+    }
+    return cache;
+}
+
 FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* controller,
                                      QWidget* parent)
     : QMainWindow(parent)
@@ -1423,12 +1458,13 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (id == fiberId) { uuid = candidate; break; }
             if (uuid.empty()) return out;
             const double runLength = scaffoldRunLength(uuid);
+            const auto line = _controller->storedLineArcs(fiberId);
             for (auto [arcFrom, arcTo] : _approvalPanel->stretchArcs(uuid)) {
                 // A stretch ends on the fiber's own ends at most.
                 arcFrom = std::max(arcFrom, 0.0);
                 if (runLength > 0.0) arcTo = std::min(arcTo, runLength);
-                const auto first = _controller->storedLinePositionAtArc(fiberId, arcFrom, runLength);
-                const auto last = _controller->storedLinePositionAtArc(fiberId, arcTo, runLength);
+                const auto first = line ? line->position(arcFrom, runLength) : std::nullopt;
+                const auto last = line ? line->position(arcTo, runLength) : std::nullopt;
                 if (first && last && *last > *first) out.emplace_back(*first, *last);
             }
             return out;
@@ -4388,6 +4424,8 @@ void FiberMapWorkspace::updateSolveFrame()
     }
     _solverPanel->setFrame(volume, handedness);
     _solveController->setFrame(volume);
+    // The solve's normals are read in its frame.
+    _scaffoldOpenCache.reset();
     // Without a layout there is no selection to restrict a run to.
     // The runs live in the fiber store, so the list follows it: attaching a
     // store after the map was first shown must not leave an empty list.
@@ -4701,16 +4739,17 @@ std::optional<FiberMapWorkspace::ScaffoldCrossingPlace> FiberMapWorkspace::place
     uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid, double otherArc) const
 {
     if (!_controller) return std::nullopt;
-    const auto index = _controller->storedLinePositionAtArc(fiberId, arc, scaffoldRunLength(fiberUuid));
+    auto& cache = scaffoldOpenCache();
+    const auto* own = cache.line(*_controller, fiberId);
+    const auto index = own ? own->position(arc, scaffoldRunLength(fiberUuid)) : std::nullopt;
     if (!index) return std::nullopt;
     ScaffoldCrossingPlace place;
     place.linePosition = *index;
     // Where the other fiber crosses, for the line to it.
     const auto other = _fiberIdByUuid.find(otherUuid);
     if (other != _fiberIdByUuid.end())
-        if (const auto point =
-                _controller->storedLinePointAtArc(other->second, otherArc, scaffoldRunLength(otherUuid)))
-            place.otherPoint = *point;
+        if (const auto* line = cache.line(*_controller, other->second))
+            if (const auto point = line->point(otherArc, scaffoldRunLength(otherUuid))) place.otherPoint = *point;
     return place;
 }
 
@@ -4756,8 +4795,9 @@ std::optional<FiberMapWorkspace::ScaffoldPieceOpen> FiberMapWorkspace::resolveSc
         // A stretch ends on the fiber's own ends at most.
         arcFrom = std::max(arcFrom, 0.0);
         if (runLength > 0.0) arcTo = std::min(arcTo, runLength);
-        const auto first = _controller->storedLinePositionAtArc(piece.fiberId, arcFrom, runLength);
-        const auto last = _controller->storedLinePositionAtArc(piece.fiberId, arcTo, runLength);
+        const auto line = _controller->storedLineArcs(piece.fiberId);
+        const auto first = line ? line->position(arcFrom, runLength) : std::nullopt;
+        const auto last = line ? line->position(arcTo, runLength) : std::nullopt;
         if (!first || !last) {
             refuseScaffoldOpen(tr("the stretch (arc %1 to %2 of the solve) of fiber %3 reaches past the fiber's "
                                   "control points; the fiber was edited since the solve")
@@ -4774,13 +4814,21 @@ std::optional<FiberMapWorkspace::ScaffoldPieceOpen> FiberMapWorkspace::resolveSc
     // A stretch a solve accuses is reviewed against that solve: the annotation
     // shows the normals the run used, and interpolates on top of those.
     if (_solveController) {
+        // Read once per solve and state of the store's fibers: opening the
+        // same fiber again hands the same normals over.
+        auto& solveNormals = scaffoldOpenCache().normals;
         QString why;
-        auto normals = _solveController->runFiberNormals(fiberUuid, &why);
-        if (normals) {
-            auto shared = std::make_shared<LineAnnotationController::SolverLineNormals>();
-            shared->points = std::move(normals->points);
-            shared->normals = std::move(normals->normals);
-            _controller->setSolverLineNormals(piece.fiberId, std::move(shared));
+        auto known = solveNormals.find(fiberUuid);
+        if (known == solveNormals.end()) {
+            if (auto normals = _solveController->runFiberNormals(fiberUuid, &why)) {
+                auto shared = std::make_shared<LineAnnotationController::SolverLineNormals>();
+                shared->points = std::move(normals->points);
+                shared->normals = std::move(normals->normals);
+                known = solveNormals.emplace(fiberUuid, std::move(shared)).first;
+            }
+        }
+        if (known != solveNormals.end()) {
+            _controller->setSolverLineNormals(piece.fiberId, known->second);
         } else {
             // A stretch is reviewed against the normals of its solve. Without
             // them it is not opened: no other normals stand in.

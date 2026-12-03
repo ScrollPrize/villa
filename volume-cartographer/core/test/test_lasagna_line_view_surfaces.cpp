@@ -717,3 +717,51 @@ TEST_CASE("A normal set by hand is shown as set at its control point, not smooth
     CHECK(shownAngle(config, 100) > 10.0);
     CHECK(shownAngle(config, 40) < 0.5);
 }
+
+TEST_CASE("joinLineViewParts shows stretches of several lines end to end with a blank gap")
+{
+    const auto first = vc::lasagna::buildLineViewSurfaces(simpleLine());
+    auto shifted = simpleLine();
+    for (auto& point : shifted.points) point.position[1] += 100.0;
+    for (auto& segment : shifted.segmentSamples)
+        for (auto& sample : segment.samples) sample.position[1] += 100.0;
+    const auto second = vc::lasagna::buildLineViewSurfaces(shifted);
+
+    // All of the first line, then the second from its middle point on.
+    const auto joined = vc::lasagna::joinLineViewParts({{&first, 0, 2}, {&second, 1, 2}}, 40.0);
+    REQUIRE(joined.partOffsets == std::vector<size_t>{0, 3});
+    const auto& map = joined.views.stripPositionMap;
+    REQUIRE(map.valid());
+    REQUIRE(map.originalArclengths.size() == 5);
+    CHECK(map.originalArclengths[2] == doctest::Approx(20.0));
+    CHECK(map.originalArclengths[3] == doctest::Approx(60.0));
+    CHECK(map.originalArclengths[4] == doctest::Approx(70.0));
+    CHECK(joined.views.lineUpVectors.size() == 5);
+
+    const auto* points = joined.views.lineSurface->rawPointsPtr();
+    REQUIRE(points->cols == static_cast<int>(map.stripGridColumnCount));
+    REQUIRE(joined.views.lineSideSlice->rawPointsPtr()->cols == points->cols);
+    const int middle = points->rows / 2;
+    const auto at = [&](double position) {
+        const double column = map.originalPositionToStripGridColumn(position);
+        REQUIRE(column == doctest::Approx(std::round(column)));
+        return (*points)(middle, static_cast<int>(std::lround(column)));
+    };
+    // Each line's own points are where the joined line has them.
+    checkVec(at(0.0), {0.0, 0.0, 0.0});
+    checkVec(at(2.0), {20.0, 0.0, 0.0});
+    checkVec(at(3.0), {10.0, 100.0, 0.0});
+    checkVec(at(4.0), {20.0, 100.0, 0.0});
+    // Between the two lies the gap: columns without a surface, and nothing else.
+    const int gapFrom = static_cast<int>(std::lround(map.originalPositionToStripGridColumn(2.0))) + 1;
+    const int gapTo = static_cast<int>(std::lround(map.originalPositionToStripGridColumn(3.0)));
+    REQUIRE(gapTo > gapFrom);
+    for (int column = 0; column < points->cols; ++column)
+        CHECK(((*points)(middle, column)[0] == -1.f) == (column >= gapFrom && column < gapTo));
+    // A grid column maps back onto the joined line.
+    CHECK(map.stripGridColumnToOriginalPosition(map.originalPositionToStripGridColumn(3.5)) == doctest::Approx(3.5));
+
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({}, 40.0), std::invalid_argument);
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({{&first, 2, 2}}, 40.0), std::invalid_argument);
+    CHECK_THROWS_AS(vc::lasagna::joinLineViewParts({{&first, 0, 3}}, 40.0), std::invalid_argument);
+}

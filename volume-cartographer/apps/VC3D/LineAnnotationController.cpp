@@ -14,7 +14,6 @@
 #include "ObjectStoreArtifacts.hpp"
 #include <vc_object_store/geometry/Geometry.hpp>
 #include "LineAnnotationController.hpp"
-#include "LineAnnotationCycleHost.hpp"
 
 #include "vc/fiber_graph/ScaffoldRunMonitor.hpp"
 #include <QTemporaryDir>
@@ -180,12 +179,27 @@ struct LineAnnotationController::LineAnnotationSession {
     std::optional<std::pair<double, double>> approvalSelection;
     // The crossings last shown, in the order the window numbers them.
     std::vector<LineAnnotationController::ApprovalCrossing> approvalCrossings;
-    // A stretch of a cycle: the tab the window sits in, and the cycle's
-    // relations on this fiber.
-    QPointer<LineAnnotationCycleHost> approvalHost;
-    int approvalHostWidth = 0;
-    QString approvalHostHeading;
+    // The relations of the opened cycle on this fiber.
     std::vector<LineAnnotationController::ApprovalCrossing> approvalCycleRelations;
+    // A cycle's approval window (openCycleApproval). Its session owns no
+    // fiber: it shows the stretches of `cycleParts` end to end, each the
+    // line points [firstPoint, lastPoint] of an approval session of its own
+    // fiber, which has no window. Point `i` of a part is point
+    // `offset + i - firstPoint` of the window's line; between two parts lies
+    // a gap that belongs to neither.
+    struct CyclePart {
+        std::shared_ptr<LineAnnotationSession> session;
+        size_t firstPoint = 0, lastPoint = 0, offset = 0;
+        // The fiber's strips as last built: kept while only another
+        // stretch's fiber changes.
+        std::shared_ptr<LineAnnotationController::SessionLineViews> views;
+    };
+    std::vector<CyclePart> cycleParts;
+    // The window's control markers and crossings as (part, index in the
+    // part's session), in the order the window numbers them.
+    std::vector<std::pair<size_t, size_t>> cycleControls, cycleCrossings;
+    // On a part: the session of the window that shows it.
+    std::weak_ptr<LineAnnotationSession> cycleWindow;
     std::shared_ptr<vc::lasagna::LasagnaDataset> fiberInferenceDataset;
     std::shared_ptr<vc::fiber_tracer::FiberPredictionField> fiberPredictionField;
     std::string traceNormalDatasetLocation;
@@ -2133,8 +2147,7 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
     }
     session->suppressErrorDialogs =
         session->suppressErrorDialogs || _errorDialogsSuppressed;
-    // A stretch of a cycle joins the windows already in its tab.
-    if (!session->approvalHost && !prepareForUserFacingLineAnnotationOpen()) {
+    if (!prepareForUserFacingLineAnnotationOpen()) {
         return false;
     }
 
@@ -2245,6 +2258,11 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
                 pane.dialog = nullptr;
                 if (pane.session && pane.session->approvalMode && pane.session->approvalChanged)
                     changedApproval = QString::fromStdString(pane.session->fiberUuid);
+                // A cycle's window: a change on any of its fibers.
+                if (pane.session)
+                    for (const auto& part : pane.session->cycleParts)
+                        if (part.session->approvalChanged)
+                            changedApproval = QString::fromStdString(part.session->fiberUuid);
             }
         closeWindowlessPane(surfaceName);
         if (!changedApproval.isEmpty()) emit fiberApprovalChanged(changedApproval);
@@ -2257,17 +2275,10 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
         materializeGeneratedViews(*session);
     }
     if (session->approvalMode) pushApprovalDisplay(*session);
-    if (session->approvalHost) {
-        dialog->setWorkspaceEmbedded(true);
-        session->approvalHost->addStretch(dialog, session->approvalHostWidth, session->approvalHostHeading);
-        dialog->show();
-        // The stretch fills its window: the next one starts where it ends.
-        if (session->approvalSelection)
-            dialog->showLineRange(session->approvalSelection->first, session->approvalSelection->second,
-                                  session->approvalHostWidth);
-    } else if (!session->deferShowUntilGenerated || !session->optimizedLine.points.empty()) {
-        emit lineAnnotationWorkspaceRequested(dialog, session->approvalMode ? tr("Fiber Approval")
-                                                                           : tr("Line Annotation"));
+    if (!session->deferShowUntilGenerated || !session->optimizedLine.points.empty()) {
+        emit lineAnnotationWorkspaceRequested(dialog, !session->cycleParts.empty() ? tr("Cycle Approval")
+                                                      : session->approvalMode ? tr("Fiber Approval")
+                                                                              : tr("Line Annotation"));
         dialog->showWithSavedGeometry();
         dialog->raise();
         dialog->activateWindow();
@@ -4100,9 +4111,8 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
     if (!ensureFiberInVolume(fiberId, true)) return;
     // Closing the open dialogs saves them, and saving a link revises this
     // fiber too: pin the revision that is current after the close. A stretch
-    // of a cycle joins the windows of its tab, which openCycleApproval
-    // prepared for.
-    if (!(approval && approval->host) && !prepareForUserFacingLineAnnotationOpen()) return;
+    // of a cycle is prepared for a window openCycleApproval made room for.
+    if (!(approval && approval->prepared) && !prepareForUserFacingLineAnnotationOpen()) return;
     // Binding the coordinates publishes a new revision; open the current one.
     auto stored = readFiber();
     if (!stored) return;
@@ -4192,8 +4202,6 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
         ? std::optional<cv::Vec3d>{}
         : std::optional<cv::Vec3d>{reopeningFiber.controlPoints[reopeningFiber.controlPoints.size() / 2]};
 
-    // Viewing never needs a dataset; without normals the strips use an
-    // inspection frame until editing is enabled.
     if (!ensureDatasetForSession(*session, false)) {
         return;
     }
@@ -4326,6 +4334,10 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
         QString approvalError;
         if (!loadApprovalLayer(*session, *approval, &approvalError)) {
             showError(tr("The fiber was not opened for approval: %1").arg(approvalError));
+            return;
+        }
+        if (approval->prepared) {
+            *approval->prepared = std::move(session);
             return;
         }
     }
@@ -5991,6 +6003,7 @@ void LineAnnotationController::onVolumePackageChanged(std::shared_ptr<VolumePkg>
     discardFiberPanes(ids);
     _lastVolumeChanged.reset();
     ++_packageGeneration;
+    _normalSources.clear();
     invalidateScrollUmbilicus();
     resetStoreDerivedState();
 }
@@ -8738,20 +8751,31 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
                 const auto location = vcr::zarr::isRemote(fiberLocation)
                     ? fiberLocation : vc::project::resolveLocalPath(
                         fiberLocation, vpkg->path().parent_path()).string();
-                const auto opened = vc::lasagna::LasagnaDataset::openLocation(location, options);
-                if (vc3d::line_annotation::usePredictedFiberNormals(opened.manifest(), normalPreference)) {
-                    auto manifest = vc::lasagna::fiberNormalManifest(opened.manifest());
-                    // Annotation points are in the displayed volume's grid. A
-                    // compound pyramid can start below the model's base/L0.
-                    manifest.workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
-                        manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
-                    auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
-                    auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
-                    session.dataset = std::move(dataset);
-                    session.normalSampler = std::move(sampler);
+                // Opened once per package, volume and preference: the next
+                // window on the same source shares it.
+                const std::string key = "fiber|" + location + '|' + _state->currentVolumeId() + '|' + normalPreference;
+                auto source = _normalSources.find(key);
+                if (source == _normalSources.end()) {
+                    const auto opened = vc::lasagna::LasagnaDataset::openLocation(location, options);
+                    if (vc3d::line_annotation::usePredictedFiberNormals(opened.manifest(), normalPreference)) {
+                        auto manifest = vc::lasagna::fiberNormalManifest(opened.manifest());
+                        // Annotation points are in the displayed volume's grid. A
+                        // compound pyramid can start below the model's base/L0.
+                        manifest.workingToBaseScale = vc3d::line_annotation::resolveFiberNormalCoordinateScales(
+                            manifest.baseShapeZYX, annotationShapeZYX(_state), 1.0).fiberBaseToNormalBase;
+                        NormalSource created;
+                        created.dataset = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+                        created.sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*created.dataset);
+                        created.manifestPath = opened.manifest().manifestPath;
+                        source = _normalSources.emplace(key, std::move(created)).first;
+                    }
+                }
+                if (source != _normalSources.end()) {
+                    session.dataset = source->second.dataset;
+                    session.normalSampler = source->second.sampler;
                     session.usingFiberNormals = true;
                     session.selectedDatasetLocation = fiberLocation;
-                    session.selectedManifestPath = opened.manifest().manifestPath;
+                    session.selectedManifestPath = source->second.manifestPath;
                     // normal_manifest records the actual source, including
                     // the compound AFV when it supplies the normals.
                     session.selectedLasagnaManifestIdentity = fiberLocation;
@@ -8834,6 +8858,23 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
         return opened;
     };
 
+    // Opened once per package, volume and scale: the next window on the same
+    // source shares the dataset and its sampler.
+    auto sharedSelectedDataset = [&](const std::string& location) {
+        const std::string key = "lasagna|" + location + '|' + _state->currentVolumeId() + '|' +
+                                std::to_string(workingToBaseScale);
+        auto source = _normalSources.find(key);
+        if (source == _normalSources.end()) {
+            NormalSource created;
+            created.dataset = std::make_shared<vc::lasagna::LasagnaDataset>(openSelectedDataset(location));
+            created.sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*created.dataset);
+            created.manifestPath = created.dataset->manifest().manifestPath;
+            source = _normalSources.emplace(key, std::move(created)).first;
+        }
+        workingToBaseScale = source->second.dataset->manifest().workingToBaseScale;
+        return source->second;
+    };
+
     // Without a dataset the session falls back to a display-only frame
     // (lineModelForInspection); tracing and optimization still require one.
     if (selected.empty() && !required)
@@ -8861,12 +8902,10 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
         selected = *picked;
         selectedIdentity = selected;
         try {
-            auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                openSelectedDataset(selected));
-            manifestPath = dataset->manifest().manifestPath;
-            auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
-            session.dataset = std::move(dataset);
-            session.normalSampler = std::move(sampler);
+            const auto source = sharedSelectedDataset(selected);
+            manifestPath = source.manifestPath;
+            session.dataset = source.dataset;
+            session.normalSampler = source.sampler;
         } catch (const std::exception& ex) {
             showError(tr("Invalid Lasagna dataset: %1").arg(QString::fromStdString(ex.what())),
                       headless);
@@ -8887,12 +8926,10 @@ bool LineAnnotationController::resolveDatasetForSession(LineAnnotationSession& s
         if (!session.normalSampler || session.selectedDatasetLocation != selected ||
             session.workingToBaseScale != workingToBaseScale) {
             try {
-                auto dataset = std::make_shared<vc::lasagna::LasagnaDataset>(
-                    openSelectedDataset(selected));
-                manifestPath = dataset->manifest().manifestPath;
-                auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*dataset);
-                session.dataset = std::move(dataset);
-                session.normalSampler = std::move(sampler);
+                const auto source = sharedSelectedDataset(selected);
+                manifestPath = source.manifestPath;
+                session.dataset = source.dataset;
+                session.normalSampler = source.sampler;
             } catch (const std::exception& ex) {
                 showError(tr("Invalid selected Lasagna dataset: %1")
                               .arg(QString::fromStdString(ex.what())),
@@ -10010,14 +10047,58 @@ std::vector<LineAnnotationController::StoredControlSummary> LineAnnotationContro
     return result;
 }
 
+std::optional<LineAnnotationController::StoredLineArcs> LineAnnotationController::storedLineArcs(uint64_t fiberId) const
+{
+    const auto stored = readStoredFiber(fiberId, true);
+    if (!stored || stored->linePoints.size() < 2) return std::nullopt;
+    // Arcs are measured on the annotated line, from the first control point:
+    // a tail is not fiber and no arc ever names a point of one.
+    const auto range = vc3d::fiber_line::annotatedLineRange(
+        stored->linePoints, vc3d::line_annotation::storedControlPointPositions(stored->controlPoints));
+    if (range.end <= range.begin + 1) return std::nullopt;
+    StoredLineArcs arcs;
+    arcs.begin = range.begin;
+    arcs.points.assign(stored->linePoints.begin() + std::ptrdiff_t(range.begin),
+                       stored->linePoints.begin() + std::ptrdiff_t(range.end));
+    arcs.walked.assign(arcs.points.size(), 0.0);
+    for (size_t i = 1; i < arcs.points.size(); ++i)
+        arcs.walked[i] = arcs.walked[i - 1] + cv::norm(arcs.points[i] - arcs.points[i - 1]);
+    return arcs;
+}
+
+std::optional<double> LineAnnotationController::StoredLineArcs::position(double arc, double frameLength) const
+{
+    if (!std::isfinite(arc) || arc < 0.0 || walked.size() < 2) return std::nullopt;
+    // An arc stated in another frame (a solve's) is brought into this one by
+    // the ratio of the fiber's annotated length in the two.
+    if (frameLength > 0.0) arc *= walked.back() / frameLength;
+    // The first line point at or past the arc: the arc lies between it and
+    // the one before, exactly.
+    const auto at = std::lower_bound(walked.begin() + 1, walked.end(), arc);
+    if (at != walked.end()) {
+        const size_t i = size_t(at - walked.begin());
+        const double step = walked[i] - walked[i - 1];
+        return double(begin + i - 1) + (step > 0.0 ? (arc - walked[i - 1]) / step : 0.0);
+    }
+    // Past the last control point (beyond rounding): refused, never clamped.
+    if (arc <= walked.back() + 1e-6 * std::max(1.0, walked.back())) return double(begin + walked.size() - 1);
+    return std::nullopt;
+}
+
+std::optional<cv::Vec3f> LineAnnotationController::StoredLineArcs::point(double arc, double frameLength) const
+{
+    const auto at = position(arc, frameLength);
+    if (!at) return std::nullopt;
+    const auto index = std::lround(*at) - std::ptrdiff_t(begin);
+    if (index < 0 || size_t(index) >= points.size()) return std::nullopt;
+    return cv::Vec3f(points[size_t(index)]);
+}
+
 std::optional<cv::Vec3f> LineAnnotationController::storedLinePointAtArc(uint64_t fiberId, double arc,
                                                                         double frameLength) const
 {
-    const auto index = storedLineIndexAtArc(fiberId, arc, frameLength);
-    if (!index) return std::nullopt;
-    const auto stored = readStoredFiber(fiberId, true);
-    if (!stored || *index < 0 || size_t(*index) >= stored->linePoints.size()) return std::nullopt;
-    return stored->linePoints[size_t(*index)];
+    const auto arcs = storedLineArcs(fiberId);
+    return arcs ? arcs->point(arc, frameLength) : std::nullopt;
 }
 
 std::optional<int> LineAnnotationController::storedLineIndexAtArc(uint64_t fiberId, double arc,
@@ -10031,34 +10112,8 @@ std::optional<int> LineAnnotationController::storedLineIndexAtArc(uint64_t fiber
 std::optional<double> LineAnnotationController::storedLinePositionAtArc(uint64_t fiberId, double arc,
                                                                         double frameLength) const
 {
-    if (!std::isfinite(arc) || arc < 0.0) return std::nullopt;
-    const auto stored = readStoredFiber(fiberId, true);
-    if (!stored || stored->linePoints.size() < 2) return std::nullopt;
-    // Arcs are measured on the annotated line, from the first control point:
-    // a tail is not fiber and no arc ever names a point of one.
-    const auto range = vc3d::fiber_line::annotatedLineRange(
-        stored->linePoints, vc3d::line_annotation::storedControlPointPositions(stored->controlPoints));
-    if (range.end <= range.begin + 1) return std::nullopt;
-    // An arc stated in another frame (a solve's) is brought into this one by
-    // the ratio of the fiber's annotated length in the two.
-    if (frameLength > 0.0) {
-        double own = 0.0;
-        for (size_t i = range.begin + 1; i < range.end; ++i)
-            own += cv::norm(stored->linePoints[i] - stored->linePoints[i - 1]);
-        arc *= own / frameLength;
-    }
-    double walked = 0.0;
-    for (size_t i = range.begin + 1; i < range.end; ++i) {
-        const double step = cv::norm(stored->linePoints[i] - stored->linePoints[i - 1]);
-        if (walked + step >= arc) {
-            // Between the two line points bounding the arc, exactly.
-            return double(i - 1) + (step > 0.0 ? (arc - walked) / step : 0.0);
-        }
-        walked += step;
-    }
-    // Past the last control point (beyond rounding): refused, never clamped.
-    if (arc <= walked + 1e-6 * std::max(1.0, walked)) return double(range.end - 1);
-    return std::nullopt;
+    const auto arcs = storedLineArcs(fiberId);
+    return arcs ? arcs->position(arc, frameLength) : std::nullopt;
 }
 
 void LineAnnotationController::handleGeneratedControlPointSetBreak(
@@ -12189,6 +12244,18 @@ std::vector<cv::Vec3f> LineAnnotationController::orientedLineNormalsForSession(
             std::vector<float> distances;
             normals.reserve(session.optimizedLine.points.size());
             distances.reserve(session.optimizedLine.points.size());
+            // The nearest solve point of each line point: the one the line
+            // point before took where that is as near as any, else the first
+            // of the nearest. Solve points are looked up by cell; a line
+            // point with none within a cell's width is compared with all.
+            constexpr float kCell = 64.f;
+            const auto cellOf = [&](const cv::Vec3f& p) {
+                return std::array<int, 3>{int(std::floor(p[0] / kCell)), int(std::floor(p[1] / kCell)),
+                                          int(std::floor(p[2] / kCell))};
+            };
+            std::map<std::array<int, 3>, std::vector<std::size_t>> cells;
+            for (std::size_t index = 0; index < solver.points.size(); ++index)
+                cells[cellOf(solver.points[index])].push_back(index);
             std::size_t nearest = 0;
             for (const auto& point : session.optimizedLine.points) {
                 const cv::Vec3f position(point.position);
@@ -12196,11 +12263,26 @@ std::vector<cv::Vec3f> LineAnnotationController::orientedLineNormalsForSession(
                     const cv::Vec3f delta = solver.points[index] - position;
                     return delta.dot(delta);
                 };
+                const std::size_t previous = nearest;
                 float best = squared(nearest);
-                for (std::size_t index = 0; index < solver.points.size(); ++index) {
+                const auto consider = [&](std::size_t index) {
                     const float distance = squared(index);
-                    if (distance < best) { best = distance; nearest = index; }
-                }
+                    if (distance < best || (distance == best && nearest != previous && index < nearest)) {
+                        best = distance;
+                        nearest = index;
+                    }
+                };
+                const auto home = cellOf(position);
+                for (int dz = -1; dz <= 1; ++dz)
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const auto found = cells.find({home[0] + dx, home[1] + dy, home[2] + dz});
+                            if (found == cells.end()) continue;
+                            for (const auto index : found->second) consider(index);
+                        }
+                // Anything outside the neighbouring cells is farther than a cell's width.
+                if (!(best <= kCell * kCell))
+                    for (std::size_t index = 0; index < solver.points.size(); ++index) consider(index);
                 normals.push_back(solver.normals[nearest]);
                 distances.push_back(best);
             }
@@ -12290,12 +12372,21 @@ vc::fiber_tracer::FiberDisplayField LineAnnotationController::displayFieldForSes
         displayPoints, orientedNormals, displayControlPositions, manualNormals, controlDirections, knots);
 }
 
-bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& session,
-                                                         const std::function<bool()>& stillValid)
+// The strips of a session's line and what they were built from: the line
+// points, their oriented sheet normals, and whether a normal was set by hand.
+// Shows nothing itself; the session's shown normals are these strips'.
+struct LineAnnotationController::SessionLineViews {
+    vc::lasagna::LineViewSurfaces views;
+    std::vector<cv::Vec3f> linePoints, orientedNormals;
+    bool hasManualNormals = false;
+};
+
+std::optional<LineAnnotationController::SessionLineViews> LineAnnotationController::buildSessionLineViews(
+    LineAnnotationSession& session, const std::function<bool()>& stillValid)
 {
     const QPointer<LineAnnotationController> alive(this);
     if (session.normalSamplesStale && !ensureDatasetForSession(session, false, stillValid))
-        return false;
+        return std::nullopt;
     session.inspectionFrameOnly = std::any_of(
         session.optimizedLine.points.begin(), session.optimizedLine.points.end(),
         [](const auto& point) { return point.sampledNormal.reason == "display frame only"; });
@@ -12304,7 +12395,7 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
         session.error = "No active application state.";
         showError(tr("Could not create line annotation views: no active application state."),
                   session.suppressErrorDialogs);
-        return false;
+        return std::nullopt;
     }
 
     try {
@@ -12319,7 +12410,7 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
         showError(tr("Could not map the fiber into the active volume: %1")
                       .arg(QString::fromStdString(session.error)),
                   session.suppressErrorDialogs);
-        return false;
+        return std::nullopt;
     }
 
     // The builder's frame signs are inherited from an unoriented manifest
@@ -12327,14 +12418,15 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     // normals oriented away from the scroll center so the bottom strip's
     // vertical, the display ups, and the cut views all agree per fiber and
     // across rebuilds.
-    std::vector<cv::Vec3f> orientedNormals;
+    SessionLineViews built;
+    auto& orientedNormals = built.orientedNormals;
     try {
         orientedNormals = orientedLineNormalsForSession(session);
     } catch (const std::exception& ex) {
         session.error = ex.what();
         showError(tr("Could not create line annotation views: %1").arg(QString::fromStdString(session.error)),
                   session.suppressErrorDialogs);
-        return false;
+        return std::nullopt;
     }
     session.displayField = displayFieldForSession(session, orientedNormals);
     for (const size_t index : session.displayField.resetControls)
@@ -12351,20 +12443,20 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
         saveFiberDisplayAnnotations(session, stillValid);
         // The metadata save can show a save-error modal of its own.
         if (!alive || (stillValid && !stillValid())) {
-            return false;
+            return std::nullopt;
         }
         showError(tr("Normal offset reset to 0 for %1 control points because their stored normals could not be projected into the cross-section plane.")
                       .arg(session.displayField.resetControls.size()), session.suppressErrorDialogs);
         // The warning is modal: nothing of the controller or the session is
         // touched, and nothing published, unless both are still valid.
         if (!alive || (stillValid && !stillValid())) {
-            return false;
+            return std::nullopt;
         }
     }
-    const bool hasManualNormals = std::any_of(session.controlPoints.begin(), session.controlPoints.end(),
+    const bool hasManualNormals = built.hasManualNormals = std::any_of(session.controlPoints.begin(), session.controlPoints.end(),
         [](const auto& control) { return control.displayNormal.has_value(); });
 
-    vc::lasagna::LineViewSurfaces views;
+    auto& views = built.views;
     vc::lasagna::LineModel displayLine;
     try {
         displayLine = session.optimizedLine;
@@ -12413,73 +12505,66 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
         showError(tr("Could not create line annotation views: %1")
                       .arg(QString::fromStdString(session.error)),
                   session.suppressErrorDialogs);
-        return false;
+        return std::nullopt;
     }
 
-    std::vector<cv::Vec3f> linePoints;
+    auto& linePoints = built.linePoints;
     linePoints.reserve(displayLine.points.size());
     for (const auto& point : displayLine.points) {
         linePoints.push_back({static_cast<float>(point.position[0]),
                               static_cast<float>(point.position[1]),
                               static_cast<float>(point.position[2])});
     }
+    return built;
+}
 
-    // Anchor the new strips' parameterization on what the live strip cameras
-    // are viewing BEFORE any registration: the strip viewers keep their raw
-    // camera coordinates when they adopt the replacements, so shifting the
-    // new surfaces (instead of correcting the cameras afterwards) is the only
-    // ordering where no frame — including the adoption-triggered render — is
-    // ever rendered with the drifted arc-length mapping.
-    // The markers are built here, before the anchoring, because the anchoring
-    // carries the strip cameras' positions relative to the controls; the
-    // views below adopt this same list.
+std::vector<double> LineAnnotationController::generatedWindingAngles(const std::vector<cv::Vec3f>& linePoints) const
+{
+    // Winding angles for the side cut's half-wrap window (see the side
+    // overlay in LineAnnotationDialog). Same center reference chain as
+    // orientedLineNormalsForSession, which already loaded the umbilicus:
+    // umbilicus, else the volume center; with neither the angles stay NaN
+    // and the side cut shows the whole line as before.
+    constexpr float kNanF = std::numeric_limits<float>::quiet_NaN();
+    cv::Vec2f volumeCenterXY{kNanF, kNanF};
+    try {
+        if (const auto volume = _state->currentVolume()) {
+            volumeCenterXY = {static_cast<float>(volume->sliceWidth()) * 0.5f,
+                              static_cast<float>(volume->sliceHeight()) * 0.5f};
+        }
+    } catch (...) {
+    }
+    return vc3d::line_annotation::unwrappedGeneratedWindingAngles(
+            linePoints,
+            [this, volumeCenterXY](const cv::Vec3f& point) -> cv::Vec3f {
+                if (_scrollUmbilicus) {
+                    try {
+                        return _scrollUmbilicus->vector_to_umbilicus(point);
+                    } catch (...) {
+                    }
+                }
+                if (std::isfinite(volumeCenterXY[0])) {
+                    return {volumeCenterXY[0] - point[0],
+                            volumeCenterXY[1] - point[1],
+                            0.0f};
+                }
+                return {kNanF, kNanF, kNanF};
+            });
+}
+
+bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& session,
+                                                         const std::function<bool()>& stillValid)
+{
+    if (!session.cycleParts.empty()) return materializeCycleViews(session, stillValid, nullptr);
+    auto built = buildSessionLineViews(session, stillValid);
+    if (!built) return false;
+    auto& views = built->views;
+    auto& linePoints = built->linePoints;
+    auto& orientedNormals = built->orientedNormals;
+    const bool hasManualNormals = built->hasManualNormals;
+    // The markers the views adopt; the install anchors the strips on them.
     std::vector<LineAnnotationDialog::GeneratedOverlay::ControlPointMarker>
         controlMarkers = controlMarkersForSession(session);
-    if (auto* anchorPane = paneForSurface(session.surfaceName);
-        anchorPane && anchorPane->dialog) {
-        anchorPane->dialog->anchorGeneratedStripSurfacesForUpdate(
-            views.lineSurface.get(),
-            views.lineSideSlice.get(),
-            views.stripPositionMap,
-            linePoints,
-            controlMarkers,
-            session.lineRevision);
-    }
-
-    // Everything the session currently shows, retained so a failed install can
-    // put it back. The registered surfaces are replaced under the same names
-    // before the dialog has accepted their replacements — live viewers render
-    // the new planes immediately, and the pose carry-over below deliberately
-    // reads what is registered at replacement time — so a failure must restore
-    // rather than blank. That mattered less when only an edit reached this
-    // path; it now also runs after umbilicus and volume changes, where the
-    // user changed nothing and losing the on-screen views is a pure loss.
-    const std::vector<std::string> previousSurfaceNames =
-        session.generatedSurfaceNames;
-    std::vector<std::pair<std::string, std::shared_ptr<Surface>>>
-        previousSurfaces;
-    previousSurfaces.reserve(previousSurfaceNames.size());
-    for (const auto& name : previousSurfaceNames) {
-        previousSurfaces.emplace_back(name, _state->surface(name));
-    }
-    const std::string previousLineSurfaceName = session.generatedLineSurfaceName;
-    const std::string previousLineSideSliceName =
-        session.generatedLineSideSliceName;
-
-    for (const auto& name : session.generatedSurfaceNames) {
-        _state->setSurface(name, nullptr);
-    }
-    session.generatedSurfaceNames.clear();
-    const std::string generatedPrefix = session.surfaceName.empty()
-        ? nextSurfaceName()
-        : session.surfaceName;
-    session.generatedLineSurfaceName = generatedPrefix + "_line_surface";
-    session.generatedLineSideSliceName = generatedPrefix + "_line_side_slice";
-
-    _state->setSurface(session.generatedLineSurfaceName, views.lineSurface);
-    _state->setSurface(session.generatedLineSideSliceName, views.lineSideSlice);
-    session.generatedSurfaceNames.push_back(session.generatedLineSurfaceName);
-    session.generatedSurfaceNames.push_back(session.generatedLineSideSliceName);
 
     const cv::Vec3d displaySeed = session.seedPoint;
     const cv::Vec3f seedPoint{static_cast<float>(displaySeed[0]),
@@ -12488,7 +12573,6 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     const cv::Vec3f focusPoint = session.focusedControlPoint
         ? toVec3f(*session.focusedControlPoint)
         : seedPoint;
-
     LineAnnotationDialog::GeneratedViews generatedViews;
     generatedViews.fiberWidth = session.fiberWidth;
     generatedViews.fiberWidthGapFraction = session.fiberWidthGapFraction;
@@ -12498,10 +12582,8 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
             cv::norm(session.displayField.controlBaselines[i]) > 0
                 ? session.displayField.controlOffsets[i] * 180.0 / std::acos(-1.0)
                 : std::numeric_limits<double>::quiet_NaN());
-    generatedViews.lineSurfaceName = session.generatedLineSurfaceName;
     generatedViews.lineSurfaceTitle = tr("Line Surface");
     generatedViews.lineSurface = views.lineSurface;
-    generatedViews.lineSideSliceName = session.generatedLineSideSliceName;
     generatedViews.lineSideSliceTitle = tr("Line Side Slice");
     generatedViews.lineSideSlice = views.lineSideSlice;
     generatedViews.linePoints = std::move(linePoints);
@@ -12510,39 +12592,7 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     generatedViews.stripPositionMap.lineRevision = session.lineRevision;
     generatedViews.lineNormals = std::move(orientedNormals);
     if (hasManualNormals) generatedViews.displayLineNormals = session.displayField.normals;
-    {
-        // Winding angles for the side cut's half-wrap window (see the side
-        // overlay in LineAnnotationDialog). Same center reference chain as
-        // orientedLineNormalsForSession, which already loaded the umbilicus:
-        // umbilicus, else the volume center; with neither the angles stay NaN
-        // and the side cut shows the whole line as before.
-        constexpr float kNanF = std::numeric_limits<float>::quiet_NaN();
-        cv::Vec2f volumeCenterXY{kNanF, kNanF};
-        try {
-            if (const auto volume = _state->currentVolume()) {
-                volumeCenterXY = {static_cast<float>(volume->sliceWidth()) * 0.5f,
-                                  static_cast<float>(volume->sliceHeight()) * 0.5f};
-            }
-        } catch (...) {
-        }
-        generatedViews.lineWindingAngles =
-            vc3d::line_annotation::unwrappedGeneratedWindingAngles(
-                generatedViews.linePoints,
-                [this, volumeCenterXY](const cv::Vec3f& point) -> cv::Vec3f {
-                    if (_scrollUmbilicus) {
-                        try {
-                            return _scrollUmbilicus->vector_to_umbilicus(point);
-                        } catch (...) {
-                        }
-                    }
-                    if (std::isfinite(volumeCenterXY[0])) {
-                        return {volumeCenterXY[0] - point[0],
-                                volumeCenterXY[1] - point[1],
-                                0.0f};
-                    }
-                    return {kNanF, kNanF, kNanF};
-                });
-    }
+    generatedViews.lineWindingAngles = generatedWindingAngles(generatedViews.linePoints);
     generatedViews.branchLinePoints = generatedBranchLinePointsForSession(session);
     generatedViews.branchLinks = generatedBranchLinkMarkers(session.branches);
     generatedViews.seedPoint = seedPoint;
@@ -12579,6 +12629,71 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     generatedViews.initialFitWholeLine = session.initialFitWholeLine;
     generatedViews.spanAlignmentMetrics =
         generatedSpanAlignmentMetricsForSession(session);
+    return installGeneratedViews(session, std::move(generatedViews));
+}
+
+// Shows built views in the session's window: registers the strips and the
+// cut planes under the session's names and hands them to the dialog. On a
+// refusal what was on screen is put back.
+bool LineAnnotationController::installGeneratedViews(LineAnnotationSession& session,
+                                                     LineAnnotationDialog::GeneratedViews generatedViews)
+{
+    const cv::Vec3f seedPoint = generatedViews.seedPoint;
+    // Anchor the new strips' parameterization on what the live strip cameras
+    // are viewing BEFORE any registration: the strip viewers keep their raw
+    // camera coordinates when they adopt the replacements, so shifting the
+    // new surfaces (instead of correcting the cameras afterwards) is the only
+    // ordering where no frame — including the adoption-triggered render — is
+    // ever rendered with the drifted arc-length mapping.
+    // The anchoring carries the strip cameras' positions relative to the
+    // controls: the markers are the ones the views adopt.
+    if (auto* anchorPane = paneForSurface(session.surfaceName);
+        anchorPane && anchorPane->dialog) {
+        anchorPane->dialog->anchorGeneratedStripSurfacesForUpdate(
+            generatedViews.lineSurface.get(),
+            generatedViews.lineSideSlice.get(),
+            generatedViews.stripPositionMap,
+            generatedViews.linePoints,
+            generatedViews.controlPoints,
+            session.lineRevision);
+    }
+
+    // Everything the session currently shows, retained so a failed install can
+    // put it back. The registered surfaces are replaced under the same names
+    // before the dialog has accepted their replacements — live viewers render
+    // the new planes immediately, and the pose carry-over below deliberately
+    // reads what is registered at replacement time — so a failure must restore
+    // rather than blank. That mattered less when only an edit reached this
+    // path; it now also runs after umbilicus and volume changes, where the
+    // user changed nothing and losing the on-screen views is a pure loss.
+    const std::vector<std::string> previousSurfaceNames =
+        session.generatedSurfaceNames;
+    std::vector<std::pair<std::string, std::shared_ptr<Surface>>>
+        previousSurfaces;
+    previousSurfaces.reserve(previousSurfaceNames.size());
+    for (const auto& name : previousSurfaceNames) {
+        previousSurfaces.emplace_back(name, _state->surface(name));
+    }
+    const std::string previousLineSurfaceName = session.generatedLineSurfaceName;
+    const std::string previousLineSideSliceName =
+        session.generatedLineSideSliceName;
+
+    for (const auto& name : session.generatedSurfaceNames) {
+        _state->setSurface(name, nullptr);
+    }
+    session.generatedSurfaceNames.clear();
+    const std::string generatedPrefix = session.surfaceName.empty()
+        ? nextSurfaceName()
+        : session.surfaceName;
+    session.generatedLineSurfaceName = generatedPrefix + "_line_surface";
+    session.generatedLineSideSliceName = generatedPrefix + "_line_side_slice";
+
+    _state->setSurface(session.generatedLineSurfaceName, generatedViews.lineSurface);
+    _state->setSurface(session.generatedLineSideSliceName, generatedViews.lineSideSlice);
+    generatedViews.lineSurfaceName = session.generatedLineSurfaceName;
+    generatedViews.lineSideSliceName = session.generatedLineSideSliceName;
+    session.generatedSurfaceNames.push_back(session.generatedLineSurfaceName);
+    session.generatedSurfaceNames.push_back(session.generatedLineSideSliceName);
 
     // Re-registration replaces planes that live viewers render immediately, and
     // the dialog only re-poses them to the current line position afterwards.
@@ -12629,7 +12744,6 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
         camera = pane->dialog->panes().front().viewer->cameraState();
         camera.zOffset = 0.0f;
     }
-
     if (!pane->dialog->setGeneratedLineViews(std::move(generatedViews), camera)) {
         // Restore what was on screen: drop the rejected replacements, then
         // re-register the retained surfaces under their old names and hand the
@@ -12666,6 +12780,112 @@ bool LineAnnotationController::materializeGeneratedViews(LineAnnotationSession& 
     // orientation.
     session.orientationEpoch = _orientationEpoch;
     return true;
+}
+
+namespace {
+// The blank strip between two stretches of a cycle (voxels).
+constexpr double kApprovalCycleGapVx = 96.0;
+} // namespace
+
+bool LineAnnotationController::materializeCycleViews(LineAnnotationSession& window,
+                                                     const std::function<bool()>& stillValid,
+                                                     const LineAnnotationSession* changed)
+{
+    const auto fail = [&](const std::string& reason) {
+        window.error = reason;
+        showError(tr("Could not create the cycle's views: %1").arg(QString::fromStdString(reason)),
+                  window.suppressErrorDialogs);
+        return false;
+    };
+    // Every stretch's fiber is built as its own approval window builds it;
+    // the window shows the stretches of those strips, joined.
+    // `changed`: the one stretch whose fiber changed; the others keep the
+    // strips they have. Without it every fiber is built again.
+    for (auto& part : window.cycleParts) {
+        if (part.views && changed && part.session.get() != changed) continue;
+        part.views.reset();
+        auto views = buildSessionLineViews(*part.session, stillValid);
+        if (!views) {
+            window.error = part.session->error;
+            return false;  // the build said why
+        }
+        part.views = std::make_shared<SessionLineViews>(std::move(*views));
+    }
+    std::vector<vc::lasagna::LineViewPart> parts;
+    for (const auto& part : window.cycleParts) parts.push_back({&part.views->views, part.firstPoint, part.lastPoint});
+    const auto builtOf = [&](size_t at) -> const SessionLineViews& { return *window.cycleParts[at].views; };
+    const size_t builtCount = window.cycleParts.size();
+    vc::lasagna::JoinedLineViews joined;
+    try {
+        joined = vc::lasagna::joinLineViewParts(parts, kApprovalCycleGapVx);
+    } catch (const std::exception& ex) {
+        return fail(ex.what());
+    }
+
+    LineAnnotationDialog::GeneratedViews generatedViews;
+    generatedViews.fiberWidth = window.fiberWidth;
+    generatedViews.fiberWidthGapFraction = window.fiberWidthGapFraction;
+    generatedViews.lineSurfaceTitle = tr("Line Surface");
+    generatedViews.lineSurface = joined.views.lineSurface;
+    generatedViews.lineSideSliceTitle = tr("Line Side Slice");
+    generatedViews.lineSideSlice = joined.views.lineSideSlice;
+    generatedViews.lineUpVectors = joined.views.lineUpVectors;
+    generatedViews.stripPositionMap = joined.views.stripPositionMap;
+    generatedViews.stripPositionMap.lineRevision = window.lineRevision;
+    generatedViews.lineRevision = window.lineRevision;
+    window.cycleControls.clear();
+    bool manualNormals = false;
+    for (size_t at = 0; at < builtCount; ++at) manualNormals = manualNormals || builtOf(at).hasManualNormals;
+    for (size_t at = 0; at < builtCount; ++at) {
+        const auto& built = builtOf(at);
+        const auto& part = window.cycleParts[at];
+        const auto& session = *part.session;
+        if (joined.partOffsets[at] != part.offset) return fail("the joined strips do not match the cycle's line");
+        const auto first = std::ptrdiff_t(part.firstPoint), end = std::ptrdiff_t(part.lastPoint) + 1;
+        const auto append = [&](std::vector<cv::Vec3f>& to, const std::vector<cv::Vec3f>& from) {
+            to.insert(to.end(), from.begin() + first, from.begin() + end);
+        };
+        append(generatedViews.linePoints, built.linePoints);
+        if (at + 1 < builtCount) generatedViews.lineBreaks.push_back(generatedViews.linePoints.size() - 1);
+        append(generatedViews.lineNormals, built.orientedNormals);
+        // The directed display correction where a fiber has one; a fiber
+        // without keeps its oriented normals there.
+        if (manualNormals)
+            append(generatedViews.displayLineNormals,
+                   built.hasManualNormals && session.displayField.normals.size() == built.linePoints.size()
+                       ? session.displayField.normals : built.orientedNormals);
+        // The fiber's control points on the stretch, numbered along the window's line.
+        const double shift = double(part.offset) - double(part.firstPoint);
+        for (auto marker : controlMarkersForSession(session)) {
+            if (!(marker.linePosition >= double(part.firstPoint) && marker.linePosition <= double(part.lastPoint)))
+                continue;
+            const size_t own = marker.controlIndex;
+            marker.linePosition += shift;
+            marker.controlIndex = window.cycleControls.size();
+            marker.isSeed = false;
+            window.cycleControls.emplace_back(at, own);
+            generatedViews.controlPoints.push_back(std::move(marker));
+            generatedViews.controlAngleOffsetsDegrees.push_back(
+                own < session.displayField.controlOffsets.size() &&
+                        cv::norm(session.displayField.controlBaselines[own]) > 0
+                    ? session.displayField.controlOffsets[own] * 180.0 / std::acos(-1.0)
+                    : std::numeric_limits<double>::quiet_NaN());
+        }
+    }
+    generatedViews.hasManualDisplayNormals = manualNormals;
+    generatedViews.lineWindingAngles = generatedWindingAngles(generatedViews.linePoints);
+    // The window opens on the first stretch.
+    const auto& opening = window.cycleParts.front();
+    const double openingLast = double(opening.lastPoint - opening.firstPoint);
+    generatedViews.seedPoint = generatedViews.linePoints.front();
+    generatedViews.focusPoint = generatedViews.seedPoint;
+    generatedViews.seedLineIndex = 0;
+    generatedViews.initialCenterIndex = int(std::llround(std::clamp(window.focusedLinePosition, 0.0, openingLast)));
+    generatedViews.initialStripLinePositionRange = std::pair{0.0, openingLast};
+    generatedViews.initialCurrentCutFollowsStripMouse = !window.disableInitialGeneratedHoverFollow;
+    window.shownLineNormals = generatedViews.lineUpVectors;
+    window.shownLineNormalsRevision = window.lineRevision;
+    return installGeneratedViews(window, std::move(generatedViews));
 }
 
 void LineAnnotationController::handleShowAsMesh(const std::string& surfaceName)
@@ -14812,6 +15032,9 @@ void LineAnnotationController::dispatchSideStripIntersectionQuery(
     if (request.sourceFiberId != 0) {
         request.excludedFiberIds.push_back(request.sourceFiberId);
     }
+    // A cycle's window: its strip runs along every one of the cycle's fibers.
+    for (const auto& part : pane->session->cycleParts)
+        if (part.session->fiberId != 0) request.excludedFiberIds.push_back(part.session->fiberId);
     std::sort(request.excludedFiberIds.begin(), request.excludedFiberIds.end());
     request.excludedFiberIds.erase(std::unique(request.excludedFiberIds.begin(),
                                                request.excludedFiberIds.end()),
@@ -18457,15 +18680,6 @@ void LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::st
     openFiberWithControlPoint(fiberId, controlIndex, lineIndex, std::nullopt, false, &open);
 }
 
-namespace {
-// A cycle's stretches are shown at one scale, each in a window as wide as
-// its stretch, between a width the window's controls need and one a strip
-// still renders at.
-constexpr double kApprovalCyclePixelsPerVoxel = 2.5;
-constexpr double kApprovalCycleMinimumWidth = 900.0;
-constexpr double kApprovalCycleMaximumWidth = 4000.0;
-} // namespace
-
 void LineAnnotationController::openCycleApproval(const std::string& runUuid,
                                                  const std::vector<ApprovalCycleStretch>& stretches)
 {
@@ -18476,38 +18690,69 @@ void LineAnnotationController::openCycleApproval(const std::string& runUuid,
                          "fiber %1. Select a solve that covers the cycle.").arg(stretch.fiberId));
             return;
         }
-    // Once for the whole cycle: its windows open beside each other.
     flushAllPendingSessionAutoSaves();
     if (!prepareForUserFacingLineAnnotationOpen()) return;
-    QPointer<LineAnnotationCycleHost> host = new LineAnnotationCycleHost;
+    // The window's session: no fiber of its own, the stretches as its parts.
+    auto window = std::make_shared<LineAnnotationSession>();
+    window->readOnly = true;
+    window->suppressFiberSave = true;
+    window->approvalMode = true;
+    window->approvalRun = runUuid;
+    window->fiberFileName = tr("cycle of %1 stretches").arg(stretches.size()).toStdString();
+    size_t offset = 0;
     for (size_t i = 0; i < stretches.size(); ++i) {
         const auto& stretch = stretches[i];
         ApprovalOpen open;
         open.runUuid = runUuid;
         open.lineFrom = stretch.lineFrom;
         open.lineTo = stretch.lineTo;
-        open.host = host;
-        // The same scale in every window, within what one window can show.
-        open.hostWidth = int(std::clamp(stretch.lengthVx * kApprovalCyclePixelsPerVoxel,
-                                        kApprovalCycleMinimumWidth, kApprovalCycleMaximumWidth));
-        open.hostHeading = tr("Stretch %1 of %2 · %3 · %4 vx")
-                               .arg(i + 1).arg(stretches.size()).arg(stretch.label)
-                               .arg(stretch.lengthVx, 0, 'f', 0);
         open.cycleRelations = stretch.relations;
-        const int before = host ? host->stretchCount() : 0;
+        std::shared_ptr<LineAnnotationSession> part;
+        open.prepared = &part;
         openFiberWithControlPoint(stretch.fiberId, std::nullopt, int(std::lround(stretch.lineFrom)), std::nullopt,
                                   false, &open);
-        if (!host || host->stretchCount() == before) {
+        const size_t points = part ? part->optimizedLine.points.size() : 0;
+        if (points < 2 || !(stretch.lineTo > stretch.lineFrom)) {
             // The open said why. A cycle is reviewed whole or not at all.
             showError(tr("The cycle was NOT opened for approval: stretch %1 of %2 (fiber %3) could not be opened.")
                           .arg(i + 1).arg(stretches.size()).arg(stretch.fiberId));
-            if (host) delete host.data();
             return;
         }
+        LineAnnotationSession::CyclePart entry;
+        entry.firstPoint = size_t(std::clamp(std::floor(stretch.lineFrom), 0.0, double(points - 2)));
+        entry.lastPoint = size_t(std::clamp(std::ceil(stretch.lineTo), double(entry.firstPoint + 1), double(points - 1)));
+        entry.offset = offset;
+        offset += entry.lastPoint - entry.firstPoint + 1;
+        for (size_t point = entry.firstPoint; point <= entry.lastPoint; ++point)
+            window->optimizedLine.points.push_back({part->optimizedLine.points[point].position, {}, true});
+        part->cycleWindow = window;
+        part->suppressErrorDialogs = part->suppressErrorDialogs || _errorDialogsSuppressed;
+        entry.session = std::move(part);
+        window->cycleParts.push_back(std::move(entry));
     }
-    emit lineAnnotationHostRequested(host, tr("Cycle Approval"));
-    host->show();
-    host->showStretch(0);
+    // The window shows the first fiber's width and reads the normals the
+    // stretches were opened with; its stretch is the whole cycle.
+    const auto& opening = *window->cycleParts.front().session;
+    window->fiberWidth = opening.fiberWidth;
+    window->fiberWidthGapFraction = opening.fiberWidthGapFraction;
+    window->dataset = opening.dataset;
+    window->normalSampler = opening.normalSampler;
+    window->usingFiberNormals = opening.usingFiberNormals;
+    window->selectedDatasetLocation = opening.selectedDatasetLocation;
+    window->selectedLasagnaManifestIdentity = opening.selectedLasagnaManifestIdentity;
+    window->selectedManifestPath = opening.selectedManifestPath;
+    window->workingToBaseScale = opening.workingToBaseScale;
+    window->lineRevision = 1;
+    window->approvalSelection = std::pair{0.0, double(offset - 1)};
+    window->seedPoint = window->optimizedLine.points.front().position;
+    window->focusedControlPoint = window->seedPoint;
+    window->focusedLinePosition = 0.5 * double(window->cycleParts.front().lastPoint - window->cycleParts.front().firstPoint);
+    setSessionOptimizationState(*window, SessionOptimizationState::Optimized);
+    CChunkedVolumeViewer::CameraState camera;
+    camera.scale = 1.0f;
+    auto sourcePlane = std::make_shared<PlaneSurface>(toVec3f(window->seedPoint), cv::Vec3f{0.0f, 0.0f, 1.0f});
+    launchSession(SourceKind::Plane, nextSurfaceName(), std::move(sourcePlane), camera, {0.0, 0.0, 1.0},
+                  std::move(window));
 }
 
 bool LineAnnotationController::fiberHasApproval(const std::string& fiberUuid) const
@@ -18594,9 +18839,6 @@ bool LineAnnotationController::loadApprovalLayer(LineAnnotationSession& session,
                         .arg(session.approvalLine.size()).arg(linePoints));
     session.approvalMode = true;
     session.approvalRun = open.runUuid;
-    session.approvalHost = open.host;
-    session.approvalHostWidth = open.hostWidth;
-    session.approvalHostHeading = open.hostHeading;
     session.approvalCycleRelations = open.cycleRelations;
     session.approvalStretches.clear();
     session.approvalStretchCurrent.clear();
@@ -18687,7 +18929,15 @@ void LineAnnotationController::connectApprovalEditing(LineAnnotationDialog* dial
             [this, surfaceName](size_t index, double degrees) {
                 auto* pane = paneForSurface(surfaceName);
                 if (!pane || !pane->session) return;
-                auto& session = *pane->session;
+                // In a cycle's window the control is one of a stretch's fiber.
+                std::shared_ptr<LineAnnotationSession> owned = pane->session;
+                if (!owned->cycleParts.empty()) {
+                    if (index >= owned->cycleControls.size()) return;
+                    const auto [part, control] = owned->cycleControls[index];
+                    owned = owned->cycleParts[part].session;
+                    index = control;
+                }
+                auto& session = *owned;
                 if (index >= session.controlPoints.size()) return;
                 if (!vc3d::line_annotation::isNormalPoint(session.controlPoints[index])) {
                     showError(tr("The normal was NOT changed: control point %1 belongs to the fiber. The approval "
@@ -18707,7 +18957,7 @@ void LineAnnotationController::connectApprovalEditing(LineAnnotationDialog* dial
                               session.suppressErrorDialogs);
                     return;
                 }
-                approvalPlaceNormalPoint(surfaceName, session.controlPoints[index].linePosition,
+                approvalPlaceNormalPointOn(owned, session.controlPoints[index].linePosition,
                     vc::fiber_tracer::rotateDisplayNormal(*baseline, *tangent, degrees * std::acos(-1.0) / 180.0));
             });
     // Shown only: the width belongs to the fiber and is not saved from here.
@@ -18731,6 +18981,12 @@ void LineAnnotationController::connectApprovalEditing(LineAnnotationDialog* dial
 // session without views (no window) shows its display field itself.
 bool LineAnnotationController::refreshApprovalViews(LineAnnotationSession& session)
 {
+    // A stretch of a cycle is shown by the cycle's window.
+    if (const auto window = session.cycleWindow.lock()) {
+        if (materializeCycleViews(*window, {}, &session)) return true;
+        session.error = window->error;
+        return false;
+    }
     if (!session.suppressGeneratedViews) return materializeGeneratedViews(session);
     try {
         session.displayField = displayFieldForSession(session, orientedLineNormalsForSession(session));
@@ -18743,17 +18999,41 @@ bool LineAnnotationController::refreshApprovalViews(LineAnnotationSession& sessi
     return true;
 }
 
+std::optional<LineAnnotationController::CycleTarget> LineAnnotationController::cycleTargetAt(
+    const LineAnnotationSession& window, double joinedPosition) const
+{
+    if (!std::isfinite(joinedPosition)) return std::nullopt;
+    for (const auto& part : window.cycleParts) {
+        const double first = double(part.offset), last = double(part.offset + part.lastPoint - part.firstPoint);
+        if (joinedPosition >= first && joinedPosition <= last)
+            return CycleTarget{part.session, double(part.firstPoint) + joinedPosition - first};
+    }
+    return std::nullopt;
+}
+
 void LineAnnotationController::approvalPlaceNormalPoint(const std::string& surfaceName, double linePosition,
                                                         std::optional<cv::Vec3d> normal)
 {
-    namespace la = vc3d::line_annotation;
     auto* pane = paneForSurface(surfaceName);
     if (!pane || !pane->session) {
         showError(tr("The normal point was NOT set: no approval window owns the surface '%1'.")
                       .arg(QString::fromStdString(surfaceName)), false);
         return;
     }
-    const std::shared_ptr<LineAnnotationSession> owned = pane->session;
+    if (pane->session->cycleParts.empty()) return approvalPlaceNormalPointOn(pane->session, linePosition, normal);
+    const auto target = cycleTargetAt(*pane->session, linePosition);
+    if (!target) {
+        showError(tr("The normal point was NOT set: the position lies between two stretches of the cycle."),
+                  pane->session->suppressErrorDialogs);
+        return;
+    }
+    approvalPlaceNormalPointOn(target->session, target->linePosition, normal);
+}
+
+void LineAnnotationController::approvalPlaceNormalPointOn(const std::shared_ptr<LineAnnotationSession>& owned,
+                                                          double linePosition, std::optional<cv::Vec3d> normal)
+{
+    namespace la = vc3d::line_annotation;
     auto& session = *owned;
     const auto refuse = [&](const QString& reason) {
         showError(tr("The normal point was NOT set: %1.").arg(reason), session.suppressErrorDialogs);
@@ -18832,7 +19112,17 @@ void LineAnnotationController::approvalDeleteNormalPoint(const std::string& surf
     namespace la = vc3d::line_annotation;
     auto* pane = paneForSurface(surfaceName);
     if (!pane || !pane->session || !pane->session->approvalMode) return;
-    const std::shared_ptr<LineAnnotationSession> owned = pane->session;
+    std::shared_ptr<LineAnnotationSession> owned = pane->session;
+    if (!owned->cycleParts.empty()) {
+        const auto target = cycleTargetAt(*owned, linePosition);
+        if (!target) {
+            showError(tr("Nothing was deleted: the position lies between two stretches of the cycle."),
+                      owned->suppressErrorDialogs);
+            return;
+        }
+        owned = target->session;
+        linePosition = target->linePosition;
+    }
     auto& session = *owned;
     std::optional<size_t> nearest;
     for (size_t i = 0; i < session.controlPoints.size(); ++i) {
@@ -18891,7 +19181,16 @@ void LineAnnotationController::approvalSetCrossingState(const std::string& surfa
 {
     auto* pane = paneForSurface(surfaceName);
     if (!pane || !pane->session || !pane->session->approvalMode) return;
-    auto& session = *pane->session;
+    // In a cycle's window the crossing is one of a stretch's fiber.
+    std::shared_ptr<LineAnnotationSession> owned = pane->session;
+    if (!owned->cycleParts.empty() && index >= 0 && size_t(index) < owned->cycleCrossings.size()) {
+        const auto [part, crossing] = owned->cycleCrossings[size_t(index)];
+        owned = owned->cycleParts[part].session;
+        index = int(crossing);
+    } else if (!owned->cycleParts.empty()) {
+        index = -1;
+    }
+    auto& session = *owned;
     QString error;
     if (index < 0 || size_t(index) >= session.approvalCrossings.size())
         error = tr("this crossing is no longer listed");
@@ -18971,12 +19270,33 @@ void LineAnnotationController::approvalSetState(const std::string& surfaceName, 
     if (!pane || !pane->session || !pane->session->approvalMode) return;
     const std::shared_ptr<LineAnnotationSession> owned = pane->session;
     auto& session = *owned;
-    const auto refuse = [&](const QString& reason) {
-        showError(tr("The state was NOT set: %1.").arg(reason), session.suppressErrorDialogs);
-        pushApprovalDisplay(session);
-    };
-    if (!session.approvalSelection) return refuse(tr("no stretch is selected; set its start and end first"));
-    if (aspect < 0 || aspect > 1 || state < 0 || state > 2) return refuse(tr("unknown aspect or state"));
+    QStringList errors;
+    if (!session.approvalSelection) {
+        errors << tr("no stretch is selected; set its start and end first");
+    } else if (session.cycleParts.empty()) {
+        QString error;
+        if (!approvalApplyState(session, aspect, state, error)) errors << error;
+    } else {
+        // The selection of a cycle's window: on every stretch it reaches.
+        pushApprovalDisplay(session);  // brings the stretches' selections up to date
+        for (const auto& part : session.cycleParts) {
+            if (!part.session->approvalSelection) continue;
+            QString error;
+            if (!approvalApplyState(*part.session, aspect, state, error))
+                errors << tr("fiber %1: %2").arg(fiberDisplayNameFromFileName(part.session->fiberFileName), error);
+        }
+    }
+    if (!errors.isEmpty())
+        showError(tr("The state was NOT set: %1.").arg(errors.join(QStringLiteral("; "))),
+                  session.suppressErrorDialogs);
+    pushApprovalDisplay(session);
+}
+
+bool LineAnnotationController::approvalApplyState(LineAnnotationSession& session, int aspect, int state,
+                                                  QString& error)
+{
+    if (!session.approvalSelection) { error = tr("no stretch is selected"); return false; }
+    if (aspect < 0 || aspect > 1 || state < 0 || state > 2) { error = tr("unknown aspect or state"); return false; }
     const auto before = session.approvalStretches;
     const auto beforeCurrent = session.approvalStretchCurrent;
     // Stale stretches are dropped with the first change: they describe a line that is gone.
@@ -18989,15 +19309,19 @@ void LineAnnotationController::approvalSetState(const std::string& surfaceName, 
                                           session.approvalSelection->first, session.approvalSelection->second,
                                           vc::objects::FiberStretchState(state), session.approvalLine);
     } catch (const std::exception& ex) {
-        return refuse(QString::fromUtf8(ex.what()));
+        error = QString::fromUtf8(ex.what());
+        return false;
     }
     session.approvalStretches = stretches;
     session.approvalStretchCurrent.assign(stretches.size(), 1);
     if (!saveApprovalLayer(session)) {
+        // The save said why in a message of its own.
         session.approvalStretches = before;
         session.approvalStretchCurrent = beforeCurrent;
+        error = QString::fromStdString(session.error);
+        return false;
     }
-    pushApprovalDisplay(session);
+    return true;
 }
 
 bool LineAnnotationController::saveApprovalLayer(LineAnnotationSession& session)
@@ -19103,7 +19427,65 @@ namespace {
 constexpr double kApprovalCycleRelationToleranceVx = 150.0;
 } // namespace
 
-void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& session)
+void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& shown)
+{
+    // A stretch of a cycle is shown by the cycle's window.
+    const auto window = shown.cycleWindow.lock();
+    auto& session = window ? *window : shown;
+    LineAnnotationDialog::ApprovalDisplay display;
+    if (session.cycleParts.empty()) {
+        display = approvalDisplayOf(session);
+    } else {
+        // Every stretch's own display, moved onto the window's line. The
+        // window's selection is one range of that line; each stretch works
+        // on the part of it that lies on its fiber.
+        display.selection = session.approvalSelection;
+        session.cycleCrossings.clear();
+        std::optional<int> geometry, normals;
+        for (size_t at = 0; at < session.cycleParts.size(); ++at) {
+            const auto& part = session.cycleParts[at];
+            const double first = double(part.firstPoint), last = double(part.lastPoint);
+            const double shift = double(part.offset) - first;
+            part.session->approvalSelection.reset();
+            if (session.approvalSelection) {
+                const double from = std::max(session.approvalSelection->first - shift, first);
+                const double to = std::min(session.approvalSelection->second - shift, last);
+                if (to > from) part.session->approvalSelection = std::pair{from, to};
+            }
+            auto own = approvalDisplayOf(*part.session);
+            const auto move = [&](const std::vector<std::pair<double, double>>& from,
+                                  std::vector<std::pair<double, double>>& to) {
+                for (const auto& [a, b] : from)
+                    if (std::min(b, last) > std::max(a, first))
+                        to.emplace_back(std::max(a, first) + shift, std::min(b, last) + shift);
+            };
+            move(own.approvedGeometry, display.approvedGeometry);
+            move(own.approvedNormals, display.approvedNormals);
+            move(own.broken, display.broken);
+            move(own.stale, display.stale);
+            for (const auto& control : part.session->controlPoints)
+                if (vc3d::line_annotation::isNormalPoint(control) && control.linePosition >= first &&
+                    control.linePosition <= last)
+                    ++display.normalPoints;
+            for (size_t i = 0; i < own.crossings.size(); ++i) {
+                if (own.crossings[i].linePosition < first || own.crossings[i].linePosition > last) continue;
+                own.crossings[i].linePosition += shift;
+                display.crossings.push_back(std::move(own.crossings[i]));
+                session.cycleCrossings.emplace_back(at, i);
+            }
+            if (!part.session->approvalSelection) continue;
+            // One state over all the selected stretches, or mixed.
+            geometry = !geometry || *geometry == own.geometryState ? own.geometryState : -1;
+            normals = !normals || *normals == own.normalsState ? own.normalsState : -1;
+        }
+        display.geometryState = geometry.value_or(0);
+        display.normalsState = normals.value_or(0);
+    }
+    for (auto& pane : _panes)
+        if (pane.session.get() == &session && pane.dialog) pane.dialog->setApprovalDisplay(display);
+}
+
+LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayOf(LineAnnotationSession& session)
 {
     namespace la = vc3d::line_annotation;
     using namespace vc::objects;
@@ -19179,8 +19561,7 @@ void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& sessio
         shown.kind = crossing.kind;
         display.crossings.push_back(std::move(shown));
     }
-    for (auto& pane : _panes)
-        if (pane.session.get() == &session && pane.dialog) pane.dialog->setApprovalDisplay(display);
+    return display;
 }
 
 void LineAnnotationController::installFiberCommit(FiberCommitJob& job, const FiberCommitResult& result)

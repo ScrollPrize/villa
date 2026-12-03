@@ -240,6 +240,11 @@ private:
     [[nodiscard]] std::optional<ScaffoldCrossingPlace> placeScaffoldCrossing(
         uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid,
         double otherArc) const;
+    // What opening stretches reads of the store's fibers, kept for as long
+    // as those fibers and the solve's frame stay as they are.
+    struct ScaffoldOpenCache;
+    mutable std::shared_ptr<ScaffoldOpenCache> _scaffoldOpenCache;
+    [[nodiscard]] ScaffoldOpenCache& scaffoldOpenCache() const;
     // The fiber's name, or the start of its uuid when it has none.
     [[nodiscard]] QString scaffoldFiberLabel(const std::string& fiberUuid) const;
     // The approval dock's current row, as a fiber and control range of the

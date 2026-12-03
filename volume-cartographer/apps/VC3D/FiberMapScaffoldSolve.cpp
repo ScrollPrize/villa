@@ -1838,10 +1838,19 @@ void ScaffoldApprovalPanel::rebuild()
                         : strategy == Strategy::SolvedFlatCycles ? vc::fiber_graph::ScaffoldCycleGoal::SolvedFlat
                                                                  : vc::fiber_graph::ScaffoldCycleGoal::Contradictory;
     if (strategy != Strategy::Stretches && !view->constraints.empty()) {
-        std::vector<std::string> cycleFibers;
-        const auto cycles = vc::fiber_graph::scaffoldContradictoryCycles(
-            view->constraints, cycleOptions, std::size_t(std::max(1, QThread::idealThreadCount())), cycleReport,
-            cycleFibers);
+        // The search reads the run's constraints only: it is made once per
+        // run and list, and kept while approvals change the rows around it.
+        if (_cycleSearch.runUuid != view->run.runUuid || _cycleSearch.goal != int(cycleOptions.goal)) {
+            _cycleSearch = {};
+            _cycleSearch.runUuid = view->run.runUuid;
+            _cycleSearch.goal = int(cycleOptions.goal);
+            _cycleSearch.cycles = vc::fiber_graph::scaffoldContradictoryCycles(
+                view->constraints, cycleOptions, std::size_t(std::max(1, QThread::idealThreadCount())),
+                _cycleSearch.report, _cycleSearch.fibers);
+        }
+        cycleReport = _cycleSearch.report;
+        const auto& cycleFibers = _cycleSearch.fibers;
+        const auto& cycles = _cycleSearch.cycles;
         for (const auto& cycle : cycles) {
             Entry entry;
             entry.row.kind = Row::Kind::Cycle;

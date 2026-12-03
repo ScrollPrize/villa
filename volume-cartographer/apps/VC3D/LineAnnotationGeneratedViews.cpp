@@ -182,6 +182,29 @@ QPointF generatedStripLinePositionToScene(CChunkedVolumeViewer* viewer,
                                         static_cast<float>(surfacePoint[1]));
 }
 
+std::optional<QPointF> generatedStripCrossSectionPointToScene(
+    CChunkedVolumeViewer* viewer, QuadSurface* surface, double linePosition,
+    const vc::lasagna::LineStripPositionMap* positionMap, const cv::Vec3f& volumePoint)
+{
+    const auto* points = viewer && surface ? surface->rawPointsPtr() : nullptr;
+    if (!points || points->rows < 2 || points->cols < 1) return std::nullopt;
+    const double gridColumn = positionMap && positionMap->valid()
+        ? positionMap->originalPositionToStripGridColumn(linePosition)
+        : linePosition;
+    if (!std::isfinite(gridColumn)) return std::nullopt;
+    const int column = std::clamp(static_cast<int>(std::lround(gridColumn)), 0, points->cols - 1);
+    const cv::Vec3f first = (*points)(0, column), last = (*points)(points->rows - 1, column);
+    if (first[0] == -1.f || last[0] == -1.f) return std::nullopt;
+    const cv::Vec3f across = last - first;
+    const double length2 = across.dot(across);
+    if (!(length2 > 0.0)) return std::nullopt;
+    // Rows from the first row, along the strip's own direction there.
+    const double row = (volumePoint - first).dot(across) / length2 * static_cast<double>(points->rows - 1);
+    if (!std::isfinite(row)) return std::nullopt;
+    const cv::Vec2d surfacePoint = surface->gridToSurface({gridColumn, row});
+    return viewer->surfaceCoordsToScene(static_cast<float>(surfacePoint[0]), static_cast<float>(surfacePoint[1]));
+}
+
 double generatedStripGridColumnFromScene(CChunkedVolumeViewer* viewer, const QPointF& scenePoint)
 {
     if (!viewer) {

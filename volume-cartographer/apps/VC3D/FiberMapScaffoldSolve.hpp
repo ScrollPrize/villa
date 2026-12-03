@@ -473,6 +473,15 @@ private:
     // refusal does not erase the counts.
     QLabel* _errorLabel = nullptr;
     std::vector<Row> _rows;
+    // The cycles last searched, for one run and goal.
+    struct CycleSearch {
+        std::string runUuid;
+        int goal = -1;
+        std::vector<vc::fiber_graph::ScaffoldCycle> cycles;
+        std::vector<std::string> fibers;
+        vc::fiber_graph::ScaffoldCycleReport report;
+    };
+    CycleSearch _cycleSearch;
     LabelLookup _labels;
     bool _rebuilding = false;
 };

@@ -903,9 +903,6 @@ CWindow::CWindow(size_t cacheSizeGB) :
             &LineAnnotationController::lineAnnotationWorkspaceRequested,
             this,
             &CWindow::openLineAnnotationWorkspace);
-    // A tab holding several windows (a cycle's approval): they are its own.
-    connect(_lineAnnotationController.get(), &LineAnnotationController::lineAnnotationHostRequested, this,
-            [this](QWidget* host, const QString& title) { showWorkspaceTab(host, title, true); });
     _fiberMapWorkspace = new FiberMapWorkspace(_state, _lineAnnotationController.get(), this);
     _fiberMapWorkspace->setProperty("workspaceId", QStringLiteral("fiber-map"));
     const int fiberMapIndex = _workspaceTabs->addTab(_fiberMapWorkspace, tr("Fiber Map"));
@@ -2553,23 +2550,16 @@ void CWindow::openLineAnnotationWorkspace(LineAnnotationDialog* dialog, const QS
     dialog->setWorkspaceEmbedded(true);
     dialog->enableFibers3D(_state, _lineAnnotationController.get(), _fiberCollection.get());
 
-    // An approval window is opened from the fiber map and closes back to it.
-    showWorkspaceTab(dialog, title.isEmpty() ? tr("Line Annotation") : title, dialog->approvalMode());
-}
-
-void CWindow::showWorkspaceTab(QWidget* widget, const QString& title, bool backToFiberMap)
-{
-    if (!_workspaceTabs || !widget) {
-        return;
-    }
-    int index = _workspaceTabs->indexOf(widget);
+    int index = _workspaceTabs->indexOf(dialog);
     if (index < 0) {
-        index = _workspaceTabs->addTab(widget, title);
-        auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), widget);
+        index = _workspaceTabs->addTab(dialog, title.isEmpty() ? tr("Line Annotation") : title);
+        auto* escapeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), dialog);
         escapeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
-        connect(escapeShortcut, &QShortcut::activated, widget, &QWidget::close);
-        QWidget* tabWidget = widget;
-        connect(widget, &QObject::destroyed, this, [this, tabWidget, backToFiberMap]() {
+        connect(escapeShortcut, &QShortcut::activated, dialog, &QWidget::close);
+        QWidget* tabWidget = dialog;
+        // An approval window is opened from the fiber map and closes back to it.
+        const bool backToFiberMap = dialog->approvalMode();
+        connect(dialog, &QObject::destroyed, this, [this, tabWidget, backToFiberMap]() {
             if (_destroyingWindow) {
                 return;
             }
@@ -2593,9 +2583,9 @@ void CWindow::showWorkspaceTab(QWidget* widget, const QString& title, bool backT
     }
 
     _workspaceTabs->setCurrentIndex(index);
-    widget->show();
-    widget->raise();
-    widget->setFocus(Qt::ShortcutFocusReason);
+    dialog->show();
+    dialog->raise();
+    dialog->setFocus(Qt::ShortcutFocusReason);
 }
 
 void CWindow::repeatLastLasagnaAction()
