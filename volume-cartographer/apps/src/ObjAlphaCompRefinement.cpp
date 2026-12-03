@@ -508,10 +508,14 @@ int process_tifxyz(const std::filesystem::path& src,
         // when it is missing (the save would make it anyway): an output that
         // does not exist yet is locked from the start too, and a second run
         // to it waits its turn rather than racing the first to it.
+        // A bare name has no parent in the path; it is the current folder.
         std::error_code ec;
-        fs::create_directories(target.parent_path(), ec);
+        const fs::path parent = fs::absolute(target, ec).parent_path();
+        if (!ec) {
+            fs::create_directories(parent, ec);
+        }
         if (ec) {
-            std::cerr << "cannot create " << target.parent_path() << ": " << ec.message()
+            std::cerr << "cannot create " << parent << " for " << target << ": " << ec.message()
                       << "; nothing was changed" << std::endl;
             return false;
         }
@@ -703,7 +707,24 @@ int process_tifxyz(const std::filesystem::path& src,
                   << " aside, so nothing was changed: " << e.what() << std::endl;
         return EXIT_FAILURE;
     }
+    // Puts the earlier report back after a failure. The journal first records
+    // that the earlier report is no longer aside, so a run stopped while it
+    // comes back never takes it for this run's report; if that cannot be
+    // recorded, the earlier report stays aside and the journal stays, and the
+    // next run on this output puts it back.
     const auto restoreStale = [&] {
+        if (journal && journal->retired) {
+            journal->retired = false;
+            try {
+                vc_objrefine::writeJournal(*journal);
+            } catch (const std::exception& e) {
+                std::cerr << "cannot record the rollback beside " << dst << " (" << e.what()
+                          << "); the earlier offset report stays in " << journal->aside
+                          << " until the next vc_objrefine run on " << dst << " puts it back" << std::endl;
+                journalEnd.keep = true;
+                return;
+            }
+        }
         if (staleReport) {
             const std::string where = vc_objrefine::restoreRetiredReport(*staleReport);
             if (!where.empty()) {

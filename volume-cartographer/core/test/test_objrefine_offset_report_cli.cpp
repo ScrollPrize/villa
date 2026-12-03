@@ -636,6 +636,25 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
         CHECK_FALSE(fs::exists(fresh));
     }
 
+    // Bare output names, new, in the current folder: a plain refine and a
+    // report-only run both work and are locked there.
+    const fs::path work = tmp.path / "work";
+    fs::create_directories(work);
+    const fs::path pReport = tmp.path / "report_only.json";
+    write_params(pReport, false, true);
+    CHECK(run_cli({vol.string(), src.string(), "out.tifxyz", pPlain.string()}, work) == 0);
+    CHECK(fs::exists(work / "out.tifxyz" / "x.tif"));
+    CHECK(run_cli({vol.string(), src.string(), "w035_offset_report", pReport.string()}, work) == 0);
+    CHECK(fs::exists(work / "w035_offset_report" / "report.json"));
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(work / "bare.tifxyz"), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), src.string(), "bare.tifxyz", pPlain.string()}, work) == 1);
+        CHECK_FALSE(fs::exists(work / "bare.tifxyz"));
+    }
+    CHECK(hidden_beside(work / "out.tifxyz").empty());
+
     // Replacing an existing surface writes this run's save id to meta.json,
     // and the journal is gone once the run ends.
     CHECK(run_cli({vol.string(), src.string(), deep.string(), pBoth.string()}) == 0);

@@ -112,7 +112,8 @@ finishes the job before anything else: if the new surface was saved, it
 keeps the new report and deletes the earlier one; otherwise it removes the
 new report and puts the earlier one back, recording in the journal that it
 has removed the new report before it does so, so that recovery stopped
-partway never mistakes the earlier report for the new one. Either way the
+partway never mistakes the earlier report for the new one. A run whose own
+save fails puts the earlier report back the same way. Either way the
 surface and its report come from the same run.
 
 ### Outputs

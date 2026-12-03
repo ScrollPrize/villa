@@ -715,6 +715,26 @@ TEST_CASE("an id from an earlier save does not count as this run's")
     CHECK(holdsReport(run.dir, "old"));
 }
 
+TEST_CASE("a run stopped after its failed save put the earlier report back keeps that report")
+{
+    // The state the save-error rollback leaves when it is stopped just before
+    // removing the journal: no new report, the journal marked not aside
+    // first, the earlier report back in place, the surface unchanged.
+    InterruptedRefine run(/*published=*/false);
+    run.journal.retired = false;
+    vc_objrefine::writeJournal(run.journal);
+    vc_objrefine::RetiredReport earlier;
+    earlier.dir = run.dir;
+    earlier.aside = run.journal.aside;
+    for (const char* name : vc_objrefine::kReportFileNames)
+        earlier.files.push_back(name);
+    REQUIRE(vc_objrefine::restoreRetiredReport(earlier).empty());
+
+    vc_objrefine::recoverInterruptedRefine(run.seg);
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+
 TEST_CASE("recovery stopped after it put the earlier report back keeps that report")
 {
     InterruptedRefine run;
