@@ -37,18 +37,41 @@ std::vector<OpenedVolumes::OfflineMisses> OpenedVolumes::offlineMisses()
     for (const auto& [key, level] : levels_) {
         if (!level) continue;
         auto chunks = level->array->offline_misses();
-        if (!chunks.empty())
-            result.push_back({key.first, key.second, std::move(chunks)});
+        if (chunks.empty()) continue;
+        // One record per physical level: arrays of one level that differ only
+        // by stream each recorded their own misses.
+        const auto same = std::find_if(result.begin(), result.end(), [&](const OfflineMisses& r) {
+            return r.location == key.location && r.level == key.level;
+        });
+        if (same == result.end()) {
+            result.push_back({key.location, key.level, std::move(chunks)});
+            continue;
+        }
+        same->chunks.insert(same->chunks.end(), chunks.begin(), chunks.end());
+        std::sort(same->chunks.begin(), same->chunks.end());
+        same->chunks.erase(std::unique(same->chunks.begin(), same->chunks.end()), same->chunks.end());
     }
     return result;
 }
 
+void OpenedVolumes::setVolumeStreams(std::shared_ptr<const vc3d::VolumeStreams> streams)
+{
+    std::lock_guard lock(mutex_);
+    streams_ = std::move(streams);
+}
+
 std::shared_ptr<vcr::zarr::OpenedArray> OpenedVolumes::open(const Volume& volume, int physical)
 {
-    auto& opened = levels_[{volume.sourceLocation(), physical}];
+    vc3d::DataStream stream = vc3d::DataStream::Raw;
+    if (streams_) {
+        if (const auto found = streams_->find(volume.id()); found != streams_->end())
+            stream = found->second;
+    }
+    auto& opened = levels_[{volume.sourceLocation(), physical, stream}];
     if (!opened) {
         auto options = volume.sourceOpenOptions();
         options.memoryCache = cache_;
+        options.activity = vc3d::dataActivity().meter(stream);
         opened = std::make_shared<vcr::zarr::OpenedArray>(
             vcr::zarr::openPyramidLevel(volume.sourceLocation(), physical, options));
     }
@@ -60,14 +83,20 @@ OpenedVolumes::Level OpenedVolumes::level(const Volume& volume, int level)
     std::lock_guard lock(mutex_);
     const int base = volume.baseScaleLevel();
     auto opened = open(volume, base + level);
+    const auto channel = opened->meta.shape.size() == 4
+        ? std::optional<std::int64_t>(volume.channel().value_or(0)) : std::nullopt;
     std::shared_ptr<vcr::reader_cuda::Reader> reader;
-    if (gpuCacheBytes_ && opened->meta.dtype == "|u1" && opened->meta.shape.size() == 3) {
-        auto& shared = readers_[opened->array.get()];
+    if (gpuCacheBytes_ && opened->meta.dtype == "|u1" &&
+        (opened->meta.shape.size() == 3 || opened->meta.shape.size() == 4)) {
+        auto& shared = readers_[{opened->array.get(), channel}];
         if (!shared)
-            shared = vc::cuda::makeReader(*opened->array, opened->meta.type, gpuPool_);
+            shared = vc::cuda::makeReader(*opened->array, opened->meta.type, gpuPool_, channel);
         reader = shared;
     }
-    return {opened, open(volume, base)->placement, std::move(reader)};
+    // Level zero is a coordinate frame, not necessarily a stored array: compact
+    // predictions often start at /2. A nonzero working base is a retained level.
+    const auto working = base == 0 ? vcr::zarr::LevelPlacement{} : open(volume, base)->placement;
+    return {opened, working, std::move(reader), channel};
 }
 
 const OpenedVolumes::Pyramid& OpenedVolumes::pyramid(const Volume& volume)

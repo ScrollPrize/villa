@@ -35,6 +35,7 @@
 
 #include "vc/core/util/PlaneSurface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/SurfaceQuerySet.hpp"
 
 Q_LOGGING_CATEGORY(lcViewerManager, "vc.viewer.manager")
 
@@ -102,6 +103,14 @@ cv::Vec3f clampToVolumeBounds(cv::Vec3f point, const std::shared_ptr<Volume>& vo
     return point;
 }
 
+// Measurement overlay switches shared by every manager (main and Spiral), so the View
+// menu and the agent bridge always act on the same set of viewers.
+vc3d::hud::Options& sharedHudOptions()
+{
+    static vc3d::hud::Options options;
+    return options;
+}
+
 std::vector<ViewerManager*>& managerRegistry()
 {
     static std::vector<ViewerManager*> registry;
@@ -118,6 +127,7 @@ ViewerManager::ViewerManager(CState* state,
     , _points(points)
 {
     managerRegistry().push_back(this);
+    _hudOptions = fleetHudOptions();
     using namespace vc3d::settings;
     QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
     const int savedOpacityPercent = settings.value(viewer::INTERSECTION_OPACITY, viewer::INTERSECTION_OPACITY_DEFAULT).toInt();
@@ -180,6 +190,7 @@ void ViewerManager::onStatusTick()
         if (v)
             v->refreshStatus();
     }
+    emit statusTicked();
 }
 
 VolumeViewerBase* ViewerManager::createViewer(const std::string& surfaceName,
@@ -252,6 +263,13 @@ VolumeViewerBase* ViewerManager::initializeChunkedViewer(CChunkedVolumeViewer* c
         baseViewer->setShowSurfaceNormals(showNormals);
     }
     chunkedViewer->setShowCoordinateFrame(_showCoordinateFrames);
+    chunkedViewer->graphicsView()->setHudOptions(_hudOptions);
+    // A drag that starts a profile line in one view disarms the others, and Escape in
+    // any view disarms them all: the menu armed every view, so one key undoes it.
+    connect(chunkedViewer->graphicsView(), &CVolumeViewerView::profileLineDrawStarted, this,
+            []() { ViewerManager::disarmFleetProfileLine(); });
+    connect(chunkedViewer->graphicsView(), &CVolumeViewerView::profileLineCancelled, this,
+            []() { ViewerManager::disarmFleetProfileLine(); });
 
     {
         using namespace vc3d::settings;
@@ -639,25 +657,17 @@ std::vector<std::optional<ViewerManager::SurfaceLocation>> ViewerManager::locate
                                                                                  float tolerance) const
 {
     std::vector<std::optional<SurfaceLocation>> result(points.size());
-    const auto session = _state ? _state->objectStoreSession() : nullptr;
-    if (points.empty() || !session || !_state->currentVolume() || !vc::objects::util::isUuid(surface.id)) return result;
+    if (points.empty()) return result;
     if (!std::isfinite(tolerance) || tolerance < 0) return result;
-    std::vector<std::array<double, 3>> queried;
-    std::vector<size_t> sources;
-    for (size_t i = 0; i < points.size(); ++i)
-        if (std::isfinite(points[i][0]) && std::isfinite(points[i][1]) && std::isfinite(points[i][2])) {
-            queried.push_back({points[i][0], points[i][1], points[i][2]});
-            sources.push_back(i);
-        }
-    const auto hits = SurfaceCatalog::nearest(*session, _state->surfaceSources(),
-                                              _state->annotationVolume().value_or(vc::project::AnnotationVolume{}),
-                                              {surface.id}, queried, tolerance);
-    for (size_t i = 0; i < queried.size(); ++i)
-        if (!hits[i].empty()) {
-            const auto& hit = hits[i].front();
-            result[sources[i]] =
-                SurfaceLocation{surface.gridToPtr({float(hit.grid[0]), float(hit.grid[1])}), float(hit.distance)};
-        }
+    // Query the displayed geometry, including historical surfaces and drafts.
+    // The borrowed identity cannot outlive this call; the index copies its grid.
+    SurfaceQuerySet index;
+    index.rebuild({SurfaceQuerySet::SurfacePtr(const_cast<QuadSurface*>(&surface), [](QuadSurface*) {})});
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!std::isfinite(points[i][0]) || !std::isfinite(points[i][1]) || !std::isfinite(points[i][2])) continue;
+        if (const auto hit = index.locate({points[i], tolerance, {}}))
+            result[i] = SurfaceLocation{hit->ptr, hit->distance};
+    }
     return result;
 }
 
@@ -688,6 +698,69 @@ void ViewerManager::setShowCoordinateFrames(bool show)
             chunkedViewer->setShowCoordinateFrame(show);
         }
     });
+}
+
+void ViewerManager::setHudOptions(const vc3d::hud::Options& options)
+{
+    if (_hudOptions == options) {
+        return;
+    }
+    _hudOptions = options;
+    forEachBaseViewer([&options](VolumeViewerBase* viewer) {
+        if (auto* chunkedViewer = dynamic_cast<CChunkedVolumeViewer*>(viewer)) {
+            chunkedViewer->graphicsView()->setHudOptions(options);
+            // Frames carry the measurement mask only while an overlay that reads
+            // samples is on; this renders one that does (a no-op when nothing changed).
+            chunkedViewer->requestRender("measurement overlays");
+        }
+    });
+    emit hudOptionsChanged(options);
+}
+
+const vc3d::hud::Options& ViewerManager::fleetHudOptions()
+{
+    return sharedHudOptions();
+}
+
+void ViewerManager::setFleetHudOptions(const vc3d::hud::Options& options)
+{
+    sharedHudOptions() = options;
+    for (auto* manager : allManagers()) {
+        if (manager) {
+            manager->setHudOptions(options);
+        }
+    }
+}
+
+void ViewerManager::disarmFleetProfileLine()
+{
+    for (auto* manager : allManagers()) {
+        if (!manager) {
+            continue;
+        }
+        manager->forEachBaseViewer([](VolumeViewerBase* viewer) {
+            if (auto* chunkedViewer = dynamic_cast<CChunkedVolumeViewer*>(viewer)) {
+                chunkedViewer->graphicsView()->armProfileLine(false);
+            }
+        });
+    }
+}
+
+void ViewerManager::armFleetProfileLine()
+{
+    vc3d::hud::Options options = fleetHudOptions();
+    options.lineProfile = true;
+    setFleetHudOptions(options);
+    for (auto* manager : allManagers()) {
+        if (!manager) {
+            continue;
+        }
+        manager->forEachBaseViewer([](VolumeViewerBase* viewer) {
+            if (auto* chunkedViewer = dynamic_cast<CChunkedVolumeViewer*>(viewer)) {
+                chunkedViewer->graphicsView()->armProfileLine(true);
+            }
+        });
+    }
 }
 
 void ViewerManager::setPlaneIntersectionLinesVisible(bool visible)

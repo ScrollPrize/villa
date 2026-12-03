@@ -1,8 +1,9 @@
 #include "fibers3d/Fiber3DData.hpp"
 #include "LineAnnotationGeneratedViews.hpp"
+#include <vc_object_store/objects/StoreReader.hpp>
 #include <vc_object_store/objects/FiberJson.hpp>
 #include <vc_object_store/Uuid.hpp>
-#include <QtTest/QtTest>
+#include "support/QtTestCompat.hpp"
 #include <QTemporaryDir>
 using namespace vc3d::fibers3d;
 using Json = nlohmann::json;
@@ -43,7 +44,11 @@ struct Fixture {
              {"hv_classification", {{"automatic_tag", family}}}};
         root.update(extras);
         const auto entry = vc::objects::decodeFiberJson(root.dump());
-        session->act(attachment, {{id, {}}}, [&](auto& db, auto& txn) { vc::objects::ingestGeometryBatch(db, txn, {entry}); });
+        auto request = session->newRequest(attachment);
+        session->readStore(attachment, [&](const vc::objects::StoreReader& reader, const auto&) {
+            vc::objects::addIngestOperation(request, reader, {entry});
+        });
+        session->submit(attachment, request);
         return id;
     }
 };
@@ -120,7 +125,81 @@ private slots:
         QCOMPARE(fiber.runs[0].firstPoint, int64_t(1));
         QCOMPARE(fiber.runs[1].firstPoint, int64_t(5));
         QCOMPARE(fiber.runs[0].styles, std::vector<SpanStyle>({SpanStyle::Gap}));
-        QCOMPARE(fiber.runs[1].styles, std::vector<SpanStyle>({SpanStyle::Gap, SpanStyle::Gap, SpanStyle::Solid}));
+        // The last segment lies beyond the outer control point at 7.
+        QCOMPARE(fiber.runs[1].styles, std::vector<SpanStyle>({SpanStyle::Gap, SpanStyle::Gap, SpanStyle::Tail}));
+    }
+
+    void generatedTailsLieBeyondTheOutermostShownControls()
+    {
+        using Marker = vc3d::line_annotation::GeneratedOverlay::ControlPointMarker;
+        const auto T = SpanStyle::Tail, S = SpanStyle::Solid;
+        vc3d::line_annotation::GeneratedViews views;
+        for (int i = 0; i < 10; ++i)
+            views.linePoints.emplace_back(float(i), 0, 0);
+        const auto control = [&](double live, double shown = std::numeric_limits<double>::quiet_NaN()) {
+            Marker m;
+            m.point = views.linePoints[size_t(std::isfinite(shown) ? shown : live)];
+            m.linePosition = live;
+            m.displayedLinePosition = shown;
+            return m;
+        };
+        views.controlPoints = {control(7), control(3)};
+        QCOMPARE(generatedAnnotationFiber(views).runs[0].styles, std::vector<SpanStyle>({T, T, T, S, S, S, S, T, T}));
+        // A provisional update: the displayed positions index the shown line.
+        views.controlPoints = {control(300, 3), control(700, 7)};
+        QCOMPARE(generatedAnnotationFiber(views).runs[0].styles, std::vector<SpanStyle>({T, T, T, S, S, S, S, T, T}));
+        // A gap between the controls keeps its style; tails stay tails.
+        views.controlPoints = {control(3), control(7)};
+        views.controlPoints[0].hasGapToNext = true;
+        QCOMPARE(generatedAnnotationFiber(views).runs[0].styles,
+                 std::vector<SpanStyle>({T, T, T, SpanStyle::Gap, SpanStyle::Gap, SpanStyle::Gap, SpanStyle::Gap, T, T}));
+        // A segment is a tail when its midpoint is outside the control range.
+        views.controlPoints = {control(2), control(7)};
+        views.controlPoints[0].displayedLinePosition = 2.5;
+        QCOMPARE(generatedAnnotationFiber(views).runs[0].styles, std::vector<SpanStyle>({T, T, S, S, S, S, S, T, T}));
+        // No range, no tails: fewer than two distinct finite positions.
+        for (const auto& controls : {std::vector<Marker>{}, std::vector<Marker>{control(4)}, std::vector<Marker>{control(4), control(4)},
+                                     std::vector<Marker>{control(4), Marker{}}}) {
+            views.controlPoints = controls;
+            QVERIFY(generatedAnnotationFiber(views).runs[0].styles.empty());
+        }
+        // Runs split by invalid points classify by their original indices.
+        views.controlPoints = {control(3), control(7)};
+        views.linePoints[5][0] = std::numeric_limits<float>::quiet_NaN();
+        const auto split = generatedAnnotationFiber(views);
+        QCOMPARE(split.runs.size(), size_t(2));
+        QCOMPARE(split.runs[0].styles, std::vector<SpanStyle>({T, T, T, S}));
+        QCOMPARE(split.runs[1].styles, std::vector<SpanStyle>({S, T, T}));
+    }
+
+    void generatedControls3DEqualSeesWhatTheSnapshotUses()
+    {
+        using Marker = vc3d::line_annotation::GeneratedOverlay::ControlPointMarker;
+        using vc3d::line_annotation::generatedControls3DEqual;
+        Marker a, b, invalid;
+        a.point = {1, 2, 3};
+        a.linePosition = 1;
+        b.point = {4, 5, 6};
+        b.linePosition = 5;
+        const std::vector<Marker> base{a, b, invalid};
+        QVERIFY(generatedControls3DEqual(base, base));  // non-finite fields equal themselves
+        auto changed = base;
+        changed[0].hasBranches = true;  // links do not reach the 3D snapshot
+        QVERIFY(generatedControls3DEqual(base, changed));
+        const auto differs = [&](auto&& edit) {
+            auto other = base;
+            edit(other);
+            return !generatedControls3DEqual(base, other);
+        };
+        QVERIFY(differs([](auto& c) { c[1].point[0] = 9; }));
+        QVERIFY(differs([](auto& c) { c[1].displayedLinePosition = 4; }));
+        QVERIFY(differs([](auto& c) { c[0].displayedLinePosition = 1; c[0].linePosition = 100; }));
+        QVERIFY(differs([](auto& c) { c[0].hasGapToNext = true; }));
+        QVERIFY(differs([](auto& c) { c[0].hasDamagedToNext = true; }));
+        QVERIFY(differs([](auto& c) { c[0].isBreak = true; }));
+        QVERIFY(differs([](auto& c) { c[1].isKollesisTermination = true; }));
+        QVERIFY(differs([](auto& c) { std::swap(c[0], c[1]); }));
+        QVERIFY(differs([](auto& c) { c.pop_back(); }));
     }
 
     void generatedBreakMarkersDoNotInventGapSpans()
@@ -151,6 +230,21 @@ private slots:
         QCOMPARE(scene.fibers[0].key, storeFiberKey(f.attachment, id));
         QCOMPARE(scene.fibers[0].runs[0].points.back(), (Point{10, 0, 0}));
         QCOMPARE(scene.fibers[0].lengthMm, 0.08);
+    }
+    void geometryOnlyEditUsesActualPointsAndLength()
+    {
+        using namespace vc::objects;
+        Fixture f;
+        const auto id = f.add("H", {{0,0,0}, {10,0,0}, {20,0,0}, {30,0,0}});
+        f.session->editCurrent(f.attachment, {id}, [&](const StoreReader&, const auto&) {
+            vc::geometry::Fiber geometry; geometry.linePoints = {{1,0,0}, {3,0,0}};
+            return std::vector<TransactionOperation>{UpdateGeometryArraysOp{id, vc::geometry::encode(geometry), {}}};
+        });
+        const auto scene = loadStore(f.source(), {});
+        QCOMPARE(scene.fibers.size(), size_t{1});
+        QCOMPARE(scene.fibers[0].runs[0].points.size(), size_t{2});
+        QCOMPARE(scene.fibers[0].runs[0].points.back(), (Point{3,0,0}));
+        QCOMPARE(scene.fibers[0].lengthMm, .016);
     }
     void filtersSelectionAndLengthOrder()
     {

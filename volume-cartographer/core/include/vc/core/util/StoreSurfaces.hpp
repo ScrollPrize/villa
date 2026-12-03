@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 #include <vc_object_store/objects/ToolObjects.hpp>
+#include <vc_object_store/objects/VolumeTransforms.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -26,8 +27,8 @@ double parseVoxelScale(const std::string& value);
 
 // Surface objects for command-line tools as QuadSurfaces: `--store PATH` with
 // `--surface UUID` inputs and new surface outputs that record their
-// provenance. The store's ToolObjects keeps what was read, decides frames and
-// pins, and waits for the hub (objects().finish()).
+// provenance. The store's ToolObjects keeps what was read and decides frames
+// and pins; objects().finish() drains its writes.
 class StoreSurfaces {
 public:
     StoreSurfaces(const std::filesystem::path& store, const std::string& tool);
@@ -39,9 +40,11 @@ public:
     // With `volume`, in those voxels through the store's transformed view
     // (bound to the volume, or registered to it); otherwise in stored units. Only
     // a surface loaded in stored units, or whose mapping to the voxels is the
-    // identity, can be written back.
+    // identity, can be written back. `mapping`, when given, receives the affine
+    // this load applied to the stored coordinates (identity without `volume`).
     std::unique_ptr<QuadSurface> load(const std::string& uuid, bool applyValidity = true,
-                                      const std::optional<vc::objects::VolumeVoxels>& volume = std::nullopt);
+                                      const std::optional<vc::objects::VolumeVoxels>& volume = std::nullopt,
+                                      vc::objects::VolumeAffine* mapping = nullptr);
     // A new surface object holding `surface`. Its meta keeps the surface's meta
     // (e.g. area) except tifxyz file keys and status tags (`tags` are the record's); meta.provenance records the tool, its
     // parameters and the source objects. It is bound to `volume` when given,
@@ -52,9 +55,10 @@ public:
                        const std::vector<std::string>& sources = {}, const std::vector<std::string>& tags = {},
                        const std::optional<vc::objects::VolumeVoxels>& volume = std::nullopt);
     // Publish the edited vertices of a surface this tool loaded, checked against
-    // the revision it loaded; relationships are kept as recorded. The grid must
-    // keep its size. Returns the new geometry revision.
-    std::string update(const std::string& uuid, QuadSurface& surface);
+    // the version it loaded; relationships are kept as recorded. The grid must
+    // keep its size. Returns the object's numbered version afterwards (the
+    // loaded one when nothing changed).
+    int64_t update(const std::string& uuid, QuadSurface& surface);
 
     vc::objects::ToolObjects& objects() { return objects_; }
 

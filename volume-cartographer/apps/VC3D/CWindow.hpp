@@ -1,4 +1,6 @@
 #pragma once
+#include "DataActivityTracker.hpp"
+#include <array>
 #include <vc_reader/catalog.hpp>
 
 #include <cstddef>
@@ -69,10 +71,12 @@ class SurfacePanelController;
 class SurfaceCatalog;
 class StoreSurfaceOverlayController;
 class MenuActionController;
+class StoreImportController;
 class VolumeAttachmentController;
 class SegmentationGrower;
 class ViewerControlsPanel;
 class QLabel;
+class DataActivityIndicator;
 class QMainWindow;
 class QMenu;
 class QSpinBox;
@@ -98,6 +102,7 @@ class CWindow : public QMainWindow
     Q_OBJECT
 
     friend class MenuActionController;
+    friend class StoreImportController;
     friend class VolumeAttachmentController;
     friend class AgentBridgeServer;
 
@@ -118,9 +123,10 @@ public slots:
     void onFocusViewsRequested(uint64_t collectionId, std::optional<vc::PointRef> point);
 
 public:
-    // Status bar and conflict prompt for an attached hosted replica.
-    void updateHubStatus();
-    void promptHubConflicts();
+    // Each hosted store's freshness (current as of its last check, or
+    // disconnected) and pending saves, in the status bar.
+    void updateHostedStatus();
+    void updateDataActivityIndicators();
     enum class VolumeOpenError {
         None,
         PackageLoadFailed,
@@ -173,6 +179,8 @@ private:
     void UpdateVolpkgLabel(int filterCounter);
     void updateVolumePackageEmptyState();
     void showStatusBarMessage(const QString& text, int timeout = 0);
+    // Crash recovery of drafts (settings: object_store/draft_*).
+    void startDraftRecovery();
     void clearStatusBarMessage();
 
 
@@ -189,7 +197,7 @@ private:
                     QString* errorMessage = nullptr,
                     const QString& preferredVolumeId = {},
                     VolumeOpenError* openError = nullptr);
-    void CloseVolume(void);
+    bool CloseVolume();
 
 
     void setVolume(std::shared_ptr<Volume> newvol);
@@ -292,8 +300,10 @@ private:
     QPointer<QLabel> _lineAnnotationLengthLabel;
     QLabel* _sharedCacheStatsLabel{nullptr};
     QLabel* _persistentCacheLowSpaceLabel{nullptr};
-    QLabel* _hubStatusLabel{nullptr};
-    std::vector<std::string> _hubPromptedConflicts;
+    QLabel* _hostedStatusLabel{nullptr};
+    // Right-most in the status bar: raw data, fibre predictions, Lasagna.
+    std::array<DataActivityIndicator*, 3> _dataActivityIndicators{};
+    std::array<vc3d::DataActivityTracker, 3> _dataActivityTrackers;
     QLabel* _persistentCacheWarningText{nullptr};
     QFrame* _persistentCacheWarningBanner{nullptr};
     QTimer* _statusMessageTimer{nullptr};
@@ -348,6 +358,7 @@ private:
     std::unique_ptr<SurfaceCatalog> _surfaceCatalog;
     std::unique_ptr<SurfacePanelController> _surfacePanel;
     std::unique_ptr<VolumeAttachmentController> _volumeAttachmentController;
+    std::unique_ptr<StoreImportController> _storeImportController;
     std::unique_ptr<MenuActionController> _menuController;
     // runner for command line tools
     CommandLineToolRunner* _cmdRunner;

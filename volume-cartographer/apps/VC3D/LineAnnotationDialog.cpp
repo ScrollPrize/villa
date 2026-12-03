@@ -1,5 +1,7 @@
 #include "LineAnnotationDialog.hpp"
 #include "fibers3d/Fiber3DPanel.hpp"
+#include "elements/PaneBorder.hpp"
+#include "elements/SpinBoxFit.hpp"
 #include <QDockWidget>
 #include "vc/fiber_tracer/FiberDisplay.hpp"
 
@@ -385,7 +387,7 @@ QString spanAlignmentMetricToolTip(
         return status + tooltip;
     }
     if (metric.pending) {
-        return status + QObject::tr("Sampling Lasagna normals.");
+        return status + QObject::tr("Sampling annotation normals.");
     }
     if (!metric.error.empty()) {
         return status + QString::fromStdString(metric.error);
@@ -772,11 +774,16 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     _lasagnaDatasetMenu = annotationMenu->addMenu(tr("Lasagna dataset"));
     _lasagnaDatasetMenu->setToolTipsVisible(true);
     _lasagnaDatasetMenu->menuAction()->setToolTip(
-        tr("Select the Lasagna dataset used for line annotation."));
+        tr("Select the external normal dataset, used when the normal source is Lasagna."));
     _fiberInferenceDatasetMenu = annotationMenu->addMenu(tr("Fiber dataset"));
     _fiberInferenceDatasetMenu->setToolTipsVisible(true);
     _fiberInferenceDatasetMenu->menuAction()->setToolTip(
         tr("Select the fiber inference dataset used for line annotation."));
+    _normalSourceMenu = annotationMenu->addMenu(tr("Tracing / annotation normals"));
+    _normalSourceMenu->setToolTipsVisible(true);
+    _normalSourceMenu->menuAction()->setToolTip(
+        tr("The normal source is saved with the project.\n"
+           "Select Lasagna explicitly to use the attached Lasagna normal volume instead."));
     {
         // Fiber model backend: the neural fiber-follow model (a vesuvius
         // checkpoint, run by the Python environment VC3D was started from)
@@ -968,6 +975,52 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     });
     // Reopening the menu discards uncommitted edits (setValue back to the
     // applied values also re-disables the Apply buttons via valueChanged).
+    // Max extrap CP dist: a menu row like the two above, but applied as it is
+    // edited (it only moves a placement limit, nothing is re-solved).
+    auto* maxDistanceRow = new QWidget(annotationMenu);
+    auto* maxDistanceLayout = new QHBoxLayout(maxDistanceRow);
+    maxDistanceLayout->setContentsMargins(28, 3, 12, 3);
+    maxDistanceLayout->setSpacing(8);
+    auto* maxDistanceLabel = new QLabel(tr("Max extrap CP dist"), maxDistanceRow);
+    const QString maxDistanceTooltip = tr(
+        "Maximum optimized-line arclength in base voxels for placing a control "
+        "point beyond either outermost control point; 0 means unlimited.");
+    maxDistanceLabel->setToolTip(maxDistanceTooltip);
+    maxDistanceLayout->addWidget(maxDistanceLabel);
+    maxDistanceLayout->addStretch(1);
+    _maxControlPointExtrapolationDistanceSpin = new QSpinBox(maxDistanceRow);
+    _maxControlPointExtrapolationDistanceSpin->setObjectName(
+        QStringLiteral("lineAnnotationMaxControlDistanceSpinBox"));
+    _maxControlPointExtrapolationDistanceSpin->setRange(0, 1000000);
+    _maxControlPointExtrapolationDistanceSpin->setValue(0);
+    _maxControlPointExtrapolationDistanceSpin->setSuffix(tr(" base vx"));
+    _maxControlPointExtrapolationDistanceSpin->setSpecialValueText(tr("unlimited"));
+    _maxControlPointExtrapolationDistanceSpin->setToolTip(maxDistanceTooltip);
+    {
+        QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+        _maxControlPointExtrapolationDistanceSpin->setValue(
+            settings.value(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
+                           vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX_DEFAULT)
+                .toInt());
+    }
+    maxDistanceLayout->addWidget(_maxControlPointExtrapolationDistanceSpin);
+    {
+        auto* action = new QWidgetAction(annotationMenu);
+        action->setDefaultWidget(maxDistanceRow);
+        annotationMenu->addAction(action);
+    }
+    connect(_maxControlPointExtrapolationDistanceSpin,
+            qOverload<int>(&QSpinBox::valueChanged),
+            this,
+            [this](int value) {
+                QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
+                settings.setValue(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
+                                  value);
+                // The allowance also positions the keyboard pan's synthetic
+                // boundary targets; rebase a running pan onto the new ones.
+                rebaseArrowPanTargets();
+                updateGeneratedDynamicOverlaysFast(false, false);
+            });
     connect(annotationMenu, &QMenu::aboutToShow, this,
             [this, lengthApply, extrapolationApply, breakExtrapolationApply]() {
         _initialCenterlineLengthSpin->setValue(_appliedInitialCenterlineLengthVx);
@@ -1099,42 +1152,7 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
         });
     }
 
-    auto* maxDistanceLabel = new QLabel(tr("Max extrap CP dist"), buttonRow);
-    const QString maxDistanceTooltip = tr(
-        "Maximum optimized-line arclength in base voxels for placing a control "
-        "point beyond either outermost control point; 0 means unlimited.");
-    maxDistanceLabel->setToolTip(maxDistanceTooltip);
-    maxDistanceLabel->installEventFilter(this);
-    buttonLayout->addWidget(maxDistanceLabel);
-    _maxControlPointExtrapolationDistanceSpin = new QSpinBox(buttonRow);
-    _maxControlPointExtrapolationDistanceSpin->setObjectName(
-        QStringLiteral("lineAnnotationMaxControlDistanceSpinBox"));
-    _maxControlPointExtrapolationDistanceSpin->setRange(0, 1000000);
-    _maxControlPointExtrapolationDistanceSpin->setValue(0);
-    _maxControlPointExtrapolationDistanceSpin->setSuffix(tr(" base vx"));
-    _maxControlPointExtrapolationDistanceSpin->setSpecialValueText(tr("unlimited"));
-    _maxControlPointExtrapolationDistanceSpin->setToolTip(maxDistanceTooltip);
-    {
-        QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
-        _maxControlPointExtrapolationDistanceSpin->setValue(
-            settings.value(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
-                           vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX_DEFAULT)
-                .toInt());
-    }
-    _maxControlPointExtrapolationDistanceSpin->installEventFilter(this);
-    buttonLayout->addWidget(_maxControlPointExtrapolationDistanceSpin);
-    connect(_maxControlPointExtrapolationDistanceSpin,
-            qOverload<int>(&QSpinBox::valueChanged),
-            this,
-            [this](int value) {
-                QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
-                settings.setValue(vc3d::settings::line_annotation::MAX_CONTROL_POINT_DISTANCE_VX,
-                                  value);
-                // The allowance also positions the keyboard pan's synthetic
-                // boundary targets; rebase a running pan onto the new ones.
-                rebaseArrowPanTargets();
-                updateGeneratedDynamicOverlaysFast(false, false);
-            });
+    fitToolbarSpinBoxes();
     {
         QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
         const double savedArrowPanSpeed =
@@ -1246,6 +1264,7 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
     _mdiArea = new QMdiArea(content);
     _mdiArea->installEventFilter(this);
     _layout->addWidget(_mdiArea);
+    addPaneBorder(_mdiArea);
 
     restoreWindowGeometry();
     restoreGeneratedViewStateSettings();
@@ -1391,8 +1410,28 @@ void LineAnnotationDialog::updateFiberFollowMenu()
     }
 }
 
+void LineAnnotationDialog::setNormalSource(const std::string& source)
+{
+    _normalSource = source;
+    rebuildDatasetMenus();
+}
+
 void LineAnnotationDialog::rebuildDatasetMenus()
 {
+    if (_normalSourceMenu) {
+        _normalSourceMenu->clear();
+        const auto selected = QString::fromStdString(_normalSource);
+        for (const auto& [key, label] : std::vector<std::pair<QString, QString>>{
+                 {QStringLiteral("fiber"), tr("Predicted fiber normals")},
+                 {QStringLiteral("lasagna"), tr("Lasagna normals")}}) {
+            auto* action = _normalSourceMenu->addAction(label);
+            action->setCheckable(true);
+            action->setChecked(selected == key);
+            connect(action, &QAction::triggered, this, [this, key]() {
+                emit normalSourceSelectionChanged(key.toStdString());
+            });
+        }
+    }
     auto populateMenu =
         [this](QMenu* menu,
                const std::vector<std::pair<std::string, std::string>>& options,
@@ -1633,9 +1672,11 @@ void LineAnnotationDialog::setGeneratedControlPoints(
     if (_closing || !_hasGeneratedViews) {
         return;
     }
+    const auto previousControls = std::move(_generatedViews.controlPoints);
     _generatedViews.controlPoints = std::move(controlPoints);
     invalidateStripContextIndex();
     rebaseProvisionalControlArcLengths();
+    noteFibers3DControlsChanged(previousControls);
     _generatedViews.spanAlignmentMetrics.clear();
     _generatedControlIndex =
         vc3d::line_annotation::buildGeneratedControlPointLinePositionIndex(
@@ -1645,6 +1686,7 @@ void LineAnnotationDialog::setGeneratedControlPoints(
     // refreshes leave the pan running.
     rebaseArrowPanTargets();
     rebuildGeneratedOverlays();
+    syncFibers3D();
 }
 
 void LineAnnotationDialog::setGeneratedBranchOverlayData(
@@ -1657,6 +1699,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
     if (_closing || !_hasGeneratedViews) {
         return;
     }
+    const auto previousControls = _generatedViews.controlPoints;
     vc3d::line_annotation::replaceGeneratedBranchOverlayData(
         _generatedViews,
         std::move(controlPoints),
@@ -1665,6 +1708,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
         std::move(spanAlignmentMetrics));
     invalidateStripContextIndex();
     rebaseProvisionalControlArcLengths();
+    noteFibers3DControlsChanged(previousControls);
     _generatedControlIndex =
         vc3d::line_annotation::buildGeneratedControlPointLinePositionIndex(
             _generatedViews.controlPoints);
@@ -1673,6 +1717,7 @@ void LineAnnotationDialog::setGeneratedBranchOverlayData(
     // healthy pans; re-selecting the targets handles deleted ones.
     rebaseArrowPanTargets();
     rebuildGeneratedOverlays(requestSideStripIntersections);
+    syncFibers3D();
 }
 
 
@@ -1788,31 +1833,68 @@ void LineAnnotationDialog::setOptimizationBusy(bool busy, bool blockInput)
         overlay->hide();
         _optimizationOverlay = overlay;
     }
-    if (!_optimizationBadge) {
-        // Passive counterpart of the overlay: a top-center pill that never
-        // takes input, for solves the user may keep editing through.
-        auto* badge = new QLabel(tr("Optimizing…"), content);
-        badge->setObjectName(QStringLiteral("lineAnnotationOptimizationBadge"));
-        badge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        badge->setAttribute(Qt::WA_StyledBackground, true);
-        badge->setAlignment(Qt::AlignCenter);
-        badge->setStyleSheet(QStringLiteral(
-            "#lineAnnotationOptimizationBadge {"
-            " background-color: rgba(32, 32, 32, 190); color: white;"
-            " font-weight: 600; border-radius: 4px; padding: 3px 12px; }"));
-        badge->hide();
-        _optimizationBadge = badge;
-    }
     updateOptimizationOverlayGeometry();
+    // Only the input-blocking solve dims the panes; a solve the user may keep
+    // editing through shows in the pane frames alone (updatePaneBorders).
     const bool showOverlay = busy && blockInput;
-    const bool showBadge = busy && !blockInput && !_fiberTraceRunning;
     _optimizationOverlay->setVisible(showOverlay);
-    _optimizationBadge->setVisible(showBadge);
     if (showOverlay) {
         _optimizationOverlay->raise();
     }
-    if (showBadge) {
-        _optimizationBadge->raise();
+}
+
+void LineAnnotationDialog::noteLineSolveStopped()
+{
+    _paneActivity.noteSolveStopped();
+    updatePaneBorders();
+}
+
+void LineAnnotationDialog::setFiberModelPreparing(bool preparing)
+{
+    _paneActivity.setModelPreparing(preparing);
+    updatePaneBorders();
+}
+
+LineAnnotationDialog::SynchronousSolveScope::SynchronousSolveScope(LineAnnotationDialog* dialog)
+    : _dialog(dialog)
+{
+    if (_dialog) {
+        _dialog->_paneActivity.enterSynchronousSolve();
+        // The GUI thread is about to block in the solve: paint now.
+        _dialog->updatePaneBorders(true);
+    }
+}
+
+LineAnnotationDialog::SynchronousSolveScope::~SynchronousSolveScope()
+{
+    if (_dialog) {
+        _dialog->_paneActivity.leaveSynchronousSolve();
+        _dialog->updatePaneBorders();
+    }
+}
+
+void LineAnnotationDialog::addPaneBorder(QWidget* pane)
+{
+    if (!pane) {
+        return;
+    }
+    std::erase_if(_paneBorders, [](const QPointer<PaneBorder>& border) { return !border; });
+    _paneBorders.emplace_back(new PaneBorder(pane, paneBorderColor()));
+}
+
+QColor LineAnnotationDialog::paneBorderColor() const
+{
+    // Green: the "optimized" status colour. Grey: idle.
+    return _paneActivity.active() ? QColor(40, 220, 120) : QColor(110, 110, 110);
+}
+
+void LineAnnotationDialog::updatePaneBorders(bool repaintNow)
+{
+    const QColor color = paneBorderColor();
+    for (const auto& border : _paneBorders) {
+        if (border) {
+            border->setColor(color, repaintNow);
+        }
     }
 }
 
@@ -1840,8 +1922,6 @@ void LineAnnotationDialog::setFiberTraceStatus(const QString& summary, const QSt
         : QStringLiteral("#fiberTraceStatus { background: rgba(50, 130, 180, 35); }"));
     setFiberTraceProgress(summary);
     _fiberTraceStatus->show();
-    if (running && _optimizationBadge)
-        _optimizationBadge->hide();
 }
 
 void LineAnnotationDialog::setFiberTraceProgress(const QString& summary)
@@ -1864,6 +1944,8 @@ void LineAnnotationDialog::setLineSolveActivity(bool running, bool pending)
     const bool changed = _lineSolveRunning != running || _lineSolvePending != pending;
     _lineSolveRunning = running;
     _lineSolvePending = pending;
+    _paneActivity.setSolveRunning(running);
+    updatePaneBorders();
     // Every geometry publish arrives BEFORE the controller's report on it
     // (a placement publishes its spliced controls, then queues the solve;
     // a landing publishes, then reports the solve finished), so a publish
@@ -2071,6 +2153,17 @@ void LineAnnotationDialog::enableFibers3D(CState* state, LineAnnotationControlle
         resizeDocks({dock}, {std::max(300, width()/3)}, Qt::Horizontal);
     });
     syncFibers3D();
+}
+
+void LineAnnotationDialog::noteFibers3DControlsChanged(
+    const std::vector<GeneratedOverlay::ControlPointMarker>& previousControls)
+{
+    // The 3D snapshot takes its tails, spans and markers from the control
+    // points; refreshes that leave those as they were (links, metrics) keep it.
+    if (!vc3d::line_annotation::generatedControls3DEqual(previousControls,
+                                                         _generatedViews.controlPoints)) {
+        _fibers3DDirty = true;
+    }
 }
 
 void LineAnnotationDialog::syncFibers3D()
@@ -2897,13 +2990,24 @@ bool LineAnnotationDialog::setGeneratedLineViews(
         return false;
     }
 
-    auto* outerSplitter = new QSplitter(Qt::Vertical, this);
+    // One frame around the four CT panes. A splitter adopts every child widget
+    // as a pane, so the frame sits on a plain holder around the outer splitter;
+    // the holder's margins keep the ring off the panes.
+    auto* ctPanes = new QWidget(this);
+    ctPanes->setObjectName(QStringLiteral("LineAnnotationCtPanes"));
+    auto* ctPanesLayout = new QVBoxLayout(ctPanes);
+    ctPanesLayout->setContentsMargins(PaneBorder::kWidthPx, PaneBorder::kWidthPx,
+                                      PaneBorder::kWidthPx, PaneBorder::kWidthPx);
+    ctPanesLayout->setSpacing(0);
+    auto* outerSplitter = new QSplitter(Qt::Vertical, ctPanes);
     outerSplitter->setObjectName(QStringLiteral("LineAnnotationOuterSplitter"));
     outerSplitter->setChildrenCollapsible(false);
     outerSplitter->installEventFilter(this);
-    _generatedContainers.push_back(outerSplitter);
+    ctPanesLayout->addWidget(outerSplitter);
+    _generatedContainers.push_back(ctPanes);
     _generatedOuterSplitter = outerSplitter;
-    _layout->addWidget(outerSplitter, 1);
+    _layout->addWidget(ctPanes, 1);
+    addPaneBorder(ctPanes);
 
     auto* topSplitter = new QSplitter(Qt::Horizontal, outerSplitter);
     topSplitter->setObjectName(QStringLiteral("LineAnnotationTopSplitter"));
@@ -3817,6 +3921,14 @@ void LineAnnotationDialog::setCurrentLinePosition(double position,
     rebuildGeneratedDynamicOverlays(updateCurrentCutOverlay, false);
 }
 
+double LineAnnotationDialog::shiftScrollVoxelsPerNotch() const
+{
+    // The Viewer Controls' Z-scroll sensitivity, unrounded: the same base
+    // voxels per wheel notch in every pane of this tab.
+    return vc3d::line_annotation::shiftScrollStepVoxels(
+        _viewerManager ? _viewerManager->zScrollSensitivity() : 1.0);
+}
+
 bool LineAnnotationDialog::shiftCurrentLinePositionByScrollSteps(int steps)
 {
     if (!_hasGeneratedViews || _generatedViews.linePoints.empty()) {
@@ -3825,19 +3937,19 @@ bool LineAnnotationDialog::shiftCurrentLinePositionByScrollSteps(int steps)
     // The scroll supersedes a running keyboard pan: stepping past its stop
     // target would otherwise make the next tick snap the position backward.
     cancelArrowPan();
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
-    // Arclength units: one notch is one strip column of base voxels wherever
-    // the dense line's vertex spacing happens to be (see LineAnnotationShiftScroll.hpp).
+    // Arclength units: one notch is the Z-scroll sensitivity in base voxels
+    // wherever the dense line's vertex spacing happens to be (see
+    // LineAnnotationShiftScroll.hpp).
     const double position = vc3d::line_annotation::shiftedLinePositionByArclength(
         _currentLinePosition,
         steps,
-        sliceStepSize,
+        shiftScrollVoxelsPerNotch(),
         currentLineArclengths());
     // setCurrentLinePosition re-poses the plane on the line (and sees a pending
     // straight-ahead displacement as a change), so no offset reset is needed here.
-    setCurrentLinePosition(position);
+    // Forced: a fractional notch on widely spaced line points is less than the
+    // setter's no-op threshold in index units, and must still accumulate.
+    setCurrentLinePosition(position, false, /*forceApply=*/position != _currentLinePosition);
     return true;
 }
 
@@ -3856,16 +3968,13 @@ bool LineAnnotationDialog::shiftCurrentCutStraightAheadByScrollSteps(int steps)
     if (_lineUpdateTimer) {
         _lineUpdateTimer->stop();
     }
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
     // The geometry is computed and validated before any of it is applied, so a
     // degenerate plane cannot leave the marker advanced with the plane in place.
     const auto& arclengths = currentLineArclengths();
     const double newPosition = vc3d::line_annotation::shiftedLinePositionByArclength(
         _currentLinePosition,
         steps,
-        sliceStepSize,
+        shiftScrollVoxelsPerNotch(),
         arclengths);
     const double distanceVx = vc3d::line_annotation::straightAheadDistanceForShiftScroll(
         _currentLinePosition, newPosition, arclengths);
@@ -4354,9 +4463,7 @@ bool LineAnnotationDialog::shiftCutPlaneNormalOffsetByScrollSteps(PlaneSurface* 
     if (!_hasGeneratedViews || !plane || steps == 0) {
         return true;
     }
-    const int sliceStepSize = _viewerManager
-        ? std::max(1, static_cast<int>(std::lround(_viewerManager->zScrollSensitivity())))
-        : 1;
+    const double voxelsPerNotch = shiftScrollVoxelsPerNotch();
     const cv::Vec3f origin = plane->origin();
     const cv::Vec3f normal = plane->normal({0.0f, 0.0f, 0.0f});
     const float normalNorm = cv::norm(normal);
@@ -4368,13 +4475,12 @@ bool LineAnnotationDialog::shiftCutPlaneNormalOffsetByScrollSteps(PlaneSurface* 
         vc3d::line_annotation::shiftedPlaneOriginAlongNormal(origin,
                                                              normal,
                                                              steps,
-                                                             sliceStepSize);
+                                                             voxelsPerNotch);
     if (!finitePoint(shiftedOrigin)) {
         return true;
     }
     plane->setFromNormalAndUp(shiftedOrigin, normal, plane->basisY());
-    offsetVx += static_cast<double>(steps) *
-                static_cast<double>(vc3d::line_annotation::shiftScrollLineStepSize(sliceStepSize));
+    offsetVx += static_cast<double>(steps) * voxelsPerNotch;
     if (!normalOffsetActive(offsetVx)) {
         offsetVx = 0.0;
     }
@@ -6052,9 +6158,20 @@ void LineAnnotationDialog::keyReleaseEvent(QKeyEvent* event)
     QMainWindow::keyReleaseEvent(event);
 }
 
+void LineAnnotationDialog::fitToolbarSpinBoxes()
+{
+    // Sized for the values these hold in practice, not their 1e6 limits.
+    vc3d::spin_box_fit::fitWidth(_fiberWidthSpin, 0.0, 999.99);
+    vc3d::spin_box_fit::fitWidth(_controlAngleSpin, -180.0, 180.0);
+}
+
 void LineAnnotationDialog::changeEvent(QEvent* event)
 {
     QMainWindow::changeEvent(event);
+    if (event && (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange ||
+                  event->type() == QEvent::LocaleChange)) {
+        fitToolbarSpinBoxes();
+    }
     if (event && event->type() == QEvent::ActivationChange && !isActiveWindow()) {
         stopArrowPanForFocusLoss();
     }
@@ -6899,18 +7016,6 @@ void LineAnnotationDialog::updateOptimizationOverlayGeometry()
         _optimizationOverlay->setGeometry(centralWidget()->rect());
         if (_optimizationOverlay->isVisible()) {
             _optimizationOverlay->raise();
-        }
-    }
-    if (_optimizationBadge) {
-        const QSize badgeSize = _optimizationBadge->sizeHint();
-        const QRect content = centralWidget()->rect();
-        _optimizationBadge->setGeometry(
-            content.center().x() - badgeSize.width() / 2,
-            content.top() + 8,
-            badgeSize.width(),
-            badgeSize.height());
-        if (_optimizationBadge->isVisible()) {
-            _optimizationBadge->raise();
         }
     }
 }

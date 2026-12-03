@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QColor>
 #include <QElapsedTimer>
 #include <QList>
 #include <QMetaObject>
@@ -19,11 +20,13 @@
 
 #include "LineAnnotationGeneratedViews.hpp"
 #include "LineAnnotationFiberSegments.hpp"
+#include "LineAnnotationPaneActivity.hpp"
 #include "volume_viewers/CChunkedVolumeViewer.hpp"
 
 #include <opencv2/core/mat.hpp>
 
 class CState;
+class PaneBorder;
 class LineAnnotationController;
 class FiberCollectionController;
 class QDockWidget;
@@ -174,6 +177,7 @@ public:
     void setLasagnaDatasetOptions(
         std::vector<std::pair<std::string, std::string>> options,
         const std::string& selectedLocation);
+    void setNormalSource(const std::string& source);
     void setFiberInferenceDatasetOptions(
         std::vector<std::pair<std::string, std::string>> options,
         const std::string& selectedLocation);
@@ -211,6 +215,24 @@ public:
     // geometry once neither does. Reported by the controller at every solve
     // start, landing and queue change.
     void setLineSolveActivity(bool running, bool pending);
+    // Pane frames ("optimizing" = green). The controller's solve report above is
+    // the authority; noteLineSolveStopped only clears the frames early when a
+    // dialog or other event processing comes before that report.
+    void noteLineSolveStopped();
+    // Fiber-follow model preparation for a requested solve (not a warm-up).
+    void setFiberModelPreparing(bool preparing);
+    // Around a line solve that blocks the GUI thread (linking, finalization).
+    class SynchronousSolveScope
+    {
+    public:
+        explicit SynchronousSolveScope(LineAnnotationDialog* dialog);
+        ~SynchronousSolveScope();
+        SynchronousSolveScope(const SynchronousSolveScope&) = delete;
+        SynchronousSolveScope& operator=(const SynchronousSolveScope&) = delete;
+
+    private:
+        QPointer<LineAnnotationDialog> _dialog;
+    };
     // Empty retracts the notice; see updateUmbilicusNotice().
     void setUmbilicusNotice(const QString& notice);
     void setFiberDisplayName(const QString& name);
@@ -331,6 +353,7 @@ signals:
         vc3d::line_annotation::FiberOptimizationMode mode);
     void lasagnaDatasetSelectionChanged(const std::string& location);
     void fiberInferenceDatasetSelectionChanged(const std::string& location);
+    void normalSourceSelectionChanged(const std::string& source);
     void extrapolationDistanceChanged(int distanceVx);
     void breakExtrapolationDistanceChanged(int distanceVx);
 
@@ -392,6 +415,8 @@ private:
     // forceApply bypasses the sub-1e-3 no-op shortcut so a keyboard-pan landing
     // moves the cut planes onto the exact control-point position.
     void syncFibers3D();
+    void noteFibers3DControlsChanged(
+        const std::vector<GeneratedOverlay::ControlPointMarker>& previousControls);
     QPointer<vc3d::fibers3d::Fiber3DPanel> _fibers3D;
     QPointer<QDockWidget> _fibers3DDock;
     QToolButton* _fibers3DButton = nullptr;
@@ -580,6 +605,8 @@ private:
     QComboBox* _fiberOptimizationCombo = nullptr;
     QMenu* _lasagnaDatasetMenu = nullptr;
     QMenu* _fiberInferenceDatasetMenu = nullptr;
+    QMenu* _normalSourceMenu = nullptr;
+    std::string _normalSource = "lasagna";
     bool _modelOnlySession = false;
     QDoubleSpinBox* _fiberFollowConfidenceSpin = nullptr;
     QAction* _fiberFollowEnabledAction = nullptr;
@@ -665,6 +692,13 @@ private:
     QString _fiberTraceSummary;
     bool _fiberTraceRunning = false;
     bool _lineSolveRunning = false;
+    vc3d::line_annotation::PaneActivity _paneActivity;
+    std::vector<QPointer<PaneBorder>> _paneBorders;
+    void addPaneBorder(QWidget* pane);
+    QColor paneBorderColor() const;
+    void updatePaneBorders(bool repaintNow = false);
+    void fitToolbarSpinBoxes();
+    double shiftScrollVoxelsPerNotch() const;
     bool _lineSolvePending = false;
     // Set by every geometry/controls publish, cleared by the controller's
     // next setLineSolveActivity report: the overview bar adopts a layout as
@@ -719,7 +753,6 @@ private:
     QAction* _mirrorCursorAction = nullptr;
     QAction* _resetViewsAction = nullptr;
     QPointer<QWidget> _optimizationOverlay;
-    QPointer<QWidget> _optimizationBadge;
     QMdiArea* _mdiArea = nullptr;
     std::vector<Pane> _panes;
     bool _suppressPaneClosed = false;

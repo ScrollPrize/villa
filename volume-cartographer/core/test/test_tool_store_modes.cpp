@@ -1,7 +1,9 @@
+#include <vc_object_store/objects/ObjectStoreSession.hpp>
 // Command-line tools in store mode produce what their tifxyz mode produces for
 // the same surface. Each tool's binary comes from VC_<TOOL>_BIN.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <vc_object_store/objects/StoreReader.hpp>
 #include <doctest/doctest.h>
 
 #include <vc_reader/zarr.hpp>
@@ -92,15 +94,26 @@ struct Fixture {
 };
 }
 
-TEST_CASE("vc_tifxyz2obj writes the OBJ into the surface's artifact directory")
+// An artifact of the surface's current version, read back as a local file.
+fs::path artifactCopy(const Fixture& f, const std::string& name)
+{
+    ObjectStoreSession session;
+    OpenOptions options; options.readOnly = true;
+    const auto attachment = session.attach(f.store, options);
+    const auto file = session.artifactFile(attachment, f.uuid, name, f.dir / "artifact-cache");
+    REQUIRE(file.has_value());
+    return *file;
+}
+
+TEST_CASE("vc_tifxyz2obj publishes the OBJ as an artifact of the surface version it read")
 {
     Fixture f;
     const auto bin = tool("VC_TIFXYZ2OBJ_BIN");
     run(bin + " \"" + f.tifxyz.string() + "\" \"" + (f.dir / "file.obj").string() + "\" --normalize-uv", f.dir / "file.log");
     const auto output = run(bin + " " + f.storeArgs() + " --name mesh.obj --normalize-uv", f.dir / "store.log");
-    const auto stored = fs::path(f.store.string() + ".artifacts") / f.uuid / "mesh.obj";
-    CHECK(output.find("obj: " + stored.string()) != std::string::npos);
-    CHECK(readFile(stored) == readFile(f.dir / "file.obj"));
+    CHECK(output.find("obj: mesh.obj") != std::string::npos);
+    CHECK(output.find("artifact_version: 2") != std::string::npos);
+    CHECK(readFile(artifactCopy(f, "mesh.obj")) == readFile(f.dir / "file.obj"));
 }
 
 TEST_CASE("vc_tifxyz2obj with --volume-uuid exports through the store's view of the surface")
@@ -117,7 +130,6 @@ TEST_CASE("vc_tifxyz2obj with --volume-uuid exports through the store's view of 
     const auto bin = tool("VC_TIFXYZ2OBJ_BIN");
     run(bin + " " + f.storeArgs() + " --name full.obj", f.dir / "full.log");
     run(bin + " " + f.storeArgs() + " --name half.obj --volume-uuid=half", f.dir / "half.log");
-    const auto artifacts = fs::path(f.store.string() + ".artifacts") / f.uuid;
     auto firstVertex = [](const fs::path& obj) {
         std::ifstream in(obj);
         for (std::string line; std::getline(in, line);)
@@ -129,7 +141,7 @@ TEST_CASE("vc_tifxyz2obj with --volume-uuid exports through the store's view of 
             }
         return cv::Vec3d(-1, -1, -1);
     };
-    const auto full = firstVertex(artifacts / "full.obj"), half = firstVertex(artifacts / "half.obj");
+    const auto full = firstVertex(artifactCopy(f, "full.obj")), half = firstVertex(artifactCopy(f, "half.obj"));
     for (int i = 0; i < 3; ++i) CHECK(half[i] == doctest::Approx(full[i] / 2));
 }
 
@@ -200,6 +212,44 @@ TEST_CASE("vc_render_tifxyz reads a stored surface through a registered volume l
     CHECK(refused != 0);
 }
 
+TEST_CASE("vc_render_tifxyz checks a surface's scale in its own frame under a nonuniform registration")
+{
+    Fixture f;
+    writeRampVolume(f.dir / "volume.zarr");
+    // The documented registration (vc_object_store/docs/transforms.md): doubles X and shears it by Y. It changes the
+    // vertex spacing in target voxels, but the stored scale still describes the surface's own grid.
+    VolumeAffine registration;
+    registration(0, 0) = 2; registration(0, 1) = 0.5; registration(0, 3) = 10; registration(2, 3) = -4;
+    // The same grid with a stored scale that disagrees with its spacing (one vertex every 8 voxels, really 4).
+    const auto wrong = util::newUuid();
+    {
+        OpenOptions options; options.author = "tool-store-test";
+        auto db = ObjectStore::open(f.store, options);
+        const auto uuid = util::newUuid();
+        auto txn = db.write({{uuid, std::nullopt}, {wrong, std::nullopt}});
+        db.registerVolumeTransform(txn, "vol", "rendered", registration, "documented registration", uuid);
+        const auto files = load_quad_from_tifxyz(f.tifxyz);
+        QuadSurface mismatched(*files->rawPointsPtr(), {0.125f, 0.125f});
+        ObjectRecord record; record.uuid = wrong; record.kind = "surface"; record.name = "mismatched";
+        record.meta = R"({"coordinates":{"volume_uuid":"vol","scale_factor":1}})";
+        db.upsertObject(txn, record);
+        db.putGeometry(txn, wrong, quad_surface_geometry(mismatched));
+        txn.commit();
+    }
+    const auto bin = tool("VC_RENDER_TIFXYZ_BIN") + " --volume \"" + (f.dir / "volume.zarr").string() +
+        "\" --scale 1 --group-idx 0 --num-slices 3 --store \"" + f.store.string() + "\" --volume-uuid rendered --strict-scale";
+    const auto output = run(bin + " --surface " + f.uuid + " --tif-output \"" + (f.dir / "strict").string() + "\"", f.dir / "strict.log");
+    CHECK(output.find("surface scale") == std::string::npos);
+    CHECK(fs::exists(f.dir / "strict"));
+
+    const auto status = std::system((bin + " --surface " + wrong + " --tif-output \"" + (f.dir / "wrong").string() +
+        "\" > \"" + (f.dir / "wrong.log").string() + "\" 2>&1").c_str());
+    const auto log = readFile(f.dir / "wrong.log");
+    CHECK(status != 0);
+    CHECK(log.find("surface scale 0.125") != std::string::npos);
+    CHECK(log.find("Not rendering") != std::string::npos);
+}
+
 namespace {
 std::string surfaceUuid(const std::string& output)
 {
@@ -212,7 +262,7 @@ void checkSameSurface(const Fixture& f, const std::string& uuid, const fs::path&
     OpenOptions options; options.author = "tool-store-test";
     auto db = ObjectStore::open(f.store, options);
     auto txn = db.read();
-    const auto stored = load_quad_from_store(db, txn, uuid);
+    const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(db, txn), uuid);
     const auto files = load_quad_from_tifxyz(tifxyz);
     REQUIRE(stored->rawPointsPtr()->size() == files->rawPointsPtr()->size());
     CHECK(cv::norm(*stored->rawPointsPtr(), *files->rawPointsPtr(), cv::NORM_INF) == 0);
@@ -259,7 +309,7 @@ TEST_CASE("vc_objrefine refines a stored surface into a new object or in place")
     auto txn = db.read();
     const auto files = load_quad_from_tifxyz(f.dir / "refined");
     for (const auto& uuid : {created, f.uuid}) {
-        const auto stored = load_quad_from_store(db, txn, uuid);
+        const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(db, txn), uuid);
         REQUIRE(stored->rawPointsPtr()->size() == files->rawPointsPtr()->size());
         CHECK(cv::norm(*stored->rawPointsPtr(), *files->rawPointsPtr(), cv::NORM_INF) == 0);
     }
@@ -327,8 +377,12 @@ TEST_CASE("vc_grow_seg_from_segments grows a stored surface from stored sources"
     const auto object = db.objectByUuid(txn, uuid);
     CHECK(object->tags == std::vector<std::string>{"trace"});
     CHECK(nlohmann::json::parse(object->meta).at("provenance").at("sources") == nlohmann::json::array({uuidA}));
-    // The tracer's debug snapshots land in the output's artifacts, not a target directory.
-    CHECK(fs::is_directory(fs::path(f.store.string() + ".artifacts") / uuid / "grow_debug"));
+    // The tracer's debug snapshots are published as the output's artifacts, not left in a target directory.
+    ObjectStoreSession session;
+    OpenOptions readOnly; readOnly.readOnly = true;
+    const auto files = session.artifacts(session.attach(f.store, readOnly), uuid);
+    CHECK(!files.empty());
+    CHECK(std::all_of(files.begin(), files.end(), [](const auto& file) { return file.name.rfind("grow_debug/", 0) == 0; }));
 }
 
 TEST_CASE("flatboi flattens a stored surface and a tifxyz directory alike")
@@ -350,7 +404,7 @@ TEST_CASE("flatboi flattens a stored surface and a tifxyz directory alike")
     OpenOptions options; options.author = "tool-store-test";
     auto db = ObjectStore::open(f.store, options);
     auto txn = db.read();
-    const auto stored = load_quad_from_store(db, txn, uuid);
+    const auto stored = load_quad_from_store(vc::objects::LocalStoreReader(db, txn), uuid);
     const auto direct = load_quad_from_tifxyz(f.dir / "direct");
     REQUIRE(stored->countValidPoints() > 0);
     CHECK(cv::norm(*stored->rawPointsPtr(), *direct->rawPointsPtr(), cv::NORM_INF) == 0);
@@ -362,9 +416,15 @@ TEST_CASE("flatboi flattens a stored surface and a tifxyz directory alike")
     CHECK(meta.at("provenance").at("tool") == "flatboi");
     CHECK(meta.at("provenance").at("sources") == nlohmann::json::array({f.uuid}));
     CHECK(meta.at("coordinates").at("volume_uuid") == "vol");
-    CHECK(fs::is_regular_file(fs::path(f.store.string() + ".artifacts") / uuid / "slim_energies_flatboi.txt"));
+    // Its reports are published as the new surface's artifacts.
+    {
+        ObjectStoreSession session;
+        OpenOptions readOnly; readOnly.readOnly = true;
+        const auto files = session.artifacts(session.attach(f.store, readOnly), uuid);
+        CHECK(std::any_of(files.begin(), files.end(), [](const auto& file) { return file.name == "flatboi/slim_energies_flatboi.txt"; }));
+    }
 
     // Decimated: SLIM on every other row and column, UVs lifted to the full grid.
-    CHECK(load_quad_from_store(db, txn, coarse)->countValidPoints() > 0);
+    CHECK(load_quad_from_store(vc::objects::LocalStoreReader(db, txn), coarse)->countValidPoints() > 0);
     CHECK(db.objectByUuid(txn, coarse)->name == "coarse");
 }
