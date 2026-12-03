@@ -1793,9 +1793,12 @@ bool SegmentationModule::followSheetForManualAdd()
         };
         // Advance one coherent edge at a time; integrate each step in parallel.
         vcr::Array* volumeArray = normals ? normals->volume().get() : nullptr;
-        ManualAddTool::walkSheetExtension(job, fill, normal, guess, workers, volumeArray);
-        return guess;
-    }).then(this, [this, id = job.extensionId, volume, surface](std::vector<cv::Vec3f> guess) {
+        const auto untraced = ManualAddTool::walkSheetExtension(job, fill, normal, guess, workers, volumeArray);
+        const auto count = static_cast<std::size_t>(std::count(untraced.begin(), untraced.end(), true));
+        return std::pair{std::move(guess), count};
+    }).then(this, [this, id = job.extensionId, volume, surface](std::pair<std::vector<cv::Vec3f>, std::size_t> walked) {
+        auto& [guess, untraced] = walked;
+        const auto total = guess.size();
         if (!_manualAddMode || !_manualAddTool || !_editManager) {
             setSheetWalkRunning(false);
             return;
@@ -1824,8 +1827,12 @@ bool SegmentationModule::followSheetForManualAdd()
         // Only now may the completed surface and its editable overlay appear.
         setSheetWalkRunning(false);
         refreshOverlay();
-        emit statusMessageRequested(tr("The extension now follows the sheet. Shift+click where it still misses."),
-                                    kStatusMedium);
+        emit statusMessageRequested(
+            untraced > 0
+                ? tr("%1 of %2 new vertices could not be traced and continue straight. Shift+click where "
+                     "the extension misses.").arg(untraced).arg(total)
+                : tr("The extension now follows the sheet. Shift+click where it still misses."),
+            kStatusMedium);
     }).onFailed(this, [this]() {
         failSheetWalk(tr("Sheet following failed. No extension was added; please retry."));
     });

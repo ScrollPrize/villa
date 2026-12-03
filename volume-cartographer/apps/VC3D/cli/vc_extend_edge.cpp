@@ -223,8 +223,9 @@ int main(int argc, char** argv)
             if (!step.skipped.empty()) {
                 std::cout << "skipped (" << step.skipped << ")\n";
             } else {
-                std::cout << step.added << " vertices on " << step.lines << " lines, "
-                          << step.stepsWithoutNormal << " normal queries without a usable normal\n";
+                std::cout << step.added << " vertices on " << step.lines << " lines, " << step.stepsWithoutNormal
+                          << (mode == "foldbridge" ? " untraced vertices dropped\n"
+                                                   : " normal queries without a usable normal\n");
             }
         }
         std::cout << "grid " << before.height << "x" << before.width << " -> " << after.height << "x"

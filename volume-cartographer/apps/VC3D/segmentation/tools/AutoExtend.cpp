@@ -93,6 +93,7 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
             // Advance and redistribute one coherent edge at a time.
             std::vector<cv::Vec3f> guess(fill.size());
             std::atomic<int> missing{0};
+            std::vector<bool> untraced;
             const ManualAddTool::SheetNormalFn counted = [&](const cv::Vec3f& world) {
                 auto n = normal ? normal(world) : std::nullopt;
                 if (!n || cv::norm(*n) <= 0.5) {
@@ -101,7 +102,7 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                 return n;
             };
             try {
-                ManualAddTool::walkSheetExtension(
+                untraced = ManualAddTool::walkSheetExtension(
                     *walk, fill, counted, guess, static_cast<unsigned>(threads), volume);
             } catch (...) {
                 // No guessed vertices have been published. Undo this step's
@@ -118,10 +119,14 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                 }
             }
 
+            // Drop FoldBridge's untraced tails so the next round grows from traced vertices.
             auto* points = surface.rawPointsPtr();
             std::vector<cv::Point> cells;
             cells.reserve(fill.size());
             for (std::size_t i = 0; i < fill.size(); ++i) {
+                if (untraced[i]) {
+                    continue;
+                }
                 (*points)(fill[i].row, fill[i].col) = guess[i];
                 cells.emplace_back(fill[i].col, fill[i].row);
             }
@@ -129,8 +134,8 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
             surface.invalidateCache();
 
             step.lines = static_cast<int>(walk->origins.size());
-            step.added = static_cast<int>(fill.size());
-            step.stepsWithoutNormal = missing.load();
+            step.added = static_cast<int>(cells.size());
+            step.stepsWithoutNormal = missing.load() + static_cast<int>(fill.size() - cells.size());
             result.added += step.added;
             result.steps.push_back(step);
         }

@@ -195,13 +195,14 @@ public:
                                    std::vector<cv::Vec3f>& guess,
                                    unsigned workers);
     // Overload accepting an optional 3D uint8 volume required when
-    // walk.options.mode == SheetWalkMode::FoldBridge.
-    static void walkSheetExtension(const SheetWalk& walk,
-                                   const std::vector<SegmentationEditManager::GridKey>& fill,
-                                   const SheetNormalFn& normal,
-                                   std::vector<cv::Vec3f>& guess,
-                                   unsigned workers,
-                                   vcr::Array* volume);
+    // walk.options.mode == SheetWalkMode::FoldBridge. Marks the FoldBridge
+    // vertices that were extrapolated rather than traced.
+    static std::vector<bool> walkSheetExtension(const SheetWalk& walk,
+                                                const std::vector<SegmentationEditManager::GridKey>& fill,
+                                                const SheetNormalFn& normal,
+                                                std::vector<cv::Vec3f>& guess,
+                                                unsigned workers,
+                                                vcr::Array* volume);
     bool applySheetWalk(std::uint64_t extensionId, std::vector<cv::Vec3f> guess, std::string* status = nullptr);
     [[nodiscard]] bool extensionFollowsSheet() const { return _extension && _extension->guided; }
 

@@ -174,13 +174,30 @@ TEST_CASE("FoldBridge follows curved raw CT fold across a mid-Z crack and is bit
     std::vector<cv::Vec3f> out1(kLines * walk.cells);
     std::vector<cv::Vec3f> out4(kLines * walk.cells);
     std::atomic<std::size_t> progressCount{0};
-    walkSheetStripFoldBridgeWithSampler(
+    const auto untraced1 = walkSheetStripFoldBridgeWithSampler(
         walk, vol.shapeZyx, vol.makeReader(), out1, 1, [&] { ++progressCount; });
     walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out4, 4);
 
     CHECK(progressCount.load() == static_cast<std::size_t>(kLines * walk.cells));
     for (std::size_t idx = 0; idx < out1.size(); ++idx) {
         CHECK(out1[idx] == out4[idx]);
+    }
+
+    // A line stepping out of the slice plane stays out of its neighbors' solve.
+    auto across = walk;
+    across.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, 30.0f + 12.5f * kLines);
+    across.steps.emplace_back(vol.tanXL0 * 4.0f, vol.tanYL0 * 4.0f, kSpacing);
+    std::vector<cv::Vec3f> outAcross((kLines + 1) * walk.cells);
+    const auto untracedAcross =
+        walkSheetStripFoldBridgeWithSampler(across, vol.shapeZyx, vol.makeReader(), outAcross, 4);
+    for (std::size_t idx = 0; idx < out1.size(); ++idx) {
+        CHECK(outAcross[idx] == out1[idx]);
+        CHECK(untracedAcross[idx] == untraced1[idx]);
+    }
+    for (int k = 0; k < walk.cells; ++k) {
+        const std::size_t idx = out1.size() + static_cast<std::size_t>(k);
+        CHECK(outAcross[idx] == across.origins.back() + across.steps.back() * static_cast<float>(k + 1));
+        CHECK(untracedAcross[idx]);
     }
 
     std::vector<float> errs;
@@ -224,6 +241,24 @@ TEST_CASE("FoldBridge Auto preset detects sparse surface-m7 predictions and brid
     CHECK(errs.back() < 6.0f);
 }
 
+TEST_CASE("FoldBridge grows a lone line along its step instead of within the axial plane")
+{
+    const auto vol = buildSyntheticAxialFold(/*sparseM7=*/false);
+    SheetWalk walk;
+    walk.cells = 5;
+    walk.options.mode = SheetWalkMode::FoldBridge;
+    walk.origins = {{vol.anchorXL0, vol.anchorYL0, 20.0f}};
+    walk.steps = {{0.3f * vol.tanXL0 * 10.0f, 0.3f * vol.tanYL0 * 10.0f, 9.5f}};
+
+    std::vector<cv::Vec3f> out(walk.cells);
+    CHECK(walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out, 2) ==
+          std::vector<bool>(walk.cells, false));
+    CHECK(out.back()[2] - walk.origins[0][2] > 40.0f);
+    for (const auto& p : out) {
+        CHECK(curveErrorL0(vol, p) < 6.0f);
+    }
+}
+
 TEST_CASE("FoldBridge falls back smoothly on flat zero-variance volumes and rejects invalid shapes")
 {
     const std::array<std::int64_t, 3> shape{64, 128, 128};
@@ -241,7 +276,7 @@ TEST_CASE("FoldBridge falls back smoothly on flat zero-variance volumes and reje
     walk.steps = {{10.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}};
 
     std::vector<cv::Vec3f> guess(9);
-    walkSheetStripFoldBridgeWithSampler(walk, shape, zeros, guess, 2);
+    CHECK(walkSheetStripFoldBridgeWithSampler(walk, shape, zeros, guess, 2) == std::vector<bool>(9, true));
     for (std::size_t i = 0; i < 3; ++i) {
         for (int k = 0; k < 3; ++k) {
             const cv::Vec3f expected = walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);

@@ -18,9 +18,9 @@ bool isFiniteVec(const cv::Vec3f& v) noexcept
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-void writeStraightFallback(const SheetWalk& walk,
-                           std::vector<cv::Vec3f>& guess,
-                           const SheetWalkProgress& vertexCompleted)
+std::vector<bool> writeStraightFallback(const SheetWalk& walk,
+                                        std::vector<cv::Vec3f>& guess,
+                                        const SheetWalkProgress& vertexCompleted)
 {
     const std::size_t count = walk.origins.size();
     for (std::size_t i = 0; i < count; ++i) {
@@ -32,17 +32,26 @@ void writeStraightFallback(const SheetWalk& walk,
             }
         }
     }
+    return std::vector<bool>(guess.size(), true);
 }
 
 // Pick the canonical slice world axis (0=X, 1=Y, 2=Z) most aligned with the
 // strip front so that each line marches in an orthogonal 2D plane.
 // For standard Left/Right scroll edges (rows along Z), sliceAxis = 2 (axial XY).
-int chooseSliceWorldAxis(const std::vector<cv::Vec3f>& origins)
+// A lone line has no front, so slice across the axis its step uses least.
+int chooseSliceWorldAxis(const SheetWalk& walk)
 {
-    if (origins.size() < 2) {
-        return 2;
+    if (walk.origins.size() < 2) {
+        const cv::Vec3f& step = walk.steps.front();
+        const float ax = std::abs(step[0]);
+        const float ay = std::abs(step[1]);
+        const float az = std::abs(step[2]);
+        if (az <= ax && az <= ay) {
+            return 2;
+        }
+        return ax <= ay ? 0 : 1;
     }
-    const cv::Vec3f edge = origins.back() - origins.front();
+    const cv::Vec3f edge = walk.origins.back() - walk.origins.front();
     const float ax = std::abs(edge[0]);
     const float ay = std::abs(edge[1]);
     const float az = std::abs(edge[2]);
@@ -84,16 +93,16 @@ fb::FoldBridgeConfig resolveFoldBridgeConfig(FoldBridgePreset preset,
 
 } // namespace
 
-void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
-                                         const std::array<std::int64_t, 3>& shapeZyx,
-                                         const FoldBridgeSlabReader& readSlabs,
-                                         std::vector<cv::Vec3f>& guess,
-                                         unsigned workers,
-                                         const SheetWalkProgress& vertexCompleted)
+std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
+                                                      const std::array<std::int64_t, 3>& shapeZyx,
+                                                      const FoldBridgeSlabReader& readSlabs,
+                                                      std::vector<cv::Vec3f>& guess,
+                                                      unsigned workers,
+                                                      const SheetWalkProgress& vertexCompleted)
 {
     const std::size_t count = walk.origins.size();
     if (count == 0) {
-        return;
+        return {};
     }
     if (walk.cells < 1 || walk.steps.size() != count ||
         guess.size() != count * static_cast<std::size_t>(walk.cells)) {
@@ -111,7 +120,7 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
     // World coordinates are (x, y, z) = axes (0, 1, 2); volume indices are {z, y, x}.
     // Always order uWorldAxis > vWorldAxis so (uZyxAxis < vZyxAxis), guaranteeing
     // every 2D slab read from vcr::Array is contiguous row-major [u * vLen + v].
-    const int sliceWorldAxis = chooseSliceWorldAxis(walk.origins);
+    const int sliceWorldAxis = chooseSliceWorldAxis(walk);
     int uWorldAxis = 1;
     int vWorldAxis = 0;
     if (sliceWorldAxis == 2) {
@@ -138,8 +147,10 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
     float maxV = -std::numeric_limits<float>::infinity();
     float maxReachL0 = 0.0f;
 
-    std::vector<float> cellStepL1(count, 0.0f);
-    std::vector<fb::Vec2f> outwardTan(count);
+    // Only lines stepping mostly within their slice plane are traced.
+    std::vector<std::size_t> traced;
+    std::vector<float> cellStepL1;
+    std::vector<fb::Vec2f> outwardTan;
     for (std::size_t i = 0; i < count; ++i) {
         const float ou = walk.origins[i][uWorldAxis];
         const float ov = walk.origins[i][vWorldAxis];
@@ -147,22 +158,25 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
         const float dv = walk.steps[i][vWorldAxis];
         const float inPlaneStep = std::hypot(du, dv);
         const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
-        if (inPlaneStep < 1e-4f || fullStep < 1e-4f) {
-            writeStraightFallback(walk, guess, vertexCompleted);
-            return;
+        if (fullStep < 1e-4f || inPlaneStep < 0.7f * fullStep) {
+            continue;
         }
-        cellStepL1[i] = 0.5f * fullStep;
-        outwardTan[i] = fb::Vec2f{du / inPlaneStep, dv / inPlaneStep};
+        traced.push_back(i);
+        cellStepL1.push_back(0.5f * fullStep);
+        outwardTan.push_back(fb::Vec2f{du / inPlaneStep, dv / inPlaneStep});
 
         const float reach = fullStep * static_cast<float>(walk.cells);
         maxReachL0 = std::max(maxReachL0, reach);
 
-        const float eu = ou + outwardTan[i].y * reach;
-        const float ev = ov + outwardTan[i].x * reach;
+        const float eu = ou + outwardTan.back().y * reach;
+        const float ev = ov + outwardTan.back().x * reach;
         minU = std::min({minU, ou, eu});
         maxU = std::max({maxU, ou, eu});
         minV = std::min({minV, ov, ev});
         maxV = std::max({maxV, ov, ev});
+    }
+    if (traced.empty()) {
+        return writeStraightFallback(walk, guess, vertexCompleted);
     }
 
     // Pad around straight-line reach so high-curvature folds stay inside the slab,
@@ -184,18 +198,19 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
     const int hL1 = uLenL0 / 2;
     const int wL1 = vLenL0 / 2;
     if (hL1 < 18 || wL1 < 18) {
-        writeStraightFallback(walk, guess, vertexCompleted);
-        return;
+        return writeStraightFallback(walk, guess, vertexCompleted);
     }
 
-    // Single batched read of all `count` thin 2D L0 slabs.
-    std::vector<std::array<std::int64_t, 3>> starts(count);
-    std::vector<std::array<std::int64_t, 3>> sizes(count);
+    // Single batched read of the traced lines' thin 2D L0 slabs.
+    const std::size_t m = traced.size();
+    std::vector<std::array<std::int64_t, 3>> starts(m);
+    std::vector<std::array<std::int64_t, 3>> sizes(m);
     const std::size_t slabBytes = static_cast<std::size_t>(uLenL0) * static_cast<std::size_t>(vLenL0);
-    std::vector<std::uint8_t> slabPool(count * slabBytes, 0);
-    std::vector<std::uint8_t*> outs(count);
+    std::vector<std::uint8_t> slabPool(m * slabBytes, 0);
+    std::vector<std::uint8_t*> outs(m);
 
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t i = traced[j];
         const std::int64_t sIdx = std::clamp<std::int64_t>(
             static_cast<std::int64_t>(std::llround(walk.origins[i][sliceWorldAxis])),
             0, shapeSlice - 1);
@@ -207,16 +222,16 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
         sz[static_cast<std::size_t>(sliceZyxAxis)] = 1;
         sz[static_cast<std::size_t>(uZyxAxis)] = uLenL0;
         sz[static_cast<std::size_t>(vZyxAxis)] = vLenL0;
-        starts[i] = st;
-        sizes[i] = sz;
-        outs[i] = slabPool.data() + i * slabBytes;
+        starts[j] = st;
+        sizes[j] = sz;
+        outs[j] = slabPool.data() + j * slabBytes;
     }
 
     readSlabs(starts, sizes, outs);
 
     // Exact center-aligned 2x2 block downsample from L0 uint8 slabs -> L1 float32 Slice2D.
-    std::vector<fb::Slice2D> slicesL1(count);
-    fb::detail::parallelForIndex(count, std::max(1U, workers), [&](std::size_t i) {
+    std::vector<fb::Slice2D> slicesL1(m);
+    fb::detail::parallelForIndex(m, std::max(1U, workers), [&](std::size_t i) {
         fb::Slice2D sl(hL1, wL1);
         const std::uint8_t* raw = outs[i];
         for (int y1 = 0; y1 < hL1; ++y1) {
@@ -235,9 +250,10 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
 
     const float originUL1 = static_cast<float>(u0 / 2);
     const float originVL1 = static_cast<float>(v0 / 2);
-    std::vector<fb::Vec2f> anchorLocalL1(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        anchorLocalL1[i] = fb::Vec2f{
+    std::vector<fb::Vec2f> anchorLocalL1(m);
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t i = traced[j];
+        anchorLocalL1[j] = fb::Vec2f{
             (walk.origins[i][uWorldAxis] - 0.5f) * 0.5f - originUL1,
             (walk.origins[i][vWorldAxis] - 0.5f) * 0.5f - originVL1,
         };
@@ -251,34 +267,46 @@ void walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
             slicesL1, anchorLocalL1, outwardTan, cellStepL1, walk.cells, cfg, std::max(1U, workers));
     } catch (const std::runtime_error&) {
         // Zero-variance / out-of-volume edge: match ManualAdd's straight continuation fallback.
-        writeStraightFallback(walk, guess, vertexCompleted);
-        return;
+        return writeStraightFallback(walk, guess, vertexCompleted);
     }
 
+    std::vector<bool> untraced(guess.size(), true);
+    std::size_t j = 0;
     for (std::size_t i = 0; i < count; ++i) {
+        const bool isTraced = j < m && traced[j] == i;
         // Keep each traced line strictly in the exact 2D slice plane it was tracked in
         // (adding an out-of-plane drift pushes tilted sheets off-lamella onto adjacent wraps).
         const float baseSlice = walk.origins[i][sliceWorldAxis];
         for (int k = 0; k < walk.cells; ++k) {
             const std::size_t idx = i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
-            const fb::Vec2f& pL1 = ext.points_l1_yx[idx];
-            cv::Vec3f world(0.0f, 0.0f, 0.0f);
-            world[uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
-            world[vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
-            world[sliceWorldAxis] = baseSlice;
-            guess[idx] = world;
+            if (isTraced) {
+                const std::size_t extIdx = j * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
+                const fb::Vec2f& pL1 = ext.points_l1_yx[extIdx];
+                cv::Vec3f world(0.0f, 0.0f, 0.0f);
+                world[uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
+                world[vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
+                world[sliceWorldAxis] = baseSlice;
+                guess[idx] = world;
+                untraced[idx] = !ext.backed_mask[extIdx];
+            } else {
+                guess[idx] = walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
+            }
             if (vertexCompleted) {
                 vertexCompleted();
             }
         }
+        if (isTraced) {
+            ++j;
+        }
     }
+    return untraced;
 }
 
-void walkSheetStripFoldBridge(const SheetWalk& walk,
-                              vcr::Array& volume,
-                              std::vector<cv::Vec3f>& guess,
-                              unsigned workers,
-                              const SheetWalkProgress& vertexCompleted)
+std::vector<bool> walkSheetStripFoldBridge(const SheetWalk& walk,
+                                           vcr::Array& volume,
+                                           std::vector<cv::Vec3f>& guess,
+                                           unsigned workers,
+                                           const SheetWalkProgress& vertexCompleted)
 {
     if (volume.ndim() != 3 || volume.itemsize() != 1) {
         throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
@@ -302,7 +330,7 @@ void walkSheetStripFoldBridge(const SheetWalk& walk,
         }
         volume.read_many(vStarts, vSizes, outs);
     };
-    walkSheetStripFoldBridgeWithSampler(walk, shapeZyx, reader, guess, workers, vertexCompleted);
+    return walkSheetStripFoldBridgeWithSampler(walk, shapeZyx, reader, guess, workers, vertexCompleted);
 }
 
 } // namespace vc::sheet
