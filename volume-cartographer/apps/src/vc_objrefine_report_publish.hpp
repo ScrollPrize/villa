@@ -413,13 +413,29 @@ inline std::string publishReport(const report_fs::path& dir, bool overwrite,
     return {};
 }
 
-// An earlier report moved out of the way of a refine; see retireReport.
+// Inspect the directory entry itself before acting on the files below it. A
+// replacement link can point to another perfectly valid vc_objrefine report.
+inline bool reportDirectoryExists(const report_fs::path& dir)
+{
+    const auto status = report_fs::symlink_status(dir);
+    if (!report_fs::exists(status)) {
+        return false;
+    }
+    if (!report_fs::is_directory(status)) {
+        throw std::runtime_error(dir.string() + " is not a report directory (or is a link); it was kept");
+    }
+    return true;
+}
+
 // Removes, in place, the report files vc_objrefine wrote in `dir` (report.json
 // last, so a removal stopped partway can be finished), then `dir` if that
 // leaves it empty. Nothing else in `dir` is touched, and nothing happens when
 // the report there is not ours. Empty on success; otherwise a warning.
 inline std::string removeOwnReport(const report_fs::path& dir)
 {
+    if (!reportDirectoryExists(dir)) {
+        return {};
+    }
     switch (reportOwner(dir)) {
     case ReportOwner::Own:
         break;
@@ -595,8 +611,17 @@ inline std::string restoreRetiredReport(const RetiredReport& retired,
                "), so it was kept together in " + retired.aside.string() +
                "; nothing at " + retired.dir.string() + " was replaced";
     };
+    bool destinationExists;
+    try {
+        destinationExists = reportDirectoryExists(retired.dir);
+        if (!reportDirectoryExists(retired.aside)) {
+            return keptTogether(retired.aside.string() + " is missing");
+        }
+    } catch (const std::exception& e) {
+        return keptTogether(e.what());
+    }
     if (retired.wholeFolder) {
-        if (pathExists(retired.dir)) {
+        if (destinationExists) {
             return keptTogether(retired.dir.string() + " exists again");
         }
         try {
@@ -882,9 +907,9 @@ inline void removeJournal(const report_fs::path& surface)
 // earlier report put back; if the new surface was saved, the earlier report
 // is deleted. Anything at the report's paths that vc_objrefine did not write
 // is kept; if it is in the way, the earlier report stays together in its
-// hidden folder, which the message names. Empty when there was nothing to
-// recover; otherwise what was done. Throws, changing nothing, when the
-// journal cannot be read.
+// hidden folder and the journal stays for a retry. Empty when there was
+// nothing to recover; otherwise what was done. Throws when the journal
+// cannot be read or the earlier report cannot be restored.
 inline std::string recoverInterruptedRefine(const report_fs::path& surface)
 {
     const report_fs::path path = journalPathFor(surface);
@@ -924,19 +949,15 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
     RetiredReport earlier;
     earlier.dir = j.reportDir;
     earlier.aside = j.aside;
-    const bool haveEarlier = pathExists(j.aside);
+    const bool haveEarlier = reportDirectoryExists(j.aside);
+    // Refuse a replacement link before inspecting or removing either report.
+    reportDirectoryExists(j.reportDir);
     if (haveEarlier) {
-        std::error_code ec;
-        for (report_fs::directory_iterator it(j.aside, ec); !ec && it != report_fs::directory_iterator();
-             it.increment(ec)) {
-            std::error_code typeEc;
-            if (it->symlink_status(typeEc).type() == report_fs::file_type::regular && !typeEc &&
-                isReportFileName(it->path().filename())) {
-                earlier.files.push_back(it->path().filename());
+        for (const auto& file : report_fs::directory_iterator(j.aside)) {
+            if (report_fs::is_regular_file(file.symlink_status()) && isReportFileName(file.path().filename())) {
+                earlier.files.push_back(file.path().filename());
             }
         }
-        // A whole folder moved aside comes back whole.
-        earlier.wholeFolder = !pathExists(j.reportDir);
     }
 
     std::string notes;
@@ -960,19 +981,15 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
     } else {
         notes = "an interrupted vc_objrefine run had not saved its surface, so " + surface.string() +
                 " is unchanged";
-        if (j.retired && holdsOwnReport(j.reportDir)) {
-            // Every file of the earlier report had moved aside, so a report
-            // of ours here is the interrupted run's: it describes a surface
-            // that was never saved.
+        if (j.retired) {
+            // The earlier report is aside. Any report this operation removes
+            // belongs to the interrupted run, whose surface was never saved.
             try {
                 removeOwnReport(j.reportDir);
-                notes += "; its offset report was removed";
             } catch (const std::exception& e) {
                 throw std::runtime_error(notes + ", but its offset report in " + j.reportDir.string() +
                                          " could not be removed: " + e.what());
             }
-        }
-        if (j.retired) {
             // From here a report of ours in reportDir is the earlier one
             // coming back: record that first, so recovery stopped while it
             // puts that report back never takes it for the interrupted run's.
@@ -984,8 +1001,15 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
             }
         }
         if (haveEarlier) {
+            // Only now is the interrupted run's report out of the way. A
+            // vacant destination lets us rename the backup intact, including
+            // a read-only directory whose individual files cannot be moved.
+            earlier.wholeFolder = !reportDirectoryExists(j.reportDir);
             const std::string why = restoreRetiredReport(earlier);
-            notes += why.empty() ? "; the earlier offset report was put back" : "; " + why;
+            if (!why.empty()) {
+                throw std::runtime_error(notes + "; " + why + "; the recovery journal was kept");
+            }
+            notes += "; the earlier offset report was put back";
         }
     }
     removeJournal(surface);

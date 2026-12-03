@@ -93,11 +93,16 @@ the run stops before the surface is saved rather than leave a report that
 may no longer match it. Putting a report back never replaces a file: if a
 file such as a hand-written `report.json` has taken one of its names, the
 earlier report stays together in its hidden folder beside
-`alphacomp_offset/`, and the tool names that folder.
+`alphacomp_offset/`, and the tool names that folder. A replacement directory
+link and the report it points to stay in place. When recovery cannot restore
+the earlier report, it keeps the journal. Move the occupying entry aside and
+rerun the command to finish restoring the report.
 
 Only one run at a time changes an output. A run holds a lock on a hidden
-`.<name>.vc_objrefine.lock` file beside the segment (and, for a report-only
-run, beside its report folder), and a second run on the same output is
+`.<name>.vc_objrefine.lock` file beside the segment. A report-only run
+locks its report folder and also locks the segment when writing its
+`alphacomp_offset/` report. A standalone report named `alphacomp_offset`
+only needs write access to its workspace. A second run on the same output is
 refused until the first ends; the lock goes when its run exits, even if it
 is killed. When the output's parent folder does not exist yet, the run makes
 it first, so a new output is locked from the start too. An existing output

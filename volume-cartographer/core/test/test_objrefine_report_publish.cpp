@@ -616,7 +616,7 @@ struct InterruptedRefine {
     fs::path dir = seg / "alphacomp_offset";
     vc_objrefine::RefineJournal journal;
 
-    explicit InterruptedRefine(bool published = true)
+    explicit InterruptedRefine(bool published = true, bool readOnlyReport = false)
     {
         for (const char* name : vc_objrefine::kSurfaceFileNames)
             put(seg / name, std::string("old ") + name);
@@ -627,7 +627,12 @@ struct InterruptedRefine {
         journal.aside = vc_objrefine::freeSibling(dir, "stale");
         journal.saveId = "run-1";
         vc_objrefine::writeJournal(journal);
-        REQUIRE(retireReport(dir, vc_objrefine::plainRename, &journal.aside).has_value());
+        if (readOnlyReport)
+            fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
+        const auto earlier = retireReport(dir, vc_objrefine::plainRename, &journal.aside);
+        REQUIRE(earlier.has_value());
+        if (readOnlyReport)
+            REQUIRE(earlier->wholeFolder);
         journal.retired = true;
         vc_objrefine::writeJournal(journal);
         if (published)
@@ -658,6 +663,47 @@ TEST_CASE("a run killed before its surface was saved gets the earlier report bac
     CHECK(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
 }
 
+#ifndef _WIN32
+TEST_CASE("recovery puts a read-only retired report back as a directory")
+{
+    if (::geteuid() == 0) {
+        MESSAGE("skipped: permissions do not bind root");
+        return;
+    }
+    InterruptedRefine run(/*published=*/true, /*readOnlyReport=*/true);
+    const auto permissions = fs::status(run.journal.aside).permissions();
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    if (fs::exists(run.dir))
+        CHECK(fs::status(run.dir).permissions() == permissions);
+    // Make the read-only fixture removable, including after a failed check.
+    for (const auto& path : {run.dir, run.journal.aside})
+        if (fs::is_directory(path))
+            fs::permissions(path, fs::perms::owner_write, fs::perm_options::add);
+}
+
+TEST_CASE("recovery preserves a separate linked report and can retry after the link is moved")
+{
+    InterruptedRefine run(/*published=*/false);
+    const fs::path separate = run.tmp.path / "separate";
+    REQUIRE(publishReport(separate, false, writer("separate")).empty());
+    fs::remove(run.dir);  // the empty directory left by file-by-file retirement
+    fs::create_directory_symlink(separate, run.dir);
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    REQUIRE(fs::is_symlink(run.dir));
+    CHECK(holdsReport(separate, "separate"));
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    fs::remove(run.dir);
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK(holdsReport(separate, "separate"));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
+#endif
+
 TEST_CASE("a run killed after its surface was saved keeps the new report")
 {
     InterruptedRefine run;
@@ -680,10 +726,13 @@ TEST_CASE("recovery keeps a hand-written report.json and the earlier report toge
 {
     InterruptedRefine run(/*published=*/false);
     put(run.dir / "report.json", "{\"note\": \"hand-written\"}");
-    const std::string done = vc_objrefine::recoverInterruptedRefine(run.seg);
-    CHECK(done.find(run.journal.aside.string()) != std::string::npos);
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
     CHECK(slurp(run.dir / "report.json") == "{\"note\": \"hand-written\"}");
     CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    fs::rename(run.dir / "report.json", run.seg / "user-report.json");
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "old"));
     CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
 }
 

@@ -657,7 +657,7 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
 
     // Report-only from inside the source, the source given as ".": a fresh
     // destination inside it is refused before any write, however it is
-    // spelled; outside it, a fresh standalone alphacomp_offset works bare.
+    // spelled.
     const fs::path inner = tmp.path / "inner.tifxyz";
     write_tifxyz(inner);
     const auto innerListing = listing(inner);
@@ -665,9 +665,64 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
         CHECK(run_cli({vol.string(), ".", name, pReport.string()}, inner) == 1);
     }
     CHECK(listing(inner) == innerListing);
-    CHECK(run_cli({vol.string(), src.string(), "alphacomp_offset", pReport.string()}, work) == 0);
-    CHECK(fs::exists(work / "alphacomp_offset" / "report.json"));
-    CHECK(run_cli({vol.string(), src.string(), "./alphacomp_offset", pReport.string()}, work) == 0);
+    // A standalone report only needs a writable workspace. Its name alone
+    // does not make the workspace a segment that needs a lock beside it.
+    const fs::path parent = tmp.path / "read_only";
+    const fs::path workspace = parent / "workspace";
+    fs::create_directories(workspace);
+    const auto originalPerms = fs::status(parent).permissions();
+    fs::permissions(parent, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                    fs::perm_options::remove);
+    for (const auto& name : {"alphacomp_offset", "./alphacomp_offset"}) {
+        CHECK(run_cli({vol.string(), src.string(), name, pReport.string()}, workspace) == 0);
+        CHECK(fs::exists(workspace / "alphacomp_offset" / "report.json"));
+    }
+    fs::permissions(parent, originalPerms);
+
+    // A workspace can become a segment while its first report is written.
+    // The two runs serialize in either order, before any coordinates exist.
+    const fs::path prospective = tmp.path / "new_segment";
+    const fs::path nestedReport = prospective / "alphacomp_offset";
+    fs::create_directory(prospective);
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(nestedReport), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), src.string(), prospective.string(), pPlain.string()}) == 1);
+        CHECK_FALSE(fs::exists(prospective / "meta.json"));
+    }
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(prospective), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), src.string(), nestedReport.string(), pReport.string()}) == 1);
+        CHECK_FALSE(fs::exists(nestedReport));
+    }
+    const fs::path missingSegment = tmp.path / "missing_segment";
+    {
+        std::string why;
+        auto held = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(missingSegment), why);
+        REQUIRE(held);
+        CHECK(run_cli({vol.string(), src.string(), (missingSegment / "alphacomp_offset").string(),
+                       pReport.string()}) == 1);
+        CHECK_FALSE(fs::exists(missingSegment));
+    }
+    // An interrupted segment write still needs recovery even when all its
+    // coordinate files are absent. An unreadable journal must block the report.
+    const fs::path pending = vc_objrefine::journalPathFor(prospective);
+    std::ofstream(pending) << "incomplete journal";
+    CHECK(run_cli({vol.string(), src.string(), nestedReport.string(), pReport.string()}) == 1);
+    CHECK(fs::exists(pending));
+    CHECK_FALSE(fs::exists(nestedReport));
+
+    const fs::path external = workspace / "alphacomp_offset";
+    const std::string externalMarker = R"({"tool":"vc_objrefine","tag":"separate report"})";
+    std::ofstream(external / "report.json") << externalMarker;
+    const fs::path linkedReport = work / "out.tifxyz" / "alphacomp_offset";
+    fs::create_directory_symlink(external, linkedReport);
+    CHECK(run_cli({vol.string(), src.string(), linkedReport.string() + "/", pReport.string()}) == 1);
+    CHECK(fs::is_symlink(linkedReport));
+    CHECK(slurp(external / "report.json") == externalMarker);
 
     // A trailing slash names the same output.
     CHECK(run_cli({vol.string(), src.string(), "slash.tifxyz/", pPlain.string()}, work) == 0);
