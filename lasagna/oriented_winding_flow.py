@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
+import json
 import os
+from pathlib import Path
 import tempfile
 import weakref
 
@@ -18,17 +20,43 @@ from scipy.spatial import cKDTree
 
 if __package__:
     from . import local_winding_continuity as first
-    from .winding_phase_field import WindingDensity
+    from .winding_phase_field import WindingDensity, _array_location
 else:
     import local_winding_continuity as first
-    from winding_phase_field import WindingDensity
+    from winding_phase_field import WindingDensity, _array_location
 
 
 def _unit(v):
     return v/np.maximum(np.linalg.norm(v,axis=-1,keepdims=True),1.e-7)
 
 
-def _open_shared_normal_sampler(manifest, is_remote=False):
+def _write_resolved_manifest(cache_dir, manifest_root, manifest_spec):
+    """Materialize an already-parsed remote manifest locally with resolved group URLs.
+
+    Passing this local JSON file to vc.volume.NormalSampler avoids native remote
+    manifest-download stderr logging (which only strips query strings) and supports
+    remote compact v3 Zarr roots (both Zarr v2 .zattrs and Zarr v3 zarr.json).
+    """
+    materialized = dict(manifest_spec)
+    groups = manifest_spec.get("groups")
+    if isinstance(groups, dict):
+        materialized["groups"] = {
+            name: {**group, "zarr": _array_location(manifest_root, group["zarr"])}
+            for name, group in groups.items()
+        }
+    manifest_path = Path(cache_dir) / "manifest.lasagna.json"
+    manifest_path.write_text(json.dumps(materialized), encoding="utf-8")
+    return manifest_path
+
+
+def _open_shared_normal_sampler(
+    manifest,
+    is_remote=False,
+    *,
+    manifest_root=None,
+    manifest_spec=None,
+    manifest_is_remote=False,
+):
     """Open volume-cartographer's shared LasagnaNormalSampler when bindings are installed."""
     try:
         from vc import volume as vc_volume
@@ -41,7 +69,10 @@ def _open_shared_normal_sampler(manifest, is_remote=False):
     try:
         if is_remote:
             cache_dir = tempfile.TemporaryDirectory(prefix="lasagna-normal-cache-")
-            sampler = normal_sampler(os.fspath(manifest), cache_root=cache_dir.name)
+            target = os.fspath(manifest)
+            if manifest_is_remote and manifest_root is not None and isinstance(manifest_spec, dict):
+                target = str(_write_resolved_manifest(cache_dir.name, manifest_root, manifest_spec))
+            sampler = normal_sampler(target, cache_root=cache_dir.name)
         else:
             sampler = normal_sampler(os.fspath(manifest))
         return sampler, cache_dir
@@ -67,7 +98,12 @@ class OrientedField:
         self._remote = getattr(self.density, "_remote", False)
         location = getattr(self.density, "_manifest_location", manifest)
         self._normal_sampler, self._normal_cache = _open_shared_normal_sampler(
-            location, is_remote=self._remote)
+            location,
+            is_remote=self._remote,
+            manifest_root=getattr(self.density, "_manifest_root", None),
+            manifest_spec=getattr(self.density, "_manifest_spec", None),
+            manifest_is_remote=getattr(self.density, "_manifest_is_remote", False),
+        )
         if self._normal_cache is not None:
             weakref.finalize(self, self._normal_cache.cleanup)
         self.normals = self.density.normals

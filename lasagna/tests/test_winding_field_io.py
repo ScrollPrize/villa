@@ -316,7 +316,7 @@ def test_oriented_field_passes_cache_root_for_remote_manifest(tmp_path, monkeypa
             (8, 8, 8), value, dtype=np.uint8)
         arrays[name] = arr_dir
 
-    remote_manifest = "https://example.invalid/PHerc0139/field.lasagna.json"
+    remote_manifest = "https://user:pass@example.invalid/secret_path/PHerc0139/field.lasagna.json"
     spec = {
         "version": 2,
         "source_to_base": 1.0,
@@ -328,7 +328,11 @@ def test_oriented_field_passes_cache_root_for_remote_manifest(tmp_path, monkeypa
             for name in ("grad_mag", "nx", "ny")
         },
     }
-    monkeypatch.setattr(phase, "_manifest", lambda loc: ("https://example.invalid/PHerc0139", spec))
+    monkeypatch.setattr(
+        phase,
+        "_manifest",
+        lambda loc: ("https://user:pass@example.invalid/secret_path/PHerc0139", spec),
+    )
     real_open_zarr = reader.open_zarr
     monkeypatch.setattr(
         reader,
@@ -342,7 +346,9 @@ def test_oriented_field_passes_cache_root_for_remote_manifest(tmp_path, monkeypa
         def __init__(self, manifest, cache_root="", normal_source="lasagna"):
             if not cache_root or not Path(cache_root).is_dir():
                 raise RuntimeError(f"Remote Lasagna manifest requires --remote-cache-dir: {manifest}")
-            seen_cache_roots.append((manifest, cache_root))
+            if "://" in manifest:
+                raise AssertionError("Remote manifest URL must be materialized locally to avoid native stderr credential logging")
+            seen_cache_roots.append((manifest, cache_root, json.loads(Path(manifest).read_text(encoding="utf-8"))))
 
         def sample(self, pts, threads=1):
             out = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
@@ -358,8 +364,75 @@ def test_oriented_field_passes_cache_root_for_remote_manifest(tmp_path, monkeypa
     pts = np.array([[[3.5, 3.0, 3.0]]])
     field = OrientedField(remote_manifest, pts, pts)
     assert len(seen_cache_roots) == 1
-    assert seen_cache_roots[0][0] == remote_manifest
-    assert Path(seen_cache_roots[0][1]).is_dir()
+    mat_path, cache_root, mat_spec = seen_cache_roots[0]
+    assert Path(mat_path).is_file()
+    assert Path(cache_root).is_dir()
+    assert mat_spec["groups"]["nx"]["zarr"] == "https://user:pass@example.invalid/secret_path/PHerc0139/nx.zarr"
+    direction, magnitude, supported = field.vector(pts, np.array([[[1.0, 0.0, 0.0]]]))
+    assert supported.tolist() == [[True]]
+    np.testing.assert_allclose(direction[0, 0], [1.0, 0.0, 0.0], atol=1e-6)
+    assert magnitude[0, 0] == pytest.approx(0.025)
+
+
+def test_oriented_field_materializes_remote_compact_v3_root_for_native_sampler(tmp_path, monkeypatch):
+    import sys
+    import types
+    import vc_reader.reader as reader
+    from lasagna.oriented_winding_flow import OrientedField
+
+    compact_root = tmp_path / "compact_v3.zarr"
+    writer = compact_volume(compact_root, 3, "grad_mag", None)
+    tile = np.zeros((3, 8, 8, 8), np.uint8)
+    tile[0] = 128
+    tile[1] = 255
+    tile[2] = 100
+    writer[:, :, :, :8] = tile
+
+    remote_root = "https://example.invalid/scroll/compact_v3.zarr"
+    spec = {
+        "version": 3,
+        "source_to_base": 1.0,
+        "base_shape_zyx": [8, 8, 8],
+        "validity_channel": "grad_mag",
+        "grad_mag_encode_scale": 1000.0,
+        "grad_mag_factor": 0.25,
+        "groups": {
+            "sd0": {"zarr": "sd0/0", "scaledown": 0, "channels": ["ny", "nx", "grad_mag"]},
+        },
+    }
+    monkeypatch.setattr(phase, "_manifest", lambda loc: (remote_root, spec))
+    real_open_zarr = reader.open_zarr
+    monkeypatch.setattr(
+        reader,
+        "open_zarr",
+        lambda loc, *a, **kw: real_open_zarr(compact_root / "sd0" / "0", *a, **kw),
+    )
+
+    seen = []
+
+    class _CompactNativeSampler:
+        def __init__(self, manifest, cache_root="", normal_source="lasagna"):
+            assert "://" not in manifest
+            assert Path(manifest).is_file()
+            assert Path(cache_root).is_dir()
+            seen.append(json.loads(Path(manifest).read_text(encoding="utf-8")))
+
+        def sample(self, pts, threads=1):
+            out = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+            return out, np.ones(len(pts), dtype=bool)
+
+    fake_vc = types.ModuleType("vc")
+    fake_vc_vol = types.ModuleType("vc.volume")
+    fake_vc_vol.NormalSampler = _CompactNativeSampler
+    fake_vc.volume = fake_vc_vol
+    monkeypatch.setitem(sys.modules, "vc", fake_vc)
+    monkeypatch.setitem(sys.modules, "vc.volume", fake_vc_vol)
+
+    pts = np.array([[[3.5, 3.0, 3.0]]])
+    field = OrientedField(remote_root, pts, pts)
+    assert len(seen) == 1
+    assert seen[0]["version"] == 3
+    assert seen[0]["groups"]["sd0"]["zarr"] == "https://example.invalid/scroll/compact_v3.zarr/sd0/0"
     direction, magnitude, supported = field.vector(pts, np.array([[[1.0, 0.0, 0.0]]]))
     assert supported.tolist() == [[True]]
     np.testing.assert_allclose(direction[0, 0], [1.0, 0.0, 0.0], atol=1e-6)

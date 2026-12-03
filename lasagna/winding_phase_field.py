@@ -127,7 +127,10 @@ class WindingDensity:
         from vc_reader.reader import open_zarr
 
         self._manifest_location, _, _ = _split_location(manifest)
+        self._manifest_is_remote = _is_remote(self._manifest_location)
         root, spec = _manifest(manifest)
+        self._manifest_root = root
+        self._manifest_spec = spec
         compact = spec.get("version") == 3
         channels = {}
         groups = spec.get("groups")
