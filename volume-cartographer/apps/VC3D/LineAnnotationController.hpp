@@ -51,6 +51,7 @@
 
 class CState;
 class FiberSaveBatchTracker;
+class LineAnnotationCycleHost;
 class LineAnnotationDialog;
 class QEvent;
 class QPoint;
@@ -380,6 +381,12 @@ public:
     // annotated line.
     void openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo, int controlFrom,
                            int controlTo);
+    struct ApprovalCycleStretch;
+    // Opens a cycle of the solve `runUuid` for approval in one tab: the
+    // stretches side by side in the order given, each in an approval window
+    // of its own fiber, with the cycle's relations marked in it. Every fiber
+    // needs its solve normals handed over, as for openFiberApproval.
+    void openCycleApproval(const std::string& runUuid, const std::vector<ApprovalCycleStretch>& stretches);
     // Whether the fiber has a current approval layer (stretch states or
     // normal points) that editing it would invalidate.
     bool fiberHasApproval(const std::string& fiberUuid) const;
@@ -420,6 +427,23 @@ public:
         int state = 0;
         // Where the other fiber crosses (volume); NaN when it cannot be read.
         cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        // A relation of the cycle the window was opened for.
+        bool cycle = false;
+        // A relation of that cycle that is no crossing of the solve (a map
+        // link): it is shown, named by `kind`, and has no state to set.
+        bool marker = false;
+        QString kind;
+    };
+    // One stretch of a cycle opened for approval: a range of the fiber's
+    // stored line points, its length, and the cycle's relations that end on
+    // this fiber (arc, other fiber and other arc as the solve states them,
+    // placed like the crossings are).
+    struct ApprovalCycleStretch {
+        uint64_t fiberId = 0;
+        double lineFrom = 0, lineTo = 0;
+        double lengthVx = 0;
+        QString label;  // the fiber's name, for the stretch's heading
+        std::vector<ApprovalCrossing> relations;
     };
     using ApprovalCrossingProvider = std::function<std::vector<ApprovalCrossing>(uint64_t fiberId)>;
     using ApprovalCrossingWriter = std::function<QString(uint64_t fiberId, const ApprovalCrossing&, int state)>;
@@ -617,6 +641,9 @@ signals:
     void fiberApprovalChanged(QString fiberUuid);
     void volumeOverlayToggleRequested();
     void lineAnnotationWorkspaceRequested(LineAnnotationDialog* dialog, const QString& title);
+    // A tab that holds line annotation windows of its own (the cycle
+    // approval tab): shown like a window's tab, closing back to the fiber map.
+    void lineAnnotationHostRequested(QWidget* host, const QString& title);
     // Store fibers changed: a commit, an external change or a new attachment.
     void fibersChanged();
     void fiberAlignmentMetricsUpdated(
@@ -656,6 +683,13 @@ private:
         // and a fraction: a stretch's ends are not rounded to line points).
         double lineFrom = -1, lineTo = -1;
         int controlFrom = -1, controlTo = -1;
+        // A stretch of a cycle: the tab its window joins instead of taking
+        // one of its own (the other windows then stay open), at this width
+        // under this heading, with the cycle's relations on this fiber.
+        LineAnnotationCycleHost* host = nullptr;
+        int hostWidth = 0;
+        QString hostHeading;
+        std::vector<ApprovalCrossing> cycleRelations;
     };
     struct FiberMetricsTaskResult;
     struct ControlSpanRecord {

@@ -37,6 +37,7 @@
 
 class CState;
 class LineAnnotationController;
+namespace vc3d::fiber_map { struct ScaffoldCycleOpen; }
 struct FiberMapSnapshotDecodeState;
 class QCheckBox;
 class QDockWidget;
@@ -211,6 +212,36 @@ private:
     void openScaffoldPiece(const std::string& fiberUuid, std::int64_t controlFrom, std::int64_t controlTo,
                            double arcFrom = std::numeric_limits<double>::quiet_NaN(),
                            double arcTo = std::numeric_limits<double>::quiet_NaN());
+    // Opens a whole cycle for approval: its stretches side by side in one
+    // tab, each a little past the cycle's relations at its ends, with those
+    // relations marked.
+    void openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle);
+    // What opening a stretch needs: the fiber, the stretch as a range of its
+    // stored line points (-1 when no arcs name one) and its length. Hands
+    // the selected solve's normals over; says why in a dialog when it
+    // cannot, and returns nothing.
+    struct ScaffoldPieceOpen {
+        uint64_t fiberId = 0;
+        double lineFrom = -1, lineTo = -1, lengthVx = 0;
+    };
+    [[nodiscard]] std::optional<ScaffoldPieceOpen> resolveScaffoldPiece(const std::string& fiberUuid, double arcFrom,
+                                                                        double arcTo);
+    void refuseScaffoldOpen(const QString& reason, const QString& remedy);
+    // The fiber's annotated length in the selected solve's frame (its last
+    // control's arc); 0 when unknown.
+    [[nodiscard]] double scaffoldRunLength(const std::string& fiberUuid) const;
+    // A relation's place in the approval window of `fiberUuid`: its position
+    // on the fiber's stored line points, and where the other fiber is there
+    // (NaN when that cannot be read). Nothing when the arc is off the fiber.
+    struct ScaffoldCrossingPlace {
+        double linePosition = 0;
+        cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+    };
+    [[nodiscard]] std::optional<ScaffoldCrossingPlace> placeScaffoldCrossing(
+        uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid,
+        double otherArc) const;
+    // The fiber's name, or the start of its uuid when it has none.
+    [[nodiscard]] QString scaffoldFiberLabel(const std::string& fiberUuid) const;
     // The approval dock's current row, as a fiber and control range of the
     // published layout (ids are runtime, so this is cleared with the layout).
     // The control ranges the approval dock asked to draw: one for a stretch,
@@ -557,6 +588,8 @@ private:
     std::vector<QGraphicsItem*> _hoverItems;
     // The solve the map currently follows (empty: the map's own evidence).
     bool _solveAgainWhenIdle = false;
+    // A changed approval layer was reported and its solve is not started yet.
+    bool _approvalChangePending = false;
     vc3d::fiber_map::FollowedSolve _followedSolve;
     // The datasets one Solve click captured, shared by its two openers for
     // one turn of the event loop.

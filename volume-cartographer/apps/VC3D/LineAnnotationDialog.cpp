@@ -255,7 +255,8 @@ double stripCameraLinePosition(const CChunkedVolumeViewer::CameraState& camera,
 std::optional<float> generatedStripScaleForLinePositionRange(
     CChunkedVolumeViewer* viewer,
     const std::optional<std::pair<double, double>>& range,
-    const vc::lasagna::LineStripPositionMap* positionMap)
+    const vc::lasagna::LineStripPositionMap* positionMap,
+    double viewWidth = static_cast<double>(kNominalGeneratedRowWidth))
 {
     if (!range) {
         return std::nullopt;
@@ -281,7 +282,7 @@ std::optional<float> generatedStripScaleForLinePositionRange(
     }
     constexpr double kViewportFill = 0.82;
     const double focusedScale =
-        (static_cast<double>(kNominalGeneratedRowWidth) * kViewportFill) / surfaceSpan;
+        (viewWidth * kViewportFill) / surfaceSpan;
     if (!std::isfinite(focusedScale)) {
         return std::nullopt;
     }
@@ -2346,7 +2347,7 @@ void LineAnnotationDialog::showLinePosition(double linePosition)
     centerStripsOnLinePosition(linePosition, true);
 }
 
-void LineAnnotationDialog::showLineRange(double from, double to)
+void LineAnnotationDialog::showLineRange(double from, double to, std::optional<int> viewWidth)
 {
     if (!_hasGeneratedViews || !(to > from)) return;
     const double middle = 0.5 * (from + to);
@@ -2357,7 +2358,8 @@ void LineAnnotationDialog::showLineRange(double from, double to)
         auto camera = stripViewer->cameraState();
         if (const auto scale = generatedStripScaleForLinePositionRange(
                 stripViewer, std::optional<std::pair<double, double>>(std::pair{from, to}),
-                &_generatedViews.stripPositionMap))
+                &_generatedViews.stripPositionMap,
+                viewWidth ? double(*viewWidth) : double(kNominalGeneratedRowWidth)))
             camera.scale = *scale;
         stripViewer->applyCameraState(camera);
     }
@@ -2396,6 +2398,8 @@ void LineAnnotationDialog::setApprovalDisplay(const ApprovalDisplay& display)
 }
 
 namespace {
+// The relations of the cycle an approval window was opened for.
+const QColor kApprovalCycleColor(255, 64, 200);
 // Draws the lines from the neighbour dropdowns to the crossing points; mouse
 // events pass through to the strip.
 class ApprovalCrossingLines : public QWidget
@@ -2406,18 +2410,27 @@ public:
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setAttribute(Qt::WA_NoSystemBackground);
     }
-    std::vector<std::pair<QPoint, QPoint>> lines;
+    struct Line {
+        QPoint from, to;
+        bool cycle = false;
+    };
+    std::vector<Line> lines;
 
 protected:
     void paintEvent(QPaintEvent*) override
     {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(QColor(255, 214, 64, 220), 1.5));
         painter.setBrush(Qt::NoBrush);
-        for (const auto& [from, to] : lines) {
-            painter.drawLine(from, to);
-            painter.drawEllipse(to, 4, 4);
+        // The cycle's relations last, so nothing is drawn over them.
+        for (const bool cycle : {false, true}) {
+            painter.setPen(cycle ? QPen(kApprovalCycleColor, 4.0) : QPen(QColor(255, 214, 64, 220), 1.5));
+            const int radius = cycle ? 8 : 4;
+            for (const auto& line : lines) {
+                if (line.cycle != cycle) continue;
+                painter.drawLine(line.from, line.to);
+                painter.drawEllipse(line.to, radius, radius);
+            }
         }
     }
 };
@@ -2449,7 +2462,32 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         const QString estimate = crossing.estimateHalves > 0
             ? QStringLiteral("±%1").arg(crossing.estimateHalves / 2.0, 0, 'f', 1)
             : QStringLiteral("±?");
-        QString tip = tr("Crossing with fiber %1.\n").arg(crossing.other);
+        const QString cycleFrame = QStringLiteral("border: 2px solid %1;").arg(kApprovalCycleColor.name());
+        if (crossing.marker) {
+            // A relation of the cycle that is no crossing: a named mark.
+            auto* mark = new QLabel(tr("%1 %2").arg(crossing.kind, crossing.other), viewer);
+            mark->setAutoFillBackground(true);
+            mark->setMargin(2);
+            mark->setStyleSheet(QStringLiteral("QLabel { %1 font-weight: bold; background: palette(window); }")
+                                    .arg(cycleFrame));
+            mark->setToolTip(tr("Relation of the opened cycle with fiber %1: %2. It has no neighbour state to set.")
+                                 .arg(crossing.other, crossing.kind));
+            mark->setObjectName(QStringLiteral("approvalCycleMark"));
+            mark->setProperty("relationKind", crossing.kind);
+            mark->adjustSize();
+            mark->hide();
+            auto* small = new QLabel(crossing.kind.left(1), viewer);
+            small->setAutoFillBackground(true);
+            small->setMargin(2);
+            small->setStyleSheet(mark->styleSheet());
+            small->setToolTip(mark->toolTip());
+            small->adjustSize();
+            small->hide();
+            _approvalCrossingBoxes.push_back({mark, small});
+            continue;
+        }
+        QString tip = crossing.cycle ? tr("Relation of the opened cycle.\n") : QString();
+        tip += tr("Crossing with fiber %1.\n").arg(crossing.other);
         tip += crossing.estimateHalves > 0
             ? tr("Measured separation: %1 windings (0.5 is a direct neighbour, 1.5 one sheet over; "
                  "it does not say which fiber lies outside).\n").arg(estimate)
@@ -2481,6 +2519,14 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         layout->addWidget(combo);
         full->setToolTip(tip);
         connect(combo, &QComboBox::activated, this, request);
+        if (crossing.cycle) {
+            full->setObjectName(QStringLiteral("approvalCycleCrossing"));
+            full->setAttribute(Qt::WA_StyledBackground);
+            full->setStyleSheet(QStringLiteral("#approvalCycleCrossing { %1 background: palette(window); } "
+                                               "#approvalCycleCrossing > QLabel { font-weight: bold; }")
+                                    .arg(cycleFrame));
+            layout->setContentsMargins(5, 3, 5, 3);
+        }
         full->adjustSize();
         full->hide();
 
@@ -2491,6 +2537,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         compact->setCursor(Qt::ArrowCursor);
         compact->setFocusPolicy(Qt::NoFocus);
         compact->setToolTip(tip);
+        if (crossing.cycle)
+            compact->setStyleSheet(QStringLiteral("QToolButton { %1 font-weight: bold; padding: 2px 5px; }")
+                                       .arg(cycleFrame));
         auto* menu = new QMenu(compact);
         // The measured estimate as a heading, then the state to choose.
         auto* heading = menu->addAction(crossing.signKnown ? tr("estimate %1").arg(estimate)
@@ -2536,14 +2585,20 @@ void LineAnnotationDialog::layoutApprovalCrossingBar()
                              : QRect();
     // Per edge (0 top, 1 bottom) and row: the right end of what is placed.
     std::array<std::vector<int>, 2> rowEnd;
-    for (size_t i = 0; i < _approvalCrossingBoxes.size() && i < _approvalDisplay.crossings.size(); ++i) {
+    const size_t count = std::min(_approvalCrossingBoxes.size(), _approvalDisplay.crossings.size());
+    for (size_t i = 0; i < count; ++i) {
+        if (auto* full = _approvalCrossingBoxes[i].full.data()) full->hide();
+        if (auto* compact = _approvalCrossingBoxes[i].compact.data()) compact->hide();
+    }
+    // The opened cycle's relations take their places first: where boxes
+    // would overlap, it is another crossing that shrinks to the button.
+    for (const bool cyclePass : {true, false})
+    for (size_t i = 0; ready && i < count; ++i) {
+        const auto& crossing = _approvalDisplay.crossings[i];
+        if (crossing.cycle != cyclePass) continue;
         auto* full = _approvalCrossingBoxes[i].full.data();
         auto* compact = _approvalCrossingBoxes[i].compact.data();
         if (!full || !compact) continue;
-        full->hide();
-        compact->hide();
-        if (!ready) continue;
-        const auto& crossing = _approvalDisplay.crossings[i];
         const QPoint onLine = toParent(vc3d::line_annotation::generatedStripLinePositionToScene(
             viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap));
         if (onLine.x() < area.left() || onLine.x() > area.right()) continue;
@@ -2574,8 +2629,8 @@ void LineAnnotationDialog::layoutApprovalCrossingBar()
                 widget->show();
                 widget->raise();
                 rows[row] = left + size.width();
-                bar->lines.emplace_back(QPoint(left + size.width() / 2, edge == 0 ? top + size.height() : top),
-                                        target);
+                bar->lines.push_back({QPoint(left + size.width() / 2, edge == 0 ? top + size.height() : top),
+                                      target, crossing.cycle});
                 return true;
             }
             return false;

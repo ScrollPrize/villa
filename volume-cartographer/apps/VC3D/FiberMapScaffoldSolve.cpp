@@ -1889,6 +1889,7 @@ void ScaffoldApprovalPanel::rebuild()
                 row.kind = Row::Kind::Relation;
                 row.fiberUuid = constraint.fiberA;
                 row.otherUuid = constraint.fiberB;
+                row.link = !constraint.edgeUuid.empty();
                 row.arcFrom = constraint.arcA;
                 row.arcTo = constraint.arcB;
                 row.keys.cost = constraint.weight * constraint.residual;
@@ -2212,6 +2213,21 @@ bool ScaffoldApprovalPanel::eventFilter(QObject* watched, QEvent* event)
 void ScaffoldApprovalPanel::activateRow(QTreeWidgetItem* item)
 {
     const auto* row = rowOf(item);
+    if (row && row->kind == Row::Kind::Cycle) {
+        // The whole cycle: its stretches and relations are its child rows.
+        ScaffoldCycleOpen cycle;
+        for (int i = 0; i < item->childCount(); ++i) {
+            const auto* child = rowOf(item->child(i));
+            if (!child) continue;
+            if (child->kind == Row::Kind::Piece)
+                cycle.stretches.push_back({child->fiberUuid, child->arcFrom, child->arcTo});
+            else if (child->kind == Row::Kind::Relation)
+                cycle.relations.push_back({child->fiberUuid, child->otherUuid, child->arcFrom, child->arcTo,
+                                           child->link});
+        }
+        if (!cycle.stretches.empty()) emit cycleActivated(cycle);
+        return;
+    }
     if (!row || row->kind != Row::Kind::Piece) return;
     if (row->fiberUuid.empty() || row->controlFrom < 0 || row->controlTo <= row->controlFrom) {
         // A stretch without a control range cannot be opened, and says why.

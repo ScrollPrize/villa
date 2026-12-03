@@ -97,6 +97,7 @@ set(srcs
     LineAnnotationFiberSegments.cpp
     LineAnnotationStructuralEdits.cpp
     LineAnnotationFiberSegments.hpp
+    LineAnnotationCycleHost.cpp
     LineAnnotationDialog.cpp
     LineAnnotationDialog.hpp
     LineAnnotationGeneratedViews.cpp

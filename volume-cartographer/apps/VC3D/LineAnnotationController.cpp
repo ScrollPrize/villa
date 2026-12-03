@@ -14,6 +14,7 @@
 #include "ObjectStoreArtifacts.hpp"
 #include <vc_object_store/geometry/Geometry.hpp>
 #include "LineAnnotationController.hpp"
+#include "LineAnnotationCycleHost.hpp"
 
 #include "vc/fiber_graph/ScaffoldRunMonitor.hpp"
 #include <QTemporaryDir>
@@ -179,6 +180,12 @@ struct LineAnnotationController::LineAnnotationSession {
     std::optional<std::pair<double, double>> approvalSelection;
     // The crossings last shown, in the order the window numbers them.
     std::vector<LineAnnotationController::ApprovalCrossing> approvalCrossings;
+    // A stretch of a cycle: the tab the window sits in, and the cycle's
+    // relations on this fiber.
+    QPointer<LineAnnotationCycleHost> approvalHost;
+    int approvalHostWidth = 0;
+    QString approvalHostHeading;
+    std::vector<LineAnnotationController::ApprovalCrossing> approvalCycleRelations;
     std::shared_ptr<vc::lasagna::LasagnaDataset> fiberInferenceDataset;
     std::shared_ptr<vc::fiber_tracer::FiberPredictionField> fiberPredictionField;
     std::string traceNormalDatasetLocation;
@@ -2126,7 +2133,8 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
     }
     session->suppressErrorDialogs =
         session->suppressErrorDialogs || _errorDialogsSuppressed;
-    if (!prepareForUserFacingLineAnnotationOpen()) {
+    // A stretch of a cycle joins the windows already in its tab.
+    if (!session->approvalHost && !prepareForUserFacingLineAnnotationOpen()) {
         return false;
     }
 
@@ -2249,7 +2257,15 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
         materializeGeneratedViews(*session);
     }
     if (session->approvalMode) pushApprovalDisplay(*session);
-    if (!session->deferShowUntilGenerated || !session->optimizedLine.points.empty()) {
+    if (session->approvalHost) {
+        dialog->setWorkspaceEmbedded(true);
+        session->approvalHost->addStretch(dialog, session->approvalHostWidth, session->approvalHostHeading);
+        dialog->show();
+        // The stretch fills its window: the next one starts where it ends.
+        if (session->approvalSelection)
+            dialog->showLineRange(session->approvalSelection->first, session->approvalSelection->second,
+                                  session->approvalHostWidth);
+    } else if (!session->deferShowUntilGenerated || !session->optimizedLine.points.empty()) {
         emit lineAnnotationWorkspaceRequested(dialog, session->approvalMode ? tr("Fiber Approval")
                                                                            : tr("Line Annotation"));
         dialog->showWithSavedGeometry();
@@ -4083,8 +4099,10 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
     if (!readFiber()) return;
     if (!ensureFiberInVolume(fiberId, true)) return;
     // Closing the open dialogs saves them, and saving a link revises this
-    // fiber too: pin the revision that is current after the close.
-    if (!prepareForUserFacingLineAnnotationOpen()) return;
+    // fiber too: pin the revision that is current after the close. A stretch
+    // of a cycle joins the windows of its tab, which openCycleApproval
+    // prepared for.
+    if (!(approval && approval->host) && !prepareForUserFacingLineAnnotationOpen()) return;
     // Binding the coordinates publishes a new revision; open the current one.
     auto stored = readFiber();
     if (!stored) return;
@@ -18439,6 +18457,59 @@ void LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::st
     openFiberWithControlPoint(fiberId, controlIndex, lineIndex, std::nullopt, false, &open);
 }
 
+namespace {
+// A cycle's stretches are shown at one scale, each in a window as wide as
+// its stretch, between a width the window's controls need and one a strip
+// still renders at.
+constexpr double kApprovalCyclePixelsPerVoxel = 2.5;
+constexpr double kApprovalCycleMinimumWidth = 900.0;
+constexpr double kApprovalCycleMaximumWidth = 4000.0;
+} // namespace
+
+void LineAnnotationController::openCycleApproval(const std::string& runUuid,
+                                                 const std::vector<ApprovalCycleStretch>& stretches)
+{
+    if (stretches.empty()) return;
+    for (const auto& stretch : stretches)
+        if (!_solverLineNormals.contains(stretch.fiberId)) {
+            showError(tr("The cycle was not opened for approval: no scaffold solve's normals were handed over for "
+                         "fiber %1. Select a solve that covers the cycle.").arg(stretch.fiberId));
+            return;
+        }
+    // Once for the whole cycle: its windows open beside each other.
+    flushAllPendingSessionAutoSaves();
+    if (!prepareForUserFacingLineAnnotationOpen()) return;
+    QPointer<LineAnnotationCycleHost> host = new LineAnnotationCycleHost;
+    for (size_t i = 0; i < stretches.size(); ++i) {
+        const auto& stretch = stretches[i];
+        ApprovalOpen open;
+        open.runUuid = runUuid;
+        open.lineFrom = stretch.lineFrom;
+        open.lineTo = stretch.lineTo;
+        open.host = host;
+        // The same scale in every window, within what one window can show.
+        open.hostWidth = int(std::clamp(stretch.lengthVx * kApprovalCyclePixelsPerVoxel,
+                                        kApprovalCycleMinimumWidth, kApprovalCycleMaximumWidth));
+        open.hostHeading = tr("Stretch %1 of %2 · %3 · %4 vx")
+                               .arg(i + 1).arg(stretches.size()).arg(stretch.label)
+                               .arg(stretch.lengthVx, 0, 'f', 0);
+        open.cycleRelations = stretch.relations;
+        const int before = host ? host->stretchCount() : 0;
+        openFiberWithControlPoint(stretch.fiberId, std::nullopt, int(std::lround(stretch.lineFrom)), std::nullopt,
+                                  false, &open);
+        if (!host || host->stretchCount() == before) {
+            // The open said why. A cycle is reviewed whole or not at all.
+            showError(tr("The cycle was NOT opened for approval: stretch %1 of %2 (fiber %3) could not be opened.")
+                          .arg(i + 1).arg(stretches.size()).arg(stretch.fiberId));
+            if (host) delete host.data();
+            return;
+        }
+    }
+    emit lineAnnotationHostRequested(host, tr("Cycle Approval"));
+    host->show();
+    host->showStretch(0);
+}
+
 bool LineAnnotationController::fiberHasApproval(const std::string& fiberUuid) const
 {
     const auto connection = _state ? _state->objectStoreSession() : nullptr;
@@ -18523,6 +18594,10 @@ bool LineAnnotationController::loadApprovalLayer(LineAnnotationSession& session,
                         .arg(session.approvalLine.size()).arg(linePoints));
     session.approvalMode = true;
     session.approvalRun = open.runUuid;
+    session.approvalHost = open.host;
+    session.approvalHostWidth = open.hostWidth;
+    session.approvalHostHeading = open.hostHeading;
+    session.approvalCycleRelations = open.cycleRelations;
     session.approvalStretches.clear();
     session.approvalStretchCurrent.clear();
     session.approvalGeneration = 0;
@@ -18820,6 +18895,8 @@ void LineAnnotationController::approvalSetCrossingState(const std::string& surfa
     QString error;
     if (index < 0 || size_t(index) >= session.approvalCrossings.size())
         error = tr("this crossing is no longer listed");
+    else if (session.approvalCrossings[size_t(index)].marker)
+        error = tr("this relation of the cycle is no crossing: it has no neighbour state");
     else if (!_approvalCrossingWriter)
         error = tr("no solve is attached to this window");
     else
@@ -19020,6 +19097,12 @@ bool LineAnnotationController::saveApprovalLayer(LineAnnotationSession& session)
     return true;
 }
 
+namespace {
+// How far a cycle's relation may lie from the crossing it is, on either
+// fiber (voxels): the solve anchors a relation on the crossing's encounter.
+constexpr double kApprovalCycleRelationToleranceVx = 150.0;
+} // namespace
+
 void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& session)
 {
     namespace la = vc3d::line_annotation;
@@ -19062,9 +19145,40 @@ void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& sessio
         if (la::isNormalPoint(control)) ++display.normalPoints;
     session.approvalCrossings = _approvalCrossingProvider && session.fiberId
         ? _approvalCrossingProvider(session.fiberId) : std::vector<ApprovalCrossing>{};
-    for (const auto& crossing : session.approvalCrossings)
-        display.crossings.push_back({crossing.linePosition, crossing.otherLabel, crossing.estimateHalves,
-                                     crossing.signKnown, crossing.state, crossing.otherPoint});
+    // The opened cycle's relations: the crossing each one is, marked; one
+    // that is no crossing of the solve is listed after them as a mark.
+    for (const auto& relation : session.approvalCycleRelations) {
+        ApprovalCrossing* match = nullptr;
+        double nearest = kApprovalCycleRelationToleranceVx;
+        if (!relation.marker)
+            for (auto& crossing : session.approvalCrossings) {
+                if (crossing.marker || crossing.otherUuid != relation.otherUuid) continue;
+                const double apart = std::max(std::abs(crossing.arc - relation.arc),
+                                              std::abs(crossing.otherArc - relation.otherArc));
+                if (apart > nearest) continue;
+                nearest = apart;
+                match = &crossing;
+            }
+        if (match) {
+            match->cycle = true;
+            continue;
+        }
+        auto mark = relation;
+        mark.cycle = true;
+        // A relation that is not a link and has no crossing listed either.
+        if (!mark.marker) mark.kind = tr("relation");
+        mark.marker = true;
+        session.approvalCrossings.push_back(std::move(mark));
+    }
+    for (const auto& crossing : session.approvalCrossings) {
+        LineAnnotationDialog::ApprovalDisplay::Crossing shown{crossing.linePosition, crossing.otherLabel,
+                                                              crossing.estimateHalves, crossing.signKnown,
+                                                              crossing.state, crossing.otherPoint};
+        shown.cycle = crossing.cycle;
+        shown.marker = crossing.marker;
+        shown.kind = crossing.kind;
+        display.crossings.push_back(std::move(shown));
+    }
     for (auto& pane : _panes)
         if (pane.session.get() == &session && pane.dialog) pane.dialog->setApprovalDisplay(display);
 }

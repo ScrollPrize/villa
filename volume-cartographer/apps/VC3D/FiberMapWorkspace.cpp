@@ -1407,6 +1407,8 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             [this](const std::string& fiber, std::int64_t from, std::int64_t to, double arcFrom, double arcTo) {
                 openScaffoldPiece(fiber, from, to, arcFrom, arcTo);
             });
+    connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::cycleActivated, this,
+            [this](const vc3d::fiber_map::ScaffoldCycleOpen& cycle) { openScaffoldCycle(cycle); });
     connect(_approvalPanel, &vc3d::fiber_map::ScaffoldApprovalPanel::highlightModeChanged, this,
             [this]() { rebuildApprovalOverlay(); });
     // A changed approval layer (the approval window closed with changes)
@@ -1420,10 +1422,7 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             for (const auto& [candidate, id] : _fiberIdByUuid)
                 if (id == fiberId) { uuid = candidate; break; }
             if (uuid.empty()) return out;
-            double runLength = 0.0;
-            const auto spans = _solveController->approvals().find(uuid);
-            if (spans != _solveController->approvals().end() && !spans->second.controlArcs.empty())
-                runLength = spans->second.controlArcs.back();
+            const double runLength = scaffoldRunLength(uuid);
             for (auto [arcFrom, arcTo] : _approvalPanel->stretchArcs(uuid)) {
                 // A stretch ends on the fiber's own ends at most.
                 arcFrom = std::max(arcFrom, 0.0);
@@ -1447,34 +1446,20 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (!_solveController) return out;
                 const auto uuid = uuidOfFiber(fiberId);
                 if (uuid.empty()) return out;
-                double runLength = 0.0;
-                const auto spans = _solveController->approvals().find(uuid);
-                if (spans != _solveController->approvals().end() && !spans->second.controlArcs.empty())
-                    runLength = spans->second.controlArcs.back();
                 for (const auto& crossing : _solveController->crossingsOf(uuid)) {
-                    const auto index = _controller->storedLinePositionAtArc(fiberId, crossing.arc, runLength);
-                    if (!index) continue;
                     LineAnnotationController::ApprovalCrossing entry;
-                    entry.linePosition = *index;
                     entry.arc = crossing.arc;
                     entry.otherArc = crossing.otherArc;
                     entry.otherUuid = crossing.otherUuid;
-                    entry.otherLabel = QString::fromStdString(crossing.otherUuid).left(8);
                     entry.estimateHalves = int(crossing.estimateHalves);
                     entry.signKnown = crossing.signKnown;
                     entry.state = crossing.state;
-                    // Where the other fiber crosses, for the line to it.
-                    const auto other = _fiberIdByUuid.find(crossing.otherUuid);
-                    if (other != _fiberIdByUuid.end()) {
-                        double otherLength = 0.0;
-                        const auto otherSpans = _solveController->approvals().find(crossing.otherUuid);
-                        if (otherSpans != _solveController->approvals().end() &&
-                            !otherSpans->second.controlArcs.empty())
-                            otherLength = otherSpans->second.controlArcs.back();
-                        if (const auto point =
-                                _controller->storedLinePointAtArc(other->second, crossing.otherArc, otherLength))
-                            entry.otherPoint = *point;
-                    }
+                    entry.otherLabel = QString::fromStdString(crossing.otherUuid).left(8);
+                    const auto place =
+                        placeScaffoldCrossing(fiberId, uuid, crossing.arc, crossing.otherUuid, crossing.otherArc);
+                    if (!place) continue;
+                    entry.linePosition = place->linePosition;
+                    entry.otherPoint = place->otherPoint;
                     out.push_back(std::move(entry));
                 }
                 return out;
@@ -1491,16 +1476,22 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 return _solveController->setCrossingApproval(uuid, stored, state);
             });
         connect(_controller, &LineAnnotationController::fiberApprovalChanged, this, [this](const QString&) {
-            if (!_solveController || !_solverPanel) return;
-            // The list shows the new approvals at once, before the solve.
-            _solveController->loadApprovals();
-            if (_solveController->busy()) {
-                _solveAgainWhenIdle = true;
-                setOperationStatus(tr("Approval changed - solving again when the running solve has finished"));
-                return;
-            }
-            setOperationStatus(tr("Approval changed - solving again"));
-            _solveController->startSolve(_solverPanel->request());
+            // The windows of a cycle close together: one solve for all of them.
+            if (_approvalChangePending) return;
+            _approvalChangePending = true;
+            QTimer::singleShot(0, this, [this]() {
+                _approvalChangePending = false;
+                if (!_solveController || !_solverPanel) return;
+                // The list shows the new approvals at once, before the solve.
+                _solveController->loadApprovals();
+                if (_solveController->busy()) {
+                    _solveAgainWhenIdle = true;
+                    setOperationStatus(tr("Approval changed - solving again when the running solve has finished"));
+                    return;
+                }
+                setOperationStatus(tr("Approval changed - solving again"));
+                _solveController->startSolve(_solverPanel->request());
+            });
         });
         connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::busyChanged, this, [this](bool busy) {
             if (busy || !_solveAgainWhenIdle || !_solverPanel) return;
@@ -4698,53 +4689,87 @@ void FiberMapWorkspace::showScaffoldHover(const vc3d::fiber_map::ScaffoldHighlig
     }
 }
 
-void FiberMapWorkspace::openScaffoldPiece(const std::string& fiberUuid, std::int64_t controlFrom,
-                                          std::int64_t controlTo, double arcFrom, double arcTo)
+double FiberMapWorkspace::scaffoldRunLength(const std::string& fiberUuid) const
 {
-    if (!_controller) return;
-    // A fiber that is not opened says so in a dialog: the request is never
-    // just dropped.
-    const auto refuse = [this](const QString& reason, const QString& remedy) {
-        const auto message = tr("The fiber was NOT opened for approval: %1.").arg(reason);
-        Logger()->error("fiber map: {}", message.toStdString());
-        setOperationStatus(message);
-        auto* box = new QMessageBox(QMessageBox::Warning, tr("Fiber approval"), message, QMessageBox::Ok, this);
-        box->setInformativeText(remedy);
-        box->setAttribute(Qt::WA_DeleteOnClose);
-        box->open();
-    };
+    if (!_solveController) return 0.0;
+    const auto spans = _solveController->approvals().find(fiberUuid);
+    return spans != _solveController->approvals().end() && !spans->second.controlArcs.empty()
+        ? spans->second.controlArcs.back() : 0.0;
+}
+
+std::optional<FiberMapWorkspace::ScaffoldCrossingPlace> FiberMapWorkspace::placeScaffoldCrossing(
+    uint64_t fiberId, const std::string& fiberUuid, double arc, const std::string& otherUuid, double otherArc) const
+{
+    if (!_controller) return std::nullopt;
+    const auto index = _controller->storedLinePositionAtArc(fiberId, arc, scaffoldRunLength(fiberUuid));
+    if (!index) return std::nullopt;
+    ScaffoldCrossingPlace place;
+    place.linePosition = *index;
+    // Where the other fiber crosses, for the line to it.
+    const auto other = _fiberIdByUuid.find(otherUuid);
+    if (other != _fiberIdByUuid.end())
+        if (const auto point =
+                _controller->storedLinePointAtArc(other->second, otherArc, scaffoldRunLength(otherUuid)))
+            place.otherPoint = *point;
+    return place;
+}
+
+QString FiberMapWorkspace::scaffoldFiberLabel(const std::string& fiberUuid) const
+{
+    const auto found = _fiberIdByUuid.find(fiberUuid);
+    const QString name = found != _fiberIdByUuid.end() && _controller ? _controller->fiberDisplayName(found->second)
+                                                                      : QString();
+    return name.isEmpty() ? QString::fromStdString(fiberUuid).left(8) : name;
+}
+
+void FiberMapWorkspace::refuseScaffoldOpen(const QString& reason, const QString& remedy)
+{
+    // What is not opened says so in a dialog: the request is never just dropped.
+    const auto message = tr("NOT opened for approval: %1.").arg(reason);
+    Logger()->error("fiber map: {}", message.toStdString());
+    setOperationStatus(message);
+    auto* box = new QMessageBox(QMessageBox::Warning, tr("Fiber approval"), message, QMessageBox::Ok, this);
+    box->setInformativeText(remedy);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->open();
+}
+
+std::optional<FiberMapWorkspace::ScaffoldPieceOpen> FiberMapWorkspace::resolveScaffoldPiece(
+    const std::string& fiberUuid, double arcFrom, double arcTo)
+{
+    if (!_controller) return std::nullopt;
     const auto found = _fiberIdByUuid.find(fiberUuid);
     if (found == _fiberIdByUuid.end()) {
-        refuse(tr("fiber %1 is not on the map").arg(QString::fromStdString(fiberUuid)),
-               tr("Press Update on the fiber map, then open it again."));
-        return;
+        refuseScaffoldOpen(tr("fiber %1 is not on the map").arg(QString::fromStdString(fiberUuid)),
+                           tr("Press Update on the fiber map, then open it again."));
+        return std::nullopt;
     }
-    const auto fiberId = found->second;
+    ScaffoldPieceOpen piece;
+    piece.fiberId = found->second;
     // The stretch as a range of the fiber's stored line points; without the
     // stretch's own ends, the control points that bracket it.
-    double lineFrom = -1, lineTo = -1;
     if (std::isfinite(arcFrom) && std::isfinite(arcTo) && arcTo > arcFrom) {
         // The solve's arcs are in its own frame: the fiber's annotated length
         // there (its last control's arc) brings them into the open volume's.
-        double runLength = 0.0;
-        if (_solveController) {
-            if (!_solveController->approvalsLoaded()) _solveController->loadApprovals();
-            const auto spans = _solveController->approvals().find(fiberUuid);
-            if (spans != _solveController->approvals().end() && !spans->second.controlArcs.empty())
-                runLength = spans->second.controlArcs.back();
-        }
+        if (_solveController && !_solveController->approvalsLoaded()) _solveController->loadApprovals();
+        const double runLength = scaffoldRunLength(fiberUuid);
         // A stretch ends on the fiber's own ends at most.
         arcFrom = std::max(arcFrom, 0.0);
         if (runLength > 0.0) arcTo = std::min(arcTo, runLength);
-        const auto first = _controller->storedLinePositionAtArc(fiberId, arcFrom, runLength);
-        const auto last = _controller->storedLinePositionAtArc(fiberId, arcTo, runLength);
+        const auto first = _controller->storedLinePositionAtArc(piece.fiberId, arcFrom, runLength);
+        const auto last = _controller->storedLinePositionAtArc(piece.fiberId, arcTo, runLength);
         if (!first || !last) {
-            refuse(tr("the stretch (arc %1 to %2 of the solve) reaches past the fiber's control points; the fiber "
-                      "was edited since the solve").arg(arcFrom).arg(arcTo),
-                   tr("Press Solve in the scaffold solver dock, then open the stretch from the new solve."));
-            return;
+            refuseScaffoldOpen(tr("the stretch (arc %1 to %2 of the solve) of fiber %3 reaches past the fiber's "
+                                  "control points; the fiber was edited since the solve")
+                                   .arg(arcFrom).arg(arcTo).arg(QString::fromStdString(fiberUuid).left(8)),
+                               tr("Press Solve in the scaffold solver dock, then open the stretch from the new solve."));
+            return std::nullopt;
         }
-        if (*last > *first) { lineFrom = *first; lineTo = *last; }
+        if (*last > *first) {
+            piece.lineFrom = *first;
+            piece.lineTo = *last;
+            piece.lengthVx = arcTo - arcFrom;
+        }
     }
     // A stretch a solve accuses is reviewed against that solve: the annotation
     // shows the normals the run used, and interpolates on top of those.
@@ -4755,21 +4780,79 @@ void FiberMapWorkspace::openScaffoldPiece(const std::string& fiberUuid, std::int
             auto shared = std::make_shared<LineAnnotationController::SolverLineNormals>();
             shared->points = std::move(normals->points);
             shared->normals = std::move(normals->normals);
-            _controller->setSolverLineNormals(fiberId, std::move(shared));
+            _controller->setSolverLineNormals(piece.fiberId, std::move(shared));
         } else {
             // A stretch is reviewed against the normals of its solve. Without
             // them it is not opened: no other normals stand in.
-            _controller->setSolverLineNormals(fiberId, nullptr);
-            refuse(tr("the selected solve's normals for this fiber cannot be read: %1").arg(why),
-                   tr("The approval window shows a fiber on the normals of the selected solve, one per line point. "
-                      "This fiber was edited after that solve ran, so its normals belong to a line that no longer "
-                      "exists.\n\nPress Solve in the scaffold solver dock, then open the fiber from the new solve."));
-            return;
+            _controller->setSolverLineNormals(piece.fiberId, nullptr);
+            refuseScaffoldOpen(
+                tr("the selected solve's normals for fiber %1 cannot be read: %2")
+                    .arg(QString::fromStdString(fiberUuid).left(8), why),
+                tr("The approval window shows a fiber on the normals of the selected solve, one per line point. "
+                   "This fiber was edited after that solve ran, so its normals belong to a line that no longer "
+                   "exists.\n\nPress Solve in the scaffold solver dock, then open the fiber from the new solve."));
+            return std::nullopt;
         }
     }
+    return piece;
+}
+
+void FiberMapWorkspace::openScaffoldPiece(const std::string& fiberUuid, std::int64_t controlFrom,
+                                          std::int64_t controlTo, double arcFrom, double arcTo)
+{
+    const auto piece = resolveScaffoldPiece(fiberUuid, arcFrom, arcTo);
+    if (!piece) return;
     const QString run = _solveController && _solveController->selected()
         ? QString::fromStdString(_solveController->selected()->run.runUuid) : QString();
-    emit openFiberApprovalRequested(fiberId, run, lineFrom, lineTo, int(controlFrom), int(controlTo));
+    emit openFiberApprovalRequested(piece->fiberId, run, piece->lineFrom, piece->lineTo, int(controlFrom),
+                                    int(controlTo));
+}
+
+void FiberMapWorkspace::openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle)
+{
+    if (!_controller || !_solveController || !_solveController->selected()) return;
+    // A stretch is shown a little past the relations at its ends, as the
+    // listed stretches are.
+    constexpr double kMarginVx = 100.0;
+    std::vector<LineAnnotationController::ApprovalCycleStretch> stretches;
+    for (const auto& stretch : cycle.stretches) {
+        const auto piece = resolveScaffoldPiece(stretch.fiberUuid, stretch.arcFrom - kMarginVx,
+                                                stretch.arcTo + kMarginVx);
+        if (!piece) return;
+        if (!(piece->lineTo > piece->lineFrom)) {
+            refuseScaffoldOpen(tr("the cycle's stretch on fiber %1 has no length on the fiber's line")
+                                   .arg(QString::fromStdString(stretch.fiberUuid).left(8)),
+                               tr("Press Solve in the scaffold solver dock, then open the cycle from the new solve."));
+            return;
+        }
+        LineAnnotationController::ApprovalCycleStretch open;
+        open.fiberId = piece->fiberId;
+        open.lineFrom = piece->lineFrom;
+        open.lineTo = piece->lineTo;
+        open.lengthVx = piece->lengthVx;
+        open.label = scaffoldFiberLabel(stretch.fiberUuid);
+        // The cycle's relations that end on this fiber, seen from it.
+        for (const auto& relation : cycle.relations) {
+            for (const bool first : {true, false}) {
+                if ((first ? relation.fiberA : relation.fiberB) != stretch.fiberUuid) continue;
+                LineAnnotationController::ApprovalCrossing entry;
+                entry.arc = first ? relation.arcA : relation.arcB;
+                entry.otherArc = first ? relation.arcB : relation.arcA;
+                entry.otherUuid = first ? relation.fiberB : relation.fiberA;
+                entry.marker = relation.link;
+                if (relation.link) entry.kind = tr("link");
+                const auto place = placeScaffoldCrossing(piece->fiberId, stretch.fiberUuid, entry.arc,
+                                                         entry.otherUuid, entry.otherArc);
+                if (!place) continue;
+                entry.linePosition = place->linePosition;
+                entry.otherPoint = place->otherPoint;
+                entry.otherLabel = scaffoldFiberLabel(entry.otherUuid);
+                open.relations.push_back(std::move(entry));
+            }
+        }
+        stretches.push_back(std::move(open));
+    }
+    _controller->openCycleApproval(_solveController->selected()->run.runUuid, stretches);
 }
 
 void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,

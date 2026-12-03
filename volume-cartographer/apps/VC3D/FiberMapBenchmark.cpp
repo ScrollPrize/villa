@@ -23,6 +23,10 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QElapsedTimer>
+#include <QLabel>
+#include <QPointer>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QTabWidget>
@@ -188,6 +192,90 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
         std::cout << "bench: following solve " << solves->topLevelItem(0)->text(0).toStdString() << std::endl;
         waitFor([] { return false; }, 3000);
         waitFor([update] { return update->isEnabled(); }, 600000);
+    }
+
+    // BENCH_OPEN_CYCLE=<row> with BENCH_APPROVAL_STRATEGY=<a cycle list>: open
+    // that cycle of the newest solve for approval, as a double-click on its
+    // row does, report the stretches and the relations marked in each, and
+    // with BENCH_CYCLE_SHOT=<file prefix> save a picture of every stretch.
+    if (const auto wanted = qEnvironmentVariable("BENCH_OPEN_CYCLE"); !wanted.isEmpty()) {
+        auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
+        auto* panel = map->findChild<vc3d::fiber_map::ScaffoldApprovalPanel*>();
+        auto* list = panel ? panel->findChild<QTreeWidget*>() : nullptr;
+        auto* combo = panel ? panel->findChild<QComboBox*>(QStringLiteral("fiberMapApprovalStrategy")) : nullptr;
+        const int strategy = qEnvironmentVariableIntValue("BENCH_APPROVAL_STRATEGY");
+        if (!solves || !list || !combo || solves->topLevelItemCount() == 0 || strategy < 1 || strategy >= combo->count()) {
+            std::cerr << "bench: no solve, approval list or cycle strategy" << std::endl;
+            return 2;
+        }
+        combo->setCurrentIndex(strategy);
+        solves->setCurrentItem(solves->topLevelItem(0));
+        waitFor([] { return false; }, 3000);
+        // A stretch opens from the drawn map: it names the fibers.
+        waitFor([update] { return update->isEnabled(); }, 600000);
+        update->click();
+        if (!waitFor([update] { return !update->isEnabled(); }, 5000) ||
+            !waitFor([update] { return update->isEnabled(); }, 1800000)) {
+            std::cerr << "bench: the map was not drawn" << std::endl;
+            return 3;
+        }
+        const auto prefix = qEnvironmentVariable("BENCH_CYCLE_SHOT");
+        for (const auto& entry : wanted.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            if (entry.toInt() < 0 || entry.toInt() >= list->topLevelItemCount()) {
+                std::cerr << "bench: the list has " << list->topLevelItemCount() << " cycles" << std::endl;
+                return 2;
+            }
+            auto* row = list->topLevelItem(entry.toInt());
+            QStringList columns;
+            for (int column = 0; column < list->columnCount(); ++column) columns << row->text(column);
+            std::cout << "bench cycle " << entry.toStdString() << ": opening "
+                      << columns.join(QStringLiteral(" | ")).toStdString() << std::endl;
+            QElapsedTimer timer;
+            timer.start();
+            emit list->itemDoubleClicked(row, 0);
+            QPointer<QWidget> host;
+            for (auto* candidate : window.findChildren<QWidget*>(QStringLiteral("lineAnnotationCycleHost")))
+                if (candidate->isVisible()) host = candidate;
+            std::cout << "bench cycle: open returned after " << timer.elapsed() << " ms, tab "
+                      << (host ? "present" : "MISSING") << std::endl;
+            if (!host) return 3;
+            waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
+            const auto stretches = host->findChildren<QWidget*>(QStringLiteral("lineAnnotationCycleStretch"));
+            auto* scroll = host->findChild<QScrollArea*>();
+            int relations = 0, pieces = 0;
+            for (int child = 0; child < row->childCount(); ++child)
+                ++(row->child(child)->text(10).contains(QLatin1String(" x ")) ? relations : pieces);
+            std::cout << "bench cycle: " << stretches.size() << " stretches shown of " << pieces << " listed, "
+                      << relations << " relations listed, host " << host->width() << "x" << host->height() << " px"
+                      << std::endl;
+            int shot = 0;
+            for (auto* stretch : stretches) {
+                auto* heading = stretch->findChild<QLabel*>();
+                int marked = 0, links = 0, unmatched = 0, boxes = 0;
+                for (auto* box : stretch->findChildren<QWidget*>()) {
+                    if (box->objectName() == QLatin1String("approvalCycleCrossing")) ++marked;
+                    if (box->objectName() == QLatin1String("approvalCycleMark"))
+                        ++(box->property("relationKind").toString() == QLatin1String("link") ? links : unmatched);
+                    if (qobject_cast<QComboBox*>(box) && box->parentWidget() &&
+                        box->parentWidget()->toolTip().contains(QLatin1String("Crossing with fiber")))
+                        ++boxes;
+                }
+                std::cout << "  stretch: " << (heading ? heading->text().toStdString() : std::string("?")) << ", "
+                          << stretch->width() << " px wide, " << boxes << " crossing dropdowns, " << marked
+                          << " marked as the cycle's, " << links << " link marks, " << unmatched
+                          << " relations WITHOUT a crossing" << std::endl;
+                if (prefix.isEmpty()) continue;
+                if (scroll) scroll->horizontalScrollBar()->setValue(stretch->x());
+                waitFor([] { return false; }, 1500);
+                const auto file = QStringLiteral("%1-%2-%3.jpg").arg(prefix, entry).arg(shot++);
+                stretch->grab().save(file, "JPG", 90);
+                std::cout << "  bench shot: " << file.toStdString() << std::endl;
+            }
+            host->close();
+            waitFor([] { return false; }, 1000);
+            std::cout << "bench cycle: closed, tab " << (host && host->isVisible() ? "STILL SHOWN" : "gone") << std::endl;
+        }
+        return 0;
     }
 
     // BENCH_DUMP_APPROVAL="<text>;<text>": for every saved solve, print the

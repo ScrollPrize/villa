@@ -205,4 +205,22 @@ struct ScaffoldHighlight {
     [[nodiscard]] bool empty() const { return fiberUuids.empty() && spans.empty() && errors.empty(); }
 };
 
+// A cycle the dock asks to open for approval as a whole: its stretches in
+// the order the cycle runs, as arc ranges of the selected solve, and its
+// relations as the solve states them.
+struct ScaffoldCycleOpen {
+    struct Stretch {
+        std::string fiberUuid;
+        double arcFrom = 0, arcTo = 0;
+    };
+    struct Relation {
+        std::string fiberA, fiberB;
+        double arcA = 0, arcB = 0;
+        // A map link rather than a crossing of the solve.
+        bool link = false;
+    };
+    std::vector<Stretch> stretches;
+    std::vector<Relation> relations;
+};
+
 } // namespace vc3d::fiber_map

@@ -243,7 +243,9 @@ public:
     // Move the views to a position on the line (the cut there, the strips centred on it).
     void showLinePosition(double linePosition);
     // Show a range of the line: the strips zoomed onto it and centred, the cut at its middle.
-    void showLineRange(double from, double to);
+    // `viewWidth`: the width of the strips in pixels the range is to fill,
+    // for a window laid out wider or narrower than the nominal one.
+    void showLineRange(double from, double to, std::optional<int> viewWidth = std::nullopt);
     struct ApprovalDisplay {
         std::optional<std::pair<double, double>> selection;  // line positions
         std::vector<std::pair<double, double>> approvedGeometry, approvedNormals, broken, stale;
@@ -260,6 +262,13 @@ public:
             int state = 0;  // 0 undefined, 1 direct neighbour, 2 distant neighbour
             // Where the other fiber crosses (volume); NaN when unknown.
             cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+            // A relation of the cycle this window was opened for: drawn in a
+            // colour of its own, fatter, and placed before the others.
+            bool cycle = false;
+            // Not a crossing with a neighbour state (a map link of the
+            // cycle): shown as a named mark, without the dropdown.
+            bool marker = false;
+            QString kind;  // what a marker is, e.g. "link"
         };
         std::vector<Crossing> crossings;
     };

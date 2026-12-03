@@ -27,6 +27,21 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   bar underlines approved geometry green and broken stretches amber and dims everything outside the selection.
 - Every change is stored at once as a new generation of the layer, together with the normals shown.
 
+## Cycle approval tab
+
+- A double-click on a cycle row of the approval list opens the whole cycle in one tab, "Cycle Approval"; a
+  double-click on one of its stretches still opens that stretch alone.
+- The cycle's stretches lie side by side in the order the cycle runs, each in an approval window of its own fiber,
+  under a heading (stretch k of n, fiber, length). The tab scrolls left to right through them.
+- A stretch is shown from 100 voxels before to 100 voxels after the cycle's relations on its fiber, and that range
+  is its selected stretch. It fills its window: 2.5 pixels per voxel, the window between 900 and 4,000 pixels wide.
+- The cycle's relations are marked in every window: the crossing's dropdown has a magenta frame and a fat magenta
+  line to the crossing point, and takes its place before the other crossings where they would overlap. A map
+  link of the cycle is a framed "link" mark without a dropdown.
+- Everything else is the approval window's: states, normal points and neighbour states are stored at once.
+- Escape, or closing the tab, closes all its windows; one solve follows if anything was changed. A window closed
+  alone leaves the others open.
+
 ## Neighbour state of a crossing
 
 - Every crossing of the open fiber with another fiber of the selected solve has a dropdown on the bar between

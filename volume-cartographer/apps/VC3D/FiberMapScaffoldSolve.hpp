@@ -390,6 +390,8 @@ signals:
     // row names no arcs.
     void pieceActivated(const std::string& fiberUuid, std::int64_t controlFrom, std::int64_t controlTo,
                         double arcFrom, double arcTo);
+    // Double-click on a cycle: open all of it, its stretches side by side.
+    void cycleActivated(const ScaffoldCycleOpen& cycle);
     void highlightModeChanged();
 
 private:
@@ -427,6 +429,8 @@ private:
         // covering piece.
         std::int64_t residual = -1;
         std::string fiberUuid, otherUuid;
+        // A relation that is a map link.
+        bool link = false;
         std::int64_t controlFrom = -1, controlTo = -1;
         // A segment's exact ends as control positions (3.42: 42 % of the way
         // from control point 3 to 4); -1 for a row that names whole spans.
