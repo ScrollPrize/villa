@@ -54,6 +54,10 @@ struct HttpOptions {
 struct HttpResponse {
     long status = 0;
     std::string etag, modified, content_range;
+    // Whether etag names these exact bytes. A weak HTTP tag (W/...) does not,
+    // nor does the SFTP adapter's, made from the file's size and modification
+    // time: a file rewritten with both unchanged keeps its tag.
+    bool etag_names_bytes = true;
     std::size_t bytes = 0;
     std::optional<std::size_t> content_length;
     std::string content_encoding, content_type;
@@ -141,8 +145,38 @@ public:
         return idle_.size();
     }
 
+    // DNS answers and TLS sessions shared by every handle in the process: many
+    // requests in parallel to one host (range reads) otherwise each look the
+    // host up and negotiate TLS from scratch whenever a handle is new. (Open
+    // connections are not shared: libcurl does not support sharing them between
+    // handles running at once on different threads.)
+    CURLSH* share() const noexcept { return share_; }
+
 private:
-    CurlHandles() : owner_(pid()) { idle_.reserve(kMaxIdle); }
+    CurlHandles() : owner_(pid())
+    {
+        idle_.reserve(kMaxIdle);
+        share_ = curl_share_init();
+        if (share_) {
+            curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, &CurlHandles::lock_share);
+            curl_share_setopt(share_, CURLSHOPT_UNLOCKFUNC, &CurlHandles::unlock_share);
+            curl_share_setopt(share_, CURLSHOPT_USERDATA, this);
+            curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        }
+    }
+
+    static void lock_share(CURL*, curl_lock_data data, curl_lock_access, void* self) noexcept
+    {
+        static_cast<CurlHandles*>(self)->share_locks_[static_cast<std::size_t>(data) % kShareLocks].lock();
+    }
+    static void unlock_share(CURL*, curl_lock_data data, void* self) noexcept
+    {
+        static_cast<CurlHandles*>(self)->share_locks_[static_cast<std::size_t>(data) % kShareLocks].unlock();
+    }
+    static constexpr std::size_t kShareLocks = 16;
+    CURLSH* share_ = nullptr;
+    std::mutex share_locks_[kShareLocks];
 
     static long pid()
     {
@@ -296,6 +330,7 @@ private:
             Transfer transfer{write, body_status, begin_body};
             transfer.any_status = any_status;
             curl_easy_reset(h);
+            if (CURLSH* shared = lease.pool.share()) curl_easy_setopt(h, CURLOPT_SHARE, shared);
             curl_easy_setopt(h, CURLOPT_URL, url.c_str());
             if (options_.bypass_proxy) curl_easy_setopt(h, CURLOPT_PROXY, "");
             curl_easy_setopt(h, CURLOPT_PATH_AS_IS, options_.path_as_is ? 1L : 0L);
@@ -433,6 +468,7 @@ private:
                     throw std::runtime_error("sftp range starts past the end of " + url);
                 response.status = ranged ? 206 : 200;
                 response.etag = "\"" + std::to_string(a.modified.value_or(0)) + "-" + std::to_string(*a.size) + "\"";
+                response.etag_names_bytes = false;
                 if (!if_match.empty() && if_match != response.etag)
                     throw std::runtime_error("sftp object changed between reads: " + url);
                 if (ranged)

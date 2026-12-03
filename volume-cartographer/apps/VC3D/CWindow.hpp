@@ -1,4 +1,6 @@
 #pragma once
+#include "DataActivityTracker.hpp"
+#include <array>
 #include <vc_reader/catalog.hpp>
 
 #include <cstddef>
@@ -75,6 +77,7 @@ class VolumeAttachmentController;
 class SegmentationGrower;
 class ViewerControlsPanel;
 class QLabel;
+class DataActivityIndicator;
 class QMainWindow;
 class QMenu;
 class QSpinBox;
@@ -124,6 +127,7 @@ public:
     // Each hosted store's freshness (current as of its last check, or
     // disconnected) and pending saves, in the status bar.
     void updateHostedStatus();
+    void updateDataActivityIndicators();
     enum class VolumeOpenError {
         None,
         PackageLoadFailed,
@@ -300,6 +304,9 @@ private:
     QLabel* _sharedCacheStatsLabel{nullptr};
     QLabel* _persistentCacheLowSpaceLabel{nullptr};
     QLabel* _hostedStatusLabel{nullptr};
+    // Right-most in the status bar: raw data, fibre predictions, Lasagna.
+    std::array<DataActivityIndicator*, 3> _dataActivityIndicators{};
+    std::array<vc3d::DataActivityTracker, 3> _dataActivityTrackers;
     QLabel* _persistentCacheWarningText{nullptr};
     QFrame* _persistentCacheWarningBanner{nullptr};
     QTimer* _statusMessageTimer{nullptr};

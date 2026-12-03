@@ -1,4 +1,7 @@
 #include "CWindow.hpp"
+#include "DataActivity.hpp"
+#include "elements/DataActivityIndicator.hpp"
+#include <QHBoxLayout>
 
 #include <vc_reader/array.hpp>
 #include <vc_reader/zarr.hpp>
@@ -948,6 +951,42 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _hostedStatusLabel->setContentsMargins(8, 0, 8, 0);
     _hostedStatusLabel->hide();
     statusBar()->addPermanentWidget(_hostedStatusLabel);
+
+    // Shown while a surface growth runs. It takes its place in the bar now,
+    // hidden, so that the icons added after it stay the right-most items.
+    _segmentationGrowthWarning = new QLabel(statusBar());
+    _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
+    _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
+    _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
+    _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
+    _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    _segmentationGrowthWarning->setMinimumWidth(260);
+    _segmentationGrowthWarning->hide();
+    statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
+
+    // Right-most: what is being read right now, per data stream. Sampled on
+    // the viewer manager's status clock.
+    {
+        auto* group = new QWidget(statusBar());
+        group->setObjectName(QStringLiteral("dataActivityIndicators"));
+        auto* row = new QHBoxLayout(group);
+        row->setContentsMargins(6, 0, 6, 0);
+        row->setSpacing(4);
+        const vc3d::DataStream streams[] = {vc3d::DataStream::Raw, vc3d::DataStream::Fiber,
+                                            vc3d::DataStream::Lasagna};
+        for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+            _dataActivityIndicators[i] = new DataActivityIndicator(streams[i], group);
+            row->addWidget(_dataActivityIndicators[i]);
+        }
+        group->setFixedWidth(group->sizeHint().width());
+        statusBar()->addPermanentWidget(group);
+        // The icons are watched from the Line Annotation window, while this
+        // window is inactive. Qt reads this attribute from the tooltip
+        // widget's window, so it is set here and covers this window's tooltips.
+        setAttribute(Qt::WA_AlwaysShowToolTips, true);
+        connect(_viewerManager.get(), &ViewerManager::statusTicked,
+                this, &CWindow::updateDataActivityIndicators);
+    }
     auto* hostedStatusTimer = new QTimer(this);
     hostedStatusTimer->setInterval(1000);
     connect(hostedStatusTimer, &QTimer::timeout, this, &CWindow::updateHostedStatus);
@@ -2348,6 +2387,8 @@ void CWindow::refreshCurrentVolumePackageUi(const QString& preferredVolumeId)
     if (!_state || !_state->vpkg()) {
         return;
     }
+    // Volumes or datasets were attached or detached: their streams first.
+    _state->publishVolumeStreams();
 
     if (_segmentationWidget) {
         _segmentationWidget->setVolumePackagePath(_state->projectDirectory());
@@ -4108,17 +4149,8 @@ void CWindow::onSegmentationGrowthStatusChanged(bool running)
     }
 
     if (running) {
-        if (!_segmentationGrowthWarning) {
-            _segmentationGrowthWarning = new QLabel(statusBar());
-            _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
-            _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
-            _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
-            _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
-            _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-            _segmentationGrowthWarning->setMinimumWidth(260);
-            _segmentationGrowthWarning->hide();
-            statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
-        }
+        // Created with the status bar (before the data activity icons, which
+        // stay right-most); only shown here.
         _segmentationGrowthStatusText = tr("Surface growth in progress - surface selection locked");
         _segmentationGrowthWarning->setText(_segmentationGrowthStatusText);
         _segmentationGrowthWarning->setVisible(true);
@@ -5645,6 +5677,22 @@ std::vector<vc::objects::AttachmentIdentity> openStores(const CState& state)
     for (const auto& attached : state.attachedStores()) stores.push_back(attached);
     return stores;
 }
+}
+
+void CWindow::updateDataActivityIndicators()
+{
+    if (_destroyingWindow) {
+        return;
+    }
+    const auto& meters = vc3d::dataActivity();
+    const vcr::ActivityMeter* streams[] = {meters.raw.get(), meters.fiber.get(), meters.lasagna.get()};
+    const auto now = vc3d::DataActivityTracker::Clock::now();
+    for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+        if (_dataActivityIndicators[i]) {
+            _dataActivityIndicators[i]->setState(_dataActivityTrackers[i].sample(
+                vc3d::DataActivityTracker::read(*streams[i]), now));
+        }
+    }
 }
 
 void CWindow::updateHostedStatus()

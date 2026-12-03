@@ -305,6 +305,7 @@ struct ArraySpec {
     std::vector<LayerSpec> layers;
     int write_layer = -1;            // index into layers, or -1
     std::string remote_url;          // "" for a purely local array
+    std::shared_ptr<ActivityMeter> activity;  // reports this array's reads (vc_reader/activity.hpp); may be null
     std::string remote_codec;
     std::string source_root, source_prefix;  // v3 physical objects; cache keys stay logical
     Index shard_chunks;
@@ -366,7 +367,7 @@ public:
         if (!spec_.source_root.empty() && !spec_.offline)
             source_ = std::make_unique<ZarrStorage>(spec_.source_root, spec_.source_prefix, spec_.separator,
                 spec_.shard_chunks, spec_.shard_index_end, spec_.shard_index_crc, chunk_bytes_, http_.get(),
-                stats_.remote_fetches, stats_.remote_bytes);
+                stats_.remote_fetches, stats_.remote_bytes, spec_.activity.get());
         if (spec_.compute && (!spec_.remote_url.empty() || !spec_.source_root.empty()))
             throw std::invalid_argument("a computed array has no remote or stored source");
         if (spec_.caller_thread_only && spec_.threads != 0)
@@ -1615,6 +1616,7 @@ private:
         for (std::size_t li = 0; !decoded && li < spec_.layers.size(); ++li) {
             const auto& layer = spec_.layers[li];
             if (cached_only && layer.kind == "array") { skipped_store = true; continue; }
+            const DiskActivity disk(spec_.activity.get());  // this layer's local read only
             const auto path = layer.root+"/"+k;
             File file = [&]{diagnostics::Scope io(diagnostics::Io);return File::open_read(path);}();
             if (!file) {
@@ -1635,7 +1637,7 @@ private:
                     std::size_t(st.size),[&](auto off, auto size, auto* dst) {
                         pread_exact(file.fd(),dst,size,std::int64_t(off),path);
                     });
-                if (decoded) ++stats_.disk_hits;
+                if (decoded) disk_hit();
             } catch (const std::system_error&) {
                 throw;
             } catch (const std::exception& error) {
@@ -1660,17 +1662,20 @@ private:
                 if (!random_access || missing.size() == std::size_t(spec_.chunks[0]))
                     decoded = split(fetch_now(k));
                 else try {
-                    if (source_) decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
-                    else {
+                    if (source_) {
+                        // A source without a client is a local store: a disk read.
+                        const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
+                        decoded = source_->read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
+                    } else {
                         ZarrStorage remote(spec_.remote_url,"",spec_.separator,{},true,false,chunk_bytes_,
-                                           http_.get(),stats_.remote_fetches,stats_.remote_bytes);
+                                           http_.get(),stats_.remote_fetches,stats_.remote_bytes,spec_.activity.get());
                         decoded = remote.read_channels(k,remote_codec_,chunk_bytes_,plane,missing,relevant);
                     }
                     if (!decoded) {
                         ++stats_.remote_missing;
                         queue_write(k,nullptr,64,[this,k] { store_missing(k); });
                     }
-                    else if (!http_) ++stats_.disk_hits;
+                    else if (!http_) disk_hit();
                 } catch (const ChannelDecodeError& error) {
                     corrupt((source_ ? spec_.source_root : spec_.remote_url)+"/"+k,error);
                     decoded = split(nullptr);
@@ -2068,6 +2073,7 @@ private:
             {
                 Found found;
                 try {
+                    const DiskActivity disk(spec_.activity.get());
                     found = read_raw_pieces(l.root + "/" + k, w, out_strides, op, output);
                 } catch (const std::runtime_error& error) {  // the wrong size: corrupt
                     corrupt(l.root + "/" + k, error);
@@ -2078,7 +2084,7 @@ private:
                     continue;
                 }
                 if (found == Found::Copied) {
-                    ++stats_.disk_hits;
+                    disk_hit();
                     return;
                 }
                 if (l.kind == "array" || exists(marker_path(l, k))) {
@@ -2128,8 +2134,8 @@ private:
                 bool skipped_store=false;
                 for(std::size_t li=0;li<spec_.layers.size();++li) {
                     if(cached_only&&spec_.layers[li].kind=="array"){skipped_store=true;continue;}
-                    if(auto value=read_layer_chunk(li,k)) {
-                        ++stats_.disk_hits;
+                    if(auto value=[&]{const DiskActivity disk(spec_.activity.get());return read_layer_chunk(li,k);}()) {
+                        disk_hit();
                         if(cache_)cache_->put(ck,*value);
                         return chunk_result(true,*value);
                     }
@@ -2168,15 +2174,26 @@ private:
         }
     }
 
+    // A chunk came from a local file (a cache layer or a local store).
+    void disk_hit()
+    {
+        ++stats_.disk_hits;
+        if (auto* meter = spec_.activity.get()) ++meter->disk_completed;
+    }
+
     ChunkPtr fetch_now(const std::string& k)
     {
         std::vector<std::uint8_t> body;
         bool found;
         if (source_) {
+            // A source without a client is a local store: a disk read. A remote
+            // one accounts for its own requests.
+            const DiskActivity disk(http_ ? nullptr : spec_.activity.get());
             found = source_->read(k, body);
-            if (!http_ && found) ++stats_.disk_hits;
+            if (!http_ && found) disk_hit();
         } else {
             ++stats_.remote_fetches;
+            const NetworkActivity net(spec_.activity.get());
             found = http_->get(joinLocation(spec_.remote_url, k), body, chunk_bytes_);
             stats_.remote_bytes += body.size();
         }

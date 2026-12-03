@@ -620,6 +620,29 @@ void CState::pollObjectStoreChanges()
 
 std::shared_ptr<VolumePkg> CState::vpkg() const { return _vpkg; }
 
+void CState::publishVolumeStreams()
+{
+    // The owning state's project decides; a workspace state borrows that
+    // project and shares its opened volumes, and never overwrites the map.
+    if (_objectStoreOwner || !_openedVolumes) {
+        return;
+    }
+    auto streams = std::make_shared<vc3d::VolumeStreams>();
+    if (_vpkg) {
+        std::vector<std::string> fiberManifests;
+        for (const auto& entry : _vpkg->fiberInferenceDatasetEntries()) {
+            fiberManifests.push_back(entry.location);
+        }
+        for (const auto& id : _vpkg->volumeIDs()) {
+            const auto stream = vc3d::streamForTags(_vpkg->volumeTags(id), fiberManifests);
+            if (stream != vc3d::DataStream::Raw) {
+                streams->emplace(id, stream);
+            }
+        }
+    }
+    _openedVolumes->setVolumeStreams(std::move(streams));
+}
+
 void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
 {
     const bool changed = _vpkg != pkg;
@@ -631,6 +654,9 @@ void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
         _storeReferences.clear();
     }
     _vpkg = std::move(pkg);
+    // Before anything is told of the project: readers opened from here on
+    // report into the right stream.
+    publishVolumeStreams();
     if (changed && !_objectStoreOwner) {
         restoreStoreRoutes();
         pollObjectStoreChanges();

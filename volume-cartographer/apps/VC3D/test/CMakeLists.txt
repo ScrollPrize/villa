@@ -836,6 +836,26 @@ vc_register_test_target(test_viewer_hud_view)
 vc_register_ctest(viewer_hud_view test_viewer_hud_view)
 set_tests_properties(viewer_hud_view PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Line Annotation pane frames and toolbar spin-box sizing: widgets only.
+add_executable(test_line_annotation_pane_widgets test_line_annotation_pane_widgets.cpp)
+target_include_directories(test_line_annotation_pane_widgets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+set_target_properties(test_line_annotation_pane_widgets PROPERTIES AUTOMOC ON)
+target_link_libraries(test_line_annotation_pane_widgets PRIVATE Qt6::Widgets Qt6::Test)
+add_test(NAME line_annotation_pane_widgets COMMAND test_line_annotation_pane_widgets)
+set_tests_properties(line_annotation_pane_widgets PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+vc_register_test_target(test_line_annotation_pane_widgets)
+vc_register_ctest(line_annotation_pane_widgets test_line_annotation_pane_widgets)
+# Status-bar data activity icons: stream classification, tracker, widget, order.
+add_executable(test_data_activity test_data_activity.cpp)
+target_include_directories(test_data_activity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+set_target_properties(test_data_activity PROPERTIES AUTOMOC ON)
+target_link_libraries(test_data_activity PRIVATE vc_reader::headers Qt6::Widgets Qt6::Test)
+add_test(NAME data_activity COMMAND test_data_activity)
+set_tests_properties(data_activity PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+vc_register_test_target(test_data_activity)
+vc_register_ctest(data_activity test_data_activity)
 # Exercise the production controller publication paths after Qt/state cleanup.
 # The VC3D app target only exists with VC_BUILD_APPS; CI runs these tests from
 # the VC3D compile-and-smoke job.

@@ -1,4 +1,5 @@
 #include "MenuActionController.hpp"
+#include "DataActivity.hpp"
 #include <vc_object_store/objects/StoreReader.hpp>
 #include <vc_reader/zarr.hpp>
 #include "OpenedVolumes.hpp"
@@ -1404,8 +1405,10 @@ void MenuActionController::startOpenDataVolumePrefill(const std::shared_ptr<Volu
         try {
             // Populate disk only; opening without a memory cache keeps the level
             // from displacing chunks the viewers are using.
+            auto options = volume->sourceOpenOptions();
+            options.activity = vc3d::dataActivity().raw;  // its downloads show as raw data
             auto opened = vcr::zarr::openPyramidLevel(
-                volume->sourceLocation(), result.physicalLevel, volume->sourceOpenOptions());
+                volume->sourceLocation(), result.physicalLevel, options);
             static_cast<vcr::cache::PrefillResult&>(result) =
                 vcr::cache::prefill(*opened.array, cancelFlag.get());
         } catch (const std::exception& e) {
