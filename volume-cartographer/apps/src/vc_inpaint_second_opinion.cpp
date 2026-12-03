@@ -32,12 +32,14 @@ void usage()
 {
     std::cerr << "usage: vc_inpaint_second_opinion <inpainted.tifxyz> --prediction <zarr location>\n"
                  "                                 [--ct <zarr location>] [--original <before-inpaint.tifxyz>]\n"
-                 "                                 [--alignment <value>]\n"
+                 "                                 [--alignment <value>] [--alignment-samples <n>] [--alignment-only]\n"
                  "  --prediction  the surface-prediction volume (local path or s3:// / https:// zarr; level 0 is read)\n"
                  "  --ct          the CT volume of the same scan: also run the drift check and move a filled cell that\n"
                  "                drifted more than 2.5 voxels across the sheets down one class\n"
                  "  --original    the surface before Inpaint; else filled cells are where inpaint_support > 0\n"
-                 "  --alignment   use this alignment value instead of measuring it\n";
+                 "  --alignment   use this alignment value instead of measuring it\n"
+                 "  --alignment-samples  traced cells sampled for the alignment check (default 1000)\n"
+                 "  --alignment-only     print the alignment of the trace with the prediction volume and stop\n";
 }
 
 void writeJson(const fs::path& path, const nlohmann::json& body)
@@ -58,12 +60,15 @@ int main(int argc, char** argv)
     fs::path inpainted, original;
     std::string prediction, ct;
     so::Options options;
+    bool alignmentOnly = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--prediction" && i + 1 < argc) prediction = argv[++i];
         else if (a == "--ct" && i + 1 < argc) ct = argv[++i];
         else if (a == "--original" && i + 1 < argc) original = argv[++i];
         else if (a == "--alignment" && i + 1 < argc) options.alignmentOverride = std::stod(argv[++i]);
+        else if (a == "--alignment-samples" && i + 1 < argc) options.alignmentSamples = std::stoi(argv[++i]);
+        else if (a == "--alignment-only") alignmentOnly = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (inpainted.empty() && !a.empty() && a[0] != '-') inpainted = a;
         else { usage(); return 2; }
@@ -84,6 +89,16 @@ int main(int argc, char** argv)
             if (s.type() == CV_8UC1 && s.size() == points.size()) support = s;
         }
         so::ZarrSampler sampler(prediction);
+        if (alignmentOnly) {
+            // Of the traced cells only: the surface before Inpaint when given, else the cells Inpaint did not fill.
+            cv::Mat_<cv::Vec3f> traced = points.clone();
+            if (!original.empty()) traced = load_quad_from_tifxyz(original)->rawPoints().clone();
+            else if (!support.empty()) traced.setTo(cv::Scalar::all(-1.0f), support > 0);
+            const double value = so::alignment(traced, sampler, options.alignmentSamples);
+            std::cout << "alignment " << value << (value < options.minAlignment ? " (below " : " (at or above ")
+                      << options.minAlignment << ")\n";
+            return 0;
+        }
         so::Result result;
         cv::Mat_<uint8_t> filled;
         if (!original.empty()) {

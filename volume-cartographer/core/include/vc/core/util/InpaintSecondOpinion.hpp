@@ -74,6 +74,8 @@ struct Options {
     double minAlignment{0.6};
     // Use this alignment value instead of measuring it (< 0: measure).
     double alignmentOverride{-1.0};
+    // Traced cells sampled for the alignment check, evenly spaced over the surface.
+    int alignmentSamples{1000};
 };
 
 struct Result {
@@ -92,6 +94,10 @@ struct Result {
     int driftChecked{-1}, drifted{0}, driftTrustedToCheck{0}, driftCheckToDoNotRead{0};
     double driftThreshold{0.0};
 };
+
+// The alignment check alone: the share of `samples` evenly spaced traced cells of `traced`
+// (x == -1 marks invalid cells) that have a predicted sheet within 2 voxels along the normal.
+double alignment(const cv::Mat_<cv::Vec3f>& traced, VolumeSampler& sampler, int samples = Options{}.alignmentSamples);
 
 // inpainted: the surface after Inpaint (x == -1 marks invalid cells).
 // filledMask: nonzero where Inpaint filled a cell (e.g. the inpaint_support channel > 0).
