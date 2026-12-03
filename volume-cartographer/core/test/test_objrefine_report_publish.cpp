@@ -788,3 +788,75 @@ TEST_CASE("the save id is read from meta.json, and an unreadable one is told apa
     CHECK(vc_objrefine::newSaveId().size() == 32);
     CHECK(vc_objrefine::newSaveId() != vc_objrefine::newSaveId());
 }
+
+TEST_CASE("a removal of the interrupted run's report stopped partway is finished, and the earlier report comes back")
+{
+    InterruptedRefine run;
+    // Recovery (or a failed save's rollback) removes the new report file by
+    // file, report.json last; stopped after one file, the folder still reads
+    // as the run's own.
+    fs::remove(run.dir / "offset.tif");
+    CHECK(vc_objrefine::holdsOwnReport(run.dir));
+    vc_objrefine::recoverInterruptedRefine(run.seg);
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    std::vector<std::string> beside = listing(run.seg);
+    CHECK(std::count_if(beside.begin(), beside.end(), [](const std::string& n) {
+              return n.rfind(".alphacomp_offset", 0) == 0;
+          }) == 0);
+}
+
+TEST_CASE("removeOwnReport leaves other files and a report it did not write")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "rep";
+    REQUIRE(publishReport(dir, true, writer("mine")).empty());
+    put(dir / "notes.txt", "keep");
+    CHECK(vc_objrefine::removeOwnReport(dir).empty());
+    CHECK(listing(dir) == std::vector<std::string>{"notes.txt"});
+    const fs::path foreign = tmp.path / "foreign";
+    put(foreign / "report.json", "{\"note\": \"hand-written\"}");
+    put(foreign / "offset.tif", "x");
+    CHECK(vc_objrefine::removeOwnReport(foreign).empty());
+    CHECK(fs::exists(foreign / "offset.tif"));
+    const fs::path only = tmp.path / "only";
+    REQUIRE(publishReport(only, true, writer("mine")).empty());
+    CHECK(vc_objrefine::removeOwnReport(only).empty());
+    CHECK_FALSE(fs::exists(only));
+}
+
+TEST_CASE("a retire stopped partway leaves report.json in place, so the folder still reads as ours")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "rep";
+    REQUIRE(publishReport(dir, true, writer("old")).empty());
+    int moves = 0;
+    const auto stopAfterOne = [&](const fs::path& from, const fs::path& to) {
+        if (moves++ == 1)
+            throw std::runtime_error("stopped");
+        CHECK(from.filename() != "report.json");
+        fs::rename(from, to);
+    };
+    CHECK_THROWS(retireReport(dir, stopAfterOne));
+    CHECK(holdsReport(dir, "old"));  // the failed retire put the moved file back
+}
+
+TEST_CASE("an unreadable meta.json stops recovery and keeps the journal and both reports")
+{
+    InterruptedRefine run;
+    put(run.seg / "meta.json", "not json");
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    CHECK(holdsReport(run.dir, "new"));
+    CHECK(holdsReport(run.journal.aside, "old"));
+}
+
+TEST_CASE("replacing a report swaps it in whole and leaves nothing hidden beside it")
+{
+    TempDir tmp;
+    const fs::path dir = tmp.path / "rep";
+    REQUIRE(publishReport(dir, true, writer("one")).empty());
+    REQUIRE(publishReport(dir, true, writer("two")).empty());
+    CHECK(holdsReport(dir, "two"));
+    CHECK(listing(tmp.path) == std::vector<std::string>{"rep"});
+}

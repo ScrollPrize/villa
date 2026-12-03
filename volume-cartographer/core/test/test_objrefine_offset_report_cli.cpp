@@ -675,6 +675,16 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
     CHECK(run_cli({vol.string(), src.string(), "slash.tifxyz/", pPlain.string()}, work) == 0);
     CHECK(hidden_beside(work / "slash.tifxyz").empty());
 
+    // A plain refine over an existing surface with no report writes what main
+    // writes: no save id, no journal.
+    CHECK(run_cli({vol.string(), src.string(), empty.string(), pPlain.string()}) == 0);
+    {
+        std::ifstream in(empty / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        CHECK_FALSE(meta.contains(vc_objrefine::kSaveIdKey));
+    }
+    CHECK(hidden_beside(empty).empty());
+
     // Replacing an existing surface writes this run's save id to meta.json,
     // and the journal is gone once the run ends.
     CHECK(run_cli({vol.string(), src.string(), deep.string(), pBoth.string()}) == 0);

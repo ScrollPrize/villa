@@ -685,7 +685,16 @@ int process_tifxyz(const std::filesystem::path& src,
             }
         }
     } journalEnd{&journal};
+    // The journal (and the save id it pairs with) is only needed when a
+    // report must stay paired with the surface: this run writes one, or an
+    // earlier vc_objrefine report there is retired with the old surface. A
+    // plain refine of a segment without one writes exactly what main does.
+    bool needsJournal = false;
     if (replacesSurface) {
+        needsJournal = cfg.offset_report ||
+                       vc_objrefine::reportOwner(reportDir) != vc_objrefine::ReportOwner::Foreign;
+    }
+    if (needsJournal) {
         try {
             vc_objrefine::RefineJournal j;
             j.surface = dstN;
@@ -779,19 +788,14 @@ int process_tifxyz(const std::filesystem::path& src,
     }
 
     try {
-        outSurf->saveEdited(src, dst, cfg.overwrite);
+        outSurf->saveEdited(src, dstN, cfg.overwrite);
     } catch (const std::exception& e) {
         std::cerr << "failed to save tifxyz: " << e.what() << std::endl;
         if (reportPublished) {
             // The new report describes a surface that was not saved: take
             // back only its own files, then put the earlier one back.
             try {
-                if (auto fresh = vc_objrefine::retireReport(reportDir)) {
-                    const std::string warning = vc_objrefine::dropRetiredReport(*fresh);
-                    if (!warning.empty()) {
-                        std::cerr << "warning: " << warning << std::endl;
-                    }
-                }
+                vc_objrefine::removeOwnReport(reportDir);
             } catch (const std::exception& retire) {
                 std::cerr << "the new offset report in " << reportDir
                           << " describes a surface that was not saved and could not be removed: "

@@ -102,8 +102,10 @@ refused until the first ends; the lock goes when its run exits, even if it
 is killed. When the output's parent folder does not exist yet, the run makes
 it first, so a new output is locked from the start too. An existing output
 folder with no surface in it (no `x.tif`, `y.tif`, `z.tif` or `meta.json`)
-is written like a new one. A refine that replaces an existing surface also
-keeps a journal, `.<name>.vc_objrefine-journal.json` beside the segment,
+is written like a new one when `overwrite` is true (with `overwrite` false
+any existing output is refused, as before). A refine that replaces an
+existing surface and writes a report, or retires an earlier one, also keeps
+a journal, `.<name>.vc_objrefine-journal.json` beside the segment,
 until it ends, and writes an id of its own to the new surface's `meta.json`
 as `vc_objrefine_save`. The surface writer publishes `meta.json` last and
 rolls a stopped save back whole, so that id tells whether the save

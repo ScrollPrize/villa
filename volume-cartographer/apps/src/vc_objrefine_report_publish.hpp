@@ -55,6 +55,16 @@ namespace report_fs = std::filesystem;
 
 inline const char* const kReportFileNames[] = {"offset.tif", "opacity.tif", "report.json"};
 
+// Orders report file names so report.json comes last: while any report file
+// is still in a folder, its report.json is too, and the folder reads as
+// ours. Used by every step that moves or removes a report file by file.
+inline void sortReportJsonLast(std::vector<report_fs::path>& names)
+{
+    std::stable_sort(names.begin(), names.end(), [](const report_fs::path& a, const report_fs::path& b) {
+        return (a.filename() == "report.json") < (b.filename() == "report.json");
+    });
+}
+
 inline bool isReportFileName(const report_fs::path& name)
 {
     return name == "offset.tif" || name == "opacity.tif" || name == "report.json";
@@ -217,7 +227,12 @@ inline std::string makeReportParents(const report_fs::path& dir)
 inline std::string removeReportFolder(const report_fs::path& aside)
 {
     std::string why;
+    std::vector<report_fs::path> names;
     for (const char* name : kReportFileNames) {
+        names.emplace_back(name);
+    }
+    sortReportJsonLast(names);
+    for (const auto& name : names) {
         const report_fs::path file = aside / name;
         std::error_code ec;
         if (report_fs::symlink_status(file, ec).type() != report_fs::file_type::regular) {
@@ -299,6 +314,56 @@ inline std::string publishReport(const report_fs::path& dir, bool overwrite,
     }
     written = true;
 
+#if !defined(_WIN32)
+    // Where the system can swap two folders in one step, the earlier folder
+    // never leaves `dir`: a run stopped at any point leaves either it or the
+    // new report there, whole. Tests that make a rename fail take the
+    // two-step path below instead.
+    using PlainRenameFn = void (*)(const report_fs::path&, const report_fs::path&);
+    const PlainRenameFn* plain = rename.target<PlainRenameFn>();
+    if (plain && *plain == &plainRename && pathExists(dir)) {
+        if (std::string why = reportFolderRefusal(dir, overwrite, dir); !why.empty()) {
+            dropStaged();
+            throw std::runtime_error(why + keptNote);
+        }
+        bool swapped = false;
+        try {
+            vcr::files::publishPath(staged, dir, /*overwrite=*/true);
+            swapped = true;
+        } catch (const std::exception&) {
+            // Not supported here (some file systems): use the two steps.
+        }
+        if (swapped) {
+            // `staged` now holds the earlier folder. Anything that arrived in
+            // it just before the swap is refused, and the swap undone.
+            if (std::string why = reportFolderRefusal(staged, overwrite, dir); !why.empty()) {
+                try {
+                    vcr::files::publishPath(staged, dir, /*overwrite=*/true);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(why + "; the new report is in " + dir.string() +
+                                             " and the earlier folder in " + staged.string() +
+                                             " (it could not be swapped back: " + e.what() + ")");
+                }
+                dropStaged();
+                throw std::runtime_error(why + keptNote);
+            }
+            // Name the earlier copy as such before deleting it, so a copy
+            // that cannot be deleted is not mistaken for a new report.
+            report_fs::path old = staged;
+            const report_fs::path oldName = freeSibling(dir, "old");
+            std::error_code renameEc;
+            report_fs::rename(staged, oldName, renameEc);
+            if (!renameEc) {
+                old = oldName;
+            }
+            if (std::string why = removeReportFolder(old); !why.empty()) {
+                return "the earlier report was replaced, but its old copy in " + why;
+            }
+            return {};
+        }
+    }
+#endif
+
     report_fs::path aside;
     if (pathExists(dir)) {
         aside = freeSibling(dir, "old");
@@ -349,6 +414,41 @@ inline std::string publishReport(const report_fs::path& dir, bool overwrite,
 }
 
 // An earlier report moved out of the way of a refine; see retireReport.
+// Removes, in place, the report files vc_objrefine wrote in `dir` (report.json
+// last, so a removal stopped partway can be finished), then `dir` if that
+// leaves it empty. Nothing else in `dir` is touched, and nothing happens when
+// the report there is not ours. Empty on success; otherwise a warning.
+inline std::string removeOwnReport(const report_fs::path& dir)
+{
+    switch (reportOwner(dir)) {
+    case ReportOwner::Own:
+        break;
+    case ReportOwner::Foreign:
+        return {};
+    case ReportOwner::Unknown:
+        throw std::runtime_error("cannot read " + (dir / "report.json").string() +
+                                 " to tell whether it is a vc_objrefine report");
+    }
+    std::vector<report_fs::path> names;
+    for (const char* name : kReportFileNames) {
+        names.emplace_back(name);
+    }
+    sortReportJsonLast(names);
+    for (const auto& name : names) {
+        std::error_code ec;
+        if (report_fs::symlink_status(dir / name, ec).type() != report_fs::file_type::regular) {
+            continue;
+        }
+        report_fs::remove(dir / name, ec);
+        if (ec) {
+            throw std::runtime_error("cannot remove " + (dir / name).string() + ": " + ec.message());
+        }
+    }
+    std::error_code ec;
+    report_fs::remove(dir, ec);  // fails, harmlessly, when something else is there
+    return {};
+}
+
 struct RetiredReport {
     report_fs::path dir;                 // where the report was
     report_fs::path aside;               // hidden sibling of `dir` that now holds its files
@@ -416,6 +516,9 @@ inline std::optional<RetiredReport> retireReport(const report_fs::path& dir,
     if (ec) {
         throw std::runtime_error("cannot read " + dir.string() + ": " + ec.message());
     }
+    // report.json moves last, so a retire stopped partway still leaves a
+    // folder that reads as ours (reportOwner) and can be finished.
+    sortReportJsonLast(reportFiles);
 
     retired.aside = aside ? *aside : freeSibling(dir, "stale");
     if (!report_fs::create_directory(retired.aside)) {
@@ -512,8 +615,10 @@ inline std::string restoreRetiredReport(const RetiredReport& retired,
         std::error_code ec;
         report_fs::create_directory(retired.dir, ec);
     }
+    std::vector<report_fs::path> order = retired.files;
+    sortReportJsonLast(order);
     std::vector<report_fs::path> restored;
-    for (const auto& name : retired.files) {
+    for (const auto& name : order) {
         try {
             rename(retired.aside / name, retired.dir / name);
         } catch (const std::exception& e) {
@@ -542,7 +647,9 @@ inline std::string restoreRetiredReport(const RetiredReport& retired,
 inline std::string dropRetiredReport(const RetiredReport& retired)
 {
     std::string why;
-    for (const auto& name : retired.files) {
+    std::vector<report_fs::path> order = retired.files;
+    sortReportJsonLast(order);
+    for (const auto& name : order) {
         std::error_code ec;
         report_fs::remove(retired.aside / name, ec);
         if (ec && why.empty()) {
@@ -834,10 +941,15 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
 
     std::string notes;
     if (!saved) {
-        notes = "an interrupted vc_objrefine run left " + surface.string() + " unreadable, so its reports were left as they are";
+        // Without meta.json nobody can tell which report belongs to the
+        // surface: change nothing and keep the journal for a later run.
+        std::string why = "an interrupted vc_objrefine run left " + (surface / "meta.json").string() +
+                          " unreadable, so it cannot tell which offset report belongs to the surface;"
+                          " nothing was changed";
         if (haveEarlier) {
-            notes += "; the earlier offset report is in " + j.aside.string();
+            why += "; the earlier offset report is in " + j.aside.string();
         }
+        throw std::runtime_error(why);
     } else if (!j.saveId.empty() && *saved == j.saveId) {
         notes = "an interrupted vc_objrefine run had saved the refined surface " + surface.string() +
                 "; its offset report was kept";
@@ -853,10 +965,8 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
             // of ours here is the interrupted run's: it describes a surface
             // that was never saved.
             try {
-                if (auto fresh = retireReport(j.reportDir)) {
-                    const std::string why = dropRetiredReport(*fresh);
-                    notes += why.empty() ? "; its offset report was removed" : "; " + why;
-                }
+                removeOwnReport(j.reportDir);
+                notes += "; its offset report was removed";
             } catch (const std::exception& e) {
                 throw std::runtime_error(notes + ", but its offset report in " + j.reportDir.string() +
                                          " could not be removed: " + e.what());
