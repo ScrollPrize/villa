@@ -319,24 +319,33 @@ def _load_veto(path: Optional[Path]) -> dict:
     return out
 
 
-def _apply_veto(hole_mask: np.ndarray, centers, max_dist: float = 8.0) -> Tuple[np.ndarray, int]:
-    """Drop the 26-connected hole-mask component nearest each vetoed centre (within max_dist voxels)."""
+def _apply_veto(hole_mask: np.ndarray, centers, max_dist: float = 8.0) -> Tuple[np.ndarray, np.ndarray, int, list]:
+    """Split off the 26-connected hole-mask component nearest each vetoed centre (within max_dist voxels).
+
+    Returns (kept_mask, protected_mask, n_vetoed, missed_centres). The protected mask holds the vetoed
+    components; the caller must keep those voxels unchanged. Centres with no component within max_dist
+    are returned in missed_centres so the caller can report them instead of skipping them silently.
+    """
+    hole_mask = hole_mask.astype(bool)
+    protected = np.zeros_like(hole_mask)
     if not centers:
-        return hole_mask, 0
-    lbl, n = ndi.label(hole_mask.astype(bool), structure=np.ones((3, 3, 3), bool))
+        return hole_mask, protected, 0, []
+    lbl, n = ndi.label(hole_mask, structure=np.ones((3, 3, 3), bool))
     if n == 0:
-        return hole_mask, 0
+        return hole_mask, protected, 0, list(centers)
     cents = np.asarray(ndi.center_of_mass(np.ones(lbl.shape, bool), lbl, range(1, n + 1)))
     drop = set()
+    missed = []
     for c in centers:
         d = np.linalg.norm(cents - np.asarray(c, dtype=float), axis=1)
         k = int(np.argmin(d))
         if d[k] <= max_dist:
             drop.add(k + 1)
-    if not drop:
-        return hole_mask, 0
-    keep = ~np.isin(lbl, sorted(drop))
-    return hole_mask.astype(bool) & keep, len(drop)
+        else:
+            missed.append(tuple(c))
+    if drop:
+        protected = np.isin(lbl, sorted(drop))
+    return hole_mask & ~protected, protected, len(drop), missed
 
 
 def _process_folder(
@@ -368,7 +377,12 @@ def _process_folder(
     if label.shape != hole_mask.shape:
         return False, f"[WARN] Shape mismatch in {folder}: label {label.shape} vs hole_mask {hole_mask.shape}"
 
-    hole_mask, n_veto = _apply_veto(hole_mask, veto_centers or [])
+    hole_mask, protected, n_veto, missed = _apply_veto(hole_mask, veto_centers or [])
+    # Dilate here, once, so the vetoed voxels can be cut out of the dilated mask; the methods then get
+    # mask_dilate=0. Each method dilates the same input mask on every iteration, so this is equivalent.
+    if mask_dilate and mask_dilate > 0:
+        hole_mask = A.Morphology("dilate", radius=int(mask_dilate), footprint="cross")(hole_mask[None])[0]
+    hole_mask = hole_mask & ~protected
 
     before_n = _count_components_26(
         label,
@@ -385,7 +399,7 @@ def _process_folder(
                     hole_mask,
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             elif method == "close":
                 fixed = _fix_morph_close(
@@ -394,7 +408,7 @@ def _process_folder(
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
                     kernel=int(closing_kernel),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             elif method == "alpha_wrap":
                 fixed = _fix_alpha_wrap(
@@ -403,10 +417,13 @@ def _process_folder(
                     fg_value=int(fg_value),
                     ignore_value=None if ignore_value is None else int(ignore_value),
                     alpha=float(alpha),
-                    mask_dilate=int(mask_dilate),
+                    mask_dilate=0,
                 )
             else:
                 return False, f"[WARN] Unknown method '{method}' in {folder}"
+
+    if not np.array_equal(fixed[protected], label[protected]):
+        return False, f"[ERROR] Vetoed voxels changed in {folder.name}; nothing written"
 
     after_n = _count_components_26(
         fixed,
@@ -424,6 +441,8 @@ def _process_folder(
     ok_msg = f"[OK] Wrote {out_path}"
     if n_veto:
         ok_msg = f"[VETO] {n_veto} hole(s) left open in {folder.name} | " + ok_msg
+    if missed:
+        ok_msg = f"[WARN] {len(missed)} veto centre(s) in {folder.name} matched no hole within 8 voxels: {missed} | " + ok_msg
     if msg:
         ok_msg = msg + " | " + ok_msg
     return True, ok_msg
@@ -460,7 +479,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--veto", type=Path, default=None,
                     help="CSV with columns crop,center_zyx: holes to leave open (e.g. the audit's errata list "
                          "filtered to CUT verdicts). The hole-mask component nearest each centre, within 8 voxels, "
-                         "is removed before any method runs.")
+                         "is protected: its voxels stay unchanged through --mask-dilate, every method and every "
+                         "iteration. Centres with no hole within 8 voxels are reported.")
     ap.add_argument("--workers", type=int, default=0,
                     help="Number of parallel workers (0=sequential).")
     return ap.parse_args()

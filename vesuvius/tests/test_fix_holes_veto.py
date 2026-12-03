@@ -1,6 +1,7 @@
 """A vetoed hole must stay open while the un-vetoed hole in the same crop is still filled."""
 import csv
 import numpy as np
+import pytest
 import tifffile
 from vesuvius.scripts import fix_holes
 
@@ -43,5 +44,38 @@ def test_vetoed_hole_stays_open(tmp_path):
 def test_far_centre_vetoes_nothing():
     mask = np.zeros((5, 5, 5), bool)
     mask[2, 2, 2] = True
-    kept, n = fix_holes._apply_veto(mask, [(0, 0, 0)], max_dist=1.0)
-    assert n == 0 and kept.sum() == 1
+    kept, protected, n, missed = fix_holes._apply_veto(mask, [(0, 0, 0)], max_dist=1.0)
+    assert n == 0 and kept.sum() == 1 and not protected.any()
+    assert missed == [(0, 0, 0)]                 # reported, not skipped silently
+
+
+def _adjacent_holes(tmp_path, name):
+    """Two holes in one sheet, separated by a single foreground voxel column at x=12."""
+    label = np.zeros((20, 40, 40), np.uint8)
+    label[10] = 1
+    label[10, 8:12, 8:12] = 0          # hole A (vetoed)
+    label[10, 8:12, 13:17] = 0         # hole B, one voxel away
+    mask = (label == 0) & False
+    mask[10, 8:12, 8:12] = True
+    mask[10, 8:12, 13:17] = True
+    d = tmp_path / name
+    d.mkdir()
+    tifffile.imwrite(d / f"{name}_surf.tif", label)
+    tifffile.imwrite(d / "hole_mask.tif", mask.astype(np.uint8))
+    return d, label
+
+
+@pytest.mark.parametrize("methods,iters", [(["2d_hole_fill"], 1), (["2d_hole_fill", "close"], 3)])
+def test_veto_survives_mask_dilation(tmp_path, methods, iters):
+    # Before the fix, B's dilated mask reached into A and --mask-dilate 2 filled 3 vetoed voxels.
+    d, label = _adjacent_holes(tmp_path, "sample_2")
+    ok, msg = fix_holes._process_folder(
+        d, hole_mask_name="hole_mask.tif", label_glob="*_surf.tif", fg_value=1, ignore_value=None,
+        suffix="t", methods=methods, closing_kernel=2, alpha=0.005, iters=iters, mask_dilate=2,
+        veto_centers=[(10, 9.5, 9.5)],
+    )
+    assert ok, msg
+    out = tifffile.imread(d / "sample_2_surf_t.tif")
+    assert out[10, 8:12, 8:12].sum() == 0                      # every vetoed voxel unchanged
+    assert out[10, 8:12, 13:17].sum() == 16                    # the neighbour is still filled
+    np.testing.assert_array_equal(out[label == 1], 1)          # nothing removed
