@@ -466,9 +466,18 @@ MergedLayout Calibration::merged_layout(const std::vector<Poses>& poses, const s
     // a frame short): each is placed by the medians over its own stretch's frames on disk.
     const std::vector<JointStretch> stretches = joint_stretches(*doc_, 0);
     const bool travels = stretches[main_stretch(stretches)].helix;
-    const auto frames_of = [&](std::size_t s) { return travels || s == 0 ? helix : frames_on_disk(s); };
-    for (std::size_t s = 0; s < S; ++s)
+    // Scans that travel are compared with the first at equal frames, over the frames of its helix that they hold too:
+    // a scan stopped a few frames early (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames of the HA's 102 000) over
+    // its own.
+    const auto frames_of = [&](std::size_t s) -> std::array<std::size_t, 2> {
+        if (s == 0) return helix;
+        if (!travels) return frames_on_disk(s);
+        return {a, std::min(b, frames_on_disk(s)[1])};
+    };
+    for (std::size_t s = 0; s < S; ++s) {
         if (poses[s].axis.size() < frames_of(s)[1] || H[s].size() < frames_of(s)[1]) throw Error("geometry: the poses do not reach the helix' end");
+        if (frames_of(s)[1] <= frames_of(s)[0]) throw Error("geometry: a scan holds none of the first scan's helix frames");
+    }
     const auto from = [&](std::size_t s) { return first_frame.empty() ? std::size_t{0} : first_frame[s]; };
     const auto q = [&](double v) { return std::nearbyint(v / quantum) * quantum; };  // halves to the even one, as the step always rounded
     const auto axis_of = [&](std::size_t s) {
@@ -485,8 +494,9 @@ MergedLayout Calibration::merged_layout(const std::vector<Poses>& poses, const s
         const double axis = axis_of(s);
         double rows_ = 0;
         if (travels) {  // at equal frames: the two scans travel alike
-            std::vector<double> diff(b - a);
-            for (std::size_t k = a; k < b; ++k) diff[k - a] = row_of(s, k) - row_of(0, k);
+            const std::size_t e = frames_of(s)[1];
+            std::vector<double> diff(e - a);
+            for (std::size_t k = a; k < e; ++k) diff[k - a] = row_of(s, k) - row_of(0, k);
             rows_ = calibration::median_of(diff);
         } else {
             const auto rows_over = [&](std::size_t scan) {

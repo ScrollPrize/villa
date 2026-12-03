@@ -106,6 +106,35 @@ def lone_scan(tmp_path_factory):
     return root / "projections", str(path)
 
 
+@pytest.fixture(scope="module")
+def short_companion(tmp_path_factory):
+    """`acquisition` with its TA stopped two frames before its end (PHerc1482 D_TA, ESRF 2026-12-01: 101 998 frames
+    of the HA's 102 000), and its geometry calibration"""
+    root = tmp_path_factory.mktemp("short")
+    N = 100
+    ang = np.arange(6 * N) * 3.6 + 0.3
+    H0 = np.concatenate([np.zeros(N), 0.5 + 150.0 * np.arange(4 * N) / N, np.full(N, 0.5 + 4 * 150.0)])
+    masters = [_write(root / "projections", "s_HA", ang, H0, 20.5), _write(root / "projections", "s_TA", ang[:-2], H0[:-2] + 0.5, 90.5)]
+    cal = joint_calibration(masters, [(COLS - 1) / 2 + off for off in (20.5, 90.5)], H0, rows=ROWS, cols=COLS, frames_per_turn=N,
+                            pixel_um=PIXEL_UM, scan_frames=[6 * N, 6 * N - 2])
+    path = root / "geometry.json"
+    path.write_text(json.dumps(cal, default=float))
+    return root / "projections", str(path)
+
+
+def test_a_companion_stopped_two_frames_early(tmp_path, short_companion, acquisition):
+    """a pair whose TA holds two frames fewer than its HA is reconstructed as the pair recorded whole, where the two
+    frames do not see the slice"""
+    p = _run(tmp_path, short_companion, "--fractions", "0.5", "--tag", "short")
+    assert "scans: s_HA_0001 (600 projections) + s_TA_0001 (598)" in p.stdout + p.stderr
+    vh = json.loads((tmp_path / "short" / "manifest.json").read_text())["slices"][0]["view_height"]
+    short, whole = (HelicalRecon(proj, cache_dir=str(tmp_path / tag), device="cpu", params=dict(geometry=geometry), log=lambda *a: None)
+                    .reconstruct_heights(vh, vh + 1)[0] for tag, (proj, geometry) in (("s", short_companion), ("w", acquisition)))
+    assert short.shape == whole.shape and np.isfinite(short).all() and short.max() > 1
+    np.testing.assert_array_equal(tifffile.imread(tmp_path / "short" / "slice_f0.5000.tiff"), short)
+    assert np.corrcoef(short.ravel(), whole.ravel())[0, 1] > 0.9999
+
+
 def test_a_scan_alone_is_reconstructed(tmp_path, lone_scan, acquisition):
     """a folder of one scan without companions is that scan alone; the slice is the HA of a pair's, reconstructed alone"""
     p = _run(tmp_path, lone_scan, "--fractions", "0.5", "--tag", "lone")
