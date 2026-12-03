@@ -35,45 +35,68 @@ std::vector<bool> writeStraightFallback(const SheetWalk& walk,
     return std::vector<bool>(guess.size(), true);
 }
 
-// Pick the canonical slice world axis (0=X, 1=Y, 2=Z) most aligned with the
-// strip front so that each line marches in an orthogonal 2D plane.
-// For standard Left/Right scroll edges (rows along Z), sliceAxis = 2 (axial XY).
-// A lone line has no front, so slice across the axis its step uses least.
+// Pick the canonical slice world axis (0=X, 1=Y, 2=Z) most orthogonal to the
+// strip's outward steps so traced lines march within their 2D slice plane
+// (avoiding axis flips when an extending front skews across rounds), breaking
+// near-ties by alignment with the front edge.
 int chooseSliceWorldAxis(const SheetWalk& walk)
 {
-    if (walk.origins.size() < 2) {
-        const cv::Vec3f& step = walk.steps.front();
-        const float ax = std::abs(step[0]);
-        const float ay = std::abs(step[1]);
-        const float az = std::abs(step[2]);
-        if (az <= ax && az <= ay) {
+    std::array<double, 3> stepOut{0.0, 0.0, 0.0};
+    double totalStep = 0.0;
+    for (const cv::Vec3f& step : walk.steps) {
+        const double norm = cv::norm(step);
+        if (norm < 1e-4) {
+            continue;
+        }
+        stepOut[0] += std::abs(static_cast<double>(step[0]));
+        stepOut[1] += std::abs(static_cast<double>(step[1]));
+        stepOut[2] += std::abs(static_cast<double>(step[2]));
+        totalStep += norm;
+    }
+
+    std::array<double, 3> edgeSpan{0.0, 0.0, 0.0};
+    if (walk.origins.size() >= 2) {
+        const cv::Vec3f edge = walk.origins.back() - walk.origins.front();
+        edgeSpan[0] = std::abs(static_cast<double>(edge[0]));
+        edgeSpan[1] = std::abs(static_cast<double>(edge[1]));
+        edgeSpan[2] = std::abs(static_cast<double>(edge[2]));
+    }
+
+    if (totalStep < 1e-4) {
+        if (edgeSpan[2] >= edgeSpan[0] && edgeSpan[2] >= edgeSpan[1]) {
             return 2;
         }
-        return ax <= ay ? 0 : 1;
+        return edgeSpan[0] >= edgeSpan[1] ? 0 : 1;
     }
-    const cv::Vec3f edge = walk.origins.back() - walk.origins.front();
-    const float ax = std::abs(edge[0]);
-    const float ay = std::abs(edge[1]);
-    const float az = std::abs(edge[2]);
-    if (az >= ax && az >= ay) {
-        return 2;
+
+    // Prefer axes whose mean out-of-plane step magnitude is smallest; within a
+    // 5% tie band, prefer the axis most aligned with the strip front (or Z).
+    const double minOut = std::min({stepOut[0], stepOut[1], stepOut[2]});
+    const double tieTol = 0.05 * totalStep;
+    int bestAxis = 2;
+    double bestEdge = -1.0;
+    for (int axis : {2, 0, 1}) {
+        if (stepOut[static_cast<std::size_t>(axis)] <= minOut + tieTol) {
+            const double span = edgeSpan[static_cast<std::size_t>(axis)];
+            if (span > bestEdge) {
+                bestEdge = span;
+                bestAxis = axis;
+            }
+        }
     }
-    if (ax >= ay) {
-        return 0;
-    }
-    return 1;
+    return bestAxis;
 }
 
 // Auto-detect sparse surface-prediction volumes (e.g. surface-m7 / surface-recto)
 // where background voxels are predominantly zero vs dense raw CT volumes.
-fb::FoldBridgeConfig resolveFoldBridgeConfig(FoldBridgePreset preset,
-                                             const std::vector<fb::Slice2D>& slicesL1)
+bool isSurfacePredictionVolume(FoldBridgePreset preset,
+                               const std::vector<fb::Slice2D>& slicesL1)
 {
     if (preset == FoldBridgePreset::RawCT) {
-        return fb::FoldBridgeConfig::forRawCT();
+        return false;
     }
     if (preset == FoldBridgePreset::SurfacePrediction) {
-        return fb::FoldBridgeConfig::forSurfaceM7();
+        return true;
     }
     std::size_t sampled = 0;
     std::size_t nearZero = 0;
@@ -88,7 +111,22 @@ fb::FoldBridgeConfig resolveFoldBridgeConfig(FoldBridgePreset preset,
         }
     }
     const double zeroFrac = sampled > 0 ? static_cast<double>(nearZero) / static_cast<double>(sampled) : 0.0;
-    return zeroFrac >= 0.60 ? fb::FoldBridgeConfig::forSurfaceM7() : fb::FoldBridgeConfig::forRawCT();
+    return zeroFrac >= 0.60;
+}
+
+void downsampleSlab2x2ToL1(const std::uint8_t* raw, int vLenL0, int hL1, int wL1, fb::Slice2D& dst)
+{
+    for (int y1 = 0; y1 < hL1; ++y1) {
+        const std::uint8_t* r0 = raw + static_cast<std::size_t>(2 * y1) * static_cast<std::size_t>(vLenL0);
+        const std::uint8_t* r1 = raw + static_cast<std::size_t>(2 * y1 + 1) * static_cast<std::size_t>(vLenL0);
+        float* drow = dst.data.data() + static_cast<std::size_t>(y1) * static_cast<std::size_t>(wL1);
+        for (int x1 = 0; x1 < wL1; ++x1) {
+            const int x0 = 2 * x1;
+            drow[x1] = 0.25f * static_cast<float>(
+                static_cast<int>(r0[x0]) + static_cast<int>(r0[x0 + 1]) +
+                static_cast<int>(r1[x0]) + static_cast<int>(r1[x0 + 1]));
+        }
+    }
 }
 
 } // namespace
@@ -233,20 +271,52 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
     std::vector<fb::Slice2D> slicesL1(m);
     fb::detail::parallelForIndex(m, std::max(1U, workers), [&](std::size_t i) {
         fb::Slice2D sl(hL1, wL1);
-        const std::uint8_t* raw = outs[i];
-        for (int y1 = 0; y1 < hL1; ++y1) {
-            const std::uint8_t* r0 = raw + static_cast<std::size_t>(2 * y1) * static_cast<std::size_t>(vLenL0);
-            const std::uint8_t* r1 = raw + static_cast<std::size_t>(2 * y1 + 1) * static_cast<std::size_t>(vLenL0);
-            float* dst = sl.data.data() + static_cast<std::size_t>(y1) * static_cast<std::size_t>(wL1);
-            for (int x1 = 0; x1 < wL1; ++x1) {
-                const int x0 = 2 * x1;
-                dst[x1] = 0.25f * static_cast<float>(
-                    static_cast<int>(r0[x0]) + static_cast<int>(r0[x0 + 1]) +
-                    static_cast<int>(r1[x0]) + static_cast<int>(r1[x0 + 1]));
-            }
-        }
+        downsampleSlab2x2ToL1(outs[i], vLenL0, hL1, wL1, sl);
         slicesL1[i] = std::move(sl);
     });
+
+    const bool useSurfacePred = isSurfacePredictionVolume(walk.options.foldBridgePreset, slicesL1);
+    const fb::FoldBridgeConfig cfg =
+        useSurfacePred ? fb::FoldBridgeConfig::forSurfaceM7() : fb::FoldBridgeConfig::forRawCT();
+
+    // For dense raw CT, pre-average each L1 slice with its immediate +/-1 L1 (+/-2 L0)
+    // neighbors along sliceWorldAxis to suppress shot noise and single-slice micro-cracks
+    // while leaving sparse surface-prediction volumes completely untouched.
+    if (!useSurfacePred && shapeSlice >= 3) {
+        std::vector<std::array<std::int64_t, 3>> nbrStarts(2 * m);
+        std::vector<std::array<std::int64_t, 3>> nbrSizes(2 * m);
+        std::vector<std::uint8_t> nbrPool(2 * m * slabBytes, 0);
+        std::vector<std::uint8_t*> nbrOuts(2 * m);
+        for (std::size_t j = 0; j < m; ++j) {
+            const std::int64_t baseIdx = starts[j][static_cast<std::size_t>(sliceZyxAxis)];
+            for (std::size_t k = 0; k < 2; ++k) {
+                const std::size_t r = 2 * j + k;
+                const std::int64_t off = (k == 0) ? -2 : 2;
+                std::array<std::int64_t, 3> st = starts[j];
+                st[static_cast<std::size_t>(sliceZyxAxis)] =
+                    std::clamp<std::int64_t>(baseIdx + off, 0, shapeSlice - 1);
+                nbrStarts[r] = st;
+                nbrSizes[r] = sizes[j];
+                nbrOuts[r] = nbrPool.data() + r * slabBytes;
+            }
+        }
+        readSlabs(nbrStarts, nbrSizes, nbrOuts);
+
+        constexpr float kInv3 = 1.0f / 3.0f;
+        fb::detail::parallelForIndex(m, std::max(1U, workers), [&](std::size_t j) {
+            fb::Slice2D prevSl(hL1, wL1);
+            fb::Slice2D nextSl(hL1, wL1);
+            downsampleSlab2x2ToL1(nbrOuts[2 * j], vLenL0, hL1, wL1, prevSl);
+            downsampleSlab2x2ToL1(nbrOuts[2 * j + 1], vLenL0, hL1, wL1, nextSl);
+            float* dst = slicesL1[j].data.data();
+            const float* pPrev = prevSl.data.data();
+            const float* pNext = nextSl.data.data();
+            const std::size_t nPix = slicesL1[j].data.size();
+            for (std::size_t q = 0; q < nPix; ++q) {
+                dst[q] = (pPrev[q] + dst[q] + pNext[q]) * kInv3;
+            }
+        });
+    }
 
     const float originUL1 = static_cast<float>(u0 / 2);
     const float originVL1 = static_cast<float>(v0 / 2);
@@ -258,8 +328,6 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
             (walk.origins[i][vWorldAxis] - 0.5f) * 0.5f - originVL1,
         };
     }
-
-    const fb::FoldBridgeConfig cfg = resolveFoldBridgeConfig(walk.options.foldBridgePreset, slicesL1);
 
     fb::OneSidedExtensionResult ext;
     try {

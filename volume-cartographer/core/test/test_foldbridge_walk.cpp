@@ -173,14 +173,17 @@ TEST_CASE("FoldBridge follows curved raw CT fold across a mid-Z crack and is bit
 
     std::vector<cv::Vec3f> out1(kLines * walk.cells);
     std::vector<cv::Vec3f> out4(kLines * walk.cells);
+    std::vector<cv::Vec3f> out8(kLines * walk.cells);
     std::atomic<std::size_t> progressCount{0};
     const auto untraced1 = walkSheetStripFoldBridgeWithSampler(
         walk, vol.shapeZyx, vol.makeReader(), out1, 1, [&] { ++progressCount; });
     walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out4, 4);
+    walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out8, 8);
 
     CHECK(progressCount.load() == static_cast<std::size_t>(kLines * walk.cells));
     for (std::size_t idx = 0; idx < out1.size(); ++idx) {
         CHECK(out1[idx] == out4[idx]);
+        CHECK(out1[idx] == out8[idx]);
     }
 
     // A line stepping out of the slice plane stays out of its neighbors' solve.
@@ -228,12 +231,20 @@ TEST_CASE("FoldBridge Auto preset detects sparse surface-m7 predictions and brid
         walk.steps.emplace_back(vol.tanXL0 * kSpacing, vol.tanYL0 * kSpacing, 0.0f);
     }
 
-    std::vector<cv::Vec3f> out(kLines * walk.cells);
-    walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out, 4);
+    std::vector<cv::Vec3f> out1(kLines * walk.cells);
+    std::vector<cv::Vec3f> out4(kLines * walk.cells);
+    std::vector<cv::Vec3f> out8(kLines * walk.cells);
+    walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out1, 1);
+    walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out4, 4);
+    walkSheetStripFoldBridgeWithSampler(walk, vol.shapeZyx, vol.makeReader(), out8, 8);
+    for (std::size_t idx = 0; idx < out1.size(); ++idx) {
+        CHECK(out1[idx] == out4[idx]);
+        CHECK(out1[idx] == out8[idx]);
+    }
 
     std::vector<float> errs;
-    errs.reserve(out.size());
-    for (const auto& p : out) {
+    errs.reserve(out4.size());
+    for (const auto& p : out4) {
         errs.push_back(curveErrorL0(vol, p));
     }
     std::sort(errs.begin(), errs.end());

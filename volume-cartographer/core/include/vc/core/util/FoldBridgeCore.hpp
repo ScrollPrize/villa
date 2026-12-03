@@ -43,6 +43,12 @@ struct FoldBridgeConfig {
     std::vector<float> turn_angles_deg{-14.0f, -9.0f, -4.5f, 0.0f, 4.5f, 9.0f, 14.0f};
     std::vector<float> normal_shifts_l1{-1.4f, -0.7f, 0.0f, 0.7f, 1.4f};
     int dipole_half_len_l1{5};
+    float dipole_step_l1{1.0f};
+
+    float tensor_sigma_grad{1.2f};
+    float tensor_sigma_int{3.0f};
+    float tensor_z_smooth_sigma{0.0f};
+    bool align_step_displacement{false};
 
     float w_dipole{3.50f};
     float w_bridge{1.00f};
@@ -67,6 +73,24 @@ struct FoldBridgeConfig {
         cfg.step_ds_l1 = stepDsL1;
         cfg.max_steps_left = maxStepsLeft;
         cfg.max_steps_right = maxStepsRight;
+        cfg.normal_shifts_l1 = {-0.6f, -0.3f, 0.0f, 0.3f, 0.6f};
+        cfg.dipole_half_len_l1 = 5;
+        cfg.dipole_step_l1 = 0.6f;
+        cfg.tensor_sigma_grad = 1.5f;
+        cfg.tensor_sigma_int = 4.0f;
+        cfg.tensor_z_smooth_sigma = 1.5f;
+        cfg.align_step_displacement = true;
+        cfg.w_dipole = 1.20f;
+        cfg.w_bridge = 2.80f;
+        cfg.w_crest = 1.00f;
+        cfg.w_tensor = 20.00f;
+        cfg.w_turn = 0.55f;
+        cfg.w_lat = 1.10f;
+        cfg.w_z_pos = 4.00f;
+        cfg.w_z_ang = 3.80f;
+        cfg.max_void_streak = 4;
+        cfg.tangent_ema_alpha = 0.0f;
+        cfg.z_smooth_sigma_slices = 1.2f;
         return cfg;
     }
 
@@ -479,12 +503,13 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
 
 [[nodiscard]] inline TangentField2D compute2DSheetTangentField(const Slice2D& img,
                                                                float sigmaGrad = 1.2f,
-                                                               float sigmaInt = 3.0f) {
+                                                               float sigmaInt = 3.0f,
+                                                               float truncate = 4.0f) {
     const int h = img.height;
     const int w = img.width;
     const std::size_t n = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
 
-    const Slice2D im = detail::gaussianFilter2DNearest(img, sigmaGrad);
+    const Slice2D im = detail::gaussianFilter2DNearest(img, sigmaGrad, truncate);
     Slice2D gy;
     Slice2D gx;
     detail::sobel2DNearest(im, gy, gx);
@@ -503,7 +528,7 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
     Slice2D jyy;
     Slice2D jxx;
     Slice2D jyx;
-    detail::gaussianFilter3Channels2DNearest(gy2, gx2, gyx, sigmaInt, jyy, jxx, jyx);
+    detail::gaussianFilter3Channels2DNearest(gy2, gx2, gyx, sigmaInt, jyy, jxx, jyx, truncate);
 
     TangentField2D out;
     out.ty = Slice2D(h, w);
@@ -525,17 +550,111 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
     return out;
 }
 
+[[nodiscard]] inline std::vector<TangentField2D> computeSheetTangentFields(
+    const std::vector<Slice2D>& slicesL1,
+    const FoldBridgeConfig& cfg,
+    unsigned workers = 1U) {
+    const std::size_t mSlices = slicesL1.size();
+    std::vector<TangentField2D> tensors(mSlices);
+    if (mSlices == 0) {
+        return tensors;
+    }
+
+    if (cfg.tensor_z_smooth_sigma <= 0.1f || mSlices < 3) {
+        detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
+            tensors[i] = compute2DSheetTangentField(slicesL1[i], cfg.tensor_sigma_grad, cfg.tensor_sigma_int);
+        });
+        return tensors;
+    }
+
+    // 2.5D strip-coupled structure tensor: compute per-slice integrated J components,
+    // smooth (Jyy, Jxx, Jyx) across adjacent strip slices, then extract eigenvectors.
+    // Truncate = 3.5 preserves >99.95% Gaussian mass while keeping large-sigma Raw-CT fast.
+    constexpr float kTrunc = 3.5f;
+    struct TensorJ {
+        Slice2D jyy;
+        Slice2D jxx;
+        Slice2D jyx;
+    };
+    std::vector<TensorJ> comps(mSlices);
+    detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
+        const int h = slicesL1[i].height;
+        const int w = slicesL1[i].width;
+        const std::size_t n = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
+        const Slice2D im = detail::gaussianFilter2DNearest(slicesL1[i], cfg.tensor_sigma_grad, kTrunc);
+        Slice2D gy;
+        Slice2D gx;
+        detail::sobel2DNearest(im, gy, gx);
+        Slice2D gy2(h, w);
+        Slice2D gx2(h, w);
+        Slice2D gyx(h, w);
+        for (std::size_t q = 0; q < n; ++q) {
+            const float yv = gy.data[q];
+            const float xv = gx.data[q];
+            gy2.data[q] = yv * yv;
+            gx2.data[q] = xv * xv;
+            gyx.data[q] = yv * xv;
+        }
+        detail::gaussianFilter3Channels2DNearest(
+            gy2, gx2, gyx, cfg.tensor_sigma_int, comps[i].jyy, comps[i].jxx, comps[i].jyx, kTrunc);
+    });
+
+    const auto kz = detail::makeGaussianKernel1D(cfg.tensor_z_smooth_sigma, 2.5f);
+    const int rz = static_cast<int>(kz.size()) / 2;
+    const int mInt = static_cast<int>(mSlices);
+
+    detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
+        const int h = slicesL1[i].height;
+        const int w = slicesL1[i].width;
+        const std::size_t n = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
+        std::vector<float> syy(n, 0.0f);
+        std::vector<float> sxx(n, 0.0f);
+        std::vector<float> syx(n, 0.0f);
+        for (int d = -rz; d <= rz; ++d) {
+            const float kw = kz[static_cast<std::size_t>(d + rz)];
+            const std::size_t j = static_cast<std::size_t>(detail::clampIndex(static_cast<int>(i) + d, mInt));
+            const float* pyy = comps[j].jyy.data.data();
+            const float* pxx = comps[j].jxx.data.data();
+            const float* pyx = comps[j].jyx.data.data();
+            for (std::size_t q = 0; q < n; ++q) {
+                syy[q] += pyy[q] * kw;
+                sxx[q] += pxx[q] * kw;
+                syx[q] += pyx[q] * kw;
+            }
+        }
+        TangentField2D out;
+        out.ty = Slice2D(h, w);
+        out.tx = Slice2D(h, w);
+        out.coherence = Slice2D(h, w);
+        for (std::size_t q = 0; q < n; ++q) {
+            const float diff = sxx[q] - syy[q];
+            const float xy = syx[q];
+            const float rad = std::sqrt(diff * diff + 4.0f * xy * xy);
+            const float tr = std::max(sxx[q] + syy[q], 1e-6f);
+            out.coherence.data[q] = std::clamp(rad / tr, 0.0f, 1.0f);
+            const float angTan = 0.5f * std::atan2(2.0f * xy, diff) + 0.5f * kPi;
+            out.ty.data[q] = std::sin(angTan);
+            out.tx.data[q] = std::cos(angTan);
+        }
+        tensors[i] = std::move(out);
+    });
+
+    return tensors;
+}
+
 [[nodiscard]] inline DipoleCalibration calibrateSignedDipoleTemplate(
     const std::vector<Slice2D>& slices,
     const std::vector<Vec2f>& anchorYx,
     const std::vector<Vec2f>& anchorNrmYx,
-    int dipoleHalfLen = 5) {
+    int dipoleHalfLen = 5,
+    float dipoleStepL1 = 1.0f) {
     const int m = dipoleHalfLen;
     const std::size_t kLen = static_cast<std::size_t>(2 * m + 1);
     std::vector<float> offs(kLen);
     for (int d = -m; d <= m; ++d) {
-        offs[static_cast<std::size_t>(d + m)] = static_cast<float>(d);
+        offs[static_cast<std::size_t>(d + m)] = static_cast<float>(d) * dipoleStepL1;
     }
+    const float dipRadius = static_cast<float>(m) * dipoleStepL1;
 
     std::vector<double> sumProf(kLen, 0.0);
     std::vector<float> rawMeans;
@@ -553,8 +672,8 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
         }
         const int h = slices[i].height;
         const int w = slices[i].width;
-        if (py < static_cast<float>(m + 2) || py > static_cast<float>(h - m - 3) ||
-            px < static_cast<float>(m + 2) || px > static_cast<float>(w - m - 3)) {
+        if (py < dipRadius + 2.0f || py > static_cast<float>(h) - dipRadius - 3.0f ||
+            px < dipRadius + 2.0f || px > static_cast<float>(w) - dipRadius - 3.0f) {
             continue;
         }
         double meanAcc = 0.0;
@@ -632,10 +751,11 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
     }
     const float ds = cfg.step_ds_l1;
     const int mDip = cfg.dipole_half_len_l1;
+    const float dipStep = cfg.dipole_step_l1;
     const std::size_t kLen = static_cast<std::size_t>(2 * mDip + 1);
     std::vector<float> offs(kLen);
     for (int d = -mDip; d <= mDip; ++d) {
-        offs[static_cast<std::size_t>(d + mDip)] = static_cast<float>(d);
+        offs[static_cast<std::size_t>(d + mDip)] = static_cast<float>(d) * dipStep;
     }
 
     // Enumerate S = len(turn) * len(normal) discrete states
@@ -696,7 +816,7 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
 
     const int hImg = slices[0].height;
     const int wImg = slices[0].width;
-    const float margin = static_cast<float>(mDip + 3);
+    const float margin = static_cast<float>(mDip) * dipStep + 3.0f;
 
     // Calibrate reference center-sheet CT & air-gap floor from anchor spine
     std::vector<float> ancCenterCt;
@@ -852,12 +972,24 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
                 const float sTx = detail::sampleBilinearNearest(tf.tx, pyCl, pxCl);
                 const float sCoh = detail::sampleBilinearNearest(tf.coherence, pyCl, pxCl);
                 const float dotT = tyC * sTy + txC * sTx;
-                const float align2 = dotT * dotT;
+                float tensorTerm = sCoh * (dotT * dotT);
+                if (cfg.align_step_displacement) {
+                    const float my = 0.5f * (cy + pyCl);
+                    const float mx = 0.5f * (cx + pxCl);
+                    const float mTy = detail::sampleBilinearNearest(tf.ty, my, mx);
+                    const float mTx = detail::sampleBilinearNearest(tf.tx, my, mx);
+                    const float mCoh = detail::sampleBilinearNearest(tf.coherence, my, mx);
+                    const float stepDy = pyCl - cy;
+                    const float stepDx = pxCl - cx;
+                    const float stepInvLen = 1.0f / std::max(std::hypot(stepDy, stepDx), 1e-5f);
+                    const float dotD = (stepDy * stepInvLen) * mTy + (stepDx * stepInvLen) * mTx;
+                    tensorTerm = 0.6f * mCoh * (dotD * dotD) + 0.4f * tensorTerm;
+                }
 
                 const float score = cfg.w_dipole * ncc +
                                     cfg.w_bridge * minSegNorm +
                                     cfg.w_crest * endCtNorm +
-                                    cfg.w_tensor * (sCoh * align2) +
+                                    cfg.w_tensor * tensorTerm +
                                     stateReg[static_cast<std::size_t>(s)];
                 unary[idxS] = inB ? score : -1e3f;
             }
@@ -1099,12 +1231,10 @@ inline void maybeSnapAnchorToCrest(const std::vector<Slice2D>& slices,
     }
 
     maybeSnapAnchorToCrest(slicesL1, ancLocalYx, ancNrm, cfg.snap_anchor_radius_l1);
-    const DipoleCalibration cal = calibrateSignedDipoleTemplate(slicesL1, ancLocalYx, ancNrm, cfg.dipole_half_len_l1);
+    const DipoleCalibration cal = calibrateSignedDipoleTemplate(
+        slicesL1, ancLocalYx, ancNrm, cfg.dipole_half_len_l1, cfg.dipole_step_l1);
 
-    std::vector<TangentField2D> tensors(static_cast<std::size_t>(mSlices));
-    detail::parallelForIndex(static_cast<std::size_t>(mSlices), workers, [&](std::size_t i) {
-        tensors[i] = compute2DSheetTangentField(slicesL1[i]);
-    });
+    const std::vector<TangentField2D> tensors = computeSheetTangentFields(slicesL1, cfg, workers);
 
     const auto right = marchCoupledViterbiDirection(
         slicesL1, tensors, ancLocalYx, initTh, cal.templ, cal.ref_ct, +1.0f, cfg.max_steps_right, cfg);
@@ -1226,12 +1356,10 @@ struct OneSidedExtensionResult {
     }
 
     maybeSnapAnchorToCrest(slicesL1, ancLocal, ancNrm, cfg.snap_anchor_radius_l1);
-    const DipoleCalibration cal = calibrateSignedDipoleTemplate(slicesL1, ancLocal, ancNrm, cfg.dipole_half_len_l1);
+    const DipoleCalibration cal = calibrateSignedDipoleTemplate(
+        slicesL1, ancLocal, ancNrm, cfg.dipole_half_len_l1, cfg.dipole_step_l1);
 
-    std::vector<TangentField2D> tensors(static_cast<std::size_t>(mLines));
-    detail::parallelForIndex(static_cast<std::size_t>(mLines), workers, [&](std::size_t i) {
-        tensors[i] = compute2DSheetTangentField(slicesL1[i]);
-    });
+    const std::vector<TangentField2D> tensors = computeSheetTangentFields(slicesL1, cfg, workers);
 
     const auto marched = marchCoupledViterbiDirection(
         slicesL1, tensors, ancLocal, initTh, cal.templ, cal.ref_ct, +1.0f, nFineSteps, cfg);
