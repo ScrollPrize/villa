@@ -50,6 +50,11 @@ public:
         if(phase==0)phase=0; // Python remainder has positive zero for positive tau.
         return phase/tau;
     }
+    // The fraction of a turn a point lies past the seam in the winding's own
+    // direction: with a turn count from transport(), turn + windingPhase is
+    // continuous along a path. phase() is the same in the atan2 direction,
+    // which is the winding's only for handedness +1.
+    double windingPhase(const Point& p)const{return handedness_>0?phase(p):1-phase(p);}
     int64_t transport(const Point& a,const Point& b)const{
         const auto interval=[&](double z){return std::upper_bound(axis_.begin(),axis_.end(),z,
             [](double value,const auto& point){return value<point[2];})-axis_.begin();};
@@ -189,8 +194,8 @@ inline FiberGeometryPriors fiberGeometryPriors(const PackedFiberGeometry& geomet
             if(family[i]!=0&&family[i]!=1)throw std::invalid_argument("fiber family must be H or V");
             const auto [first,end]=geometry.pointRange(owners[i]);
             const auto start=geometry.point(first),last=geometry.point(end-1);
-            result.phase[i]=geometry.seam().phase(start);result.z[i]=start[2];
-            const double difference=family[i]==0?geometry.turn(end-1)+geometry.seam().phase(last)-result.phase[i]:last[2]-start[2];
+            result.phase[i]=geometry.seam().windingPhase(start);result.z[i]=start[2];
+            const double difference=family[i]==0?geometry.turn(end-1)+geometry.seam().windingPhase(last)-result.phase[i]:last[2]-start[2];
             if(difference==0||!std::isfinite(difference))throw std::invalid_argument("unidentifiable fiber direction");
             result.directions[i]=difference>0?1.:-1.;
             radius.resize(end-first);int64_t minimum=geometry.turn(first),maximum=minimum;
@@ -219,7 +224,7 @@ inline FiberGeometryPriors fiberGeometryPriors(const PackedFiberGeometry& geomet
                 const double arc=j==count-1?length:length*double(j)/double(count-1);
                 const auto sample=geometry.sample(owners[i],arc);const size_t at=offsets[i]+j;
                 result.sampleOwner[at]=i;result.sampleArc[at]=arc;
-                result.samplePhase[at]=geometry.seam().phase(sample.point);result.sampleZ[at]=sample.point[2];
+                result.samplePhase[at]=geometry.seam().windingPhase(sample.point);result.sampleZ[at]=sample.point[2];
             }
         }
     });
