@@ -4202,6 +4202,8 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
         ? std::optional<cv::Vec3d>{}
         : std::optional<cv::Vec3d>{reopeningFiber.controlPoints[reopeningFiber.controlPoints.size() / 2]};
 
+    // Viewing never needs a dataset; without normals the strips use an
+    // inspection frame until editing is enabled.
     if (!ensureDatasetForSession(*session, false)) {
         return;
     }
