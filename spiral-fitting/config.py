@@ -542,6 +542,8 @@ class Config:
         self.loss_weight_umbilicus = 1.25
         self.loss_weight_shell_outer = 1.0
         self.loss_weight_gap_smoothness = 0.0
+        self.loss_weight_gap_surface_smoothness = 0.0
+        self.sample_count_gap_surface_smoothness_points = 20000
         self.loss_gap_smoothness_norm = "l2"
         self.dense_min_spacing_d_min_wv = 6.0
         self.dense_normals_finite_difference_epsilon = 8.0

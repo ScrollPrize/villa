@@ -3,6 +3,7 @@ import torch
 import torch.nn.functional as F
 
 import geom_utils
+from gap_parameterization import GAP_SMOOTHNESS_L1_EPSILON, GAP_SMOOTHNESS_NORMS
 import prefetch
 from dt_targets import patch_dt_target_in_sample_frame
 from loss_maps import diagnostics_enabled, record_loss_samples
@@ -710,3 +711,52 @@ def get_min_spacing_loss(
                 deficiency[active].mean().item()) if active.any() else 0.0,
         }
     return loss, metrics
+
+
+def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points, spacing, norm='l2', *, z_begin, z_end, generator=None):
+    """Waviness of the winding surfaces the gap expander builds, at sampled (theta, z).
+
+    A winding's radius R_k(theta, z) is the sum of the gaps beneath it, so a small
+    bump shared by many gaps bends every surface above them; a penalty on each gap
+    (gap_parameterization.gap_smoothness_penalty) hardly sees it. This one takes
+    the surfaces themselves: per sample and winding, the distance m (voxels) of
+    R_k from the midpoint of its two neighbours `spacing` voxels away, along z
+    and along the angle. Along the angle the neighbours are at theta +- spacing /
+    R_ref for one reference winding drawn per sample; windings whose arc for that
+    step is within a factor of two of `spacing` are used, with m rescaled to the
+    `spacing` step. The spiral's own radius is linear in theta and adds nothing.
+    Returns the mean of m^2 ('l2') or of sqrt(m^2 + eps^2) - eps ('l1', eps =
+    GAP_SMOOTHNESS_L1_EPSILON) over windings 1..outer_winding_idx.
+    Second differences that straddle theta = 0 (the strip's seam) are not sampled.
+    """
+    if norm not in GAP_SMOOTHNESS_NORMS:
+        raise ValueError(f'gap smoothness norm must be one of {GAP_SMOOTHNESS_NORMS}, got {norm!r}')
+    dr = gap_expander.dr_per_winding
+    device = dr.device
+    if outer_winding_idx is None or num_points <= 0:
+        return torch.zeros([], device=device)
+    outer = int(outer_winding_idx)
+    spacing = float(spacing)
+    uniform = torch.rand([3, int(num_points)], device=device, generator=generator)
+    reference = 1 + torch.floor(uniform[0] * outer)
+    # R_ref >= dr, so the angle step is at most spacing / dr.
+    max_step = spacing / float(dr.detach())
+    theta = max_step + uniform[1] * (2 * torch.pi - 2 * max_step)
+    step = spacing / (dr.detach() * (reference + theta / (2 * torch.pi)))
+    z = z_begin + spacing + uniform[2] * (z_end - z_begin - 2 * spacing)
+    radii = gap_expander.get_transformed_winding_radii(
+        torch.cat([theta, theta, theta, theta - step, theta + step]),
+        torch.cat([z, z - spacing, z + spacing, z, z]))[..., 1:outer + 1]
+    centre, z_low, z_high, theta_low, theta_high = radii.chunk(5, dim=0)
+    along_z = 0.5 * (z_low + z_high) - centre
+    arc = centre.detach() * step[:, None]
+    used = (arc >= 0.5 * spacing) & (arc <= 2.0 * spacing)
+    along_theta = (0.5 * (theta_low + theta_high) - centre) * (spacing / arc.clamp(min=1e-6)).square()
+
+    def cost(m):
+        if norm == 'l2':
+            return m.square()
+        return torch.sqrt(m.square() + GAP_SMOOTHNESS_L1_EPSILON ** 2) - GAP_SMOOTHNESS_L1_EPSILON
+
+    total = cost(along_z).sum() + (cost(along_theta) * used).sum()
+    return total / (along_z.numel() + used.sum()).clamp(min=1)

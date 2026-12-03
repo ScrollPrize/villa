@@ -68,3 +68,87 @@ def test_gradient_pulls_a_spike_back_and_is_finite_at_zero_difference(norm):
 def test_unknown_norm_is_refused():
     with pytest.raises(ValueError, match='gap smoothness norm'):
         _penalty(torch.zeros([1, 1, 2, 2]), 'huber')
+
+
+# --- get_gap_surface_smoothness_loss: waviness of the summed gaps ---
+
+from losses import get_gap_surface_smoothness_loss
+from transforms import GapExpanderParams, GapExpandingTransform
+
+MAX_Z, RESOLUTION, WINDINGS = 480.0, 8, 12
+
+
+def _expander(logits=None):
+    params = GapExpanderParams(resolution=RESOLUTION, min_z=0.0, max_z=MAX_Z,
+                               num_windings=WINDINGS, dr_per_winding=DR)
+    if logits is not None:
+        with torch.no_grad():
+            params.logits.copy_(logits(params))
+    return params, GapExpandingTransform(params, torch.tensor(DR), 0.0, MAX_Z,
+                                         gap_expander_lr_scale=0.3, min_gap=MIN_GAP,
+                                         softplus_bias=BIAS)
+
+
+def _surface(expander, norm='l2', seed=0, outer=WINDINGS - 2):
+    return get_gap_surface_smoothness_loss(
+        expander, outer, 20000, RESOLUTION, norm, z_begin=0.0, z_end=MAX_Z,
+        generator=torch.Generator().manual_seed(seed))
+
+
+@pytest.mark.parametrize('norm', ['l2', 'l1'])
+def test_surface_penalty_is_zero_for_a_uniform_table_and_without_an_outer_winding(norm):
+    _, expander = _expander()
+    assert float(_surface(expander, norm)) == pytest.approx(0.0, abs=1e-8)
+    _, rough = _expander(lambda p: 0.05 * torch.randn_like(p.logits))
+    assert float(_surface(rough, norm, outer=None)) == 0.0
+    assert float(_surface(rough, norm)) > 0.0
+
+
+def test_surface_penalty_sees_a_bump_shared_by_every_gap_and_the_gap_penalty_does_not():
+    # One lattice row raised a little in every gap, against the same rise in
+    # one outer gap only: per gap node raised the gap penalty charges the same,
+    # but under the shared bump surface k moves k times as far.
+    torch.manual_seed(0)
+
+    def row_bump(params):
+        logits = torch.zeros_like(params.logits)
+        logits[..., params.logits.shape[-2] // 2, :] = 0.02
+        return logits
+
+    def one_gap_bump(params):
+        logits = torch.zeros_like(params.logits)
+        first = params.winding_first_logit_idx.long()
+        logits[..., params.logits.shape[-2] // 2, int(first[8]):int(first[9])] = 0.02
+        return logits
+
+    values = {}
+    for name, bump in (('shared', row_bump), ('single', one_gap_bump)):
+        params, expander = _expander(bump)
+        values[name] = (float(_surface(expander)),
+                        float(gap_smoothness_penalty(
+                            expander._get_pinned_scaled_logits(), torch.tensor(DR),
+                            MIN_GAP, BIAS, expander.softplus_scale, 'l2')))
+    surface_ratio = values['shared'][0] / values['single'][0]
+    gap_ratio = values['shared'][1] / values['single'][1]
+    # The per-gap penalty grows with the number of gaps raised; the surface
+    # penalty much faster, as the bumps add up through the windings.
+    assert surface_ratio > 5 * gap_ratio
+
+
+@pytest.mark.parametrize('norm', ['l2', 'l1'])
+def test_surface_penalty_gradient_flattens_a_rough_table(norm):
+    torch.manual_seed(1)
+    params, _ = _expander(lambda p: 0.05 * torch.randn_like(p.logits))
+    dr = torch.tensor(DR)
+
+    def make():
+        return GapExpandingTransform(params, dr, 0.0, MAX_Z, gap_expander_lr_scale=0.3,
+                                     min_gap=MIN_GAP, softplus_bias=BIAS)
+    before = float(_surface(make(), norm, seed=5))
+    optimiser = torch.optim.Adam([params.logits], lr=2e-3)
+    for step in range(60):
+        optimiser.zero_grad()
+        _surface(make(), norm, seed=100 + step).backward()
+        assert torch.isfinite(params.logits.grad).all()
+        optimiser.step()
+    assert float(_surface(make(), norm, seed=5)) < 0.5 * before

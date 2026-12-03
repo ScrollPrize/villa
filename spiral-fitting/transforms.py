@@ -578,6 +578,11 @@ class SpiralAndTransform(nn.Module):
             shared[2], shared[0], self.gap_min_gap, self.gap_softplus_bias,
             self.gap_softplus_scale, norm)
 
+    def get_gap_expander(self, shared=None):
+        """The gap-expanding transform alone; ``shared`` as in
+        get_slice_to_spiral_transform."""
+        return self._get_transform_parts(shared=shared)[0]
+
     def get_native_log_gaps(self, winding_idx, theta, z):
         """Exact log gap for the native lower-bounded gap expander."""
         gap_expander, _, _, truncate_frac = self._get_transform_parts()

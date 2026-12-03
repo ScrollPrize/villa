@@ -95,6 +95,7 @@ from sample_spiral import (
 )
 from losses import (
     get_fiber_direction_loss,
+    get_gap_surface_smoothness_loss,
     get_min_spacing_loss,
     iter_lasagna_losses,
     get_patch_and_umbilicus_losses,
@@ -3475,6 +3476,20 @@ class FitContext:
                     self.config['loss_gap_smoothness_norm'],
                     shared=shared_transform_leaves)
                 * gap_smoothness_weight)})
+
+        gap_surface_smoothness_weight = float(
+            self.config['loss_weight_gap_surface_smoothness'])
+        if gap_surface_smoothness_weight > 0:
+            backward_family({'gap_surface_smoothness': (
+                get_gap_surface_smoothness_loss(
+                    self.spiral_and_transform.get_gap_expander(
+                        shared=shared_transform_leaves),
+                    self.shell_outer_winding_idx,
+                    self.config['sample_count_gap_surface_smoothness_points'],
+                    self.config['model_gap_expander_logit_resolution'],
+                    self.config['loss_gap_smoothness_norm'],
+                    z_begin=self.z_begin, z_end=self.z_end)
+                * gap_surface_smoothness_weight)})
 
         if self.prepared_main_tracks is not None:
             track_radius_loss = get_track_radius_loss(
