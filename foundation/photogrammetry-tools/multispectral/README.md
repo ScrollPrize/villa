@@ -11,6 +11,8 @@ photogrammetry mesh, puts the 1050 nm frame on the mesh, and renders the fragmen
 | `render_case_ir.py ID... --msi MSI --work WORK --cases CASES [--roi ROIS.json] [--mosaic]` | mesh to case transform; views of the fragment in the case with the arrow and origin | `case_poses/<id>_case_pose.json`, `case_views_ir/`, `case_face_ir/`, `logs/` |
 | `optimise_mosaic.py ID... --out OUT` | where to put the case on the CT mosaic so the fewest tiles cover the fragment | `mosaic_plan/<id>_mosaic_plan.json` |
 | `fine_mosaic_roi.py ID... --msi MSI --cases CASES --roi ROIS.json` | which columns of a fine mosaic cover the regions of interest, with the case left where the plan above puts it | `fine_mosaic_roi/<id>_fine_mosaic_roi95.{json,png,log}`, `case_views_ir/stacked_fine_mosaic_views_roi95.jpg` |
+| `fine_mosaic_face.py ID... --msi MSI` | which part of the IR face each column of that fine mosaic captures | `fine_mosaic_roi/<id>_fine_mosaic_roi95_face.{png,txt}` |
+| `coarse_mosaic_sections.py ID... --cases CASES --out OUT` | xy cross-sections of case and fragment at heights up the sample, with the coarse plan's tiles | `case_views_ir/<id>_coarse_mosaic_sections.png` |
 
 `MSI` holds one capture folder per fragment (`Raw/*.dng`, `Processed/*.jpg`, named
 `<folder>+<band code>_<sequence no.>`); `WORK` is the photogrammetry work folder; `CASES` holds the
@@ -30,6 +32,9 @@ uv venv .venv && uv pip install -p .venv -r requirements.txt
 .venv/bin/python render_case_ir.py all --msi MSI --work WORK --cases CASES --mosaic
 # optional, after that: the columns of a fine mosaic over the regions of interest
 .venv/bin/python fine_mosaic_roi.py all --msi MSI --cases CASES --roi ROIS.json
+# optional views of the two mosaics, per fragment
+.venv/bin/python fine_mosaic_face.py 1482 --msi MSI
+.venv/bin/python coarse_mosaic_sections.py 1482 --cases CASES --out MSI/registration --roi ROIS.json
 ```
 
 `embreex` supplies the ray caster trimesh needs here; `rawpy` reads the DNGs. `register_ir.py` imports
@@ -180,3 +185,33 @@ placement is searched; the only choice is which columns to enable.
   height and the important surface in the cuboid tinted as in the placed-mosaic views. `all` stacks
   the sheets, each row named.
 - If an id has several cuboids, each is solved separately and its files carry `_box<n>` after the id.
+
+## Views of the mosaics (`fine_mosaic_face.py`, `coarse_mosaic_sections.py`)
+
+Two sheets for checking a plan by eye; neither changes it.
+
+`fine_mosaic_face.py` shows which part of the IR-imaged face each column of the fine mosaic captures,
+from a result of `fine_mosaic_roi.py` (`--name`, default `roi95`; `99pct_roi95` for one made with
+`--tag 99pct`):
+
+- **Face:** the IR face square-on along the case's y axis (x across, z up), each pixel within the
+  columns' z range tinted by the column holding it. Where columns overlap, the pixel goes to the column
+  it is deepest inside. Face inside the cuboid but in no column is hatched red; the pink line outlines
+  the important surface.
+- **Plan:** directly beneath, at the same scale with x aligned: the columns from above in the same
+  colours, the sample's cross-section in the z range, the face as coloured dots, the cuboid and the
+  mosaic origin.
+- **Strips:** one per column, with everything of the face inside it (shared parts included) and its
+  area. A column with no IR face is there for the volume behind the face or for the margin.
+- **Areas** are face-on (projected along y), in mm2, and repeated per column in the `.txt`.
+
+`coarse_mosaic_sections.py` draws xy cross-sections of the case and the fragment, seen from +z, with the
+tiles of the coarse plan (`OUT/mosaic_plan`, or `--plans DIR` and `--tag`), the lattice's other tiles,
+the important surface at that height, the mosaic origin and the case axis:
+
+- **Heights:** `--fractions` (default 0.25 0.5 0.75) of the sample's height as recorded by
+  photogrammetry (`Height (mm)` in `CASES/<id>/scroll_summary.csv`), measured up from z = 0 of the case
+  frame, which is the fragment's lowest point.
+- **`--from-base`** measures them from the inner face of the lower square end plate instead (z = -7 mm);
+  **`--between-plates`** takes fractions of the span between the two plates' inner faces.
+- **`--roi`** draws each cuboid's rectangle, dashed, on the panels whose height is within its z range.
