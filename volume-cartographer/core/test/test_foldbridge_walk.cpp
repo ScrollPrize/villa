@@ -541,3 +541,88 @@ TEST_CASE("FoldBridge falls back smoothly on flat zero-variance volumes and reje
     std::vector<cv::Vec3f> wrongSize(2);
     CHECK_THROWS(walkSheetStripFoldBridgeWithSampler(walk, shape, zeros, wrongSize, 1));
 }
+
+TEST_CASE("FoldBridge grid join guard blocks torn cross-round and cross-strip faces")
+{
+    // Replicates a Round-2 Up extension where col 0 was already extended 10 cells in Round 1
+    // (rows 10..19) while cols 1..2 stayed at row 20, and a staggered col 3 meets col 2 in Round 2.
+    SheetWalk walk;
+    walk.cells = 5;
+    walk.options.mode = SheetWalkMode::FoldBridge;
+    // Line 0 = col 1 (clean 20-vx join to already-saved col 0 at rows 15..19).
+    // Line 1 = col 2 (diverges by 248 vx from already-saved col 0's twin / col 1 at k=2..4).
+    // Line 2 = col 3 (separate staggered strip starting at row 18; meets col 1 cleanly or col 4 torn).
+    walk.origins = {
+        {1020.0f, 1000.0f, 500.0f}, // line 0 (col 1, base row 20)
+        {1040.0f, 1000.0f, 500.0f}, // line 1 (col 2, base row 20 - torn against already-saved col 3)
+        {1080.0f, 1000.0f, 440.0f}, // line 2 (col 4, separate staggered strip base row 17)
+        {1100.0f, 1000.0f, 500.0f}, // line 3 (col 5, separate strip base row 20 colliding with col 4 at row 15)
+    };
+    walk.steps = {
+        {0.0f, 0.0f, -20.0f},
+        {0.0f, 0.0f, -20.0f},
+        {0.0f, 0.0f, -20.0f},
+        {0.0f, 0.0f, -20.0f},
+    };
+
+    std::vector<FoldBridgeGridCell> fill;
+    std::vector<cv::Vec3f> guess;
+    std::vector<bool> untraced(walk.origins.size() * static_cast<std::size_t>(walk.cells), false);
+
+    // Line 0: col 1, rows 19..15 (cleanly ~20 vx beside saved col 0)
+    for (int k = 0; k < walk.cells; ++k) {
+        fill.push_back({19 - k, 1});
+        guess.emplace_back(1020.0f, 1000.0f, 500.0f - 20.0f * static_cast<float>(k + 1));
+    }
+    // Line 1: col 2, rows 19..15 (k=0..1 clean, k=2..4 jump by 248 vx vs already-saved col 3 at rows 19..15)
+    for (int k = 0; k < walk.cells; ++k) {
+        fill.push_back({19 - k, 2});
+        const float tear = (k >= 2) ? 248.0f : 0.0f;
+        guess.emplace_back(1040.0f, 1000.0f + tear, 500.0f - 20.0f * static_cast<float>(k + 1));
+    }
+    // Line 2: col 4, rows 16..12 (separate staggered strip, clean)
+    for (int k = 0; k < walk.cells; ++k) {
+        fill.push_back({16 - k, 4});
+        guess.emplace_back(1080.0f, 1000.0f, 440.0f - 20.0f * static_cast<float>(k + 1));
+    }
+    // Line 3: col 5, rows 19..15 (separate strip; meets col 4 at rows 16, 15 = k=3, 4 with 180 vx tear!)
+    for (int k = 0; k < walk.cells; ++k) {
+        fill.push_back({19 - k, 5});
+        const float tear = (k >= 3) ? 180.0f : 0.0f;
+        guess.emplace_back(1100.0f, 1000.0f + tear, 500.0f - 20.0f * static_cast<float>(k + 1));
+    }
+
+    // Already-saved surface points: base row 20 + Round-1 extended cols 0 and 3 (rows 15..20).
+    auto existing = [&](int row, int col) -> std::optional<cv::Vec3f> {
+        if (row == 20 && col >= 0 && col <= 5) {
+            return cv::Vec3f(1000.0f + 20.0f * static_cast<float>(col), 1000.0f, 500.0f);
+        }
+        if ((col == 0 || col == 3) && row >= 15 && row <= 19) {
+            const int step = 20 - row;
+            return cv::Vec3f(1000.0f + 20.0f * static_cast<float>(col), 1000.0f,
+                             500.0f - 20.0f * static_cast<float>(step));
+        }
+        return std::nullopt;
+    };
+
+    guardFoldBridgeGridJoins(walk, fill, existing, guess, untraced);
+
+    // Line 0 (clean 20-vx join to saved col 0) stays 100% traced.
+    for (int k = 0; k < walk.cells; ++k) {
+        CHECK(!untraced[static_cast<std::size_t>(0 * walk.cells + k)]);
+    }
+    // Line 1 (248-vx tear against saved col 3 at k=2..4) keeps k=0..1 and rejects k=2..4.
+    CHECK(!untraced[static_cast<std::size_t>(1 * walk.cells + 0)]);
+    CHECK(!untraced[static_cast<std::size_t>(1 * walk.cells + 1)]);
+    for (int k = 2; k < walk.cells; ++k) {
+        CHECK(untraced[static_cast<std::size_t>(1 * walk.cells + k)]);
+    }
+    // Cross-strip collision at rows 16..15 between Line 2 (k=0..1) and Line 3 (k=3..4):
+    // Line 2 (shallower k=0..1) stays intact; Line 3's deeper diverging tail k=3..4 is rejected.
+    CHECK(!untraced[static_cast<std::size_t>(2 * walk.cells + 0)]);
+    CHECK(!untraced[static_cast<std::size_t>(2 * walk.cells + 1)]);
+    CHECK(!untraced[static_cast<std::size_t>(3 * walk.cells + 0)]);
+    CHECK(!untraced[static_cast<std::size_t>(3 * walk.cells + 2)]);
+    CHECK(untraced[static_cast<std::size_t>(3 * walk.cells + 3)]);
+    CHECK(untraced[static_cast<std::size_t>(3 * walk.cells + 4)]);
+}

@@ -2,6 +2,7 @@
 
 #include "segmentation/SurfaceGridEdit.hpp"
 
+#include "vc/core/util/FoldBridgeWalk.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
 #include <algorithm>
@@ -119,8 +120,27 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                 }
             }
 
-            // Drop FoldBridge's untraced tails so the next round grows from traced vertices.
+            // Drop FoldBridge's untraced tails and reject cross-round / cross-strip
+            // grid joins that would stretch a face against already-saved neighbors.
             auto* points = surface.rawPointsPtr();
+            if (walk->options.mode == ManualAddTool::SheetWalkMode::FoldBridge) {
+                std::vector<vc::sheet::FoldBridgeGridCell> gridCells;
+                gridCells.reserve(fill.size());
+                for (const auto& key : fill) {
+                    gridCells.push_back(vc::sheet::FoldBridgeGridCell{key.row, key.col});
+                }
+                const auto existing = [&](int row, int col) -> std::optional<cv::Vec3f> {
+                    if (row < 0 || row >= points->rows || col < 0 || col >= points->cols) {
+                        return std::nullopt;
+                    }
+                    const cv::Vec3f& pt = (*points)(row, col);
+                    if (!vc::geometry::validSurfacePoint(pt)) {
+                        return std::nullopt;
+                    }
+                    return pt;
+                };
+                vc::sheet::guardFoldBridgeGridJoins(*walk, gridCells, existing, guess, untraced);
+            }
             std::vector<cv::Point> cells;
             cells.reserve(fill.size());
             for (std::size_t i = 0; i < fill.size(); ++i) {

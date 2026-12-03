@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace vc::sheet {
@@ -993,6 +994,178 @@ std::vector<bool> walkSheetStripFoldBridge(const SheetWalk& walk,
         volume.read_many(vStarts, vSizes, outs);
     };
     return walkSheetStripFoldBridgeWithSampler(walk, shapeZyx, reader, guess, workers, vertexCompleted);
+}
+
+void guardFoldBridgeGridJoins(
+    const SheetWalk& walk,
+    const std::vector<FoldBridgeGridCell>& fill,
+    const std::function<std::optional<cv::Vec3f>(int row, int col)>& existingPoint,
+    std::vector<cv::Vec3f>& guess,
+    std::vector<bool>& untraced)
+{
+    const std::size_t nLines = walk.origins.size();
+    if (nLines == 0 || walk.cells < 1 || walk.steps.size() != nLines) {
+        return;
+    }
+    const std::size_t cells = static_cast<std::size_t>(walk.cells);
+    const std::size_t total = nLines * cells;
+    if (fill.size() != total || guess.size() != total || untraced.size() != total) {
+        return;
+    }
+
+    auto packCell = [](int row, int col) noexcept -> std::uint64_t {
+        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(row)) << 32) |
+               static_cast<std::uint64_t>(static_cast<std::uint32_t>(col));
+    };
+
+    std::unordered_map<std::uint64_t, std::size_t> cellToFill;
+    cellToFill.reserve(total * 2);
+    for (std::size_t idx = 0; idx < total; ++idx) {
+        cellToFill[packCell(fill[idx].row, fill[idx].col)] = idx;
+    }
+
+    // Reconstruct contiguous strip IDs matching ManualAddTool::walkSheetExtension.
+    std::vector<std::size_t> stripId(nLines, 0);
+    for (std::size_t i = 1; i < nLines; ++i) {
+        const auto& prev = fill[(i - 1) * cells];
+        const auto& curr = fill[i * cells];
+        if (std::abs(curr.row - prev.row) + std::abs(curr.col - prev.col) == 1) {
+            stripId[i] = stripId[i - 1];
+        } else {
+            stripId[i] = stripId[i - 1] + 1;
+        }
+    }
+
+    // Per-line grid step vector (stepDr, stepDc) and expected world step magnitude.
+    std::vector<float> stepL0(nLines, 1.0f);
+    std::vector<int> stepDr(nLines, 0);
+    std::vector<int> stepDc(nLines, 0);
+    static constexpr std::array<std::array<int, 2>, 4> kNbrOffsets{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
+    for (std::size_t i = 0; i < nLines; ++i) {
+        stepL0[i] = std::max(1.0f, static_cast<float>(cv::norm(walk.steps[i])));
+        if (cells >= 2) {
+            stepDr[i] = fill[i * cells + 1].row - fill[i * cells].row;
+            stepDc[i] = fill[i * cells + 1].col - fill[i * cells].col;
+        } else if (existingPoint) {
+            // For single-cell extensions, infer step direction from the base neighbor matching origin.
+            const auto& f0 = fill[i * cells];
+            float bestDist = std::numeric_limits<float>::infinity();
+            for (const auto& off : kNbrOffsets) {
+                const auto pt = existingPoint(f0.row - off[0], f0.col - off[1]);
+                if (!pt) {
+                    continue;
+                }
+                const float d = static_cast<float>(cv::norm(*pt - walk.origins[i]));
+                if (d < bestDist) {
+                    bestDist = d;
+                    stepDr[i] = off[0];
+                    stepDc[i] = off[1];
+                }
+            }
+        }
+    }
+
+    auto joinLimit = [&](std::size_t lineI, int r, int c, int nr, int nc, std::optional<std::size_t> lineJ) -> float {
+        const float refStep = lineJ ? std::max(stepL0[lineI], stepL0[*lineJ]) : stepL0[lineI];
+        float s0 = refStep;
+        if (existingPoint && (stepDr[lineI] != 0 || stepDc[lineI] != 0)) {
+            const int origR = fill[lineI * cells].row - stepDr[lineI];
+            const int origC = fill[lineI * cells].col - stepDc[lineI];
+            const int drLat = nr - r;
+            const int dcLat = nc - c;
+            if (drLat != -stepDr[lineI] || dcLat != -stepDc[lineI]) {
+                if (const auto nbrOrig = existingPoint(origR + drLat, origC + dcLat)) {
+                    const float baseDist = static_cast<float>(cv::norm(*nbrOrig - walk.origins[lineI]));
+                    if (baseDist >= 1.0f) {
+                        s0 = std::min(baseDist, 1.5f * refStep);
+                    }
+                }
+            }
+        }
+        return std::max(3.5f * s0, s0 + 45.0f);
+    };
+
+    // Pass 1: Guard every traced vertex against immutable already-saved surface 4-neighbors.
+    if (existingPoint) {
+        for (std::size_t i = 0; i < nLines; ++i) {
+            for (int k = 0; k < walk.cells; ++k) {
+                const std::size_t idx = i * cells + static_cast<std::size_t>(k);
+                if (untraced[idx]) {
+                    continue;
+                }
+                const int r = fill[idx].row;
+                const int c = fill[idx].col;
+                bool violated = false;
+                for (const auto& off : kNbrOffsets) {
+                    const int nr = r + off[0];
+                    const int nc = c + off[1];
+                    if (cellToFill.find(packCell(nr, nc)) != cellToFill.end()) {
+                        continue;
+                    }
+                    const auto nbrPt = existingPoint(nr, nc);
+                    if (!nbrPt) {
+                        continue;
+                    }
+                    const float limit = joinLimit(i, r, c, nr, nc, std::nullopt);
+                    if (static_cast<float>(cv::norm(guess[idx] - *nbrPt)) > limit) {
+                        violated = true;
+                        break;
+                    }
+                }
+                if (violated) {
+                    resetLineStraightFrom(walk, i, k, guess, untraced);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 2: Guard cross-strip 4-neighbors within the same round (when separate strips meet
+    // at an adjacent grid cell, e.g. staggered multi-round edges). Same-strip neighbors are
+    // already validated by guardAdjacentCoherence.
+    for (int k = 0; k < walk.cells; ++k) {
+        const std::size_t uk = static_cast<std::size_t>(k);
+        for (std::size_t i = 0; i < nLines; ++i) {
+            const std::size_t idxA = i * cells + uk;
+            if (untraced[idxA]) {
+                continue;
+            }
+            const int r = fill[idxA].row;
+            const int c = fill[idxA].col;
+            for (const auto& off : kNbrOffsets) {
+                const int nr = r + off[0];
+                const int nc = c + off[1];
+                const auto it = cellToFill.find(packCell(nr, nc));
+                if (it == cellToFill.end()) {
+                    continue;
+                }
+                const std::size_t idxB = it->second;
+                if (untraced[idxB]) {
+                    continue;
+                }
+                const std::size_t j = idxB / cells;
+                if (stripId[i] == stripId[j]) {
+                    continue;
+                }
+                const int kj = static_cast<int>(idxB % cells);
+                const float limit = joinLimit(i, r, c, nr, nc, j);
+                if (static_cast<float>(cv::norm(guess[idxA] - guess[idxB])) <= limit) {
+                    continue;
+                }
+                if (k > kj) {
+                    resetLineStraightFrom(walk, i, k, guess, untraced);
+                    break;
+                }
+                if (kj > k) {
+                    resetLineStraightFrom(walk, j, kj, guess, untraced);
+                } else {
+                    resetLineStraightFrom(walk, i, k, guess, untraced);
+                    resetLineStraightFrom(walk, j, kj, guess, untraced);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 } // namespace vc::sheet

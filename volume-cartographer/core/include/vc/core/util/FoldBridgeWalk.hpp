@@ -37,4 +37,23 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
                                                       unsigned workers,
                                                       const SheetWalkProgress& vertexCompleted = {});
 
+// Grid coordinate of one extension fill vertex.
+struct FoldBridgeGridCell {
+    int row{0};
+    int col{0};
+};
+
+// Reject any FoldBridge-traced vertex (and its downstream tail along that line)
+// that would create a stretched/torn grid edge against an already-saved neighbor
+// on the surface or against an adjacent traced vertex from another strip in the
+// same round (e.g. multi-round CLI/Manual Grow when separate strips meet).
+// `existingPoint(row, col)` returns the valid world point already on the surface
+// at (row, col), or std::nullopt if out-of-bounds or invalid.
+void guardFoldBridgeGridJoins(
+    const SheetWalk& walk,
+    const std::vector<FoldBridgeGridCell>& fill,
+    const std::function<std::optional<cv::Vec3f>(int row, int col)>& existingPoint,
+    std::vector<cv::Vec3f>& guess,
+    std::vector<bool>& untraced);
+
 } // namespace vc::sheet

@@ -203,13 +203,20 @@ public:
                                                 std::vector<cv::Vec3f>& guess,
                                                 unsigned workers,
                                                 vcr::Array* volume);
-    bool applySheetWalk(std::uint64_t extensionId, std::vector<cv::Vec3f> guess, std::string* status = nullptr);
+    bool applySheetWalk(std::uint64_t extensionId,
+                        std::vector<cv::Vec3f> guess,
+                        std::string* status = nullptr,
+                        const std::vector<std::uint8_t>* untraced = nullptr);
     [[nodiscard]] bool extensionFollowsSheet() const { return _extension && _extension->guided; }
 
     // Replace the straight continuation of the pending extension with another
     // first guess, one point per fill vertex (in fillVertices() order); clicks
-    // still bend the strip from there.
-    bool setExtensionGuess(std::vector<cv::Vec3f> guess, std::string* status = nullptr);
+    // still bend the strip from there. When `untraced` is non-null, any entry
+    // with `(*untraced)[i] != 0` (or rejected by grid-neighbor join checks) is
+    // left uncommitted/invalid rather than added to the preview or applied mesh.
+    bool setExtensionGuess(std::vector<cv::Vec3f> guess,
+                           std::string* status = nullptr,
+                           const std::vector<std::uint8_t>* untraced = nullptr);
     [[nodiscard]] std::optional<EdgeSpan> extensionSpan() const
     {
         return _extension ? _extension->span : std::nullopt;
@@ -255,6 +262,9 @@ private:
         SheetWalkOptions options;
         // Continuation of each line past its edge, parallel to _fillVertices.
         std::vector<cv::Vec3f> guess;
+        // Optional per-vertex omission mask (parallel to _fillVertices; non-zero
+        // entries are FoldBridge-rejected vertices left invalid/uncommitted).
+        std::vector<std::uint8_t> untraced;
         // Valid vertices at and just inside the edge; they keep their place.
         std::vector<GridKey> anchors;
     };
