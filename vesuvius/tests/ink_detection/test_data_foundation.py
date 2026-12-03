@@ -310,6 +310,29 @@ def test_segment_gathering_preserves_remote_and_explicit_volume_paths(tmp_path):
     ]
 
 
+def _labelled_segment(tmp_path: Path, label_hw: tuple[int, int]) -> Path:
+    segment_dir = tmp_path / "seg-a"
+    segment_dir.mkdir()
+    (segment_dir / "x.tif").touch()
+    _write_pyramid(segment_dir / "seg-a.zarr", np.zeros((3, 6, 8), dtype=np.uint8))
+    _write_pyramid(segment_dir / "seg-a_inklabels.zarr", np.zeros((1, *label_hw), dtype=np.uint8))
+    _write_pyramid(segment_dir / "seg-a_supervision_mask.zarr", np.zeros((1, 6, 8), dtype=np.uint8))
+    return segment_dir
+
+
+def test_segment_gathering_refuses_labels_off_the_surface_grid(tmp_path):
+    _labelled_segment(tmp_path, (5, 7))
+    with pytest.raises(ValueError, match="seg-a_inklabels.zarr is 5x7, but the surface seg-a.zarr is 6x8"):
+        gather_segments(_config(tmp_path))
+
+
+def test_segment_gathering_accepts_labels_on_the_surface_grid(tmp_path):
+    segment_dir = _labelled_segment(tmp_path, (6, 8))
+    (segment,) = gather_segments(_config(tmp_path))
+    assert segment.inklabels == segment_dir / "seg-a_inklabels.zarr"
+    assert segment.supervision_mask == segment_dir / "seg-a_supervision_mask.zarr"
+
+
 def test_patch_discovery_math_and_filter_empty_tile_subtiling():
     label = np.zeros((4, 4), dtype=np.uint8)
     label[1, 1] = 1
