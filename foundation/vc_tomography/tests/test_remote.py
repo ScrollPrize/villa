@@ -435,3 +435,74 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         marg_slice = marg_rec.reconstruct(mid, mid + 1)
         assert np.isfinite(marg_slice).all()
 
+        # 2x2x2 pre-binning (bin=2 spatial + angle_bin=2 temporal) + multi-slice chunking invariance
+        bin_rec = mosaic.canvas_reconstruction(
+            f"{url}/mosaic", remote_cal, device="cpu", taper=4, bin=2,
+            params={"angle_bin": 2},
+            log=None,
+        )
+        bin_info = json.loads(bin_rec.info())
+        assert bin_info["bin"] == 2
+        assert bin_info["angle_bin"] == 2
+        assert bin_info["n_angles"] % 2 == 0 and bin_info["n_angles"] == 30
+        assert bin_rec.max_chunk > 1
+        blo, bhi = bin_rec.doable
+        bmid = (blo + bhi) // 2
+        batch = bin_rec.reconstruct(bmid, min(bhi, bmid + 3))
+        singles = np.concatenate([bin_rec.reconstruct(h, h + 1) for h in range(bmid, min(bhi, bmid + 3))], axis=0)
+        np.testing.assert_allclose(batch, singles, atol=1e-6)
+
+    # Also test vc_tomography_reconstruct CLI on the local mosaic with OME-Zarr (float32 + vc-delta3d uint8),
+    # --bin 2, --set angle_bin=2, --levels 2, and --previews
+    import subprocess
+    from PIL import Image
+    from tests.helpers import find_tool
+
+    tool = find_tool("vc_tomography_reconstruct")
+    if tool is not None:
+        cal_path = tmp_path / "local_mosaic_geometry.json"
+        cal_path.write_text(local_cal)
+        local_bin = mosaic.canvas_reconstruction(str(bucket), str(cal_path), device="cpu", taper=4, bin=2, params={"angle_bin": 2}, log=None)
+        blo, bhi = local_bin.doable
+        out_root = tmp_path / "mosaic_zarr_out"
+        cmd = [
+            str(tool), str(bucket),
+            "--device", "cpu",
+            "--bin", "2",
+            "--set", f"geometry={cal_path}",
+            "--set", "tile_taper=4",
+            "--set", "angle_bin=2",
+            "--z", str(blo), str(min(bhi, blo + 3)),
+            "--chunk", "4",
+            "--uint8",
+            "--u8_window", "-50", "150",
+            "--u8_compression", "vc-delta3d",
+            "--zarr_chunks", "4", "16", "16",
+            "--levels", "2",
+            "--previews",
+            "--out_root", str(out_root),
+            "--tag", "mosaic_zarr",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr + res.stdout
+        run_dir = out_root / "mosaic_zarr"
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        assert manifest["format"] == "zarr"
+        assert manifest["mosaic"]["angle_bin"] == 2
+        assert manifest["mosaic"]["bin"] == 2
+        assert (run_dir / "volume.zarr" / "0").is_dir()
+        assert (run_dir / "volume.zarr" / "1").is_dir()
+        assert (run_dir / "volume_uint8.zarr" / "0").is_dir()
+        assert (run_dir / "preview_mid.png").is_file()
+        # preview_mid.png is read back from volume_uint8.zarr (decoding vc-delta3d!):
+        # corner pixel (0, 0) lies outside both tile discs -> exact 0 even though u8_window[0] = -50 < 0!
+        mid_png = np.asarray(Image.open(run_dir / "preview_mid.png"))
+        assert mid_png.shape == tuple(manifest["shape_zyx"][1:])
+        assert int(mid_png[0, 0]) == 0
+        assert int(mid_png.max()) > 0
+        zarr = pytest.importorskip("zarr")
+        f32_arr = zarr.open(str(run_dir / "volume.zarr" / "0"), mode="r")[:]
+        assert f32_arr.shape == tuple(manifest["shape_zyx"])
+        assert np.isfinite(f32_arr).all()
+
+

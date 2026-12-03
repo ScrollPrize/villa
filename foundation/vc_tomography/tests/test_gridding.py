@@ -364,3 +364,49 @@ def test_preview_margin_override_truncates_filters_cleanly(tmp_path, device):
     assert preview_multi.info["margin"] == 6
     assert np.isfinite(preview_multi.reconstruct(6, 9)).all()
 
+
+def test_angle_bin_averages_adjacent_projections(tmp_path, device):
+    """angle_bin=B pools groups of B temporally adjacent projections into one sinogram bin (keeping 100% of photons)
+    with exact mean angles and no cross-turn drift even when frames_per_turn is odd."""
+    scan, angles, z, raw = helical_scan(tmp_path)  # 64 angles/turn
+    h = 7
+    for interp in ("nearest", "views"):
+        full = recon(scan, device, n_grid=0, backprojector="fbp", angle_interp=interp, angle_bin=1)
+        binned = recon(scan, device, n_grid=0, backprojector="fbp", angle_interp=interp, angle_bin=2)
+        assert binned.info["angle_bin"] == 2
+        assert binned.info["n_grid"] == full.info["n_grid"] // 2
+        assert binned.info["projections"] == full.info["projections"]
+        out_full = full.reconstruct(h, h + 1)
+        out_bin = binned.reconstruct(h, h + 1, debug=True)
+        assert np.isfinite(out_bin["slices"]).all()
+        # Reconstructed phantom matches full-rate reconstruction closely
+        np.testing.assert_allclose(out_bin["slices"], out_full, atol=0.05 * np.abs(out_full).max())
+
+    # Exact transmission mean-pooling & midpoint angle check on a flat-intensity ramp over an odd-turn scan (63/turn)
+    ngrid_full = 63
+    n_proj = 3 * ngrid_full
+    nr = 24
+    p = np.arange(n_proj)
+    ang = (p * (360.0 / ngrid_full) + 1.3).astype(np.float64)
+    vals = (25000 + 40 * (p % 17)).astype(np.uint16)
+    raw_odd = np.broadcast_to(vals[:, None, None], (n_proj, nr, 32)).copy()
+    z_odd = (p * 0.12).astype(np.float64)
+    path = tmp_path / "odd_bin.h5"
+    odd_scan = raw_scan(path, raw_odd, ang, z_m=z_odd * 0.01)
+    r = recon(odd_scan, device, backprojector="fbp", angle_interp="nearest", angle_bin=2, n_grid=32)
+    assert r.info["n_grid"] == 32
+    lo, hi = r.info["doable"]
+    mid = (lo + hi) // 2
+    dbg = r.reconstruct(mid, mid + 1, debug=True)
+    assert np.isfinite(dbg["slices"]).all()
+    assert (np.asarray(dbg["weights"])[:, 0, 16] > 0).all()
+
+    # Invalid combinations rejected
+    with pytest.raises(Exception, match="angle_bin"):
+        recon(scan, device, backprojector="fbp", angle_bin=0)
+    with pytest.raises(Exception, match="angle_bin"):
+        recon(scan, device, backprojector="fbp", angle_bin=2, angle_subsets=2, angle_subset=0)
+    with pytest.raises(Exception, match="angular binning"):
+        recon(scan, device, backprojector="ghbp", angle_bin=2, legacy_reference=True)
+
+

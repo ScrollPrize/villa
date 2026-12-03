@@ -188,6 +188,7 @@ void apply_parameters(const Json& params, ReconConfig& cfg, const ExternalBackpr
     cfg.sharp_f = number_of(member(params, "sharp_f"), "sharp_f");
     cfg.sharp_band = text_of(member(params, "sharp_band"));
     std::tie(cfg.angle_subset, cfg.angle_subsets) = parse_angle_subset(text_of(member(params, "angle_subset")));
+    cfg.angle_bin = static_cast<int>(number_of(member(params, "angle_bin"), "angle_bin"));
     const NoiseSplit split = parse_noise_split(text_of(member(params, "noise_split")));
     cfg.noise_split_scale = static_cast<float>(split.scale);
     cfg.noise_split_gain = static_cast<float>(split.gain);

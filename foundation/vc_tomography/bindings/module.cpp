@@ -853,6 +853,7 @@ class PySliceReconstructor {
         f("fan_per_column", cfg.fan_per_column);
         f("angle_subsets", cfg.angle_subsets);
         f("angle_subset", cfg.angle_subset);
+        f("angle_bin", cfg.angle_bin);
         f("noise_split_scale", cfg.noise_split_scale);
         f("noise_split_gain", cfg.noise_split_gain);
         f("noise_split_floor", cfg.noise_split_floor);

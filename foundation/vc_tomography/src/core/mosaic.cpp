@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include "common/interp_core.hpp"
@@ -885,7 +888,7 @@ struct MosaicReconstruction::Impl {
     };
     std::vector<Tile> tiles;
     std::vector<MosaicTile> listing;  // every tile's `pub`, as tiles() gives them
-    int anchor = 0, n_angles = 0, cols = 0, factor = 1;
+    int anchor = 0, n_angles = 0, cols = 0, factor = 1, angle_bin = 1, max_chunk_slices = 1;
     double row_origin = 0, pixel_size_m = 0;
     std::optional<double> angle_subset_phase;
     std::optional<double> angle_grid_phase;
@@ -1025,6 +1028,10 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         }
     const Json* subset_j = I.params.find("angle_subset");
     const bool has_angle_subset = subset_j && subset_j->is(Json::String) && !subset_j->string.empty();
+    const Json* ab_j = I.params.find("angle_bin");
+    I.angle_bin = ab_j && ab_j->is(Json::Number) ? static_cast<int>(ab_j->number) : 1;
+    if (I.angle_bin < 1) throw Error("mosaic: angle_bin must be >= 1");
+    const bool sync_grid = has_angle_subset || I.angle_bin > 1;
     // the anchor first: its numbering of the slices and its angles are everyone's (kept open, no redundant reopen)
     {
         const std::size_t a = static_cast<std::size_t>(I.anchor);
@@ -1035,14 +1042,14 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         I.pixel_size_m = t.reconstructor->config().pixel_size_m;
         if (has_angle_subset) I.angle_subset_phase = t.reconstructor->angle_subset_phase();
         if (I.n_angles % 2) {
-            if (!has_angle_subset || I.n_angles < 2)
+            if (!sync_grid || I.n_angles < 2)
                 throw Error("mosaic: the tiles' turn must have an even number of angles");
             I.n_angles &= ~1;
             I.tile_params = for_tiles(I.n_angles);
             I.tiles[a].open.reset();
             I.open(a);
         }
-        if (has_angle_subset) I.angle_grid_phase = I.tiles[a].open->reconstructor->angle_grid_phase();
+        if (sync_grid) I.angle_grid_phase = I.tiles[a].open->reconstructor->angle_grid_phase();
         I.tile_params = for_tiles(I.n_angles);
     }
     I.collector->n_angles = I.n_angles, I.collector->cols = I.cols;
@@ -1063,7 +1070,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
                 const double timed = *t.scan.count_time_s / period->number;
                 if (timed > 0 && timed <= 1) fraction = timed;
             }
-            p.exposure_gate_rad = fraction * recorded_angle_step(t.scan.unwrapped_angles_deg) * (M_PI / 180.);
+            p.exposure_gate_rad = ((I.angle_bin - 1) + fraction) * recorded_angle_step(t.scan.unwrapped_angles_deg) * (M_PI / 180.);
         }
         on_canvas.push_back(CanvasTile{p.rot_center, p.ax, p.ay, I.cols, t.reconstructor->fan_of_columns(), p.exposure_gate_rad});
         I.close(k);
@@ -1085,6 +1092,55 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.canvas = std::make_unique<MosaicCanvas>(c, std::move(on_canvas));
     I.collector->canvas = I.canvas.get();
     for (const Impl::Tile& t : I.tiles) I.listing.push_back(t.pub);
+    // Size the per-batch slice count from available device VRAM and host RAM so multi-slice chunks
+    // amortize filter margins without OOMing either GPU or host memory.
+    {
+        const std::size_t size = static_cast<std::size_t>(I.canvas->size());
+        const std::size_t ng = static_cast<std::size_t>(I.n_angles);
+        const std::size_t sino_bytes = sizeof(float) * ng * size;
+        const std::size_t gpu_per_slice = 2 * sino_bytes;  // G + W accumulators
+        std::size_t gpu_limit = 64;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+        if (I.options.device == Device::CUDA) {
+            std::size_t free_vram = 0, total_vram = 0;
+            if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
+                const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>(I.canvas->half()), 1, false);
+                const std::size_t pad_bytes = sizeof(float) * ng * static_cast<std::size_t>(rg.npad);
+                const std::size_t up_bytes = sino_bytes * static_cast<std::size_t>(std::max(1, c.bp_oversample));
+                const std::size_t img_bytes = sizeof(float) * size * size;
+                std::size_t fixed_vram = pad_bytes + sino_bytes + up_bytes + img_bytes;
+                if (I.canvas->exposure_weighted()) fixed_vram += 2 * sino_bytes + img_bytes / 2;
+                const std::size_t headroom = std::min<std::size_t>(std::size_t{4} << 30, free_vram / 4);
+                const std::size_t avail = free_vram > fixed_vram + headroom ? free_vram - fixed_vram - headroom : 0;
+                gpu_limit = std::max<std::size_t>(1, avail / std::max<std::size_t>(1, gpu_per_slice));
+            }
+        }
+#endif
+        std::size_t host_budget = std::size_t{8} << 30;
+        if (const char* env = std::getenv("VC_TOMOGRAPHY_MOSAIC_BATCH_BYTES"); env && *env) {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(env, &end, 10);
+            if (end != env && v > 0) host_budget = static_cast<std::size_t>(v);
+        } else {
+            // On Linux, size the host batch budget up to min(16 GiB, MemAvailable / 3).
+            std::ifstream meminfo("/proc/meminfo");
+            std::string key;
+            std::size_t kb = 0;
+            while (meminfo >> key >> kb) {
+                if (key == "MemAvailable:") {
+                    host_budget = std::clamp<std::size_t>((kb << 10) / 3, std::size_t{1} << 30, std::size_t{16} << 30);
+                    break;
+                }
+                meminfo.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            }
+        }
+        const std::size_t kept_arrays = I.canvas->exposure_weighted() ? 2
+            : ((!I.options.rebin_angles || (I.options.levels && I.tiles.size() > 1)) ? 1 : 0);
+        std::size_t host_per_slice = kept_arrays * sizeof(float) * ng * I.tiles.size() * static_cast<std::size_t>(shift_row_stride(I.cols));
+        if (I.options.device == Device::CPU) host_per_slice += gpu_per_slice;
+        const std::size_t host_limit = host_per_slice ? std::max<std::size_t>(1, host_budget / host_per_slice) : 64;
+        I.max_chunk_slices = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>({gpu_limit, host_limit, 64})));
+    }
 }
 
 MosaicReconstruction::~MosaicReconstruction() = default;
@@ -1096,14 +1152,7 @@ const std::vector<std::vector<double>>& MosaicReconstruction::levels() const { r
 const std::vector<double>& MosaicReconstruction::angle_spread() const { return impl_->spread; }
 
 int MosaicReconstruction::max_chunk() const {
-    const Impl& I = *impl_;
-    if (!I.canvas->exposure_weighted()) return std::numeric_limits<int>::max();
-    // Two full-width accumulators and the aligned signal/support of each tile per height.
-    // A single native height can exceed the batch budget and is always processed.
-    const std::size_t bytes = 2 * sizeof(float) * I.n_angles *
-        (I.canvas->size() + I.tiles.size() * shift_row_stride(I.cols));
-    constexpr std::size_t batch_budget = std::size_t(1) << 30;
-    return static_cast<int>(std::max(std::size_t(1), batch_budget / bytes));
+    return impl_->max_chunk_slices;
 }
 
 std::string MosaicReconstruction::info_json() const {
@@ -1129,6 +1178,7 @@ std::string MosaicReconstruction::info_json() const {
         .set("pixel_size_m", Json::of(I.pixel_size_m))
         .set("reduce", Json::whole_number(I.options.reduce))
         .set("bin", Json::whole_number(I.options.bin))
+        .set("angle_bin", Json::whole_number(I.angle_bin))
         .set("row_origin", Json::of(I.row_origin))
         .set("anchor", Json::of(I.tiles[static_cast<std::size_t>(I.anchor)].pub.name))
         .set("taper", Json::whole_number(c.taper))

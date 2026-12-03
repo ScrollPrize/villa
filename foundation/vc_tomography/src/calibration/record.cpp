@@ -216,10 +216,26 @@ void cut_to(Stretch& s, std::int64_t kept) {
 
 // A fly scan's record can end one exposure short of its frames: every frame has its trigger (rot_trig), and the arc
 // swept and the height latched during the exposure (rot_delta, z_center) end one value early. That last frame is
-// then no frame of the stretch (Stretch::frames_without_record). Any other count is an error.
+// then no frame of the stretch (Stretch::frames_without_record). Conversely, a detector can end a few frames before
+// the trigger train finishes (e.g. 220 000 triggers for 219 997 saved frames): the trailing unmatched entries are
+// trimmed to the saved frames. Any other count is an error.
 void leave_out_frames_without_record(Stretch& s) {
+    constexpr std::int64_t kMaxTrailingTriggers = 16;
     const std::int64_t n = s.n_frames;
-    if (n < 2 || static_cast<std::int64_t>(s.rot_trig.size()) != n) return;  // not latched per frame
+    const std::int64_t nt = static_cast<std::int64_t>(s.rot_trig.size());
+    if (n < 2) return;
+    if (nt > n && nt - n <= kMaxTrailingTriggers) {
+        const auto check_trailing = [&](const std::vector<double>& v, const char* what) {
+            const std::int64_t m = static_cast<std::int64_t>(v.size());
+            if (m == 0 || (m >= n && m <= nt)) return;
+            throw Error("stretch " + s.entry + ": " + std::to_string(m) + " values of " + what + " are recorded for " + std::to_string(n) + " frames");
+        };
+        check_trailing(s.rot_delta, "the rotation's arc per exposure");
+        check_trailing(s.z_center, "the height per exposure");
+        cut_to(s, n);
+        return;
+    }
+    if (nt != n) return;  // not latched per frame
     bool short_by_one = false;
     const auto count = [&](const std::vector<double>& v, const char* what) {
         const std::int64_t m = static_cast<std::int64_t>(v.size());

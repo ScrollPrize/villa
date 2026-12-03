@@ -181,6 +181,11 @@ def test_a_record_one_exposure_short_leaves_out_the_frame_it_does_not_describe(t
     # any other count is an error, where the motor's one position once stood for every frame
     with pytest.raises(ValueError, match="8 values of mrsrot are recorded for 10 frames"):
         bliss.open_scan(str(_write_scan(tmp_path / "two", "sample_HA", angles_recorded=8)))
+    # a detector stopping a few frames short of the trigger train trims the trailing unmatched motor entries
+    s_extra = bliss.open_scan(str(_write_scan(tmp_path / "extra", "sample_HA", angles_recorded=13, heights_mm=np.arange(13) * 0.5)))
+    assert s_extra.n_proj == 10 and len(s_extra.z_translation_m) == 10
+    np.testing.assert_array_equal(s_extra.angles_deg, whole.angles_deg)
+    np.testing.assert_array_equal(s_extra.z_translation_m, whole.z_translation_m)
 
 
 def _unfinish(master, whole_files, angles):

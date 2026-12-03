@@ -153,6 +153,14 @@ struct AngleBins {
 double angle_grid_phase(const std::vector<double>& angles_deg, int n_grid);   // f_0 - round(f_0)
 AngleBins nearest_angle_bins(const std::vector<double>& angles_deg, int n_grid, double phase = 0);
 
+// Angular binning (averaging groups of `angle_bin` temporally adjacent projections along the helix into one bin
+// on an `n_grid`-bin turn): `binned_angle_grid_phase` centers bin 0 on the first `angle_bin` projections so pairs
+// or groups do not straddle the +-0.5 rounding boundary, and `binned_angle_bins` assigns each projection directly
+// to round(f_p - phase) with exact output-grid residual f_p - bin (no cross-turn drift when full_n_grid / angle_bin
+// differs slightly from n_grid). For angle_bin == 1 these delegate identically to angle_grid_phase / nearest_angle_bins.
+double binned_angle_grid_phase(const std::vector<double>& angles_deg, int n_grid, int angle_bin);
+AngleBins binned_angle_bins(const std::vector<double>& angles_deg, int n_grid, int angle_bin, double phase = 0);
+
 // One of `count` interleaved subsets of a scan's projections, for split reconstructions (independent parts of one
 // scan, e.g. the two halves whose shell correlation measures the scan's own signal-to-noise ratio): the indices of
 // the projections whose bin on the full angular grid (nearest_angle_bins, with the main scan's phase) is congruent to

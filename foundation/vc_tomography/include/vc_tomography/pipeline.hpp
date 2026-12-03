@@ -113,6 +113,11 @@ struct ReconConfig {
     // and share everything else (flats, calibration, geometry); exposure_arc stays the fraction of the recorded
     // step. The doable heights are those of the whole scan.
     int angle_subsets = 1, angle_subset = 0;
+    // Angular binning (1: none): average groups of `angle_bin` temporally adjacent projections along the helix into
+    // one angular bin on a grid of round(full_n_grid / angle_bin) angles (unless n_grid says otherwise), keeping
+    // 100% of photons while reducing the sinogram/backprojection angle count by `angle_bin`. Cannot be combined
+    // with angle_subsets > 1 or legacy_reference.
+    int angle_bin = 1;
     // Optional fixed phases for angle_subset and nearest_angle_bins (none: derive from the first scan's angles).
     // MosaicReconstruction passes the anchor tile's phases so every tile selects identical subsetted angles and bins.
     std::optional<double> angle_subset_phase;

@@ -175,6 +175,33 @@ AngleBins nearest_angle_bins(const std::vector<double>& a, int n_grid, double ph
     return out;
 }
 
+double binned_angle_grid_phase(const std::vector<double>& a, int n_grid, int angle_bin) {
+    if (angle_bin < 1) throw Error("binned_angle_grid_phase: angle_bin must be >= 1");
+    if (angle_bin == 1) return angle_grid_phase(a, n_grid);
+    if (a.empty()) return 0;
+    const double f0 = a[0] * n_grid / 360.0;
+    const double dir = a.size() >= 2 && a.back() < a.front() ? -1.0 : 1.0;
+    const double shifted = f0 + dir * 0.5 * (angle_bin - 1) / static_cast<double>(angle_bin);
+    return shifted - std::nearbyint(shifted);
+}
+
+AngleBins binned_angle_bins(const std::vector<double>& a, int n_grid, int angle_bin, double phase) {
+    if (angle_bin < 1) throw Error("binned_angle_bins: angle_bin must be >= 1");
+    if (angle_bin == 1) return nearest_angle_bins(a, n_grid, phase);
+    AngleBins out;
+    const std::size_t n = a.size();
+    out.bin.resize(n);
+    out.residual.resize(n);
+    const double per_deg = n_grid / 360.0;
+    for (std::size_t p = 0; p < n; ++p) {
+        const double f = a[p] * per_deg;
+        const long b = std::lround(f - phase);
+        out.bin[p] = static_cast<int32_t>(b);
+        out.residual[p] = static_cast<float>(f - static_cast<double>(b));
+    }
+    return out;
+}
+
 std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, double phase, int count, int index) {
     if (count < 1 || index < 0 || index >= count) throw Error("angle_subset: index must be in [0, count)");
     const AngleBins bins = nearest_angle_bins(a, n_grid, phase);

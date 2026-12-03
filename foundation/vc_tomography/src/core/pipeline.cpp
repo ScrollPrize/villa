@@ -541,6 +541,9 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     if (I.rows_of_scans) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode merges scans side by side, not scans above each other");
     }
+    if (I.cfg.angle_bin < 1) throw Error("angle_bin must be >= 1");
+    if (I.cfg.angle_bin > 1 && I.cfg.legacy_reference) throw Error("legacy reference mode has no angular binning");
+    if (I.cfg.angle_bin > 1 && I.cfg.angle_subsets != 1) throw Error("angle_bin and angle_subset cannot be combined");
     std::pair<int, int> whole_doable{0, 0};
     if (I.cfg.angle_subsets != 1) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no projection subsets");
@@ -692,7 +695,10 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         }
         I.sharp = true;
     }
-    I.n_grid = I.cfg.n_grid > 0 ? I.cfg.n_grid : grid_angle_count(m.angles_deg);
+    const int full_grid = grid_angle_count(m.angles_deg);
+    I.n_grid = I.cfg.n_grid > 0
+        ? I.cfg.n_grid
+        : (I.cfg.angle_bin > 1 ? std::max(2, static_cast<int>(std::lround(static_cast<double>(full_grid) / I.cfg.angle_bin))) : full_grid);
     if (I.cfg.angle_interp != "linear" && I.cfg.angle_interp != "nearest" && I.cfg.angle_interp != "views")
         throw Error("angle_interp must be linear, nearest or views");
     // (the ghbp plan fixes its angles: it cannot take those of each slice, and keeps the splat)
@@ -702,10 +708,14 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     I.views = I.nearest && I.cfg.angle_interp == "views" && I.cfg.backprojector == "fbp";
     I.chunk_rows = I.n_grid;
     if (I.nearest) {
-        const double phase = I.cfg.angle_grid_phase ? *I.cfg.angle_grid_phase : vc_tomography::angle_grid_phase(m.angles_deg, I.n_grid);
+        const double phase = I.cfg.angle_grid_phase
+            ? *I.cfg.angle_grid_phase
+            : (I.cfg.angle_bin > 1 ? vc_tomography::binned_angle_grid_phase(m.angles_deg, I.n_grid, I.cfg.angle_bin)
+                                   : vc_tomography::angle_grid_phase(m.angles_deg, I.n_grid));
         I.grid_phase = phase;
         for (const auto& s : I.scans) {
-            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase));
+            I.bins.push_back(I.cfg.angle_bin > 1 ? binned_angle_bins(s.traj.angles_deg, I.n_grid, I.cfg.angle_bin, phase)
+                                                 : nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase));
             std::vector<double> prof(s.traj.det_rows, 0.0);
             for (int r = 0; r < s.traj.det_rows; ++r) {
                 for (int c = 0; c < s.traj.det_cols; ++c) prof[r] += s.weight[static_cast<std::size_t>(r) * s.traj.det_cols + c];
@@ -721,7 +731,7 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         // angles, and has not been carried over to rows that are views of several turns (the neighbours of a slice's
         // first and last views are then other turns' rows or none). exposure_arc_bins() is 0 there.
         if (!I.views) {
-            I.arc_bins = I.cfg.exposure_arc * I.recorded_step * I.n_grid / 360.0;
+            I.arc_bins = ((I.cfg.angle_bin - 1) + I.cfg.exposure_arc) * I.recorded_step * I.n_grid / 360.0;
             I.arc_taps = arc_deblur_taps(I.arc_bins);
         }
     }
@@ -854,7 +864,8 @@ void SliceReconstructor::prefetch_start(int h_lo, int h_hi) {
         if (n <= 0 || !sd.reader->remote(sd.file_index[static_cast<std::size_t>(c.p0)])) continue;
         if (I.nearest) {
             for (int k = 0; k < n; ++k) {
-                c.j0[k] = static_cast<int32_t>(I.bins[s].bin[c.p0 + k] % I.n_grid);
+                const int b = I.bins[s].bin[c.p0 + k] % I.n_grid;
+                c.j0[k] = static_cast<int32_t>(b < 0 ? b + I.n_grid : b);
                 c.alpha[k] = 0.f;
             }
         }
@@ -901,6 +912,7 @@ std::string SliceReconstructor::info_json() const {
         .set("z_interp", Json::of(z_interp()))
         .set("angle_subsets", Json::whole_number(c.angle_subsets))
         .set("angle_subset", Json::whole_number(c.angle_subset))
+        .set("angle_bin", Json::whole_number(c.angle_bin))
         .set("projections", counts)
         .text();
 }

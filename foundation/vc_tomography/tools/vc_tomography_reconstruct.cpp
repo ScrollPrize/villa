@@ -37,9 +37,11 @@
 // run makes in its cache is measured on the binned frames too; one given (--set geometry=FILE) is used as it is.
 // A mosaic (--set geometry=FILE names a joint geometry calibration of tiles: scans at several places on the rotation
 // stage, each with its place): the whole mosaic is reconstructed as one slice by one filtered backprojection
-// (vc_tomography::MosaicReconstruction, vc_tomography/mosaic.hpp). Slices are numbered from 0 (--fractions, -n, --z or
-// --heights, the same numbers) and written as TIFF; --roi crops; --keep_tiles keeps every tile's reconstructor between
-// chunks (faster, more device memory); --set tile_taper=N, tile_levels=false change the blend.
+// (vc_tomography::MosaicReconstruction, vc_tomography/mosaic.hpp). Slices are numbered in doable view heights
+// (--fractions, -n, --z or --heights); ranges write OME-Zarr by default (with --uint8 / --uint8_only zeroed outside
+// the tiles' discs so empty chunks are skipped) or TIFF with --format tiff; --roi crops; --keep_tiles keeps every
+// tile's reconstructor between chunks (faster, more device memory); --set tile_taper=N, tile_levels=false,
+// tile_rebin=..., angle_bin=B change the blend and angular binning.
 // --config FILE: a JSON object of options (keys = option names without the dashes); the command line wins. Each run
 // saves its config.json, which reruns it.
 #include <algorithm>
@@ -47,6 +49,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -538,12 +541,37 @@ std::optional<std::string> mosaic_geometry(const std::vector<std::string>& sets)
     return std::nullopt;
 }
 
-// A mosaic: whole-canvas slices as TIFF (the head of this file).
+// Zero uint8 pixels outside the union of a mosaic's tile discs so empty Zarr chunks are skipped.
+void mask_mosaic_discs_u8(std::uint8_t* out, int ny, int nx, const SliceRoi& R, int half, int cols, const std::vector<MosaicTile>& tiles) {
+#pragma omp parallel for schedule(static)
+    for (int r = 0; r < ny; ++r) {
+        std::vector<std::pair<int, int>> spans;
+        const double Y = R.y0 + r - half;
+        for (const MosaicTile& t : tiles) {
+            const double radius = std::max(t.rot_center, static_cast<double>(cols - 1) - t.rot_center);
+            const double dy = Y - t.ay;
+            if (std::fabs(dy) > radius) continue;
+            const double w = std::sqrt(radius * radius - dy * dy);
+            spans.emplace_back(static_cast<int>(std::ceil(half + t.ax - w)) - R.x0, static_cast<int>(std::floor(half + t.ax + w)) + 1 - R.x0);
+        }
+        std::sort(spans.begin(), spans.end());
+        std::uint8_t* row = out + static_cast<std::size_t>(r) * nx;
+        int x = 0;
+        for (const auto& [a, b] : spans) {
+            if (a > x) std::fill(row + x, row + std::min(a, nx), std::uint8_t{0});
+            x = std::max(x, std::min(b, nx));
+            if (x >= nx) break;
+        }
+        if (x < nx) std::fill(row + std::max(x, 0), row + nx, std::uint8_t{0});
+    }
+}
+
+// A mosaic: whole-canvas slices as OME-Zarr (default in range mode) or TIFF.
 int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::string& geometry, const std::string& outdir, Device dev, const std::string& cache, bool range_mode,
-               bool format_given) {
+               bool /*format_given*/) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (a.text("format") == "zarr" && format_given) fail("a mosaic's slices are written as TIFF (--format tiff)");
-    if (a.get("reference_volume") || a.get("bbox") || a.flag("previews")) fail("a mosaic takes no --reference_volume, --bbox or --previews");
+    if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
+    const std::string format = a.text("format");
     // the settings: the geometry is given here; tile_taper and tile_levels are the blend's, the rest every tile's pipeline's
     MosaicOptions o;
     std::vector<std::string> rest;
@@ -574,8 +602,11 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
     MosaicReconstruction r(a.text("projections"), geometry, o);
     const auto [lo, hi] = r.doable();
     const int N = r.size();
+    const Json mosaic_info = Json::parse(r.info_json());
+    const int half = static_cast<int>(mosaic_info.find("half")->number);
+    const int cols = static_cast<int>(mosaic_info.find("columns")->number);
     say("setup " + fmt("%.1f", since(t0)) + "s: a mosaic of " + std::to_string(r.tiles().size()) + " tiles, slices [" + std::to_string(lo) + ", " + std::to_string(hi) + "), canvas " +
-        std::to_string(N) + " x " + std::to_string(N) + " px of " + fmt("%.3f", r.pixel_size_m() * 1e6) + " um");
+        std::to_string(N) + " x " + std::to_string(N) + " px of " + fmt("%.3f", r.pixel_size_m() * 1e6) + " um, max_chunk=" + std::to_string(r.max_chunk()));
     SliceRoi area{0, N, 0, N};
     if (a.get("roi")) {
         const auto v = a.ints("roi");
@@ -583,7 +614,150 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
         area = SliceRoi{v[0], v[1], v[2], v[3]};
     }
     const int ny = area.y1 - area.y0, nx = area.x1 - area.x0;
-    // the slices asked for, in runs of at most --chunk
+    const bool uint8 = a.flag("uint8"), uint8_only = a.flag("uint8_only");
+    const std::array<double, 2> window = a.get("u8_window") ? std::array<double, 2>{a.numbers("u8_window")[0], a.numbers("u8_window")[1]} : display_window("corrected");
+    Json manifest = Json::dict()
+                        .set("created", Json::of(now_iso()))
+                        .set("projections", Json::of(a.text("projections")))
+                        .set("device", Json::of(a.text("device")))
+                        .set("method", Json::of(std::string("whole-canvas filtered backprojection of a mosaic (vc_tomography/mosaic.hpp)")))
+                        .set("mosaic", mosaic_info)
+                        .set("roi_xyxy", ints_json({area.x0, area.x1, area.y0, area.y1}))
+                        .set("uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])))
+                        .set("vc_tomography", Json::of(build_revision()))
+                        .set("slices", Json::list());
+    const int chunk = range_mode ? std::max(1, std::min(static_cast<int>(a.number("chunk")), r.max_chunk())) : 1;
+
+    if (range_mode && format == "zarr") {
+        const auto z = a.get("z") ? a.ints("z") : a.ints("heights");
+        if (!(lo <= z[0] && z[0] < z[1] && z[1] <= hi)) fail("range outside the slices [" + std::to_string(lo) + ", " + std::to_string(hi) + ")");
+        const int h0 = z[0], h1 = z[1], n_total = h1 - h0;
+        manifest.put("view_heights", ints_json({h0, h1}));
+        manifest.put("shape_zyx", ints_json({n_total, ny, nx}));
+        manifest.put("chunk", Json::whole_number(chunk));
+        manifest.put("format", Json::of(format));
+        Json vc_tomography_attrs = Json::dict();
+        for (const char* k : {"created", "projections", "method", "mosaic", "view_heights", "roi_xyxy", "chunk"}) vc_tomography_attrs.set(k, *manifest.find(k));
+        const Json provenance = Json::dict().set("vc_tomography", vc_tomography_attrs);
+        Json u8_attrs = provenance;
+        u8_attrs.set("vc_tomography_uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])));
+        ZarrIndex zchunks{128, 128, 128};
+        if (a.get("zarr_chunks")) {
+            const auto c = a.ints("zarr_chunks");
+            zchunks = {c[0], c[1], c[2]};
+        }
+        const double vox = r.pixel_size_m() * 1e6;
+        const std::string tag = a.text("tag");
+        const auto zopts = [&](const char* dtype, const std::string& compression, const std::string& name, const Json& attrs) {
+            OmeZarrOptions zo;
+            zo.shape = {n_total, ny, nx};
+            zo.dtype = dtype;
+            zo.chunks = zchunks;
+            zo.voxel_size_um = vox;
+            zo.origin = {h0, area.y0, area.x0};
+            zo.levels = static_cast<int>(a.number("levels"));
+            zo.compression = compression;
+            zo.name = name;
+            zo.attrs_json = attrs.text();
+            zo.overwrite = a.flag("overwrite");
+            return zo;
+        };
+        std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
+        Json outputs = Json::dict();
+        if (!uint8_only)
+            writers.emplace_back("float32", std::make_unique<OmeZarrWriter>(outdir + "/volume.zarr", zopts("<f4", a.text("compression"), tag + " float32", provenance)));
+        if (uint8) {
+            OmeZarrOptions zo = zopts("|u1", a.text("u8_compression"), tag + " uint8", u8_attrs);
+            zo.delta3d_preset = a.text("u8_delta3d_preset");
+            writers.emplace_back("uint8", std::make_unique<OmeZarrWriter>(outdir + "/volume_uint8.zarr", zo));
+        }
+        for (const auto& [k, w] : writers) outputs.set(k, Json::of(w->path()));
+        manifest.put("outputs", outputs);
+        write_text(outdir + "/manifest.json", manifest.text());
+        OmeZarrWriter* f32_to = nullptr;
+        OmeZarrWriter* u8_to = nullptr;
+        for (auto& [k, w] : writers) (k == "float32" ? f32_to : u8_to) = w.get();
+        const auto t_all = std::chrono::steady_clock::now();
+        std::vector<float> img;
+        std::vector<std::uint8_t> u8;
+        {
+            ProgressBar bar(static_cast<std::uint64_t>(n_total), "reconstruct", "slice");
+            const FetchReport fetching(bar, 0, is_remote(a.text("projections")) ? a.number("fetch_report") : 0.0);
+            for (int c0 = h0; c0 < h1; c0 += chunk) {
+                const int c1 = std::min(h1, c0 + chunk), nc = c1 - c0;
+                const std::size_t plane = static_cast<std::size_t>(ny) * nx;
+                img.resize(static_cast<std::size_t>(nc) * plane);
+                const auto tc = std::chrono::steady_clock::now();
+                r.reconstruct(c0, c1, img.data(), &area);
+                const double dt = since(tc) / nc;
+                bar.set_postfix("write");
+                if (f32_to) f32_to->write(c0 - h0, nc, img.data());
+                if (u8_to) {
+                    u8.resize(img.size());
+                    for (int y = 0; y < nc; ++y) {
+                        std::vector<std::uint8_t> sl8 = to_u8(img.data() + static_cast<std::size_t>(y) * plane, ny, nx, window);
+                        mask_mosaic_discs_u8(sl8.data(), ny, nx, area, half, cols, r.tiles());
+                        std::memcpy(u8.data() + static_cast<std::size_t>(y) * plane, sl8.data(), plane);
+                    }
+                    u8_to->write(c0 - h0, nc, u8.data());
+                }
+                for (int y = 0; y < nc; ++y) {
+                    Json levels = Json::list();
+                    for (double v : r.levels()[static_cast<std::size_t>(y)]) levels.add(Json::of(v));
+                    manifest.find("slices")->add(Json::dict()
+                                                     .set("slice", Json::whole_number(c0 + y))
+                                                     .set("seconds", Json::of(std::round(dt * 100) / 100))
+                                                     .set("tile_levels", levels)
+                                                     .set("angle_spread_bins", Json::of(r.angle_spread()[static_cast<std::size_t>(y)])));
+                }
+                bar.update(static_cast<std::uint64_t>(nc));
+                bar.write("slices " + std::to_string(c0) + ".." + std::to_string(c1 - 1) + " " + fmt("%.1f", dt) + "s/slice");
+                write_text(outdir + "/manifest.json", manifest.text());
+            }
+        }
+        Json written = Json::dict();
+        for (auto& [kind, w] : writers) {
+            std::unique_ptr<ProgressBar> level_bar;
+            const std::string k = kind;
+            w->close([&](int l, std::int64_t slabs) -> std::function<void()> {
+                level_bar = std::make_unique<ProgressBar>(static_cast<std::uint64_t>(slabs), k + " level " + std::to_string(l), "slab");
+                ProgressBar* b = level_bar.get();
+                return [b] { b->update(); };
+            });
+            level_bar.reset();
+            written.set(kind, Json::dict().set("written", Json::whole_number(w->n_written())).set("skipped_empty", Json::whole_number(w->n_skipped())));
+        }
+        manifest.put("chunks_written", written);
+        if (a.flag("previews")) {
+            const int k = n_total / 2;
+            OmeZarrWriter* w = u8_to ? u8_to : f32_to;
+            if (u8_to) {
+                std::vector<std::uint8_t> mid(static_cast<std::size_t>(ny) * nx);
+                w->read(0, k, k + 1, mid.data());
+                write_png(outdir + "/preview_mid.png", mid.data(), ny, nx);
+            } else if (f32_to) {
+                std::vector<float> mid(static_cast<std::size_t>(ny) * nx);
+                w->read(0, k, k + 1, mid.data());
+                const auto mid8 = to_u8(mid.data(), ny, nx, window);
+                write_png(outdir + "/preview_mid.png", mid8.data(), ny, nx);
+            }
+        }
+        manifest.put("seconds", Json::of(std::round(since(t_all) * 10) / 10));
+        if (is_remote(a.text("projections"))) {
+            const RemoteCounts c = remote_counts();
+            manifest.put("remote", Json::dict()
+                                       .set("requests", Json::of(static_cast<double>(c.requests)))
+                                       .set("bytes", Json::of(static_cast<double>(c.bytes)))
+                                       .set("files_held", Json::of(static_cast<double>(c.files)))
+                                       .set("bytes_of_files_held", Json::of(static_cast<double>(c.file_bytes)))
+                                       .set("most_bytes_held_at_once", Json::of(static_cast<double>(c.held_peak))));
+        }
+        write_text(outdir + "/manifest.json", manifest.text());
+        say("done in " + fmt("%.0f", since(t0)) + "s -> " + outdir);
+        return 0;
+    }
+
+    // TIFF mode (fractions or explicit --format tiff)
     std::vector<int> wanted;
     if (range_mode) {
         const auto z = a.get("z") ? a.ints("z") : a.ints("heights");
@@ -598,19 +772,6 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
         }
         for (double f : fractions) wanted.push_back(std::clamp(lo + static_cast<int>(std::lround(f * (hi - lo - 1))), lo, hi - 1));
     }
-    const bool uint8 = a.flag("uint8"), uint8_only = a.flag("uint8_only");
-    const std::array<double, 2> window = a.get("u8_window") ? std::array<double, 2>{a.numbers("u8_window")[0], a.numbers("u8_window")[1]} : display_window("corrected");
-    Json manifest = Json::dict()
-                        .set("created", Json::of(now_iso()))
-                        .set("projections", Json::of(a.text("projections")))
-                        .set("device", Json::of(a.text("device")))
-                        .set("method", Json::of(std::string("whole-canvas filtered backprojection of a mosaic (vc_tomography/mosaic.hpp)")))
-                        .set("mosaic", Json::parse(r.info_json()))
-                        .set("roi_xyxy", ints_json({area.x0, area.x1, area.y0, area.y1}))
-                        .set("uint8_window", Json::list().add(Json::of(window[0])).add(Json::of(window[1])))
-                        .set("vc_tomography", Json::of(build_revision()))
-                        .set("slices", Json::list());
-    const int chunk = range_mode ? std::min(static_cast<int>(a.number("chunk")), r.max_chunk()) : 1;
     std::vector<float> img;
     for (std::size_t i = 0; i < wanted.size();) {
         std::size_t j = i + 1;

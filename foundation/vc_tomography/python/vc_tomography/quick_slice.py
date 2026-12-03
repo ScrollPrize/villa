@@ -58,6 +58,7 @@ def main(argv=None):
     ap.add_argument("--measure-row-time", action="store_true", help="measure the rows' timing from a ring refill among the frames")
     ap.add_argument("--filters", default=None, help='a filter chain, e.g. "paganin(delta_beta=200)"; default: the ramp filter alone')
     ap.add_argument("--angle-subset", default=None, help='interleaved projection subset, e.g. "0/4" for 4x faster preview')
+    ap.add_argument("--angle-bin", type=int, default=1, help="average groups of B temporally adjacent projections into one angular bin (default 1)")
     ap.add_argument("--margin", type=int, default=None, help="explicit filter margin override in rows (e.g. 16 for fast Paganin preview)")
     ap.add_argument("--preset", choices=("default", "fast"), default="default", help='calibration preset ("fast" uses sparse preview plan)')
     ap.add_argument("--no-check-blocked", action="store_true", help="skip scanning frames for rows blocked across the whole width")
@@ -130,6 +131,8 @@ def main(argv=None):
         params["filters"] = a.filters
     if a.angle_subset:
         params["angle_subset"] = a.angle_subset
+    if a.angle_bin > 1:
+        params["angle_bin"] = a.angle_bin
     if a.margin is not None:
         params["margin"] = a.margin
     t = time.time()

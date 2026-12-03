@@ -59,6 +59,7 @@ Json shared(const char* backprojector, const char* x_interp, const char* z_inter
         .set("angle_interp", text(angle_interp))
         .set("exposure_arc", num(0.0))
         .set("angle_subset", text(""))
+        .set("angle_bin", whole(1))
         .set("noise_split", text(""))
         .set("only_scan", text(""))
         .set("sharpness_weighting", text(sharpness_weighting))

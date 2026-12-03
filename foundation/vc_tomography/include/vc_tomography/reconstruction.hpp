@@ -35,6 +35,7 @@
 //                        without a fan, another backprojector, mode legacy_reference: a parallel beam
 //                        (info["fan_per_column"] tells what is in use)
 //   angle_subset         "" | "I/N": subset I of N interleaved subsets of the projections
+//   angle_bin            1 (default) | integer B >= 2: average groups of B temporally adjacent projections into one angular bin
 //   noise_split          "" | "scale=S,seed=N,gain=G,floor=F[,smooth=SHARE:SPACING[+SHARE:SPACING]]": the frames with S times their own noise's size added,
 //                        the same numbers for one seed; runs with S = a and S = -1 / a have independent noise
 //                        (ReconConfig::noise_split_scale)
