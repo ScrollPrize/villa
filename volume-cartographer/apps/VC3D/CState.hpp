@@ -28,7 +28,6 @@ Q_DECLARE_METATYPE(vc::objects::StoreSessionEvent)
 class VolumePkg;
 class Volume;
 class OpenedVolumes;
-namespace vcr { class MemoryCache; }
 class QuadSurface;
 class Surface;
 class VCCollection;
@@ -59,7 +58,10 @@ public:
     // once. Stores are opened with this many reader connections beyond the
     // store's own default, so those workers never wait on the viewer's.
     static constexpr std::size_t kStoreReadWorkers = 8;
-    // cacheBytes sizes the opened volumes' memory cache (0: the RAM cache setting).
+    // cacheBytes is the budget of the process memory cache (0: the RAM cache
+    // setting), set by the first state of the process; every volume and
+    // Lasagna dataset the application opens shares that cache
+    // (vc::VolumeCaches::process()).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 
@@ -67,9 +69,6 @@ public:
     std::shared_ptr<vc::objects::ObjectStoreSession> objectStoreSession() const { return _objectStoreSession; }
     // The opened volume levels the tools sample, shared with the object-store owner's windows.
     std::shared_ptr<OpenedVolumes> openedVolumes() const { return _openedVolumes; }
-    // The process's decoded-chunk cache, for anything that samples volume
-    // data (Lasagna samplers above all). Null before a project is open.
-    [[nodiscard]] std::shared_ptr<vcr::MemoryCache> volumeMemoryCache() const;
     // Decoded surface geometry kept for every store VC3D opens (all workspaces),
     // up to the surface geometry cache setting; re-read after Settings change.
     static std::shared_ptr<vc::objects::SurfaceTileCache> surfaceGeometryCache();

@@ -45,6 +45,16 @@ class MemoryCache:
     def max_bytes(self) -> int:
         return self._engine.max_bytes
 
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change a fixed budget in place; a smaller one evicts down to it."""
+        if self._max_bytes == "auto":
+            raise ValueError("an auto-sized cache has no byte budget to set")
+        max_bytes = operator.index(max_bytes)
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be nonnegative")
+        self._engine.set_max_bytes(max_bytes)
+        self._max_bytes = max_bytes
+
     @property
     def is_auto(self) -> bool:
         return self._engine.is_auto

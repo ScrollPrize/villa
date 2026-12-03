@@ -57,19 +57,31 @@ using Json = nlohmann::json;
 
 // A CT pyramid level named by its path (group/level), opened as a level of its group
 // so that it is placed relative to the group's level 0.
-vcr::zarr::OpenedArray openCtLevel(const std::string& locator, std::shared_ptr<vcr::MemoryCache> cache)
+vcr::zarr::OpenedArray openCtLevel(const std::string& locator)
 {
     auto path = std::filesystem::path(locator).lexically_normal();
     if (path.filename().empty())
         path = path.parent_path();
-    vcr::zarr::OpenOptions options;
-    options.memoryCache = std::move(cache);
-    return vcr::zarr::Group::open(path.parent_path().string(), options).array(path.filename().string());
+    // A local level, read through the process caches.
+    return vcr::zarr::Group::open(path.parent_path().string(), vc::VolumeCaches::process()->openOptions(false))
+        .array(path.filename().string());
 }
 
-// The decoded-chunk budget: one MemoryCache of the prediction, normal and render
-// CT arrays.
+// The decoded-chunk budget of the process caches, which the prediction, normal
+// and render CT arrays share, and the remote cache root. Returns the budget.
+size_t evaluationCacheBytes(const Json& settings);
 size_t configureEvaluationCache(const Json& settings)
+{
+    const auto bytes = evaluationCacheBytes(settings);
+    vc::ProcessCacheSettings caches;
+    caches.memoryBytes = bytes;
+    if (settings.contains("remote_cache_dir"))
+        caches.remoteCacheRoot = settings.at("remote_cache_dir").get<std::string>();
+    vc::VolumeCaches::configureProcess(caches);
+    return bytes;
+}
+
+size_t evaluationCacheBytes(const Json& settings)
 {
     if (settings.contains("cache_bytes_per_channel"))
         throw std::invalid_argument("cache_bytes_per_channel was removed; use one decoded_cache_bytes budget");
@@ -191,7 +203,7 @@ struct Source {
     double traceScale = 1;
     double voxelSizeUm = 0;
     Json provenance;
-    vc::lasagna::LasagnaDatasetManifest predictionManifest;
+    std::optional<vc::lasagna::LasagnaDataset> predictionDataset;  // at the trace scale
     std::unique_ptr<FiberChunkTraceCache> chunkCache;
     std::string renderCt;
     // The CT level strips are textured from (working level 1 of a base pyramid when
@@ -416,7 +428,6 @@ Json referencePlan(const Json& config, const std::filesystem::path& base)
         std::unique_ptr<vc::lasagna::LasagnaNormalSampler> proximityNormals;
         if(config.contains("self_proximity")) {
             vc::lasagna::LasagnaDatasetOpenOptions options;
-            options.remoteCacheRoot=vcr::zarr::selectedVc3dCacheRoot();
             options.workingToBaseScale=1.0;
             proximityNormals=std::make_unique<vc::lasagna::LasagnaNormalSampler>(
                 vc::lasagna::LasagnaDataset::openLocation(sourceLocation(base,source.at("normal_manifest").get<std::string>()),options));
@@ -482,8 +493,8 @@ void renderArtifact(const std::filesystem::path& artifact, const std::filesystem
     if (document.at("format") != "vc_native_replay_artifact" || document.at("version") != 1)
         throw std::invalid_argument("unsupported replay artifact");
     const auto settings = readJson(settingsPath);
-    // Render CT chunks are decoded into their own cache of the configured budget.
-    const auto ctCache = std::make_shared<vcr::MemoryCache>(configureEvaluationCache(settings));
+    // The render CT and the normals share the process cache of the configured budget.
+    (void)configureEvaluationCache(settings);
     const auto replay = fiberReplayTraceFromJson(document.at("replay"));
     std::vector<cv::Vec3d> reference;
     for (const auto& point : document.at("reference_points_base_xyz")) {
@@ -492,9 +503,6 @@ void renderArtifact(const std::filesystem::path& artifact, const std::filesystem
     }
     vc::lasagna::LasagnaDatasetOpenOptions normalOptions;
     normalOptions.workingToBaseScale = settings.at("normal_working_to_base").get<double>();
-    normalOptions.remoteCacheRoot = settings.contains("remote_cache_dir")
-        ? std::filesystem::path(settings.at("remote_cache_dir").get<std::string>())
-        : vcr::zarr::selectedVc3dCacheRoot();
     const auto normalLocation = sourceLocation(settingsPath.parent_path(), settings.at("normal_manifest").get<std::string>());
     if (normalLocation != document.at("provenance").at("normal_manifest").get<std::string>())
         throw std::invalid_argument("render normals differ from the evaluated source binding");
@@ -508,7 +516,7 @@ void renderArtifact(const std::filesystem::path& artifact, const std::filesystem
         throw std::invalid_argument("render CT differs from or is absent in the evaluated source binding");
     if (vcr::zarr::isRemote(ct))
         throw std::invalid_argument("post-hoc strip rendering currently requires local OME-Zarr CT metadata");
-    const auto ctLevel = openCtLevel(ct, ctCache);
+    const auto ctLevel = openCtLevel(ct);
     auto overview = renderFiberReplayTraceOverview(reference, replay, normals,
         normalOptions.workingToBaseScale, settings.value("threads", 1), ctLevel);
     const auto output = localPath(settingsPath.parent_path(), settings.at("output").get<std::string>());
@@ -565,8 +573,7 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
     persistedConfig.erase("resume_render_cases");
     const size_t decodedCacheBytes = configureEvaluationCache(config);
     persistedConfig["decoded_cache_bytes"] = decodedCacheBytes;
-    // Render CT levels share one cache of the configured budget.
-    const auto decodedCache = std::make_shared<vcr::MemoryCache>(decodedCacheBytes);
+    // Predictions, normals and render CT levels share the process cache of that budget.
     const bool render = config.value("render", false) || renderFlag;
     persistedConfig["render"] = render;
     if (live) persistedConfig["live_endpoint"].erase("token");
@@ -583,9 +590,6 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
     if (!std::isfinite(threshold) || threshold < 0 || !std::isfinite(refine) || refine < 0)
         throw std::invalid_argument("invalid reference threshold/refinement");
     const auto output = localPath(configPath.parent_path(), config.at("output").get<std::string>());
-    const auto cacheRoot = config.contains("remote_cache_dir")
-        ? std::filesystem::path(config.at("remote_cache_dir").get<std::string>())
-        : vcr::zarr::selectedVc3dCacheRoot();
     std::vector<Source> sources;
     std::vector<Case> cases;
     std::set<std::string> ids;
@@ -596,7 +600,6 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
         source.voxelSizeUm = entry.at("base_voxel_size_um").get<double>();
         if (!std::isfinite(source.voxelSizeUm) || source.voxelSizeUm <= 0) throw std::invalid_argument("invalid source voxel size");
         vc::lasagna::LasagnaDatasetOpenOptions options;
-        options.remoteCacheRoot = cacheRoot;
         const auto fiberLocation = sourceLocation(configPath.parent_path(), entry.at("fiber_manifest").get<std::string>());
         const auto referenceNormalMode = entry.value("reference_normals", std::string("lasagna"));
         if (referenceNormalMode != "lasagna" && referenceNormalMode != "baked")
@@ -606,11 +609,9 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
         auto dataset = vc::lasagna::LasagnaDataset::openLocation(fiberLocation, options);
         const auto scales = resolveFiberPredictionTraceScales(dataset.manifest(), entry.value("inference_scaledown_power", 2));
         source.traceScale = scales.traceToBaseScale;
-        auto manifest = dataset.manifest();
-        manifest.workingToBaseScale = source.traceScale;
-        source.predictionManifest = manifest;
-        source.predictions = std::make_unique<FiberPredictionField>(vc::lasagna::LasagnaDataset(std::move(manifest)),
-            FiberPredictionFieldOptions{.memoryCache = decodedCache, .enableEmbeddings = trace.embeddingWeight > 0, .enableWidth = trace.widthRelativeTolerance > 0});
+        source.predictionDataset = dataset.atWorkingScale(source.traceScale);
+        source.predictions = std::make_unique<FiberPredictionField>(*source.predictionDataset,
+            FiberPredictionFieldOptions{.enableEmbeddings = trace.embeddingWeight > 0, .enableWidth = trace.widthRelativeTolerance > 0});
         options.workingToBaseScale = source.traceScale;
         if (referenceNormalMode == "lasagna") {
         const auto normals = vc::lasagna::LasagnaDataset::openLocation(normalLocation, options);
@@ -625,8 +626,7 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
             if ((a > b ? a - b : b - a) > 1)
                 throw std::invalid_argument("prediction and normal base shapes disagree");
         }
-        source.normals = std::make_unique<vc::lasagna::LasagnaNormalSampler>(
-            normals, vc::lasagna::LasagnaNormalSamplerOptions{.memoryCache = decodedCache});
+        source.normals = std::make_unique<vc::lasagna::LasagnaNormalSampler>(normals);
         }
         const auto tracingNormalMode = entry.value("tracing_normals", std::string("lasagna"));
         if (tracingNormalMode != "lasagna" && tracingNormalMode != "fiber")
@@ -634,11 +634,9 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
         if (referenceNormalMode == "baked" && tracingNormalMode != "fiber")
             throw std::invalid_argument("baked reference normals require fiber tracing normals");
         if (tracingNormalMode == "fiber") {
-            auto normalManifest = vc::lasagna::fiberNormalManifest(source.predictionManifest);
-            vc::lasagna::LasagnaDataset normalDataset(std::move(normalManifest));
+            const auto normalDataset = vc::lasagna::fiberSheetNormalDataset(*source.predictionDataset);
             vc::lasagna::validateLasagnaNormalDatasetStructure(normalDataset);
-            source.tracingNormals = std::make_unique<vc::lasagna::LasagnaNormalSampler>(
-                normalDataset, vc::lasagna::LasagnaNormalSamplerOptions{.memoryCache = decodedCache});
+            source.tracingNormals = std::make_unique<vc::lasagna::LasagnaNormalSampler>(normalDataset);
         }
         source.provenance = entry;
         source.provenance["fiber_manifest"] = fiberLocation;
@@ -654,13 +652,11 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
                 // The input pyramid's level zero defines base coordinates;
                 // no inferred power-of-two transform for selected groups.
                 const bool remoteCt = vcr::zarr::isRemote(source.renderCt);
-                if (remoteCt && std::filesystem::weakly_canonical(options.remoteCacheRoot) !=
-                    std::filesystem::weakly_canonical(vc::settings::remoteCachePath()))
-                    throw std::invalid_argument("render CT cache root must match the process-wide VC3D cache root");
                 // A remote CT opens through Volume for VC3D's cache directory and
-                // working level (physical level baseScaleLevel()).
+                // working level (physical level baseScaleLevel()); a local one
+                // through the process caches. Either way one memory cache.
                 std::string location = source.renderCt;
-                vcr::zarr::OpenOptions ctOptions;
+                auto ctOptions = vc::VolumeCaches::process()->openOptions(false);
                 int working = 0;
                 if (remoteCt) {
                     const auto volume = Volume::NewFromUrl(source.renderCt);
@@ -668,7 +664,6 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
                     ctOptions = volume->sourceOpenOptions();
                     working = volume->baseScaleLevel();
                 }
-                ctOptions.memoryCache = decodedCache;
                 auto base = std::make_shared<vcr::zarr::OpenedArray>(
                     vcr::zarr::openPyramidLevel(location, working, ctOptions));
                 if (base->meta.shape.size() != 3 || base->meta.type.kind != 'u' || base->meta.type.itemsize != 1)
@@ -690,7 +685,7 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
             } else {
                 if (vcr::zarr::isRemote(source.renderCt))
                     throw std::invalid_argument("remote render CT must bind the base pyramid with ct_base_volume=true");
-                source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(openCtLevel(source.renderCt, decodedCache));
+                source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(openCtLevel(source.renderCt));
                 source.renderSource = validateFiberReplayStripCtVolume(*source.renderLevel);
                 source.renderGridLevel = vcr::zarr::gridLevel(*source.renderLevel, {}, vc::cuda::toolReader(*source.renderLevel));
             }
@@ -991,8 +986,8 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
                 const bool renderThisCase = render && (!resumeVisualization || resumeRenderCases.contains(index));
                 if (bridge && (!resumeVisualization || renderThisCase)) {
                     livePredictions = std::make_unique<FiberPredictionField>(
-                        vc::lasagna::LasagnaDataset(source.predictionManifest),
-                        FiberPredictionFieldOptions{.memoryCache = decodedCache, .enableEmbeddings = trace.embeddingWeight > 0, .enableWidth = trace.widthRelativeTolerance > 0});
+                        *source.predictionDataset,
+                        FiberPredictionFieldOptions{.enableEmbeddings = trace.embeddingWeight > 0, .enableWidth = trace.widthRelativeTolerance > 0});
                     livePredictions->setReadinessGate([&](const auto& dependencies) {
                         readiness.await(dependencies, [&](const auto& missing) {
                             permit.suspend([&] { bridge->await(source.id, index, remaining.load(), missing,

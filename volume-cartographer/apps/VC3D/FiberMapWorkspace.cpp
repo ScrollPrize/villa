@@ -1348,10 +1348,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     // The sheet axis a fused run reads: the package's fiber-inference
     // prediction, sampled at the fibers' own vertices and weighted by its
     // presence there.
-    _solveController->setAxisSampler([this, captured]() -> vc3d::fiber_map::ScaffoldSolveController::AxisSamplerOpener {
-        const auto memoryCache = _state ? _state->volumeMemoryCache() : nullptr;
-        return [datasets = captured(), memoryCache](QString* error,
-                                                    std::string* identity) -> vc::fiber_graph::ScaffoldAxisSampler {
+    _solveController->setAxisSampler([captured]() -> vc3d::fiber_map::ScaffoldSolveController::AxisSamplerOpener {
+        return [datasets = captured()](QString* error,
+                                       std::string* identity) -> vc::fiber_graph::ScaffoldAxisSampler {
         const auto& inputs = datasets->open(error);
         if (!inputs) return {};
         if (!inputs->fiberDataset) {
@@ -1365,22 +1364,20 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             // prediction whose working points are the run's - otherwise every
             // sample lands in the wrong place and the prediction reads as
             // absent there.
-            auto manifest = inputs->fiberDataset->manifest();
             if (!(inputs->traceToBaseScale > 0))
                 throw std::runtime_error("the fiber prediction states no usable trace scale");
-            manifest.workingToBaseScale = manifest.workingToBaseScale / inputs->traceToBaseScale;
-            const auto prediction = std::make_shared<vc::lasagna::LasagnaDataset>(std::move(manifest));
+            // Derived datasets read through the package dataset's caches, the
+            // application's: a run reuses what the last run and the tracer
+            // decoded, the difference between seconds and minutes on a remote
+            // prediction.
+            const auto prediction = std::make_shared<vc::lasagna::LasagnaDataset>(
+                inputs->fiberDataset->atWorkingScale(
+                    inputs->fiberDataset->manifest().workingToBaseScale / inputs->traceToBaseScale));
             auto sheet = std::make_shared<vc::lasagna::LasagnaDataset>(
                 vc::lasagna::fiberSheetNormalDataset(*prediction));
             auto sampler = std::make_shared<vc::lasagna::LasagnaNormalSampler>(*sheet);
-            // The app's cache, not a private one: a run that re-reads what
-            // the last run decoded is the difference between seconds and
-            // minutes on a remote prediction.
-            auto arrays = memoryCache
-                ? std::make_shared<vc::lasagna::LasagnaGroupArrays>(memoryCache, true)
-                : std::make_shared<vc::lasagna::LasagnaGroupArrays>(512ULL * 1024ULL * 1024ULL, true);
-            const auto presence =
-                vc::lasagna::bindLasagnaChannel(prediction->manifest(), "presence", *arrays);
+            auto arrays = std::make_shared<vc::lasagna::LasagnaGroupArrays>(*prediction, true);
+            const auto presence = vc::lasagna::bindLasagnaChannel(*arrays, "presence");
             if (identity) {
                 const auto& manifest = inputs->fiberDataset->manifest();
                 *identity = manifest.manifestLocation.empty() ? manifest.manifestPath.string()

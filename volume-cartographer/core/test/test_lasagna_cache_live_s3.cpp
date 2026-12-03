@@ -48,13 +48,12 @@ struct TempDir {
     }
 };
 
-vc::lasagna::LasagnaChannelGroup remoteGroup(const fs::path& cacheRoot)
+vc::lasagna::LasagnaChannelGroup remoteGroup()
 {
     vc::lasagna::LasagnaChannelGroup group;
     group.name = "nx";
     group.relativeZarrKey = kArrayKey;
     group.sourceLocation = std::string(kArtifactUrl) + "/" + kArrayKey;
-    group.remoteCacheRoot = cacheRoot;
     group.discoverAwsCredentials = false;
     return group;
 }
@@ -64,9 +63,9 @@ vc::lasagna::LasagnaChannelGroup remoteGroup(const fs::path& cacheRoot)
 TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
 {
     TempDir cache;
-    const auto group = remoteGroup(cache.path);
+    const auto group = remoteGroup();
 
-    const auto directory = vc::lasagna::lasagnaChannelArrayCacheDirectory(group);
+    const auto directory = vc::lasagna::lasagnaChannelArrayCacheDirectory(cache.path, group);
     REQUIRE(directory);
     // Beside, not inside, vc_reader's cache of the same array.
     CHECK(*directory == vcr::zarr::decodedCachePath(cache.path / "lasagna_arrays", group.sourceLocation));
@@ -74,7 +73,7 @@ TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
     std::size_t reported = 0;
     const auto report = [&](const vc::lasagna::LasagnaArrayCacheProgress& progress) { reported = progress.total; };
     try {
-        REQUIRE(vc::lasagna::cacheLasagnaChannelArray(group, report));
+        REQUIRE(vc::lasagna::cacheLasagnaChannelArray(cache.path, group, report));
     } catch (const std::exception& error) {
         if (requireNetwork()) FAIL(error.what());
         MESSAGE("skipping, S3 unreachable: " << error.what());
@@ -95,7 +94,7 @@ TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
     // A complete cache fetches nothing; an evicted
     // chunk is fetched again.
     reported = 0;
-    REQUIRE(vc::lasagna::cacheLasagnaChannelArray(group, report));
+    REQUIRE(vc::lasagna::cacheLasagnaChannelArray(cache.path, group, report));
     CHECK(reported == 0);
     std::string chunk;
     for (const auto& object : objects) {
@@ -107,7 +106,7 @@ TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
     }
     REQUIRE(!chunk.empty());
     fs::remove(*directory / chunk);
-    REQUIRE(vc::lasagna::cacheLasagnaChannelArray(group, report));
+    REQUIRE(vc::lasagna::cacheLasagnaChannelArray(cache.path, group, report));
     CHECK(reported == 1);
     CHECK(fs::is_regular_file(*directory / chunk));
 }
@@ -115,7 +114,7 @@ TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
 TEST_CASE("caching stops when cancelled")
 {
     TempDir cache;
-    const auto group = remoteGroup(cache.path);
-    CHECK_FALSE(vc::lasagna::cacheLasagnaChannelArray(group, {}, []() { return true; }));
-    CHECK_FALSE(fs::exists(*vc::lasagna::lasagnaChannelArrayCacheDirectory(group) / ".vc-cached-array.json"));
+    const auto group = remoteGroup();
+    CHECK_FALSE(vc::lasagna::cacheLasagnaChannelArray(cache.path, group, {}, []() { return true; }));
+    CHECK_FALSE(fs::exists(*vc::lasagna::lasagnaChannelArrayCacheDirectory(cache.path, group) / ".vc-cached-array.json"));
 }

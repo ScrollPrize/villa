@@ -486,6 +486,7 @@ vc_add_test(NAME test_lasagna_line_optimizer LIBS doctest::doctest vc_lasagna Ce
 vc_add_test(NAME test_lasagna_line_view_surfaces LIBS doctest::doctest vc_lasagna)
 
 vc_add_test(NAME test_lasagna_normal_sampler LIBS doctest::doctest vc_lasagna)
+vc_add_test(NAME test_volume_caches LIBS doctest::doctest vc_lasagna)
 
 # The Python bindings' tests, when the project's virtual environment has what they need
 # (`uv sync --group test`).

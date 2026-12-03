@@ -234,7 +234,9 @@ TEST_CASE("LasagnaDataset recognizes a validated remote cache marker")
     }
     const auto dataset = vc::lasagna::LasagnaDataset::open(manifestPath);
     CHECK(dataset.manifest().remoteSourceBaseLocation == "https://example.test/lasagna");
-    CHECK(dataset.manifest().remoteCacheRoot == vc::settings::remoteCachePath());
+    // Its arrays cache under the remote root of the process caches it is linked to.
+    CHECK(dataset.caches() == vc::VolumeCaches::process());
+    CHECK(dataset.caches()->remoteCacheRoot() == vc::settings::remoteCachePath());
 
     {
         std::ofstream out(dir / vc::lasagna::kLasagnaRemoteMarker);
@@ -319,7 +321,7 @@ TEST_CASE("LasagnaDataset resolves marker-backed remote relative groups")
     REQUIRE(dataset.manifest().groups.size() == 1);
     const auto& group = dataset.manifest().groups.front();
     CHECK(group.isRemote());
-    CHECK(group.remoteCacheRoot == vc::settings::remoteCachePath());
+    CHECK(dataset.caches()->remoteCacheRoot() == vc::settings::remoteCachePath());
     CHECK(group.sourceLocation ==
           "s3://bucket/path/artifact/pred.zarr");
     CHECK_FALSE(dataset.manifest().discoverAwsCredentials);
@@ -402,18 +404,25 @@ TEST_CASE("LasagnaDataset supports absolute remote group paths with explicit cac
         })";
     }
 
-    CHECK_THROWS_AS(vc::lasagna::LasagnaDataset::open(manifestPath),
-                    std::runtime_error);
+    // A remote group always has a disk cache: with nothing said, the remote
+    // root of the process caches.
+    {
+        const auto linked = vc::lasagna::LasagnaDataset::open(manifestPath);
+        REQUIRE(linked.manifest().groups.size() == 1);
+        CHECK(linked.manifest().groups.front().isRemote());
+        CHECK(linked.caches() == vc::VolumeCaches::process());
+        CHECK(linked.caches()->remoteCacheRoot() == vc::settings::remoteCachePath());
+    }
 
     const auto cacheRoot = dir / "cache";
-    const auto dataset = vc::lasagna::LasagnaDataset::open(
-        manifestPath,
-        vc::lasagna::LasagnaDatasetOpenOptions{1.0, cacheRoot});
+    vc::lasagna::LasagnaDatasetOpenOptions detachedOptions;
+    detachedOptions.detachedCaches = vc::VolumeCaches::detached(0, cacheRoot);
+    const auto dataset = vc::lasagna::LasagnaDataset::open(manifestPath, detachedOptions);
     REQUIRE(dataset.manifest().groups.size() == 1);
     const auto& group = dataset.manifest().groups.front();
     CHECK(group.isRemote());
-    // vc_reader lays out the cache by URL below the caller's cache root.
-    CHECK(group.remoteCacheRoot == fs::absolute(cacheRoot).lexically_normal());
+    // vc_reader lays out the cache by URL below the detached cache root.
+    CHECK(dataset.caches()->remoteCacheRoot() == fs::absolute(cacheRoot).lexically_normal());
     CHECK(group.sourceLocation ==
           "s3+eu-west-2://bucket/other/pred.zarr");
 
@@ -431,8 +440,9 @@ TEST_CASE("LasagnaDataset remote manifest requires explicit cache before fetch")
 TEST_CASE("LasagnaDataset rejects a malformed remote manifest source")
 {
     const auto dir = makeTmpDir("remote-fetch-diagnostics");
-    CHECK_THROWS(vc::lasagna::LasagnaDataset::openLocation(
-        "http://", vc::lasagna::LasagnaDatasetOpenOptions{1.0, dir}));
+    vc::lasagna::LasagnaDatasetOpenOptions options;
+    options.detachedCaches = vc::VolumeCaches::detached(0, dir);
+    CHECK_THROWS(vc::lasagna::LasagnaDataset::openLocation("http://", options));
     fs::remove_all(dir);
 }
 
@@ -470,7 +480,7 @@ struct SignedManifestBucket {
     vc::lasagna::LasagnaDatasetOpenOptions options() const
     {
         vc::lasagna::LasagnaDatasetOpenOptions options;
-        options.remoteCacheRoot = dir / "cache";
+        options.detachedCaches = vc::VolumeCaches::detached(0, dir / "cache");
         return options;
     }
 };
@@ -490,7 +500,7 @@ TEST_CASE("LasagnaDataset persistently caches direct remote manifests")
     REQUIRE(first.manifest().groups.size() == 1);
     CHECK(first.manifest().groups.front().sourceLocation == "s3://bucket/artifact/pred.zarr");
     const auto root = fs::absolute(bucket.dir / "cache").lexically_normal();
-    CHECK(first.manifest().groups.front().remoteCacheRoot == root);
+    CHECK(first.caches()->remoteCacheRoot() == root);
     CHECK(first.manifest().manifestPath == vcr::zarr::decodedCachePath(root, location));
     CHECK(second.manifest().manifestPath == first.manifest().manifestPath);
     options.refreshManifest = true;
@@ -531,7 +541,7 @@ TEST_CASE("public S3 Lasagna is read anonymously whatever keys the environment h
 
     const auto dir = makeTmpDir("public-s3-auth-fallback");
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = dir;
+    options.detachedCaches = vc::VolumeCaches::detached(0, dir);
     // Rejected keys in the environment: Open Data is never signed, so they are not used.
     setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE", 1);
     setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", 1);
@@ -547,7 +557,7 @@ TEST_CASE("public S3 Lasagna is read anonymously whatever keys the environment h
             location, options);
         const auto* presence = dataset.manifest().groupForChannel("presence");
         REQUIRE(presence != nullptr);
-        const auto array = vc::lasagna::openLasagnaGroupArray(*presence, nullptr);
+        const auto array = vc::lasagna::openLasagnaGroupArray(dataset, *presence);
         CHECK(array.meta.shape == vcr::Index{9620, 3314, 3314});
     } catch (const std::exception& error) {
         fs::remove_all(dir);
@@ -593,7 +603,7 @@ TEST_CASE("LasagnaDataset keeps a signed location's query for requests, not for 
             {}, false};
     });
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = dir;
+    options.detachedCaches = vc::VolumeCaches::detached(0, dir);
     const std::string location = base + "/art/data.lasagna.json?sig=secret";
     const auto dataset = vc::lasagna::LasagnaDataset::openLocation(location, options);
     REQUIRE(server.requests().size() == 1);
@@ -662,11 +672,8 @@ TEST_CASE("Catalog Lasagna and direct manifests share one materialized file")
     artifact.resolvedUrl = server.url() + "/artifact";
     artifact.sourceCoordinateLevel = 0;
     artifact.levelParameterPresent = true;
-    vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.remoteCacheRoot = dir / "cache";
-    options.discoverAwsCredentials = false;
     const auto location = artifact.resolvedUrl + "/data.lasagna.json";
-    const auto materialized = vc::lasagna::materializeLasagnaManifest(location, options);
+    const auto materialized = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false, false);
     CHECK_FALSE(materialized.cacheHit);
     const auto first = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, dir / "cache");
     CHECK(first.kind == vc::lasagna::CatalogDatasetKind::Normal);
@@ -676,7 +683,7 @@ TEST_CASE("Catalog Lasagna and direct manifests share one materialized file")
     const auto second = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, dir / "cache");
     CHECK(first.manifest == second.manifest);
     CHECK(server.requests().size() == requests);
-    const auto direct = vc::lasagna::materializeLasagnaManifest(location, options);
+    const auto direct = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false, false);
     CHECK(direct.cacheHit);
     CHECK(direct.path == first.manifest);
     CHECK(server.requests().size() == requests);

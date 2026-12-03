@@ -1,5 +1,6 @@
 #include "vc_object_store/CtSheetNormal.hpp"
 #include <vc_reader/array.hpp>
+#include <vc_reader/cache.hpp>
 #include <vc_reader/reader.hpp>
 #include <vc_reader/zarr.hpp>
 
@@ -29,10 +30,11 @@ struct CtSheetNormalSampler::Impl {
     Impl(const std::filesystem::path& path, int level, double scale)
         : ct(vcr::zarr::openPyramidLevel(path.string(), level, options())), scale(scale) {}
 
+    // Local CT, read through the memory cache every volume reader of the process shares.
     static vcr::zarr::OpenOptions options()
     {
         vcr::zarr::OpenOptions out;
-        out.memoryCache = std::make_shared<vcr::MemoryCache>(std::size_t(64) << 20);
+        out.memoryCache = vcr::cache::processMemoryCache();
         return out;
     }
 };
@@ -85,7 +87,7 @@ struct LasagnaSheetNormalSampler::Impl {
     static vcr::zarr::OpenedArray open(const std::filesystem::path& path, int level)
     {
         vcr::zarr::OpenOptions options;
-        options.memoryCache = std::make_shared<vcr::MemoryCache>(std::size_t(64) << 20);
+        options.memoryCache = vcr::cache::processMemoryCache();
         auto opened = vcr::zarr::openPyramidLevel(path.string(), level, options);
         if (opened.meta.dtype != "|u1" || opened.meta.shape.size() != 3)
             throw std::invalid_argument("lasagna normal volume " + path.string() + " must be a 3D uint8 array");

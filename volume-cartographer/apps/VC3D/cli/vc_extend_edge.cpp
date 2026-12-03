@@ -27,15 +27,14 @@ namespace po = boost::program_options;
 namespace
 {
 
-// Level 0 of the volume at `where`, opened as VC3D opens it (its cache directory
-// for remote chunks), with a memory cache for the cubes the walk reads repeatedly.
+// Level 0 of the volume at `where`, opened through the volume's caches: the
+// remote cache directory for remote chunks and the process memory cache for the
+// cubes the walk reads repeatedly.
 std::shared_ptr<vcr::Array> openLevel0(const std::string& where)
 {
     auto volume = vcr::zarr::isRemote(where) ? Volume::NewFromUrl(where) : Volume::New(fs::path(where));
-    auto options = volume->sourceOpenOptions();
-    options.memoryCache = std::make_shared<vcr::MemoryCache>(std::size_t(1) << 30);
     auto opened = std::make_shared<vcr::zarr::OpenedArray>(
-        vcr::zarr::openPyramidLevel(volume->sourceLocation(), volume->baseScaleLevel(), options));
+        vcr::zarr::openPyramidLevel(volume->sourceLocation(), volume->baseScaleLevel(), volume->sourceOpenOptions()));
     return std::shared_ptr<vcr::Array>(opened, opened->array.get());
 }
 

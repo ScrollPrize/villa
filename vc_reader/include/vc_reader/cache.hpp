@@ -5,10 +5,44 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+namespace vcr { class MemoryCache; }
+
 namespace vcr::cache {
+
+// ---- the process memory cache --------------------------------------------------------
+
+// The budget of the process memory cache until configureProcessMemoryCache sets another.
+inline constexpr std::size_t kDefaultProcessMemoryCacheBytes = std::size_t(2) << 30;
+
+// A fixed byte budget, or (availableFraction in (0, 1)) that share of the memory the
+// system has available, followed as it changes (MemoryCache::automatic).
+struct ProcessMemoryBudget {
+    std::size_t bytes = kDefaultProcessMemoryCacheBytes;
+    double availableFraction = 0;
+    bool operator==(const ProcessMemoryBudget&) const = default;
+};
+
+// The one decoded-chunk memory cache of this process, created by the first call with
+// the configured budget. Every reader of volume data passes it as
+// zarr::OpenOptions::memoryCache, so all of them hold their chunks under one budget and
+// a chunk one of them decoded is not decoded again by another. Thread-safe.
+// Create it after forking; a child must not use the cache its parent created.
+[[nodiscard]] std::shared_ptr<MemoryCache> processMemoryCache();
+// Sets the budget of the process memory cache (a tool's cache size option, an
+// application's memory setting). Before the cache exists, the last budget set is the
+// one it is created with. Once it exists, another byte budget resizes it in place
+// (MemoryCache::set_max_bytes); changing to, from or between shares of available
+// memory throws std::logic_error. Throws std::invalid_argument for a fraction outside
+// [0, 1).
+void configureProcessMemoryCache(const ProcessMemoryBudget& budget);
+// Whether processMemoryCache() has created the cache.
+[[nodiscard]] bool processMemoryCacheCreated();
+
+// ---- filling disk caches -------------------------------------------------------------
 
 struct PrefillResult {
     enum class Status { Completed, Cancelled, Failed };

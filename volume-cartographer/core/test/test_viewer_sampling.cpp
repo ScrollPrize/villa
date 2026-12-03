@@ -106,7 +106,7 @@ vcr::grid::Result sampleWhat(const vcr::grid::Frame& frame, const What& what, vc
 TEST_CASE("viewer levels and level choice")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = vc3d::openViewerLevels(opened, *f.volume);
     REQUIRE(levels.count() == 2);
     CHECK(levels.has(0));
@@ -141,7 +141,7 @@ TEST_CASE("named packed channel views share CPU arrays and select independent sc
         std::fill_n(bytes.data() + c * 512, 512, std::uint8_t(30 + c * 80));
     vcr::zarr::Writer::open(path).writeRegion({0,0,0,0}, options.shape, bytes.data());
     const auto source = Volume::New(path);
-    OpenedVolumes cache(8 << 20);
+    OpenedVolumes cache;
     vcr::Array* shared = nullptr;
     for (std::int64_t c = 0; c < 3; ++c) {
         const auto view = source->channelView(c, "channel" + std::to_string(c));
@@ -164,7 +164,7 @@ TEST_CASE("named packed channel views share CPU arrays and select independent sc
 TEST_CASE("flattened LOD follows the actual voxel spacing of the surface")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     // UV units span only a quarter voxel: nominal zoom alone chooses L1,
     // although the actual viewport requires L0.
@@ -198,7 +198,10 @@ TEST_CASE("frames sample the caches only; the background read completes them")
     Fixture f;
     for (const auto sampling : {0, 1}) {
         CAPTURE(int(sampling));
-        OpenedVolumes opened(64 << 20);
+        // A cold memory cache for each pass: the volume reads through detached
+        // caches instead of the process cache the first pass filled.
+        f.volume->detachCaches(vc::VolumeCaches::detached(64 << 20));
+        OpenedVolumes opened;
         const auto levels = openLevels(opened, *f.volume);
         const auto what = sampleOf(levels, 0, 1, sampling, {0.0f});
         vc3d::ViewerLoad load;
@@ -228,7 +231,7 @@ TEST_CASE("frames sample the caches only; the background read completes them")
 TEST_CASE("a coarser level in memory fills a frame while the start level loads")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     const auto what = sampleOf(levels, 0, 1, 0, {0.0f});
     {
@@ -250,7 +253,7 @@ TEST_CASE("a coarser level in memory fills a frame while the start level loads")
 TEST_CASE("pixels outside the volume read as fill and are not read in the background")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     vcr::grid::Frame g;
     g.plane = vcr::grid::Plane{{28, 3, 3}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 8, 1};  // x 28 .. 35
@@ -274,8 +277,8 @@ TEST_CASE("a GPU frame that fails renders on the CPU")
         return;
     }
     Fixture f;
-    OpenedVolumes cpu(64 << 20);
-    OpenedVolumes tooSmall(64 << 20, 1);  // no brick fits this device budget
+    OpenedVolumes cpu;
+    OpenedVolumes tooSmall(1);  // no brick fits this device budget
     const auto expected = openLevels(cpu, *f.volume);
     const auto levels = openLevels(tooSmall, *f.volume);
     REQUIRE(levels->levels[0].cuda);
@@ -330,7 +333,7 @@ TEST_CASE("viewer and QuadSurface default to bicubic positions and patch normals
 TEST_CASE("vertex spacing is the working level's voxel shape")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     auto levels = *openLevels(opened, *f.volume);
     REQUIRE(levels.count() > 0);
     CHECK(levels.vertexSpacing() == std::array<float, 3>{1, 1, 1});
@@ -372,7 +375,7 @@ TEST_CASE("a frame on an anisotropic level samples where the level's placement s
         {"axes", Json::array({Json{{"name", "z"}, {"type", "space"}}, Json{{"name", "y"}, {"type", "space"}}, Json{{"name", "x"}, {"type", "space"}}})},
         {"datasets", Json::array({level("0", {1, 1, 1}, {0, 0, 0}), level("1", {1, 2, 2}, {0, 0.5, 0.5})})}}})}});
 
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     REQUIRE(levels->has(1));
     CHECK(vcr::grid::voxelExtent(levels->gridLevel(1)) == std::array<double, 3>{1, 2, 2});
@@ -398,7 +401,7 @@ TEST_CASE("a frame on an anisotropic level samples where the level's placement s
 TEST_CASE("a QuadSurface grid samples like the plane it lies on, composites reduce its layers")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     // A flat surface at z = 6 with a vertex every 4 voxels: grid scale 0.25.
     cv::Mat_<cv::Vec3f> points(9, 9);
@@ -440,7 +443,7 @@ TEST_CASE("a QuadSurface grid samples like the plane it lies on, composites redu
 TEST_CASE("a frame ignores resident finer data and reads its requested level")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     // Level 0 in memory (as after zooming in); the frame wants level 1.
     {
@@ -472,7 +475,7 @@ TEST_CASE("GPU frames match CPU frames: resident bricks only, background reads l
     Fixture f;
     for (const auto sampling : {0, 1}) {
         CAPTURE(int(sampling));
-        OpenedVolumes cpu(64 << 20), gpu(64 << 20, 64 << 20);
+        OpenedVolumes cpu, gpu(64 << 20);
         const auto cpuLevels = openLevels(cpu, *f.volume);
         const auto gpuLevels = openLevels(gpu, *f.volume);
         REQUIRE(gpuLevels->levels[0].cuda);
@@ -512,7 +515,7 @@ TEST_CASE("vc::cuda point sampling matches the CPU, and tools get a reader only 
         return;
     }
     Fixture f;
-    OpenedVolumes cpu(64 << 20), gpu(64 << 20, 64 << 20);
+    OpenedVolumes cpu, gpu(64 << 20);
     const auto level = gpu.level(*f.volume, 0);
     REQUIRE(level.cuda);
     CHECK_FALSE(cpu.level(*f.volume, 0).cuda);
@@ -566,7 +569,7 @@ TEST_CASE("vc::cuda point sampling matches the CPU, and tools get a reader only 
 TEST_CASE("a cancelled background read stops, and volumetric views have no reduction")
 {
     Fixture f;
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto levels = openLevels(opened, *f.volume);
     const auto what = sampleOf(levels, 0, 1, 0, {0.0f});
     vc3d::ViewerLoad load;

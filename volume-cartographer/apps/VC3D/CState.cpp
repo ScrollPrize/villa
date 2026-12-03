@@ -8,6 +8,8 @@
 #include "OpenDataResourceSelection.hpp"
 #include "VCSettings.hpp"
 #include "OpenedVolumes.hpp"
+#include "vc/core/util/Logging.hpp"
+#include "vc/core/util/VolumeCaches.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -91,7 +93,7 @@ std::shared_ptr<const vcr::catalog::RegistrationGraph> catalogTransformSnapshot(
         any=true;
     }
     if(pkg) {
-        for(auto& registration:vc::lasagna::lasagnaProjectRegistrations(*pkg,vc3d::remoteCachePathFs())) {
+        for(auto& registration:vc::lasagna::lasagnaProjectRegistrations(*pkg)) {
             try {
                 graph->add(std::move(registration));
                 any=true;
@@ -305,8 +307,16 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         const auto gpuGib = settings.value(perf::RENDER_CUDA, perf::RENDER_CUDA_DEFAULT).toBool()
             ? settings.value(perf::RENDER_GPU_CACHE_GB, perf::RENDER_GPU_CACHE_GB_DEFAULT).toULongLong()
             : 0;
-        _openedVolumes = std::make_shared<OpenedVolumes>(cacheBytes ? cacheBytes : std::size_t(gib) << 30,
-                                                         std::size_t(gpuGib) << 30);
+        // The RAM cache setting is the budget of the process memory cache that
+        // every volume and Lasagna dataset opened from here on shares.
+        try {
+            vc::ProcessCacheSettings caches;
+            caches.memoryBytes = cacheBytes ? cacheBytes : std::size_t(gib) << 30;
+            vc::VolumeCaches::configureProcess(caches);
+        } catch (const std::logic_error& error) {
+            Logger()->warn("The memory cache keeps the budget it was created with: {}", error.what());
+        }
+        _openedVolumes = std::make_shared<OpenedVolumes>(std::size_t(gpuGib) << 30);
     }
     // Open Data surfaces are fetched from the catalog on the first read reaching them.
     if (!objectStoreOwner)
@@ -404,11 +414,6 @@ vc::objects::AttachmentIdentity CState::attachHostedStore(const std::string& end
     pollObjectStoreChanges();
     emit storeRoutesChanged();
     return attachment;
-}
-
-std::shared_ptr<vcr::MemoryCache> CState::volumeMemoryCache() const
-{
-    return _openedVolumes ? _openedVolumes->memoryCache() : nullptr;
 }
 
 bool CState::storeAuthorConfigured() { return namesAuthor(configuredAuthor()); }

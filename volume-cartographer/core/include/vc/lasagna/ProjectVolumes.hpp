@@ -58,12 +58,12 @@ struct LasagnaRegistrationVolume {
 // The Lasagna registrations of an open project: every volume's coordinate
 // frame, working scale and shape, with the base shape its manifest tag
 // declares, run through lasagnaBaseShapeRegistrations. Manifests are read
-// once per location and cached for the process (they are immutable).
-// `remoteCacheRoot` is where a remote manifest is cached; empty uses the
-// reader's default. A volume whose manifest cannot be read carries no base
-// shape and so no edge.
+// once per location and cached for the process (they are immutable); a
+// remote manifest is cached under the remote cache root of the process
+// caches. A volume whose manifest cannot be read carries no base shape and so
+// no edge.
 [[nodiscard]] std::vector<vcr::catalog::Registration> lasagnaProjectRegistrations(
-    const VolumePkg& pkg, const std::filesystem::path& remoteCacheRoot = {});
+    const VolumePkg& pkg);
 
 using PreparedLasagnaProjectVolume = VolumePkg::PreparedVolumeAttachment;
 

@@ -106,18 +106,17 @@ public:
 class CTChecks {
     std::shared_ptr<Volume> volume;
     vcr::zarr::OpenedArray ct;
-    static vcr::zarr::OpenedArray open(const Volume& v,int level,std::size_t cacheBytes) {
-        auto options=v.sourceOpenOptions();options.memoryCache=std::make_shared<vcr::MemoryCache>(cacheBytes);
+    static vcr::zarr::OpenedArray open(const Volume& v,int level) {
         try {
-            return vcr::zarr::openPyramidLevel(v.sourceLocation(),level,options);
+            return vcr::zarr::openPyramidLevel(v.sourceLocation(),level,v.sourceOpenOptions());
         } catch(const std::out_of_range&) {
             throw std::invalid_argument("CT level unavailable");
         }
     }
 public:
-    CTChecks(const std::string& path,int requestedLevel,std::size_t cacheBytes):
+    CTChecks(const std::string& path,int requestedLevel):
         volume(path.find("://")==std::string::npos ? Volume::New(path) : Volume::NewFromUrl(path)),
-        ct(open(*volume,requestedLevel,cacheBytes)) {
+        ct(open(*volume,requestedLevel)) {
         if(ct.meta.type.kind!='u'||ct.meta.itemsize()!=1)throw std::invalid_argument("CT checks read uint8 volumes");
     }
     void sample(const std::vector<Vec>& points,std::vector<uint8_t>& outside) {
@@ -466,7 +465,7 @@ public:
         lo(vectorOf(cfg.at("box_base_xyz")[0])),hi(vectorOf(cfg.at("box_base_xyz")[1])),
         workers(cfg.value("workers",size_t{128})),capacity(cfg.value("active_fibers",10*workers)),
         seedWorkers(cfg.value("seed_workers",size_t{8})),maxOpen(cfg.value("max_open",size_t{32})),
-        pool(workers,cancel),ct(cfg.at("ct_locator").get<std::string>(),cfg.value("ct_level",2),cfg.value("ct_cache_bytes",size_t(4)<<30)),coverage(c.coreBase) {
+        pool(workers,cancel),ct(cfg.at("ct_locator").get<std::string>(),cfg.value("ct_level",2)),coverage(c.coreBase) {
         if(workers==0||capacity==0||decisionSteps<1||seedWorkers==0||maxOpen==0||tolerance<=0)
             throw std::invalid_argument("invalid native stream settings");
         std::filesystem::create_directories(output/"tiles");

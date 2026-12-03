@@ -1133,9 +1133,15 @@ int main(int argc, char *argv[])
     // cache: the globally configured cache root and the URL-derived source
     // identity, with fetched chunks persisted. Group g is the volume's working
     // level g, i.e. physical level g + baseScaleLevel().
+    // Decoded chunks are kept in the process memory cache, of --cache-gb.
+    {
+        vc::ProcessCacheSettings caches;
+        caches.memoryBytes = cache_bytes;
+        vc::VolumeCaches::configureProcess(caches);
+    }
     std::shared_ptr<Volume> remoteVolume;
     std::string sourceLocation = vol_path.string();
-    vcr::zarr::OpenOptions sourceOptions;
+    auto sourceOptions = vc::VolumeCaches::process()->openOptions(false);
     int workingLevel = 0;
     if (useRemoteCache) {
         try {
@@ -1149,8 +1155,6 @@ int main(int argc, char *argv[])
         workingLevel = remoteVolume->baseScaleLevel();
         logPrintf(stdout, "Remote zarr streaming: %s\n", remoteUrl.c_str());
     }
-    // The array keeps decoded chunks in its own memory cache of --cache-gb.
-    sourceOptions.memoryCache = std::make_shared<vcr::MemoryCache>(cache_bytes);
     std::shared_ptr<vcr::zarr::OpenedArray> source;
     LevelMap levelMap;
     try {

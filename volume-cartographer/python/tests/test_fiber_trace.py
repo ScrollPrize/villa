@@ -63,10 +63,9 @@ def dataset(tmp_path_factory):
         {"grad_mag": "grad_mag.zarr", "nx": "norm_nx.zarr", "ny": "norm_ny.zarr"},
         {"grad_mag_encode_scale": 255.0, "grad_mag_factor": 1.0},
     )))
-    field = fiber_trace.open_prediction_field(str(root / "pred.lasagna.json"),
-                                             cache_bytes=64 << 20, scaledown_power=0)
+    field = fiber_trace.open_prediction_field(str(root / "pred.lasagna.json"), scaledown_power=0)
     normals = fiber_trace.open_normal_sampler(str(root / "normals.lasagna.json"),
-                                             field.trace_to_base_scale, cache_bytes=64 << 20)
+                                             field.trace_to_base_scale)
     return root, field, normals
 
 

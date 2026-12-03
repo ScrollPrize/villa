@@ -533,7 +533,7 @@ vc_scaffold_solve config.json
 | `weights.reviewed` | `10` | weight of a separation a reviewer stated |
 | `weights.crossing_confidence` | `true` | scale a crossing's perpendicular, parallel and sign weight by the sign stage's term, dot² × min(1, 1/d²) |
 | `constraints.crossing_filter` | `true` | follow every perpendicular crossing through its two fibers' normal surfaces and apply the shared crossing rule (vc_object_store `geometry/FiberCrossingFilter.hpp`, the one the traced volume's sign and winding stages use): the sign solve drops crossings with nothing left or mixed relations, the constraints drop crossings with nothing left and those that disagree under the solved signs but have an agreeing crossing in the same encounter |
-| `winding.manifest`, `winding.remote_cache` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
+| `winding.manifest` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `300`, `1`, `64`, `64` | the strip solve, at the whole-volume pipeline's settings |
 | `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |
 | `normals.adjacent_links` | `true` | whether adjacent links fix a fiber's facing |
@@ -541,7 +541,8 @@ vc_scaffold_solve config.json
 | `neighbours.samples` | `<store>.neighbour_normals.vcstrip` | the signed strip samples a `neighbours` run reads; by default the file beside the store that the dock reads too. A missing file fails the run |
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
 | `normals.axis_weight`, `.presence_floor`, `.presence_full` | `100`, `0`, `128` | the fused axis term and its presence mapping |
-| `prediction.manifest`, `prediction.remote_cache` | — | the fiber-inference dataset a fused run reads |
+| `prediction.manifest` | — | the fiber-inference dataset a fused run reads |
+| `caches.memory_bytes`, `caches.remote_cache` | 2 GiB, VC's remote cache directory | the one decoded-chunk memory budget and remote disk cache root of the run; every dataset it opens shares them |
 | `sign.solve`, `sign.backend` | `true`, `irls` | decide unanchored signs; `irls` or `ceres` |
 | `normals.prediction_chunk` | `65536` | vertices per call into the prediction sampler; changes no result |
 | `include_untagged` | `false` | load the fibers without an H/V tag too |

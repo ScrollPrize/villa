@@ -323,8 +323,8 @@ echo '{"mode": "seed", "cache_size": 2000000000, "generations": 8, "thread_limit
 vc_grow_seg_from_seed -v "$URL" -t out/ -p params.json --seed 1408 1408 1024
 ```
 
-The seed is given as `x y z` in level-0 voxel coordinates. `cache_size` caps
-the decoded chunk cache in bytes (default 1e9) and `thread_limit` the number
+The seed is given as `x y z` in level-0 voxel coordinates. `cache_size` is the
+budget of the process's decoded chunk cache in bytes (default 1e9) and `thread_limit` the number
 of OpenMP threads. The tracer reads the voxel size from the volume's
 `metadata.json` (`voxelsize: 45.532` in the log) and writes the segment to
 `out/auto_grown_<timestamp>/` as `x.tif`, `y.tif`, `z.tif`, `generations.tif`
@@ -357,7 +357,7 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
 
 - `-v` takes the URL itself, and nothing is written under a local directory.
   Since #1657 the renderer opens the remote volume the same way the
-  tracer does, so the chunks it fetches persist in the shared remote cache root; `--cache-gb` (default 16) sizes the volume's
+  tracer does, so the chunks it fetches persist in the shared remote cache root; `--cache-gb` (default 16) sizes the process's
   decoded-chunk memory cache. The renderer fetches only the chunks its samples
   read, in parallel.
 - The renderer reads the voxel size from the remote volume's metadata, as the

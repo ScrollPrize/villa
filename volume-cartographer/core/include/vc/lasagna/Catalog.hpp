@@ -23,9 +23,11 @@ struct CachedCatalogDataset {
     CatalogDatasetKind kind;
 };
 
-// Discover and materialize the manifest through the shared file cache, preserving
-// its catalog identity in the remote marker. Validate metadata and channel arrays;
+// Discover and materialize the manifest through the shared file cache under
+// `remoteCacheRoot` (the application's remote cache root), preserving its
+// catalog identity in the remote marker. Validate metadata and channel arrays;
 // voxel data stays lazy. The artifact must have a valid source coordinate level.
+// The returned dataset is linked to the process caches, as every opened dataset.
 [[nodiscard]] CachedCatalogDataset cacheCatalogDataset(
     const std::string& sampleId,
     const vcr::catalog::OpenDataVolume& volume,
