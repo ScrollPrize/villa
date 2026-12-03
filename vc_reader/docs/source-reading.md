@@ -231,10 +231,13 @@ Unrequested gaps are never bridged, partial raw-cache `slab` and `mmap` reads
 continue to serve warm hits before batching misses, and an HTTP 416 on a merged
 range falls back to individual inner-chunk ranges. Retained indexes are reused
 across shard visits only for present entries under a strong ETag, with bounded
-per-shard HTTP 412 recovery and in-request revision consistency for remote fetches;
-cached chunks on disk and in memory keep the existing trust-without-revalidation
-contract. Cancelable, cache-only, streaming, and selective-channel reads keep
-their regular chunk path.
+per-shard HTTP 412 recovery and in-request revision consistency for remote fetches.
+A batched read serves the chunks cached on disk and in memory when it begins
+without revalidation, as before. It does not use a chunk that another reader
+caches after it began: it fetches that chunk under the shard revision it uses,
+or joins a concurrent load of the same revision, so the chunks it fetches or
+joins from one shard never come from different revisions. Cancelable,
+cache-only, streaming, and selective-channel reads keep their regular chunk path.
 Encoded payloads are capped at twice the decoded inner-chunk size plus 1 MiB.
 Arrays requiring larger indexes or unusual oversized encoded payloads raise.
 These limits never materialize an entire shard. Source chunk sizes and worker

@@ -3124,5 +3124,365 @@ class V3RemoteTests(RemoteFixtureCase):
                     self.assertEqual(int(ro[0, 0, 4]), 22)
 
 
+class CacheFillRevisionTests(RemoteFixtureCase):
+    """A batched read never mixes shard revisions with chunks other readers cache while it runs.
+
+    The array is one row of 4x4 uint8 chunks in two shards of 64 chunks each. Every chunk holds
+    one value that names its shard revision, so each chunk of a result shows where it came from.
+    """
+    INNER = 64
+    BASES = {'old': (10, 80), 'new': (150, 220)}
+
+    def shard_bytes(self, revision, shard, *, missing=()):
+        # The new revision starts with 16 padding bytes, so its index differs as well as its data.
+        body, index = bytearray(b'\0' * (16 if revision == 'new' else 0)), []
+        for i in range(self.INNER):
+            if i in missing:
+                index += [2**64 - 1, 2**64 - 1]
+                continue
+            payload = np.full((4, 4), (self.BASES[revision][shard] + i) % 256, dtype=np.uint8).tobytes()
+            index += [len(body), len(payload)]
+            body += payload
+        encoded = np.array(index, dtype='<u8').tobytes()
+        return bytes(body + encoded + crc32c(encoded).to_bytes(4, 'little'))
+
+    def make_array(self, name, *, missing=()):
+        path = self.root/name
+        (path/'c/0').mkdir(parents=True)
+        (path/'zarr.json').write_text(json.dumps(dict(
+            zarr_format=3, node_type='array', shape=[4, 4 * 2 * self.INNER], data_type='uint8',
+            chunk_grid=dict(name='regular', configuration=dict(chunk_shape=[4, 4 * self.INNER])),
+            chunk_key_encoding=dict(name='default', configuration=dict(separator='/')),
+            fill_value=0, attributes={}, dimension_names=['y', 'x'],
+            codecs=[dict(name='sharding_indexed', configuration=dict(
+                chunk_shape=[4, 4], codecs=[dict(name='bytes')],
+                index_codecs=[dict(name='bytes', configuration=dict(endian='little')), dict(name='crc32c')],
+                index_location='end'))])))
+        for shard in (0, 1):
+            (path/f'c/0/{shard}').write_bytes(self.shard_bytes('old', shard, missing=missing))
+        return path
+
+    def replace(self, name, shard, **kwargs):
+        target = self.root/name/f'c/0/{shard}'
+        staged = target.with_suffix('.new')
+        staged.write_bytes(self.shard_bytes('new', shard, **kwargs))
+        os.replace(staged, target)
+
+    def origins(self, out, chunks):
+        """{shard: {revision of each chunk}}; 'fill' marks a chunk read as missing."""
+        found = {}
+        for j in chunks:
+            shard, i = divmod(j, self.INNER)
+            value = int(out[0, 4 * j])
+            names = [r for r, bases in self.BASES.items() if value == (bases[shard] + i) % 256]
+            found.setdefault(shard, set()).add(names[0] if names else 'fill' if value == 0 else f'?{value}')
+        return found
+
+    def assert_unmixed(self, out, chunks):
+        for shard, revisions in self.origins(out, chunks).items():
+            self.assertEqual(len(revisions), 1, f'shard {shard} mixes revisions {sorted(revisions)}')
+
+    def serve(self, name, etag, log, held, release, *, replace_on_hold, hold_shard=0):
+        """A hook serving the array's shards with `etag` validators ('strong', 'weak' or 'absent').
+
+        The first payload request for shard `hold_shard` is answered from the bytes current when it
+        arrives. If `replace_on_hold`, that shard is then replaced, so every later request sees the
+        replacement. The response is held until `release` is set.
+        """
+        lock = threading.Lock()
+        state = dict(held=False)
+        prefix = f'/{name}/c/0/'
+
+        def tag(data):
+            digest = hashlib.sha256(data).hexdigest()
+            return {'strong': f'"{digest}"', 'weak': f'W/"{digest[:16]}"', 'absent': None}[etag]
+
+        def respond(handler, data):
+            current = tag(data)
+            if handler.headers.get('If-Match') not in (None, current):
+                handler.send_error(412)
+                return
+            first, last = handler.headers['Range'].removeprefix('bytes=').split('-')
+            start = int(first) if first else max(0, len(data) - int(last))
+            end = min(len(data) - 1, int(last)) if first and last else len(data) - 1
+            handler.send_response(206)
+            if current:
+                handler.send_header('ETag', current)
+            handler.send_header('Content-Range', f'bytes {start}-{end}/{len(data)}')
+            handler.send_header('Content-Length', str(end - start + 1))
+            handler.end_headers()
+            handler.wfile.write(data[start:end + 1])
+
+        def hook(handler):
+            if not handler.path.startswith(prefix):
+                return False
+            rng = handler.headers.get('Range') or ''
+            with lock:
+                log.append((handler.path, rng))
+                hold = (handler.path == prefix + str(hold_shard) and not rng.startswith('bytes=-')
+                        and not state['held'])
+                state['held'] = state['held'] or hold
+            data = (self.root/handler.path.lstrip('/')).read_bytes()
+            if hold:
+                if replace_on_hold:
+                    self.replace(name, hold_shard)
+                held.set()
+                release.wait(10)
+            respond(handler, data)
+            return True
+        return hook
+
+    def open_pair(self, url, mode):
+        """Reader A and reader B sharing one cache: a MemoryCache or a raw disk cache."""
+        if mode == 'memory':
+            storage = MemoryCache(1 << 20)
+            return [ZarrReader.open(url, memory_cache=storage) for _ in range(2)]
+        return [ZarrReader.open(url, cache_dir=self.cache/'shared', memory_cache=None, read_mode=mode)
+                for _ in range(2)]
+
+    def race(self, name, mode, a_chunks, *, etag='strong', replace_on_hold=True, during, readers=None):
+        """Run A's read of `a_chunks`; while its first shard-0 payload is held, run during(b).
+
+        during(b) may return a thread still running, joined once A's read has finished.
+        Returns (A's result or exception, request log).
+        """
+        log, held, release = [], threading.Event(), threading.Event()
+        self.server.request_hook = self.serve(name, etag, log, held, release, replace_on_hold=replace_on_hold)
+        a, b = readers or self.open_pair(f'{self.url}/{name}', mode)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                future = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in a_chunks])
+                waiter = None
+                try:
+                    self.assertTrue(held.wait(10), 'A never requested a shard-0 payload')
+                    waiter = during(b)
+                finally:
+                    release.set()
+                try:
+                    out = np.concatenate(future.result(timeout=20), axis=1)
+                    result = np.zeros((4, 4 * 2 * self.INNER), dtype=np.uint8)
+                    for k, j in enumerate(a_chunks):
+                        result[:, 4 * j:4 * j + 4] = out[:, 4 * k:4 * k + 4]
+                except Exception as error:  # noqa: BLE001
+                    result = error
+                if waiter is not None:
+                    waiter.join(20)
+                    self.assertFalse(waiter.is_alive())
+        finally:
+            self.server.request_hook = None
+            a.close()
+            b.close()
+        return result, log
+
+    def fill_later(self, b, chunk, mode):
+        """B's read, started in the background: it joins A's in-flight load and waits for A."""
+        thread = threading.Thread(target=self.fill, args=(b, chunk, mode))
+        thread.start()
+        return thread
+
+    @staticmethod
+    def fill(b, chunk, mode):
+        """B reads (and so caches) one chunk; it may join A's load and share its error."""
+        try:
+            b.read_many([np.s_[0:4, 4 * chunk:4 * chunk + 4]])
+            if mode != 'memory':
+                b.flush()
+        except RuntimeError:
+            pass
+
+    def test_reviewer_race_across_batch_boundaries(self):
+        for mode in ('memory', 'slab', 'mmap'):
+            for n in (15, 16, 17, 31, 32, 33, 65):
+                for compatible in (False, True):
+                    with self.subTest(mode=mode, chunks=n, compatible=compatible):
+                        name = f'race-{mode}-{n}-{int(compatible)}'
+                        self.make_array(name)
+                        fill = self.fill if n > 16 else self.fill_later
+                        result, _ = self.race(name, mode, range(n), replace_on_hold=not compatible,
+                                              during=lambda b: fill(b, n - 1, mode))
+                        if compatible or n <= 16:
+                            # One batch: B joins A's in-flight load of the last chunk.
+                            self.assertIsInstance(result, np.ndarray, result)
+                            self.assertEqual(self.origins(result, range(min(n, 64))), {0: {'old'}})
+                            if n > 64:
+                                self.assertEqual(self.origins(result, range(64, n)), {1: {'old'}})
+                        else:
+                            self.assertIsInstance(result, RuntimeError)
+                            self.assertRegex(str(result), '412|changed')
+
+    def test_compatible_late_fill_is_refetched_under_the_pinned_revision(self):
+        name = 'race-compatible-refetch'
+        self.make_array(name)
+        result, log = self.race(name, 'memory', range(17), replace_on_hold=False,
+                                during=lambda b: self.fill(b, 16, 'memory'))
+        self.assertEqual(self.origins(result, range(17)), {0: {'old'}})
+        # A refetches chunk 16 (bytes 256-271) after B cached it: two requests for it in all.
+        self.assertEqual(log.count((f'/{name}/c/0/0', 'bytes=256-271')), 2)
+
+    def test_late_fills_with_weak_or_absent_etags(self):
+        for etag in ('weak', 'absent'):
+            for mode in ('memory', 'slab'):
+                with self.subTest(etag=etag, mode=mode):
+                    name = f'race-{etag}-{mode}'
+                    self.make_array(name)
+                    result, _ = self.race(name, mode, range(17), etag=etag,
+                                          during=lambda b: self.fill(b, 16, mode))
+                    self.assertIsInstance(result, RuntimeError)
+                    self.assertRegex(str(result), 'changed')
+                    name += '-same'
+                    self.make_array(name)
+                    result, _ = self.race(name, mode, range(17), etag=etag, replace_on_hold=False,
+                                          during=lambda b: self.fill(b, 16, mode))
+                    self.assertEqual(self.origins(result, range(17)), {0: {'old'}})
+
+    def test_fill_before_a_shard_is_pinned(self):
+        # Batch 1 reads shard 0; batch 2 reads chunks 64 and 65 of shard 1, which this read has
+        # not pinned yet. B caches chunk 64 from the old shard 1, then shard 1 is replaced.
+        chunks = list(range(16)) + [64, 65]
+        for mode in ('memory', 'slab', 'mmap'):
+            with self.subTest(mode=mode):
+                name = f'race-unpinned-{mode}'
+                self.make_array(name)
+
+                def during(b):
+                    self.fill(b, 64, mode)
+                    self.replace(name, 1)
+                result, _ = self.race(name, mode, chunks, replace_on_hold=False, during=during)
+                self.assertIsInstance(result, np.ndarray, result)
+                self.assert_unmixed(result, chunks)
+                self.assertEqual(self.origins(result, chunks), {0: {'old'}, 1: {'new'}})
+
+    def test_late_missing_markers(self):
+        for mode in ('slab', 'mmap'):
+            for compatible in (False, True):
+                with self.subTest(mode=mode, compatible=compatible):
+                    name = f'race-marker-{mode}-{int(compatible)}'
+                    self.make_array(name, missing=(16,) if compatible else ())
+
+                    def during(b):
+                        if not compatible:
+                            self.replace(name, 0, missing=(16,))  # B marks chunk 16 missing
+                        self.fill(b, 16, mode)
+                    result, _ = self.race(name, mode, range(17), replace_on_hold=False, during=during)
+                    if compatible:
+                        self.assertEqual(self.origins(result, range(17)), {0: {'old', 'fill'}})
+                        self.assertTrue(np.all(result[:, 64:68] == 0))
+                    else:
+                        self.assertIsInstance(result, RuntimeError)
+                        self.assertRegex(str(result), '412|changed')
+
+    def test_entries_present_at_read_start_are_served_once(self):
+        for mode in ('memory', 'slab', 'mmap'):
+            with self.subTest(mode=mode):
+                name = f'race-warm-{mode}'
+                self.make_array(name)
+                a, b = self.open_pair(f'{self.url}/{name}', mode)
+                a.read_many([np.s_[0:4, 4 * j:4 * j + 4] for j in (3, 32)])
+                a.flush()
+                files = {p for p in (self.cache/'shared').rglob('*') if p.is_file()} if mode != 'memory' else set()
+
+                def during(b):
+                    # Evict chunk 32's disk entry and let B refill it from the replacement.
+                    for p in files:
+                        if p.name == '32' and p.stat().st_size == 16:
+                            p.unlink()
+                    self.fill(b, 32, mode)
+                result, log = self.race(name, mode, range(33), during=during, readers=(a, b))
+                # Chunks 3 and 32 were served when the read began; batch 2 fails on the replacement.
+                self.assertIsInstance(result, RuntimeError)
+                self.assertRegex(str(result), '412|changed')
+                self.assertNotIn((f'/{name}/c/0/0', 'bytes=48-63'), log)
+                name += '-same'
+                self.make_array(name)
+                a, b = self.open_pair(f'{self.url}/{name}', mode)
+                a.read_many([np.s_[0:4, 4 * j:4 * j + 4] for j in (3, 32)])
+                a.flush()
+                result, log = self.race(name, mode, range(33), replace_on_hold=False,
+                                        during=lambda b: self.fill(b, 32, mode), readers=(a, b))
+                self.assertEqual(self.origins(result, range(33)), {0: {'old'}})
+                payloads = [r for p, r in log if not r.startswith('bytes=-')]
+                self.assertNotIn('bytes=48-63', payloads)
+                self.assertNotIn('bytes=512-527', payloads)
+
+    def test_disk_cache_fill_from_another_process(self):
+        code = ('import sys; sys.path[:0] = sys.argv[4:]\n'
+                'from vc_reader.reader import ZarrReader\n'
+                'with ZarrReader.open(sys.argv[1], cache_dir=sys.argv[2], memory_cache=None, read_mode=sys.argv[3]) as r:\n'
+                '    r.read_many([(slice(0, 4), slice(64, 68))]); r.flush()\n')
+        import subprocess
+        import sys
+        for mode in ('slab', 'mmap'):
+            for compatible in (False, True):
+                with self.subTest(mode=mode, compatible=compatible):
+                    name = f'race-process-{mode}-{int(compatible)}'
+                    self.make_array(name)
+                    url = f'{self.url}/{name}'
+
+                    def during(b):
+                        subprocess.run([sys.executable, '-c', code, url, str(self.cache/'shared'), mode,
+                                        *[p for p in sys.path if p]], check=True, timeout=60)
+                    result, _ = self.race(name, mode, range(17), replace_on_hold=not compatible, during=during)
+                    if compatible:
+                        self.assertEqual(self.origins(result, range(17)), {0: {'old'}})
+                    else:
+                        self.assertIsInstance(result, RuntimeError)
+                        self.assertRegex(str(result), '412|changed')
+                    with ZarrReader.open(url, cache_dir=self.cache/'shared', offline=True, memory_cache=None) as r:
+                        cached = r.read_many([np.s_[0:4, 64:68]])[0]
+                        self.assertEqual(int(cached[0, 0]), 26 if compatible else 166)
+                        self.assertEqual(r.stats()['remote_fetches'], 0)
+
+    def test_joined_loads_must_agree_with_the_pinned_revision(self):
+        # A reads chunks 0-16 of shard 0 and chunk 64 of shard 1. B's load of chunk 16 is held
+        # until A, in its second batch, has joined it and requested shard 1.
+        chunks = list(range(17)) + [64]
+        for compatible in (False, True):
+            with self.subTest(compatible=compatible):
+                name = f'race-join-{int(compatible)}'
+                self.make_array(name)
+                log, a_held, release_a = [], threading.Event(), threading.Event()
+                b_held, release_b = threading.Event(), threading.Event()
+                serve = self.serve(name, 'strong', log, a_held, release_a, replace_on_hold=not compatible)
+                payloads = []
+
+                def hook(handler):
+                    rng = handler.headers.get('Range') or ''
+                    if handler.path == f'/{name}/c/0/1':
+                        release_b.set()
+                    elif handler.path == f'/{name}/c/0/0' and not rng.startswith('bytes=-'):
+                        payloads.append(rng)
+                        if len(payloads) == 2:  # B's request for chunk 16
+                            b_held.set()
+                            release_b.wait(10)
+                    return serve(handler)
+                self.server.request_hook = hook
+                storage = MemoryCache(1 << 20)
+                url = f'{self.url}/{name}'
+                with ZarrReader.open(url, memory_cache=storage) as a, \
+                        ZarrReader.open(url, memory_cache=storage) as b, ThreadPoolExecutor(2) as pool:
+                    future = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in chunks])
+                    try:
+                        self.assertTrue(a_held.wait(10))
+                        filled = pool.submit(self.fill, b, 16, 'memory')
+                        self.assertTrue(b_held.wait(10))
+                    finally:
+                        release_a.set()
+                    try:
+                        out = np.concatenate(future.result(timeout=20), axis=1)
+                    except RuntimeError as error:
+                        out = error
+                    release_b.set()
+                    filled.result(timeout=10)
+                self.server.request_hook = None
+                if compatible:
+                    self.assertIsInstance(out, np.ndarray, out)
+                    self.assertTrue(np.all(out[:, :68] == np.repeat(np.arange(10, 27, dtype=np.uint8), 4)))
+                    self.assertTrue(np.all(out[:, 68:] == 80))
+                    self.assertEqual(len(payloads), 2)  # A's batch 1 and B's chunk 16: A used the joined load
+                else:
+                    self.assertIsInstance(out, RuntimeError)
+                    self.assertRegex(str(out), 'changed')
+
+
 if __name__ == '__main__':
     unittest.main()
