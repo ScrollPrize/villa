@@ -95,7 +95,7 @@ def load_folder(viewer: napari.Viewer, index: int) -> None:
     # --- CT image under the labels (review_holes.py stages it as <crop>_img.tif) ---
     img_path = _find_file_by_suffix(folder, args.image_suffix) if args.image_suffix else None
     if img_path is not None:
-        viewer.add_image(tiff.imread(str(img_path)), name="ct", colormap="gray", blending="additive")
+        viewer.add_image(images.read(str(img_path)), name="ct", colormap="gray", blending="additive")
         viewer.layers.move(len(viewer.layers) - 1, 0)
 
     holes_path = folder / "holes.json"
