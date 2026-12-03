@@ -126,6 +126,7 @@ class WindingDensity:
     def _read(self, manifest, lo_xyz, hi_xyz, normals):
         from vc_reader.reader import open_zarr
 
+        self._manifest_location, _, _ = _split_location(manifest)
         root, spec = _manifest(manifest)
         compact = spec.get("version") == 3
         channels = {}
@@ -136,6 +137,7 @@ class WindingDensity:
             names, path, sd = group["channels"], group["zarr"], group["scaledown"]
             if not isinstance(names, list) or not names or not isinstance(path, str) or not path:
                 raise ValueError("Invalid Lasagna channel group")
+            self._remote |= _is_remote(_array_location(root, path))
             if type(sd) is not int or not 0 <= sd <= 30:
                 raise ValueError("Invalid Lasagna field scale")
             if compact and (group_name != f"sd{sd}" or path != f"sd{sd}/{sd}"):

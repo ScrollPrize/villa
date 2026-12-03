@@ -9,6 +9,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 import os
+import tempfile
+import weakref
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -31,14 +33,22 @@ def _open_shared_normal_sampler(manifest, is_remote=False):
     try:
         from vc import volume as vc_volume
     except ImportError:
-        return None
+        return None, None
     normal_sampler = getattr(vc_volume, "NormalSampler", None)
     if normal_sampler is None:
-        return None
+        return None, None
+    cache_dir = None
     try:
-        return normal_sampler(os.fspath(manifest))
-    except Exception as exc:
         if is_remote:
+            cache_dir = tempfile.TemporaryDirectory(prefix="lasagna-normal-cache-")
+            sampler = normal_sampler(os.fspath(manifest), cache_root=cache_dir.name)
+        else:
+            sampler = normal_sampler(os.fspath(manifest))
+        return sampler, cache_dir
+    except Exception as exc:
+        if cache_dir is not None:
+            cache_dir.cleanup()
+        if is_remote or "://" in str(exc):
             raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
         raise
 
@@ -47,6 +57,7 @@ class OrientedField:
     """One-turn transport through co-registered sheet density and normals."""
 
     _normal_sampler = None
+    _normal_cache = None
     _remote = False
 
     def __init__(self, manifest, start, fit):
@@ -54,7 +65,11 @@ class OrientedField:
         self.density = WindingDensity(manifest, points.min(0) - 240., points.max(0) + 240.,
                                       normals=True)
         self._remote = getattr(self.density, "_remote", False)
-        self._normal_sampler = _open_shared_normal_sampler(manifest, is_remote=self._remote)
+        location = getattr(self.density, "_manifest_location", manifest)
+        self._normal_sampler, self._normal_cache = _open_shared_normal_sampler(
+            location, is_remote=self._remote)
+        if self._normal_cache is not None:
+            weakref.finalize(self, self._normal_cache.cleanup)
         self.normals = self.density.normals
 
     def _sample_shared_normals(self, pos):
@@ -68,7 +83,7 @@ class OrientedField:
             try:
                 sampled, ok = self._normal_sampler.sample(query, threads=1)
             except Exception as exc:
-                if self._remote:
+                if self._remote or "://" in str(exc):
                     raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
                 raise
             ok_arr = np.asarray(ok, dtype=bool)

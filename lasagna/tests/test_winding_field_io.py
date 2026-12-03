@@ -271,8 +271,8 @@ def test_oriented_field_delegates_to_shared_vc_normal_sampler_when_installed(tmp
     calls = []
 
     class _FakeNormalSampler:
-        def __init__(self, manifest):
-            calls.append(("init", manifest))
+        def __init__(self, manifest, cache_root="", normal_source="lasagna"):
+            calls.append(("init", manifest, cache_root, normal_source))
 
         def sample(self, pts, threads=1):
             calls.append(("sample", len(pts), threads))
@@ -299,3 +299,129 @@ def test_oriented_field_delegates_to_shared_vc_normal_sampler_when_installed(tmp
     assert supported.tolist() == [[True, False]]
     np.testing.assert_allclose(direction[0, 0], [-1.0, 0.0, 0.0], atol=1e-6)
     assert magnitude[0, 0] == pytest.approx(0.025)
+
+
+def test_oriented_field_passes_cache_root_for_remote_manifest(tmp_path, monkeypatch):
+    import sys
+    import types
+    import vc_reader.reader as reader
+    from lasagna.oriented_winding_flow import OrientedField
+
+    local_dir = tmp_path / "remote_backed"
+    local_dir.mkdir()
+    arrays = {}
+    for name, value in (("grad_mag", 100), ("nx", 255), ("ny", 128)):
+        arr_dir = local_dir / f"{name}.zarr"
+        ZarrWriter.create(arr_dir, shape=(8, 8, 8), chunks=(4, 4, 4), dtype="|u1", compressor=None)[:] = np.full(
+            (8, 8, 8), value, dtype=np.uint8)
+        arrays[name] = arr_dir
+
+    remote_manifest = "https://example.invalid/PHerc0139/field.lasagna.json"
+    spec = {
+        "version": 2,
+        "source_to_base": 1.0,
+        "base_shape_zyx": [8, 8, 8],
+        "grad_mag_encode_scale": 1000.0,
+        "grad_mag_factor": 0.25,
+        "groups": {
+            name: {"zarr": f"{name}.zarr", "scaledown": 0, "channels": [name]}
+            for name in ("grad_mag", "nx", "ny")
+        },
+    }
+    monkeypatch.setattr(phase, "_manifest", lambda loc: ("https://example.invalid/PHerc0139", spec))
+    real_open_zarr = reader.open_zarr
+    monkeypatch.setattr(
+        reader,
+        "open_zarr",
+        lambda loc, *a, **kw: real_open_zarr(arrays[loc.rsplit("/", 1)[-1].removesuffix(".zarr")], *a, **kw),
+    )
+
+    seen_cache_roots = []
+
+    class _RemoteRequiringNormalSampler:
+        def __init__(self, manifest, cache_root="", normal_source="lasagna"):
+            if not cache_root or not Path(cache_root).is_dir():
+                raise RuntimeError(f"Remote Lasagna manifest requires --remote-cache-dir: {manifest}")
+            seen_cache_roots.append((manifest, cache_root))
+
+        def sample(self, pts, threads=1):
+            out = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+            return out, np.ones(len(pts), dtype=bool)
+
+    fake_vc = types.ModuleType("vc")
+    fake_vc_vol = types.ModuleType("vc.volume")
+    fake_vc_vol.NormalSampler = _RemoteRequiringNormalSampler
+    fake_vc.volume = fake_vc_vol
+    monkeypatch.setitem(sys.modules, "vc", fake_vc)
+    monkeypatch.setitem(sys.modules, "vc.volume", fake_vc_vol)
+
+    pts = np.array([[[3.5, 3.0, 3.0]]])
+    field = OrientedField(remote_manifest, pts, pts)
+    assert len(seen_cache_roots) == 1
+    assert seen_cache_roots[0][0] == remote_manifest
+    assert Path(seen_cache_roots[0][1]).is_dir()
+    direction, magnitude, supported = field.vector(pts, np.array([[[1.0, 0.0, 0.0]]]))
+    assert supported.tolist() == [[True]]
+    np.testing.assert_allclose(direction[0, 0], [1.0, 0.0, 0.0], atol=1e-6)
+    assert magnitude[0, 0] == pytest.approx(0.025)
+
+
+def test_local_sidecar_with_remote_auxiliary_group_passes_cache_and_redacts_native_error(tmp_path, monkeypatch):
+    import sys
+    import types
+    from lasagna.oriented_winding_flow import OrientedField
+
+    sidecar_dir = tmp_path / "mixed_sidecar"
+    sidecar_dir.mkdir()
+    groups = {}
+    for name, value in (("grad_mag", 100), ("nx", 255), ("ny", 128)):
+        arr_dir = sidecar_dir / f"{name}.zarr"
+        ZarrWriter.create(arr_dir, shape=(8, 8, 8), chunks=(4, 4, 4), dtype="|u1", compressor=None)[:] = np.full(
+            (8, 8, 8), value, dtype=np.uint8)
+        groups[name] = {"zarr": arr_dir.name, "scaledown": 0, "channels": [name]}
+    secret_url = "https://user:secret@example.invalid/cos.zarr?token=TOPSECRET"
+    groups["cos"] = {"zarr": secret_url, "scaledown": 0, "channels": ["cos"]}
+    manifest = sidecar_dir / "field.lasagna.json"
+    manifest.write_text(json.dumps({
+        "version": 2,
+        "source_to_base": 1.0,
+        "base_shape_zyx": [8, 8, 8],
+        "grad_mag_encode_scale": 1000.0,
+        "grad_mag_factor": 0.25,
+        "groups": groups,
+    }))
+
+    seen_cache_roots = []
+
+    class _AcceptingNativeSampler:
+        def __init__(self, loc, cache_root="", normal_source="lasagna"):
+            if not cache_root or not Path(cache_root).is_dir():
+                raise RuntimeError(f"Remote Lasagna group requires a remote cache directory: {secret_url}")
+            seen_cache_roots.append(cache_root)
+
+        def sample(self, pts, threads=1):
+            return np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1)), np.ones(len(pts), dtype=bool)
+
+    fake_vc = types.ModuleType("vc")
+    fake_vc_vol = types.ModuleType("vc.volume")
+    fake_vc_vol.NormalSampler = _AcceptingNativeSampler
+    fake_vc.volume = fake_vc_vol
+    monkeypatch.setitem(sys.modules, "vc", fake_vc)
+    monkeypatch.setitem(sys.modules, "vc.volume", fake_vc_vol)
+
+    pts = np.array([[[3.5, 3.0, 3.0]]])
+    field = OrientedField(manifest, pts, pts)
+    assert field._remote is True
+    assert len(seen_cache_roots) == 1
+    assert Path(seen_cache_roots[0]).is_dir()
+
+    class _FailingNativeSampler:
+        def __init__(self, loc, cache_root="", normal_source="lasagna"):
+            raise RuntimeError(f"Cannot fetch auxiliary group: {secret_url}")
+
+    fake_vc_vol.NormalSampler = _FailingNativeSampler
+    with pytest.raises(ValueError) as err:
+        OrientedField(manifest, pts, pts)
+    assert str(err.value) == "Cannot read remote Lasagna winding field (RuntimeError)"
+    assert "TOPSECRET" not in str(err.value)
+    assert "example.invalid" not in str(err.value)
