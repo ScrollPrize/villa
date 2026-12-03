@@ -604,6 +604,32 @@ def test_direct_write_anchor_restrains_unpinned_pixels_that_get_gradient():
     assert anchored < 0.2 * free
 
 
+def test_direct_write_smoothing_spreads_the_correction():
+    # Pins on one sheet asking for a wobbling radius: without the membrane the
+    # change of the gaps is rough between adjacent nodes; with it the change
+    # is smoother (and the pins are met less exactly), and 0 is the default.
+    from gap_pinning import direct_write, strip_gaps
+
+    def run(**kwargs):
+        params, make = _model()
+        pins = _pins(make, [6], 150, seed=7,
+                     extra=lambda sheet, theta, z: 3.0 * torch.sin(5 * theta))
+        start = strip_gaps(make()).detach().clone()
+        out = direct_write(make, params.logits, pins,
+                           _settings(params, write_mode='direct', direct_steps=150, **kwargs),
+                           log=lambda *_: None)
+        change = strip_gaps(make()).detach() - start
+        rough = float((change[1:] - change[:-1]).pow(2).sum() + (change[:, 1:] - change[:, :-1]).pow(2).sum())
+        return rough, out['history'][-1]['mean'], params.logits.detach().clone()
+
+    plain_rough, plain_misfit, plain_logits = run()
+    _, _, zero_logits = run(direct_smoothing=0.0)
+    assert torch.equal(plain_logits, zero_logits)
+    smooth_rough, smooth_misfit, _ = run(direct_smoothing=1.0)
+    assert smooth_rough < 0.5 * plain_rough
+    assert smooth_misfit >= plain_misfit
+
+
 def test_zero_write_passes_write_nothing():
     for mode in ('pixel', 'direct'):
         params, make = _model()

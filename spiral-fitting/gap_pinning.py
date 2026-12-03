@@ -115,6 +115,12 @@ class PinTableSettings:
     direct_steps: int = 200
     direct_lr: float = 2.0e-4
     direct_anchor: float = 1.0
+    # Membrane on the direct write's change of the strip gaps: direct_smoothing
+    # times the squared difference of that change between adjacent strip
+    # nodes (along the angle and across rows), summed and divided by the pin
+    # count, so one edge weighs direct_smoothing against one pin's squared
+    # misfit. 0 (the default) leaves each pin's correction on its own nodes.
+    direct_smoothing: float = 0.0
 
 
 def z_row(z, min_z, max_z, rows):
@@ -981,7 +987,8 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
     (get_transformed_winding_radii) plus direct_anchor times the weighted mean
     squared change of the strip gaps from the starting table, the weight
     being 1 on pixels outside every pin's footprint and 1e-3 inside (so empty
-    regions stay at the hole-filled target). The lower-bounded softplus keeps
+    regions stay at the hole-filled target), plus, with direct_smoothing > 0, a
+    membrane on that change (see the setting). The lower-bounded softplus keeps
     every gap above min_gap; logit 0 stays as stored (the transform pins it to
     zero). Returns the pin misfit (voxels) at step 0 and every check_every
     steps, and the time and peak memory."""
@@ -1003,6 +1010,7 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
     optimiser = torch.optim.Adam([logits], lr=settings.direct_lr)
     history = []
     steps = int(settings.direct_steps)
+    smoothing = float(settings.direct_smoothing)
     for step in range(steps + 1):
         optimiser.zero_grad(set_to_none=True)
         errors, gaps_below = [], []
@@ -1022,7 +1030,13 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
         gaps = lower_bounded_gap(current._get_pinned_scaled_logits()[0, 0],
                                  current.dr_per_winding.detach(), current.min_gap,
                                  current.softplus_bias, current.softplus_scale)
-        regulariser = settings.direct_anchor * (anchor * (gaps - start_gaps).pow(2)).sum() / anchor_total
+        change = gaps - start_gaps
+        regulariser = settings.direct_anchor * (anchor * change.pow(2)).sum() / anchor_total
+        if smoothing > 0:
+            # Column 0 is the transform's pinned logit: it never changes.
+            membrane = smoothing * ((change[1:] - change[:-1]).pow(2).sum()
+                                    + (change[:, 1:] - change[:, :-1]).pow(2).sum()) / n
+            regulariser = regulariser + membrane
         regulariser.backward()
         if step % check_every == 0 or step == steps:
             entry = residual_stats(torch.cat(errors))
