@@ -900,11 +900,36 @@ private:
         if (!cancel && !stream && (!op || !op->miss) && work.size() > 1 &&
             source_ && source_->can_batch() && chunk_bytes_ <= ZarrStorage::max_merged_bytes &&
             !spec_.caller_thread_only && !channel_policy_->enabled.load(std::memory_order_acquire)) {
+            ChannelPolicy::ActiveReadScope read_watch;
+            {
+                std::unordered_set<std::string> initial_fks;
+                initial_fks.reserve(work.size());
+                for (const auto& item : work)
+                    initial_fks.insert(flight_key(spec_.identity + "|" + key(item.idx)));
+                read_watch.start(*channel_policy_, std::move(initial_fks));
+            }
             const auto misses = serve_cached_at_start(work, out_strides, op, output);
+            if (misses.empty()) return;
+            {
+                std::unordered_set<std::string> miss_fks;
+                miss_fks.reserve(misses.size());
+                for (const auto* item : misses)
+                    miss_fks.insert(flight_key(spec_.identity + "|" + key(item->idx)));
+                read_watch.keep_only(std::move(miss_fks));
+            }
+            std::vector<std::string> retired_fks;
+            retired_fks.reserve(ZarrStorage::max_batch_chunks);
             for (std::span<const Work* const> todo(misses); !todo.empty();) {
                 const auto n = std::min(todo.size(), ZarrStorage::max_batch_chunks);
-                run_sharded(todo.first(n), todo.subspan(n), out_strides, op, output, session, session_planned);
+                const auto batch = todo.first(n);
+                run_sharded(batch, todo.subspan(n), out_strides, op, output, session, session_planned, read_watch.get());
                 todo = todo.subspan(n);
+                if (!todo.empty()) {
+                    retired_fks.clear();
+                    for (const auto* item : batch)
+                        retired_fks.push_back(flight_key(spec_.identity + "|" + key(item->idx)));
+                    read_watch.retire(retired_fks);
+                }
             }
             return;
         }
@@ -1762,7 +1787,9 @@ private:
             else {
                 auto claim=channel_policy_->reads.acquire(flight_key(ck));
                 if(cached_only&&!claim.owner())return {false,nullptr};
-                loaded=claim.resolve(produce);
+                const bool joined=!claim.owner();
+                try { loaded=claim.resolve(produce); }
+                catch (const HttpRangeChanged&) { if (joined) continue; throw; }
             }
             if(!loaded->available) {
                 if(cached_only)return {false,nullptr};
@@ -2252,9 +2279,10 @@ private:
     // for a late fill whose exact byte identity (or missing state) matches a same-process
     // remote sharded fetch receipt for `shard_path`. Unverified entries are never returned.
     VerifiedFill try_verified_completed_fill(const std::string& k, const std::string& ck,
-                                             const std::string& fk, const std::string& shard_path)
+                                             const std::string& fk, const std::string& shard_path,
+                                             const ChannelPolicy::ActiveReadWatch* watch = nullptr)
     {
-        const auto fills = channel_policy_->lookup_completed_fills(fk, shard_path);
+        const auto fills = channel_policy_->lookup_completed_fills(fk, shard_path, watch);
         if (fills.empty()) return {};
 
         struct PendingSnap {
@@ -2319,7 +2347,9 @@ private:
             if (!layer_root.empty()) {
                 for (auto it = pending_snaps.rbegin(); it != pending_snaps.rend(); ++it) {
                     if (it->write_root != layer_root) continue;
-                    return VerifiedFill{true, it->chunk, {it->revision}, false, false, true};
+                    auto revs = match_chunk(it->chunk);
+                    if (revs.empty()) revs.push_back(it->revision);
+                    return VerifiedFill{true, it->chunk, std::move(revs), false, false, true};
                 }
             }
         }
@@ -2350,7 +2380,8 @@ private:
     // its own SingleFlight claim.
     void run_sharded(std::span<const Work* const> work, std::span<const Work* const> remaining,
                      const std::vector<Index>& out_strides, const PointOp* op, const BoxOutput* output,
-                     std::optional<ZarrStorage::ReadSession>& session, bool& session_planned)
+                     std::optional<ZarrStorage::ReadSession>& session, bool& session_planned,
+                     const ChannelPolicy::ActiveReadWatch* watch = nullptr)
     {
         using Claim = SingleFlight<std::shared_ptr<const ChunkLoad>>::Claim;
         using Match = ZarrStorage::ReadSession::RevisionMatch;
@@ -2401,7 +2432,7 @@ private:
                 const auto fk = flight_key(ck);
                 const auto& claim = slot.claim.emplace(channel_policy_->reads.acquire(fk));
                 if (claim.owner()) {
-                    auto filled = try_verified_completed_fill(slot.key, ck, fk, slot.shard_path);
+                    auto filled = try_verified_completed_fill(slot.key, ck, fk, slot.shard_path, watch);
                     if (filled.found) {
                         auto [match, rev] = select_verified_revision(filled.revisions, session);
                         if (match == Match::Compatible) {
@@ -2499,9 +2530,16 @@ private:
                 auto& slot = batch_slots[i];
                 if (!slot.claim) return;
                 try {
-                    const auto loaded = slot.claim->resolve([]() -> std::shared_ptr<const ChunkLoad> {
-                        throw std::logic_error("shard batch producer did not complete");
-                    });
+                    std::shared_ptr<const ChunkLoad> loaded;
+                    try {
+                        loaded = slot.claim->resolve([]() -> std::shared_ptr<const ChunkLoad> {
+                            throw std::logic_error("shard batch producer did not complete");
+                        });
+                    } catch (const HttpRangeChanged&) {
+                        slot.claim.reset();
+                        slot.refetch = true;  // another reader's session failed; evaluate under ours
+                        return;
+                    }
                     slot.claim.reset();
                     if (!loaded->available || !loaded->complete || !loaded->shard_revision.valid ||
                         loaded->shard_revision.path != slot.shard_path) {
@@ -2563,7 +2601,9 @@ private:
             else {
                 auto claim=channel_policy_->reads.acquire(flight_key(ck));
                 if(cached_only&&!claim.owner())return {false,nullptr};
-                loaded=claim.resolve(produce);
+                const bool joined=!claim.owner();
+                try { loaded=claim.resolve(produce); }
+                catch (const HttpRangeChanged&) { if (joined) continue; throw; }
             }
             if(!loaded->available) {
                 if(cached_only)return {false,nullptr};

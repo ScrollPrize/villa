@@ -236,7 +236,8 @@ A batched read serves the chunks cached on disk and in memory when it begins
 without revalidation, as before. A cache entry that another reader in the same
 process finishes caching after the read began is reused when its exact bytes
 (or missing state) match a bounded in-memory receipt for a compatible shard
-revision, without issuing an extra source request. Incompatible or unverified
+revision (with receipts for an active batched read's misses retained until that
+read finishes), without issuing an extra source request. Incompatible or unverified
 late cache entries (including cross-process disk files without revision proof)
 are never silently mixed: the read fetches them under its pinned shard revision,
 or joins an in-flight load of the same revision. Cancelable,

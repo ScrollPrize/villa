@@ -43,6 +43,7 @@ class ZarrStorage {
         std::vector<std::uint8_t> bytes;
         std::uint64_t total = 0, start = 0, epoch = 0, id = 0, hash = 0;
         std::string etag, modified;
+        bool etag_names_bytes = true;
         std::size_t tracked_bytes = 0;
         std::shared_ptr<IndexMemoryTracker> tracker;
         mutable bool evicted = false;  // guarded by ZarrStorage::index_mutex_
@@ -87,6 +88,7 @@ public:
     // Non-owning per-shard revision pin inside a single read request.
     struct ShardPin {
         bool initialized = false, exists = true, retained = false, committed = false, refreshing = false;
+        bool etag_names_bytes = true;
         std::weak_ptr<const IndexData> index;
         std::uint64_t index_id = 0, superseded_index_id = 0, total = 0, index_hash = 0, reval_gen = 0;
         std::string etag, modified;
@@ -372,9 +374,9 @@ private:
         return h ? h : 1ULL;
     }
 
-    static bool is_strong_etag(std::string_view tag)
+    static bool is_strong_etag(std::string_view tag, bool names_bytes = true)
     {
-        return tag.size() >= 2 && tag.front() == '"' && tag.back() == '"' &&
+        return names_bytes && tag.size() >= 2 && tag.front() == '"' && tag.back() == '"' &&
             std::all_of(tag.begin() + 1, tag.end() - 1, [](unsigned char c) {
                 return c == '!' || (c >= '#' && c <= '~') || c >= 0x80;
             });
@@ -382,8 +384,8 @@ private:
 
     static ShardRevision make_revision(const std::string& path, const std::shared_ptr<const IndexData>& index)
     {
-        return index ? ShardRevision{true, true, path, index->etag, index->modified, index->total, index->hash}
-                     : ShardRevision{true, false, path, {}, {}, 0, 0};
+        return index ? ShardRevision{true, true, path, index->etag, index->modified, index->total, index->hash, index->etag_names_bytes}
+                     : ShardRevision{true, false, path, {}, {}, 0, 0, true};
     }
 
     static bool revisions_compatible(const ShardPin& pin, const ShardRevision& rev,
@@ -392,7 +394,7 @@ private:
         if (pin.exists != rev.exists) return false;
         if (!pin.exists) return true;
         if (pin.total != rev.total || pin.etag != rev.etag) return false;
-        if (is_strong_etag(pin.etag)) return true;
+        if (is_strong_etag(pin.etag, pin.etag_names_bytes && rev.etag_names_bytes)) return true;
         if ((!pin.modified.empty() || !rev.modified.empty()) && pin.modified != rev.modified) return false;
         if (cand)
             if (auto pinned = pin.index.lock(); pinned && cand->bytes != pinned->bytes) return false;
@@ -412,6 +414,7 @@ private:
         pin.index = idx;
         pin.index_id = idx ? idx->id : 0;
         pin.etag = rev.etag;
+        pin.etag_names_bytes = rev.etag_names_bytes;
         pin.modified = rev.modified;
         pin.total = rev.total;
         pin.index_hash = rev.index_hash;
@@ -433,7 +436,7 @@ private:
             pin.retained = false;
             if (!same_obj) ++pin.reval_gen;
             pin.unvalidated_uses = same_obj ? (pin.unvalidated_uses + pos_count) : pos_count;
-        } else if (!is_strong_etag(pin.etag)) {
+        } else if (!is_strong_etag(pin.etag, pin.etag_names_bytes)) {
             pin.unvalidated_uses += pos_count;
         }
     }
@@ -581,8 +584,8 @@ private:
                         it != session->shards.end() && it->second.initialized &&
                         it->second.reval_gen == join_reval->new_reval_gen &&
                         it->second.index_id == join_reval->result.index->id &&
-                        (is_strong_etag(it->second.etag) || it->second.unvalidated_uses < max_batch_chunks)) {
-                        if (!is_strong_etag(it->second.etag)) it->second.unvalidated_uses += pos_count;
+                        (is_strong_etag(it->second.etag, it->second.etag_names_bytes) || it->second.unvalidated_uses < max_batch_chunks)) {
+                        if (!is_strong_etag(it->second.etag, it->second.etag_names_bytes)) it->second.unvalidated_uses += pos_count;
                         admitted = true;
                     }
                 }
@@ -673,7 +676,7 @@ private:
                         if (ticket.action == RefreshAction::ReacquireUpdated)
                             return acquire_session_index(path, positions, false, session);
                     }
-                    const bool strong = is_strong_etag(pin_copy.etag);
+                    const bool strong = is_strong_etag(pin_copy.etag, pin_copy.etag_names_bytes);
                     if (!has_missing && strong) {
                         touch_cached_index(path, pinned_index);
                         return IndexLookup{std::move(pinned_index), !pin_copy.committed && pin_copy.retained};
@@ -737,7 +740,7 @@ private:
             } else if (!force_refresh && (current || !pin.exists) &&
                        ((pin.superseded_index_id != 0 && lookup.index && pin.superseded_index_id == lookup.index->id) ||
                         (!pin.retained && lookup.retained))) {
-                if (!is_strong_etag(pin.etag) && current) pin.unvalidated_uses += pos_count;
+                if (!is_strong_etag(pin.etag, pin.etag_names_bytes) && current) pin.unvalidated_uses += pos_count;
                 return IndexLookup{std::move(current), false};
             } else if (!revisions_compatible(pin, lookup.index)) {
                 if (!force_refresh && !pin.retained && lookup.retained && pin.exists && !current) {
@@ -818,7 +821,7 @@ private:
 
             std::sort(members.begin(), members.end(), [](const Member& a, const Member& b) { return a.start < b.start; });
             std::vector<Range> ranges;
-            const bool strong_etag = is_strong_etag(lookup.index->etag);
+            const bool strong_etag = is_strong_etag(lookup.index->etag, lookup.index->etag_names_bytes);
             for (const auto& m : members) {
                 if (strong_etag && !ranges.empty()) {
                     auto& last = ranges.back();
@@ -988,7 +991,7 @@ private:
         const auto range = parse_range(response.content_range);
         if (range.first != offset || range.last - range.first + 1 != length)
             validate_range(range, offset, length, total);
-        if (response.etag != etag || (!is_strong_etag(etag) && response.modified != modified))
+        if (response.etag != etag || (!is_strong_etag(etag, lookup.index->etag_names_bytes && response.etag_names_bytes) && response.modified != modified))
             changed_shard(path, lookup, can_retry, HttpRangeChanged("shard changed during ranged read"));
         if (range.total != total)
             changed_shard(path, lookup, can_retry, HttpRangeChanged("shard changed during ranged read: invalid HTTP Content-Range total"));
@@ -1045,7 +1048,7 @@ private:
                 if (const auto* cached = indexes_.peek(path)) {
                     const auto& index = **cached;
                     bool has_invalid = false;
-                    bool all_present = can_batch() && !positions.empty() && is_strong_etag(index.etag);
+                    bool all_present = can_batch() && !positions.empty() && is_strong_etag(index.etag, index.etag_names_bytes);
                     const auto check_inner = [&](std::size_t inner) {
                         const auto st = layout_.probe_entry(index.bytes, inner, index.total).state;
                         if (st == ShardLayout::EntryState::Invalid) { has_invalid = true; all_present = false; return false; }
@@ -1111,6 +1114,7 @@ private:
                 index->epoch = my_flight->epoch;
                 index->id = next_index_id_.fetch_add(1, std::memory_order_relaxed);
                 index->etag = response.etag;
+                index->etag_names_bytes = response.etag_names_bytes;
                 index->modified = response.modified;
                 validate_range(range, index->start, layout_.indexBytes, range.total);
                 layout_.validate(index->bytes, index->total);

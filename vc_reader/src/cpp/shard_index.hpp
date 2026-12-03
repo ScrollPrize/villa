@@ -124,6 +124,7 @@ struct ShardRevision {
     std::string modified;
     std::uint64_t total = 0;
     std::uint64_t index_hash = 0;
+    bool etag_names_bytes = true;
 };
 
 // Keep index and payload on the same opened file across atomic replacements.

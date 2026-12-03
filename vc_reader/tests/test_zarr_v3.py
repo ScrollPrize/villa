@@ -3872,6 +3872,294 @@ class CacheFillRevisionTests(RemoteFixtureCase):
                     self.assertIsInstance(out, RuntimeError)
                     self.assertRegex(str(out), 'changed')
 
+    def test_receipt_eviction_does_not_regress_compatible_fill_availability(self):
+        # Cross-key 1 MiB LRU eviction (RE-1: 3,600 unrelated chunks) and same-key uncached churn
+        # (RE-2: 5 newer revisions read without caching) must not evict an active batched read's
+        # compatible receipt while the cached chunk remains resident in MemoryCache / slab / mmap.
+        n_shards = 60  # 60 * 64 = 3,840 chunks
+        name = 'race-evict-60'
+        path = self.root / name
+        (path / 'c/0').mkdir(parents=True)
+        (path / 'zarr.json').write_text(json.dumps(dict(
+            zarr_format=3, node_type='array', shape=[4, 4 * n_shards * self.INNER], data_type='uint8',
+            chunk_grid=dict(name='regular', configuration=dict(chunk_shape=[4, 4 * self.INNER])),
+            chunk_key_encoding=dict(name='default', configuration=dict(separator='/')),
+            fill_value=0, attributes={}, dimension_names=['y', 'x'],
+            codecs=[dict(name='sharding_indexed', configuration=dict(
+                chunk_shape=[4, 4], codecs=[dict(name='bytes')],
+                index_codecs=[dict(name='bytes', configuration=dict(endian='little')), dict(name='crc32c')],
+                index_location='end'))])))
+        old_s0 = self.shard_bytes('old', 0)
+        new_s0 = self.shard_bytes('new', 0)
+        other_s = self.shard_bytes('old', 1)
+        for s in range(n_shards):
+            (path / f'c/0/{s}').write_bytes(old_s0 if s == 0 else other_s)
+
+        import socket
+        for cache_kind in ('memory', 'slab', 'mmap'):
+            for fault in ('403', '412'):
+                with self.subTest(re1_cache=cache_kind, fault=fault):
+                    (path / 'c/0/0').write_bytes(old_s0)
+                    state = dict(held_once=False, deny=False, c16_req=0)
+                    lock = threading.Lock()
+                    entered, release = threading.Event(), threading.Event()
+                    serve = self.serve(name, 'strong', [], entered, release, replace_on_hold=False)
+
+                    def hook(handler):
+                        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        if handler.path == f'/{name}/c/0/0':
+                            rng = handler.headers.get('Range') or ''
+                            if rng.startswith('bytes=') and not rng.startswith('bytes=-'):
+                                lo, hi = (int(x) for x in rng.removeprefix('bytes=').split('-'))
+                                with lock:
+                                    if lo <= 16 * 16 and hi >= 16 * 16 + 15:
+                                        state['c16_req'] += 1
+                            with lock:
+                                if state['deny']:
+                                    handler.send_error(403)
+                                    return True
+                        return serve(handler)
+
+                    self.server.request_hook = hook
+                    url = f'{self.url}/{name}'
+                    mc = MemoryCache(64 << 20) if cache_kind == 'memory' else None
+                    cdir = self.cache / f're1-{cache_kind}-{fault}' if cache_kind != 'memory' else None
+                    rmode = cache_kind if cache_kind in ('slab', 'mmap') else 'slab'
+                    try:
+                        with ZarrReader.open(url, cache_dir=cdir, memory_cache=mc, read_mode=rmode, threads=2, connections=4) as a, \
+                             ZarrReader.open(url, cache_dir=cdir, memory_cache=mc, read_mode=rmode, threads=4, connections=8) as b, \
+                             ZarrReader.open(url, cache_dir=None, memory_cache=mc, read_mode=rmode, threads=4, connections=8) as noise, \
+                             ThreadPoolExecutor(2) as pool:
+                            sels = [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)]
+                            fut = pool.submit(a.read_many, sels)
+                            self.assertTrue(entered.wait(10))
+                            self.fill(b, 16, cache_kind)
+                            _ = noise[0:4, 4 * 64:4 * (64 + 3600)]
+                            with lock:
+                                if fault == '403':
+                                    state['deny'] = True
+                                else:
+                                    self.replace(name, 0)
+                            release.set()
+                            out = np.concatenate(fut.result(timeout=20), axis=1)
+                        self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                        self.assertEqual(state['c16_req'], 1)
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
+
+        # RE-2: Same-key uncached churn across 5 newer revisions while R_old stays in MemoryCache
+        for fault in ('403', '412'):
+            with self.subTest(re2_fault=fault):
+                rname = f'race-re2-{fault}'
+                rpath = self.make_array(rname)
+                state = dict(deny=False, c16_after_churn=0, rev_blobs={0: (rpath / 'c/0/0').read_bytes()})
+                for rv in range(1, 6):
+                    body = bytearray(b'\0' * (rv * 16))
+                    idx = []
+                    for i in range(self.INNER):
+                        payload = bytes([(50 + rv * 17 + i) % 256]) * 16
+                        idx += [len(body), len(payload)]
+                        body += payload
+                    enc = np.array(idx, dtype='<u8').tobytes()
+                    state['rev_blobs'][rv] = bytes(body + enc + crc32c(enc).to_bytes(4, 'little'))
+                state['cur'] = 0
+                lock = threading.Lock()
+                entered, release = threading.Event(), threading.Event()
+                held_flag = dict(done=False)
+
+                def re2_hook(handler):
+                    if handler.path != f'/{rname}/c/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    ifm = handler.headers.get('If-Match')
+                    is_idx = rng.startswith('bytes=-')
+                    with lock:
+                        cur = state['cur']
+                        blob = state['rev_blobs'][cur]
+                        first_hold = (not is_idx and not held_flag['done'] and rng == 'bytes=0-255')
+                        if first_hold:
+                            held_flag['done'] = True
+                        elif not is_idx and cur >= 5:
+                            state['c16_after_churn'] += 1
+                        deny = state['deny'] and not first_hold
+                    if first_hold:
+                        etag = f'"{hashlib.sha256(blob).hexdigest()}"'
+                        entered.set()
+                        release.wait(15)
+                        part = blob[0:256]
+                        handler.send_response(206)
+                        handler.send_header('ETag', etag)
+                        handler.send_header('Content-Range', f'bytes 0-255/{len(blob)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+                    if deny:
+                        handler.send_error(403)
+                        return True
+                    etag = f'"{hashlib.sha256(blob).hexdigest()}"'
+                    if ifm and ifm != etag:
+                        handler.send_error(412)
+                        return True
+                    if is_idx:
+                        sz = int(rng[7:])
+                        s, e = len(blob) - sz, len(blob) - 1
+                    else:
+                        s, e = (int(x) for x in rng.removeprefix('bytes=').split('-'))
+                    part = blob[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('ETag', etag)
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+
+                self.server.request_hook = re2_hook
+                url = f'{self.url}/{rname}'
+                mc = MemoryCache(16 << 20)
+                try:
+                    with ZarrReader.open(url, memory_cache=mc, threads=2, connections=4) as a, \
+                         ZarrReader.open(url, memory_cache=mc, threads=2, connections=4) as b, \
+                         ThreadPoolExecutor(2) as pool:
+                        sels = [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)]
+                        fut = pool.submit(a.read_many, sels)
+                        self.assertTrue(entered.wait(10))
+                        self.fill(b, 16, 'memory')
+                        for rv in range(1, 6):
+                            with lock:
+                                state['cur'] = rv
+                            with ZarrReader.open(url, memory_cache=None, cache_dir=None, threads=1) as u:
+                                self.assertEqual(int(u[0:4, 64:68][0, 0]), (50 + rv * 17 + 16) % 256)
+                        with lock:
+                            state['c16_after_churn'] = 0
+                            if fault == '403':
+                                state['deny'] = True
+                        release.set()
+                        out = np.concatenate(fut.result(timeout=20), axis=1)
+                    self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                    self.assertEqual(state['c16_after_churn'], 0)
+                finally:
+                    release.set()
+                    self.server.request_hook = None
+
+    def test_joined_singleflight_isolates_foreign_session_revision_failure(self):
+        # Reader A is pinned to R_old from Batch 1; shard 0 switches to R_new before Batch 2.
+        # Reader A claims chunk 16 first (failing its session with HttpRangeChanged / 412), while
+        # unpinned Reader C joins chunk 16 concurrently: A must fail, and C must refetch under its
+        # own ReadSession and succeed cleanly with R_new.
+        name = 'race-foreign-sf-fail'
+        self.make_array(name)
+        a_b1_held, release_a_b1 = threading.Event(), threading.Event()
+        a_c16_held, release_a_c16 = threading.Event(), threading.Event()
+        serve = self.serve(name, 'strong', [], a_b1_held, release_a_b1, replace_on_hold=True)
+        c16_412_seen = dict(done=False)
+        lock = threading.Lock()
+
+        def hook(handler):
+            if handler.path == f'/{name}/c/0/0':
+                rng = handler.headers.get('Range') or ''
+                ifm = handler.headers.get('If-Match')
+                if not rng.startswith('bytes=-') and ifm:
+                    with lock:
+                        first_412 = (a_b1_held.is_set() and not c16_412_seen['done'] and rng == 'bytes=256-271')
+                        if first_412:
+                            c16_412_seen['done'] = True
+                    if first_412:
+                        a_c16_held.set()
+                        release_a_c16.wait(10)
+            return serve(handler)
+
+        self.server.request_hook = hook
+        url = f'{self.url}/{name}'
+        try:
+            with ZarrReader.open(url, memory_cache=None, threads=2, connections=4) as a, \
+                 ZarrReader.open(url, memory_cache=None, threads=2, connections=4) as c, \
+                 ThreadPoolExecutor(2) as pool:
+                fut_a = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                self.assertTrue(a_b1_held.wait(10))
+                release_a_b1.set()
+                self.assertTrue(a_c16_held.wait(10))
+                fut_c = pool.submit(c.read_many, [np.s_[0:4, 60:64], np.s_[0:4, 64:68]])
+                time.sleep(0.05)
+                release_a_c16.set()
+                with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                    fut_a.result(timeout=15)
+                out_c = np.concatenate(fut_c.result(timeout=15), axis=1)
+                self.assertEqual(self.origins_at(out_c, [15, 16]), {0: {'new'}})
+        finally:
+            release_a_b1.set()
+            release_a_c16.set()
+            self.server.request_hook = None
+
+    def origins_at(self, out, chunks):
+        found = {}
+        for pos, j in enumerate(chunks):
+            shard, i = divmod(j, self.INNER)
+            value = int(out[0, 4 * pos])
+            names = [r for r, bases in self.BASES.items() if value == (bases[shard] + i) % 256]
+            found.setdefault(shard, set()).add(names[0] if names else 'fill' if value == 0 else f'?{value}')
+        return found
+
+    def test_batched_read_and_verified_disk_fill_report_activity_meter(self):
+        # Upstream ActivityMeter (#2849) integration: batched network requests, read-start disk hits,
+        # and verified completed disk fills during a batched read all maintain balanced active gauges
+        # and exact disk_completed == stats()['disk_hits'] / network_started == stats()['remote_fetches'].
+        from vc_reader import _reader
+        name = 'race-activity-meter'
+        self.make_array(name)
+        url = f'{self.url}/{name}'
+        cdir = self.cache / 'activity-disk'
+        meter = _reader.ActivityMeter()
+
+        def open_metered(**kw):
+            base = ZarrReader.open(url, **kw)
+            settings = dict(base._settings)
+            cache = base.memory_cache
+            base.close()
+            opts = base._options
+            opts.activity = meter
+            opened = _reader.open_array(settings['location'], opts, settings['group'],
+                                        settings['level_key'], settings['meta'], settings['attrs'])
+            return ZarrReader(settings, cache, opened=opened)
+
+        a_held, release_a = threading.Event(), threading.Event()
+        self.server.request_hook = self.serve(name, 'strong', [], a_held, release_a, replace_on_hold=False)
+        try:
+            with open_metered(cache_dir=cdir, memory_cache=None, read_mode='slab', threads=2, connections=4) as a, \
+                 ZarrReader.open(url, cache_dir=cdir, memory_cache=None, read_mode='slab', threads=2, connections=4) as b, \
+                 ThreadPoolExecutor(2) as pool:
+                fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                self.assertTrue(a_held.wait(10))
+                self.fill(b, 16, 'slab')
+                release_a.set()
+                out = np.concatenate(fut.result(timeout=15), axis=1)
+                a.flush()
+                self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                st_a = a.stats()
+                snap = meter.snapshot()
+                self.assertEqual(snap['network_active'], 0)
+                self.assertEqual(snap['disk_active'], 0)
+                self.assertEqual(snap['network_started'], st_a['remote_fetches'])
+                self.assertEqual(snap['disk_completed'], st_a['disk_hits'])
+                self.assertGreaterEqual(st_a['disk_hits'], 1)  # chunk 16 verified completed disk fill
+        finally:
+            release_a.set()
+            self.server.request_hook = None
+
+        # Warm read-start disk hits through serve_cached_at_start also report to ActivityMeter
+        prev_snap = meter.snapshot()
+        with open_metered(cache_dir=cdir, memory_cache=None, read_mode='slab', threads=2, connections=4) as warm:
+            out_w = np.concatenate(warm.read_many([np.s_[0:4, 0:4], np.s_[0:4, 64:68]]), axis=1)
+            self.assertEqual(self.origins_at(out_w, [0, 16]), {0: {'old'}})
+            st_w = warm.stats()
+            snap2 = meter.snapshot()
+            self.assertEqual(st_w['remote_fetches'], 0)
+            self.assertEqual(snap2['network_started'], prev_snap['network_started'])
+            self.assertEqual(snap2['disk_completed'] - prev_snap['disk_completed'], st_w['disk_hits'])
+            self.assertEqual(snap2['disk_active'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

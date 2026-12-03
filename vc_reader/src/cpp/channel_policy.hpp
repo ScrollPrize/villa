@@ -6,11 +6,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "lru.hpp"
 #include "platform_io.hpp"
@@ -116,6 +118,74 @@ struct CompletedFill {
 struct ChannelPolicy {
     static constexpr std::size_t kCompletedFillBudget = 1ull << 20;
     static constexpr std::size_t kMaxFillsPerKey = 4;
+    static constexpr std::size_t kMaxWatchedFillsPerKey = 16;
+
+    struct ActiveReadWatch {
+        std::unordered_set<std::string> wanted;
+        std::unordered_map<std::string, std::vector<CompletedFill>> captured;
+    };
+
+    class ActiveReadScope {
+    public:
+        ActiveReadScope() = default;
+        ActiveReadScope(const ActiveReadScope&) = delete;
+        ActiveReadScope& operator=(const ActiveReadScope&) = delete;
+        ~ActiveReadScope() { reset(); }
+
+        void start(ChannelPolicy& policy, std::unordered_set<std::string> wanted)
+        {
+            reset();
+            if (wanted.empty()) return;
+            watch_.wanted = std::move(wanted);
+            policy_ = &policy;
+            std::lock_guard lock(policy_->fills_mutex);
+            it_ = policy_->active_watches_.insert(policy_->active_watches_.end(), &watch_);
+            active_ = true;
+        }
+
+        void keep_only(std::unordered_set<std::string> remaining)
+        {
+            if (!active_) return;
+            if (remaining.empty()) { reset(); return; }
+            std::lock_guard lock(policy_->fills_mutex);
+            watch_.wanted = std::move(remaining);
+            for (auto it = watch_.captured.begin(); it != watch_.captured.end();) {
+                if (!watch_.wanted.contains(it->first)) it = watch_.captured.erase(it);
+                else ++it;
+            }
+        }
+
+        void retire(const std::vector<std::string>& keys)
+        {
+            if (!active_ || keys.empty()) return;
+            std::lock_guard lock(policy_->fills_mutex);
+            for (const auto& k : keys) {
+                watch_.wanted.erase(k);
+                watch_.captured.erase(k);
+            }
+        }
+
+        void reset() noexcept
+        {
+            if (!active_) return;
+            {
+                std::lock_guard lock(policy_->fills_mutex);
+                policy_->active_watches_.erase(it_);
+                watch_.wanted.clear();
+                watch_.captured.clear();
+            }
+            policy_ = nullptr;
+            active_ = false;
+        }
+
+        const ActiveReadWatch* get() const noexcept { return active_ ? &watch_ : nullptr; }
+
+    private:
+        ActiveReadWatch watch_;
+        ChannelPolicy* policy_ = nullptr;
+        std::list<ActiveReadWatch*>::iterator it_{};
+        bool active_ = false;
+    };
 
     std::atomic<bool> enabled{false};
     std::mutex mutex;
@@ -131,12 +201,41 @@ struct ChannelPolicy {
     mutable std::mutex fills_mutex;
     std::atomic<bool> has_fills{false};
     Lru<std::vector<CompletedFill>> completed_fills{kCompletedFillBudget};
+    std::list<ActiveReadWatch*> active_watches_;
 
     static bool same_revision(const ShardRevision& a, const ShardRevision& b) noexcept
     {
         return a.valid == b.valid && a.exists == b.exists && a.total == b.total &&
-               a.index_hash == b.index_hash && a.path == b.path &&
-               a.etag == b.etag && a.modified == b.modified;
+               a.index_hash == b.index_hash && a.etag_names_bytes == b.etag_names_bytes &&
+               a.path == b.path && a.etag == b.etag && a.modified == b.modified;
+    }
+
+    static bool same_fill(const CompletedFill& a, const CompletedFill& b) noexcept
+    {
+        return a.is_missing == b.is_missing &&
+               a.write_root == b.write_root &&
+               a.sha256 == b.sha256 &&
+               same_revision(a.revision, b.revision);
+    }
+
+    static bool is_dead_transient_fill(const CompletedFill& e) noexcept
+    {
+        return !e.is_missing && e.write_root.empty() && e.chunk.expired() && e.pending.expired();
+    }
+
+    static void append_and_prune_fills(std::vector<CompletedFill>& entries, CompletedFill fill,
+                                       std::size_t max_per_key)
+    {
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const CompletedFill& e) {
+            return same_fill(e, fill) || is_dead_transient_fill(e);
+        }), entries.end());
+        entries.push_back(std::move(fill));
+        while (entries.size() > max_per_key) {
+            const auto non_live = std::find_if(entries.begin(), entries.end(), [](const CompletedFill& e) {
+                return e.chunk.expired() && e.pending.expired();
+            });
+            entries.erase(non_live != entries.end() ? non_live : entries.begin());
+        }
     }
 
     static std::size_t fill_cost(const CompletedFill& f) noexcept
@@ -149,33 +248,42 @@ struct ChannelPolicy {
     {
         if (!fill.revision.valid) return;
         std::lock_guard lock(fills_mutex);
+        for (auto* w : active_watches_) {
+            if (w->wanted.contains(flight_key))
+                append_and_prune_fills(w->captured[flight_key], fill, kMaxWatchedFillsPerKey);
+        }
         std::vector<CompletedFill> entries;
         if (const auto* existing = completed_fills.get(flight_key)) entries = *existing;
-        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const CompletedFill& e) {
-            return e.is_missing == fill.is_missing &&
-                   e.write_root == fill.write_root &&
-                   e.sha256 == fill.sha256 &&
-                   same_revision(e.revision, fill.revision);
-        }), entries.end());
-        entries.push_back(std::move(fill));
-        if (entries.size() > kMaxFillsPerKey)
-            entries.erase(entries.begin(), entries.begin() + std::ptrdiff_t(entries.size() - kMaxFillsPerKey));
-        std::size_t cost = flight_key.capacity() + sizeof(std::vector<CompletedFill>);
+        append_and_prune_fills(entries, std::move(fill), kMaxFillsPerKey);
+        std::size_t cost = 64 + flight_key.capacity() + sizeof(std::vector<CompletedFill>) +
+                           (entries.capacity() - entries.size()) * sizeof(CompletedFill);
         for (const auto& e : entries) cost += fill_cost(e);
         completed_fills.put(flight_key, std::move(entries), std::max<std::size_t>(1, cost));
-        if (completed_fills.size()) has_fills.store(true, std::memory_order_release);
+        has_fills.store(true, std::memory_order_release);
     }
 
-    std::vector<CompletedFill> lookup_completed_fills(const std::string& flight_key, const std::string& shard_path)
+    std::vector<CompletedFill> lookup_completed_fills(const std::string& flight_key, const std::string& shard_path,
+                                                      const ActiveReadWatch* watch = nullptr)
     {
         if (!has_fills.load(std::memory_order_acquire)) return {};
         std::lock_guard lock(fills_mutex);
-        const auto* existing = completed_fills.get(flight_key);
-        if (!existing) return {};
         std::vector<CompletedFill> out;
-        out.reserve(existing->size());
-        for (const auto& e : *existing)
-            if (e.revision.valid && e.revision.path == shard_path) out.push_back(e);
+        if (const auto* existing = completed_fills.get(flight_key)) {
+            out.reserve(existing->size());
+            for (const auto& e : *existing)
+                if (e.revision.valid && e.revision.path == shard_path) out.push_back(e);
+        }
+        if (watch) {
+            if (const auto wit = watch->captured.find(flight_key); wit != watch->captured.end()) {
+                for (const auto& e : wit->second) {
+                    if (!e.revision.valid || e.revision.path != shard_path) continue;
+                    const bool dup = std::any_of(out.begin(), out.end(), [&](const CompletedFill& x) {
+                        return same_fill(x, e);
+                    });
+                    if (!dup) out.push_back(e);
+                }
+            }
+        }
         return out;
     }
 
@@ -199,9 +307,10 @@ struct ChannelPolicy {
         std::lock_guard lock(current->mutex);
         auto& policies = current->policies;
         if (auto existing = policies[identity].lock()) return existing;
-        if (policies.size() > 256)
+        if (policies.size() > 256) {
             for (auto it = policies.begin(); it != policies.end();)
                 if (it->second.expired()) it = policies.erase(it); else ++it;
+        }
         auto policy = std::make_shared<ChannelPolicy>();
         policies[identity] = policy;
         return policy;
