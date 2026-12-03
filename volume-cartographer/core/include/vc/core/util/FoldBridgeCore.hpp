@@ -30,7 +30,6 @@ namespace vc::sheet::foldbridge {
 
 inline constexpr float kPi = 3.14159265358979323846f;
 inline constexpr float kDegToRad = kPi / 180.0f;
-inline constexpr float kInvalidSentinel = -1.0f;
 
 // ---------------------------------------------------------------------------
 // 1. Configuration & Data Structures
@@ -38,8 +37,6 @@ inline constexpr float kInvalidSentinel = -1.0f;
 
 struct FoldBridgeConfig {
     float step_ds_l1{3.0f};
-    int max_steps_right{300};
-    int max_steps_left{300};
     std::vector<float> turn_angles_deg{-14.0f, -9.0f, -4.5f, 0.0f, 4.5f, 9.0f, 14.0f};
     std::vector<float> normal_shifts_l1{-1.4f, -0.7f, 0.0f, 0.7f, 1.4f};
     int dipole_half_len_l1{5};
@@ -66,13 +63,9 @@ struct FoldBridgeConfig {
     float tangent_ema_alpha{0.50f};
     float z_smooth_sigma_slices{1.0f};
 
-    static FoldBridgeConfig forRawCT(int maxStepsLeft = 300,
-                                     int maxStepsRight = 300,
-                                     float stepDsL1 = 3.0f) {
+    static FoldBridgeConfig forRawCT(float stepDsL1 = 3.0f) {
         FoldBridgeConfig cfg;
         cfg.step_ds_l1 = stepDsL1;
-        cfg.max_steps_left = maxStepsLeft;
-        cfg.max_steps_right = maxStepsRight;
         cfg.normal_shifts_l1 = {-0.6f, -0.3f, 0.0f, 0.3f, 0.6f};
         cfg.dipole_half_len_l1 = 5;
         cfg.dipole_step_l1 = 0.6f;
@@ -94,13 +87,9 @@ struct FoldBridgeConfig {
         return cfg;
     }
 
-    static FoldBridgeConfig forSurfaceM7(int maxStepsLeft = 300,
-                                         int maxStepsRight = 300,
-                                         float stepDsL1 = 3.0f) {
+    static FoldBridgeConfig forSurfaceM7(float stepDsL1 = 3.0f) {
         FoldBridgeConfig cfg;
         cfg.step_ds_l1 = stepDsL1;
-        cfg.max_steps_left = maxStepsLeft;
-        cfg.max_steps_right = maxStepsRight;
         cfg.w_dipole = 1.00f;
         cfg.w_bridge = 4.80f;
         cfg.w_crest = 2.20f;
@@ -137,12 +126,6 @@ struct Vec2f {
     float x{0.0f};
 };
 
-struct Vec3f {
-    float z{0.0f};
-    float y{0.0f};
-    float x{0.0f};
-};
-
 struct TangentField2D {
     Slice2D ty;
     Slice2D tx;
@@ -163,25 +146,6 @@ struct MarchDirectionResult {
 
     [[nodiscard]] inline std::size_t idx(int i, int s) const {
         return static_cast<std::size_t>(i) * static_cast<std::size_t>(num_cols) + static_cast<std::size_t>(s);
-    }
-};
-
-struct FoldBridgeResult {
-    int num_slices{0};
-    int num_cols{0};
-    int anchor_col_idx{0};
-    float step_l0_vx{0.0f};
-    float median_arc_width_l0_vx{0.0f};
-    float mean_dipole_corr{0.0f};
-
-    std::vector<Vec3f> zyxs_l0;     // [i * num_cols + c]
-    std::vector<Vec2f> local_l1_yx; // [i * num_cols + c]
-    std::vector<float> dipole_corr; // [i * num_cols + c]
-    std::vector<uint8_t> valid;     // [i * num_cols + c]
-    std::vector<float> dipole_template;
-
-    [[nodiscard]] inline std::size_t idx(int i, int c) const {
-        return static_cast<std::size_t>(i) * static_cast<std::size_t>(num_cols) + static_cast<std::size_t>(c);
     }
 };
 
@@ -567,16 +531,12 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
         return tensors;
     }
 
-    // 2.5D strip-coupled structure tensor: compute per-slice integrated J components,
-    // smooth (Jyy, Jxx, Jyx) across adjacent strip slices, then extract eigenvectors.
-    // Truncate = 3.5 preserves >99.95% Gaussian mass while keeping large-sigma Raw-CT fast.
+    // 2.5D strip-coupled structure tensor with bounded in-place sliding ring buffer:
+    // Pass 1 stores per-slice integrated (Jyy, Jxx, Jyx) directly in tensors[i].{ty, tx, coherence}.
+    // Pass 2 smooths across adjacent strip slices using only a `rz`-slice ring buffer (~4 slices)
+    // and overwrites tensors[i] with finalized (ty, tx, coherence), cutting tensor RAM in half
+    // while remaining 100% bitwise deterministic across thread counts.
     constexpr float kTrunc = 3.5f;
-    struct TensorJ {
-        Slice2D jyy;
-        Slice2D jxx;
-        Slice2D jyx;
-    };
-    std::vector<TensorJ> comps(mSlices);
     detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
         const int h = slicesL1[i].height;
         const int w = slicesL1[i].width;
@@ -596,48 +556,99 @@ inline void gaussianFilter3Channels2DNearest(const Slice2D& s0,
             gyx.data[q] = yv * xv;
         }
         detail::gaussianFilter3Channels2DNearest(
-            gy2, gx2, gyx, cfg.tensor_sigma_int, comps[i].jyy, comps[i].jxx, comps[i].jyx, kTrunc);
+            gy2, gx2, gyx, cfg.tensor_sigma_int, tensors[i].ty, tensors[i].tx, tensors[i].coherence, kTrunc);
     });
 
     const auto kz = detail::makeGaussianKernel1D(cfg.tensor_z_smooth_sigma, 2.5f);
     const int rz = static_cast<int>(kz.size()) / 2;
     const int mInt = static_cast<int>(mSlices);
+    const int h0 = slicesL1[0].height;
+    const int w0 = slicesL1[0].width;
 
-    detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
-        const int h = slicesL1[i].height;
-        const int w = slicesL1[i].width;
-        const std::size_t n = static_cast<std::size_t>(h) * static_cast<std::size_t>(w);
-        std::vector<float> syy(n, 0.0f);
-        std::vector<float> sxx(n, 0.0f);
-        std::vector<float> syx(n, 0.0f);
-        for (int d = -rz; d <= rz; ++d) {
-            const float kw = kz[static_cast<std::size_t>(d + rz)];
-            const std::size_t j = static_cast<std::size_t>(detail::clampIndex(static_cast<int>(i) + d, mInt));
-            const float* pyy = comps[j].jyy.data.data();
-            const float* pxx = comps[j].jxx.data.data();
-            const float* pyx = comps[j].jyx.data.data();
+    if (rz == 0) {
+        detail::parallelForIndex(mSlices, workers, [&](std::size_t i) {
+            const std::size_t n = tensors[i].ty.data.size();
             for (std::size_t q = 0; q < n; ++q) {
-                syy[q] += pyy[q] * kw;
-                sxx[q] += pxx[q] * kw;
-                syx[q] += pyx[q] * kw;
+                const float jyy = tensors[i].ty.data[q];
+                const float jxx = tensors[i].tx.data[q];
+                const float jyx = tensors[i].coherence.data[q];
+                const float diff = jxx - jyy;
+                const float rad = std::sqrt(diff * diff + 4.0f * jyx * jyx);
+                const float tr = std::max(jxx + jyy, 1e-6f);
+                tensors[i].coherence.data[q] = std::clamp(rad / tr, 0.0f, 1.0f);
+                const float angTan = 0.5f * std::atan2(2.0f * jyx, diff) + 0.5f * kPi;
+                tensors[i].ty.data[q] = std::sin(angTan);
+                tensors[i].tx.data[q] = std::cos(angTan);
             }
+        });
+        return tensors;
+    }
+
+    const std::size_t ringSize = static_cast<std::size_t>(rz);
+    std::vector<TangentField2D> ring(ringSize);
+    for (std::size_t r = 0; r < ringSize; ++r) {
+        ring[r].ty = Slice2D(h0, w0);
+        ring[r].tx = Slice2D(h0, w0);
+        ring[r].coherence = Slice2D(h0, w0);
+    }
+    TangentField2D outCur;
+    outCur.ty = Slice2D(h0, w0);
+    outCur.tx = Slice2D(h0, w0);
+    outCur.coherence = Slice2D(h0, w0);
+
+    const std::size_t kSize = kz.size();
+    std::vector<const float*> srcY(kSize);
+    std::vector<const float*> srcX(kSize);
+    std::vector<const float*> srcC(kSize);
+
+    for (std::size_t i = 0; i < mSlices; ++i) {
+        const int iInt = static_cast<int>(i);
+        for (int d = -rz; d <= rz; ++d) {
+            const int j = detail::clampIndex(iInt + d, mInt);
+            const TangentField2D& src =
+                (j < iInt) ? ring[static_cast<std::size_t>(j) % ringSize] : tensors[static_cast<std::size_t>(j)];
+            const std::size_t slot = static_cast<std::size_t>(d + rz);
+            srcY[slot] = src.ty.data.data();
+            srcX[slot] = src.tx.data.data();
+            srcC[slot] = src.coherence.data.data();
         }
-        TangentField2D out;
-        out.ty = Slice2D(h, w);
-        out.tx = Slice2D(h, w);
-        out.coherence = Slice2D(h, w);
-        for (std::size_t q = 0; q < n; ++q) {
-            const float diff = sxx[q] - syy[q];
-            const float xy = syx[q];
-            const float rad = std::sqrt(diff * diff + 4.0f * xy * xy);
-            const float tr = std::max(sxx[q] + syy[q], 1e-6f);
-            out.coherence.data[q] = std::clamp(rad / tr, 0.0f, 1.0f);
-            const float angTan = 0.5f * std::atan2(2.0f * xy, diff) + 0.5f * kPi;
-            out.ty.data[q] = std::sin(angTan);
-            out.tx.data[q] = std::cos(angTan);
-        }
-        tensors[i] = std::move(out);
-    });
+
+        detail::parallelForIndex(static_cast<std::size_t>(h0), workers, [&](std::size_t uy) {
+            const std::size_t rowOff = uy * static_cast<std::size_t>(w0);
+            std::vector<float> syy(static_cast<std::size_t>(w0), 0.0f);
+            std::vector<float> sxx(static_cast<std::size_t>(w0), 0.0f);
+            std::vector<float> syx(static_cast<std::size_t>(w0), 0.0f);
+            for (std::size_t s = 0; s < kSize; ++s) {
+                const float kw = kz[s];
+                const float* pyy = srcY[s] + rowOff;
+                const float* pxx = srcX[s] + rowOff;
+                const float* pyx = srcC[s] + rowOff;
+                for (int x = 0; x < w0; ++x) {
+                    const std::size_t ux = static_cast<std::size_t>(x);
+                    syy[ux] += pyy[x] * kw;
+                    sxx[ux] += pxx[x] * kw;
+                    syx[ux] += pyx[x] * kw;
+                }
+            }
+            float* outTy = outCur.ty.data.data() + rowOff;
+            float* outTx = outCur.tx.data.data() + rowOff;
+            float* outCoh = outCur.coherence.data.data() + rowOff;
+            for (int x = 0; x < w0; ++x) {
+                const std::size_t ux = static_cast<std::size_t>(x);
+                const float diff = sxx[ux] - syy[ux];
+                const float xy = syx[ux];
+                const float rad = std::sqrt(diff * diff + 4.0f * xy * xy);
+                const float tr = std::max(sxx[ux] + syy[ux], 1e-6f);
+                outCoh[x] = std::clamp(rad / tr, 0.0f, 1.0f);
+                const float angTan = 0.5f * std::atan2(2.0f * xy, diff) + 0.5f * kPi;
+                outTy[x] = std::sin(angTan);
+                outTx[x] = std::cos(angTan);
+            }
+        });
+
+        std::swap(ring[i % ringSize], tensors[i]);
+        std::swap(tensors[i], outCur);
+    }
 
     return tensors;
 }
@@ -1197,114 +1208,6 @@ inline void maybeSnapAnchorToCrest(const std::vector<Slice2D>& slices,
         ancLocalYx[ui].y += shifts[ui] * ancNrmYx[ui].y;
         ancLocalYx[ui].x += shifts[ui] * ancNrmYx[ui].x;
     }
-}
-
-[[nodiscard]] inline FoldBridgeResult runFoldBridgeOnSlices(
-    const std::vector<float>& zCoordsL0,
-    const std::vector<Slice2D>& slicesL1,
-    int originL1Y,
-    int originL1X,
-    const std::vector<Vec2f>& anchorL0Yx,
-    const std::vector<Vec2f>& anchorTangentYx,
-    const FoldBridgeConfig& cfg = FoldBridgeConfig{},
-    unsigned workers = 1U) {
-    const int mSlices = static_cast<int>(slicesL1.size());
-    if (mSlices == 0 || static_cast<int>(zCoordsL0.size()) != mSlices ||
-        static_cast<int>(anchorL0Yx.size()) != mSlices ||
-        static_cast<int>(anchorTangentYx.size()) != mSlices) {
-        throw std::invalid_argument("runFoldBridgeOnSlices: mismatched slice/anchor array lengths.");
-    }
-
-    std::vector<Vec2f> ancLocalYx(static_cast<std::size_t>(mSlices));
-    std::vector<float> initTh(static_cast<std::size_t>(mSlices));
-    std::vector<Vec2f> ancNrm(static_cast<std::size_t>(mSlices));
-
-    for (int i = 0; i < mSlices; ++i) {
-        const std::size_t ui = static_cast<std::size_t>(i);
-        ancLocalYx[ui].y = (anchorL0Yx[ui].y - 0.5f) * 0.5f - static_cast<float>(originL1Y);
-        ancLocalYx[ui].x = (anchorL0Yx[ui].x - 0.5f) * 0.5f - static_cast<float>(originL1X);
-        const float tn = std::max(std::hypot(anchorTangentYx[ui].y, anchorTangentYx[ui].x), 1e-6f);
-        const float tuy = anchorTangentYx[ui].y / tn;
-        const float tux = anchorTangentYx[ui].x / tn;
-        initTh[ui] = std::atan2(tuy, tux);
-        ancNrm[ui] = Vec2f{-tux, tuy};
-    }
-
-    maybeSnapAnchorToCrest(slicesL1, ancLocalYx, ancNrm, cfg.snap_anchor_radius_l1);
-    const DipoleCalibration cal = calibrateSignedDipoleTemplate(
-        slicesL1, ancLocalYx, ancNrm, cfg.dipole_half_len_l1, cfg.dipole_step_l1);
-
-    const std::vector<TangentField2D> tensors = computeSheetTangentFields(slicesL1, cfg, workers);
-
-    const auto right = marchCoupledViterbiDirection(
-        slicesL1, tensors, ancLocalYx, initTh, cal.templ, cal.ref_ct, +1.0f, cfg.max_steps_right, cfg);
-    const auto left = marchCoupledViterbiDirection(
-        slicesL1, tensors, ancLocalYx, initTh, cal.templ, cal.ref_ct, -1.0f, cfg.max_steps_left, cfg);
-
-    const int wTot = cfg.max_steps_left + cfg.max_steps_right + 1;
-    FoldBridgeResult out;
-    out.num_slices = mSlices;
-    out.num_cols = wTot;
-    out.anchor_col_idx = cfg.max_steps_left;
-    out.step_l0_vx = cfg.step_ds_l1 * 2.0f;
-    out.dipole_template = cal.templ;
-
-    const std::size_t totalElems = static_cast<std::size_t>(mSlices) * static_cast<std::size_t>(wTot);
-    out.zyxs_l0.assign(totalElems, Vec3f{kInvalidSentinel, kInvalidSentinel, kInvalidSentinel});
-    out.local_l1_yx.assign(totalElems, Vec2f{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()});
-    out.dipole_corr.assign(totalElems, 0.0f);
-    out.valid.assign(totalElems, 0U);
-
-    std::vector<float> validColsPerRow(static_cast<std::size_t>(mSlices), 0.0f);
-    double corrSum = 0.0;
-    std::size_t validTotal = 0;
-
-    for (int i = 0; i < mSlices; ++i) {
-        int rowValid = 0;
-        // Reversed left wing (steps max_steps_left down to 1)
-        for (int s = cfg.max_steps_left; s >= 1; --s) {
-            const int dstCol = cfg.max_steps_left - s;
-            const std::size_t srcIdx = left.idx(i, s);
-            const std::size_t dstIdx = out.idx(i, dstCol);
-            out.local_l1_yx[dstIdx] = left.path_yx[srcIdx];
-            out.dipole_corr[dstIdx] = left.corr[srcIdx];
-            out.valid[dstIdx] = left.valid[srcIdx];
-            if (left.valid[srcIdx]) {
-                out.zyxs_l0[dstIdx] = Vec3f{
-                    zCoordsL0[static_cast<std::size_t>(i)],
-                    (left.path_yx[srcIdx].y + static_cast<float>(originL1Y)) * 2.0f + 0.5f,
-                    (left.path_yx[srcIdx].x + static_cast<float>(originL1X)) * 2.0f + 0.5f,
-                };
-                corrSum += static_cast<double>(left.corr[srcIdx]);
-                ++validTotal;
-                ++rowValid;
-            }
-        }
-        // Right wing (steps 0 .. max_steps_right)
-        for (int s = 0; s <= cfg.max_steps_right; ++s) {
-            const int dstCol = cfg.max_steps_left + s;
-            const std::size_t srcIdx = right.idx(i, s);
-            const std::size_t dstIdx = out.idx(i, dstCol);
-            out.local_l1_yx[dstIdx] = right.path_yx[srcIdx];
-            out.dipole_corr[dstIdx] = right.corr[srcIdx];
-            out.valid[dstIdx] = right.valid[srcIdx];
-            if (right.valid[srcIdx]) {
-                out.zyxs_l0[dstIdx] = Vec3f{
-                    zCoordsL0[static_cast<std::size_t>(i)],
-                    (right.path_yx[srcIdx].y + static_cast<float>(originL1Y)) * 2.0f + 0.5f,
-                    (right.path_yx[srcIdx].x + static_cast<float>(originL1X)) * 2.0f + 0.5f,
-                };
-                corrSum += static_cast<double>(right.corr[srcIdx]);
-                ++validTotal;
-                ++rowValid;
-            }
-        }
-        validColsPerRow[static_cast<std::size_t>(i)] = static_cast<float>(rowValid);
-    }
-
-    out.median_arc_width_l0_vx = detail::computeMedian(validColsPerRow) * out.step_l0_vx;
-    out.mean_dipole_corr = validTotal > 0 ? static_cast<float>(corrSum / static_cast<double>(validTotal)) : 0.0f;
-    return out;
 }
 
 // One-sided VC3D ManualAdd / AutoExtend strip resampler:

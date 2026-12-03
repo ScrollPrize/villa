@@ -4,26 +4,41 @@
 #include <vc_reader/array.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace vc::sheet {
 namespace {
 
 namespace fb = vc::sheet::foldbridge;
 
+// Bounded-memory tiling parameters so whole-edge growth (e.g., 400+ lines x 32 cells)
+// stays well under working RAM while keeping standard <=48-line strips single-chunk.
+constexpr std::size_t kMaxChunkCoreLines = 48;
+constexpr std::size_t kChunkHaloLines = 6;
+constexpr std::uint64_t kMaxSlabBatchBytes = 32ULL * 1024ULL * 1024ULL;        // 32 MiB L0 slab batch cap
+constexpr std::uint64_t kWorkerScratchBudgetBytes = 56ULL * 1024ULL * 1024ULL; // 56 MiB Pass-1 worker scratch cap
+constexpr std::uint64_t kChunkWorkingBudgetBytes = 256ULL * 1024ULL * 1024ULL; // 256 MiB target per chunk
+constexpr std::uint64_t kHardMemoryLimitBytes = 512ULL * 1024ULL * 1024ULL;    // 512 MiB hard recoverable cap
+constexpr std::uint64_t kBudgetScratchWorkers = 8ULL;
+
 bool isFiniteVec(const cv::Vec3f& v) noexcept
 {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-std::vector<bool> writeStraightFallback(const SheetWalk& walk,
-                                        std::vector<cv::Vec3f>& guess,
-                                        const SheetWalkProgress& vertexCompleted)
+void writeStraightRange(const SheetWalk& walk,
+                        std::size_t beginLine,
+                        std::size_t endLine,
+                        std::vector<cv::Vec3f>& guess,
+                        const SheetWalkProgress& vertexCompleted)
 {
-    const std::size_t count = walk.origins.size();
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::size_t i = beginLine; i < endLine; ++i) {
         for (int k = 0; k < walk.cells; ++k) {
             guess[i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k)] =
                 walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
@@ -32,59 +47,151 @@ std::vector<bool> writeStraightFallback(const SheetWalk& walk,
             }
         }
     }
-    return std::vector<bool>(guess.size(), true);
 }
 
-// Pick the canonical slice world axis (0=X, 1=Y, 2=Z) most orthogonal to the
-// strip's outward steps so traced lines march within their 2D slice plane
-// (avoiding axis flips when an extending front skews across rounds), breaking
-// near-ties by alignment with the front edge.
-int chooseSliceWorldAxis(const SheetWalk& walk)
+void slicePlaneAxes(int sliceWorldAxis, int& uWorldAxis, int& vWorldAxis) noexcept
 {
-    std::array<double, 3> stepOut{0.0, 0.0, 0.0};
-    double totalStep = 0.0;
-    for (const cv::Vec3f& step : walk.steps) {
-        const double norm = cv::norm(step);
-        if (norm < 1e-4) {
-            continue;
+    // World coordinates are (x, y, z) = axes (0, 1, 2); volume indices are {z, y, x}.
+    // Always order uWorldAxis > vWorldAxis so (uZyxAxis < vZyxAxis), guaranteeing
+    // every 2D slab read from vcr::Array is contiguous row-major [u * vLen + v].
+    if (sliceWorldAxis == 2) {
+        uWorldAxis = 1; // Y
+        vWorldAxis = 0; // X
+    } else if (sliceWorldAxis == 1) {
+        uWorldAxis = 2; // Z
+        vWorldAxis = 0; // X
+    } else {
+        uWorldAxis = 2; // Z
+        vWorldAxis = 1; // Y
+    }
+}
+
+// Pick the canonical slice world axis (0=X, 1=Y, 2=Z) for lines [begin, end)
+// using the local sheet geometry spanned by the front chord e and mean step s:
+// - A lone line (or degenerate front) has no sheet normal, so slice across the
+//   axis its step uses least.
+// - For a strip with sheet normal n = normalize(e x s), slicing at world[a]=const
+//   intersects the sheet along tangent t_a = n x axis_a. Maximizing
+//     |e_hat[a]| * |t_a_hat . s_proj_hat| * inPlaneFrac[a] * tracedFrac[a]
+//   simultaneously ensures (1) adjacent lines step across distinct slices
+//   (|e_hat[a]| > 0, never locking Z on a tilted XY front), (2) the projected
+//   step aligns with the sheet's intersection curve inside the slice, and
+//   (3) lines stay in-plane across curved or skewed rounds.
+int chooseSliceWorldAxis(const SheetWalk& walk, std::size_t begin, std::size_t end)
+{
+    const std::size_t n = end - begin;
+    auto leastStepAxis = [&]() {
+        std::array<double, 3> stepAbs{0.0, 0.0, 0.0};
+        for (std::size_t i = begin; i < end; ++i) {
+            stepAbs[0] += std::abs(static_cast<double>(walk.steps[i][0]));
+            stepAbs[1] += std::abs(static_cast<double>(walk.steps[i][1]));
+            stepAbs[2] += std::abs(static_cast<double>(walk.steps[i][2]));
         }
-        stepOut[0] += std::abs(static_cast<double>(step[0]));
-        stepOut[1] += std::abs(static_cast<double>(step[1]));
-        stepOut[2] += std::abs(static_cast<double>(step[2]));
-        totalStep += norm;
-    }
-
-    std::array<double, 3> edgeSpan{0.0, 0.0, 0.0};
-    if (walk.origins.size() >= 2) {
-        const cv::Vec3f edge = walk.origins.back() - walk.origins.front();
-        edgeSpan[0] = std::abs(static_cast<double>(edge[0]));
-        edgeSpan[1] = std::abs(static_cast<double>(edge[1]));
-        edgeSpan[2] = std::abs(static_cast<double>(edge[2]));
-    }
-
-    if (totalStep < 1e-4) {
-        if (edgeSpan[2] >= edgeSpan[0] && edgeSpan[2] >= edgeSpan[1]) {
+        if (stepAbs[2] <= stepAbs[0] && stepAbs[2] <= stepAbs[1]) {
             return 2;
         }
-        return edgeSpan[0] >= edgeSpan[1] ? 0 : 1;
+        return stepAbs[0] <= stepAbs[1] ? 0 : 1;
+    };
+
+    if (n < 2) {
+        return leastStepAxis();
     }
 
-    // Prefer axes whose mean out-of-plane step magnitude is smallest; within a
-    // 5% tie band, prefer the axis most aligned with the strip front (or Z).
-    const double minOut = std::min({stepOut[0], stepOut[1], stepOut[2]});
-    const double tieTol = 0.05 * totalStep;
-    int bestAxis = 2;
-    double bestEdge = -1.0;
-    for (int axis : {2, 0, 1}) {
-        if (stepOut[static_cast<std::size_t>(axis)] <= minOut + tieTol) {
-            const double span = edgeSpan[static_cast<std::size_t>(axis)];
-            if (span > bestEdge) {
-                bestEdge = span;
-                bestAxis = axis;
+    const cv::Vec3f edge = walk.origins[end - 1] - walk.origins[begin];
+    const double edgeNorm = cv::norm(edge);
+
+    std::array<double, 3> meanStep{0.0, 0.0, 0.0};
+    std::array<double, 3> inPlaneSum{0.0, 0.0, 0.0};
+    std::array<std::size_t, 3> tracedCount{0, 0, 0};
+    std::size_t validSteps = 0;
+
+    for (std::size_t i = begin; i < end; ++i) {
+        const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
+        if (fullStep < 1e-4f) {
+            continue;
+        }
+        ++validSteps;
+        meanStep[0] += static_cast<double>(walk.steps[i][0]);
+        meanStep[1] += static_cast<double>(walk.steps[i][1]);
+        meanStep[2] += static_cast<double>(walk.steps[i][2]);
+        for (int axis = 0; axis < 3; ++axis) {
+            int uAxis = 0;
+            int vAxis = 0;
+            slicePlaneAxes(axis, uAxis, vAxis);
+            const float inPlane = std::hypot(walk.steps[i][uAxis], walk.steps[i][vAxis]);
+            inPlaneSum[static_cast<std::size_t>(axis)] += static_cast<double>(inPlane / fullStep);
+            if (inPlane >= 0.7f * fullStep) {
+                ++tracedCount[static_cast<std::size_t>(axis)];
             }
         }
     }
-    return bestAxis;
+
+    const double stepNorm = std::sqrt(
+        meanStep[0] * meanStep[0] + meanStep[1] * meanStep[1] + meanStep[2] * meanStep[2]);
+    if (edgeNorm < 1e-4 || validSteps == 0 || stepNorm < 1e-4) {
+        return leastStepAxis();
+    }
+
+    const std::array<double, 3> eHat{
+        static_cast<double>(edge[0]) / edgeNorm,
+        static_cast<double>(edge[1]) / edgeNorm,
+        static_cast<double>(edge[2]) / edgeNorm,
+    };
+    const std::array<double, 3> sHat{
+        meanStep[0] / stepNorm,
+        meanStep[1] / stepNorm,
+        meanStep[2] / stepNorm,
+    };
+    const std::array<double, 3> normal{
+        eHat[1] * sHat[2] - eHat[2] * sHat[1],
+        eHat[2] * sHat[0] - eHat[0] * sHat[2],
+        eHat[0] * sHat[1] - eHat[1] * sHat[0],
+    };
+    const double normalNorm = std::sqrt(
+        normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+    if (normalNorm < 1e-4) {
+        return leastStepAxis();
+    }
+    const std::array<double, 3> nHat{
+        normal[0] / normalNorm,
+        normal[1] / normalNorm,
+        normal[2] / normalNorm,
+    };
+
+    int bestAxis = 2;
+    double bestScore = -1.0;
+    const double invValid = 1.0 / static_cast<double>(validSteps);
+    for (int axis : {2, 0, 1}) {
+        const std::size_t ua = static_cast<std::size_t>(axis);
+        // Sheet intersection curve tangent in plane world[axis]=const: t = nHat x basis[axis].
+        std::array<double, 3> t{0.0, 0.0, 0.0};
+        if (axis == 0) {
+            t = {0.0, nHat[2], -nHat[1]};
+        } else if (axis == 1) {
+            t = {-nHat[2], 0.0, nHat[0]};
+        } else {
+            t = {nHat[1], -nHat[0], 0.0};
+        }
+        const double tNorm = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+
+        std::array<double, 3> sProj = sHat;
+        sProj[ua] = 0.0;
+        const double sProjNorm = std::sqrt(sProj[0] * sProj[0] + sProj[1] * sProj[1] + sProj[2] * sProj[2]);
+
+        double stepAlign = 0.0;
+        if (tNorm > 1e-6 && sProjNorm > 1e-6) {
+            const double dot = t[0] * sProj[0] + t[1] * sProj[1] + t[2] * sProj[2];
+            stepAlign = std::abs(dot) / (tNorm * sProjNorm);
+        }
+        const double inPlaneFrac = inPlaneSum[ua] * invValid;
+        const double tracedFrac = static_cast<double>(tracedCount[ua]) * invValid;
+        const double score = std::abs(eHat[ua]) * stepAlign * inPlaneFrac * tracedFrac;
+        if (score > bestScore) {
+            bestScore = score;
+            bestAxis = axis;
+        }
+    }
+    return bestScore > 0.0 ? bestAxis : leastStepAxis();
 }
 
 // Auto-detect sparse surface-prediction volumes (e.g. surface-m7 / surface-recto)
@@ -129,6 +236,338 @@ void downsampleSlab2x2ToL1(const std::uint8_t* raw, int vLenL0, int hL1, int wL1
     }
 }
 
+struct ChunkGeometry {
+    int sliceWorldAxis{2};
+    int uWorldAxis{1};
+    int vWorldAxis{0};
+    int sliceZyxAxis{0};
+    int uZyxAxis{1};
+    int vZyxAxis{2};
+    std::int64_t shapeSlice{0};
+    std::int64_t u0{0};
+    std::int64_t v0{0};
+    int uLenL0{0};
+    int vLenL0{0};
+    int hL1{0};
+    int wL1{0};
+    std::vector<std::size_t> traced;
+    std::vector<float> cellStepL1;
+    std::vector<fb::Vec2f> outwardTan;
+    bool valid{false};
+};
+
+ChunkGeometry buildChunkGeometry(const SheetWalk& walk,
+                                 const std::array<std::int64_t, 3>& shapeZyx,
+                                 std::size_t extBegin,
+                                 std::size_t extEnd)
+{
+    ChunkGeometry g;
+    g.sliceWorldAxis = chooseSliceWorldAxis(walk, extBegin, extEnd);
+    slicePlaneAxes(g.sliceWorldAxis, g.uWorldAxis, g.vWorldAxis);
+    g.sliceZyxAxis = 2 - g.sliceWorldAxis;
+    g.uZyxAxis = 2 - g.uWorldAxis;
+    g.vZyxAxis = 2 - g.vWorldAxis;
+
+    g.shapeSlice = shapeZyx[static_cast<std::size_t>(g.sliceZyxAxis)];
+    const std::int64_t shapeU = shapeZyx[static_cast<std::size_t>(g.uZyxAxis)];
+    const std::int64_t shapeV = shapeZyx[static_cast<std::size_t>(g.vZyxAxis)];
+
+    float minU = std::numeric_limits<float>::infinity();
+    float maxU = -std::numeric_limits<float>::infinity();
+    float minV = std::numeric_limits<float>::infinity();
+    float maxV = -std::numeric_limits<float>::infinity();
+    float maxReachL0 = 0.0f;
+
+    g.traced.reserve(extEnd - extBegin);
+    g.cellStepL1.reserve(extEnd - extBegin);
+    g.outwardTan.reserve(extEnd - extBegin);
+
+    for (std::size_t i = extBegin; i < extEnd; ++i) {
+        const float ou = walk.origins[i][g.uWorldAxis];
+        const float ov = walk.origins[i][g.vWorldAxis];
+        const float du = walk.steps[i][g.uWorldAxis];
+        const float dv = walk.steps[i][g.vWorldAxis];
+        const float inPlaneStep = std::hypot(du, dv);
+        const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
+        if (fullStep < 1e-4f || inPlaneStep < 0.7f * fullStep) {
+            continue;
+        }
+        g.traced.push_back(i);
+        g.cellStepL1.push_back(0.5f * fullStep);
+        g.outwardTan.push_back(fb::Vec2f{du / inPlaneStep, dv / inPlaneStep});
+
+        const float reach = fullStep * static_cast<float>(walk.cells);
+        maxReachL0 = std::max(maxReachL0, reach);
+
+        const float eu = ou + g.outwardTan.back().y * reach;
+        const float ev = ov + g.outwardTan.back().x * reach;
+        minU = std::min({minU, ou, eu});
+        maxU = std::max({maxU, ou, eu});
+        minV = std::min({minV, ov, ev});
+        maxV = std::max({maxV, ov, ev});
+    }
+    if (g.traced.empty()) {
+        return g;
+    }
+
+    // Pad around straight-line reach so high-curvature folds stay inside the slab,
+    // capped to avoid excessive slab reads on very large single-shot extensions.
+    const float padL0 = std::clamp(0.45f * maxReachL0 + 64.0f, 96.0f, 384.0f);
+    std::int64_t u0 = static_cast<std::int64_t>(std::floor(minU - padL0));
+    std::int64_t u1 = static_cast<std::int64_t>(std::ceil(maxU + padL0));
+    std::int64_t v0 = static_cast<std::int64_t>(std::floor(minV - padL0));
+    std::int64_t v1 = static_cast<std::int64_t>(std::ceil(maxV + padL0));
+
+    // Align to even L0 coordinates for exact center-aligned 2x2 L1 downsampling.
+    u0 = std::clamp<std::int64_t>((u0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeU - 2));
+    v0 = std::clamp<std::int64_t>((v0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeV - 2));
+    u1 = std::clamp<std::int64_t>(((u1 + 1) / 2) * 2, u0 + 2, (shapeU / 2) * 2);
+    v1 = std::clamp<std::int64_t>(((v1 + 1) / 2) * 2, v0 + 2, (shapeV / 2) * 2);
+
+    const std::int64_t uSpan = u1 - u0;
+    const std::int64_t vSpan = v1 - v0;
+    if (uSpan < 36 || vSpan < 36 ||
+        uSpan > std::numeric_limits<int>::max() ||
+        vSpan > std::numeric_limits<int>::max()) {
+        return g;
+    }
+
+    g.u0 = u0;
+    g.v0 = v0;
+    g.uLenL0 = static_cast<int>(uSpan);
+    g.vLenL0 = static_cast<int>(vSpan);
+    g.hL1 = g.uLenL0 / 2;
+    g.wL1 = g.vLenL0 / 2;
+    g.valid = (g.hL1 >= 18 && g.wL1 >= 18);
+    return g;
+}
+
+std::uint64_t safeMulU64(std::uint64_t a, std::uint64_t b) noexcept
+{
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return a * b;
+}
+
+std::uint64_t safeAddU64(std::uint64_t a, std::uint64_t b) noexcept
+{
+    if (a > std::numeric_limits<std::uint64_t>::max() - b) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return a + b;
+}
+
+std::uint64_t plannedChunkWorkers(std::uint64_t planeBytes, std::size_t mLines) noexcept
+{
+    const std::uint64_t perWorkerBytes = safeMulU64(9ULL, std::max<std::uint64_t>(1ULL, planeBytes));
+    const std::uint64_t byBudget = std::max<std::uint64_t>(1ULL, kWorkerScratchBudgetBytes / perWorkerBytes);
+    return std::min<std::uint64_t>(
+        {kBudgetScratchWorkers, byBudget, std::max<std::uint64_t>(1ULL, static_cast<std::uint64_t>(mLines))});
+}
+
+// Conservative peak byte estimate for one chunk. Uses a worker-independent
+// scratch plan (`plannedChunkWorkers`) for tiling decisions so chunk boundaries
+// are bitwise identical across caller thread counts (1T == 4T == 8T).
+std::uint64_t estimateChunkPeakBytes(std::size_t mLines,
+                                     int hL1,
+                                     int wL1,
+                                     bool mayBeRawCt) noexcept
+{
+    if (mLines == 0 || hL1 <= 0 || wL1 <= 0) {
+        return 0;
+    }
+    // One L1 float32 plane = hL1 * wL1 * 4 bytes == one L0 uint8 slab (2*hL1 * 2*wL1 * 1 bytes).
+    const std::uint64_t planeBytes = safeMulU64(
+        safeMulU64(static_cast<std::uint64_t>(hL1), static_cast<std::uint64_t>(wL1)),
+        sizeof(float));
+    const std::uint64_t mU64 = static_cast<std::uint64_t>(mLines);
+    const std::uint64_t activeWorkers = plannedChunkWorkers(planeBytes, mLines);
+
+    // Phase 1: streamed L0 slab read + 2x2 downsample into slicesL1 (freed before Phase 2).
+    const std::uint64_t oneBatchBytes = std::min<std::uint64_t>(
+        safeMulU64(2ULL * mU64, planeBytes),
+        std::max<std::uint64_t>(kMaxSlabBatchBytes, safeMulU64(2ULL, planeBytes)));
+    const std::uint64_t readPhaseBytes = safeAddU64(
+        safeMulU64(safeAddU64(mU64, 2ULL * activeWorkers), planeBytes),
+        oneBatchBytes);
+
+    // Phase 2: slicesL1 (m) + tensors (3*m) + max(Pass-1 worker scratch ~9*W, Pass-2 Raw-CT ring 15 planes).
+    const std::uint64_t ringPlanes = (mayBeRawCt && mLines >= 3) ? 15ULL : 0ULL;
+    const std::uint64_t scratchPlanes = std::max<std::uint64_t>(9ULL * activeWorkers, ringPlanes);
+    const std::uint64_t computePhaseBytes = safeMulU64(
+        safeAddU64(4ULL * mU64, scratchPlanes),
+        planeBytes);
+
+    return std::max(readPhaseBytes, computePhaseBytes);
+}
+
+void runChunk(const SheetWalk& walk,
+              const ChunkGeometry& g,
+              std::size_t coreBegin,
+              std::size_t coreEnd,
+              const FoldBridgeSlabReader& readSlabs,
+              unsigned workers,
+              std::vector<cv::Vec3f>& guess,
+              std::vector<bool>& untraced,
+              const SheetWalkProgress& vertexCompleted)
+{
+    const std::size_t m = g.traced.size();
+    const std::size_t slabBytes = static_cast<std::size_t>(g.uLenL0) * static_cast<std::size_t>(g.vLenL0);
+
+    // Cap effective workers to plannedChunkWorkers so peak scratch stays bounded
+    // on both large slabs and high-core hosts (output is bitwise independent of worker count).
+    const std::uint64_t planeBytes = safeMulU64(
+        safeMulU64(static_cast<std::uint64_t>(g.hL1), static_cast<std::uint64_t>(g.wL1)),
+        sizeof(float));
+    const unsigned effWorkers = static_cast<unsigned>(
+        std::min<std::uint64_t>(std::max(1U, workers), plannedChunkWorkers(planeBytes, m)));
+
+    // Build per-line slab coordinates (tiny metadata, zero pixel buffers yet).
+    std::vector<std::array<std::int64_t, 3>> lineStarts(m);
+    std::array<std::int64_t, 3> lineSize{1, 1, 1};
+    lineSize[static_cast<std::size_t>(g.sliceZyxAxis)] = 1;
+    lineSize[static_cast<std::size_t>(g.uZyxAxis)] = g.uLenL0;
+    lineSize[static_cast<std::size_t>(g.vZyxAxis)] = g.vLenL0;
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t i = g.traced[j];
+        const std::int64_t sIdx = std::clamp<std::int64_t>(
+            static_cast<std::int64_t>(std::llround(walk.origins[i][g.sliceWorldAxis])),
+            0, g.shapeSlice - 1);
+        std::array<std::int64_t, 3> st{0, 0, 0};
+        st[static_cast<std::size_t>(g.sliceZyxAxis)] = sIdx;
+        st[static_cast<std::size_t>(g.uZyxAxis)] = g.u0;
+        st[static_cast<std::size_t>(g.vZyxAxis)] = g.v0;
+        lineStarts[j] = st;
+    }
+
+    // Phase 1a: Streamed batched read + 2x2 downsample of center slabs (L0 pool freed each batch).
+    std::vector<fb::Slice2D> slicesL1(m);
+    const std::size_t centerBatchLines =
+        std::max<std::size_t>(1, static_cast<std::size_t>(kMaxSlabBatchBytes / std::max<std::size_t>(slabBytes, 1)));
+    for (std::size_t b0 = 0; b0 < m; b0 += centerBatchLines) {
+        const std::size_t bLen = std::min(centerBatchLines, m - b0);
+        std::vector<std::array<std::int64_t, 3>> starts(bLen);
+        std::vector<std::array<std::int64_t, 3>> sizes(bLen, lineSize);
+        std::vector<std::uint8_t> slabPool(bLen * slabBytes, 0);
+        std::vector<std::uint8_t*> outs(bLen);
+        for (std::size_t k = 0; k < bLen; ++k) {
+            starts[k] = lineStarts[b0 + k];
+            outs[k] = slabPool.data() + k * slabBytes;
+        }
+        readSlabs(starts, sizes, outs);
+
+        fb::detail::parallelForIndex(bLen, effWorkers, [&](std::size_t k) {
+            fb::Slice2D sl(g.hL1, g.wL1);
+            downsampleSlab2x2ToL1(outs[k], g.vLenL0, g.hL1, g.wL1, sl);
+            slicesL1[b0 + k] = std::move(sl);
+        });
+    }
+
+    const bool useSurfacePred = isSurfacePredictionVolume(walk.options.foldBridgePreset, slicesL1);
+    const fb::FoldBridgeConfig cfg =
+        useSurfacePred ? fb::FoldBridgeConfig::forSurfaceM7() : fb::FoldBridgeConfig::forRawCT();
+
+    // Phase 1b (Raw CT only): Streamed batched read of +/-1 L1 (+/-2 L0) axial neighbors
+    // to suppress shot noise and single-slice micro-cracks; sparse surface predictions skip this.
+    if (!useSurfacePred && g.shapeSlice >= 3) {
+        const std::size_t nbrBatchLines = std::max<std::size_t>(
+            1, static_cast<std::size_t>(kMaxSlabBatchBytes / std::max<std::size_t>(2 * slabBytes, 1)));
+        constexpr float kInv3 = 1.0f / 3.0f;
+        for (std::size_t b0 = 0; b0 < m; b0 += nbrBatchLines) {
+            const std::size_t bLen = std::min(nbrBatchLines, m - b0);
+            std::vector<std::array<std::int64_t, 3>> nbrStarts(2 * bLen);
+            std::vector<std::array<std::int64_t, 3>> nbrSizes(2 * bLen, lineSize);
+            std::vector<std::uint8_t> nbrPool(2 * bLen * slabBytes, 0);
+            std::vector<std::uint8_t*> nbrOuts(2 * bLen);
+            for (std::size_t k = 0; k < bLen; ++k) {
+                const std::int64_t baseIdx = lineStarts[b0 + k][static_cast<std::size_t>(g.sliceZyxAxis)];
+                for (std::size_t side = 0; side < 2; ++side) {
+                    const std::size_t r = 2 * k + side;
+                    const std::int64_t off = (side == 0) ? -2 : 2;
+                    std::array<std::int64_t, 3> st = lineStarts[b0 + k];
+                    st[static_cast<std::size_t>(g.sliceZyxAxis)] =
+                        std::clamp<std::int64_t>(baseIdx + off, 0, g.shapeSlice - 1);
+                    nbrStarts[r] = st;
+                    nbrOuts[r] = nbrPool.data() + r * slabBytes;
+                }
+            }
+            readSlabs(nbrStarts, nbrSizes, nbrOuts);
+
+            fb::detail::parallelForIndex(bLen, effWorkers, [&](std::size_t k) {
+                fb::Slice2D prevSl(g.hL1, g.wL1);
+                fb::Slice2D nextSl(g.hL1, g.wL1);
+                downsampleSlab2x2ToL1(nbrOuts[2 * k], g.vLenL0, g.hL1, g.wL1, prevSl);
+                downsampleSlab2x2ToL1(nbrOuts[2 * k + 1], g.vLenL0, g.hL1, g.wL1, nextSl);
+                float* dst = slicesL1[b0 + k].data.data();
+                const float* pPrev = prevSl.data.data();
+                const float* pNext = nextSl.data.data();
+                const std::size_t nPix = slicesL1[b0 + k].data.size();
+                for (std::size_t q = 0; q < nPix; ++q) {
+                    dst[q] = (pPrev[q] + dst[q] + pNext[q]) * kInv3;
+                }
+            });
+        }
+    }
+
+    const float originUL1 = static_cast<float>(g.u0 / 2);
+    const float originVL1 = static_cast<float>(g.v0 / 2);
+    std::vector<fb::Vec2f> anchorLocalL1(m);
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t i = g.traced[j];
+        anchorLocalL1[j] = fb::Vec2f{
+            (walk.origins[i][g.uWorldAxis] - 0.5f) * 0.5f - originUL1,
+            (walk.origins[i][g.vWorldAxis] - 0.5f) * 0.5f - originVL1,
+        };
+    }
+
+    fb::OneSidedExtensionResult ext;
+    try {
+        ext = fb::runOneSidedEdgeExtensionL1(
+            slicesL1, anchorLocalL1, g.outwardTan, g.cellStepL1, walk.cells, cfg, effWorkers);
+    } catch (const std::runtime_error&) {
+        // Zero-variance / out-of-volume edge: match ManualAdd's straight continuation fallback.
+        writeStraightRange(walk, coreBegin, coreEnd, guess, vertexCompleted);
+        return;
+    }
+
+    // Publish only the core range [coreBegin, coreEnd); halo lines only provide context.
+    std::size_t j = 0;
+    while (j < m && g.traced[j] < coreBegin) {
+        ++j;
+    }
+    for (std::size_t i = coreBegin; i < coreEnd; ++i) {
+        const bool isTraced = j < m && g.traced[j] == i;
+        // Keep each traced line strictly in the exact 2D slice plane it was tracked in
+        // (adding an out-of-plane drift pushes tilted sheets off-lamella onto adjacent wraps).
+        const float baseSlice = walk.origins[i][g.sliceWorldAxis];
+        for (int k = 0; k < walk.cells; ++k) {
+            const std::size_t idx = i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
+            if (isTraced) {
+                const std::size_t extIdx = j * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
+                const fb::Vec2f& pL1 = ext.points_l1_yx[extIdx];
+                cv::Vec3f world(0.0f, 0.0f, 0.0f);
+                world[g.uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
+                world[g.vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
+                world[g.sliceWorldAxis] = baseSlice;
+                guess[idx] = world;
+                untraced[idx] = !ext.backed_mask[extIdx];
+            } else {
+                guess[idx] = walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
+            }
+            if (vertexCompleted) {
+                vertexCompleted();
+            }
+        }
+        if (isTraced) {
+            ++j;
+        }
+    }
+}
+
 } // namespace
 
 std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
@@ -155,218 +594,66 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
         }
     }
 
-    // World coordinates are (x, y, z) = axes (0, 1, 2); volume indices are {z, y, x}.
-    // Always order uWorldAxis > vWorldAxis so (uZyxAxis < vZyxAxis), guaranteeing
-    // every 2D slab read from vcr::Array is contiguous row-major [u * vLen + v].
-    const int sliceWorldAxis = chooseSliceWorldAxis(walk);
-    int uWorldAxis = 1;
-    int vWorldAxis = 0;
-    if (sliceWorldAxis == 2) {
-        uWorldAxis = 1; // Y
-        vWorldAxis = 0; // X
-    } else if (sliceWorldAxis == 1) {
-        uWorldAxis = 2; // Z
-        vWorldAxis = 0; // X
-    } else {
-        uWorldAxis = 2; // Z
-        vWorldAxis = 1; // Y
-    }
-    const int sliceZyxAxis = 2 - sliceWorldAxis;
-    const int uZyxAxis = 2 - uWorldAxis;
-    const int vZyxAxis = 2 - vWorldAxis;
-
-    const std::int64_t shapeSlice = shapeZyx[static_cast<std::size_t>(sliceZyxAxis)];
-    const std::int64_t shapeU = shapeZyx[static_cast<std::size_t>(uZyxAxis)];
-    const std::int64_t shapeV = shapeZyx[static_cast<std::size_t>(vZyxAxis)];
-
-    float minU = std::numeric_limits<float>::infinity();
-    float maxU = -std::numeric_limits<float>::infinity();
-    float minV = std::numeric_limits<float>::infinity();
-    float maxV = -std::numeric_limits<float>::infinity();
-    float maxReachL0 = 0.0f;
-
-    // Only lines stepping mostly within their slice plane are traced.
-    std::vector<std::size_t> traced;
-    std::vector<float> cellStepL1;
-    std::vector<fb::Vec2f> outwardTan;
-    for (std::size_t i = 0; i < count; ++i) {
-        const float ou = walk.origins[i][uWorldAxis];
-        const float ov = walk.origins[i][vWorldAxis];
-        const float du = walk.steps[i][uWorldAxis];
-        const float dv = walk.steps[i][vWorldAxis];
-        const float inPlaneStep = std::hypot(du, dv);
-        const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
-        if (fullStep < 1e-4f || inPlaneStep < 0.7f * fullStep) {
-            continue;
-        }
-        traced.push_back(i);
-        cellStepL1.push_back(0.5f * fullStep);
-        outwardTan.push_back(fb::Vec2f{du / inPlaneStep, dv / inPlaneStep});
-
-        const float reach = fullStep * static_cast<float>(walk.cells);
-        maxReachL0 = std::max(maxReachL0, reach);
-
-        const float eu = ou + outwardTan.back().y * reach;
-        const float ev = ov + outwardTan.back().x * reach;
-        minU = std::min({minU, ou, eu});
-        maxU = std::max({maxU, ou, eu});
-        minV = std::min({minV, ov, ev});
-        maxV = std::max({maxV, ov, ev});
-    }
-    if (traced.empty()) {
-        return writeStraightFallback(walk, guess, vertexCompleted);
-    }
-
-    // Pad around straight-line reach so high-curvature folds stay inside the slab,
-    // capped to avoid excessive slab reads on very large single-shot extensions.
-    const float padL0 = std::clamp(0.45f * maxReachL0 + 64.0f, 96.0f, 384.0f);
-    std::int64_t u0 = static_cast<std::int64_t>(std::floor(minU - padL0));
-    std::int64_t u1 = static_cast<std::int64_t>(std::ceil(maxU + padL0));
-    std::int64_t v0 = static_cast<std::int64_t>(std::floor(minV - padL0));
-    std::int64_t v1 = static_cast<std::int64_t>(std::ceil(maxV + padL0));
-
-    // Align to even L0 coordinates for exact center-aligned 2x2 L1 downsampling.
-    u0 = std::clamp<std::int64_t>((u0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeU - 2));
-    v0 = std::clamp<std::int64_t>((v0 / 2) * 2, 0, std::max<std::int64_t>(0, shapeV - 2));
-    u1 = std::clamp<std::int64_t>(((u1 + 1) / 2) * 2, u0 + 2, (shapeU / 2) * 2);
-    v1 = std::clamp<std::int64_t>(((v1 + 1) / 2) * 2, v0 + 2, (shapeV / 2) * 2);
-
-    const int uLenL0 = static_cast<int>(u1 - u0);
-    const int vLenL0 = static_cast<int>(v1 - v0);
-    const int hL1 = uLenL0 / 2;
-    const int wL1 = vLenL0 / 2;
-    if (hL1 < 18 || wL1 < 18) {
-        return writeStraightFallback(walk, guess, vertexCompleted);
-    }
-
-    // Single batched read of the traced lines' thin 2D L0 slabs.
-    const std::size_t m = traced.size();
-    std::vector<std::array<std::int64_t, 3>> starts(m);
-    std::vector<std::array<std::int64_t, 3>> sizes(m);
-    const std::size_t slabBytes = static_cast<std::size_t>(uLenL0) * static_cast<std::size_t>(vLenL0);
-    std::vector<std::uint8_t> slabPool(m * slabBytes, 0);
-    std::vector<std::uint8_t*> outs(m);
-
-    for (std::size_t j = 0; j < m; ++j) {
-        const std::size_t i = traced[j];
-        const std::int64_t sIdx = std::clamp<std::int64_t>(
-            static_cast<std::int64_t>(std::llround(walk.origins[i][sliceWorldAxis])),
-            0, shapeSlice - 1);
-        std::array<std::int64_t, 3> st{0, 0, 0};
-        std::array<std::int64_t, 3> sz{1, 1, 1};
-        st[static_cast<std::size_t>(sliceZyxAxis)] = sIdx;
-        st[static_cast<std::size_t>(uZyxAxis)] = u0;
-        st[static_cast<std::size_t>(vZyxAxis)] = v0;
-        sz[static_cast<std::size_t>(sliceZyxAxis)] = 1;
-        sz[static_cast<std::size_t>(uZyxAxis)] = uLenL0;
-        sz[static_cast<std::size_t>(vZyxAxis)] = vLenL0;
-        starts[j] = st;
-        sizes[j] = sz;
-        outs[j] = slabPool.data() + j * slabBytes;
-    }
-
-    readSlabs(starts, sizes, outs);
-
-    // Exact center-aligned 2x2 block downsample from L0 uint8 slabs -> L1 float32 Slice2D.
-    std::vector<fb::Slice2D> slicesL1(m);
-    fb::detail::parallelForIndex(m, std::max(1U, workers), [&](std::size_t i) {
-        fb::Slice2D sl(hL1, wL1);
-        downsampleSlab2x2ToL1(outs[i], vLenL0, hL1, wL1, sl);
-        slicesL1[i] = std::move(sl);
-    });
-
-    const bool useSurfacePred = isSurfacePredictionVolume(walk.options.foldBridgePreset, slicesL1);
-    const fb::FoldBridgeConfig cfg =
-        useSurfacePred ? fb::FoldBridgeConfig::forSurfaceM7() : fb::FoldBridgeConfig::forRawCT();
-
-    // For dense raw CT, pre-average each L1 slice with its immediate +/-1 L1 (+/-2 L0)
-    // neighbors along sliceWorldAxis to suppress shot noise and single-slice micro-cracks
-    // while leaving sparse surface-prediction volumes completely untouched.
-    if (!useSurfacePred && shapeSlice >= 3) {
-        std::vector<std::array<std::int64_t, 3>> nbrStarts(2 * m);
-        std::vector<std::array<std::int64_t, 3>> nbrSizes(2 * m);
-        std::vector<std::uint8_t> nbrPool(2 * m * slabBytes, 0);
-        std::vector<std::uint8_t*> nbrOuts(2 * m);
-        for (std::size_t j = 0; j < m; ++j) {
-            const std::int64_t baseIdx = starts[j][static_cast<std::size_t>(sliceZyxAxis)];
-            for (std::size_t k = 0; k < 2; ++k) {
-                const std::size_t r = 2 * j + k;
-                const std::int64_t off = (k == 0) ? -2 : 2;
-                std::array<std::int64_t, 3> st = starts[j];
-                st[static_cast<std::size_t>(sliceZyxAxis)] =
-                    std::clamp<std::int64_t>(baseIdx + off, 0, shapeSlice - 1);
-                nbrStarts[r] = st;
-                nbrSizes[r] = sizes[j];
-                nbrOuts[r] = nbrPool.data() + r * slabBytes;
-            }
-        }
-        readSlabs(nbrStarts, nbrSizes, nbrOuts);
-
-        constexpr float kInv3 = 1.0f / 3.0f;
-        fb::detail::parallelForIndex(m, std::max(1U, workers), [&](std::size_t j) {
-            fb::Slice2D prevSl(hL1, wL1);
-            fb::Slice2D nextSl(hL1, wL1);
-            downsampleSlab2x2ToL1(nbrOuts[2 * j], vLenL0, hL1, wL1, prevSl);
-            downsampleSlab2x2ToL1(nbrOuts[2 * j + 1], vLenL0, hL1, wL1, nextSl);
-            float* dst = slicesL1[j].data.data();
-            const float* pPrev = prevSl.data.data();
-            const float* pNext = nextSl.data.data();
-            const std::size_t nPix = slicesL1[j].data.size();
-            for (std::size_t q = 0; q < nPix; ++q) {
-                dst[q] = (pPrev[q] + dst[q] + pNext[q]) * kInv3;
-            }
-        });
-    }
-
-    const float originUL1 = static_cast<float>(u0 / 2);
-    const float originVL1 = static_cast<float>(v0 / 2);
-    std::vector<fb::Vec2f> anchorLocalL1(m);
-    for (std::size_t j = 0; j < m; ++j) {
-        const std::size_t i = traced[j];
-        anchorLocalL1[j] = fb::Vec2f{
-            (walk.origins[i][uWorldAxis] - 0.5f) * 0.5f - originUL1,
-            (walk.origins[i][vWorldAxis] - 0.5f) * 0.5f - originVL1,
-        };
-    }
-
-    fb::OneSidedExtensionResult ext;
-    try {
-        ext = fb::runOneSidedEdgeExtensionL1(
-            slicesL1, anchorLocalL1, outwardTan, cellStepL1, walk.cells, cfg, std::max(1U, workers));
-    } catch (const std::runtime_error&) {
-        // Zero-variance / out-of-volume edge: match ManualAdd's straight continuation fallback.
-        return writeStraightFallback(walk, guess, vertexCompleted);
-    }
-
+    const bool mayBeRawCt = walk.options.foldBridgePreset != FoldBridgePreset::SurfacePrediction;
     std::vector<bool> untraced(guess.size(), true);
-    std::size_t j = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        const bool isTraced = j < m && traced[j] == i;
-        // Keep each traced line strictly in the exact 2D slice plane it was tracked in
-        // (adding an out-of-plane drift pushes tilted sheets off-lamella onto adjacent wraps).
-        const float baseSlice = walk.origins[i][sliceWorldAxis];
-        for (int k = 0; k < walk.cells; ++k) {
-            const std::size_t idx = i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
-            if (isTraced) {
-                const std::size_t extIdx = j * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
-                const fb::Vec2f& pL1 = ext.points_l1_yx[extIdx];
-                cv::Vec3f world(0.0f, 0.0f, 0.0f);
-                world[uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
-                world[vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
-                world[sliceWorldAxis] = baseSlice;
-                guess[idx] = world;
-                untraced[idx] = !ext.backed_mask[extIdx];
-            } else {
-                guess[idx] = walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
+
+    std::size_t coreBegin = 0;
+    while (coreBegin < count) {
+        std::size_t coreLen = std::min(kMaxChunkCoreLines, count - coreBegin);
+        std::size_t halo = (coreLen < count) ? kChunkHaloLines : 0;
+
+        ChunkGeometry chosen;
+        bool withinHardCap = false;
+
+        // Dynamically shrink chunk length (and halo if needed) until peak working memory
+        // fits cleanly inside kChunkWorkingBudgetBytes (256 MiB), with a hard 512 MiB cap.
+        for (;;) {
+            const std::size_t coreEnd = coreBegin + coreLen;
+            const std::size_t extBegin = (coreBegin > halo) ? (coreBegin - halo) : 0;
+            const std::size_t extEnd = std::min(count, coreEnd + halo);
+
+            ChunkGeometry g = buildChunkGeometry(walk, shapeZyx, extBegin, extEnd);
+            if (!g.valid) {
+                chosen = std::move(g);
+                withinHardCap = true;
+                break;
             }
-            if (vertexCompleted) {
-                vertexCompleted();
+            const std::uint64_t peakBytes = estimateChunkPeakBytes(
+                g.traced.size(), g.hL1, g.wL1, mayBeRawCt);
+            if (peakBytes <= kChunkWorkingBudgetBytes) {
+                chosen = std::move(g);
+                withinHardCap = true;
+                break;
             }
+            if (coreLen > 1) {
+                coreLen = std::max<std::size_t>(1, (coreLen * 3) / 4);
+                halo = (coreLen >= 4)
+                    ? std::min<std::size_t>(kChunkHaloLines, std::max<std::size_t>(2, coreLen / 4))
+                    : std::min<std::size_t>(kChunkHaloLines, coreLen / 2);
+                continue;
+            }
+            if (halo > 0) {
+                halo = 0;
+                continue;
+            }
+            // Minimal single-line chunk: allow up to kHardMemoryLimitBytes (512 MiB),
+            // else decline allocation cleanly and mark line untraced (zero OOM).
+            if (peakBytes <= kHardMemoryLimitBytes) {
+                chosen = std::move(g);
+                withinHardCap = true;
+            }
+            break;
         }
-        if (isTraced) {
-            ++j;
+
+        const std::size_t coreEnd = coreBegin + coreLen;
+        if (!withinHardCap || !chosen.valid) {
+            writeStraightRange(walk, coreBegin, coreEnd, guess, vertexCompleted);
+        } else {
+            runChunk(walk, chosen, coreBegin, coreEnd, readSlabs, workers, guess, untraced, vertexCompleted);
         }
+        coreBegin = coreEnd;
     }
+
     return untraced;
 }
 

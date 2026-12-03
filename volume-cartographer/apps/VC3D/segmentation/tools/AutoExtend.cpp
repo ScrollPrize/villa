@@ -130,8 +130,14 @@ std::optional<AutoExtendResult> autoExtendSurface(QuadSurface& surface,
                 (*points)(fill[i].row, fill[i].col) = guess[i];
                 cells.emplace_back(fill[i].col, fill[i].row);
             }
-            markMaskCellsValid(surface, cells);
-            surface.invalidateCache();
+            if (cells.empty()) {
+                if (padding.any()) {
+                    resizeSurfaceGrid(surface, -padding.top, -padding.bottom, -padding.left, -padding.right);
+                }
+            } else {
+                markMaskCellsValid(surface, cells);
+                surface.invalidateCache();
+            }
 
             step.lines = static_cast<int>(walk->origins.size());
             step.added = static_cast<int>(cells.size());
