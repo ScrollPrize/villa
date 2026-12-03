@@ -22,6 +22,7 @@ _ENUMS = {
     "model_flow_field_type": ["cartesian", "cylindrical", "bspline", "bspline_cylindrical"],
     "track_radius_target": ["mean", "median"],
     "dense_spacing_mode": ["grad_mag", "winding_model"],
+    "loss_gap_smoothness_norm": ["l2", "l1"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
@@ -540,6 +541,8 @@ class Config:
         self.loss_weight_dense_spacing = 12.0
         self.loss_weight_umbilicus = 1.25
         self.loss_weight_shell_outer = 1.0
+        self.loss_weight_gap_smoothness = 0.0
+        self.loss_gap_smoothness_norm = "l2"
         self.dense_min_spacing_d_min_wv = 6.0
         self.dense_normals_finite_difference_epsilon = 8.0
         self.fiber_directions_finite_difference_epsilon = 8.0

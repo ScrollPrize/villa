@@ -20,6 +20,7 @@ from flow_fields import (
 )
 from gap_parameterization import (
     calibrated_gap_softplus_scale,
+    gap_smoothness_penalty,
     initial_dr_logit,
     lower_bounded_dr,
     lower_bounded_gap,
@@ -567,6 +568,15 @@ class SpiralAndTransform(nn.Module):
             self.linear_logits * self.linear_logits_scale,
             pinned_scaled_gap_logits,
         )
+
+    def get_gap_smoothness_loss(self, norm, shared=None):
+        """gap_smoothness_penalty of the gap lattice. ``shared`` is the
+        get_shared_transform_tensors() triple (or detached leaves of it)."""
+        if shared is None:
+            shared = self.get_shared_transform_tensors()
+        return gap_smoothness_penalty(
+            shared[2], shared[0], self.gap_min_gap, self.gap_softplus_bias,
+            self.gap_softplus_scale, norm)
 
     def get_native_log_gaps(self, winding_idx, theta, z):
         """Exact log gap for the native lower-bounded gap expander."""

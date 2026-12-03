@@ -3466,6 +3466,16 @@ class FitContext:
             log_metrics.update(min_spacing_metrics)
             del min_spacing_loss, min_spacing_metrics
 
+        # Re-read every step, like the other weights: a penalty on the gap
+        # lattice itself, so it needs no samples and no transform evaluation.
+        gap_smoothness_weight = float(self.config['loss_weight_gap_smoothness'])
+        if gap_smoothness_weight > 0:
+            backward_family({'gap_smoothness': (
+                self.spiral_and_transform.get_gap_smoothness_loss(
+                    self.config['loss_gap_smoothness_norm'],
+                    shared=shared_transform_leaves)
+                * gap_smoothness_weight)})
+
         if self.prepared_main_tracks is not None:
             track_radius_loss = get_track_radius_loss(
                 self.slice_to_spiral_transform,

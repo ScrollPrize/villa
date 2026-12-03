@@ -97,6 +97,54 @@ def inverse_lower_bounded_gap(
     return (inverse_softplus(ratio * softplus_bias) - bias) / softplus_scale
 
 
+GAP_SMOOTHNESS_NORMS = ("l2", "l1")
+# Charbonnier width of the "l1" norm, in voxels of gap: differences well above
+# it are penalised by their absolute value, smaller ones quadratically.
+GAP_SMOOTHNESS_L1_EPSILON = 0.05
+
+
+def gap_smoothness_penalty(
+    effective_latents: torch.Tensor,
+    dr_per_winding: torch.Tensor,
+    min_gap: float,
+    bias: float,
+    softplus_scale: float,
+    norm: str = "l2",
+) -> torch.Tensor:
+    """Mean penalty on the difference in gap between adjacent lattice nodes.
+
+    ``effective_latents`` is the gap lattice ``[..., num_z, num_strip]`` as
+    the transform samples it (pinned and scaled logits); its nodes' gaps, in
+    voxels, are differenced along z and along the unrolled angle strip (which
+    runs on from one winding into the next at the same angle).  ``"l2"`` is
+    the mean squared difference; ``"l1"`` is a total variation, the mean of
+    ``sqrt(d^2 + eps^2) - eps`` with ``eps = GAP_SMOOTHNESS_L1_EPSILON``.  The
+    mean is over all edges of both directions, so the value does not depend
+    on the lattice size.
+    """
+    if norm not in GAP_SMOOTHNESS_NORMS:
+        raise ValueError(
+            f"gap smoothness norm must be one of {GAP_SMOOTHNESS_NORMS}, "
+            f"got {norm!r}")
+    gaps = lower_bounded_gap(
+        effective_latents, dr_per_winding, min_gap, bias, softplus_scale)
+    total = gaps.new_zeros([])
+    count = 0
+    for dim in (-2, -1):
+        size = gaps.shape[dim]
+        if size < 2:
+            continue
+        difference = gaps.narrow(dim, 1, size - 1) - gaps.narrow(dim, 0, size - 1)
+        if norm == "l2":
+            total = total + difference.square().sum()
+        else:
+            total = total + (
+                torch.sqrt(difference.square() + GAP_SMOOTHNESS_L1_EPSILON ** 2)
+                - GAP_SMOOTHNESS_L1_EPSILON).sum()
+        count += difference.numel()
+    return total / max(count, 1)
+
+
 def lower_bounded_dr(raw_logit: torch.Tensor, min_gap: float) -> torch.Tensor:
     """Keep the global nominal winding spacing above the local gap floor."""
     return min_gap + F.softplus(raw_logit * DR_PARAMETER_SCALE)
