@@ -397,6 +397,122 @@ TEST_CASE("FoldBridge tiles large strips deterministically under bounded memory 
     CHECK(cv::norm(hugeOut.back() - (huge.origins[0] + huge.steps[0] * 1000.0f)) < 1e-2f);
 }
 
+TEST_CASE("FoldBridge keeps multi-chunk joins coherent and breaks cross-seam discontinuities")
+{
+    // (a) 72-line curved strip (> kMaxChunkCoreLines = 48 -> 2 chunks joining at 47<->48)
+    //     must share ONE consistent slice axis across all chunks and maintain smooth
+    //     adjacent spacing across the chunk seam, bitwise identical across 1T/4T/8T.
+    const auto vol = buildSyntheticAxialFold(/*sparseM7=*/true);
+    SheetWalk smooth;
+    smooth.cells = 5;
+    smooth.options.mode = SheetWalkMode::FoldBridge;
+    smooth.options.foldBridgePreset = FoldBridgePreset::Auto;
+
+    constexpr int kLines = 72;
+    constexpr float kStepL0 = 20.0f;
+    for (int i = 0; i < kLines; ++i) {
+        const float z = 12.0f + 1.8f * static_cast<float>(i);
+        smooth.origins.emplace_back(vol.anchorXL0, vol.anchorYL0, z);
+        smooth.steps.emplace_back(vol.tanXL0 * kStepL0, vol.tanYL0 * kStepL0, 0.0f);
+    }
+
+    bool allAxialZ = true;
+    const auto baseReader = vol.makeReader();
+    const FoldBridgeSlabReader axisCheckingReader =
+        [&](const auto& starts, const auto& sizes, const auto& outs) {
+            for (const auto& sz : sizes) {
+                if (sz[0] != 1) {
+                    allAxialZ = false;
+                }
+            }
+            baseReader(starts, sizes, outs);
+        };
+
+    std::vector<cv::Vec3f> s1(kLines * smooth.cells);
+    std::vector<cv::Vec3f> s4(kLines * smooth.cells);
+    std::vector<cv::Vec3f> s8(kLines * smooth.cells);
+    const auto su1 = walkSheetStripFoldBridgeWithSampler(smooth, vol.shapeZyx, axisCheckingReader, s1, 1);
+    const auto su4 = walkSheetStripFoldBridgeWithSampler(smooth, vol.shapeZyx, baseReader, s4, 4);
+    const auto su8 = walkSheetStripFoldBridgeWithSampler(smooth, vol.shapeZyx, baseReader, s8, 8);
+
+    CHECK(allAxialZ);
+    CHECK(su1 == std::vector<bool>(s1.size(), false));
+    CHECK(su1 == su4);
+    CHECK(su1 == su8);
+    for (std::size_t idx = 0; idx < s1.size(); ++idx) {
+        CHECK(s1[idx] == s4[idx]);
+        CHECK(s1[idx] == s8[idx]);
+    }
+    const float seamStart = static_cast<float>(cv::norm(smooth.origins[48] - smooth.origins[47]));
+    for (int k = 0; k < smooth.cells; ++k) {
+        const float seamDist = static_cast<float>(
+            cv::norm(s1[static_cast<std::size_t>(48 * smooth.cells + k)] -
+                     s1[static_cast<std::size_t>(47 * smooth.cells + k)]));
+        CHECK(seamDist < 1.5f * seamStart);
+    }
+
+    // (b) Deliberate cross-seam tear: lines 0..47 live on an upward-sloping ridge and
+    //     lines 48..71 live on a downward-sloping ridge (diverging by >120 vx across the
+    //     exact chunk join 47<->48). No saved adjacent edge may ever stretch into a torn face.
+    const std::array<std::int64_t, 3> tearShape{200, 360, 360};
+    constexpr float kSeamZ = 107.0f;
+    const FoldBridgeSlabReader tearReader = [&](const auto& starts, const auto& sizes, const auto& outs) {
+        for (std::size_t r = 0; r < starts.size(); ++r) {
+            const auto& st = starts[r];
+            const auto& sz = sizes[r];
+            std::uint8_t* dst = outs[r];
+            std::size_t idx = 0;
+            for (std::int64_t z = st[0]; z < st[0] + sz[0]; ++z) {
+                const float slope = (static_cast<float>(z) < kSeamZ) ? -0.42f : 0.42f;
+                for (std::int64_t y = st[1]; y < st[1] + sz[1]; ++y) {
+                    for (std::int64_t x = st[2]; x < st[2] + sz[2]; ++x) {
+                        const float dx = std::max(0.0f, static_cast<float>(x) - 60.0f);
+                        const float yCenter = 180.0f + slope * dx;
+                        const float sdL1 = 0.5f * std::abs(static_cast<float>(y) - yCenter);
+                        const float val = 255.0f * std::exp(-0.5f * (sdL1 / 1.1f) * (sdL1 / 1.1f));
+                        dst[idx++] = static_cast<std::uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+                    }
+                }
+            }
+        }
+    };
+
+    SheetWalk tear;
+    tear.cells = 8;
+    tear.options.mode = SheetWalkMode::FoldBridge;
+    tear.options.foldBridgePreset = FoldBridgePreset::SurfacePrediction;
+    for (int i = 0; i < kLines; ++i) {
+        const float z = 12.0f + 2.0f * static_cast<float>(i);
+        tear.origins.emplace_back(60.0f, 180.0f, z);
+        tear.steps.emplace_back(20.0f, 0.0f, 0.0f);
+    }
+
+    std::vector<cv::Vec3f> t1(kLines * tear.cells);
+    std::vector<cv::Vec3f> t4(kLines * tear.cells);
+    const auto tu1 = walkSheetStripFoldBridgeWithSampler(tear, tearShape, tearReader, t1, 1);
+    const auto tu4 = walkSheetStripFoldBridgeWithSampler(tear, tearShape, tearReader, t4, 4);
+    CHECK(tu1 == tu4);
+    for (std::size_t idx = 0; idx < t1.size(); ++idx) {
+        CHECK(t1[idx] == t4[idx]);
+    }
+
+    // The diverging seam 47<->48 must be broken (untraced) at the far end, and NO saved
+    // adjacent edge anywhere across the strip may exceed the stretch guard.
+    CHECK((tu1[static_cast<std::size_t>(47 * tear.cells + tear.cells - 1)] ||
+           tu1[static_cast<std::size_t>(48 * tear.cells + tear.cells - 1)]));
+    float maxSavedEdge = 0.0f;
+    for (int i = 0; i + 1 < kLines; ++i) {
+        for (int k = 0; k < tear.cells; ++k) {
+            const std::size_t idxA = static_cast<std::size_t>(i * tear.cells + k);
+            const std::size_t idxB = static_cast<std::size_t>((i + 1) * tear.cells + k);
+            if (!tu1[idxA] && !tu1[idxB]) {
+                maxSavedEdge = std::max(maxSavedEdge, static_cast<float>(cv::norm(t1[idxB] - t1[idxA])));
+            }
+        }
+    }
+    CHECK(maxSavedEdge < 65.0f);
+}
+
 TEST_CASE("FoldBridge falls back smoothly on flat zero-variance volumes and rejects invalid shapes")
 {
     const std::array<std::int64_t, 3> shape{64, 128, 128};

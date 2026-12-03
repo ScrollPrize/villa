@@ -256,13 +256,94 @@ struct ChunkGeometry {
     bool valid{false};
 };
 
+bool isLineLocallyCompatibleWithSliceAxis(const SheetWalk& walk,
+                                          std::size_t lineIdx,
+                                          int sliceWorldAxis,
+                                          int uWorldAxis,
+                                          int vWorldAxis) noexcept
+{
+    const std::size_t count = walk.origins.size();
+    if (count < 2) {
+        return true;
+    }
+    constexpr std::size_t kFrontHalfWin = 4;
+    const std::size_t prevIdx = lineIdx > kFrontHalfWin ? (lineIdx - kFrontHalfWin) : 0;
+    const std::size_t nextIdx = std::min(count - 1, lineIdx + kFrontHalfWin);
+    const cv::Vec3f localEdge = walk.origins[nextIdx] - walk.origins[prevIdx];
+    const double edgeNorm = cv::norm(localEdge);
+    const double stepNorm = cv::norm(walk.steps[lineIdx]);
+    if (edgeNorm < 1e-4 || stepNorm < 1e-4) {
+        return true;
+    }
+
+    const std::array<double, 3> eHat{
+        static_cast<double>(localEdge[0]) / edgeNorm,
+        static_cast<double>(localEdge[1]) / edgeNorm,
+        static_cast<double>(localEdge[2]) / edgeNorm,
+    };
+    const std::size_t ua = static_cast<std::size_t>(sliceWorldAxis);
+    // Reject lines where the strip front runs nearly parallel to the slice plane
+    // (multiple lines collapse onto the same slice around a 90-degree bend).
+    if (std::abs(eHat[ua]) < 0.10) {
+        return false;
+    }
+
+    const std::array<double, 3> sHat{
+        static_cast<double>(walk.steps[lineIdx][0]) / stepNorm,
+        static_cast<double>(walk.steps[lineIdx][1]) / stepNorm,
+        static_cast<double>(walk.steps[lineIdx][2]) / stepNorm,
+    };
+    const std::array<double, 3> normal{
+        eHat[1] * sHat[2] - eHat[2] * sHat[1],
+        eHat[2] * sHat[0] - eHat[0] * sHat[2],
+        eHat[0] * sHat[1] - eHat[1] * sHat[0],
+    };
+    const double normalNorm = std::sqrt(
+        normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+    if (normalNorm < 1e-4) {
+        return true;
+    }
+    const std::array<double, 3> nHat{
+        normal[0] / normalNorm,
+        normal[1] / normalNorm,
+        normal[2] / normalNorm,
+    };
+
+    // Sheet intersection tangent t = nHat x basis[sliceWorldAxis]; ||t|| = sin(cut angle).
+    std::array<double, 3> t{0.0, 0.0, 0.0};
+    if (sliceWorldAxis == 0) {
+        t = {0.0, nHat[2], -nHat[1]};
+    } else if (sliceWorldAxis == 1) {
+        t = {-nHat[2], 0.0, nHat[0]};
+    } else {
+        t = {nHat[1], -nHat[0], 0.0};
+    }
+    const double cutSin = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+    if (cutSin < 0.18) {
+        return false;
+    }
+
+    const double su = static_cast<double>(walk.steps[lineIdx][uWorldAxis]);
+    const double sv = static_cast<double>(walk.steps[lineIdx][vWorldAxis]);
+    const double sProjNorm = std::hypot(su, sv);
+    if (sProjNorm < 1e-6) {
+        return false;
+    }
+    const double dot =
+        t[static_cast<std::size_t>(uWorldAxis)] * su +
+        t[static_cast<std::size_t>(vWorldAxis)] * sv;
+    const double stepAlign = std::abs(dot) / (cutSin * sProjNorm);
+    return stepAlign >= 0.40;
+}
+
 ChunkGeometry buildChunkGeometry(const SheetWalk& walk,
                                  const std::array<std::int64_t, 3>& shapeZyx,
                                  std::size_t extBegin,
-                                 std::size_t extEnd)
+                                 std::size_t extEnd,
+                                 int sliceWorldAxis)
 {
     ChunkGeometry g;
-    g.sliceWorldAxis = chooseSliceWorldAxis(walk, extBegin, extEnd);
+    g.sliceWorldAxis = sliceWorldAxis;
     slicePlaneAxes(g.sliceWorldAxis, g.uWorldAxis, g.vWorldAxis);
     g.sliceZyxAxis = 2 - g.sliceWorldAxis;
     g.uZyxAxis = 2 - g.uWorldAxis;
@@ -289,7 +370,8 @@ ChunkGeometry buildChunkGeometry(const SheetWalk& walk,
         const float dv = walk.steps[i][g.vWorldAxis];
         const float inPlaneStep = std::hypot(du, dv);
         const float fullStep = static_cast<float>(cv::norm(walk.steps[i]));
-        if (fullStep < 1e-4f || inPlaneStep < 0.7f * fullStep) {
+        if (fullStep < 1e-4f || inPlaneStep < 0.7f * fullStep ||
+            !isLineLocallyCompatibleWithSliceAxis(walk, i, g.sliceWorldAxis, g.uWorldAxis, g.vWorldAxis)) {
             continue;
         }
         g.traced.push_back(i);
@@ -405,12 +487,57 @@ std::uint64_t estimateChunkPeakBytes(std::size_t mLines,
     return std::max(readPhaseBytes, computePhaseBytes);
 }
 
+struct ChunkOverlapState {
+    std::size_t seamLine{0};   // previous chunk's coreEnd
+    std::size_t beginLine{0};  // start of stored overlap range
+    std::size_t endLine{0};    // end of stored overlap range (exclusive)
+    std::vector<cv::Vec3f> world;
+    std::vector<bool> untraced;
+
+    void clear() noexcept
+    {
+        seamLine = 0;
+        beginLine = 0;
+        endLine = 0;
+        world.clear();
+        untraced.clear();
+    }
+};
+
+void resetLineStraightFrom(const SheetWalk& walk,
+                           std::size_t line,
+                           int kStart,
+                           std::vector<cv::Vec3f>& guess,
+                           std::vector<bool>& untraced) noexcept
+{
+    const std::size_t cells = static_cast<std::size_t>(walk.cells);
+    const cv::Vec3f basePt =
+        (kStart > 0) ? guess[line * cells + static_cast<std::size_t>(kStart - 1)] : walk.origins[line];
+    cv::Vec3f contStep = walk.steps[line];
+    if (kStart > 0) {
+        const cv::Vec3f prevPt =
+            (kStart >= 2) ? guess[line * cells + static_cast<std::size_t>(kStart - 2)] : walk.origins[line];
+        const cv::Vec3f delta = basePt - prevPt;
+        if (cv::norm(delta) >= 1e-4) {
+            contStep = delta;
+        }
+    }
+    for (int k = kStart; k < walk.cells; ++k) {
+        const std::size_t idx = line * cells + static_cast<std::size_t>(k);
+        guess[idx] = basePt + contStep * static_cast<float>(k - kStart + 1);
+        untraced[idx] = true;
+    }
+}
+
 void runChunk(const SheetWalk& walk,
               const ChunkGeometry& g,
+              std::size_t extBegin,
+              std::size_t extEnd,
               std::size_t coreBegin,
               std::size_t coreEnd,
               const FoldBridgeSlabReader& readSlabs,
               unsigned workers,
+              ChunkOverlapState& prevOverlap,
               std::vector<cv::Vec3f>& guess,
               std::vector<bool>& untraced,
               const SheetWalkProgress& vertexCompleted)
@@ -531,39 +658,200 @@ void runChunk(const SheetWalk& walk,
     } catch (const std::runtime_error&) {
         // Zero-variance / out-of-volume edge: match ManualAdd's straight continuation fallback.
         writeStraightRange(walk, coreBegin, coreEnd, guess, vertexCompleted);
+        prevOverlap.clear();
         return;
     }
 
-    // Publish only the core range [coreBegin, coreEnd); halo lines only provide context.
-    std::size_t j = 0;
-    while (j < m && g.traced[j] < coreBegin) {
-        ++j;
+    const std::size_t extSpan = extEnd - extBegin;
+    constexpr std::size_t kNotTraced = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> lineToTraced(extSpan, kNotTraced);
+    for (std::size_t j = 0; j < m; ++j) {
+        const std::size_t line = g.traced[j];
+        if (line >= extBegin && line < extEnd) {
+            lineToTraced[line - extBegin] = j;
+        }
     }
+
+    auto evalChunkVertex = [&](std::size_t line, int k, cv::Vec3f& outWorld, bool& outUntraced) {
+        const std::size_t j = (line >= extBegin && line < extEnd) ? lineToTraced[line - extBegin] : kNotTraced;
+        if (j != kNotTraced) {
+            const std::size_t extIdx = j * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
+            const fb::Vec2f& pL1 = ext.points_l1_yx[extIdx];
+            cv::Vec3f world(0.0f, 0.0f, 0.0f);
+            world[g.uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
+            world[g.vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
+            world[g.sliceWorldAxis] = walk.origins[line][g.sliceWorldAxis];
+            outWorld = world;
+            outUntraced = !ext.backed_mask[extIdx];
+        } else {
+            outWorld = walk.origins[line] + walk.steps[line] * static_cast<float>(k + 1);
+            outUntraced = true;
+        }
+    };
+
+    const std::size_t cells = static_cast<std::size_t>(walk.cells);
     for (std::size_t i = coreBegin; i < coreEnd; ++i) {
-        const bool isTraced = j < m && g.traced[j] == i;
-        // Keep each traced line strictly in the exact 2D slice plane it was tracked in
-        // (adding an out-of-plane drift pushes tilted sheets off-lamella onto adjacent wraps).
-        const float baseSlice = walk.origins[i][g.sliceWorldAxis];
         for (int k = 0; k < walk.cells; ++k) {
-            const std::size_t idx = i * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
-            if (isTraced) {
-                const std::size_t extIdx = j * static_cast<std::size_t>(walk.cells) + static_cast<std::size_t>(k);
-                const fb::Vec2f& pL1 = ext.points_l1_yx[extIdx];
-                cv::Vec3f world(0.0f, 0.0f, 0.0f);
-                world[g.uWorldAxis] = (pL1.y + originUL1) * 2.0f + 0.5f;
-                world[g.vWorldAxis] = (pL1.x + originVL1) * 2.0f + 0.5f;
-                world[g.sliceWorldAxis] = baseSlice;
-                guess[idx] = world;
-                untraced[idx] = !ext.backed_mask[extIdx];
-            } else {
-                guess[idx] = walk.origins[i] + walk.steps[i] * static_cast<float>(k + 1);
-            }
+            const std::size_t idx = i * cells + static_cast<std::size_t>(k);
+            cv::Vec3f world;
+            bool isUntraced = true;
+            evalChunkVertex(i, k, world, isUntraced);
+            guess[idx] = world;
+            untraced[idx] = isUntraced;
             if (vertexCompleted) {
                 vertexCompleted();
             }
         }
-        if (isTraced) {
-            ++j;
+    }
+
+    // Reconcile the shared overlap band with the previous chunk (same sliceWorldAxis):
+    // smoothly feather minor boundary differences and break any cell where the two
+    // independent chunk solves diverged onto different wraps.
+    if (prevOverlap.endLine > prevOverlap.beginLine && prevOverlap.seamLine == coreBegin) {
+        const std::size_t ovBegin = std::max(prevOverlap.beginLine, extBegin);
+        const std::size_t ovEnd = std::min(prevOverlap.endLine, coreEnd);
+        if (ovEnd > ovBegin) {
+            double stepSum = 0.0;
+            for (std::size_t i = ovBegin; i < ovEnd; ++i) {
+                stepSum += cv::norm(walk.steps[i]);
+            }
+            const float meanStepL0 = static_cast<float>(stepSum / static_cast<double>(ovEnd - ovBegin));
+            const float seamTol = std::max(12.0f, 0.75f * meanStepL0);
+            const std::size_t ovSpan = ovEnd - ovBegin;
+
+            for (int k = 0; k < walk.cells; ++k) {
+                float maxDiff = 0.0f;
+                bool anyShared = false;
+                for (std::size_t i = ovBegin; i < ovEnd; ++i) {
+                    const std::size_t prevIdx = (i - prevOverlap.beginLine) * cells + static_cast<std::size_t>(k);
+                    if (prevOverlap.untraced[prevIdx]) {
+                        continue;
+                    }
+                    cv::Vec3f currWorld;
+                    bool currUntraced = true;
+                    evalChunkVertex(i, k, currWorld, currUntraced);
+                    if (currUntraced) {
+                        continue;
+                    }
+                    anyShared = true;
+                    maxDiff = std::max(maxDiff, static_cast<float>(cv::norm(currWorld - prevOverlap.world[prevIdx])));
+                }
+                if (!anyShared) {
+                    continue;
+                }
+                if (maxDiff > seamTol) {
+                    if (coreBegin > 0) {
+                        resetLineStraightFrom(walk, coreBegin - 1, k, guess, untraced);
+                    }
+                    resetLineStraightFrom(walk, coreBegin, k, guess, untraced);
+                    break;
+                }
+                for (std::size_t i = ovBegin; i < ovEnd; ++i) {
+                    const std::size_t prevIdx = (i - prevOverlap.beginLine) * cells + static_cast<std::size_t>(k);
+                    const std::size_t outIdx = i * cells + static_cast<std::size_t>(k);
+                    if (prevOverlap.untraced[prevIdx] || untraced[outIdx]) {
+                        continue;
+                    }
+                    cv::Vec3f currWorld;
+                    bool currUntraced = true;
+                    evalChunkVertex(i, k, currWorld, currUntraced);
+                    if (currUntraced) {
+                        continue;
+                    }
+                    const float t = (static_cast<float>(i - ovBegin) + 0.5f) / static_cast<float>(ovSpan);
+                    cv::Vec3f blended = prevOverlap.world[prevIdx] * (1.0f - t) + currWorld * t;
+                    blended[g.sliceWorldAxis] = walk.origins[i][g.sliceWorldAxis];
+                    guess[outIdx] = blended;
+                }
+            }
+        }
+    }
+
+    // Store this chunk's right border (core tail + right halo) for the next chunk's seam check.
+    if (coreEnd < walk.origins.size()) {
+        const std::size_t saveBegin = std::max(
+            coreBegin, coreEnd > kChunkHaloLines ? (coreEnd - kChunkHaloLines) : 0);
+        const std::size_t saveEnd = extEnd;
+        const std::size_t saveSpan = saveEnd - saveBegin;
+        prevOverlap.seamLine = coreEnd;
+        prevOverlap.beginLine = saveBegin;
+        prevOverlap.endLine = saveEnd;
+        prevOverlap.world.resize(saveSpan * cells);
+        prevOverlap.untraced.assign(saveSpan * cells, true);
+        for (std::size_t i = saveBegin; i < saveEnd; ++i) {
+            for (int k = 0; k < walk.cells; ++k) {
+                const std::size_t dstIdx = (i - saveBegin) * cells + static_cast<std::size_t>(k);
+                cv::Vec3f w;
+                bool u = true;
+                evalChunkVertex(i, k, w, u);
+                if (i < coreEnd) {
+                    const std::size_t outIdx = i * cells + static_cast<std::size_t>(k);
+                    w = guess[outIdx];
+                    u = untraced[outIdx];
+                }
+                prevOverlap.world[dstIdx] = w;
+                prevOverlap.untraced[dstIdx] = u;
+            }
+        }
+    } else {
+        prevOverlap.clear();
+    }
+}
+
+void guardAdjacentCoherence(const SheetWalk& walk,
+                            const std::vector<bool>& isSeamBefore,
+                            std::vector<cv::Vec3f>& guess,
+                            std::vector<bool>& untraced) noexcept
+{
+    const std::size_t count = walk.origins.size();
+    if (count < 2) {
+        return;
+    }
+    const std::size_t cells = static_cast<std::size_t>(walk.cells);
+    for (int k = 0; k < walk.cells; ++k) {
+        const std::size_t uk = static_cast<std::size_t>(k);
+        for (std::size_t i = 0; i + 1 < count; ++i) {
+            const std::size_t idxA = i * cells + uk;
+            const std::size_t idxB = (i + 1) * cells + uk;
+            if (untraced[idxA] || untraced[idxB]) {
+                continue;
+            }
+            const float s0 = static_cast<float>(cv::norm(walk.origins[i + 1] - walk.origins[i]));
+            if (s0 < 1e-3f) {
+                continue;
+            }
+            const float dist = static_cast<float>(cv::norm(guess[idxB] - guess[idxA]));
+            const bool isSeam = isSeamBefore[i + 1];
+            const float limit = isSeam ? std::max(2.5f * s0, s0 + 35.0f) : std::max(4.5f * s0, s0 + 75.0f);
+            if (dist <= limit) {
+                continue;
+            }
+            if (isSeam) {
+                resetLineStraightFrom(walk, i, k, guess, untraced);
+                resetLineStraightFrom(walk, i + 1, k, guess, untraced);
+                continue;
+            }
+            // Interior tear: prefer dropping whichever side jumped farther from its other neighbor
+            // (or straight extrapolation when at an edge), else drop both sides to prevent a torn face.
+            auto lineDiscontinuity = [&](std::size_t ln, std::size_t otherNbr, bool hasOther) -> float {
+                if (hasOther && !untraced[otherNbr * cells + uk]) {
+                    const float base = std::max(1.0f, static_cast<float>(cv::norm(walk.origins[ln] - walk.origins[otherNbr])));
+                    return static_cast<float>(cv::norm(guess[ln * cells + uk] - guess[otherNbr * cells + uk])) / base;
+                }
+                const cv::Vec3f straight = walk.origins[ln] + walk.steps[ln] * static_cast<float>(k + 1);
+                const float reach = std::max(1.0f, static_cast<float>(cv::norm(walk.steps[ln])) * static_cast<float>(k + 1));
+                return 1.0f + static_cast<float>(cv::norm(guess[ln * cells + uk] - straight)) / reach;
+            };
+            const float errA = lineDiscontinuity(i, i > 0 ? i - 1 : 0, i > 0);
+            const float errB = lineDiscontinuity(i + 1, i + 2, i + 2 < count);
+            if (errA > 1.5f * errB) {
+                resetLineStraightFrom(walk, i, k, guess, untraced);
+            } else if (errB > 1.5f * errA) {
+                resetLineStraightFrom(walk, i + 1, k, guess, untraced);
+            } else {
+                resetLineStraightFrom(walk, i, k, guess, untraced);
+                resetLineStraightFrom(walk, i + 1, k, guess, untraced);
+            }
         }
     }
 }
@@ -595,14 +883,24 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
     }
 
     const bool mayBeRawCt = walk.options.foldBridgePreset != FoldBridgePreset::SurfacePrediction;
+    // Choose ONE canonical slice axis for the entire strip so chunk joins never
+    // stitch orthogonal slice planes against each other.
+    const int stripSliceAxis = chooseSliceWorldAxis(walk, 0, count);
     std::vector<bool> untraced(guess.size(), true);
+    std::vector<bool> isSeamBefore(count, false);
+    ChunkOverlapState prevOverlap;
 
     std::size_t coreBegin = 0;
     while (coreBegin < count) {
+        if (coreBegin > 0) {
+            isSeamBefore[coreBegin] = true;
+        }
         std::size_t coreLen = std::min(kMaxChunkCoreLines, count - coreBegin);
         std::size_t halo = (coreLen < count) ? kChunkHaloLines : 0;
 
         ChunkGeometry chosen;
+        std::size_t chosenExtBegin = coreBegin;
+        std::size_t chosenExtEnd = coreBegin + coreLen;
         bool withinHardCap = false;
 
         // Dynamically shrink chunk length (and halo if needed) until peak working memory
@@ -612,9 +910,11 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
             const std::size_t extBegin = (coreBegin > halo) ? (coreBegin - halo) : 0;
             const std::size_t extEnd = std::min(count, coreEnd + halo);
 
-            ChunkGeometry g = buildChunkGeometry(walk, shapeZyx, extBegin, extEnd);
+            ChunkGeometry g = buildChunkGeometry(walk, shapeZyx, extBegin, extEnd, stripSliceAxis);
             if (!g.valid) {
                 chosen = std::move(g);
+                chosenExtBegin = extBegin;
+                chosenExtEnd = extEnd;
                 withinHardCap = true;
                 break;
             }
@@ -622,6 +922,8 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
                 g.traced.size(), g.hL1, g.wL1, mayBeRawCt);
             if (peakBytes <= kChunkWorkingBudgetBytes) {
                 chosen = std::move(g);
+                chosenExtBegin = extBegin;
+                chosenExtEnd = extEnd;
                 withinHardCap = true;
                 break;
             }
@@ -640,6 +942,8 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
             // else decline allocation cleanly and mark line untraced (zero OOM).
             if (peakBytes <= kHardMemoryLimitBytes) {
                 chosen = std::move(g);
+                chosenExtBegin = extBegin;
+                chosenExtEnd = extEnd;
                 withinHardCap = true;
             }
             break;
@@ -648,12 +952,15 @@ std::vector<bool> walkSheetStripFoldBridgeWithSampler(const SheetWalk& walk,
         const std::size_t coreEnd = coreBegin + coreLen;
         if (!withinHardCap || !chosen.valid) {
             writeStraightRange(walk, coreBegin, coreEnd, guess, vertexCompleted);
+            prevOverlap.clear();
         } else {
-            runChunk(walk, chosen, coreBegin, coreEnd, readSlabs, workers, guess, untraced, vertexCompleted);
+            runChunk(walk, chosen, chosenExtBegin, chosenExtEnd, coreBegin, coreEnd,
+                     readSlabs, workers, prevOverlap, guess, untraced, vertexCompleted);
         }
         coreBegin = coreEnd;
     }
 
+    guardAdjacentCoherence(walk, isSeamBefore, guess, untraced);
     return untraced;
 }
 
