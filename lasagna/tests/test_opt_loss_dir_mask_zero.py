@@ -66,6 +66,17 @@ class NormalMaskZeroTest(unittest.TestCase):
 		loss, _, _ = opt_loss_dir.normal_loss(res=_flat_result(self._gt()))
 		self.assertTrue(torch.isfinite(loss))
 
+	def test_mask_zero_all_masked_gives_zero_loss_and_grad(self) -> None:
+		opt_loss_dir.set_mask_zero_normals(True)
+		gt = torch.zeros(1, 3, 4, 3)
+		gt[..., 2] = 1.0
+		res = _flat_result(gt)
+		res.xyz_lr.requires_grad_(True)
+		loss, _, _ = opt_loss_dir.normal_loss(res=res)
+		loss.backward()
+		self.assertEqual(float(loss.detach()), 0.0)
+		self.assertEqual(float(res.xyz_lr.grad.abs().max()), 0.0)
+
 
 if __name__ == "__main__":
 	unittest.main()

@@ -71,5 +71,10 @@ def normal_loss(*, res: fit_model.FitResult3D) -> tuple[torch.Tensor, tuple[torc
 	"""Normal direction loss: mesh normal vs stored data normal."""
 	lm, mask = normal_loss_maps(res=res)
 	wsum = mask.sum()
-	loss = (lm * mask).sum() / wsum if float(wsum.detach().cpu()) > 0.0 else lm.mean()
+	if float(wsum.detach().cpu()) > 0.0:
+		loss = (lm * mask).sum() / wsum
+	elif _mask_zero_normals:
+		loss = (lm * mask).sum()
+	else:
+		loss = lm.mean()
 	return loss, (lm,), (mask,)
