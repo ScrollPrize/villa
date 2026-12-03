@@ -3310,14 +3310,318 @@ class CacheFillRevisionTests(RemoteFixtureCase):
                             self.assertIsInstance(result, RuntimeError)
                             self.assertRegex(str(result), '412|changed')
 
-    def test_compatible_late_fill_is_refetched_under_the_pinned_revision(self):
-        name = 'race-compatible-refetch'
-        self.make_array(name)
-        result, log = self.race(name, 'memory', range(17), replace_on_hold=False,
-                                during=lambda b: self.fill(b, 16, 'memory'))
-        self.assertEqual(self.origins(result, range(17)), {0: {'old'}})
-        # A refetches chunk 16 (bytes 256-271) after B cached it: two requests for it in all.
-        self.assertEqual(log.count((f'/{name}/c/0/0', 'bytes=256-271')), 2)
+    def test_compatible_completed_fill_survives_source_failures(self):
+        # Compatible completed fills from the same shard revision must remain usable without
+        # an extra HTTP request even when a subsequent request for chunk 16 would fail.
+        for mode in ('memory', 'slab', 'mmap', 'mixed_mem_to_slab', 'mixed_slab_to_mem'):
+            for failure in ('403', '412', '404', '416'):
+                with self.subTest(mode=mode, failure=failure):
+                    name = f'race-compat-{mode}-{failure}'
+                    self.make_array(name)
+                    log, held, release = [], threading.Event(), threading.Event()
+                    fail_chunk16 = {'kind': None}
+                    base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+                    def hook(handler):
+                        rng = handler.headers.get('Range') or ''
+                        if (handler.path == f'/{name}/c/0/0' and rng == 'bytes=256-271'
+                                and fail_chunk16['kind'] in ('403', '404', '416')):
+                            code = int(fail_chunk16['kind'])
+                            handler.send_response(code)
+                            handler.send_header('Content-Length', '0')
+                            handler.end_headers()
+                            with threading.Lock():
+                                log.append((handler.path, rng))
+                            return True
+                        return base_hook(handler)
+
+                    self.server.request_hook = hook
+                    url = f'{self.url}/{name}'
+                    shared_dir = self.cache / f'shared-{name}'
+                    if mode == 'memory':
+                        storage = MemoryCache(1 << 20)
+                        a = ZarrReader.open(url, memory_cache=storage)
+                        b = ZarrReader.open(url, memory_cache=storage)
+                        flush_b = False
+                    elif mode in ('slab', 'mmap'):
+                        a = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=None, read_mode=mode)
+                        b = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=None, read_mode=mode)
+                        flush_b = True
+                    elif mode == 'mixed_mem_to_slab':
+                        storage = MemoryCache(1 << 20)
+                        a = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=None, read_mode='slab')
+                        b = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=storage, read_mode='slab')
+                        flush_b = True
+                    else:  # mixed_slab_to_mem
+                        storage = MemoryCache(1 << 20)
+                        a = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=storage, read_mode='slab')
+                        b = ZarrReader.open(url, cache_dir=shared_dir, memory_cache=None, read_mode='slab')
+                        flush_b = True
+                    try:
+                        with ThreadPoolExecutor(1) as pool:
+                            fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                            try:
+                                self.assertTrue(held.wait(10))
+                                b.read_many([np.s_[0:4, 64:68]])
+                                if flush_b:
+                                    b.flush()
+                                if failure == '412':
+                                    self.replace(name, 0)
+                                else:
+                                    fail_chunk16['kind'] = failure
+                            finally:
+                                release.set()
+                            out = np.concatenate(fut.result(timeout=20), axis=1)
+                    finally:
+                        self.server.request_hook = None
+                        a.close()
+                        b.close()
+                    self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                    # Only B fetched chunk 16; A reused B's verified completed fill with 0 extra requests.
+                    self.assertEqual(log.count((f'/{name}/c/0/0', 'bytes=256-271')), 1)
+
+    def test_compatible_completed_fill_survives_timeout_and_connection_failure(self):
+        # Even if an extra chunk-16 request would stall/timeout or drop the connection,
+        # A finishes promptly from B's verified completed fill with 0 extra requests.
+        for mode in ('memory', 'slab', 'mmap'):
+            for kind in ('connection_drop', 'stall_timeout'):
+                with self.subTest(mode=mode, kind=kind):
+                    name = f'race-compat-{kind}-{mode}'
+                    self.make_array(name)
+                    log, held, release = [], threading.Event(), threading.Event()
+                    stall_release = threading.Event()
+                    fail_chunk16 = {'flag': False}
+                    base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+                    def hook(handler):
+                        rng = handler.headers.get('Range') or ''
+                        if handler.path == f'/{name}/c/0/0' and rng == 'bytes=256-271' and fail_chunk16['flag']:
+                            log.append((handler.path, rng))
+                            if kind == 'connection_drop':
+                                handler.close_connection = True
+                                handler.connection.close()
+                            else:
+                                stall_release.wait(10)
+                                handler.send_response(504)
+                                handler.send_header('Content-Length', '0')
+                                handler.end_headers()
+                            return True
+                        return base_hook(handler)
+
+                    self.server.request_hook = hook
+                    a, b = self.open_pair(f'{self.url}/{name}', mode)
+                    try:
+                        with ThreadPoolExecutor(1) as pool:
+                            fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                            try:
+                                self.assertTrue(held.wait(10))
+                                self.fill(b, 16, mode)
+                                fail_chunk16['flag'] = True
+                            finally:
+                                release.set()
+                            out = np.concatenate(fut.result(timeout=5), axis=1)
+                    finally:
+                        stall_release.set()
+                        self.server.request_hook = None
+                        a.close()
+                        b.close()
+                    self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                    self.assertEqual(log.count((f'/{name}/c/0/0', 'bytes=256-271')), 1)
+
+    def test_unknown_revision_completed_fill_is_never_trusted(self):
+        # Disk-seeded MemoryCache entries (offline/local disk loader with no remote ShardRevision)
+        # must never silently enter a pinned read: incompatible bytes fail 412, and even identical
+        # bytes with no revision proof refuse to bypass a 403 source failure.
+        for compat in (False, True):
+            with self.subTest(compat=compat):
+                name = f'race-unknown-mem-{int(compat)}'
+                self.make_array(name)
+                url = f'{self.url}/{name}'
+                seed_dir = self.cache / f'seed-{name}'
+                storage = MemoryCache(1 << 20)
+                log, held, release = [], threading.Event(), threading.Event()
+                deny_c16 = {'flag': False}
+                base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=not compat)
+
+                def hook(handler):
+                    rng = handler.headers.get('Range') or ''
+                    if handler.path == f'/{name}/c/0/0' and rng == 'bytes=256-271' and deny_c16['flag']:
+                        handler.send_response(403)
+                        handler.send_header('Content-Length', '0')
+                        handler.end_headers()
+                        return True
+                    return base_hook(handler)
+
+                self.server.request_hook = hook
+                a = ZarrReader.open(url, memory_cache=storage)
+                try:
+                    with ThreadPoolExecutor(1) as pool:
+                        fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                        try:
+                            self.assertTrue(held.wait(10))
+                            # Seed chunk 16 onto disk in a separate subprocess so this process has no receipt.
+                            import subprocess
+                            import sys
+                            code = (
+                                'import sys; sys.path[:0] = sys.argv[3:]\n'
+                                'from vc_reader.reader import ZarrReader\n'
+                                'with ZarrReader.open(sys.argv[1], cache_dir=sys.argv[2], memory_cache=None, read_mode="slab") as r:\n'
+                                '    r.read_many([(slice(0, 4), slice(64, 68))]); r.flush()\n'
+                            )
+                            subprocess.run([sys.executable, '-c', code, url, str(seed_dir),
+                                            *[p for p in sys.path if p]], check=True, timeout=60)
+                            # Load chunk 16 from disk (unknown revision) into the shared MemoryCache.
+                            with ZarrReader.open(url, cache_dir=seed_dir, memory_cache=storage, offline=True) as loader:
+                                loader.read_many([np.s_[0:4, 64:68]])
+                            if compat:
+                                deny_c16['flag'] = True
+                        finally:
+                            release.set()
+                        with self.assertRaises((RuntimeError, PermissionError)) as ctx:
+                            fut.result(timeout=20)
+                        if compat:
+                            self.assertIsInstance(ctx.exception, PermissionError)
+                        else:
+                            self.assertRegex(str(ctx.exception), '412|changed')
+                finally:
+                    self.server.request_hook = None
+                    a.close()
+
+    def test_completed_fill_eviction_replacement_and_ownership(self):
+        # 1) Evicted compatible MemoryCache / disk entries are not served from hidden retention.
+        # 2) Overwriting a compatible disk fill with incompatible bytes is caught by exact byte identity.
+        # 3) Disjoint disk caches preserve cache ownership (A still populates its own cache directory).
+        for case in ('evict_memory', 'evict_disk', 'tamper_disk', 'disjoint_dirs'):
+            with self.subTest(case=case):
+                name = f'race-evict-{case}'
+                self.make_array(name)
+                url = f'{self.url}/{name}'
+                log, held, release = [], threading.Event(), threading.Event()
+                deny_c16 = {'flag': False}
+                base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+                def hook(handler):
+                    rng = handler.headers.get('Range') or ''
+                    if handler.path == f'/{name}/c/0/0' and rng == 'bytes=256-271' and deny_c16['flag']:
+                        handler.send_response(403)
+                        handler.send_header('Content-Length', '0')
+                        handler.end_headers()
+                        return True
+                    return base_hook(handler)
+
+                self.server.request_hook = hook
+                dir_a = self.cache / f'dirA-{name}'
+                dir_b = self.cache / f'dirB-{name}'
+                mc = MemoryCache(1 << 20) if case == 'evict_memory' else None
+                if case == 'evict_memory':
+                    a = ZarrReader.open(url, memory_cache=mc)
+                    b = ZarrReader.open(url, memory_cache=mc)
+                elif case == 'disjoint_dirs':
+                    a = ZarrReader.open(url, cache_dir=dir_a, memory_cache=None, read_mode='slab')
+                    b = ZarrReader.open(url, cache_dir=dir_b, memory_cache=None, read_mode='slab')
+                else:
+                    a = ZarrReader.open(url, cache_dir=dir_a, memory_cache=None, read_mode='slab')
+                    b = ZarrReader.open(url, cache_dir=dir_a, memory_cache=None, read_mode='slab')
+                try:
+                    with ThreadPoolExecutor(1) as pool:
+                        fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                        try:
+                            self.assertTrue(held.wait(10))
+                            b.read_many([np.s_[0:4, 64:68]])
+                            if case != 'evict_memory':
+                                b.flush()
+                            if case == 'evict_memory':
+                                mc.clear()
+                                deny_c16['flag'] = True
+                            elif case == 'evict_disk':
+                                for p in dir_a.rglob('*'):
+                                    if p.is_file() and p.name == '16' and p.stat().st_size == 16:
+                                        p.unlink()
+                                deny_c16['flag'] = True
+                            elif case == 'tamper_disk':
+                                for p in dir_a.rglob('*'):
+                                    if p.is_file() and p.name == '16' and p.stat().st_size == 16:
+                                        p.write_bytes(bytes([222]) * 16)
+                                self.replace(name, 0)
+                            # disjoint_dirs: server stays healthy; A must fetch & write chunk 16 into dir_a
+                        finally:
+                            release.set()
+                        if case in ('evict_memory', 'evict_disk'):
+                            with self.assertRaises(PermissionError):
+                                fut.result(timeout=20)
+                        elif case == 'tamper_disk':
+                            with self.assertRaises(RuntimeError) as ctx:
+                                fut.result(timeout=20)
+                            self.assertRegex(str(ctx.exception), '412|changed')
+                        else:
+                            out = np.concatenate(fut.result(timeout=20), axis=1)
+                            self.assertEqual(self.origins(out, range(17)), {0: {'old'}})
+                            a.flush()
+                            with ZarrReader.open(url, cache_dir=dir_a, offline=True, memory_cache=None) as ro:
+                                c16 = ro.read_many([np.s_[0:4, 64:68]])[0]
+                                self.assertEqual(int(c16[0, 0]), 26)
+                                self.assertEqual(ro.stats()['remote_fetches'], 0)
+                finally:
+                    self.server.request_hook = None
+                    a.close()
+                    b.close()
+
+    def test_unpinned_shard_completed_fills_before_pin(self):
+        # Batch 1 reads shard 0; batch 2 reads shard 1 before shard 1 is pinned.
+        # (a) Single completed fill on shard 1 survives 403 and 412 with 0 extra requests.
+        # (b) Two conflicting completed fills on shard 1 (chunk 64 old, chunk 65 new) never mix.
+        for sub in ('single_403', 'single_412', 'conflict_two_revs'):
+            with self.subTest(sub=sub):
+                name = f'race-unpinned-ext-{sub}'
+                self.make_array(name)
+                log, held, release = [], threading.Event(), threading.Event()
+                deny_s1 = {'flag': False}
+                base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+                def hook(handler):
+                    if handler.path == f'/{name}/c/0/1' and deny_s1['flag']:
+                        handler.send_response(403)
+                        handler.send_header('Content-Length', '0')
+                        handler.end_headers()
+                        return True
+                    return base_hook(handler)
+
+                self.server.request_hook = hook
+                chunks = list(range(16)) + ([64] if sub.startswith('single') else [64, 65])
+                a, b = self.open_pair(f'{self.url}/{name}', 'slab')
+                try:
+                    with ThreadPoolExecutor(1) as pool:
+                        fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in chunks])
+                        try:
+                            self.assertTrue(held.wait(10))
+                            self.fill(b, 64, 'slab')
+                            if sub == 'single_403':
+                                deny_s1['flag'] = True
+                            elif sub == 'single_412':
+                                self.replace(name, 1)
+                            else:
+                                self.replace(name, 1)
+                                with ZarrReader.open(f'{self.url}/{name}', cache_dir=self.cache/'shared',
+                                                     memory_cache=None, read_mode='slab') as c:
+                                    c.read_many([np.s_[0:4, 4 * 65:4 * 66]])
+                                    c.flush()
+                        finally:
+                            release.set()
+                        if sub == 'conflict_two_revs':
+                            with self.assertRaises(RuntimeError) as ctx:
+                                fut.result(timeout=20)
+                            self.assertRegex(str(ctx.exception), '412|changed')
+                        else:
+                            out = np.concatenate(fut.result(timeout=20), axis=1)
+                            canvas = np.zeros((4, 4 * 2 * self.INNER), dtype=np.uint8)
+                            for k, j in enumerate(chunks):
+                                canvas[:, 4 * j:4 * j + 4] = out[:, 4 * k:4 * k + 4]
+                            self.assertEqual(self.origins(canvas, chunks), {0: {'old'}, 1: {'old'}})
+                            self.assertEqual(log.count((f'/{name}/c/0/1', 'bytes=0-15')), 1)
+                finally:
+                    self.server.request_hook = None
+                    a.close()
+                    b.close()
 
     def test_late_fills_with_weak_or_absent_etags(self):
         for etag in ('weak', 'absent'):
@@ -3370,6 +3674,91 @@ class CacheFillRevisionTests(RemoteFixtureCase):
                     else:
                         self.assertIsInstance(result, RuntimeError)
                         self.assertRegex(str(result), '412|changed')
+
+    def test_compatible_missing_marker_survives_403_and_412(self):
+        for mode in ('memory', 'slab', 'mmap'):
+            for failure in ('403', '412'):
+                with self.subTest(mode=mode, failure=failure):
+                    name = f'race-compat-missing-{mode}-{failure}'
+                    self.make_array(name, missing=(16,))
+                    log, held, release = [], threading.Event(), threading.Event()
+                    deny_s0 = {'flag': False}
+                    base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+                    def hook(handler):
+                        if handler.path == f'/{name}/c/0/0' and deny_s0['flag']:
+                            handler.send_response(403)
+                            handler.send_header('Content-Length', '0')
+                            handler.end_headers()
+                            return True
+                        return base_hook(handler)
+
+                    self.server.request_hook = hook
+                    a, b = self.open_pair(f'{self.url}/{name}', mode)
+                    try:
+                        with ThreadPoolExecutor(1) as pool:
+                            fut = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in range(17)])
+                            try:
+                                self.assertTrue(held.wait(10))
+                                self.fill(b, 16, mode)
+                                if failure == '412':
+                                    self.replace(name, 0, missing=())
+                                else:
+                                    deny_s0['flag'] = True
+                            finally:
+                                release.set()
+                            out = np.concatenate(fut.result(timeout=20), axis=1)
+                    finally:
+                        self.server.request_hook = None
+                        a.close()
+                        b.close()
+                    self.assertEqual(self.origins(out, range(17)), {0: {'old', 'fill'}})
+                    self.assertTrue(np.all(out[:, 64:68] == 0))
+
+    def test_completed_fill_multi_reader_and_exception_cleanup(self):
+        # Multiple readers sharing a cache: one reader hits HTTP 500 on shard 1 while sibling
+        # readers complete shard 0 using verified completed fills; no claims are stranded and
+        # subsequent reads recover cleanly.
+        name = 'race-multi-cleanup'
+        self.make_array(name)
+        log, held, release = [], threading.Event(), threading.Event()
+        fail_s1 = {'flag': True}
+        base_hook = self.serve(name, 'strong', log, held, release, replace_on_hold=False)
+
+        def hook(handler):
+            if handler.path == f'/{name}/c/0/1' and fail_s1['flag']:
+                handler.send_response(500)
+                handler.send_header('Content-Length', '0')
+                handler.end_headers()
+                return True
+            return base_hook(handler)
+
+        self.server.request_hook = hook
+        storage = MemoryCache(1 << 20)
+        url = f'{self.url}/{name}'
+        a = ZarrReader.open(url, memory_cache=storage)
+        b = ZarrReader.open(url, memory_cache=storage)
+        c = ZarrReader.open(url, memory_cache=storage)
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                fut_a = pool.submit(a.read_many, [np.s_[0:4, 4 * j:4 * j + 4] for j in list(range(17)) + [64]])
+                try:
+                    self.assertTrue(held.wait(10))
+                    b.read_many([np.s_[0:4, 64:68]])
+                finally:
+                    release.set()
+                with self.assertRaises(RuntimeError):
+                    fut_a.result(timeout=20)
+            # Subsequent read on shard 0 + recovered shard 1 must succeed cleanly (no stuck claims).
+            fail_s1['flag'] = False
+            out_c = np.concatenate(c.read_many([np.s_[0:4, 4 * j:4 * j + 4] for j in list(range(17)) + [64]]), axis=1)
+            self.assertEqual(self.origins(out_c, range(17)), {0: {'old'}})
+            self.assertEqual(int(out_c[0, 4 * 17]), 80)
+        finally:
+            self.server.request_hook = None
+            a.close()
+            b.close()
+            c.close()
 
     def test_entries_present_at_read_start_are_served_once(self):
         for mode in ('memory', 'slab', 'mmap'):

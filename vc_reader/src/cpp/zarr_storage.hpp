@@ -97,7 +97,9 @@ public:
 
     // Per-Array::run scope enforcing in-request revision consistency across ranges, windows, and joins.
     struct ReadSession {
-        std::mutex mutex;
+        enum class RevisionMatch { Unpinned, Compatible, Incompatible };
+
+        mutable std::mutex mutex;
         std::condition_variable refresh_cv;
         std::unordered_map<std::string, std::vector<std::size_t>> planned_positions;
         std::unordered_map<std::string, ShardPin> shards;
@@ -106,6 +108,17 @@ public:
         {
             std::lock_guard lock(mutex);
             planned_positions[std::move(path)].push_back(inner);
+        }
+
+        RevisionMatch check_revision(const ShardRevision& rev) const
+        {
+            if (!rev.valid) return RevisionMatch::Incompatible;
+            std::lock_guard lock(mutex);
+            const auto it = shards.find(rev.path);
+            if (it == shards.end() || !it->second.initialized)
+                return RevisionMatch::Unpinned;
+            return revisions_compatible(it->second, rev) ? RevisionMatch::Compatible
+                                                         : RevisionMatch::Incompatible;
         }
 
         void verify_or_bind_committed(const ShardRevision& rev)

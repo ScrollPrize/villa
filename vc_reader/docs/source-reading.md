@@ -233,10 +233,13 @@ range falls back to individual inner-chunk ranges. Retained indexes are reused
 across shard visits only for present entries under a strong ETag, with bounded
 per-shard HTTP 412 recovery and in-request revision consistency for remote fetches.
 A batched read serves the chunks cached on disk and in memory when it begins
-without revalidation, as before. It does not use a chunk that another reader
-caches after it began: it fetches that chunk under the shard revision it uses,
-or joins a concurrent load of the same revision, so the chunks it fetches or
-joins from one shard never come from different revisions. Cancelable,
+without revalidation, as before. A cache entry that another reader in the same
+process finishes caching after the read began is reused when its exact bytes
+(or missing state) match a bounded in-memory receipt for a compatible shard
+revision, without issuing an extra source request. Incompatible or unverified
+late cache entries (including cross-process disk files without revision proof)
+are never silently mixed: the read fetches them under its pinned shard revision,
+or joins an in-flight load of the same revision. Cancelable,
 cache-only, streaming, and selective-channel reads keep their regular chunk path.
 Encoded payloads are capped at twice the decoded inner-chunk size plus 1 MiB.
 Arrays requiring larger indexes or unusual oversized encoded payloads raise.
