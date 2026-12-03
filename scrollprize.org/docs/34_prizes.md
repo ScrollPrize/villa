@@ -365,14 +365,14 @@ The prizes above feel too ambitious? There are plenty of other ways to contribut
 <div className="vc-deadline">
 
 {/* progress-prizes:deadline:start */}
-Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, November 30th, 2026!
+Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, December 31st, 2026!
 {/* progress-prizes:deadline:end */}
 
 </div>
 <div className="vc-submit">
 
 {/* progress-prizes:form:start */}
-[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSeB6MC_--4UCCEGc3zalX57-uE4puRcE_vJoYJCrEt4uYaaaw/viewform)
+[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSf79zOCx905RYLP0LnlKZpOrlQfCu1oI7hApFwiQAPDJSwiew/viewform)
 {/* progress-prizes:form:end */}
 
 </div>
