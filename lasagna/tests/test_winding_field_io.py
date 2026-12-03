@@ -204,3 +204,98 @@ def test_local_sidecar_withholds_remote_array_errors(tmp_path, monkeypatch):
     with pytest.raises(ValueError) as error:
         phase.WindingDensity(p, [0, 0, 0], [3, 3, 3])
     assert str(error.value) == "Cannot read remote Lasagna winding field (RuntimeError)"
+
+
+def test_compact_and_external_manifest_normals_match_at_sign_boundary(tmp_path):
+    from lasagna.oriented_winding_flow import OrientedField
+
+    # Identical data: nx=255 (+X) on x<4, nx=1 (-X) on x>=4, ny=128, grad_mag=100
+    # with one invalid zero-density voxel at (1, 1, 1).
+    ny = np.full((8, 8, 8), 128, dtype=np.uint8)
+    nx = np.full((8, 8, 8), 255, dtype=np.uint8)
+    nx[:, :, 4:] = 1
+    gm = np.full((8, 8, 8), 100, dtype=np.uint8)
+    gm[1, 1, 1] = 0
+
+    # 1) Compact v3 layout
+    compact_root = tmp_path / "compact.zarr"
+    writer = compact_volume(compact_root, 3, "grad_mag", None)
+    tile = np.stack((ny, nx, gm), axis=0)
+    writer[:, :, :, :8] = tile
+
+    # 2) External .lasagna.json v2 layout with separate ZYX arrays
+    ext_dir = tmp_path / "external"
+    ext_dir.mkdir()
+    groups = {}
+    for name, arr in (("grad_mag", gm), ("nx", nx), ("ny", ny)):
+        arr_dir = ext_dir / f"{name}.zarr"
+        ZarrWriter.create(arr_dir, shape=(8, 8, 8), chunks=(4, 4, 4), dtype="|u1", compressor=None)[:] = arr
+        groups[name] = {"zarr": arr_dir.name, "scaledown": 0, "channels": [name]}
+    ext_manifest = ext_dir / "field.lasagna.json"
+    ext_manifest.write_text(json.dumps({
+        "version": 2,
+        "source_to_base": 1.0,
+        "base_shape_zyx": [8, 8, 8],
+        "grad_mag_encode_scale": 1000.0,
+        "grad_mag_factor": 0.25,
+        "groups": groups,
+    }))
+
+    points = np.array([[[3.5, 3.0, 3.0], [3.25, 3.0, 3.0], [1.0, 1.0, 1.0]]])
+    f_compact = OrientedField(compact_root, points, points)
+    f_external = OrientedField(ext_manifest, points, points)
+    for sign in (-1.0, 1.0):
+        incoming = np.broadcast_to(np.array([[[sign, 0.0, 0.0]]]), points.shape).copy()
+        d_c, m_c, ok_c = f_compact.vector(points, incoming)
+        d_e, m_e, ok_e = f_external.vector(points, incoming)
+        assert ok_c.tolist() == [[True, True, False]]
+        np.testing.assert_array_equal(ok_e, ok_c)
+        np.testing.assert_allclose(d_e, d_c, atol=1e-6)
+        np.testing.assert_allclose(d_e[0, :2], incoming[0, :2], atol=1e-6)
+        np.testing.assert_allclose(m_e, m_c, atol=1e-6)
+
+
+def test_oriented_field_delegates_to_shared_vc_normal_sampler_when_installed(tmp_path, monkeypatch):
+    import sys
+    import types
+    from lasagna.oriented_winding_flow import OrientedField
+
+    root = tmp_path / "normal_shared.zarr"
+    writer = compact_volume(root, 3, "grad_mag", None)
+    tile = np.zeros((3, 8, 8, 8), np.uint8)
+    tile[0] = 128
+    tile[1] = 255
+    tile[2] = 100
+    writer[:, :, :, :8] = tile
+
+    calls = []
+
+    class _FakeNormalSampler:
+        def __init__(self, manifest):
+            calls.append(("init", manifest))
+
+        def sample(self, pts, threads=1):
+            calls.append(("sample", len(pts), threads))
+            out = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+            valid = np.ones(len(pts), dtype=bool)
+            if len(pts) > 1:
+                valid[-1] = False
+            return out, valid
+
+    fake_vc = types.ModuleType("vc")
+    fake_vc_vol = types.ModuleType("vc.volume")
+    fake_vc_vol.NormalSampler = _FakeNormalSampler
+    fake_vc.volume = fake_vc_vol
+    monkeypatch.setitem(sys.modules, "vc", fake_vc)
+    monkeypatch.setitem(sys.modules, "vc.volume", fake_vc_vol)
+
+    pts = np.array([[[3.5, 3.0, 3.0], [4.0, 3.0, 3.0]]])
+    field = OrientedField(root, pts, pts)
+    assert field._normal_sampler is not None
+    incoming = np.array([[[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]])
+    direction, magnitude, supported = field.vector(pts, incoming)
+    assert any(c[0] == "init" for c in calls)
+    assert any(c[0] == "sample" for c in calls)
+    assert supported.tolist() == [[True, False]]
+    np.testing.assert_allclose(direction[0, 0], [-1.0, 0.0, 0.0], atol=1e-6)
+    assert magnitude[0, 0] == pytest.approx(0.025)

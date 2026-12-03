@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
+import os
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -25,17 +26,60 @@ def _unit(v):
     return v/np.maximum(np.linalg.norm(v,axis=-1,keepdims=True),1.e-7)
 
 
+def _open_shared_normal_sampler(manifest, is_remote=False):
+    """Open volume-cartographer's shared LasagnaNormalSampler when bindings are installed."""
+    try:
+        from vc import volume as vc_volume
+    except ImportError:
+        return None
+    normal_sampler = getattr(vc_volume, "NormalSampler", None)
+    if normal_sampler is None:
+        return None
+    try:
+        return normal_sampler(os.fspath(manifest))
+    except Exception as exc:
+        if is_remote:
+            raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
+        raise
+
+
 class OrientedField:
     """One-turn transport through co-registered sheet density and normals."""
+
+    _normal_sampler = None
+    _remote = False
 
     def __init__(self, manifest, start, fit):
         points = np.vstack((start.reshape(-1, 3), fit.reshape(-1, 3)))
         self.density = WindingDensity(manifest, points.min(0) - 240., points.max(0) + 240.,
                                       normals=True)
+        self._remote = getattr(self.density, "_remote", False)
+        self._normal_sampler = _open_shared_normal_sampler(manifest, is_remote=self._remote)
         self.normals = self.density.normals
 
+    def _sample_shared_normals(self, pos):
+        """Sample sign-aligned unit normals via vc.volume.NormalSampler."""
+        flat = np.asarray(pos, dtype=np.float32).reshape(-1, 3)
+        finite = np.isfinite(flat).all(axis=-1)
+        direction = np.full(flat.shape, np.nan, dtype=np.float64)
+        valid = np.zeros(len(flat), dtype=bool)
+        if finite.any():
+            query = np.ascontiguousarray(flat[finite], dtype=np.float32)
+            try:
+                sampled, ok = self._normal_sampler.sample(query, threads=1)
+            except Exception as exc:
+                if self._remote:
+                    raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
+                raise
+            ok_arr = np.asarray(ok, dtype=bool)
+            sampled_arr = np.asarray(sampled, dtype=np.float64)
+            valid[finite] = ok_arr
+            good_idx = np.flatnonzero(finite)[ok_arr]
+            direction[good_idx] = _unit(sampled_arr[ok_arr])
+        return direction.reshape(pos.shape), valid.reshape(pos.shape[:-1])
+
     def _interpolate_axis(self, pos, previous):
-        """Trilinearly combine signed native corner axes in the incoming hemisphere."""
+        """Fallback corner-axis sign alignment before trilinear interpolation when vc.volume is absent."""
         grid = pos / self.density.spacing - self.density.corner
         shape = np.array(self.normals[0].shape[::-1])
         inside = (np.isfinite(grid) & (grid >= 0) & (grid <= shape - 1)).all(axis=-1)
@@ -66,18 +110,16 @@ class OrientedField:
         return np.where(inside[..., None], _unit(result), np.nan)
 
     def vector(self, pos, previous):
-        if getattr(self.density, "align_corner_axes", False):
-            direction = self._interpolate_axis(pos, previous)
+        if self._normal_sampler is not None:
+            direction, normal_valid = self._sample_shared_normals(pos)
         else:
-            flat=(pos.reshape(-1,3)/self.density.spacing-self.density.corner)[:,::-1].T
-            nx,ny=(ndi.map_coordinates(a,flat,order=1,prefilter=False,mode='constant',cval=np.nan).reshape(pos.shape[:-1]) for a in self.normals)
-            nz=np.sqrt(np.maximum(1.e-8,1.-nx*nx-ny*ny))
-            direction=_unit(np.stack((nx,ny,nz),axis=-1))
-        cosine=np.sum(direction*previous,axis=-1)
-        direction*=np.where(cosine<0.,-1.,1.)[...,None]
-        mag=self.density.sample(pos)
-        ok=np.isfinite(mag)&(mag>=1./180.)&(mag<=1./10.)&(np.abs(cosine)>=.65)
-        return np.where(ok[...,None],direction,previous), np.where(ok,mag,1./40.), ok
+            direction = self._interpolate_axis(pos, previous)
+            normal_valid = np.isfinite(direction).all(axis=-1)
+        cosine = np.sum(direction * previous, axis=-1)
+        direction *= np.where(cosine < 0., -1., 1.)[..., None]
+        mag = self.density.sample(pos)
+        ok = normal_valid & np.isfinite(mag) & (mag >= 1. / 180.) & (mag <= 1. / 10.) & (np.abs(cosine) >= .65)
+        return np.where(ok[..., None], direction, previous), np.where(ok, mag, 1. / 40.), ok
 
     def _advance_batch(self, pos, initial):
         xyz=pos.copy()

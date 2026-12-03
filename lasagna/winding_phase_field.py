@@ -128,7 +128,6 @@ class WindingDensity:
 
         root, spec = _manifest(manifest)
         compact = spec.get("version") == 3
-        self.align_corner_axes = compact
         channels = {}
         groups = spec.get("groups")
         if not isinstance(groups, dict):
@@ -234,7 +233,6 @@ class WindingDensity:
         a, b = (corner - self.corner)[::-1], (hi - self.corner)[::-1]
         view = WindingDensity.__new__(WindingDensity)
         view.corner, view.spacing, view.gain = corner, self.spacing, self.gain
-        view.align_corner_axes = self.align_corner_axes
         view.values = self.values[tuple(slice(i, j) for i, j in zip(a, b))]
         view.normals = []
         return view
