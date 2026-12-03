@@ -157,20 +157,22 @@ def require_labels_on_surface_grid(segment: Segment) -> None:
 
     Samples read labels at the surface's flat indices and zero pad past a label's
     edge, so a label store of another size would otherwise train off grid without an
-    error. The shape rule is ``validate_segments.py``'s. A segment without its own
-    ``<name>.zarr`` (remote or explicit surface volumes) is not checked here.
+    error. Compares the last two axes (height, width) of level 0 as stored, so a
+    singleton height or width is never dropped and Z cannot stand in for it. A
+    segment without its own ``<name>.zarr`` (remote or explicit surface volumes) is
+    not checked here.
     """
     surface = segment.segment_dir / f"{segment.segment_name}.zarr"
     if not surface.is_dir():
         return
-    from vesuvius.ink_detection.preprocessing.validate_segments import read_zarr_shape
+    from vesuvius.ink_detection.volume_io import open_volume
 
-    expected = read_zarr_shape(surface)
+    expected = tuple(open_volume(surface, 0).shape[-2:])
     for kind in ("inklabels", "supervision_mask", "validation_mask"):
         path = getattr(segment, kind)
         if path is None:
             continue
-        shape = read_zarr_shape(path)
+        shape = tuple(open_volume(path, 0).shape[-2:])
         if shape != expected:
             raise ValueError(
                 f"{path} is {shape[0]}x{shape[1]}, but the surface {surface.name} is "

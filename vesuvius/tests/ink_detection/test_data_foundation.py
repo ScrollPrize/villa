@@ -310,13 +310,19 @@ def test_segment_gathering_preserves_remote_and_explicit_volume_paths(tmp_path):
     ]
 
 
-def _labelled_segment(tmp_path: Path, label_hw: tuple[int, int]) -> Path:
+def _labelled_segment(
+    tmp_path: Path,
+    label_hw: tuple[int, int],
+    surface_shape: tuple[int, int, int] = (3, 6, 8),
+    supervision_hw: tuple[int, int] | None = None,
+) -> Path:
     segment_dir = tmp_path / "seg-a"
     segment_dir.mkdir()
     (segment_dir / "x.tif").touch()
-    _write_pyramid(segment_dir / "seg-a.zarr", np.zeros((3, 6, 8), dtype=np.uint8))
+    supervision_hw = surface_shape[1:] if supervision_hw is None else supervision_hw
+    _write_pyramid(segment_dir / "seg-a.zarr", np.zeros(surface_shape, dtype=np.uint8))
     _write_pyramid(segment_dir / "seg-a_inklabels.zarr", np.zeros((1, *label_hw), dtype=np.uint8))
-    _write_pyramid(segment_dir / "seg-a_supervision_mask.zarr", np.zeros((1, 6, 8), dtype=np.uint8))
+    _write_pyramid(segment_dir / "seg-a_supervision_mask.zarr", np.zeros((1, *supervision_hw), dtype=np.uint8))
     return segment_dir
 
 
@@ -331,6 +337,20 @@ def test_segment_gathering_accepts_labels_on_the_surface_grid(tmp_path):
     (segment,) = gather_segments(_config(tmp_path))
     assert segment.inklabels == segment_dir / "seg-a_inklabels.zarr"
     assert segment.supervision_mask == segment_dir / "seg-a_supervision_mask.zarr"
+
+
+@pytest.mark.parametrize("hw", [(1, 8), (8, 1)])
+def test_segment_gathering_accepts_single_row_or_column_grids(tmp_path, hw):
+    segment_dir = _labelled_segment(tmp_path, hw, surface_shape=(3, *hw))
+    (segment,) = gather_segments(_config(tmp_path))
+    assert segment.inklabels == segment_dir / "seg-a_inklabels.zarr"
+
+
+def test_segment_gathering_refuses_depth_in_the_height_slot(tmp_path):
+    # Dropping singleton axes would read a (3, 1, 8) surface and (1, 3, 8) labels as the same 3x8 grid.
+    _labelled_segment(tmp_path, (3, 8), surface_shape=(3, 1, 8))
+    with pytest.raises(ValueError, match="seg-a_inklabels.zarr is 3x8, but the surface seg-a.zarr is 1x8"):
+        gather_segments(_config(tmp_path))
 
 
 def test_patch_discovery_math_and_filter_empty_tile_subtiling():
