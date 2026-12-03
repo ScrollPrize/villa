@@ -20,6 +20,7 @@
 // constraints, the fiber stretches ("pieces") that cycle runs along, and how
 // many edge-disjoint alternatives exist. That is what the approval dock
 // orders by: smallest cycle first, then cost.
+#include "vc/fiber_graph/CrossingPlanes.hpp"
 #include "vc/fiber_graph/ScaffoldGraph.hpp"
 #include "vc/fiber_graph/ScaffoldRunMonitor.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
@@ -106,10 +107,51 @@ struct ScaffoldLinkArcOptions {
     // automatic one asserts nothing. This is the farthest the two refined
     // points may lie apart, in voxels.
     double refineMaximumDistance = 512.0;
-    // A measured crossing of the same pair within this arc distance of a
-    // refined link, on both fibers, is the same encounter: the link is kept
-    // and the crossing's own relation is dropped.
+    // A measured relation of two parallel fibers within this arc distance of
+    // a refined link of the pair, on both fibers, is the same encounter: the
+    // link is kept and the measured relation is dropped. (Crossings of
+    // perpendicular fibers go by ScaffoldEncounterOptions.)
     double deduplicateArc = 64.0;
+};
+
+// One encounter, one relation. Two perpendicular fibers of one sheet lie a
+// sheet apart and bend to pass each other, so the closest approach in space
+// ties at several places: the extraction finds the encounter more than once,
+// and a link's refinement may settle on yet another of them.
+struct ScaffoldEncounterOptions {
+    // Off keeps every crossing found and drops only a measured crossing
+    // within `ScaffoldLinkArcOptions::deduplicateArc` of a link.
+    bool merge = true;
+    // Crossings of one fiber pair within this arc distance of each other on
+    // both fibers - chained - are one encounter, in voxels.
+    double arc = 500.0;
+    // An encounter found more than once is located again from each of its
+    // crossings by a plane per fiber (CrossingPlanes.hpp); they agree when
+    // all arrive within this many voxels of each other on both fibers.
+    double agreement = 5.0;
+    CrossingPlaneOptions planes;
+};
+
+struct ScaffoldEncounterReport {
+    // Encounters found more than once; those whose crossings agreed on one
+    // place; those that did not.
+    std::int64_t repeated = 0, agreed = 0, ambiguous = 0;
+    // Measured crossings dropped because another measured crossing of their
+    // encounter stands for it (those dropped for a link are in the link
+    // report).
+    std::int64_t droppedCrossings = 0;
+    // The farthest a kept relation's anchors were moved, in voxels.
+    double maxShift = 0;
+    // The encounters that did not agree: the fibers and the arcs of every
+    // crossing found, and whether a link is among them (the link then stands
+    // where its refinement put it and the measured crossings are dropped;
+    // without a link every crossing is kept).
+    struct Ambiguous {
+        std::int64_t a = 0, b = 0;
+        std::vector<double> arcA, arcB;
+        bool link = false;
+    };
+    std::vector<Ambiguous> ambiguousEncounters;
 };
 
 struct ScaffoldLinkReport {
@@ -147,6 +189,9 @@ std::optional<std::int64_t> adjacentStep(ScaffoldFamily a, ScaffoldFamily b);
 // `maxAnchorDistance` from its polyline.
 std::vector<ScaffoldConstraint> scaffoldLinkConstraints(const ScaffoldGraph&, const ScaffoldGeometry&,
                                                         const ScaffoldLinkArcOptions&, ScaffoldLinkReport&);
+
+// One fiber's polyline as the plane crossing reads it.
+CrossingPlaneLine scaffoldCrossingLine(const ScaffoldGraph&, const ScaffoldGeometry&, std::size_t fiber);
 
 // Sum the weights of identical (a, b, target) relations.
 std::vector<WindingArc> aggregateWindingArcs(std::vector<WindingArc>);
@@ -222,6 +267,7 @@ std::vector<double> scaffoldContinuationArcs(double length, std::span<const doub
 
 struct ScaffoldSolveOptions {
     ScaffoldLinkArcOptions links;
+    ScaffoldEncounterOptions encounters;
     geometry::WindingFlowOptions flow;
     ScaffoldContinuationOptions continuation;
     // Cap on the edge-disjoint alternative paths counted per violated
@@ -267,6 +313,7 @@ struct ScaffoldSolveResult {
     geometry::WindingFlowQuantization quantization;
     double seconds = 0;
     ScaffoldLinkReport linkReport;
+    ScaffoldEncounterReport encounterReport;
 };
 
 // Throws std::runtime_error when the library was built without LEMON.

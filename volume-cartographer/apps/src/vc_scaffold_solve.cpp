@@ -24,6 +24,8 @@
 #include "vc/fiber_graph/ScaffoldSolveProfile.hpp"
 #include "vc/fiber_graph/ScaffoldSolveRuns.hpp"
 #include "vc/fiber_graph/ScaffoldWindingSolve.hpp"
+#include "vc/fiber_graph/CrossingPlanes.hpp"
+#include "vc/fiber_graph/ScaffoldUv.hpp"
 #include "vc/lasagna/ChannelSampler.hpp"
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LasagnaNormalSampler.hpp"
@@ -251,6 +253,15 @@ ScaffoldSolveOptions solveOptionsFrom(const Json& cfg)
     options.links.maxAnchorDistance = links.value("max_anchor_distance", options.links.maxAnchorDistance);
     options.links.refineMaximumDistance = links.value("refine_maximum_distance", options.links.refineMaximumDistance);
     options.links.deduplicateArc = links.value("deduplicate_arc", options.links.deduplicateArc);
+    if (cfg.contains("encounters")) {
+        const auto& section = cfg.at("encounters");
+        options.encounters.merge = section.value("merge", options.encounters.merge);
+        options.encounters.arc = section.value("arc_vx", options.encounters.arc);
+        options.encounters.agreement = section.value("agreement_vx", options.encounters.agreement);
+        options.encounters.planes.sigma = section.value("sigma_vx", options.encounters.planes.sigma);
+        options.encounters.planes.directionScale =
+            section.value("direction_scale_vx", options.encounters.planes.directionScale);
+    }
     options.links.weight = cfg.value("weights", Json::object()).value("manual", options.links.weight);
     const auto lemon = cfg.value("lemon", Json::object());
     if (lemon.contains("backend"))
@@ -684,6 +695,20 @@ int run(const std::string& configPath)
                        {"commit_sequence", graph.source.commitSequence},
                        {"annotation_commit", annotationCommit}}},
         {"map_links", linkReportJson(result.linkReport)},
+        {"encounters", [&] {
+             Json ambiguous = Json::array();
+             for (const auto& encounter : result.encounterReport.ambiguousEncounters)
+                 ambiguous.push_back(Json{{"a", graph.fibers[std::size_t(encounter.a)].uuid},
+                                          {"b", graph.fibers[std::size_t(encounter.b)].uuid},
+                                          {"arc_a_vx", encounter.arcA}, {"arc_b_vx", encounter.arcB},
+                                          {"link", encounter.link}});
+             return Json{{"found_repeatedly", result.encounterReport.repeated},
+                         {"agreed", result.encounterReport.agreed},
+                         {"ambiguous", result.encounterReport.ambiguous},
+                         {"crossings_replaced_by_crossings", result.encounterReport.droppedCrossings},
+                         {"max_shift_vx", result.encounterReport.maxShift},
+                         {"ambiguous_encounters", std::move(ambiguous)}};
+         }()},
         {"solve", Json{{"constraints", std::int64_t(result.constraints.size())},
                        {"arcs", std::int64_t(result.arcs.size())},
                        {"components", result.components},
@@ -987,14 +1012,194 @@ int run(const std::string& configPath)
         }
         writeJson(cfg.at("windings_output").get<std::string>(), windings);
     }
+    // constraints_output: the relations the solve was asked to satisfy, as columns - the two
+    // fibers (indices into `ids`, the order of windings_output), the arc of each at the relation,
+    // its kind, the whole-fiber step it asserts, its weight and the measured separation in turns
+    // (null where none was measured), and the point of each fiber there in voxels.
+    if (cfg.contains("constraints_output")) {
+        Json ids = Json::array(), a = Json::array(), b = Json::array(), arcA = Json::array(), arcB = Json::array(),
+             kind = Json::array(), target = Json::array(), weight = Json::array(), distance = Json::array(),
+             event = Json::array(), link = Json::array(), pointA = Json::array(), pointB = Json::array();
+        const auto pointAt = [&](const std::int64_t fiber, const double arc) {
+            const auto point = geometry.packed().sample(fiber, arc).point;
+            return Json::array({point[0], point[1], point[2]});
+        };
+        for (const auto& fiber : graph.fibers) ids.push_back(fiber.uuid);
+        for (const auto& constraint : result.constraints) {
+            a.push_back(constraint.a);
+            b.push_back(constraint.b);
+            arcA.push_back(constraint.arcA);
+            arcB.push_back(constraint.arcB);
+            kind.push_back(vc::fiber_graph::scaffoldConstraintKindName(constraint.kind));
+            target.push_back(constraint.target);
+            weight.push_back(constraint.weight);
+            distance.push_back(std::isfinite(constraint.windingDistance) ? Json(constraint.windingDistance) : Json());
+            event.push_back(constraint.event);
+            link.push_back(constraint.link);
+            pointA.push_back(pointAt(constraint.a, constraint.arcA));
+            pointB.push_back(pointAt(constraint.b, constraint.arcB));
+        }
+        writeJson(cfg.at("constraints_output").get<std::string>(),
+                  Json{{"ids", std::move(ids)}, {"a", std::move(a)}, {"b", std::move(b)},
+                       {"arc_a_vx", std::move(arcA)}, {"arc_b_vx", std::move(arcB)}, {"kind", std::move(kind)},
+                       {"target", std::move(target)}, {"weight", std::move(weight)},
+                       {"winding_distance", std::move(distance)}, {"event", std::move(event)},
+                       {"point_a_vx", std::move(pointA)}, {"point_b_vx", std::move(pointB)},
+                       {"link", std::move(link)}});
+    }
+    // uv: the fixed-winding UV layout of the solve (ScaffoldUv.hpp, FiberUvSolve.hpp) - every fiber
+    // of the largest component as a straight segment on the unrolled sheet, at the windings just
+    // solved. `output` takes the anchors, the widths and every crossing's mismatch.
+    if (cfg.contains("uv")) {
+        const auto& section = cfg.at("uv");
+        vc::fiber_tracer::FiberUvOptions options;
+        options.backend = vc::fiber_tracer::parseFiberUvBackend(section.value("backend", std::string("ceres")));
+        options.linearSolver = vc::fiber_tracer::parseCeresLinearSolver(
+            section.value("ceres_linear_solver", std::string("sparse_normal_cholesky")));
+        options.distanceWeight = section.value("distance_weight", options.distanceWeight);
+        options.metricWeight = section.value("metric_weight", options.metricWeight);
+        options.verticalScale = section.value("vertical_scale", options.verticalScale);
+        options.meetingWeight = section.value("meeting_weight", options.meetingWeight);
+        options.meetingScale = section.value("meeting_scale", options.meetingScale);
+        options.priorWeight = section.value("prior_weight", options.priorWeight);
+        options.verticalPriorWeight = section.value("vertical_prior_weight", options.verticalPriorWeight);
+        options.widthSmooth = section.value("width_smooth", options.widthSmooth);
+        options.rotation = section.value("rotation", options.rotation);
+        options.rotationWeight = section.value("rotation_weight", options.rotationWeight);
+        options.supportSpacing = section.value("support_spacing_vx", options.supportSpacing);
+        options.stretch = section.value("stretch", options.stretch);
+        options.stretchWeight = section.value("stretch_weight", options.stretchWeight);
+        options.iterations = section.value("iterations", options.iterations);
+        options.tolerance = section.value("tolerance", options.tolerance);
+        options.cgIterations = section.value("cg_iterations", options.cgIterations);
+        options.cgTolerance = section.value("cg_tolerance", options.cgTolerance);
+        options.threads = section.value("threads", 1);
+        const auto prepareStarted = Clock::now();
+        const auto distanceRule = section.value("winding_distance_weight", std::string("none"));
+        if (distanceRule != "inverse_square" && distanceRule != "none")
+            throw std::invalid_argument("uv.winding_distance_weight must be inverse_square or none");
+        const auto repeatedRule = section.value("repeated_crossings", std::string("each"));
+        if (repeatedRule != "each" && repeatedRule != "exclude" && repeatedRule != "range")
+            throw std::invalid_argument("uv.repeated_crossings must be each, exclude or range");
+        const auto input = vc::fiber_graph::prepareScaffoldUv(graph, geometry, result, section.value("prior_spacing", 1000.0),
+                                                              std::size_t(std::max(1, options.threads)),
+                                                              distanceRule == "inverse_square",
+                                                              repeatedRule == "exclude"  ? vc::fiber_graph::RepeatedCrossings::Excluded
+                                                              : repeatedRule == "range" ? vc::fiber_graph::RepeatedCrossings::Range
+                                                                                        : vc::fiber_graph::RepeatedCrossings::Each);
+        const double prepareSeconds = seconds(prepareStarted);
+        const auto solved = vc::fiber_tracer::solveFiberUv(input.problem, options);
+        const auto terms = [](const vc::fiber_tracer::FiberUvTerms& value) {
+            return Json{{"winding", value.winding}, {"vertical", value.vertical}, {"meeting", value.meeting},
+                        {"phase_prior", value.phasePrior}, {"vertical_prior", value.verticalPrior},
+                        {"width_smooth", value.widthSmooth}, {"rotation", value.rotation},
+                        {"stretch", value.stretch},
+                        {"total", value.total()}};
+        };
+        Json ids = Json::array(), constraints = Json::array();
+        for (const auto fiber : input.fibers) ids.push_back(graph.fibers[std::size_t(fiber)].uuid);
+        Json uv{{"backend", vc::fiber_tracer::fiberUvBackendName(options.backend)},
+                {"prepare_seconds", prepareSeconds}, {"solve_seconds", solved.seconds},
+                {"evaluation_seconds", solved.evaluationSeconds}, {"linear_seconds", solved.linearSeconds},
+                {"iterations", solved.iterations}, {"linear_iterations", solved.linearIterations},
+                {"converged", solved.converged}, {"stop", solved.stop},
+                {"initial", terms(solved.initial)}, {"final", terms(solved.final)},
+                {"winding_shift", input.windingShift}, {"solve_crossings", input.crossings},
+                {"same_winding_crossings", input.sameWinding},
+                {"fibers", Json{{"ids", std::move(ids)}, {"family", input.problem.family}, {"direction", input.direction},
+                                {"winding", input.problem.winding}, {"u_vx", solved.u}, {"v_vx", solved.v},
+                                {"rotation_rad", solved.rotation}, {"support_arc_vx", solved.supportArc},
+                                {"support_across_vx", solved.supportAcross}, {"support_stretch", solved.supportStretch},
+                                {"line_arc_vx", solved.lineArc}, {"line_u_vx", solved.lineU},
+                                {"line_v_vx", solved.lineV}}},
+                {"supported_fibers", solved.supportedFibers},
+                {"widths_vx", solved.widths},
+                {"crossings", Json{{"a", input.problem.a}, {"b", input.problem.b}, {"arc_a_vx", input.problem.arcA},
+                                   {"arc_b_vx", input.problem.arcB}, {"parallel", input.problem.parallel},
+                                   {"target", input.problem.target}, {"constraint", input.constraints},
+                                   {"weight", input.problem.weight}, {"repeated", input.repeated}, {"group", input.problem.group},
+                                   {"du_vx", solved.eventU}, {"dv_vx", solved.eventV},
+                                   {"u_a_vx", solved.eventAtU}, {"v_a_vx", solved.eventAtV},
+                                   {"winding_residual", solved.eventWinding}}}};
+        summary["uv"] = Json{{"backend", uv["backend"]}, {"fibers", input.fibers.size()},
+                             {"crossings", input.problem.a.size()}, {"same_winding_crossings", input.sameWinding},
+                             {"prepare_seconds", prepareSeconds}, {"solve_seconds", solved.seconds},
+                             {"iterations", solved.iterations}, {"converged", solved.converged},
+                             {"initial", uv["initial"]}, {"final", uv["final"]}};
+        if (section.contains("output")) writeJson(section.at("output").get<std::string>(), uv);
+    }
+    // crossing_planes: the crossing of every constraint of two perpendicular fibers found again by
+    // a plane per fiber (CrossingPlanes.hpp), started at the constraint's two arcs. `output` takes
+    // columns in the order of constraints_output (null for parallel pairs, continuations and
+    // enclosures).
+    if (cfg.contains("crossing_planes")) {
+        const auto& section = cfg.at("crossing_planes");
+        vc::fiber_graph::CrossingPlaneOptions options;
+        options.sigma = section.value("sigma_vx", options.sigma);
+        options.spacing = section.value("spacing_vx", options.spacing);
+        options.directionScale = section.value("direction_scale_vx", options.directionScale);
+        options.iterations = section.value("iterations", options.iterations);
+        options.tolerance = section.value("tolerance_vx", options.tolerance);
+        const auto triple = [](const vc::geometry::Point& p) { return Json::array({p[0], p[1], p[2]}); };
+        Json arcA = Json::array(), arcB = Json::array(), pointA = Json::array(), pointB = Json::array(),
+             normalA = Json::array(), normalB = Json::array(), centreA = Json::array(), centreB = Json::array(),
+             sheet = Json::array(), gap = Json::array(), lateral = Json::array(), angle = Json::array(),
+             residualA = Json::array(), residualB = Json::array(), rounds = Json::array(), converged = Json::array(),
+             missA = Json::array(), missB = Json::array(),
+             failure = Json::array();
+        for (const auto& constraint : result.constraints) {
+            using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+            if (constraint.kind == Kind::Parallel || constraint.kind == Kind::Continuation ||
+                constraint.kind == Kind::Enclosure) {
+                for (auto* column : {&arcA, &arcB, &pointA, &pointB, &normalA, &normalB, &centreA, &centreB, &sheet, &gap,
+                                     &lateral, &angle, &residualA, &residualB, &rounds, &converged, &failure, &missA, &missB})
+                    column->push_back(Json());
+                continue;
+            }
+            const auto a = std::size_t(constraint.a), b = std::size_t(constraint.b);
+            const auto found = vc::fiber_graph::crossingByFiberPlanes(
+                vc::fiber_graph::scaffoldCrossingLine(graph, geometry, a),
+                vc::fiber_graph::scaffoldCrossingLine(graph, geometry, b), constraint.arcA, constraint.arcB, options);
+            arcA.push_back(found.arcA);
+            arcB.push_back(found.arcB);
+            pointA.push_back(triple(found.pointA));
+            pointB.push_back(triple(found.pointB));
+            normalA.push_back(triple(found.normalA));
+            normalB.push_back(triple(found.normalB));
+            centreA.push_back(triple(found.centreA));
+            centreB.push_back(triple(found.centreB));
+            sheet.push_back(triple(found.sheetNormal));
+            gap.push_back(found.gap);
+            lateral.push_back(found.lateral);
+            angle.push_back(found.planeAngle);
+            residualA.push_back(found.residualA);
+            residualB.push_back(found.residualB);
+            missA.push_back(found.missA);
+            missB.push_back(found.missB);
+            rounds.push_back(found.iterations);
+            converged.push_back(found.converged);
+            failure.push_back(found.failure);
+        }
+        writeJson(section.at("output").get<std::string>(),
+                  Json{{"sigma_vx", options.sigma}, {"spacing_vx", options.spacing},
+                       {"direction_scale_vx", options.directionScale},
+                       {"arc_a_vx", std::move(arcA)}, {"arc_b_vx", std::move(arcB)},
+                       {"point_a_vx", std::move(pointA)}, {"point_b_vx", std::move(pointB)},
+                       {"normal_a", std::move(normalA)}, {"normal_b", std::move(normalB)},
+                       {"centre_a_vx", std::move(centreA)}, {"centre_b_vx", std::move(centreB)},
+                       {"sheet_normal", std::move(sheet)}, {"gap_vx", std::move(gap)}, {"lateral_vx", std::move(lateral)},
+                       {"plane_angle_deg", std::move(angle)}, {"residual_a_vx", std::move(residualA)},
+                       {"residual_b_vx", std::move(residualB)}, {"miss_a_vx", std::move(missA)},
+                       {"miss_b_vx", std::move(missB)}, {"iterations", std::move(rounds)},
+                       {"converged", std::move(converged)}, {"failure", std::move(failure)}});
+    }
     // layout_output: the map of the solve as the fiber map lays it out - per fiber part its line
     // sampled every `layout_spacing_vx` (default 64) as u = winding + turns along the fiber + the
-    // fraction of a turn around the umbilicus, v = height.
+    // fraction of a turn around the umbilicus, v = height; `xyz` has the samples' points in voxels.
     if (cfg.contains("layout_output")) {
         const double spacing = cfg.value("layout_spacing_vx", 64.0);
         if (!(spacing > 0)) throw std::invalid_argument("layout_spacing_vx must be positive");
         Json rows = Json::array();
-        const auto handedness = double(geometry.seam().handedness());
         for (std::size_t i = 0; i < graph.fibers.size(); ++i) {
             const double length = geometry.arcLength(i);
             // The fiber's parts, or the whole fiber with its one winding.
@@ -1004,17 +1209,18 @@ int run(const std::string& configPath)
             if (parts.empty())
                 parts.push_back({std::int64_t(i), 0., length, result.winding[i], result.component[i], true, false});
             for (const auto& part : parts) {
-                Json u = Json::array(), v = Json::array();
+                Json u = Json::array(), v = Json::array(), xyz = Json::array();
                 for (double arc = part.arcFrom;; arc += spacing) {
                     const auto sample = geometry.packed().sample(std::int64_t(i), std::min(arc, part.arcTo));
-                    u.push_back(double(part.winding + sample.turn) + handedness * geometry.seam().phase(sample.point));
+                    u.push_back(double(part.winding + sample.turn) + geometry.seam().windingPhase(sample.point));
                     v.push_back(sample.point[2]);
+                    xyz.push_back(Json::array({sample.point[0], sample.point[1], sample.point[2]}));
                     if (arc >= part.arcTo) break;
                 }
                 rows.push_back(Json{{"fiber", graph.fibers[i].uuid}, {"family", int(graph.fibers[i].family)},
                                     {"component", part.component}, {"winding", part.winding},
                                     {"arc_from", part.arcFrom}, {"arc_to", part.arcTo},
-                                    {"u", std::move(u)}, {"v", std::move(v)}});
+                                    {"u", std::move(u)}, {"v", std::move(v)}, {"xyz", std::move(xyz)}});
             }
         }
         writeJson(cfg.at("layout_output").get<std::string>(), Json{{"parts", std::move(rows)}});

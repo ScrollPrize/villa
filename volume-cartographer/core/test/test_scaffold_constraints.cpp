@@ -926,6 +926,50 @@ TEST_CASE("the sign stage falls back to the anchors when it is switched off")
     CHECK(signs.sign[1] == 1);
 }
 
+TEST_CASE("an encounter found twice is one relation, where a plane per fiber puts it")
+{
+    Scaffold scaffold;
+    const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
+    const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
+    const ScaffoldGeometry geometry(scaffold.graph);
+    // The two fibers cross at 45 degrees and height 0. The extraction found
+    // it twice, to either side.
+    const auto found = [&](const double degrees, const double height, const std::int64_t event) {
+        ScaffoldConstraint measured;
+        measured.kind = ScaffoldConstraintKind::Perpendicular;
+        measured.a = std::int64_t(horizontal);
+        measured.b = std::int64_t(vertical);
+        measured.arcA = geometry.project(horizontal, polar(300., degrees, 0.)).arc;
+        measured.arcB = geometry.project(vertical, polar(260., 45., height)).arc;
+        measured.step = -1;
+        measured.target = -1;
+        measured.weight = 2.;
+        measured.event = event;
+        return measured;
+    };
+    const std::vector<ScaffoldConstraint> measured{found(37., 40., 0), found(51., -30., 1)};
+    const double crossingA = geometry.project(horizontal, polar(300., 45., 0.)).arc;
+    const double crossingB = geometry.project(vertical, polar(260., 45., 0.)).arc;
+
+    const auto result = solveScaffoldWinding(scaffold.graph, geometry, {}, measured);
+    CHECK(result.encounterReport.repeated == 1);
+    CHECK(result.encounterReport.agreed == 1);
+    CHECK(result.encounterReport.ambiguous == 0);
+    CHECK(result.encounterReport.droppedCrossings == 1);
+    REQUIRE(result.constraints.size() == 1);
+    CHECK(result.constraints[0].event == 1);
+    CHECK(result.constraints[0].arcA == doctest::Approx(crossingA).epsilon(0.02));
+    CHECK(result.constraints[0].arcB == doctest::Approx(crossingB).epsilon(0.02));
+    CHECK(result.constraints[0].target == -1);
+
+    // Switched off, both stay where they were found.
+    ScaffoldSolveOptions options;
+    options.encounters.merge = false;
+    const auto kept = solveScaffoldWinding(scaffold.graph, geometry, options, measured);
+    CHECK(kept.constraints.size() == 2);
+    CHECK(kept.encounterReport.repeated == 0);
+}
+
 TEST_CASE("the winding solve takes measured constraints beside the links")
 {
     Scaffold scaffold;

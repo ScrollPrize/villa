@@ -104,12 +104,32 @@ kind its two families state, `perpendicular` or `parallel`, whose source is
 the map link (`ScaffoldConstraint::link`, the `edge_uuid` of a stored
 residual): there is no separate link kind.
 
-A measured crossing of the same pair within `links.deduplicate_arc` (default
-64 voxels of arc, on both fibers) of a refined link is the same encounter. The
-link is kept, with its own step, and the crossing's relation is dropped
-(`links_with_crossing`, `crossings_replaced_by_links`), so an encounter is
-never stated twice and a link cannot close a cycle with its own crossing. An
-enclosure is a statement about the pair, not about one encounter, and stays.
+One encounter is stated once. Two perpendicular fibers of one sheet lie a sheet
+apart and bend to pass each other, so their closest approach in space ties at
+several places: the extraction finds the encounter more than once, and a link's
+refinement may settle on yet another of those places. The crossings of a fiber
+pair within `encounters.arc_vx` of each other on both fibers (chained) are one
+encounter. One found more than once is located again from each of its crossings
+by a plane per fiber (`CrossingPlanes.hpp`): each fiber takes the plane through
+its own points around the crossing (a normal falloff along the fiber,
+`encounters.sigma_vx`), the crossing on a fiber is where it passes through the
+other fiber's plane, and the two are repeated until the arcs stay.
+
+- The crossings agree (all arrive within `encounters.agreement_vx`): the
+  encounter keeps one relation, at that place. With a link among them it is the
+  link, with its own step (`links_with_crossing`, `crossings_replaced_by_links`);
+  otherwise the measured crossing found nearest
+  (`crossings_replaced_by_crossings`). The whole-fiber step follows the moved
+  anchors.
+- They do not agree (`encounters_ambiguous`, listed in the summary's
+  `encounters.ambiguous_encounters`): a link stands where its refinement put it
+  and the measured crossings are dropped; without a link every crossing stays.
+
+So an encounter is never stated twice and a link cannot close a cycle with its
+own crossing. A measured relation of two parallel fibers is the link's own
+encounter within `links.deduplicate_arc` (default 64 voxels of arc, on both
+fibers). An enclosure is a statement about the pair, not about one encounter,
+and stays.
 On the PHerc0332 scaffold 230 of the 232 manual links are used (2 lie on a
 gap), 34 of them as placed; the 49 automatic links are left out by default.
 
@@ -494,7 +514,11 @@ vc_scaffold_solve config.json
 | `links.include_auto` | `false` | also use `meta.auto` links |
 | `links.max_anchor_distance` | `5` | voxels, a hard guard |
 | `links.refine_maximum_distance` | `512` | voxels between a link's two refined points |
-| `links.deduplicate_arc` | `64` | voxels of arc within which a crossing is the link's own encounter |
+| `links.deduplicate_arc` | `64` | voxels of arc within which a measured relation of two parallel fibers is the link's own encounter |
+| `encounters.merge` | `true` | state an encounter of two perpendicular fibers once; off keeps every crossing found and drops only one within `links.deduplicate_arc` of a link |
+| `encounters.arc_vx` | `500` | voxels of arc within which crossings of one fiber pair are one encounter |
+| `encounters.agreement_vx` | `5` | how close the crossings of an encounter must arrive, located again, to agree on one place |
+| `encounters.sigma_vx`, `.direction_scale_vx` | `300`, `10` | the plane fit: the falloff along the fiber, and how far out of its plane a fiber's points must lie to count as much as the other fiber's directions |
 | `weights.manual` | `100` | weight per map link arc: an annotator's link outweighs a measured crossing (equation at most 1, sign 3) |
 | `constraints.enabled` | `true` | also measure the scaffold's own crossings |
 | `constraints.resample_spacing`, `.maximum_distance`, `.tangent_window` | `32`, `128`, `32` | voxels, the extraction's geometry |
@@ -528,6 +552,17 @@ vc_scaffold_solve config.json
 | `workers` | `1` | geometry packing threads |
 | `output`, `windings_output` | — | JSON summary / per-fiber windings |
 | `approvals` | `true` | `false` solves as if nothing had been approved, marked broken or reviewed |
+| `constraints_output` | — | the relations the solve was asked to satisfy, as columns: the two fibers (indices into `ids`), their arcs, kind, step, weight, measured separation, the point of each fiber there |
+| `crossing_planes.output` (with `sigma_vx`, `spacing_vx`, `direction_scale_vx`, `iterations`, `tolerance_vx`) | — | every crossing of two perpendicular fibers located again by a plane per fiber, as columns in the order of `constraints_output`: arcs, points, plane normals, sheet normal, gap, plane angle, residuals |
+| `uv` | — | lay the largest component out on the unrolled sheet at the windings just solved (`FiberUvSolve.hpp`, `ScaffoldUv.hpp`): every fiber a segment of its own length, H along U and V along height, one width per winding. `uv.output` takes the anchors, the fibers as laid out (`line_u_vx`, `line_v_vx`), the widths and every crossing's mismatch; `scripts/plot_scaffold_uv.py` draws it |
+| `uv.backend`, `.ceres_linear_solver` | `ceres`, `sparse_normal_cholesky` | the solver (`gauss_newton` solves the rigid model only) |
+| `uv.rotation`, `.rotation_weight` | `false`, `1000` | let a fiber turn about its anchor, at this cost per squared radian |
+| `uv.support_spacing_vx` | `0` | with the rotation: a fiber longer than this takes a support point per this many voxels and may drift across its axis between them (0: none) |
+| `uv.stretch`, `.stretch_weight` | `false`, `1000` | with support points: every segment may change its length a little, at this cost per squared relative change |
+| `uv.repeated_crossings` | `each` | several same-winding crossings of one fiber pair: `each` its own term, `exclude` them, or one contact known to their `range` |
+| `uv.winding_distance_weight` | `none` | `inverse_square` weighs a crossing's winding and vertical terms by its measured separation |
+| `uv.distance_weight`, `.metric_weight`, `.vertical_scale`, `.meeting_weight`, `.meeting_scale`, `.prior_weight`, `.vertical_prior_weight`, `.width_smooth`, `.prior_spacing` | `1`, `1`, `1000`, `1`, `128`, `0.000625`, `0.01`, `0.01`, `1000` | the terms of the objective, as the reference GPU stage has them |
+| `uv.iterations`, `.tolerance`, `.cg_iterations`, `.cg_tolerance`, `.threads` | `1000`, `1e-9`, `100`, `1e-6`, `1` | the solver's limits |
 | `layout_output`, `layout_spacing_vx` | —, `64` | the map of the solve: per fiber part its line as `u` = winding + turns along the fiber + turn fraction around the umbilicus, `v` = height |
 
 The summary holds the input and link counts, the solve metrics, the

@@ -162,6 +162,7 @@ add_library(vc_fiber_tracer
     src/fiber_tracer/FiberNeighbourNormals.cpp
     src/fiber_tracer/FiberCrossingAxes.cpp
     src/fiber_tracer/FiberNormalSign.cpp
+    src/fiber_tracer/FiberUvSolve.cpp
     src/fiber_tracer/FiberSignSupport.cpp
     src/fiber_tracer/FiberBendSeeds.cpp
     src/fiber_tracer/FiberPredictionNormals.cpp
@@ -216,12 +217,14 @@ add_library(vc_fiber_graph_solve
     src/fiber_graph/ScaffoldConstraints.cpp
     src/fiber_graph/ScaffoldFieldComparison.cpp
     src/fiber_graph/ScaffoldWindingSolve.cpp
+    src/fiber_graph/ScaffoldUv.cpp
+    src/fiber_graph/CrossingPlanes.cpp
     src/fiber_graph/ScaffoldSolveRuns.cpp
 )
 target_include_directories(vc_fiber_graph_solve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(vc_fiber_graph_solve PUBLIC cxx_std_20)
 target_link_libraries(vc_fiber_graph_solve PUBLIC vc_core vc_fiber_tracer vc_object_store::vc_geometry
-    PRIVATE nlohmann_json::nlohmann_json)
+    PRIVATE nlohmann_json::nlohmann_json Eigen3::Eigen)
 set_target_properties(vc_fiber_graph_solve PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Optional backend; CPU builds do not need a CUDA toolkit.

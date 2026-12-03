@@ -254,6 +254,11 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     count("links_with_crossing", result.linkReport.linksWithCrossing, "links");
     count("crossings_replaced_by_links", result.linkReport.deduplicatedCrossings, "crossings");
     metric("link_refinement_max_shift", result.linkReport.maxRefinementShift, "voxels");
+    count("encounters_found_repeatedly", result.encounterReport.repeated, "encounters");
+    count("encounters_agreed", result.encounterReport.agreed, "encounters");
+    count("encounters_ambiguous", result.encounterReport.ambiguous, "encounters");
+    count("crossings_replaced_by_crossings", result.encounterReport.droppedCrossings, "crossings");
+    metric("encounter_max_shift", result.encounterReport.maxShift, "voxels");
     if (stages.flipReport) {
         count("normal_order_links_checked", stages.flipReport->checked, "links");
         count("normal_order_links_agreed", stages.flipReport->agreed, "links");

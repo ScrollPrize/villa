@@ -306,6 +306,211 @@ std::vector<WindingArc> aggregateWindingArcs(std::vector<WindingArc> arcs)
     return arcs;
 }
 
+namespace {
+
+// What a relation's whole-fiber step adds to the step asserted at its
+// anchors: the transport along both fibers and across the connector.
+std::int64_t anchorTransport(const ScaffoldGeometry& geometry, const ScaffoldConstraint& constraint)
+{
+    const auto start = geometry.packed().sample(constraint.a, constraint.arcA);
+    const auto finish = geometry.packed().sample(constraint.b, constraint.arcB);
+    return geometry.seam().segment(start.point, finish.point) - finish.turn + start.turn;
+}
+
+// The same assertion at other anchors: the step at the anchors stays, the
+// whole-fiber step follows the transport there.
+void moveAnchors(const ScaffoldGeometry& geometry, ScaffoldConstraint& constraint, const double arcA, const double arcB)
+{
+    if (constraint.target - constraint.step != anchorTransport(geometry, constraint))
+        throw std::logic_error("scaffold winding: a relation's whole-fiber step does not follow from its anchors");
+    constraint.arcA = arcA;
+    constraint.arcB = arcB;
+    constraint.target = constraint.step + anchorTransport(geometry, constraint);
+}
+
+bool crossesPerpendicular(const ScaffoldConstraintKind kind)
+{
+    return kind == ScaffoldConstraintKind::Perpendicular || kind == ScaffoldConstraintKind::SignAtLeast ||
+           kind == ScaffoldConstraintKind::SignAtMost;
+}
+
+// One encounter, one relation (ScaffoldEncounterOptions). `links` are the
+// link constraints, moved in place where their encounter agrees on another
+// spot; the measured constraints that stay are appended to them.
+void mergeEncounters(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry, const ScaffoldSolveOptions& options,
+                     std::vector<ScaffoldConstraint>& links, std::span<const ScaffoldConstraint> measured,
+                     ScaffoldLinkReport& linkReport, ScaffoldEncounterReport& report)
+{
+    if (!(options.links.deduplicateArc >= 0))
+        throw std::invalid_argument("scaffold winding: the deduplication arc distance must be non-negative");
+    if (!(options.encounters.arc >= 0) || !(options.encounters.agreement >= 0))
+        throw std::invalid_argument("scaffold winding: the encounter distances must be non-negative");
+    const std::size_t linkCount = links.size();
+    std::vector<char> hasCrossing(linkCount, 0), dropped(measured.size(), 0);
+    std::vector<ScaffoldConstraint> kept(measured.begin(), measured.end());
+    std::set<std::int64_t> droppedEvents;
+
+    // A crossing: one link, or the measured relations of one event.
+    struct Crossing {
+        std::int64_t a = 0, b = 0;
+        double arcA = 0, arcB = 0;
+        std::ptrdiff_t link = -1;            // index into `links`
+        std::vector<std::size_t> relations;  // indices into `measured`
+    };
+    std::vector<Crossing> crossings;
+    std::multimap<std::pair<std::int64_t, std::int64_t>, std::size_t> linked;
+    for (std::size_t i = 0; i < linkCount; ++i) {
+        linked.emplace(std::pair{links[i].a, links[i].b}, i);
+        if (options.encounters.merge && links[i].kind == ScaffoldConstraintKind::Perpendicular)
+            crossings.push_back({links[i].a, links[i].b, links[i].arcA, links[i].arcB, std::ptrdiff_t(i), {}});
+    }
+    std::map<std::int64_t, std::size_t> ofEvent;
+    for (std::size_t n = 0; n < measured.size(); ++n) {
+        const auto& constraint = measured[n];
+        if (constraint.kind == ScaffoldConstraintKind::Enclosure) continue;
+        if (options.encounters.merge && crossesPerpendicular(constraint.kind) && constraint.event >= 0) {
+            const auto [at, fresh] = ofEvent.emplace(constraint.event, crossings.size());
+            if (fresh) crossings.push_back({constraint.a, constraint.b, constraint.arcA, constraint.arcB, -1, {}});
+            auto& crossing = crossings[at->second];
+            if (crossing.a != constraint.a || crossing.b != constraint.b || crossing.arcA != constraint.arcA ||
+                crossing.arcB != constraint.arcB)
+                throw std::logic_error("scaffold winding: the relations of one crossing differ in their anchors");
+            crossing.relations.push_back(n);
+            continue;
+        }
+        // A measured relation at a refined link is that link's encounter.
+        const auto [first, last] = linked.equal_range(std::pair{constraint.a, constraint.b});
+        for (auto at = first; at != last; ++at) {
+            const auto& link = links[at->second];
+            if (std::abs(link.arcA - constraint.arcA) > options.links.deduplicateArc ||
+                std::abs(link.arcB - constraint.arcB) > options.links.deduplicateArc)
+                continue;
+            dropped[n] = 1;
+            hasCrossing[at->second] = 1;
+        }
+        if (dropped[n]) droppedEvents.insert(constraint.event);
+    }
+
+    // The crossings of a pair, chained by their distance along both fibers.
+    std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::size_t>> ofPair;
+    for (std::size_t c = 0; c < crossings.size(); ++c) ofPair[{crossings[c].a, crossings[c].b}].push_back(c);
+    std::vector<std::size_t> group(crossings.size());
+    std::iota(group.begin(), group.end(), std::size_t(0));
+    const auto root = [&](std::size_t c) {
+        while (group[c] != c) c = group[c] = group[group[c]];
+        return c;
+    };
+    for (const auto& [pair, members] : ofPair)
+        for (std::size_t i = 0; i < members.size(); ++i)
+            for (std::size_t j = i + 1; j < members.size(); ++j) {
+                const auto& one = crossings[members[i]];
+                const auto& other = crossings[members[j]];
+                if (std::abs(one.arcA - other.arcA) <= options.encounters.arc &&
+                    std::abs(one.arcB - other.arcB) <= options.encounters.arc)
+                    group[root(members[i])] = root(members[j]);
+            }
+    std::map<std::size_t, std::vector<std::size_t>> encounters;
+    for (std::size_t c = 0; c < crossings.size(); ++c) encounters[root(c)].push_back(c);
+
+    const auto shift = [&](const double fromA, const double fromB, const double toA, const double toB) {
+        report.maxShift = std::max({report.maxShift, std::abs(toA - fromA), std::abs(toB - fromB)});
+    };
+    for (const auto& [first, members] : encounters) {
+        if (members.size() < 2) continue;
+        ++report.repeated;
+        const auto& head = crossings[first];
+        const auto lineA = scaffoldCrossingLine(graph, geometry, std::size_t(head.a));
+        const auto lineB = scaffoldCrossingLine(graph, geometry, std::size_t(head.b));
+        // Located again from every crossing found: one place when they agree.
+        bool agreed = true;
+        double lowA = 0, highA = 0, lowB = 0, highB = 0;
+        for (std::size_t k = 0; k < members.size(); ++k) {
+            const auto& crossing = crossings[members[k]];
+            const auto found = crossingByFiberPlanes(lineA, lineB, crossing.arcA, crossing.arcB, options.encounters.planes);
+            agreed = agreed && found.converged;
+            lowA = k == 0 ? found.arcA : std::min(lowA, found.arcA);
+            highA = k == 0 ? found.arcA : std::max(highA, found.arcA);
+            lowB = k == 0 ? found.arcB : std::min(lowB, found.arcB);
+            highB = k == 0 ? found.arcB : std::max(highB, found.arcB);
+        }
+        agreed = agreed && highA - lowA <= options.encounters.agreement && highB - lowB <= options.encounters.agreement;
+        const double placeA = (lowA + highA) / 2., placeB = (lowB + highB) / 2.;
+        bool hasLink = false, hasMeasured = false;
+        for (const auto member : members) {
+            hasLink = hasLink || crossings[member].link >= 0;
+            hasMeasured = hasMeasured || crossings[member].link < 0;
+        }
+        if (agreed) ++report.agreed;
+        else {
+            ++report.ambiguous;
+            ScaffoldEncounterReport::Ambiguous ambiguous;
+            ambiguous.a = head.a;
+            ambiguous.b = head.b;
+            ambiguous.link = hasLink;
+            for (const auto member : members) {
+                ambiguous.arcA.push_back(crossings[member].arcA);
+                ambiguous.arcB.push_back(crossings[member].arcB);
+            }
+            report.ambiguousEncounters.push_back(std::move(ambiguous));
+        }
+        if (hasLink) {
+            // The link is the encounter's relation: the measured crossings
+            // go, and it moves to the place they agree on.
+            for (const auto member : members) {
+                const auto& crossing = crossings[member];
+                if (crossing.link >= 0) {
+                    auto& link = links[std::size_t(crossing.link)];
+                    if (hasMeasured) hasCrossing[std::size_t(crossing.link)] = 1;
+                    if (agreed) {
+                        shift(link.arcA, link.arcB, placeA, placeB);
+                        moveAnchors(geometry, link, placeA, placeB);
+                    }
+                    continue;
+                }
+                for (const auto n : crossing.relations) {
+                    dropped[n] = 1;
+                    droppedEvents.insert(measured[n].event);
+                }
+            }
+            continue;
+        }
+        if (!agreed) continue;
+        // The measured crossing found nearest the place stands for the
+        // encounter, there.
+        std::size_t nearest = members.front();
+        double least = std::numeric_limits<double>::infinity();
+        for (const auto member : members) {
+            const auto& crossing = crossings[member];
+            const double distance = std::max(std::abs(crossing.arcA - placeA), std::abs(crossing.arcB - placeB));
+            if (distance < least) {
+                least = distance;
+                nearest = member;
+            }
+        }
+        for (const auto member : members) {
+            const auto& crossing = crossings[member];
+            if (member != nearest) ++report.droppedCrossings;
+            for (const auto n : crossing.relations) {
+                if (member != nearest) dropped[n] = 1;
+                else moveAnchors(geometry, kept[n], placeA, placeB);
+            }
+            if (member == nearest) shift(crossing.arcA, crossing.arcB, placeA, placeB);
+        }
+    }
+    for (std::size_t n = 0; n < measured.size(); ++n)
+        if (!dropped[n]) links.push_back(kept[n]);
+    linkReport.deduplicatedCrossings = std::int64_t(droppedEvents.size());
+    linkReport.linksWithCrossing = std::count(hasCrossing.begin(), hasCrossing.end(), char(1));
+}
+
+} // namespace
+
+CrossingPlaneLine scaffoldCrossingLine(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry, const std::size_t fiber)
+{
+    const auto first = std::size_t(graph.offsets.at(fiber)), count = std::size_t(graph.offsets.at(fiber + 1)) - first;
+    return {std::span<const double>(graph.linePoints).subspan(3 * first, 3 * count), geometry.arcs().subspan(first, count)};
+}
+
 std::vector<ScaffoldConstraint> scaffoldLinkConstraints(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
                                                        const ScaffoldLinkArcOptions& options, ScaffoldLinkReport& report)
 {
@@ -445,10 +650,7 @@ std::vector<ScaffoldConstraint> scaffoldLinkConstraints(const ScaffoldGraph& gra
     // The whole-fiber step: the anchor assertion plus the transport along both
     // fibers and across the connector.
     for (auto& constraint : constraints) {
-        const auto start = geometry.packed().sample(constraint.a, constraint.arcA);
-        const auto finish = geometry.packed().sample(constraint.b, constraint.arcB);
-        const auto connector = geometry.seam().segment(start.point, finish.point);
-        constraint.target = constraint.step + connector - finish.turn + start.turn;
+        constraint.target = constraint.step + anchorTransport(geometry, constraint);
         if (constraint.a > constraint.b) {
             std::swap(constraint.a, constraint.b);
             std::swap(constraint.arcA, constraint.arcB);
@@ -560,36 +762,7 @@ ScaffoldSolveResult solveScaffoldWinding(const ScaffoldGraph& graph, const Scaff
     else
         result.linkReport = ScaffoldLinkReport{};
     result.linkConstraints = std::int64_t(result.constraints.size());
-    // One encounter, one relation: a measured crossing at a refined link is
-    // that link's encounter, and the link's step stands. An enclosure is a
-    // statement about the pair, not about one encounter, and stays.
-    {
-        if (!(options.links.deduplicateArc >= 0))
-            throw std::invalid_argument("scaffold winding: the deduplication arc distance must be non-negative");
-        std::multimap<std::pair<std::int64_t, std::int64_t>, std::size_t> linked;
-        for (std::size_t i = 0; i < result.constraints.size(); ++i)
-            linked.emplace(std::pair{result.constraints[i].a, result.constraints[i].b}, i);
-        std::vector<char> hasCrossing(result.constraints.size(), 0);
-        std::set<std::int64_t> droppedEvents;
-        for (const auto& constraint : measured) {
-            bool duplicate = false;
-            if (constraint.kind != ScaffoldConstraintKind::Enclosure) {
-                const auto [first, last] = linked.equal_range(std::pair{constraint.a, constraint.b});
-                for (auto at = first; at != last; ++at) {
-                    const auto& link = result.constraints[at->second];
-                    if (std::abs(link.arcA - constraint.arcA) > options.links.deduplicateArc ||
-                        std::abs(link.arcB - constraint.arcB) > options.links.deduplicateArc)
-                        continue;
-                    duplicate = true;
-                    hasCrossing[at->second] = 1;
-                }
-            }
-            if (duplicate) droppedEvents.insert(constraint.event);
-            else result.constraints.push_back(constraint);
-        }
-        result.linkReport.deduplicatedCrossings = std::int64_t(droppedEvents.size());
-        result.linkReport.linksWithCrossing = std::count(hasCrossing.begin(), hasCrossing.end(), char(1));
-    }
+    mergeEncounters(graph, geometry, options, result.constraints, measured, result.linkReport, result.encounterReport);
     for (const auto& constraint : result.constraints)
         if (constraint.kind == ScaffoldConstraintKind::Continuation)
             throw std::invalid_argument("scaffold winding: continuation links are the solve's own");
