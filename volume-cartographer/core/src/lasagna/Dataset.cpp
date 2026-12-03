@@ -1,4 +1,5 @@
 #include "vc/lasagna/Dataset.hpp"
+#include "vc/lasagna/ArrayObjectDownload.hpp"
 
 #include "vc/core/util/RemoteCacheSettings.hpp"
 
@@ -312,6 +313,7 @@ LasagnaDataset LasagnaDataset::open(const std::filesystem::path& manifestPath,
     manifest.manifestLocation = manifest.manifestPath.string();
     manifest.manifestIsRemote = false;
     manifest.workingToBaseScale = options.workingToBaseScale;
+    manifest.activity = options.activity;
     loadRemoteMarker(manifest);
     resolveGroupLocations(manifest, options);
     return LasagnaDataset(std::move(manifest));
@@ -337,6 +339,7 @@ LasagnaDataset LasagnaDataset::openLocation(
         manifest.manifestLocation = sourceName(manifestLocation);
         manifest.manifestIsRemote = true;
         manifest.workingToBaseScale = openOptions.workingToBaseScale;
+        manifest.activity = openOptions.activity;
         manifest.remoteSourceBaseLocation = vcr::parentLocation(source.location);
         manifest.remoteCacheRoot = source.path.parent_path();
         resolveGroupLocations(manifest, openOptions);
@@ -366,10 +369,12 @@ bool LasagnaDataset::hasNormalSource() const noexcept
 }
 
 vcr::zarr::OpenedArray openLasagnaGroupArray(
-    const LasagnaChannelGroup& group, std::shared_ptr<vcr::MemoryCache> cache,std::size_t readerThreads)
+    const LasagnaChannelGroup& group, std::shared_ptr<vcr::MemoryCache> cache,std::size_t readerThreads,
+    std::shared_ptr<vcr::ActivityMeter> activity)
 {
     if (!group.isRemote()) {
         vcr::zarr::OpenOptions options;
+        options.activity = std::move(activity);
         options.memoryCache = std::move(cache);
         options.threads=readerThreads;
         return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
@@ -377,6 +382,7 @@ vcr::zarr::OpenedArray openLasagnaGroupArray(
     // Chunks cache under the group's root with VC's byte limit, floor and parallelism.
     const auto& location = group.sourceLocation;
     auto options = vc::settings::remoteOpenOptions(group.remoteCacheRoot);
+    options.activity = std::move(activity);
     options.memoryCache = std::move(cache);
     if(readerThreads)options.threads=readerThreads;
     options.access = vcr::zarr::resolveAccess(location, group.discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
@@ -452,10 +458,69 @@ std::vector<ListedObject> listArrayObjects(const LasagnaChannelGroup& group, con
 
 } // namespace
 
+bool isZarrMetadataObject(std::string_view relative)
+{
+    const auto slash = relative.find_last_of('/');
+    const auto name = slash == std::string_view::npos ? relative : relative.substr(slash + 1);
+    return name == ".zarray" || name == ".zattrs" || name == ".zgroup" || name == ".zmetadata" ||
+           name == "zarr.json";
+}
+
+bool downloadArrayObjects(
+    const std::vector<std::string>& objects, int workerCount,
+    const std::function<bool(const std::string& relative, std::vector<std::uint8_t>& body)>& fetch,
+    const std::function<void(const std::string& relative, const std::vector<std::uint8_t>& body)>& keep,
+    vcr::ActivityMeter* activity,
+    const std::function<void(std::size_t done)>& done,
+    const std::function<bool()>& cancelled)
+{
+    std::atomic<std::size_t> next{0};
+    std::atomic<std::size_t> finished{0};
+    std::atomic<bool> stop{false};
+    std::mutex reportMutex;
+    std::exception_ptr failure;
+    auto work = [&]() {
+        for (std::size_t i = next++; i < objects.size() && !stop; i = next++) {
+            if (cancelled && cancelled()) {
+                stop = true;
+                return;
+            }
+            try {
+                const auto& relative = objects[i];
+                std::vector<std::uint8_t> body;
+                bool found;
+                {
+                    // The request alone: not the metadata objects, not the write.
+                    const vcr::NetworkActivity net(isZarrMetadataObject(relative) ? nullptr : activity);
+                    found = fetch(relative, body);
+                }
+                if (!found) throw std::runtime_error("Remote Lasagna object does not exist: " + relative);
+                keep(relative, body);
+                const std::size_t count = ++finished;
+                if (done) {
+                    std::lock_guard lock(reportMutex);
+                    done(count);
+                }
+            } catch (...) {
+                std::lock_guard lock(reportMutex);
+                if (!failure) failure = std::current_exception();
+                stop = true;
+            }
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 0; i < workerCount - 1; ++i) workers.emplace_back(work);
+    work();
+    for (auto& worker : workers) worker.join();
+    if (failure) std::rethrow_exception(failure);
+    return !stop;
+}
+
 bool cacheLasagnaChannelArray(
     const LasagnaChannelGroup& group,
     const std::function<void(const LasagnaArrayCacheProgress&)>& progress,
-    const std::function<bool()>& cancelled)
+    const std::function<bool()>& cancelled,
+    std::shared_ptr<vcr::ActivityMeter> activity)
 {
     const auto directory = lasagnaChannelArrayCacheDirectory(group);
     if (!directory) throw std::runtime_error("Lasagna group " + group.name + " is not remote");
@@ -477,39 +542,28 @@ bool cacheLasagnaChannelArray(
     http.connections = kCachedArrayWorkers;
     http.auth = access.auth;
     vcr::HttpClient client(http);
-    std::atomic<std::size_t> next{0};
-    std::atomic<std::size_t> done{0};
-    std::atomic<bool> stop{false};
-    std::mutex reportMutex;
-    std::exception_ptr failure;
-    auto work = [&]() {
-        for (std::size_t i = next++; i < missing.size() && !stop; i = next++) {
-            if (cancelled && cancelled()) {
-                stop = true;
-                return;
-            }
-            try {
-                const auto& object = *missing[i];
-                downloadObject(client, access, vcr::joinLocation(group.sourceLocation, object.relative),
-                               *directory / object.relative);
-                const LasagnaArrayCacheProgress snapshot{++done, missing.size()};
-                if (progress) {
-                    std::lock_guard lock(reportMutex);
-                    progress(snapshot);
-                }
-            } catch (...) {
-                std::lock_guard lock(reportMutex);
-                if (!failure) failure = std::current_exception();
-                stop = true;
-            }
-        }
-    };
-    std::vector<std::thread> workers;
-    for (int i = 0; i < kCachedArrayWorkers - 1; ++i) workers.emplace_back(work);
-    work();
-    for (auto& worker : workers) worker.join();
-    if (failure) std::rethrow_exception(failure);
-    if (stop) return false;
+    std::vector<std::string> relatives;
+    relatives.reserve(missing.size());
+    for (const auto* object : missing) relatives.push_back(object->relative);
+    const bool finished = downloadArrayObjects(
+        relatives, kCachedArrayWorkers,
+        [&](const std::string& relative, std::vector<std::uint8_t>& body) {
+            const auto location = vcr::joinLocation(group.sourceLocation, relative);
+            if (!client.get(access.url(location), body))
+                throw std::runtime_error("Remote Lasagna object does not exist: " + redacted(location));
+            return true;
+        },
+        [&](const std::string& relative, const std::vector<std::uint8_t>& body) {
+            const auto path = *directory / relative;
+            std::filesystem::create_directories(path.parent_path());
+            vcr::zarr::atomicWrite(path, body.data(), body.size());
+        },
+        activity.get(),
+        [&](std::size_t done) {
+            if (progress) progress(LasagnaArrayCacheProgress{done, missing.size()});
+        },
+        cancelled);
+    if (!finished) return false;
 
     std::size_t refused = 0;
     for (const auto* object : missing)

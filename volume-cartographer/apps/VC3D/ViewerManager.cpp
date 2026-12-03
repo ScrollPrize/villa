@@ -190,6 +190,7 @@ void ViewerManager::onStatusTick()
         if (v)
             v->refreshStatus();
     }
+    emit statusTicked();
 }
 
 VolumeViewerBase* ViewerManager::createViewer(const std::string& surfaceName,

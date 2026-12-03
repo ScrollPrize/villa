@@ -5,6 +5,7 @@
 // backs the Python reader. Reading an opened array needs vc_reader/array.hpp, writing
 // vc_reader/zarr_write.hpp and a volume's metadata vc_reader/zarr_metadata.hpp.
 
+#include "vc_reader/activity.hpp"
 #include "vc_reader/exception_type.hpp"
 #include "vc_reader/native/memory_cache.hpp"
 #include "vc_reader/grid.hpp"
@@ -223,6 +224,7 @@ struct OpenOptions {
     std::optional<std::int64_t> cacheMinFreeBytes;  // with cacheMaxBytes: below this much free disk, stop caching (nothing is deleted)
     bool compressCache = false, allowLossyCache = false;
     std::shared_ptr<MemoryCache> memoryCache;
+    std::shared_ptr<ActivityMeter> activity;  // reports the opened array's reads; shared between arrays
     std::size_t threads = 0;  // 0: 32 remote, min(16, cores) local
     int connections = 16;
     std::string readMode = "mmap";  // "mmap" or "slab"
