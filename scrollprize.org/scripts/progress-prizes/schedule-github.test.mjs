@@ -69,7 +69,7 @@ function runsResponse(parsed, { runsByStatus = {}, recentRuns = [] } = {}) {
   assert.equal(parsed.searchParams.get('event'), 'workflow_dispatch');
   const status = parsed.searchParams.get('status');
   if (status === null) {
-    assert.equal(parsed.searchParams.get('per_page'), '10');
+    assert.equal(parsed.searchParams.get('per_page'), '1');
     return jsonResponse({ total_count: recentRuns.length, workflow_runs: recentRuns });
   }
   assert.equal(parsed.searchParams.get('per_page'), '100');
@@ -255,6 +255,23 @@ test('recent snapshot validates terminal run identity while allowing an idle res
   await assert.rejects(
     inspectProductionWorkflowRuns({ token: TOKEN, fetchImpl: malformed.fetchImpl }),
     { message: SAFE_FAILURE },
+  );
+});
+
+test('recent snapshot reads only the newest run of a long history with a large head commit', async () => {
+  const newest = workflowRun('completed', 2026072103);
+  newest.head_commit = { message: 'x'.repeat(67 * 1024) };
+  const fetchImpl = async (url, options) => {
+    const parsed = assertTrustedRequest(url, options);
+    if (parsed.searchParams.get('status') === null) {
+      assert.equal(parsed.searchParams.get('per_page'), '1');
+      return jsonResponse({ total_count: 123, workflow_runs: [newest] });
+    }
+    return runsResponse(parsed);
+  };
+  assert.deepEqual(
+    await inspectProductionWorkflowRuns({ token: TOKEN, fetchImpl }),
+    { dispatch: true, reason: 'production-idle' },
   );
 });
 
