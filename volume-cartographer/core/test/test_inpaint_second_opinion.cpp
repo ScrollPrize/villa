@@ -189,6 +189,26 @@ TEST_CASE("second opinion distance to traced cells is exact Euclidean")
     CHECK(std::abs(so::detail::distanceToTraced(one)(3, 2) - std::sqrt(13.0)) < 1e-15);
 }
 
+TEST_CASE("alignment check is the share of traced cells on a predicted sheet, the same on every run")
+{
+    constexpr int N = 60;
+    StackedSheets sheets;
+    cv::Mat_<cv::Vec3f> on(N, N), half(N, N);
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            on(y, x) = cv::Vec3f(100.0f + 20.0f * x, 100.0f + 20.0f * y, 500.0f);
+            // right half 5 voxels off its sheet: no sheet within 2 voxels there
+            half(y, x) = cv::Vec3f(100.0f + 20.0f * x, 100.0f + 20.0f * y, x < N / 2 ? 500.0f : 505.0f);
+        }
+    CHECK(so::alignment(on, sheets) == doctest::Approx(1.0));
+    const double a = so::alignment(half, sheets);
+    CHECK(a == doctest::Approx(0.5).epsilon(0.06));
+    CHECK(so::alignment(half, sheets) == a);
+    // fewer samples give nearly the same value, more samples than cells use every cell
+    CHECK(so::alignment(half, sheets, 300) == doctest::Approx(a).epsilon(0.06));
+    CHECK(so::alignment(half, sheets, 1 << 20) == doctest::Approx(0.5).epsilon(0.06));
+}
+
 TEST_CASE("second opinion refills a hole on a synthetic sheet like the Python tool")
 {
     constexpr int N = 16;

@@ -526,9 +526,12 @@ void edt1d(const std::vector<double>& f, std::vector<double>& d)
 
 double logistic(double z) { return 1.0 / (1.0 + std::exp(-z)); }
 
-// A deterministic stand-in for the Python alignment check (which samples 20 random 8x8
-// patches with numpy's PCG64): 20 patches at evenly spaced positions of the valid cells.
-double alignmentCheck(const Field& P, const Mask& v, VolumeSampler& vol)
+// Share of traced cells that have a predicted sheet within 2 voxels along their normal.
+// The Python reference samples 20 random 8x8 patches; that estimate moves by about 0.1 between
+// draws, which is enough to flip the gate on segments near the limit. Here `samples` single
+// cells, evenly spaced over the valid cells, are used instead, so the value is the same on
+// every run and close to the share over the whole segment.
+double alignmentCheck(const Field& P, const Mask& v, VolumeSampler& vol, int samples)
 {
     const Field n = fillNormals(P, v);
     std::vector<int> cells;
@@ -537,24 +540,20 @@ double alignmentCheck(const Field& P, const Mask& v, VolumeSampler& vol)
             if (v(y, x) && std::isfinite(n(y, x, 0)) && std::isfinite(n(y, x, 1)) && std::isfinite(n(y, x, 2)))
                 cells.push_back(y * v.W + x);
     if (cells.empty()) return 0.0;
+    const size_t count = std::min(cells.size(), size_t(std::max(samples, 1)));
     int hits = 0, total = 0;
-    for (int j = 0; j < 20; ++j) {
-        const int c = cells[(size_t(j) * cells.size()) / 20 + cells.size() / 40];
-        const int py = c / v.W, px = c % v.W;
-        std::vector<cv::Vec3d> pts;
-        for (int y = py; y < std::min(py + 8, v.H); ++y)
-            for (int x = px; x < std::min(px + 8, v.W); ++x) {
-                if (!(v(y, x) && std::isfinite(n(y, x, 0)) && std::isfinite(n(y, x, 1)) && std::isfinite(n(y, x, 2)))) continue;
-                for (int h = -6; h <= 6; ++h)
-                    pts.emplace_back(P(y, x, 0) + h * n(y, x, 0), P(y, x, 1) + h * n(y, x, 1), P(y, x, 2) + h * n(y, x, 2));
-            }
+    std::vector<cv::Vec3d> pts(13);
+    for (size_t j = 0; j < count; ++j) {
+        // One cell per read: the sampler fetches the bounding box of the points it is given.
+        const int c = cells[(j * cells.size()) / count + cells.size() / (2 * count)];
+        const int y = c / v.W, x = c % v.W;
+        for (int h = -6; h <= 6; ++h)
+            pts[h + 6] = {P(y, x, 0) + h * n(y, x, 0), P(y, x, 1) + h * n(y, x, 1), P(y, x, 2) + h * n(y, x, 2)};
         const std::vector<float> prof = sampleVolume(vol, pts);
-        for (size_t i = 0; i + 13 <= prof.size(); i += 13) {
-            int best = 0;
-            for (int h = 1; h < 13; ++h) if (prof[i + h] > prof[i + best]) best = h;
-            hits += (std::abs(best - 6) <= 2 && prof[i + best] >= 100.0f) ? 1 : 0;
-            ++total;
-        }
+        int best = 0;
+        for (int h = 1; h < 13; ++h) if (prof[h] > prof[best]) best = h;
+        hits += (std::abs(best - 6) <= 2 && prof[best] >= 100.0f) ? 1 : 0;
+        ++total;
     }
     return total ? double(hits) / total : 0.0;
 }
@@ -571,7 +570,7 @@ Result run(const Field& P, const Mask& v, const Field& T, const Mask& tv, const 
     res.fill2.create(H, W);
     res.fill2.setTo(cv::Scalar::all(kNaN));
 
-    res.alignment = options.alignmentOverride >= 0 ? options.alignmentOverride : alignmentCheck(P, v, pr);
+    res.alignment = options.alignmentOverride >= 0 ? options.alignmentOverride : alignmentCheck(P, v, pr, options.alignmentSamples);
 
     std::vector<int> lab;
     const int nh = labelComponents(fillHoles(v), lab);
@@ -1031,6 +1030,14 @@ uint8_t trustClass(double p, const Model& model)
     if (p <= model.trustBelow) return 1;
     if (p <= model.blockAbove) return 2;
     return 3;
+}
+
+double alignment(const cv::Mat_<cv::Vec3f>& traced, VolumeSampler& sampler, int samples)
+{
+    Field P;
+    Mask v;
+    toField(traced, P, v);
+    return alignmentCheck(P, v, sampler, samples);
 }
 
 Result secondOpinion(const cv::Mat_<cv::Vec3f>& original, const cv::Mat_<cv::Vec3f>& inpainted,
