@@ -367,8 +367,15 @@ fs::path reportOnlyDestination(const fs::path& dst)
     while (entry.has_relative_path() && (!entry.has_filename() || entry.filename() == ".")) {
         entry = entry.parent_path();
     }
-    if (entry.filename() == "alphacomp_offset") {
-        return normalizedPath(entry.has_parent_path() ? entry.parent_path() : fs::path(".")) / entry.filename();
+    if (vc_objrefine::hasSegmentReportSpelling(entry.filename())) {
+        const auto named = normalizedPath(entry.has_parent_path() ? entry.parent_path() : fs::path(".")) /
+                           entry.filename();
+        std::error_code ec;
+        // A missing or ordinary final entry needs no link resolution. A
+        // standalone link on a case-sensitive volume retains its normal target.
+        if (!fs::is_symlink(fs::symlink_status(named, ec)) || vc_objrefine::isSegmentReportEntry(named)) {
+            return named;
+        }
     }
     return normalizedPath(dst);
 }

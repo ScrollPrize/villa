@@ -641,6 +641,47 @@ TEST_CASE("a surface marker selects its outer lock and a Zarr volume keeps its r
     CHECK(pending.coversSegment);
 }
 
+TEST_CASE("alternate report spelling uses the segment lock exactly where the directory aliases it")
+{
+    TempDir tmp;
+    const fs::path seg = tmp.path / "segment";
+    const fs::path report = seg / "alphacomp_offset";
+    const fs::path alternate = seg / "AlphaComp_Offset";
+    put(seg / "meta.json", R"({"type":"seg"})");
+    const bool foldsCase = fs::exists(seg / "META.JSON");
+    std::string why;
+
+    const auto checkLocks = [&] {
+        const auto before = listing(seg);
+        {
+            auto held = vc_objrefine::lockRefineOutput(seg, alternate, true, why);
+            REQUIRE(held.lock);
+            CHECK(held.coversSegment == foldsCase);
+            CHECK(fs::exists(vc_objrefine::lockPathFor(seg)) == foldsCase);
+            CHECK(fs::exists(vc_objrefine::lockPathFor(alternate)) == !foldsCase);
+        }
+        {
+            auto outer = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(seg), why);
+            REQUIRE(outer);
+            auto other = vc_objrefine::lockRefineOutput(seg, alternate, true, why);
+            CHECK(static_cast<bool>(other.lock) == !foldsCase);
+            CHECK_FALSE(other.coversSegment);
+        }
+        CHECK(listing(seg) == before);
+    };
+
+    // Classification must also work before either report spelling exists.
+    checkLocks();
+    REQUIRE(publishReport(report, true, writer("canonical")).empty());
+    checkLocks();
+    if (!foldsCase) {
+        REQUIRE(publishReport(alternate, true, writer("distinct")).empty());
+        checkLocks();
+        CHECK(holdsReport(alternate, "distinct"));
+    }
+    CHECK(holdsReport(report, "canonical"));
+}
+
 TEST_CASE("a second run on the same output is refused while the first holds its lock")
 {
     TempDir tmp;

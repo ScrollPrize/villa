@@ -746,6 +746,23 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
     CHECK(fs::is_symlink(linkedReport));
     CHECK(slurp(external / "report.json") == externalMarker);
 
+    const fs::path alternate = linkedReport.parent_path() / "AlphaComp_Offset";
+    if (fs::exists(linkedReport.parent_path() / "META.JSON")) {
+        REQUIRE(fs::equivalent(alternate, linkedReport));
+        CHECK(run_cli({vol.string(), src.string(), alternate.string() + "/./", pReport.string()}) == 1);
+        CHECK(fs::read_symlink(alternate) == external);
+    } else {
+        // This spelling names an independent standalone output link on this volume.
+        const fs::path standaloneTarget = tmp.path / "standalone_target";
+        fs::create_directory(standaloneTarget);
+        fs::create_directory_symlink(standaloneTarget, alternate);
+        CHECK(run_cli({vol.string(), src.string(), alternate.string() + "/./", pReport.string()}) == 0);
+        CHECK(fs::read_symlink(alternate) == standaloneTarget);
+        CHECK(fs::exists(standaloneTarget / "report.json"));
+    }
+    CHECK(fs::read_symlink(linkedReport) == external);
+    CHECK(slurp(external / "report.json") == externalMarker);
+
     // A trailing slash names the same output.
     CHECK(run_cli({vol.string(), src.string(), "slash.tifxyz/", pPlain.string()}, work) == 0);
     CHECK(fs::exists(work / "slash.tifxyz" / "x.tif"));

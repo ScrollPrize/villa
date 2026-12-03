@@ -903,6 +903,54 @@ struct OutputLock {
     bool coversSegment = false;
 };
 
+inline bool hasSegmentReportSpelling(const report_fs::path& name)
+{
+    auto spelling = name.native();
+    for (auto& c : spelling) {
+        if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+        }
+    }
+    return spelling == report_fs::path("alphacomp_offset").native();
+}
+
+// An alternate capitalization can name the segment report before the report
+// exists. Ask the actual output directory: sensitivity can vary by mount or
+// directory. If its lookup behavior cannot be determined, use the segment lock.
+inline bool isSegmentReportEntry(const report_fs::path& entry)
+{
+    if (entry.filename() == "alphacomp_offset") {
+        return true;
+    }
+    if (!hasSegmentReportSpelling(entry.filename())) {
+        return false;
+    }
+    const auto dir = entry.parent_path();
+#if defined(_PC_CASE_SENSITIVE) && !defined(_WIN32)
+    const auto sensitivity = ::pathconf(dir.c_str(), _PC_CASE_SENSITIVE);
+    if (sensitivity >= 0) {
+        return sensitivity == 0;
+    }
+#endif
+    // A private empty directory makes both probes refer to an entry we own,
+    // even when the report is absent or is a dangling link. Never follow or
+    // remove any existing report to determine the naming behavior.
+    const auto id = newSaveId();
+    const auto probe = dir / (".vc-objrefine-case-" + id);
+    const auto alternate = dir / (".VC-objrefine-case-" + id);
+    std::error_code ec;
+    if (!report_fs::create_directory(probe, ec)) {
+        return true;
+    }
+    const auto status = report_fs::symlink_status(alternate, ec);
+    const bool missing = status.type() == report_fs::file_type::not_found ||
+                         ec == std::errc::no_such_file_or_directory;
+    if (!report_fs::remove(probe, ec) || ec) {
+        return true;
+    }
+    return !missing;
+}
+
 // Inputs are normalized absolute paths. A segment transaction keeps its lock
 // beside the segment: tifxyz rollback may remove or replace any regular file
 // inside the segment. Standalone reports lock beside their report instead.
@@ -925,9 +973,10 @@ inline OutputLock lockRefineOutput(const report_fs::path& segment, const report_
                                              ec != std::errc::not_a_directory);
     };
     const auto needsSegment = [&] {
-        return reportDir.filename() == "alphacomp_offset" &&
+        return hasSegmentReportSpelling(reportDir.filename()) &&
                (!pathExists(segment) || mayHaveLock(segment) ||
-                pathExists(journalPathFor(segment)) || isSurfaceWorkspace(segment));
+                pathExists(journalPathFor(segment)) || isSurfaceWorkspace(segment)) &&
+               isSegmentReportEntry(reportDir);
     };
 
     if (!reportOnly || needsSegment()) {
