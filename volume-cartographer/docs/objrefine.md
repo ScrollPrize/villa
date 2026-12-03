@@ -98,31 +98,35 @@ link and the report it points to stay in place. When recovery cannot restore
 the earlier report, it keeps the journal. Move the occupying entry aside and
 rerun the command to finish restoring the report.
 
-Only one run at a time changes an output. A run holds a lock on a hidden
-`.<name>.vc_objrefine.lock` file beside the segment. A report-only run
-locks its report folder and also locks the segment when writing its
-`alphacomp_offset/` report. A standalone report named `alphacomp_offset`
-only needs write access to its workspace. A second run on the same output is
-refused until the first ends; the lock goes when its run exits, even if it
-is killed. When the output's parent folder does not exist yet, the run makes
+A refine holds the hidden `.<name>.vc_objrefine.lock` beside its segment
+through recovery and saving. A report-only run writing a segment's
+`alphacomp_offset/` uses the same lock. Before starting recovery, a segment
+writer checks for a standalone report writer and releases its temporary
+report lock. This lets tifxyz recovery restore files inside the segment.
+A standalone report locks beside the report directory and needs write access
+to its workspace. This also applies inside a Zarr volume with its own
+`meta.json`. A second writer receives a busy error and can retry once the
+first exits. When the output's parent folder does not exist yet, the run makes
 it first, so a new output is locked from the start too. An existing output
 folder with no surface in it (no `x.tif`, `y.tif`, `z.tif` or `meta.json`)
 is written like a new one when `overwrite` is true (with `overwrite` false
 any existing output is refused, as before). A refine that replaces an
 existing surface and writes a report, or retires an earlier one, also keeps
 a journal, `.<name>.vc_objrefine-journal.json` beside the segment,
-until it ends, and writes an id of its own to the new surface's `meta.json`
-as `vc_objrefine_save`. The surface writer publishes `meta.json` last and
-rolls a stopped save back whole, so that id tells whether the save
-committed even when the new coordinates match the old ones byte for byte.
-If the run is stopped partway, the next `vc_objrefine` run on that segment
-finishes the job before anything else: if the new surface was saved, it
-keeps the new report and deletes the earlier one; otherwise it removes the
-new report and puts the earlier one back, recording in the journal that it
-has removed the new report before it does so, so that recovery stopped
-partway never mistakes the earlier report for the new one. A run whose own
-save fails puts the earlier report back the same way. Either way the
-surface and its report come from the same run.
+until it ends. The new surface's `meta.json` records the save ID under
+`vc_objrefine_save`. A journaled report records the same ID in
+`report.json`. The surface writer publishes its metadata last, so the ID
+identifies a committed save even when the coordinates are identical to the
+previous output.
+
+The next run checks that the journal belongs to this segment. For a
+committed save, recovery verifies the requested report and its files before
+discarding the backup. For an interrupted save, it removes the matching
+report and restores the earlier one. A replacement report with a different
+or missing ID, including a report written by an older version, stays in
+place with the journal. Move the occupying report aside before retrying an
+interrupted save. If the new surface has already committed, restore its
+matching report or inspect the preserved files before clearing the journal.
 
 ### Outputs
 

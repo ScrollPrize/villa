@@ -310,6 +310,20 @@ TEST_CASE("offset report: known offset, grid-aligned maps, surface unchanged")
                 CHECK(dz == 0.f);
         }
 
+    // Replacing an existing surface must bind its report to that individual save,
+    // including when a second run writes identical measurements.
+    std::string previousSave;
+    for (int run = 0; run < 2; ++run) {
+        REQUIRE(run_cli({vol.string(), src.string(), outBoth.string(), pBoth.string()}) == 0);
+        const auto surfaceMeta = nlohmann::json::parse(std::ifstream(outBoth / "meta.json"));
+        const auto reportMeta = nlohmann::json::parse(std::ifstream(outBoth / "alphacomp_offset" / "report.json"));
+        const auto id = surfaceMeta.value(vc_objrefine::kSaveIdKey, std::string{});
+        REQUIRE_FALSE(id.empty());
+        CHECK(reportMeta.value(vc_objrefine::kSaveIdKey, std::string{}) == id);
+        CHECK(id != previousSave);
+        previousSave = id;
+    }
+
     // A save that fails (here: overwrite false onto an existing segment)
     // keeps the old surface, and with it the old report.
     const std::string bothX = slurp(outBoth / "x.tif");
@@ -566,14 +580,19 @@ TEST_CASE("offset report: overlapping runs are refused, and a killed run is fini
     journal.reportDir = journal.surface / "alphacomp_offset";
     journal.aside = vc_objrefine::freeSibling(journal.reportDir, "stale");
     journal.saveId = vc_objrefine::newSaveId();
+    journal.publishesReport = true;
     vc_objrefine::writeJournal(journal);
     REQUIRE(vc_objrefine::retireReport(journal.reportDir, vc_objrefine::plainRename, &journal.aside));
     journal.retired = true;
     vc_objrefine::writeJournal(journal);
-    REQUIRE(vc_objrefine::publishReport(journal.reportDir, true, [](const fs::path& d) {
+    REQUIRE(vc_objrefine::publishReport(journal.reportDir, true, [&journal](const fs::path& d) {
         for (const auto& name : REPORT_FILES) {
             std::ofstream f(d / name);
-            f << (name == "report.json" ? "{\"tool\": \"vc_objrefine\", \"tag\": \"killed\"}" : "killed");
+            if (name == "report.json") {
+                f << nlohmann::json{{"tool", "vc_objrefine"}, {vc_objrefine::kSaveIdKey, journal.saveId}};
+            } else {
+                f << "killed";
+            }
         }
     }).empty());
 
@@ -668,8 +687,11 @@ TEST_CASE("offset report: outputs that do not exist yet, or are empty, are locke
     // A standalone report only needs a writable workspace. Its name alone
     // does not make the workspace a segment that needs a lock beside it.
     const fs::path parent = tmp.path / "read_only";
-    const fs::path workspace = parent / "workspace";
-    fs::create_directories(workspace);
+    const fs::path workspace = parent / "volume.zarr";
+    write_volume(workspace, 1.f);
+    std::ofstream(workspace / "meta.json") << nlohmann::json{
+        {"type", "vol"}, {"format", "zarr"}, {"uuid", "synthetic-volume"},
+        {"width", VOL_XY}, {"height", VOL_XY}, {"slices", VOL_Z}, {"voxelsize", 1.0}};
     const auto originalPerms = fs::status(parent).permissions();
     fs::permissions(parent, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
                     fs::perm_options::remove);

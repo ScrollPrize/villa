@@ -64,7 +64,8 @@ std::string slurp(const fs::path& p)
 std::string reportText(const std::string& name, const std::string& tag)
 {
     if (name == "report.json")
-        return "{\"tool\": \"vc_objrefine\", \"schema_version\": 1, \"tag\": \"" + tag + "\"}";
+        return nlohmann::json{{"tool", "vc_objrefine"}, {"schema_version", 1},
+                              {"tag", tag}, {vc_objrefine::kSaveIdKey, tag}}.dump();
     return tag;
 }
 
@@ -588,6 +589,58 @@ TEST_CASE("a restore that loses a race keeps the earlier report together")
         CHECK(slurp(dir / name) == "late");
 }
 
+TEST_CASE("tifxyz rollback can restore files while a refine holds its segment lock")
+{
+    TempDir tmp;
+    const fs::path seg = tmp.path / "segment";
+    const fs::path report = seg / "alphacomp_offset";
+    const fs::path rollback = seg / ".vc-save-rollback";
+    fs::create_directories(rollback);
+    std::ofstream(rollback / "x.tif") << "original";
+    std::ofstream(rollback / ".ready") << "";
+    std::ofstream(seg / "x.tif") << "interrupted";
+    // A terminated standalone writer may have left its unlocked file.
+    std::ofstream(vc_objrefine::lockPathFor(report)) << "";
+    std::string why;
+    auto refine = vc_objrefine::lockRefineOutput(seg, report, false, why);
+    REQUIRE(refine.lock);
+    REQUIRE(refine.coversSegment);
+    CHECK_FALSE(fs::exists(vc_objrefine::lockPathFor(report)));
+    CHECK_FALSE(vc_objrefine::lockRefineOutput(seg, report, true, why).lock);
+    vcr::files::recoverDirectory(seg);
+    CHECK(slurp(seg / "x.tif") == "original");
+    CHECK_FALSE(fs::exists(rollback));
+    CHECK_FALSE(vc_objrefine::lockRefineOutput(seg, report, true, why).lock);
+}
+
+TEST_CASE("a surface marker selects its outer lock and a Zarr volume keeps its report lock")
+{
+    TempDir tmp;
+    const fs::path workspace = tmp.path / "workspace";
+    const fs::path report = workspace / "alphacomp_offset";
+    fs::create_directory(workspace);
+    std::string why;
+    {
+        std::ofstream(workspace / "meta.json") << R"({"type":"vol","format":"zarr"})";
+        auto standalone = vc_objrefine::lockRefineOutput(workspace, report, true, why);
+        REQUIRE(standalone.lock);
+        CHECK_FALSE(standalone.coversSegment);
+        CHECK_FALSE(vc_objrefine::lockRefineOutput(workspace, report, false, why).lock);
+    }
+    for (const std::string marker : {R"({"type":"seg"})", R"({"format":"tifxyz"})"}) {
+        std::ofstream(workspace / "meta.json") << marker;
+        auto segmentReport = vc_objrefine::lockRefineOutput(workspace, report, true, why);
+        REQUIRE(segmentReport.lock);
+        CHECK(segmentReport.coversSegment);
+        CHECK_FALSE(fs::exists(vc_objrefine::lockPathFor(report)));
+    }
+    fs::remove(workspace / "meta.json");
+    fs::create_directory(workspace / ".vc-save-rollback");
+    auto pending = vc_objrefine::lockRefineOutput(workspace, report, true, why);
+    REQUIRE(pending.lock);
+    CHECK(pending.coversSegment);
+}
+
 TEST_CASE("a second run on the same output is refused while the first holds its lock")
 {
     TempDir tmp;
@@ -625,7 +678,8 @@ struct InterruptedRefine {
         journal.surface = seg;
         journal.reportDir = dir;
         journal.aside = vc_objrefine::freeSibling(dir, "stale");
-        journal.saveId = "run-1";
+        journal.saveId = "new";
+        journal.publishesReport = true;
         vc_objrefine::writeJournal(journal);
         if (readOnlyReport)
             fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec);
@@ -643,7 +697,7 @@ struct InterruptedRefine {
     {
         if (!sameCoordinates)
             put(seg / "z.tif", "new z.tif");
-        put(seg / "meta.json", "{\"vc_objrefine_save\": \"run-1\"}");
+        put(seg / "meta.json", nlohmann::json{{vc_objrefine::kSaveIdKey, journal.saveId}}.dump());
     }
     std::vector<std::string> segListing() { return listing(seg); }
 };
@@ -703,6 +757,88 @@ TEST_CASE("recovery preserves a separate linked report and can retry after the l
     CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
 }
 #endif
+
+TEST_CASE("rollback preserves a complete report from a different publication")
+{
+    InterruptedRefine run;
+    fs::rename(run.dir, run.tmp.path / "displaced");
+    REQUIRE(publishReport(run.dir, false, writer("separate")).empty());
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(holdsReport(run.dir, "separate"));
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    fs::rename(run.dir, run.tmp.path / "separate");
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "old"));
+    CHECK(holdsReport(run.tmp.path / "separate", "separate"));
+    CHECK(vc_objrefine::recoverInterruptedRefine(run.seg).empty());
+}
+
+TEST_CASE("recovery leaves both copies intact after a journaled project is relocated")
+{
+    InterruptedRefine original;
+    const auto copy = original.tmp.path / "copy";
+    fs::copy(original.seg, copy, fs::copy_options::recursive);
+    fs::copy_file(vc_objrefine::journalPathFor(original.seg), vc_objrefine::journalPathFor(copy));
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(copy), std::runtime_error);
+    for (const auto& segment : {original.seg, copy}) {
+        CHECK(holdsReport(segment / "alphacomp_offset", "new"));
+        CHECK(holdsReport(segment / original.journal.aside.filename(), "old"));
+        CHECK(fs::exists(vc_objrefine::journalPathFor(segment)));
+    }
+}
+
+TEST_CASE("a legacy unmarked report is preserved until its owner moves it aside")
+{
+    InterruptedRefine run;
+    run.journal.publishesReport.reset();
+    vc_objrefine::writeJournal(run.journal);
+    auto oldFormat = nlohmann::json::parse(slurp(run.dir / "report.json"));
+    oldFormat.erase(vc_objrefine::kSaveIdKey);
+    put(run.dir / "report.json", oldFormat.dump());
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(slurp(run.dir / "report.json") == oldFormat.dump());
+    CHECK(slurp(run.dir / "offset.tif") == "new");
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    fs::rename(run.dir, run.tmp.path / "legacy");
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "old"));
+}
+
+TEST_CASE("a committed save waits for its complete matching report before deleting its backup")
+{
+    InterruptedRefine run;
+    run.saveSurface();
+    const fs::path displaced = run.tmp.path / "displaced";
+    fs::rename(run.dir, displaced);
+    REQUIRE(publishReport(run.dir, false, writer("separate")).empty());
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(holdsReport(run.dir, "separate"));
+    CHECK(holdsReport(run.journal.aside, "old"));
+    fs::rename(run.dir, run.tmp.path / "separate");
+    fs::rename(displaced, run.dir);
+    fs::rename(run.dir / "opacity.tif", run.tmp.path / "opacity.tif");
+    CHECK_THROWS_AS(vc_objrefine::recoverInterruptedRefine(run.seg), std::runtime_error);
+    CHECK(holdsReport(run.journal.aside, "old"));
+    CHECK(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+    fs::rename(run.tmp.path / "opacity.tif", run.dir / "opacity.tif");
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK(holdsReport(run.dir, "new"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+}
+
+TEST_CASE("a committed plain refine finishes with its older report retired")
+{
+    InterruptedRefine run(/*published=*/false);
+    run.journal.publishesReport = false;
+    vc_objrefine::writeJournal(run.journal);
+    run.saveSurface();
+    CHECK_NOTHROW(vc_objrefine::recoverInterruptedRefine(run.seg));
+    CHECK_FALSE(fs::exists(run.dir / "report.json"));
+    CHECK_FALSE(fs::exists(run.journal.aside));
+    CHECK_FALSE(fs::exists(vc_objrefine::journalPathFor(run.seg)));
+}
 
 TEST_CASE("a run killed after its surface was saved keeps the new report")
 {
@@ -861,16 +997,16 @@ TEST_CASE("removeOwnReport leaves other files and a report it did not write")
     const fs::path dir = tmp.path / "rep";
     REQUIRE(publishReport(dir, true, writer("mine")).empty());
     put(dir / "notes.txt", "keep");
-    CHECK(vc_objrefine::removeOwnReport(dir).empty());
+    CHECK_NOTHROW(vc_objrefine::removeOwnReport(dir, "mine"));
     CHECK(listing(dir) == std::vector<std::string>{"notes.txt"});
     const fs::path foreign = tmp.path / "foreign";
     put(foreign / "report.json", "{\"note\": \"hand-written\"}");
     put(foreign / "offset.tif", "x");
-    CHECK(vc_objrefine::removeOwnReport(foreign).empty());
+    CHECK_THROWS_AS(vc_objrefine::removeOwnReport(foreign, "mine"), std::runtime_error);
     CHECK(fs::exists(foreign / "offset.tif"));
     const fs::path only = tmp.path / "only";
     REQUIRE(publishReport(only, true, writer("mine")).empty());
-    CHECK(vc_objrefine::removeOwnReport(only).empty());
+    CHECK_NOTHROW(vc_objrefine::removeOwnReport(only, "mine"));
     CHECK_FALSE(fs::exists(only));
 }
 

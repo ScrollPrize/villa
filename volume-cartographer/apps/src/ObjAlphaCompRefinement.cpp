@@ -509,39 +509,6 @@ int process_tifxyz(const std::filesystem::path& src,
     // spelled, so the same output gets the same lock and journal.
     const fs::path dstN = normalizedPath(dst);
     const fs::path reportDir = reportOnly ? reportOnlyDestination(dst) : dstN / "alphacomp_offset";
-    // One run at a time per output (vc_objrefine::RunLock): a refine locks
-    // its segment, a report-only run its report folder and, for a segment's
-    // alphacomp_offset folder, that segment too. A refine that was killed
-    // while it replaced a segment is finished first, so the surface and its
-    // report come from the same run (vc_objrefine::recoverInterruptedRefine).
-    std::vector<std::unique_ptr<vc_objrefine::RunLock>> locks;
-    const auto lockOutput = [&](const fs::path& target) -> bool {
-        // The lock file sits beside the target, so its parent is made first
-        // when it is missing (the save would make it anyway): an output that
-        // does not exist yet is locked from the start too, and a second run
-        // to it waits its turn rather than racing the first to it.
-        // Targets are absolute (normalizedPath), so a bare name's parent is
-        // the current folder.
-        std::error_code ec;
-        const fs::path parent = fs::absolute(target, ec).parent_path();
-        if (!ec) {
-            fs::create_directories(parent, ec);
-        }
-        if (ec) {
-            std::cerr << "cannot create " << parent << " for " << target << ": " << ec.message()
-                      << "; nothing was changed" << std::endl;
-            return false;
-        }
-        std::string why;
-        auto lock = vc_objrefine::RunLock::acquire(vc_objrefine::lockPathFor(target), why);
-        if (!lock) {
-            std::cerr << why << "; nothing was changed" << std::endl;
-            return false;
-        }
-        locks.push_back(std::move(lock));
-        return true;
-    };
-
     if (reportOnly) {
         const std::string why = reportOnlyRefusal(src, reportDir, cfg.overwrite);
         if (!why.empty()) {
@@ -551,31 +518,13 @@ int process_tifxyz(const std::filesystem::path& src,
     }
 
     const fs::path segment = reportOnly ? reportDir.parent_path() : dstN;
-    const auto needsSegmentLock = [&] {
-        return reportDir.filename() == "alphacomp_offset" &&
-               (!vc_objrefine::pathExists(segment) || vc_objrefine::holdsSurface(segment) ||
-                vc_objrefine::pathExists(vc_objrefine::lockPathFor(segment)) ||
-                vc_objrefine::pathExists(vc_objrefine::journalPathFor(segment)));
-    };
-    bool lockSegment = !reportOnly || needsSegmentLock();
-    if (lockSegment && !lockOutput(segment)) {
+    std::string lockError;
+    auto outputLock = vc_objrefine::lockRefineOutput(segment, reportDir, reportOnly, lockError);
+    if (!outputLock.lock) {
+        std::cerr << lockError << "; nothing was changed" << std::endl;
         return EXIT_FAILURE;
     }
-    // For an existing workspace the lock inside it serializes a standalone
-    // report with the first refine turning that workspace into a segment.
-    // For a missing workspace both runs lock beside it before creating it.
-    if ((reportOnly || vc_objrefine::pathExists(segment)) && !lockOutput(reportDir)) {
-        return EXIT_FAILURE;
-    }
-    // A refine could have finished or stopped between the first check and
-    // taking the report lock. Recover its journal under the segment lock.
-    if (!lockSegment && needsSegmentLock()) {
-        if (!lockOutput(segment)) {
-            return EXIT_FAILURE;
-        }
-        lockSegment = true;
-    }
-    if (lockSegment) {
+    if (outputLock.coversSegment) {
         try {
             const std::string done = vc_objrefine::recoverInterruptedRefine(segment);
             if (!done.empty()) {
@@ -719,6 +668,7 @@ int process_tifxyz(const std::filesystem::path& src,
             j.reportDir = dstN / "alphacomp_offset";
             j.aside = vc_objrefine::freeSibling(j.reportDir, "stale");
             j.saveId = vc_objrefine::newSaveId();
+            j.publishesReport = cfg.offset_report;
             vc_objrefine::writeJournal(j);
             journal = std::move(j);
         } catch (const std::exception& e) {
@@ -736,6 +686,9 @@ int process_tifxyz(const std::filesystem::path& src,
             outSurf->meta = nlohmann::json::object();
         }
         outSurf->meta[vc_objrefine::kSaveIdKey] = journal->saveId;
+        if (cfg.offset_report) {
+            report[vc_objrefine::kSaveIdKey] = journal->saveId;
+        }
     } else if (outSurf->meta.is_object()) {
         outSurf->meta.erase(vc_objrefine::kSaveIdKey);
     }
@@ -817,7 +770,7 @@ int process_tifxyz(const std::filesystem::path& src,
             // The new report describes a surface that was not saved: take
             // back only its own files, then put the earlier one back.
             try {
-                vc_objrefine::removeOwnReport(reportDir);
+                vc_objrefine::removeOwnReport(reportDir, journal->saveId);
             } catch (const std::exception& retire) {
                 std::cerr << "the new offset report in " << reportDir
                           << " describes a surface that was not saved and could not be removed: "

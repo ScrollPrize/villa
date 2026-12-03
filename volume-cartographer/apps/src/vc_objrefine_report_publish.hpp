@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
@@ -52,6 +53,9 @@
 namespace vc_objrefine {
 
 namespace report_fs = std::filesystem;
+
+// Journaled report and surface publications carry the same id.
+inline constexpr const char* kSaveIdKey = "vc_objrefine_save";
 
 inline const char* const kReportFileNames[] = {"offset.tif", "opacity.tif", "report.json"};
 
@@ -83,8 +87,11 @@ enum class ReportOwner {
 // Who wrote `dir`/report.json. A read that fails (no permission, an I/O
 // error) is Unknown, never Foreign: callers must stop rather than treat a
 // report they cannot read as someone else's and leave it stale.
-inline ReportOwner reportOwner(const report_fs::path& dir)
+inline ReportOwner reportOwner(const report_fs::path& dir, std::string* saveId = nullptr)
 {
+    if (saveId) {
+        saveId->clear();
+    }
     const report_fs::path json = dir / "report.json";
     std::error_code ec;
     const auto status = report_fs::symlink_status(json, ec);
@@ -116,6 +123,12 @@ inline ReportOwner reportOwner(const report_fs::path& dir)
     }
     const auto tool = parsed.find("tool");
     const bool own = tool != parsed.end() && tool->is_string() && tool->get<std::string>() == "vc_objrefine";
+    if (own && saveId) {
+        const auto id = parsed.find(kSaveIdKey);
+        if (id != parsed.end() && id->is_string()) {
+            *saveId = id->get<std::string>();
+        }
+    }
     return own ? ReportOwner::Own : ReportOwner::Foreign;
 }
 
@@ -427,23 +440,33 @@ inline bool reportDirectoryExists(const report_fs::path& dir)
     return true;
 }
 
-// Removes, in place, the report files vc_objrefine wrote in `dir` (report.json
-// last, so a removal stopped partway can be finished), then `dir` if that
-// leaves it empty. Nothing else in `dir` is touched, and nothing happens when
-// the report there is not ours. Empty on success; otherwise a warning.
-inline std::string removeOwnReport(const report_fs::path& dir)
+// An empty destination can be recovered after a run died before publication
+// or after its report was removed. Any existing report files must belong to
+// this exact save, including after an interrupted, file-by-file removal.
+inline bool journalReportPresent(const report_fs::path& dir, const std::string& saveId)
 {
     if (!reportDirectoryExists(dir)) {
-        return {};
+        return false;
     }
-    switch (reportOwner(dir)) {
-    case ReportOwner::Own:
-        break;
-    case ReportOwner::Foreign:
-        return {};
-    case ReportOwner::Unknown:
-        throw std::runtime_error("cannot read " + (dir / "report.json").string() +
-                                 " to tell whether it is a vc_objrefine report");
+    const auto hasEntry = [&](const char* name) {
+        return report_fs::exists(report_fs::symlink_status(dir / name));
+    };
+    if (std::none_of(std::begin(kReportFileNames), std::end(kReportFileNames), hasEntry)) {
+        return false;
+    }
+    std::string found;
+    if (saveId.empty() || reportOwner(dir, &found) != ReportOwner::Own || found != saveId) {
+        throw std::runtime_error("cannot identify the report in " + dir.string() +
+                                 " as this interrupted save's report; it was kept. Move it aside before retrying");
+    }
+    return true;
+}
+
+// Removes this save's report files, report.json last. Other names remain.
+inline void removeOwnReport(const report_fs::path& dir, const std::string& saveId)
+{
+    if (!journalReportPresent(dir, saveId)) {
+        return;
     }
     std::vector<report_fs::path> names;
     for (const char* name : kReportFileNames) {
@@ -462,7 +485,6 @@ inline std::string removeOwnReport(const report_fs::path& dir)
     }
     std::error_code ec;
     report_fs::remove(dir, ec);  // fails, harmlessly, when something else is there
-    return {};
 }
 
 struct RetiredReport {
@@ -792,33 +814,45 @@ private:
 // The coordinate files that identify a surface's geometry.
 inline const char* const kSurfaceFileNames[] = {"x.tif", "y.tif", "z.tif"};
 
-// Whether `dir` holds a surface a save would replace: any coordinate file or
-// meta.json. An existing folder without them (one made ready for the output)
-// is written like a new one.
-inline bool holdsSurface(const report_fs::path& dir)
+inline bool hasSurfaceCoordinates(const report_fs::path& dir)
 {
-    for (const char* name : kSurfaceFileNames) {
-        if (pathExists(dir / name)) {
-            return true;
-        }
-    }
-    return pathExists(dir / "meta.json");
+    return std::any_of(std::begin(kSurfaceFileNames), std::end(kSurfaceFileNames), [&](const char* name) {
+        return pathExists(dir / name);
+    });
 }
 
-// The meta.json key a refine that replaces a surface sets to an id of its
-// own, so the next run can tell whether that save committed even when the
-// new coordinates are byte-identical to the old ones. The surface writer
-// publishes meta.json last and its recovery rolls a save back whole, so the
-// id is there exactly when the new surface is.
-inline constexpr const char* kSaveIdKey = "vc_objrefine_save";
+// Saving into an existing folder must preserve its metadata, including when
+// coordinate files are missing.
+inline bool holdsSurface(const report_fs::path& dir)
+{
+    return hasSurfaceCoordinates(dir) || pathExists(dir / "meta.json");
+}
+
+// Both volumes and segments can contain meta.json. Only surface metadata,
+// coordinates or an interrupted surface save identify a segment workspace.
+inline bool isSurfaceWorkspace(const report_fs::path& dir)
+{
+    if (hasSurfaceCoordinates(dir) || pathExists(dir / ".vc-save-rollback")) {
+        return true;
+    }
+    std::error_code ec;
+    const auto meta = dir / "meta.json";
+    if (!report_fs::is_regular_file(meta, ec)) {
+        return false;
+    }
+    std::ifstream in(meta, std::ios::binary);
+    const auto doc = nlohmann::json::parse(in, nullptr, /*allow_exceptions=*/false);
+    return doc.is_object() && ((doc.contains("type") && doc["type"] == "seg") ||
+                               (doc.contains("format") && doc["format"] == "tifxyz"));
+}
 
 // A new random save id (128 bits, hex).
 inline std::string newSaveId()
 {
-    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    std::random_device entropy;
+    std::uniform_int_distribution<unsigned long long> bits;
     char out[33];
-    std::snprintf(out, sizeof out, "%016llx%016llx", static_cast<unsigned long long>(rng()),
-                  static_cast<unsigned long long>(rng()));
+    std::snprintf(out, sizeof out, "%016llx%016llx", bits(entropy), bits(entropy));
     return out;
 }
 
@@ -855,12 +889,70 @@ struct RefineJournal {
     report_fs::path reportDir;    // its alphacomp_offset folder
     report_fs::path aside;        // where the earlier report moves (may never exist)
     std::string saveId;           // the kSaveIdKey this run's save writes to meta.json
-    bool retired = false;         // the earlier report has moved: a report of ours in reportDir is the new one
+    bool retired = false;         // the earlier report has moved aside
+    std::optional<bool> publishesReport;  // absent in journals written before reports carried a save id
 };
 
 inline report_fs::path journalPathFor(const report_fs::path& surface)
 {
     return surface.parent_path() / ("." + surface.filename().string() + ".vc_objrefine-journal.json");
+}
+
+struct OutputLock {
+    std::unique_ptr<RunLock> lock;
+    bool coversSegment = false;
+};
+
+// Inputs are normalized absolute paths. A segment transaction keeps its lock
+// beside the segment: tifxyz rollback may remove or replace any regular file
+// inside the segment. Standalone reports lock beside their report instead.
+inline OutputLock lockRefineOutput(const report_fs::path& segment, const report_fs::path& reportDir,
+                                   bool reportOnly, std::string& why)
+{
+    const auto acquire = [&](const report_fs::path& target) -> std::unique_ptr<RunLock> {
+        why = makeReportParents(target);
+        if (!why.empty()) {
+            return {};
+        }
+        return RunLock::acquire(lockPathFor(target), why);
+    };
+    const auto mayHaveLock = [](const report_fs::path& target) {
+        std::error_code ec;
+        const auto status = report_fs::symlink_status(lockPathFor(target), ec);
+        // A live Windows handle can deny a lookup. In that case ask for the
+        // exclusive lock itself before treating the workspace as available.
+        return report_fs::exists(status) || (ec && ec != std::errc::no_such_file_or_directory &&
+                                             ec != std::errc::not_a_directory);
+    };
+    const auto needsSegment = [&] {
+        return reportDir.filename() == "alphacomp_offset" &&
+               (!pathExists(segment) || mayHaveLock(segment) ||
+                pathExists(journalPathFor(segment)) || isSurfaceWorkspace(segment));
+    };
+
+    if (!reportOnly || needsSegment()) {
+        auto outer = acquire(segment);
+        if (!outer) {
+            return {};
+        }
+        // A standalone writer might have started before the outer lock
+        // appeared. Check its lock, then close our probe before any recovery.
+        if (mayHaveLock(reportDir) && !acquire(reportDir)) {
+            return {};
+        }
+        return {std::move(outer), true};
+    }
+
+    auto inner = acquire(reportDir);
+    if (!inner) {
+        return {};
+    }
+    // If a segment writer acquired the outer lock first, it will see our
+    // probe or this attempt will fail. Neither run writes across the other.
+    if (needsSegment()) {
+        return {acquire(segment), true};
+    }
+    return {std::move(inner), false};
 }
 
 // Writes the journal whole (a temporary file renamed over it). Throws.
@@ -873,6 +965,9 @@ inline void writeJournal(const RefineJournal& j)
     out["earlier_report_aside"] = j.aside.string();
     out["save_id"] = j.saveId;
     out["earlier_report_moved"] = j.retired;
+    if (j.publishesReport.has_value()) {
+        out["publishes_report"] = *j.publishesReport;
+    }
     const report_fs::path path = journalPathFor(j.surface);
     const report_fs::path tmp = freeSibling(path, "tmp");
     {
@@ -924,18 +1019,35 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
             throw std::runtime_error("cannot read " + path.string());
         }
         if (!parsed.is_object() || parsed.value("tool", "") != "vc_objrefine" ||
+            !parsed.contains("surface") || !parsed["surface"].is_string() ||
             !parsed.contains("report_dir") || !parsed["report_dir"].is_string() ||
             !parsed.contains("earlier_report_aside") || !parsed["earlier_report_aside"].is_string() ||
             !parsed.contains("save_id") || !parsed["save_id"].is_string() ||
-            !parsed.contains("earlier_report_moved") || !parsed["earlier_report_moved"].is_boolean()) {
+            !parsed.contains("earlier_report_moved") || !parsed["earlier_report_moved"].is_boolean() ||
+            (parsed.contains("publishes_report") && !parsed["publishes_report"].is_boolean())) {
             throw std::runtime_error(path.string() + " is not a vc_objrefine journal this version can read;"
                                      " nothing was changed");
         }
         j.surface = surface;
         j.reportDir = parsed["report_dir"].get<std::string>();
         j.aside = parsed["earlier_report_aside"].get<std::string>();
+        // Journals are sometimes copied with a project. Its absolute paths must
+        // describe this segment before recovery acts on either report folder.
+        const report_fs::path recordedSurface = parsed["surface"].get<std::string>();
+        const std::string backup = j.aside.filename().string();
+        const std::string prefix = ".alphacomp_offset.stale-";
+        if (recordedSurface != surface || j.reportDir != surface / "alphacomp_offset" ||
+            j.aside.parent_path() != surface || backup.size() != prefix.size() + 16 ||
+            backup.compare(0, prefix.size(), prefix) != 0 ||
+            backup.find_first_not_of("0123456789abcdef", prefix.size()) != std::string::npos) {
+            throw std::runtime_error(path.string() + " names a different surface or report location; "
+                                     "the journal and both locations were kept");
+        }
         j.saveId = parsed["save_id"].get<std::string>();
         j.retired = parsed["earlier_report_moved"].get<bool>();
+        if (parsed.contains("publishes_report")) {
+            j.publishesReport = parsed["publishes_report"].get<bool>();
+        }
     }
 
     if (pathExists(surface)) {
@@ -972,8 +1084,21 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
         }
         throw std::runtime_error(why);
     } else if (!j.saveId.empty() && *saved == j.saveId) {
-        notes = "an interrupted vc_objrefine run had saved the refined surface " + surface.string() +
-                "; its offset report was kept";
+        if (j.publishesReport.value_or(true)) {
+            // A committed save has either its complete requested report or
+            // an ambiguous destination. Preserve the backup in the latter
+            // case, including a legacy journal which lacks the intent flag.
+            const bool complete = journalReportPresent(j.reportDir, j.saveId) &&
+                std::all_of(std::begin(kReportFileNames), std::end(kReportFileNames), [&](const char* name) {
+                    return report_fs::is_regular_file(report_fs::symlink_status(j.reportDir / name));
+                });
+            if (!complete) {
+                throw std::runtime_error("the saved surface's matching offset report is missing or incomplete in " +
+                                         j.reportDir.string() + "; recovery kept the journal and any earlier report. "
+                                         "Restore the matching report or inspect the saved files before clearing the journal");
+            }
+        }
+        notes = "an interrupted vc_objrefine run had saved the refined surface " + surface.string();
         if (haveEarlier) {
             const std::string why = dropRetiredReport(earlier);
             notes += why.empty() ? " and the earlier one deleted" : "; " + why;
@@ -985,7 +1110,9 @@ inline std::string recoverInterruptedRefine(const report_fs::path& surface)
             // The earlier report is aside. Any report this operation removes
             // belongs to the interrupted run, whose surface was never saved.
             try {
-                removeOwnReport(j.reportDir);
+                if (j.publishesReport.value_or(true)) {
+                    removeOwnReport(j.reportDir, j.saveId);
+                }
             } catch (const std::exception& e) {
                 throw std::runtime_error(notes + ", but its offset report in " + j.reportDir.string() +
                                          " could not be removed: " + e.what());
