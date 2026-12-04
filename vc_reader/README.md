@@ -22,8 +22,8 @@ Opening a volume also gathers what is known about it, from the store's `meta.jso
 `metadata.json` and the Open Data catalog, merged into one value per field (the store's
 own documents win). A remote store's files are read once and then come from the disk
 cache, like its chunks; the merged result is computed from them and from the catalog's
-cache and is stored nowhere of its own. `ZarrReader.open(url, refresh=True)` reads both
-sources as published now.
+cache and is stored nowhere of its own. A store never changes; the catalog does and is
+refreshed as a catalog (`Catalog.load(..., refresh=True)`).
 
 ```python
 volume = ZarrReader.open(url, level=2, cache_dir=cache)

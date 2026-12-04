@@ -32,7 +32,6 @@ struct LasagnaRemoteCopy {
 
 struct LasagnaDatasetOpenOptions {
     double workingToBaseScale = 1.0;
-    bool refreshManifest = false;  // read a remote manifest again even when it is cached
     // False forces anonymous S3 access for both the manifest and its groups.
     bool discoverAwsCredentials = true;
     // Reports the chunk reads of every array later opened from this dataset
@@ -49,12 +48,12 @@ struct MaterializedLasagnaManifest {
 
 // A remote manifest fetched whole into vc_reader's file cache under
 // `remoteCacheRoot` (at the location's place there, under the root's byte limit
-// and free-space floor); a cached copy is used unless `refreshManifest`. A
+// and free-space floor); a cached copy is used: a remote manifest is immutable. A
 // local location is returned as it is. LasagnaDataset::openLocation uses the
 // remote cache root of the dataset's caches.
 [[nodiscard]] MaterializedLasagnaManifest materializeLasagnaManifest(
     const std::string& manifestLocation, const std::filesystem::path& remoteCacheRoot,
-    bool refreshManifest = false, bool discoverAwsCredentials = true);
+    bool discoverAwsCredentials = true);
 [[nodiscard]] std::string lasagnaGroupSourceLocation(
     const LasagnaChannelGroup& group);
 

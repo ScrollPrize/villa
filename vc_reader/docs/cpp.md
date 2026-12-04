@@ -156,11 +156,15 @@ and never asked for again: in the process's memory, and on disk under
 - Without cache directories only the process keeps what it read.
 - A failed request (no connection, a server error, no permission) is an error
   and is never kept as an answer.
-- Not supported: a store that changes after it was read, including one
-  published later at a location that was read while it had nothing.
-  `forgetKeptMetadata` drops what is kept of a store's files, here and on
-  disk, so that the next open reads them as published (VC3D's sample refresh,
-  the Python `refresh=` argument).
+- A remote store never changes. Nothing re-reads one, and no interface has a
+  refresh for a store. Not supported: a store that changes after it was read,
+  including one published later at a location that was read while it had
+  nothing.
+- The Open Data catalog does change. It has its own cache and its own refresh
+  (`catalog::loadCatalog`); code that does not use catalog metadata has
+  nothing to refresh.
+- A group's children are listed once and kept with its files, so they are the
+  same online and offline.
 - A store is kept under its location, whatever credentials or endpoint it is
   reached with: an `s3://` location read through a custom endpoint and through
   AWS shares one cache folder, files and chunks alike.

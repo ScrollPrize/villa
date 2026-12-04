@@ -32,18 +32,6 @@ namespace {
 constexpr const char* kDelta3d = "vc-delta3d";
 constexpr const char* kVc3d = "vc3d";
 
-std::optional<Json> readJson(const fs::path& path)
-{
-    std::ifstream in(path);
-    if (!in)
-        return std::nullopt;
-    try {
-        return Json::parse(in);
-    } catch (const Json::exception&) {
-        return std::nullopt;
-    }
-}
-
 bool losslessCodec(const Json& config)
 {
     if (!config.is_object() || config.value("id", std::string()) != kDelta3d)
@@ -134,7 +122,7 @@ struct CachePolicy {
 std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& source, const std::string& url,
                                        bool create, const CachePolicy& policy, bool compress = false, bool allowLossy = false)
 {
-    auto stored = readJson(root / ".zarray");
+    auto stored = detail::readJsonFile(root / ".zarray");
     if (!stored) {
         if (!create)
             return std::nullopt;
@@ -275,7 +263,7 @@ std::optional<fs::path> iniCacheRoot(const fs::path& configDir, const std::optio
 // cache.json's root, which counts whether or not it exists yet; throws when malformed.
 std::optional<fs::path> configuredCacheRoot(const fs::path& configDir)
 {
-    const auto config = readJson(configDir / "cache.json");
+    const auto config = detail::readJsonFile(configDir / "cache.json");
     if (!config)
         return std::nullopt;
     if (!config->is_object() || config->value("version", 0) != 1)

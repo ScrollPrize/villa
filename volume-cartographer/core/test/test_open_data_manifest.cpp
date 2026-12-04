@@ -601,7 +601,7 @@ TEST_CASE("A catalog's compact Lasagna artifact caches, reopens and resolves its
     CHECK_THROWS_WITH_AS((void)vc::lasagna::catalogManifestUrl("s3://bucket/two"),
                          doctest::Contains("found 0 and 2"), std::runtime_error);
     const auto seed = [&](const vcr::catalog::OpenDataArtifact& published) {
-        (void)vc::lasagna::materializeLasagnaManifest(published.url() + "/run.zarr/.zattrs", cache, false, false);
+        (void)vc::lasagna::materializeLasagnaManifest(published.url() + "/run.zarr/.zattrs", cache, false);
     };
     seed(artifact);
     const auto cached = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, cache);

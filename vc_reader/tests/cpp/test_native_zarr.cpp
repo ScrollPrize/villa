@@ -1,6 +1,7 @@
 // The native opener: metadata parsing, local arrays and OME-Zarr groups, and
 // remote (sftp://) arrays with decoded and VC3D disk caches, online and offline.
 #include "vc_reader/zarr.hpp"
+#include "../../src/cpp/zarr/files.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "sftp_fixture.hpp"
@@ -451,12 +452,11 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
         budget->set_min_free_bytes(0);
     }
 
-    // A changed source refuses a stale decoded cache instead of mixing arrays.
+    // Cached chunks that do not fit the array (a corrupt or foreign cache folder) are refused.
     write_text(group / "0/.zarray", R"({"zarr_format":2,"shape":[4,4,6],"chunks":[2,2,2],"dtype":"<u2",)"
                                     R"("compressor":null,"filters":null,"fill_value":7,"order":"C"})");
     options.offline = false;
-    // The store was read before: what it published since is seen once it is forgotten.
-    vcr::zarr::forgetKeptMetadata(groupUrl, options);
+    vcr::zarr::detail::forgetSourceDocuments(groupUrl, options.access, options.cacheDirs);
     must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "stale decoded cache refused");
 }
 }  // namespace
@@ -483,6 +483,8 @@ void vc3dRoot(const fs::path& root)
     write_text(config / "cache.json", "{\"version\":1}");
     must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json without a root");
     must_fail([] { vcr::zarr::selectedVc3dCacheRoot(); }, "a writer sees a malformed cache.json too");
+    write_text(config / "cache.json", "{\"version\":1,");
+    must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json that is not JSON is an error, not skipped");
     fs::remove(config / "cache.json");
     require(vcr::zarr::vc3dCacheRoot() == iniRoot, "without cache.json the INI again");
     require(vcr::zarr::vc3dConfigDirectory() == config, "VC3D_CONFIG_DIR names the configuration directory");

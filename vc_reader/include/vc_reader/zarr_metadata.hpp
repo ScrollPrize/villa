@@ -41,10 +41,10 @@ inline std::optional<double> storeVoxelSizeUm(const std::string& location, const
 // Everything known about the volume at `location`: its sidecar documents and, for a store
 // in a public channel, its entry in the Open Data catalog, one value per field with the
 // store's documents winning. Nothing of it is stored on its own: the store's files come
-// from the file cache and the entry from the catalog's cache, at every call. `refresh`
-// reads both as published now and replaces what was kept; a source that cannot be read
-// keeps what it had.
-StoreMetadata volumeMetadata(const std::string& location, const OpenOptions& options, bool refresh = false);
+// from the file cache and the entry from the catalog's cache, at every call. The store's
+// files never change; the catalog does, and is refreshed as a catalog
+// (catalog::loadCatalog).
+StoreMetadata volumeMetadata(const std::string& location, const OpenOptions& options);
 // Micrometers per voxel of the array at `levelKey` of its store, along Z, Y, X: level 0's
 // voxel size scaled by where the store's OME metadata places that level. An empty key is
 // level 0. nullopt when the store does not state a voxel size.
