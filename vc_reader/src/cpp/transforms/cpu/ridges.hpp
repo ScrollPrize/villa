@@ -23,6 +23,10 @@ VCR_HD inline double response_from_eigs_3d(double e0, double e1, double e2,
     const double rb = std::fabs(v0) / (denom == 0.0 ? 1e-10 : denom);
     return (1.0 - std::exp(-norm * inv_2g2)) * std::exp(-(rb * rb * inv_2b2_2 + ra * ra * inv_2b1_2));
 }
+// Rounding decides the sign check when opposite-sign extremes nearly tie; such voxels use main's Jacobi path.
+VCR_HD inline bool saddle_tie(double lo, double hi) {
+    return lo < 0.0 && hi > 0.0 && std::fabs(lo + hi) <= 1e-9 * (hi - lo);
+}
 VCR_HD inline double response(double* h, int d, double sigma, double gamma, double beta1, double beta2) {
     double trace=0; for(int j=0;j<d;++j)trace+=h[j*d+j];
     if(trace==0)return 0;
@@ -30,7 +34,14 @@ VCR_HD inline double response(double* h, int d, double sigma, double gamma, doub
     double values[3];
     vcr::math::symmetric_eigenvalues(h, d, values);
     if (d == 3) {
-        return response_from_eigs_3d(values[0], values[1], values[2], s2,
+        double scale = s2;
+        if (saddle_tie(values[0], values[2])) {
+            double vectors[9];
+            for (int j = 0; j < 9; ++j) h[j] *= s2;
+            vcr::math::detail::symmetric_eigen_jacobi(h, 3, values, vectors);
+            scale = 1.0;
+        }
+        return response_from_eigs_3d(values[0], values[1], values[2], scale,
                                      0.5 / (gamma * gamma), 0.5 / (beta1 * beta1), 0.5 / (beta2 * beta2));
     }
     for(int j=0;j<d;++j) values[j] *= s2;
@@ -208,7 +219,12 @@ VCR_EIGEN_AVX2_ATTR inline void response_slice_3d_avx2(
         const __m256d a02 = vcr::math::detail::load4_pd(h02 + i);
         const __m256d a12 = vcr::math::detail::load4_pd(h12 + i);
         __m256d l0, l1, l2;
-        const int fb = vcr::math::detail::eigenvalues_3x3_4_avx2(a00, a01, a02, a11, a12, a22, l0, l1, l2);
+        int fb = vcr::math::detail::eigenvalues_3x3_4_avx2(a00, a01, a02, a11, a12, a22, l0, l1, l2);
+        const __m256d tie = _mm256_and_pd(
+            _mm256_and_pd(_mm256_cmp_pd(l0, zero, _CMP_LT_OQ), _mm256_cmp_pd(l2, zero, _CMP_GT_OQ)),
+            _mm256_cmp_pd(_mm256_andnot_pd(sign_mask, _mm256_add_pd(l0, l2)),
+                          _mm256_mul_pd(_mm256_set1_pd(1e-9), _mm256_sub_pd(l2, l0)), _CMP_LE_OQ));
+        fb |= _mm256_movemask_pd(tie);
 
         // Scale and sort 3 eigenvalues by |v| ascending (3-element sorting network).
         __m256d v0 = _mm256_mul_pd(l0, v_s2), v1 = _mm256_mul_pd(l1, v_s2), v2 = _mm256_mul_pd(l2, v_s2);
@@ -289,7 +305,8 @@ inline void response_slice_3d(
         const double a00 = double(h00[i]), a11 = double(h11[i]), a22 = double(h22[i]);
         if (a00 + a11 + a22 == 0.0) { out[i] = T(0); continue; }
         double vals[3];
-        if (vcr::math::detail::symmetric_eigen_3x3_double(a00, double(h01[i]), double(h02[i]), a11, double(h12[i]), a22, vals, nullptr)) {
+        if (vcr::math::detail::symmetric_eigen_3x3_double(a00, double(h01[i]), double(h02[i]), a11, double(h12[i]), a22, vals, nullptr) &&
+            !saddle_tie(vals[0], vals[2])) {
             out[i] = T(response_from_eigs_3d(vals[0], vals[1], vals[2], s2, inv_2g2, inv_2b1_2, inv_2b2_2));
         } else {
             double m[9] = {a00, double(h01[i]), double(h02[i]),

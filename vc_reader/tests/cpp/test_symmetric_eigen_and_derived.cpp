@@ -166,6 +166,27 @@ void test_structure_tensor() {
                 "3D at-point structure tensor for z-sheet");
     }
 
+    // Narrow at-point weights whose axis-sum product is subnormal stay finite
+    {
+        StructureTensor st;
+        st.derivative = Derivative::Gaussian; st.boundary = Boundary::Nearest; st.output = "st_pt";
+        std::vector<double> ramp(9 * 11);
+        for (int y = 0; y < 9; ++y) for (int x = 0; x < 11; ++x) ramp[std::size_t(y * 11 + x)] = y + 2 * x;
+        st.rho = 0.01155; st.at = {0.31, 0.31};
+        auto s2 = make_sample_f64({9, 11}, ramp);
+        apply(st, s2, sample(st, s2, rng));
+        std::vector<double> plane(5 * 7 * 9);
+        for (int z = 0; z < 5; ++z) for (int y = 0; y < 7; ++y) for (int x = 0; x < 9; ++x)
+            plane[std::size_t((z * 7 + y) * 9 + x)] = 3 * z + y + 2 * x;
+        st.rho = 0.01415; st.at = {0.31, 0.31, 0.31};
+        auto s3 = make_sample_f64({5, 7, 9}, plane);
+        apply(st, s3, sample(st, s3, rng));
+        for (const Sample* s : {&s2, &s3}) {
+            const auto& out = s->at("st_pt").array;
+            for (std::size_t i = 0; i < out.size(); ++i) require(std::isfinite(out.get(i)), "narrow at-point ST finite");
+        }
+    }
+
     // 3D backward pass finite-difference check in float64 across non-cubic shape
     {
         std::vector<double> vals(4 * 5 * 6);

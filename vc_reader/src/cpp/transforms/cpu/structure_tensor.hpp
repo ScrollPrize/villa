@@ -1326,13 +1326,14 @@ inline void apply(const StructureTensor& t, Sample& s, const Parameters&) {
                 for (double v : wz) total_z += v;
                 for (double v : wy) total_y += v;
                 for (double v : wx) total_x += v;
-                const double inv_total = 1.0 / (total_z * total_y * total_x);
+                for (double& v : wz) v /= total_z;
+                for (double& v : wy) v /= total_y;
+                for (double& v : wx) v /= total_x;
                 double sums[6]{};
                 stream_gradients_3d(t, input_ptr, nz, ny, nx, ws,
                     [&](std::size_t z, const T* gz, const T* gy, const T* gx) {
-                        const double wzz = wz[z] * inv_total;
                         for (std::size_t y = 0; y < ny; ++y) {
-                            const double wzy = wzz * wy[y];
+                            const double wzy = wz[z] * wy[y];
                             const std::size_t row = y * nx;
                             double r0 = 0.0, r1 = 0.0, r2 = 0.0, r3 = 0.0, r4 = 0.0, r5 = 0.0;
                             for (std::size_t x = 0; x < nx; ++x) {
@@ -1409,13 +1410,13 @@ inline void apply(const StructureTensor& t, Sample& s, const Parameters&) {
                 double ty = 0.0, tx = 0.0;
                 for (double v : wy) ty += v;
                 for (double v : wx) tx += v;
-                const double inv_total = 1.0 / (ty * tx);
+                for (double& v : wy) v /= ty;
+                for (double& v : wx) v /= tx;
                 double sums[3]{};
                 for (std::size_t y = 0; y < ny; ++y) {
-                    const double wyy = wy[y] * inv_total;
                     const std::size_t row = y * nx;
                     for (std::size_t x = 0; x < nx; ++x) {
-                        const double w = wyy * wx[x];
+                        const double w = wy[y] * wx[x];
                         const double y_ = double(gy[row + x]), x_ = double(gx[row + x]);
                         sums[0] += w * double(T(y_ * y_));
                         sums[1] += w * double(T(y_ * x_));
