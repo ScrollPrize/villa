@@ -513,7 +513,7 @@ void Writer::setFillValue(const Json& value)
     options.threads = 4;
     options.readMode = "slab";
     // As the changed document describes it, before the store holds it.
-    auto opened = detail::openArrayAs(impl_->store->location(), options, raw);
+    auto opened = detail::openArrayAs(impl_->store->location(), options, std::optional<Json>(std::in_place, raw));
     impl_->store->write(metadataName(meta), raw.dump(2) + "\n");
     impl_->meta = std::move(meta);
     impl_->reader = std::move(opened.array);

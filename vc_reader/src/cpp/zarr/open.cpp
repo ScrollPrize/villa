@@ -673,7 +673,8 @@ OpenedArray Group::array(const std::string& key)
     std::optional<Json> attributes;
     if (const auto meta = consolidated())
         attributes = meta->value(key + "/.zattrs", Json::object());
-    auto out = detail::openArrayAs(joinLocation(location_, key), options_, n->second, std::move(attributes));
+    auto out = detail::openArrayAs(joinLocation(location_, key), options_, std::optional<Json>(std::in_place, n->second),
+                                   std::move(attributes));
     // The array is this group's, under the path the group names it by.
     out.store = location_;
     out.levelKey = key;
