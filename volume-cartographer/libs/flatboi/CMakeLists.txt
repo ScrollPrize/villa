@@ -11,7 +11,7 @@ set(FLATBOI_PASTIX_TAG "v6.4.0" CACHE STRING "PaStiX tag to fetch")
 if(FLATBOI_PASTIX_TAG STREQUAL "v6.4.0")
     # The official release includes spm and the recursive CMake submodules.
     # Use its verified HTTPS archive so unattended builds do not depend on
-    # the Git server's browser challenge. Keep the same solver version.
+    # the Git server's availability. Keep the same solver version.
     FetchContent_Declare(pastix
         URL https://files.inria.fr/pastix/releases/v6/pastix-6.4.0.tar.gz
         URL_HASH SHA256=891d426188eed56c1075fb34d2d80132593a1536ffc05cf333567f68a4811e55
