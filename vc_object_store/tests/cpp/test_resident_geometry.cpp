@@ -58,8 +58,11 @@ std::vector<vc::object_links::SurfaceIndex::LookupResult> oracleLocateAll(
         bool found = false;
         float bestDistSq = std::numeric_limits<float>::infinity();
         Result bestHit{};
-        for (int r = 0; r + 1 < points.rows; ++r) {
-            for (int c = 0; c + 1 < points.cols; ++c) {
+        // Reference scan order: 8x8 tiles row-major, then quads row-major within a tile.
+        for (int r0 = 0; r0 + 1 < points.rows; r0 += 8)
+        for (int c0 = 0; c0 + 1 < points.cols; c0 += 8)
+        for (int r = r0; r < std::min(r0 + 8, points.rows - 1); ++r) {
+            for (int c = c0; c < std::min(c0 + 8, points.cols - 1); ++c) {
                 if (!surface->valid(r, c) || !surface->valid(r, c + 1) ||
                     !surface->valid(r + 1, c) || !surface->valid(r + 1, c + 1))
                     continue;
@@ -254,7 +257,7 @@ void testTieBreakingAndSqrtUlpEdgeCase()
         folded(r + 1, c) = {0.f, 1.f, z};
         folded(r + 1, c + 1) = {1.f, 1.f, z};
     };
-    // Place identical quads across 4x4 and 8x8 boundaries; (r=0, c=8) must win row-major tie.
+    // Place identical quads across 4x4 and 8x8 boundaries; (r=4, c=0) comes first in 8x8 tile order.
     placeQuad(4, 0, 5.f);
     placeQuad(3, 8, 5.f);
     placeQuad(4, 7, 5.f);
@@ -265,7 +268,7 @@ void testTieBreakingAndSqrtUlpEdgeCase()
     for (cv::Vec3f q : {cv::Vec3f(0.5f, 0.5f, 5.f), cv::Vec3f(0.5f, 0.5f, 6.5f)}) {
         checkQueryAgainstOracle(idx, {gFolded}, {q, 10.f, {}});
         const auto hit = idx.locate({q, 10.f, {}});
-        CHECK(hit && hit->cell == cv::Vec2i(8, 0));
+        CHECK(hit && hit->cell == cv::Vec2i(0, 4));
     }
 
     // Cross-surface 1-ULP sqrt(float) tie: surface 0 has distSq slightly larger than surface 1

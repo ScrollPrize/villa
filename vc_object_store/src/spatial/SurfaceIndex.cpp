@@ -54,6 +54,12 @@ inline double pruneSquaredFor(double radius, double maxCoord)
     return pad * pad;
 }
 
+// The original 8x8-tile scan order. Ties keep the first quad in it so saved link anchors stay stable.
+inline std::array<int, 4> scanKey(int row, int col)
+{
+    return {row >> 3, col >> 3, row, col};
+}
+
 inline bool filterAllowsRaw(SurfaceGrid* raw, const SurfaceIndex::SurfaceFilter& filter)
 {
     if (filter.only && filter.only != raw) return false;
@@ -507,7 +513,7 @@ void SurfaceIndex::locateAllPrepared(const cv::Vec3f& worldPoint, float toleranc
                 auto& cur = scratch.best[si];
                 const bool haveHit = (cur.epoch == epoch);
                 if (haveHit && cur.distSq == 0.f &&
-                    (tile.row > cur.cell[1] || (tile.row == cur.cell[1] && tile.col > cur.cell[0])))
+                    scanKey(tile.row, tile.col) > scanKey(cur.cell[1], cur.cell[0]))
                     continue;
                 const cv::Vec3f& tLo = haveHit ? cur.qLow : boxLow;
                 const cv::Vec3f& tHi = haveHit ? cur.qHigh : boxHigh;
@@ -547,7 +553,7 @@ void SurfaceIndex::locateAllPrepared(const cv::Vec3f& worldPoint, float toleranc
                         if (!firstForSurface) {
                             if (hit.distSq > cur.distSq) continue;
                             if (hit.distSq == cur.distSq &&
-                                (r > cur.cell[1] || (r == cur.cell[1] && c >= cur.cell[0])))
+                                scanKey(r, c) >= scanKey(cur.cell[1], cur.cell[0]))
                                 continue;
                         }
                         const bool improved = firstForSurface || hit.distSq < cur.distSq;
@@ -730,8 +736,7 @@ std::optional<SurfaceIndex::LookupResult> SurfaceIndex::locate(const PointQuery&
                 }
                 if (bestDistSq == 0.f &&
                     (si > bestSurface ||
-                     (si == bestSurface &&
-                      (tile.row > bestCell[1] || (tile.row == bestCell[1] && tile.col > bestCell[0])))))
+                     (si == bestSurface && scanKey(tile.row, tile.col) > scanKey(bestCell[1], bestCell[0]))))
                     continue;
                 if (!boxOverlapsFloat(tile.min, tile.max, qLow, qHigh)) continue;
                 if (boxDistSq(tile.min, tile.max, px, py, pz) > pruneSq) continue;
@@ -765,7 +770,7 @@ std::optional<SurfaceIndex::LookupResult> SurfaceIndex::locate(const PointQuery&
                             if (si == bestSurface) {
                                 if (hit.distSq > bestDistSq) continue;
                                 if (hit.distSq == bestDistSq &&
-                                    (r > bestCell[1] || (r == bestCell[1] && c >= bestCell[0])))
+                                    scanKey(r, c) >= scanKey(bestCell[1], bestCell[0]))
                                     continue;
                             } else {
                                 if (hit.distSq > bestNextDistSq) continue;
