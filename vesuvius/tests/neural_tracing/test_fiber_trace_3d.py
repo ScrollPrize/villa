@@ -4067,6 +4067,10 @@ def test_3d_fiber_inference_adapter_schema_preserves_branch_options() -> None:
                 not torch.backends.mps.is_available(), reason="requires Apple GPU (MPS)"
             ),
         ),
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+        ),
     ],
 )
 def test_3d_fiber_inference_adapter_preprocesses_masked_tiles(mode: str, device: str) -> None:
