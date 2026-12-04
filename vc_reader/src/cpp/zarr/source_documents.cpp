@@ -89,17 +89,6 @@ std::optional<std::string> localDocument(const std::string& location, const std:
     return text;
 }
 
-// A group's .zgroup or .zattrs as a cache written before source documents were
-// kept holds it: in the node's own folder. An array's folder is a cache array
-// of its own, whose documents are not the source's.
-std::optional<std::string> mirroredGroupDocument(const fs::path& folder, const std::string& name)
-{
-    std::error_code ec;
-    if ((name != ".zgroup" && name != ".zattrs") || fs::exists(folder / ".zarray", ec))
-        return std::nullopt;
-    return readFile(folder / utf8Path(name));
-}
-
 // One document of a remote node from this process, then the disk caches, then
 // (with `store`) the store, whose answer - the text, or that it has none - is
 // kept in both.
@@ -136,8 +125,6 @@ Known remoteDocument(const std::string& location, const std::string& name, const
                 return std::pair{root, Known{Known::State::Present, std::move(*text)}};
             if (fs::exists(fs::path(file).concat(kMissing), ec))
                 return std::pair{root, Known{Known::State::Missing, {}}};
-            if (auto mirrored = mirroredGroupDocument(root / utf8Path(*node), name))
-                return std::pair{root, Known{Known::State::Present, std::move(*mirrored)}};
         }
         return std::nullopt;
     };
@@ -256,19 +243,9 @@ std::optional<std::string> sourceDocumentNode(const std::string& location, const
         if (spelled.starts_with("s3+"))
             if (const auto scheme = spelled.find("://"); scheme != std::string::npos)
                 spelled = "s3" + spelled.substr(scheme);
-        // The place its chunks are cached at: one folder per node.
-        auto path = stripSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
-        // A custom endpoint is another server, whatever bucket name it serves:
-        // its documents are kept apart from what AWS answered.
-        if (!access.endpoint.empty()) {
-            const auto scheme = access.endpoint.find("://");
-            auto host = access.endpoint.substr(scheme == std::string::npos ? 0 : scheme + 3);
-            for (auto& c : host)
-                if (c == '/' || c == ':' || c == '\\')
-                    c = '_';
-            path = "endpoint/" + host + "/" + path;
-        }
-        return path;
+        // The place its chunks are cached at: one folder per node, whatever
+        // credentials or endpoint it is reached with.
+        return stripSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }

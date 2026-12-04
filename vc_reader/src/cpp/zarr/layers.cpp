@@ -55,29 +55,6 @@ std::optional<std::string> readText(const fs::path& path)
 }
 
 // JSON equality that treats NaN fill values as equal.
-bool metadataEqual(const Json& a, const Json& b)
-{
-    if (a.is_object() && b.is_object()) {
-        if (a.size() != b.size())
-            return false;
-        for (const auto& [key, value] : a.items())
-            if (!b.contains(key) || !metadataEqual(value, b.at(key)))
-                return false;
-        return true;
-    }
-    if (a.is_array() && b.is_array()) {
-        if (a.size() != b.size())
-            return false;
-        for (std::size_t i = 0; i < a.size(); ++i)
-            if (!metadataEqual(a[i], b[i]))
-                return false;
-        return true;
-    }
-    if (a.is_number_float() && b.is_number_float() && std::isnan(a.get<double>()) && std::isnan(b.get<double>()))
-        return true;
-    return a == b;
-}
-
 bool losslessCodec(const Json& config)
 {
     if (!config.is_object() || config.value("id", std::string()) != kDelta3d)
@@ -177,7 +154,9 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
                          (source.type.itemsize != 1 && source.type.itemsize != 2)))
             throw std::invalid_argument("compress_cache needs 3-D uint8 or uint16 chunks");
         stored = compress ? source.delta3dZarray() : source.decodedZarray();
-        const Json record{{"vc_reader", {{"source_url", url}, {"source_zarray", source.raw}}}};
+        // Where the chunks come from. The source's own documents are the file
+        // cache's (.vc_reader_source in this folder), not repeated here.
+        const Json record{{"vc_reader", {{"source_url", url}}}};
         // No layer without its documents: under the free-space floor nothing is cached here.
         if (!policy.write(root / ".zattrs", record.dump(1)) || !policy.write(root / ".zarray", stored->dump(1)))
             return std::nullopt;
@@ -187,11 +166,9 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
         layer.stored = parseArrayMeta(*stored);
         return layer;
     }
-    // Any cache of this array that vc_reader can decode serves, whichever tool wrote it;
-    // our own record also says which source the chunks came from.
-    bool ok = sameArray(*stored, source, true) && readableCache(*stored);
-    if (const auto attrs = readJson(root / ".zattrs"); ok && attrs && attrs->contains("vc_reader"))
-        ok = metadataEqual(attrs->at("vc_reader").value("source_zarray", Json()), source.raw);
+    // Any cache of this array that vc_reader can decode serves, whichever tool wrote it:
+    // one that stores what the source describes (type, shape, chunks, keys and fill).
+    const bool ok = sameArray(*stored, source, true) && readableCache(*stored);
     if (ok && !allowLossy && !losslessCodec(stored->value("compressor", Json())))
         return std::nullopt;
     if (!ok)
@@ -465,23 +442,6 @@ std::vector<fs::path> cacheRoots(const std::vector<std::string>& cacheDirs)
         }
     }
     return roots;
-}
-
-std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url)
-{
-    std::optional<Json> fallback;
-    for (const auto& root : cacheRoots(cacheDirs)) {
-        const auto droot = decodedCachePath(root, url);
-        const auto attrs = readJson(droot / ".zattrs");
-        if (attrs && attrs->contains("vc_reader")) {
-            const auto source = attrs->at("vc_reader").value("source_zarray", Json());
-            if (!source.is_null() && !source.empty())
-                return std::optional<Json>{source};
-        }
-        if (auto stored = readJson(droot / ".zarray"); stored && !fallback)
-            fallback = stored;
-    }
-    return fallback;
 }
 
 std::vector<fs::path> cachedNodeDirs(const std::vector<std::string>& cacheDirs, const std::string& url)

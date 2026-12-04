@@ -74,10 +74,11 @@ StoreReader storeReader(const Access& access, int connections = 4);
 OpenedArray openArrayAs(const std::string& location, const OpenOptions& options, std::optional<Json> document,
                         std::optional<Json> attributes = std::nullopt);
 
-// A remote node's place under a cache root, as a relative path: one for every
-// spelling of the location (an S3 location and its HTTPS alias, a region in
-// the scheme, a trailing slash or query), and another one behind a custom
-// endpoint, which is another server. Nothing for a location that is not a URL.
+// A remote node's place under a cache root, as a relative path: the folder its
+// chunks are cached in. One for every spelling of the location (an S3 location
+// and its HTTPS alias, a region in the scheme, a trailing slash or query) and,
+// like the chunks, whatever credentials or endpoint it is reached with.
+// Nothing for a location that is not a URL.
 std::optional<std::string> sourceDocumentNode(const std::string& location, const Access& access);
 // Where a cache directory keeps a document of the node at `node` (its place
 // under the root).

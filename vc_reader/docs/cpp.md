@@ -161,8 +161,9 @@ and never asked for again: in the process's memory, and on disk under
   `forgetKeptMetadata` drops what is kept of a store's files, here and on
   disk, so that the next open reads them as published (VC3D's sample refresh,
   the Python `refresh=` argument).
-- A custom S3 endpoint is another server: its files are kept apart from what
-  AWS answered for the same bucket name.
+- A store is kept under its location, whatever credentials or endpoint it is
+  reached with: an `s3://` location read through a custom endpoint and through
+  AWS shares one cache folder, files and chunks alike.
 - The Open Data catalog is not a file of a store and changes as data is
   published: it has its own cache and refresh (`catalog.hpp`). What is known
   about a volume (`volumeMetadata`) is computed at each call from the store's

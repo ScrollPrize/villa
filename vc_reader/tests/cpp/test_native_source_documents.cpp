@@ -326,7 +326,7 @@ void catalog(const fs::path& root)
     require(volumeMetadata(url, offline).voxelSizeUm == 2.5, "offline, the kept files answer");
 }
 
-// One place per store, however its location is spelled; another server is another place.
+// One place per store, however its location is spelled or reached: where its chunks are.
 void places()
 {
     const Access access;
@@ -341,8 +341,8 @@ void places()
     require(place("s3://vesuvius-challenge-open-data/S/known.zarr/00") != array, "a sibling is another place");
     Access elsewhere;
     elsewhere.endpoint = "http://localhost:9000";
-    require(detail::sourceDocumentNode("s3://vesuvius-challenge-open-data/S/known.zarr/0", elsewhere) != array,
-            "a custom endpoint is another server, never answered from what AWS said");
+    require(detail::sourceDocumentNode("s3://vesuvius-challenge-open-data/S/known.zarr/0", elsewhere) == array,
+            "an endpoint does not change the place: a store's files lie with its chunks");
     require(!place("/local/path").has_value(), "a local path has no place in the caches");
 }
 }  // namespace

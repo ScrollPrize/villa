@@ -168,8 +168,6 @@ struct Layers {
 };
 Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& url, const ArrayMeta& source,
                   const LayerOptions& options);
-// The source metadata of the array at `url` as its cached chunks record it.
-std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url);
 // Every cache directory that holds the remote node (group or array) at `url`.
 std::vector<std::filesystem::path> cachedNodeDirs(const std::vector<std::string>& cacheDirs, const std::string& url);
 std::vector<std::filesystem::path> cacheRoots(const std::vector<std::string>& cacheDirs);

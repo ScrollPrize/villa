@@ -56,14 +56,6 @@ std::vector<std::string> localNumberedChildren(const fs::path& root)
     return paths;
 }
 
-constexpr const char* kKeptGroup = ".vc_reader_group.json";
-
-// The cache folders of a remote volume, where its metadata is kept.
-std::vector<fs::path> keptFolders(const std::string& location, const OpenOptions& options)
-{
-    return cachedNodeDirs(options.cacheDirs, options.access.cacheUrl(location));
-}
-
 Json v3Attributes(const ArrayMeta& meta)
 {
     if (!meta.v3)
@@ -124,9 +116,7 @@ std::string datasetPath(const Json& dataset)
 }  // namespace
 
 // A root array's metadata, when the location is one: its v2 document, else
-// its v3 one. Offline, the document the disk caches hold: the kept source
-// document, or the one an array cached before documents were kept records
-// with its chunks.
+// its v3 one.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options)
 {
     if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json"}, options)) {
@@ -135,8 +125,6 @@ std::optional<Json> readArrayDocument(const std::string& location, const OpenOpt
             return document;
         return std::nullopt;
     }
-    if (options.offline && isRemote(location))
-        return cachedSourceZarray(options.cacheDirs, options.access.cacheUrl(location));
     return std::nullopt;
 }
 
@@ -273,7 +261,6 @@ void OpenedArray::close()
 }
 
 namespace {
-constexpr const char* kSourceAttributes = ".vc_reader_source_attrs.json";
 
 }  // namespace
 
@@ -288,16 +275,7 @@ const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options)
     } else if (known) {
         array.attributes = Json::object();
     } else {
-        // Offline, from a cache written before source documents were kept.
-        bool found = false;
-        for (const auto& dir : cachedNodeDirs(options.cacheDirs, options.access.cacheUrl(array.location)))
-            if (std::ifstream in(dir / kSourceAttributes); in) {
-                array.attributes = Json::parse(in);
-                found = true;
-                break;
-            }
-        if (!found)
-            throw CacheMiss("array attributes for " + array.location + " are not cached (offline)");
+        throw CacheMiss("array attributes for " + array.location + " are not cached (offline)");
     }
     array.attributesRead = true;
     return array.attributes;
@@ -628,11 +606,6 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
 void forgetKeptMetadata(const std::string& location, const OpenOptions& options)
 {
     detail::forgetSourceDocuments(location, options.access, options.cacheDirs);
-    for (const auto& dir : keptFolders(location, options)) {
-        std::error_code ec;
-        fs::remove(dir / kKeptGroup, ec);
-        fs::remove(dir / ".vc_reader_metadata.json", ec);
-    }
 }
 
 std::optional<Json> Group::consolidated()
@@ -678,7 +651,6 @@ std::optional<std::pair<Group::NodeKind, Json>> Group::node(const std::string& i
         return it->second;
     const auto location = joinLocation(location_, key);
     std::optional<std::pair<NodeKind, Json>> found;
-    const bool offline = options_.offline && isRemote(location_);
     if (const auto meta = consolidated()) {
         if (meta->contains(key + "/.zarray"))
             found = {NodeKind::Array, meta->at(key + "/.zarray")};
@@ -696,12 +668,6 @@ std::optional<std::pair<Group::NodeKind, Json>> Group::node(const std::string& i
         found = {NodeKind::Array, Json::parse(*zarray)};
     } else if (detail::sourceDocument(location, ".zgroup", options_)) {
         found = {NodeKind::Group, Json()};
-    }
-    if (!found && offline) {
-        // From a cache written before source documents were kept: the array
-        // document its chunks record.
-        if (auto zarray = cachedSourceZarray(options_.cacheDirs, options_.access.cacheUrl(location)))
-            found = {NodeKind::Array, *zarray};
     }
     nodes_[key] = found;
     return found;
