@@ -464,6 +464,28 @@ Access resolveAccess(const std::string& location, AuthMode mode, bool offline)
     return access;
 }
 
+std::optional<std::string> detail::readTextFile(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return std::nullopt;
+    std::ostringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+std::optional<std::string> detail::localDocument(const std::string& location, const std::string& name)
+{
+    const auto path = utf8Path(location) / utf8Path(name);
+    std::error_code ec;
+    if (std::filesystem::status(path, ec).type() == std::filesystem::file_type::not_found)
+        return std::nullopt;
+    auto text = readTextFile(path);
+    if (!text)
+        throw std::filesystem::filesystem_error("cannot read", path, std::error_code(errno, std::generic_category()));
+    return text;
+}
+
 detail::StoreReader detail::storeReader(const Access& access, int connections)
 {
     HttpOptions options;
@@ -471,19 +493,8 @@ detail::StoreReader detail::storeReader(const Access& access, int connections)
     options.auth = access.auth;
     auto http = std::make_shared<HttpClient>(options);
     return [access, http](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        if (!isRemote(location)) {
-            const auto path = utf8Path(location) / utf8Path(name);
-            std::error_code ec;
-            const auto status = std::filesystem::status(path, ec);
-            if (status.type() == std::filesystem::file_type::not_found)
-                return std::nullopt;
-            std::ifstream in(path, std::ios::binary);
-            if (!in)
-                throw std::filesystem::filesystem_error("cannot read", path, std::error_code(errno, std::generic_category()));
-            std::ostringstream text;
-            text << in.rdbuf();
-            return text.str();
-        }
+        if (!isRemote(location))
+            return localDocument(location, name);
         std::vector<std::uint8_t> body;
         try {
             if (!http->get(access.url(joinLocation(location, name)), body))

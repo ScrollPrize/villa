@@ -1,28 +1,21 @@
 #include <vc_reader/array.hpp>
 #include <vc_reader/cache.hpp>
+
+#include "../support/Checks.hpp"
+
 #include <iostream>
 #include <stdexcept>
 
-void require(bool value, const char* message)
-{
-    if (!value) throw std::runtime_error(message);
-}
-
-template <typename Exception, typename Call>
-bool throws(Call call)
-{
-    try { call(); } catch (const Exception&) { return true; }
-    return false;
-}
+using vcr::test::require;
 
 int main()
 {
     try {
         using namespace vcr::cache;
         require(!processMemoryCacheCreated(), "nothing is created before the first use");
-        require(throws<std::invalid_argument>([] { configureProcessMemoryCache({1024, 1.0}); }),
+        require(vcr::test::raises<std::invalid_argument>([] { configureProcessMemoryCache({1024, 1.0}); }),
                 "a fraction of one is rejected");
-        require(throws<std::invalid_argument>([] { configureProcessMemoryCache({1024, -0.5}); }),
+        require(vcr::test::raises<std::invalid_argument>([] { configureProcessMemoryCache({1024, -0.5}); }),
                 "a negative fraction is rejected");
         configureProcessMemoryCache({std::size_t(3) << 20, 0});
         configureProcessMemoryCache({std::size_t(1) << 20, 0});
@@ -47,13 +40,13 @@ int main()
         require(cache->wait_for_maintenance() && cache->nbytes() <= std::size_t(256) << 10 && !cache->get("a").first,
                 "a smaller budget evicts down to it");
 
-        require(throws<std::logic_error>([] { configureProcessMemoryCache({std::size_t(1) << 20, 0.5}); }),
+        require(vcr::test::raises<std::logic_error>([] { configureProcessMemoryCache({std::size_t(1) << 20, 0.5}); }),
                 "a share of available memory is rejected once a byte-budget cache exists");
         require(processMemoryCache() == cache && cache->max_bytes() == std::size_t(256) << 10,
                 "a rejected budget changes nothing");
 
         vcr::MemoryCache automatic(vcr::MemoryCache::AutoOptions{});
-        require(throws<std::logic_error>([&] { automatic.set_max_bytes(1); }),
+        require(vcr::test::raises<std::logic_error>([&] { automatic.set_max_bytes(1); }),
                 "an auto-sized cache has no byte budget to set");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

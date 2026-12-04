@@ -473,11 +473,7 @@ int main(int argc, char *argv[])
 
     const int level = std::stoi(cfg.dataset_group);
     // The volume is read through the process caches, of the configured budget.
-    {
-        vc::ProcessCacheSettings caches;
-        caches.memoryBytes = cfg.cache_bytes;
-        vc::VolumeCaches::configureProcess(caches);
-    }
+    vc::VolumeCaches::configureProcess({.memoryBytes = cfg.cache_bytes});
     const auto options = vc::VolumeCaches::process()->openOptions(false);
     std::optional<vcr::zarr::OpenedArray> opened;
     vcr::zarr::LevelPlacement base;

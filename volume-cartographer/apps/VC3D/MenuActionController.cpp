@@ -1974,23 +1974,9 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
         if (errorMessage) *errorMessage = QObject::tr("A Lasagna manifest attachment is already in progress.");
         return false;
     }
-    const bool remote = vcr::zarr::isRemote(location.toStdString());
     // Requests are signed with the environment's AWS credentials where a bucket needs
-    // them (vcr::zarr::resolveAccess); a remote manifest or group needs a cache root.
+    // them (vcr::zarr::resolveAccess).
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-    bool needsRemoteCache = remote;
-    if (!remote) {
-        try {
-            const auto parsed = vc::lasagna::LasagnaDatasetManifest::parseFile(std::filesystem::path(location.toStdString()));
-            needsRemoteCache = std::any_of(parsed.groups.begin(), parsed.groups.end(), [](const auto& group) {
-                return vcr::zarr::isRemote(group.relativeZarrKey);
-            });
-        } catch (...) {
-            // The background loader reports manifest parse errors uniformly.
-        }
-    }
-    if (needsRemoteCache) {
-    }
 
     const auto targetPackage = _window->_state->vpkg();
     const std::string persistedLocation = location.toStdString();

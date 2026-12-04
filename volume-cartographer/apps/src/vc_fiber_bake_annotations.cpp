@@ -24,11 +24,8 @@ int main(int argc, char** argv)
             const auto cache = request.value("cache_root", std::string{});
             // The process has one remote cache root: a request naming
             // another one than an earlier request fails.
-            if (!cache.empty()) {
-                vc::ProcessCacheSettings caches;
-                caches.remoteCacheRoot = cache;
-                vc::VolumeCaches::configureProcess(caches);
-            }
+            if (!cache.empty())
+                vc::VolumeCaches::configureProcess({.remoteCacheRoot = cache});
             const auto& key = manifest;
             if (!datasets.contains(key)) {
                 vc::lasagna::LasagnaDatasetOpenOptions options;

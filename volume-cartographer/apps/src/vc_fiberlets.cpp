@@ -983,12 +983,8 @@ int main(int argc, char** argv) {
         CliOptions options = parseArgs(argc, argv);
         // --cache-gib and --remote-cache-dir set the process caches every
         // dataset below is linked to.
-        {
-            vc::ProcessCacheSettings caches;
-            caches.memoryBytes = options.decodedCacheBytes;
-            caches.remoteCacheRoot = options.remoteCacheDirectory;
-            vc::VolumeCaches::configureProcess(caches);
-        }
+        vc::VolumeCaches::configureProcess(
+            {.memoryBytes = options.decodedCacheBytes, .remoteCacheRoot = options.remoteCacheDirectory});
         const auto dataset = vc::lasagna::LasagnaDataset::openLocation(options.manifestLocation);
         const vc::fiber_tracer::FiberPredictionField field(dataset, vc::fiber_tracer::FiberPredictionFieldBindingMode::CanonicalStoredGrid);
         const auto grid = field.storedGridInfo();

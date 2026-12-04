@@ -180,6 +180,14 @@ LasagnaDataset::LasagnaDataset(LasagnaDatasetManifest manifest, std::shared_ptr<
 {
 }
 
+namespace {
+void validateWorkingScale(double workingToBaseScale)
+{
+    if (!(workingToBaseScale > 0.0) || !std::isfinite(workingToBaseScale))
+        throw std::runtime_error("Lasagna working-to-base scale must be positive");
+}
+} // namespace
+
 LasagnaDataset LasagnaDataset::derived(LasagnaDatasetManifest manifest) const
 {
     return LasagnaDataset(std::move(manifest), caches_);
@@ -187,11 +195,10 @@ LasagnaDataset LasagnaDataset::derived(LasagnaDatasetManifest manifest) const
 
 LasagnaDataset LasagnaDataset::atWorkingScale(double workingToBaseScale) const
 {
-    if (!(workingToBaseScale > 0.0) || !std::isfinite(workingToBaseScale))
-        throw std::runtime_error("Lasagna working-to-base scale must be positive");
+    validateWorkingScale(workingToBaseScale);
     auto manifest = manifest_;
     manifest.workingToBaseScale = workingToBaseScale;
-    return LasagnaDataset(std::move(manifest), caches_);
+    return derived(std::move(manifest));
 }
 
 LasagnaDataset LasagnaDataset::withDetachedCaches(std::shared_ptr<vc::VolumeCaches> detached) const
@@ -306,22 +313,10 @@ MaterializedLasagnaManifest materializeLasagnaManifest(
     return {manifestPath, location, hit};
 }
 
-namespace {
-
-void validateOpenOptions(const LasagnaDatasetOpenOptions& options)
-{
-    if (!(options.workingToBaseScale > 0.0) ||
-        !std::isfinite(options.workingToBaseScale)) {
-        throw std::runtime_error("Lasagna working-to-base scale must be positive");
-    }
-}
-
-} // namespace
-
 LasagnaDataset LasagnaDataset::open(const std::filesystem::path& manifestPath,
                                     LasagnaDatasetOpenOptions options)
 {
-    validateOpenOptions(options);
+    validateWorkingScale(options.workingToBaseScale);
     auto manifest = LasagnaDatasetManifest::parseFile(manifestPath);
     manifest.manifestLocation = manifest.manifestPath.string();
     manifest.manifestIsRemote = false;
@@ -336,7 +331,7 @@ LasagnaDataset LasagnaDataset::openLocation(
     const std::string& manifestLocation,
     LasagnaDatasetOpenOptions options)
 {
-    validateOpenOptions(options);
+    validateWorkingScale(options.workingToBaseScale);
     if (!vcr::zarr::isRemote(manifestLocation)) {
         return open(std::filesystem::path(manifestLocation), std::move(options));
     }

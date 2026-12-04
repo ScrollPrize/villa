@@ -84,13 +84,8 @@ public:
     // The cache infrastructure this volume reads through: the process caches
     // from construction.
     [[nodiscard]] const std::shared_ptr<vc::VolumeCaches>& caches() const noexcept { return caches_; }
-    // =====================================================================
-    // WARNING: DETACHES THIS VOLUME FROM THE SHARED CACHES.
-    // Afterwards its chunks are read through `detached`
-    // (vc::VolumeCaches::detached) and nothing the process already decoded is
-    // reused. Only for tests that count reads and benchmarks of cold reads;
-    // application and tool code never calls this.
-    // =====================================================================
+    // WARNING: detaches this volume from the shared caches. Tests and
+    // cold-read benchmarks only; see vc::VolumeCaches::detached().
     void detachCaches(std::shared_ptr<vc::VolumeCaches> detached);
 
     [[nodiscard]] int sliceWidth() const noexcept;

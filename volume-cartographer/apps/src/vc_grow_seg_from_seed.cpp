@@ -326,11 +326,7 @@ static int run_main(int argc, char *argv[])
         remote_metadata["voxelsize"] = requested_voxelsize;
     // cache_size is the decoded-chunk budget of the process caches the volume
     // is read through.
-    {
-        vc::ProcessCacheSettings caches;
-        caches.memoryBytes = size_t(params.value("cache_size", 1e9));
-        vc::VolumeCaches::configureProcess(caches);
-    }
+    vc::VolumeCaches::configureProcess({.memoryBytes = size_t(params.value("cache_size", 1e9))});
     auto volume = remote_volume
         ? Volume::NewFromUrl(volume_arg, remote_metadata)
         : Volume::New(vol_path);

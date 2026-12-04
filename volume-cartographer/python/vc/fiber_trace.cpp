@@ -191,13 +191,6 @@ struct NormalSamplerHandle {
 };
 
 // Datasets are linked to the process caches (configure_caches) when opened.
-vc::lasagna::LasagnaDatasetOpenOptions openOptions(double workingToBaseScale)
-{
-    vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.workingToBaseScale = workingToBaseScale;
-    return options;
-}
-
 std::unique_ptr<PredictionFieldHandle> openPredictionField(
     const std::string& location,
     int scaledownPower,
@@ -206,8 +199,7 @@ std::unique_ptr<PredictionFieldHandle> openPredictionField(
     auto handle = std::make_unique<PredictionFieldHandle>();
     {
         nb::gil_scoped_release release;
-        const auto opened = vc::lasagna::LasagnaDataset::openLocation(
-            location, openOptions(1.0));
+        const auto opened = vc::lasagna::LasagnaDataset::openLocation(location);
         handle->scales = ft::resolveFiberPredictionTraceScales(
             opened.manifest(), scaledownPower);
         handle->dataset = std::make_unique<vc::lasagna::LasagnaDataset>(
@@ -230,8 +222,7 @@ std::unique_ptr<NormalSamplerHandle> openNormalSampler(
     {
         nb::gil_scoped_release release;
         handle->dataset = std::make_unique<vc::lasagna::LasagnaDataset>(
-            vc::lasagna::LasagnaDataset::openLocation(
-                location, openOptions(workingToBaseScale)));
+            vc::lasagna::LasagnaDataset::openLocation(location, {.workingToBaseScale = workingToBaseScale}));
         handle->sampler = std::make_unique<vc::lasagna::LasagnaNormalSampler>(*handle->dataset);
         handle->workingToBaseScale = workingToBaseScale;
         handle->location = location;

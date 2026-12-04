@@ -260,10 +260,6 @@ void OpenedArray::close()
         array->flush();
 }
 
-namespace {
-
-}  // namespace
-
 const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options)
 {
     if (array.attributesRead)

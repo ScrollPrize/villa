@@ -8,6 +8,7 @@
 #include "vc_reader/zarr_write.hpp"
 
 #include "../../src/cpp/zarr/files.hpp"
+#include "../support/Checks.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,39 +24,12 @@
 
 namespace fs = std::filesystem;
 using namespace vcr::zarr;
+using vcr::test::array;
+using vcr::test::raises;
+using vcr::test::require;
+using vcr::test::write;
 
 namespace {
-void require(bool value, const std::string& message)
-{
-    if (!value)
-        throw std::runtime_error(message);
-}
-
-template <class Error, class F>
-bool raises(F&& call)
-{
-    try {
-        call();
-    } catch (const Error&) {
-        return true;
-    }
-    return false;
-}
-
-void write(const fs::path& path, const std::string& text)
-{
-    fs::create_directories(path.parent_path());
-    std::ofstream(path) << text;
-}
-
-void array(const fs::path& path)
-{
-    CreateOptions create;
-    create.shape = create.chunks = {2, 2, 2};
-    create.compressor = "";
-    Writer::create(path, create);
-}
-
 void clearAws()
 {
     for (const char* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION",

@@ -39,16 +39,9 @@ struct LasagnaDatasetOpenOptions {
     // (samplers, prediction fields, copies of its manifest). The opener knows
     // what the dataset is being read as; it is fixed for the dataset's life.
     std::shared_ptr<vcr::ActivityMeter> activity;
-    // =====================================================================
-    // WARNING: LEAVE UNSET. Unset, the dataset is linked to the process
-    // caches (vc::VolumeCaches::process()) and shares its memory cache and
-    // remote disk cache with every other reader of this process.
-    // Set (only vc::VolumeCaches::detached() makes a value), the dataset
-    // reads through caches of its own: nothing the process already decoded
-    // is reused, and a remote manifest and its chunks are cached under the
-    // detached root. Only for tests that count reads and benchmarks of cold
-    // reads.
-    // =====================================================================
+    // WARNING: LEAVE UNSET. Set, the dataset and its remote manifest are read
+    // through caches of their own. Tests and cold-read benchmarks only; see
+    // vc::VolumeCaches::detached().
     std::shared_ptr<vc::VolumeCaches> detachedCaches;
 };
 
@@ -112,13 +105,8 @@ public:
     // workingToBaseScale), through the same caches.
     [[nodiscard]] LasagnaDataset atWorkingScale(double workingToBaseScale) const;
 
-    // =====================================================================
-    // WARNING: DETACHES FROM THE SHARED CACHES.
-    // This dataset read through `detached` (vc::VolumeCaches::detached())
-    // instead of the caches it was opened with: nothing the process already
-    // decoded is reused. Only for tests that count reads and benchmarks of
-    // cold reads; application and tool code never calls this.
-    // =====================================================================
+    // WARNING: this dataset detached from the shared caches. Tests and
+    // cold-read benchmarks only; see vc::VolumeCaches::detached().
     [[nodiscard]] LasagnaDataset withDetachedCaches(std::shared_ptr<vc::VolumeCaches> detached) const;
 
 private:

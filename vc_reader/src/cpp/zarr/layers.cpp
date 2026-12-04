@@ -44,17 +44,6 @@ std::optional<Json> readJson(const fs::path& path)
     }
 }
 
-std::optional<std::string> readText(const fs::path& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    std::ostringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
-// JSON equality that treats NaN fill values as equal.
 bool losslessCodec(const Json& config)
 {
     if (!config.is_object() || config.value("id", std::string()) != kDelta3d)

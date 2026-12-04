@@ -1212,11 +1212,7 @@ int main(int argc, char *argv[])
     // identity, with fetched chunks persisted. Group g is the volume's working
     // level g, i.e. physical level g + baseScaleLevel().
     // Decoded chunks are kept in the process memory cache, of --cache-gb.
-    {
-        vc::ProcessCacheSettings caches;
-        caches.memoryBytes = cache_bytes;
-        vc::VolumeCaches::configureProcess(caches);
-    }
+    vc::VolumeCaches::configureProcess({.memoryBytes = cache_bytes});
     std::shared_ptr<Volume> remoteVolume;
     std::string sourceLocation = vol_path.string();
     auto sourceOptions = vc::VolumeCaches::process()->openOptions(false);
