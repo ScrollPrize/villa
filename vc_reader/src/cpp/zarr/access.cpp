@@ -338,9 +338,8 @@ struct ListingRequest {
 ListingRequest listingRequest(const Access& access, const std::string& location, const std::string& keyPrefix)
 {
     // s3+<region>:// names the region for plain HTTP; listing goes through the bucket's own endpoint.
-    const auto regional = location.starts_with("s3+") ? location.find("://") : std::string::npos;
-    const auto s3 = regional != std::string::npos ? std::optional<std::string>("s3" + location.substr(regional))
-        : location.starts_with("s3://") ? std::optional<std::string>(location) : catalog::openDataS3Url(location);
+    const auto plain = detail::withoutS3Region(location);
+    const auto s3 = plain.starts_with("s3://") ? std::optional<std::string>(plain) : catalog::openDataS3Url(location);
     if (!s3)
         throw std::invalid_argument("cannot list " + location + ": plain HTTP has no listing and the group has no "
                                     "consolidated .zmetadata; open its children by name");
@@ -455,6 +454,17 @@ Access resolveAccess(const std::string& location, AuthMode mode, bool offline)
     return access;
 }
 
+std::string detail::withoutS3Region(const std::string& location)
+{
+    const auto scheme = location.starts_with("s3+") ? location.find("://") : std::string::npos;
+    return scheme == std::string::npos ? location : "s3" + location.substr(scheme);
+}
+
+std::string detail::sourceCacheUrl(const std::string& location, const Access& access)
+{
+    return access.cacheUrl(withoutS3Region(withoutTrailingSlashes(location)));
+}
+
 std::optional<std::string> detail::readTextFile(const std::filesystem::path& path)
 {
     std::ifstream in(path, std::ios::binary);
@@ -463,6 +473,18 @@ std::optional<std::string> detail::readTextFile(const std::filesystem::path& pat
     std::ostringstream text;
     text << in.rdbuf();
     return text.str();
+}
+
+std::optional<Json> detail::readJsonFile(const std::filesystem::path& path)
+{
+    const auto text = readTextFile(path);
+    if (!text)
+        return std::nullopt;
+    try {
+        return Json::parse(*text);
+    } catch (const Json::exception& error) {
+        throw std::runtime_error(utf8String(path) + " is not valid JSON: " + error.what());
+    }
 }
 
 std::optional<std::string> detail::localDocument(const std::string& location, const std::string& name)

@@ -1,10 +1,11 @@
-// The metadata documents of remote Zarr nodes (.zarray, zarr.json, .zgroup,
-// .zattrs, .zmetadata), read like chunks are: this process's memory, then the
-// disk caches, then the store. See files.hpp.
+// The files of remote stores that are not chunks (Zarr documents, sidecars) and
+// the listing of a node's children, read like chunks are: this process's
+// memory, then the disk caches, then the store. See files.hpp.
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "files.hpp"
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -26,65 +27,51 @@ std::mutex knownMutex;
 std::map<std::string, std::optional<std::string>> known;
 std::uint64_t knownEpoch = 0;
 
-// The store's answer: the document, or nullopt when the store says it has
-// none (404). Anything else - no connection, a server error, no permission -
-// throws and is never taken for an answer.
-std::optional<std::string> fromStore(const std::string& location, const std::string& name,
-                                     const OpenOptions& options)
-{
-    return storeReader(options.access)(location, name);
-}
+// What is known of one file of a node: nothing, that the store has none, or
+// its text.
+using Answer = std::optional<std::optional<std::string>>;
 
-// What is known of one document: its text, that the store has none, or nothing.
-struct Known {
-    enum class State { Unknown, Missing, Present } state = State::Unknown;
-    std::string text;
-};
+// The store's answer, the text or nullopt when it has none. Anything else - no
+// connection, a server error, no permission - throws and is never taken for
+// an answer.
+using Ask = std::function<std::optional<std::string>()>;
 
-// One document of a remote node from this process, then the disk caches, then
-// (with `store`) the store, whose answer - the text, or that it has none - is
-// kept in both. A refresh asks the store first and replaces what was kept; when
-// that request fails nothing changes and what was kept answers, if anything.
-Known remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
-                     bool refresh = false)
+// One file of a remote node from this process, then the disk caches, then
+// (with `store`) the store, whose answer is kept in both. A refresh asks the
+// store first and replaces what was kept; when that request fails nothing
+// changes and what was kept answers, if anything.
+Answer remoteAnswer(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
+                    bool refresh, const Ask& ask)
 {
-    const auto ask = [&]() {
-        auto text = fromStore(location, name, options);
-        return text ? Known{Known::State::Present, std::move(*text)} : Known{Known::State::Missing, {}};
-    };
     const auto node = sourceDocumentNode(location, options.access);
     if (!node)
-        return store ? ask() : Known{};
+        return store ? Answer(ask()) : Answer();
     const auto roots = cacheRoots(options.cacheDirs);
     const auto document = *node + "\n" + name + "\n";
     auto key = document;
     for (const auto& root : roots)
         key += utf8String(root) + "\n";
     std::uint64_t epoch = 0;
-    Known out;
     {
         std::lock_guard lock(knownMutex);
         if (refresh) {
             for (auto it = known.lower_bound(document); it != known.end() && it->first.starts_with(document);)
                 it = known.erase(it);
         } else if (const auto it = known.find(key); it != known.end()) {
-            return it->second ? Known{Known::State::Present, *it->second} : Known{Known::State::Missing, {}};
+            return it->second;
         }
         epoch = knownEpoch;
     }
-    for (const auto& root : roots) {
-        if (refresh)
-            break;
-        const auto file = sourceDocumentFile(root, *node, name);
+    Answer out;
+    for (std::size_t i = 0; !refresh && !out && i < roots.size(); ++i) {
+        const auto file = sourceDocumentFile(roots[i], *node, name);
         std::error_code ec;
         if (auto text = readTextFile(file))
-            out = {Known::State::Present, std::move(*text)};
+            out = std::move(text);
         else if (fs::exists(fs::path(file).concat(kMissing), ec))
-            out.state = Known::State::Missing;
-        if (out.state != Known::State::Unknown)
-            break;
+            out = std::optional<std::string>();
     }
-    bool kept = out.state != Known::State::Unknown;
+    bool kept = out.has_value();
     if (!kept) {
         if (!store)
             return out;
@@ -92,7 +79,7 @@ Known remoteDocument(const std::string& location, const std::string& name, const
             out = ask();
         } catch (const std::exception&) {
             if (refresh)
-                if (auto before = remoteDocument(location, name, options, false); before.state != Known::State::Unknown)
+                if (auto before = remoteAnswer(location, name, options, false, false, ask))
                     return before;
             throw;
         }
@@ -102,15 +89,15 @@ Known remoteDocument(const std::string& location, const std::string& name, const
                 return out;  // forgotten meanwhile: neither memory nor disk keeps it
         }
         // On disk in the first cache directory that takes it.
-        const bool present = out.state == Known::State::Present;
+        const bool present = out->has_value();
         for (std::size_t i = 0; options.cacheWrites && !kept && i < roots.size(); ++i)
             try {
                 const auto file = sourceDocumentFile(roots[i], *node, name);
                 const auto marker = fs::path(file).concat(kMissing);
                 std::error_code ec;
                 fs::remove(present ? marker : file, ec);
-                kept = writeCacheMetadata(present ? file : marker, out.text, options.cacheDirs, options.cacheMaxBytes,
-                                          options.cacheMinFreeBytes);
+                kept = writeCacheMetadata(present ? file : marker, present ? **out : std::string(), options.cacheDirs,
+                                          options.cacheMaxBytes, options.cacheMinFreeBytes);
             } catch (const std::exception&) {
                 // Read-only: the next one.
             }
@@ -120,24 +107,29 @@ Known remoteDocument(const std::string& location, const std::string& name, const
     if (kept || roots.empty() || !options.cacheWrites) {
         std::lock_guard lock(knownMutex);
         if (epoch == knownEpoch)
-            known[key] = out.state == Known::State::Present ? std::optional<std::string>(out.text) : std::nullopt;
+            known[key] = *out;
     }
     return out;
 }
+
+Answer remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
+                      bool refresh = false)
+{
+    return remoteAnswer(location, name, options, store, refresh,
+                        [&] { return storeReader(options.access)(location, name); });
+}
+
+// The listing of a node's children, kept beside its files: it is not one of them.
+constexpr const char* kChildren = ".vc_reader_children";
 
 }  // namespace
 
 std::optional<std::string> sourceDocumentNode(const std::string& location, const Access& access)
 {
     try {
-        auto spelled = withoutTrailingSlashes(location);
-        // s3+<region>:// is the same bucket as s3://.
-        if (spelled.starts_with("s3+"))
-            if (const auto scheme = spelled.find("://"); scheme != std::string::npos)
-                spelled = "s3" + spelled.substr(scheme);
         // The place its chunks are cached at: one folder per node, whatever
         // credentials or endpoint it is reached with.
-        return withoutTrailingSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
+        return withoutTrailingSlashes(utf8GenericString(decodedCachePath({}, sourceCacheUrl(location, access))));
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }
@@ -162,12 +154,20 @@ std::optional<std::string> sourceDocument(const std::string& location, const std
         *known = true;
     if (!isRemote(location))
         return localDocument(location, name);
-    if (refresh && options.offline)
-        throw std::invalid_argument("refresh needs the network; it cannot be combined with offline");
     auto found = remoteDocument(location, name, options, !options.offline, refresh);
     if (known)
-        *known = found.state != Known::State::Unknown;
-    return found.state == Known::State::Present ? std::optional<std::string>(std::move(found.text)) : std::nullopt;
+        *known = found.has_value();
+    return found ? std::move(*found) : std::nullopt;
+}
+
+std::vector<std::string> sourceChildren(const std::string& location, const OpenOptions& options)
+{
+    const auto listed = remoteAnswer(location, kChildren, options, !options.offline, false, [&] {
+        return std::optional<std::string>(Json(listChildren(options.access, location)).dump());
+    });
+    if (!listed)
+        throw CacheMiss("the children of " + location + " are not in the disk caches (offline)");
+    return Json::parse(**listed).get<std::vector<std::string>>();
 }
 
 std::optional<std::pair<std::string, std::string>> firstSourceDocument(
@@ -184,17 +184,17 @@ std::optional<std::pair<std::string, std::string>> firstSourceDocument(
     std::vector<const char*> unknown;
     for (const char* name : names) {
         auto found = remoteDocument(location, name, options, false);
-        if (found.state == Known::State::Present)
-            return std::pair{std::string(name), std::move(found.text)};
-        if (found.state == Known::State::Unknown)
+        if (found && *found)
+            return std::pair{std::string(name), std::move(**found)};
+        if (!found)
             unknown.push_back(name);
     }
     if (options.offline)
         return std::nullopt;
     for (const char* name : unknown) {
         auto found = remoteDocument(location, name, options, true);
-        if (found.state == Known::State::Present)
-            return std::pair{std::string(name), std::move(found.text)};
+        if (found && *found)
+            return std::pair{std::string(name), std::move(**found)};
     }
     return std::nullopt;
 }
@@ -221,12 +221,8 @@ void forgetSourceDocuments(const std::string& location, const Access& access,
                 ++it;
         }
     }
-    for (const auto& root : cacheRoots(cacheDirs)) {
+    for (const auto& top : cachedNodeDirs(cacheDirs, sourceCacheUrl(location, access))) {
         std::error_code ec;
-        const auto top = root / utf8Path(*node);
-        fs::remove_all(top / kSourceDocuments, ec);
-        if (!fs::is_directory(top, ec))
-            continue;
         for (fs::recursive_directory_iterator it(top, fs::directory_options::skip_permission_denied, ec), end;
              !ec && it != end; it.increment(ec))
             if (it->is_directory(ec) && it->path().filename() == kSourceDocuments) {

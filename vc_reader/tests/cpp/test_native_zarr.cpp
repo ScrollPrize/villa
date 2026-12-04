@@ -483,6 +483,8 @@ void vc3dRoot(const fs::path& root)
     write_text(config / "cache.json", "{\"version\":1}");
     must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json without a root");
     must_fail([] { vcr::zarr::selectedVc3dCacheRoot(); }, "a writer sees a malformed cache.json too");
+    write_text(config / "cache.json", "{\"version\":1,");
+    must_fail([] { vcr::zarr::vc3dCacheRoot(); }, "a cache.json that is not JSON is an error, not skipped");
     fs::remove(config / "cache.json");
     require(vcr::zarr::vc3dCacheRoot() == iniRoot, "without cache.json the INI again");
     require(vcr::zarr::vc3dConfigDirectory() == config, "VC3D_CONFIG_DIR names the configuration directory");

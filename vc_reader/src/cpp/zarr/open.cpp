@@ -363,13 +363,6 @@ std::vector<std::string> Group::keys()
     std::lock_guard lock(*mutex_);
     std::set<std::string> names;
     const auto meta = consolidated();
-    const auto scan = [&](const fs::path& directory, bool skipHidden) {
-        for (const auto& entry : fs::directory_iterator(directory)) {
-            const auto name = utf8String(entry.path().filename());
-            if (entry.is_directory() && !(skipHidden && name.starts_with(".")) && isLocalZarrNode(entry.path()))
-                names.insert(name);
-        }
-    };
     if (meta && meta->is_object()) {
         for (const auto& [key, value] : meta->items()) {
             const auto slash = key.find('/');
@@ -380,12 +373,12 @@ std::vector<std::string> Group::keys()
                 names.insert(key.substr(0, slash));
         }
     } else if (!isRemote(location_)) {
-        scan(utf8Path(location_), false);
-    } else if (options_.offline) {
-        for (const auto& d : cachedNodeDirs(options_.cacheDirs, options_.access.cacheUrl(location_)))
-            scan(d, true);
+        for (const auto& entry : fs::directory_iterator(utf8Path(location_)))
+            if (entry.is_directory() && isLocalZarrNode(entry.path()))
+                names.insert(utf8String(entry.path().filename()));
     } else {
-        for (const auto& name : listChildren(options_.access, location_))
+        // Listed once and kept, online and offline alike.
+        for (const auto& name : detail::sourceChildren(location_, options_))
             if (node(name))
                 names.insert(name);
     }

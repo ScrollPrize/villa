@@ -300,6 +300,47 @@ void catalog(const fs::path& root)
     require(volumeMetadata(url, offline).voxelSizeUm == 2.5, "offline, the kept files answer");
 }
 
+// A group's children are listed once and kept: online and offline say the same.
+void children(const fs::path& root)
+{
+    const auto bucket = root / "listed-bucket";
+    write(bucket / "S/g.zarr/.zgroup", R"({"zarr_format": 2})");
+    array(bucket / "S/g.zarr/a");
+    array(bucket / "S/g.zarr/b");
+    write(bucket / "S/g.zarr/notes/readme.txt", "not a node");
+    LoopbackHttpServer server;
+    server.serveBucket("listed", bucket);
+    const std::string url = "s3://listed/S/g.zarr";
+    OpenOptions options;
+    options.cacheDirs = {(root / "listed-cache").string()};
+    options.access = s3Access(url, vcr::Auth{"s3", "key", "secret", "", "us-east-1"}, server.url());
+    const auto listings = [&] {
+        int count = 0;
+        for (const auto& request : server.requests())
+            count += int(request.query.count("list-type"));
+        return count;
+    };
+    const std::vector<std::string> expected{"a", "b"};
+
+    require(Group::open(url, options).keys() == expected, "the nodes among the listed children");
+    require(listings() == 1, "one listing");
+    const auto asked = askedAll(server);
+    require(Group::open(url, options).keys() == expected && askedAll(server) == asked, "a reopened group asks nothing");
+    // A later process reads the kept listing.
+    detail::dropRememberedSourceDocuments();
+    require(Group::open(url, options).keys() == expected && askedAll(server) == asked, "nor does a later process");
+    // Offline is the same lookup without the store.
+    detail::dropRememberedSourceDocuments();
+    auto offline = options;
+    offline.offline = true;
+    require(Group::open(url, offline).keys() == expected && askedAll(server) == asked, "offline, the same children");
+    // A group that was never listed is not guessed at.
+    auto elsewhere = offline;
+    elsewhere.cacheDirs = {(root / "listed-empty-cache").string()};
+    require(raises<vcr::CacheMiss>([&] { Group::open(url, elsewhere).keys(); }),
+            "a group no cache knows is a cache miss offline");
+}
+
 // One place per store, however its location is spelled or reached: where its chunks are.
 void places()
 {
@@ -340,6 +381,7 @@ int main()
         pyramids(root);
         sidecars(root);
         catalog(root);
+        children(root);
         places();
         std::cout << "Source documents: kept once read, in memory and on disk\n";
     } catch (const std::exception& error) {

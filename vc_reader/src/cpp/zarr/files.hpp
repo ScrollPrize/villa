@@ -62,15 +62,29 @@ void dropRememberedSourceDocuments();
 // this process and on disk before the store is asked for any.
 std::optional<std::pair<std::string, std::string>> firstSourceDocument(
     const std::string& location, std::initializer_list<const char*> names, const OpenOptions& options);
-// Reads one file (e.g. ".zarray") of a node from its store, with no cache in
-// between. nullopt only when the store has none; any other failure throws
-// (std::filesystem::filesystem_error for a local one).
+// The names of a remote node's children, listed once and kept like its files
+// (as .vc_reader_children beside them). Offline, CacheMiss when no cache holds
+// the listing. Throws std::invalid_argument for a store that cannot be listed
+// (plain HTTP).
+std::vector<std::string> sourceChildren(const std::string& location, const OpenOptions& options);
 // A file's text; nothing when it cannot be opened.
 std::optional<std::string> readTextFile(const std::filesystem::path& path);
+// A JSON file: nothing when it cannot be opened; a file that is not JSON is an
+// error naming it, never taken for absent.
+std::optional<Json> readJsonFile(const std::filesystem::path& path);
 // One file of a local node: nothing when there is none, an error when it
 // cannot be read.
 std::optional<std::string> localDocument(const std::string& location, const std::string& name);
+// The URL a remote node is cached under: one for every spelling of the
+// location (a trailing slash, a region in the scheme, an S3 location and its
+// HTTPS alias), whatever credentials or endpoint it is reached with.
+std::string sourceCacheUrl(const std::string& location, const Access& access);
+// s3+<region>://bucket/key as s3://bucket/key; any other location unchanged.
+std::string withoutS3Region(const std::string& location);
 
+// Reads one file (e.g. ".zarray") of a node from its store, with no cache in
+// between. nullopt only when the store has none; any other failure throws
+// (std::filesystem::filesystem_error for a local one).
 using StoreReader = std::function<std::optional<std::string>(const std::string& location, const std::string& name)>;
 StoreReader storeReader(const Access& access, int connections = 4);
 
@@ -90,9 +104,9 @@ std::optional<std::string> sourceDocumentNode(const std::string& location, const
 // under the root).
 std::filesystem::path sourceDocumentFile(const std::filesystem::path& cacheRoot, const std::string& node,
                                          const std::string& name);
-// Drops the documents kept for a remote location and everything below it, in
-// this process and in `cacheDirs`: the one way a republished store is read
-// again (forgetKeptMetadata, and this process writing the node).
+// Drops what is kept for a remote location and everything below it, in this
+// process and in `cacheDirs` (forgetKeptMetadata, and this process writing
+// the node).
 void forgetSourceDocuments(const std::string& location, const Access& access,
                            const std::vector<std::string>& cacheDirs);
 }
