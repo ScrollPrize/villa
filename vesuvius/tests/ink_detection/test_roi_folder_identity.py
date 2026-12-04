@@ -180,3 +180,63 @@ def test_invalid_folder_roi_is_rejected_even_when_prediction_exists(folder_case)
 
     with pytest.raises(ValueError, match="--roi"):
         _run(configured, args, [0, 81, 0, 80])
+
+@pytest.mark.parametrize("damage", [
+    "missing", "empty", "truncated", "valid_json_wrong_bounds",
+    "valid_json_wrong_parent", "valid_json_wrong_direction",
+])
+def test_incomplete_folder_roi_sidecar_forces_retry(folder_case, monkeypatch, damage):
+    segment, configured, args, reference = folder_case
+    requested_roi = [2, 70, 4, 76]
+    _run(configured, args, requested_roi)
+    output = next((segment / "preds").glob("*.tif"))
+    sidecar = output.with_suffix(".tif.roi.json")
+    metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+
+    if damage == "missing":
+        sidecar.unlink()
+    elif damage == "empty":
+        sidecar.write_text("", encoding="utf-8")
+    elif damage == "truncated":
+        sidecar.write_text('{"parent_shape_yx": [', encoding="utf-8")
+    else:
+        if damage == "valid_json_wrong_bounds":
+            metadata["roi_row_start_stop_col_start_stop"] = [3, 66, 5, 73]
+        elif damage == "valid_json_wrong_parent":
+            metadata["parent_shape_yx"] = [80, 81]
+        else:
+            metadata["direction"] = "reverse"
+        sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+
+    real_infer = infer.infer_single_zarr
+    calls = []
+
+    def recorded_inference(**kwargs):
+        calls.append(kwargs["output_tiff"])
+        return real_infer(**kwargs)
+
+    monkeypatch.setattr(infer, "infer_single_zarr", recorded_inference)
+    _run(configured, args, requested_roi)
+
+    assert calls == [output], "damaged coordinate frame must not cause a skip"
+    repaired = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert repaired["roi_row_start_stop_col_start_stop"] == requested_roi
+    assert repaired["parent_shape_yx"] == [80, 80]
+    assert repaired["direction"] == "forward"
+    assert repaired["parent_grid_retained"] is True
+    np.testing.assert_array_equal(tifffile.imread(output), reference[2:70, 4:76])
+
+
+def test_folder_roi_metadata_is_required_before_skip(folder_case, monkeypatch):
+    segment, configured, args, _ = folder_case
+    roi = [2, 70, 4, 76]
+    _run(configured, args, roi)
+    output = next((segment / "preds").glob("*.tif"))
+    payload = json.loads(output.with_suffix(".tif.roi.json").read_text())
+    assert infer._has_complete_folder_roi_sidecar(
+        output, roi_bounds=tuple(roi), parent_shape=(80, 80), direction="forward"
+    )
+    assert not infer._has_complete_folder_roi_sidecar(
+        output, roi_bounds=(3, 70, 4, 76), parent_shape=(80, 80), direction="forward"
+    )
+    assert payload["roi_row_start_stop_col_start_stop"] == roi

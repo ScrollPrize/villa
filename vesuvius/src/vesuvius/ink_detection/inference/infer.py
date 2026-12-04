@@ -1519,6 +1519,33 @@ def resolve_segment_zarr_path(segment_dir: Path) -> Path:
     )
 
 
+def _has_complete_folder_roi_sidecar(
+    prediction: Path,
+    *,
+    roi_bounds: tuple[int, int, int, int],
+    parent_shape: tuple[int, int],
+    direction: str,
+) -> bool:
+    """Only a complete coordinate frame makes a dated ROI output reusable.
+
+    A TIFF is written before its sidecar. Interrupted writes may leave a TIFF
+    with absent, empty, truncated, or stale coordinates. Such files must be
+    regenerated, not treated as successful identical requests.
+    """
+    sidecar_path = prediction.with_suffix(prediction.suffix + ".roi.json")
+    try:
+        metadata = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return (
+        isinstance(metadata, dict)
+        and metadata.get("roi_row_start_stop_col_start_stop") == list(roi_bounds)
+        and metadata.get("parent_shape_yx") == list(parent_shape)
+        and metadata.get("direction") == direction
+        and metadata.get("parent_grid_retained") is True
+    )
+
+
 def infer_folder(
     args: argparse.Namespace,
     configured_model: ConfiguredModel,
@@ -1555,29 +1582,49 @@ def infer_folder(
             continue
         roi_suffix = ""
         roi_values = getattr(args, "roi", None)
+        roi_bounds: tuple[int, int, int, int] | None = None
+        parent_shape: tuple[int, int] | None = None
         if roi_values is not None:
             root = open_volume_root(input_zarr)
             resolution = "0" if hasattr(root, "shape") else str(args.resolution)
             volume = select_volume_level(root, resolution, source=str(input_zarr))
             _, _, height, width, _, _ = _volume_axes(volume)
-            r0, r1, c0, c1 = resolve_roi_bounds(
+            roi_bounds = resolve_roi_bounds(
                 roi_values, height=height, width=width
             )
+            r0, r1, c0, c1 = roi_bounds
+            parent_shape = (height, width)
             roi_suffix = f"_roi_r{r0}-{r1}_c{c0}-{c1}"
         for direction in resolve_run_directions(args.direction):
             name_prefix = (
                 f"{prefix}{segment_dir.name}_{checkpoint_stem}{roi_suffix}_{direction}_"
             )
             prediction_dir = segment_dir / "preds"
-            existing = (
-                next((
-                    path for path in prediction_dir.glob(f"{name_prefix}*.tif")
-                    if roi_values is not None
-                    or not path.with_suffix(path.suffix + ".roi.json").exists()
-                ), None)
-                if prediction_dir.exists()
-                else None
+            candidates = (
+                sorted(path for path in prediction_dir.glob(f"{name_prefix}*.tif")
+                       if path.is_file())
+                if prediction_dir.exists() else []
             )
+            if roi_bounds is not None:
+                existing = next(
+                    (path for path in candidates
+                     if _has_complete_folder_roi_sidecar(
+                         path, roi_bounds=roi_bounds,
+                         parent_shape=parent_shape, direction=direction,
+                     )),
+                    None,
+                )
+                if candidates and existing is None:
+                    LOGGER.warning(
+                        "Found incomplete ROI coordinates; regenerating %s", candidates[0]
+                    )
+            else:
+                # Old untagged crops with a sidecar do not satisfy full requests.
+                existing = next(
+                    (path for path in candidates
+                     if not path.with_suffix(path.suffix + ".roi.json").exists()),
+                    None,
+                )
             if existing is not None:
                 LOGGER.info(
                     "Skipping segment=%s direction=%s — already have %s",

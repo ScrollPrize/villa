@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import multiprocessing as mp
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,12 +127,35 @@ def is_merged_output(path: Path) -> bool:
     return path.stem.lower().startswith(MERGED_FILE_PREFIX)
 
 
+# Tagged folder ROI outputs cannot be merged in pixel coordinates: crops
+# can have different offsets even when their raster shapes match. The existing
+# merger produces full-parent outputs, not coordinate-aware cropped outputs.
+ROI_OUTPUT_NAME = re.compile(
+    r"_roi_r[0-9]+-[0-9]+_c[0-9]+-[0-9]+_(?:forward|reverse)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def is_roi_prediction_file(path: Path) -> bool:
+    """Exclude tagged ROI TIFFs even if an interrupted write lost its sidecar.
+
+    Also exclude legacy untagged ROI TIFFs when their sidecar survives,
+    including empty or malformed sidecars. Untagged crops *without* sidecars
+    are indistinguishable from old full images by filename alone.
+    """
+    return (
+        path.with_suffix(path.suffix + ".roi.json").exists()
+        or ROI_OUTPUT_NAME.search(path.stem) is not None
+    )
+
+
 def collect_prediction_files(preds_dir: Path, *, direction: str) -> list[Path]:
     return [
         candidate
         for candidate in sorted(preds_dir.iterdir())
         if is_supported_prediction_file(candidate)
         and not is_merged_output(candidate)
+        and not is_roi_prediction_file(candidate)
         and parse_prediction_direction(candidate) == direction
     ]
 
