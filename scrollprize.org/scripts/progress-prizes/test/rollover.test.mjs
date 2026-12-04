@@ -146,4 +146,5 @@ test('update stores the copied link without its query', () => {
 
 test('update refuses to reuse the current form link', () => {
   assert.throws(() => applyRollover(page(), OLD), /same as the current one/);
+  assert.throws(() => applyRollover(page(), `${OLD}?usp=sf_link`), /same as the current one/);
 });
