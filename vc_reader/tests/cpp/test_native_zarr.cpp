@@ -4,6 +4,7 @@
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "sftp_fixture.hpp"
+#include "../support/LoopbackHttpServer.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -263,31 +264,33 @@ void sparseLevels(const fs::path& root)
     require(vcr::zarr::openPyramidLevel(path.string(), 1, {}).location == (path / "coarse").string(),
             "named OME levels use advertised order");
 
-    // A remote metadata hook sees the same sparse topology without needing a
-    // directory listing. Only the selected level is opened, never its siblings.
-    std::vector<std::string> requested;
+    // A remote store shows the same sparse topology without a directory
+    // listing. Only the selected level is opened, never its siblings.
+    const auto served = root / "sparse-remote";
+    write_text(served / "sparse/.zgroup", R"({"zarr_format":2})");
+    write_text(served / "sparse/3/.zarray", kZarray);
+    write_text(served / "indexed/.zgroup", R"({"zarr_format":2})");
+    write_text(served / "indexed/.zmetadata", Json{{"metadata", {{"3/.zarray", Json::parse(kZarray)},
+                                                              {"10/.zarray", Json::parse(kZarray)},
+                                                              {"10/.zattrs", Json::object()}}}}.dump());
+    vcr::test::LoopbackHttpServer server;
+    server.serveDirectory(served);
+    const auto requested = [&](const std::string& path) {
+        for (const auto& request : server.requests())
+            if (request.path == path)
+                return true;
+        return false;
+    };
     vcr::zarr::OpenOptions options;
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        requested.push_back(location + "/" + name);
-        if (name == ".zgroup" && location == "https://example.invalid/sparse") return R"({"zarr_format":2})";
-        if (name == ".zarray" && location == "https://example.invalid/sparse/3") return kZarray;
-        return {};
-    };
-    auto remote = vcr::zarr::openPyramidLevel("https://example.invalid/sparse", 3, options, 5);
+    auto remote = vcr::zarr::openPyramidLevel(server.url() + "/sparse", 3, options, 5);
     require(remote.meta.shape == vcr::Index{4,4,4}, "remote bounded sparse probing");
-    require(std::find(requested.begin(), requested.end(), "https://example.invalid/sparse/5/.zarray") == requested.end(),
-            "remote probing respects limit");
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        if (location != "https://example.invalid/indexed") throw std::runtime_error("unexpected child metadata fetch");
-        if (name == ".zgroup") return R"({"zarr_format":2})";
-        if (name == ".zmetadata") return Json{{"metadata", {{"3/.zarray", Json::parse(kZarray)},
-                                                           {"10/.zarray", Json::parse(kZarray)},
-                                                           {"10/.zattrs", Json::object()}}}}.dump();
-        return {};
-    };
-    // Another store, so another location: a remote store's documents are kept once read.
-    auto indexed = vcr::zarr::Group::open("https://example.invalid/indexed", options);
+    require(requested("/sparse/3/.zarray") && !requested("/sparse/5/.zarray"), "remote probing respects limit");
+    // Consolidated metadata answers for the children: none of them is asked for.
+    auto indexed = vcr::zarr::Group::open(server.url() + "/indexed", options);
     require(indexed.levels() == std::vector<std::string>{"3", "10"}, "consolidated sparse discovery");
+    for (const auto& request : server.requests())
+        require(!request.path.starts_with("/indexed/3") && !request.path.starts_with("/indexed/10"),
+                "no child metadata is fetched under consolidated metadata");
 
     const auto v3path = root / "sparse-v3.zarr";
     vcr::zarr::CreateOptions create;

@@ -17,6 +17,8 @@ namespace fs = std::filesystem;
 namespace vcr::zarr::detail {
 namespace {
 
+std::string stripSlashes(std::string text);
+
 // Beside a document's file name, as beside a chunk's key: the store has none.
 constexpr const char* kMissing = ".missing";
 
@@ -36,34 +38,6 @@ std::string stripSlashes(std::string text)
     while (!text.empty() && text.back() == '/')
         text.pop_back();
     return text;
-}
-
-// The node's place under a cache root, as a relative path; nothing for a
-// location that is not a URL.
-std::optional<std::string> nodePath(const std::string& location, const Access& access)
-{
-    try {
-        auto spelled = stripSlashes(location);
-        // s3+<region>:// is the same bucket as s3://.
-        if (spelled.starts_with("s3+"))
-            if (const auto scheme = spelled.find("://"); scheme != std::string::npos)
-                spelled = "s3" + spelled.substr(scheme);
-        // The place its chunks are cached at: one folder per node.
-        auto path = stripSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
-        // A custom endpoint is another server, whatever bucket name it serves:
-        // its documents are kept apart from what AWS answered.
-        if (!access.endpoint.empty()) {
-            const auto scheme = access.endpoint.find("://");
-            auto host = access.endpoint.substr(scheme == std::string::npos ? 0 : scheme + 3);
-            for (auto& c : host)
-                if (c == '/' || c == ':' || c == '\\')
-                    c = '_';
-            path = "endpoint/" + host + "/" + path;
-        }
-        return path;
-    } catch (const std::invalid_argument&) {
-        return std::nullopt;
-    }
 }
 
 std::optional<std::string> readFile(const fs::path& path)
@@ -131,7 +105,8 @@ std::optional<std::string> mirroredGroupDocument(const fs::path& folder, const s
 // One document of a remote node from this process, then the disk caches, then
 // (with `store`) the store, whose answer - the text, or that it has none - is
 // kept in both.
-Known remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store)
+Known remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
+                     bool refresh = false)
 {
     const auto ask = [&]() {
         Known out;
@@ -143,7 +118,7 @@ Known remoteDocument(const std::string& location, const std::string& name, const
         }
         return out;
     };
-    const auto node = nodePath(location, options.access);
+    const auto node = sourceDocumentNode(location, options.access);
     if (!node)
         return store ? ask() : Known{};
     const auto key = *node + "\n" + name;
@@ -184,6 +159,42 @@ Known remoteDocument(const std::string& location, const std::string& name, const
             }
         return std::nullopt;
     };
+    if (refresh) {
+        // The store as published now replaces what was kept. A failed request
+        // changes nothing: what is kept answers, when there is any.
+        std::optional<Known> fresh;
+        try {
+            fresh = ask();
+        } catch (const std::exception&) {
+            auto kept = remoteDocument(location, name, options, false);
+            if (kept.state == Known::State::Unknown)
+                throw;
+            return kept;
+        }
+        const bool present = fresh->state == Known::State::Present;
+        std::optional<fs::path> wrote;
+        if (options.cacheWrites)
+            for (const auto& root : roots)
+                try {
+                    const auto file = sourceDocumentFile(root, *node, name);
+                    const auto marker = fs::path(file).concat(kMissing);
+                    std::error_code ec;
+                    fs::remove(present ? marker : file, ec);
+                    if (writeCacheMetadata(present ? file : marker, fresh->text, options.cacheDirs,
+                                           options.cacheMaxBytes, options.cacheMinFreeBytes)) {
+                        wrote = root;
+                        break;
+                    }
+                } catch (const std::exception&) {
+                }
+        std::lock_guard lock(knownMutex);
+        auto& entry = known[key];
+        entry.text = present ? std::optional<std::string>(fresh->text) : std::nullopt;
+        entry.roots.clear();
+        if (wrote)
+            entry.roots.insert(utf8String(*wrote));
+        return *fresh;
+    }
     std::uint64_t epoch = 0;
     {
         std::unique_lock lock(knownMutex);
@@ -239,19 +250,54 @@ Known remoteDocument(const std::string& location, const std::string& name, const
 
 }  // namespace
 
+std::optional<std::string> sourceDocumentNode(const std::string& location, const Access& access)
+{
+    try {
+        auto spelled = stripSlashes(location);
+        // s3+<region>:// is the same bucket as s3://.
+        if (spelled.starts_with("s3+"))
+            if (const auto scheme = spelled.find("://"); scheme != std::string::npos)
+                spelled = "s3" + spelled.substr(scheme);
+        // The place its chunks are cached at: one folder per node.
+        auto path = stripSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
+        // A custom endpoint is another server, whatever bucket name it serves:
+        // its documents are kept apart from what AWS answered.
+        if (!access.endpoint.empty()) {
+            const auto scheme = access.endpoint.find("://");
+            auto host = access.endpoint.substr(scheme == std::string::npos ? 0 : scheme + 3);
+            for (auto& c : host)
+                if (c == '/' || c == ':' || c == '\\')
+                    c = '_';
+            path = "endpoint/" + host + "/" + path;
+        }
+        return path;
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
 fs::path sourceDocumentFile(const fs::path& cacheRoot, const std::string& node, const std::string& name)
 {
     return cacheRoot / utf8Path(node) / kSourceDocuments / utf8Path(name);
 }
 
+void dropRememberedSourceDocuments()
+{
+    std::lock_guard lock(knownMutex);
+    ++knownEpoch;
+    known.clear();
+}
+
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
-                                          const OpenOptions& options, bool* known)
+                                          const OpenOptions& options, bool* known, bool refresh)
 {
     if (known)
         *known = true;
     if (!isRemote(location))
         return localDocument(location, name);
-    auto found = remoteDocument(location, name, options, !options.offline);
+    if (refresh && options.offline)
+        throw std::invalid_argument("refresh needs the network; it cannot be combined with offline");
+    auto found = remoteDocument(location, name, options, !options.offline, refresh);
     if (known)
         *known = found.state != Known::State::Unknown;
     return found.state == Known::State::Present ? std::optional<std::string>(std::move(found.text)) : std::nullopt;
@@ -291,7 +337,7 @@ void forgetSourceDocuments(const std::string& location, const Access& access,
 {
     if (!isRemote(location))
         return;
-    const auto node = nodePath(location, access);
+    const auto node = sourceDocumentNode(location, access);
     if (!node)
         return;
     {

@@ -667,7 +667,9 @@ NB_MODULE(_reader, m)
         return vcr::zarr::storeMetadataJson(vcr::zarr::volumeMetadata(location, options, refresh)).dump();
     }, "location"_a, "options"_a, "refresh"_a = false,
        "What is known about the volume at a location, as JSON (see vcr::zarr::volumeMetadata).");
-    m.def("forget_volume_metadata", &vcr::zarr::forgetVolumeMetadata);
+    m.def("drop_remembered_documents", &vcr::zarr::detail::dropRememberedSourceDocuments,
+          "Drops the store files this process remembers, not what the disk caches hold: the state a later "
+          "process starts from. For tests.");
     m.def("is_array_node", &vcr::zarr::isArrayNode, "location"_a, "options"_a, nb::call_guard<nb::gil_scoped_release>());
     m.def("forget_kept_metadata", &vcr::zarr::forgetKeptMetadata, "location"_a, "options"_a);
     m.def("level_voxel_size_zyx", [](std::optional<double> voxel_size, const nb::object& documents, const std::string& level_key) {

@@ -632,7 +632,6 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
 
 void forgetKeptMetadata(const std::string& location, const OpenOptions& options)
 {
-    forgetVolumeMetadata();
     detail::forgetSourceDocuments(location, options.access, options.cacheDirs);
     for (const auto& dir : keptFolders(location, options)) {
         std::error_code ec;

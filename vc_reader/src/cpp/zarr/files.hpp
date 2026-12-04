@@ -49,13 +49,25 @@ bool writeCacheMetadata(const std::filesystem::path& path, const std::string& da
 //
 // nullopt: the store has no such document; offline also when no cache says.
 constexpr const char* kSourceDocuments = ".vc_reader_source";
+// The files of a store are read through here whatever they mean: its Zarr
+// documents, and the sidecar files beside them (meta.json, metadata.json).
 // `known` (optional): false when, offline, no cache says whether there is one.
+// `refresh`: the store is asked first and its answer replaces what was kept; a
+// failed request changes nothing and what was kept answers, when there is any.
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
-                                          const OpenOptions& options, bool* known = nullptr);
+                                          const OpenOptions& options, bool* known = nullptr, bool refresh = false);
+// Drops what this process remembers, not what the disk caches hold: the state
+// a later process starts from. For tests of the disk copies.
+void dropRememberedSourceDocuments();
 // The first of `names` the node has, with its name: every name is looked up in
 // this process and on disk before the store is asked for any.
 std::optional<std::pair<std::string, std::string>> firstSourceDocument(
     const std::string& location, std::initializer_list<const char*> names, const OpenOptions& options);
+// A remote node's place under a cache root, as a relative path: one for every
+// spelling of the location (an S3 location and its HTTPS alias, a region in
+// the scheme, a trailing slash or query), and another one behind a custom
+// endpoint, which is another server. Nothing for a location that is not a URL.
+std::optional<std::string> sourceDocumentNode(const std::string& location, const Access& access);
 // Where a cache directory keeps a document of the node at `node` (its place
 // under the root).
 std::filesystem::path sourceDocumentFile(const std::filesystem::path& cacheRoot, const std::string& node,
