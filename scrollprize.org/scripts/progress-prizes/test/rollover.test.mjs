@@ -140,6 +140,10 @@ test('update rewrites only the managed lines to the next month', async () => {
   );
 });
 
+test('update stores the copied link without its query', () => {
+  assert.equal(parseProgressPrizeMarkdown(applyRollover(page(), `${NEW}?usp=sharing`).content).responderUri, NEW);
+});
+
 test('update refuses to reuse the current form link', () => {
   assert.throws(() => applyRollover(page(), OLD), /same as the current one/);
 });

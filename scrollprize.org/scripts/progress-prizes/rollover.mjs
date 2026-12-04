@@ -83,8 +83,15 @@ export function classifyForm({ status, url, html }) {
   return { state, title, finalUrl: url, status };
 }
 
+// Copied links carry ?usp=... and may carry prefilled answers; neither belongs on the page.
+function responderLink(responderUri) {
+  const url = new URL(assertPublicResponderUri(responderUri));
+  url.search = '';
+  return url.toString();
+}
+
 export async function checkForm(responderUri, { fetchImpl = globalThis.fetch } = {}) {
-  const uri = assertPublicResponderUri(responderUri);
+  const uri = responderLink(responderUri);
   const response = await fetchImpl(uri, {
     redirect: 'follow',
     headers: { 'user-agent': 'Mozilla/5.0 (progress-prize-rollover)' },
@@ -96,12 +103,13 @@ export async function checkForm(responderUri, { fetchImpl = globalThis.fetch } =
 export function applyRollover(markdown, responderUri) {
   const page = parseProgressPrizeMarkdown(markdown);
   const targetCycle = nextCycle(page.cycle);
-  if (assertPublicResponderUri(responderUri) === page.responderUri) {
+  const uri = responderLink(responderUri);
+  if (uri === page.responderUri) {
     throw new Error('The new responder link is the same as the current one');
   }
   return updateProgressPrizeMarkdown(markdown, {
     targetCycle,
-    responderUri,
+    responderUri: uri,
     expectedCurrentResponderUri: page.responderUri,
   });
 }

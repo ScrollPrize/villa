@@ -57,7 +57,7 @@ node scripts/progress-prizes/rollover.mjs update --responder-uri URL
 
 ```bash
 cd scrollprize.org
-node --test "scripts/progress-prizes/**/*.test.mjs"
+node --test scripts/progress-prizes/test/*.test.mjs
 ```
 
 The `Progress Prize public safety` workflow runs these (and the Atlas tests) on
