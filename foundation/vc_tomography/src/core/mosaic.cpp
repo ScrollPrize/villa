@@ -3,7 +3,9 @@
 #include "vc_tomography/mosaic.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -23,6 +25,7 @@
 #include "vc_tomography/kernels.hpp"
 #include "vc_tomography/projection_store.hpp"
 #include "vc_tomography/reconstruction.hpp"
+#include "vc_tomography/remote.hpp"
 #include "vc_tomography/sino.hpp"
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 #include "../cuda/cuda_utils.cuh"
@@ -1201,7 +1204,13 @@ void MosaicReconstruction::reconstruct(int h_lo, int h_hi, float* out, const Sli
     const std::size_t plane = roi ? static_cast<std::size_t>(roi->y1 - roi->y0) * (roi->x1 - roi->x0) : static_cast<std::size_t>(size) * size;
     if (debug) debug->assign(static_cast<std::size_t>(h_hi - h_lo), CanvasDebug{});
     I.levels.clear(), I.spread.clear();
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::time_point since) {
+        return std::chrono::duration<double>(Clock::now() - since).count();
+    };
+    const bool verbose = static_cast<bool>(I.options.log);
     for (int lo = h_lo; lo < h_hi;) {
+        const auto t_chunk = Clock::now();
         const int n = std::min(limit, h_hi - lo);
         I.canvas->begin(n);
         if (I.options.rebin_angles && (I.options.rebin_kernel == "measured" || I.options.rebin_kernel == "exposure")) {
@@ -1214,19 +1223,47 @@ void MosaicReconstruction::reconstruct(int h_lo, int h_hi, float* out, const Sli
         }
         std::vector<float> own(static_cast<std::size_t>(n));   // a tile's own slices: one pixel each, left empty
         const SliceRoi one{0, 1, 0, 1};
-        for (std::size_t k = 0; k < I.tiles.size(); ++k) {
+        const auto t_tiles = Clock::now();
+        const std::size_t n_tiles = I.tiles.size();
+        const std::string slice_tag = (n == 1) ? ("slice " + std::to_string(lo)) : ("slices " + std::to_string(lo) + ".." + std::to_string(lo + n - 1));
+        for (std::size_t k = 0; k < n_tiles; ++k) {
+            const auto t_one = Clock::now();
+            const std::uint64_t b0 = verbose ? remote_counts().bytes : 0;
             TileReconstruction& t = I.open(k);
             // Cross-tile I/O pipelining: begin fetching tile k+1's first angle block while tile k finishes GPU work.
-            if (k + 1 < I.tiles.size()) I.open(k + 1).reconstructor->prefetch_start(lo, lo + n);
+            if (k + 1 < n_tiles) I.open(k + 1).reconstructor->prefetch_start(lo, lo + n);
             I.collector->tile = static_cast<int>(k), I.collector->h_lo = lo;
             t.reconstructor->reconstruct(lo, lo + n, own.data(), nullptr, &one);
             I.close(k);
+            if (verbose) {
+                const double dt = secs(t_one), elapsed = secs(t_tiles);
+                const double eta = elapsed * static_cast<double>(n_tiles - k - 1) / static_cast<double>(k + 1);
+                const std::uint64_t db = remote_counts().bytes - b0;
+                char buf[256];
+                if (db > 0) {
+                    const double gb = static_cast<double>(db) * 1e-9;
+                    const double mb_s = dt > 1e-6 ? (static_cast<double>(db) * 1e-6 / dt) : 0.0;
+                    std::snprintf(buf, sizeof(buf), "mosaic %s: tile %zu/%zu (%s) %.1f s (%.2f GB, %.1f MB/s) | elapsed %.1f s, ~%.0f s left",
+                                  slice_tag.c_str(), k + 1, n_tiles, I.listing[k].name.c_str(), dt, gb, mb_s, elapsed, eta);
+                } else {
+                    std::snprintf(buf, sizeof(buf), "mosaic %s: tile %zu/%zu (%s) %.1f s | elapsed %.1f s, ~%.0f s left",
+                                  slice_tag.c_str(), k + 1, n_tiles, I.listing[k].name.c_str(), dt, elapsed, eta);
+                }
+                I.options.log(buf);
+            }
         }
+        const auto t_fbp = Clock::now();
         for (int y = 0; y < n; ++y) {
             const auto index = static_cast<std::size_t>(lo - h_lo + y);
             I.canvas->slice(y, out + index * plane, roi, debug ? &(*debug)[index] : nullptr);
             I.levels.push_back(I.canvas->levels(y));
             I.spread.push_back(I.canvas->angle_spread(y));
+        }
+        if (verbose) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "mosaic %s: canvas FBP %.1f s (chunk total %.1f s)",
+                          slice_tag.c_str(), secs(t_fbp), secs(t_chunk));
+            I.options.log(buf);
         }
         lo += n;
     }

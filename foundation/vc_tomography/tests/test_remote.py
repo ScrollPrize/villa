@@ -419,10 +419,15 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
 
         # angle_subset="0/2" on 62 angles/turn -> 31 -> rounded to even 30, with synchronized phases across both tiles
-        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=None)
+        progress_logs: list[str] = []
+        sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
         sub_info = json.loads(sub_rec.info())
         assert sub_info["n_angles"] % 2 == 0 and sub_info["n_angles"] == 30
+        progress_logs.clear()
         sub_slice = sub_rec.reconstruct(mid, mid + 1)
+        assert any("tile 1/2" in line and "left" in line for line in progress_logs)
+        assert any("tile 2/2" in line and "left" in line for line in progress_logs)
+        assert any("canvas FBP" in line for line in progress_logs)
         assert np.isfinite(sub_slice).all()
         assert np.abs(sub_slice - local_slice).max() < 0.05 * np.abs(local_slice).max()
 
