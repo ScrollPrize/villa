@@ -219,7 +219,7 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [New segments](https://discord.com/channels/1079907749569237093/1234969334535946303) by Sean Johnson
 
-- [Large segments](http://dl.ash2txt.org/bruniss-uploads/) by Sean Johnson
+- [Large segments](https://dl.ash2txt.org/bruniss-uploads/) by Sean Johnson
 
 - [Rescaled to 7.91um fragment surfaces and labels](https://dl.ash2txt.org/community-uploads/jrudolph/rescaled-fragments/) by Johannes Rudolph
 
