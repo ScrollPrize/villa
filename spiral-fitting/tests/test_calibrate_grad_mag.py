@@ -45,8 +45,8 @@ def test_main_prints_the_factor_that_makes_one_winding_per_pair(tmp_path, capsys
         zarr.save_array(paths[name], np.repeat(plane[None], 3, axis=0))
     umbilicus = tmp_path / "umbilicus.json"
     umbilicus.write_text(json.dumps({"control_points": [
-        {"x": 128, "y": 128, "z": 0, "score": 100}, {"x": 128, "y": 128, "z": 2, "score": 100}]}))
-    main(["--predictions", paths["pred"], "--umbilicus", str(umbilicus), "--z", "1",
+        {"x": 512, "y": 512, "z": 0, "score": 100}, {"x": 512, "y": 512, "z": 8, "score": 100}]}))
+    main(["--predictions", paths["pred"], "--umbilicus", str(umbilicus), "--umbilicus-scale", "0.25", "--z", "1",
           "--grad-mag", paths["gm"], "--nx", paths["nx"], "--ny", paths["ny"],
           "--lasagna-scale", "1", "--factor", "1.0"])
     factor = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["dense_grad_mag_factor"]

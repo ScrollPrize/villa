@@ -72,13 +72,15 @@ def test_projected_loss_moves_steps_only_along_the_sheet_normal():
     assert grad[:2].abs().sum() == 0
 
 
-def test_projection_needs_the_normals():
+def test_projection_reads_the_normals_without_the_normals_loss():
     cfg = Config().as_dict()
-    cfg.update(dense_spacing_project_on_normal=True)
-    with pytest.raises(ValueError, match='normals'):
-        next(losses.iter_lasagna_losses(
-            ShiftTransform([0., 32., 32.]), torch.tensor(8.), sheets_along_x(250), 3, 64,
-            compute_normals=False, cfg=cfg, z_begin=1, z_end=3))
+    cfg.update(dense_grad_mag_factor=0.5, dense_spacing_project_on_normal=True)
+    torch.manual_seed(0)
+    yielded = dict(losses.iter_lasagna_losses(
+        ShiftTransform([0., 32., 32.]), torch.tensor(8.), sheets_along_x(250), 3, 4000,
+        compute_normals=False, cfg=cfg, z_begin=1, z_end=3))
+    assert list(yielded) == ['dense_spacing']
+    assert yielded['dense_spacing'].item() == pytest.approx(1 - 2 / math.pi, abs=0.03)
 
 
 @pytest.mark.parametrize('trains_dr', [False, True])

@@ -1147,10 +1147,11 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     else:
         integration_zyx = None
 
+    sample_normals = compute_normals or (compute_spacing and cfg['dense_spacing_project_on_normal'])
     if backend == 'sparse_cuda':
         normal_indices = (
             torch.stack([zi, yi, xi], dim=-1)
-            if compute_normals
+            if sample_normals
             else torch.zeros([0, 3], dtype=torch.int64, device=device)
         )
         if compute_spacing:
@@ -1159,18 +1160,18 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
             grad_indices = torch.zeros([0, 3], dtype=torch.int64, device=device)
         normal_u8, grad_mag_u8 = lasagna_volume['store'].gather_pair(
             normal_indices, grad_indices, device)
-        if compute_normals:
+        if sample_normals:
             nx_u8, ny_u8 = normal_u8.unbind(dim=-1)
         if compute_spacing:
             grad_mag_u8 = grad_mag_u8.reshape(izi.shape)
     elif backend in ('dense', 'dense_test'):
-        if compute_normals:
+        if sample_normals:
             nx_u8 = volume[0, zi, yi, xi]
             ny_u8 = volume[1, zi, yi, xi]
         grad_mag_u8 = volume[2, izi, iyi, ixi] if compute_spacing else None
     else:
         raise ValueError(f'unsupported lasagna backend {backend!r}')
-    if compute_normals:
+    if sample_normals:
         target_normal, valid_normal = _decode_uint8_normal(nx_u8, ny_u8)  # zyx
         normal_weight = valid_normal * in_bounds.float()
 
@@ -1195,8 +1196,6 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
             # target). Written this way, not as the length-weighted integral times cos, so the gradient moves the
             # step only along n: through |step| it would also slide the surface along the sheet, where the tracks
             # (per-slice curves) don't hold it, and the fit would tilt its steps instead of spacing them.
-            if not compute_normals:
-                raise ValueError('dense_spacing_project_on_normal needs the Lasagna normals (input_use_normals)')
             integrated_windings = ((density * sample_valid.float()).sum(dim=-1) / num_steps
                                    * (target_normal * scroll_displacement).sum(dim=-1).abs())
             spacing_weight = spacing_weight * normal_weight

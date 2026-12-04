@@ -13,8 +13,8 @@ it. A correct density gives 1 per pair. It prints the median per slice and the f
         --grad-mag .../X_grad_mag.ome.zarr/4 --nx .../X_nx.ome.zarr/4 --ny .../X_ny.ome.zarr/4
 
 prints e.g. {"dense_grad_mag_factor": 0.176}. Coordinates are the fit's voxels: give --prediction-scale when the
-prediction is not on the fit's grid, and --lasagna-scale as the dataset's lasagna_scale (fit voxels per Lasagna
-voxel of the arrays given). Arrays may be local paths, http(s) or s3:// URLs.
+prediction is not on the fit's grid, --umbilicus-scale when the umbilicus is not, and --lasagna-scale as the dataset's
+lasagna_scale (fit voxels per Lasagna voxel of the arrays given). Arrays may be local paths, http(s) or s3:// URLs.
 """
 
 from __future__ import annotations
@@ -78,6 +78,8 @@ def main(argv=None):
     parser.add_argument("--predictions", required=True, help="binarized surface-prediction zarr array")
     parser.add_argument("--prediction-scale", type=float, default=1.0, help="fit voxels per prediction voxel")
     parser.add_argument("--umbilicus", required=True, help="the fit's umbilicus.json")
+    parser.add_argument("--umbilicus-scale", type=float, default=1.0,
+                        help="fit voxels per umbilicus.json unit: umbilicus.coordinate_scale / 2^fit_volume_level")
     parser.add_argument("--z", type=int, nargs="+", required=True, help="slices to read, in the fit's voxels")
     parser.add_argument("--grad-mag", required=True, help="Lasagna grad_mag zarr array (the level the fit reads)")
     parser.add_argument("--nx", required=True, help="Lasagna nx zarr array, same level")
@@ -90,7 +92,7 @@ def main(argv=None):
 
     predictions = open_predictions(args.predictions)
     fields = [open_predictions(path) for path in (args.grad_mag, args.nx, args.ny)]
-    z_to_yx = json_umbilicus_z_to_yx(args.umbilicus)
+    z_to_yx = json_umbilicus_z_to_yx(args.umbilicus, coordinate_scale=args.umbilicus_scale)
     decode = args.factor / args.encode_scale * args.lasagna_scale
     medians = []
     for z in args.z:
