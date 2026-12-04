@@ -1594,7 +1594,7 @@ def infer_folder(
             )
             r0, r1, c0, c1 = roi_bounds
             parent_shape = (height, width)
-            roi_suffix = f"_roi_r{r0}-{r1}_c{c0}-{c1}"
+            roi_suffix = f"_roi_r{r0}-{r1}_c{c0}-{c1}_of{height}x{width}"
         for direction in resolve_run_directions(args.direction):
             name_prefix = (
                 f"{prefix}{segment_dir.name}_{checkpoint_stem}{roi_suffix}_{direction}_"

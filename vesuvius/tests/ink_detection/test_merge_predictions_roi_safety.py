@@ -13,7 +13,7 @@ def test_full_frame_merge_ignores_tagged_roi_outputs(tmp_path, damage):
     preds.mkdir()
     full = preds / "segment_weights_forward_041226.tif"
     roi_a = preds / "segment_weights_roi_r2-70_c4-76_forward_041226.tif"
-    roi_b = preds / "segment_weights_roi_r3-71_c5-77_forward_041226.tif"
+    roi_b = preds / "segment_weights_roi_r3-71_c5-77_of80x80_forward_041226.tif"
     # Equal-sized crops with distinct offsets must never be merged together.
     tifffile.imwrite(full, np.full((80, 80), 73, dtype=np.uint8))
     tifffile.imwrite(roi_a, np.full((68, 72), 10, dtype=np.uint8))
@@ -56,7 +56,7 @@ def test_full_image_and_roi_of_same_shape_still_cannot_mix(tmp_path):
     preds = tmp_path / "preds"
     preds.mkdir()
     full = preds / "segment_weights_forward_041226.tif"
-    roi = preds / "segment_weights_roi_r0-80_c0-80_forward_041226.tif"
+    roi = preds / "segment_weights_roi_r0-80_c0-80_of80x80_forward_041226.tif"
     tifffile.imwrite(full, np.full((80, 80), 20, dtype=np.uint8))
     tifffile.imwrite(roi, np.full((80, 80), 220, dtype=np.uint8))
     assert merge.collect_prediction_files(preds, direction="forward") == [full]

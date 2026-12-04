@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import tifffile
 import torch
+import zarr
 from vc_reader.reader import ZarrWriter, open_node
 
 from vesuvius.ink_detection.inference import infer
@@ -74,7 +75,7 @@ def test_different_folder_roi_runs_and_keeps_previous_output(folder_case, first_
     assert len(outputs) == 2
     assert first.read_bytes() == first_bytes
     second = next(path for path in outputs if path != first)
-    assert "_roi_r2-70_c4-76_forward_" in second.name
+    assert "_roi_r2-70_c4-76_of80x80_forward_" in second.name
     assert tifffile.imread(second).shape == (68, 72)
     np.testing.assert_array_equal(tifffile.imread(second), reference[2:70, 4:76])
     sidecar = json.loads(second.with_suffix(".tif.roi.json").read_text())
@@ -167,7 +168,7 @@ def test_folder_roi_prefix_and_both_directions_have_distinct_outputs(folder_case
 
     outputs = list((segment / "preds").glob("*.tif"))
     assert len(outputs) == 2
-    assert {path.name.split("_roi_r3-66_c5-73_")[1].split("_")[0]
+    assert {path.name.split("_roi_r3-66_c5-73_of80x80_")[1].split("_")[0]
             for path in outputs} == {"forward", "reverse"}
     assert all(path.name.startswith("probe_segment_weights_roi_") for path in outputs)
     for output in outputs:
@@ -240,3 +241,24 @@ def test_folder_roi_metadata_is_required_before_skip(folder_case, monkeypatch):
         output, roi_bounds=(3, 70, 4, 76), parent_shape=(80, 80), direction="forward"
     )
     assert payload["roi_row_start_stop_col_start_stop"] == roi
+
+
+def test_same_roi_at_another_pyramid_level_keeps_first_output(folder_case):
+    segment, configured, args, _ = folder_case
+    ct = np.asarray(open_node(segment / "segment.zarr")[:])
+    pyramid = segment.parent / "pyramid"
+    (pyramid / "preds").mkdir(parents=True)
+    group = zarr.open_group(str(pyramid / "pyramid.zarr"), mode="w")
+    for level, data in (("0", ct), ("1", ct[:, ::2, ::2])):
+        group.create(level, shape=data.shape, chunks=data.shape, dtype=data.dtype)
+        group[level][:] = data
+    args.folder = pyramid
+    _run(configured, args, [2, 20, 4, 24])
+    first = next((pyramid / "preds").glob("*.tif"))
+    pair = first.read_bytes(), first.with_suffix(".tif.roi.json").read_bytes()
+
+    args.resolution = "1"
+    _run(configured, args, [2, 20, 4, 24])
+
+    assert len(list((pyramid / "preds").glob("*.tif"))) == 2
+    assert (first.read_bytes(), first.with_suffix(".tif.roi.json").read_bytes()) == pair

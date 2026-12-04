@@ -131,7 +131,7 @@ def is_merged_output(path: Path) -> bool:
 # can have different offsets even when their raster shapes match. The existing
 # merger produces full-parent outputs, not coordinate-aware cropped outputs.
 ROI_OUTPUT_NAME = re.compile(
-    r"_roi_r[0-9]+-[0-9]+_c[0-9]+-[0-9]+_(?:forward|reverse)(?:_|$)",
+    r"_roi_r[0-9]+-[0-9]+_c[0-9]+-[0-9]+(?:_of[0-9]+x[0-9]+)?_(?:forward|reverse)(?:_|$)",
     re.IGNORECASE,
 )
 
