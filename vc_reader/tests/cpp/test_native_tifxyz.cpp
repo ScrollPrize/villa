@@ -2,6 +2,7 @@
 #include "vc_reader/image_write.hpp"
 #include "vc_reader/source_reader.hpp"
 #include "vc_reader/tifxyz.hpp"
+#include "vc_reader/native/reader_types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -345,6 +346,32 @@ int main()
         }
         const auto mapping = src::tiffMapping(blank);
         CHECK(mapping.shape == (std::vector<std::int64_t>{3000, 200}) && mapping.dtype == "|u1" && mapping.offset > 0);
+    }
+    {
+        // The fallback name of a surface is the last segment of its path, with either separator on Windows.
+        const char* const win = "/\\";
+        CHECK(lastSegment("C:\\s\\seg1", win) == "seg1" && lastSegment("C:\\s\\seg1\\", win) == "seg1" && lastSegment("C:\\s/seg1", win) == "seg1");
+        CHECK(lastSegment("seg1", win) == "seg1" && lastSegment("/s/seg1/", "/") == "seg1" && lastSegment("C:\\s\\seg1", "/") == "C:\\s\\seg1");
+    }
+    // A surface whose meta.json has no uuid is named after its folder by any spelling of its path,
+    // and keeps that name when it is saved again.
+    {
+        auto surface = plane(4, 5, 1, "unused");
+        const auto path = root / "noid" / "seg1";
+        tifxyz::write(path, surface);
+        auto document = nlohmann::json::parse(std::ifstream(path / "meta.json"));
+        document.erase("uuid");
+        std::ofstream(path / "meta.json") << document.dump();
+        std::vector<std::string> spellings{path.generic_string(), path.generic_string() + "/"};
+#ifdef _WIN32
+        spellings.push_back(path.string());         // backslashes
+        spellings.push_back(path.string() + "\\");
+#endif
+        for (const auto& spelling : spellings)
+            CHECK(tifxyz::readMetadata(spelling).uuid == "seg1");
+        auto opened = tifxyz::read(spellings.back());
+        tifxyz::write(root / "noid" / "resaved", opened);
+        CHECK(nlohmann::json::parse(std::ifstream(root / "noid" / "resaved" / "meta.json"))["uuid"] == "seg1");
     }
     fs::remove_all(root);
     scaleCheck();
