@@ -12,6 +12,8 @@ private slots:
         QCOMPARE(vc3d::serviceEndpoint("localhost", 9999), QUrl("http://localhost:9999"));
         QCOMPARE(vc3d::serviceEndpoint("::1", 9999), QUrl("http://[::1]:9999"));
         QCOMPARE(vc3d::serviceEndpoint("https://gpu-host", 8443), QUrl("https://gpu-host:8443"));
+        QCOMPARE(vc3d::serviceEndpoint("https://gpu-host/", 8443), QUrl("https://gpu-host:8443"));
+        QCOMPARE(vc3d::serviceEndpoint("https://gpu-host/fit/", 8443), QUrl("https://gpu-host:8443/fit"));
     }
     void rejectInsecureRemote()
     {

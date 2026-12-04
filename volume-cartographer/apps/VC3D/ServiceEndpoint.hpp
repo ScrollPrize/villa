@@ -31,6 +31,8 @@ inline QUrl serviceEndpoint(const QString& host, int port)
     }
     url.setPort(port);
     if (port < 1 || port > 65535 || !isSecureServiceEndpoint(url)) return {};
+    // Callers append /health, /jobs, etc. Accept a pasted base URL ending in /.
+    while (url.path().endsWith('/')) url.setPath(url.path().chopped(1));
     return url;
 }
 } // namespace vc3d
