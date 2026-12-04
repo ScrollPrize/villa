@@ -625,4 +625,52 @@ TEST_CASE("FoldBridge grid join guard blocks torn cross-round and cross-strip fa
     CHECK(!untraced[static_cast<std::size_t>(3 * walk.cells + 2)]);
     CHECK(untraced[static_cast<std::size_t>(3 * walk.cells + 3)]);
     CHECK(untraced[static_cast<std::size_t>(3 * walk.cells + 4)]);
+
+    // Multi-round same-strip compounding stretch regression: even when two adjacent lines in
+    // the SAME strip already start stretched (75 vx apart at base row 20, step = 20 vx),
+    // guardFoldBridgeGridJoins must clamp baseline spacing to 1.15 * step (23 vx) rather than
+    // letting the tolerance snowball to 3.8 * 75 = 285 vx, blocking any edge > ~87 vx!
+    SheetWalk compound;
+    compound.cells = 4;
+    compound.options.mode = SheetWalkMode::FoldBridge;
+    compound.origins = {
+        {1000.0f, 1000.0f, 500.0f},
+        {1075.0f, 1000.0f, 500.0f}, // already stretched to 75 vx in a prior round!
+        {1095.0f, 1000.0f, 500.0f}, // normal 20 vx spacing beside line 1
+    };
+    compound.steps = {
+        {0.0f, 0.0f, -20.0f},
+        {0.0f, 0.0f, -20.0f},
+        {0.0f, 0.0f, -20.0f},
+    };
+    std::vector<FoldBridgeGridCell> cFill;
+    std::vector<cv::Vec3f> cGuess;
+    std::vector<bool> cUntraced(3 * static_cast<std::size_t>(compound.cells), false);
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < compound.cells; ++k) {
+            cFill.push_back({19 - k, i});
+            // Line 0 drifts further left (-12 vx/cell -> 75 -> 87 -> 99 -> 111 -> 123 vx apart from line 1).
+            const float drift = (i == 0) ? (-12.0f * static_cast<float>(k + 1)) : 0.0f;
+            cGuess.emplace_back(compound.origins[static_cast<std::size_t>(i)][0] + drift,
+                                1000.0f,
+                                500.0f - 20.0f * static_cast<float>(k + 1));
+        }
+    }
+    auto cExisting = [&](int row, int col) -> std::optional<cv::Vec3f> {
+        if (row == 20 && col >= 0 && col < 3) {
+            return compound.origins[static_cast<std::size_t>(col)];
+        }
+        return std::nullopt;
+    };
+    guardFoldBridgeGridJoins(compound, cFill, cExisting, cGuess, cUntraced);
+    // Line 0 vs Line 1 stretches past 87.4 vx by k=1 (99 vx) -> must NOT stay connected!
+    for (int k = 1; k < compound.cells; ++k) {
+        const std::size_t a = static_cast<std::size_t>(0 * compound.cells + k);
+        const std::size_t b = static_cast<std::size_t>(1 * compound.cells + k);
+        CHECK((cUntraced[a] || cUntraced[b]));
+    }
+    // Line 1 & Line 2 (healthy 20 vx pair) stay cleanly traced.
+    for (int k = 0; k < compound.cells; ++k) {
+        CHECK(!cUntraced[static_cast<std::size_t>(2 * compound.cells + k)]);
+    }
 }

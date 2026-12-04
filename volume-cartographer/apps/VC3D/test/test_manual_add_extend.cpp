@@ -959,14 +959,15 @@ void TestManualAddExtend::foldBridgeSkipsUntracedAndGuardsGridJoins()
 {
     // Base grid: 10 rows x 6 cols, valid on rows 5..9 across cols 0..5, plus col 0
     // already extended in a prior round up through rows 2..4 (spacing 20 vx).
+    // Keep all coordinates strictly positive (>= 100) so row 0 lands well above z = 0.
     cv::Mat_<cv::Vec3f> points(10, 6, kInvalid);
     for (int row = 5; row < 10; ++row) {
         for (int col = 0; col < 6; ++col) {
-            points(row, col) = cv::Vec3f(col * 20.0f, 100.0f, row * 20.0f);
+            points(row, col) = cv::Vec3f(100.0f + col * 20.0f, 100.0f, 100.0f + row * 20.0f);
         }
     }
     for (int row = 2; row < 5; ++row) {
-        points(row, 0) = cv::Vec3f(0.0f, 100.0f, row * 20.0f);
+        points(row, 0) = cv::Vec3f(100.0f, 100.0f, 100.0f + row * 20.0f);
     }
 
     ManualAddTool::Config config = splineConfig();

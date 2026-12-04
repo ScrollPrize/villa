@@ -817,13 +817,19 @@ void guardAdjacentCoherence(const SheetWalk& walk,
             if (untraced[idxA] || untraced[idxB]) {
                 continue;
             }
-            const float s0 = static_cast<float>(cv::norm(walk.origins[i + 1] - walk.origins[i]));
-            if (s0 < 1e-3f) {
+            const float rawS0 = static_cast<float>(cv::norm(walk.origins[i + 1] - walk.origins[i]));
+            if (rawS0 < 1e-3f) {
                 continue;
             }
+            // Clamp baseline spacing against the physical step length so gradual
+            // stretch cannot inflate the tolerance and snowball across rounds.
+            const float refStep = std::max({1.0f,
+                                            static_cast<float>(cv::norm(walk.steps[i])),
+                                            static_cast<float>(cv::norm(walk.steps[i + 1]))});
+            const float s0 = std::min(rawS0, 1.15f * refStep);
             const float dist = static_cast<float>(cv::norm(guess[idxB] - guess[idxA]));
             const bool isSeam = isSeamBefore[i + 1];
-            const float limit = isSeam ? std::max(2.5f * s0, s0 + 35.0f) : std::max(4.5f * s0, s0 + 75.0f);
+            const float limit = isSeam ? std::max(2.5f * s0, s0 + 35.0f) : std::max(3.8f * s0, s0 + 52.0f);
             if (dist <= limit) {
                 continue;
             }
@@ -1024,18 +1030,6 @@ void guardFoldBridgeGridJoins(
         cellToFill[packCell(fill[idx].row, fill[idx].col)] = idx;
     }
 
-    // Reconstruct contiguous strip IDs matching ManualAddTool::walkSheetExtension.
-    std::vector<std::size_t> stripId(nLines, 0);
-    for (std::size_t i = 1; i < nLines; ++i) {
-        const auto& prev = fill[(i - 1) * cells];
-        const auto& curr = fill[i * cells];
-        if (std::abs(curr.row - prev.row) + std::abs(curr.col - prev.col) == 1) {
-            stripId[i] = stripId[i - 1];
-        } else {
-            stripId[i] = stripId[i - 1] + 1;
-        }
-    }
-
     // Per-line grid step vector (stepDr, stepDc) and expected world step magnitude.
     std::vector<float> stepL0(nLines, 1.0f);
     std::vector<int> stepDr(nLines, 0);
@@ -1077,12 +1071,12 @@ void guardFoldBridgeGridJoins(
                 if (const auto nbrOrig = existingPoint(origR + drLat, origC + dcLat)) {
                     const float baseDist = static_cast<float>(cv::norm(*nbrOrig - walk.origins[lineI]));
                     if (baseDist >= 1.0f) {
-                        s0 = std::min(baseDist, 1.5f * refStep);
+                        s0 = std::min(baseDist, 1.15f * refStep);
                     }
                 }
             }
         }
-        return std::max(3.5f * s0, s0 + 45.0f);
+        return std::max(3.8f * s0, s0 + 52.0f);
     };
 
     // Pass 1: Guard every traced vertex against immutable already-saved surface 4-neighbors.
@@ -1120,9 +1114,30 @@ void guardFoldBridgeGridJoins(
         }
     }
 
-    // Pass 2: Guard cross-strip 4-neighbors within the same round (when separate strips meet
-    // at an adjacent grid cell, e.g. staggered multi-round edges). Same-strip neighbors are
-    // already validated by guardAdjacentCoherence.
+    // Pass 2: Guard ALL 4-neighbors within the same round (both same-strip and cross-strip
+    // pairs) against the fixed physical step ceiling so multi-round growth cannot compound.
+    auto lineDeviation = [&](std::size_t ln, int stepK, int drExclude, int dcExclude) -> float {
+        const std::size_t idx = ln * cells + static_cast<std::size_t>(stepK);
+        const int r = fill[idx].row;
+        const int c = fill[idx].col;
+        const int nr = r + drExclude;
+        const int nc = c + dcExclude;
+        const auto it = cellToFill.find(packCell(nr, nc));
+        if (it != cellToFill.end() && !untraced[it->second]) {
+            const std::size_t otherLn = it->second / cells;
+            const float ref = std::max(1.0f, std::max(stepL0[ln], stepL0[otherLn]));
+            return static_cast<float>(cv::norm(guess[idx] - guess[it->second])) / ref;
+        }
+        if (existingPoint) {
+            if (const auto pt = existingPoint(nr, nc)) {
+                return static_cast<float>(cv::norm(guess[idx] - *pt)) / std::max(1.0f, stepL0[ln]);
+            }
+        }
+        const cv::Vec3f straight = walk.origins[ln] + walk.steps[ln] * static_cast<float>(stepK + 1);
+        const float reach = std::max(1.0f, stepL0[ln] * static_cast<float>(stepK + 1));
+        return 1.0f + static_cast<float>(cv::norm(guess[idx] - straight)) / reach;
+    };
+
     for (int k = 0; k < walk.cells; ++k) {
         const std::size_t uk = static_cast<std::size_t>(k);
         for (std::size_t i = 0; i < nLines; ++i) {
@@ -1144,7 +1159,7 @@ void guardFoldBridgeGridJoins(
                     continue;
                 }
                 const std::size_t j = idxB / cells;
-                if (stripId[i] == stripId[j]) {
+                if (i == j) {
                     continue;
                 }
                 const int kj = static_cast<int>(idxB % cells);
@@ -1159,9 +1174,19 @@ void guardFoldBridgeGridJoins(
                 if (kj > k) {
                     resetLineStraightFrom(walk, j, kj, guess, untraced);
                 } else {
-                    resetLineStraightFrom(walk, i, k, guess, untraced);
-                    resetLineStraightFrom(walk, j, kj, guess, untraced);
-                    break;
+                    const float errA = lineDeviation(i, k, -off[0], -off[1]);
+                    const float errB = lineDeviation(j, kj, off[0], off[1]);
+                    if (errA > 1.5f * errB) {
+                        resetLineStraightFrom(walk, i, k, guess, untraced);
+                        break;
+                    }
+                    if (errB > 1.5f * errA) {
+                        resetLineStraightFrom(walk, j, kj, guess, untraced);
+                    } else {
+                        resetLineStraightFrom(walk, i, k, guess, untraced);
+                        resetLineStraightFrom(walk, j, kj, guess, untraced);
+                        break;
+                    }
                 }
             }
         }
