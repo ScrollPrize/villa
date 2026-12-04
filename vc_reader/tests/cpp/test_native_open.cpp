@@ -266,17 +266,18 @@ void metadata(const fs::path& root)
     readOnly.cacheDirs = {"/proc/not-writable"};
     require(volumeMetadata(url5, readOnly).voxelSizeUm == 5, "a read-only cache directory still answers");
 
-    // VC3D's cache root: kept in the volume's own folder when it has one.
+    // VC3D's cache root, named "vc3d": kept at the volume's place under it, like anywhere.
     const auto vc3dRoot = root / "vc3d-root";
     const std::string url6 = "https://example.com/vc3d.zarr";
-    fs::create_directories(vc3dRoot / vc3dVolumeId(url6));
+    fs::create_directories(vc3dRoot);  // "vc3d" names the root that exists
     write(root / "vc3d-config" / "VC3D.ini", "[viewer]\nremote_cache_dir=" + vc3dRoot.string() + "\n");
     setenv("VC3D_CONFIG_DIR", (root / "vc3d-config").c_str(), 1);
     documents[url6 + "/meta.json"] = R"({"voxelsize": 6})";
     auto vc3d = options;
     vc3d.cacheDirs = {"vc3d"};
     require(volumeMetadata(url6, vc3d).voxelSizeUm == 6, "VC3D cache");
-    require(fs::is_regular_file(vc3dRoot / vc3dVolumeId(url6) / ".vc_reader_metadata.json"), "kept with VC3D's volume");
+    require(fs::is_regular_file(decodedCachePath(vc3dRoot, url6) / ".vc_reader_metadata.json"),
+            "kept at the volume's place under VC3D's root");
     unsetenv("VC3D_CONFIG_DIR");
 
     // Local stores are read at each call and leave nothing behind.
@@ -295,7 +296,7 @@ void metadata(const fs::path& root)
 }
 }  // namespace
 
-// A public pyramid opened with caches is not asked for its metadata again.
+// A remote pyramid opened with caches is not asked for its metadata again.
 void keptPyramid(const fs::path& root)
 {
     const std::string url = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercK/volumes/a.zarr";
@@ -321,7 +322,7 @@ void keptPyramid(const fs::path& root)
     forgetKeptMetadata(url, options);
     require(pyramidLevels(url, options).size() == 2 && requests > asked, "forgotten");
 
-    // Outside the public channels nothing is trusted.
+    // A store anywhere is kept the same: remote stores do not change under their readers.
     const std::string other = "https://example.com/a.zarr";
     int direct = 0;
     OpenOptions privateOptions = options;
@@ -336,10 +337,10 @@ void keptPyramid(const fs::path& root)
     (void)pyramidLevels(other, privateOptions);
     const auto once = direct;
     (void)pyramidLevels(other, privateOptions);
-    require(direct == 2 * once, "a store elsewhere is read each time");
+    require(direct == once, "a store elsewhere is not asked again either");
 }
 
-// A public array's document is read once per process; elsewhere, every open reads it.
+// A remote array's document is read once; a custom endpoint is another server.
 void knownArrays()
 {
     const std::string zarray =
@@ -405,11 +406,15 @@ void knownArrays()
     (void)readArrayDocument(privateArray, options);
     const auto once = requests[privateArray];
     (void)readArrayDocument(privateArray, options);
-    require(requests[privateArray] == 2 * once, "an array elsewhere is read each time");
+    require(requests[privateArray] == once, "an array elsewhere is not asked again either");
 
     require(!readArrayDocument(missing, options), "a missing public array");
     const auto absent = requests[missing];
-    require(!readArrayDocument(missing, options) && requests[missing] == 2 * absent, "absence is not kept");
+    // What a store answered is kept, also that it has nothing: a store published later at
+    // the same location is not supported, short of forgetting it.
+    require(!readArrayDocument(missing, options) && requests[missing] == absent, "a missing array is not asked again");
+    forgetKeptMetadata(missing, options);
+    require(!readArrayDocument(missing, options) && requests[missing] == 2 * absent, "until it is forgotten");
 }
 
 int main()

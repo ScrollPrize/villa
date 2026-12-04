@@ -330,7 +330,6 @@ NB_MODULE(_reader, m)
         .def_ro("kind", &CacheLayer::kind)
         .def_ro("root", &CacheLayer::root)
         .def_ro("stored", &CacheLayer::stored)
-        .def_ro("empty_root", &CacheLayer::emptyRoot)
         .def_ro("allow_lossy", &CacheLayer::allowLossy)
         .def_ro("budget_root", &CacheLayer::budgetRoot)
         .def("__repr__", [](const CacheLayer& l) { return "CacheLayer('" + l.kind + "', '" + l.root + "')"; });
@@ -379,14 +378,8 @@ NB_MODULE(_reader, m)
         .def_ro("store", &OpenedArray::store)
         .def_ro("level_key", &OpenedArray::levelKey)
         .def_ro("writer", &OpenedArray::writer)
-        .def_ro("busy", &OpenedArray::busy)
         .def_prop_ro("array", [](OpenedArray& o) -> vcr::Array& { return *o.array; }, nb::rv_policy::reference_internal)
-        .def_prop_ro("layers", [](const OpenedArray& o) {
-            auto layers = o.layers;  // a view: the leases stay with the opened array
-            for (auto& layer : layers)
-                layer.lease.reset();
-            return layers;
-        })
+        .def_ro("layers", &OpenedArray::layers)
         .def_prop_ro("placement_scale", [](const OpenedArray& o) { return o.placement.scale; })
         .def("attributes", [](OpenedArray& o, const OpenOptions& options) {
             {
@@ -677,10 +670,6 @@ NB_MODULE(_reader, m)
     m.def("forget_volume_metadata", &vcr::zarr::forgetVolumeMetadata);
     m.def("is_array_node", &vcr::zarr::isArrayNode, "location"_a, "options"_a, nb::call_guard<nb::gil_scoped_release>());
     m.def("forget_kept_metadata", &vcr::zarr::forgetKeptMetadata, "location"_a, "options"_a);
-    m.def("forget_known_arrays", [](const std::string& location, const OpenOptions& options) {
-        vcr::zarr::detail::forgetKnownArrays(location, options.access);
-    }, "location"_a, "options"_a,
-       "Drops the array documents this process read at or below a location (not the kept metadata on disk).");
     m.def("level_voxel_size_zyx", [](std::optional<double> voxel_size, const nb::object& documents, const std::string& level_key) {
         vcr::zarr::StoreMetadata metadata;
         metadata.voxelSizeUm = voxel_size;

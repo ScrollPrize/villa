@@ -82,7 +82,7 @@ std::unique_ptr<Array> open(const Options& options, ChunkCompute compute)
             zarr::atomicWrite(dir / ".zattrs", attributes.dump());
             zarr::atomicWrite(dir / ".zarray", stored.dump());
         }
-        spec.layers.push_back(LayerSpec{"decoded", utf8String(dir), options.compressCache ? "vc-delta3d" : "", "", false});
+        spec.layers.push_back(LayerSpec{"decoded", utf8String(dir), options.compressCache ? "vc-delta3d" : "", false});
         spec.write_layer = 0;
         if (options.cacheMaxBytes)
             spec.disk_cache = zarr::diskBudget(utf8String(*options.cacheDir), options.cacheMaxBytes);

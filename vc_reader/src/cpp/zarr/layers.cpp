@@ -1,19 +1,10 @@
-// Finding the on-disk chunk caches of a remote array, in the formats other tools
-// already write, and choosing the one fetched chunks are appended to.
+// Finding the on-disk chunk cache of a remote array and choosing the one
+// fetched chunks are appended to.
 //
-// * decoded (vc_reader, vesuvius RemoteChunkedArray): <root>/<scheme>/<host or
-//   bucket>/<path>/ is a zarr v2 array of the decoded chunks, uncompressed or
-//   losslessly Delta3D-encoded. vc_reader marks missing chunks <key>.missing.
-// * vc3d-mirror (VC3D ZarrMirror): <root>/<name>-<fnv1a64(url)>/ mirrors the
-//   source group; chunks are the source's stored bytes, <key>.empty marks a
-//   missing chunk.
-// * vc3d-delta3d (VC3D Delta3d): the same directory with a .vc_delta3d_cache
-//   marker; chunks are decoded voxels re-encoded with lossless VC-Delta3D and
-//   missing chunks are marked under .vc_cache_empty/<level>/<key>.empty.
-//
-// VC3D caches are used under VC3D's shared lease (flock on
-// <root>/.<id>.vc_cache.lock): VC3D replaces a cache directory only when it can
-// take that lock exclusively.
+// A cache lies at the array's own place under its cache directory:
+// <root>/<scheme>/<host or bucket>/<path>/ is a zarr v2 array of the decoded
+// chunks, uncompressed or losslessly Delta3D-encoded (also what vesuvius'
+// RemoteChunkedArray writes). A missing chunk is marked <key>.missing.
 #include "vc_reader/catalog.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/array.hpp"
@@ -39,8 +30,6 @@ namespace fs = std::filesystem;
 namespace vcr::zarr {
 namespace {
 constexpr const char* kDelta3d = "vc-delta3d";
-constexpr const char* kDelta3dMarker = ".vc_delta3d_cache";
-constexpr const char* kDelta3dMarkerContents = "D3D1\n";
 constexpr const char* kVc3d = "vc3d";
 
 std::optional<Json> readJson(const fs::path& path)
@@ -167,25 +156,13 @@ std::vector<std::string> urlSpellings(const std::string& url)
     return out;
 }
 
-std::optional<fs::path> vc3dDir(const fs::path& root, const std::string& groupUrl)
-{
-    for (const auto& spelling : urlSpellings(groupUrl)) {
-        const auto dir = root / utf8Path(vc3dVolumeId(spelling));
-        std::error_code ec;
-        if (fs::is_directory(dir, ec))
-            return dir;
-    }
-    return std::nullopt;
-}
-
 // The disk policy a cache's metadata writes obey (writeCacheMetadata).
 struct CachePolicy {
     std::vector<std::string> cacheDirs;
-    std::optional<fs::path> vc3dVolumeDir;
     std::optional<std::int64_t> maxBytes, minFreeBytes;
     bool write(const fs::path& path, const std::string& data) const
     {
-        return detail::writeCacheMetadata(path, data, cacheDirs, vc3dVolumeDir, maxBytes, minFreeBytes);
+        return detail::writeCacheMetadata(path, data, cacheDirs, maxBytes, minFreeBytes);
     }
 };
 
@@ -228,48 +205,6 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
     return layer;
 }
 
-std::optional<CacheLayer> vc3dLayer(const fs::path& volumeDir, const std::string& levelKey, const ArrayMeta& source,
-                                    bool allowLossy, bool writable, std::vector<std::string>& busy, const CachePolicy& policy)
-{
-    if (source.v3)
-        return std::nullopt;  // VC3D mirror layouts describe v2 source chunks
-    auto lease = std::make_shared<Vc3dLease>(volumeDir);
-    if (!lease->acquire()) {  // being replaced by another process
-        busy.push_back(utf8String(volumeDir));
-        return std::nullopt;
-    }
-    const bool delta3d = readText(volumeDir / kDelta3dMarker) == std::string(kDelta3dMarkerContents);
-    const auto root = fs::weakly_canonical(volumeDir / utf8Path(levelKey));
-    auto stored = readJson(root / ".zarray");
-    if (!stored && writable) {
-        // VC3D publishes each level's metadata when it first touches the level; do the same.
-        stored = delta3d ? source.delta3dZarray() : source.raw;
-        if (!policy.write(root / ".zarray", stored->dump(2) + "\n"))
-            stored.reset();  // the policy refused: no layer here
-    }
-    if (!stored)
-        return std::nullopt;
-    CacheLayer layer;
-    layer.root = utf8String(root);
-    layer.lease = lease;
-    if (delta3d) {
-        const auto comp = stored->value("compressor", Json());
-        if (comp.value("id", std::string()) != kDelta3d || !sameArray(*stored, source, true))
-            throw std::invalid_argument("VC3D Delta3D cache " + utf8String(root) + " does not hold this array's chunks");
-        if (!allowLossy && !losslessCodec(comp))
-            return std::nullopt;
-        layer.kind = "vc3d-delta3d";
-        layer.stored = parseArrayMeta(*stored);
-        layer.emptyRoot = utf8String(volumeDir / ".vc_cache_empty" / utf8Path(levelKey));
-        layer.allowLossy = allowLossy;
-        return layer;
-    }
-    if (!sameArray(*stored, source, false))
-        throw std::invalid_argument("VC3D cache " + utf8String(root) + " mirrors a different array (the remote .zarray changed?)");
-    layer.kind = "vc3d-mirror";
-    layer.stored = parseArrayMeta(*stored);
-    return layer;
-}
 }  // namespace
 
 std::string vc3dVolumeId(std::string url)
@@ -282,16 +217,6 @@ std::string vc3dVolumeId(std::string url)
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(fnv1a64(url)));
     return name + "-" + hex;
-}
-
-void createVc3dVolumeDir(const fs::path& volumeDir, bool delta3d)
-{
-    std::error_code ec;
-    if (fs::is_directory(volumeDir, ec))
-        return;
-    fs::create_directories(volumeDir);
-    if (delta3d)
-        atomicWrite(volumeDir / kDelta3dMarker, kDelta3dMarkerContents);
 }
 
 namespace {
@@ -477,8 +402,7 @@ fs::path decodedCachePath(const fs::path& cacheDir, const std::string& input)
 
 
 bool detail::writeCacheMetadata(const fs::path& path, const std::string& data, const std::vector<std::string>& cacheDirs,
-                                const std::optional<fs::path>& vc3dVolumeDir, std::optional<std::int64_t> maxBytes,
-                                std::optional<std::int64_t> minFreeBytes)
+                                std::optional<std::int64_t> maxBytes, std::optional<std::int64_t> minFreeBytes)
 {
     const auto under = [](const fs::path& file, const fs::path& dir) {
         std::error_code ec;
@@ -491,8 +415,6 @@ bool detail::writeCacheMetadata(const fs::path& path, const std::string& data, c
             root = candidate;
             break;
         }
-    if (!root && vc3dVolumeDir && under(path, *vc3dVolumeDir))
-        root = vc3dVolumeDir->parent_path();
     if (!root) {
         atomicWrite(path, data);
         return true;
@@ -525,42 +447,9 @@ void detail::atomicWriteFile(const fs::path& path, const std::function<void(std:
     atomicWrite(path, data.data(), data.size());
 }
 
-Vc3dLease::Vc3dLease(const fs::path& volumeDir)
-    : path_(volumeDir.parent_path() / utf8Path("." + utf8String(volumeDir.filename()) + ".vc_cache.lock"))
-{
-}
-
-Vc3dLease::~Vc3dLease() { release(); }
-
-bool Vc3dLease::acquire()
-{
-#ifdef _WIN32
-    return false;  // no flock: VC3D caches are not shared
-#else
-    const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0)
-        return false;
-    if (::flock(fd, LOCK_SH | LOCK_NB) != 0) {
-        ::close(fd);
-        return false;
-    }
-    fd_ = fd;
-    return true;
-#endif
-}
-
-void Vc3dLease::release()
-{
-#ifndef _WIN32
-    if (fd_ >= 0)
-        ::close(fd_);  // closing the descriptor drops the flock
-#endif
-    fd_ = -1;
-}
-
 LayerSpec CacheLayer::spec() const
 {
-    return LayerSpec{kind, root, stored.codec(), emptyRoot, allowLossy};
+    return LayerSpec{kind, root, stored.codec(), allowLossy};
 }
 
 std::vector<fs::path> cacheRoots(const std::vector<std::string>& cacheDirs)
@@ -578,31 +467,10 @@ std::vector<fs::path> cacheRoots(const std::vector<std::string>& cacheDirs)
     return roots;
 }
 
-std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url,
-                                       const std::optional<std::string>& groupUrl,
-                                       const std::optional<std::string>& levelKey,
-                                       const std::optional<fs::path>& vc3dVolumeDir)
+std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url)
 {
     std::optional<Json> fallback;
-    auto fromVc3d = [&](const fs::path& vdir) -> std::optional<Json> {
-        auto stored = readJson(vdir / utf8Path(*levelKey) / ".zarray");
-        if (stored) {
-            std::error_code ec;
-            if (!fs::exists(vdir / kDelta3dMarker, ec))
-                return stored;
-            if (!fallback)
-                fallback = stored;
-        }
-        return std::nullopt;
-    };
-    if (vc3dVolumeDir && levelKey)
-        if (auto exact = fromVc3d(*vc3dVolumeDir))
-            return exact;
     for (const auto& root : cacheRoots(cacheDirs)) {
-        if (groupUrl && levelKey && !vc3dVolumeDir)
-            if (const auto vdir = vc3dDir(root, *groupUrl))
-                if (auto exact = fromVc3d(*vdir))
-                    return exact;
         const auto droot = decodedCachePath(root, url);
         const auto attrs = readJson(droot / ".zattrs");
         if (attrs && attrs->contains("vc_reader")) {
@@ -623,27 +491,6 @@ std::vector<fs::path> cachedNodeDirs(const std::vector<std::string>& cacheDirs, 
         std::error_code ec;
         if (const auto d = decodedCachePath(root, url); fs::is_directory(d, ec))
             out.push_back(d);
-        std::string parent = url;
-        while (!parent.empty() && parent.back() == '/')
-            parent.pop_back();
-        std::vector<std::string> rel;
-        while (true) {
-            const auto scheme = parent.find("://");
-            const auto after = scheme == std::string::npos ? 0 : scheme + 3;
-            if (parent.find('/', after) == std::string::npos)
-                break;
-            if (const auto vdir = vc3dDir(root, parent)) {
-                fs::path d = *vdir;
-                for (auto it = rel.rbegin(); it != rel.rend(); ++it)
-                    d /= utf8Path(*it);
-                if (fs::is_directory(d, ec))
-                    out.push_back(d);
-                break;
-            }
-            const auto slash = parent.rfind('/');
-            rel.push_back(parent.substr(slash + 1));
-            parent.erase(slash);
-        }
     }
     return out;
 }
@@ -658,34 +505,13 @@ Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& 
         roots.push_back(ec ? r : canonical);
     }
     Layers out;
-    const bool vc3dWritable = options.writable;
-    const CachePolicy policy{cacheDirs, options.vc3dVolumeDir, options.maxBytes, options.minFreeBytes};
-    if (options.vc3dVolumeDir && options.levelKey) {
-        std::error_code ec;
-        if (fs::is_directory(*options.vc3dVolumeDir, ec))
-            if (auto layer = vc3dLayer(*options.vc3dVolumeDir, *options.levelKey, source, options.allowLossy, vc3dWritable, out.busy, policy))
-                out.layers.push_back(std::move(*layer));
-    }
+    const CachePolicy policy{cacheDirs, options.maxBytes, options.minFreeBytes};
     for (const auto& root : roots) {
-        if (options.groupUrl && options.levelKey && !options.vc3dVolumeDir)
-            if (const auto vdir = vc3dDir(root, *options.groupUrl))
-                if (auto layer = vc3dLayer(*vdir, *options.levelKey, source, options.allowLossy, vc3dWritable, out.busy, policy))
-                    out.layers.push_back(std::move(*layer));
         if (auto layer = decodedLayer(decodedCachePath(root, url), source, url, false, policy, false, options.allowLossy))
             out.layers.push_back(std::move(*layer));
     }
     if (!options.writable)
         return out;
-    // Keep writing the selected VC3D format when a byte limit is configured.
-    // Its budget spans the volume directories under the same cache root.
-    if (!out.layers.empty() && out.layers.front().kind.starts_with("vc3d-")) {
-        const auto root=utf8Path(out.layers.front().root).parent_path().parent_path();
-        std::error_code ec;
-        if (options.maxBytes || fs::is_regular_file(root / ".vc_reader_cache.sqlite3",ec))
-            out.layers.front().budgetRoot=utf8String(root);
-        out.writer=0;
-        return out;
-    }
     std::optional<fs::path> configured;
     for (const auto& root : roots) {
         std::error_code ec;

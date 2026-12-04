@@ -400,7 +400,7 @@ void createObjectArray(const fs::path& path,const Index& shape,const Index& chun
 }
 ArrayInventory inventory(const fs::path& path,const Access& access,bool strict)
 {
-    detail::forgetKnownArrays(utf8String(path), access);
+    detail::forgetSourceDocuments(utf8String(path), access, {});
     OpenOptions options; options.access = access;
     const auto metadata = readArrayDocument(utf8String(path), options);
     if (!metadata) throw NotFound("no Zarr array at " + utf8String(path));
@@ -476,7 +476,7 @@ Writer Writer::open(const fs::path& path, const Access& access)
 {
     Store store(path, access);
     // A writer works on the array as published now, not as this process last read it.
-    detail::forgetKnownArrays(utf8String(path), access);
+    detail::forgetSourceDocuments(utf8String(path), access, {});
     OpenOptions options; options.access = access;
     const auto stored = readArrayDocument(utf8String(path), options);
     if (!stored) throw NotFound("no Zarr array to write at " + utf8String(path));

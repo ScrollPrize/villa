@@ -281,12 +281,9 @@ private:
 struct LayerSpec {
     // "array": the array itself (a local store; an absent chunk is not stored).
     // "decoded": vc_reader / vesuvius decoded cache (<key>.missing markers).
-    // "vc3d-mirror": VC3D source mirror (<key>.empty markers).
-    // "vc3d-delta3d": VC3D Delta3D cache (<empty_root>/<key>.empty markers).
     std::string kind;
     std::string root;
     std::string codec;       // how this layer stores chunks: "" (raw), "blosc", "vc-delta3d"
-    std::string empty_root;  // vc3d-delta3d only
     bool allow_lossy = false;
 };
 
@@ -1793,10 +1790,6 @@ private:
     {
         if (l.kind == "decoded")
             return l.root + "/" + k + ".missing";
-        if (l.kind == "vc3d-mirror")
-            return l.root + "/" + k + ".empty";
-        if (l.kind == "vc3d-delta3d")
-            return l.empty_root + "/" + k + ".empty";
         return {};
     }
 
@@ -2248,9 +2241,7 @@ private:
         const LayerSpec& l = spec_.layers[spec_.write_layer];
         try {
             const std::string path = l.root + "/" + k;
-            if (l.kind == "vc3d-mirror") {
-                store_bytes(path, payload.data(), payload.size());  // the source's bytes, verbatim
-            } else if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded / VC3D Delta3D
+            if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded cache
                 const std::array<int, 3> shape{static_cast<int>(spec_.chunks[0]), static_cast<int>(spec_.chunks[1]),
                                                static_cast<int>(spec_.chunks[2])};
                 auto enc = encode_delta3d(decoded.data(), decoded.size(), shape, spec_.itemsize);

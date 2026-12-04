@@ -316,10 +316,7 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
     const auto key = remote ? access.cacheUrl(location) : location;
     // The cache folders of a node of this store.
     const auto folders = [&](const std::string& node) {
-        auto dirs = cachedNodeDirs(options.cacheDirs, remote ? access.cacheUrl(node) : node);
-        if (options.vc3dVolumeDir && node == location)
-            dirs.insert(dirs.begin(), *options.vc3dVolumeDir);
-        return dirs;
+        return cachedNodeDirs(options.cacheDirs, remote ? access.cacheUrl(node) : node);
     };
     const auto kept = [&]() -> std::optional<StoreMetadata> {
         {
@@ -403,7 +400,7 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
             const auto data = storeMetadataJson(metadata).dump();
             for (const auto& candidate : candidates) {
                 try {
-                    if (detail::writeCacheMetadata(candidate / kKeptMetadata, data, options.cacheDirs, options.vc3dVolumeDir,
+                    if (detail::writeCacheMetadata(candidate / kKeptMetadata, data, options.cacheDirs,
                                                    options.cacheMaxBytes, options.cacheMinFreeBytes))
                         break;
                 } catch (const std::exception&) {

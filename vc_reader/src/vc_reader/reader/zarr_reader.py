@@ -90,9 +90,6 @@ class ZarrReader:
         self._metadata: StoreMetadata | None = settings["store_metadata"]
         self.cache_layers = opened.layers
         self.write_layer = self.cache_layers[opened.writer] if opened.writer >= 0 else None
-        for busy in opened.busy:
-            warnings.warn(f"VC3D cache {busy} is being replaced by another process (its lease is held "
-                          "exclusively); not using it", stacklevel=3)
         # Queued cache writes finish even if the reader is dropped without close().
         self._finalizer = weakref.finalize(self, _shutdown, opened, self._pid)
 
@@ -238,7 +235,7 @@ class ZarrReader:
         if refresh and is_remote(settings["location"]) and not settings["offline"]:
             # The array documents this process already read are dropped too, so the
             # reader opens the array as published now.
-            _reader.forget_known_arrays(settings["location"], _open_options(settings, cache))
+            _reader.forget_kept_metadata(settings["location"], _open_options(settings, cache))
         reader = cls(settings, cache)
         reader._metadata = StoreMetadata.from_json(
             _reader.volume_metadata_json(reader._opened.store, reader._options, refresh))

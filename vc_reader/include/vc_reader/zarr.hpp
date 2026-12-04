@@ -140,45 +140,23 @@ std::optional<std::filesystem::path> vc3dCacheRoot();
 // Where a writer puts the cache: the first of that order, whether or not it exists. Nothing
 // is created.
 std::filesystem::path selectedVc3dCacheRoot();
-// A new VC3D cache directory for a volume (opened through OpenOptions::vc3dVolumeDir),
-// storing chunks as Delta3D when asked. An existing directory keeps its format.
-void createVc3dVolumeDir(const std::filesystem::path& volumeDir, bool delta3d);
 // cache_dir/<scheme>/<host or bucket>/<path>; public buckets are keyed by their s3:// form.
 std::filesystem::path decodedCachePath(const std::filesystem::path& cacheDir, const std::string& url);
 // One SQLite eviction index per directory and process, shared by writers. No maxBytes keeps
 // the limit stored in the directory, unlimited for a new one; a value replaces it.
 std::shared_ptr<DiskCache> diskBudget(const std::string& root, std::optional<std::int64_t> maxBytes);
 
-// VC3D's shared lease on one of its cache directories (flock LOCK_SH).
-class Vc3dLease {
-public:
-    explicit Vc3dLease(const std::filesystem::path& volumeDir);
-    ~Vc3dLease();
-    Vc3dLease(const Vc3dLease&) = delete;
-    Vc3dLease& operator=(const Vc3dLease&) = delete;
-    bool acquire();
-    void release();
-
-private:
-    std::filesystem::path path_;
-    int fd_ = -1;
-};
-
 // One cache directory holding chunks of one array, in one format.
 struct CacheLayer {
-    std::string kind;          // "decoded", "vc3d-mirror" or "vc3d-delta3d"
+    std::string kind;          // "decoded"
     std::string root;          // directory of the level's chunk files
     ArrayMeta stored;          // how the layer stores chunks
-    std::string emptyRoot;     // vc3d-delta3d: where missing-chunk markers live
     bool allowLossy = false;
-    std::shared_ptr<Vc3dLease> lease;
     std::string budgetRoot;    // the selected writer's shared cache root when a byte limit applies
     LayerSpec spec() const;
 };
 
 struct LayerOptions {
-    std::optional<std::string> groupUrl, levelKey;  // OME-Zarr group and level path; finds VC3D caches
-    std::optional<std::filesystem::path> vc3dVolumeDir;  // a VC3D cache directory named by its owner
     bool writable = true, allowLossy = false, compress = false;
     std::optional<std::int64_t> maxBytes;
     std::optional<std::int64_t> minFreeBytes;  // the free-space floor new layer documents obey
@@ -186,21 +164,18 @@ struct LayerOptions {
 
 // Every existing cache of `url` under `cacheDirs` (in order), and the index of the
 // layer to append fetched chunks to (-1: none). "vc3d" in cacheDirs stands for
-// VC3D's cache root. Appends go to the first layer that holds the array; if none
+// VC3D's cache root. Every cache lies at the URL's own place under its
+// directory (decodedCachePath). Appends go to the first layer that holds the array; if none
 // does and writing is allowed, a new decoded cache is created under the first directory.
 struct Layers {
     std::vector<CacheLayer> layers;
     int writer = -1;
-    std::vector<std::string> busy;  // VC3D caches skipped: another process is replacing them
 };
 Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& url, const ArrayMeta& source,
                   const LayerOptions& options);
-// The source metadata of `url` as the caches record it, for opening offline.
-std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url,
-                                       const std::optional<std::string>& groupUrl,
-                                       const std::optional<std::string>& levelKey,
-                                       const std::optional<std::filesystem::path>& vc3dVolumeDir = {});
-// Every cache directory that mirrors the remote node (group or array) at `url`.
+// The source metadata of the array at `url` as its cached chunks record it.
+std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url);
+// Every cache directory that holds the remote node (group or array) at `url`.
 std::vector<std::filesystem::path> cachedNodeDirs(const std::vector<std::string>& cacheDirs, const std::string& url);
 std::vector<std::filesystem::path> cacheRoots(const std::vector<std::string>& cacheDirs);
 // Whether a published file has reached the disk: Fast leaves that to the OS (chunk and
@@ -218,7 +193,6 @@ void atomicWrite(const std::filesystem::path& path, const void* data, std::size_
 struct OpenOptions {
     Access access;
     std::vector<std::string> cacheDirs;
-    std::optional<std::filesystem::path> vc3dVolumeDir;
     bool cacheWrites = true;
     std::optional<std::int64_t> cacheMaxBytes;
     std::optional<std::int64_t> cacheMinFreeBytes;  // with cacheMaxBytes: below this much free disk, stop caching (nothing is deleted)
@@ -269,7 +243,6 @@ struct OpenedArray {
     std::unique_ptr<Array> array;
     std::string store;         // the group holding this level, else the array's own location
     std::string levelKey;      // the array's path in `store`; empty for a root array
-    std::vector<std::string> busy;  // VC3D caches skipped: another process is replacing them
     bool attributesRead = false;    // `attributes` holds what the array's .zattrs say
 
     OpenedArray();
@@ -277,7 +250,7 @@ struct OpenedArray {
     OpenedArray(OpenedArray&&) noexcept;
     OpenedArray& operator=(OpenedArray&&) noexcept;
 
-    // Finishes queued cache writes and releases VC3D's leases. Reads must have ended.
+    // Finishes queued cache writes. Reads must have ended.
     void close();
 };
 

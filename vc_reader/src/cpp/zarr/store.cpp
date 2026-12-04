@@ -23,9 +23,9 @@ bool isArrayMetadata(const std::string& name)
     return base == ".zarray" || base == "zarr.json";
 }
 
-// Once this process has changed an array's metadata at a remote store, or
-// removed it, the document readArrayDocument keeps for it (and for arrays
-// below it) is dropped, also when the change failed part way.
+// Once this process has changed a node's metadata at a remote store, or
+// removed it, the documents this process keeps for it (and for nodes below
+// it) are dropped, also when the change failed part way.
 struct ForgetKnownArrays {
     const std::string& location;
     const Access& access;
@@ -33,7 +33,7 @@ struct ForgetKnownArrays {
     ~ForgetKnownArrays()
     {
         if (active)
-            detail::forgetKnownArrays(location, access);
+            detail::forgetSourceDocuments(location, access, {});
     }
 };
 }  // namespace

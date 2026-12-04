@@ -4,12 +4,15 @@
 #include <ostream>
 
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vcr::zarr {
 struct Access;
+struct OpenOptions;
 }
 
 namespace vcr::zarr::detail {
@@ -17,14 +20,49 @@ namespace vcr::zarr::detail {
 void atomicWriteFile(const std::filesystem::path& path, const std::function<void(std::ostream&)>& write);
 
 // Where a cache metadata file goes under the disk policy of its root: the cache directory
-// (of `cacheDirs`, or `vc3dVolumeDir`'s parent) that `path` lies under. Written when the root
+// (of `cacheDirs`) that `path` lies under. Written when the root
 // keeps its free-space floor (`maxBytes` replaces the root's stored limit, as an array open
 // does); a path under no known root is written as it is. Whether written.
 bool writeCacheMetadata(const std::filesystem::path& path, const std::string& data, const std::vector<std::string>& cacheDirs,
-                        const std::optional<std::filesystem::path>& vc3dVolumeDir, std::optional<std::int64_t> maxBytes,
-                        std::optional<std::int64_t> minFreeBytes);
+                        std::optional<std::int64_t> maxBytes, std::optional<std::int64_t> minFreeBytes);
 
-// Drops the array documents this process knows (see readArrayDocument) at a remote
-// location and below it, so their next open reads them as published.
-void forgetKnownArrays(const std::string& location, const Access& access);
+// The metadata documents of Zarr nodes (.zarray, zarr.json, .zgroup, .zattrs,
+// .zmetadata) as their store publishes them.
+//
+// A remote store is immutable to its readers. What it answers for a document
+// is therefore kept, exactly as for a chunk: the document, or - when the store
+// says it has none (404) - that it is missing. It is kept in this process and
+// on disk, in the first cache directory that takes it, in the node's own
+// folder beside the chunks cached there:
+//   <cache root>/<scheme>/<host>/<path>/.vc_reader_source/<name>
+//   <cache root>/<scheme>/<host>/<path>/.vc_reader_source/<name>.missing
+// A read asks this process, then the disk caches, then the store. Offline is
+// the same without the store. Without cache directories only this process
+// keeps what it read. A local node is read from its file at every call.
+//
+// Not supported: a store that changes after it was read, including one that
+// is published later at a location that was read while it had nothing. What
+// was read stays until forgetSourceDocuments drops it.
+//
+// A failed request (no connection, a server error, no permission) throws and
+// is never kept as an answer.
+//
+// nullopt: the store has no such document; offline also when no cache says.
+constexpr const char* kSourceDocuments = ".vc_reader_source";
+// `known` (optional): false when, offline, no cache says whether there is one.
+std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
+                                          const OpenOptions& options, bool* known = nullptr);
+// The first of `names` the node has, with its name: every name is looked up in
+// this process and on disk before the store is asked for any.
+std::optional<std::pair<std::string, std::string>> firstSourceDocument(
+    const std::string& location, std::initializer_list<const char*> names, const OpenOptions& options);
+// Where a cache directory keeps a document of the node at `node` (its place
+// under the root).
+std::filesystem::path sourceDocumentFile(const std::filesystem::path& cacheRoot, const std::string& node,
+                                         const std::string& name);
+// Drops the documents kept for a remote location and everything below it, in
+// this process and in `cacheDirs`: the one way a republished store is read
+// again (forgetKeptMetadata, and this process writing the node).
+void forgetSourceDocuments(const std::string& location, const Access& access,
+                           const std::vector<std::string>& cacheDirs);
 }
