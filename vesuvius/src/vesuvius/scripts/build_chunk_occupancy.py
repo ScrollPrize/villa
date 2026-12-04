@@ -73,6 +73,7 @@ def main(argv=None) -> int:
         verbose=args.verbose,
         use_cache=True,
         anon=args.input_anon,
+        publish_override=True,
     )
 
     if occupancy is None:
