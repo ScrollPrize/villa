@@ -343,7 +343,45 @@ def _parse_init_grow_config(args_cfg: dict | None, *, target_depth: int) -> Init
 	)
 
 
+def _bool_mask_nonzero_ok(device: torch.device) -> bool:
+	"""False when nonzero() on the device returns wrong rows for a boolean mask.
+
+	Some Intel GPU drivers return the wrong number of rows, or wrong positions, for
+	a mask moved from the CPU, with no error (pytorch/pytorch#199157, #200713).
+	x[mask] gets its positions from the same call, and flatten then dies steps later
+	with a size mismatch that points nowhere near the cause.
+
+	The true positions are known from how the mask is built, and the device's answer
+	is compared with them on the CPU. The answer is never used as an index on the
+	device: a gather with out-of-range positions can assert in the driver or reset
+	the device before the caller can report anything."""
+	gen = torch.Generator().manual_seed(0)
+	n = 20000
+	for _ in range(4):
+		want = torch.randperm(n, generator=gen)[: n // 2].sort().values
+		mask = torch.zeros(n, dtype=torch.bool)
+		mask[want] = True
+		got = torch.nonzero(mask.to(device)).cpu().reshape(-1)
+		if got.shape != want.shape or not torch.equal(got, want):
+			return False
+	return True
+
+
 def _require_torch_device_available(device: torch.device) -> None:
+	if device.type == "xpu":
+		if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+			raise RuntimeError(
+				"XPU device was requested, but this PyTorch build cannot access an Intel GPU."
+			)
+		if not _bool_mask_nonzero_ok(device):
+			raise RuntimeError(
+				"The Intel GPU returns wrong rows from nonzero() on a boolean mask: the "
+				"wrong number of rows or wrong positions. x[mask] uses the same call. This "
+				"is a known graphics-driver fault (pytorch/pytorch#199157). Update the Intel "
+				"graphics driver, or run with --device cpu. Refusing to continue because "
+				"the fit would fail later with unrelated size mismatches or give a wrong map."
+			)
+		return
 	if device.type == "mps" and not torch.backends.mps.is_available():
 		raise RuntimeError(
 			"MPS device was requested, but PyTorch cannot use an Apple GPU here "
@@ -1367,6 +1405,7 @@ def _run_flatten_mode(
 		raise ValueError("model-init=flatten must not set --model-input")
 
 	device = torch.device(str(getattr(args, "device", "cuda")))
+	_require_torch_device_available(device)
 	from tifxyz_io import load_tifxyz
 	xyz, valid, meta = load_tifxyz(
 		ext0["path"], device=device, store=args.store, volume=args.volume_uuid, target_scale=args.voxel_scale)
