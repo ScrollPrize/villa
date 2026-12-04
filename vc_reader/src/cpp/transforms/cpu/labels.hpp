@@ -170,9 +170,248 @@ inline std::vector<Footprint> morphology_passes(std::size_t dim, double radius, 
     return passes;
 }
 
+// Morphology on bit-packed rows, for footprints larger than the unit cross. Each
+// x row is stored as 64-voxel words, and a footprint is split into chords: runs of
+// consecutive x offsets that share one (z, y) offset. Every run is reduced along x
+// once per input slice with word shifts; an output row is then the OR (dilation)
+// or AND (erosion) of one reduced row per chord: 81 row reads for a radius-5 ball,
+// where the byte loop reads 515 voxels per voxel. Results equal that byte loop.
+namespace morphology_detail {
+using Word = std::uint64_t;
+constexpr Word ones = ~Word(0);
+
+// Bit x % 64 of word x / 64 of each row holds voxel x. The bits past nx in a
+// row's last word hold the border value, so word-wide reads past the end of the
+// row see `outside`.
+struct BitMask {
+    std::size_t nz = 0, ny = 0, nx = 0, words = 0;
+    std::vector<Word> bits;
+    BitMask(std::size_t z, std::size_t y, std::size_t x) : nz(z), ny(y), nx(x), words((x + 63) / 64), bits(z * y * words) {}
+    Word tail() const { return nx % 64 ? ones << nx % 64 : 0; }
+    Word* row(std::size_t z, std::size_t y) { return bits.data() + (z * ny + y) * words; }
+    const Word* row(std::size_t z, std::size_t y) const { return bits.data() + (z * ny + y) * words; }
+};
+// Eight mask bytes to eight bits (byte i to bit i, any nonzero byte set).
+inline Word pack8(const std::uint8_t* p) {
+    if constexpr (std::endian::native == std::endian::little) {
+        Word v; std::memcpy(&v, p, 8);
+        v |= v >> 4; v |= v >> 2; v |= v >> 1;
+        return ((v & 0x0101010101010101ull) * 0x0102040810204080ull) >> 56;
+    } else {
+        Word v = 0;
+        for (int i = 0; i < 8; ++i) v |= Word(p[i] != 0) << i;
+        return v;
+    }
+}
+inline void pack_rows(const std::uint8_t* mask, BitMask& m, bool outside) {
+    const std::size_t full = m.nx / 64;
+    for (std::size_t r = 0; r < m.nz * m.ny; ++r) {
+        const std::uint8_t* src = mask + r * m.nx;
+        Word* dst = m.bits.data() + r * m.words;
+        for (std::size_t w = 0; w < full; ++w) {
+            Word v = 0;
+            for (int b = 0; b < 8; ++b) v |= pack8(src + 64 * w + 8 * b) << (8 * b);
+            dst[w] = v;
+        }
+        if (m.nx % 64) {
+            Word v = outside ? m.tail() : 0;
+            for (std::size_t x = 64 * full; x < m.nx; ++x) v |= Word(src[x] != 0) << (x % 64);
+            dst[full] = v;
+        }
+    }
+}
+inline void set_tail_outside(BitMask& m, bool outside) {
+    const Word tail = m.tail();
+    if (!tail) return;
+    for (std::size_t r = 0; r < m.nz * m.ny; ++r) {
+        Word& w = m.bits[r * m.words + m.words - 1];
+        w = outside ? w | tail : w & ~tail;
+    }
+}
+inline void unpack_rows(const BitMask& m, std::uint8_t* mask) {
+    // Byte i of spread[b] is bit i of b.
+    static constexpr auto spread = [] {
+        std::array<Word, 256> t{};
+        for (unsigned b = 0; b < 256; ++b) for (int i = 0; i < 8; ++i) t[b] |= Word((b >> i) & 1) << (8 * i);
+        return t;
+    }();
+    for (std::size_t r = 0; r < m.nz * m.ny; ++r) {
+        const Word* src = m.bits.data() + r * m.words;
+        std::uint8_t* dst = mask + r * m.nx;
+        std::size_t x = 0;
+        if constexpr (std::endian::native == std::endian::little)
+            for (; x + 8 <= m.nx; x += 8) std::memcpy(dst + x, &spread[(src[x / 64] >> (x % 64)) & 0xff], 8);
+        for (; x < m.nx; ++x) dst[x] = std::uint8_t((src[x / 64] >> (x % 64)) & 1);
+    }
+}
+
+struct Run { int lo, hi; };  // x offsets lo..hi
+struct Chord { int dz, dy; std::size_t run; };
+// A footprint as chords reading input (z + dz, y + dy, x + lo..x + hi). Dilation
+// reads the reflected footprint, as morphology_mask does.
+struct Chords {
+    std::vector<Chord> chords;
+    std::vector<Run> runs;
+    int reach_z = 0;
+    Chords(const Footprint& footprint, std::size_t dim, bool dilate) {
+        const int sign = dilate ? -1 : 1;
+        std::vector<std::array<int, 3>> q;
+        for (const auto& o : footprint)
+            q.push_back(dim == 3 ? std::array<int, 3>{sign * o[0], sign * o[1], sign * o[2]} : std::array<int, 3>{0, sign * o[0], sign * o[1]});
+        std::sort(q.begin(), q.end());
+        q.erase(std::unique(q.begin(), q.end()), q.end());
+        for (std::size_t i = 0, j; i < q.size(); i = j + 1) {
+            for (j = i; j + 1 < q.size() && q[j + 1][0] == q[i][0] && q[j + 1][1] == q[i][1] && q[j + 1][2] == q[j][2] + 1; ++j) {}
+            std::size_t run = 0;
+            while (run < runs.size() && (runs[run].lo != q[i][2] || runs[run].hi != q[j][2])) ++run;
+            if (run == runs.size()) runs.push_back({q[i][2], q[j][2]});
+            chords.push_back({q[i][0], q[i][1], run});
+            reach_z = std::max(reach_z, std::abs(q[i][0]));
+        }
+        // Rows nearest the centre first: they settle most output rows, which then stop early.
+        std::stable_sort(chords.begin(), chords.end(), [](const Chord& a, const Chord& b) {
+            return a.dz * a.dz + a.dy * a.dy < b.dz * b.dz + b.dy * b.dy;
+        });
+    }
+};
+template<bool Dilate> inline Word join(Word a, Word b) { return Dilate ? a | b : a & b; }
+// Bits [at, at + 64) of a row, for at >= 0 (reads the word after when unaligned).
+inline Word bits_at(const Word* row, std::size_t at) {
+    const std::size_t w = at / 64, s = at % 64;
+    return s ? (row[w] >> s) | (row[w + 1] << (64 - s)) : row[w];
+}
+
+// Reduces input rows over each run: out[run][y] bit x = OP of in[y] bits x+lo..x+hi.
+// A row is padded with `halo` words of `outside` on each side, and level k of the
+// table holds OP over 2^k consecutive bits starting at each position; a run is the
+// OP of two (possibly overlapping) level entries. The halo exceeds every offset and
+// level step, so no read leaves the padded row and every entry read is exact.
+template<bool Dilate> struct RunReducer {
+    const std::vector<Run>& runs;
+    std::size_t words, halo, padded;
+    int levels = 0;
+    Word pad;
+    std::vector<Word> table;
+    RunReducer(const std::vector<Run>& r, std::size_t w, bool outside) : runs(r), words(w), pad(outside ? ones : 0) {
+        int reach = 0, longest = 1;
+        for (const auto& run : runs) { reach = std::max({reach, std::abs(run.lo), std::abs(run.hi)}); longest = std::max(longest, run.hi - run.lo + 1); }
+        levels = std::bit_width(unsigned(longest));
+        halo = std::size_t(reach + longest) / 64 + 2;
+        padded = words + 2 * halo;
+        table.resize(std::size_t(levels) * padded);
+    }
+    void reduce(const Word* in, std::size_t ny, Word* out) {
+        const std::size_t plane = ny * words;
+        for (std::size_t y = 0; y < ny; ++y) {
+            Word* level = table.data();
+            std::fill_n(level, halo, pad);
+            std::copy_n(in + y * words, words, level + halo);
+            std::fill_n(level + halo + words, halo, pad);
+            for (int k = 1; k < levels; ++k) {
+                const Word* prev = level; level += padded;
+                const std::size_t step = std::size_t(1) << (k - 1), end = padded - step / 64 - 1;
+                for (std::size_t w = 0; w < end; ++w) level[w] = join<Dilate>(prev[w], bits_at(prev + w, step));
+                std::fill(level + end, level + padded, pad);
+            }
+            for (std::size_t r = 0; r < runs.size(); ++r) {
+                const int length = runs[r].hi - runs[r].lo + 1, k = std::bit_width(unsigned(length)) - 1;
+                const Word* row = table.data() + std::size_t(k) * padded;
+                const std::size_t first = 64 * halo + runs[r].lo, second = 64 * halo + runs[r].hi + 1 - (std::size_t(1) << k);
+                Word* dst = out + r * plane + y * words;
+                if (first == second) for (std::size_t w = 0; w < words; ++w) dst[w] = bits_at(row, first + 64 * w);
+                else for (std::size_t w = 0; w < words; ++w) dst[w] = join<Dilate>(bits_at(row, first + 64 * w), bits_at(row, second + 64 * w));
+            }
+        }
+    }
+};
+
+// One footprint pass, `outside` beyond the grid; the output's tail bits hold `outside`.
+template<bool Dilate> inline void pass(const BitMask& in, BitMask& out, const Chords& f, bool outside) {
+    const std::size_t nz = in.nz, ny = in.ny, words = in.words, plane = ny * words;
+    const std::size_t slice = f.runs.size() * plane, ring = std::size_t(2 * f.reach_z + 1);
+    const Word pad = outside ? ones : 0, tail = in.tail(), keep = ~tail;
+    // A chord reading outside the grid makes the result `outside` when that value
+    // decides the operation (dilating with outside = 1, eroding with outside = 0),
+    // and otherwise leaves it unchanged.
+    const bool border_decides = Dilate == outside;
+    RunReducer<Dilate> reducer(f.runs, words, outside);
+    std::vector<Word> reduced(ring * slice);
+    std::vector<std::ptrdiff_t> reduced_z(ring, -1);
+    std::vector<std::pair<const Word*, int>> rows;  // per chord in range: its reduced plane and dy
+    for (std::size_t z = 0; z < nz; ++z) {
+        const std::ptrdiff_t lo = std::max<std::ptrdiff_t>(0, std::ptrdiff_t(z) - f.reach_z);
+        const std::ptrdiff_t hi = std::min<std::ptrdiff_t>(std::ptrdiff_t(nz) - 1, std::ptrdiff_t(z) + f.reach_z);
+        for (std::ptrdiff_t zz = lo; zz <= hi; ++zz) if (reduced_z[std::size_t(zz) % ring] != zz) {
+            reducer.reduce(in.row(std::size_t(zz), 0), ny, reduced.data() + std::size_t(zz) % ring * slice);
+            reduced_z[std::size_t(zz) % ring] = zz;
+        }
+        rows.clear();
+        bool decided = false;
+        for (const auto& c : f.chords) {
+            const std::ptrdiff_t zz = std::ptrdiff_t(z) + c.dz;
+            if (zz < 0 || zz >= std::ptrdiff_t(nz)) { decided |= border_decides; continue; }
+            rows.emplace_back(reduced.data() + std::size_t(zz) % ring * slice + c.run * plane, c.dy);
+        }
+        if (decided) { std::fill_n(out.row(z, 0), plane, pad); continue; }
+        for (std::size_t y = 0; y < ny; ++y) {
+            Word* dst = out.row(z, y);
+            std::fill_n(dst, words, Dilate ? Word(0) : ones);
+            for (const auto& [src, dy] : rows) {
+                const std::ptrdiff_t yy = std::ptrdiff_t(y) + dy;
+                if (yy < 0 || yy >= std::ptrdiff_t(ny)) {
+                    if (border_decides) { std::fill_n(dst, words, pad); break; }
+                    continue;
+                }
+                const Word* row = src + std::size_t(yy) * words;
+                // Stop once every voxel of the row is set (dilation) or clear (erosion).
+                Word settled = Dilate ? ones : 0;
+                for (std::size_t w = 0; w + 1 < words; ++w) {
+                    dst[w] = join<Dilate>(dst[w], row[w]);
+                    settled = Dilate ? settled & dst[w] : settled | dst[w];
+                }
+                dst[words - 1] = join<Dilate>(dst[words - 1], row[words - 1]);
+                settled = Dilate ? settled & (dst[words - 1] | tail) : settled | (dst[words - 1] & keep);
+                if (settled == (Dilate ? ones : 0)) break;
+            }
+            dst[words - 1] = (dst[words - 1] & keep) | (pad & tail);
+        }
+    }
+}
+
+// Whether morphology_mask should use the packed passes: not for the unit cross
+// (cross_mask), nor for small grids where packing costs more than it saves.
+inline bool packed(const Grid& g, const std::vector<Footprint>& passes) {
+    const auto d = g.shape.size();
+    if (d < 2 || d > 3 || std::all_of(passes.begin(), passes.end(), [&](const Footprint& f) { return unit_cross(f, d); })) return false;
+    std::size_t largest = 0;
+    for (const auto& f : passes) largest = std::max(largest, f.size());
+    return g.size >= 262144 || (largest > 32 && g.size >= 4096);
+}
+// morphology_mask by footprint shape on packed rows, packed once for every stage.
+inline void morphology(std::vector<std::uint8_t>& mask, const Grid& g, const std::vector<Footprint>& passes, Morph op, bool neutral_border) {
+    const auto d = g.shape.size();
+    BitMask a(d == 3 ? g.shape[0] : 1, g.shape[d - 2], g.shape.back()), b = a;
+    const bool erode_first = op == Morph::Erode || op == Morph::Open;
+    pack_rows(mask.data(), a, erode_first && neutral_border);
+    auto stage = [&](bool dilate, bool outside) {
+        set_tail_outside(a, outside);
+        for (const auto& footprint : passes) {
+            const Chords f(footprint, d, dilate);
+            if (dilate) pass<true>(a, b, f, outside); else pass<false>(a, b, f, outside);
+            std::swap(a, b);
+        }
+    };
+    if (op == Morph::Dilate || op == Morph::Close) stage(true, false);
+    if (op != Morph::Dilate) stage(false, neutral_border);
+    if (op == Morph::Open) stage(true, false);
+    unpack_rows(a, mask.data());
+}
+} // namespace morphology_detail
+
 // Dilate, erode, open or close a 0/1 mask in place by a footprint shape.
 inline void morphology_mask(std::vector<std::uint8_t>& mask, const Grid& g, MorphFootprint shape, double radius, Morph op, bool neutral_border) {
     const auto passes = morphology_passes(g.shape.size(), radius, shape);
+    if (morphology_detail::packed(g, passes)) return morphology_detail::morphology(mask, g, passes, op, neutral_border);
     if (op == Morph::Dilate || op == Morph::Close) morphology_mask(mask, g, passes, true);
     if (op != Morph::Dilate) morphology_mask(mask, g, passes, false, neutral_border);
     if (op == Morph::Open) morphology_mask(mask, g, passes, true);
@@ -236,18 +475,31 @@ inline Parameters sample(const RandomBinaryOperator& t, const Sample& s, Random&
         p.channels.push_back({t.on, c, {draw(t.radius, r), double(static_cast<int>(t.operations[r.index(t.operations.size())]))}});
     return p;
 }
-template<class MorphologyKernel>
-inline void apply_binary(const RandomBinaryOperator& t, Sample& s, const Parameters& p, MorphologyKernel&& kernel) {
-    auto& a = s.at(t.on).array; auto n = product(a.spatial()); auto channels = selected_channels(t.channels, a.shape[0]);
-    for (const auto& c : p.channels) {
-        auto original = a.channel(c.channel); auto result = kernel(original, Grid(a.spatial()), ball(a.shape.size() - 1, c.values[0]), static_cast<Morph>(int(c.values[1])));
-        for (std::size_t i = 0; i < n; ++i) if (result[i] && !original[i]) for (auto other : channels) if (other != c.channel) a.set(other * n + i, 0);
-        a.channel(c.channel, result);
-    }
-}
+// Each planned channel becomes its 0/1 morphology result; voxels it gains are
+// cleared in the other selected channels.
 inline void apply(const RandomBinaryOperator& t, Sample& s, const Parameters& p) {
-    apply_binary(t,s,p,[](const auto& v, const auto& g, const auto& footprint, Morph op) {
-        return morphology(v,g,footprint,op);
+    auto& a = s.at(t.on).array; const auto n = product(a.spatial());
+    const auto channels = selected_channels(t.channels, a.shape[0]);
+    if (p.channels.empty()) return;
+    a.require_exact_values();
+    a.data();
+    std::vector<std::uint8_t> original(n), result(n);
+    a.typed([&](const auto* data) {
+        using T = std::remove_cv_t<std::remove_pointer_t<decltype(data)>>;
+        auto* values = const_cast<T*>(data);
+        for (const auto& c : p.channels) {
+            require(c.channel < a.shape[0], "channel out of bounds");
+            const Grid g(a.spatial());
+            T* own = values + c.channel * n;
+            for (std::size_t i = 0; i < n; ++i) original[i] = own[i] != 0;
+            result = original;
+            morphology_mask(result, g, MorphFootprint::Ball, c.values[0], static_cast<Morph>(int(c.values[1])), false);
+            for (auto other : channels) if (other != c.channel) {
+                T* cleared = values + other * n;
+                for (std::size_t i = 0; i < n; ++i) if (result[i] && !original[i]) cleared[i] = T(0);
+            }
+            for (std::size_t i = 0; i < n; ++i) own[i] = T(result[i]);
+        }
     });
 }
 inline std::vector<std::vector<std::size_t>> connected_components(const std::vector<double>& input, const Grid& g, bool full) {
