@@ -57,7 +57,7 @@ public:
     // cacheBytes is the budget of the process memory cache (0: the RAM cache
     // setting), set by the first state of the process; every volume and
     // Lasagna dataset the application opens shares that cache
-    // (vc::VolumeCaches::process()).
+    // (vcr::cache::processMemoryCache).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 

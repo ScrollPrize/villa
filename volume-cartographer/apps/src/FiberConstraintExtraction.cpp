@@ -193,13 +193,13 @@ int runFiberConstraintExtraction(int argc, char** argv)
     // One decoded-chunk budget and one remote cache root for the run: every
     // dataset opened below is linked to the process caches.
     {
-        vc::ProcessCacheSettings caches;
+        vcr::cache::ProcessCacheSettings caches;
         const auto cacheMode=cfg.value("normal_cache_mode",std::string("auto"));
         if(cacheMode=="auto") caches.memoryAvailableFraction=cfg.value("normal_cache_fraction",0.5);
         else if(cacheMode!="fixed") throw std::invalid_argument("normal_cache_mode must be fixed or auto");
         else if(cfg.contains("normal_cache_bytes")) caches.memoryBytes=cfg.at("normal_cache_bytes").get<std::size_t>();
-        caches.remoteCacheRoot=cfg.at("remote_cache").get<std::string>();
-        vc::VolumeCaches::configureProcess(caches);
+        caches.diskRoot=cfg.at("remote_cache").get<std::string>();
+        vcr::cache::configureProcessCaches(caches);
     }
     auto normalInput=openFiberConstraintSource(cfg,"normal",scan,open);
     auto dataset=std::move(normalInput.dataset);

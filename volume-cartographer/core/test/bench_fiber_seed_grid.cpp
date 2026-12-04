@@ -43,7 +43,7 @@ int main(int argc,char** argv)
         const double scale=scales.traceToBaseScale;manifest.workingToBaseScale=scale;
         vc::lasagna::LasagnaDataset dataset(manifest);
         // cache_bytes is the process memory budget the field and the normals share.
-        vc::VolumeCaches::configureProcess({.memoryBytes=cfg.value("cache_bytes",size_t(1)<<30)});
+        vcr::cache::configureProcessCaches({.memoryBytes=cfg.value("cache_bytes",size_t(1)<<30)});
         FiberPredictionFieldOptions options;options.enableWidth=true;
         FiberPredictionField field(dataset,options);
         vc::lasagna::LasagnaNormalSampler normals{vc::lasagna::LasagnaDataset(vc::lasagna::fiberNormalManifest(manifest))};

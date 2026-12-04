@@ -7,7 +7,7 @@
 #include "VCSettings.hpp"
 #include "OpenedVolumes.hpp"
 #include "vc/core/util/Logging.hpp"
-#include "vc/core/util/VolumeCaches.hpp"
+#include <vc_reader/cache.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -273,7 +273,7 @@ CState::CState(QObject* parent, CState* objectStoreOwner, std::size_t cacheBytes
         // The RAM cache setting is the budget of the process memory cache that
         // every volume and Lasagna dataset opened from here on shares.
         try {
-            vc::VolumeCaches::configureProcess({.memoryBytes = cacheBytes ? cacheBytes : std::size_t(gib) << 30});
+            vcr::cache::configureProcessCaches({.memoryBytes = cacheBytes ? cacheBytes : std::size_t(gib) << 30});
         } catch (const std::logic_error& error) {
             Logger()->warn("The memory cache keeps the budget it was created with: {}", error.what());
         }

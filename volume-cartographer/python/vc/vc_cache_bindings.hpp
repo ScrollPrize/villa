@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vc/core/util/VolumeCaches.hpp"
+#include <vc_reader/cache.hpp>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -19,15 +19,13 @@ inline void bindCacheConfiguration(nanobind::module_& m)
     m.def("configure_caches",
           [](std::optional<std::size_t> memoryBytes, std::optional<double> memoryAvailableFraction,
              const std::optional<std::string>& remoteCacheRoot) {
-              vc::ProcessCacheSettings settings;
-              settings.memoryBytes = memoryBytes;
-              settings.memoryAvailableFraction = memoryAvailableFraction;
-              if (remoteCacheRoot) settings.remoteCacheRoot = *remoteCacheRoot;
-              vc::VolumeCaches::configureProcess(settings);
+              vcr::cache::configureProcessCaches(
+                  {memoryBytes, memoryAvailableFraction, remoteCacheRoot.value_or(std::string())});
           },
           "memory_bytes"_a = nb::none(), "memory_available_fraction"_a = nb::none(),
           "remote_cache_root"_a = nb::none(),
           "Set the caches every dataset opened by this process shares: the decoded-chunk memory "
           "budget (bytes, or a fraction of available memory) and the remote disk cache root. "
-          "Call it once, before the first read; another budget or root afterwards raises.");
+          "Call it before the first read: a change to or from a fraction afterwards raises, and "
+          "another root applies to what is opened from then on.");
 }

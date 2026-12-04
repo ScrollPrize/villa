@@ -187,9 +187,10 @@ void givesALocalServiceTheCachedArrays(const fs::path& directory)
         group.sourceLocation = "https://data.example/s/" + group.relativeZarrKey;
         group.zarrPath.clear();
     }
-    // The dataset's caches name the remote cache root its arrays are kept under.
+    // The process caches name the remote cache root its arrays are kept under.
+    vcr::cache::configureProcessCaches({.diskRoot = cacheRoot});
     const auto lasagna = vc3d::spiral::projectLasagna(
-        vc::lasagna::LasagnaDataset(manifest).withDetachedCaches(vc::VolumeCaches::detached(0, cacheRoot)),
+        vc::lasagna::LasagnaDataset(manifest),
         "/project/s.lasagna.json", "run-4");
     require(lasagna.error.empty() && lasagna.stores.at("normal_x") == "https://data.example/s/s_nx.ome.zarr",
             "a remote dataset's stores are remote locations: " + lasagna.error);

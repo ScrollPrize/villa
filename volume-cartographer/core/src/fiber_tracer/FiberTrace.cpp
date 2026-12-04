@@ -3923,7 +3923,7 @@ public:
             options.dtype = meta.dtype;
             options.fillValue = meta.raw.value("fill_value", nlohmann::json(0));
             options.identity = "live:" + std::to_string(generation) + ":" + vc::lasagna::lasagnaGroupSourceLocation(*group);
-            options.memoryCache = arrays_.caches->memory();
+            options.memoryCache = vcr::cache::processMemoryCache();
             // The gate waits on the sampling thread, where a case queue can
             // switch cases and cancel the wait.
             options.callerThreadOnly = true;

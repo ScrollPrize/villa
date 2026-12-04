@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -10,7 +11,6 @@
 
 #include <vc_reader/zarr.hpp>
 
-#include "vc/core/util/VolumeCaches.hpp"
 
 #include <atomic>
 
@@ -29,6 +29,13 @@ public:
 
     ~Volume() noexcept;
 
+
+    // The volume at a path or URL: New or NewFromUrl. Tools that are given a
+    // location open it here, and read it with openLevel.
+    static std::shared_ptr<Volume> Open(const std::string& location);
+    // One level named by its own path or URL (volume/3): that level of the
+    // volume it lies in, at its place in the volume's pyramid.
+    static vcr::zarr::OpenedArray OpenLevel(const std::string& levelLocation);
 
     static std::shared_ptr<Volume> New(std::filesystem::path path);
 
@@ -71,22 +78,18 @@ public:
     // (s3:// for signed S3). Working level L is physical pyramid level
     // L + baseScaleLevel().
     [[nodiscard]] std::string sourceLocation() const;
-    // The options every read of this volume's chunks opens it with: the
-    // volume's caches (the shared memory cache; for a remote volume the disk
-    // cache directory, VC's remote settings and the VC3D cache folder) and its
-    // credentials. Readers add nothing cache-related: the memory cache is the
-    // one every other reader of volume data uses.
+    // The options every read of this volume's chunks opens it with
+    // (vc::settings::volumeOpenOptions) and its credentials.
     [[nodiscard]] vcr::zarr::OpenOptions sourceOpenOptions() const;
     // The same without the memory cache, for metadata and for reads that must
-    // not keep their chunks (see vc::VolumeCaches::uncachedOpenOptions).
+    // not keep their chunks (vc::settings::uncachedVolumeOpenOptions).
     [[nodiscard]] vcr::zarr::OpenOptions uncachedSourceOpenOptions() const;
+    // One level of this volume, read through the process caches: working
+    // level `level` (physical level level + baseScaleLevel()), or the level
+    // stored as group `physical`. std::out_of_range when it is not stored.
+    [[nodiscard]] vcr::zarr::OpenedArray openLevel(int level = 0) const;
+    [[nodiscard]] vcr::zarr::OpenedArray openPhysicalLevel(int physical) const;
 
-    // The cache infrastructure this volume reads through: the process caches
-    // from construction.
-    [[nodiscard]] const std::shared_ptr<vc::VolumeCaches>& caches() const noexcept { return caches_; }
-    // WARNING: detaches this volume from the shared caches. Tests and
-    // cold-read benchmarks only; see vc::VolumeCaches::detached().
-    void detachCaches(std::shared_ptr<vc::VolumeCaches> detached);
 
     [[nodiscard]] int sliceWidth() const noexcept;
     [[nodiscard]] int sliceHeight() const noexcept;
@@ -129,5 +132,4 @@ protected:
     std::optional<std::int64_t> channel_, channelCount_;
     std::string sourceVolumeId_;
     vcr::zarr::Access remoteAccess_;
-    std::shared_ptr<vc::VolumeCaches> caches_ = vc::VolumeCaches::process();
 };

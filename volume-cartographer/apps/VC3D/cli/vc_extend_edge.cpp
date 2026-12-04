@@ -32,9 +32,7 @@ namespace
 // cubes the walk reads repeatedly.
 std::shared_ptr<vcr::Array> openLevel0(const std::string& where)
 {
-    auto volume = vcr::zarr::isRemote(where) ? Volume::NewFromUrl(where) : Volume::New(fs::path(where));
-    auto opened = std::make_shared<vcr::zarr::OpenedArray>(
-        vcr::zarr::openPyramidLevel(volume->sourceLocation(), volume->baseScaleLevel(), volume->sourceOpenOptions()));
+    auto opened = std::make_shared<vcr::zarr::OpenedArray>(Volume::Open(where)->openLevel(0));
     return std::shared_ptr<vcr::Array>(opened, opened->array.get());
 }
 

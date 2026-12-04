@@ -43,7 +43,7 @@ struct Store::Impl {
     bool remote = false;
     Access access;
     int connections = 16;
-    std::shared_ptr<HttpClient> http;
+    bool signs = false;  // a writable S3 store: requests go through client()
     detail::StoreReader reader;
     std::mutex mutex;  // guards reader and access across a key reload
 
@@ -53,12 +53,19 @@ struct Store::Impl {
         while (location.size() > 1 && location.back() == '/')
             location.pop_back();
         reader = detail::storeReader(access, connections);
-        if (remote && writable()) {
-            HttpOptions options;
-            options.connections = connections;
+        signs = remote && writable();
+    }
+
+    // The process's client for the store's current keys.
+    std::shared_ptr<HttpClient> client()
+    {
+        HttpOptions options;
+        options.connections = connections;
+        {
+            std::lock_guard lock(mutex);
             options.auth = access.auth;
-            http = std::make_shared<HttpClient>(options);
         }
+        return httpClient(options);
     }
 
     bool writable() const { return location.starts_with("s3://") && access.kind == Access::Kind::S3; }
@@ -85,8 +92,6 @@ struct Store::Impl {
             if (!access.fromEnvironment)
                 throw;
             reloadEnvironmentKeys(access);
-            if (http)
-                http->set_auth(access.auth);
             reader = detail::storeReader(access, connections);
         }
         return request();
@@ -123,7 +128,7 @@ void Store::write(const std::string& name, std::string_view data, Durability dur
         return;
     }
     impl_->needWritable();
-    impl_->signedRequest([&] { impl_->http->put(impl_->url(name), data.data(), data.size()); });
+    impl_->signedRequest([&] { impl_->client()->put(impl_->url(name), data.data(), data.size()); });
 }
 
 void Store::writeFile(const std::string& name, const fs::path& file) const
@@ -151,11 +156,11 @@ void Store::writeFile(const std::string& name, const fs::path& file) const
     std::vector<char> buffer(std::size_t(std::min<std::uint64_t>(std::max<std::uint64_t>(kPartBytes, bytes / 9000 + 1), std::max<std::uint64_t>(bytes, 1))));
     if (bytes <= kPartBytes) {
         in.read(buffer.data(), std::streamsize(bytes));
-        impl_->signedRequest([&] { impl_->http->put(impl_->url(name), buffer.data(), std::size_t(bytes)); });
+        impl_->signedRequest([&] { impl_->client()->put(impl_->url(name), buffer.data(), std::size_t(bytes)); });
         return;
     }
     const auto url = impl_->url(name);
-    const auto started = impl_->signedRequest([&] { return impl_->http->post(url + "?uploads=", "", 0); });
+    const auto started = impl_->signedRequest([&] { return impl_->client()->post(url + "?uploads=", "", 0); });
     const auto open = started.find("<UploadId>"), close = started.find("</UploadId>");
     if (open == std::string::npos || close == std::string::npos) throw std::runtime_error("starting an upload of " + url + ": no UploadId");
     const auto id = started.substr(open + 10, close - open - 10);
@@ -166,17 +171,17 @@ void Store::writeFile(const std::string& name, const fs::path& file) const
             const auto size = std::size_t(std::min<std::uint64_t>(buffer.size(), bytes - sent));
             if (!in.read(buffer.data(), std::streamsize(size))) throw std::runtime_error("cannot read " + utf8String(file));
             const auto partUrl = url + "?partNumber=" + std::to_string(part) + "&uploadId=" + id;
-            const auto etag = impl_->signedRequest([&] { return impl_->http->put_part(partUrl, buffer.data(), size); });
+            const auto etag = impl_->signedRequest([&] { return impl_->client()->put_part(partUrl, buffer.data(), size); });
             done += "<Part><PartNumber>" + std::to_string(part) + "</PartNumber><ETag>" + etag + "</ETag></Part>";
             sent += size;
         }
         done += "</CompleteMultipartUpload>";
-        const auto answer = impl_->signedRequest([&] { return impl_->http->post(url + "?uploadId=" + id, done.data(), done.size()); });
+        const auto answer = impl_->signedRequest([&] { return impl_->client()->post(url + "?uploadId=" + id, done.data(), done.size()); });
         // S3 may answer 200 and still report a failure in the body.
         if (answer.find("<Error>") != std::string::npos) throw std::runtime_error("completing an upload of " + url + ": " + answer);
     } catch (...) {
         try {
-            impl_->http->remove(url + "?uploadId=" + id);
+            impl_->client()->remove(url + "?uploadId=" + id);
         } catch (...) {
         }
         throw;
@@ -198,7 +203,7 @@ bool Store::readFile(const std::string& name, const fs::path& file) const
         fs::copy_file(source, temporary, fs::copy_options::overwrite_existing);
         return finish(true);
     }
-    if (!impl_->http) {
+    if (!impl_->signs) {
         const auto data = read(name);
         if (!data) return false;
         atomicWrite(file, *data);
@@ -206,7 +211,7 @@ bool Store::readFile(const std::string& name, const fs::path& file) const
     }
     std::ofstream out;
     const auto response = impl_->signedRequest([&] {
-        return impl_->http->get_stream(impl_->url(name), [&] {
+        return impl_->client()->get_stream(impl_->url(name), [&] {
             out.close();
             out.open(temporary, std::ios::binary | std::ios::trunc);
             if (!out) throw std::runtime_error("cannot write " + utf8String(temporary));
@@ -227,8 +232,8 @@ bool Store::exists(const std::string& name) const
         std::error_code ec;
         return fs::exists(utf8Path(impl_->location) / utf8Path(name), ec);
     }
-    if (!impl_->http) return read(name).has_value();
-    return impl_->signedRequest([&] { return impl_->http->head(impl_->url(name)); });
+    if (!impl_->signs) return read(name).has_value();
+    return impl_->signedRequest([&] { return impl_->client()->head(impl_->url(name)); });
 }
 
 bool Store::remove(const std::string& name) const
@@ -257,7 +262,7 @@ void Store::discard(const std::string& name) const
         return;
     }
     impl_->needWritable();
-    impl_->signedRequest([&] { impl_->http->remove(impl_->url(name)); });
+    impl_->signedRequest([&] { impl_->client()->remove(impl_->url(name)); });
 }
 
 bool Store::removeAll() const

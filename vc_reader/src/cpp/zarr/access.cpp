@@ -376,10 +376,10 @@ void listPages(const Access& access, const std::string& location, std::string_vi
     HttpOptions options;
     options.connections = 1;
     options.auth = access.auth;
-    HttpClient http(options);
+    const auto http = httpClient(options);
     std::string token;
     do {
-        const auto page = fetchPage(http, request, delimiter, token, 1000);
+        const auto page = fetchPage(*http, request, delimiter, token, 1000);
         visit(page, request.prefixKey);
         token = page.nextContinuationToken;
     } while (!token.empty());
@@ -393,8 +393,7 @@ Listing listPage(const Access& access, const std::string& location, const std::s
     HttpOptions options;
     options.connections = 1;
     options.auth = access.auth;
-    HttpClient http(options);
-    const auto page = fetchPage(http, request, "/", continuationToken, maxKeys);
+    const auto page = fetchPage(*httpClient(options), request, "/", continuationToken, maxKeys);
     Listing listing;
     for (const auto& object : page.objects) {
         auto key = object.key.substr(request.prefixKey.size());
@@ -491,7 +490,7 @@ detail::StoreReader detail::storeReader(const Access& access, int connections)
     HttpOptions options;
     options.connections = connections;
     options.auth = access.auth;
-    auto http = std::make_shared<HttpClient>(options);
+    auto http = httpClient(options);
     return [access, http](const std::string& location, const std::string& name) -> std::optional<std::string> {
         if (!isRemote(location))
             return localDocument(location, name);

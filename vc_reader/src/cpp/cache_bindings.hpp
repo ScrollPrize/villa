@@ -3,6 +3,7 @@
 #include <vc_reader/array.hpp>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/function.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
@@ -54,10 +55,15 @@ inline void bind(nanobind::module_& m)
           nb::call_guard<nb::gil_scoped_release>());
     m.def("process_memory_cache", &processMemoryCache,
           "The one decoded-chunk MemoryCache of this process, created on first use. Not for forked workers.");
-    m.def("configure_process_memory_cache", [](std::size_t maxBytes, double availableFraction) {
-              configureProcessMemoryCache({maxBytes, availableFraction});
-          }, "max_bytes"_a = kDefaultProcessMemoryCacheBytes, "available_fraction"_a = 0.,
-          "Set the process memory cache's budget; a byte budget also resizes an existing cache.");
+    m.def("configure_process_caches",
+          [](std::optional<std::size_t> memoryBytes, std::optional<double> memoryAvailableFraction,
+             const std::optional<std::string>& diskRoot) {
+              configureProcessCaches({memoryBytes, memoryAvailableFraction, diskRoot.value_or(std::string())});
+          },
+          "memory_bytes"_a = nb::none(), "memory_available_fraction"_a = nb::none(), "disk_root"_a = nb::none(),
+          "Set the caches every reader of this process shares: the decoded-chunk memory budget (bytes, which "
+          "also resizes an existing cache, or a fraction of available memory) and the disk cache directory "
+          "of remote sources. What is left out keeps its value.");
     m.def("process_memory_cache_created", &processMemoryCacheCreated);
 }
 } // namespace vcr::cache::python

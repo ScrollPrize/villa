@@ -33,25 +33,13 @@ std::string stripSlashes(std::string text)
     return text;
 }
 
-// One HTTP client for every anonymous metadata request of the process: its
-// connections and its certificate store are set up once. Credentials belong
-// to their Access, so a signed request takes a client of its own.
-const StoreReader& anonymousReader()
-{
-    static const StoreReader reader = storeReader(Access{});
-    return reader;
-}
-
 // The store's answer: the document, or nullopt when the store says it has
 // none (404). Anything else - no connection, a server error, no permission -
 // throws and is never taken for an answer.
 std::optional<std::string> fromStore(const std::string& location, const std::string& name,
                                      const OpenOptions& options)
 {
-    const auto& access = options.access;
-    if (access.kind == Access::Kind::Anonymous && access.endpoint.empty())
-        return anonymousReader()(location, name);
-    return storeReader(access)(location, name);
+    return storeReader(options.access)(location, name);
 }
 
 // What is known of one document: its text, that the store has none, or nothing.

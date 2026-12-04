@@ -25,7 +25,7 @@ int main(int argc, char** argv)
             // The process has one remote cache root: a request naming
             // another one than an earlier request fails.
             if (!cache.empty())
-                vc::VolumeCaches::configureProcess({.remoteCacheRoot = cache});
+                vcr::cache::configureProcessCaches({.diskRoot = cache});
             const auto& key = manifest;
             if (!datasets.contains(key)) {
                 vc::lasagna::LasagnaDatasetOpenOptions options;

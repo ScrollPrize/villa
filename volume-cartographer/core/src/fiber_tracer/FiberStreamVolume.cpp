@@ -108,14 +108,14 @@ class CTChecks {
     vcr::zarr::OpenedArray ct;
     static vcr::zarr::OpenedArray open(const Volume& v,int level) {
         try {
-            return vcr::zarr::openPyramidLevel(v.sourceLocation(),level,v.sourceOpenOptions());
+            return v.openPhysicalLevel(level);
         } catch(const std::out_of_range&) {
             throw std::invalid_argument("CT level unavailable");
         }
     }
 public:
     CTChecks(const std::string& path,int requestedLevel):
-        volume(path.find("://")==std::string::npos ? Volume::New(path) : Volume::NewFromUrl(path)),
+        volume(Volume::Open(path)),
         ct(open(*volume,requestedLevel)) {
         if(ct.meta.type.kind!='u'||ct.meta.itemsize()!=1)throw std::invalid_argument("CT checks read uint8 volumes");
     }

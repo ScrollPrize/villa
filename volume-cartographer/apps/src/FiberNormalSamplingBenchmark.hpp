@@ -88,6 +88,6 @@ inline nlohmann::json benchmarkFiberNormalSampling(const nlohmann::json& config,
     const auto valid=std::count_if(actual.begin(),actual.end(),[](const auto& n){return n.valid;});
     return {{"points",count},{"unique_points",seed.size()},{"batch_points",batch},{"workers",workers},
         {"repetitions",repetitions},{"minimum_measurement_seconds",minimumSeconds},
-        {"valid_normals",valid},{"bit_exact",true},{"cache_bytes",dataset.caches()->memory()->nbytes()},
+        {"valid_normals",valid},{"bit_exact",true},{"cache_bytes",vcr::cache::processMemoryCache()->nbytes()},
         {"channel_cache",options.channelCache},{"corners",summary(oldTimes)},{"policy",summary(newTimes)},{"runs",runs}};
 }

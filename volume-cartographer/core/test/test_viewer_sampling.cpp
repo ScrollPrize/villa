@@ -198,9 +198,8 @@ TEST_CASE("frames sample the caches only; the background read completes them")
     Fixture f;
     for (const auto sampling : {0, 1}) {
         CAPTURE(int(sampling));
-        // A cold memory cache for each pass: the volume reads through detached
-        // caches instead of the process cache the first pass filled.
-        f.volume->detachCaches(vc::VolumeCaches::detached(64 << 20));
+        // A cold memory cache for each pass.
+        vcr::cache::processMemoryCache()->clear();
         OpenedVolumes opened;
         const auto levels = openLevels(opened, *f.volume);
         const auto what = sampleOf(levels, 0, 1, sampling, {0.0f});

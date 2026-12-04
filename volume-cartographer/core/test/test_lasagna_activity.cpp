@@ -92,10 +92,10 @@ TEST_CASE("A dataset's meter sees the reads of the samplers built from it, and k
         CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);
     }
     CHECK(meter->disk_completed == afterFirst);
-    // Through caches of its own it reads the chunk again, into that meter.
-    const auto cold = derived.withDetachedCaches(vc::VolumeCaches::detached(std::size_t(1) << 20));
+    // With the memory cache emptied it reads the chunk again, into that meter.
+    vcr::cache::processMemoryCache()->clear();
     {
-        const vc::lasagna::LasagnaNormalSampler sampler(cold);
+        const vc::lasagna::LasagnaNormalSampler sampler(derived);
         CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);
     }
     CHECK(meter->disk_completed > afterFirst);

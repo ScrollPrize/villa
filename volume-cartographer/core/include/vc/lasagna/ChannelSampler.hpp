@@ -45,7 +45,7 @@ inline uint8_t encodedLasagnaByteValue(double value)
 // bindings made here.
 struct LasagnaGroupArrays {
     explicit LasagnaGroupArrays(const LasagnaDataset& dataset, bool channelCache = false)
-        : dataset(&dataset), caches(dataset.caches()), channelCache(channelCache) {}
+        : dataset(&dataset), channelCache(channelCache) {}
     // Arrays opened without a memory cache (openLasagnaGroupArrayUncached),
     // for bindings that are only inspected (shape, chunks, spacing, dtype) or
     // read once in one pass: checking a dataset creates no cache, and a
@@ -58,7 +58,6 @@ struct LasagnaGroupArrays {
         return arrays;
     }
     const LasagnaDataset* dataset;                 // read when a channel is bound
-    std::shared_ptr<vc::VolumeCaches> caches;      // the dataset's
     bool memoryCached = true;
     bool channelCache = false;
     std::size_t readerThreads=0;

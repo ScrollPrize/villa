@@ -21,8 +21,8 @@ namespace vcr::reader_cuda { class Reader; class Pool; }
 
 // The pyramid levels of volumes that VC3D's tools sample, each opened once and
 // shared. Their decoded chunks are held in the process memory cache
-// (vc::VolumeCaches::process()), which every volume and Lasagna dataset the
-// application opens is linked to from its construction; CState sets its budget
+// (vcr::cache::processMemoryCache), which every volume and Lasagna dataset
+// reads through; CState sets its budget
 // from the RAM cache setting before the first volume is read.
 class OpenedVolumes {
 public:

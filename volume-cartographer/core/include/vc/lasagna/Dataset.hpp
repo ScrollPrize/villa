@@ -1,7 +1,7 @@
 #pragma once
 
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include <vc_reader/native/reader_types.hpp>
-#include "vc/core/util/VolumeCaches.hpp"
 #include "vc/lasagna/Manifest.hpp"
 
 #include <cstddef>
@@ -39,10 +39,6 @@ struct LasagnaDatasetOpenOptions {
     // (samplers, prediction fields, copies of its manifest). The opener knows
     // what the dataset is being read as; it is fixed for the dataset's life.
     std::shared_ptr<vcr::ActivityMeter> activity;
-    // WARNING: LEAVE UNSET. Set, the dataset and its remote manifest are read
-    // through caches of their own. Tests and cold-read benchmarks only; see
-    // vc::VolumeCaches::detached().
-    std::shared_ptr<vc::VolumeCaches> detachedCaches;
 };
 
 struct MaterializedLasagnaManifest {
@@ -94,26 +90,12 @@ public:
     [[nodiscard]] const LasagnaDatasetManifest& manifest() const noexcept;
     [[nodiscard]] bool hasNormalSource() const noexcept;
 
-    // The caches this dataset's arrays are read through.
-    [[nodiscard]] const std::shared_ptr<vc::VolumeCaches>& caches() const noexcept { return caches_; }
-
-    // Another view of this dataset's data (another working scale, renamed
-    // channels, a subset of groups): `manifest` read through this dataset's
-    // caches. Every dataset made from another one is made here.
-    [[nodiscard]] LasagnaDataset derived(LasagnaDatasetManifest manifest) const;
     // This dataset in another working space (LasagnaDatasetManifest::
-    // workingToBaseScale), through the same caches.
+    // workingToBaseScale).
     [[nodiscard]] LasagnaDataset atWorkingScale(double workingToBaseScale) const;
 
-    // WARNING: this dataset detached from the shared caches. Tests and
-    // cold-read benchmarks only; see vc::VolumeCaches::detached().
-    [[nodiscard]] LasagnaDataset withDetachedCaches(std::shared_ptr<vc::VolumeCaches> detached) const;
-
 private:
-    LasagnaDataset(LasagnaDatasetManifest manifest, std::shared_ptr<vc::VolumeCaches> caches);
-
     LasagnaDatasetManifest manifest_;
-    std::shared_ptr<vc::VolumeCaches> caches_;
 };
 
 // A channel group's Zarr array opened through vc_reader and the dataset's

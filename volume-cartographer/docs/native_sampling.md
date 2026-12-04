@@ -10,52 +10,37 @@ shares the cached chunks.
 
 ## Caches
 
-A volume handle carries its cache infrastructure from the moment it is
-constructed, and readers have no cache parameters of their own.
+Every reader of volume data reads through the caches of its process, and
+readers have no cache parameters of their own.
 
-- **The infrastructure** is `vc::VolumeCaches` (`vc/core/util/VolumeCaches.hpp`):
-  one decoded-chunk memory cache and the disk cache root of remote sources.
-  `vc::VolumeCaches::process()` is the one instance of the process. Its memory
-  cache is vc_reader's process memory cache (`vcr::cache::processMemoryCache()`),
-  which vc_object_store's CT readers use as well.
-- **Handles are linked at construction.** `Volume::New`, `Volume::NewFromUrl`,
-  `LasagnaDataset::open`, `LasagnaDataset::openLocation` and a `LasagnaDataset`
-  built from a manifest all hold the process caches (`caches()`). Nothing is
-  allocated then: the memory cache is created by the first array a reader
-  opens, and the remote root is resolved by the first remote read.
-- **Readers take the handle.** `LasagnaNormalSampler`, `FiberPredictionField`,
-  `LasagnaGroupArrays`, `openLasagnaGroupArray` and `Volume::sourceOpenOptions()`
-  read through the handle's caches. None of them accepts a byte budget or a
+- **The caches** are vc_reader's (`vc_reader/cache.hpp`): one decoded-chunk
+  memory cache (`vcr::cache::processMemoryCache()`), which vc_object_store's CT
+  readers use as well, and the disk cache directory of remote sources. Nothing
+  is allocated until a reader opens an array.
+- **Readers use them without being told.** `LasagnaNormalSampler`,
+  `FiberPredictionField`, `LasagnaGroupArrays`, `openLasagnaGroupArray` and
+  `Volume::sourceOpenOptions()` open their arrays with
+  `vc::settings::volumeOpenOptions`. None of them accepts a byte budget or a
   cache, so two readers always share: a sampler built later finds the chunks an
-  earlier one decoded.
-- **Derived datasets keep the caches.** Another working scale
-  (`LasagnaDataset::atWorkingScale`), a changed manifest
-  (`LasagnaDataset::derived`), the predicted sheet normals
-  (`fiberSheetNormalDataset`) and copies read through the caches of the dataset
-  they come from.
-- **One budget and one remote root per process.** A tool passes its cache
-  options once to `vc::VolumeCaches::configureProcess` before it reads
-  (`memoryBytes`, or `memoryAvailableFraction` for a share of available memory,
-  and `remoteCacheRoot`); VC3D passes its RAM cache setting when the first
-  state is created, and `OpenedVolumes` holds the same cache. Without a call the
-  budget is `vcr::cache::kDefaultProcessMemoryCacheBytes` (2 GiB) and the root
-  is the one described under *Cache location and authentication*. A later call
-  with another byte budget resizes the cache; another remote root, or a change
-  to or from a share of available memory once the cache exists, throws
-  `std::logic_error`.
+  earlier one decoded, whichever volume, dataset or view of a dataset it reads.
+- **One budget and one cache directory.** A tool passes its cache options to
+  `vcr::cache::configureProcessCaches` before it reads (`memoryBytes`, or
+  `memoryAvailableFraction` for a share of available memory, and `diskRoot`);
+  VC3D passes its RAM cache setting when the first state is created. Without a
+  call the budget is `vcr::cache::kDefaultProcessMemoryCacheBytes` (2 GiB) and
+  the directory is the one described under *Cache location and authentication*.
+  A later call with another byte budget resizes the cache; a change to or from
+  a share of available memory once the cache exists throws `std::logic_error`.
+  Arrays opened after another directory is set are cached there.
 - **Remote data always has its disk cache.** A remote volume or channel group
-  cannot be opened without one: it uses the remote root of its caches.
+  cannot be opened without one.
 - **Reads that keep nothing** use `Volume::uncachedSourceOpenOptions()`,
-  `openLasagnaGroupArrayUncached` or `LasagnaGroupArrays::uncached`:
-  metadata checks, one pass over every chunk, the stored source of a computed
-  array. They open without a memory cache (the disk cache stays) and never
-  create a cache of their own.
-- **Detaching is explicit.** `vc::VolumeCaches::detached(memoryBytes, root)`
-  makes caches apart from the process caches, given to a handle with
-  `LasagnaDatasetOpenOptions::detachedCaches`,
-  `LasagnaDataset::withDetachedCaches` or `Volume::detachCaches`. A detached
-  handle re-reads what the process already holds; it is for tests that count
-  reads and benchmarks of cold reads, never for application or tool code.
+  `openLasagnaGroupArrayUncached` or `LasagnaGroupArrays::uncached`
+  (`vc::settings::uncachedVolumeOpenOptions`): metadata checks, one pass over
+  every chunk, the stored source of a computed array. They open without a
+  memory cache (the disk cache stays) and never create a cache of their own.
+- **There are no separate caches.** A test that needs a cold read empties the
+  memory cache (`MemoryCache::clear`).
 
 Python: `vc.volume.configure_caches` and `vc.fiber_trace.configure_caches`
 (`memory_bytes`, `memory_available_fraction`, `remote_cache_root`) set the
@@ -99,8 +84,8 @@ earlier gate are not reused.
 ## Cache location and authentication
 
 The remote cache root of the process caches is
-`vc::settings::remoteCachePath()` unless `vc::VolumeCaches::configureProcess`
-named another one. `vcr::zarr::selectedVc3dCacheRoot()` resolves it without
+`vc::settings::remoteCachePath()`: the directory given to
+`vcr::cache::configureProcessCaches`, else VC3D's configured one. `vcr::zarr::selectedVc3dCacheRoot()` resolves it without
 creating directories:
 
 1. Explicit `{"version": 1, "root": "/absolute/path"}` in

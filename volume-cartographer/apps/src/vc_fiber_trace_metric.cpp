@@ -323,7 +323,7 @@ int main(int argc, char** argv)
 
         // --cache-gib and --remote-cache-dir set the process caches every
         // dataset below is linked to.
-        vc::VolumeCaches::configureProcess({.memoryBytes = options.cacheBytes, .remoteCacheRoot = options.remoteCacheDir});
+        vcr::cache::configureProcessCaches({.memoryBytes = options.cacheBytes, .diskRoot = options.remoteCacheDir});
         vc::lasagna::LasagnaDatasetOpenOptions datasetOptions;
 
         const auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(
