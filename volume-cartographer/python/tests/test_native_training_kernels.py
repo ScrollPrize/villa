@@ -1,5 +1,10 @@
 """Native CPU preparation APIs; select an isolated build with --vc-build-python."""
 import gc
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -236,3 +241,23 @@ def test_real_ct_patch_end_to_end(request):
     assert error.max() <= 1e-6 * scale
     assert error.mean() <= 1e-7 * scale
     print(f"real CT: {path}, origin XYZ={xyz_origin}, shape={sampled.shape}, nonzero={np.count_nonzero(sampled)}")
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or importlib.util.find_spec("torch") is None,
+                    reason="Apple Silicon torch/OpenMP compatibility")
+@pytest.mark.parametrize("imports", ["import torch; import vc.volume", "import vc.volume; import torch"])
+def test_training_kernels_next_to_torch(imports):
+    env = os.environ.copy()
+    env.pop("DYLD_LIBRARY_PATH", None)
+    env.pop("KMP_DUPLICATE_LIB_OK", None)
+    root = Path(native.__file__).resolve().parents[1]
+    script = f"""
+import sys
+sys.path.insert(0, {str(root)!r})
+{imports}
+import numpy as np
+a = torch.arange(4096, dtype=torch.float32).reshape(4, 32, 32)
+b = vc.volume.fiber3d_value_transform(a.numpy(), np.ones(a.shape, bool), 'minmax', 1., 0., 1.)
+torch.testing.assert_close(torch.from_numpy(b), a / a.max())
+"""
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=90)

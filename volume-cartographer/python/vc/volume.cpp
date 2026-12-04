@@ -354,7 +354,23 @@ nb::ndarray<float, nb::numpy, nb::c_contig> fiber3DValueTransform(
 
 NB_MODULE(volume, m)
 {
+#ifdef VC_LAZY_NORMAL_SAMPLER
+    m.def("__getattr__", [](const std::string& name) -> nb::object {
+        if (name == "NormalSampler")
+            return nb::module_::import_("vc._normal_sampler").attr("NormalSampler");
+        throw nb::attribute_error(("module 'vc.volume' has no attribute '" + name + "'").c_str());
+    });
+    m.def("__dir__", []() {
+        auto dict = nb::module_::import_("vc.volume").attr("__dict__");
+        nb::list names(dict.attr("keys")());
+        names.append("NormalSampler");
+        return names;
+    });
+    m.attr("__all__") = nb::make_tuple("NormalSampler", "generate_fiber3d_coords",
+                                      "fiber3d_value_transform");
+#else
     bindNormalSampler(m);
+#endif
     m.doc() = "Fiber3D training kernels and the Lasagna normal sampler";
     m.def("generate_fiber3d_coords",
           &generateFiber3DCoords,
