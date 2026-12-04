@@ -53,9 +53,9 @@ std::optional<std::string> readFile(const fs::path& path)
 // One HTTP client for every anonymous metadata request of the process: its
 // connections and its certificate store are set up once. Credentials belong
 // to their Access, so a signed request takes a client of its own.
-const MetadataReader& anonymousReader()
+const StoreReader& anonymousReader()
 {
-    static const MetadataReader reader = metadataReader(Access{});
+    static const StoreReader reader = storeReader(Access{});
     return reader;
 }
 
@@ -65,12 +65,10 @@ const MetadataReader& anonymousReader()
 std::optional<std::string> fromStore(const std::string& location, const std::string& name,
                                      const OpenOptions& options)
 {
-    if (options.metadata)
-        return options.metadata(location, name);
     const auto& access = options.access;
     if (access.kind == Access::Kind::Anonymous && access.endpoint.empty())
         return anonymousReader()(location, name);
-    return metadataReader(access)(location, name);
+    return storeReader(access)(location, name);
 }
 
 // What is known of one document: its text, that the store has none, or nothing.

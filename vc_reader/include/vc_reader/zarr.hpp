@@ -120,11 +120,6 @@ std::optional<Auth> awsCredentials(const std::string& profile = {});
 // A bucket's region from S3's x-amz-bucket-region header (cached); nullopt if unknown.
 std::optional<std::string> bucketRegion(const std::string& bucket);
 
-// Reads one metadata object (e.g. ".zarray") of a node. nullopt only when it does not
-// exist; any other failure throws (std::filesystem::filesystem_error for a local one).
-using MetadataReader = std::function<std::optional<std::string>(const std::string& location, const std::string& name)>;
-MetadataReader metadataReader(const Access& access, int connections = 4);
-
 // ---- disk caches ---------------------------------------------------------------------
 
 // VC3D's cache directory name for a remote volume: <last path part>-<fnv1a64 hex>.
@@ -206,7 +201,6 @@ struct OpenOptions {
     // offline: a chunk in no cache reads as fill and is recorded (Array::offline_misses)
     // instead of raising CacheMiss. Metadata must still be cached.
     bool offlineFill = false;
-    MetadataReader metadata;        // replaces direct metadata requests (e.g. a caller's metadata cache)
 };
 
 // Where a pyramid level's voxels sit in level-0 voxel coordinates, per spatial axis
@@ -262,12 +256,12 @@ grid::Level gridLevel(const OpenedArray& opened, const LevelPlacement& working =
 // opening offline). CacheMiss offline when no cache holds them.
 const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options);
 
-struct ArrayHints {
-    std::optional<std::string> group, levelKey;  // inferred from a digits-only last path part when absent
-    std::optional<Json> metadata;                // already-read .zarray/zarr.json
-    std::optional<Json> attributes;              // already-read array attributes
-};
-OpenedArray openArray(const std::string& location, const OpenOptions& options, ArrayHints hints = {});
+// Opens the array at `location`: a path or a URL is all an open takes. The files of a
+// remote store are read once and then come from this process and the disk caches
+// (OpenOptions::cacheDirs), its metadata like its chunks; a remote store is immutable to
+// its readers (forgetKeptMetadata reads one again). A digits-only last path part is a
+// level of the store above it (OpenedArray::store, levelKey).
+OpenedArray openArray(const std::string& location, const OpenOptions& options);
 // Whether the node at a location is an array (otherwise open it as a Group).
 bool isArrayNode(const std::string& location, const OpenOptions& options);
 

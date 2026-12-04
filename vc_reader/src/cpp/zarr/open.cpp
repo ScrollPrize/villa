@@ -140,7 +140,13 @@ std::optional<Json> readArrayDocument(const std::string& location, const OpenOpt
     return std::nullopt;
 }
 
-OpenedArray openArray(const std::string& input, const OpenOptions& options, ArrayHints hints)
+OpenedArray openArray(const std::string& input, const OpenOptions& options)
+{
+    return detail::openArrayAs(input, options, std::nullopt);
+}
+
+OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& options, std::optional<Json> document,
+                                std::optional<Json> attributes)
 {
     if (options.readMode != "mmap" && options.readMode != "slab")
         throw std::invalid_argument("read_mode must be 'mmap' or 'slab'");
@@ -154,18 +160,12 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
     if (options.cacheMaxBytes && remote && options.cacheDirs.empty())
         throw std::invalid_argument("cache_max_bytes requires cache directories");
 
-    std::optional<std::string> group = hints.group, levelKey = hints.levelKey;
-    if (group) {
-        *group = stripSlashes(*group);
-        if (!levelKey)
-            levelKey = location.substr(group->size() + 1);
-    } else if (!levelKey) {
-        // An OME-Zarr level is a digits-only path under its group.
-        const auto slash = location.rfind('/');
-        if (slash != std::string::npos && slash > 0 && digits(location.substr(slash + 1))) {
-            group = location.substr(0, slash);
-            levelKey = location.substr(slash + 1);
-        }
+    // An OME-Zarr level is a digits-only path under its group.
+    std::optional<std::string> group, levelKey;
+    if (const auto slash = location.rfind('/');
+        slash != std::string::npos && slash > 0 && digits(location.substr(slash + 1))) {
+        group = location.substr(0, slash);
+        levelKey = location.substr(slash + 1);
     }
 
     const auto& access = options.access;
@@ -173,8 +173,8 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
 
     OpenedArray out;
     out.location = location;
-    if (hints.metadata) {
-        out.meta = parseArrayMeta(*hints.metadata);
+    if (document) {
+        out.meta = parseArrayMeta(*document);
     } else {
         const auto meta = readArrayDocument(location, options);
         if (!meta && offline)
@@ -186,8 +186,8 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
     out.levelKey = levelKey.value_or("");
     out.attributes = v3Attributes(out.meta);
     out.attributesRead = out.meta.v3.has_value();
-    if (hints.attributes) {
-        out.attributes = std::move(*hints.attributes);
+    if (attributes) {
+        out.attributes = std::move(*attributes);
         out.attributesRead = true;
     }
     // Offline, chunks only come from the caches: the source compressor never decodes anything.
@@ -308,9 +308,6 @@ const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options)
 Group::Group(std::string location, OpenOptions options, Json attributes, int version)
     : location_(std::move(location)), options_(std::move(options)), attributes_(std::move(attributes)), version_(version)
 {
-    // One reader (and HTTP client) for every lookup in this group and the arrays opened through it.
-    if (!options_.metadata)
-        options_.metadata = metadataReader(options_.access);
 }
 
 Group Group::open(const std::string& input, OpenOptions options)
@@ -593,9 +590,7 @@ OpenedArray openPyramidLevel(const std::string& input, int level, const OpenOpti
     const auto location = stripSlashes(input);
     if (auto root = readArrayDocument(location, options)) {
         if (level != 0) throw std::out_of_range("a root array has only pyramid level 0");
-        ArrayHints hints;
-        hints.metadata = std::move(root);
-        return openArray(location, options, std::move(hints));
+        return detail::openArrayAs(location, options, std::move(root));
     }
     auto group = Group::open(location, options);
     const auto levels = numberedLevels(group, probeLevels);
@@ -725,16 +720,16 @@ OpenedArray Group::array(const std::string& key)
     const auto n = node(key);
     if (!n || n->first != NodeKind::Array)
         throw std::out_of_range("no array '" + key + "' in " + location_);
-    ArrayHints hints;
-    hints.group = location_;
-    hints.levelKey = key;
-    hints.metadata = n->second;
-    auto out = openArray(joinLocation(location_, key), options_, std::move(hints));
+    // The document as the group knows it: the store's own, or what its
+    // consolidated metadata states, which also holds the array's attributes.
+    std::optional<Json> attributes;
+    if (const auto meta = consolidated())
+        attributes = meta->value(key + "/.zattrs", Json::object());
+    auto out = detail::openArrayAs(joinLocation(location_, key), options_, n->second, std::move(attributes));
+    // The array is this group's, under the path the group names it by.
+    out.store = location_;
+    out.levelKey = key;
     out.placement = placement(key);
-    if (const auto meta = consolidated()) {
-        out.attributes = meta->value(key + "/.zattrs", Json::object());
-        out.attributesRead = true;
-    }
     return out;
 }
 

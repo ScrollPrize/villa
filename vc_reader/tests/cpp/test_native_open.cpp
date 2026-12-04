@@ -7,6 +7,8 @@
 #include "vc_reader/zarr_metadata.hpp"
 #include "vc_reader/zarr_write.hpp"
 
+#include "../../src/cpp/zarr/files.hpp"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -109,7 +111,7 @@ void errors(const fs::path& root)
     const OpenOptions options;
     require(raises<NotFound>([&] { openArray((root / "absent").string(), options); }), "missing array");
     require(raises<NotFound>([&] { Group::open((root / "absent").string(), options); }), "missing group");
-    const auto read = metadataReader({});
+    const auto read = detail::storeReader({});
     require(!read((root / "absent").string(), ".zarray"), "a missing object reads as absent");
     array(root / "plain");
     require(!read((root / "plain" / ".zarray").string(), "x"), "a file as a parent reads as absent");
@@ -159,11 +161,8 @@ void groups(const fs::path& root)
     require(arrayAttributes(level, options).value("note", "") == "one", "attributes read once");
     level.close();
 
-    ArrayHints hints;
-    hints.attributes = Json{{"known", 1}};
-    auto direct = openArray((store / "0").string(), options, hints);
+    auto direct = openArray((store / "0").string(), options);
     require(direct.store == store.string() && direct.levelKey == "0", "a numbered path is a level of its store");
-    require(arrayAttributes(direct, options).value("known", 0) == 1, "attributes given at open");
 
     group.node("0");
     group.node("missing");

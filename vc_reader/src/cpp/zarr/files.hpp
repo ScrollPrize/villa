@@ -1,4 +1,6 @@
 #pragma once
+#include "vc_reader/zarr.hpp"
+
 #include <filesystem>
 #include <functional>
 #include <ostream>
@@ -10,10 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace vcr::zarr {
-struct Access;
-struct OpenOptions;
-}
+
 
 namespace vcr::zarr::detail {
 // Writes beside the destination and publishes only after the complete file closes.
@@ -63,6 +62,18 @@ void dropRememberedSourceDocuments();
 // this process and on disk before the store is asked for any.
 std::optional<std::pair<std::string, std::string>> firstSourceDocument(
     const std::string& location, std::initializer_list<const char*> names, const OpenOptions& options);
+// Reads one file (e.g. ".zarray") of a node from its store, with no cache in
+// between. nullopt only when the store has none; any other failure throws
+// (std::filesystem::filesystem_error for a local one).
+using StoreReader = std::function<std::optional<std::string>(const std::string& location, const std::string& name)>;
+StoreReader storeReader(const Access& access, int connections = 4);
+
+// Opens an array as the document `document` describes it instead of the one its
+// store publishes (a Writer changing its metadata, a group whose consolidated
+// metadata states its arrays), with `attributes` as its attributes when given.
+OpenedArray openArrayAs(const std::string& location, const OpenOptions& options, std::optional<Json> document,
+                        std::optional<Json> attributes = std::nullopt);
+
 // A remote node's place under a cache root, as a relative path: one for every
 // spelling of the location (an S3 location and its HTTPS alias, a region in
 // the scheme, a trailing slash or query), and another one behind a custom

@@ -392,19 +392,10 @@ NB_MODULE(_reader, m)
             return o.attributesRead ? py_json(o.attributes) : nb::none();
         })
         .def("close", &OpenedArray::close, nb::call_guard<nb::gil_scoped_release>());
-    m.def("open_array", [](const std::string& location, const OpenOptions& options, std::optional<std::string> group,
-                           std::optional<std::string> level_key, nb::object metadata, nb::object attributes) {
-        vcr::zarr::ArrayHints hints;
-        hints.group = std::move(group);
-        hints.levelKey = std::move(level_key);
-        if (!metadata.is_none())
-            hints.metadata = to_json(metadata);
-        if (!attributes.is_none())
-            hints.attributes = to_json(attributes);
+    m.def("open_array", [](const std::string& location, const OpenOptions& options) {
         nb::gil_scoped_release release;
-        return vcr::zarr::openArray(location, options, std::move(hints));
-    }, "location"_a, "options"_a, "group"_a.none() = nb::none(), "level_key"_a.none() = nb::none(),
-       "metadata"_a.none() = nb::none(), "attributes"_a.none() = nb::none());
+        return vcr::zarr::openArray(location, options);
+    }, "location"_a, "options"_a);
 
     using vcr::zarr::Group;
     m.def("window_level_lut", [](float low, float high, bool cuda) {

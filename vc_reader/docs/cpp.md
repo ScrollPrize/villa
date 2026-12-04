@@ -139,10 +139,38 @@ out.writeRegion({0, 0, 0}, {64, 64, 64}, crop.data());
 ```
 
 The opener and the Python reader share one implementation, including cache
-discovery, VC3D leases and offline metadata. `OpenOptions::metadata` replaces
-metadata requests (for example with a caller's metadata cache), and
-`vc3dVolumeDir` names a VC3D cache directory directly. Writers encode every
-supported codec except LZW and replace chunk files atomically.
+discovery. An open takes a path or a URL and nothing else about the store.
+
+A remote store is immutable to its readers, so everything read from it is kept
+and never asked for again: in the process's memory, and on disk under
+`OpenOptions::cacheDirs`, in one folder per node at the URL's own place
+(`<cache dir>/<scheme>/<host or bucket>/<path>/`).
+
+| What | Kept as | When the store has none |
+|---|---|---|
+| chunks | the decoded cache array in the node's folder | `<key>.missing` |
+| the store's files: Zarr documents (`.zarray`, `zarr.json`, `.zgroup`, `.zattrs`, `.zmetadata`) and sidecars (`meta.json`, `metadata.json`) | `.vc_reader_source/<name>` in the node's folder | `.vc_reader_source/<name>.missing` |
+
+- A read asks the process, then the disk caches, then the store.
+  `OpenOptions::offline` is the same without the store.
+- Without cache directories only the process keeps what it read.
+- A failed request (no connection, a server error, no permission) is an error
+  and is never kept as an answer.
+- Not supported: a store that changes after it was read, including one
+  published later at a location that was read while it had nothing.
+  `forgetKeptMetadata` drops what is kept of a store's files, here and on
+  disk, so that the next open reads them as published (VC3D's sample refresh,
+  the Python `refresh=` argument).
+- A custom S3 endpoint is another server: its files are kept apart from what
+  AWS answered for the same bucket name.
+- The Open Data catalog is not a file of a store and changes as data is
+  published: it has its own cache and refresh (`catalog.hpp`). What is known
+  about a volume (`volumeMetadata`) is computed at each call from the store's
+  kept files and the catalog's cache, and stored nowhere of its own.
+
+Writers encode every supported codec except LZW and replace chunk files
+atomically. A `Writer` works on a store this process changes: it drops what the
+process kept of the node it writes.
 
 `CreateOptions::version` defaults to 2; set it to 3 for `zarr.json` metadata
 and default `c/…` or `c.…` chunk keys, selected by `separator`. `Writer::open`

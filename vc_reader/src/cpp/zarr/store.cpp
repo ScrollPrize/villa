@@ -44,7 +44,7 @@ struct Store::Impl {
     Access access;
     int connections = 16;
     std::shared_ptr<HttpClient> http;
-    MetadataReader reader;
+    detail::StoreReader reader;
     std::mutex mutex;  // guards reader and access across a key reload
 
     Impl(const fs::path& path, const Access& keys, int count)
@@ -52,7 +52,7 @@ struct Store::Impl {
     {
         while (location.size() > 1 && location.back() == '/')
             location.pop_back();
-        reader = metadataReader(access, connections);
+        reader = detail::storeReader(access, connections);
         if (remote && writable()) {
             HttpOptions options;
             options.connections = connections;
@@ -87,12 +87,12 @@ struct Store::Impl {
             reloadEnvironmentKeys(access);
             if (http)
                 http->set_auth(access.auth);
-            reader = metadataReader(access, connections);
+            reader = detail::storeReader(access, connections);
         }
         return request();
     }
 
-    MetadataReader currentReader()
+    detail::StoreReader currentReader()
     {
         std::lock_guard lock(mutex);
         return reader;

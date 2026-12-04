@@ -515,9 +515,8 @@ void Writer::setFillValue(const Json& value)
     options.access = impl_->store->access();
     options.threads = 4;
     options.readMode = "slab";
-    ArrayHints hints;
-    hints.metadata = raw;
-    auto opened = openArray(impl_->store->location(), options, hints);
+    // As the changed document describes it, before the store holds it.
+    auto opened = detail::openArrayAs(impl_->store->location(), options, raw);
     impl_->store->write(metadataName(meta), raw.dump(2) + "\n");
     impl_->meta = std::move(meta);
     impl_->reader = std::move(opened.array);

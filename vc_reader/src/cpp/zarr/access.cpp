@@ -4,6 +4,7 @@
 #include "vc_reader/s3_listing.hpp"
 #include "vc_reader/sftp.hpp"
 #include "vc_reader/zarr.hpp"
+#include "files.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "vc_reader/native/http.hpp"
 
@@ -463,7 +464,7 @@ Access resolveAccess(const std::string& location, AuthMode mode, bool offline)
     return access;
 }
 
-MetadataReader metadataReader(const Access& access, int connections)
+detail::StoreReader detail::storeReader(const Access& access, int connections)
 {
     HttpOptions options;
     options.connections = connections;

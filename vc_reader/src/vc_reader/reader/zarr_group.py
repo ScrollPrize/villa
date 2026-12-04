@@ -64,8 +64,8 @@ class ZarrGroup:
 
         The arguments are those of :meth:`ZarrReader.open`, applied to every
         array opened through the group. A ``memory_cache`` byte budget becomes
-        one :class:`MemoryCache` that the group's arrays share. ``refresh`` replaces
-        the metadata kept with the volume (see :meth:`ZarrReader.open`).
+        one :class:`MemoryCache` that the group's arrays share. ``refresh`` reads
+        the store's files as published now (see :meth:`ZarrReader.open`).
         """
         settings, cache = _make_settings(location, auth=auth, cache_dir=cache_dir, cache_writes=cache_writes,
                                          cache_max_bytes=cache_max_bytes, compress_cache=compress_cache,
