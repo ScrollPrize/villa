@@ -24,16 +24,39 @@ def sample_volume_task(task):
     vol_idx, img_data, shape, num_samples = task
     
     # Memory-efficient sampling
-    if hasattr(img_data, 'chunks'):  # Zarr array
+    if hasattr(img_data, 'chunks') or not hasattr(img_data, 'ravel'):  # Zarr array or reader
         # Sample from zarr array without loading everything
         sampled_values = sample_from_zarr_with_progress(img_data, num_samples, vol_idx)
     else:  # Numpy array
-        # For numpy arrays, we can flatten and sample
-        flat_data = img_data.flatten()
+        flat_data = img_data.ravel()
         indices = np.random.choice(len(flat_data), size=min(num_samples, len(flat_data)), replace=False)
         sampled_values = flat_data[indices].tolist()
     
     return vol_idx, sampled_values
+
+
+def _chunk_shape(array):
+    chunks = getattr(array, 'chunks', None)
+    ndim = len(array.shape)
+    if (isinstance(chunks, (tuple, list)) and len(chunks) == ndim
+            and all(isinstance(c, (int, np.integer)) and c > 0 for c in chunks)):
+        return tuple(map(int, chunks))
+    return (64,) * ndim  # Bounded tiles for readers without usable chunk metadata.
+
+
+def _point_groups(array, points):
+    """Yield original sample indices and their chunk's bounded slice and origin."""
+    chunks = _chunk_shape(array)
+    grid = tuple((n + c - 1) // c for n, c in zip(array.shape, chunks))
+    ids = np.ravel_multi_index(tuple((points // chunks).T), grid)
+    order = np.argsort(ids, kind='stable')
+    start = 0
+    for end in np.flatnonzero(np.diff(ids[order], append=-1)) + 1:
+        idx = order[start:end]
+        origin = tuple(int(x) // c * c for x, c in zip(points[idx[0]], chunks))
+        region = tuple(slice(o, min(o + c, n)) for o, c, n in zip(origin, chunks, array.shape))
+        yield idx, region, origin
+        start = end
 
 
 def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
@@ -56,64 +79,44 @@ def sample_from_zarr_with_progress(zarr_array, num_samples, vol_idx):
     """
     shape = zarr_array.shape
     ndim = len(shape)
-    sampled_values = []
-    
-    # Show progress for large sample counts
-    use_progress = num_samples > 10000
-    if use_progress:
-        pbar = tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False)
-    
-    # Generate random indices in batches for efficiency
-    batch_size = min(1000, num_samples)
-    
-    if ndim == 2:
-        h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for y, x in zip(ys, xs):
-                value = zarr_array[int(y), int(x)]
-                sampled_values.append(float(value))
-            
-            if use_progress:
-                pbar.update(batch_count)
-                
-    elif ndim == 3:
-        d, h, w = shape
-        for i in range(0, num_samples, batch_size):
-            batch_count = min(batch_size, num_samples - i)
-            zs = np.random.randint(0, d, size=batch_count)
-            ys = np.random.randint(0, h, size=batch_count)
-            xs = np.random.randint(0, w, size=batch_count)
-            
-            for z, y, x in zip(zs, ys, xs):
-                try:
-                    value = zarr_array[int(z), int(y), int(x)]
-                    sampled_values.append(float(value))
-                except (ValueError, IndexError) as e:
-                    # Skip this sample if chunk is missing or corrupted
-                    print(f"Warning: Skipping sample at ({z}, {y}, {x}) due to error: {e}")
-                    continue
-            
-            if use_progress:
-                pbar.update(batch_count)
-    else:
+    if ndim not in (2, 3):
         raise ValueError(f"Unsupported array dimensionality: {ndim}")
-    
-    if use_progress:
-        pbar.close()
-    
-    # Check if we collected any valid samples
-    if len(sampled_values) == 0:
+
+    # Keep the legacy axis-by-axis RNG calls, including the final short batch.
+    points = np.empty((num_samples, ndim), dtype=np.intp)
+    for start in range(0, num_samples, 1000):
+        batch = points[start:start + 1000]
+        for axis, n in enumerate(shape):
+            batch[:, axis] = np.random.randint(0, n, size=len(batch))
+
+    values = np.empty(num_samples, dtype=float)
+    valid = np.ones(num_samples, dtype=bool)
+    with tqdm(total=num_samples, desc=f"Sampling zarr volume {vol_idx}", leave=False,
+              disable=num_samples <= 10000) as pbar:
+        for idx, region, origin in _point_groups(zarr_array, points):
+            try:
+                values[idx] = np.asarray(zarr_array[region])[tuple((points[idx] - origin).T)]
+            except (ValueError, IndexError, TypeError):
+                # Retry just this tile: a reader may support only scalar indexing.
+                for i in idx:
+                    point = tuple(map(int, points[i]))
+                    try:
+                        values[i] = float(zarr_array[point])
+                    except (ValueError, IndexError) as e:
+                        if ndim == 2:
+                            raise
+                        print(f"Warning: Skipping sample at {point} due to error: {e}")
+                        valid[i] = False
+            pbar.update(len(idx))
+
+    if not valid.any():
         raise ValueError(
             f"Failed to collect any valid samples from zarr array with shape {shape}. "
             f"This may indicate corrupted data, missing chunks, or incorrect array boundaries. "
             f"Attempted to sample {num_samples} values from volume {vol_idx}."
         )
     
-    return sampled_values
+    return values[valid].tolist()
 
 
 def compute_intensity_properties_parallel(target_volumes, sample_ratio=0.01, max_samples=1000000):
