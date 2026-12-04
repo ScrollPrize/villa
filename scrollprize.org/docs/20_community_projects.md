@@ -223,6 +223,8 @@ For state-of-the-art updates join our [Discord server](https://discord.com/invit
 
 - [Rescaled to 7.91um fragment surfaces and labels](https://dl.ash2txt.org/community-uploads/jrudolph/rescaled-fragments/) by Johannes Rudolph
 
+- [PHerc. 1451 surfaces v3](https://github.com/EconLearn/pherc1451-surfaces/releases/tag/v3) by EconLearn -- automatically grown candidate surfaces (tifxyz, level-0 voxels) on the 2.399 µm scan `20260319101107`, with per-surface check results in the README. Which sheet each follows is not verified and there is no ink result.
+
 #### 🏷️ Volumetric Labels
 
 - [Instance segmentation labels](https://github.com/JamesDarby345/Vesuvius_3D_datasets) by James Darby
