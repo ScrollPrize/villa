@@ -21,11 +21,9 @@ constexpr const char* kMissing = ".missing";
 // What this process has read, by the node's place in the cache (so an S3
 // location and its HTTPS alias share an entry), the document's name and the
 // cache directories asked: an answer is remembered for the directories that
-// hold it. nullopt: the store has no such document. A forget bumps the epoch,
-// so a read that started before it keeps nothing.
+// hold it. nullopt: the store has no such document.
 std::mutex knownMutex;
 std::map<std::string, std::optional<std::string>> known;
-std::uint64_t knownEpoch = 0;
 
 // What is known of one file of a node: nothing, that the store has none, or
 // its text.
@@ -48,12 +46,10 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     auto key = *node + "\n" + name + "\n";
     for (const auto& root : roots)
         key += utf8String(root) + "\n";
-    std::uint64_t epoch = 0;
     {
         std::lock_guard lock(knownMutex);
         if (const auto it = known.find(key); it != known.end())
             return it->second;
-        epoch = knownEpoch;
     }
     Answer out;
     for (std::size_t i = 0; !out && i < roots.size(); ++i) {
@@ -69,11 +65,6 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
         if (!store)
             return out;
         out = ask();
-        {
-            std::lock_guard lock(knownMutex);
-            if (epoch != knownEpoch)
-                return out;  // forgotten meanwhile: neither memory nor disk keeps it
-        }
         // On disk in the first cache directory that takes it.
         const bool present = out->has_value();
         for (std::size_t i = 0; options.cacheWrites && !kept && i < roots.size(); ++i)
@@ -90,8 +81,7 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     // (its disk is full): then the next read asks again and offers it again.
     if (kept || roots.empty() || !options.cacheWrites) {
         std::lock_guard lock(knownMutex);
-        if (epoch == knownEpoch)
-            known[key] = *out;
+        known[key] = *out;
     }
     return out;
 }
@@ -126,7 +116,6 @@ fs::path sourceDocumentFile(const fs::path& cacheRoot, const std::string& node, 
 void dropRememberedSourceDocuments()
 {
     std::lock_guard lock(knownMutex);
-    ++knownEpoch;
     known.clear();
 }
 
@@ -180,40 +169,6 @@ std::optional<std::pair<std::string, std::string>> firstSourceDocument(
             return std::pair{std::string(name), std::move(**found)};
     }
     return std::nullopt;
-}
-
-void forgetSourceDocuments(const std::string& location, const Access& access,
-                           const std::vector<std::string>& cacheDirs)
-{
-    if (!isRemote(location))
-        return;
-    const auto node = sourceDocumentNode(location, access);
-    if (!node)
-        return;
-    {
-        const auto below = *node + "/";
-        std::lock_guard lock(knownMutex);
-        ++knownEpoch;
-        for (auto it = known.lower_bound(*node); it != known.end();) {
-            const auto owner = it->first.substr(0, it->first.find('\n'));
-            if (owner == *node || owner.starts_with(below))
-                it = known.erase(it);
-            else if (!it->first.starts_with(*node))
-                break;
-            else
-                ++it;
-        }
-    }
-    for (const auto& top : cachedNodeDirs(cacheDirs, sourceCacheUrl(location, access))) {
-        std::error_code ec;
-        for (fs::recursive_directory_iterator it(top, fs::directory_options::skip_permission_denied, ec), end;
-             !ec && it != end; it.increment(ec))
-            if (it->is_directory(ec) && it->path().filename() == kSourceDocuments) {
-                const auto folder = it->path();
-                it.disable_recursion_pending();
-                fs::remove_all(folder, ec);
-            }
-    }
 }
 
 }  // namespace vcr::zarr::detail
