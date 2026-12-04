@@ -84,14 +84,11 @@ TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity"
     CHECK(volume->shape() == untagged->shape());
     // Changing the annotation identity must reuse the pre-existing URL cache,
     // including the process cache shared with manually opened remote volumes.
-    const auto ownFolder = untagged->remoteCacheRoot() / untagged->id();
     CHECK(untagged->remotePersistentCachePath() ==
-          (std::filesystem::is_directory(ownFolder) ? ownFolder
-                                       : vcr::zarr::decodedCachePath(untagged->remoteCacheRoot(), untagged->sourceLocation())));
+          vcr::zarr::decodedCachePath(untagged->remoteCacheRoot(), untagged->sourceLocation()));
     CHECK(volume->remotePersistentCachePath() == untagged->remotePersistentCachePath());
-    // vc_reader opens both at the same source with the same VC3D cache directory.
+    // vc_reader opens both at the same source, so in the same cache folder.
     CHECK(volume->sourceLocation() == untagged->sourceLocation());
-    CHECK(volume->sourceOpenOptions().vc3dVolumeDir == untagged->sourceOpenOptions().vc3dVolumeDir);
     CHECK(vc::objects::geometryScaleToVolume(fiber, volume->id()) == 1.0);
     CHECK(vc::objects::volumeCoordinates(volume->id(), 1) == fiber.at("coordinates"));
     REQUIRE(project->volumeIDs() == std::vector<std::string>{"20260102150214"});

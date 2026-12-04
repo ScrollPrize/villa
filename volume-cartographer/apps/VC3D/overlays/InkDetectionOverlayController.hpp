@@ -30,6 +30,9 @@ public:
         std::string name;  // the published file (vc::objects::CatalogFile::name)
         std::string url;   // where it is published
         std::filesystem::path localPath; // its copy in VC3D's remote cache
+        // Set for an image drawn from a channel of the active surface instead of
+        // a published file; localPath then only names the option.
+        std::string surfaceChannel;
     };
 
     explicit InkDetectionOverlayController(CState* state, QObject* parent = nullptr);
@@ -78,6 +81,8 @@ private:
     };
 
     void loadSelectedImage();
+    static Option inpaintSupportOption();
+    void refreshSurfaceChannelOption();
     QImage applyImageFlips(const QImage& image) const;
     QImage renderSingleChannelImage(const cv::Mat_<uint8_t>& scalar,
                                     const std::string& colormapId) const;

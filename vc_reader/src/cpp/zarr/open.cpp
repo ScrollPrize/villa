@@ -3,6 +3,7 @@
 #include "../storage_transform.hpp"
 #include "vc_reader/zarr_metadata.hpp"
 #include "vc_reader/array.hpp"
+#include "vc_reader/native/utf8_path.hpp"
 #include "files.hpp"
 
 #include <algorithm>
@@ -12,6 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <map>
+#include <mutex>
+#include <cstdint>
 #include <set>
 
 namespace fs = std::filesystem;
@@ -44,42 +48,12 @@ std::vector<std::string> localNumberedChildren(const fs::path& root)
     std::vector<std::string> paths;
     if (fs::is_directory(root))
         for (const auto& child : fs::directory_iterator(root)) {
-            const auto name = child.path().filename().string();
+            const auto name = utf8String(child.path().filename());
             if (digits(name) && child.is_directory() &&
                 (fs::exists(child.path() / ".zarray") || fs::exists(child.path() / "zarr.json")))
                 paths.push_back(name);
         }
     return paths;
-}
-
-constexpr const char* kKeptGroup = ".vc_reader_group.json";
-
-// The cache folders of a remote volume, where its metadata is kept.
-std::vector<fs::path> keptFolders(const std::string& location, const OpenOptions& options)
-{
-    auto dirs = cachedNodeDirs(options.cacheDirs, options.access.cacheUrl(location));
-    if (options.vc3dVolumeDir && fs::is_directory(*options.vc3dVolumeDir))
-        dirs.insert(dirs.begin(), *options.vc3dVolumeDir);
-    return dirs;
-}
-
-std::optional<Json> keptGroup(const std::string& location, const OpenOptions& options)
-{
-    if (options.offline || !isRemote(location) || !isPublicLocation(location))
-        return std::nullopt;
-    for (const auto& dir : keptFolders(location, options))
-        if (std::ifstream in(dir / kKeptGroup); in)
-            try {
-                return Json::parse(in);
-            } catch (const std::exception&) {
-                // A damaged copy: read the store again.
-            }
-    return std::nullopt;
-}
-
-MetadataReader reader(const OpenOptions& options)
-{
-    return options.metadata ? options.metadata : metadataReader(options.access);
 }
 
 Json v3Attributes(const ArrayMeta& meta)
@@ -90,14 +64,6 @@ Json v3Attributes(const ArrayMeta& meta)
     if (meta.v3->metadata.contains("dimension_names") && !meta.v3->metadata.at("dimension_names").is_null())
         attrs["_ARRAY_DIMENSIONS"] = meta.v3->metadata.at("dimension_names");
     return attrs;
-}
-
-std::optional<Json> readJsonNode(const MetadataReader& read, const std::string& location, const std::string& name)
-{
-    const auto text = read(location, name);
-    if (!text)
-        return std::nullopt;
-    return Json::parse(*text);
 }
 
 // Where ZYX of a placement come from in the OME axes, nullopt for a leading axis the
@@ -149,68 +115,58 @@ std::string datasetPath(const Json& dataset)
 }
 }  // namespace
 
-// A root array's metadata, when the location is one.
+// A root array's metadata, when the location is one: its v2 document, else
+// its v3 one.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options)
 {
-    if (options.offline && isRemote(location))
-        return cachedSourceZarray(options.cacheDirs, options.access.cacheUrl(location), {}, {},
-                                  options.vc3dVolumeDir);
-    if (keptGroup(location, options))
+    if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json"}, options)) {
+        auto document = Json::parse(found->second);
+        if (found->first == ".zarray" || document.value("node_type", "") == "array")
+            return document;
         return std::nullopt;
-    const auto read = reader(options);
-    auto root = readJsonNode(read, location, ".zarray");
-    if (!root) {
-        const auto v3 = readJsonNode(read, location, "zarr.json");
-        if (v3 && v3->value("node_type", "") == "array") root = v3;
     }
-    return root;
+    return std::nullopt;
 }
 
+OpenedArray openArray(const std::string& input, const OpenOptions& options)
+{
+    return detail::openArrayAs(input, options, std::nullopt);
+}
 
-OpenedArray openArray(const std::string& input, const OpenOptions& options, ArrayHints hints)
+OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& options, std::optional<Json> document,
+                                std::optional<Json> attributes)
 {
     if (options.readMode != "mmap" && options.readMode != "slab")
         throw std::invalid_argument("read_mode must be 'mmap' or 'slab'");
     const auto location = stripSlashes(input);
     const bool remote = isRemote(location);
     const bool offline = options.offline && remote;
-    if (offline && options.cacheDirs.empty() && !options.vc3dVolumeDir)
+    if (offline && options.cacheDirs.empty())
         throw std::invalid_argument("offline reads of a remote array need cache directories");
     if (options.cacheMaxBytes && *options.cacheMaxBytes < 0)
         throw std::invalid_argument("cache_max_bytes must be nonnegative");
-    if (options.cacheMaxBytes && remote && options.cacheDirs.empty() && !options.vc3dVolumeDir)
+    if (options.cacheMaxBytes && remote && options.cacheDirs.empty())
         throw std::invalid_argument("cache_max_bytes requires cache directories");
 
-    std::optional<std::string> group = hints.group, levelKey = hints.levelKey;
-    if (group) {
-        *group = stripSlashes(*group);
-        if (!levelKey)
-            levelKey = location.substr(group->size() + 1);
-    } else if (!levelKey) {
-        // An OME-Zarr level is a digits-only path under its group.
-        const auto slash = location.rfind('/');
-        if (slash != std::string::npos && slash > 0 && digits(location.substr(slash + 1))) {
-            group = location.substr(0, slash);
-            levelKey = location.substr(slash + 1);
-        }
+    // An OME-Zarr level is a digits-only path under its group.
+    std::optional<std::string> group, levelKey;
+    if (const auto slash = location.rfind('/');
+        slash != std::string::npos && slash > 0 && digits(location.substr(slash + 1))) {
+        group = location.substr(0, slash);
+        levelKey = location.substr(slash + 1);
     }
 
     const auto& access = options.access;
     const auto keyUrl = remote ? access.cacheUrl(location) : location;
-    const std::optional<std::string> groupUrl =
-        remote && group ? std::optional<std::string>(access.cacheUrl(*group)) : std::nullopt;
 
     OpenedArray out;
     out.location = location;
-    if (hints.metadata) {
-        out.meta = parseArrayMeta(*hints.metadata);
-    } else if (offline) {
-        auto cached = cachedSourceZarray(options.cacheDirs, keyUrl, groupUrl, levelKey, options.vc3dVolumeDir);
-        if (!cached)
-            throw CacheMiss(location + " is not in the disk caches (offline)");
-        out.meta = parseArrayMeta(*cached);
+    if (document) {
+        out.meta = parseArrayMeta(*document);
     } else {
         const auto meta = readArrayDocument(location, options);
+        if (!meta && offline)
+            throw CacheMiss(location + " is not in the disk caches (offline)");
         if (!meta) throw NotFound("no Zarr array at " + location + " (.zarray/zarr.json not found)");
         out.meta = parseArrayMeta(*meta);
     }
@@ -218,8 +174,8 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
     out.levelKey = levelKey.value_or("");
     out.attributes = v3Attributes(out.meta);
     out.attributesRead = out.meta.v3.has_value();
-    if (hints.attributes) {
-        out.attributes = std::move(*hints.attributes);
+    if (attributes) {
+        out.attributes = std::move(*attributes);
         out.attributesRead = true;
     }
     // Offline, chunks only come from the caches: the source compressor never decodes anything.
@@ -234,16 +190,14 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
     spec.offline = offline;
     spec.offline_fill = offline && options.offlineFill;
     spec.read_mode = options.readMode;
+    spec.activity = options.activity;
     spec.http.connections = options.connections;
     std::string root;
     if (remote) {
         spec.remote_url = access.url(location);
         spec.http.auth = offline ? Auth{} : access.auth;
-        if (!options.cacheDirs.empty() || options.vc3dVolumeDir) {
+        if (!options.cacheDirs.empty()) {
             LayerOptions layerOptions;
-            layerOptions.groupUrl = groupUrl;
-            layerOptions.levelKey = levelKey;
-            layerOptions.vc3dVolumeDir = options.vc3dVolumeDir;
             layerOptions.writable = options.cacheWrites && !offline;
             layerOptions.allowLossy = options.allowLossyCache;
             layerOptions.compress = options.compressCache;
@@ -252,7 +206,6 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
             auto layers = openLayers(options.cacheDirs, keyUrl, out.meta, layerOptions);
             out.layers = std::move(layers.layers);
             out.writer = layers.writer;
-            out.busy = std::move(layers.busy);
         }
         if (offline && out.layers.empty())
             throw CacheMiss("no disk cache of " + location + " (offline)");
@@ -264,13 +217,13 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
         spec.channel_identity = keyUrl;
     } else {
         std::error_code ec;
-        root = fs::absolute(location, ec).lexically_normal().string();
+        root = utf8String(fs::absolute(utf8Path(location), ec).lexically_normal());
         if (ec)
             root = location;
         while (root.size() > 1 && root.back() == '/')
             root.pop_back();
         if (!out.meta.v3)
-            spec.layers.push_back(LayerSpec{"array", root, codec, "", false});
+            spec.layers.push_back(LayerSpec{"array", root, codec, false});
         spec.identity = "file://" + root;
     }
     if (remote || out.meta.v3)
@@ -305,50 +258,26 @@ void OpenedArray::close()
 {
     if (array)
         array->flush();
-    for (auto& layer : layers)
-        layer.lease.reset();
 }
 
 namespace {
-constexpr const char* kSourceAttributes = ".vc_reader_source_attrs.json";
 
-void keepAttributes(const OpenedArray& array, const OpenOptions& options)
-{
-    if (array.writer < 0)
-        return;
-    try {
-        // The .zattrs of a decoded cache belongs to the cache, not the source.
-        (void)detail::writeCacheMetadata(fs::path(array.layers[std::size_t(array.writer)].root) / kSourceAttributes,
-                                         array.attributes.dump(), options.cacheDirs, options.vc3dVolumeDir,
-                                         options.cacheMaxBytes, options.cacheMinFreeBytes);
-    } catch (const std::exception&) {
-        // A read-only cache: the attributes are still known to this reader.
-    }
-}
 }  // namespace
 
 const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options)
 {
     if (array.attributesRead)
         return array.attributes;
-    if (options.offline && isRemote(array.location)) {
-        auto dirs = cachedNodeDirs(options.cacheDirs, options.access.cacheUrl(array.location));
-        if (options.vc3dVolumeDir && !array.levelKey.empty())
-            dirs.insert(dirs.begin(), *options.vc3dVolumeDir / array.levelKey);
-        for (const auto& dir : dirs) {
-            std::ifstream in(dir / kSourceAttributes);
-            if (in) {
-                array.attributes = Json::parse(in);
-                array.attributesRead = true;
-                return array.attributes;
-            }
-        }
+    bool known = true;
+    const auto text = detail::sourceDocument(array.location, ".zattrs", options, &known);
+    if (text) {
+        array.attributes = Json::parse(*text);
+    } else if (known) {
+        array.attributes = Json::object();
+    } else {
         throw CacheMiss("array attributes for " + array.location + " are not cached (offline)");
     }
-    const auto text = reader(options)(array.location, ".zattrs");
-    array.attributes = text ? Json::parse(*text) : Json::object();
     array.attributesRead = true;
-    keepAttributes(array, options);
     return array.attributes;
 }
 
@@ -357,97 +286,42 @@ const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options)
 Group::Group(std::string location, OpenOptions options, Json attributes, int version)
     : location_(std::move(location)), options_(std::move(options)), attributes_(std::move(attributes)), version_(version)
 {
-    // One reader (and HTTP client) for every lookup in this group and the arrays opened through it.
-    if (!options_.metadata)
-        options_.metadata = metadataReader(options_.access);
 }
 
 Group Group::open(const std::string& input, OpenOptions options)
 {
     const auto location = stripSlashes(input);
     const bool remote = isRemote(location);
-    if (const auto kept = keptGroup(location, options))
-        return fromState(*kept, std::move(options));
-    if (options.offline && remote) {
-        if (options.cacheDirs.empty() && !options.vc3dVolumeDir)
-            throw std::invalid_argument("offline reads of a remote group need cache directories");
-        auto dirs = cachedNodeDirs(options.cacheDirs, options.access.cacheUrl(location));
-        if (options.vc3dVolumeDir && fs::is_directory(*options.vc3dVolumeDir))
-            dirs.insert(dirs.begin(),*options.vc3dVolumeDir);
-        if (dirs.empty())
-            throw CacheMiss(location + " is not in the disk caches (offline)");
-        Json attrs = Json::object();
-        for (const auto& d : dirs) {
-            std::ifstream in(d / ".zattrs");
-            if (in) {
-                attrs = Json::parse(in);
-                break;
-            }
-        }
-        return Group(location, std::move(options), std::move(attrs), 2);
-    }
-    if (!options.metadata)
-        options.metadata = metadataReader(options.access);
-    const auto read = options.metadata;
-    auto zgroup = read(location, ".zgroup");
-    auto zattrs = read(location, ".zattrs");
+    const bool offline = options.offline && remote;
+    if (offline && options.cacheDirs.empty())
+        throw std::invalid_argument("offline reads of a remote group need cache directories");
+    const auto read = [&](const char* name) { return detail::sourceDocument(location, name, options); };
+    auto zgroup = read(".zgroup");
+    auto zattrs = read(".zattrs");
     if (zgroup && Json::parse(*zgroup).value("zarr_format", 0) != 2)
         throw std::invalid_argument(location + ": invalid Zarr v2 group metadata");
     int version = 2;
     if (!zgroup && !zattrs) {
-        if (const auto node = readJsonNode(read, location, "zarr.json")) {
-            if (node->value("zarr_format", 0) != 3 || node->value("node_type", "") != "group")
+        if (const auto text = read("zarr.json")) {
+            const auto node = Json::parse(*text);
+            if (node.value("zarr_format", 0) != 3 || node.value("node_type", "") != "group")
                 throw std::invalid_argument(location + " is not a Zarr group");
             version = 3;
             // The disk layer stores decoded inner chunks as v2 arrays.
             zgroup = std::string(R"({"zarr_format": 2})");
-            zattrs = node->value("attributes", Json::object()).dump();
+            zattrs = node.value("attributes", Json::object()).dump();
         }
     }
     if (!zgroup && !zattrs) {
-        if (read(location, ".zarray"))
+        if (read(".zarray"))
             throw std::invalid_argument(location + " is an array, not a group");
+        if (offline)
+            throw CacheMiss(location + " is not in the disk caches (offline)");
         // Zarr v2 permits implicit parent groups in local hierarchies.
-        if (remote || localNumberedChildren(location).empty())
+        if (remote || localNumberedChildren(utf8Path(location)).empty())
             throw NotFound("no Zarr group at " + location + " (.zgroup/zarr.json not found)");
     }
-    Json attrs = zattrs ? Json::parse(*zattrs) : Json::object();
-    if (remote && options.cacheWrites) {
-        const auto url=options.access.cacheUrl(location);
-        auto targets=cachedNodeDirs(options.cacheDirs,url);
-        if (options.vc3dVolumeDir) targets.push_back(*options.vc3dVolumeDir);
-        std::optional<fs::path> decoded;
-        const auto rootDir=std::find_if(options.cacheDirs.begin(),options.cacheDirs.end(),
-                                        [](const std::string& d){return d!="vc3d";});
-        if (rootDir!=options.cacheDirs.end()) {
-            decoded=decodedCachePath(cacheRoots({*rootDir}).front(),url);
-            if (std::find(targets.begin(),targets.end(),*decoded)==targets.end()) targets.push_back(*decoded);
-        }
-        for (const auto& target:targets) {
-            try {
-                // Mirror metadata obeys the same shared replacement lease as chunks.
-                std::unique_ptr<Vc3dLease> lease;
-                bool isDecoded=false;
-                for (const auto& root:cacheRoots(options.cacheDirs))
-                    isDecoded |= target==decodedCachePath(root,url);
-                if (!isDecoded) {
-                    lease=std::make_unique<Vc3dLease>(target);
-                    if (!lease->acquire()) continue;
-                }
-                for (const auto& [name,data]:{std::pair{".zgroup",zgroup},std::pair{".zattrs",zattrs}}) {
-                    if (!data) continue;
-                    std::ifstream existing(target/name,std::ios::binary);
-                    const std::string current((std::istreambuf_iterator<char>(existing)),{});
-                    if (!existing || current!=*data)
-                        (void)detail::writeCacheMetadata(target/name,*data,options.cacheDirs,options.vc3dVolumeDir,
-                                                         options.cacheMaxBytes,options.cacheMinFreeBytes);
-                }
-            } catch (const std::exception&) {
-                // Read-only caches still allow online opens.
-            }
-        }
-    }
-    return Group(location, std::move(options), std::move(attrs), version);
+    return Group(location, std::move(options), zattrs ? Json::parse(*zattrs) : Json::object(), version);
 }
 
 Group Group::fromState(const Json& state, OpenOptions options)
@@ -508,7 +382,7 @@ std::vector<std::string> Group::keys()
     const auto meta = consolidated();
     const auto scan = [&](const fs::path& directory, bool skipHidden) {
         for (const auto& entry : fs::directory_iterator(directory)) {
-            const auto name = entry.path().filename().string();
+            const auto name = utf8String(entry.path().filename());
             if (entry.is_directory() && !(skipHidden && name.starts_with(".")) && isLocalZarrNode(entry.path()))
                 names.insert(name);
         }
@@ -523,12 +397,10 @@ std::vector<std::string> Group::keys()
                 names.insert(key.substr(0, slash));
         }
     } else if (!isRemote(location_)) {
-        scan(location_, false);
+        scan(utf8Path(location_), false);
     } else if (options_.offline) {
         for (const auto& d : cachedNodeDirs(options_.cacheDirs, options_.access.cacheUrl(location_)))
             scan(d, true);
-        if (options_.vc3dVolumeDir && fs::is_directory(*options_.vc3dVolumeDir))
-            scan(*options_.vc3dVolumeDir, true);
     } else {
         for (const auto& name : listChildren(options_.access, location_))
             if (node(name))
@@ -553,7 +425,7 @@ std::vector<std::string> Group::levels(int probeLevels)
     }
     std::vector<std::string> candidates;
     if (!isRemote(location_)) {
-        candidates = localNumberedChildren(location_);
+        candidates = localNumberedChildren(utf8Path(location_));
     }
     const auto meta = consolidated();
     if (meta && meta->is_object()) {
@@ -688,29 +560,6 @@ bool isArrayNode(const std::string& location, const OpenOptions& options)
     return readArrayDocument(stripSlashes(location), options).has_value();
 }
 
-// Keeps a pyramid's group state with its caches, every level looked up.
-static void keepPyramid(Group& group, const std::vector<std::pair<int, std::string>>& levels)
-{
-    const auto& options = group.options();
-    if (!options.cacheWrites || !isRemote(group.location()) || !isPublicLocation(group.location()) ||
-        options.offline || keptGroup(group.location(), options))
-        return;
-    const auto dirs = keptFolders(group.location(), options);
-    if (dirs.empty())
-        return;
-    for (const auto& [number, path] : levels)
-        (void)group.node(path);
-    const auto data = group.state().dump();
-    for (const auto& dir : dirs)
-        try {
-            if (detail::writeCacheMetadata(dir / kKeptGroup, data, options.cacheDirs, options.vc3dVolumeDir,
-                                           options.cacheMaxBytes, options.cacheMinFreeBytes))
-                return;
-        } catch (const std::exception&) {
-            // Read-only: try the next.
-        }
-}
-
 OpenedArray openPyramidLevel(const std::string& input, int level, const OpenOptions& options,
                              int probeLevels)
 {
@@ -719,13 +568,10 @@ OpenedArray openPyramidLevel(const std::string& input, int level, const OpenOpti
     const auto location = stripSlashes(input);
     if (auto root = readArrayDocument(location, options)) {
         if (level != 0) throw std::out_of_range("a root array has only pyramid level 0");
-        ArrayHints hints;
-        hints.metadata = std::move(root);
-        return openArray(location, options, std::move(hints));
+        return detail::openArrayAs(location, options, std::move(root));
     }
     auto group = Group::open(location, options);
     const auto levels = numberedLevels(group, probeLevels);
-    keepPyramid(group, levels);
     for (const auto& [number, path] : levels)
         if (number == level) return group.array(path);
     throw std::out_of_range("pyramid level " + std::to_string(level) + " is not present in " + location);
@@ -753,19 +599,13 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
             throw std::runtime_error("pyramid level " + path + " of " + location + " is not an array");
         out.push_back({number, path, parseArrayMeta(node->second), group.placement(path)});
     }
-    keepPyramid(group, levels);
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.level < b.level; });
     return out;
 }
 
 void forgetKeptMetadata(const std::string& location, const OpenOptions& options)
 {
-    forgetVolumeMetadata();
-    for (const auto& dir : keptFolders(location, options)) {
-        std::error_code ec;
-        fs::remove(dir / kKeptGroup, ec);
-        fs::remove(dir / ".vc_reader_metadata.json", ec);
-    }
+    detail::forgetSourceDocuments(location, options.access, options.cacheDirs);
 }
 
 std::optional<Json> Group::consolidated()
@@ -773,8 +613,8 @@ std::optional<Json> Group::consolidated()
     std::lock_guard lock(*mutex_);
     if (!consolidated_) {
         std::optional<Json> metadata;
-        if (!(options_.offline && isRemote(location_)) && version_ == 2)
-            if (const auto text = options_.metadata(location_, ".zmetadata"))
+        if (version_ == 2)
+            if (const auto text = detail::sourceDocument(location_, ".zmetadata", options_))
                 metadata = Json::parse(*text).value("metadata", Json());
         consolidated_ = metadata;
     }
@@ -811,38 +651,23 @@ std::optional<std::pair<Group::NodeKind, Json>> Group::node(const std::string& i
         return it->second;
     const auto location = joinLocation(location_, key);
     std::optional<std::pair<NodeKind, Json>> found;
-    const bool offline = options_.offline && isRemote(location_);
     if (const auto meta = consolidated()) {
         if (meta->contains(key + "/.zarray"))
             found = {NodeKind::Array, meta->at(key + "/.zarray")};
         else if (meta->contains(key + "/.zgroup") || meta->contains(key + "/.zattrs"))
             found = {NodeKind::Group, Json()};
-    } else if (offline) {
-        if (auto zarray = cachedSourceZarray(options_.cacheDirs, options_.access.cacheUrl(location),
-                                             options_.access.cacheUrl(location_), key, options_.vc3dVolumeDir)) {
-            found = {NodeKind::Array, *zarray};
-        } else {
-            for (const auto& d : cachedNodeDirs(options_.cacheDirs, options_.access.cacheUrl(location))) {
-                std::error_code ec;
-                if (fs::exists(d / ".zgroup", ec) || fs::exists(d / ".zattrs", ec)) {
-                    found = {NodeKind::Group, Json()};
-                    break;
-                }
-            }
-        }
     } else if (version_ == 3) {
-        if (const auto metadata = readJsonNode(options_.metadata, location, "zarr.json")) {
-            const auto kind = metadata->value("node_type", "");
+        if (const auto text = detail::sourceDocument(location, "zarr.json", options_)) {
+            const auto metadata = Json::parse(*text);
+            const auto kind = metadata.value("node_type", "");
             if (kind != "array" && kind != "group")
                 throw std::runtime_error(location + ": invalid Zarr v3 node_type");
-            found = {kind == "array" ? NodeKind::Array : NodeKind::Group, kind == "array" ? *metadata : Json()};
+            found = {kind == "array" ? NodeKind::Array : NodeKind::Group, kind == "array" ? metadata : Json()};
         }
-    } else {
-        const auto read = options_.metadata;
-        if (const auto zarray = readJsonNode(read, location, ".zarray"))
-            found = {NodeKind::Array, *zarray};
-        else if (read(location, ".zgroup"))
-            found = {NodeKind::Group, Json()};
+    } else if (const auto zarray = detail::sourceDocument(location, ".zarray", options_)) {
+        found = {NodeKind::Array, Json::parse(*zarray)};
+    } else if (detail::sourceDocument(location, ".zgroup", options_)) {
+        found = {NodeKind::Group, Json()};
     }
     nodes_[key] = found;
     return found;
@@ -861,17 +686,16 @@ OpenedArray Group::array(const std::string& key)
     const auto n = node(key);
     if (!n || n->first != NodeKind::Array)
         throw std::out_of_range("no array '" + key + "' in " + location_);
-    ArrayHints hints;
-    hints.group = location_;
-    hints.levelKey = key;
-    hints.metadata = n->second;
-    auto out = openArray(joinLocation(location_, key), options_, std::move(hints));
+    // The document as the group knows it: the store's own, or what its
+    // consolidated metadata states, which also holds the array's attributes.
+    std::optional<Json> attributes;
+    if (const auto meta = consolidated())
+        attributes = meta->value(key + "/.zattrs", Json::object());
+    auto out = detail::openArrayAs(joinLocation(location_, key), options_, n->second, std::move(attributes));
+    // The array is this group's, under the path the group names it by.
+    out.store = location_;
+    out.levelKey = key;
     out.placement = placement(key);
-    if (const auto meta = consolidated()) {
-        out.attributes = meta->value(key + "/.zattrs", Json::object());
-        out.attributesRead = true;
-        keepAttributes(out, options_);
-    }
     return out;
 }
 
@@ -884,17 +708,8 @@ Group Group::group(const std::string& key)
     if (version_ == 3)
         return Group::open(location, options_);
     Json attrs = Json::object();
-    if (options_.offline && isRemote(location_)) {
-        for (const auto& d : cachedNodeDirs(options_.cacheDirs, options_.access.cacheUrl(location))) {
-            std::ifstream in(d / ".zattrs");
-            if (in) {
-                attrs = Json::parse(in);
-                break;
-            }
-        }
-    } else if (const auto zattrs = options_.metadata(location, ".zattrs")) {
+    if (const auto zattrs = detail::sourceDocument(location, ".zattrs", options_))
         attrs = Json::parse(*zattrs);
-    }
     return Group(location, options_, std::move(attrs), version_);
 }
 

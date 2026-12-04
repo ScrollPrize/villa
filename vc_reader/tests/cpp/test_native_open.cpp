@@ -1,10 +1,13 @@
 // What vc_reader's Python layer binds: how access resolves, errors at open, array
-// attributes, group listing and saved state, and volume metadata kept once.
+// attributes, group listing and saved state. What is kept of a remote store is
+// in test_native_source_documents.cpp.
 #include "vc_reader/catalog.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_metadata.hpp"
 #include "vc_reader/zarr_write.hpp"
+
+#include "../../src/cpp/zarr/files.hpp"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -108,7 +111,7 @@ void errors(const fs::path& root)
     const OpenOptions options;
     require(raises<NotFound>([&] { openArray((root / "absent").string(), options); }), "missing array");
     require(raises<NotFound>([&] { Group::open((root / "absent").string(), options); }), "missing group");
-    const auto read = metadataReader({});
+    const auto read = detail::storeReader({});
     require(!read((root / "absent").string(), ".zarray"), "a missing object reads as absent");
     array(root / "plain");
     require(!read((root / "plain" / ".zarray").string(), "x"), "a file as a parent reads as absent");
@@ -158,11 +161,8 @@ void groups(const fs::path& root)
     require(arrayAttributes(level, options).value("note", "") == "one", "attributes read once");
     level.close();
 
-    ArrayHints hints;
-    hints.attributes = Json{{"known", 1}};
-    auto direct = openArray((store / "0").string(), options, hints);
+    auto direct = openArray((store / "0").string(), options);
     require(direct.store == store.string() && direct.levelKey == "0", "a numbered path is a level of its store");
-    require(arrayAttributes(direct, options).value("known", 0) == 1, "attributes given at open");
 
     group.node("0");
     group.node("missing");
@@ -179,165 +179,7 @@ void groups(const fs::path& root)
     require(Group::open((root / "c.zarr").string(), options).keys() == std::vector<std::string>{"a", "b"}, "consolidated keys");
 }
 
-const char* kManifest = R"({"samples": {"S": {"sample": {"id": "S", "properties": {}},
-  "volumes": {"vol": {"id": "vol", "scan_id": "scan", "suffix": "masked", "properties": {"pixel_size_um": 7.91, "energy_keV": 88.0,
-    "data_format": "uint8"},
-    "data": [{"type": "zarr", "origins": [{"path": "S/volumes/vol.zarr", "access_roots": [
-      {"type": "s3", "url": "s3://vesuvius-challenge-open-data/", "usage": "public-read"}]}]}]}}}}})";
-
-void metadata(const fs::path& root)
-{
-    forgetVolumeMetadata();
-    setenv("VC_READER_CACHE_DIR", (root / "catalog-cache").c_str(), 1);
-    const std::string source(vcr::catalog::kDefaultManifestUrl);
-    const auto manifestFile = vcr::catalog::catalogCacheFile(source);
-    require(manifestFile.parent_path() == root / "catalog-cache", "catalog cache directory");
-    write(manifestFile, kManifest);
-    const auto now = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-    write(manifestFile.string() + ".info.json", Json{{"source", source}, {"checked_at", now}}.dump());
-
-    const std::string url = "s3://vesuvius-challenge-open-data/S/volumes/vol.zarr";
-    std::map<std::string, std::string> documents{{url + "/meta.json", R"({"voxelsize": 2.5})"}, {url + "/.zattrs", R"({"a": 1})"}};
-    int requests = 0;
-    bool down = false;
-    OpenOptions options;
-    options.cacheDirs = {(root / "cache").string()};
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        ++requests;
-        if (down)
-            throw std::runtime_error("network down");
-        const auto it = documents.find(location + "/" + name);
-        return it == documents.end() ? std::nullopt : std::optional<std::string>(it->second);
-    };
-
-    auto first = volumeMetadata(url, options);
-    require(first.voxelSizeUm == 2.5, "the store's documents win");
-    require(first.energyKeV == 88.0 && first.volumeId == "vol" && first.sampleId == "S" && first.name == "masked", "catalog fills the rest");
-    require(first.documents.contains("catalog") && first.documents.at(".zattrs").value("a", 0) == 1, "sources are kept");
-    const auto kept = decodedCachePath(root / "cache", url) / ".vc_reader_metadata.json";
-    require(fs::is_regular_file(kept), "the result is kept with the volume");
-
-    const auto asked = requests;
-    require(volumeMetadata(url, options).voxelSizeUm == 2.5 && requests == asked, "this process does not ask again");
-    forgetVolumeMetadata();
-    down = true;
-    require(volumeMetadata(url, options).energyKeV == 88.0 && requests == asked, "a kept copy is trusted");
-    auto offlineOptions = options;
-    offlineOptions.offline = true;
-    require(volumeMetadata(url, offlineOptions).voxelSizeUm == 2.5, "offline reads the kept copy");
-    require(raises<std::invalid_argument>([&] { volumeMetadata(url, offlineOptions, true); }), "refresh needs the network");
-
-    // A failed first read is not kept as if the store had no documents.
-    const std::string url2 = "s3://vesuvius-challenge-open-data/S/volumes/other.zarr";
-    require(!volumeMetadata(url2, options).voxelSizeUm, "a failed read says nothing");
-    require(!fs::exists(decodedCachePath(root / "cache", url2) / ".vc_reader_metadata.json"), "a failed read is not kept");
-
-    // Outside the public channels the catalog is not consulted. Without one to refresh,
-    // refresh needs no network beyond the store's own documents.
-    fs::remove(manifestFile);
-    down = false;
-    const std::string url3 = "https://example.com/private.zarr";
-    documents[url3 + "/meta.json"] = R"({"voxelsize": 9})";
-    const auto keptPrivate = decodedCachePath(root / "cache", url3) / ".vc_reader_metadata.json";
-    require(volumeMetadata(url3, options).voxelSizeUm == 9 && fs::is_regular_file(keptPrivate), "private store");
-    documents[url3 + "/meta.json"] = R"({"voxelsize": 10})";
-    require(volumeMetadata(url3, options).voxelSizeUm == 9, "kept");
-    down = true;
-    require(volumeMetadata(url3, options, true).voxelSizeUm == 9, "a failed refresh returns what is kept");
-    down = false;
-    require(volumeMetadata(url3, options, true).voxelSizeUm == 10, "refresh rereads");
-    forgetVolumeMetadata();
-    require(volumeMetadata(url3, options).voxelSizeUm == 10, "refresh replaced the kept copy");
-    forgetVolumeMetadata();
-    write(keptPrivate, "{damaged");
-    require(volumeMetadata(url3, options).voxelSizeUm == 10, "a damaged copy is read again");
-
-    // No disk cache: the process remembers. A read-only directory still answers.
-    const std::string url4 = "https://example.com/memory.zarr";
-    documents[url4 + "/meta.json"] = R"({"voxelsize": 4})";
-    auto noCache = options;
-    noCache.cacheDirs.clear();
-    require(volumeMetadata(url4, noCache).voxelSizeUm == 4, "no disk cache");
-    documents.erase(url4 + "/meta.json");
-    require(volumeMetadata(url4, noCache).voxelSizeUm == 4, "the process remembers");
-    const std::string url5 = "https://example.com/readonly.zarr";
-    documents[url5 + "/meta.json"] = R"({"voxelsize": 5})";
-    auto readOnly = options;
-    readOnly.cacheDirs = {"/proc/not-writable"};
-    require(volumeMetadata(url5, readOnly).voxelSizeUm == 5, "a read-only cache directory still answers");
-
-    // VC3D's cache root: kept in the volume's own folder when it has one.
-    const auto vc3dRoot = root / "vc3d-root";
-    const std::string url6 = "https://example.com/vc3d.zarr";
-    fs::create_directories(vc3dRoot / vc3dVolumeId(url6));
-    write(root / "vc3d-config" / "VC3D.ini", "[viewer]\nremote_cache_dir=" + vc3dRoot.string() + "\n");
-    setenv("VC3D_CONFIG_DIR", (root / "vc3d-config").c_str(), 1);
-    documents[url6 + "/meta.json"] = R"({"voxelsize": 6})";
-    auto vc3d = options;
-    vc3d.cacheDirs = {"vc3d"};
-    require(volumeMetadata(url6, vc3d).voxelSizeUm == 6, "VC3D cache");
-    require(fs::is_regular_file(vc3dRoot / vc3dVolumeId(url6) / ".vc_reader_metadata.json"), "kept with VC3D's volume");
-    unsetenv("VC3D_CONFIG_DIR");
-
-    // Local stores are read at each call and leave nothing behind.
-    const auto local = root / "local.zarr";
-    write(local / "meta.json", R"({"voxelsize": 1})");
-    OpenOptions plain;
-    require(volumeMetadata(local.string(), plain).voxelSizeUm == 1, "local store");
-    write(local / "meta.json", R"({"voxelsize": 2})");
-    require(volumeMetadata(local.string(), plain).voxelSizeUm == 2, "local stores are not memoized");
-    require(!fs::exists(local / ".vc_reader_metadata.json"), "local stores keep nothing");
-
-    const auto round = storeMetadataFromJson(storeMetadataJson(first));
-    require(round.voxelSizeUm == first.voxelSizeUm && round.volumeId == first.volumeId && round.documents == first.documents, "JSON form");
-    unsetenv("VC_READER_CACHE_DIR");
-    forgetVolumeMetadata();
-}
 }  // namespace
-
-// A public pyramid opened with caches is not asked for its metadata again.
-void keptPyramid(const fs::path& root)
-{
-    const std::string url = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercK/volumes/a.zarr";
-    const std::string zarray = R"({"zarr_format":2,"shape":[8,8,8],"chunks":[4,4,4],"dtype":"|u1","compressor":null,"fill_value":0,"order":"C","filters":null})";
-    int requests = 0;
-    OpenOptions options;
-    options.cacheDirs = {(root / "kept").string()};
-    options.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        ++requests;
-        if (location == url && name == ".zgroup")
-            return R"({"zarr_format":2})";
-        if (location == url && name == ".zattrs")
-            return "{}";
-        if ((location == url + "/0" || location == url + "/1") && name == ".zarray")
-            return zarray;
-        return std::nullopt;
-    };
-    require(pyramidLevels(url, options).size() == 2, "first read of the pyramid");
-    require(requests > 0, "first read asks");
-    const auto asked = requests;
-    require(pyramidLevels(url, options).size() == 2 && requests == asked, "the kept pyramid is not asked for");
-    require(openPyramidLevel(url, 1, options).meta.shape == vcr::Index{8, 8, 8} && requests == asked, "levels open from it");
-    forgetKeptMetadata(url, options);
-    require(pyramidLevels(url, options).size() == 2 && requests > asked, "forgotten");
-
-    // Outside the public channels nothing is trusted.
-    const std::string other = "https://example.com/a.zarr";
-    int direct = 0;
-    OpenOptions privateOptions = options;
-    privateOptions.metadata = [&](const std::string& location, const std::string& name) -> std::optional<std::string> {
-        ++direct;
-        if (location == other && name == ".zgroup")
-            return R"({"zarr_format":2})";
-        if (location == other + "/0" && name == ".zarray")
-            return zarray;
-        return std::nullopt;
-    };
-    (void)pyramidLevels(other, privateOptions);
-    const auto once = direct;
-    (void)pyramidLevels(other, privateOptions);
-    require(direct == 2 * once, "a store elsewhere is read each time");
-}
 
 int main()
 {
@@ -365,12 +207,10 @@ int main()
             std::ofstream(dir / ".zarray") << "{}";
             require(isLocalZarrNode(dir) && isLocalZarrArray(dir), "a v2 array");
         }
-        keptPyramid(root);
         access(root);
         errors(root);
         groups(root);
-        metadata(root);
-        std::cout << "Native opening, access and volume metadata passed\n";
+        std::cout << "Native opening and access passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

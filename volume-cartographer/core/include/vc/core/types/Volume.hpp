@@ -129,7 +129,6 @@ protected:
     bool isRemote_ = false;
     std::string remoteUrl_;
     std::string remoteLocator_;
-    std::string remoteSourceCacheId_;  // the cache of the physical (not rebased) pyramid
     int baseScaleLevel_ = 0;
     bool hasExplicitVoxelSizeOverride_ = false;
     std::optional<std::int64_t> channel_, channelCount_;

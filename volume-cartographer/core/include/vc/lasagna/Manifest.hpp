@@ -1,8 +1,10 @@
 #pragma once
 
+#include <vc_reader/activity.hpp>
 #include <vc_reader/native/reader_types.hpp>
 
 #include <filesystem>
+#include <memory>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -49,6 +51,10 @@ struct LasagnaDatasetManifest {
     // multiplied by this value to obtain the dataset's base-volume L0 point.
     // It is not serialized into the Lasagna manifest.
     double workingToBaseScale = 1.0;
+    // Runtime only: where the chunk reads of every array opened from this
+    // manifest are reported (LasagnaDatasetOpenOptions::activity). Copies of
+    // the manifest share it. Null: not reported.
+    std::shared_ptr<vcr::ActivityMeter> activity;
     std::optional<std::array<std::size_t, 3>> baseShapeZYX;
     std::optional<std::filesystem::path> initShellDir;
     std::vector<LasagnaChannelGroup> groups;

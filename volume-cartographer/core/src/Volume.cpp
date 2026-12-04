@@ -457,7 +457,6 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
     // Upstream metadata UUIDs still name their existing caches; otherwise the
     // name remains URL-derived. Every working level shares the physical pyramid's
     // cache.
-    vol->remoteSourceCacheId_ = vol->id();
 
     if (metadata.is_object()) {
         if (metadata.contains("voxelsize") && metadata["voxelsize"].is_number()) {
@@ -505,12 +504,10 @@ vcr::zarr::OpenOptions Volume::uncachedSourceOpenOptions() const
     if (!isRemote_)
         return {};
     // Chunks live at <root>/<scheme>/<bucket>/<path>, shared with every vc_reader
-    // user of the root. A volume cached by an earlier VC3D keeps its own folder.
+    // user of the root.
     auto options = caches_->uncachedOpenOptions(true);
     options.access = remoteAccess_;
     options.compressCache = vc::settings::remoteCacheDelta3dEnabled();
-    if (const auto folder = caches_->remoteCacheRoot() / remoteSourceCacheId_; std::filesystem::is_directory(folder))
-        options.vc3dVolumeDir = folder;
     return options;
 }
 
@@ -537,9 +534,7 @@ std::filesystem::path Volume::remotePersistentCachePath() const
 {
     if (!isRemote_)
         return {};
-    const auto root = caches_->remoteCacheRoot();
-    const auto folder = root / remoteSourceCacheId_;
-    return std::filesystem::is_directory(folder) ? folder : vcr::zarr::decodedCachePath(root, sourceLocation());
+    return vcr::zarr::decodedCachePath(caches_->remoteCacheRoot(), sourceLocation());
 }
 
 int Volume::sliceWidth() const noexcept { return _width; }

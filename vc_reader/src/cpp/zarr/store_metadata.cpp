@@ -168,9 +168,12 @@ void fillFrom(const Json& document, StoreMetadata& out)
 
 }  // namespace
 
-StoreMetadata storeMetadata(const std::string& input, const MetadataReader& reader)
+namespace {
+StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& options, bool refresh)
 {
-    const auto read = reader ? reader : metadataReader(Access{});
+    const auto read = [&](const std::string& node, const char* name) {
+        return detail::sourceDocument(node, name, options, nullptr, refresh);
+    };
     auto location = input;
     while (location.size() > 1 && location.back() == '/')
         location.pop_back();
@@ -198,6 +201,12 @@ StoreMetadata storeMetadata(const std::string& input, const MetadataReader& read
             break;
     }
     return out;
+}
+}  // namespace
+
+StoreMetadata storeMetadata(const std::string& location, const OpenOptions& options)
+{
+    return sidecarMetadata(location, options, false);
 }
 
 Json storeMetadataJson(const StoreMetadata& m)
@@ -248,21 +257,6 @@ StoreMetadata storeMetadataFromJson(const Json& json)
 }
 
 namespace {
-constexpr const char* kKeptMetadata = ".vc_reader_metadata.json";
-
-std::mutex knownMutex;
-std::map<std::string, StoreMetadata> known;  // what this process already knows, by store
-
-std::optional<std::string> readFile(const std::filesystem::path& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    std::ostringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 // The catalog (from its cache file alone when offline); nullptr when it is unavailable.
 std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline, bool refresh)
 {
@@ -297,12 +291,6 @@ std::optional<std::array<double, 3>> levelVoxelSizeZYX(const StoreMetadata& meta
     return std::array<double, 3>{*metadata.voxelSizeUm * scale[0], *metadata.voxelSizeUm * scale[1], *metadata.voxelSizeUm * scale[2]};
 }
 
-void forgetVolumeMetadata()
-{
-    std::lock_guard lock(knownMutex);
-    known.clear();
-}
-
 StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options, bool refresh)
 {
     auto location = input;
@@ -312,68 +300,20 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
     const bool offline = options.offline && remote;
     if (refresh && offline)
         throw std::invalid_argument("refresh needs the network; it cannot be combined with offline");
-    const auto& access = options.access;
-    const auto key = remote ? access.cacheUrl(location) : location;
-    // The cache folders of a node of this store.
-    const auto folders = [&](const std::string& node) {
-        auto dirs = cachedNodeDirs(options.cacheDirs, remote ? access.cacheUrl(node) : node);
-        if (options.vc3dVolumeDir && node == location)
-            dirs.insert(dirs.begin(), *options.vc3dVolumeDir);
-        return dirs;
-    };
-    const auto kept = [&]() -> std::optional<StoreMetadata> {
-        {
-            std::lock_guard lock(knownMutex);
-            if (const auto it = known.find(key); it != known.end())
-                return it->second;
-        }
-        for (const auto& directory : folders(location))
-            if (const auto text = readFile(directory / kKeptMetadata)) {
-                try {
-                    auto metadata = storeMetadataFromJson(Json::parse(*text));
-                    std::lock_guard lock(knownMutex);
-                    known[key] = metadata;
-                    return metadata;
-                } catch (const std::exception&) {
-                    // A damaged copy: read the sources again.
-                }
-            }
-        return std::nullopt;
-    };
-    if (remote && !refresh)
-        if (auto metadata = kept())
-            return *metadata;
-
-    bool failed = false;
-    const auto source = options.metadata ? options.metadata : metadataReader(access);
-    const MetadataReader read = [&](const std::string& node, const std::string& name) -> std::optional<std::string> {
-        if (remote && !refresh)
-            for (const auto& directory : folders(node))
-                if (auto text = readFile(directory / name))
-                    return text;
-        if (offline)
-            return std::nullopt;
-        try {
-            return source(node, name);
-        } catch (...) {
-            failed = true;  // not the same as a store without this document
-            throw;
-        }
-    };
-    auto metadata = storeMetadata(location, read);
+    // The store's own files, through the file cache: read once, then kept.
+    auto metadata = sidecarMetadata(location, options, refresh);
     try {
-        if (const auto attributes = read(location, ".zattrs"))
+        if (const auto attributes = detail::sourceDocument(location, ".zattrs", options, nullptr, refresh))
             metadata.documents[".zattrs"] = Json::parse(*attributes);
-        else if (const auto node = read(location, "zarr.json"))  // v3 keeps them in the node's own document
-            metadata.documents[".zattrs"] = Json::parse(*node).value("attributes", Json::object());
+        else if (const auto node = detail::sourceDocument(location, "zarr.json", options, nullptr, refresh))
+            metadata.documents[".zattrs"] = Json::parse(*node).value("attributes", Json::object());  // v3
     } catch (const std::exception&) {
-        // Malformed says nothing; a failed read is noted above.
+        // A missing, unreadable or malformed document says nothing.
     }
-    // Stores outside the public channels are not in the catalog, so it is not loaded for them.
-    bool answered = true;
+    // The catalog's entry, from the catalog's own cache. Stores outside the
+    // public channels are not in the catalog, so it is not loaded for them.
     if (remote && isPublicLocation(location)) {
         const auto manifest = catalogManifest(offline, refresh);
-        answered = manifest != nullptr;
         if (const auto entry = manifest ? manifest->volumeMetadataAt(location) : std::nullopt) {
             if (!metadata.voxelSizeUm)
                 metadata.voxelSizeUm = entry->voxelSizeUm;
@@ -389,31 +329,6 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
             metadata.dataFormat = entry->dataFormat;
             metadata.documents["catalog"] = entry->raw;
         }
-    }
-    // Keep it only once both sources have answered, so a later open can fill what is missing.
-    if (remote && answered && !failed && !offline) {
-        {
-            std::lock_guard lock(knownMutex);
-            known[key] = metadata;
-        }
-        if (options.cacheWrites) {
-            auto candidates = folders(location);
-            for (const auto& root : cacheRoots(options.cacheDirs))
-                candidates.push_back(decodedCachePath(root, key));
-            const auto data = storeMetadataJson(metadata).dump();
-            for (const auto& candidate : candidates) {
-                try {
-                    if (detail::writeCacheMetadata(candidate / kKeptMetadata, data, options.cacheDirs, options.vc3dVolumeDir,
-                                                   options.cacheMaxBytes, options.cacheMinFreeBytes))
-                        break;
-                } catch (const std::exception&) {
-                    // Read-only: try the next; this process still remembers it.
-                }
-            }
-        }
-    } else if (refresh) {
-        if (auto previous = kept())
-            return *previous;
     }
     return metadata;
 }

@@ -97,6 +97,8 @@ set(srcs
     LineAnnotationFiberSegments.cpp
     LineAnnotationStructuralEdits.cpp
     LineAnnotationFiberSegments.hpp
+    LineAnnotationCsplineOnly.hpp
+    LineAnnotationSpanMetrics.hpp
     LineAnnotationDialog.cpp
     LineAnnotationDialog.hpp
     LineAnnotationGeneratedViews.cpp
@@ -144,6 +146,9 @@ set(srcs
     elements/ViewerStatsBar.cpp
     elements/ViewerStatsBar.hpp
     elements/GrowOnlyLabel.hpp
+    elements/PaneBorder.hpp
+    elements/DataActivityIndicator.hpp
+    elements/SpinBoxFit.hpp
     elements/ViewerSplitGrid.cpp
     elements/ViewerSplitGrid.hpp
     SettingsDialog.cpp

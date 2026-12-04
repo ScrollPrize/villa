@@ -2,6 +2,8 @@
 
 #include <vc_reader/affine.hpp>
 #include <vc_reader/grid.hpp>
+#include "DataActivity.hpp"
+
 #include <vc_reader/zarr.hpp>
 
 #include <algorithm>
@@ -91,6 +93,14 @@ public:
     };
     std::vector<OfflineMisses> offlineMisses();
 
+    // Which data stream each project volume belongs to (by Volume::id()); a
+    // volume not listed is raw. A level is opened with its stream's activity
+    // meter, so a volume whose stream changes is opened anew on its next use
+    // while current holders keep their arrays. Published from the GUI thread
+    // whenever the project's volumes, their tags or its datasets change; read
+    // under this object's own lock, so workers never touch project state.
+    void setVolumeStreams(std::shared_ptr<const vc3d::VolumeStreams> streams);
+
 private:
     std::shared_ptr<vcr::zarr::OpenedArray> open(const Volume& volume, int physical);
 
@@ -98,7 +108,14 @@ private:
     std::shared_ptr<vcr::MemoryCache> cache_;  // the process memory cache
     std::size_t gpuCacheBytes_ = 0;
     std::shared_ptr<vcr::reader_cuda::Pool> gpuPool_;  // before readers_: they release into it
-    std::map<std::pair<std::string, int>, std::shared_ptr<vcr::zarr::OpenedArray>> levels_;  // (location, level)
+    std::shared_ptr<const vc3d::VolumeStreams> streams_;
+    struct LevelKey {
+        std::string location;
+        int level = 0;  // physical pyramid level
+        vc3d::DataStream stream = vc3d::DataStream::Raw;
+        auto operator<=>(const LevelKey&) const = default;
+    };
+    std::map<LevelKey, std::shared_ptr<vcr::zarr::OpenedArray>> levels_;
     std::map<std::pair<const vcr::Array*, std::optional<std::int64_t>>, std::shared_ptr<vcr::reader_cuda::Reader>> readers_;
     std::map<std::string, vcr::catalog::Affine> placements_;  // by volume id
     std::map<std::pair<std::string, int>, Pyramid> pyramids_;  // (location, working base): levels are renumbered from the base
