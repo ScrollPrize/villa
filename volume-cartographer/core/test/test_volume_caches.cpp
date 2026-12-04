@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "support/TempDir.hpp"
 #include "vc/core/types/Volume.hpp"
 #include "vc/core/util/RemoteCacheSettings.hpp"
 #include "vc/lasagna/ChannelSampler.hpp"
@@ -29,16 +30,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-struct TempDir {
-    fs::path path;
-    explicit TempDir(const std::string& tag)
-    {
-        std::mt19937_64 rng(std::random_device{}());
-        path = fs::temp_directory_path() / ("vc_volume_caches_" + tag + "_" + std::to_string(rng()));
-        fs::create_directories(path);
-    }
-    ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
-};
+using vc::test::TempDir;
 
 // A 16^3 uint8 array in eight 8^3 chunks, every voxel `value`.
 void writeConstant(const fs::path& path, std::uint8_t value)
@@ -136,7 +128,7 @@ TEST_CASE("a dataset reads through the process caches, created on the first read
     const auto* group = dataset.manifest().groupForChannel("nx");
     REQUIRE(group != nullptr);
     CHECK(vc::lasagna::openLasagnaGroupArray(dataset, *group).array->memory_cache() == memory);
-    CHECK(vc::lasagna::openLasagnaGroupArrayUncached(dataset, *group).array->memory_cache() == nullptr);
+    CHECK(vc::lasagna::openLasagnaGroupArray(dataset, *group, false).array->memory_cache() == nullptr);
 
     // The process has one budget: setting another resizes the one cache.
     vcr::cache::configureProcessCaches({.memoryBytes = std::size_t(16) << 20});

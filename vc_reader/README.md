@@ -1708,6 +1708,18 @@ AGENTS_AGENT_MODE=1 CCACHE_DISABLE=1 cmake --build vc_reader/build-native-cuda -
 AGENTS_AGENT_MODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_READER_BUILD_DIR="$PWD/vc_reader/build-native-cuda" vesuvius/.venv/bin/python -m pytest vc_reader/tests/test_image_processing.py
 ```
 
+To run the whole Python suite, run it in parallel with
+[pytest-xdist](https://pypi.org/project/pytest-xdist/) (`pip install pytest-xdist`);
+each test uses its own temporary directories and loopback servers:
+
+```bash
+VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 64
+```
+
+With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` add `-p xdist`. On a 240-core host the
+652 tests take 51 s with `-n 64` against 169 s serially; `-n auto` there starts
+240 workers and takes 110 s, so name a worker count on large machines.
+
 Run these commands from the monorepo root, substituting your existing CMake
 build and Python environment. Tests cover forward values, gradients, EDT edge
 cases, mesh labels/frames, and the bundled PHerc0139 CT crop when available.

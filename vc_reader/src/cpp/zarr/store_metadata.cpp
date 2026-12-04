@@ -174,15 +174,11 @@ StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& optio
     const auto read = [&](const std::string& node, const char* name) {
         return detail::sourceDocument(node, name, options, nullptr, refresh);
     };
-    auto location = input;
-    while (location.size() > 1 && location.back() == '/')
-        location.pop_back();
+    auto location = withoutTrailingSlashes(input, true);
     std::vector<std::string> nodes{location};
     // The documents sit at the store's root, above a numbered level.
     const auto slash = location.rfind('/');
-    if (slash != std::string::npos && slash + 1 < location.size() &&
-        std::all_of(location.begin() + std::ptrdiff_t(slash + 1), location.end(),
-                    [](unsigned char c) { return std::isdigit(c) != 0; }))
+    if (slash != std::string::npos && isLevelName(std::string_view(location).substr(slash + 1)))
         nodes.push_back(location.substr(0, slash));
     StoreMetadata out;
     for (const auto& node : nodes) {
@@ -293,9 +289,7 @@ std::optional<std::array<double, 3>> levelVoxelSizeZYX(const StoreMetadata& meta
 
 StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options, bool refresh)
 {
-    auto location = input;
-    while (location.size() > 1 && location.back() == '/')
-        location.pop_back();
+    auto location = withoutTrailingSlashes(input, true);
     const bool remote = isRemote(location);
     const bool offline = options.offline && remote;
     if (refresh && offline)

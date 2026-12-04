@@ -98,19 +98,16 @@ private:
     LasagnaDatasetManifest manifest_;
 };
 
-// A channel group's Zarr array opened through vc_reader and the dataset's
+// A channel group's Zarr array opened through vc_reader and the process
 // caches: its decoded chunks are held in the shared memory cache, and a remote
-// group's chunks are cached on disk under the caches' remote cache root.
-// `group` is a group of dataset.manifest(), whose activity meter receives
-// the array's chunk reads.
+// group's chunks are cached on disk. `group` is a group of
+// dataset.manifest(), whose activity meter receives the array's chunk reads.
+// memoryCached false opens it without the memory cache, for reads whose
+// chunks must not be kept: one pass over every chunk, or the source of a
+// computed array whose results are cached instead (the disk cache stays).
 [[nodiscard]] vcr::zarr::OpenedArray openLasagnaGroupArray(
     const LasagnaDataset& dataset, const LasagnaChannelGroup& group,
-    std::size_t readerThreads=0);
-// The same array without a memory cache, for reads whose chunks must not be
-// kept: one pass over every chunk, or the source of a computed array whose
-// results are cached instead. A remote group keeps its disk cache.
-[[nodiscard]] vcr::zarr::OpenedArray openLasagnaGroupArrayUncached(
-    const LasagnaDataset& dataset, const LasagnaChannelGroup& group);
+    bool memoryCached = true, std::size_t readerThreads = 0);
 
 // Select predicted sheet normals while preserving the compound channel layout.
 [[nodiscard]] LasagnaDataset fiberSheetNormalDataset(const LasagnaDataset& prediction);

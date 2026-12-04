@@ -71,10 +71,7 @@ std::string normalizeLocalVolumePathForId(const std::filesystem::path& path)
 std::string deriveLocalVolumeName(const std::filesystem::path& path)
 {
     const auto filename = path.filename().string();
-    if (!filename.empty() &&
-        std::all_of(filename.begin(), filename.end(), [](unsigned char c) {
-            return std::isdigit(c) != 0;
-        })) {
+    if (vcr::isLevelName(filename)) {
         const auto parentName = path.parent_path().filename().string();
         if (!parentName.empty())
             return parentName;
@@ -369,13 +366,10 @@ std::shared_ptr<Volume> Volume::Open(const std::string& location)
 
 vcr::zarr::OpenedArray Volume::OpenLevel(const std::string& levelLocation)
 {
-    auto location = levelLocation;
-    while (location.size() > 1 && location.back() == '/')
-        location.pop_back();
+    const auto location = vcr::withoutTrailingSlashes(levelLocation, true);
     const auto slash = location.rfind('/');
     const auto name = slash == std::string::npos ? location : location.substr(slash + 1);
-    if (slash == std::string::npos || name.empty() ||
-        !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+    if (slash == std::string::npos || !vcr::isLevelName(name))
         throw std::invalid_argument("not the location of a volume level (volume/<level>): " + levelLocation);
     return Open(location.substr(0, slash))->openPhysicalLevel(std::stoi(name));
 }

@@ -37,8 +37,7 @@ namespace {
     auto source = std::string(location.substr(0, location.find_first_of("?#")));
     if (vcr::sftp::isSftpUrl(source))
         source = vcr::sftp::parseUrl(source).str();
-    while (!source.empty() && source.back() == '/')
-        source.pop_back();
+    source = vcr::withoutTrailingSlashes(std::move(source));
     return source;
 }
 
@@ -57,8 +56,7 @@ namespace {
 {
     const auto query = location.find_first_of("?#");
     auto path = std::string(location.substr(0, query));
-    while (path.size() > 1 && path.back() == '/')
-        path.pop_back();
+    path = vcr::withoutTrailingSlashes(std::move(path), true);
     return path + (query == std::string_view::npos ? std::string() : std::string(location.substr(query)));
 }
 
@@ -351,36 +349,18 @@ bool LasagnaDataset::hasNormalSource() const noexcept
     return manifest_.hasNormalSource();
 }
 
-namespace {
-
-// `activity` (the manifest's) receives the array's chunk reads.
-vcr::zarr::OpenedArray openGroupArray(const LasagnaChannelGroup& group, vcr::zarr::OpenOptions options,
-                                      std::size_t readerThreads, std::shared_ptr<vcr::ActivityMeter> activity)
+vcr::zarr::OpenedArray openLasagnaGroupArray(
+    const LasagnaDataset& dataset, const LasagnaChannelGroup& group, bool memoryCached, std::size_t readerThreads)
 {
-    options.activity = std::move(activity);
+    auto options = memoryCached ? vc::settings::volumeOpenOptions(group.isRemote())
+                                : vc::settings::uncachedVolumeOpenOptions(group.isRemote());
+    options.activity = dataset.manifest().activity;
     if (readerThreads) options.threads = readerThreads;
     if (!group.isRemote())
         return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
-    // Chunks cache under the caches' remote root with VC's byte limit, floor and parallelism.
     const auto& location = group.sourceLocation;
     options.access = vcr::zarr::resolveAccess(location, group.discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     return vcr::zarr::openArray(location, options);
-}
-
-} // namespace
-
-vcr::zarr::OpenedArray openLasagnaGroupArray(
-    const LasagnaDataset& dataset, const LasagnaChannelGroup& group, std::size_t readerThreads)
-{
-    return openGroupArray(group, vc::settings::volumeOpenOptions(group.isRemote()), readerThreads,
-                          dataset.manifest().activity);
-}
-
-vcr::zarr::OpenedArray openLasagnaGroupArrayUncached(
-    const LasagnaDataset& dataset, const LasagnaChannelGroup& group)
-{
-    return openGroupArray(group, vc::settings::uncachedVolumeOpenOptions(group.isRemote()), 0,
-                          dataset.manifest().activity);
 }
 
 LasagnaDataset fiberSheetNormalDataset(const LasagnaDataset& prediction)

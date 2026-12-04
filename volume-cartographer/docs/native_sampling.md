@@ -35,7 +35,7 @@ readers have no cache parameters of their own.
 - **Remote data always has its disk cache.** A remote volume or channel group
   cannot be opened without one.
 - **Reads that keep nothing** use `Volume::uncachedSourceOpenOptions()`,
-  `openLasagnaGroupArrayUncached` or `LasagnaGroupArrays::uncached`
+  `openLasagnaGroupArray(..., false)` or `LasagnaGroupArrays::uncached`
   (`vc::settings::uncachedVolumeOpenOptions`): metadata checks, one pass over
   every chunk, the stored source of a computed array. They open without a
   memory cache (the disk cache stays) and never create a cache of their own.

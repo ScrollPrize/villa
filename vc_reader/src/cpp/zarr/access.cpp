@@ -153,9 +153,7 @@ std::optional<std::string> s3Location(const std::string& url)
     const auto s3 = host.find(".s3.");
     if (s3 == std::string::npos || s3 == 0 || !host.ends_with(".amazonaws.com"))
         return std::nullopt;
-    auto key = prefix->key;
-    while (!key.empty() && key.back() == '/')
-        key.pop_back();
+    auto key = withoutTrailingSlashes(prefix->key);
     return "s3://" + host.substr(0, s3) + (key.empty() ? std::string() : "/" + key);
 }
 
@@ -163,13 +161,12 @@ std::optional<std::string> levelGroupLocation(const std::string& location)
 {
     const bool url = location.find("://") != std::string::npos;
     auto path = location.substr(0, url ? location.find_first_of("?#") : std::string::npos);
-    while (path.size() > 1 && path.back() == '/')
-        path.pop_back();
+    path = withoutTrailingSlashes(std::move(path), true);
     const auto slash = path.rfind('/');
     if (slash == std::string::npos || slash + 1 == path.size())
         return std::nullopt;
     const auto leaf = path.substr(slash + 1);
-    if (!std::all_of(leaf.begin(), leaf.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+    if (!isLevelName(leaf))
         return std::nullopt;
     const auto parentPath = path.substr(0, slash);
     const bool group = parentPath.ends_with(".zarr") || (!url && isLocalZarrNode(utf8Path(parentPath)));
@@ -258,8 +255,7 @@ Access signedAccess(const std::string& location, Auth keys, std::string endpoint
         endpoint = env("AWS_ENDPOINT_URL_S3");
     if (endpoint.empty())
         endpoint = env("AWS_ENDPOINT_URL");
-    while (!endpoint.empty() && endpoint.back() == '/')
-        endpoint.pop_back();
+    endpoint = withoutTrailingSlashes(std::move(endpoint));
     if (keys.region.empty() && endpoint.empty())
         keys.region = bucketRegion(bucket).value_or("");
     if (keys.region.empty())
@@ -351,9 +347,7 @@ ListingRequest listingRequest(const Access& access, const std::string& location,
     const auto [bucket, key] = splitS3(*s3);
     auto origin = access.kind == Access::Kind::S3 ? bucketRoot(access, bucket) : "https://" + bucket + ".s3.amazonaws.com/";
     origin.pop_back();
-    auto prefixKey = key;
-    while (!prefixKey.empty() && prefixKey.back() == '/')
-        prefixKey.pop_back();
+    auto prefixKey = withoutTrailingSlashes(key);
     if (!prefixKey.empty())
         prefixKey += '/';
     return {*s3, s3::Prefix{origin, prefixKey + keyPrefix}, prefixKey};
@@ -402,8 +396,7 @@ Listing listPage(const Access& access, const std::string& location, const std::s
     }
     for (const auto& child : page.commonPrefixes) {
         auto name = child.substr(request.prefixKey.size());
-        while (!name.empty() && name.back() == '/')
-            name.pop_back();
+        name = withoutTrailingSlashes(std::move(name));
         if (!name.empty())
             listing.children.push_back(std::move(name));
     }
@@ -417,8 +410,7 @@ std::vector<std::string> listChildren(const Access& access, const std::string& l
     listPages(access, location, "/", {}, [&](const s3::ListPage& page, const std::string& prefixKey) {
         for (const auto& child : page.commonPrefixes) {
             auto name = child.substr(prefixKey.size());
-            while (!name.empty() && name.back() == '/')
-                name.pop_back();
+            name = withoutTrailingSlashes(std::move(name));
             if (!name.empty())
                 names.push_back(std::move(name));
         }

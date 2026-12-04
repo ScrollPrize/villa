@@ -3916,7 +3916,7 @@ public:
             }
             const auto& meta = arrays_.arrays.at(group)->meta;
             // The computed chunks are cached, not the stored ones they are read from.
-            std::shared_ptr<vcr::Array> store(vc::lasagna::openLasagnaGroupArrayUncached(dataset_, *group).array);
+            std::shared_ptr<vcr::Array> store(vc::lasagna::openLasagnaGroupArray(dataset_, *group, false).array);
             vcr::computed::Options options;
             options.shape = meta.shape;
             options.chunks = meta.chunks;
@@ -4247,7 +4247,7 @@ public:
             throw std::invalid_argument("sparse fiber presence scanning requires a 3D presence array");
         // Every chunk once: read without the memory cache.
         const std::shared_ptr<vcr::Array> array(
-            vc::lasagna::openLasagnaGroupArrayUncached(dataset_, *binding.group).array);
+            vc::lasagna::openLasagnaGroupArray(dataset_, *binding.group, false).array);
         FiberPresenceChunkScanReport report;
         report.shapeZYX = binding.shapeZYX;
         report.chunksZYX = binding.chunksZYX;

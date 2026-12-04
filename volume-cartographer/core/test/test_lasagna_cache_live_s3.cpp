@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "support/TempDir.hpp"
 #include "vc/lasagna/Dataset.hpp"
 
 #include <vc_reader/zarr.hpp>
@@ -33,20 +34,7 @@ bool requireNetwork()
     return env && env[0] && env[0] != '0';
 }
 
-struct TempDir {
-    fs::path path;
-    TempDir()
-    {
-        std::random_device rd;
-        path = fs::temp_directory_path() / ("vc_lasagna_cache_" + std::to_string(rd()));
-        fs::create_directories(path);
-    }
-    ~TempDir()
-    {
-        std::error_code ec;
-        fs::remove_all(path, ec);
-    }
-};
+using vc::test::TempDir;
 
 vc::lasagna::LasagnaChannelGroup remoteGroup()
 {
@@ -62,7 +50,7 @@ vc::lasagna::LasagnaChannelGroup remoteGroup()
 
 TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
 {
-    TempDir cache;
+    TempDir cache("lasagna_cache");
     const auto group = remoteGroup();
 
     const auto directory = vc::lasagna::lasagnaChannelArrayCacheDirectory(cache.path, group);
@@ -113,7 +101,7 @@ TEST_CASE("a remote Lasagna array is cached whole as a directory Zarr")
 
 TEST_CASE("caching stops when cancelled")
 {
-    TempDir cache;
+    TempDir cache("lasagna_cache");
     const auto group = remoteGroup();
     CHECK_FALSE(vc::lasagna::cacheLasagnaChannelArray(cache.path, group, {}, []() { return true; }));
     CHECK_FALSE(fs::exists(*vc::lasagna::lasagnaChannelArrayCacheDirectory(cache.path, group) / ".vc-cached-array.json"));

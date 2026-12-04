@@ -26,13 +26,6 @@ std::mutex knownMutex;
 std::map<std::string, std::optional<std::string>> known;
 std::uint64_t knownEpoch = 0;
 
-std::string stripSlashes(std::string text)
-{
-    while (!text.empty() && text.back() == '/')
-        text.pop_back();
-    return text;
-}
-
 // The store's answer: the document, or nullopt when the store says it has
 // none (404). Anything else - no connection, a server error, no permission -
 // throws and is never taken for an answer.
@@ -137,14 +130,14 @@ Known remoteDocument(const std::string& location, const std::string& name, const
 std::optional<std::string> sourceDocumentNode(const std::string& location, const Access& access)
 {
     try {
-        auto spelled = stripSlashes(location);
+        auto spelled = withoutTrailingSlashes(location);
         // s3+<region>:// is the same bucket as s3://.
         if (spelled.starts_with("s3+"))
             if (const auto scheme = spelled.find("://"); scheme != std::string::npos)
                 spelled = "s3" + spelled.substr(scheme);
         // The place its chunks are cached at: one folder per node, whatever
         // credentials or endpoint it is reached with.
-        return stripSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
+        return withoutTrailingSlashes(utf8GenericString(decodedCachePath({}, access.cacheUrl(spelled))));
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }

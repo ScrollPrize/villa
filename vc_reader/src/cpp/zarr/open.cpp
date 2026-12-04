@@ -22,18 +22,6 @@ namespace fs = std::filesystem;
 
 namespace vcr::zarr {
 namespace {
-std::string stripSlashes(std::string s)
-{
-    while (s.size() > 1 && s.back() == '/')
-        s.pop_back();
-    return s;
-}
-
-bool digits(const std::string& s)
-{
-    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
-}
-
 int levelNumber(const std::string& path)
 {
     int value = 0;
@@ -49,7 +37,7 @@ std::vector<std::string> localNumberedChildren(const fs::path& root)
     if (fs::is_directory(root))
         for (const auto& child : fs::directory_iterator(root)) {
             const auto name = utf8String(child.path().filename());
-            if (digits(name) && child.is_directory() &&
+            if (isLevelName(name) && child.is_directory() &&
                 (fs::exists(child.path() / ".zarray") || fs::exists(child.path() / "zarr.json")))
                 paths.push_back(name);
         }
@@ -138,7 +126,7 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
 {
     if (options.readMode != "mmap" && options.readMode != "slab")
         throw std::invalid_argument("read_mode must be 'mmap' or 'slab'");
-    const auto location = stripSlashes(input);
+    const auto location = withoutTrailingSlashes(input, true);
     const bool remote = isRemote(location);
     const bool offline = options.offline && remote;
     if (offline && options.cacheDirs.empty())
@@ -151,7 +139,7 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
     // An OME-Zarr level is a digits-only path under its group.
     std::optional<std::string> group, levelKey;
     if (const auto slash = location.rfind('/');
-        slash != std::string::npos && slash > 0 && digits(location.substr(slash + 1))) {
+        slash != std::string::npos && slash > 0 && isLevelName(location.substr(slash + 1))) {
         group = location.substr(0, slash);
         levelKey = location.substr(slash + 1);
     }
@@ -220,8 +208,7 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
         root = utf8String(fs::absolute(utf8Path(location), ec).lexically_normal());
         if (ec)
             root = location;
-        while (root.size() > 1 && root.back() == '/')
-            root.pop_back();
+        root = withoutTrailingSlashes(std::move(root), true);
         if (!out.meta.v3)
             spec.layers.push_back(LayerSpec{"array", root, codec, false});
         spec.identity = "file://" + root;
@@ -286,7 +273,7 @@ Group::Group(std::string location, OpenOptions options, Json attributes, int ver
 
 Group Group::open(const std::string& input, OpenOptions options)
 {
-    const auto location = stripSlashes(input);
+    const auto location = withoutTrailingSlashes(input, true);
     const bool remote = isRemote(location);
     const bool offline = options.offline && remote;
     if (offline && options.cacheDirs.empty())
@@ -428,7 +415,7 @@ std::vector<std::string> Group::levels(int probeLevels)
         for (const auto& [key, value] : meta->items()) {
             const auto slash = key.find('/');
             const auto name = key.substr(0, slash);
-            if (slash != std::string::npos && digits(name) && key.substr(slash) == "/.zarray")
+            if (slash != std::string::npos && isLevelName(name) && key.substr(slash) == "/.zarray")
                 candidates.push_back(name);
         }
     }
@@ -463,7 +450,7 @@ LevelPlacement levelPlacement(const Json& attributes, const std::string& path)
 {
     const auto ms = multiscalesOf(attributes);
     if (ms.empty())
-        return digits(path) ? blockReduced(levelNumber(path)) : LevelPlacement{};
+        return isLevelName(path) ? blockReduced(levelNumber(path)) : LevelPlacement{};
     const auto datasets = ms.at(0).value("datasets", Json::array());
     std::size_t index = datasets.size();
     for (std::size_t i = 0; i < datasets.size(); ++i)
@@ -519,7 +506,7 @@ namespace {
 std::vector<std::pair<int, std::string>> numberedLevels(Group& group, int probeLevels)
 {
     const auto paths = group.levels(probeLevels);
-    const bool numeric = std::all_of(paths.begin(), paths.end(), digits);
+    const bool numeric = std::all_of(paths.begin(), paths.end(), [](const std::string& path) { return isLevelName(path); });
     std::set<int> seen;
     std::vector<std::pair<int, std::string>> out;
     for (std::size_t i = 0; i < paths.size(); ++i) {
@@ -553,7 +540,7 @@ bool isLocalZarrArray(const std::filesystem::path& directory)
 
 bool isArrayNode(const std::string& location, const OpenOptions& options)
 {
-    return readArrayDocument(stripSlashes(location), options).has_value();
+    return readArrayDocument(withoutTrailingSlashes(location, true), options).has_value();
 }
 
 OpenedArray openPyramidLevel(const std::string& input, int level, const OpenOptions& options,
@@ -561,7 +548,7 @@ OpenedArray openPyramidLevel(const std::string& input, int level, const OpenOpti
 {
     if (level < 0 || probeLevels < 0)
         throw std::invalid_argument("pyramid level and probeLevels must be nonnegative");
-    const auto location = stripSlashes(input);
+    const auto location = withoutTrailingSlashes(input, true);
     if (auto root = readArrayDocument(location, options)) {
         if (level != 0) throw std::out_of_range("a root array has only pyramid level 0");
         return detail::openArrayAs(location, options, std::move(root));
@@ -583,7 +570,7 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
 {
     if (probeLevels < 0)
         throw std::invalid_argument("probeLevels must be nonnegative");
-    const auto location = stripSlashes(input);
+    const auto location = withoutTrailingSlashes(input, true);
     if (const auto root = readArrayDocument(location, options))
         return {{0, "", parseArrayMeta(*root)}};
     auto group = Group::open(location, options);
@@ -631,8 +618,7 @@ std::optional<std::pair<Group::NodeKind, Json>> Group::node(const std::string& i
     std::string key = input;
     while (!key.empty() && key.front() == '/')
         key.erase(key.begin());
-    while (!key.empty() && key.back() == '/')
-        key.pop_back();
+    key = withoutTrailingSlashes(std::move(key));
     if (key.empty())
         throw std::invalid_argument("invalid child path '" + input + "'");
     for (std::size_t b = 0; b <= key.size();) {

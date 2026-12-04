@@ -262,11 +262,8 @@ struct Writer::Impl {
         if (const auto stored = store->read(key))
             atomicWrite(local.path, *stored);
         const bool result = patchShard(local.path, target, replacement);
-        std::ifstream in(local.path, std::ios::binary);
-        if (in) {
-            std::ostringstream text;
-            text << in.rdbuf();
-            store->write(key, text.str());
+        if (const auto text = detail::readTextFile(local.path)) {
+            store->write(key, *text);
         } else {
             store->discard(key);
         }

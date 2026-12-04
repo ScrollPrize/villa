@@ -46,7 +46,7 @@ inline uint8_t encodedLasagnaByteValue(double value)
 struct LasagnaGroupArrays {
     explicit LasagnaGroupArrays(const LasagnaDataset& dataset, bool channelCache = false)
         : dataset(&dataset), channelCache(channelCache) {}
-    // Arrays opened without a memory cache (openLasagnaGroupArrayUncached),
+    // Arrays opened without a memory cache (openLasagnaGroupArray, memoryCached false),
     // for bindings that are only inspected (shape, chunks, spacing, dtype) or
     // read once in one pass: checking a dataset creates no cache, and a
     // one-off region read does not displace what samplers hold. Reads through

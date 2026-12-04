@@ -50,8 +50,7 @@ struct Store::Impl {
     Impl(const fs::path& path, const Access& keys, int count)
         : location(utf8String(path)), remote(isRemote(location)), access(keys), connections(count)
     {
-        while (location.size() > 1 && location.back() == '/')
-            location.pop_back();
+        location = withoutTrailingSlashes(std::move(location), true);
         reader = detail::storeReader(access, connections);
         signs = remote && writable();
     }
