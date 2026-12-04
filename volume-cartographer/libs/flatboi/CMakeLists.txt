@@ -15,6 +15,7 @@ if(FLATBOI_PASTIX_TAG STREQUAL "v6.4.0")
     FetchContent_Declare(pastix
         URL https://files.inria.fr/pastix/releases/v6/pastix-6.4.0.tar.gz
         URL_HASH SHA256=891d426188eed56c1075fb34d2d80132593a1536ffc05cf333567f68a4811e55
+        TLS_VERIFY TRUE
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
 else()
