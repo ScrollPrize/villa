@@ -245,7 +245,7 @@ void cacheLasagnaProvenance(const LasagnaDatasetManifest& manifest,
 
 MaterializedLasagnaManifest materializeLasagnaManifest(
     const std::string& manifestLocation, const std::filesystem::path& remoteCacheRoot,
-    bool refreshManifest, bool discoverAwsCredentials)
+    bool discoverAwsCredentials)
 {
     if (!vcr::zarr::isRemote(manifestLocation)) {
         return {
@@ -260,17 +260,13 @@ MaterializedLasagnaManifest materializeLasagnaManifest(
         throw std::runtime_error("Remote Lasagna manifest has no object path: " + redacted(manifestLocation));
 
     // vc_reader's file cache keeps the manifest at the location's place under the root, under
-    // the root's byte limit and free-space floor (VC's settings). A cached copy is trusted;
-    // refreshManifest reads it again. The request goes to the location as given, query included.
+    // the root's byte limit and free-space floor (VC's settings). A cached copy is used: the
+    // manifest is immutable. The request goes to the location as given, query included.
     if (remoteCacheRoot.empty())
         throw std::runtime_error("Remote Lasagna manifest requires a remote cache directory: " + redacted(manifestLocation));
     const auto root = std::filesystem::absolute(remoteCacheRoot).lexically_normal();
     const auto location = runtimeLocation(manifestLocation);
     const auto manifestPath = vcr::zarr::decodedCachePath(root, location);
-    if (refreshManifest) {
-        std::error_code ignored;
-        std::filesystem::remove(manifestPath, ignored);
-    }
     const bool hit = std::filesystem::is_regular_file(manifestPath);
     const auto access = vcr::zarr::resolveAccess(identity, discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     vcr::sources::EncodedFiles files([root, access](const std::string&) {
@@ -314,7 +310,7 @@ LasagnaDataset LasagnaDataset::openLocation(
         sourceName(manifestLocation).ends_with(".zarr")
             ? vcr::joinLocation(runtimeLocation(manifestLocation), ".zattrs")
             : manifestLocation,
-        vc::settings::remoteCachePath(), options.refreshManifest, options.discoverAwsCredentials);
+        vc::settings::remoteCachePath(), options.discoverAwsCredentials);
     auto openMaterialized = [&](const MaterializedLasagnaManifest& source,
                                 const LasagnaDatasetOpenOptions& openOptions) {
         auto manifest = LasagnaDatasetManifest::parseFile(source.path);

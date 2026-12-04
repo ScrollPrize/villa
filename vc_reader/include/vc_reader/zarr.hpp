@@ -257,7 +257,7 @@ const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options);
 // Opens the array at `location`: a path or a URL is all an open takes. The files of a
 // remote store are read once and then come from this process and the disk caches
 // (OpenOptions::cacheDirs), its metadata like its chunks; a remote store is immutable to
-// its readers (forgetKeptMetadata reads one again). A digits-only last path part is a
+// its readers. A digits-only last path part is a
 // level of the store above it (OpenedArray::store, levelKey).
 OpenedArray openArray(const std::string& location, const OpenOptions& options);
 // Whether the node at a location is an array (otherwise open it as a Group).
@@ -291,16 +291,10 @@ LevelPlacement levelPlacement(const Json& groupAttributes, const std::string& pa
 LevelPlacement declaredPlacement(const Json& groupAttributes, const std::string& path);
 
 struct StoreMetadata;
-// Drops the metadata kept with a remote volume's caches (see Group::open, volumeMetadata) and
-// the array documents this process knows at or below it, by either S3 or HTTPS spelling (see
-// readArrayDocument), so its next open reads it as published.
-void forgetKeptMetadata(const std::string& location, const OpenOptions& options);
-
 // Raw array metadata without constructing a numeric decoder (also object arrays).
 // Uses the same metadata readers and offline caches as openArray; absent for groups.
-// A public remote array's document is read once per process and then reused, until
-// forgetKeptMetadata, a Writer opened on it, this process writing or removing its metadata, or
-// (Python) an open with refresh=True.
+// A remote array's document is read once and then kept; only this process writing the
+// store drops it.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options = {});
 
 class Group {
@@ -335,7 +329,7 @@ public:
     // Those of keys() that are arrays.
     std::vector<std::string> arrayKeys();
     // The volume's metadata (see volumeMetadata), memoized with the group.
-    const StoreMetadata& metadata(bool refresh = false);
+    const StoreMetadata& metadata();
 
     enum class NodeKind { Array, Group };
     // The child at a path, its metadata when it is an array; nullopt when absent.

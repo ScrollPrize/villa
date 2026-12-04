@@ -488,9 +488,9 @@ TEST_CASE("LasagnaDataset persistently caches direct remote manifests")
     CHECK(vc::settings::remoteCachePath() == root);
     CHECK(first.manifest().manifestPath == vcr::zarr::decodedCachePath(root, location));
     CHECK(second.manifest().manifestPath == first.manifest().manifestPath);
-    options.refreshManifest = true;
+    // A manifest is immutable: it is fetched once.
     (void)vc::lasagna::LasagnaDataset::openLocation(location, options);
-    CHECK(bucket.fetches() == 2);
+    CHECK(bucket.fetches() == 1);
     CHECK(fs::is_regular_file(first.manifest().manifestPath));
 }
 
@@ -564,10 +564,6 @@ TEST_CASE("LasagnaDataset trusts a cached manifest until an explicit refresh")
     // A corrupt cached copy is an error, not a reason to download again on its own.
     CHECK_THROWS(vc::lasagna::LasagnaDataset::openLocation(location, options));
     CHECK(bucket.fetches() == 1);
-    options.refreshManifest = true;
-    const auto recovered = vc::lasagna::LasagnaDataset::openLocation(location, options);
-    CHECK(bucket.fetches() == 2);
-    CHECK(recovered.manifest().version == 2);
 }
 
 TEST_CASE("LasagnaDataset keeps a signed location's query for requests, not for names")
@@ -601,13 +597,10 @@ TEST_CASE("LasagnaDataset keeps a signed location's query for requests, not for 
     REQUIRE(dataset.manifest().groups.size() == 2);
     CHECK(dataset.manifest().groups[0].sourceLocation == base + "/art/nx.ome.zarr/4?sig=secret");
     CHECK(dataset.manifest().groups[1].sourceLocation == base + "/other/ny.ome.zarr/4?sig=secret");
-    // Cached: no request. Refreshed: one more, signed.
+    CHECK(server.requests().back().query.at("sig") == "secret");
+    // Cached: no request.
     (void)vc::lasagna::LasagnaDataset::openLocation(location, options);
     CHECK(server.requests().size() == 1);
-    options.refreshManifest = true;
-    (void)vc::lasagna::LasagnaDataset::openLocation(location, options);
-    CHECK(server.requests().size() == 2);
-    CHECK(server.requests().back().query.at("sig") == "secret");
     fs::remove_all(dir);
 }
 
@@ -658,7 +651,7 @@ TEST_CASE("Catalog Lasagna and direct manifests share one materialized file")
     artifact.sourceCoordinateLevel = 0;
     artifact.levelParameterPresent = true;
     const auto location = artifact.resolvedUrl + "/data.lasagna.json";
-    const auto materialized = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false, false);
+    const auto materialized = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false);
     CHECK_FALSE(materialized.cacheHit);
     const auto first = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, dir / "cache");
     CHECK(first.kind == vc::lasagna::CatalogDatasetKind::Normal);
@@ -668,7 +661,7 @@ TEST_CASE("Catalog Lasagna and direct manifests share one materialized file")
     const auto second = vc::lasagna::cacheCatalogDataset("sample", volume, artifact, dir / "cache");
     CHECK(first.manifest == second.manifest);
     CHECK(server.requests().size() == requests);
-    const auto direct = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false, false);
+    const auto direct = vc::lasagna::materializeLasagnaManifest(location, dir / "cache", false);
     CHECK(direct.cacheHit);
     CHECK(direct.path == first.manifest);
     CHECK(server.requests().size() == requests);

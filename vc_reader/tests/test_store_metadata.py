@@ -88,16 +88,13 @@ class RemoteMetadataTests(RemoteFixtureCase):
         (self.store / "meta.json").write_text(json.dumps({"voxelsize": 2.0}))
         self.location = f"{self.url}/store.zarr"
 
-    def test_kept_with_the_volume_until_refresh(self):
+    def test_kept_with_the_volume(self):
         self.assertEqual(open_group(self.location, cache_dir=self.cache).voxel_size, 2.0)
         (self.store / "meta.json").write_text(json.dumps({"voxelsize": 3.0}))
         self.assertEqual(ZarrReader.open(self.location, level=0, cache_dir=self.cache).voxel_size, 2.0)
         _reader.drop_remembered_documents()  # a later process
         self.assertEqual(ZarrReader.open(self.location, level=0, cache_dir=self.cache).voxel_size, 2.0)
-        self.assertEqual(ZarrReader.open(self.location, level=0, cache_dir=self.cache, refresh=True).voxel_size, 3.0)
-        self.assertEqual(open_group(self.location, cache_dir=self.cache).voxel_size, 3.0)
-        with self.assertRaises(ValueError):
-            open_group(self.location, cache_dir=self.cache, offline=True, refresh=True)
+        self.assertEqual(open_group(self.location, cache_dir=self.cache).voxel_size, 2.0)
 
     def test_offline_reads_what_was_kept(self):
         open_group(self.location, cache_dir=self.cache).array("0").flush()

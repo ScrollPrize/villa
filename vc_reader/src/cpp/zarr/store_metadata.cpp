@@ -169,10 +169,10 @@ void fillFrom(const Json& document, StoreMetadata& out)
 }  // namespace
 
 namespace {
-StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& options, bool refresh)
+StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& options)
 {
     const auto read = [&](const std::string& node, const char* name) {
-        return detail::sourceDocument(node, name, options, nullptr, refresh);
+        return detail::sourceDocument(node, name, options);
     };
     auto location = withoutTrailingSlashes(input, true);
     std::vector<std::string> nodes{location};
@@ -202,7 +202,7 @@ StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& optio
 
 StoreMetadata storeMetadata(const std::string& location, const OpenOptions& options)
 {
-    return sidecarMetadata(location, options, false);
+    return sidecarMetadata(location, options);
 }
 
 Json storeMetadataJson(const StoreMetadata& m)
@@ -253,23 +253,19 @@ StoreMetadata storeMetadataFromJson(const Json& json)
 }
 
 namespace {
-// The catalog (from its cache file alone when offline); nullptr when it is unavailable.
-std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline, bool refresh)
+// The catalog; nullptr when it is unavailable. It is the catalog's own cache
+// (catalog::loadCatalog, with its refresh and age rule): a process that is
+// online has it loaded once, and what the cache file then holds is used.
+std::shared_ptr<const catalog::OpenDataManifest> catalogManifest(bool offline)
 {
-    static std::mutex mutex;
-    static std::shared_ptr<const catalog::OpenDataManifest> loaded;
     const std::string source(catalog::kDefaultManifestUrl);
     const auto file = catalog::catalogCacheFile(source);
     try {
-        if (offline)
-            return catalog::cachedManifest(file);
-        std::lock_guard lock(mutex);
-        if (!loaded || refresh) {
-            loaded.reset();
-            loaded = std::make_shared<const catalog::OpenDataManifest>(
-                catalog::loadCatalog(source, {file, refresh, 3600, 15}).manifest);
+        if (!offline) {
+            static std::once_flag loaded;
+            std::call_once(loaded, [&] { (void)catalog::loadCatalog(source, {file, false, 3600, 15}); });
         }
-        return loaded;
+        return catalog::cachedManifest(file);
     } catch (const std::exception&) {
         return nullptr;
     }
@@ -287,19 +283,17 @@ std::optional<std::array<double, 3>> levelVoxelSizeZYX(const StoreMetadata& meta
     return std::array<double, 3>{*metadata.voxelSizeUm * scale[0], *metadata.voxelSizeUm * scale[1], *metadata.voxelSizeUm * scale[2]};
 }
 
-StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options, bool refresh)
+StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& options)
 {
     auto location = withoutTrailingSlashes(input, true);
     const bool remote = isRemote(location);
     const bool offline = options.offline && remote;
-    if (refresh && offline)
-        throw std::invalid_argument("refresh needs the network; it cannot be combined with offline");
     // The store's own files, through the file cache: read once, then kept.
-    auto metadata = sidecarMetadata(location, options, refresh);
+    auto metadata = sidecarMetadata(location, options);
     try {
-        if (const auto attributes = detail::sourceDocument(location, ".zattrs", options, nullptr, refresh))
+        if (const auto attributes = detail::sourceDocument(location, ".zattrs", options))
             metadata.documents[".zattrs"] = Json::parse(*attributes);
-        else if (const auto node = detail::sourceDocument(location, "zarr.json", options, nullptr, refresh))
+        else if (const auto node = detail::sourceDocument(location, "zarr.json", options))
             metadata.documents[".zattrs"] = Json::parse(*node).value("attributes", Json::object());  // v3
     } catch (const std::exception&) {
         // A missing, unreadable or malformed document says nothing.
@@ -307,7 +301,7 @@ StoreMetadata volumeMetadata(const std::string& input, const OpenOptions& option
     // The catalog's entry, from the catalog's own cache. Stores outside the
     // public channels are not in the catalog, so it is not loaded for them.
     if (remote && isPublicLocation(location)) {
-        const auto manifest = catalogManifest(offline, refresh);
+        const auto manifest = catalogManifest(offline);
         if (const auto entry = manifest ? manifest->volumeMetadataAt(location) : std::nullopt) {
             if (!metadata.voxelSizeUm)
                 metadata.voxelSizeUm = entry->voxelSizeUm;

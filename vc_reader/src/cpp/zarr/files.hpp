@@ -39,9 +39,11 @@ bool writeCacheMetadata(const std::filesystem::path& path, const std::string& da
 // the same without the store. Without cache directories only this process
 // keeps what it read. A local node is read from its file at every call.
 //
-// Not supported: a store that changes after it was read, including one that
-// is published later at a location that was read while it had nothing. What
-// was read stays until forgetSourceDocuments drops it.
+// A remote store is immutable: what was read of it stays. Nothing re-reads a
+// store, and a store that changes after it was read (including one published
+// later at a location that was read while it had nothing) is not supported.
+// The one thing that drops what is kept is this process writing the store
+// (forgetSourceDocuments).
 //
 // A failed request (no connection, a server error, no permission) throws and
 // is never kept as an answer.
@@ -51,10 +53,8 @@ constexpr const char* kSourceDocuments = ".vc_reader_source";
 // The files of a store are read through here whatever they mean: its Zarr
 // documents, and the sidecar files beside them (meta.json, metadata.json).
 // `known` (optional): false when, offline, no cache says whether there is one.
-// `refresh`: the store is asked first and its answer replaces what was kept; a
-// failed request changes nothing and what was kept answers, when there is any.
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
-                                          const OpenOptions& options, bool* known = nullptr, bool refresh = false);
+                                          const OpenOptions& options, bool* known = nullptr);
 // Drops what this process remembers, not what the disk caches hold: the state
 // a later process starts from. For tests of the disk copies.
 void dropRememberedSourceDocuments();
@@ -105,8 +105,7 @@ std::optional<std::string> sourceDocumentNode(const std::string& location, const
 std::filesystem::path sourceDocumentFile(const std::filesystem::path& cacheRoot, const std::string& node,
                                          const std::string& name);
 // Drops what is kept for a remote location and everything below it, in this
-// process and in `cacheDirs` (forgetKeptMetadata, and this process writing
-// the node).
+// process and in `cacheDirs`: for this process writing the node.
 void forgetSourceDocuments(const std::string& location, const Access& access,
                            const std::vector<std::string>& cacheDirs);
 }

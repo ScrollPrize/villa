@@ -123,10 +123,11 @@ void arrays(const fs::path& root)
     require(readArrayDocument(v3, options).has_value() && asked(server, "/v3/.zarray") == 1 &&
             asked(server, "/v3/zarr.json") == 1, "both come from disk afterwards");
 
-    // Forgetting a store reads it, and what lies below it, as published; a sibling stays.
+    // What this process drops when it writes a store: the store and what lies below it; a
+    // sibling stays.
     const std::string sibling = server.url() + "/a.zarr-backup/0";
     require(readArrayDocument(sibling, options).has_value() && asked(server, "/a.zarr-backup/0/.zarray") == 1, "the sibling");
-    forgetKeptMetadata(server.url() + "/a.zarr/", options);
+    detail::forgetSourceDocuments(server.url() + "/a.zarr/", options.access, options.cacheDirs);
     require(readArrayDocument(url, options).has_value() && asked(server, "/a.zarr/0/.zarray") == 2, "forgotten: asked again");
     require(readArrayDocument(sibling, options).has_value() && asked(server, "/a.zarr-backup/0/.zarray") == 1,
             "a sibling's documents stay");
@@ -135,7 +136,7 @@ void arrays(const fs::path& root)
 
     // Without cache directories only this process keeps what it read.
     OpenOptions memory;
-    forgetKeptMetadata(server.url() + "/a.zarr/", options);
+    detail::forgetSourceDocuments(server.url() + "/a.zarr/", options.access, options.cacheDirs);
     require(readArrayDocument(url, memory).has_value() && readArrayDocument(url, memory).has_value() &&
             asked(server, "/a.zarr/0/.zarray") == 3, "no cache directory: this process remembers");
     detail::dropRememberedSourceDocuments();
@@ -190,8 +191,6 @@ void pyramids(const fs::path& root)
     detail::dropRememberedSourceDocuments();
     require(Group::open(url, offline).levels() == std::vector<std::string>{"0", "1"} && askedAll(server) == first,
             "offline lists the levels from what is kept");
-    forgetKeptMetadata(url, options);
-    require(pyramidLevels(url, options).size() == 2 && askedAll(server) > first, "forgotten: read as published");
 }
 
 // A store's sidecar files are kept the same way; the volume's metadata is
@@ -216,28 +215,13 @@ void sidecars(const fs::path& root)
     require(fs::is_regular_file(folder / ".vc_reader_source" / "meta.json"), "kept as the file it is");
     require(!fs::exists(folder / ".vc_reader_metadata.json"), "no summary is stored");
 
-    // The store is not read again until asked to.
+    // The store is immutable: it is not read again.
     write(store / "a.zarr" / "meta.json", R"({"voxelsize": 3})");
     detail::dropRememberedSourceDocuments();
     require(volumeMetadata(url, options).voxelSizeUm == 2.5, "what was read stays");
     auto offline = options;
     offline.offline = true;
     require(volumeMetadata(url, offline).voxelSizeUm == 2.5, "offline reads what is kept");
-    require(raises<std::invalid_argument>([&] { volumeMetadata(url, offline, true); }), "refresh needs the network");
-    require(volumeMetadata(url, options, true).voxelSizeUm == 3, "refresh reads the store as published");
-    detail::dropRememberedSourceDocuments();
-    require(volumeMetadata(url, options).voxelSizeUm == 3, "and replaces what was kept");
-
-    // A refresh that fails changes nothing.
-    write(store / "a.zarr" / "meta.json", R"({"voxelsize": 4})");
-    server.setHandler([](const LoopbackHttpServer::Request&) -> std::optional<LoopbackHttpServer::Response> {
-        LoopbackHttpServer::Response response;
-        response.status = 403;
-        return response;
-    });
-    require(volumeMetadata(url, options, true).voxelSizeUm == 3, "a failed refresh returns what is kept");
-    server.setHandler({});
-    require(volumeMetadata(url, options).voxelSizeUm == 3, "and keeps it");
 
     // Local stores are read at each call and leave nothing behind.
     const auto local = root / "local.zarr";

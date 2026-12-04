@@ -187,7 +187,7 @@ class V3Tests(FixtureCase):
 
 
 class V3RemoteTests(RemoteFixtureCase):
-    def test_nan_fill_cache_reopens_and_rejects_metadata_changes(self):
+    def test_nan_fill_cache_reopens(self):
         path = self.root/'nan'
         path.mkdir()
         metadata = dict(zarr_format=3, node_type='array', shape=[2, 2], data_type='float32',
@@ -209,18 +209,9 @@ class V3RemoteTests(RemoteFixtureCase):
         with ZarrReader.open(url, cache_dir=self.cache) as reader:
             np.testing.assert_array_equal(reader[:], [[1., 2.], [np.nan, np.nan]])
         attrs.write_bytes(saved)
-        # The store is read once: what it published since is seen on a refresh, and cached
-        # chunks of another array (its fill, its shape) are refused then.
+        # The store is read once: it is immutable to its readers.
         (path/'zarr.json').write_text(json.dumps(dict(metadata, fill_value=0)))
         with ZarrReader.open(url, cache_dir=self.cache) as reader:
-            np.testing.assert_array_equal(reader[:], [[1., 2.], [np.nan, np.nan]])
-        for change in (dict(fill_value=0), dict(shape=[3, 2])):
-            (path/'zarr.json').write_text(json.dumps(dict(metadata, **change)))
-            with self.assertRaisesRegex(ValueError, 'holds a different array'):
-                ZarrReader.open(url, cache_dir=self.cache, refresh=True)
-        # Attributes say nothing about the chunks: the cache serves on.
-        (path/'zarr.json').write_text(json.dumps(dict(metadata, attributes={'changed': True})))
-        with ZarrReader.open(url, cache_dir=self.cache, refresh=True) as reader:
             np.testing.assert_array_equal(reader[:], [[1., 2.], [np.nan, np.nan]])
 
     def test_cache_from_another_tool_serves_any_readable_codec(self):

@@ -58,25 +58,20 @@ class ZarrGroup:
         connections: int = 16,
         read_mode: str = "mmap",
         offline: bool = False,
-        refresh: bool = False,
     ) -> ZarrGroup:
         """Open the Zarr v2/v3 group at ``location`` (a directory, ``http(s)://`` or ``s3://`` URL).
 
         The arguments are those of :meth:`ZarrReader.open`, applied to every
         array opened through the group. A ``memory_cache`` byte budget becomes
-        one :class:`MemoryCache` that the group's arrays share. ``refresh`` reads
-        the store's files as published now (see :meth:`ZarrReader.open`).
+        one :class:`MemoryCache` that the group's arrays share.
         """
         settings, cache = _make_settings(location, auth=auth, cache_dir=cache_dir, cache_writes=cache_writes,
                                          cache_max_bytes=cache_max_bytes, compress_cache=compress_cache,
                                          allow_lossy_cache=allow_lossy_cache, memory_cache=memory_cache,
                                          threads=threads, connections=connections, read_mode=read_mode,
                                          offline=offline)
-        if refresh and is_remote(settings["location"]) and not settings["offline"]:
-            # Its arrays, opened later through it, are read as published now too.
-            _reader.forget_kept_metadata(settings["location"], _open_options(settings, cache))
         group = cls(_reader.Group.open(settings["location"], _open_options(settings, cache)), settings, cache)
-        group._metadata = StoreMetadata.from_json(group._group.metadata_json(refresh))
+        group._metadata = StoreMetadata.from_json(group._group.metadata_json())
         return group
 
     @property
@@ -239,8 +234,6 @@ def open_node(location: str | os.PathLike[str], **kwargs: Any) -> ZarrReader | Z
     settings, _ = _make_settings(location, auth=kwargs.get("auth", "auto"), cache_dir=kwargs.get("cache_dir"),
                                  offline=kwargs.get("offline", False))
     options = _open_options(settings, None)
-    if kwargs.get("refresh") and is_remote(settings["location"]) and not settings["offline"]:
-        _reader.forget_kept_metadata(settings["location"], options)  # the node may have changed type
     if _reader.is_array_node(settings["location"], options):
         return ZarrReader.open(location, **kwargs)
     return ZarrGroup.open(location, **kwargs)

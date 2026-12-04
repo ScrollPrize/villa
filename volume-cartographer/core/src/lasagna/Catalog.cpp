@@ -195,7 +195,7 @@ CachedCatalogDataset cacheCatalogDataset(
         auto name = manifestUrl.find_last_of('/');
         if (manifestUrl.ends_with("/.zattrs")) name = manifestUrl.find_last_of('/', name - 1);
         relativeName = manifestUrl.substr(name + 1);
-        (void)materializeLasagnaManifest(manifestUrl, cacheRoot, false, false);
+        (void)materializeLasagnaManifest(manifestUrl, cacheRoot, false);
         if (!std::filesystem::is_regular_file(finalDir / relativeName))
             throw std::runtime_error("Lasagna manifest did not cache at " + (finalDir / relativeName).string());
     }

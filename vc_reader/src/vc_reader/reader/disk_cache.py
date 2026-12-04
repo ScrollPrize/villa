@@ -16,8 +16,7 @@ directory, ``<root>/<scheme>/<host or bucket>/<path>/``:
   ``metadata.json``) - under ``.vc_reader_source/<name>``, and
   ``.vc_reader_source/<name>.missing`` for one the store does not have.
 
-``refresh=True`` at an open drops what is kept of the store's files and reads
-them as published. The entry ``"vc3d"`` in ``cache_dir`` stands for VC3D's
+A remote store is immutable: nothing re-reads one. The entry ``"vc3d"`` in ``cache_dir`` stands for VC3D's
 configured remote cache root.
 """
 

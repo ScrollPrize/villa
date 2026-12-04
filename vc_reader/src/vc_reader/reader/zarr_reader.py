@@ -179,7 +179,6 @@ class ZarrReader:
         read_mode: str = "mmap",
         auth: Any = "auto",
         offline: bool = False,
-        refresh: bool = False,
     ) -> ZarrReader:
         """Open the Zarr v2/v3 array at ``location`` (a directory, ``http(s)://`` or ``s3://`` URL).
 
@@ -224,9 +223,8 @@ class ZarrReader:
         (persistent memory maps, the default) or ``"slab"`` (``pread``).
 
         A remote store is immutable to its readers: its files and chunks are read
-        once and then come from this process and ``cache_dir``. ``refresh`` drops
-        what is kept of the store's files and reads them, and the catalog, as
-        published now.
+        once and then come from this process and ``cache_dir``. A store that
+        changes after it was read is not supported.
 
         The reader works on background threads. In a process forked after this
         call (e.g. a Linux DataLoader worker) it rebuilds them on first use.
@@ -236,13 +234,9 @@ class ZarrReader:
                                          compress_cache=compress_cache, allow_lossy_cache=allow_lossy_cache,
                                          memory_cache=memory_cache, threads=threads, connections=connections,
                                          read_mode=read_mode, auth=auth, offline=offline)
-        if refresh and is_remote(settings["location"]) and not settings["offline"]:
-            # The array documents this process already read are dropped too, so the
-            # reader opens the array as published now.
-            _reader.forget_kept_metadata(settings["location"], _open_options(settings, cache))
         reader = cls(settings, cache)
         reader._metadata = StoreMetadata.from_json(
-            _reader.volume_metadata_json(reader._store, reader._options, refresh))
+            _reader.volume_metadata_json(reader._store, reader._options))
         return reader
 
     def __getstate__(self):

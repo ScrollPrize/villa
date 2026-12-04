@@ -37,33 +37,26 @@ using Answer = std::optional<std::optional<std::string>>;
 using Ask = std::function<std::optional<std::string>()>;
 
 // One file of a remote node from this process, then the disk caches, then
-// (with `store`) the store, whose answer is kept in both. A refresh asks the
-// store first and replaces what was kept; when that request fails nothing
-// changes and what was kept answers, if anything.
+// (with `store`) the store, whose answer is kept in both.
 Answer remoteAnswer(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
-                    bool refresh, const Ask& ask)
+                    const Ask& ask)
 {
     const auto node = sourceDocumentNode(location, options.access);
     if (!node)
         return store ? Answer(ask()) : Answer();
     const auto roots = cacheRoots(options.cacheDirs);
-    const auto document = *node + "\n" + name + "\n";
-    auto key = document;
+    auto key = *node + "\n" + name + "\n";
     for (const auto& root : roots)
         key += utf8String(root) + "\n";
     std::uint64_t epoch = 0;
     {
         std::lock_guard lock(knownMutex);
-        if (refresh) {
-            for (auto it = known.lower_bound(document); it != known.end() && it->first.starts_with(document);)
-                it = known.erase(it);
-        } else if (const auto it = known.find(key); it != known.end()) {
+        if (const auto it = known.find(key); it != known.end())
             return it->second;
-        }
         epoch = knownEpoch;
     }
     Answer out;
-    for (std::size_t i = 0; !refresh && !out && i < roots.size(); ++i) {
+    for (std::size_t i = 0; !out && i < roots.size(); ++i) {
         const auto file = sourceDocumentFile(roots[i], *node, name);
         std::error_code ec;
         if (auto text = readTextFile(file))
@@ -75,14 +68,7 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     if (!kept) {
         if (!store)
             return out;
-        try {
-            out = ask();
-        } catch (const std::exception&) {
-            if (refresh)
-                if (auto before = remoteAnswer(location, name, options, false, false, ask))
-                    return before;
-            throw;
-        }
+        out = ask();
         {
             std::lock_guard lock(knownMutex);
             if (epoch != knownEpoch)
@@ -94,8 +80,6 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
             try {
                 const auto file = sourceDocumentFile(roots[i], *node, name);
                 const auto marker = fs::path(file).concat(kMissing);
-                std::error_code ec;
-                fs::remove(present ? marker : file, ec);
                 kept = writeCacheMetadata(present ? file : marker, present ? **out : std::string(), options.cacheDirs,
                                           options.cacheMaxBytes, options.cacheMinFreeBytes);
             } catch (const std::exception&) {
@@ -112,10 +96,9 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     return out;
 }
 
-Answer remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store,
-                      bool refresh = false)
+Answer remoteDocument(const std::string& location, const std::string& name, const OpenOptions& options, bool store)
 {
-    return remoteAnswer(location, name, options, store, refresh,
+    return remoteAnswer(location, name, options, store,
                         [&] { return storeReader(options.access)(location, name); });
 }
 
@@ -148,13 +131,13 @@ void dropRememberedSourceDocuments()
 }
 
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
-                                          const OpenOptions& options, bool* known, bool refresh)
+                                          const OpenOptions& options, bool* known)
 {
     if (known)
         *known = true;
     if (!isRemote(location))
         return localDocument(location, name);
-    auto found = remoteDocument(location, name, options, !options.offline, refresh);
+    auto found = remoteDocument(location, name, options, !options.offline);
     if (known)
         *known = found.has_value();
     return found ? std::move(*found) : std::nullopt;
@@ -162,7 +145,7 @@ std::optional<std::string> sourceDocument(const std::string& location, const std
 
 std::vector<std::string> sourceChildren(const std::string& location, const OpenOptions& options)
 {
-    const auto listed = remoteAnswer(location, kChildren, options, !options.offline, false, [&] {
+    const auto listed = remoteAnswer(location, kChildren, options, !options.offline, [&] {
         return std::optional<std::string>(Json(listChildren(options.access, location)).dump());
     });
     if (!listed)

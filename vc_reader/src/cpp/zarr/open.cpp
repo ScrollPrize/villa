@@ -350,11 +350,11 @@ Json Group::multiscales() const
     return multiscalesOf(attributes_);
 }
 
-const StoreMetadata& Group::metadata(bool refresh)
+const StoreMetadata& Group::metadata()
 {
     std::lock_guard lock(*mutex_);
-    if (!metadata_ || refresh)
-        metadata_ = std::make_shared<const StoreMetadata>(volumeMetadata(location_, options_, refresh));
+    if (!metadata_)
+        metadata_ = std::make_shared<const StoreMetadata>(volumeMetadata(location_, options_));
     return *metadata_;
 }
 
@@ -577,11 +577,6 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
     }
     std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.level < b.level; });
     return out;
-}
-
-void forgetKeptMetadata(const std::string& location, const OpenOptions& options)
-{
-    detail::forgetSourceDocuments(location, options.access, options.cacheDirs);
 }
 
 std::optional<Json> Group::consolidated()

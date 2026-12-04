@@ -569,13 +569,6 @@ void MenuActionController::showOpenDataCatalog()
     dialog->setRefreshSampleHandler([this](const vcr::catalog::OpenDataSample& sample) -> QString {
         if (!_window || !_window->_state) return tr("No viewer state.");
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        // Volume metadata is kept as immutable; a refresh is how a sample
-        // republished in place is picked up on its next open.
-        vcr::zarr::OpenOptions options;
-        options.cacheDirs = {vc::settings::remoteCachePath().string()};
-        for (const auto& volume : sample.volumes)
-            for (const auto& artifact : volume.artifacts)
-                vcr::zarr::forgetKeptMetadata(artifact.url(), options);
         try {
             auto& state = *_window->_state;
             const auto project = state.sampleStore();
