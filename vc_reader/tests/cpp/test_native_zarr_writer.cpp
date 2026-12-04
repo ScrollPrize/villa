@@ -1,22 +1,32 @@
 // Native Zarr writes: every codec round-trips through the reader, empty chunks are
 // skipped, regions are read-modified-written, and attributes and metadata are kept.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/native/chunk_io.hpp"
+#include "vc_reader/native/platform_io.hpp"
+#include "vc_reader/native/shard_index.hpp"
 #include "vc_reader/native/rounding.hpp"
 #include "vc_reader/native/sigv4.hpp"
 #include "vc_reader/native/reader_types.hpp"
+#include "vc_reader/native/zarr/files.hpp"
 
 #include <algorithm>
 #include <barrier>
 #include <future>
 #include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -386,6 +396,252 @@ void concurrentShards(const fs::path& root)
                 chunk == std::vector<uint8_t>(8, uint8_t(1 + t + 8 * 19)), "concurrent distinct chunks retain every update");
     }
 }
+// Whether this volume is expected to replace a file that is open elsewhere. Everywhere
+// but Windows, yes. On Windows the test expects it only on NTFS: replace_file tries a
+// POSIX-semantics rename first and falls back to MoveFileEx where Windows refuses it, and
+// MoveFileEx cannot replace an open file. The volume is asked directly
+// (GetVolumeInformationW), not through the code under test. Only the non-durable
+// replace_file path is tested here; a durable replace keeps MoveFileEx.
+bool replaceWhileOpenExpected(const fs::path& dir)
+{
+#ifdef _WIN32
+    fs::create_directories(dir);
+    wchar_t volume[MAX_PATH] = L"", name[MAX_PATH] = L"";
+    const auto absolute = fs::absolute(dir).wstring();
+    if (!GetVolumePathNameW(absolute.c_str(), volume, MAX_PATH) ||
+        !GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, name, MAX_PATH) ||
+        std::wstring(name) != L"NTFS") {
+        std::cout << "skipped: replace while open needs NTFS (" << dir.string() << " is " << std::string(name, name + wcslen(name)) << ")\n";
+        return false;
+    }
+#else
+    (void)dir;
+#endif
+    return true;
+}
+
+// Open descriptors (handles on Windows) of this process, or -1 where not counted.
+long openDescriptors()
+{
+#ifdef __linux__
+    long n = 0;
+    for (const auto& entry : fs::directory_iterator("/proc/self/fd")) { (void)entry; ++n; }
+    return n;
+#elif defined(_WIN32)
+    DWORD n = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &n) ? long(n) : -1;
+#else
+    return -1;
+#endif
+}
+
+// A shard that cannot be read must not keep its file open: the constructor throws, so the
+// file has to close itself.
+void shardOpenDoesNotLeak(const fs::path& root)
+{
+    fs::create_directories(root / "leak");
+    const vcr::ShardLayout layout({2, 2, 2}, true, true, 8);  // index of 132 bytes with its CRC
+    const auto truncated = root / "leak" / "truncated", badCrc = root / "leak" / "bad-crc";
+    std::ofstream(truncated, std::ios::binary) << "abc";
+    std::ofstream(badCrc, std::ios::binary) << std::string(layout.indexBytes, '\0');
+    const auto before = openDescriptors();
+    int refused = 0;
+    for (int i = 0; i < 50; ++i)
+        for (const auto& file : {truncated, badCrc}) {
+            try { vcr::LocalShard shard(file, layout); } catch (const std::runtime_error&) { ++refused; }
+        }
+    require(refused == 100, "both corrupt shards are refused");
+    require(before < 0 || openDescriptors() == before, "refused shards leave no descriptor open");
+}
+
+// The \\?\ form handed to the POSIX-semantics rename; pure string work, so it runs everywhere.
+void verbatimPaths()
+{
+    const std::wstring a200(200, L'a'), b200(200, L'b');
+    const struct { std::wstring in, out; const char* what; } cases[] = {
+        {L"a\\b", L"", "relative: left to MoveFileEx"},
+        {L"C:foo", L"", "drive-relative: left to MoveFileEx"},
+        {L"\\foo", L"", "root-relative: left to MoveFileEx"},
+        {L"\\\\.\\pipe\\x", L"", "device path: left to MoveFileEx"},
+        {L"\\\\srv", L"", "UNC without a share: left to MoveFileEx"},
+        {L"C:\\a\\b", L"\\\\?\\C:\\a\\b", "drive-absolute"},
+        {L"c:/a/b", L"\\\\?\\c:\\a\\b", "forward slashes"},
+        {L"C:\\a\\b\\", L"\\\\?\\C:\\a\\b", "trailing separator dropped"},
+        {L"C:\\a\\\\b", L"\\\\?\\C:\\a\\b", "doubled separator"},
+        {L"C:\\a\\..\\b\\.\\c", L"\\\\?\\C:\\b\\c", ". and .. resolved"},
+        {L"C:\\..\\a", L"\\\\?\\C:\\a", ".. above the root stays at the root"},
+        {L"C:\\", L"\\\\?\\C:\\", "drive root"},
+        {L"\\\\srv\\share\\d\\f", L"\\\\?\\UNC\\srv\\share\\d\\f", "UNC"},
+        {L"\\\\srv\\share\\..\\x", L"\\\\?\\UNC\\srv\\share\\x", ".. cannot leave the share"},
+        {L"\\\\?\\C:\\a\\..\\b", L"\\\\?\\C:\\a\\..\\b", "verbatim kept as given"},
+        {L"\\\\?\\UNC\\srv\\share\\f", L"\\\\?\\UNC\\srv\\share\\f", "verbatim UNC kept as given"},
+        {L"C:\\" + a200 + L"\\" + b200, L"\\\\?\\C:\\" + a200 + L"\\" + b200, "long path (over 260) gets the prefix only"},
+    };
+    for (const auto& c : cases)
+        require(vcr::platform::verbatim_path(c.in) == c.out, std::string("verbatim_path: ") + c.what);
+}
+
+std::string readAll(int fd)
+{
+    char buffer[64];
+    const auto n = vcr::platform::pread(fd, buffer, sizeof buffer, 0);
+    return n < 0 ? std::string("<read failed>") : std::string(buffer, std::size_t(n));
+}
+
+// A file that is open while it is replaced or removed: the open descriptor keeps the old
+// bytes, a fresh open sees the new file. POSIX semantics; on Windows these need the
+// share-for-delete open and the POSIX rename.
+void replaceWhileOpen(const fs::path& root)
+{
+    if (!replaceWhileOpenExpected(root)) return;
+    fs::create_directories(root / "open-replace");
+    const auto target = root / "open-replace" / "target", source = root / "open-replace" / "source";
+    std::ofstream(target, std::ios::binary) << "OLD";
+    std::ofstream(source, std::ios::binary) << "NEW";
+    const int held = vcr::platform::open_file(target, O_RDONLY);
+    require(held >= 0, "open the target");
+    vcr::platform::replace_file(source, target, false);
+    require(readAll(held) == "OLD", "descriptor open across a replace keeps the old bytes");
+    const int fresh = vcr::platform::open_file(target, O_RDONLY);
+    require(fresh >= 0 && readAll(fresh) == "NEW", "a fresh open sees the replacement");
+    ::close(fresh);
+    ::close(held);
+}
+
+// remove_file removes a symbolic link itself and keeps its target, as std::filesystem::remove
+// does, and a missing file is not an error. Skipped where links cannot be made (Windows without
+// the symbolic-link privilege).
+void removeFileKeepsLinkTarget(const fs::path& root)
+{
+    const auto dir = root / "remove-link";
+    fs::create_directories(dir);
+    const auto target = dir / "target", link = dir / "link";
+    std::ofstream(target, std::ios::binary) << "KEEP";
+    std::error_code ec;
+    fs::create_symlink(target, link, ec);
+    vcr::platform::remove_file(dir / "missing");
+    if (ec) {
+        std::cout << "skipped: cannot create a symbolic link here (" << ec.message() << ")\n";
+        return;
+    }
+    vcr::platform::remove_file(link);
+    require(!fs::is_symlink(fs::symlink_status(link)) && !fs::exists(fs::symlink_status(link)), "the link is removed");
+    std::ifstream in(target, std::ios::binary);
+    std::string kept((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    require(kept == "KEEP", "the link's target is kept");
+}
+
+// On every volume, removing a shard's last chunk while another reader holds the shard either
+// frees the key at once or fails and leaves the shard readable; it never reports success while
+// the name is still taken. Where a file that is open elsewhere can be replaced (see
+// replaceWhileOpenExpected), the removal must succeed.
+void removeWhileHeld(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    auto w = vcr::zarr::Writer::create(root / "remove-while-held", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), stored, body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    const auto shard = w.chunkPath({0, 0, 0});
+    vcr::LocalShard held(shard, layout);
+    require(held.readEntry(0, stored), "shard has the chunk");
+    bool removed = false;
+    try {
+        removed = w.removeChunk({0, 0, 0});
+    } catch (const std::exception&) {
+        require(!replaceWhileOpenExpected(root), "removal while a reader holds the shard succeeds here");
+        require(held.readEntry(0, body) && body == stored, "a refused removal leaves the held reader's chunk");
+        require(vcr::LocalShard(shard, layout).readEntry(0, body) && body == stored,
+                "a refused removal leaves the shard readable");
+        return;
+    }
+    require(removed, "the last chunk is removed");
+    std::error_code ec;
+    require(!fs::exists(shard, ec) && !ec, "a removed shard's key is free at once");
+    require(held.readEntry(0, body) && body == stored, "the held reader keeps the removed chunk");
+    w.writeChunk({0, 0, 0}, second.data(), second.size());
+    require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
+}
+
+// Windows: a handle that only reads attributes (as a size or date query opens) does not block an
+// exclusive open. Removing the shard's last chunk while one is open must still free the key at
+// once, and the store's inventory must not list a removed shard.
+void removeWhileAttributesHeld(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    const auto dir = root / "remove-attributes-held";
+    auto w = vcr::zarr::Writer::create(dir, o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), stored, body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    const auto shard = w.chunkPath({0, 0, 0});
+    require(vcr::LocalShard(shard, layout).readEntry(0, stored), "shard has the chunk");
+    const auto chunkKeys = [&] {
+        std::vector<std::string> keys;
+        for (const auto& object : vcr::zarr::Store(dir).list())
+            if (object.key != "zarr.json") keys.push_back(object.key);
+        return keys;
+    };
+    const auto key = shard.lexically_relative(dir).generic_string();
+    {
+        const auto lookalike = shard.parent_path() / ("." + shard.filename().string() + ".removing-1-1");
+        std::ofstream(lookalike) << "KEEP";
+        require(chunkKeys().size() == 2, "listings keep an object named like a removal's temporary file");
+        fs::remove(lookalike);
+    }
+#ifdef _WIN32
+    const HANDLE attributes = ::CreateFileW(shard.c_str(), FILE_READ_ATTRIBUTES,
+                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(attributes != INVALID_HANDLE_VALUE, "an attribute-only handle opens");
+    struct Close { HANDLE h; ~Close() { ::CloseHandle(h); } } close{attributes};
+    // Such a handle must not block the removal, so a refusal fails the test.
+    require(w.removeChunk({0, 0, 0}), "the last chunk is removed");
+    std::error_code ec;
+    require(!fs::exists(shard, ec) && !ec, "a removed shard's key is free at once");
+    require(chunkKeys().empty(), "the inventory lists no removed shard");
+    w.writeChunk({0, 0, 0}, second.data(), second.size());
+    require(vcr::LocalShard(shard, layout).readEntry(0, body) && body != stored, "a new shard at the same key is readable");
+    require(chunkKeys() == std::vector<std::string>{key}, "the inventory lists only the new shard");
+#else
+    std::cout << "skipped: attribute-only handles are a Windows case\n";
+#endif
+}
+
+// A reader holding a shard open while a writer rewrites or removes it.
+void shardWhileRead(const fs::path& root)
+{
+    if (!replaceWhileOpenExpected(root)) return;
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "gzip";
+    auto w = vcr::zarr::Writer::create(root / "shard-while-read", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    std::vector<uint8_t> first(w.meta().chunkBytes(), 7), second(w.meta().chunkBytes(), 9), body;
+    w.writeChunk({0, 0, 0}, first.data(), first.size());
+    std::vector<uint8_t> oldBytes, newBytes;
+    {
+        vcr::LocalShard held(w.chunkPath({0, 0, 0}), layout);
+        require(held.readEntry(0, oldBytes), "shard has the first chunk");
+        w.writeChunk({0, 0, 0}, second.data(), second.size());  // replaces the open shard
+        require(held.readEntry(0, body) && body == oldBytes, "reader keeps the old chunk across a rewrite");
+        require(vcr::LocalShard(w.chunkPath({0, 0, 0}), layout).readEntry(0, newBytes) && newBytes != oldBytes,
+                "a new reader sees the rewritten chunk");
+    }
+    {
+        vcr::LocalShard held(w.chunkPath({0, 0, 0}), layout);
+        require(w.removeChunk({0, 0, 0}), "the last chunk is removed");  // removes the open shard
+        require(held.readEntry(0, body) && body == newBytes, "reader keeps the chunk across removal of the shard");
+        require(!vcr::LocalShard(w.chunkPath({0, 0, 0}), layout).readEntry(0, body), "a new reader sees no shard");
+    }
+}
 void pyramids(const fs::path& root)
 {
     // A 2x2x1-style pyramid (Z kept) of an odd-shaped volume spanning output chunks.
@@ -588,7 +844,7 @@ static void packbitsFilter(const fs::path& root)
                 writer.writeRegion({0, 0, 0}, {2, 5, 3}, data.data());
                 require(read(writer.reader(), {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits round trip");
                 vcr::zarr::OpenOptions open;
-                auto opened = vcr::zarr::openArray(path, open);
+                auto opened = vcr::zarr::openArray(path.string(), open);
                 require(read(*opened.array, {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits read through a new array");
                 auto like = vcr::zarr::createOptionsLike(writer.meta());
                 require(like.packbits, "createOptionsLike keeps packbits");
@@ -673,10 +929,133 @@ static void joinsLocations()
     require(vcr::zarr::s3Location("https://b.s3.us-west-2.amazonaws.com/k/x") == "s3://b/k/x", "virtual host");
     require(vcr::zarr::s3Location("https://b.s3.amazonaws.com") == "s3://b", "bucket only");
     require(!vcr::zarr::s3Location("https://example.com/k") && !vcr::zarr::s3Location("/a/b"), "not S3");
+    // A backslash in a URL or an S3 key is part of a name: split exactly as before.
+    require(vcr::parentLocation("https://example.test/a\\b/c") == "https://example.test/a\\b" &&
+                vcr::parentLocation("s3://bucket/a\\b") == "s3://bucket" &&
+                !vcr::zarr::levelGroupLocation("s3://b/a/x.zarr\\4"),
+            "a backslash in a URL is data");
+#ifdef _WIN32
+    // A local path in Windows' native spelling splits at its backslashes.
+    require(vcr::parentLocation("C:\\data\\a\\b") == "C:\\data\\a" && vcr::parentLocation("C:\\data\\a\\b\\") == "C:\\data\\a" &&
+                vcr::parentLocation("C:\\data/a\\b") == "C:\\data/a",
+            "parent of a path with backslashes");
+    require(vcr::zarr::levelGroupLocation("C:\\data\\x.zarr\\4") == "C:\\data\\x.zarr" &&
+                !vcr::zarr::levelGroupLocation("C:\\data\\x.zarr\\4a"),
+            "a numbered level of a .zarr, with backslashes");
+#else
+    // A backslash is a file name character here: `x.zarr\4` is one name, not a level of x.zarr.
+    require(vcr::parentLocation("/data/a\\b") == "/data" && !vcr::zarr::levelGroupLocation("/data/x.zarr\\4"),
+            "a backslash in a path is data");
+#endif
     require(vcr::zarr::levelGroupLocation("s3://b/a/x.zarr/4?sig=y") == "s3://b/a/x.zarr?sig=y", "a numbered level of a .zarr");
     require(!vcr::zarr::levelGroupLocation("s3://b/a/x.zarr/4a") && !vcr::zarr::levelGroupLocation("s3://b/a/x.zarr") &&
                 !vcr::zarr::levelGroupLocation("s3://b/a/x/4") && !vcr::zarr::levelGroupLocation("/no/such.dir/0"),
             "not a level: letters, no key, parent not a group");
+}
+
+// The Windows rules, on every platform: the functions take the platform's separators or flag.
+static void windowsLocations()
+{
+    const char* const win = "/\\";
+    const char* const posix = "/";
+    const auto level = [&](const std::string& path, const std::string& parent, const std::string& leaf) {
+        const auto found = vcr::numberedLevel(path, win);
+        return found && found->parent == parent && found->leaf == leaf;
+    };
+    // Backslash, mixed and trailing separators.
+    require(vcr::parentLocation("C:\\data\\a\\b", win) == "C:\\data\\a" && vcr::parentLocation("C:\\data\\a\\b\\", win) == "C:\\data\\a" &&
+                vcr::parentLocation("C:\\data/a\\b", win) == "C:\\data/a" && vcr::parentLocation("C:/data\\a\\\\", win) == "C:/data",
+            "parent of a Windows path");
+    require(vcr::trimSeparators("C:\\a\\/\\", win) == "C:\\a" && vcr::trimSeparators("C:\\a\\", posix) == "C:\\a\\", "trailing separators");
+    require(level("C:\\data\\x.zarr\\4\\", "C:\\data\\x.zarr", "4"), "level 4 of a Windows store");
+    require(!vcr::numberedLevel("C:\\data\\x.zarr\\4a", win) && !vcr::numberedLevel("C:\\data\\x.zarr\\", win), "not digits only");
+    require(!vcr::numberedLevel("C:\\data\\x.zarr\\4", posix), "on POSIX the backslash is part of the name");
+    // URLs, S3 keys and POSIX paths: a backslash is a name character, whatever the platform.
+    require(vcr::locationSeparators("https://h/a\\b", true) == std::string("/") && vcr::locationSeparators("s3://b/a\\4", true) == std::string("/") &&
+                vcr::locationSeparators("/data/a\\b", false) == std::string("/") && vcr::locationSeparators("C:\\a", true) == std::string("/\\"),
+            "separator set");
+    require(vcr::parentLocation("https://example.test/a\\b/c", vcr::locationSeparators("https://example.test/a\\b/c", true)) == "https://example.test/a\\b" &&
+                vcr::parentLocation("s3://bucket/a\\b", vcr::locationSeparators("s3://bucket/a\\b", true)) == "s3://bucket" &&
+                vcr::parentLocation("/data/a\\b", posix) == "/data",
+            "a backslash in a URL, an S3 key or a POSIX path stays in its name");
+    // Drive roots keep their separator.
+    require(vcr::trimSeparators("C:\\", win) == "C:\\" && vcr::trimSeparators("C:/", win) == "C:/" && vcr::trimSeparators("C:\\\\", win) == "C:\\" &&
+                vcr::trimSeparators("C:", win) == "C:" && vcr::parentLocation("C:\\", win) == "C:\\" && vcr::parentLocation("C:", win) == "C:",
+            "a drive root keeps its separator");
+    require(vcr::parentLocation("C:\\a", win) == "C:\\" && vcr::parentLocation("C:/a/", win) == "C:/", "the parent of a drive's child is the drive root");
+    require(level("C:\\5", "C:\\", "5") && level("C:\\volume.zarr\\5", "C:\\volume.zarr", "5") && level("X:/5", "X:/", "5"),
+            "level 5 straight under a drive root");
+    require(vcr::numberedLevel("X:/5", posix)->parent == "X:", "X:/5 has the drive root as its store on Windows only");
+    // Relative paths, drive-relative paths and odd inputs.
+    require(level(".\\volume.zarr\\5", ".\\volume.zarr", "5") && level("volume.zarr\\5", "volume.zarr", "5"), "relative paths");
+    require(vcr::parentLocation("C:x", win) == "C:x" && !vcr::numberedLevel("C:5", win) && vcr::parentLocation("", win).empty() &&
+                vcr::parentLocation("", posix).empty() && vcr::trimSeparators("", win).empty() && vcr::trimSeparators("/", posix) == "/" &&
+                vcr::trimSeparators("\\", win) == "\\" && vcr::parentLocation("/", posix).empty(),
+            "drive-relative and odd inputs");
+    // joinLocation uses the same separators.
+    require(vcr::joinLocation("C:\\a\\", "k", win) == "C:\\a/k" && vcr::joinLocation("C:\\a\\\\", "k", win) == "C:\\a/k" &&
+                vcr::joinLocation("C:\\", "k", win) == "C:\\k" && vcr::joinLocation("C:/", "k", win) == "C:/k" &&
+                vcr::joinLocation("C:\\\\", "k", win) == "C:\\k" && vcr::joinLocation("C:", "k", win) == "C:/k" &&
+                vcr::joinLocation("C:\\a\\", "k", posix) == "C:\\a\\/k",
+            "joining below a Windows path");
+    require(vcr::joinLocation("/data/a//", "/k", posix) == "/data/a/k" && vcr::joinLocation("/", "k", posix) == "/k" &&
+                vcr::joinLocation("https://h/a/?t=1", "k", posix) == "https://h/a/k?t=1" &&
+                vcr::joinLocation("s3://b/a\\", "k", vcr::locationSeparators("s3://b/a\\", true)) == "s3://b/a\\/k",
+            "joining below a path with slashes, a URL or an S3 key is unchanged");
+    // UNC and extended paths are split plainly, which already finds the store; a drive root inside one keeps its separator.
+    require(level("\\\\server\\share\\v.zarr\\5", "\\\\server\\share\\v.zarr", "5") && level("\\\\?\\C:\\v.zarr\\5", "\\\\?\\C:\\v.zarr", "5") &&
+                level("\\\\?\\UNC\\server\\share\\v.zarr\\5", "\\\\?\\UNC\\server\\share\\v.zarr", "5") &&
+                level("\\\\?\\unc\\server\\share\\v.zarr\\5", "\\\\?\\unc\\server\\share\\v.zarr", "5") &&
+                level("\\\\?\\Volume{1}\\v.zarr\\5", "\\\\?\\Volume{1}\\v.zarr", "5") && level("\\\\?\\C:\\5", "\\\\?\\C:\\", "5") &&
+                vcr::trimSeparators("\\\\?\\C:\\", win) == "\\\\?\\C:\\" && vcr::parentLocation("\\\\?\\C:\\a", win) == "\\\\?\\C:\\" &&
+                vcr::trimSeparators("\\\\server\\share\\\\", win) == "\\\\server\\share",
+            "UNC and extended paths split plainly");
+    // A drive spec needs a letter before the colon; a colon inside a name is not a drive.
+    require(level("1:\\5", "1:", "5") && level("a:b\\5", "a:b", "5") && level("C:\\a:b\\5", "C:\\a:b", "5"), "a drive spec needs a letter");
+    // levelGroupLocation and storeMetadata take their separators through detail:: overloads, so every platform tests the Windows rules.
+    const auto group = [&](const std::string& location, bool windows) {
+        return vcr::zarr::detail::levelGroupLocation(location, vcr::locationSeparators(location, windows));
+    };
+    require(group("C:\\data\\x.zarr\\4", true) == "C:\\data\\x.zarr" && group("C:\\data\\x.zarr\\4\\", true) == "C:\\data\\x.zarr" &&
+                group("C:/data/x.zarr\\4", true) == "C:/data/x.zarr" && group("\\\\server\\share\\v.zarr\\5", true) == "\\\\server\\share\\v.zarr" &&
+                !group("C:\\data\\x.zarr\\4", false) && !group("C:\\data\\x.zarr\\4a", true) && !group("C:\\data\\x.zarr", true) &&
+                !group("s3://b/a/x.zarr\\4", true) && !group("/data/x.zarr\\4", false) && group("/data/x.zarr/4", true) == "/data/x.zarr",
+            "levelGroupLocation with a platform");
+    const auto voxelSize = [&](const std::string& store, bool windows) {
+        const vcr::zarr::MetadataReader read = [&](const std::string& node, const std::string& name) -> std::optional<std::string> {
+            if (node == "C:\\data\\x.zarr" && name == "meta.json")
+                return std::string(R"({"voxelsize": 7.91})");
+            return std::nullopt;
+        };
+        return vcr::zarr::detail::storeMetadata(store, read, vcr::locationSeparators(store, windows)).voxelSizeUm;
+    };
+    require(voxelSize("C:\\data\\x.zarr\\3", true) == 7.91 && voxelSize("C:\\data\\x.zarr\\3\\", true) == 7.91 && !voxelSize("C:\\data\\x.zarr\\3", false),
+            "storeMetadata with a platform");
+}
+
+static void writeText(const fs::path& path, const std::string& text)
+{
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+// A level opened by its path as the system spells it: with backslashes on Windows.
+static void opensLevelsByPath(const fs::path& root)
+{
+    const std::string zarray = R"({"shape":[4,4,4],"chunks":[4,4,4],"dtype":"|u1","fill_value":0,"order":"C","filters":null,"dimension_separator":"/","compressor":null,"zarr_format":2})";
+    const auto store = root / "level-paths" / "volume.zarr";
+    writeText(store / ".zgroup", R"({"zarr_format":2})");
+    writeText(store / "3" / ".zarray", zarray);
+    const auto level = (store / "3").string();
+    auto opened = vcr::zarr::openArray(level, {});
+    require(opened.store == store.string() && opened.levelKey == "3", "a numbered path is a level of its store");
+#ifndef _WIN32
+    // A backslash is a file name character here: an array named `a\3` is a root array.
+    const auto odd = (root / "level-paths" / "plain" / "a\\3").string();
+    writeText(fs::path(odd) / ".zarray", zarray);
+    auto root_array = vcr::zarr::openArray(odd, {});
+    require(root_array.store == odd && root_array.levelKey.empty(), "a\\3 is not level 3 of a");
+#endif
 }
 
 static void storedChunks(const fs::path& root)
@@ -783,6 +1162,8 @@ int main()
         fs::create_directories(root);
         generalOptions(root);
         joinsLocations();
+        windowsLocations();
+        opensLevelsByPath(root);
         storedChunks(root);
         pyramidReductions(root);
         packbitsFilter(root);
@@ -801,6 +1182,13 @@ int main()
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
         concurrentShards(root);
+        verbatimPaths();
+        shardOpenDoesNotLeak(root);
+        replaceWhileOpen(root);
+        shardWhileRead(root);
+        removeWhileHeld(root);
+        removeWhileAttributesHeld(root);
+        removeFileKeepsLinkTarget(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {
