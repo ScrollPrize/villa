@@ -524,7 +524,7 @@ uv run --extra models python -m vesuvius.ink_detection.inference.infer_full3d_ti
 | `--blend-mode` | `gaussian` by default, or `constant`. |
 | `--tta` | Average all eight Z/Y/X mirror variants. |
 | `--tta-batch-size` | Maximum variants evaluated together. |
-| `--amp-dtype` | `auto`, `default`, `fp16`, or `bf16`; `auto` reads checkpoint precision. |
+| `--amp-dtype` | `auto`, `default`, `fp16`, or `bf16`; `auto` reads checkpoint precision, but uses `fp16` for a `bf16` checkpoint on a CUDA card below compute capability 8; `bf16` forces bfloat16 on one GPU, but with several `--gpus` PyTorch's replicas may autocast in float16. |
 | `--compile-mode` | `torch.compile` mode, default `reduce-overhead`. |
 | `--no-compile` | Use eager inference. Multiple selected GPUs also disable compilation. |
 | `--gpus` | Unique comma-separated CUDA IDs; omit for automatic CUDA/CPU selection. |
