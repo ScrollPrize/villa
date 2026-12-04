@@ -25,6 +25,12 @@ export const NONTERMINAL_RUN_STATUSES = Object.freeze([
 ]);
 
 const NONTERMINAL_STATUS_SET = new Set(NONTERMINAL_RUN_STATUSES);
+// The final snapshot reads only the newest production run. Production runs are
+// serialised by their concurrency queue, so a dispatch that crosses states while
+// the filtered pages are read is the newest run. Each run carries its head
+// commit's full message, which can be tens of kilobytes, so a longer snapshot can
+// exceed MAX_GITHUB_RESPONSE_BYTES and fail every scheduled run.
+export const RECENT_RUN_SNAPSHOT_SIZE = 1;
 const RUN_STATUS_SET = new Set([...NONTERMINAL_RUN_STATUSES, 'completed']);
 // The scheduler itself produces only dry-run, prepare, or ready plans.
 const OPERATIONS = new Set([
@@ -285,7 +291,7 @@ function recentWorkflowRunsPath() {
   const query = new URLSearchParams({
     branch: MAIN_REF,
     event: 'workflow_dispatch',
-    per_page: '10',
+    per_page: String(RECENT_RUN_SNAPSHOT_SIZE),
   });
   return `/repos/${OWNER}/${REPOSITORY}/actions/workflows/${PRODUCTION_WORKFLOW}/runs?${query}`;
 }
@@ -316,7 +322,7 @@ function assertRecentWorkflowRunsPage(body) {
     !Number.isSafeInteger(value.total_count)
     || value.total_count < 0
     || !Array.isArray(value.workflow_runs)
-    || value.workflow_runs.length !== Math.min(value.total_count, 10)
+    || value.workflow_runs.length !== Math.min(value.total_count, RECENT_RUN_SNAPSHOT_SIZE)
   ) {
     failClosed();
   }

@@ -376,7 +376,7 @@ LasagnaChannelBinding bindLasagnaChannel(
     }
     auto& opened = arrays.arrays[group];
     if (!opened)
-        opened = std::make_shared<vcr::zarr::OpenedArray>(openLasagnaGroupArray(*group, arrays.cache,arrays.readerThreads));
+        opened = std::make_shared<vcr::zarr::OpenedArray>(openLasagnaGroupArray(*group, arrays.cache,arrays.readerThreads,manifest.activity));
     const auto& meta = opened->meta;
     LasagnaChannelBinding binding;
     binding.group = group;

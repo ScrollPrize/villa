@@ -1,4 +1,5 @@
 #include "SpiralServiceManager.hpp"
+#include "DataActivity.hpp"
 
 #include "SpiralArtifactCache.hpp"
 #include "SpiralArtifactPins.hpp"
@@ -1152,7 +1153,8 @@ void SpiralServiceManager::cacheLasagnaThenSend(
                                 .arg(QString::fromStdString(directory.string()))
                                 .arg(progress.done).arg(progress.total));
                     },
-                    [&]() { return cancel->load() || promise.isCanceled(); });
+                    [&]() { return cancel->load() || promise.isCanceled(); },
+                    vc3d::dataActivity().lasagna);
                 if (!done) {
                     promise.addResult(QObject::tr("cancelled"));
                     return;

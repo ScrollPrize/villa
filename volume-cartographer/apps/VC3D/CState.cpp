@@ -620,6 +620,29 @@ void CState::pollObjectStoreChanges()
 
 std::shared_ptr<VolumePkg> CState::vpkg() const { return _vpkg; }
 
+void CState::publishVolumeStreams()
+{
+    // The owning state's project decides; a workspace state borrows that
+    // project and shares its opened volumes, and never overwrites the map.
+    if (_objectStoreOwner || !_openedVolumes) {
+        return;
+    }
+    auto streams = std::make_shared<vc3d::VolumeStreams>();
+    if (_vpkg) {
+        std::vector<std::string> fiberManifests;
+        for (const auto& entry : _vpkg->fiberInferenceDatasetEntries()) {
+            fiberManifests.push_back(entry.location);
+        }
+        for (const auto& id : _vpkg->volumeIDs()) {
+            const auto stream = vc3d::streamForTags(_vpkg->volumeTags(id), fiberManifests);
+            if (stream != vc3d::DataStream::Raw) {
+                streams->emplace(id, stream);
+            }
+        }
+    }
+    _openedVolumes->setVolumeStreams(std::move(streams));
+}
+
 void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
 {
     const bool changed = _vpkg != pkg;
@@ -631,6 +654,9 @@ void CState::setVpkg(std::shared_ptr<VolumePkg> pkg)
         _storeReferences.clear();
     }
     _vpkg = std::move(pkg);
+    // Before anything is told of the project: readers opened from here on
+    // report into the right stream.
+    publishVolumeStreams();
     if (changed && !_objectStoreOwner) {
         restoreStoreRoutes();
         pollObjectStoreChanges();
@@ -818,11 +844,13 @@ void CState::closeAll(const std::function<void()>& afterSave)
 
 // --- Surface methods (from CSurfaceCollection) ---
 
-void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate)
+void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, bool noSignalSend, bool isEditUpdate,
+                        SurfaceDraftMode draftMode)
 {
+    const bool fullDraft = draftMode == SurfaceDraftMode::Full;
     auto it = _surfs.find(name);
     const bool sameSurface = it != _surfs.end() && it->second == surf;
-    if (sameSurface && !isEditUpdate && surf != nullptr) {
+    if (sameSurface && !isEditUpdate && !fullDraft && surf != nullptr) {
         return;
     }
     if (_surfaceBatchDepth == 0 && it != _surfs.end() && it->second &&
@@ -850,9 +878,13 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 
     _surfs[name] = surf;
-    if (name == "segmentation" && (!sameSurface || (isEditUpdate && !_activeSurfaceEditing))) {
-        // A surface newly set without an edit is the one opened from its store.
-        draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !sameSurface && !isEditUpdate);
+    if (name == "segmentation") {
+        if (!sameSurface || draftMode != SurfaceDraftMode::Automatic)
+            _segmentationPreviewOnly = draftMode == SurfaceDraftMode::KeepExisting;
+        if (fullDraft || !sameSurface || (isEditUpdate && !_activeSurfaceEditing)) {
+            // A new surface without an edit is the one opened from its store.
+            draftActiveSurface(std::dynamic_pointer_cast<QuadSurface>(surf), !fullDraft && !sameSurface && !isEditUpdate, fullDraft);
+        }
     }
     if (!sameSurface) {
         // Edit updates re-set the same pointer every frame; only a mapping
@@ -876,10 +908,11 @@ void CState::setSurface(const std::string& name, std::shared_ptr<Surface> surf, 
     }
 }
 
-void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved)
+void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, bool saved, bool fullChannels)
 {
+    // Display-only previews must also survive volume changes without replacing a draft.
     // Workspaces sharing the main session draft their own surfaces.
-    if (_objectStoreOwner || !_objectStoreSession) {
+    if (_segmentationPreviewOnly || _objectStoreOwner || !_objectStoreSession) {
         return;
     }
     if (!_activeSurfaceDraft.empty() && (!surface || surface->id != _activeSurfaceDraft)) {
@@ -896,7 +929,7 @@ void CState::draftActiveSurface(const std::shared_ptr<QuadSurface>& surface, boo
         QMetaObject::invokeMethod(this, [this, uuid] { emit recoveredDraftFound(uuid); }, Qt::QueuedConnection);
         return;
     }
-    _objectStoreSession->setDraft(surface->id, quad_surface_grid(*surface),
+    _objectStoreSession->setDraft(surface->id, SessionDrafts::surfaceForDraft(*surface, fullChannels),
                                   vc::objects::volumeCoordinates(*_annotationVolume));
     if (saved) _objectStoreSession->markDraftSaved(surface->id, _objectStoreSession->draftRevision(surface->id));
     _activeSurfaceDraft = surface->id;

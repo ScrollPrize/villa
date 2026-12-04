@@ -41,7 +41,8 @@ add_executable(test_catalog_project_dialog
 set_target_properties(test_catalog_project_dialog PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
 target_include_directories(test_catalog_project_dialog PRIVATE ${PROJECT_SOURCE_DIR}/apps/VC3D ${PROJECT_SOURCE_DIR}/core/test)
 target_link_libraries(test_catalog_project_dialog PRIVATE
-    Qt6::Core Qt6::Widgets Qt6::Test Qt6::Concurrent vc_core vc_lasagna vc_object_store::vc_objects vc_object_store::vc_object_geometry)
+    Qt6::Core Qt6::Widgets Qt6::Test Qt6::Concurrent Qt6::Network
+    vc_core vc_lasagna vc_object_store::vc_objects vc_object_store::vc_object_geometry)
 add_test(NAME catalog_project_dialog COMMAND test_catalog_project_dialog)
 vc_register_test_target(test_catalog_project_dialog)
 vc_register_ctest(catalog_project_dialog test_catalog_project_dialog)
@@ -676,6 +677,64 @@ vc_register_test_target(test_spiral_brush_patch)
 vc_register_ctest(spiral_brush_patch test_spiral_brush_patch)
 set_tests_properties(spiral_brush_patch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_viewer_hud
+    test_viewer_hud.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/ViewerHud.hpp)
+set_target_properties(test_viewer_hud PROPERTIES
+    AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+target_include_directories(test_viewer_hud PRIVATE
+    ${PROJECT_SOURCE_DIR}/apps/VC3D)
+target_link_libraries(test_viewer_hud PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Test)
+add_test(NAME viewer_hud COMMAND test_viewer_hud)
+vc_register_test_target(test_viewer_hud)
+vc_register_ctest(viewer_hud test_viewer_hud)
+
+# The overlays inside a real view: click ownership, gap handling, stale frames and
+# painting in tiny panes. Standard-library assertions catch inverted clamp bounds.
+add_executable(test_viewer_hud_view
+    test_viewer_hud_view.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/CVolumeViewerView.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/CVolumeViewerView.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/volume_viewers/ViewerHud.hpp)
+set_target_properties(test_viewer_hud_view PROPERTIES
+    AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+target_compile_definitions(test_viewer_hud_view PRIVATE _GLIBCXX_ASSERTIONS)
+target_include_directories(test_viewer_hud_view PRIVATE
+    ${PROJECT_SOURCE_DIR}/apps/VC3D)
+target_link_libraries(test_viewer_hud_view PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Test
+    vc_core)
+add_test(NAME viewer_hud_view COMMAND test_viewer_hud_view)
+vc_register_test_target(test_viewer_hud_view)
+vc_register_ctest(viewer_hud_view test_viewer_hud_view)
+set_tests_properties(viewer_hud_view PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# Line Annotation pane frames and toolbar spin-box sizing: widgets only.
+add_executable(test_line_annotation_pane_widgets test_line_annotation_pane_widgets.cpp)
+target_include_directories(test_line_annotation_pane_widgets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+set_target_properties(test_line_annotation_pane_widgets PROPERTIES AUTOMOC ON)
+target_link_libraries(test_line_annotation_pane_widgets PRIVATE Qt6::Widgets Qt6::Test)
+add_test(NAME line_annotation_pane_widgets COMMAND test_line_annotation_pane_widgets)
+set_tests_properties(line_annotation_pane_widgets PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+vc_register_test_target(test_line_annotation_pane_widgets)
+vc_register_ctest(line_annotation_pane_widgets test_line_annotation_pane_widgets)
+# Status-bar data activity icons: stream classification, tracker, widget, order.
+add_executable(test_data_activity test_data_activity.cpp)
+target_include_directories(test_data_activity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+set_target_properties(test_data_activity PROPERTIES AUTOMOC ON)
+target_link_libraries(test_data_activity PRIVATE vc_reader::headers Qt6::Widgets Qt6::Test)
+add_test(NAME data_activity COMMAND test_data_activity)
+set_tests_properties(data_activity PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+vc_register_test_target(test_data_activity)
+vc_register_ctest(data_activity test_data_activity)
 # Exercise the production controller publication paths after Qt/state cleanup.
 # The VC3D app target only exists with VC_BUILD_APPS; CI runs these tests from
 # the VC3D compile-and-smoke job.
@@ -706,12 +765,13 @@ if(TARGET VC3D)
 endif()
 
 add_executable(test_surface_catalog test_surface_catalog.cpp ../SurfaceCatalog.cpp ../SurfaceCatalog.hpp
+    ../segmentation/SurfaceGridEdit.cpp ../segmentation/SurfaceGridEdit.hpp
     ../segmentation/SurfaceStoreEdit.cpp ../segmentation/SurfaceStoreEdit.hpp
     ../segmentation/SurfaceCorrections.cpp ../segmentation/SurfaceCorrections.hpp
     ../OpenDataResourceSelection.cpp ../VolumeRegistrations.cpp ../SessionDrafts.cpp ../SessionDrafts.hpp)
 set_target_properties(test_surface_catalog PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
 target_include_directories(test_surface_catalog PRIVATE ${PROJECT_SOURCE_DIR}/apps/VC3D ${PROJECT_SOURCE_DIR}/core/test)
-target_link_libraries(test_surface_catalog PRIVATE vc_core Qt6::Core Qt6::Concurrent)
+target_link_libraries(test_surface_catalog PRIVATE vc_core vc_object_store::vc_object_geometry Qt6::Core Qt6::Concurrent)
 if(TARGET vc_object_server)
     target_link_libraries(test_surface_catalog PRIVATE vc_object_server)
     target_compile_definitions(test_surface_catalog PRIVATE VC3D_TEST_HOSTED=1)

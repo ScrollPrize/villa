@@ -4,6 +4,7 @@
 #include <vc_object_store/store/GeometryViews.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 using namespace vc::objects;
 
@@ -99,6 +100,19 @@ void SurfaceStoreEdit::settlePending()
     repin(receipt);
 }
 
+std::shared_ptr<QuadSurface> SurfaceStoreEdit::snapshotForSave(QuadSurface& surface)
+{
+    auto snapshot = std::make_shared<QuadSurface>(surface.rawPoints().clone(), surface.scale());
+    for (const auto& name : surface.channelNames())
+        if (surface.channelLoaded(name))
+            snapshot->setChannel(name, surface.channel(name, SURF_CHANNEL_NORESIZE).clone());
+    snapshot->maskedVertices = surface.maskedVertices;
+    snapshot->hasTransformedCoordinates = surface.hasTransformedCoordinates;
+    snapshot->id = surface.id;
+    snapshot->meta = surface.meta;
+    return snapshot;
+}
+
 void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const std::vector<std::string>& channels,
                             std::optional<uint64_t> draftRevision, const std::optional<std::string>& geometryRevision)
 {
@@ -129,9 +143,10 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
             if(transformed) {
                 vc::geometry::Surface desired;
                 desired.rows=points.rows;desired.columns=points.cols;
-                for(const auto& p:points)desired.points.push_back({p[0],p[1],p[2]});
+                for(const auto& p:surface.pointsForStorage())desired.points.push_back({p[0],p[1],p[2]});
                 for(const auto& array:data.arrays)if(array.name=="valid")desired.validity=array.bytes;
-                const auto canonical=vc::geometry::encode(transformed->canonicalSurface(desired));
+                const auto retained = surface.retainedDisplaySentinels({0, 0, points.cols, points.rows});
+                const auto canonical=vc::geometry::encode(transformed->canonicalSurface(desired, retained));
                 data.arrays.front()=canonical.arrays.front();
                 data.attributes=canonical.attributes;
                 for(const auto& array:canonical.arrays)if(array.name=="valid") {
@@ -143,19 +158,56 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
         } else {
             // Channels first; the vertex edit then applies to the validity they set.
             std::vector<uint8_t> validity;
+            std::vector<uint8_t> clearMaskedCoordinates;
+            bool completeCoordinateState = false;
             const std::vector<uint8_t>* replaced = nullptr;
             if (!channels.empty()) {
                 auto op = quad_channels_operation(_uuid, surface, channels, {}, points.rows, points.cols);
-                for (const auto& array : op.channels)
+                for (const auto& array : op.channels) {
                     if (array.name == "valid") { validity = array.bytes; replaced = &validity; }
-                request.operations.push_back(std::move(op));
+                    if (array.name == "growth_exclusions") completeCoordinateState = true;
+                }
+                // The store rejects relationship decisions on a no-op geometry write, so do not resubmit
+                // channels that are byte-identical to the pinned revision. Channels are written untransformed here.
+                std::erase_if(op.channels, [&](const auto& channel) {
+                    const auto current = std::find_if(revision->arrays.begin(), revision->arrays.end(),
+                        [&](const auto& array) { return array.name == channel.name; });
+                    return current != revision->arrays.end()
+                        && current->dtype == channel.dtype
+                        && current->shape == channel.shape
+                        && reader.readGeometryArray(revision->uuid, channel.name) == channel.bytes;
+                });
+                if (!op.channels.empty()) request.operations.push_back(std::move(op));
             }
+            // A complete exclusion snapshot also records that an empty cell
+            // has no hidden XYZ. Undo of a repair can restore ordinary padding
+            // (zero marker), not just an explicit exclusion (nonzero marker).
+            // pointsForStorage still supplies real retained XYZ where present.
+            if (replaced && completeCoordinateState)
+                clearMaskedCoordinates.assign(validity.size(), uint8_t{255});
             const auto view = transformed ? *transformed : snapshot.viewStored(_uuid, *_pin.geometryRevision);
-            if (auto edit = quad_rect_edit(view, surface, rect, replaced)) request.operations.push_back(std::move(*edit));
+            if (auto edit = quad_rect_edit(view, surface, rect, replaced,
+                    clearMaskedCoordinates.empty() ? nullptr : &clearMaskedCoordinates))
+                request.operations.push_back(std::move(*edit));
+        }
+        // Surface meta VC3D computes and keeps with the channels it describes:
+        // tracer inpaint's summary of its support flags. Written when it differs
+        // from the stored value, and cleared when the surface dropped it.
+        for (const char* key : {INPAINT_SUPPORT_CHANNEL}) {
+            const auto current = reader.currentObject(_uuid);
+            const auto stored = current && !current->record.meta.empty()
+                                    ? nlohmann::json::parse(current->record.meta, nullptr, false)
+                                    : nlohmann::json::object();
+            const bool hasStored = stored.is_object() && stored.contains(key) && !stored.at(key).is_null();
+            const bool has = surface.meta.is_object() && surface.meta.contains(key) && !surface.meta.at(key).is_null();
+            if (has && (!hasStored || stored.at(key) != surface.meta.at(key)))
+                request.operations.push_back(SetMetaOp{_uuid, key, surface.meta.at(key).dump()});
+            else if (!has && hasStored)
+                request.operations.push_back(SetMetaOp{_uuid, key, "null"});
         }
         // Revalidate under the writer lock, including newly added registrations
         // and route choices that a list of existing record versions cannot guard.
-        if (transformed && !request.operations.empty())
+        if (transformed && (!request.operations.empty() || !channels.empty()))
             request.operations.insert(request.operations.begin(), transformed->checkMappingOperation());
         expectRelationshipEndpoints(reader, request);
         // The loaded correction collections move with this editor's surface.
@@ -172,7 +224,8 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
             }, operation);
         }
     });
-    if (request.operations.empty()) return;
+    // A save of unchanged channels still submits its checks and records the draft as saved.
+    if (request.operations.empty() && channels.empty()) return;
     DurableSave durable;
     durable.keepDrafts = true;
     if (draftRevision && *draftRevision && *draftRevision <= _session->draftRevision(_uuid))

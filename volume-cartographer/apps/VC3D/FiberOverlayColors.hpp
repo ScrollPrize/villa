@@ -16,6 +16,12 @@ inline QColor verticalFiberColor()
     return QColor(255, 173, 67);
 }
 
+// Line points beyond a fibre's outermost control points (its open tails).
+inline QColor fiberTailColor()
+{
+    return QColor(150, 150, 150);
+}
+
 inline QColor selectedFiberColor()
 {
     return QColor(255, 255, 102);

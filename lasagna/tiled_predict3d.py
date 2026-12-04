@@ -56,8 +56,8 @@ DEFAULT_PREFETCH_TILES_PER_GPU = 4
 DEFAULT_INPUT_CACHE_BYTES = 4 << 30
 DEFAULT_INPUT_IO_THREADS = 16
 DEFAULT_ACCUMULATOR_WORKERS = min(32, max(1, os.cpu_count() or 1))
-DEFAULT_OME_COMPRESSOR = "blosc-zstd"
-OME_COMPRESSOR_CHOICES = (DEFAULT_OME_COMPRESSOR, "none")
+DEFAULT_OME_COMPRESSOR = None
+OME_COMPRESSOR_CHOICES = ("vc-delta3d", "blosc-zstd", "none")
 _BLOSC_ZSTD_CONFIG = {
 	"id": "blosc",
 	"cname": "zstd",
@@ -822,15 +822,23 @@ def _pyrdown3d(t: torch.Tensor, *, factor: int) -> torch.Tensor:
 		return t
 	if (f & (f - 1)) != 0:
 		raise ValueError("downscale factor must be a power of 2 for pyramid scaling")
-	k = torch.tensor([1, 4, 6, 4, 1], dtype=t.dtype, device=t.device) / 16.0
 	while f > 1:
-		C = t.shape[0]
-		for dim, pad_arg in enumerate([(0,0,0,0,2,2), (0,0,2,2,0,0), (2,2,0,0,0,0)]):
-			shape = [1, 1, 1, 1, 1]
-			shape[dim + 2] = 5
-			kd = k.view(*shape).expand(C, 1, *shape[2:])
-			t = F.conv3d(F.pad(t.unsqueeze(0), pad_arg, mode='reflect'), kd, groups=C)[0]
-		t = t[:, ::2, ::2, ::2]
+		# Separable [1, 4, 6, 4, 1] / 16 blur with reflect padding, written as
+		# shifted adds that only compute the even outputs kept by the 2x step.
+		for dim in (1, 2, 3):
+			n = t.shape[dim]
+			m = (n + 1) // 2
+			p = torch.cat([
+				t.narrow(dim, 1, 2).flip(dim),
+				t,
+				t.narrow(dim, n - 3, 2).flip(dim),
+			], dim=dim)
+			idx = [slice(None)] * 4
+			s = []
+			for j in range(5):
+				idx[dim] = slice(j, j + 2 * m - 1, 2)
+				s.append(p[tuple(idx)])
+			t = (s[0] + s[4]) * (1.0 / 16.0) + (s[1] + s[3]) * (4.0 / 16.0) + s[2] * (6.0 / 16.0)
 		f //= 2
 	# The native accumulator needs contiguous rows; the strided view above is not.
 	return t.contiguous()
@@ -1331,6 +1339,17 @@ def _iter_chunk_origins_for_region(
 				yield z, y, x
 
 
+def _output_chunk_has_source(origin, chunk_size, shape, scale, volume_shape, input_level):
+	"""Check the chunk's input footprint, excluding the model and Gaussian halos."""
+	starts = tuple(int(v) * scale for v in origin)
+	ends = tuple(min((o + chunk_size) * scale, n * scale, v)
+		for o, n, v in zip(origin, shape, volume_shape))
+	bounds = tuple(bound for pair in zip(starts, ends) for bound in pair)
+	return all(start < end for start, end in zip(starts, ends)) and (
+		input_level is None or input_level.region_has_chunks(bounds)
+	)
+
+
 def _omezarr_level_shape(
 	base_shape: tuple[int, int, int], level: int,
 ) -> tuple[int, int, int]:
@@ -1343,11 +1362,13 @@ def _omezarr_level_shape(
 	return z, y, x
 
 
-def omezarr_compressor_config(name: str) -> dict[str, Any] | None:
-	"""Return the exact Zarr-v2 compressor metadata for a public CLI choice."""
-	value = str(name).strip().lower()
-	if value == DEFAULT_OME_COMPRESSOR:
+def omezarr_compressor_config(name: str | None, ndim: int = 3) -> dict[str, Any] | None:
+	"""Return the exact Zarr-v2 compressor metadata for a public CLI choice, for ZYX or (``ndim`` 4) CZYX arrays."""
+	value = "blosc-zstd" if name is None else str(name).strip().lower()
+	if value == "blosc-zstd":
 		return dict(_BLOSC_ZSTD_CONFIG)
+	if value == "vc-delta3d":
+		return {"id": value, "quant": 1, **({"channel_axis": "first"} if ndim == 4 else {})}
 	if value == "none":
 		return None
 	raise ValueError(
@@ -1360,6 +1381,8 @@ def _writer_codec(config: dict[str, Any] | None) -> dict[str, Any]:
 	"""ZarrWriter.create arguments for a compressor config of omezarr_compressor_config."""
 	if config is None:
 		return {"compressor": None}
+	if config["id"] == "vc-delta3d":  # lossless, channel-first 4-D arrays: ZarrWriter's only form
+		return {"compressor": config["id"]}
 	return {"compressor": config["id"], "cname": config["cname"], "shuffle": config["shuffle"], "level": config["clevel"]}
 
 
@@ -1370,7 +1393,7 @@ def _create_omezarr(
 	n_levels: int,
 	chunk: int,
 	channel_name: str,
-	compressor: str = DEFAULT_OME_COMPRESSOR,
+	compressor: str | None = DEFAULT_OME_COMPRESSOR,
 	dtype: Any = np.uint8,
 ) -> ZarrWriteGroup:
 	"""Create an OME-Zarr group with pyramid level arrays."""
@@ -1410,7 +1433,7 @@ def _open_or_create_omezarr(
 	n_levels: int,
 	chunk: int,
 	channel_name: str,
-	compressor: str = DEFAULT_OME_COMPRESSOR,
+	compressor: str | None = DEFAULT_OME_COMPRESSOR,
 	dtype: Any = np.uint8,
 ) -> ZarrWriteGroup:
 	"""Open existing OME-Zarr group or create a new one."""
@@ -1466,7 +1489,7 @@ def create_product_omezarr_groups(
 	base_shape_zyx: tuple[int, int, int],
 	n_levels: int,
 	ome_chunk: int,
-	ome_compressor: str = DEFAULT_OME_COMPRESSOR,
+	ome_compressor: str | None = DEFAULT_OME_COMPRESSOR,
 ) -> dict[str, ZarrWriteGroup]:
 	"""Create or open per-channel OME-Zarr groups for product specs."""
 	groups: dict[str, ZarrWriteGroup] = {}
@@ -3192,19 +3215,8 @@ def run_tiled_inference_3d(
 		"""
 		cache = g["support_cache"]
 		if origin not in cache:
-			# ``origin`` is in the global output lattice, whereas ``g['shape']``
-			# describes only this crop's padded rolling accumulator.  Clip against
-			# the full output volume before mapping the footprint to selected-input
-			# coordinates.
-			shape = g["full_shape"]
-			ends = tuple(min(int(shape[i]), int(origin[i]) + int(g["oc"])) for i in range(3))
-			bounds = (
-				max(0, int(origin[0]) * sd), min(volume_shape[0], int(ends[0]) * sd),
-				max(0, int(origin[1]) * sd), min(volume_shape[1], int(ends[1]) * sd),
-				max(0, int(origin[2]) * sd), min(volume_shape[2], int(ends[2]) * sd),
-			)
-			cache[origin] = all(bounds[i] < bounds[i + 1] for i in (0, 2, 4)) and (
-				input_level.region_has_chunks(bounds) if input_level is not None else True
+			cache[origin] = _output_chunk_has_source(
+				origin, g["oc"], g["full_shape"], sd, volume_shape, input_level,
 			)
 		return bool(cache[origin])
 

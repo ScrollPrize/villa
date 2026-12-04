@@ -1,0 +1,7 @@
+numpy
+scipy
+pillow
+opencv-python-headless
+trimesh
+embreex
+rawpy
