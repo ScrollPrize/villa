@@ -1,7 +1,8 @@
 """Morphology and RandomBinaryOperator against a direct NumPy reference.
 
-Grids of 262144+ voxels (and 4096+ for footprints over 32 offsets) take the
-bit-packed path; the odd widths put row ends inside and across 64-bit words.
+Grids of 262144+ voxels with passes over 7 offsets (and 4096+ for footprints
+over 32 offsets) take the bit-packed path; the odd widths put row ends inside
+and across 64-bit words.
 """
 import itertools
 import pickle
@@ -74,7 +75,7 @@ def _masks(shape, seed):
     return np.stack([np.zeros(shape, bool), np.ones(shape, bool)] + [rng.random(shape) < d for d in (.01, .95, .3)]).astype(np.uint8)
 
 
-FOOTPRINTS_2D = [("ball", r) for r in (0, 1, 1.5, 2, 3, 5)] + [("cross", 2), ("cross", 3), ("cube", 2), ("cube", 3)]
+FOOTPRINTS_2D = [("ball", r) for r in (0, 1, 1.5, 2, 3, 5)] + [("cross", 2), ("cross", 3), ("cube", 2), ("cube", 4)]
 FOOTPRINTS_3D = FOOTPRINTS_2D + [("repeated_cross", s) for s in (1, 2, 3)]
 SHAPES_2D = [(1, 1), (5, 13), (63, 129), (130, 67), (517, 515)]
 SHAPES_3D = [(1, 1, 1), (3, 5, 13), (17, 63, 65), (37, 53, 67), (1, 129, 64), (65, 65, 65)]

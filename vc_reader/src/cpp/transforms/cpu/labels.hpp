@@ -379,13 +379,14 @@ template<bool Dilate> inline void pass(const BitMask& in, BitMask& out, const Ch
 }
 
 // Whether morphology_mask should use the packed passes: not for the unit cross
-// (cross_mask), nor for small grids where packing costs more than it saves.
+// (cross_mask), nor for small grids or short passes (such as radius 1-3 cube
+// segments), where packing costs more than it saves.
 inline bool packed(const Grid& g, const std::vector<Footprint>& passes) {
     const auto d = g.shape.size();
     if (d < 2 || d > 3 || std::all_of(passes.begin(), passes.end(), [&](const Footprint& f) { return unit_cross(f, d); })) return false;
     std::size_t largest = 0;
     for (const auto& f : passes) largest = std::max(largest, f.size());
-    return g.size >= 262144 || (largest > 32 && g.size >= 4096);
+    return (largest > 7 && g.size >= 262144) || (largest > 32 && g.size >= 4096);
 }
 // morphology_mask by footprint shape on packed rows, packed once for every stage.
 inline void morphology(std::vector<std::uint8_t>& mask, const Grid& g, const std::vector<Footprint>& passes, Morph op, bool neutral_border) {
