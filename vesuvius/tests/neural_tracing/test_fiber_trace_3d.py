@@ -5642,8 +5642,8 @@ def test_native_3d_trace2cp_fusion_uses_pairwise_arc_length_score() -> None:
         step_voxels=1.0,
     )
 
-    assert fusion.reached_overlap
-    assert fusion.reason == "pairwise_arc_length_meeting"
+    assert not fusion.reached_overlap
+    assert fusion.reason == "pairwise_arc_length_bridge"
     assert fusion.closest_progress == pytest.approx(0.45, abs=1.0e-6)
     assert np.allclose(fusion.closest_forward_zyx, [4.0, 0.0, 0.0], atol=1.0e-6)
     assert np.allclose(fusion.closest_reverse_zyx, [5.0, 2.0, 0.0], atol=1.0e-6)
@@ -5726,14 +5726,38 @@ def test_native_3d_trace2cp_fusion_preserves_wrong_direction_trace_order() -> No
         step_voxels=1.0,
     )
 
-    assert fusion.reached_overlap
-    assert fusion.reason == "pairwise_arc_length_meeting"
+    assert not fusion.reached_overlap
+    assert fusion.reason == "pairwise_arc_length_bridge"
     assert fusion.closest_progress == pytest.approx(0.7, abs=1.0e-6)
     assert np.allclose(fusion.closest_forward_zyx, [4.0, 0.0, 0.0], atol=1.0e-5)
     assert np.allclose(fusion.closest_reverse_zyx, [10.0, 10.0, 0.0], atol=1.0e-5)
     assert np.allclose(fusion.closest_midpoint_zyx, [7.0, 5.0, 0.0], atol=1.0e-5)
     assert np.allclose(fusion.fused_zyx[0], start, atol=1.0e-6)
     assert np.allclose(fusion.fused_zyx[-1], target, atol=1.0e-6)
+
+
+@pytest.mark.parametrize("gap, overlap", [(4.0, True), (4.01, False), (64.0, False)])
+def test_native_3d_trace2cp_fusion_step_gap(gap: float, overlap: bool) -> None:
+    forward = np.asarray([[0, 0, 0], [4, 0, 0], [8, 0, 0]], dtype=np.float32)
+    reverse = np.asarray([[0, 0, gap], [-4, 0, gap], [-8, 0, gap]], dtype=np.float32)
+    fusion = fuse_forward_reverse_traces(
+        forward, reverse, start_zyx=forward[0], target_zyx=reverse[0], step_voxels=4.0
+    )
+    assert fusion.reached_overlap is overlap
+    assert fusion.reason == ("pairwise_arc_length_meeting" if overlap else "pairwise_arc_length_bridge")
+    assert fusion.raw_gap_voxels == pytest.approx(gap)
+    np.testing.assert_array_equal(fusion.fused_zyx[[0, -1]], [forward[0], reverse[0]])
+
+
+def test_native_3d_trace2cp_fusion_contact_away_from_selected_join() -> None:
+    forward = np.asarray([[0, 0, 0], [20, 0, 0], [20, 0, 8]], dtype=np.float32)
+    reverse = np.asarray([[0, 0, 8], [12, 0, 8], [20, 0, 8]], dtype=np.float32)
+    fusion = fuse_forward_reverse_traces(
+        forward, reverse, start_zyx=forward[0], target_zyx=reverse[0], step_voxels=4.0
+    )
+    assert fusion.reached_overlap
+    assert fusion.reason == "pairwise_arc_length_bridge"
+    assert fusion.raw_gap_voxels == pytest.approx(8.0)
 
 
 def test_native_3d_trace2cp_plane_crossing_interpolates() -> None:
