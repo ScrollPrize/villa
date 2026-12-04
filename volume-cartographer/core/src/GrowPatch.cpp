@@ -101,6 +101,46 @@ cv::Vec3d random_perturbation(double max_abs_offset = 0.05) {
     return {dist(rng), dist(rng), dist(rng)};
 }
 
+// With VC_GROWPATCH_RNG_SEED set, the perturbation depends only on the seed, the point and the
+// generation, not on which thread placed the point or in what order.
+cv::Vec3d point_perturbation(const cv::Vec2i& p, int generation, double max_abs_offset = 0.05)
+{
+    const auto seed = environment_seed();
+    if (!seed) {
+        return random_perturbation(max_abs_offset);
+    }
+    std::seed_seq seq{*seed, uint32_t(p[0]), uint32_t(p[1]), uint32_t(generation)};
+    std::mt19937 rng(seq);
+    std::uniform_real_distribution<double> dist(-max_abs_offset, max_abs_offset);
+    return {dist(rng), dist(rng), dist(rng)};
+}
+
+// Calls fn on every point, in waves of points that do not conflict, picked in the given order.
+// Solves in one wave do not touch each other's vertices, so the result does not depend on the
+// thread count or on scheduling (unlike OmpThreadPointCol, which hands out points as threads ask).
+template <typename Conflicts, typename Fn>
+void for_each_in_waves(std::vector<cv::Vec2i> points, const Conflicts& conflicts, const Fn& fn)
+{
+    while (!points.empty()) {
+        std::vector<cv::Vec2i> wave, rest;
+        for (const auto& p : points) {
+            bool free = true;
+            for (const auto& q : wave) {
+                if (conflicts(p, q)) {
+                    free = false;
+                    break;
+                }
+            }
+            (free ? wave : rest).push_back(p);
+        }
+#pragma omp parallel for schedule(dynamic)
+        for (int i = 0; i < static_cast<int>(wave.size()); ++i) {
+            fn(wave[i]);
+        }
+        points = std::move(rest);
+    }
+}
+
 struct Vec2iLess {
     bool operator()(const cv::Vec2i& a, const cv::Vec2i& b) const {
         if (a[0] != b[0]) {
@@ -3409,6 +3449,10 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             cands.push_back(p);
         };
 
+        if (environment_seed()) {
+            std::sort(fringe.begin(), fringe.end(), Vec2iLess{});
+        }
+
         bool used_area_fully_valid = true;
         for (int j = used_area.y; j < used_area.br().y && used_area_fully_valid; ++j) {
             for (int i = used_area.x; i < used_area.br().x; ++i) {
@@ -3506,25 +3550,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
         } else {
 
-            // Build a structure that allows parallel iteration over cands, while avoiding any two threads simultaneously
-            // considering two points that are too close to each other...
-            // Two solves run together only when neither reads a vertex the other moves (a loss reads up to two cells away).
-            const LocalSolveConflicts solve_conflicts(local_opt_r);
-            OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
-
-            // ...then start iterating over candidates in parallel using the above to yield points
-            #pragma omp parallel
-            {
-                //             int idx = rand() % cands.size();
-                while (true) {
+            auto place_cand = [&](cv::Vec2i p) {
                     int r = 1;
-                    double phys_fail_th = 0.1;
-                    cv::Vec2i p = cands_threadcol.next();
-                    if (p[0] == -1)
-                        break;
 
                     if (trace_params.state(p) & (STATE_LOC_VALID | STATE_COORD_VALID))
-                        continue;
+                        return;
 
                     // p is now a 2D point we consider adding to the patch; find the best 3D point to map it to
 
@@ -3565,11 +3595,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     if (avg[2] < loss_settings.z_min || avg[2] > loss_settings.z_max ||
                         avg[1] < loss_settings.y_min || avg[1] > loss_settings.y_max ||
                         avg[0] < loss_settings.x_min || avg[0] > loss_settings.x_max)
-                        continue;
+                        return;
 
 
 
-                    cv::Vec3d init = trace_params.dpoints(best_l) + random_perturbation();
+                    cv::Vec3d init = trace_params.dpoints(best_l) + point_perturbation(p, generation);
                     trace_params.dpoints(p) = init;
 
                     ceres::Problem problem;
@@ -3607,7 +3637,26 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         fringe.push_back(p);
                         succ_gen_ps.push_back(p);
                     }
-                }  // end parallel iteration over cands
+            };
+
+            if (environment_seed()) {
+                for_each_in_waves(cands, LocalSolveConflicts(local_opt_r), place_cand);
+                std::sort(succ_gen_ps.begin(), succ_gen_ps.end(), Vec2iLess{});
+            } else {
+                // Build a structure that allows parallel iteration over cands, while avoiding any two threads simultaneously
+                // considering two points that are too close to each other...
+                // Two solves run together only when neither reads a vertex the other moves (a loss reads up to two cells away).
+                const LocalSolveConflicts solve_conflicts(local_opt_r);
+                OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
+
+                // ...then start iterating over candidates in parallel using the above to yield points
+                #pragma omp parallel
+                while (true) {
+                    cv::Vec2i p = cands_threadcol.next();
+                    if (p[0] == -1)
+                        break;
+                    place_cand(p);
+                }
             }
         }
 
@@ -3639,7 +3688,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
             int done = 0;
 
-            if (!opt_local.empty()) {
+            if (environment_seed()) {
+                for_each_in_waves(opt_local, LocalSolveConflicts(8), [&](const cv::Vec2i& p) {
+                    local_optimization(8, p, trace_params, trace_data, loss_settings, true, false);
+                });
+            } else if (!opt_local.empty()) {
                 OmpThreadPointCol opt_local_threadcol(LocalSolveConflicts(8), opt_local);
 
 #pragma omp parallel
