@@ -241,9 +241,7 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
 
         // The tracer samples the working level point by point from the memory
         // cache the volume shares with every viewer and tool of the application.
-        auto level = vcr::zarr::openPyramidLevel(
-            context.volume->sourceLocation(), context.volume->baseScaleLevel(),
-            context.volume->sourceOpenOptions());
+        auto level = context.volume->openLevel(0);
         QuadSurface* surface = tracer(*level.array,
                                       1.0f,
                                       origin,

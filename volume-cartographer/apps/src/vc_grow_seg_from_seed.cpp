@@ -326,20 +326,14 @@ static int run_main(int argc, char *argv[])
         remote_metadata["voxelsize"] = requested_voxelsize;
     // cache_size is the decoded-chunk budget of the process caches the volume
     // is read through.
-    {
-        vc::ProcessCacheSettings caches;
-        caches.memoryBytes = size_t(params.value("cache_size", 1e9));
-        vc::VolumeCaches::configureProcess(caches);
-    }
+    vcr::cache::configureProcessCaches({.memoryBytes = size_t(params.value("cache_size", 1e9))});
     auto volume = remote_volume
         ? Volume::NewFromUrl(volume_arg, remote_metadata)
         : Volume::New(vol_path);
-    const auto level0_options = volume->sourceOpenOptions();
     // The tracer reads this level only: a sparse pyramid without it fails here.
     std::shared_ptr<vcr::zarr::OpenedArray> level0;
     try {
-        level0 = std::make_shared<vcr::zarr::OpenedArray>(vcr::zarr::openPyramidLevel(
-            volume->sourceLocation(), volume->baseScaleLevel(), level0_options));
+        level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
     } catch (const std::out_of_range& e) {
         std::cerr << "ERROR: the tracer needs the volume's full-resolution level: " << e.what() << std::endl;
         return EXIT_FAILURE;

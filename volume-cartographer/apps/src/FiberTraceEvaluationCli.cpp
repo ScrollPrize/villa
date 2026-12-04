@@ -55,29 +55,17 @@ nlohmann::json textureSourceJson(const vc::fiber_tracer::FiberReplayStripTexture
 using namespace vc::fiber_tracer;
 using Json = nlohmann::json;
 
-// A CT pyramid level named by its path (group/level), opened as a level of its group
-// so that it is placed relative to the group's level 0.
-vcr::zarr::OpenedArray openCtLevel(const std::string& locator)
-{
-    auto path = std::filesystem::path(locator).lexically_normal();
-    if (path.filename().empty())
-        path = path.parent_path();
-    // A local level, read through the process caches.
-    return vcr::zarr::Group::open(path.parent_path().string(), vc::VolumeCaches::process()->openOptions(false))
-        .array(path.filename().string());
-}
-
 // The decoded-chunk budget of the process caches, which the prediction, normal
 // and render CT arrays share, and the remote cache root. Returns the budget.
 size_t evaluationCacheBytes(const Json& settings);
 size_t configureEvaluationCache(const Json& settings)
 {
     const auto bytes = evaluationCacheBytes(settings);
-    vc::ProcessCacheSettings caches;
+    vcr::cache::ProcessCacheSettings caches;
     caches.memoryBytes = bytes;
     if (settings.contains("remote_cache_dir"))
-        caches.remoteCacheRoot = settings.at("remote_cache_dir").get<std::string>();
-    vc::VolumeCaches::configureProcess(caches);
+        caches.diskRoot = settings.at("remote_cache_dir").get<std::string>();
+    vcr::cache::configureProcessCaches(caches);
     return bytes;
 }
 
@@ -516,7 +504,7 @@ void renderArtifact(const std::filesystem::path& artifact, const std::filesystem
         throw std::invalid_argument("render CT differs from or is absent in the evaluated source binding");
     if (vcr::zarr::isRemote(ct))
         throw std::invalid_argument("post-hoc strip rendering currently requires local OME-Zarr CT metadata");
-    const auto ctLevel = openCtLevel(ct);
+    const auto ctLevel = Volume::OpenLevel(ct);
     auto overview = renderFiberReplayTraceOverview(reference, replay, normals,
         normalOptions.workingToBaseScale, settings.value("threads", 1), ctLevel);
     const auto output = localPath(settingsPath.parent_path(), settings.at("output").get<std::string>());
@@ -651,21 +639,8 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
             if (entry.value("ct_base_volume", false)) {
                 // The input pyramid's level zero defines base coordinates;
                 // no inferred power-of-two transform for selected groups.
-                const bool remoteCt = vcr::zarr::isRemote(source.renderCt);
-                // A remote CT opens through Volume for VC3D's cache directory and
-                // working level (physical level baseScaleLevel()); a local one
-                // through the process caches. Either way one memory cache.
-                std::string location = source.renderCt;
-                auto ctOptions = vc::VolumeCaches::process()->openOptions(false);
-                int working = 0;
-                if (remoteCt) {
-                    const auto volume = Volume::NewFromUrl(source.renderCt);
-                    location = volume->sourceLocation();
-                    ctOptions = volume->sourceOpenOptions();
-                    working = volume->baseScaleLevel();
-                }
-                auto base = std::make_shared<vcr::zarr::OpenedArray>(
-                    vcr::zarr::openPyramidLevel(location, working, ctOptions));
+                const auto volume = Volume::Open(source.renderCt);
+                auto base = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
                 if (base->meta.shape.size() != 3 || base->meta.type.kind != 'u' || base->meta.type.itemsize != 1)
                     throw std::invalid_argument("render CT base volume requires uint8 level zero");
                 source.renderSource = {source.renderCt, {}, {}};
@@ -673,8 +648,7 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
                     source.renderSource.shapeZYX[axis] = int(base->meta.shape[axis]);
                 source.renderLevel = base;
                 try {
-                    source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(
-                        vcr::zarr::openPyramidLevel(location, working + 1, ctOptions));
+                    source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(1));
                     source.renderLevelIndex = 1;
                 } catch (const std::out_of_range&) {
                 }
@@ -685,7 +659,7 @@ int runFiberTraceEvaluationCli(int argc, char** argv)
             } else {
                 if (vcr::zarr::isRemote(source.renderCt))
                     throw std::invalid_argument("remote render CT must bind the base pyramid with ct_base_volume=true");
-                source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(openCtLevel(source.renderCt));
+                source.renderLevel = std::make_shared<vcr::zarr::OpenedArray>(Volume::OpenLevel(source.renderCt));
                 source.renderSource = validateFiberReplayStripCtVolume(*source.renderLevel);
                 source.renderGridLevel = vcr::zarr::gridLevel(*source.renderLevel, {}, vc::cuda::toolReader(*source.renderLevel));
             }

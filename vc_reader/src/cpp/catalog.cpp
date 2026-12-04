@@ -1,5 +1,6 @@
 #include "vc_reader/catalog.hpp"
 #include "catalog_io.hpp"
+#include "reader_types.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include <algorithm>
 #include <cctype>
@@ -542,7 +543,7 @@ std::optional<std::string> OpenDataArtifact::location(std::string_view scheme) c
 std::string OpenDataArtifact::url() const
 {
     std::string value = resolvedUrl.empty() ? sourcePath : resolvedUrl;
-    while (!value.empty() && value.back() == '/') value.pop_back();
+    value = withoutTrailingSlashes(std::move(value));
     return value;
 }
 
@@ -724,7 +725,7 @@ const OpenDataSample* OpenDataManifest::findSample(std::string_view id) const no
 std::optional<OpenDataVolumeView> OpenDataManifest::volumeAt(std::string_view url, int baseLevel) const
 {
     const auto trimmed = [](std::string value) {
-        while (!value.empty() && value.back() == '/') value.pop_back();
+        value = withoutTrailingSlashes(std::move(value));
         return value;
     };
     const auto wanted = trimmed(std::string(url));
@@ -938,9 +939,7 @@ std::string joinOpenDataUrl(std::string root, std::string path)
     const auto suffixAt = root.find_first_of("?#");
     const auto suffix = suffixAt == std::string::npos ? std::string{} : root.substr(suffixAt);
     if (suffixAt != std::string::npos) root.resize(suffixAt);
-    while (!root.empty() && root.back() == '/') {
-        root.pop_back();
-    }
+    root = withoutTrailingSlashes(std::move(root));
     while (!path.empty() && path.front() == '/') {
         path.erase(path.begin());
     }
@@ -999,7 +998,7 @@ bool isZarrArtifact(const OpenDataArtifact& artifact)
     if (containsInsensitive(artifact.type, "zarr")) return true;
     auto path = artifact.url();
     path.resize(std::min(path.size(), path.find_first_of("?#")));
-    while (!path.empty() && path.back() == '/') path.pop_back();
+    path = withoutTrailingSlashes(std::move(path));
     return lowerCopy(path).ends_with(".zarr");
 }
 

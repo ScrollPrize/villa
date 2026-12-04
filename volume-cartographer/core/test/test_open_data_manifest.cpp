@@ -486,7 +486,7 @@ TEST_CASE("Manual project Lasagna resolution materializes a selected remote mani
     server.serveDirectory(served);
     const std::string location = server.url() + "/manual/data.lasagna.json";
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-    openOptions.detachedCaches = vc::VolumeCaches::detached(0, root);
+    vcr::cache::configureProcessCaches({.diskRoot = root});
     const auto cached = vc::lasagna::LasagnaDataset::openLocation(
         location, openOptions);
 
@@ -637,7 +637,7 @@ TEST_CASE("A catalog's compact Lasagna artifact caches, reopens and resolves its
     // A disk cache root of this test's own: the manifest must not land in the
     // process cache root.
     vc::lasagna::LasagnaDatasetOpenOptions options;
-    options.detachedCaches = vc::VolumeCaches::detached(std::size_t(64) << 20, root / "manual");
+    vcr::cache::configureProcessCaches({.diskRoot = root / "manual"});
     options.discoverAwsCredentials = false;
     for (const auto* suffix : {"/run.zarr", "/run.zarr/"}) {
         const auto manual = vc::lasagna::LasagnaDataset::openLocation(artifact.url() + suffix, options);

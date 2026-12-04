@@ -44,17 +44,6 @@ std::optional<Json> readJson(const fs::path& path)
     }
 }
 
-std::optional<std::string> readText(const fs::path& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return std::nullopt;
-    std::ostringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
-// JSON equality that treats NaN fill values as equal.
 bool losslessCodec(const Json& config)
 {
     if (!config.is_object() || config.value("id", std::string()) != kDelta3d)
@@ -119,8 +108,7 @@ std::vector<std::string> urlSpellings(const std::string& url)
 {
     std::vector<std::string> out;
     auto add = [&](std::string u) {
-        while (!u.empty() && u.back() == '/')
-            u.pop_back();
+        u = withoutTrailingSlashes(std::move(u));
         if (!u.empty() && std::find(out.begin(), out.end(), u) == out.end())
             out.push_back(u);
     };
@@ -186,8 +174,7 @@ std::optional<CacheLayer> decodedLayer(const fs::path& root, const ArrayMeta& so
 
 std::string vc3dVolumeId(std::string url)
 {
-    while (!url.empty() && url.back() == '/')
-        url.pop_back();
+    url = withoutTrailingSlashes(std::move(url));
     auto name = url.substr(url.rfind('/') + 1);
     if (name.empty())
         name = "remote";
@@ -361,8 +348,7 @@ fs::path decodedCachePath(const fs::path& cacheDir, const std::string& input)
     // Caches made through other https:// spellings keep their folders.
     if (auto s3 = catalog::openDataS3Url(input); s3 && catalog::resolveOpenDataUrl(*s3) == catalog::resolveOpenDataUrl(input))
         url = std::move(*s3);
-    while (!url.empty() && url.back() == '/')
-        url.pop_back();
+    url = withoutTrailingSlashes(std::move(url));
     const auto scheme = url.find("://");
     if (scheme == std::string::npos)
         throw std::invalid_argument("not a URL: '" + url + "'");

@@ -81,7 +81,7 @@ entry points, so also search `include/vc_reader/` before concluding something is
 | Prefill array chunks or download a remote prefix through the existing disk caches, with progress and cancellation | `cache.hpp`: `cache::prefill`, `cache::downloadPrefix` | `cache.cpp` | `ZarrReader.prefill`, `ZarrReader.prefill_chunks`, `_reader.download_prefix`, `_reader.CacheCancellation` |
 | Live read activity of a set of arrays: network requests started and in flight, disk reads completed and in progress | `activity.hpp`: `ActivityMeter`, `NetworkActivity`, `DiskActivity`; `zarr.hpp`: `OpenOptions::activity` | `array.hpp`, `zarr_storage.hpp` | `_reader.ActivityMeter`, `OpenOptions.activity` |
 | Decoded chunk memory cache; optional available-memory budget and shared channel-selective caching/decoding; resizing a fixed budget | `array.hpp`: `MemoryCache::automatic`, `MemoryCache::set_max_bytes`, `Array::request_channel_cache`, `read_many` | `memory_cache.hpp`, `channel_policy.hpp`, `channel_decode.hpp`, `lru.hpp` | `MemoryCache("auto")`, `MemoryCache.set_max_bytes`, `ZarrReader.request_channel_cache`, `read_many` |
-| The one memory cache of a process, created on first use, with one budget set once by the application or tool | `cache.hpp`: `cache::processMemoryCache`, `configureProcessMemoryCache`, `processMemoryCacheCreated`, `ProcessMemoryBudget` | `cache.cpp` | `_reader.process_memory_cache`, `_reader.configure_process_memory_cache`, `_reader.process_memory_cache_created` |
+| The caches of a process: one memory cache, created on first use, and the disk cache directory of remote sources, both set by the application or tool | `cache.hpp`: `cache::processMemoryCache`, `configureProcessCaches`, `ProcessCacheSettings`, `processCacheRoot`, `processMemoryCacheCreated` | `cache.cpp` | `_reader.process_memory_cache`, `_reader.configure_process_caches`, `_reader.process_memory_cache_created` |
 | Disk caches: budgets, cache discovery, VC3D's cache root, low-disk handling; a remote store's chunks and files (Zarr documents, sidecars) kept once read, in one folder per node | `zarr.hpp`: `zarr::openLayers`, `diskBudget`, `decodedCachePath`, `vc3dConfigDirectory`, `vc3dCacheRoot`, `selectedVc3dCacheRoot`, `vc3dVolumeId`, `forgetKeptMetadata`, `LowDiskSpace` | `zarr/layers.cpp`, `zarr/source_documents.cpp`, `disk_budget.cpp`, `disk_cache.hpp`, `write_behind.hpp` | `reader/disk_cache.py` |
 | Write arrays (v2/v3, shards, local or S3), attributes, groups, inventories | `zarr_write.hpp`: `zarr::Writer`, `createGroup`, `removeNode`, `nodeChildren`, `readAttributes`, `writeAttributes`, `inventory`, `atomicWrite`, `compressBytes`, `decompressBytes`, `decompressZstdFrame` | `zarr/writer.cpp` | `reader/writer.py`: `ZarrWriter`, `create_group`, `zarr_inventory`, `atomic_write`, `compress_bytes`, `decompress_bytes`, `decompress_zstd_frame` |
 | Object store over a local directory or S3 prefix | `zarr_write.hpp`: `zarr::Store` | `zarr/store.cpp` | `ObjectStore` |
@@ -1707,6 +1707,18 @@ To validate these APIs against an existing local build (no installation):
 AGENTS_AGENT_MODE=1 CCACHE_DISABLE=1 cmake --build vc_reader/build-native-cuda --target _transforms _reader _catalog -j 2
 AGENTS_AGENT_MODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_READER_BUILD_DIR="$PWD/vc_reader/build-native-cuda" vesuvius/.venv/bin/python -m pytest vc_reader/tests/test_image_processing.py
 ```
+
+To run the whole Python suite, run it in parallel with
+[pytest-xdist](https://pypi.org/project/pytest-xdist/) (`pip install pytest-xdist`);
+each test uses its own temporary directories and loopback servers:
+
+```bash
+VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 64
+```
+
+With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` add `-p xdist`. On a 240-core host the
+652 tests take 51 s with `-n 64` against 169 s serially; `-n auto` there starts
+240 workers and takes 110 s, so name a worker count on large machines.
 
 Run these commands from the monorepo root, substituting your existing CMake
 build and Python environment. Tests cover forward values, gradients, EDT edge

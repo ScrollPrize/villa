@@ -37,9 +37,8 @@ public:
         bool valid = false;
     };
 
-    // Samples `dataset` through its caches (LasagnaDataset::caches()): every
-    // sampler and field of the dataset, and of every other dataset linked to
-    // the same caches, shares one memory cache.
+    // Samples `dataset` through the process caches: every sampler and field,
+    // of this and of every other dataset, shares one memory cache.
     explicit LasagnaNormalSampler(const LasagnaDataset& dataset);
     LasagnaNormalSampler(const LasagnaDataset& dataset, LasagnaNormalSamplerOptions options);
     ~LasagnaNormalSampler() override;

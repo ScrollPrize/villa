@@ -323,12 +323,7 @@ int main(int argc, char** argv)
 
         // --cache-gib and --remote-cache-dir set the process caches every
         // dataset below is linked to.
-        {
-            vc::ProcessCacheSettings caches;
-            caches.memoryBytes = options.cacheBytes;
-            caches.remoteCacheRoot = options.remoteCacheDir;
-            vc::VolumeCaches::configureProcess(caches);
-        }
+        vcr::cache::configureProcessCaches({.memoryBytes = options.cacheBytes, .diskRoot = options.remoteCacheDir});
         vc::lasagna::LasagnaDatasetOpenOptions datasetOptions;
 
         const auto openedDataset = vc::lasagna::LasagnaDataset::openLocation(
@@ -339,9 +334,7 @@ int main(int argc, char** argv)
                 openedDataset.manifest(),
                 options.inferenceScaledownPower);
         const double workingToBaseScale = traceScales.traceToBaseScale;
-        auto predictionManifest = openedDataset.manifest();
-        predictionManifest.workingToBaseScale = workingToBaseScale;
-        const vc::lasagna::LasagnaDataset dataset = openedDataset.derived(std::move(predictionManifest));
+        const vc::lasagna::LasagnaDataset dataset = openedDataset.atWorkingScale(workingToBaseScale);
         const vc::fiber_tracer::FiberPredictionField predictions(dataset);
 
         std::optional<vc::lasagna::LasagnaDataset> normalDataset;

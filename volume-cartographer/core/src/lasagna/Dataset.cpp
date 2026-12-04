@@ -37,8 +37,7 @@ namespace {
     auto source = std::string(location.substr(0, location.find_first_of("?#")));
     if (vcr::sftp::isSftpUrl(source))
         source = vcr::sftp::parseUrl(source).str();
-    while (!source.empty() && source.back() == '/')
-        source.pop_back();
+    source = vcr::withoutTrailingSlashes(std::move(source));
     return source;
 }
 
@@ -57,8 +56,7 @@ namespace {
 {
     const auto query = location.find_first_of("?#");
     auto path = std::string(location.substr(0, query));
-    while (path.size() > 1 && path.back() == '/')
-        path.pop_back();
+    path = vcr::withoutTrailingSlashes(std::move(path), true);
     return path + (query == std::string_view::npos ? std::string() : std::string(location.substr(query)));
 }
 
@@ -73,12 +71,6 @@ namespace {
             rawPath);
     }
     return normalized.generic_string();
-}
-
-// The caches a dataset opened with `options` is linked to.
-[[nodiscard]] std::shared_ptr<vc::VolumeCaches> cachesOf(const LasagnaDatasetOpenOptions& options)
-{
-    return options.detachedCaches ? options.detachedCaches : vc::VolumeCaches::process();
 }
 
 void resolveGroupLocations(
@@ -171,34 +163,24 @@ std::optional<LasagnaRemoteCopy> lasagnaRemoteCopy(const std::filesystem::path& 
 }
 
 LasagnaDataset::LasagnaDataset(LasagnaDatasetManifest manifest)
-    : LasagnaDataset(std::move(manifest), vc::VolumeCaches::process())
+    : manifest_(std::move(manifest))
 {
 }
 
-LasagnaDataset::LasagnaDataset(LasagnaDatasetManifest manifest, std::shared_ptr<vc::VolumeCaches> caches)
-    : manifest_(std::move(manifest)), caches_(std::move(caches))
-{
-}
-
-LasagnaDataset LasagnaDataset::derived(LasagnaDatasetManifest manifest) const
-{
-    return LasagnaDataset(std::move(manifest), caches_);
-}
-
-LasagnaDataset LasagnaDataset::atWorkingScale(double workingToBaseScale) const
+namespace {
+void validateWorkingScale(double workingToBaseScale)
 {
     if (!(workingToBaseScale > 0.0) || !std::isfinite(workingToBaseScale))
         throw std::runtime_error("Lasagna working-to-base scale must be positive");
+}
+} // namespace
+
+LasagnaDataset LasagnaDataset::atWorkingScale(double workingToBaseScale) const
+{
+    validateWorkingScale(workingToBaseScale);
     auto manifest = manifest_;
     manifest.workingToBaseScale = workingToBaseScale;
-    return LasagnaDataset(std::move(manifest), caches_);
-}
-
-LasagnaDataset LasagnaDataset::withDetachedCaches(std::shared_ptr<vc::VolumeCaches> detached) const
-{
-    if (!detached)
-        throw std::invalid_argument("withDetachedCaches needs caches");
-    return LasagnaDataset(manifest_, std::move(detached));
+    return LasagnaDataset(std::move(manifest));
 }
 
 namespace {
@@ -252,8 +234,7 @@ void cacheLasagnaProvenance(const LasagnaDatasetManifest& manifest,
         vcr::HttpOptions http;
         http.connections = 1;
         http.auth = access.auth;
-        vcr::HttpClient client(http);
-        downloadObject(client, access, location, destination);
+        downloadObject(*vcr::httpClient(http), access, location, destination);
         return;
     }
     std::filesystem::create_directories(destination.parent_path());
@@ -306,22 +287,10 @@ MaterializedLasagnaManifest materializeLasagnaManifest(
     return {manifestPath, location, hit};
 }
 
-namespace {
-
-void validateOpenOptions(const LasagnaDatasetOpenOptions& options)
-{
-    if (!(options.workingToBaseScale > 0.0) ||
-        !std::isfinite(options.workingToBaseScale)) {
-        throw std::runtime_error("Lasagna working-to-base scale must be positive");
-    }
-}
-
-} // namespace
-
 LasagnaDataset LasagnaDataset::open(const std::filesystem::path& manifestPath,
                                     LasagnaDatasetOpenOptions options)
 {
-    validateOpenOptions(options);
+    validateWorkingScale(options.workingToBaseScale);
     auto manifest = LasagnaDatasetManifest::parseFile(manifestPath);
     manifest.manifestLocation = manifest.manifestPath.string();
     manifest.manifestIsRemote = false;
@@ -329,14 +298,14 @@ LasagnaDataset LasagnaDataset::open(const std::filesystem::path& manifestPath,
     manifest.activity = options.activity;
     loadRemoteMarker(manifest);
     resolveGroupLocations(manifest, options);
-    return LasagnaDataset(std::move(manifest), cachesOf(options));
+    return LasagnaDataset(std::move(manifest));
 }
 
 LasagnaDataset LasagnaDataset::openLocation(
     const std::string& manifestLocation,
     LasagnaDatasetOpenOptions options)
 {
-    validateOpenOptions(options);
+    validateWorkingScale(options.workingToBaseScale);
     if (!vcr::zarr::isRemote(manifestLocation)) {
         return open(std::filesystem::path(manifestLocation), std::move(options));
     }
@@ -345,7 +314,7 @@ LasagnaDataset LasagnaDataset::openLocation(
         sourceName(manifestLocation).ends_with(".zarr")
             ? vcr::joinLocation(runtimeLocation(manifestLocation), ".zattrs")
             : manifestLocation,
-        cachesOf(options)->remoteCacheRoot(), options.refreshManifest, options.discoverAwsCredentials);
+        vc::settings::remoteCachePath(), options.refreshManifest, options.discoverAwsCredentials);
     auto openMaterialized = [&](const MaterializedLasagnaManifest& source,
                                 const LasagnaDatasetOpenOptions& openOptions) {
         auto manifest = LasagnaDatasetManifest::parseFile(source.path);
@@ -355,7 +324,7 @@ LasagnaDataset LasagnaDataset::openLocation(
         manifest.activity = openOptions.activity;
         manifest.remoteSourceBaseLocation = vcr::parentLocation(source.location);
         resolveGroupLocations(manifest, openOptions);
-        return LasagnaDataset(std::move(manifest), cachesOf(openOptions));
+        return LasagnaDataset(std::move(manifest));
     };
     return openMaterialized(materialized, options);
 }
@@ -380,41 +349,23 @@ bool LasagnaDataset::hasNormalSource() const noexcept
     return manifest_.hasNormalSource();
 }
 
-namespace {
-
-// `activity` (the manifest's) receives the array's chunk reads.
-vcr::zarr::OpenedArray openGroupArray(const LasagnaChannelGroup& group, vcr::zarr::OpenOptions options,
-                                      std::size_t readerThreads, std::shared_ptr<vcr::ActivityMeter> activity)
+vcr::zarr::OpenedArray openLasagnaGroupArray(
+    const LasagnaDataset& dataset, const LasagnaChannelGroup& group, bool memoryCached, std::size_t readerThreads)
 {
-    options.activity = std::move(activity);
+    auto options = memoryCached ? vc::settings::volumeOpenOptions(group.isRemote())
+                                : vc::settings::uncachedVolumeOpenOptions(group.isRemote());
+    options.activity = dataset.manifest().activity;
     if (readerThreads) options.threads = readerThreads;
     if (!group.isRemote())
         return vcr::zarr::openArray(lasagnaGroupSourceLocation(group), options);
-    // Chunks cache under the caches' remote root with VC's byte limit, floor and parallelism.
     const auto& location = group.sourceLocation;
     options.access = vcr::zarr::resolveAccess(location, group.discoverAwsCredentials ? vcr::zarr::AuthMode::Auto : vcr::zarr::AuthMode::Anonymous);
     return vcr::zarr::openArray(location, options);
 }
 
-} // namespace
-
-vcr::zarr::OpenedArray openLasagnaGroupArray(
-    const LasagnaDataset& dataset, const LasagnaChannelGroup& group, std::size_t readerThreads)
-{
-    return openGroupArray(group, dataset.caches()->openOptions(group.isRemote()), readerThreads,
-                          dataset.manifest().activity);
-}
-
-vcr::zarr::OpenedArray openLasagnaGroupArrayUncached(
-    const LasagnaDataset& dataset, const LasagnaChannelGroup& group)
-{
-    return openGroupArray(group, dataset.caches()->uncachedOpenOptions(group.isRemote()), 0,
-                          dataset.manifest().activity);
-}
-
 LasagnaDataset fiberSheetNormalDataset(const LasagnaDataset& prediction)
 {
-    return prediction.derived(fiberNormalManifest(prediction.manifest()));
+    return LasagnaDataset(fiberNormalManifest(prediction.manifest()));
 }
 
 namespace {
@@ -565,7 +516,7 @@ bool cacheLasagnaChannelArray(
     vcr::HttpOptions http;
     http.connections = kCachedArrayWorkers;
     http.auth = access.auth;
-    vcr::HttpClient client(http);
+    auto& client = *vcr::httpClient(http);
     std::vector<std::string> relatives;
     relatives.reserve(missing.size());
     for (const auto* object : missing) relatives.push_back(object->relative);

@@ -72,7 +72,7 @@ ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDataset& dataset,
         scaledown = group->scaledown;
         if (group->isRemote()) result.remoteGroups[input] = *group;
     }
-    if (!result.remoteGroups.empty()) result.remoteCacheRoot = dataset.caches()->remoteCacheRoot();
+    if (!result.remoteGroups.empty()) result.remoteCacheRoot = vc::settings::remoteCachePath();
     if (result.stores.empty())
         result.error = location + " has no nx, ny or grad_mag channel";
     else

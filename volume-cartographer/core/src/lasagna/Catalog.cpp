@@ -14,7 +14,7 @@ void validateGroupDescriptor(const vc::lasagna::LasagnaDataset& dataset,
 {
     const auto& manifest = dataset.manifest();
     // Metadata only: no chunk is read.
-    const auto meta = vc::lasagna::openLasagnaGroupArrayUncached(dataset, group).meta;
+    const auto meta = vc::lasagna::openLasagnaGroupArray(dataset, group, false).meta;
     if (meta.dtype != "|u1")
         throw std::runtime_error("Lasagna channel group '" + group.name +
                                  "' must be uint8");

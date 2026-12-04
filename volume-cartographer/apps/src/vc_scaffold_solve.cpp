@@ -430,10 +430,10 @@ int run(const std::string& configPath)
         // reads: the datasets below are linked to the process caches.
         {
             const auto section = cfg.value("caches", Json::object());
-            vc::ProcessCacheSettings settings;
+            vcr::cache::ProcessCacheSettings settings;
             if (section.contains("memory_bytes")) settings.memoryBytes = section.at("memory_bytes").get<std::size_t>();
-            if (section.contains("remote_cache")) settings.remoteCacheRoot = section.at("remote_cache").get<std::string>();
-            vc::VolumeCaches::configureProcess(settings);
+            if (section.contains("remote_cache")) settings.diskRoot = section.at("remote_cache").get<std::string>();
+            vcr::cache::configureProcessCaches(settings);
             for (const char* name : {"winding", "prediction"})
                 for (const char* key : {"cache_bytes", "remote_cache"})
                     if (cfg.value(name, Json::object()).contains(key))

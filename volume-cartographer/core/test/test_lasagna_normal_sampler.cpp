@@ -175,29 +175,28 @@ TEST_CASE("Packed prediction sheet normals preserve channel identity and odd bas
     CHECK_FALSE(doubles[1].sample.valid);
     // Policy sampling must preserve the corner-buffer reference exactly, with
     // channel chunking, replicated volume edges, invalid corners and bad points.
-    // Each sampler reads through detached caches of its own, so the bytes one
-    // policy keeps can be counted.
+    // The cache is emptied first and the policy sampler reads first, so the
+    // bytes that policy keeps can be counted.
     vc::lasagna::LasagnaNormalSamplerOptions fusedOptions;
     fusedOptions.channelCache=true;
-    const auto fusedCaches=vc::VolumeCaches::detached(1<<20);
-    const auto fusedNormals=normals.withDetachedCaches(fusedCaches);
-    vc::lasagna::LasagnaNormalSampler fused(fusedNormals,fusedOptions);
+    const auto memory=vcr::cache::processMemoryCache();
+    memory->clear();
+    vc::lasagna::LasagnaNormalSampler fused(normals,fusedOptions);
     auto referenceOptions=fusedOptions;
     referenceOptions.pointInterpolation=false;
-    const auto referenceNormals=normals.withDetachedCaches(vc::VolumeCaches::detached(1<<20));
-    vc::lasagna::LasagnaNormalSampler reference(referenceNormals,referenceOptions);
+    vc::lasagna::LasagnaNormalSampler reference(normals,referenceOptions);
     const std::vector<cv::Vec3f> locations{{0,0,0},{2,2,2},{4,0,0},{4,4,4},
         {-1,0,0},{8,0,0},{NAN,0,0},{INFINITY,0,0},{1,2,3},{2,2,2}};
     std::vector<vc::lasagna::LasagnaNormalSampler::FloatNormalSample> policyValues,cornerValues;
     (void)fused.sampleNormalBatch(locations,1,policyValues);
+    CHECK(memory->nbytes()==24);
+    CHECK(memory->size()==3);
     (void)reference.sampleNormalBatch(locations,1,cornerValues);
     REQUIRE(policyValues.size()==cornerValues.size());
     for(size_t i=0;i<locations.size();++i) {
         CHECK(policyValues[i].valid==cornerValues[i].valid);
         CHECK(policyValues[i].normal==cornerValues[i].normal);
     }
-    CHECK(fusedCaches->memory()->nbytes()==24);
-    CHECK(fusedCaches->memory()->size()==3);
     CHECK((fused.regionChannels()[0].array->cache_channels()==std::vector<int64_t>{0,4,5}));
     auto floatPacked=vcr::zarr::Writer::create(dir/"float",{
         .shape={7,2,2,2},.chunks={4,2,2,2},.dtype="<f4",.compressor="",.fillValue=0.});
@@ -216,18 +215,17 @@ TEST_CASE("Packed prediction sheet normals preserve channel identity and odd bas
         group.sourceLocation=(dir/"float").string();
         group.zarrPath=dir/"float";
     }
-    const auto floatCaches=vc::VolumeCaches::detached(1<<20);
-    const auto floatDataset=normals.derived(floatManifest).withDetachedCaches(floatCaches);
-    const auto floatReferenceDataset=floatDataset.withDetachedCaches(vc::VolumeCaches::detached(1<<20));
-    vc::lasagna::LasagnaNormalSampler floatFused(floatDataset,fusedOptions),floatReference(floatReferenceDataset,referenceOptions);
+    const vc::lasagna::LasagnaDataset floatDataset(floatManifest);
+    memory->clear();
+    vc::lasagna::LasagnaNormalSampler floatFused(floatDataset,fusedOptions),floatReference(floatDataset,referenceOptions);
     REQUIRE(floatFused.regionChannels()[0].float32);
     (void)floatFused.sampleNormalBatch(locations,1,policyValues);
+    CHECK(memory->nbytes()==96);
     (void)floatReference.sampleNormalBatch(locations,1,cornerValues);
     for(size_t i=0;i<locations.size();++i) {
         CHECK(policyValues[i].valid==cornerValues[i].valid);
         CHECK(policyValues[i].normal==cornerValues[i].normal);
     }
-    CHECK(floatCaches->memory()->nbytes()==96);
     auto arrays=vc::lasagna::LasagnaGroupArrays::uncached(prediction);
     const auto direction=vc::lasagna::bindLasagnaChannel(arrays,"nx");
     CHECK(vc::lasagna::sampleLasagnaChannel(direction,cv::Vec3d{2,2,2}).value()==255);
@@ -292,7 +290,7 @@ TEST_CASE("packed corner batches combine channels without changing corner values
         const auto channels=shared.regionChannels();
         REQUIRE(channels[0].array->memory_cache());
         CHECK(channels[0].array->memory_cache()==channels[1].array->memory_cache());
-        CHECK(channels[0].array->memory_cache()==dataset.caches()->memory());
+        CHECK(channels[0].array->memory_cache()==vcr::cache::processMemoryCache());
         CHECK(channels[0].array->memory_cache()->max_bytes()>0);
     }
 }

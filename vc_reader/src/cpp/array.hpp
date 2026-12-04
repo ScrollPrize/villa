@@ -360,7 +360,7 @@ public:
             codecs_.push_back(parse_chunk_codec(l.codec));
         remote_codec_ = parse_chunk_codec(spec_.remote_codec);
         if (!spec_.remote_url.empty() && !spec_.offline)
-            http_ = std::make_unique<HttpClient>(spec_.http);
+            http_ = httpClient(spec_.http);
         if (!spec_.source_root.empty() && !spec_.offline)
             source_ = std::make_unique<ZarrStorage>(spec_.source_root, spec_.source_prefix, spec_.separator,
                 spec_.shard_chunks, spec_.shard_index_end, spec_.shard_index_crc, chunk_bytes_, http_.get(),
@@ -429,13 +429,6 @@ public:
     }
     void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) { pool_->parallel_for(n,fn); }
     std::size_t itemsize() const noexcept { return spec_.itemsize; }
-
-    // Credentials for later fetches (e.g. refreshed temporary keys).
-    void set_auth(Auth auth)
-    {
-        if (http_)
-            http_->set_auth(std::move(auth));
-    }
 
     enum class Bounds { Fill, Strict };
 
@@ -2304,7 +2297,7 @@ private:
     std::shared_ptr<MemoryCache> cache_;
     std::shared_ptr<ThreadPool> pool_;  // shared with arrays asking for as many workers
     MapCache maps_;
-    std::unique_ptr<HttpClient> http_;
+    std::shared_ptr<HttpClient> http_;
     std::vector<ChunkCodec> codecs_;
     ChunkCodec remote_codec_;
     Index chunk_strides_, grid_;

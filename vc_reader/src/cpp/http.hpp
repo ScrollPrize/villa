@@ -30,6 +30,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -203,14 +204,6 @@ public:
         auth_ = std::make_shared<const Auth>(options_.auth);
         if (!auth_->kind.empty() && auth_->kind != "basic" && auth_->kind != "s3")
             throw std::invalid_argument("unknown auth kind '" + auth_->kind + "'");
-    }
-
-    // Replaces the credentials of later requests (e.g. refreshed temporary S3 keys).
-    void set_auth(Auth auth)
-    {
-        auto next = std::make_shared<const Auth>(std::move(auth));
-        std::lock_guard lock(mutex_);
-        auth_ = std::move(next);
     }
 
     ~HttpClient() = default;
@@ -634,5 +627,29 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
 };
+
+// The client of this process for requests with these options. Every request
+// goes through one of these: readers with the same credentials and limits
+// share one client, and with it its `connections` request slots. (Open
+// connections, TLS sessions and DNS answers are process-wide below that.)
+inline std::shared_ptr<HttpClient> httpClient(const HttpOptions& options = {})
+{
+    // Never destroyed: requests may still end during static destruction.
+    static auto& mutex = *new std::mutex;
+    static auto& clients = *new std::map<std::string, std::shared_ptr<HttpClient>>;
+    const auto& a = options.auth;
+    std::string key;
+    for (const auto* text : {&a.kind, &a.user, &a.secret, &a.token, &a.region})
+        key += *text + '\0';
+    for (const long number : {long(options.connections), options.connect_timeout_ms, options.stall_timeout_s,
+                              long(options.retries), options.request_timeout_ms, long(options.path_as_is),
+                              long(options.bypass_proxy)})
+        key += std::to_string(number) + '\0';
+    std::lock_guard lock(mutex);
+    auto& client = clients[key];
+    if (!client)
+        client = std::make_shared<HttpClient>(options);
+    return client;
+}
 
 }  // namespace vcr

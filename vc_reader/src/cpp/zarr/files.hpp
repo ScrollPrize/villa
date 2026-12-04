@@ -65,6 +65,12 @@ std::optional<std::pair<std::string, std::string>> firstSourceDocument(
 // Reads one file (e.g. ".zarray") of a node from its store, with no cache in
 // between. nullopt only when the store has none; any other failure throws
 // (std::filesystem::filesystem_error for a local one).
+// A file's text; nothing when it cannot be opened.
+std::optional<std::string> readTextFile(const std::filesystem::path& path);
+// One file of a local node: nothing when there is none, an error when it
+// cannot be read.
+std::optional<std::string> localDocument(const std::string& location, const std::string& name);
+
 using StoreReader = std::function<std::optional<std::string>(const std::string& location, const std::string& name)>;
 StoreReader storeReader(const Access& access, int connections = 4);
 

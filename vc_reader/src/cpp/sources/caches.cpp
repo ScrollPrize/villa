@@ -262,23 +262,12 @@ zarr::OpenOptions EncodedFiles::resolve(const std::string& location, std::vector
 }
 
 namespace {
-// One pooled client per credentials and connection count, shared by every reader in
-// the process, so successive range reads reuse connections.
 std::shared_ptr<HttpClient> rangeClient(const Auth& auth, int connections)
 {
-    static std::mutex mutex;
-    static std::map<std::string, std::shared_ptr<HttpClient>> clients;
-    const auto key = auth.kind + '\0' + auth.user + '\0' + auth.secret + '\0' + auth.token + '\0' + auth.region + '\0' +
-                     std::to_string(connections);
-    std::lock_guard lock(mutex);
-    auto& client = clients[key];
-    if (!client) {
-        HttpOptions options;
-        options.auth = auth;
-        options.connections = connections;
-        client = std::make_shared<HttpClient>(options);
-    }
-    return client;
+    HttpOptions options;
+    options.auth = auth;
+    options.connections = connections;
+    return httpClient(options);
 }
 
 // The total of a Content-Range answer ("bytes 0-51/7340032"); nullopt for "*".

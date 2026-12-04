@@ -1212,35 +1212,23 @@ int main(int argc, char *argv[])
     // identity, with fetched chunks persisted. Group g is the volume's working
     // level g, i.e. physical level g + baseScaleLevel().
     // Decoded chunks are kept in the process memory cache, of --cache-gb.
-    {
-        vc::ProcessCacheSettings caches;
-        caches.memoryBytes = cache_bytes;
-        vc::VolumeCaches::configureProcess(caches);
+    vcr::cache::configureProcessCaches({.memoryBytes = cache_bytes});
+    std::shared_ptr<Volume> opened;
+    try {
+        opened = Volume::Open(useRemoteCache ? remoteUrl : vol_path.string());
+    } catch (const std::exception& e) {
+        logPrintf(stderr, "Error opening %s zarr: %s\n", useRemoteCache ? "remote" : "local", e.what());
+        return EXIT_FAILURE;
     }
-    std::shared_ptr<Volume> remoteVolume;
-    std::string sourceLocation = vol_path.string();
-    auto sourceOptions = vc::VolumeCaches::process()->openOptions(false);
-    int workingLevel = 0;
-    if (useRemoteCache) {
-        try {
-            remoteVolume = Volume::NewFromUrl(remoteUrl);
-        } catch (const std::exception& e) {
-            logPrintf(stderr, "Error opening remote zarr: %s\n", e.what());
-            return EXIT_FAILURE;
-        }
-        sourceLocation = remoteVolume->sourceLocation();
-        sourceOptions = remoteVolume->sourceOpenOptions();
-        workingLevel = remoteVolume->baseScaleLevel();
+    if (useRemoteCache)
         logPrintf(stdout, "Remote zarr streaming: %s\n", remoteUrl.c_str());
-    }
+    // A remote volume states its voxel size; a local one's is read from its folder.
+    const Volume* remoteVolume = useRemoteCache ? opened.get() : nullptr;
     std::shared_ptr<vcr::zarr::OpenedArray> source;
     LevelMap levelMap;
     try {
-        source = std::make_shared<vcr::zarr::OpenedArray>(
-            vcr::zarr::openPyramidLevel(sourceLocation, workingLevel + group_idx, sourceOptions));
-        const auto working = group_idx == 0
-            ? source->placement
-            : vcr::zarr::openPyramidLevel(sourceLocation, workingLevel, sourceOptions).placement;
+        source = std::make_shared<vcr::zarr::OpenedArray>(opened->openLevel(group_idx));
+        const auto working = group_idx == 0 ? source->placement : opened->openLevel(0).placement;
         levelMap = mapToLevel(working, source->placement);
     } catch (const std::exception& e) {
         logPrintf(stderr, "Error opening %s zarr: group index %d: %s\n", useRemoteCache ? "remote" : "local",
@@ -1330,7 +1318,7 @@ int main(int argc, char *argv[])
     // remote resolutions entirely.
     {
         const ResolvedVoxelSize resolved = resolveRenderVoxelSize(
-            vol_path, remoteVolume.get(), hasExplicitVoxelSize, explicitVoxelSize,
+            vol_path, remoteVolume, hasExplicitVoxelSize, explicitVoxelSize,
             voxel_unit);
 
         base_voxel_size = resolved.micrometerPerVoxel;
@@ -1338,7 +1326,7 @@ int main(int argc, char *argv[])
         const bool allowMismatch = parsed["allow-voxel-size-mismatch"].as<bool>() ||
                                    (allowEnv && std::string(allowEnv) == "1");
         if (resolved.source == VoxelSizeSource::Cli &&
-            !checkExplicitVoxelSize(vol_path, remoteVolume.get(), explicitVoxelSize, voxel_unit,
+            !checkExplicitVoxelSize(vol_path, remoteVolume, explicitVoxelSize, voxel_unit,
                                     group_idx, levelMap.scale, allowMismatch))
             return EXIT_FAILURE;
 

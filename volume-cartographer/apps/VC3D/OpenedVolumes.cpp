@@ -8,7 +8,7 @@
 #include <vc_reader/cuda_available.hpp>
 
 OpenedVolumes::OpenedVolumes(std::size_t gpuCacheBytes)
-    : cache_(vc::VolumeCaches::process()->memory())
+    : cache_(vcr::cache::processMemoryCache())
     , gpuCacheBytes_(vcr::cuda::available() ? gpuCacheBytes : 0)
 {
     if (gpuCacheBytes && !gpuCacheBytes_)

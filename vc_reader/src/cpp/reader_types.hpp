@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vcr {
@@ -38,6 +39,20 @@ inline std::string joinLocation(const std::string& location, const std::string& 
     return location.substr(0, end) + "/" + key.substr(start) + (query == std::string::npos ? "" : location.substr(query));
 }
 
+// `text` without its trailing slashes; with keepRoot a lone "/" stays.
+inline std::string withoutTrailingSlashes(std::string text, bool keepRoot = false)
+{
+    while (text.size() > (keepRoot ? 1u : 0u) && text.back() == '/')
+        text.pop_back();
+    return text;
+}
+
+// Whether `name` is how a pyramid level is named: digits only.
+inline bool isLevelName(std::string_view name)
+{
+    return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
 // The location above `location`: its last path segment removed, trailing slashes ignored, a
 // query or fragment kept as joinLocation keeps it. A location with nothing above it (a bare
 // host, a path without a slash) comes back unchanged.
@@ -47,8 +62,7 @@ inline std::string parentLocation(const std::string& location)
     const auto query = url ? location.find_first_of("?#") : std::string::npos;
     std::string path = location.substr(0, query);
     const std::string suffix = query == std::string::npos ? std::string() : location.substr(query);
-    while (path.size() > 1 && path.back() == '/')
-        path.pop_back();
+    path = withoutTrailingSlashes(std::move(path), true);
     const auto authority = url ? path.find("://") + 3 : 0;
     const auto slash = path.rfind('/');
     if (slash == std::string::npos || slash < authority)

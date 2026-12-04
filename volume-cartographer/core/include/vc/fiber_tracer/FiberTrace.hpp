@@ -361,9 +361,9 @@ struct FiberPredictionFieldOptions {
     bool enableWidth = false;
 };
 
-// A Lasagna fiber-prediction dataset read through vc_reader and the dataset's
-// caches (LasagnaDataset::caches()): its channel-group arrays hold their chunks
-// in the memory cache every reader of the dataset shares.
+// A Lasagna fiber-prediction dataset read through vc_reader: its channel-group
+// arrays hold their chunks in the memory cache every reader of the process
+// shares.
 class FiberPredictionField final : public FiberPredictionSource {
 public:
     // One option, width and no embeddings: presence/nx/ny/width bindings for a dense

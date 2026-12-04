@@ -232,7 +232,9 @@ public:
                     record_download(temporary, 0);
                 });
             }
-            auto client = http_client(auth);
+            HttpOptions http;
+            http.auth = auth;
+            auto client = httpClient(http);
             std::size_t received = 0, reserved = 0;
             bool grows = false;
             File unsized_turn;
@@ -696,21 +698,6 @@ private:
         return true;
     }
 
-    // One pooled client per set of credentials, so files downloaded one after another
-    // reuse connections instead of paying a TLS handshake each (a directory of small files).
-    std::shared_ptr<HttpClient> http_client(const Auth& auth)
-    {
-        const auto key = auth.kind + '\0' + auth.user + '\0' + auth.secret + '\0' + auth.token + '\0' + auth.region;
-        std::lock_guard lock(mutex_);
-        auto& client = clients_[key];
-        if (!client) {
-            HttpOptions options;
-            options.auth = auth;
-            client = std::make_shared<HttpClient>(options);
-        }
-        return client;
-    }
-
     [[noreturn]] void refuse_low_space(const std::string& url) const
     {
         throw zarr::LowDiskSpace(url + ": caching it would leave under " +
@@ -837,7 +824,6 @@ private:
     std::mutex mutex_;
     bool reconciled_ = false;
     std::atomic<std::int64_t> min_free_bytes_{0};
-    std::map<std::string, std::shared_ptr<HttpClient>> clients_;
     std::atomic<bool> low_space_{false}, low_space_warned_{false};
 };
 

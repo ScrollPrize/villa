@@ -757,7 +757,7 @@ int runWholeVolumePreprocessing(
 
     // Fiberlet chunk bytes are kept in the run's one memory cache, beside the
     // prediction and normal chunks.
-    auto memoryCache = vc::VolumeCaches::process()->memory();
+    auto memoryCache = vcr::cache::processMemoryCache();
     const auto workerCount = static_cast<std::size_t>(std::max(1, options.anchors.parallelThreads));
 
     // Whole-volume parallelism is across chunks so one global worker budget can
@@ -983,12 +983,8 @@ int main(int argc, char** argv) {
         CliOptions options = parseArgs(argc, argv);
         // --cache-gib and --remote-cache-dir set the process caches every
         // dataset below is linked to.
-        {
-            vc::ProcessCacheSettings caches;
-            caches.memoryBytes = options.decodedCacheBytes;
-            caches.remoteCacheRoot = options.remoteCacheDirectory;
-            vc::VolumeCaches::configureProcess(caches);
-        }
+        vcr::cache::configureProcessCaches(
+            {.memoryBytes = options.decodedCacheBytes, .diskRoot = options.remoteCacheDirectory});
         const auto dataset = vc::lasagna::LasagnaDataset::openLocation(options.manifestLocation);
         const vc::fiber_tracer::FiberPredictionField field(dataset, vc::fiber_tracer::FiberPredictionFieldBindingMode::CanonicalStoredGrid);
         const auto grid = field.storedGridInfo();
