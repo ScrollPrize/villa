@@ -96,6 +96,10 @@ def restore_training_state(
         raise ValueError(f"Checkpoint {str(checkpoint_path)!r} is missing 'model'")
     load_model_state(model, model_state)
     if load_weights_only:
+        if ema_model is not None:
+            # A weights-only fine-tune starts its EMA from the loaded weights, not
+            # from the initialisation the EMA copy was taken from before this restore.
+            load_model_state(ema_model, model_state)
         return 0, 0
 
     if "optimizer" not in checkpoint:
