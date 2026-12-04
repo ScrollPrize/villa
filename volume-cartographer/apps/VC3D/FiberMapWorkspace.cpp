@@ -1332,6 +1332,10 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
         if (!_measurementDatasets) {
             auto fresh = std::make_shared<MeasurementDatasets>();
             if (_controller) fresh->sources = _controller->fiberOptimizationInputSources();
+            // A run measures winding separations on the Lasagna dataset's
+            // density (grad_mag), which predicted fiber normals do not have:
+            // the annotation's choice of normals does not apply to it.
+            fresh->sources.normalSource = "lasagna";
             _measurementDatasets = fresh;
             QTimer::singleShot(0, this, [this]() { _measurementDatasets.reset(); });
         }
