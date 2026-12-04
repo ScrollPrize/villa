@@ -493,6 +493,11 @@ public:
     // flows call this before replacing the package, and must not replace it
     // when this returns false: an optimization is running, or a finalization
     // failed, and the workspace is left intact for the user to resolve.
+    // After the project's datasets change outside the annotation menus (an
+    // attachment): invalidates open sessions when the fiber dataset or the
+    // normal source in effect changed, as a menu selection would. While a
+    // solve runs this waits until none does, as the menus refuse changes then.
+    void syncAnnotationInputsWithProject();
     [[nodiscard]] bool prepareForPackageSwitch();
 
 signals:
@@ -1099,6 +1104,22 @@ private:
     void handleNormalSourceSelectionChanged(const std::string& source);
     bool canChangeAnnotationInputs();
     void invalidateAnnotationInputs(bool predictionsChanged, bool normalsChanged);
+    // The project inputs open sessions were last resolved against.
+    struct AnnotationInputs {
+        const void* project = nullptr;
+        std::string fiberDataset, normalSource, lasagnaDataset;
+        bool operator==(const AnnotationInputs&) const = default;
+    };
+    std::optional<AnnotationInputs> _annotationInputs;
+    // Inputs changed while a solve ran; applied once no solve is running.
+    bool _annotationInputsSyncDeferred = false;
+    [[nodiscard]] AnnotationInputs currentAnnotationInputs() const;
+    // Whether the Lasagna dataset may supply the normals: everywhere except a
+    // fiber dataset known to have predicted normals (an unattached one falls
+    // back to Lasagna when its manifest has none).
+    [[nodiscard]] bool lasagnaMaySupplyNormals() const;
+    // After a solve lands (or is dropped): apply input changes it held back.
+    void scheduleDeferredAnnotationInputsSync();
     bool needsFinalOptimization(const LineAnnotationSession& session) const;
     // stillValid (optional): forwarded to the backend helpers and checked
     // once more after the solve, before the result is applied.
@@ -1111,6 +1132,7 @@ private:
     // Tells the pane's dialog whether a solve is running and whether edits
     // are queued (the overview bar's settled-layout gate).
     void syncDialogLineSolveActivity(const LineAnnotationSession& session);
+    void noteLineSolveStopped(const LineAnnotationSession& session);
     // Source of LineControlPoint::identity (see controlMarkersForSession).
     mutable uint64_t _nextControlIdentity = 1;
     bool placementAllowedByFocusBounds(const cv::Vec3d& point,
@@ -1194,8 +1216,16 @@ private:
     [[nodiscard]] static bool fiberFollowEnabled();
     // GUI thread: starts the fiber-follow service if needed; false (error
     // shown unless headless) when it cannot run.
+    // WarmUp loads the model ahead of use (settings change, reopening a
+    // model-only fiber); RequestedSolve is preparation for a solve or trace the
+    // user asked for, which the asking tab's pane frames show as optimizing.
+    enum class FiberFollowPurpose { WarmUp, RequestedSolve };
     bool ensureFiberFollowService(bool headless, LineAnnotationDialog* dialog = nullptr,
-                                  const std::function<bool()>& stillValid = {});
+                                  const std::function<bool()>& stillValid = {},
+                                  FiberFollowPurpose purpose = FiberFollowPurpose::WarmUp);
+    // The tab whose pane frames show solve work done on a session that has no
+    // pane of its own (the other fiber of an interactive link).
+    QPointer<LineAnnotationDialog> _solveActivityOwner;
     // Points the request's tail extrapolation and Trace spans at the running
     // fiber-follow service. familyHint: "H", "V" or empty (from the direction).
     void installFiberFollowTracer(vc3d::line_annotation::FiberModeOptimizationRequest& request,

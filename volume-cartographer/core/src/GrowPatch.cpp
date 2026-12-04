@@ -1,5 +1,8 @@
+#include <atomic>
+#include <stdexcept>
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
+#include "GrowPatchStraightLoss.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -34,6 +37,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <sstream>
 #include <cmath>
 #include <queue>
 #include <unordered_map>
@@ -173,30 +177,18 @@ static cv::Size exact_growth_output_size(const QuadSurface* coarse,
         source_size.height + (extra_top + extra_bottom) * factor);
 }
 
-static cv::Mat_<cv::Vec3f> downsample_surface_points_nearest(const cv::Mat_<cv::Vec3f>& points, int factor)
+template<class Pixel>
+static cv::Mat_<Pixel> sample_growth_grid(const cv::Mat_<Pixel>& grid, int factor)
 {
-    const cv::Size dst_size = vc::core::util::scaledGridSize(points.size(), factor);
-    cv::Mat_<cv::Vec3f> result(dst_size, cv::Vec3f(-1.0f, -1.0f, -1.0f));
+    if (grid.empty()) return {};
+    cv::Mat_<Pixel> result(vc::core::util::scaledGridSize(grid.size(), factor));
     for (int r = 0; r < result.rows; ++r) {
-        const int src_r = std::min(points.rows - 1, r * factor);
+        const int src_r = std::min(grid.rows - 1, r * factor);
         for (int c = 0; c < result.cols; ++c) {
-            const int src_c = std::min(points.cols - 1, c * factor);
-            result(r, c) = points(src_r, src_c);
+            const int src_c = std::min(grid.cols - 1, c * factor);
+            result(r, c) = grid(src_r, src_c);
         }
     }
-    return result;
-}
-
-static cv::Mat downsample_channel_for_growth(const cv::Mat& channel, const cv::Size& dst_size, const std::string& name)
-{
-    if (channel.empty()) {
-        return {};
-    }
-    cv::Mat result;
-    const int interpolation = (name == "generations" || name == "mask")
-        ? cv::INTER_NEAREST
-        : cv::INTER_AREA;
-    cv::resize(channel, result, dst_size, 0.0, 0.0, interpolation);
     return result;
 }
 
@@ -216,7 +208,7 @@ static cv::Mat upsample_channel_from_growth(const cv::Mat& channel, const cv::Si
 static std::unique_ptr<QuadSurface> make_growth_scale_resume_surface(QuadSurface& source, int factor)
 {
     auto source_points = source.rawPoints();
-    auto scaled_points = downsample_surface_points_nearest(source_points, factor);
+    auto scaled_points = sample_growth_grid(source_points, factor);
     const cv::Vec2f source_scale = source.scale();
     auto scaled = std::make_unique<QuadSurface>(
         scaled_points,
@@ -226,13 +218,22 @@ static std::unique_ptr<QuadSurface> make_growth_scale_resume_surface(QuadSurface
     scaled->path = source.path;
     scaled->meta = source.meta;
     scaled->setDpi(source.dpi());
-
     const cv::Size dst_size = scaled_points.size();
     for (const std::string& name : source.channelNames()) {
-        cv::Mat channel = source.channel(name, SURF_CHANNEL_NORESIZE);
-        if (!channel.empty()) {
-            scaled->setChannel(name, downsample_channel_for_growth(channel, dst_size, name));
+        if (name == "growth_exclusions") continue;
+        // Support flags describe the vertices of one inpaint; a resampled grid
+        // has other vertices.
+        if (name == INPAINT_SUPPORT_CHANNEL) continue;
+        cv::Mat downsampled;
+        if (name == "mask") {
+            downsampled = sample_growth_grid(source.vertexMask(), factor);
+        } else if (name == "generations") {
+            const cv::Mat_<uint16_t> generations = source.channel(name);
+            downsampled = sample_growth_grid(generations, factor);
+        } else if (const auto channel = source.channel(name, SURF_CHANNEL_NORESIZE); !channel.empty()) {
+            cv::resize(channel, downsampled, dst_size, 0.0, 0.0, cv::INTER_AREA);
         }
+        if (!downsampled.empty()) scaled->setChannel(name, downsampled);
     }
     return scaled;
 }
@@ -281,6 +282,7 @@ static QuadSurface* make_output_scale_surface(QuadSurface* coarse,
     }
 
     for (const std::string& name : coarse->channelNames()) {
+        if (name == INPAINT_SUPPORT_CHANNEL) continue; // scored vertices only, never interpolated
         cv::Mat channel = coarse->channel(name, SURF_CHANNEL_NORESIZE);
         if (!channel.empty()) {
             output->setChannel(name, upsample_channel_from_growth(channel, output_size, name));
@@ -289,6 +291,182 @@ static QuadSurface* make_output_scale_surface(QuadSurface* coarse,
 
     delete coarse;
     return output;
+}
+
+struct GrowthExclusion {
+    cv::Point cell;
+    cv::Vec3f coords;
+    uint16_t generation;
+};
+
+static std::vector<GrowthExclusion> read_growth_exclusions(QuadSurface& source)
+{
+    const auto mask = source.vertexMask();
+    const auto marker = source.channel("growth_exclusions", SURF_CHANNEL_NORESIZE);
+    if (mask.empty() && marker.empty()) return {};
+
+    const auto points = source.pointsForStorage();
+    if (!marker.empty() && (marker.size() != points.size() || marker.type() != CV_8UC1))
+        throw std::runtime_error("growth_exclusions must be an 8-bit channel at the surface grid resolution");
+    const cv::Mat_<uint16_t> generations = source.channel("generations");
+    std::vector<GrowthExclusion> exclusions;
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            if (!mask.empty() && mask(r, c) != 0) continue;
+            const bool marked = !marker.empty() && marker.at<uint8_t>(r, c) != 0;
+            const auto point = points(r, c);
+            if (marked || (!mask.empty() && vc::geometry::validSurfacePoint(point)))
+                exclusions.push_back({{c, r}, point, generations.empty() ? uint16_t(0) : generations(r, c)});
+        }
+    }
+    return exclusions;
+}
+
+static int visible_resume_generation(QuadSurface& source)
+{
+    const auto& points = *std::as_const(source).rawPointsPtr();
+    const auto mask = source.vertexMask();
+    const cv::Mat_<uint8_t> marker = mask.empty() ? source.channel("growth_exclusions", SURF_CHANNEL_NORESIZE) : cv::Mat{};
+    const cv::Mat_<uint16_t> generations = source.channel("generations");
+    int latest = 0;
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            if (!vc::geometry::validSurfacePoint(points(r, c))) continue;
+            if (mask.empty() ? (!marker.empty() && marker(r, c) != 0) : mask(r, c) == 0) continue;
+            latest = std::max(latest, generations.empty() ? 1 : std::max(1, int(generations(r, c))));
+        }
+    }
+    return latest;
+}
+
+static bool sampled_at_growth_scale(const cv::Point& cell, int factor)
+{
+    return cell.x % factor == 0 && cell.y % factor == 0;
+}
+
+static QuadSurface* finish_resume_surface(QuadSurface* working, const cv::Vec2f& scale, int factor,
+                                          const cv::Size& size, const cv::Point& offset,
+                                          const std::vector<GrowthExclusion>& input_exclusions,
+                                          bool corrected, const cv::Mat& repair_cells,
+                                          const cv::Mat& working_repair_cells)
+{
+    auto exclusions = input_exclusions;
+    if (factor > 1 && !exclusions.empty()) {
+        auto& working_points = *working->rawPointsPtr();
+        const cv::Rect bounds(cv::Point{}, working_points.size());
+        for (auto& exclusion : exclusions) {
+            if (!sampled_at_growth_scale(exclusion.cell, factor)) continue;
+            const cv::Point input_cell(exclusion.cell.x / factor, exclusion.cell.y / factor);
+            // A selected full-resolution repair may share this coarse cell
+            // with an unselected exclusion. Keep the solver's support point
+            // for interpolation; restore exclusions separately after scaling.
+            if (!working_repair_cells.empty() && working_repair_cells.at<uint8_t>(input_cell) != 0)
+                continue;
+            const cv::Point cell(exclusion.cell.x / factor + offset.x, exclusion.cell.y / factor + offset.y);
+            if (!bounds.contains(cell)) continue;
+            auto& point = working_points(cell);
+            if (corrected && vc::geometry::validSurfacePoint(point)) exclusion.coords = point;
+            point = {-1, -1, -1};
+        }
+    }
+
+    auto* output = make_output_scale_surface(working, scale, factor, size);
+    auto& points = *output->rawPointsPtr();
+    const cv::Rect bounds(cv::Point{}, points.size());
+    cv::Mat_<uint8_t> mask(points.size());
+    std::transform(points.begin(), points.end(), mask.begin(),
+                   [](const auto& p) { return vc::geometry::validSurfacePoint(p) ? 255 : 0; });
+    cv::Mat_<uint8_t> marker(points.size(), uint8_t(0));
+    cv::Mat_<uint16_t> generations = output->channel("generations", SURF_CHANNEL_NORESIZE);
+    for (const auto& exclusion : exclusions) {
+        const cv::Point cell = exclusion.cell + factor * offset;
+        if (!bounds.contains(cell)) continue;
+        auto& point = points(cell);
+        if (!repair_cells.empty() && repair_cells.at<uint8_t>(exclusion.cell) != 0 &&
+            vc::geometry::validSurfacePoint(point))
+            continue;
+        const bool keep_solved = factor == 1 && corrected && vc::geometry::validSurfacePoint(point);
+        const auto coords = keep_solved ? point : exclusion.coords;
+        if (vc::geometry::validSurfacePoint(coords))
+            output->maskedVertices.set(cell, coords);
+        // Corrections may move the hidden XYZ without changing when it was traced.
+        generations(cell) = exclusion.generation;
+        point = {-1, -1, -1};
+        mask(cell) = 0;
+        marker(cell) = 255;
+    }
+    output->setChannel("mask", mask);
+    output->setChannel("growth_exclusions", marker);
+    return output;
+}
+
+// Tracer inpaint's support flags on the surface it returns: for each vertex a
+// fill wrote (`filled`, on the working grid) and that is valid in `output`, how
+// close it lies to a sheet the normal grids predict. Written only when they
+// can be trusted to describe `output`'s own vertices; otherwise the meta says
+// why they were withheld and no channel is set (the fill itself is kept).
+static void score_inpaint_support(QuadSurface& output, const cv::Mat_<uint8_t>& filled,
+                                  const vc::core::util::NormalGridVolume& normal_grids, int growth_factor)
+{
+    auto withhold = [&](const std::string& reason) {
+        output.meta[INPAINT_SUPPORT_CHANNEL] = {{"status", "not_scored"}, {"reason", reason}};
+        std::cout << "inpaint support: not scored (" << reason << ")" << std::endl;
+    };
+    const auto& points = *output.rawPointsPtr();
+    if (growth_factor > 1) {
+        withhold("growth_scale resamples the fill from a coarser grid; flags would not sit on scored vertices");
+        return;
+    }
+    if (filled.size() != points.size()) {
+        withhold("the output grid differs from the filled grid");
+        return;
+    }
+    // Between two stored slices a cell is up to half their spacing from the
+    // nearest one, which must stay below the "supported" distance.
+    const double half_spacing_vx = 0.5 * normal_grids.sliceSpacing() / normal_grids.coordinateScale();
+    if (half_spacing_vx > INPAINT_SUPPORTED_DIST) {
+        withhold("normal-grid slices are " + std::to_string(2 * half_spacing_vx) +
+                 " voxels apart at this level, too coarse for the support distances");
+        return;
+    }
+    cv::Mat_<uchar> measured(points.size(), uchar(0));
+    for (int y = 0; y < points.rows; ++y)
+        for (int x = 0; x < points.cols; ++x)
+            if (filled(y, x) && vc::geometry::validSurfacePoint(points(y, x))) measured(y, x) = 1;
+    std::string error;
+    // Only slices within the inclusive weak distance can change a class.
+    const cv::Mat_<float> dist = vc::core::util::sheetSupportDistance(
+        points, normal_grids, std::nextafter(INPAINT_WEAK_DIST, INFINITY), measured, &error);
+    if (!error.empty()) {
+        withhold("normal grids could not be read: " + error);
+        return;
+    }
+    cv::Mat_<uint8_t> support(points.size(), uint8_t{INPAINT_SUPPORT_NONE});
+    int counts[4] = {0, 0, 0, 0};
+    for (int y = 0; y < points.rows; ++y) {
+        for (int x = 0; x < points.cols; ++x) {
+            if (!measured(y, x)) continue;
+            const float d = dist(y, x);
+            const uint8_t cls = d <= INPAINT_SUPPORTED_DIST ? INPAINT_SUPPORTED
+                              : d <= INPAINT_WEAK_DIST ? INPAINT_WEAK
+                              : INPAINT_UNSUPPORTED;
+            support(y, x) = cls;
+            ++counts[cls];
+        }
+    }
+    const int total = counts[INPAINT_SUPPORTED] + counts[INPAINT_WEAK] + counts[INPAINT_UNSUPPORTED];
+    output.setChannel(INPAINT_SUPPORT_CHANNEL, support);
+    output.meta[INPAINT_SUPPORT_CHANNEL] = {{"status", "scored"},
+                                            {"filled_cells", total},
+                                            {"supported_cells", counts[INPAINT_SUPPORTED]},
+                                            {"weak_cells", counts[INPAINT_WEAK]},
+                                            {"unsupported_cells", counts[INPAINT_UNSUPPORTED]},
+                                            {"supported_dist_vx", INPAINT_SUPPORTED_DIST},
+                                            {"weak_dist_vx", INPAINT_WEAK_DIST}};
+    std::cout << "inpaint support: " << total << " filled cells, "
+              << counts[INPAINT_SUPPORTED] << " supported, "
+              << counts[INPAINT_WEAK] << " weak, "
+              << counts[INPAINT_UNSUPPORTED] << " unsupported" << std::endl;
 }
 
 // The tracing volume's elements as numbers; the tracer reads uint8 CT.
@@ -303,7 +481,7 @@ public:
     };
 
     PointCorrection() = default;
-    explicit PointCorrection(const PointCollections& corrections, float anchor_grid_scale = 1.0f) {
+    explicit PointCorrection(const PointCollections& corrections, const cv::Size& anchor_bounds, float anchor_grid_scale = 1.0f) {
         const auto& collections = corrections.getAllCollections();
         if (collections.empty()) return;
 
@@ -311,6 +489,19 @@ public:
             const auto& collection = pair.second;
             // Allow collections with anchor2d set even if they have no points (drag-and-drop case)
             if (collection.points.empty() && !collection.anchor2d.has_value()) continue;
+            // Stay valid when every anchor is rejected, so resume still drops masked points.
+            is_valid_ = true;
+
+            if (collection.anchor2d.has_value()) {
+                const cv::Vec2f anchor = *collection.anchor2d;
+                if (!(anchor[0] >= 0 && anchor[0] < anchor_bounds.width &&
+                      anchor[1] >= 0 && anchor[1] < anchor_bounds.height)) {
+                    std::cout << "Warning: skipping correction with out-of-bounds anchor2d: "
+                              << anchor << " (resume surface size: "
+                              << anchor_bounds.width << "x" << anchor_bounds.height << ")" << std::endl;
+                    continue;
+                }
+            }
 
             CorrectionCollection new_collection;
             new_collection.anchor2d_ = collection.anchor2d;
@@ -333,11 +524,9 @@ public:
             }
             collections_.push_back(new_collection);
         }
-
-        is_valid_ = !collections_.empty();
     }
 
-    void init(const cv::Mat_<cv::Vec3f> &points) {
+    void init(const cv::Mat_<cv::Vec3f>& points, const cv::Rect& resume_area) {
         if (!is_valid_ || points.empty()) {
             is_valid_ = false;
             return;
@@ -347,18 +536,13 @@ public:
 
         for (auto& collection : collections_) {
             if (collection.anchor2d_.has_value()) {
-                // Use the provided 2D anchor directly - this is the drag-and-drop case
-                cv::Vec2f anchor = collection.anchor2d_.value();
-
-                // Bounds check: skip collections where anchor2d is outside surface bounds
-                if (anchor[0] < 0 || anchor[0] >= points.cols ||
-                    anchor[1] < 0 || anchor[1] >= points.rows) {
-                    std::cout << "Warning: skipping correction with out-of-bounds anchor2d: "
-                              << anchor << " (surface size: " << points.cols << "x" << points.rows << ")" << std::endl;
-                    continue;
-                }
-
-                std::cout << "using provided anchor2d: " << anchor << std::endl;
+                const cv::Vec2f source_anchor = *collection.anchor2d_;
+                // Anchors are stored in resume-surface coordinates, while points
+                // and the local solver use the padded work grid.
+                const cv::Vec2f anchor = source_anchor + cv::Vec2f(
+                    static_cast<float>(resume_area.x), static_cast<float>(resume_area.y));
+                std::cout << "using provided anchor2d: " << source_anchor
+                          << " (work grid: " << anchor << ")" << std::endl;
 
                 // Convert 2D grid location to pointer coordinates
                 // pointer coords are relative to center: ptr = grid_loc - center
@@ -1166,8 +1350,9 @@ static int conditional_straight_loss(int bit, const cv::Vec2i &p, const cv::Vec2
     cv::Mat_<uint16_t> &loss_status, ceres::Problem &problem, TraceParameters &params, const LossSettings &settings)
 {
     int set = 0;
-    if (!loss_mask(bit, p, o2, loss_status))
-        set += set_loss_mask(bit, p, o2, loss_status, gen_straight_loss(problem, p, o1, o2, o3, params, settings));
+    const cv::Vec2i key = straight_loss_key(p, o2);
+    if (!loss_mask(bit, key, {0,0}, loss_status))
+        set += set_loss_mask(bit, key, {0,0}, loss_status, gen_straight_loss(problem, p, o1, o2, o3, params, settings));
     return set;
 };
 
@@ -1497,25 +1682,8 @@ static int add_missing_losses(ceres::Problem &problem, cv::Mat_<uint16_t> &loss_
     //generate losses for point p
     int count = 0;
 
-    //horizontal
-    count += conditional_straight_loss(0, p, {0,-2},{0,-1},{0,0}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(0, p, {0,-1},{0,0},{0,1}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(0, p, {0,0},{0,1},{0,2}, loss_status, problem, params, settings);
-
-    //vertical
-    count += conditional_straight_loss(1, p, {-2,0},{-1,0},{0,0}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(1, p, {-1,0},{0,0},{1,0}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(1, p, {0,0},{1,0},{2,0}, loss_status, problem, params, settings);
-
-    //diag1
-    count += conditional_straight_loss(0, p, {-2,-2},{-1,-1},{0,0}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(0, p, {-1,-1},{0,0},{1,1}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(0, p, {0,0},{1,1},{2,2}, loss_status, problem, params, settings);
-
-    //diag2
-    count += conditional_straight_loss(1, p, {-2,2},{-1,1},{0,0}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(1, p, {-1,1},{0,0},{1,-1}, loss_status, problem, params, settings);
-    count += conditional_straight_loss(1, p, {0,0},{1,-1},{2,-2}, loss_status, problem, params, settings);
+    for (const StraightLossSpec &t : kStraightLosses)
+        count += conditional_straight_loss(t.bit, p, t.o1, t.o2, t.o3, loss_status, problem, params, settings);
 
     //direct neighboars h
     count += conditional_dist_loss(2, p, {0,-1}, loss_status, problem, params, settings);
@@ -1822,7 +1990,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
-QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
@@ -1840,8 +2008,21 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
     // Opt-in only. Existing jobs and unsupported editing/scaling modes retain
     // their old behavior unless an anchor is explicitly requested.
     const bool anchor_requested = params.contains("seed_anchor_xyz");
-    if (resume_surf && resume_surf->meta.contains("seed_anchor") && !anchor_requested)
-        throw std::runtime_error("anchored resume requires seed_anchor_xyz");
+    const nlohmann::json* saved_anchor = nullptr;
+    if (resume_surf) {
+        const auto& metadata = resume_surf->meta;
+        if (const auto anchor = metadata.find("seed_anchor"); anchor != metadata.end()) {
+            if (!anchor_requested)
+                throw std::runtime_error("anchored resume requires seed_anchor_xyz");
+            saved_anchor = &*anchor;
+        } else if (anchor_requested) {
+            // An import records the original anchor as provenance. Use it only on request.
+            if (const auto source = metadata.find("source"); source != metadata.end() && source->is_object()) {
+                if (const auto imported_anchor = source->find("seed_anchor"); imported_anchor != source->end())
+                    saved_anchor = &*imported_anchor;
+            }
+        }
+    }
     if (anchor_requested && (scale != 1.0f ||
             params.value("growth_scale", 0) != 0 || params.contains("neural_socket") ||
             params.value("cell_reopt_mode", false) || params.value("rewind_gen", -1) != -1 ||
@@ -1852,6 +2033,24 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
     const int growth_scale_factor = 1 << growth_scale_level;
     const bool use_growth_scale = resume_surf && growth_scale_factor > 1;
     const cv::Vec2f output_surface_scale = resume_surf ? resume_surf->scale() : cv::Vec2f(1.0f, 1.0f);
+    const cv::Size input_surface_size = resume_surf ? resume_surf->rawPoints().size() : cv::Size{};
+    const auto input_exclusions = resume_surf ? read_growth_exclusions(*resume_surf) : std::vector<GrowthExclusion>{};
+    const bool corrected_resume = !corrections.getAllCollections().empty();
+    const int rewind_gen = params.value("rewind_gen", -1);
+    // Read the visible frontier before resampling or loading correction support.
+    const int start_gen = resume_surf ? (rewind_gen == -1 ? visible_resume_generation(*resume_surf) : rewind_gen) : 0;
+    const bool relative_growth = resume_surf && params.contains("grow_steps");
+    cv::Mat repair_cells;
+    cv::Mat working_repair_cells;
+    if (resume_surf && params.value("repair_selected_exclusions", false)) {
+        if (!allowed_growth_mask || allowed_growth_mask->empty())
+            throw std::runtime_error("repair_selected_exclusions requires an allowed growth mask");
+        if (allowed_growth_mask->size() != resume_surf->rawPoints().size() || allowed_growth_mask->channels() != 1)
+            throw std::runtime_error("repair selection must match the resume surface grid");
+        cv::compare(*allowed_growth_mask, 0, repair_cells, cv::CMP_NE);
+    }
+    if (!repair_cells.empty())
+        working_repair_cells = vc::core::util::downsampleAllowedGrowthMaskCovering(repair_cells, growth_scale_factor);
     std::unique_ptr<QuadSurface> growth_scale_resume_surf;
     cv::Mat growth_scale_allowed_mask;
     const cv::Mat* effective_allowed_growth_mask = allowed_growth_mask;
@@ -1878,6 +2077,18 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                       << effective_allowed_growth_mask->rows
                       << ", cells=" << cv::countNonZero(*effective_allowed_growth_mask)
                       << std::endl;
+        }
+    }
+
+    cv::Mat_<uint8_t> working_exclusions;
+    if (!corrected_resume && !input_exclusions.empty()) {
+        working_exclusions = cv::Mat_<uint8_t>(resume_surf->rawPoints().size(), uint8_t(0));
+        for (const auto& exclusion : input_exclusions) {
+            if (sampled_at_growth_scale(exclusion.cell, growth_scale_factor)) {
+                const cv::Point cell(exclusion.cell.x / growth_scale_factor, exclusion.cell.y / growth_scale_factor);
+                if (working_repair_cells.empty() || working_repair_cells.at<uint8_t>(cell) == 0)
+                    working_exclusions(cell) = 1;
+            }
         }
     }
 
@@ -1917,9 +2128,9 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             if (!trace_data.seed_anchor.matches(seed))
                 throw std::runtime_error("explicit seed differs from seed_anchor_xyz");
         } else {
-            if (!resume_surf->meta.contains("seed_anchor"))
+            if (!saved_anchor)
                 throw std::runtime_error("resume has no seed anchor provenance");
-            const auto& saved = resume_surf->meta["seed_anchor"];
+            const auto& saved = *saved_anchor;
             if (saved.value("version", 0) != 1 || saved.value("mode", std::string()) != "fixed-vertex")
                 throw std::runtime_error("unsupported seed anchor provenance");
             const auto old = saved.at("xyz").get<std::vector<double>>();
@@ -2003,12 +2214,17 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
     }
     TraceParameters trace_params;
     int snapshot_interval = params.value("snapshot-interval", 0);
-    int stop_gen = params.value("generations", 100);
+    // Absolute CLI limits are exclusive. A relative request counts only new
+    // generations beyond the same frontier used to allocate the work grid.
+    const int stop_gen = relative_growth
+        ? int(std::min<int64_t>(int64_t(start_gen) + std::max(0, params.at("grow_steps").get<int>()) + 1,
+                               int64_t(std::numeric_limits<uint16_t>::max()) + 1))
+        : params.value("generations", 100);
     // Optional budget for growth, in seconds of this function's growth timer (0: none). It is checked between
     // generations, so a trace stops at a generation boundary and its surface is returned and saved as usual.
     const double time_limit_s = std::max(0.0, params.value("time_limit_s", 0.0));
     // Why growth ended, written to meta.json: "running" in a snapshot, else "generations", "time_limit" or
-    // "fringe_empty".
+    // "fringe_empty" or "read_failures".
     std::string stop_reason = "running";
 
     // Load normal grid first if provided, so we can use its spiral-step
@@ -2026,6 +2242,34 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                   << ", output_spiral_step=" << ngv->outputSpiralStep()
                   << ")" << std::endl;
     }
+    // A slice read a part at a time whose region could not be read, nor the
+    // slice read whole, answers with no paths: its normals are missing, not
+    // absent. A patch grown on that is not saved: snapshots stop and the
+    // trace fails at the end instead of returning it.
+    auto normal_grid_read_failures = [&]() -> uint64_t { return ngv ? ngv->readFailures() : 0; };
+    // However this returns (a grown patch, --inpaint, any later path), the
+    // count is reported to tracer(), which refuses the patch.
+    // Failures `excused` are not counted: reads after the patch's geometry is
+    // final (inpaint's support scoring) that cannot change it.
+    struct ReportReadFailures {
+        const vc::core::util::NormalGridVolume* volume;
+        uint64_t& out;
+        uint64_t excused = 0;
+        ~ReportReadFailures()
+        {
+            const uint64_t all = volume ? volume->readFailures() : 0;
+            out = all > excused ? all - excused : 0;
+        }
+    } report_read_failures{ngv.get(), normal_read_failures};
+    std::atomic<bool> skipped_snapshot_reported{false};
+    auto snapshot_allowed = [&]() {
+        const uint64_t failures = normal_grid_read_failures();
+        if (failures == 0) return true;
+        if (!skipped_snapshot_reported.exchange(true))
+            std::cerr << "normal grid reads failed " << failures
+                      << " time(s): not saving snapshots of a patch missing normal constraints" << std::endl;
+        return false;
+    };
 
     // Determine step size with priority: explicit param > normal_grid > resume_surf > default
     float step;
@@ -2057,7 +2301,6 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
               << " REFERENCE_RAY: " << loss_settings.w[LossType::REFERENCE_RAY]
               << " SDIR: " << loss_settings.w[LossType::SDIR]
               << std::endl;
-    int rewind_gen = params.value("rewind_gen", -1);
     loss_settings.z_min = params.value("z_min", -1);
     loss_settings.z_max = params.value("z_max", std::numeric_limits<int>::max());
     loss_settings.y_min = params.value("y_min", -1);
@@ -2086,10 +2329,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             }
             resume_surf->setChannel("generations", resume_generations);
         }
-        double min_val, max_val;
-        cv::minMaxLoc(resume_generations, &min_val, &max_val);
-        int start_gen = (rewind_gen == -1) ? static_cast<int>(max_val) : rewind_gen;
-        int gen_diff = std::max(0, stop_gen - start_gen);
+        const int gen_diff = std::max(0, stop_gen - start_gen - (relative_growth ? 1 : 0));
         const bool disable_grid_expansion = params.value("disable_grid_expansion", false);
         const int grow_extra_cols = std::max(0, params.value("grow_extra_cols", 0));
         const int grow_extra_rows = std::max(0, params.value("grow_extra_rows", 0));
@@ -2159,6 +2399,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
         auto result_points_storage = std::make_unique<cv::Mat_<cv::Vec3f>>(resume_points_ptr->clone());
         cv::Mat_<cv::Vec3f>& result_points = *result_points_storage;
+        cv::Mat_<uint8_t> inpaint_repairs(result_points.size(), uint8_t(0));
 
         cv::Mat active_area_mask(result_points.size(), CV_8U, cv::Scalar(0));
         for (int y = 0; y < result_points.rows; ++y) {
@@ -2189,24 +2430,50 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         int inpaint_skip = 0;
         constexpr int margin = 4;
 
+        // Holes are solved independently and in parallel. Every hole reads the
+        // surface as it was before inpainting (a hole's ROI never sees another
+        // hole's fill), and the results are written back in contour order, so
+        // the output does not depend on thread count or scheduling.
+        const cv::Mat_<cv::Vec3f> source_points = result_points.clone();
+        struct HoleResult {
+            cv::Rect roi;
+            cv::Mat_<uchar> mask;
+            TraceParameters params;
+            bool filled = false;
+            bool skipped = false;
+            std::string message;
+        };
+        std::vector<HoleResult> hole_results(contours.size());
+
+#pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < static_cast<int>(contours.size()); ++i) {
+            HoleResult& out = hole_results[i];
+            // Once a normal-grid read has failed for good the patch is not saved
+            // (see tracer()), so the holes not yet solved are not solved.
+            if (normal_grid_read_failures()) {
+                out.skipped = true;
+                continue;
+            }
             if (hierarchy[i][3] == -1) {
-                ++inpaint_skip;
+                out.skipped = true;
                 continue;
             }
 
             cv::Rect roi = cv::boundingRect(contours[i]);
             roi.x = std::max(0, roi.x - margin);
             roi.y = std::max(0, roi.y - margin);
-            roi.width = std::min(result_points.cols - roi.x, roi.width + 2 * margin);
-            roi.height = std::min(result_points.rows - roi.y, roi.height + 2 * margin);
+            roi.width = std::min(source_points.cols - roi.x, roi.width + 2 * margin);
+            roi.height = std::min(source_points.rows - roi.y, roi.height + 2 * margin);
+            out.roi = roi;
 
             if (roi.width <= 4 || roi.height <= 4 ||
                 roi.x < 2 || roi.y < 2 ||
-                roi.x + roi.width > result_points.cols - 2 ||
-                roi.y + roi.height > result_points.rows - 2) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: insufficient margin around roi " << roi << std::endl;
+                roi.x + roi.width > source_points.cols - 2 ||
+                roi.y + roi.height > source_points.rows - 2) {
+                out.skipped = true;
+                std::ostringstream msg;
+                msg << "skip ROI inpaint: insufficient margin around roi " << roi;
+                out.message = msg.str();
                 continue;
             }
 
@@ -2217,6 +2484,17 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                 hole_contour_roi.push_back({p.x - roi.x, p.y - roi.y});
             }
             cv::fillPoly(inpaint_mask, std::vector<std::vector<cv::Point>>{hole_contour_roi}, cv::Scalar(0));
+            // The contour runs through the valid cells on the hole's rim (and the
+            // polygon may enclose valid islands), so fillPoly also marked those
+            // unknown and the solve would re-place them. Only invalid cells are
+            // the hole: keep every valid cell fixed.
+            for (int y = 0; y < roi.height; ++y) {
+                for (int x = 0; x < roi.width; ++x) {
+                    if (source_points(roi.y + y, roi.x + x)[0] != -1.0f) {
+                        inpaint_mask(y, x) = 1;
+                    }
+                }
+            }
 
             TraceParameters local_params;
             local_params.unit = trace_params.unit;
@@ -2224,7 +2502,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             local_params.state = cv::Mat_<uint8_t>(roi.size(), static_cast<uint8_t>(0));
             for (int y = 0; y < roi.height; ++y) {
                 for (int x = 0; x < roi.width; ++x) {
-                    const cv::Vec3f& p = result_points(roi.y + y, roi.x + x);
+                    const cv::Vec3f& p = source_points(roi.y + y, roi.x + x);
                     if (p[0] != -1.0f) {
                         local_params.dpoints(y, x) = cv::Vec3d(p[0], p[1], p[2]);
                         local_params.state(y, x) = STATE_LOC_VALID | STATE_COORD_VALID;
@@ -2233,40 +2511,51 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             }
 
             bool did_inpaint = false;
+            std::ostringstream msg;
             try {
                 did_inpaint = inpaint(cv::Rect(0, 0, roi.width, roi.height),
                                       inpaint_mask,
                                       local_params,
                                       trace_data);
+                if (!did_inpaint) {
+                    msg << "skip ROI inpaint: mask border check failed for roi " << roi;
+                }
             } catch (const cv::Exception& ex) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: OpenCV exception for roi " << roi << " => " << ex.what() << std::endl;
-                continue;
+                msg << "skip ROI inpaint: OpenCV exception for roi " << roi << " => " << ex.what();
             } catch (const std::exception& ex) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: exception for roi " << roi << " => " << ex.what() << std::endl;
-                continue;
+                msg << "skip ROI inpaint: exception for roi " << roi << " => " << ex.what();
             } catch (...) {
+                msg << "skip ROI inpaint: unknown exception for roi " << roi;
+            }
+            out.message = msg.str();
+            out.skipped = !did_inpaint;
+            out.filled = did_inpaint;
+            if (did_inpaint) {
+                out.mask = std::move(inpaint_mask);
+                out.params = std::move(local_params);
+            }
+        }
+
+        for (const HoleResult& res : hole_results) {
+            if (!res.message.empty()) {
+                std::cout << res.message << std::endl;
+            }
+            if (res.skipped) {
                 ++inpaint_skip;
-                std::cout << "skip ROI inpaint: unknown exception for roi " << roi << std::endl;
                 continue;
             }
-
-            if (!did_inpaint) {
-                ++inpaint_skip;
-                std::cout << "skip ROI inpaint: mask border check failed for roi " << roi << std::endl;
-                continue;
-            }
-
+            const cv::Rect& roi = res.roi;
             for (int y = 0; y < roi.height; ++y) {
                 for (int x = 0; x < roi.width; ++x) {
-                    if (inpaint_mask(y, x) != 0 || !(local_params.state(y, x) & STATE_LOC_VALID)) {
+                    if (res.mask(y, x) != 0 || !(res.params.state(y, x) & STATE_LOC_VALID)) {
                         continue;
                     }
-                    const cv::Vec3d& p = local_params.dpoints(y, x);
+                    const cv::Vec3d& p = res.params.dpoints(y, x);
                     if (p[0] != -1.0) {
                         result_points(roi.y + y, roi.x + x) =
                             cv::Vec3f(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]));
+                        if (vc::geometry::validSurfacePoint(result_points(roi.y + y, roi.x + x)))
+                            inpaint_repairs(roi.y + y, roi.x + x) = 255;
                     }
                 }
             }
@@ -2304,11 +2593,31 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             surf,
             use_growth_scale ? growth_scale_factor : 1,
             true);
-        return make_output_scale_surface(
+        cv::Mat_<uint8_t> repaired_input_cells(input_surface_size, uint8_t(0));
+        for (const auto& exclusion : input_exclusions) {
+            // The same covering block used for growth-scale selections maps
+            // the reconstructed coarse vertex back to its input holes. An
+            // off-lattice hole whose coarse vertex was not solved stays masked.
+            const cv::Point coarse_cell(exclusion.cell.x / growth_scale_factor,
+                                        exclusion.cell.y / growth_scale_factor);
+            if (inpaint_repairs(coarse_cell) != 0)
+                repaired_input_cells(exclusion.cell) = 255;
+        }
+        QuadSurface* output = finish_resume_surface(
             surf,
             output_surface_scale,
             use_growth_scale ? growth_scale_factor : 1,
-            exact_output_size);
+            exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
+        if (trace_data.ngv) {
+            // The fill is final: a read that fails while scoring its support
+            // cannot change it. Scoring withholds the flags then (not_scored, as
+            // main does for a slice it cannot read), and the fill is kept.
+            const uint64_t before_scoring = normal_grid_read_failures();
+            score_inpaint_support(*output, inpaint_repairs, *trace_data.ngv,
+                                  use_growth_scale ? growth_scale_factor : 1);
+            report_read_failures.excused += normal_grid_read_failures() - before_scoring;
+        }
+        return output;
     }
 
     
@@ -2434,66 +2743,12 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             surf->meta["grid_offset"] = std::move(off_arr);
         }
 
-        // Preserve approval and mask channels from resume surface with correct offset
-        // Note: These channels are stored at raw points resolution, not scaled size
-        if (resume_surf) {
-            const int offset_row = resume_pad_y - used_area_safe.y;
-            const int offset_col = resume_pad_x - used_area_safe.x;
+        if (!resume_surf) return surf;
 
-            // Get raw points size (channels are stored at this resolution)
-            const cv::Mat_<cv::Vec3f>* new_points = surf->rawPointsPtr();
-            if (!new_points || new_points->empty()) {
-                return make_output_scale_surface(
-                    surf,
-                    output_surface_scale,
-                    use_growth_scale ? growth_scale_factor : 1,
-                    exact_growth_output_size_for_fill(surf));
-            }
-            const cv::Size raw_size = new_points->size();
-
-            // Preserve mask channel (single channel uint8)
-            // Layer 0 of mask.tif is the validity mask - it can mask out points that have
-            // valid coordinates but shouldn't be used (human corrections).
-            // Strategy:
-            // 1. Generate fresh validity mask from new surface points (255 if valid, 0 if -1,-1,-1)
-            // 2. Overlay old mask values at correct offset (preserving human edits)
-            cv::Mat old_mask = resume_surf->channel("mask", SURF_CHANNEL_NORESIZE);
-            if (!old_mask.empty()) {
-                // Start with validity mask based on actual point data
-                cv::Mat_<uint8_t> new_mask(raw_size, static_cast<uint8_t>(0));
-                for (int r = 0; r < new_points->rows; ++r) {
-                    for (int c = 0; c < new_points->cols; ++c) {
-                        const cv::Vec3f& p = (*new_points)(r, c);
-                        if (p[0] != -1.0f) {
-                            new_mask(r, c) = 255;  // Valid point
-                        }
-                    }
-                }
-
-                // Now overlay the old mask values (preserving human edits that masked out valid points)
-                for (int r = 0; r < old_mask.rows; ++r) {
-                    for (int c = 0; c < old_mask.cols; ++c) {
-                        int new_r = r + offset_row;
-                        int new_c = c + offset_col;
-                        if (new_r >= 0 && new_r < new_mask.rows &&
-                            new_c >= 0 && new_c < new_mask.cols) {
-                            // Preserve the old mask value (including human edits that set 0 on valid points)
-                            new_mask(new_r, new_c) = old_mask.at<uint8_t>(r, c);
-                        }
-                    }
-                }
-                surf->setChannel("mask", new_mask);
-                std::cout << "Preserved mask (" << old_mask.cols << "x" << old_mask.rows << " -> "
-                          << new_mask.cols << "x" << new_mask.rows
-                          << ") with offset (" << offset_row << ", " << offset_col << ")" << std::endl;
-            }
-        }
-
-        return make_output_scale_surface(
-            surf,
-            output_surface_scale,
-            use_growth_scale ? growth_scale_factor : 1,
-            exact_growth_output_size_for_fill(surf));
+        const cv::Point offset(resume_pad_x - used_area_safe.x, resume_pad_y - used_area_safe.y);
+        return finish_resume_surface(surf, output_surface_scale, growth_scale_factor,
+                                     exact_growth_output_size_for_fill(surf), offset,
+                                     input_exclusions, corrected_resume, repair_cells, working_repair_cells);
     };
 
     cv::Vec3f vx = {1,0,0};
@@ -2506,7 +2761,6 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
     // Wall time of the last four generations. Late generations solve locally around new points on every
     // fourth row and column, so one generation in four can take ten times as long as the others.
     std::array<double, 4> recent_gen_seconds{};
-    int start_gen = 0;
 
     std::cout << "lets go! " << std::endl;
 
@@ -2524,7 +2778,8 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         resume_pad_x = (w - resume_points.cols) / 2;
         resume_pad_y = (h - resume_points.rows) / 2;
 
-        used_area = cv::Rect(resume_pad_x, resume_pad_y, resume_points.cols, resume_points.rows);
+        const cv::Rect resume_area(resume_pad_x, resume_pad_y, resume_points.cols, resume_points.rows);
+        used_area = resume_area;
         // Stay within the requested expansion (none with disable_grid_expansion, as in
         // VC3D Fill) and two cells from the work grid edge, which add_losses requires.
         resume_growth_limit = cv::Rect(resume_pad_x - resume_extra_cols, resume_pad_y - resume_extra_rows,
@@ -2552,9 +2807,6 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             trace_data.allowed_growth_mask(used_area).setTo(1, nonzero_mask);
         }
  
-        double min_val, max_val;
-        cv::minMaxLoc(resume_generations, &min_val, &max_val);
-        start_gen = (rewind_gen == -1) ? static_cast<int>(max_val) : rewind_gen;
         generation = start_gen;
 
         const bool preserve_all_resume_points = rewind_gen == -1;
@@ -2570,7 +2822,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                 int target_y = resume_pad_y + j;
                 int target_x = resume_pad_x + i;
                 uint16_t gen = resume_generations.at<uint16_t>(j, i);
-                if (resume_points(j,i)[0] == -1) {
+                if (resume_points(j,i)[0] == -1 || (!working_exclusions.empty() && working_exclusions(j, i))) {
                     continue;
                 }
 
@@ -2619,13 +2871,14 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
         trace_data.point_correction = PointCorrection(
             corrections,
+            use_growth_scale ? growth_source_size_from_meta(resume_surf->meta) : resume_points.size(),
             use_growth_scale ? (1.0f / static_cast<float>(growth_scale_factor)) : 1.0f);
 
         if (trace_data.point_correction.isValid()) {
-            trace_data.point_correction.init(trace_params.dpoints);
+            trace_data.point_correction.init(trace_params.dpoints, resume_area);
 
             std::cout << "Resuming with " << trace_data.point_correction.all_grid_locs().size() << " correction points." << std::endl;
-            cv::Mat mask = resume_surf->channel("mask", SURF_CHANNEL_NORESIZE);
+            const auto mask = resume_surf->vertexMask();
             if (!mask.empty()) {
                 std::vector<std::vector<cv::Point2f>> all_hulls;
                 // For single-point collections (e.g., drag-and-drop), store center and radius
@@ -2756,7 +3009,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             //     delete surf;
             // }
 
-            if (!tgt_path.empty() && snapshot_interval > 0) {
+            if (!tgt_path.empty() && snapshot_interval > 0 && snapshot_allowed()) {
                 QuadSurface* surf = create_surface_from_state();
                 surf->save(tgt_path, true);
                 delete surf;
@@ -2918,7 +3171,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             std::atomic<int> done = 0;
             LocalOptTimingAccumulator timing_accum;
             if (!opt_local.empty()) {
-                OmpThreadPointCol opt_local_threadcol(opt_step*2+1, opt_local);
+                OmpThreadPointCol opt_local_threadcol(LocalSolveConflicts(opt_radius), opt_local);
                 int total = opt_local.size();
                 auto start_time = std::chrono::high_resolution_clock::now();
 
@@ -2982,6 +3235,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
     #pragma omp parallel for schedule(dynamic)
             for (int i = 0; i < contours.size(); i++) {
+                if (normal_grid_read_failures()) continue;  // not saved anyway (see tracer())
                 if (hierarchy[i][3] != -1) { // It's a hole
                     cv::Rect roi = cv::boundingRect(contours[i]);
 
@@ -3070,7 +3324,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
     #pragma omp critical
                     {
-                        if (snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0) {
+                        if (snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0 && snapshot_allowed()) {
                             QuadSurface* surf = create_surface_from_state();
                             surf->save(tgt_path, true);
                             delete surf;
@@ -3119,7 +3373,14 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         int phys_fail_count_gen = 0;
         generation++;
         if (stop_gen && generation >= stop_gen) {
+            if (relative_growth) --generation;
             stop_reason = "generations";
+            break;
+        }
+        if (const uint64_t failures = normal_grid_read_failures()) {
+            std::cerr << "normal grid reads failed " << failures << " time(s): stopping at generation " << generation
+                      << "; the patch will not be saved" << std::endl;
+            stop_reason = "read_failures";
             break;
         }
         if (time_limit_s > 0.0) {
@@ -3131,6 +3392,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                 std::cout << "stopping before generation " << generation << ": " << used_s << " s used, the next "
                           << "generation would take about " << next_s << " s, time_limit_s " << time_limit_s
                           << std::endl;
+                if (relative_growth) --generation;
                 stop_reason = "time_limit";
                 break;
             }
@@ -3164,6 +3426,10 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             if (!trace_data.allowed_growth_mask.empty() &&
                 (!point_in_bounds(trace_data.allowed_growth_mask, p) ||
                  trace_data.allowed_growth_mask(p) == 0)) {
+                return;
+            }
+            const cv::Vec2i input_cell(p[0] - resume_pad_y, p[1] - resume_pad_x);
+            if (point_in_bounds(working_exclusions, input_cell) && working_exclusions(input_cell)) {
                 return;
             }
 
@@ -3270,7 +3536,9 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
             // Build a structure that allows parallel iteration over cands, while avoiding any two threads simultaneously
             // considering two points that are too close to each other...
-            OmpThreadPointCol cands_threadcol(local_opt_r*2+1, cands);
+            // Two solves run together only when neither reads a vertex the other moves (a loss reads up to two cells away).
+            const LocalSolveConflicts solve_conflicts(local_opt_r);
+            OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
 
             // ...then start iterating over candidates in parallel using the above to yield points
             #pragma omp parallel
@@ -3400,7 +3668,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             int done = 0;
 
             if (!opt_local.empty()) {
-                OmpThreadPointCol opt_local_threadcol(17, opt_local);
+                OmpThreadPointCol opt_local_threadcol(LocalSolveConflicts(8), opt_local);
 
 #pragma omp parallel
                 while (true)
@@ -3457,7 +3725,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         timer_gen.unit = succ_gen * vx_per_quad;
         timer_gen.unit_string = "vx^2";
 
-        if (!tgt_path.empty() && snapshot_interval > 0 && generation % snapshot_interval == 0) {
+        if (!tgt_path.empty() && snapshot_interval > 0 && generation % snapshot_interval == 0 && snapshot_allowed()) {
             QuadSurface* surf = create_surface_from_state();
             surf->save(tgt_path, true);
             delete surf;
@@ -3484,5 +3752,22 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                area_est_vx2);
     }
 
+    return surf;
+}
+
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+{
+    uint64_t normal_read_failures = 0;
+    QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
+                                    corrections, allowed_growth_mask, normal_read_failures);
+    // A slice read a part at a time that could not be read (nor read whole)
+    // answered with no paths: its normals are missing, not absent. Callers
+    // save what tracer returns, so such a patch is not returned at all.
+    if (normal_read_failures) {
+        delete surf;
+        throw std::runtime_error("normal grid reads failed " + std::to_string(normal_read_failures) +
+                                 " time(s) (see the messages above); the patch would be missing normal "
+                                 "constraints, so it is not saved");
+    }
     return surf;
 }

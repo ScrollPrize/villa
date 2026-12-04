@@ -2,6 +2,7 @@ import json
 import io
 import unittest
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 import torch
-from vc_reader.reader import ZarrWriter, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 import tiled_predict3d as shared_predict3d
 
@@ -1088,6 +1089,125 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 					)
 					load_model.assert_called_once_with(device=torch.device("cpu" if device == "cpu" else "mps"))
 
+	def test_predict3d_resume_keeps_the_conv3d_kernels_an_output_started_with(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			input_path = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+
+			def kernels_used(output_path, *, keep_native=False):
+				seen = []
+
+				def stop(adapter, *, device):
+					seen.append(adapter.conv3d_2d_kernels)
+					raise _StopAfterManifest
+
+				env = {"VESUVIUS_MPS_NATIVE_CONV3D": "1"} if keep_native else {}
+				with mock.patch.object(torch.cuda, "is_available", return_value=False), \
+					 mock.patch.object(torch.cuda, "device_count", return_value=0), \
+					 mock.patch.object(torch.backends.mps, "is_available", return_value=True), \
+					 mock.patch.dict(os.environ, env), \
+					 mock.patch.object(LasagnaCosPredict3DAdapter, "load_model", autospec=True, side_effect=stop):
+					self._run_predict3d_until_model_build(input_path=input_path, output_path=output_path, device=None)
+				return seen[0]
+
+			def write_chunk(store):
+				array = ZarrWriter.open(next(Path(store).rglob(".zarray")).parent)
+				array[tuple(slice(0, c) for c in array.chunks)] = 1
+
+			fresh = root / "predict3d_scan.zarr"  # cleanup treats sibling ".predict3d_*" names as scratch
+			self.assertTrue(kernels_used(fresh))
+			write_chunk(fresh)
+			_cleanup_predict3d_temp_files(root)
+			self.assertTrue(kernels_used(fresh), "a resume keeps the 2-D kernels its output started with")
+			extensionless = root / "predict3d_scan"
+			self.assertFalse(kernels_used(extensionless, keep_native=True))
+			write_chunk(extensionless)
+			self.assertTrue(kernels_used(fresh), "a sibling store cannot clear the marker")
+			self.assertFalse(kernels_used(extensionless), "a sibling store cannot select kernels on resume")
+			copied = root / "copy" / fresh.name
+			shutil.copytree(fresh, copied)
+			self.assertTrue(kernels_used(copied), "a copied output keeps its kernel path")
+
+			shutil.rmtree(fresh)
+			self.assertTrue(kernels_used(fresh))  # interrupted before its first chunk
+			self.assertFalse(kernels_used(fresh, keep_native=True))
+			write_chunk(fresh)
+			self.assertFalse(kernels_used(fresh), "a recreated native output keeps PyTorch's kernels")
+
+			legacy = root / "legacy.lasagna.json"
+			_write_predict3d_manifest(legacy, {})
+			self.assertTrue(kernels_used(legacy))
+			write_chunk(root / "legacy_cos.ome.zarr")
+			ny = root / "legacy_ny.ome.zarr"
+			del create_group(ny).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER]  # setup interrupted
+			self.assertTrue(kernels_used(legacy), "an empty store does not decide a resume")
+			del create_group(ny).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER]
+			write_chunk(ny)
+			with self.assertRaises(ValueError):
+				kernels_used(legacy)
+
+	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
+		from lasagna.inference_provenance import validate_portable_bundle
+
+		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
+			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				bundle = root / "bundle"
+				bundle.mkdir()
+				output = bundle / name
+				input_path = _write_zarr_array(root / "input.zarr", (16, 8, 8))
+				checkpoint = root / "fixture.pt"
+				torch.save({"patch_size": 8}, checkpoint)
+				args = [
+					"predict3d", "--input", str(input_path), "--base-ref", str(input_path),
+					"--output", str(output), "--output-format", layout,
+					"--unet-checkpoint", str(checkpoint), "--device", "cpu",
+					"--tile-size", "8", "--overlap", "0", "--border", "0",
+					"--cos-scaledown", "1", "--scaledown", "2", "--levels", "2",
+					"--ome-chunk", "4", "--ome-compressor", "blosc-zstd",
+					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
+				]
+				first_crop = ["--crop", "0", "0", "0", "8", "8", "8"]
+				second_crop = ["--crop", "0", "0", "8", "8", "8", "8"]
+				pause = types.ModuleType("gpu_pause")
+				pause.gpu_pause_context = lambda: None
+				model = _ConstantPredict3dModel()
+				with mock.patch.dict(sys.modules, {"gpu_pause": pause}), mock.patch.object(
+					_train_module(), "build_model", return_value=(model, None, None, False),
+				):
+					self.assertEqual(cli_main(args + first_crop), 0)
+					stores = [output] if layout == "compact" else list(bundle.glob("*.ome.zarr"))
+					for store in stores:
+						create_group(store).attrs[preprocess_wrapper.CONV3D_2D_KERNELS_MARKER] = True
+					validate_portable_bundle(bundle)
+					(bundle / ".predict3d_stale").write_bytes(b"stale scratch")
+					before = {p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+					with mock.patch.object(type(model), "__call__", side_effect=model.__call__) as forward:
+						with self.assertRaisesRegex(ValueError, "Resume inference on MPS"):
+							cli_main(args + second_crop)
+						self.assertEqual(
+							{p.relative_to(bundle): p.read_bytes() for p in bundle.rglob("*") if p.is_file()},
+							before,
+						)
+						validate_portable_bundle(bundle)
+						self.assertEqual(cli_main(args + first_crop), 0)
+						forward.assert_not_called()
+					validate_portable_bundle(bundle)
+
+	def test_conv3d_2d_kernels_only_for_fresh_mps_outputs_or_marked_resumes(self):
+		decide = preprocess_wrapper._conv3d_2d_kernels_for_run
+		for device, exists, marked, keep_native, expected in (
+			("mps", False, False, False, True),
+			("mps", True, False, False, False),
+			("mps", True, True, False, True),
+			("mps", False, False, True, False),
+			("cpu", False, False, False, False),
+			("cuda", True, True, False, True),  # swapped layers run PyTorch's kernels off MPS
+		):
+			with self.subTest(device=device, exists=exists, marked=marked, keep_native=keep_native):
+				self.assertEqual(decide(device=device, output_exists=exists, marker_exists=marked,
+					keep_native=keep_native), expected)
+
 	def _dispatch_predict3d_fixture(self, args):
 		"""Exercise real CLI provenance I/O; mock only expensive inference/procfs."""
 		with tempfile.TemporaryDirectory() as td, chdir(td):
@@ -1180,7 +1300,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		self.assertEqual(kwargs["base_scale"], 1)
 		self.assertEqual(kwargs["n_levels"], 3)
 		self.assertEqual(kwargs["ome_chunk"], 32)
-		self.assertEqual(kwargs["ome_compressor"], "blosc-zstd")
+		self.assertIsNone(kwargs["ome_compressor"])
 
 	def test_predict3d_cli_forwards_shared_multi_gpu_pipeline_options(self):
 		args = [
@@ -2258,6 +2378,35 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertEqual(provenance["product"]["groups"]["cos"]["scaledown"], 2)
 			self.assertEqual(provenance["atlas_model_identity"]["model_id"], "20260806123000")
 			self.assertEqual(provenance["artifacts"][1]["path"], "result_cos.ome.zarr")
+
+
+	def test_base_shape_of_a_remote_level(self):
+		"""A URL must not pass through pathlib, which turns s3:// into s3:/."""
+		import functools
+		from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+		import preprocess_cos_omezarr as preprocess_wrapper
+
+		class Quiet(SimpleHTTPRequestHandler):
+			def log_message(self, *args):
+				pass
+
+		with tempfile.TemporaryDirectory() as td:
+			group = Path(td) / "volume.zarr"
+			for level, shape in ((0, (17, 33, 31)), (2, (5, 9, 8))):
+				ZarrWriter.create(group / str(level), shape=shape, chunks=(8, 8, 8), dtype="uint8")
+			server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=td))
+			thread = threading.Thread(target=server.serve_forever, daemon=True)
+			thread.start()
+			try:
+				url = f"http://127.0.0.1:{server.server_port}/volume.zarr/2"
+				for location in (url, url + "/", str(group / "2")):
+					self.assertEqual(
+						preprocess_wrapper._resolve_base_shape(location, None, None), (17, 33, 31),
+					)
+			finally:
+				server.shutdown()
+				thread.join()
+				server.server_close()
 
 
 if __name__ == "__main__":
