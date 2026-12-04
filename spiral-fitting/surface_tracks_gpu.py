@@ -165,14 +165,14 @@ def _select_gpus(gpus, available):
 def check_available(gpus=None):
     """``(ok, reason)``: whether the GPU backend can run here, and why or why not.
 
-    Needs Linux x86-64; the brook, cupy and cucim packages (numba is optional); and nvidia-smi
+    Needs Linux on x86-64 or aarch64; the brook, cupy and cucim packages (numba is optional); and nvidia-smi
     listing every selected GPU (``gpus``, else CUDA_VISIBLE_DEVICES, else all) with compute
     capability 8.0 or newer and an NVIDIA driver R545 or newer (a version nvidia-smi reports in
     an unexpected form does not block). Creates no CUDA context.
     """
     machine = platform.machine()
-    if sys.platform != 'linux' or machine != 'x86_64':
-        return False, f'the GPU backend runs on Linux x86-64 only, not {sys.platform} {machine}'
+    if sys.platform != 'linux' or machine not in ('x86_64', 'aarch64'):
+        return False, f'the GPU backend runs on Linux x86-64 and aarch64 only, not {sys.platform} {machine}'
     missing = [name for name in ('brook', 'cupy', 'cucim') if importlib.util.find_spec(name) is None]
     if missing:
         return False, f'Python packages not installed: {", ".join(missing)}'

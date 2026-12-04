@@ -20,7 +20,7 @@ DBM to recompute it. With --packed-store (default:
 Two backends write the same keys in the same format:
 
   gpu  Brook (brook-cu12) and cuCIM on NVIDIA GPUs of compute capability 8.0 or
-       newer, Linux x86-64 only, one process per GPU (``surface_tracks_gpu.py``).
+       newer, Linux x86-64 or aarch64, one process per GPU (``surface_tracks_gpu.py``).
   cpu  Kimimaro on the CPU, one slab at a time, or several with
        --slab-workers; vc_reader labels connected components on the CPU.
 
