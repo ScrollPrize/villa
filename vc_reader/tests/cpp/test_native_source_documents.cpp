@@ -123,24 +123,13 @@ void arrays(const fs::path& root)
     require(readArrayDocument(v3, options).has_value() && asked(server, "/v3/.zarray") == 1 &&
             asked(server, "/v3/zarr.json") == 1, "both come from disk afterwards");
 
-    // What this process drops when it writes a store: the store and what lies below it; a
-    // sibling stays.
-    const std::string sibling = server.url() + "/a.zarr-backup/0";
-    require(readArrayDocument(sibling, options).has_value() && asked(server, "/a.zarr-backup/0/.zarray") == 1, "the sibling");
-    detail::forgetSourceDocuments(server.url() + "/a.zarr/", options.access, options.cacheDirs);
-    require(readArrayDocument(url, options).has_value() && asked(server, "/a.zarr/0/.zarray") == 2, "forgotten: asked again");
-    require(readArrayDocument(sibling, options).has_value() && asked(server, "/a.zarr-backup/0/.zarray") == 1,
-            "a sibling's documents stay");
-    require(!readArrayDocument(missing, options) && asked(server, "/a.zarr/9/.zarray") == 2,
-            "what was missing is asked for again too");
-
     // Without cache directories only this process keeps what it read.
     OpenOptions memory;
-    detail::forgetSourceDocuments(server.url() + "/a.zarr/", options.access, options.cacheDirs);
-    require(readArrayDocument(url, memory).has_value() && readArrayDocument(url, memory).has_value() &&
-            asked(server, "/a.zarr/0/.zarray") == 3, "no cache directory: this process remembers");
     detail::dropRememberedSourceDocuments();
-    require(readArrayDocument(url, memory).has_value() && asked(server, "/a.zarr/0/.zarray") == 4,
+    require(readArrayDocument(url, memory).has_value() && readArrayDocument(url, memory).has_value() &&
+            asked(server, "/a.zarr/0/.zarray") == 2, "no cache directory: this process remembers");
+    detail::dropRememberedSourceDocuments();
+    require(readArrayDocument(url, memory).has_value() && asked(server, "/a.zarr/0/.zarray") == 3,
             "and a later process asks again");
 }
 

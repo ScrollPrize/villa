@@ -23,19 +23,6 @@ bool isArrayMetadata(const std::string& name)
     return base == ".zarray" || base == "zarr.json";
 }
 
-// Once this process has changed a node's metadata at a remote store, or
-// removed it, the documents this process keeps for it (and for nodes below
-// it) are dropped, also when the change failed part way.
-struct ForgetKnownArrays {
-    const std::string& location;
-    const Access& access;
-    bool active;
-    ~ForgetKnownArrays()
-    {
-        if (active)
-            detail::forgetSourceDocuments(location, access, {});
-    }
-};
 }  // namespace
 
 struct Store::Impl {
@@ -121,7 +108,6 @@ std::optional<std::string> Store::read(const std::string& name) const
 
 void Store::write(const std::string& name, std::string_view data, Durability durability) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     if (!impl_->remote) {
         atomicWrite(utf8Path(impl_->location) / utf8Path(name), data.data(), data.size(), durability);
         return;
@@ -132,7 +118,6 @@ void Store::write(const std::string& name, std::string_view data, Durability dur
 
 void Store::writeFile(const std::string& name, const fs::path& file) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     const auto bytes = fs::file_size(file);
     if (!impl_->remote) {
         const auto target = utf8Path(impl_->location) / utf8Path(name);
@@ -255,7 +240,6 @@ bool Store::remove(const std::string& name) const
 
 void Store::discard(const std::string& name) const
 {
-    const ForgetKnownArrays forget{impl_->location, impl_->access, impl_->remote && isArrayMetadata(name)};
     if (!impl_->remote) {
         remove(name);
         return;
@@ -268,7 +252,6 @@ bool Store::removeAll() const
 {
     if (!impl_->remote)
         return fs::remove_all(utf8Path(impl_->location)) > 0;
-    const ForgetKnownArrays forget{impl_->location, impl_->access, true};
     impl_->needWritable();
     const auto objects = list();
     ThreadPool pool(std::size_t(std::max(impl_->connections - 1, 0)));
@@ -348,11 +331,18 @@ bool Store::isNode() const
 
 bool Store::isArray() const
 {
-    if (exists(".zarray")) return true;
-    const auto text = read("zarr.json");
-    if (!text) return false;
-    const auto node = Json::parse(*text, nullptr, false);
-    return node.is_object() && node.value("node_type", "") == "array";
+    return arrayDocument().has_value();
+}
+
+std::optional<Json> Store::arrayDocument() const
+{
+    if (const auto v2 = read(".zarray"))
+        return Json::parse(*v2);
+    const auto v3 = read("zarr.json");
+    if (!v3) return std::nullopt;
+    auto node = Json::parse(*v3, nullptr, false);
+    if (!node.is_object() || node.value("node_type", "") != "array") return std::nullopt;
+    return node;
 }
 
 }  // namespace vcr::zarr

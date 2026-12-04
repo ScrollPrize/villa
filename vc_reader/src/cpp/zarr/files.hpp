@@ -42,8 +42,8 @@ bool writeCacheMetadata(const std::filesystem::path& path, const std::string& da
 // A remote store is immutable: what was read of it stays. Nothing re-reads a
 // store, and a store that changes after it was read (including one published
 // later at a location that was read while it had nothing) is not supported.
-// The one thing that drops what is kept is this process writing the store
-// (forgetSourceDocuments).
+// That includes a remote store this process writes: writers read and write the
+// store itself, never the cache. Local stores are not cached.
 //
 // A failed request (no connection, a server error, no permission) throws and
 // is never kept as an answer.
@@ -104,8 +104,4 @@ std::optional<std::string> sourceDocumentNode(const std::string& location, const
 // under the root).
 std::filesystem::path sourceDocumentFile(const std::filesystem::path& cacheRoot, const std::string& node,
                                          const std::string& name);
-// Drops what is kept for a remote location and everything below it, in this
-// process and in `cacheDirs`: for this process writing the node.
-void forgetSourceDocuments(const std::string& location, const Access& access,
-                           const std::vector<std::string>& cacheDirs);
 }

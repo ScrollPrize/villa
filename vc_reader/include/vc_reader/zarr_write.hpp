@@ -51,6 +51,9 @@ public:
     // Whether the location holds Zarr v2 or v3 node metadata / is an array.
     bool isNode() const;
     bool isArray() const;
+    // The array document the store holds now (.zarray, else an array's zarr.json), read
+    // from the store itself: never through a reader's caches.
+    std::optional<Json> arrayDocument() const;
 
 private:
     struct Impl;
