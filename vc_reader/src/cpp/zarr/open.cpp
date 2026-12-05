@@ -101,18 +101,58 @@ std::string datasetPath(const Json& dataset)
     const auto& path = dataset.at("path");
     return path.is_string() ? path.get<std::string>() : path.dump();
 }
-}  // namespace
 
-// A root array's metadata, when the location is one: its v2 document, else
-// its v3 one.
-std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options)
+// A v2 group's consolidated metadata (.zmetadata): the documents of the nodes
+// under it, by path. nullopt: the group has none.
+std::optional<Json> consolidatedMetadata(const std::string& group, const OpenOptions& options)
 {
-    if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json"}, options)) {
+    if (const auto text = detail::sourceDocument(group, ".zmetadata", options))
+        return Json::parse(*text).value("metadata", Json());
+    return std::nullopt;
+}
+
+// An array's document and attributes.
+struct ArrayDocuments {
+    Json document;
+    std::optional<Json> attributes;  // nullopt: its own .zattrs, read when asked for
+};
+
+// The array `key` of a group as its consolidated metadata states it.
+std::optional<ArrayDocuments> consolidatedArray(const Json& metadata, const std::string& key)
+{
+    const auto zarray = metadata.find(key + "/.zarray");
+    if (zarray == metadata.end())
+        return std::nullopt;
+    return ArrayDocuments{*zarray, metadata.value(key + "/.zattrs", Json::object())};
+}
+
+// The array at `location`, when it is one. Its own documents decide: its v2
+// document, its v3 one, or a v2 group's marker. A node with none of them (or,
+// offline, none kept) can be stated only in the consolidated metadata of a
+// group above it; the nearest group that has consolidated metadata decides.
+std::optional<ArrayDocuments> findArray(const std::string& location, const OpenOptions& options)
+{
+    if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json", ".zgroup"}, options)) {
         auto document = Json::parse(found->second);
-        if (found->first == ".zarray" || document.value("node_type", "") == "array")
-            return document;
+        if (found->first == ".zarray" || (found->first == "zarr.json" && document.value("node_type", "") == "array"))
+            return ArrayDocuments{std::move(document), std::nullopt};
         return std::nullopt;
     }
+    for (auto node = location, group = parentLocation(location); group != node;
+         node = group, group = parentLocation(group)) {
+        if (!location.starts_with(group + "/"))
+            return std::nullopt;
+        if (const auto metadata = consolidatedMetadata(group, options))
+            return consolidatedArray(*metadata, location.substr(group.size() + 1));
+    }
+    return std::nullopt;
+}
+}  // namespace
+
+std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options)
+{
+    if (auto found = findArray(location, options))
+        return std::move(found->document);
     return std::nullopt;
 }
 
@@ -136,13 +176,7 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
     if (options.cacheMaxBytes && remote && options.cacheDirs.empty())
         throw std::invalid_argument("cache_max_bytes requires cache directories");
 
-    // An OME-Zarr level is a digits-only path under its group.
-    std::optional<std::string> group, levelKey;
-    if (const auto slash = location.rfind('/');
-        slash != std::string::npos && slash > 0 && isLevelName(location.substr(slash + 1))) {
-        group = location.substr(0, slash);
-        levelKey = location.substr(slash + 1);
-    }
+    const auto level = levelOf(location);
 
     const auto& access = options.access;
     const auto keyUrl = remote ? access.cacheUrl(location) : location;
@@ -152,14 +186,16 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
     if (document) {
         out.meta = parseArrayMeta(*document);
     } else {
-        const auto meta = readArrayDocument(location, options);
-        if (!meta && offline)
+        auto found = findArray(location, options);
+        if (!found && offline)
             throw CacheMiss(location + " is not in the disk caches (offline)");
-        if (!meta) throw NotFound("no Zarr array at " + location + " (.zarray/zarr.json not found)");
-        out.meta = parseArrayMeta(*meta);
+        if (!found) throw NotFound("no Zarr array at " + location + " (.zarray/zarr.json not found)");
+        out.meta = parseArrayMeta(found->document);
+        if (!attributes)
+            attributes = std::move(found->attributes);
     }
-    out.store = group.value_or(location);
-    out.levelKey = levelKey.value_or("");
+    out.store = level ? level->first : location;
+    out.levelKey = level ? level->second : std::string();
     out.attributes = v3Attributes(out.meta);
     out.attributesRead = out.meta.v3.has_value();
     if (attributes) {
@@ -582,13 +618,8 @@ std::vector<PyramidLevelInfo> pyramidLevels(const std::string& input, const Open
 std::optional<Json> Group::consolidated()
 {
     std::lock_guard lock(*mutex_);
-    if (!consolidated_) {
-        std::optional<Json> metadata;
-        if (version_ == 2)
-            if (const auto text = detail::sourceDocument(location_, ".zmetadata", options_))
-                metadata = Json::parse(*text).value("metadata", Json());
-        consolidated_ = metadata;
-    }
+    if (!consolidated_)
+        consolidated_ = version_ == 2 ? consolidatedMetadata(location_, options_) : std::nullopt;
     return *consolidated_;
 }
 
@@ -660,7 +691,8 @@ OpenedArray Group::array(const std::string& key)
     // consolidated metadata states, which also holds the array's attributes.
     std::optional<Json> attributes;
     if (const auto meta = consolidated())
-        attributes = meta->value(key + "/.zattrs", Json::object());
+        if (auto found = consolidatedArray(*meta, key))
+            attributes = std::move(found->attributes);
     auto out = detail::openArrayAs(joinLocation(location_, key), options_, std::optional<Json>(std::in_place, n->second),
                                    std::move(attributes));
     // The array is this group's, under the path the group names it by.

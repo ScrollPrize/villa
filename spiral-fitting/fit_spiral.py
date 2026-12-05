@@ -4388,7 +4388,7 @@ if __name__ == '__main__':
         help='Object store the fit reads patch, PCL, fiber, track and '
              'outer-shell inputs from, and writes refreshed links to: a store '
              'file (.vcobj), or the endpoint of the vc_object_server serving one '
-             '(http://host:port, or ssh://host:port, with sftp:// as an alias, for '
+             '(https://host:port, or ssh://host:port, with sftp:// as an alias, for '
              "a server on another host's loopback port). A file a server holds is "
              'refused: pass its endpoint')
     parser.add_argument(
