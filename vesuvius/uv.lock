@@ -1064,6 +1064,20 @@ wheels = [
 ]
 
 [[package]]
+name = "inkrs"
+version = "0.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cf/07/6aa8d0636352f741748ea3dd1058314bb4975c792f005d4ba31e3f1e52c0/inkrs-0.3.1.tar.gz", hash = "sha256:c015d7f1e4d8f28b476a10c1b164f80f77a24288f5a4d519c64616a7d1f8084f", size = 3217991, upload-time = "2026-11-22T08:14:47.714Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a7/59/318c4d81493269900d8c6506e3e027fc7b8afdae35f2483943dd699055ef/inkrs-0.3.1-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:603b5cb5d197fd4a67b1afe538252813295833405690ae87d2692fc60f4df32a", size = 1079964, upload-time = "2026-11-22T08:14:43.053Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/48/4d8c4e030eb1c37fbdb69b7923e2ca71b455a696c1975a808e028f608d4f/inkrs-0.3.1-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:bc4eadc9de8980996000ba0ec96ab9c28904199f1dc87fb0ce795ccac4bc7ad8", size = 4551616, upload-time = "2026-11-22T08:14:44.668Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/60/ace844bd8b8483b399b27ebf4feab78e5cbf3fa7e0da7cefa8ae14a970a4/inkrs-0.3.1-cp39-abi3-win_amd64.whl", hash = "sha256:20e362541ba862f0de3224c0c3580feaadeaa33668b822c1428aa5b1c50d6477", size = 4512838, upload-time = "2026-11-22T08:14:46.114Z" },
+]
+
+[[package]]
 name = "ipykernel"
 version = "6.31.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2038,6 +2052,17 @@ wheels = [
 ]
 
 [[package]]
+name = "nvidia-cublas-cu12"
+version = "12.9.3.13"
+source = { registry = "https://pypi.nvidia.com/" }
+dependencies = [
+    { name = "nvidia-cuda-nvrtc-cu12" },
+]
+wheels = [
+    { url = "https://pypi.nvidia.com/nvidia-cublas-cu12/nvidia_cublas_cu12-12.9.3.13-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:d7d51055f161b317c7105ddaae90e71eda059026074ffef93cf7cde2886bfe72" },
+]
+
+[[package]]
 name = "nvidia-cuda-cupti"
 version = "13.0.85"
 source = { registry = "https://pypi.nvidia.com/" }
@@ -2053,6 +2078,14 @@ source = { registry = "https://pypi.nvidia.com/" }
 wheels = [
     { url = "https://pypi.nvidia.com/nvidia-cuda-nvrtc/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:ad9b6d2ead2435f11cbb6868809d2adeeee302e9bb94bcf0539c7a40d80e8575" },
     { url = "https://pypi.nvidia.com/nvidia-cuda-nvrtc/nvidia_cuda_nvrtc-13.0.88-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d27f20a0ca67a4bb34268a5e951033496c5b74870b868bacd046b1b8e0c3267b" },
+]
+
+[[package]]
+name = "nvidia-cuda-nvrtc-cu12"
+version = "12.9.86"
+source = { registry = "https://pypi.nvidia.com/" }
+wheels = [
+    { url = "https://pypi.nvidia.com/nvidia-cuda-nvrtc-cu12/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl", hash = "sha256:210cf05005a447e29214e9ce50851e83fc5f4358df8b453155d5e1918094dcb4" },
 ]
 
 [[package]]
@@ -3752,6 +3785,10 @@ gui = [
     { name = "napari" },
     { name = "pyqt6" },
 ]
+inkrs = [
+    { name = "inkrs", marker = "platform_machine == 'x86_64' or sys_platform != 'linux'" },
+    { name = "nvidia-cublas-cu12", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 label-transfer = [
     { name = "scipy" },
     { name = "vc-reader" },
@@ -3824,6 +3861,7 @@ requires-dist = [
     { name = "fastremap", marker = "extra == 'models'", specifier = ">=1.15" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.35.0" },
     { name = "huggingface-hub", marker = "extra == 'models'", specifier = ">=0.35.0" },
+    { name = "inkrs", marker = "(platform_machine == 'x86_64' and extra == 'inkrs') or (sys_platform != 'linux' and extra == 'inkrs')", specifier = ">=0.3.1" },
     { name = "ipykernel", marker = "extra == 'notebooks'", specifier = ">=6" },
     { name = "jupyterlab", marker = "extra == 'notebooks'", specifier = ">=4" },
     { name = "magicgui", marker = "extra == 'all'", specifier = ">=0.10.1" },
@@ -3843,6 +3881,7 @@ requires-dist = [
     { name = "numcodecs", marker = "extra == 'models'", specifier = ">=0.15.1,<0.17" },
     { name = "numpy", specifier = ">=2.0.2" },
     { name = "numpy", marker = "extra == 'volume-only'", specifier = ">=2.0.2" },
+    { name = "nvidia-cublas-cu12", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'inkrs'", specifier = ">=12.1,<13" },
     { name = "opencv-python-headless", marker = "extra == 'all'", specifier = ">=4.11.0.86" },
     { name = "opencv-python-headless", marker = "extra == 'models'", specifier = ">=4.11.0.86" },
     { name = "opencv-python-headless", marker = "extra == 'render'", specifier = ">=4.11.0.86" },
@@ -3904,7 +3943,7 @@ requires-dist = [
     { name = "wandb", extras = ["media"], marker = "extra == 'models'", specifier = ">=0.22.0" },
     { name = "wheel", marker = "extra == 'all'" },
 ]
-provides-extras = ["volume-only", "models", "render", "gui", "notebooks", "blending", "tests", "label-transfer", "all"]
+provides-extras = ["volume-only", "models", "render", "gui", "notebooks", "blending", "tests", "inkrs", "label-transfer", "all"]
 
 [[package]]
 name = "villa-gpu-manager"
