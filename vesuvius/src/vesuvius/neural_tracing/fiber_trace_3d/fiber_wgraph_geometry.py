@@ -68,12 +68,14 @@ def winding_settings(config):
     if distance_weight not in ('inverse_square','none'):
         raise ValueError('winding_distance_weight must be inverse_square or none')
     from .fiber_wgraph_links import link_settings
+    from .fiber_wgraph_surfaces import surface_settings
     return dict(optimizer=optimizer,weights=weights,lemon=dict(backend=lemon['backend'],capacity_scale=int(lemon['capacity_scale'])),
                 classification=classification,record_family=record_family,normal_sign=normal_sign,automatic=automatic,
                 dot_weight_power=dot_power,winding_distance_weight=distance_weight,
                 crossing_filter=bool(config.get('crossing_filter',False)),
                 fixed_object=fixed_object_settings(config),
                 scaffold_reference=scaffold_reference_settings(config),
+                surfaces=surface_settings(config),
                 manual_links=link_settings(config) if weights['manual']>0 else None)
 
 
@@ -418,7 +420,7 @@ def _step_cost_table(config):
                 step_cost_bins=int(t['bins']),step_cost_min=int(t['step_min']),step_cost_steps=int(t['steps']))
 
 
-def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign):
+def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=None):
     """Automatic, enclosure, sign and manual constraints with their type weights, aggregated.
 
     Every constraint is (a, b, target, weight, side) in node order: side 0 states the step b - a
@@ -474,12 +476,19 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign):
         links,report=manual_link_arcs(read_links(base),ids,family,paths,settings['manual_links'])
         counts['manual']=report
         part(links['a'],links['b'],links['target'],links['weight']*weights['manual'])
-    nodes=len(ids)
+    # Nodes after the fibers: the solved scaffold's (scaffold_reference), then one per surface.
+    nodes=len(ids);scaffold_node=None;surface_uuids=None
     if settings.get('scaffold_reference'):
         arcs,report=scaffold_reference_arcs(settings['scaffold_reference'],ids,weights)
         if not len(arcs['a']):raise ValueError('scaffold_reference: no cross constraint reaches the graph')
         part(arcs['a'],arcs['b'],arcs['target'],arcs['weight'],arcs['side'])
-        counts['scaffold_reference']=report;nodes+=1
+        counts['scaffold_reference']=report;scaffold_node=nodes;nodes+=1
+    if settings.get('surfaces'):
+        from .fiber_wgraph_surfaces import surface_arcs
+        arcs,report,surface_uuids=surface_arcs(settings['surfaces'],ids,family,paths,sign_run,nodes,
+            float(config.get('perpendicular_offset',.5)),settings['winding_distance_weight']=='inverse_square')
+        part(arcs['a'],arcs['b'],arcs['target'],arcs['weight'])
+        counts['surfaces']=report;nodes+=len(surface_uuids)
     merged={key:np.concatenate([entry[key] for entry in parts]) for key in ('a','b','target','weight','side')}
     positive=merged['weight']>0
     merged={key:value[positive] for key,value in merged.items()}
@@ -487,10 +496,12 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign):
     root,offset,fixed_report=fixed_object_groups(settings,ids)
     if fixed_report is not None:counts['fixed_object']=fixed_report
     if root is not None:
+        # Nodes after the fibers belong to no fixed group.
+        root=np.r_[root,np.full(nodes-len(ids),-1,np.int64)];offset=np.r_[offset,np.zeros(nodes-len(ids),np.int64)]
         merged=_contract_fixed_groups(merged,root,offset,fixed_report)
         if not len(merged['a']):raise ValueError('No winding constraints left outside the fixed groups')
     g=aggregate_arcs(merged['a'],merged['b'],merged['target'],merged['weight'],merged['side'])
-    g['nodes']=nodes
+    g.update(nodes=nodes,scaffold_node=scaffold_node,surface_uuids=surface_uuids)
     return g,counts,(root,offset)
 
 
@@ -535,15 +546,17 @@ def _solve_winding_direct(config):
     selected=_input_lineage(config,settings=settings)
     graph,paths,ids,family,normal_sign,timings=_read_winding_inputs(config,input_source,selected,stage='winding',modes=settings)
     phase=time.monotonic()
-    g,counts,(fixed_root,fixed_offset)=_assemble_arcs(config,settings,graph,paths,ids,family,normal_sign)
+    g,counts,(fixed_root,fixed_offset)=_assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,
+                                                      sign_run=selected['normal_sign'])
     if getattr(paths,'tag_counts',None) is not None:counts['record_family']=paths.tag_counts
     counts['handedness']=int(getattr(getattr(paths,'seam',None),'handedness',0))
     timings['native_winding_graph']=time.monotonic()-phase
     with CollectionReader(config['database']) as source:
         if source.source!=input_source:raise ValueError('Source changed during winding preparation')
     fibers=len(ids)
-    # One more node than fibers when a solved scaffold takes part as a fixed object (scaffold_reference).
-    n=int(g.pop('nodes'))
+    # Nodes after the fibers: a solved scaffold taking part as a fixed object (scaffold_reference)
+    # and the surfaces.
+    n=int(g.pop('nodes'));scaffold_node=g.pop('scaffold_node');surface_uuids=g.pop('surface_uuids')
     del graph,paths
     phase=time.monotonic()
     _,component=connected_components(coo_matrix((np.ones(len(g['a'])),(g['a'],g['b'])),shape=(n,n)),directed=False)
@@ -591,13 +604,22 @@ def _solve_winding_direct(config):
         component[members]=component[fixed_root[members]]
         residual=arc_residual(labels[g['b']]-labels[g['a']],g['target'],g['side'])
     if n>fibers:
-        # The scaffold's node is the origin of its component: the volume's windings there are the
-        # scaffold's own numbering. Then it leaves; only fibers are results.
-        labels=np.asarray(labels,np.int64).copy();x=np.asarray(x,float).copy()
-        attached=np.asarray(component)==np.asarray(component)[fibers]
-        labels[attached]-=labels[fibers];x[attached]-=x[fibers]
-        counts['scaffold_reference']['attached_fibers']=int(attached.sum())-1
-        labels=labels[:fibers];x=x[:fibers];component=np.asarray(component)[:fibers]
+        labels=np.asarray(labels,np.int64).copy();x=np.asarray(x,float).copy();component=np.asarray(component)
+        if scaffold_node is not None:
+            # The scaffold's node is the origin of its component: the volume's windings there are the
+            # scaffold's own numbering.
+            attached=component==component[scaffold_node]
+            labels[attached]-=labels[scaffold_node];x[attached]-=x[scaffold_node]
+            counts['scaffold_reference']['attached_fibers']=int(attached[:fibers].sum())
+        if surface_uuids is not None:
+            # The surfaces' windings go beside the result; only fibers are result rows.
+            start=n-len(surface_uuids)
+            fiber_components=set(component[:fibers].tolist())
+            in_fiber=np.array([c in fiber_components for c in component[start:].tolist()],bool)
+            counts['surfaces']['in_fiber_components']=int(in_fiber.sum())
+            write(root/'surface_windings.json',dict(uuids=list(surface_uuids),selected_winding=labels[start:].tolist(),
+                winding_mean=x[start:].tolist(),component=component[start:].tolist(),in_fiber_component=in_fiber.tolist()))
+        labels=labels[:fibers];x=x[:fibers];component=component[:fibers]
         n=fibers
     timings['solve']=time.monotonic()-phase
     summary=dict(fibers=n,arcs=len(g['a']),one_sided_arcs=int((g['side']!=0).sum()),seconds=timings['solve'],method=method,
