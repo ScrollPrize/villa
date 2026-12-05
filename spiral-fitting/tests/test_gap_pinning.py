@@ -820,6 +820,14 @@ def test_hole_membrane_ramps_across_a_coverage_hole_and_leaves_supported_nodes()
     assert float(sheet5[hole].min()) >= 3 - 1e-6 and float(sheet5[hole].max()) <= 9 + 1e-6
     torch.testing.assert_close(membrane.delta[:, 4], plain.delta[:, 4])
     torch.testing.assert_close(membrane.delta[:, 6], plain.delta[:, 6])
+    # With a size limit only the nodes near the supported rows are re-solved
+    # (near the seam the strip runs on into sheets 4 and 6, whose pins are
+    # within the limit along it).
+    limited = build_target(make(), pins, _settings(params, **base, hole_membrane_reach_voxels=reach,
+                                                  hole_membrane_max_voxels=30.0))
+    middle = (rows > 90) & (rows < 150)
+    torch.testing.assert_close(limited.delta[:, 5, 4:-4][middle], plain.delta[:, 5, 4:-4][middle])
+    assert not torch.equal(limited.delta[:, 5], plain.delta[:, 5])
 
 
 def test_hole_membrane_is_off_by_default():

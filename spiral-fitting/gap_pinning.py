@@ -128,6 +128,10 @@ class PinTableSettings:
     # (membrane_hole_fill). 0 (the default) leaves holes as the fill and the
     # cross-sheet solve make them.
     hole_membrane_reach_voxels: float = 0.0
+    # Only nodes within this many voxels of a pinned node of their sheet are
+    # re-solved (larger unsupported regions, e.g. sheets or heights without
+    # any fiber, keep their target); 0: no limit.
+    hole_membrane_max_voxels: float = 0.0
     hole_membrane_max_iterations: int = 3000
 
 
@@ -506,18 +510,25 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     it moves a node from the fitted table. Held nodes are unchanged."""
     reach = float(settings.hole_membrane_reach_voxels)
     A = radii_on_strip(radii, geom) + D
-    held = pinned_nodes.to(torch.float64)
     u_index = torch.arange(geom.num_u, device=geom.work, dtype=torch.float64)
     arc = 2 * math.pi * (u_index / geom.T).clamp(min=0.5) * float(dr) / geom.T
+
+    def near(distance):
+        mask = _box_sum_last(pinned_nodes.to(torch.float32), (distance / arc).round().long())
+        rows = int(round(distance / geom.row_spacing))
+        return _box_sum_last(mask.transpose(0, 1), rows).transpose(0, 1) > 0.5
+
     half_u = (reach / arc).round().long()
     half_z = int(round(reach / geom.row_spacing))
-    held = _box_sum_last(held, half_u)
-    held = _box_sum_last(held.transpose(0, 1), half_z).transpose(0, 1) > 0.5
+    held = near(reach)
+    limit = float(getattr(settings, 'hole_membrane_max_voxels', 0.0) or 0.0)
+    if limit > reach:
+        held |= ~near(limit)
     low, high = sheet_range
     column_held = (u_index < max(low, 1) * geom.T + 1) | (u_index >= (high + 1) * geom.T)
     held |= column_held[None, :]
     free = ~held
-    report = {'reach_voxels': reach, 'half_width_z_rows': half_z,
+    report = {'reach_voxels': reach, 'max_voxels': limit, 'half_width_z_rows': half_z,
               'half_width_theta_nodes_min_max': [int(half_u.min()), int(half_u.max())],
               'free_nodes': int(free.sum()), 'grid_nodes': int(free.numel())}
     if not bool(free.any()):
