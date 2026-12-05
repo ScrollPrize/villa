@@ -121,6 +121,7 @@ For opt-in memory-pressure-aware budgets and selective compound-channel reads, s
 | Batched bicubic surface positions/tangents, linear or triangle fields, explicit validity; CPU/CUDA | `resident_sampling.hpp`: `sampling::prepareSurfaces`, `sampleSurfaces` | `grid/derivatives.hpp`, `grid/points.hpp`, `sampling/` | `resident.GridField`, `torch.surface_derivatives`, `torch.surface_points` |
 | Pixel-centre field tiles with border replication; CPU/CUDA | `resident_sampling.hpp`: `sampling::Tile`, `sampleFieldTile`, `sampleSurfaceTile` | `sampling_math.hpp`, `sampling/` | `resident.sample_field_tile` |
 | Label lookup through a surface correspondence, distance rejection and seam provenance; CPU/CUDA | `sampling.hpp`: `projection::RasterRequest`, `transfer` | `projection/transfer.cpp`, `projection/kernels.cu` | `resident.SurfaceTransfer` |
+| Surface quad preparation, 3×3×3 cell-grid k-NN vertex search, Voronoi nearest-triangle UV lookup, and masked Jacobi UV smoothing (float64 CPU) | `sampling.hpp`: `projection::prepareSurfaceQuads`, `gridVertexQuery`, `locateTriangles`, `jacobiFillUv` | `projection/surface_locate.cpp` | `resident.prepare_surface_quads`, `grid_vertex_query`, `locate_surface_triangles`, `jacobi_fill_uv` |
 | Binary support swept through a surface normal band; CPU/CUDA | `sampling.hpp`: `projection::MaskBand`, `projectMask` | `projection/common.hpp`, `grid/points.hpp`, `projection/mask.cpp`, `projection/kernels.cu` | `resident.project_mask` |
 
 Resident arrays are already loaded host or device buffers. Their forward samples
