@@ -591,3 +591,99 @@ def test_vc3d_label_zarrs_record_their_generation(tmp_path):
     tifffile.imwrite(plain / "plain_inklabels.tif", np.ones((4, 4), dtype=np.uint8))
     assert convert_image(plain / "plain_inklabels.tif", levels=2)["status"] == "written"
     assert recorded_vc3d_generation(plain / "plain_inklabels.zarr") is None
+
+
+def test_vc3d_set_publishes_all_masks_or_keeps_the_previous_ones(tmp_path, monkeypatch):
+    import os
+
+    from vesuvius.ink_detection.data.segment import recorded_vc3d_generation
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    inputs = find_target_images(tmp_path)
+    assert list(run_conversion(inputs, workers=1, levels=2, overwrite=True)["errors"]) == []
+    first = recorded_vc3d_generation(tmp_path / "seg_inklabels.zarr")
+
+    # A newer save whose publication fails after the first Zarr is installed.
+    _vc3d_store(tmp_path, 2, (12, 12))
+    real_replace = os.replace
+    installs = []
+
+    def failing_replace(source, destination):
+        if ".converting-" in Path(source).name:
+            installs.append(destination)
+            if len(installs) == 2:
+                raise OSError("disk full")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=True)
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert len(list(outcome["errors"])) == 2
+    assert not any(result["status"] == "written" for result in outcome["results"])
+    # Both masks are still the first save's, and nothing is left behind.
+    for name in ("seg_inklabels.zarr", "seg_supervision_mask.zarr"):
+        assert recorded_vc3d_generation(tmp_path / name) == first
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith(".")) == []
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[3, 3]) == 1
+
+
+def test_retry_without_overwrite_refuses_outputs_of_an_older_vc3d_save(tmp_path, capsys):
+    from vesuvius.ink_detection.data.segment import recorded_vc3d_generation
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    inputs = find_target_images(tmp_path)
+    assert list(run_conversion(inputs, workers=1, levels=2, overwrite=False)["errors"]) == []
+    first = recorded_vc3d_generation(tmp_path / "seg_inklabels.zarr")
+    # A new save, and only part of the earlier conversion left in place.
+    _vc3d_store(tmp_path, 2, (12, 12))
+    import shutil
+
+    shutil.rmtree(tmp_path / "seg_supervision_mask.zarr")
+
+    # Without --overwrite the old ink Zarr is not kept beside a new
+    # supervision mask: the run fails and publishes nothing.
+    assert main([str(tmp_path), "--workers", "1", "--levels", "2"]) == 1
+    assert "--overwrite" in capsys.readouterr().out
+    assert recorded_vc3d_generation(tmp_path / "seg_inklabels.zarr") == first
+    assert not (tmp_path / "seg_supervision_mask.zarr").exists()
+
+    # With --overwrite both come from the new save.
+    assert main([str(tmp_path), "--workers", "1", "--levels", "2", "--overwrite"]) == 0
+    second = recorded_vc3d_generation(tmp_path / "seg_inklabels.zarr")
+    assert second != first
+    assert recorded_vc3d_generation(tmp_path / "seg_supervision_mask.zarr") == second
+
+    # A retry of the settled save skips its outputs, as for any label.
+    assert main([str(tmp_path), "--workers", "1", "--levels", "2"]) == 0
+    assert "0 written, 2 skipped, 0 failed" in capsys.readouterr().out
+
+
+def test_v1_vc3d_export_with_a_tiff_validation_mask_converts_as_one_set(tmp_path):
+    from vesuvius.ink_detection.data.segment import (
+        recorded_vc3d_generation,
+        recorded_vc3d_label_kinds,
+    )
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(tmp_path / "seg_validation_mask.tiff", validation)
+    inputs = find_target_images(tmp_path)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    assert sum(result["status"] == "written" for result in outcome["results"]) == 3
+    outputs = [
+        tmp_path / f"seg_{kind}.zarr"
+        for kind in ("inklabels", "supervision_mask", "validation_mask")
+    ]
+    assert len({recorded_vc3d_generation(path) for path in outputs}) == 1
+    for path in outputs:
+        assert recorded_vc3d_label_kinds(path) == [
+            "inklabels",
+            "supervision_mask",
+            "validation_mask",
+        ]

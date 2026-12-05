@@ -107,15 +107,18 @@ def interrupted_vc3d_save(label_path: str | Path) -> str | None:
 
 
 VC3D_GENERATION_ATTR = "vc3d_label_generation"
+# The label kinds of the VC3D save a Zarr was converted from: a complete
+# conversion has a Zarr of each, all from that save.
+VC3D_KINDS_ATTR = "vc3d_label_kinds"
 
 
-def vc3d_label_generation(label_path: str | Path) -> str | None:
-    """Content hash of a VC3D store's label TIFF set, or None outside one.
+def _vc3d_label_files(label_path: str | Path) -> dict[str, Path] | None:
+    """The label TIFFs of a VC3D save by kind, or None outside a VC3D store.
 
     A label TIFF belongs to a VC3D store when its version's
     ``<segment>_inklabels[_vN].json`` sidecar or ``.json.saving`` record
-    exists. The hash covers every label kind of that version, so a save
-    that replaces any of them changes it. Other TIFFs have no generation.
+    exists. VC3D writes ``.tif``; a ``.tiff`` beside them (a validation
+    mask added by hand, for example) belongs to the set too.
     """
     label_path = Path(label_path)
     parsed = parse_label_asset_path(label_path)
@@ -128,17 +131,42 @@ def vc3d_label_generation(label_path: str | Path) -> str | None:
     sidecar = directory / f"{prefix}_inklabels{version_suffix}.json"
     if not sidecar.exists() and not sidecar.with_name(sidecar.name + ".saving").exists():
         return None
-    digest = hashlib.sha256()
+    files: dict[str, Path] = {}
     for suffix, kind in _LABEL_SUFFIXES:
-        path = directory / f"{prefix}{suffix}{version_suffix}.tif"
-        sha = _file_sha256(path) if path.is_file() else "-"
+        for extension in (".tif", ".tiff"):
+            path = directory / f"{prefix}{suffix}{version_suffix}{extension}"
+            if path.is_file():
+                files[kind] = path
+                break
+    return files
+
+
+def vc3d_label_generation(label_path: str | Path) -> str | None:
+    """Content hash of a VC3D store's label TIFF set, or None outside one.
+
+    The hash covers every label kind of the TIFF's version, so a save that
+    replaces any of them changes it. Other TIFFs have no generation.
+    """
+    files = _vc3d_label_files(label_path)
+    if files is None:
+        return None
+    digest = hashlib.sha256()
+    for _, kind in _LABEL_SUFFIXES:
+        path = files.get(kind)
+        sha = _file_sha256(path) if path is not None else "-"
         digest.update(f"{kind}:{sha}\n".encode())
     return digest.hexdigest()
 
 
-def recorded_vc3d_generation(zarr_path: str | Path) -> str | None:
-    """The VC3D generation a label Zarr was converted from, if recorded."""
-    zarr_path = Path(zarr_path)
+def vc3d_label_kinds(label_path: str | Path) -> list[str] | None:
+    """The label kinds of a VC3D save, in label order, or None outside one."""
+    files = _vc3d_label_files(label_path)
+    if files is None:
+        return None
+    return [kind for _, kind in _LABEL_SUFFIXES if kind in files]
+
+
+def _zarr_attrs(zarr_path: Path) -> dict | None:
     for name, key in ((".zattrs", None), ("zarr.json", "attributes")):
         metadata = zarr_path / name
         if not metadata.is_file():
@@ -149,31 +177,72 @@ def recorded_vc3d_generation(zarr_path: str | Path) -> str | None:
             return None
         if key is not None:
             attrs = attrs.get(key) or {}
-        value = attrs.get(VC3D_GENERATION_ATTR) if isinstance(attrs, dict) else None
-        return None if value in (None, "") else str(value)
+        return attrs if isinstance(attrs, dict) else None
     return None
 
 
-def _refuse_mixed_vc3d_generations(paths: list[Path | None]) -> None:
-    """Refuse label Zarrs of one version converted from different VC3D saves."""
-    by_version: dict[int, dict[Path, str | None]] = {}
-    for path in paths:
-        if path is None or path.suffix.lower() != ".zarr":
-            continue
-        parsed = parse_label_asset_path(path)
-        if parsed is None:
-            continue
-        by_version.setdefault(int(parsed["version_num"]), {})[path] = (
-            recorded_vc3d_generation(path)
+def recorded_vc3d_generation(zarr_path: str | Path) -> str | None:
+    """The VC3D generation a label Zarr was converted from, if recorded."""
+    attrs = _zarr_attrs(Path(zarr_path)) or {}
+    value = attrs.get(VC3D_GENERATION_ATTR)
+    return None if value in (None, "") else str(value)
+
+
+def recorded_vc3d_label_kinds(zarr_path: str | Path) -> list[str] | None:
+    """The label kinds of the VC3D save a Zarr was converted from, if recorded."""
+    attrs = _zarr_attrs(Path(zarr_path)) or {}
+    value = attrs.get(VC3D_KINDS_ATTR)
+    if not isinstance(value, list):
+        return None
+    return [str(kind) for kind in value]
+
+
+def _refuse_incomplete_vc3d_sets(selected: dict[str, Path | None]) -> None:
+    """Refuse selected label Zarrs that are not one complete VC3D conversion.
+
+    Once any selected Zarr was converted from a VC3D save, every selected
+    Zarr must be of that version and save, and each kind the save has must
+    be selected. Anything else pairs masks from different edits: a
+    conversion that stopped partway, or a newer save's ink with an older
+    supervision mask. Zarrs without a VC3D generation pair as before.
+    """
+    chosen = {
+        kind: path
+        for kind, path in selected.items()
+        if path is not None and path.suffix.lower() == ".zarr"
+    }
+    recorded = {
+        kind: (path, recorded_vc3d_generation(path)) for kind, path in chosen.items()
+    }
+    vc3d = {kind: entry for kind, entry in recorded.items() if entry[1] is not None}
+    if not vc3d:
+        return
+    directory = next(iter(chosen.values())).parent
+    names = ", ".join(sorted(path.name for path in chosen.values()))
+    if len({generation for _, generation in recorded.values()}) > 1:
+        raise ValueError(
+            f"{directory}: {names} were converted from different VC3D saves; "
+            f"convert the label TIFFs again with --overwrite"
         )
-    for recorded in by_version.values():
-        generations = set(recorded.values())
-        if len(generations) > 1 and generations != {None}:
-            names = ", ".join(sorted(path.name for path in recorded))
+    versions = {
+        int(parse_label_asset_path(path)["version_num"]) for path in chosen.values()
+    }
+    if len(versions) > 1:
+        raise ValueError(
+            f"{directory}: {names} are different label versions of a VC3D save; "
+            f"convert that version's label TIFFs again with --overwrite, or set "
+            f"label_version"
+        )
+    for path, _ in vc3d.values():
+        kinds = recorded_vc3d_label_kinds(path)
+        if kinds is None:
+            continue
+        missing = sorted(kind for kind in kinds if kind not in chosen)
+        if missing:
             raise ValueError(
-                f"{next(iter(recorded)).parent}: {names} were converted from "
-                f"different VC3D saves; convert the label TIFFs again with "
-                f"--overwrite"
+                f"{directory}: the VC3D save {path.name} was converted from also "
+                f"has {', '.join(missing)}, which has no label Zarr of that "
+                f"version; convert the label TIFFs again with --overwrite"
             )
 
 
@@ -256,13 +325,13 @@ def discover_segment_labels(
         _warn_if_validation_unused(
             segment, selected.get("validation_mask"), normalized_extension
         )
-        chosen = [
-            selected["inklabels"],
-            selected["supervision_mask"],
-            selected.get("validation_mask"),
-        ]
-        _refuse_interrupted_vc3d_saves(chosen)
-        _refuse_mixed_vc3d_generations(chosen)
+        chosen = {
+            "inklabels": selected["inklabels"],
+            "supervision_mask": selected["supervision_mask"],
+            "validation_mask": selected.get("validation_mask"),
+        }
+        _refuse_interrupted_vc3d_saves(list(chosen.values()))
+        _refuse_incomplete_vc3d_sets(chosen)
         return replace(
             segment,
             inklabels=selected["inklabels"],
@@ -289,7 +358,7 @@ def discover_segment_labels(
             segment, selected_paths["validation_mask"], normalized_extension
         )
     _refuse_interrupted_vc3d_saves(list(selected_paths.values()))
-    _refuse_mixed_vc3d_generations(list(selected_paths.values()))
+    _refuse_incomplete_vc3d_sets(selected_paths)
     return replace(
         segment,
         inklabels=selected_paths["inklabels"],

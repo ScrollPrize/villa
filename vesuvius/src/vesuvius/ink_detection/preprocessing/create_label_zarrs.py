@@ -17,9 +17,13 @@ from vc_reader.reader import ZarrWriter, create_group, ome_multiscales, write_py
 
 from vesuvius.ink_detection.data.segment import (
     VC3D_GENERATION_ATTR,
+    VC3D_KINDS_ATTR,
     interrupted_vc3d_save,
     parse_label_asset_path,
+    recorded_vc3d_generation,
+    recorded_vc3d_label_kinds,
     vc3d_label_generation,
+    vc3d_label_kinds,
 )
 from vesuvius.ink_detection.label_zarr import (
     ARRAY_DIMENSIONS,
@@ -324,6 +328,54 @@ def _publish_staged(staged: Path, output_path: Path) -> None:
     os.replace(staged, output_path)
 
 
+def _previous_path(output_path: Path) -> Path:
+    """Where a published Zarr waits while its set is replaced."""
+    return output_path.with_name(f".{output_path.name}.previous-{os.getpid()}")
+
+
+def _publish_staged_set(pairs: list[tuple[Path, Path]]) -> None:
+    """Install each staged Zarr at its output, all of them or none.
+
+    The outputs in place are moved aside first and put back if any step
+    fails, so a failure leaves the previous conversion as it was. A reader
+    between two renames sees Zarrs from two saves, which label discovery
+    refuses rather than pairs.
+    """
+    moved: list[tuple[Path, Path]] = []
+    installed: list[Path] = []
+    try:
+        for _, output_path in pairs:
+            if output_path.exists():
+                previous = _previous_path(output_path)
+                _remove_tree(previous)
+                os.replace(output_path, previous)
+                moved.append((previous, output_path))
+        for staged, output_path in pairs:
+            os.replace(staged, output_path)
+            installed.append(output_path)
+    except BaseException:
+        for output_path in installed:
+            _remove_tree(output_path)
+        for previous, output_path in moved:
+            os.replace(previous, output_path)
+        raise
+    for previous, _ in moved:
+        _remove_tree(previous)
+
+
+def _vc3d_output_problem(output_path: Path, generation: str, kinds: list[str]) -> str | None:
+    """Explain why an existing Zarr is not this VC3D save's, or return None."""
+    if (
+        recorded_vc3d_generation(output_path) == generation
+        and recorded_vc3d_label_kinds(output_path) == kinds
+    ):
+        return None
+    return (
+        f"{output_path} was not converted from the current VC3D save of these "
+        f"labels; convert again with --overwrite so the masks come from one save"
+    )
+
+
 def convert_image(
     input_path: Path,
     *,
@@ -344,20 +396,31 @@ def convert_image(
     if problem is not None:
         raise ValueError(problem)
     output_path = input_path.with_suffix(".zarr")
+    generation = vc3d_label_generation(input_path)
+    kinds = vc3d_label_kinds(input_path) if generation is not None else None
     if not overwrite and output_path.exists():
+        # An existing Zarr of a VC3D save is kept only when it is this save's
+        # conversion; keeping an older one would pair masks of two saves.
+        if generation is not None:
+            stale = _vc3d_output_problem(output_path, generation, kinds or [])
+            if stale is not None:
+                raise ValueError(stale)
         return {
             "status": "skipped",
             "input": str(input_path),
             "output": str(output_path),
         }
-    generation = vc3d_label_generation(input_path)
     if expected_generation is not None and generation != expected_generation:
         raise ValueError(
             _vc3d_generation_problem(input_path, expected_generation)
             or f"{input_path}: VC3D labels changed before conversion"
         )
     target_path = output_path if generation is None else _staging_path(output_path)
-    extra_attrs = None if generation is None else {VC3D_GENERATION_ATTR: generation}
+    extra_attrs = (
+        None
+        if generation is None
+        else {VC3D_GENERATION_ATTR: generation, VC3D_KINDS_ATTR: kinds}
+    )
     if generation is not None:
         _remove_tree(target_path)
     downsample_mode: Literal["nearest", "mean"] = (
@@ -470,8 +533,23 @@ def _publish_vc3d_sets(
                 _remove_tree(Path(result["staged"]))
                 errors.append({"input": result["input"], "error": problem})
             continue
+        try:
+            _publish_staged_set(
+                [(Path(result["staged"]), Path(result["output"])) for result in members]
+            )
+        except OSError as exc:
+            for result in members:
+                _remove_tree(Path(result["staged"]))
+                errors.append(
+                    {
+                        "input": result["input"],
+                        "error": f"could not publish this VC3D save's label Zarrs "
+                        f"({exc}); the previous ones were kept",
+                    }
+                )
+            continue
         for result in members:
-            _publish_staged(Path(result.pop("staged")), Path(result["output"]))
+            result.pop("staged")
             result["status"] = "written"
             published.append(result)
     return published
