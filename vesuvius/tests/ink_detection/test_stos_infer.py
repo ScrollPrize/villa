@@ -203,6 +203,115 @@ def test_infer_surface_full_resolution_samples_full_grid(tmp_path: Path, tile: i
     np.testing.assert_allclose(full_HW, infer_surface(model, vol, dense_dir, **kwargs), atol=1e-6)
 
 
+@pytest.mark.parametrize("tile", (7, 2048))
+def test_infer_surface_full_resolution_keeps_vertices_beside_holes(tmp_path: Path, tile: int) -> None:
+    from vc_reader import tifxyz
+
+    torch.manual_seed(0)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided",
+        field_width=8,
+        field_stride=4,
+        ink_head="linear",
+        view_side=64,
+    )
+    model = stos(config).eval()
+    rng = np.random.default_rng(4)
+    vol = _ArrayVolume(rng.integers(40, 220, size=(96, 96, 96), dtype=np.uint8))
+    rr_HW, cc_HW = np.meshgrid(np.arange(9, dtype=np.float32), np.arange(10, dtype=np.float32), indexing="ij")
+    xyz_HW3 = np.stack([14.0 + 4.0 * cc_HW, 12.0 + 4.0 * rr_HW, 40.0 + 0.5 * rr_HW + 0.1 * (cc_HW - 5.0) ** 2], axis=-1)
+    xyz_HW3[4, 5] = -1.0  # the cells below and to the right of (3, 4), (3, 5) and (4, 4) lose a corner
+    xyz_HW3[:, 9] = -1.0  # and those of the last valid column
+    surf_dir = tmp_path / "surf"
+    tifxyz.write(str(surf_dir), tifxyz.Surface(xyz_HW3, scale=(0.25, 0.25)), overwrite=True, mask=False)
+    kwargs = dict(scale=1.0, batch_size=4, step=32, device=torch.device("cpu"), use_autocast=False)
+
+    stored_HW = infer_surface(model, vol, surf_dir, **kwargs)
+    full_HW = infer_surface(model, vol, surf_dir, full_resolution=True, tile=tile, **kwargs)
+
+    surface = tifxyz.read(surf_dir, mask=False)
+    np.testing.assert_array_equal(np.isfinite(full_HW[::4, ::4]), surface.valid)
+    np.testing.assert_allclose(full_HW[::4, ::4], stored_HW, atol=1e-6)
+    assert np.isnan(full_HW[13, 17]) and np.isnan(full_HW[17, 21]) and np.isnan(full_HW[10, 33])
+
+
+@pytest.mark.parametrize("scale", (0.05, float(np.float32(0.05))))  # the published meshes store float32 0.05
+def test_full_resolution_points_copy_stored_vertices_far_from_origin(tmp_path: Path, scale: float) -> None:
+    from vc_reader import tifxyz
+
+    from vesuvius.ink_detection.stos.infer import _full_resolution_points
+
+    rr_HW, cc_HW = np.meshgrid(np.arange(2200, dtype=np.float32), np.arange(4, dtype=np.float32), indexing="ij")
+    xyz_HW3 = np.stack([3.0 * cc_HW + 0.01 * rr_HW, 2.0 * rr_HW, 7.0 + np.sin(rr_HW / 9.0) + 0.3 * cc_HW], axis=-1)
+    xyz_HW3[1948, 1] = xyz_HW3[2052, 1] = -1.0
+    xyz_HW3[2100:2102, 2] = -1.0
+    surf_dir = tmp_path / "surf"
+    tifxyz.write(str(surf_dir), tifxyz.Surface(xyz_HW3, scale=(scale, scale)), overwrite=True, mask=False)
+    surface = tifxyz.read(surf_dir, mask=False)
+    assert surface.full_shape == (44000, 80)
+
+    # From a tile start of 38912, start * 0.05 + i * 0.05 misses integers in double but not once rounded to float.
+    for start, size in (((38912, 0), (130, 61)), ((41003, 7), (60, 50)), ((41960, 0), (85, 61)), ((0, 0), (45, 61))):
+        xyz_hw3, valid_hw = _full_resolution_points(surface, start, size)
+        raw_xyz_hw3, raw_valid_hw = surface.resample_full(start, size)
+        rows = np.arange(start[0], start[0] + size[0])
+        cols = np.arange(start[1], start[1] + size[1])
+        on_r, on_c = rows % 20 == 0, cols % 20 == 0  # scale 0.05: stored vertex i is pixel 20 i
+        vertex = np.ix_(rows[on_r] // 20, cols[on_c] // 20)
+        pixel = np.ix_(np.flatnonzero(on_r), np.flatnonzero(on_c))
+        stored_valid = surface.valid[vertex]
+        np.testing.assert_array_equal(valid_hw[pixel], stored_valid)
+        np.testing.assert_array_equal(xyz_hw3[pixel][stored_valid], surface.xyz[vertex][stored_valid])
+        off_vertex = np.ones(size, dtype=bool)
+        off_vertex[pixel] = False
+        np.testing.assert_array_equal(valid_hw[off_vertex], raw_valid_hw[off_vertex])
+        np.testing.assert_array_equal(xyz_hw3[off_vertex], raw_xyz_hw3[off_vertex])
+    raw_xyz_hw3, raw_valid_hw = surface.resample_full((41020, 20), (1, 1))
+    xyz_hw3, valid_hw = _full_resolution_points(surface, (41020, 20), (1, 1))
+    assert not raw_valid_hw[0, 0] and valid_hw[0, 0]
+    np.testing.assert_array_equal(xyz_hw3[0, 0], surface.xyz[2051, 1])
+
+
+def test_infer_surface_full_resolution_refuses_interpolating_across_components(tmp_path: Path) -> None:
+    from vc_reader import tifxyz
+
+    torch.manual_seed(0)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided",
+        field_width=8,
+        field_stride=4,
+        ink_head="linear",
+        view_side=64,
+    )
+    model = stos(config).eval()
+    rng = np.random.default_rng(5)
+    vol = _ArrayVolume(rng.integers(40, 220, size=(96, 96, 96), dtype=np.uint8))
+    kwargs = dict(scale=1.0, batch_size=4, step=32, device=torch.device("cpu"), use_autocast=False)
+    rr_HW, cc_HW = np.meshgrid(np.arange(4, dtype=np.float32), np.arange(4, dtype=np.float32), indexing="ij")
+    xyz_HW3 = np.stack([14.0 + 4.0 * cc_HW, 12.0 + 4.0 * rr_HW, np.where(cc_HW < 2, 30.0, 60.0)], axis=-1)
+
+    joined = tmp_path / "joined"
+    surface = tifxyz.Surface(xyz_HW3, scale=(0.5, 0.5), extra={"components": [[0, 2], [2, 4]]})
+    tifxyz.write(str(joined), surface, overwrite=True, mask=False)
+    assert infer_surface(model, vol, joined, **kwargs).shape == (4, 4)
+    with pytest.raises(ValueError, match="between stored columns 1 and 2"):
+        infer_surface(model, vol, joined, full_resolution=True, **kwargs)
+
+    padded = tmp_path / "padded"  # as Lasagna's export: an invalid column between the pieces
+    padded_HW3 = np.insert(xyz_HW3, 2, -1.0, axis=1)
+    surface = tifxyz.Surface(padded_HW3, scale=(0.5, 0.5), extra={"components": [[0, 2], [3, 5]]})
+    tifxyz.write(str(padded), surface, overwrite=True, mask=False)
+    full_HW = infer_surface(model, vol, padded, full_resolution=True, **kwargs)
+    expected_HW = np.zeros((8, 10), dtype=bool)
+    expected_HW[:7, :2] = expected_HW[:7, 6:9] = True  # pixel 7 and column 9 lie past the last vertex
+    expected_HW[0:7:2, 2] = True  # the vertices of stored column 1; its cells to the right have a missing corner
+    np.testing.assert_array_equal(np.isfinite(full_HW), expected_HW)
+
+
 def test_full_resolution_requires_tifxyz(tmp_path: Path) -> None:
     argv = ["--checkpoint", str(tmp_path / "missing.pt"), "--volume", str(tmp_path / "missing.zarr")]
     argv += ["--out", str(tmp_path / "out.zarr"), "--bbox", "0", "0", "0", "8", "8", "8", "--full-resolution"]

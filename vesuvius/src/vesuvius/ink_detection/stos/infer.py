@@ -246,12 +246,13 @@ def infer_surface(
             raise ValueError(f"{tifxyz_dir}: no valid surface points")
         return prob_HW
 
+    _check_component_seams(surface, tifxyz_dir)
     rows, cols = surface.full_shape
     prob_HW = np.full((rows, cols), np.nan, dtype=np.float32)
     found = False
     for r0 in range(0, rows, tile):
         for c0 in range(0, cols, tile):
-            xyz_hw3, valid_hw = surface.resample_full((r0, c0), (min(tile, rows - r0), min(tile, cols - c0)))
+            xyz_hw3, valid_hw = _full_resolution_points(surface, (r0, c0), (min(tile, rows - r0), min(tile, cols - c0)))
             tile_hw = _infer_grid(model, volume, xyz_hw3, valid_hw, **kwargs)
             if tile_hw is not None:
                 prob_HW[r0 : r0 + tile_hw.shape[0], c0 : c0 + tile_hw.shape[1]] = tile_hw
@@ -259,6 +260,55 @@ def infer_surface(
     if not found:
         raise ValueError(f"{tifxyz_dir}: no valid surface points")
     return prob_HW
+
+
+def _full_resolution_points(surface, start: tuple[int, int], size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Points and validity of the full-resolution pixels ``start`` to ``start + size`` (``resample_full``), except
+    that a pixel on a stored vertex gets that vertex and its validity. ``resample_full`` samples the cell below and
+    to the right of a vertex, so it drops a valid vertex whose cell there has a missing corner."""
+    xyz_hw3, valid_hw = surface.resample_full(start, size)
+    xyz_hw3 = np.array(xyz_hw3, dtype=np.float32)
+    valid_hw = np.array(valid_hw, dtype=bool)
+    on_vertex = []
+    for a in range(2):
+        # The raster's grid positions as vc_reader computes them: start * scale + i * scale in double, then float.
+        step = float(surface.scale[a])
+        pos = (np.float64(start[a]) * step + np.arange(size[a], dtype=np.float64) * step).astype(np.float32)
+        hit = (pos == np.floor(pos)) & (pos <= surface.shape[a] - 1)
+        on_vertex.append((np.flatnonzero(hit), pos[hit].astype(np.int64)))
+    (pix_r, vert_r), (pix_c, vert_c) = on_vertex
+    if pix_r.size and pix_c.size:
+        stored_valid = surface.valid[np.ix_(vert_r, vert_c)]
+        stored_xyz = surface.xyz[np.ix_(vert_r, vert_c)]
+        xyz_hw3[np.ix_(pix_r, pix_c)] = np.where(stored_valid[..., None], stored_xyz, np.nan)
+        valid_hw[np.ix_(pix_r, pix_c)] = stored_valid
+    return xyz_hw3, valid_hw
+
+
+def _check_component_seams(surface, tifxyz_dir: Path) -> None:
+    """``resample_full`` ignores ``meta.json`` "components" (column ranges of separate pieces, which
+    ``vc_render_tifxyz`` never interpolates across). Refuse a surface where it would interpolate across one."""
+    extra = surface.extra
+    ranges = extra.get("components") if isinstance(extra, dict) else None
+    if not isinstance(ranges, list):
+        return
+    cols = surface.shape[1]
+    piece = -1 - np.arange(cols)  # as vc_reader's grid: an unlisted column is a piece of its own
+    pieces = 0
+    for r in ranges:
+        if isinstance(r, (list, tuple)) and len(r) >= 2 and all(isinstance(v, (int, float)) for v in r[:2]):
+            piece[max(int(r[0]), 0) : min(int(r[1]), cols)] = pieces
+            pieces += 1
+    if pieces == 0:
+        return
+    seams = np.flatnonzero(piece[:-1] != piece[1:])
+    bridged = seams[(surface.valid[:, seams] & surface.valid[:, seams + 1]).any(axis=0)]
+    if bridged.size:
+        c = int(bridged[0])
+        raise ValueError(
+            f"{tifxyz_dir}: --full-resolution would interpolate between stored columns {c} and {c + 1}, which "
+            'meta.json "components" puts in different pieces; run without --full-resolution'
+        )
 
 
 def _infer_grid(
