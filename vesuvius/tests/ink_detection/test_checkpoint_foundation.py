@@ -123,6 +123,31 @@ def test_weights_only_requires_only_model_at_restore_use_point():
         )
 
 
+def test_weights_only_initialises_ema_from_loaded_weights():
+    source = nn.Linear(2, 1)
+    with torch.no_grad():
+        source.weight.fill_(11.0)
+        source.bias.fill_(13.0)
+    destination = nn.Linear(2, 1)
+    ema_destination = deepcopy(destination)
+    optimizer = torch.optim.SGD(destination.parameters(), lr=0.7)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+
+    next_step, ema_step = restore_training_state(
+        destination,
+        optimizer,
+        scheduler,
+        {"model": source.state_dict()},
+        "weights.pth",
+        load_weights_only=True,
+        ema_model=ema_destination,
+    )
+
+    assert (next_step, ema_step) == (0, 0)
+    torch.testing.assert_close(ema_destination.weight, source.weight)
+    torch.testing.assert_close(ema_destination.bias, source.bias)
+
+
 def test_malformed_model_state_fails_naturally_in_load_state_dict():
     destination = nn.Linear(2, 1)
     optimizer = torch.optim.SGD(destination.parameters(), lr=0.1)
