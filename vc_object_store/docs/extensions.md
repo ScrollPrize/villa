@@ -236,9 +236,9 @@ Every following table name begins with `ext_fiber_graph_solve`. Multiple runs sh
 | `_positions` | `fiber_uuid, run_uuid, layer, hypothesis, node_index` | Arc position, optional constraint UUID/source endpoint, continuous U in turns and/or U/V in base voxels |
 | `_relations` | `edge_uuid, run_uuid, layer, evaluation_index` | Inclusion, endpoint hypotheses, fulfillment/sign result, probabilities, meeting weight, required/realized step, winding/U/V residuals and loss |
 | `_metrics` | `run_uuid, iteration, scope, name` | One floating value or integer count, with units |
-| `_residuals` | `run_uuid, residual_index` | One violated constraint of a winding run: kind, both fibers and anchor arcs, optional link UUID, target, weight, residual, and the shortest cycle it lies on (hops, total piece length, how many edge-disjoint alternatives were found) |
+| `_residuals` | `run_uuid, residual_index` | One violated constraint of a winding run: kind, both fibers and anchor arcs, optional link UUID, target, weight, residual, the shortest cycle it lies on (hops, total piece length, how many edge-disjoint alternatives were found), and the crossing it was measured at (`crossing_uuid`, NULL for a link or a continuation) |
 | `_residual_pieces` | `run_uuid, residual_index, member_index` | A fiber stretch that residual's cycle runs along: fiber UUID, arc range, optional control-point range and the piece's share of the violated costs |
-| `_run_constraints` | `run_uuid, constraint_index` | One constraint a winding run was asked to satisfy, satisfied or not: kind, both fibers and anchor arcs, the step asserted at the anchors and the whole-fiber target, weight, the residual the run left, the run's node of each end and its solved winding, and optionally the link UUID, the crossing it was measured at and the measured separation in turns |
+| `_run_constraints` | `run_uuid, constraint_index` | One constraint a winding run was asked to satisfy, satisfied or not: kind, both fibers and anchor arcs, the step asserted at the anchors and the whole-fiber target, weight, the residual the run left, the run's node of each end and its solved winding, and optionally the link UUID, the crossing it was measured at (`crossing_uuid`) and the measured separation in turns |
 
 Fiber-owned tables route with object UUIDs and relation results with edge UUIDs. Run-oriented tables are not object aliases; each run/input/width/metric record is stored once in a chosen database and found by ordinary collection scans. Run-to-fiber and run-to-edge indexes support lookup from the result as well as from its source entity.
 
@@ -327,6 +327,7 @@ was computed from and states its parameters as readable `name=value;` text.
 | `normals_a`, `normals_b` | BLOB, 16 bytes | The normals rows of the two fibers the extraction read |
 | `inputs` | TEXT | The extraction parameters |
 | `event_index` | INTEGER | The crossing within this pair, or -1: the pair has none |
+| `crossing_uuid` | BLOB, 16 bytes, NULL | The crossing's identity, given when it is extracted; what a run's constraints and an approval name it by. NULL only on the -1 row |
 | `arc_a`, `arc_b` | REAL | The anchors' arclengths on each fiber |
 | `point_a_x/y/z`, `point_b_x/y/z` | REAL | The two anchor points, base voxels |
 | `parallel_score`, `perpendicular_score` | REAL | The extraction's own verdict |
@@ -344,46 +345,35 @@ re-extracting it costs the same as any other pair.
 
 A link between two fibers carries its approval state on its edge record. A
 *measured* constraint - a crossing an extraction found rather than an
-annotation - has no record to carry one, so its approval is a row of
+annotation - has no record of its own to carry one, so its approval is a row of
 `ext_fiber_constraint_approval` (extension `fiber-constraint-approval`, format
-2, `keySpace="objects"`, immutable). Revoking appends a superseding row, and so does changing the stated
-distance (an approved row that supersedes the previous one); live rows of one constraint never overlap.
+3, `keySpace="objects"`, immutable). The row names the crossing by its identity,
+`ext_fiber_pair_crossings.crossing_uuid`, and holds what the reviewer stated;
+nothing of the crossing is copied. Revoking appends a superseding row, and so
+does changing the stated distance (an approved row that supersedes the previous
+one); live rows of one crossing never overlap.
 
 | Column | Type | Value |
 | --- | --- | --- |
-| `fiber_a`, `fiber_b` | BLOB, 16 bytes | The two fibers, in ascending UUID order |
-| `kind` | INTEGER | perpendicular=1, parallel=2, enclosure=3 |
-| `arc_a`, `arc_b` | INTEGER | Each anchor's arclength divided by the arc quantum (64 base voxels), floored |
-| `row_uuid` | BLOB, 16 bytes | This row; the five columns above plus it are the primary key |
+| `crossing_uuid` | BLOB, 16 bytes | The crossing approved |
+| `row_uuid` | BLOB, 16 bytes | This row; with the crossing the primary key |
 | `approval_uuid` | BLOB, 16 bytes | The approval event, shared by the rows derived from it |
 | `state` | INTEGER | approved=1, revoked=2 |
 | `distance` | INTEGER | What the approval states: direct=1 (the two fibers lie on neighbouring sheets), distant=2 (farther apart than that). Neither says which fiber lies outside |
 | `supersedes` | BLOB, 16 bytes, NULL | The row this one replaces; required on a revocation |
-| `fiber_version_a`, `fiber_version_b` | INTEGER | Object versions the approval was taken at |
-| `span_a_id_low`, `span_a_id_high`, `span_a_hash` | INTEGER, NULL | Fingerprint of the span of fiber a covering its anchor |
-| `span_b_id_low`, `span_b_id_high`, `span_b_hash` | INTEGER, NULL | The same for fiber b |
 | `author`, `approved_at`, `host` | TEXT | Who approved it, when (ISO-8601 UTC) and where |
 | `changed_by`, `changed_at` | TEXT, NULL | Who wrote a superseding row, and when |
 
-A constraint is identified by its two fibers, its kind and its two quantized
-anchors, not by an event UUID: an extraction run mints new event identities
-every time, while a re-extraction places the same crossing within one quantum
-of where it was, so the approval survives it. A different crossing of the same
-pair falls in another quantum and keeps its own identity.
+A crossing belongs to the fiber versions it was extracted from. An edit of
+either fiber extracts the pair again, as new crossings with identities of their
+own, so an approval applies exactly while the crossing it names is the one the
+fibers have; afterwards it names a crossing no run reads.
 
-The two span fingerprints are `fiberSpanHash` of `objects/FiberContent.hpp`
-(FNV-1a 64 over the line points between two neighbouring control points):
-editing either covering span invalidates the approval, and
-`fiberConstraintApprovalCurrent` is what states that. An approval row carries
-both fingerprints; a revocation carries neither.
-
-These rows record a reviewer's decision about one measured relation. A solver
-reads them to decide which separation a crossing states and which constraints
-it may hold rigid.
+These rows record a reviewer's decision about one measured crossing. A solver
+reads them to decide which separation a crossing states.
 
 Python has the same definitions and constructors:
-`fiber_constraint_approval_table()`, `fiber_constraint_identity(fiber_a,
-arc_a, fiber_b, arc_b, kind)`, `fiber_constraint_approval_to_row(row)`,
+`fiber_constraint_approval_table()`, `fiber_constraint_approval_to_row(row)`,
 `fiber_constraint_approval_from_row(values)` and
 `revoke_fiber_constraint_approval(row, changed_by, now)`.
 

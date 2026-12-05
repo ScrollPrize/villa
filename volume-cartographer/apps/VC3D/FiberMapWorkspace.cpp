@@ -1070,6 +1070,8 @@ struct FiberMapWorkspace::IterativeAnnotation {
     struct Prepared {
         std::uint64_t generation = 0;
         std::optional<vc3d::fiber_map::ScaffoldIterativePick> pick;
+        // Every violated constraint of the solve.
+        vc3d::fiber_map::ScaffoldViolationCounts solve;
         std::optional<vc3d::fiber_map::ScaffoldSolveController::RunFiberNormals> normals;
         QString error;
     };
@@ -1460,6 +1462,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
         if (_iterative) _iterative->awaitApprovals = false;
         iterativeInputsChanged();
     });
+    // A crossing given a neighbour state costs nothing any more.
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::constraintApprovalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
     _approvalPanel = new vc3d::fiber_map::ScaffoldApprovalPanel(_solveController, this);
     _approvalPanel->setLabelLookup([this](const std::string& uuid) -> QString {
         const auto found = _fiberIdByUuid.find(uuid);
@@ -1522,6 +1527,7 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (uuid.empty()) return out;
                 for (const auto& crossing : _solveController->crossingsOf(uuid)) {
                     LineAnnotationController::ApprovalCrossing entry;
+                    entry.crossing = crossing.crossing;
                     entry.arc = crossing.arc;
                     entry.otherArc = crossing.otherArc;
                     entry.otherUuid = crossing.otherUuid;
@@ -1538,16 +1544,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 }
                 return out;
             },
-            [this, uuidOfFiber](uint64_t fiberId, const LineAnnotationController::ApprovalCrossing& crossing,
-                                int state) {
+            [this](uint64_t, const LineAnnotationController::ApprovalCrossing& crossing, int state) {
                 if (!_solveController) return tr("no solve is selected");
-                const auto uuid = uuidOfFiber(fiberId);
-                if (uuid.empty()) return tr("the fiber is not on the map");
-                vc3d::fiber_map::ScaffoldFiberCrossing stored;
-                stored.arc = crossing.arc;
-                stored.otherArc = crossing.otherArc;
-                stored.otherUuid = crossing.otherUuid;
-                return _solveController->setCrossingApproval(uuid, stored, state);
+                return _solveController->setCrossingApproval(crossing.crossing, state);
             });
         connect(_controller, &LineAnnotationController::approvalWindowClosed, this,
                 [this](const QString& surface, bool changed) {
@@ -4918,6 +4917,7 @@ std::vector<LineAnnotationController::ApprovalCrossing> FiberMapWorkspace::scaff
         for (const bool first : {true, false}) {
             if ((first ? relation.fiberA : relation.fiberB) != fiberUuid) continue;
             LineAnnotationController::ApprovalCrossing entry;
+            entry.crossing = relation.crossing;
             entry.arc = first ? relation.arcA : relation.arcB;
             entry.otherArc = first ? relation.arcB : relation.arcA;
             entry.otherUuid = first ? relation.fiberB : relation.fiberA;
@@ -5047,16 +5047,18 @@ void FiberMapWorkspace::prepareIterativeStretch()
         &iterative->pool,
         [generation = iterative->generation, skip = iterative->skip, source = std::move(*source),
          constraints = view->constraints, crossings = view->crossings, windings = view->windings,
-         approvals = _solveController->approvals()]() {
+         approvals = _solveController->approvals(), reviewed = _solveController->approvedConstraints()]() {
             IterativeAnnotation::Prepared out;
             out.generation = generation;
             std::vector<ScaffoldSourceConstraint> violated;
             try {
-                violated = scaffoldViolatedSources(constraints);
+                // A crossing a reviewer decided costs nothing any more.
+                violated = scaffoldUnreviewedSources(scaffoldViolatedSources(constraints), reviewed);
             } catch (const std::exception& problem) {
                 out.error = QString::fromUtf8(problem.what());
                 return out;
             }
+            out.solve = scaffoldViolationCounts(violated);
             // A stretch is reviewed on its solve's normals: one on a fiber the
             // solve solved no normal for cannot open, so it is not picked.
             auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
@@ -5112,8 +5114,24 @@ void FiberMapWorkspace::openPreparedIterativeStretch()
     std::vector<ScaffoldCycleOpen::Relation> relations;
     for (const auto& source : pick.marked)
         relations.push_back({source.fiberA, source.fiberB, source.arcA, source.arcB,
-                             source.kind == ScaffoldSourceKind::Link});
-    auto marked = scaffoldMarkedRelations(piece->fiberId, pick.stretch.fiberUuid, relations);
+                             source.kind == ScaffoldSourceKind::Link, source.crossing});
+    LineAnnotationController::ApprovalMarks marks;
+    marks.relations = scaffoldMarkedRelations(piece->fiberId, pick.stretch.fiberUuid, relations);
+    // The geometry is to be approved on every stretch; the normals where a
+    // sign bound on it is violated.
+    marks.geometry = true;
+    marks.normals = pick.counts.sign > 0;
+    const auto countsText = [](const ScaffoldViolationCounts& counts) {
+        return tr("%1 violated: %2 sign, %3 winding, %4 continuation")
+            .arg(counts.constraints).arg(counts.sign).arg(counts.winding).arg(counts.continuation);
+    };
+    marks.costs = tr("solve: cost %1, %2 · stretch: cost %3 (%4 per 1000 vx), %5")
+                      .arg(prepared.solve.cost, 0, 'f', 1)
+                      .arg(countsText(prepared.solve))
+                      .arg(pick.stretch.cost, 0, 'f', 2)
+                      .arg(1000. * pick.stretch.density, 0, 'f', 2)
+                      .arg(countsText(pick.counts));
+    const auto& marked = marks.relations;
     // Where each mark lies: on this fiber and on the other one, so a mark the
     // window draws in the wrong place can be told from a crossing that is.
     {
@@ -5136,7 +5154,7 @@ void FiberMapWorkspace::openPreparedIterativeStretch()
     }
     const auto surface = _controller->openFiberApproval(
         piece->fiberId, _solveController->selected()->run.runUuid, piece->lineFrom, piece->lineTo, -1, -1,
-        std::move(marked));
+        std::move(marks));
     if (surface.empty()) {
         stopIterativeAnnotation(tr("Iterative annotation stopped: the stretch of fiber %1 could not be opened")
                                     .arg(scaffoldFiberLabel(pick.stretch.fiberUuid)));

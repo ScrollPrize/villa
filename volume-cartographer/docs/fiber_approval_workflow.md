@@ -55,6 +55,10 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   (see Dock).
 - The window opens on the start of the stretch, at the zoom the last window was left at; so does a stretch opened
   from the list.
+- A line beside the state dropdowns gives the costs: the solve's (summed cost and violated constraints: sign,
+  winding, continuation) and the stretch's (cost, cost per 1000 voxels, its violated constraints the same way).
+- The geometry dropdown is framed in the marks' colour on every stretch: the geometry is always to be approved. The
+  normals dropdown is framed too when a sign constraint on the stretch is violated.
 - While the window is open, a worker prepares the next stretch: it picks it and reads the solve's normals for it.
   The pick skips the stretch that is open (same fiber, overlapping arcs); earlier ones can come back.
 - Closing the window opens the prepared stretch. A window that changed something first has its approvals read
@@ -70,6 +74,9 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   distant (farther apart).
 - A line runs from the dropdown to where the other fiber is in the crossing's cross-section of the strip: its
   offset across the strip there. A fiber on another sheet lies above or below the strip, not on the fiber.
+- The cut views circle the other fiber's point of each crossing whose point lies near the cut (marked crossings in
+  the marks' colour). The X there is something else: where a fiber passes through the strip itself, from the
+  fibers as stored now; a crossing with a neighbour one sheet over has a circle but no X.
 - Beside it the measured separation, unsigned, in windings: 0.5 is a direct neighbour, 1.5 one sheet over,
   2.5 two. This is a display convention; it does not say which fiber lies outside.
 - The state is about the distance only. Which fiber lies outside is never part of it: that comes from the
@@ -88,9 +95,12 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
 - Manual normals on the fiber's own control points are held as axes outside approved stretches.
 - A crossing stated direct: its separation is that of a direct neighbour, whatever was measured. Without a
   known side it states nothing.
-- A crossing stated distant: a measurement that also says "not direct" is kept. Otherwise the separation is
-  dropped (how far is not known). In both cases the side's bound moves one sheet out.
-- A reviewed separation is heavy (weight 10), never exact: nothing is held rigid.
+- A crossing stated distant: a measurement that also says "not direct" is kept as measured, split and weighted as
+  before - an approximate separation is not made heavier. Otherwise the separation is dropped (how far is not
+  known). In both cases the side's bound moves one sheet out.
+- A direct neighbour's separation is heavy (weight 10), never exact: nothing is held rigid.
+- A neighbour state names the crossing by its identity, nothing else of it. An edit of either fiber extracts the
+  pair again as new crossings, which carry no state yet.
 
 ## Before the solve
 
@@ -119,6 +129,8 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   separation, and a fractional separation into the two whole windings around it, each with a share of the weight;
   its stored constraints name the crossing (or the map link) they came from, and the list joins them into one
   constraint with their summed cost. A stored constraint that names neither is an error.
+- A crossing with a neighbour state is decided: its cost is left out of the list, the stretches, iterative
+  annotation and the window's cost line.
 - An approved stretch is fixed: it is listed exactly as approved and never cut or shifted. New stretches lie
   between approved ones and reach at most 100 voxels into one.
 - Columns: geometry and normals approved, approved w. (crossings with an approved winding distance, of all), violated winding constraints

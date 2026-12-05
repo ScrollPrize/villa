@@ -183,7 +183,7 @@ struct LineAnnotationController::LineAnnotationSession {
     // The crossings last shown, in the order the window numbers them.
     std::vector<LineAnnotationController::ApprovalCrossing> approvalCrossings;
     // The relations of the opened cycle on this fiber.
-    std::vector<LineAnnotationController::ApprovalCrossing> approvalMarkedRelations;
+    LineAnnotationController::ApprovalMarks approvalMarks;
     // A cycle's approval window (openCycleApproval). Its session owns no
     // fiber: it shows the stretches of `cycleParts` end to end, each the
     // line points [firstPoint, lastPoint] of an approval session of its own
@@ -19037,7 +19037,7 @@ void LineAnnotationController::readSavedFiberHeads(const FiberCommitJob& job, vc
 // ---------------------------------------------------------------------------
 std::string LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom,
                                                         double lineTo, int controlFrom, int controlTo,
-                                                        std::vector<ApprovalCrossing> marked)
+                                                        ApprovalMarks marks)
 {
     if (!_solverLineNormals.contains(fiberId)) {
         showError(tr("The fiber was not opened for approval: no scaffold solve's normals were handed over for it. "
@@ -19046,7 +19046,7 @@ std::string LineAnnotationController::openFiberApproval(uint64_t fiberId, const 
     }
     std::string surfaceName;
     ApprovalOpen open;
-    open.markedRelations = std::move(marked);
+    open.marks = std::move(marks);
     open.launched = &surfaceName;
     open.runUuid = runUuid;
     open.lineFrom = lineFrom;
@@ -19087,7 +19087,7 @@ void LineAnnotationController::openCycleApproval(const std::string& runUuid,
         open.runUuid = runUuid;
         open.lineFrom = stretch.lineFrom;
         open.lineTo = stretch.lineTo;
-        open.markedRelations = stretch.relations;
+        open.marks.relations = stretch.relations;
         std::shared_ptr<LineAnnotationSession> part;
         open.prepared = &part;
         openFiberWithControlPoint(stretch.fiberId, std::nullopt, int(std::lround(stretch.lineFrom)), std::nullopt,
@@ -19220,7 +19220,7 @@ bool LineAnnotationController::loadApprovalLayer(LineAnnotationSession& session,
                         .arg(session.approvalLine.size()).arg(linePoints));
     session.approvalMode = true;
     session.approvalRun = open.runUuid;
-    session.approvalMarkedRelations = open.markedRelations;
+    session.approvalMarks = open.marks;
     session.approvalStretches.clear();
     session.approvalStretchCurrent.clear();
     session.approvalGeneration = 0;
@@ -19811,11 +19811,6 @@ bool LineAnnotationController::saveApprovalLayer(LineAnnotationSession& session)
     return true;
 }
 
-namespace {
-// How far a cycle's relation may lie from the crossing it is, on either
-// fiber (voxels): the solve anchors a relation on the crossing's encounter.
-constexpr double kApprovalCycleRelationToleranceVx = 150.0;
-} // namespace
 
 void LineAnnotationController::pushApprovalDisplay(LineAnnotationSession& shown)
 {
@@ -19881,6 +19876,9 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
     using namespace vc::objects;
     LineAnnotationDialog::ApprovalDisplay display;
     display.selection = session.approvalSelection;
+    display.costs = session.approvalMarks.costs;
+    display.markGeometry = session.approvalMarks.geometry;
+    display.markNormals = session.approvalMarks.normals;
     for (size_t i = 0; i < session.approvalStretches.size(); ++i) {
         const auto& stretch = session.approvalStretches[i];
         const bool current = i >= session.approvalStretchCurrent.size() || session.approvalStretchCurrent[i];
@@ -19920,18 +19918,15 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
     // The marked relations (a cycle's, or a stretch's expensive violations):
     // the crossing each one is, marked; one that is no crossing of the solve
     // is listed after them as a mark.
-    for (const auto& relation : session.approvalMarkedRelations) {
+    for (const auto& relation : session.approvalMarks.relations) {
+        // The crossing it is, by its identity; a map link is none.
         ApprovalCrossing* match = nullptr;
-        double nearest = kApprovalCycleRelationToleranceVx;
-        if (!relation.marker)
-            for (auto& crossing : session.approvalCrossings) {
-                if (crossing.marker || crossing.otherUuid != relation.otherUuid) continue;
-                const double apart = std::max(std::abs(crossing.arc - relation.arc),
-                                              std::abs(crossing.otherArc - relation.otherArc));
-                if (apart > nearest) continue;
-                nearest = apart;
-                match = &crossing;
-            }
+        if (!relation.crossing.empty())
+            for (auto& crossing : session.approvalCrossings)
+                if (!crossing.marker && crossing.crossing == relation.crossing) {
+                    match = &crossing;
+                    break;
+                }
         if (match) {
             match->cycle = true;
             continue;

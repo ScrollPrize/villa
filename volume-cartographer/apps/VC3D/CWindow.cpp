@@ -922,7 +922,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
                 if (_fiberWidget) _fiberWidget->selectFiber(fiberId);
                 if (_lineAnnotationController)
                     _lineAnnotationController->openFiberApproval(fiberId, runUuid.toStdString(), lineFrom, lineTo,
-                                                                 controlFrom, controlTo);
+                                                                 controlFrom, controlTo, {});
             });
     connect(_fiberMapWorkspace, &FiberMapWorkspace::openFiberAtControlPointRequested,
             this, [this](uint64_t fiberId, int controlPointIndex) {

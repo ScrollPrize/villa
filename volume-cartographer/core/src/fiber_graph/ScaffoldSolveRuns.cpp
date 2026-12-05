@@ -395,10 +395,17 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
     if (stages.approvals) {
         count("constraint_approval_rows", stages.approvals->live, "rows");
         count("constraint_approvals_applied", stages.approvals->approved, "constraints");
-        count("constraint_approvals_stale", stages.approvals->stale, "rows");
+        count("constraint_approvals_unmatched", stages.approvals->unmatched, "rows");
     }
     add(FiberGraphTable::Metrics, std::move(metrics));
 
+    // A measured constraint names the crossing it came from.
+    const auto crossingOf = [&](std::int64_t event) -> ExtensionValue {
+        if (event < 0) return nullValue();
+        if (std::size_t(event) >= stages.eventList.size() || stages.eventList[std::size_t(event)].crossing.empty())
+            throw std::invalid_argument("scaffold run: a measured constraint names an event the rows do not have");
+        return uuidValue(stages.eventList[std::size_t(event)].crossing);
+    };
     std::vector<ExtensionRow> residuals, pieces;
     for (std::size_t rank = 0; rank < result.residuals.size(); ++rank) {
         const auto& entry = result.residuals[rank];
@@ -418,7 +425,8 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
              {"arc_b", constraint.arcB},
              {"cycle_hops", cycle ? ExtensionValue{entry.cycleHops} : nullValue()},
              {"cycle_piece_length", cycle ? ExtensionValue{entry.cyclePieceLength} : nullValue()},
-             {"redundancy", cycle ? ExtensionValue{entry.redundancy} : nullValue()}}).values);
+             {"redundancy", cycle ? ExtensionValue{entry.redundancy} : nullValue()},
+             {"crossing_uuid", crossingOf(constraint.event)}}).values);
         for (std::size_t member = 0; member < entry.pieces.size(); ++member) {
             const auto& piece = entry.pieces[member];
             pieces.push_back(objects::fiberGraphSolveRow(FiberGraphTable::ResidualPieces,
@@ -488,6 +496,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
                 {{"run_uuid", uuidValue(record.runUuid)},
                  {"residual_index", first + std::int64_t(at)},
                  {"kind", kScaffoldCrossingRowKind},
+                 {"crossing_uuid", crossingOf(crossing.event)},
                  {"fiber_a", uuidValue(graph.fibers[std::size_t(crossing.a)].uuid)},
                  {"fiber_b", uuidValue(graph.fibers[std::size_t(crossing.b)].uuid)},
                  {"target", crossing.estimateHalves},
@@ -561,7 +570,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
                  {"winding_b", result.constraintWindingB[at]},
                  {"edge_uuid",
                   constraint.link >= 0 ? uuidValue(graph.links[std::size_t(constraint.link)].uuid) : nullValue()},
-                 {"event", constraint.event >= 0 ? ExtensionValue{constraint.event} : nullValue()},
+                 {"crossing_uuid", crossingOf(constraint.event)},
                  {"winding_distance", std::isfinite(constraint.windingDistance)
                                           ? ExtensionValue{constraint.windingDistance}
                                           : nullValue()}}).values);
@@ -655,6 +664,7 @@ std::vector<ScaffoldStoredCrossing> readScaffoldCrossings(const objects::StoreRe
     std::vector<ScaffoldStoredCrossing> out;
     for (const auto& row : readResidualRows(reader, runUuid, kScaffoldCrossingRowKind)) {
         ScaffoldStoredCrossing crossing;
+        crossing.crossing = row.crossing;
         crossing.fiberA = row.fiberA;
         crossing.fiberB = row.fiberB;
         crossing.arcA = row.arcA;
@@ -692,7 +702,7 @@ std::vector<ScaffoldStoredConstraint> readScaffoldConstraints(const objects::Sto
         entry.windingA = columns.integer(row, "winding_a");
         entry.windingB = columns.integer(row, "winding_b");
         entry.edgeUuid = columns.uuid(row, "edge_uuid");
-        entry.event = columns.optionalInteger(row, "event").value_or(-1);
+        entry.crossing = columns.uuid(row, "crossing_uuid");
         const auto& distance = columns.at(row, "winding_distance");
         entry.distance = std::holds_alternative<std::monostate>(distance) ? std::numeric_limits<double>::quiet_NaN()
                                                                           : std::get<double>(distance);
@@ -708,7 +718,9 @@ std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldS
                                                        ScaffoldCycleReport& report, std::vector<std::string>& fibers)
 {
     fibers.clear();
-    std::map<std::string, std::int64_t> fiberIndex, linkIndex;
+    // Links and crossings numbered in order of appearance: the constraints of
+    // one link, or of one crossing, are told apart from the others by it.
+    std::map<std::string, std::int64_t> fiberIndex, linkIndex, crossingIndex;
     const auto fiberOf = [&](const std::string& uuid) {
         const auto [found, fresh] = fiberIndex.emplace(uuid, std::int64_t(fibers.size()));
         if (fresh) fibers.push_back(uuid);
@@ -729,7 +741,8 @@ std::vector<ScaffoldCycle> scaffoldContradictoryCycles(std::span<const ScaffoldS
         constraint.step = entry.step;
         constraint.target = entry.target;
         constraint.weight = entry.weight;
-        constraint.event = entry.event;
+        if (!entry.crossing.empty())
+            constraint.event = crossingIndex.emplace(entry.crossing, std::int64_t(crossingIndex.size())).first->second;
         constraint.windingDistance = entry.distance;
         if (!entry.edgeUuid.empty())
             constraint.link = linkIndex.emplace(entry.edgeUuid, std::int64_t(linkIndex.size())).first->second;
@@ -772,6 +785,7 @@ std::vector<ScaffoldStoredResidual> readResidualRows(const objects::StoreReader&
         entry.fiberA = columns.uuid(row, "fiber_a");
         entry.fiberB = columns.uuid(row, "fiber_b");
         entry.edgeUuid = columns.uuid(row, "edge_uuid");
+        entry.crossing = columns.uuid(row, "crossing_uuid");
         entry.arcA = columns.real(row, "arc_a");
         entry.arcB = columns.real(row, "arc_b");
         entry.weight = columns.real(row, "weight");

@@ -723,16 +723,15 @@ publishes nothing and leaves the previous layout and its cache in place.
 ## Approving a measured constraint
 
 An approval is never exact: a link's review state does not change its
-weight, and a reviewed crossing is a heavy constraint.
+weight, and a crossing stated a direct neighbour is a heavy constraint.
 
-A measured crossing has no record, so what a reviewer states about it is a row
-of `ext_fiber_constraint_approval`, keyed by the two fibers, the kind and the
-two anchors quantized to 64 base voxels, and carrying the span fingerprints
-(`fiberSpanHash`) of the two covering spans. The row states a distance only -
-direct neighbour or distant - never which fiber lies outside.
-`scaffoldCrossingApprovals` reads what the live rows state per crossing and
-skips a row whose spans have been edited since. `scaffoldMeasuredConstraints`
-applies it:
+Every crossing has an identity of its own (`ext_fiber_pair_crossings.crossing_uuid`,
+`ScaffoldEvent::crossing`), given when its pair is extracted and kept while the
+cache serves the pair. What a reviewer states about a crossing is a row of
+`ext_fiber_constraint_approval` that names it by that identity and holds a
+distance only - direct neighbour or distant - never which fiber lies outside.
+`scaffoldCrossingApprovals` reads what the live rows state per crossing of the
+run. `scaffoldMeasuredConstraints` applies it:
 
 - direct: the separation is the perpendicular offset, whatever was measured
   (with no known side nothing can be stated, `crossings_stated_without_sign`);
@@ -740,12 +739,15 @@ applies it:
 - distant, measurement direct or missing: the separation is dropped;
 - distant, always: the sign bound moves one winding out.
 
-A reviewed separation takes `weights.reviewed` (10), whatever the crossing's
-confidence. Re-running the extraction does not lose a
-row - the crossing lands in the same quantum - but editing either fiber's
-covering span does. The run stores its perpendicular crossings (residual row
-kind 18: the measured separation and whether the side is known), which is
-what the approval window lists.
+A direct neighbour is an exact separation and takes `weights.reviewed` (10),
+whatever the crossing's confidence. A distant one keeps the measured
+separation as measured, split and weighted as before: an approximate
+separation is not made heavier. A run reusing the cached pair reads the same
+crossings and their approvals; an edit of either fiber extracts the pair again
+as new crossings, which no approval names yet. The run stores its
+perpendicular crossings (residual row kind 18: the crossing, the measured
+separation and whether the side is known), which is what the approval window
+lists, and every measured constraint names its crossing (`crossing_uuid`).
 
 ## In the fiber map
 
@@ -894,7 +896,8 @@ Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
 
 A run records what its approvals stated:
 `constraint_approval_rows` (live rows), `constraint_approvals_applied`,
-`constraint_approvals_stale` (the covering spans were edited) and
+`constraint_approvals_unmatched` (live rows naming a crossing the run does not
+have: one of fiber versions since edited) and
 the `crossings_stated_*` counts above.
 
 Halos are reserved for the selection - the fiber list's and the approval

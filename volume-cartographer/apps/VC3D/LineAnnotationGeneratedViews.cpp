@@ -334,6 +334,11 @@ GeneratedOverlay makeGeneratedCrossSliceControlOverlayForPlane(
     return overlay;
 }
 
+QColor approvalMarkedColor()
+{
+    return QColor(255, 64, 200);
+}
+
 std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                                   const std::string& surfaceName,
                                   const GeneratedOverlay& overlay)
@@ -930,6 +935,18 @@ std::string applyGeneratedOverlay(CChunkedVolumeViewer* viewer,
                                        : (intersection.projectedBranchLink
                                               ? linkXStyle
                                               : fiberIntersectionStyle));
+    }
+
+    for (const auto& crossing : overlay.constraintCrossings) {
+        const QPointF scenePoint = viewer->volumeToScene(crossing.point);
+        if (!finiteScenePoint(scenePoint)) continue;
+        auto style = fiberIntersectionStyle;
+        if (crossing.marked) {
+            style.penColor = approvalMarkedColor();
+            style.penWidth = 2.5;
+        }
+        primitives.push_back(ViewerOverlayControllerBase::CirclePrimitive{
+            scenePoint, crossing.marked ? 9.0 : 7.0, false, style});
     }
 
     if (!overlay.useSurfaceCenterLine) {

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -321,16 +322,16 @@ private slots:
     {
         using vc::fiber_graph::ScaffoldStoredConstraint;
         using Kind = vc::fiber_graph::ScaffoldConstraintKind;
-        const auto constraint = [](std::int64_t index, Kind kind, std::int64_t event, const std::string& edge,
+        const auto constraint = [](std::int64_t index, Kind kind, const std::string& crossing, const std::string& edge,
                                    double weight, double residual) {
             ScaffoldStoredConstraint entry;
             entry.index = index;
             entry.kind = std::int64_t(kind);
             entry.fiberA = "a";
             entry.fiberB = "b";
-            entry.arcA = 100. + double(event);
+            entry.arcA = 100. * double(index);
             entry.arcB = 200.;
-            entry.event = event;
+            entry.crossing = crossing;
             entry.edgeUuid = edge;
             entry.weight = weight;
             entry.residual = residual;
@@ -338,26 +339,34 @@ private slots:
         };
         const std::vector<ScaffoldStoredConstraint> constraints{
             // Crossing 7: a held sign bound and a separation split in two.
-            constraint(0, Kind::SignAtLeast, 7, "", 3., 0.), constraint(1, Kind::Perpendicular, 7, "", 0.7, 3.),
-            constraint(2, Kind::Perpendicular, 7, "", 0.3, 2.),
+            constraint(0, Kind::SignAtLeast, "c7", "", 3., 0.), constraint(1, Kind::Perpendicular, "c7", "", 0.7, 3.),
+            constraint(2, Kind::Perpendicular, "c7", "", 0.3, 2.),
             // Crossing 8: only its sign bound is broken.
-            constraint(3, Kind::SignAtMost, 8, "", 3., 1.), constraint(4, Kind::Perpendicular, 8, "", 1., 0.),
+            constraint(3, Kind::SignAtMost, "c8", "", 3., 1.), constraint(4, Kind::Perpendicular, "c8", "", 1., 0.),
             // Crossing 9 holds: not a violated source.
-            constraint(5, Kind::Perpendicular, 9, "", 1., 0.),
+            constraint(5, Kind::Perpendicular, "c9", "", 1., 0.),
             // A link with two relations.
-            constraint(6, Kind::Perpendicular, -1, "edge", 100., 1.), constraint(7, Kind::Parallel, -1, "edge", 100., 0.5)};
+            constraint(6, Kind::Perpendicular, "", "edge", 100., 1.), constraint(7, Kind::Parallel, "", "edge", 100., 0.5)};
         const auto sources = scaffoldViolatedSources(constraints);
         QCOMPARE(sources.size(), std::size_t(3));
         QCOMPARE(sources[0].kind, ScaffoldSourceKind::Crossing);
+        QCOMPARE(sources[0].crossing, std::string("c7"));
         QCOMPARE(sources[0].cost, 0.7 * 3. + 0.3 * 2.);
         QVERIFY(sources[0].windingViolated && !sources[0].signViolated);
         QCOMPARE(sources[1].cost, 3.);
         QVERIFY(!sources[1].windingViolated && sources[1].signViolated);
         QCOMPARE(sources[2].kind, ScaffoldSourceKind::Link);
         QCOMPARE(sources[2].cost, 150.);
+        // A crossing a reviewer gave a neighbour state costs nothing any more;
+        // a link is not a crossing and stays.
+        const auto unreviewed = scaffoldUnreviewedSources(sources, {"c7"});
+        QCOMPARE(unreviewed.size(), std::size_t(2));
+        QCOMPARE(unreviewed[0].cost, 3.);
+        QCOMPARE(unreviewed[1].kind, ScaffoldSourceKind::Link);
+        QCOMPARE(scaffoldViolationCounts(unreviewed).sign, std::int64_t(1));
         // A measured constraint that names no crossing is refused, not guessed.
         auto orphan = constraints;
-        orphan[1].event = -1;
+        orphan[1].crossing.clear();
         QVERIFY_EXCEPTION_THROWN(scaffoldViolatedSources(orphan), std::invalid_argument);
     }
 

@@ -9,10 +9,12 @@
 // testable on its own.
 #include "vc/fiber_graph/ScaffoldSolveRuns.hpp"
 
+
 #include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -185,11 +187,13 @@ struct ScaffoldSegment {
 // of it. The solve expands a raw constraint into several constraints: a
 // crossing into its sign bound and its separation, a fractional separation
 // into the two whole windings around it, each with its share of the weight.
-// A stored constraint names its source (ScaffoldStoredConstraint::event for a
-// crossing or an enclosure, edgeUuid for a link), so they are one here again.
+// A stored constraint names its source (ScaffoldStoredConstraint::crossing for
+// a crossing or an enclosure, edgeUuid for a link), so they are one here again.
 enum class ScaffoldSourceKind { Crossing, Link, Enclosure, Continuation };
 struct ScaffoldSourceConstraint {
     ScaffoldSourceKind kind = ScaffoldSourceKind::Crossing;
+    // The crossing (ScaffoldEvent::crossing) of a crossing or an enclosure.
+    std::string crossing;
     std::string fiberA, fiberB;
     double arcA = 0, arcB = 0;
     // weight x residual summed over its constraints the solve left violated.
@@ -202,6 +206,12 @@ struct ScaffoldSourceConstraint {
 // the order their first constraint appears.
 [[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
     const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+
+// Without the crossings a reviewer has given a neighbour state
+// (ext_fiber_constraint_approval, `approved` the crossings): a crossing that
+// is decided asks for no look, so its cost is not counted anywhere.
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldUnreviewedSources(
+    std::vector<ScaffoldSourceConstraint> violated, const std::set<std::string>& approved);
 
 // The stretches a stored run asks to be approved: what the approval dock
 // lists as "violated stretches" and iterative annotation walks through
@@ -227,11 +237,24 @@ struct ScaffoldListedStretch {
 [[nodiscard]] bool scaffoldSourceOn(const ScaffoldSourceConstraint&, const std::string& fiberUuid, double arcFrom,
                                     double arcTo);
 
+
 // A stretch of one fiber, as arcs of a run: what iterative annotation skips.
 struct ScaffoldStretchRange {
     std::string fiberUuid;
     double arcFrom = 0, arcTo = 0;
 };
+
+// What violated raw constraints add up to: their summed cost, how many there
+// are, and how many broke a sign bound, a winding step (crossing separation,
+// link, enclosure) or a continuation link. A crossing that broke both its sign
+// and its separation counts under both.
+struct ScaffoldViolationCounts {
+    double cost = 0;
+    std::int64_t constraints = 0, sign = 0, winding = 0, continuation = 0;
+};
+// Over all of them, or over those anchored on `on`.
+[[nodiscard]] ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& violated,
+                                                              const std::optional<ScaffoldStretchRange>& on = std::nullopt);
 
 // What iterative annotation opens next: the listed stretch with the highest
 // cost per voxel that does not overlap `skip` (same fiber, overlapping arcs),
@@ -242,6 +265,8 @@ struct ScaffoldIterativePick {
     ScaffoldListedStretch stretch;
     // Most expensive first.
     std::vector<ScaffoldSourceConstraint> marked;
+    // Every violated constraint on the stretch, continuation links included.
+    ScaffoldViolationCounts counts;
 };
 [[nodiscard]] std::optional<ScaffoldIterativePick> scaffoldIterativePick(
     const std::vector<ScaffoldListedStretch>& stretches, const std::vector<ScaffoldSourceConstraint>& violated,
@@ -285,6 +310,8 @@ struct ScaffoldCycleOpen {
         double arcA = 0, arcB = 0;
         // A map link rather than a crossing of the solve.
         bool link = false;
+        // The crossing it is (ScaffoldEvent::crossing); empty for a link.
+        std::string crossing;
     };
     std::vector<Stretch> stretches;
     std::vector<Relation> relations;

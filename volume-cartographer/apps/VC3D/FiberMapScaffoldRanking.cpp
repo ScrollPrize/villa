@@ -164,9 +164,9 @@ std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
     const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints)
 {
     using Kind = vc::fiber_graph::ScaffoldConstraintKind;
-    // A source is named by its edge (a link), its event (a crossing; an
-    // enclosure keeps the event that witnessed it but is a statement of its
-    // own), or by the constraint alone (a continuation link).
+    // A source is named by its edge (a link), its crossing (an enclosure
+    // keeps the crossing that witnessed it but is a statement of its own), or
+    // by the constraint alone (a continuation link).
     using Key = std::tuple<int, std::string, std::int64_t>;
     std::map<Key, std::size_t> index;
     std::vector<ScaffoldSourceConstraint> sources;
@@ -180,19 +180,20 @@ std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
         } else if (kind == Kind::Continuation) {
             source = ScaffoldSourceKind::Continuation;
             key = {1, std::string(), constraint.index};
-        } else if (constraint.event < 0) {
+        } else if (constraint.crossing.empty()) {
             throw std::invalid_argument("scaffold sources: constraint " + std::to_string(constraint.index) +
                                         " names neither its link nor its crossing");
         } else if (kind == Kind::Enclosure) {
             source = ScaffoldSourceKind::Enclosure;
-            key = {2, std::string(), constraint.event};
+            key = {2, constraint.crossing, 0};
         } else {
-            key = {3, std::string(), constraint.event};
+            key = {3, constraint.crossing, 0};
         }
         auto found = index.find(key);
         if (found == index.end()) {
             ScaffoldSourceConstraint entry;
             entry.kind = source;
+            entry.crossing = constraint.crossing;
             entry.fiberA = constraint.fiberA;
             entry.fiberB = constraint.fiberB;
             entry.arcA = constraint.arcA;
@@ -208,6 +209,15 @@ std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
     }
     std::erase_if(sources, [](const ScaffoldSourceConstraint& source) { return !(source.cost > 0); });
     return sources;
+}
+
+std::vector<ScaffoldSourceConstraint> scaffoldUnreviewedSources(std::vector<ScaffoldSourceConstraint> violated,
+                                                                const std::set<std::string>& approved)
+{
+    std::erase_if(violated, [&](const ScaffoldSourceConstraint& source) {
+        return source.kind == ScaffoldSourceKind::Crossing && approved.contains(source.crossing);
+    });
+    return violated;
 }
 
 bool scaffoldSourceOn(const ScaffoldSourceConstraint& source, const std::string& fiberUuid, double arcFrom,
@@ -270,6 +280,24 @@ std::vector<ScaffoldListedStretch> scaffoldListedStretches(
     return out;
 }
 
+ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& violated,
+                                                const std::optional<ScaffoldStretchRange>& on)
+{
+    ScaffoldViolationCounts counts;
+    for (const auto& source : violated) {
+        if (on && !scaffoldSourceOn(source, on->fiberUuid, on->arcFrom, on->arcTo)) continue;
+        counts.cost += source.cost;
+        ++counts.constraints;
+        if (source.kind == ScaffoldSourceKind::Continuation) {
+            ++counts.continuation;
+            continue;
+        }
+        if (source.signViolated) ++counts.sign;
+        if (source.windingViolated) ++counts.winding;
+    }
+    return counts;
+}
+
 std::optional<ScaffoldIterativePick> scaffoldIterativePick(const std::vector<ScaffoldListedStretch>& stretches,
                                                            const std::vector<ScaffoldSourceConstraint>& violated,
                                                            const std::optional<ScaffoldStretchRange>& skip)
@@ -287,6 +315,7 @@ std::optional<ScaffoldIterativePick> scaffoldIterativePick(const std::vector<Sca
     if (!best) return std::nullopt;
     ScaffoldIterativePick pick;
     pick.stretch = *best;
+    pick.counts = scaffoldViolationCounts(violated, ScaffoldStretchRange{best->fiberUuid, best->arcFrom, best->arcTo});
     for (const auto& source : violated)
         if (source.kind != ScaffoldSourceKind::Continuation && scaffoldSourceOn(source, best->fiberUuid, best->arcFrom, best->arcTo))
             pick.marked.push_back(source);

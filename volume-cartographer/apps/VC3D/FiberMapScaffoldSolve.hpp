@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,8 @@ struct ScaffoldRunView {
 
 // One crossing of a fiber as the approval window offers it.
 struct ScaffoldFiberCrossing {
+    // The crossing's identity (ScaffoldEvent::crossing).
+    std::string crossing;
     double arc = 0, otherArc = 0;
     std::string otherUuid;
     // The separation the measurement rounds to, in half windings (1: a direct
@@ -209,16 +212,18 @@ public:
     // store starts empty.
     struct KeptReads;
 
-    // Approval of a *measured* constraint (a crossing). A link's approval is
-    // its edge record's review state and is not touched here.
+    // Approval of a *measured* constraint (a crossing), by the crossing's
+    // identity. A link's approval is its edge record's review state and is
+    // not touched here.
     void reloadConstraintApprovals();
-    [[nodiscard]] bool constraintApproved(const vc::fiber_graph::ScaffoldStoredResidual&) const;
+    // The crossings a reviewer gave a neighbour state.
+    [[nodiscard]] std::set<std::string> approvedConstraints() const;
     // The crossings of one fiber in the selected solve, along the fiber,
     // with the state a reviewer gave each.
     [[nodiscard]] std::vector<ScaffoldFiberCrossing> crossingsOf(const std::string& fiberUuid) const;
     // Stores a crossing's neighbour state (0 takes it back); the returned
     // message is empty when the store took it.
-    QString setCrossingApproval(const std::string& fiberUuid, const ScaffoldFiberCrossing&, int state);
+    QString setCrossingApproval(const std::string& crossingUuid, int state);
 
     // Re-read the store's run rows (after a solve, or when the store changed).
     void reloadRuns();
@@ -271,7 +276,8 @@ private:
     std::string _frameVolume;
     bool _approvalsLoaded = false;
     bool _runsLoaded = false;
-    std::map<vc::objects::FiberConstraintIdentity, vc::objects::FiberConstraintApproval> _constraintApprovals;
+    // The live approvals, by the crossing each names.
+    std::map<std::string, vc::objects::FiberConstraintApproval> _constraintApprovals;
     std::shared_ptr<SolveJob> _job;
     QFutureWatcher<void>* _watcher = nullptr;
     WindingSamplerResolver _windingSampler;
@@ -448,6 +454,8 @@ private:
         std::string fiberUuid, otherUuid;
         // A relation that is a map link.
         bool link = false;
+        // A relation's crossing (ScaffoldEvent::crossing); empty for a link.
+        std::string crossing;
         std::int64_t controlFrom = -1, controlTo = -1;
         // A segment's exact ends as control positions (3.42: 42 % of the way
         // from control point 3 to 4); -1 for a row that names whole spans.

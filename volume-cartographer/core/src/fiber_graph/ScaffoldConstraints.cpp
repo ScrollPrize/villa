@@ -1,6 +1,7 @@
 #include "vc/fiber_graph/ScaffoldConstraints.hpp"
 
 #include "vc/fiber_graph/ScaffoldCache.hpp"
+#include "vc_object_store/Uuid.hpp"
 
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 
@@ -267,6 +269,8 @@ std::vector<ScaffoldEvent> scaffoldEvents(const ScaffoldGraph& graph, const Scaf
         if (constraint.pieceA >= extracted.pieces.size() || constraint.pieceB >= extracted.pieces.size())
             throw std::runtime_error("scaffold constraints: extracted event names an unknown piece");
         ScaffoldEvent event;
+        // A crossing found now is a new one: it gets an identity of its own.
+        event.crossing = objects::util::newUuid();
         event.a = std::int64_t(extracted.pieces[constraint.pieceA].traceIndex);
         event.b = std::int64_t(extracted.pieces[constraint.pieceB].traceIndex);
         event.arcA = constraint.arcABaseVoxels;
@@ -309,6 +313,7 @@ std::vector<ScaffoldEvent> scaffoldEvents(const ScaffoldGraph& graph, const Scaf
             // the smaller index first - whichever way the row (UUID order)
             // happens to state the pair.
             ScaffoldEvent event;
+            event.crossing = row.crossingUuid;
             event.a = std::int64_t(pair.first);
             event.b = std::int64_t(pair.second);
             event.arcA = forward ? row.arcA : row.arcB;
@@ -355,6 +360,7 @@ std::vector<ScaffoldEvent> scaffoldEvents(const ScaffoldGraph& graph, const Scaf
             row.normalsA = normalsRowOf(first);
             row.normalsB = normalsRowOf(second);
             row.eventIndex = index;
+            if (event != nullptr) row.crossingUuid = event->crossing;
             row.author = options.sink->author;
             row.computedAt = options.sink->computedAt;
             if (event != nullptr) {
@@ -896,8 +902,10 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
             bounds.push_back({built.relation.enclosure, std::int64_t(index), built.relation.transport});
         const auto first = constraints.size();
         appendEventConstraints(constraints, built, event, std::int64_t(index), options, &report);
-        if (review != ScaffoldNeighbour::Undecided) {
-            // A reviewed separation is heavy, whatever the crossing's confidence.
+        if (review == ScaffoldNeighbour::Direct) {
+            // A direct neighbour is an exact separation: heavy, whatever the
+            // crossing's confidence. A distant one keeps its measurement as
+            // measured - an approximate separation is not made heavier.
             for (auto at = first; at < constraints.size(); ++at)
                 if (scaffoldConstraintSide(constraints[at].kind) == 0) constraints[at].weight = options.reviewedWeight;
         }
@@ -942,75 +950,7 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
     return constraints;
 }
 
-objects::FiberConstraintKind scaffoldConstraintStoreKind(ScaffoldConstraintKind kind)
-{
-    switch (kind) {
-        case ScaffoldConstraintKind::Perpendicular: return objects::FiberConstraintKind::Perpendicular;
-        case ScaffoldConstraintKind::Parallel: return objects::FiberConstraintKind::Parallel;
-        case ScaffoldConstraintKind::Enclosure: return objects::FiberConstraintKind::Enclosure;
-        case ScaffoldConstraintKind::SignAtLeast:
-        case ScaffoldConstraintKind::SignAtMost:
-            throw std::invalid_argument("scaffold constraints: a sign constraint has no approval");
-        case ScaffoldConstraintKind::Continuation:
-            throw std::invalid_argument("scaffold constraints: a continuation link has no approval");
-    }
-    throw std::invalid_argument("scaffold constraints: unknown constraint kind");
-}
-
-std::optional<ScaffoldConstraintSpans> scaffoldConstraintSpans(const ScaffoldGraph& graph,
-                                                               const ScaffoldGeometry& geometry,
-                                                               const ScaffoldConstraint& constraint)
-{
-    const auto span = [&](std::int64_t fiber, double arc) -> std::optional<std::size_t> {
-        const auto content = scaffoldFiberContent(graph, std::size_t(fiber));
-        const auto line = geometry.lineIndexAt(std::size_t(fiber), arc);
-        if (line < 0) return std::nullopt;
-        return objects::fiberSpanCoveringLineIndex(content, line);
-    };
-    const auto a = span(constraint.a, constraint.arcA);
-    const auto b = span(constraint.b, constraint.arcB);
-    if (!a || !b) return std::nullopt;
-    return ScaffoldConstraintSpans{*a, *b};
-}
-
-objects::FiberConstraintIdentity scaffoldConstraintIdentity(const ScaffoldGraph& graph,
-                                                            const ScaffoldConstraint& constraint)
-{
-    return objects::fiberConstraintIdentity(graph.fibers.at(std::size_t(constraint.a)).uuid, constraint.arcA,
-                                            graph.fibers.at(std::size_t(constraint.b)).uuid, constraint.arcB,
-                                            scaffoldConstraintStoreKind(constraint.kind));
-}
-
-objects::FiberConstraintApproval approveScaffoldConstraint(const ScaffoldGraph& graph,
-                                                           const ScaffoldGeometry& geometry,
-                                                           const ScaffoldConstraint& constraint,
-                                                           objects::FiberConstraintDistance distance,
-                                                           const std::string& author, const std::string& approvedAt,
-                                                           const std::string& host)
-{
-    if (constraint.link >= 0)
-        throw std::invalid_argument("scaffold constraints: a map link's approval is its edge record's state");
-    const auto identity = scaffoldConstraintIdentity(graph, constraint);
-    const auto spans = scaffoldConstraintSpans(graph, geometry, constraint);
-    if (!spans)
-        throw std::invalid_argument("scaffold constraints: the constraint's anchors lie on no control point span");
-    const auto& fiberA = graph.fibers.at(std::size_t(constraint.a));
-    const auto& fiberB = graph.fibers.at(std::size_t(constraint.b));
-    // The identity orders the two fibers by UUID; the spans follow it.
-    const bool ordered = fiberA.uuid < fiberB.uuid;
-    const auto contentA = scaffoldFiberContent(graph, std::size_t(ordered ? constraint.a : constraint.b));
-    const auto contentB = scaffoldFiberContent(graph, std::size_t(ordered ? constraint.b : constraint.a));
-    const auto versionA = (ordered ? fiberA : fiberB).version;
-    const auto versionB = (ordered ? fiberB : fiberA).version;
-    if (!versionA || !versionB)
-        throw std::invalid_argument("scaffold constraints: an approval records both fibers' versions");
-    return objects::approveFiberConstraint(identity, contentA, ordered ? spans->spanA : spans->spanB, *versionA,
-                                           contentB, ordered ? spans->spanB : spans->spanA, *versionB, distance,
-                                           author, approvedAt, host);
-}
-
-std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
-                                                         std::span<const ScaffoldEvent> events,
+std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(std::span<const ScaffoldEvent> events,
                                                          std::span<const objects::FiberConstraintApproval> rows,
                                                          ScaffoldApprovalReport& report)
 {
@@ -1019,62 +959,20 @@ std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(const ScaffoldGraph& gr
     std::vector<ScaffoldNeighbour> stated(events.size(), ScaffoldNeighbour::Undecided);
     const auto live = objects::liveFiberConstraintApprovals(rows);
     report.live = std::int64_t(live.size());
-    if (live.empty()) return stated;
-    std::map<objects::FiberConstraintIdentity, std::size_t> index;
-    for (std::size_t i = 0; i < live.size(); ++i) index.emplace(live[i].identity, i);
-    std::vector<char> matched(live.size(), 0), current(live.size(), 0);
-    // The span fingerprints of a fiber as the store holds it; a scaffold that
-    // was not read from a store states them over its own line points.
-    std::map<std::size_t, std::vector<objects::FiberSpanFingerprint>> computed;
-    const auto fingerprintsOf = [&](std::size_t fiber) -> const std::vector<objects::FiberSpanFingerprint>& {
-        if (!graph.fibers[fiber].spanFingerprints.empty()) return graph.fibers[fiber].spanFingerprints;
-        const auto found = computed.find(fiber);
-        if (found != computed.end()) return found->second;
-        const auto content = scaffoldFiberContent(graph, fiber);
-        std::vector<objects::FiberSpanFingerprint> list;
-        for (std::size_t span = 0; span + 1 < content.controlPoints.size(); ++span)
-            list.push_back(objects::fiberSpanFingerprint(content, span));
-        return computed.emplace(fiber, std::move(list)).first->second;
-    };
-    // The recorded span is the covering one or a neighbour of it: an anchor
-    // beside a control point may be placed on either side of it.
-    const auto spanCurrent = [&](std::size_t fiber, std::size_t span,
-                                 const std::optional<objects::FiberSpanFingerprint>& recorded) {
-        if (!recorded) return false;
-        const auto& list = fingerprintsOf(fiber);
-        for (std::size_t at = span > 0 ? span - 1 : 0; at <= span + 1 && at < list.size(); ++at)
-            if (list[at] == *recorded) return true;
-        return false;
-    };
+    std::map<std::string, const objects::FiberConstraintApproval*> byCrossing;
+    for (const auto& row : live) byCrossing.emplace(row.crossingUuid, &row);
+    std::set<std::string> matched;
     for (std::size_t at = 0; at < events.size(); ++at) {
         const auto& event = events[at];
-        if (event.parallel || event.a == event.b || !event.validA || !event.validB) continue;
-        ScaffoldConstraint constraint;
-        constraint.kind = ScaffoldConstraintKind::Perpendicular;
-        constraint.a = event.a;
-        constraint.b = event.b;
-        constraint.arcA = event.arcA;
-        constraint.arcB = event.arcB;
-        const auto found = index.find(scaffoldConstraintIdentity(graph, constraint));
-        if (found == index.end()) continue;
-        matched[found->second] = 1;
-        const auto spans = scaffoldConstraintSpans(graph, geometry, constraint);
-        if (!spans) continue;
-        const bool ordered = graph.fibers.at(std::size_t(constraint.a)).uuid <
-                             graph.fibers.at(std::size_t(constraint.b)).uuid;
-        const auto& row = live[found->second];
-        if (!spanCurrent(std::size_t(constraint.a), spans->spanA, ordered ? row.spanA : row.spanB) ||
-            !spanCurrent(std::size_t(constraint.b), spans->spanB, ordered ? row.spanB : row.spanA))
-            continue;
-        current[found->second] = 1;
-        stated[at] = row.distance == objects::FiberConstraintDistance::Distant ? ScaffoldNeighbour::Distant
-                                                                              : ScaffoldNeighbour::Direct;
+        if (event.parallel || event.crossing.empty()) continue;
+        const auto found = byCrossing.find(event.crossing);
+        if (found == byCrossing.end()) continue;
+        matched.insert(event.crossing);
+        stated[at] = found->second->distance == objects::FiberConstraintDistance::Distant ? ScaffoldNeighbour::Distant
+                                                                                         : ScaffoldNeighbour::Direct;
     }
-    for (std::size_t i = 0; i < live.size(); ++i) {
-        if (!matched[i]) ++report.unmatched;
-        else if (current[i]) ++report.approved;
-        else ++report.stale;
-    }
+    report.approved = std::int64_t(matched.size());
+    report.unmatched = report.live - report.approved;
     return stated;
 }
 

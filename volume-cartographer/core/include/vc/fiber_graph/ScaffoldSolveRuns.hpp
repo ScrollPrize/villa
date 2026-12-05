@@ -17,6 +17,7 @@
 
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,6 +67,9 @@ struct ScaffoldRunStages {
     const ScaffoldNormalFlipReport* flipReport = nullptr;
     // The perpendicular crossings the run assembled (scaffoldMeasuredConstraints).
     const std::vector<ScaffoldCrossing>* crossings = nullptr;
+    // The events the measured constraints and crossings index
+    // (ScaffoldConstraint::event): the rows name each by its crossing.
+    std::span<const ScaffoldEvent> eventList;
     // The UV layout solved at the run's windings (ScaffoldUv.hpp): its
     // fibers' lines are the run's position rows (final layer), its widths the
     // run's width rows.
@@ -125,7 +129,9 @@ struct ScaffoldStoredPiece {
 };
 struct ScaffoldStoredResidual {
     std::int64_t index = 0, kind = 0, target = 0;
-    std::string fiberA, fiberB, edgeUuid;
+    // `crossing`: the measured crossing the row is about (ScaffoldEvent::crossing),
+    // empty for a link or a continuation.
+    std::string fiberA, fiberB, edgeUuid, crossing;
     double arcA = 0, arcB = 0, weight = 0, residual = 0, cyclePieceLength = 0;
     std::optional<std::int64_t> cycleHops, redundancy;
     std::vector<ScaffoldStoredPiece> pieces;
@@ -146,6 +152,7 @@ std::vector<ScaffoldStoredContinuation> readScaffoldContinuations(const objects:
                                                                   const std::string& runUuid);
 // The run's perpendicular crossings (kScaffoldCrossingRowKind).
 struct ScaffoldStoredCrossing {
+    std::string crossing; // ScaffoldEvent::crossing
     std::string fiberA, fiberB;
     double arcA = 0, arcB = 0;
     double distance = 0; // turns; NaN when none was measured
@@ -166,7 +173,9 @@ struct ScaffoldStoredConstraint {
     double residual = 0; // windings the solve left of it; 0: satisfied
     // The solve's part of each end, and the winding it gave that part.
     std::int64_t nodeA = 0, nodeB = 0, windingA = 0, windingB = 0;
-    std::int64_t event = -1;
+    // The crossing it was measured at (ScaffoldEvent::crossing); empty for a
+    // link or a continuation.
+    std::string crossing;
     double distance = 0; // measured turns; NaN when none was measured
 };
 std::vector<ScaffoldStoredConstraint> readScaffoldConstraints(const objects::StoreReader&,

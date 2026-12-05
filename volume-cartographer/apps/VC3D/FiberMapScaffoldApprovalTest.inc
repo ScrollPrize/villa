@@ -109,19 +109,18 @@
     }
 
     // A crossing's neighbour state is stored whatever the geometry's state,
-    // changed by a superseding row and taken back by a revocation.
-    vc3d::fiber_map::ScaffoldFiberCrossing crossing;
-    crossing.arc = residual.arcA;
-    crossing.otherUuid = residual.fiberB;
-    crossing.otherArc = residual.arcB;
-    require(solves.setCrossingApproval(residual.fiberA, crossing, 1).isEmpty(), "a direct neighbour is stored");
-    require(solves.constraintApproved(residual), "the state is read back");
-    require(solves.setCrossingApproval(residual.fiberA, crossing, 2).isEmpty(), "the state changes to distant");
-    require(solves.constraintApproved(residual), "the changed state is live");
-    require(solves.setCrossingApproval(residual.fiberA, crossing, 0).isEmpty(), "the state is taken back");
-    require(!solves.constraintApproved(residual), "nothing is stated any more");
-    require(!solves.setCrossingApproval(residual.fiberA, crossing, 0).isEmpty(),
-            "taking back a state that is not there is refused");
+    // by the crossing's identity, changed by a superseding row and taken back
+    // by a revocation.
+    const std::string crossing = "60000000-0000-4000-8000-000000000001";
+    const auto stated = [&] { return solves.approvedConstraints().contains(crossing); };
+    require(solves.setCrossingApproval(crossing, 1).isEmpty(), "a direct neighbour is stored");
+    require(stated(), "the state is read back");
+    require(solves.setCrossingApproval(crossing, 2).isEmpty(), "the state changes to distant");
+    require(stated(), "the changed state is live");
+    require(solves.setCrossingApproval(crossing, 0).isEmpty(), "the state is taken back");
+    require(!stated(), "nothing is stated any more");
+    require(!solves.setCrossingApproval(crossing, 0).isEmpty(), "taking back a state that is not there is refused");
+    require(!solves.setCrossingApproval("", 1).isEmpty(), "a crossing without an identity is refused");
 
     // The geometry between controls 3 and 4 of both fibers gets a state in
     // their approval layer, as the approval window writes it.

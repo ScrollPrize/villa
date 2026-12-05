@@ -377,12 +377,12 @@ public:
     // normal points and the states of stretches are, stored in the fiber's
     // approval layer. The stretch to start on is a range of stored line
     // points, or of control points when that is -1; all -1 selects the
-    // annotated line. `marked`: relations on the fiber marked like a cycle's.
+    // annotated line. `marks`: what the window points at (ApprovalMarks).
     // Returns the window's surface name (approvalWindowClosed names it),
     // empty when nothing was opened.
-    struct ApprovalCrossing;
+    struct ApprovalMarks;
     std::string openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo,
-                                  int controlFrom, int controlTo, std::vector<ApprovalCrossing> marked = {});
+                                  int controlFrom, int controlTo, ApprovalMarks marks);
     struct ApprovalCycleStretch;
     // Opens a cycle of the solve `runUuid` for approval in one approval
     // window: its strips run along the stretches in the order given, one
@@ -422,6 +422,9 @@ public:
     // state (0 undefined, 1 direct neighbour, 2 distant); the write returns
     // an empty text when the store took it.
     struct ApprovalCrossing {
+        // The crossing's identity (ScaffoldEvent::crossing); empty for a
+        // marked relation that is a map link.
+        std::string crossing;
         double linePosition = 0;  // on the fiber's stored line points
         double arc = 0, otherArc = 0;
         std::string otherUuid;
@@ -437,6 +440,17 @@ public:
         // link): it is shown, named by `kind`, and has no state to set.
         bool marker = false;
         QString kind;
+    };
+    // What an approval window is opened to point at.
+    struct ApprovalMarks {
+        // Relations on the fiber marked like a cycle's: the cycle's own, or
+        // the violations iterative annotation points at.
+        std::vector<ApprovalCrossing> relations;
+        // A line of costs shown in the window (iterative annotation: the
+        // solve's and the stretch's); empty for none.
+        QString costs;
+        // The state dropdowns to set, framed like the marked relations.
+        bool geometry = false, normals = false;
     };
     // One stretch of a cycle opened for approval: a range of the fiber's
     // stored line points, its length, and the cycle's relations that end on
@@ -704,9 +718,7 @@ private:
         // A stretch of a cycle (openCycleApproval): the session is prepared
         // and handed back here instead of getting a window of its own.
         std::shared_ptr<LineAnnotationSession>* prepared = nullptr;
-        // Relations on this fiber marked like a cycle's: the cycle's own, or
-        // the violations iterative annotation points at.
-        std::vector<ApprovalCrossing> markedRelations;
+        ApprovalMarks marks;
         // Receives the window's surface name when it opened.
         std::string* launched = nullptr;
     };

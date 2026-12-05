@@ -554,7 +554,7 @@ int run(const std::string& configPath)
         signs = scaffoldNormalSigns(graph, *normals, events, *signOptions);
         signSeconds = seconds(started);
         started = Clock::now();
-        const auto stated = scaffoldCrossingApprovals(graph, geometry, events, constraintApprovals, approvalReport);
+        const auto stated = scaffoldCrossingApprovals(events, constraintApprovals, approvalReport);
         measured = scaffoldMeasuredConstraints(graph, geometry, events, signs.sign, *measuredOptions, measuredReport,
                                                stated, &crossings);
         measuredSeconds = seconds(started);
@@ -865,7 +865,6 @@ int run(const std::string& configPath)
                                                {"live", approvalReport.live},
                                                {"approved", approvalReport.approved},
                                                {"unmatched", approvalReport.unmatched},
-                                               {"stale", approvalReport.stale},
                                                {"direct", measuredReport.statedDirect},
                                                {"distant_kept", measuredReport.statedDistantKept},
                                                {"distant_dropped", measuredReport.statedDistantDropped},
@@ -902,6 +901,7 @@ int run(const std::string& configPath)
             stages.approvals = &approvalReport;
             stages.facing = &facingReport;
             stages.crossings = &crossings;
+            stages.eventList = events;
             stages.flips = &flips;
             stages.flipReport = &flipReport;
         }

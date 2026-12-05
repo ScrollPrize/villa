@@ -198,7 +198,9 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
     // its button starts it; every window that opens is reported (the marks
     // are logged by the workspace), saved with BENCH_ITERATIVE_SHOT=<file
     // prefix> - as it opens and over the whole fiber - and closed unchanged,
-    // which opens the next one.
+    // which opens the next one. BENCH_ITERATIVE_EDIT=1: the first window states
+    // its first marked crossing a direct neighbour before it closes, and the
+    // solve that starts is waited for.
     if (const int windows = qEnvironmentVariableIntValue("BENCH_ITERATIVE"); windows > 0) {
         auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
         auto* button = map->findChild<QPushButton*>(QStringLiteral("fiberMapIterativeAnnotation"));
@@ -267,6 +269,28 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
                 const auto whole = QStringLiteral("%1-%2-1.jpg").arg(prefix).arg(at);
                 dialog->grab().save(whole, "JPG", 90);
                 std::cout << "  bench shots: " << opened.toStdString() << ", " << whole.toStdString() << std::endl;
+                // The cut at each marked crossing: its circle in the cut views.
+                int mark = 0;
+                for (const auto& crossing : dialog->approvalDisplay().crossings) {
+                    if (!crossing.cycle) continue;
+                    dialog->showLineRange(crossing.linePosition - 150.0, crossing.linePosition + 150.0);
+                    waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
+                    const auto file = QStringLiteral("%1-%2-mark%3.jpg").arg(prefix).arg(at).arg(mark++);
+                    dialog->grab().save(file, "JPG", 90);
+                    std::cout << "  bench shot: " << file.toStdString() << " at line position "
+                              << crossing.linePosition << " (" << crossing.other.toStdString() << ")" << std::endl;
+                }
+            }
+            const bool edit = at == 0 && qEnvironmentVariableIntValue("BENCH_ITERATIVE_EDIT") == 1;
+            if (edit) {
+                const auto& crossings = dialog->approvalDisplay().crossings;
+                for (std::size_t index = 0; index < crossings.size(); ++index) {
+                    if (!crossings[index].cycle || crossings[index].marker) continue;
+                    emit dialog->approvalCrossingStateRequested(int(index), 1);
+                    std::cout << "bench iterative: stated crossing with " << crossings[index].other.toStdString()
+                              << " a direct neighbour" << std::endl;
+                    break;
+                }
             }
             timer.restart();
             dialog->close();
@@ -277,6 +301,20 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
                 QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
                 return !dialog;
             }, 10000);
+            if (edit) {
+                auto* cancel = map->findChild<QPushButton*>(QStringLiteral("fiberMapSolveCancel"));
+                const bool started = cancel && waitFor([cancel] { return cancel->isEnabled(); }, 15000);
+                std::cout << "bench iterative: " << (started ? "a solve started" : "NO solve started") << " after "
+                          << timer.elapsed() << " ms" << std::endl;
+                if (started) {
+                    QElapsedTimer solve;
+                    solve.start();
+                    const bool finished = waitFor([cancel] { return !cancel->isEnabled(); }, 1800000);
+                    std::cout << "bench iterative: the solve " << (finished ? "finished" : "is STILL RUNNING")
+                              << " after " << solve.elapsed() << " ms; newest solve "
+                              << solves->topLevelItem(0)->text(0).toStdString() << std::endl;
+                }
+            }
         }
         button->click();
         return 0;

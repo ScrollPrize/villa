@@ -225,6 +225,16 @@ struct GeneratedOverlay {
     std::vector<ControlPointMarker> controlPoints;
     std::vector<BranchLinkMarker> branchLinks;
     std::vector<FiberIntersectionMarker> fiberIntersections;
+    // An approval window's crossings of the selected solve near a cut plane:
+    // where the other fiber is, circled - the X above is only where a fiber
+    // passes through the strip. `marked`: a relation the window was opened for.
+    struct ConstraintCrossingMarker {
+        cv::Vec3f point{std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::quiet_NaN()};
+        bool marked = false;
+    };
+    std::vector<ConstraintCrossingMarker> constraintCrossings;
     double currentLinePosition = std::numeric_limits<double>::quiet_NaN();
     GeneratedCurrentLineMarkerState currentLineMarkerState =
         GeneratedCurrentLineMarkerState::Neutral;
@@ -346,6 +356,10 @@ inline void replaceGeneratedBranchOverlayData(
     views.spanAlignmentMetrics = std::move(spanAlignmentMetrics);
 }
 
+// The colour of what an approval window was opened for: a cycle's
+// relations, the marked violations of a stretch, the states to set.
+[[nodiscard]] QColor approvalMarkedColor();
+
 // What an approval window shows of the approval layer and the crossings of
 // the line it is on (LineAnnotationDialog::setApprovalDisplay).
 struct ApprovalDisplay {
@@ -354,6 +368,10 @@ struct ApprovalDisplay {
     // State of the selection per aspect: 0 undefined, 1 approved, 2 broken, -1 mixed.
     int geometryState = 0, normalsState = 0;
     int normalPoints = 0;
+    // A line of costs (the solve's and the stretch's); empty for none.
+    QString costs;
+    // The state dropdowns framed in the approval colour: the ones to set.
+    bool markGeometry = false, markNormals = false;
     // The fiber's crossings with other fibers, in line order: a dropdown
     // each between the two strips, at the crossing's position.
     struct Crossing {
