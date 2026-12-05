@@ -176,6 +176,18 @@ Json storedMetadata(const ArrayMeta& meta)
     return meta.v3 ? meta.v3->metadata : meta.raw;
 }
 
+// The array in `store` as `document` describes it, read from the store with
+// no cache in between, in slab mode so it sees atomic replacements by this or
+// another writer.
+OpenedArray openStored(const Store& store, Json document)
+{
+    OpenOptions options;
+    options.access = store.access();
+    options.threads = 4;
+    options.readMode = "slab";
+    return detail::openArrayAs(store.location(), options, std::optional<Json>(std::move(document)));
+}
+
 const char* metadataName(const ArrayMeta& meta)
 {
     return meta.v3 ? "zarr.json" : ".zarray";
@@ -485,19 +497,14 @@ Writer Writer::open(const fs::path& path, const Access& access)
     }
     impl->codec = parse_chunk_codec(impl->meta.codec());
     impl->encode = encodeOptions(impl->meta.compressor);
-    OpenOptions options;
-    options.access = access;
-    options.threads = 4;
-    // Mutable arrays must see atomic replacements by this or another writer.
-    options.readMode = "slab";
-    // Its reader, as the store's document describes the array: no cache in between.
-    impl->reader = std::move(detail::openArrayAs(impl->store->location(), options, stored).array);
+    impl->reader = std::move(openStored(*impl->store, *stored).array);
     return Writer(std::move(impl));
 }
 
 const ArrayMeta& Writer::meta() const { return impl_->meta; }
 const fs::path& Writer::path() const { return impl_->path; }
 Array& Writer::reader() { return *impl_->reader; }
+OpenedArray Writer::openReader() const { return openStored(*impl_->store, storedMetadata(impl_->meta)); }
 
 void Writer::setFillValue(const Json& value)
 {
@@ -507,12 +514,8 @@ void Writer::setFillValue(const Json& value)
         raw = Json::parse(impl_->store->read(metadataName(impl_->meta)).value());
     raw["fill_value"] = value;
     auto meta = parseArrayMeta(raw);
-    OpenOptions options;
-    options.access = impl_->store->access();
-    options.threads = 4;
-    options.readMode = "slab";
     // As the changed document describes it, before the store holds it.
-    auto opened = detail::openArrayAs(impl_->store->location(), options, std::optional<Json>(std::in_place, raw));
+    auto opened = openStored(*impl_->store, raw);
     impl_->store->write(metadataName(meta), raw.dump(2) + "\n");
     impl_->meta = std::move(meta);
     impl_->reader = std::move(opened.array);

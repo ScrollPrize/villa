@@ -131,6 +131,9 @@ public:
     const std::filesystem::path& path() const;
     // Reads the stored array (no memory cache: always what is stored).
     Array& reader();
+    // A new reader of the stored array, as this writer's document describes
+    // it, with no cache in between: what a writer reads, never the caches.
+    OpenedArray openReader() const;
 
     // Change the fill used for absent chunks, preserving stored chunks and all
     // other metadata. Invalidates references returned by reader(); separately

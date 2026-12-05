@@ -767,6 +767,7 @@ NB_MODULE(_reader, m)
             else
                 w.writeChunk(chunk, bytes, data.nbytes());
         }, "chunk"_a, "data"_a, "skip_empty"_a = false)
+        .def("open_reader", &Writer::openReader, nb::call_guard<nb::gil_scoped_release>())
         .def("chunk_exists", &Writer::chunkExists, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("stored_chunks", &Writer::storedChunks, "strict"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("remove_chunk", &Writer::removeChunk, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
