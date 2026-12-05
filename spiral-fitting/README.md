@@ -592,7 +592,7 @@ fewer fibers end within two voxels, slightly more stay within half a winding.
 sheet together so a node its pins hold only weakly cannot run away; 0 turns it
 off.
 
-### Gap-table regularisation
+### Gap-table regularisation and re-fitting the gap table alone
 
 Options for the gap expander, all off by default:
 
@@ -627,6 +627,26 @@ Options for the gap expander, all off by default:
   (less the spiral's own growth along the angle). A curvature penalty carries
   slopes on into a hole in the fiber coverage and can overshoot the fibers
   either side; a membrane interpolates across it.
+
+`refit_gap_table.py` re-fits a finished fit's gap table with everything else
+frozen, to compare these options in a fraction of a fit's time. It loads the
+checkpoint as `pin_gap_table.py` does, replaces the gap lattice (single- or
+multi-scale per `--overrides`), starts it at the identity (`--init cold`) or
+at the checkpoint's field (`--init warm`; a multi-scale lattice gets the
+least-squares coarse fit and the fine residual), trains it with the fit's own
+step (the checkpoint's losses at the configured weights plus the overrides)
+under a fresh learning-rate schedule over `--steps`, and writes the outputs a
+fit writes (checkpoint, satisfaction metrics, meshes) and `refit_report.json`:
+
+```sh
+python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \
+  --cache cache-dir --out-dir refit-run --steps 5000 --init warm \
+  --overrides '{"model_gap_expander_coarse_logit_resolution": 32,
+                "loss_weight_gap_fine_residual": 1.0, "loss_gap_fine_residual_norm": "l1"}'
+```
+
+`--overrides` may change any loss or sampling setting and the gap lattice's
+own model keys, nothing else of the model.
 
 ### Frames and units
 

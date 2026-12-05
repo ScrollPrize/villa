@@ -1,0 +1,155 @@
+"""refit_gap_table.py: a finished fit's gap table re-fitted alone, on the
+object-store fixture (test_fiber_smoke_fit's fit, 12 CPU steps)."""
+import json
+import math
+import types
+
+import numpy as np
+import pytest
+import torch
+
+from config import Config, FitConfig
+
+
+def _finished_fixture_fit(tmp_path, monkeypatch, **extra_config):
+    """A 12-step CPU fit with the fiber loss on the object-store fixture
+    (test_fiber_smoke_fit's), saved finished, and its input manifest."""
+    pytest.importorskip('vc_object_store')
+    from vc_object_store import ObjectStore
+    import object_store_reference as reference
+    from object_store_fixture import VOLUME, put_patch, write_winding_solve
+    from fit_session import SpiralInputPaths
+    from fit_spiral import FitContext
+    monkeypatch.setenv('FIT_SPIRAL_DEVICE', 'cpu')
+    store = str(tmp_path / 'fit.vcobj')
+    patch = reference.PATCHES[0]
+    with ObjectStore.create(store, author='ingest', hostname='host') as db:
+        put_patch(db, patch['zyxs'], patch['scale'], name=patch['name'])
+    umbilicus = str(tmp_path / 'umbilicus.json')
+    reference.write_umbilicus(umbilicus)
+
+    def sheet(winding, theta0, theta1, z0, z1, count=40):
+        return np.array([reference.spiral_zyx(theta, winding, z) for theta, z in zip(
+            np.linspace(theta0, theta1, count), np.linspace(z0, z1, count))])[:, ::-1].copy()
+
+    spec = reference.scroll_spec()
+    solve = write_winding_solve(
+        tmp_path, [(sheet(8, 0.4, 5.0, 8, 56), 0, 0, 0),
+                   (sheet(9, 0.2, 1.4, 10, 50), 0, 1, 1)],
+        handedness=1 if spec.spiral_outward_sense == 'CW' else -1)
+    steps = 12
+    config = {**reference.fit_config(), 'object_store_location': store,
+              'optimizer_num_training_steps': steps, 'model_flow_bounds_radius': 256,
+              'loss_start_fiber_dt': 6, 'fiber_dt_target_update_interval': 5,
+              'sample_count_fiber_ccs': 8, 'sample_count_points_per_fiber_cc': 8,
+              'fiber_constraint_cut_turns': None, **extra_config}
+    fit = FitContext(
+        FitConfig(config), scroll=spec,
+        paths=SpiralInputPaths(volume_uuid=VOLUME, umbilicus=umbilicus,
+                               winding_solve_fibers=solve['fibers'],
+                               winding_solve_run_store=solve['run_store'],
+                               winding_solve_run_uuid=solve['run_uuid']),
+        cache_dir=str(tmp_path / 'cache'), out_base_dir=str(tmp_path / 'out'))
+    fit.load_host_inputs()
+    fit.prepare_output()
+    fit.build_device_state()
+    for iteration in range(steps):
+        fit.step(iteration)
+    checkpoint = fit._save_model('fitted', steps)
+    manifest = tmp_path / 'inputs.json'
+    manifest.write_text(json.dumps({
+        'schema_version': 1, 'volume_uuid': VOLUME,
+        'scroll': {'name': spec.name, 'voxel_size_um': spec.voxel_size_um,
+                   'spiral_outward_sense': spec.spiral_outward_sense,
+                   'base_shape_zyx': list(spec.base_shape_zyx)},
+        'umbilicus': {'path': umbilicus},
+        'winding_solve': {'fibers': solve['fibers'], 'run_store': solve['run_store'],
+                          'run_uuid': solve['run_uuid']}}))
+    source = fit.spiral_and_transform.gap_expander_params.combined_logits().detach().clone()
+    return checkpoint, str(manifest), source
+
+
+def test_refit_harness_trains_only_the_gap_table_and_writes_a_single_scale_fit(
+        tmp_path, monkeypatch):
+    import refit_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, source = _finished_fixture_fit(tmp_path, monkeypatch)
+    before = load_checkpoint_cpu(checkpoint)['spiral_and_transform']
+    out = tmp_path / 'refit'
+    overrides = {'model_gap_expander_coarse_logit_resolution': 48,
+                 'loss_weight_gap_fine_residual': 10.0, 'loss_gap_fine_residual_norm': 'l1',
+                 'loss_weight_gap_surface_smoothness': 1.0,
+                 'loss_gap_surface_smoothness_order': 1,
+                 'sample_count_gap_surface_smoothness_points': 500}
+    assert refit_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--steps', '6', '--init', 'warm', '--lr', '1e-4',
+        '--overrides', json.dumps(overrides), '--no-export', '--log-every', '2']) == 0
+    report = json.loads((out / 'refit_report.json').read_text())
+    assert report['warm_start_max_logit_error'] < 1e-5
+    assert report['training']['steps'] == 6
+    assert all(math.isfinite(row['loss']) for row in report['training']['history'])
+    assert 'gap_fine_residual' in report['training']['history'][-1]
+    saved = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))
+    state = saved['spiral_and_transform']
+    # Collapsed into a plain single-scale table; nothing else moved.
+    assert 'gap_expander_params.coarse_logits' not in state
+    assert saved['resolved_config']['model_gap_expander_coarse_logit_resolution'] == 0
+    assert saved['resolved_config']['loss_weight_gap_fine_residual'] == 10.0
+    assert saved['annotations']['gap_refit']['gap_lattice'][
+        'model_gap_expander_coarse_logit_resolution'] == 48
+    for key, value in before.items():
+        if key != 'gap_expander_params.logits':
+            assert torch.equal(state[key], value), key
+    assert not torch.equal(state['gap_expander_params.logits'], source)
+    # The usual tools take it: it is a finished fit of its own configuration.
+    import pin_gap_table
+    args = types.SimpleNamespace(checkpoint=str(out / 'checkpoint_fitted.ckpt'), inputs=manifest,
+                                 cache=str(tmp_path / 'cache'), object_store=None,
+                                 out_dir=str(tmp_path / 'again'), run_tag='again')
+    ctx = pin_gap_table.load_context(pin_gap_table.build_parser(), args)
+    torch.testing.assert_close(ctx.spiral_and_transform.gap_expander_params.logits,
+                               state['gap_expander_params.logits'], rtol=0, atol=0)
+
+
+def test_refit_harness_refuses_frozen_model_keys(tmp_path):
+    import refit_gap_table
+    with pytest.raises(SystemExit, match='frozen model'):
+        refit_gap_table.check_overrides(Config().as_dict(), {'model_flow_voxel_resolution': 16})
+    with pytest.raises(SystemExit, match='unknown'):
+        refit_gap_table.check_overrides(Config().as_dict(), {'no_such_key': 1})
+    with pytest.raises(SystemExit, match='invalid'):
+        refit_gap_table.check_overrides(Config().as_dict(),
+                                        {'model_gap_expander_coarse_logit_resolution': 30})
+
+
+def test_refit_harness_cold_single_scale_writes_the_final_outputs(tmp_path, monkeypatch):
+    import refit_gap_table
+    checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
+    out = tmp_path / 'refit'
+    assert refit_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--steps', '3', '--init', 'cold']) == 0
+    report = json.loads((out / 'refit_report.json').read_text())
+    assert report['satisfaction_after'] is not None
+    assert (out / 'checkpoint_fitted.ckpt').is_file()
+    assert (out / 'satisfaction_metrics_fitted.json').is_file()
+    assert any((out / 'meshes').iterdir())
+
+
+def test_pin_load_context_collapses_a_multi_scale_checkpoint(tmp_path, monkeypatch):
+    # An interactive session saves both levels; the pinning tools read one table.
+    import pin_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, combined = _finished_fixture_fit(
+        tmp_path, monkeypatch, model_gap_expander_coarse_logit_resolution=48)
+    assert 'gap_expander_params.coarse_logits' in load_checkpoint_cpu(checkpoint)['spiral_and_transform']
+    args = types.SimpleNamespace(checkpoint=checkpoint, inputs=manifest,
+                                 cache=str(tmp_path / 'cache'), object_store=None,
+                                 out_dir=str(tmp_path / 'pin'), run_tag='pin')
+    ctx = pin_gap_table.load_context(pin_gap_table.build_parser(), args)
+    params = ctx.spiral_and_transform.gap_expander_params
+    assert params.coarse_logits is None
+    assert ctx.config['model_gap_expander_coarse_logit_resolution'] == 0
+    assert torch.equal(params.logits.detach(), combined)
+    assert float(combined.abs().max()) > 0
