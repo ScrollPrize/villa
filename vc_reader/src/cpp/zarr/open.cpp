@@ -111,40 +111,48 @@ std::optional<Json> consolidatedMetadata(const std::string& group, const OpenOpt
     return std::nullopt;
 }
 
-// The array `key` of a group as its consolidated metadata states it: its
-// .zarray and attributes. Both are also kept as the array's own documents, so
-// the array opens by its own location too, also offline.
-std::optional<std::pair<Json, Json>> consolidatedArray(const std::string& group, const Json& metadata,
-                                                       const std::string& key, const OpenOptions& options)
+// An array's document and attributes.
+struct ArrayDocuments {
+    Json document;
+    std::optional<Json> attributes;  // nullopt: its own .zattrs, read when asked for
+};
+
+// The array `key` of a group as its consolidated metadata states it.
+std::optional<ArrayDocuments> consolidatedArray(const Json& metadata, const std::string& key)
 {
     const auto zarray = metadata.find(key + "/.zarray");
     if (zarray == metadata.end())
         return std::nullopt;
-    const auto zattrs = metadata.find(key + "/.zattrs");
-    const bool hasAttributes = zattrs != metadata.end();
-    const auto location = joinLocation(group, key);
-    detail::keepSourceDocument(location, ".zarray", zarray->dump(), options);
-    detail::keepSourceDocument(location, ".zattrs",
-                               hasAttributes ? std::optional<std::string>(zattrs->dump()) : std::nullopt, options);
-    return std::pair{*zarray, hasAttributes ? *zattrs : Json::object()};
+    return ArrayDocuments{*zarray, metadata.value(key + "/.zattrs", Json::object())};
+}
+
+// The array at `location`, when it is one. Its own documents decide: its v2
+// document, its v3 one, or a v2 group's marker. A node with none of them (or,
+// offline, none kept) can be stated only in the consolidated metadata of a
+// group above it; the nearest group that has consolidated metadata decides.
+std::optional<ArrayDocuments> findArray(const std::string& location, const OpenOptions& options)
+{
+    if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json", ".zgroup"}, options)) {
+        auto document = Json::parse(found->second);
+        if (found->first == ".zarray" || (found->first == "zarr.json" && document.value("node_type", "") == "array"))
+            return ArrayDocuments{std::move(document), std::nullopt};
+        return std::nullopt;
+    }
+    for (auto node = location, group = parentLocation(location); group != node;
+         node = group, group = parentLocation(group)) {
+        if (!location.starts_with(group + "/"))
+            return std::nullopt;
+        if (const auto metadata = consolidatedMetadata(group, options))
+            return consolidatedArray(*metadata, location.substr(group.size() + 1));
+    }
+    return std::nullopt;
 }
 }  // namespace
 
-// An array's metadata, when the location is one: a level's as its group's
-// consolidated metadata states it when the group has one (as the group opens
-// it), else its v2 document, else its v3 one.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options)
 {
-    if (const auto level = levelOf(location))
-        if (const auto metadata = consolidatedMetadata(level->first, options))
-            if (auto found = consolidatedArray(level->first, *metadata, level->second, options))
-                return std::move(found->first);
-    if (const auto found = detail::firstSourceDocument(location, {".zarray", "zarr.json"}, options)) {
-        auto document = Json::parse(found->second);
-        if (found->first == ".zarray" || document.value("node_type", "") == "array")
-            return document;
-        return std::nullopt;
-    }
+    if (auto found = findArray(location, options))
+        return std::move(found->document);
     return std::nullopt;
 }
 
@@ -178,11 +186,13 @@ OpenedArray detail::openArrayAs(const std::string& input, const OpenOptions& opt
     if (document) {
         out.meta = parseArrayMeta(*document);
     } else {
-        const auto meta = readArrayDocument(location, options);
-        if (!meta && offline)
+        auto found = findArray(location, options);
+        if (!found && offline)
             throw CacheMiss(location + " is not in the disk caches (offline)");
-        if (!meta) throw NotFound("no Zarr array at " + location + " (.zarray/zarr.json not found)");
-        out.meta = parseArrayMeta(*meta);
+        if (!found) throw NotFound("no Zarr array at " + location + " (.zarray/zarr.json not found)");
+        out.meta = parseArrayMeta(found->document);
+        if (!attributes)
+            attributes = std::move(found->attributes);
     }
     out.store = level ? level->first : location;
     out.levelKey = level ? level->second : std::string();
@@ -681,8 +691,8 @@ OpenedArray Group::array(const std::string& key)
     // consolidated metadata states, which also holds the array's attributes.
     std::optional<Json> attributes;
     if (const auto meta = consolidated())
-        if (auto found = consolidatedArray(location_, *meta, key, options_))
-            attributes = std::move(found->second);
+        if (auto found = consolidatedArray(*meta, key))
+            attributes = std::move(found->attributes);
     auto out = detail::openArrayAs(joinLocation(location_, key), options_, std::optional<Json>(std::in_place, n->second),
                                    std::move(attributes));
     // The array is this group's, under the path the group names it by.

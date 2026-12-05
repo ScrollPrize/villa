@@ -293,7 +293,9 @@ LevelPlacement declaredPlacement(const Json& groupAttributes, const std::string&
 struct StoreMetadata;
 // Raw array metadata without constructing a numeric decoder (also object arrays).
 // Uses the same metadata readers and offline caches as openArray; absent for groups.
-// A remote array's document is read once and then kept.
+// A remote array's document is read once and then kept. The array's own
+// documents decide; a node with none is looked up in the consolidated metadata
+// (.zmetadata) of the nearest group above it that has one.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options = {});
 
 class Group {

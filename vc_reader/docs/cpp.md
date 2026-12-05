@@ -192,11 +192,13 @@ the node's location alone: an array's group is not part of it.
   nothing.
 - A group's children are listed once and kept with its files, so they are the
   same online and offline.
-- A level (a digits-only path under its group) opens by its location as its
-  group opens it: from the group's consolidated metadata (`.zmetadata`) when
-  it has one, else from its own documents. An array opened from consolidated
-  metadata also keeps its `.zarray` and `.zattrs` as its own, so it opens by
-  its own location offline too.
+- An array opened by its own location is described by its own documents. A
+  node with none of its own (`.zarray`, `zarr.json`, `.zgroup`; offline: none
+  kept) is looked up in the consolidated metadata (`.zmetadata`) of the
+  nearest group above it that has one, with its attributes. So an array a
+  group read opens offline by its own location too, and a store that
+  publishes an array only in consolidated metadata is read either way. A
+  group opens its arrays from its consolidated metadata when it has one.
 - A store is kept under its location, whatever credentials or endpoint it is
   reached with: an `s3://` location read through a custom endpoint and through
   AWS shares one cache folder, files and chunks alike. Endpoints are taken to

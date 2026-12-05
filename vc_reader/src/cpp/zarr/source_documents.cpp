@@ -118,13 +118,6 @@ fs::path sourceDocumentFile(const fs::path& cacheRoot, const std::string& node, 
     return cacheRoot / utf8Path(node) / kSourceDocuments / utf8Path(name);
 }
 
-void keepSourceDocument(const std::string& location, const std::string& name, const std::optional<std::string>& text,
-                        const OpenOptions& options)
-{
-    if (isRemote(location))
-        remoteAnswer(location, name, options, true, [&] { return text; });
-}
-
 void dropRememberedSourceDocuments()
 {
     auto& known = perProcess<Known>();
