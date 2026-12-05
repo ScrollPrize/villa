@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 from threading import Thread
@@ -171,9 +172,19 @@ def test_shared_profiles_match_resampling_for_mixed_normal_sign(monkeypatch):
     assert len(calls) == 1
 
 
+def native_normal_sampler():
+    if importlib.util.find_spec("vc") is None or importlib.util.find_spec("vc.volume") is None:
+        pytest.skip("vc.volume is not installed")
+    from vc import volume
+    if not hasattr(volume, "NormalSampler"):
+        pytest.skip("This VC build lacks NormalSampler")
+    return volume.NormalSampler
+
+
 def test_compact_normals_keep_equivalent_opposite_axes_at_the_seam(tmp_path):
     from lasagna.oriented_winding_flow import OrientedField
 
+    native_normal_sampler()
     root = tmp_path / "normal.zarr"
     writer = compact_volume(root, 3, "grad_mag", None)
     tile = np.zeros((3, 8, 8, 8), np.uint8)
@@ -209,6 +220,7 @@ def test_local_sidecar_withholds_remote_array_errors(tmp_path, monkeypatch):
 def test_compact_and_external_manifest_normals_match_at_sign_boundary(tmp_path):
     from lasagna.oriented_winding_flow import OrientedField
 
+    native_normal_sampler()
     # Identical data: nx=255 (+X) on x<4, nx=1 (-X) on x>=4, ny=128, grad_mag=100
     # with one invalid zero-density voxel at (1, 1, 1).
     ny = np.full((8, 8, 8), 128, dtype=np.uint8)
@@ -253,6 +265,36 @@ def test_compact_and_external_manifest_normals_match_at_sign_boundary(tmp_path):
         np.testing.assert_allclose(d_e, d_c, atol=1e-6)
         np.testing.assert_allclose(d_e[0, :2], incoming[0, :2], atol=1e-6)
         np.testing.assert_allclose(m_e, m_c, atol=1e-6)
+
+
+@pytest.mark.parametrize(("right_nx", "right_ny"), [(128, 255), (139, 254)],
+                         ids=["orthogonal", "near-orthogonal"])
+def test_transport_uses_the_native_axis_at_a_change_of_direction(tmp_path, right_nx, right_ny):
+    from lasagna.oriented_winding_flow import OrientedField
+
+    sampler_type = native_normal_sampler()
+    root = tmp_path / "changing-axis.zarr"
+    writer = compact_volume(root, 3, "grad_mag", None)
+    tile = np.full((3, 8, 8, 8), 128, dtype=np.uint8)
+    tile[1, :, :, :4] = 255
+    tile[1, :, :, 4:] = right_nx
+    tile[0, :, :, 4:] = right_ny
+    tile[2] = 100
+    writer[:, :, :, :8] = tile
+
+    points = np.array([[3.5, 3, 3], [3.25, 3, 3], [4, 3, 3]], dtype=np.float32)
+    incoming = np.broadcast_to([.6, -.8, 0.], points.shape)
+    axes, valid = sampler_type(str(root)).sample(points, threads=1)
+    assert valid.all()
+    cosine = (axes * incoming).sum(axis=-1)
+    np.testing.assert_array_equal(np.abs(cosine) >= .65, [False, False, True])
+    field = OrientedField(root, points, points)
+    np.testing.assert_allclose(field.density.sample(points), .025)
+    for sign in (-1., 1.):
+        direction, _, supported = field.vector(points, sign * incoming)
+        np.testing.assert_array_equal(supported, [False, False, True])
+        np.testing.assert_array_equal(direction[:2], sign * incoming[:2])
+        np.testing.assert_allclose(direction[2], np.sign(sign * cosine[2]) * axes[2], atol=1e-6)
 
 
 def test_oriented_field_delegates_to_shared_vc_normal_sampler_when_installed(tmp_path, monkeypatch):

@@ -46,8 +46,8 @@ verdict for the surface as a whole. It needs NumPy, SciPy and `vc_reader`; no GP
      the sign is then taken from the fit; the report and the stderr warning say so.
    - **Optional regional & periodic continuation (`periodic_winding_continuation.py`)**: available from Python when both
      an oriented winding field (`winding_field`) and a registered cosine `PeriodicField` (`periodic_field`) are provided.
-     Applies regional morphology transfer with reciprocal closure and monotone-coverage native CT triangle certification
-     (pure Python/NumPy built in; optional native shared-library acceleration via `LASAGNA_NATIVE_LIB_DIR`).
+     Field transport requires `vc.volume.NormalSampler`. Regional morphology transfer, reciprocal closure and
+     CT triangle certification run in NumPy with optional native acceleration via `LASAGNA_NATIVE_LIB_DIR`.
 
 **The report states provisional evidence only.** `snap_report.json` gives `delivery_basis` (`air_gap`, `fit_sheet`,
 `ct_march`, `ct_field_roundtrip`, or null), `winding_verified` (always `false`), `refusal_reason`, and `evidence`
@@ -76,12 +76,18 @@ lasagna-offset-ct-snap --start START.tifxyz --fit FIT.tifxyz --offset 1 --ct /pa
 | `--smooth-within-paper` | optional: regularize normal displacements strictly inside the CT papyrus layer |
 | `--fallback-march` | optional, experimental: deliver a refused fit on other evidence (the sheet the fit sits on, or a march to the first sheet beyond the air); exit code 4 when it delivers |
 | `--repair-start-pockets` | optional, experimental: bring back vertices of an accepted surface left in a start-winding pocket; transactional (unjustified repairs are rolled back) |
+| `--winding-field VOLUME` | optional, experimental: transport start anchors using the Lasagna density and sheet normals from a sidecar JSON or compact v3 root. This option requires the Volume Cartographer Python binding `vc.volume.NormalSampler`. |
 | `--auto-orient` | optional: flip `--offset` if `--fit` moved strongly to the opposite side of `--start` |
 
 Output folder: `x.tif`, `y.tif`, `z.tif` (dense grid, about 4 voxels between vertices, absent vertices `(-1, -1, -1)`),
 `snap_state.tif` (uint8: 0 not delivered, 1 anchored, 2 lifted, 3 recovered, 4 marched; declared in `meta.json`
 under `extra_channels`), `meta.json`, `snap_report.json` (verdict, counts, `delivery_basis`, `refusal_reason`, `evidence`,
 parameters, CT region read, identity of the CT).
+
+For `--winding-field`, VC interpolates the normal tensor and selects its principal axis. The transport aligns that axis
+with the incoming direction and requires an absolute cosine of at least 0.65. If the binding is unavailable, the command
+exits 3 before reading the scan or writing a surface. The default CT-only command runs independently of this binding.
+See the [native sampling documentation](../../volume-cartographer/docs/native_sampling.md).
 
 ## Requirements on the Offset fit
 
@@ -159,6 +165,9 @@ LASAGNA_OFFSET_CT_SNAP_REAL=1 PYTHONPATH=lasagna/tests:lasagna:. python -m pytes
 ```
 
 Run them from the repository root (`--noconftest` skips `lasagna/tests/conftest.py` when PyTorch is not installed).
+To exercise the winding-field cases, first check the binding in the same interpreter with
+`python -c "from vc.volume import NormalSampler"`. Use compatible builds of Volume Cartographer and `vc_reader`.
+Pytest skips the native field cases when the binding is absent.
 The real test reads about 200 MB of the published PHerc0139 volume and checks the output against recorded hashes.
 Intensity verification uses native trilinear CT sampling at the exported float32 XYZ coordinates (with `uint8 == 0`
 treated as missing CT). With exact `--roi` enforcement, the default mode delivers **12,631 of 12,793** eligible vertices
@@ -239,9 +248,13 @@ windows: +10.18 points right, -15.61 points wrong side.
 
 ## A cross-section of the public PHerc0139 example
 
-![CT cross-section along the fitted surface. The orange line is the input fit. The blue line follows delivered vertices on a bright ridge.](pherc0139-w027.png)
+![The same native CT slice at Z = 16,247 shown twice. Orange traces the input fit and blue traces the corrected surface.](pherc0139-w027.png)
 
-This is the centre row of the dense output grid for the real-data test above. The dotted line marks the starting winding. White areas lie outside the CT crop. Of 19,704 vertices inside the test domain, the default mode delivered 19,452. The image shows local placement on paper. Adjacent windings can touch, so identifying the intended winding is a separate test.
+Both panels show the same XY slice of PHerc0139 w027 at the same scale. Each trace follows the intersection of its
+mesh with the slice. Both use only triangles whose three vertices were delivered in the exact-ROI replay.
+Across the whole ROI, the default run delivered 12,631 of 12,793 eligible vertices.
+At those same grid sites, 2,930 input-fit positions and all 12,631 corrected positions
+exceeded native CT intensity 80. The brighter material supports local placement. Winding identity requires independent evidence.
 
 The image uses the public PHerc0139 scan at 2.399 µm and the w027 window recorded in the [fixture provenance](../tests/data/offset_ct_snap/pherc0139_lot4_23_w027/provenance.json). The CT-derived image carries the same [CC BY-NC 4.0 license](https://creativecommons.org/licenses/by-nc/4.0/) as the source data.
 

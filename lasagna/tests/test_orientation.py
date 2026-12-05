@@ -4,18 +4,27 @@ from lasagna.oriented_winding_flow import OrientedField
 
 
 class ConstantField:
-    spacing = 1
-    corner = np.zeros(3, int)
-
     def sample(self, xyz):
         return np.full(xyz.shape[:-1], 1 / 30., np.float32)
 
 
-def test_transport_is_signed_and_closes_at_the_start():
+class ZNormalSampler:
+    def __init__(self, valid):
+        self.valid = valid
+
+    def sample(self, points, *, threads):
+        return np.broadcast_to([0., 0., 1.], points.shape), self.valid(points)
+
+
+def make_field(valid):
     field = OrientedField.__new__(OrientedField)
     field.density = ConstantField()
-    encoded = np.zeros((100, 16, 16), np.float32)
-    field.normals = [encoded.copy(), encoded.copy()]
+    field._normal_sampler = ZNormalSampler(valid)
+    return field
+
+
+def test_transport_is_signed_and_closes_at_the_start():
+    field = make_field(lambda points: np.ones(len(points), dtype=bool))
     start = np.array([[[8., 8., 45.]]])
     for sign in (1., -1.):
         direction = np.array([[[0., 0., sign]]])
@@ -27,27 +36,21 @@ def test_transport_is_signed_and_closes_at_the_start():
 
 
 def test_absent_direction_is_unknown():
-    field = OrientedField.__new__(OrientedField)
-    field.density = ConstantField()
-    encoded = np.full((64, 8, 8), np.nan, np.float32)
-    field.normals = [encoded.copy(), encoded.copy()]
+    field = make_field(lambda points: np.zeros(len(points), dtype=bool))
     start = np.array([[[4., 4., 32.]]])
     _, _, ok = field.advance(start, np.array([[[0.,0.,1.]]]))
     assert not ok.any()
 
 
 def test_large_transport_has_the_same_paths_masks_and_orientation_as_serial():
-    field = OrientedField.__new__(OrientedField)
-    field.density = ConstantField()
-    a = np.zeros((96, 12, 12), np.float32)
-    a[38, 3, 4] = np.nan
-    field.normals = [a, a.copy()]
+    field = make_field(lambda points: ~np.all(np.abs(points - [4, 3, 38]) < 1., axis=1))
     rng = np.random.default_rng(410)
     points = rng.uniform((2, 2, 35), (9, 9, 60), size=(16387, 3))
     direction = np.zeros_like(points)
     direction[:, 2] = np.where(np.arange(len(points)) % 2, 1., -1.)
     before = points.copy()
     expected = field._advance_batch(points, direction)
+    assert expected[2].any() and not expected[2].all()
     actual = field.advance(points, direction)
     for left, right in zip(actual, expected):
         np.testing.assert_array_equal(left, right)

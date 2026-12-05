@@ -6,6 +6,7 @@ from vc_reader.reader import ZarrWriter, create_group
 
 from lasagna import offset_ct_snap as engine
 from lasagna.tests import test_spatial_winding_vote as native_control
+from lasagna.tests.test_winding_field_io import native_normal_sampler
 
 
 def make_planar_field(root, native_shape, period):
@@ -31,6 +32,7 @@ def make_planar_field(root, native_shape, period):
 
 @pytest.mark.parametrize("full", [False, True], ids=["explicit_field_default", "full"])
 def test_field_predictor_preserves_the_known_adjacent_sheet(tmp_path, full):
+    native_normal_sampler()
     start, fit, volume = native_control.PublicOffsetSurfaceIntegration.phantom(False)
     field = tmp_path / "planar_field.zarr"
     make_planar_field(field, volume.shape, float(fit[0, 0, 2] - start[0, 0, 2]))

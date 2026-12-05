@@ -3,8 +3,9 @@
 These are software-contract tests, not scientific validation or a new IND set.
 """
 import json
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -218,6 +219,29 @@ def test_fallback_preserves_original_near_tie_in_all_outputs(world, monkeypatch,
         assert 'min_forward_vox' in report['refusal_reason'] and report['delivered'] == 0
 
 
+@pytest.mark.parametrize("old_binding", [False, True], ids=["vc-absent", "sampler-absent"])
+def test_only_winding_field_requires_the_native_sampler(world, monkeypatch, capsys, old_binding):
+    if old_binding:
+        vc = ModuleType("vc")
+        vc.volume = ModuleType("vc.volume")
+        monkeypatch.setitem(sys.modules, "vc", vc)
+        monkeypatch.setitem(sys.modules, "vc.volume", vc.volume)
+    else:
+        monkeypatch.setitem(sys.modules, "vc", None)
+        monkeypatch.setitem(sys.modules, "vc.volume", None)
+
+    assert cli.main(args(world)) == 0
+    report = json.loads((world["tmp"] / "out.tifxyz" / "snap_report.json").read_text())
+    assert report["delivered"] == 961
+    monkeypatch.setattr(cli, "ct_crop", lambda *a, **kw: pytest.fail("read CT without NormalSampler"))
+    assert cli.main(args(world, out="field.tifxyz") + ["--winding-field", "unused.zarr"]) == 3
+    assert "--winding-field requires vc.volume.NormalSampler" in capsys.readouterr().err
+    assert not (world["tmp"] / "field.tifxyz").exists()
+    points = np.zeros((1, 3))
+    with pytest.raises(ValueError, match=r"--winding-field requires vc\.volume\.NormalSampler"):
+        ocs.oriented_winding_flow.OrientedField("unused.zarr", points, points)
+
+
 @pytest.mark.parametrize(("proposed", "outside", "status", "delivered"), [
     (36, 0, 4, 36),
     (36, 18, 2, 0),
@@ -256,6 +280,7 @@ def test_field_retry_reports_the_saved_delivery(tmp_path, monkeypatch, capsys,
         return xyz, new_state, {}
 
     monkeypatch.setattr(cli.ocs, "_snap_offset_surface_impl", refused)
+    monkeypatch.setattr(cli.ocs.oriented_winding_flow, "require_normal_sampler", lambda: object)
     monkeypatch.setattr(cli.ocs.oriented_winding_flow, "place", propose)
     output = tmp_path / "out.tifxyz"
     cmd = ["--start", str(write_grid(tmp_path / "start.tifxyz", start)),

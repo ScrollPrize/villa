@@ -271,6 +271,8 @@ def run(args) -> int:
 		raise InputError(f"{out_dir} already exists; an existing surface is never overwritten")
 	if args.offset not in (1.0, -1.0):
 		raise InputError("--offset must be +1 or -1")
+	if getattr(args, "winding_field", None) is not None:
+		_engine().oriented_winding_flow.require_normal_sampler()
 	start, start_meta = read_surface(args.start)
 	fit, meta = read_surface(args.fit)
 	if getattr(args, "winding_field", None) and any(float(m.get("export_coordinate_scale", 1.0)) != 1.0 for m in (start_meta, meta)):
@@ -411,7 +413,7 @@ def main(argv=None) -> int:
 	ap.add_argument("--repair-start-pockets", action="store_true",
 		help="on locally accepted surfaces, try to move depressed vertices towards the estimated local level "
 		"(snap_state 3 or 4); apply only repairs passing the height and mesh continuity checks")
-	ap.add_argument("--winding-field", metavar="VOLUME", help="Lasagna sidecar JSON or compact v3 root (local, HTTP(S), S3) used for this fit; grad_mag, nx and ny guide the signed CT placement and its return to the start")
+	ap.add_argument("--winding-field", metavar="VOLUME", help="Lasagna sidecar JSON or compact v3 root (local, HTTP(S), S3) used for this fit; requires vc.volume.NormalSampler to transport start anchors along the sheet normals")
 	ap.add_argument("--auto-orient", action="store_true",
 		help="flip --offset sign automatically if the fit moved strongly to the opposite side of the start grid")
 	args = ap.parse_args(argv)

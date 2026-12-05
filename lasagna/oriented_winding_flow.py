@@ -7,7 +7,6 @@ Inputs to the predictor contain no reference target.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from itertools import product
 import json
 import os
 from pathlib import Path
@@ -49,7 +48,20 @@ def _write_resolved_manifest(cache_dir, manifest_root, manifest_spec):
     return manifest_path
 
 
+def require_normal_sampler():
+    """Resolve the VC binding only for callers requesting oriented transport."""
+    try:
+        from vc.volume import NormalSampler
+    except ImportError:
+        raise ValueError(
+            "--winding-field requires vc.volume.NormalSampler from the "
+            "volume-cartographer Python bindings"
+        ) from None
+    return NormalSampler
+
+
 def _open_shared_normal_sampler(
+    normal_sampler,
     manifest,
     is_remote=False,
     *,
@@ -57,14 +69,7 @@ def _open_shared_normal_sampler(
     manifest_spec=None,
     manifest_is_remote=False,
 ):
-    """Open volume-cartographer's shared LasagnaNormalSampler when bindings are installed."""
-    try:
-        from vc import volume as vc_volume
-    except ImportError:
-        return None, None
-    normal_sampler = getattr(vc_volume, "NormalSampler", None)
-    if normal_sampler is None:
-        return None, None
+    """Open the shared sampler, materializing a resolved manifest for remote reads."""
     cache_dir = None
     try:
         if is_remote:
@@ -87,17 +92,17 @@ def _open_shared_normal_sampler(
 class OrientedField:
     """One-turn transport through co-registered sheet density and normals."""
 
-    _normal_sampler = None
-    _normal_cache = None
     _remote = False
 
     def __init__(self, manifest, start, fit):
+        normal_sampler = require_normal_sampler()
         points = np.vstack((start.reshape(-1, 3), fit.reshape(-1, 3)))
         self.density = WindingDensity(manifest, points.min(0) - 240., points.max(0) + 240.,
                                       normals=True)
         self._remote = getattr(self.density, "_remote", False)
         location = getattr(self.density, "_manifest_location", manifest)
         self._normal_sampler, self._normal_cache = _open_shared_normal_sampler(
+            normal_sampler,
             location,
             is_remote=self._remote,
             manifest_root=getattr(self.density, "_manifest_root", None),
@@ -106,10 +111,9 @@ class OrientedField:
         )
         if self._normal_cache is not None:
             weakref.finalize(self, self._normal_cache.cleanup)
-        self.normals = self.density.normals
 
     def _sample_shared_normals(self, pos):
-        """Sample sign-aligned unit normals via vc.volume.NormalSampler."""
+        """Sample sign-ambiguous unit axes via vc.volume.NormalSampler."""
         flat = np.asarray(pos, dtype=np.float32).reshape(-1, 3)
         finite = np.isfinite(flat).all(axis=-1)
         direction = np.full(flat.shape, np.nan, dtype=np.float64)
@@ -129,43 +133,8 @@ class OrientedField:
             direction[good_idx] = _unit(sampled_arr[ok_arr])
         return direction.reshape(pos.shape), valid.reshape(pos.shape[:-1])
 
-    def _interpolate_axis(self, pos, previous):
-        """Fallback corner-axis sign alignment before trilinear interpolation when vc.volume is absent."""
-        grid = pos / self.density.spacing - self.density.corner
-        shape = np.array(self.normals[0].shape[::-1])
-        inside = (np.isfinite(grid) & (grid >= 0) & (grid <= shape - 1)).all(axis=-1)
-        safe = np.where(inside[..., None], grid, 0.0)
-        lower = safe.astype(np.intp)
-        fraction = safe - lower
-        # Clipping the upper index is valid at the last native centre, where
-        # its out-of-bounds corner has zero weight.
-        upper = np.minimum(lower + 1, shape - 1)
-        result = np.zeros_like(safe)
-        for dx, dy, dz in product((0, 1), repeat=3):
-            x = (lower, upper)[dx][..., 0]
-            y = (lower, upper)[dy][..., 1]
-            z = (lower, upper)[dz][..., 2]
-            nx = self.normals[0][z, y, x]
-            ny = self.normals[1][z, y, x]
-            nz = np.sqrt(np.maximum(0.0, 1.0 - nx * nx - ny * ny))
-            axis = _unit(np.stack((nx, ny, nz), axis=-1))
-            cosine = np.sum(axis * previous, axis=-1)
-            axis *= np.where(cosine < 0.0, -1.0, 1.0)[..., None]
-            weight = np.where((dx, dy, dz), fraction, 1.0 - fraction).prod(axis=-1)
-            # Do not bridge missing support. Zero-weight corners do not
-            # contaminate a native centre with a neighbouring missing normal.
-            contributes = weight > 0.0
-            known = np.isfinite(axis).all(axis=-1)
-            inside &= known | ~contributes
-            result += np.where((known & contributes)[..., None], axis * weight[..., None], 0.0)
-        return np.where(inside[..., None], _unit(result), np.nan)
-
     def vector(self, pos, previous):
-        if self._normal_sampler is not None:
-            direction, normal_valid = self._sample_shared_normals(pos)
-        else:
-            direction = self._interpolate_axis(pos, previous)
-            normal_valid = np.isfinite(direction).all(axis=-1)
+        direction, normal_valid = self._sample_shared_normals(pos)
         cosine = np.sum(direction * previous, axis=-1)
         direction *= np.where(cosine < 0., -1., 1.)[..., None]
         mag = self.density.sample(pos)
