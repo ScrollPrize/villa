@@ -31,6 +31,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--auth-json", type=Path, default=None)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--max-ram-gb",
+        type=float,
+        default=None,
+        help="With --bbox (then in level-0 voxels) and an OME-Zarr --out: stream the result slab by slab (stos/tiled.py) "
+        "instead of holding the whole box in RAM; bounds the float32 sums to roughly this budget. The output lies on CT "
+        "level --resolution + log2(--output-stride) and copies that level's scale.",
+    )
     return parser.parse_args(argv)
 
 
@@ -408,6 +416,31 @@ def main(argv: list[str] | None = None) -> None:
             cache_dir=args.cache_dir,
             cache_max_gb=args.cache_max_gb,
         )
+
+    if args.bbox is not None and args.max_ram_gb is not None:
+        if args.out.suffix == ".npz":
+            raise ValueError("--max-ram-gb writes an OME-Zarr; pass a directory --out, not .npz")
+        from vesuvius.ink_detection.stos.tiled import infer_bbox_tiled, read_ct_multiscales
+
+        f = 2 ** int(args.resolution)  # --bbox is in level-0 voxels here; the volume is read at --resolution
+        z0, y0, x0, z1, y1, x1 = args.bbox
+        bbox_in = (z0 // f, y0 // f, x0 // f, -(-z1 // f), -(-y1 // f), -(-x1 // f))
+        infer_bbox_tiled(
+            model,
+            volume,
+            bbox_in,
+            args.out,
+            batch_size=args.batch_size,
+            step=step,
+            device=device,
+            use_autocast=use_autocast,
+            output_stride=args.output_stride,
+            max_ram_gb=args.max_ram_gb,
+            overwrite=args.overwrite,
+            input_level=int(args.resolution),
+            ct_multiscales=read_ct_multiscales(args.volume, auth_json_path=args.auth_json),
+        )
+        return
 
     if args.bbox is not None:
         prob_DHW = infer_bbox(
