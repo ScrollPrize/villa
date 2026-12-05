@@ -24,6 +24,8 @@ from vesuvius.ink_detection.data.segment import (
     Vc3dLabelSet,
     parse_label_asset_path,
     parse_label_image_path,
+    vc3d_output_name,
+    vc3d_store_marker,
     read_vc3d_label_set,
     recorded_vc3d_generation,
     recorded_vc3d_label_kinds,
@@ -394,6 +396,21 @@ class PlainLabelSet:
     paths: tuple[Path, ...]
 
 
+def _vc3d_output_path(label_set: Vc3dLabelSet, input_path: Path) -> Path:
+    """Where a mask of a VC3D save is converted to: the name trainer discovery
+    selects, with the save's prefix and the kind spelled as discovery spells it,
+    whatever the case of the image's own name."""
+    parsed = parse_target_image(input_path)
+    kind = str(parsed["label_kind"]) if parsed else ""
+    return label_set.directory / vc3d_output_name(label_set.prefix, kind, label_set.version)
+
+
+def _output_path_for(image_path: Path, label_set: "Vc3dLabelSet | PlainLabelSet | None") -> Path:
+    if isinstance(label_set, Vc3dLabelSet):
+        return _vc3d_output_path(label_set, image_path)
+    return image_path.with_suffix(".zarr")
+
+
 def _set_member(label_set: Vc3dLabelSet, input_path: Path) -> Vc3dLabelMember:
     parsed = parse_target_image(input_path)
     member = label_set.members.get(str(parsed["label_kind"])) if parsed else None
@@ -528,6 +545,7 @@ def convert_image(
         }
 
     member = _set_member(label_set, input_path)
+    output_path = _vc3d_output_path(label_set, input_path)
     if not overwrite and output_path.exists():
         # An existing Zarr is kept only when it is this save's conversion;
         # keeping an older one would pair masks of two saves.
@@ -611,7 +629,9 @@ def _vc3d_set_key(image_path: Path) -> tuple[Path, str, int] | None:
 
 
 def _vc3d_work(
-    image_paths: Sequence[Path], errors: list[dict[str, str]]
+    image_paths: Sequence[Path],
+    errors: list[dict[str, str]],
+    results: list[dict[str, str]] | None = None,
 ) -> tuple[
     list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]],
     dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet],
@@ -625,6 +645,10 @@ def _vc3d_work(
     their own. A set whose save cannot be read (one in progress, for
     example) fails. Images that are not labels (context composites) are
     converted on their own.
+
+    Each output is claimed once: a mask of a VC3D save first, then images in
+    scan order. Another image with the same output (seg_inklabels.png beside
+    seg_inklabels.tif) is skipped, and reported in results when given.
     """
     sets: dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet] = {}
     refused: dict[tuple[Path, str, int], str] = {}
@@ -632,7 +656,7 @@ def _vc3d_work(
     keyed: list[tuple[Path, tuple[Path, str, int] | None]] = []
     for image_path in image_paths:
         key = _vc3d_set_key(image_path)
-        if key is not None and key not in sets and key not in refused:
+        if key is not None and key not in sets and key not in refused and key not in plain_paths:
             try:
                 found = read_vc3d_label_set(image_path)
             except ValueError as exc:
@@ -642,28 +666,72 @@ def _vc3d_work(
                     sets[key] = found
                 else:
                     plain_paths[key] = []
-        if key in plain_paths:
-            plain_paths[key].append(image_path)
         keyed.append((image_path, key))
-    for key, paths in plain_paths.items():
-        parsed = parse_label_image_path(paths[0])
-        sets[key] = PlainLabelSet(
-            paths[0].parent, str(parsed["prefix"]), int(parsed["version_num"]), tuple(paths)
-        )
+
+    candidates: list[tuple[Path, tuple[Path, str, int] | None]] = []
+    for key, label_set in sets.items():
+        for member in label_set.members.values():
+            candidates.append((member.path, key))
+    candidates.extend(keyed)
     work: list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]] = []
+    claimed: dict[Path, Path] = {}
     queued: set[Path] = set()
-    for image_path, key in keyed:
+    for image_path, key in candidates:
+        if image_path.resolve() in queued:
+            continue
+        queued.add(image_path.resolve())
         if key in refused:
             errors.append({"input": str(image_path), "error": refused[key]})
             continue
-        work.append((image_path, sets.get(key) if key is not None else None))
-        queued.add(image_path.resolve())
-    for label_set in sets.values():
+        label_set = sets.get(key) if key is not None else None
         if isinstance(label_set, Vc3dLabelSet):
-            for member in label_set.members.values():
-                if member.path.resolve() not in queued:
-                    work.append((member.path, label_set))
-                    queued.add(member.path.resolve())
+            parsed = parse_target_image(image_path)
+            kind = str(parsed["label_kind"]) if parsed else ""
+            member = label_set.members.get(kind)
+            if member is None or member.path.resolve() != image_path.resolve():
+                # An image beside a save that the save does not take for its
+                # kind (seg_inklabels.png beside the TIFF its manifest names).
+                if results is not None:
+                    results.append(
+                        {
+                            "status": "skipped",
+                            "input": str(image_path),
+                            "output": str(_vc3d_output_path(label_set, image_path)),
+                            "reason": (
+                                f"the VC3D save converts {member.path.name} for this mask"
+                                if member is not None
+                                else "not a mask of the VC3D save beside it"
+                            ),
+                        }
+                    )
+                continue
+        output = _output_path_for(image_path, label_set).resolve()
+        if output in claimed:
+            if results is not None:
+                results.append(
+                    {
+                        "status": "skipped",
+                        "input": str(image_path),
+                        "output": str(output),
+                        "reason": f"{claimed[output].name} is converted to the same output",
+                    }
+                )
+            continue
+        claimed[output] = image_path
+        if key is not None and key in plain_paths:
+            plain_paths[key].append(image_path)
+        work.append((image_path, label_set))
+    for key, paths in plain_paths.items():
+        if not paths:
+            continue
+        parsed = parse_label_image_path(paths[0])
+        plain = PlainLabelSet(
+            paths[0].parent, str(parsed["prefix"]), int(parsed["version_num"]), tuple(paths)
+        )
+        sets[key] = plain
+        work = [
+            (path, plain if path in paths else label_set) for path, label_set in work
+        ]
     return work, sets
 
 
@@ -677,11 +745,9 @@ def _publish_plain_set(
     """Publish a plain set's staged Zarrs together, if it is still plain."""
     problem = "another label image of this segment failed to convert" if failed else None
     if problem is None and members:
-        try:
-            became = read_vc3d_label_set(label_set.paths[0]) is not None
-        except ValueError:
-            became = True
-        if became:
+        # A sidecar or .saving record in any spelling of the prefix means VC3D
+        # saved, or is saving, these labels.
+        if vc3d_store_marker(label_set.directory, label_set.prefix, label_set.version):
             problem = (
                 f"{label_set.directory}: VC3D saved the {label_set.prefix} labels "
                 f"during conversion, so the images read may come from before and "
@@ -775,7 +841,7 @@ def _publish_vc3d_sets(
         # Success means every mask of the save is converted from it, the
         # outputs this run skipped included.
         for member in label_set.members.values():
-            missing = _vc3d_output_problem(member.path.with_suffix(".zarr"), label_set)
+            missing = _vc3d_output_problem(_vc3d_output_path(label_set, member.path), label_set)
             if missing is not None:
                 errors.append({"input": str(member.path), "error": missing})
     return published
@@ -814,7 +880,7 @@ def run_conversion(
     errors: list[dict[str, str]] = []
     # Each VC3D save is read from its manifest before any of it is
     # converted, so its Zarrs are published from that one save or not at all.
-    work, sets = _vc3d_work(image_paths, errors)
+    work, sets = _vc3d_work(image_paths, errors, results)
     if workers <= 1:
         chunk_workers = min(os.cpu_count() or 1, 8)
         for image_path, label_set in tqdm(

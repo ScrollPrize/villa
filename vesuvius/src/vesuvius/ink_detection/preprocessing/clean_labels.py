@@ -25,6 +25,7 @@ from vesuvius.ink_detection.data.segment import (
     read_vc3d_label_set,
     read_vc3d_manifest,
 )
+from vesuvius.ink_detection.preprocessing.vc3d_store_lock import vc3d_store_lock
 from vesuvius.ink_detection.preprocessing.staged_write import (
     create_staged_output,
     discard_staged_output,
@@ -371,6 +372,10 @@ def _vc3d_paths(label_set: Vc3dLabelSet) -> tuple[Path, Path]:
     return sidecar, sidecar.with_name(sidecar.name + ".saving")
 
 
+# VC3D replaces a save's files in this order, ink last.
+_REPLACE_ORDER = ("validation_mask", "supervision_mask", "inklabels")
+
+
 def process_vc3d_set(
     root: Path,
     label_set: Vc3dLabelSet,
@@ -381,112 +386,143 @@ def process_vc3d_set(
     max_hole_area: int,
     overwrite: bool,
 ) -> List[Dict[str, str]]:
-    """Clean masks of one VC3D save and record them in its manifest.
+    """Clean masks of one VC3D save the way a VC3D save replaces them.
 
-    The converter only trusts a VC3D store whose manifest names the bytes on
-    disk, so cleaning a save's masks updates the manifest the way a VC3D
-    save does: a .json.saving record first (readers refuse the store while
-    it exists), then the cleaned TIFFs, then the manifest with their hashes,
-    written atomically and marked as curated from the save's generation,
-    and only then the record is removed. A failure puts the original files
-    back. A save that is in progress or interrupted, or whose masks no
-    longer match its manifest, is refused.
+    Under VC3D's store lock (so VC3D cannot save these labels meanwhile, and
+    cleanup refuses while VC3D has them open), the save is read again and
+    must still be the one planned. The cleaned masks go to temp files named
+    as VC3D names its own, then, as in a VC3D save:
+
+    1. a .json.saving record names the new sidecar, each replaced file's
+       hash and its temp file;
+    2. each replaced file is copied to its .tif.prev (VC3D's previous
+       generation) and to label_backup, and the temp file is renamed over
+       it, ink last; a file that no longer has the hash read is not
+       replaced, and the cleanup is undone;
+    3. the sidecar is written atomically with the new hashes and a "curated"
+       entry naming the generation they came from;
+    4. the record is removed.
+
+    A failure puts every replaced file back from its .prev. If the process
+    stops in between, the record and the .prev copies are what VC3D's
+    repair of an interrupted save needs to finish or undo it, and readers
+    refuse the store until then.
     """
     sidecar, saving = _vc3d_paths(label_set)
-    by_path = {member.path.resolve(): kind for kind, member in label_set.members.items()}
-    results: List[Dict[str, str]] = []
-    todo: List[tuple[str, Path, Path, Path]] = []
-    for input_path in input_paths:
-        kind = by_path[input_path.resolve()]
-        member = label_set.members[kind]
-        output_path = output_path_for_input(input_path)
-        backup_path = backup_path_for_input(root, input_path)
-        if not overwrite and backup_path.exists():
-            if output_path == input_path:
+    with vc3d_store_lock(label_set.directory, label_set.prefix):
+        # Under the lock: the save must still be the one planned.
+        first = next(iter(label_set.members.values())).path
+        current = read_vc3d_label_set(first)
+        if current is None or current.generation != label_set.generation:
+            raise ValueError(
+                f"{label_set.directory}: VC3D saved new {label_set.prefix} labels "
+                f"after cleanup read them; nothing was changed, run again"
+            )
+        by_path = {member.path.resolve(): kind for kind, member in label_set.members.items()}
+        results: List[Dict[str, str]] = []
+        todo: Dict[str, tuple[Path, Path]] = {}
+        for input_path in input_paths:
+            kind = by_path[input_path.resolve()]
+            member = label_set.members[kind]
+            backup_path = backup_path_for_input(root, input_path)
+            if not overwrite and backup_path.exists():
                 results.append(
                     {
                         "status": "skipped",
                         "input": str(input_path),
-                        "output": str(output_path),
+                        "output": str(input_path),
                         "backup": str(backup_path),
                     }
                 )
                 continue
-            raise FileExistsError(
-                "Refusing to continue with partial prior output: "
-                f"backup_exists=True for input {input_path}"
-            )
-        if _file_sha256(input_path) != member.sha256:
-            raise ValueError(
-                f"{input_path} is not the file its VC3D save names; open the labels "
-                f"in VC3D and save them before cleaning"
-            )
-        todo.append((kind, input_path, output_path, backup_path))
-    if not todo:
-        return results
+            if _file_sha256(input_path) != member.sha256:
+                raise ValueError(
+                    f"{input_path} is not the file its VC3D save names; open the labels "
+                    f"in VC3D and save them before cleaning"
+                )
+            todo[kind] = (input_path, backup_path)
+        if not todo:
+            return results
 
-    staged: Dict[Path, tuple[Path, str]] = {}
-    try:
-        for kind, input_path, output_path, _ in todo:
-            cleaned = clean_mask_image(
-                load_image(input_path),
-                min_component_size=min_component_size,
-                do_fill_holes=do_fill_holes,
-                max_hole_area=max_hole_area,
-            )
-            staged_output = create_staged_output(output_path)
-            staged[input_path] = (staged_output, "")
-            write_tiff(staged_output, cleaned)
-            staged[input_path] = (staged_output, _file_sha256(staged_output))
-
-        manifest = read_vc3d_manifest(sidecar)
-        updated = copy.deepcopy(manifest)
-        replaces: Dict[str, Dict[str, str]] = {}
-        for kind, input_path, output_path, _ in todo:
-            updated["files"][kind] = {
-                "name": output_path.name,
-                "sha256": staged[input_path][1],
-            }
-            replaces[kind] = {"sha256": label_set.members[kind].sha256}
-        updated["curated"] = {
-            "by": "vesuvius clean_labels",
-            "from_generation": label_set.generation,
-            "kinds": [kind for kind, *_ in todo],
-            "at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        if saving.exists():
-            raise ValueError(f"{saving} appeared: a VC3D save started; clean again later")
-        _write_json_atomically(
-            saving,
-            {"schema": "vc3d.ink_labels.saving/1", "sidecar": updated, "replaces": replaces},
-        )
-        done: List[tuple[Path, Path, Path]] = []
+        temps: Dict[str, tuple[Path, str]] = {}
+        replaced: List[str] = []
+        record_written = False
         try:
-            for kind, input_path, output_path, backup_path in todo:
+            for kind, (input_path, _) in todo.items():
+                cleaned = clean_mask_image(
+                    load_image(input_path),
+                    min_component_size=min_component_size,
+                    do_fill_holes=do_fill_holes,
+                    max_hole_area=max_hole_area,
+                )
+                temp = input_path.with_name(f"{input_path.name}.tmp-clean-{os.getpid()}.tif")
+                temps[kind] = (temp, "")
+                write_tiff(temp, cleaned)
+                temps[kind] = (temp, _file_sha256(temp))
+
+            updated = copy.deepcopy(read_vc3d_manifest(sidecar))
+            replaces: Dict[str, Dict[str, str]] = {}
+            for kind, (input_path, _) in todo.items():
+                updated["files"][kind] = {"name": input_path.name, "sha256": temps[kind][1]}
+                replaces[kind] = {
+                    "sha256": label_set.members[kind].sha256,
+                    "temp": temps[kind][0].name,
+                }
+            updated["curated"] = {
+                "by": "vesuvius clean_labels",
+                "from_generation": label_set.generation,
+                "kinds": sorted(todo),
+                "at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            _write_json_atomically(
+                saving,
+                {"schema": "vc3d.ink_labels.saving/1", "sidecar": updated, "replaces": replaces},
+            )
+            record_written = True
+            for kind in _REPLACE_ORDER:
+                if kind not in todo:
+                    continue
+                input_path, backup_path = todo[kind]
+                if _file_sha256(input_path) != label_set.members[kind].sha256:
+                    raise ValueError(
+                        f"{input_path} changed during cleanup; it was kept and the "
+                        f"cleanup was undone"
+                    )
+                prev = input_path.with_name(input_path.name + ".prev")
+                prev_temp = input_path.with_name(f"{input_path.name}.tmp-prev-{os.getpid()}")
+                shutil.copy2(input_path, prev_temp)
+                os.replace(prev_temp, prev)
                 backup_path.parent.mkdir(parents=True, exist_ok=True)
-                if overwrite and backup_path.exists():
-                    backup_path.unlink()
-                shutil.move(str(input_path), str(backup_path))
-                done.append((input_path, output_path, backup_path))
-                publish_staged_output(staged[input_path][0], output_path)
+                shutil.copy2(input_path, backup_path)
+                os.replace(temps[kind][0], input_path)
+                replaced.append(kind)
             _write_json_atomically(sidecar, updated)
+            saving.unlink()
         except BaseException:
-            for input_path, output_path, backup_path in reversed(done):
-                if output_path != input_path:
-                    output_path.unlink(missing_ok=True)
-                shutil.move(str(backup_path), str(input_path))
-            saving.unlink(missing_ok=True)
+            for kind in reversed(replaced):
+                input_path, _ = todo[kind]
+                prev = input_path.with_name(input_path.name + ".prev")
+                try:
+                    os.replace(prev, input_path)
+                except OSError:
+                    # The record stays: VC3D's repair, or a later run, settles it.
+                    raise
+            if record_written:
+                saving.unlink(missing_ok=True)
             raise
-        saving.unlink()
-    finally:
-        for staged_output, _ in staged.values():
-            discard_staged_output(staged_output)
-    for _, input_path, output_path, backup_path in todo:
+        finally:
+            for temp, _ in temps.values():
+                temp.unlink(missing_ok=True)
+            for kind, (input_path, _) in todo.items():
+                input_path.with_name(f"{input_path.name}.tmp-prev-{os.getpid()}").unlink(
+                    missing_ok=True
+                )
+    for kind, (input_path, backup_path) in todo.items():
         results.append(
             {
                 "status": "written",
                 "input": str(input_path),
-                "output": str(output_path),
+                "output": str(input_path),
                 "backup": str(backup_path),
             }
         )
@@ -514,12 +550,16 @@ def _process_set_worker(
 
 
 def _plan(
-    image_paths: Sequence[Path], errors: List[Dict[str, str]]
+    image_paths: Sequence[Path], errors: List[Dict[str, str]], results: List[Dict[str, str]]
 ) -> tuple[List[Path], List[tuple[Vc3dLabelSet, List[Path]]]]:
     """Split inputs into single images and the masks of each VC3D save.
 
-    A mask the save's manifest names is cleaned with the rest of that save,
-    so the manifest is updated once. Other images, including a label image
+    Membership goes by the file written as well as the file read: an image
+    whose cleaned output is a mask a VC3D save's manifest names (the scan
+    prefers seg_inklabels.png over the seg_inklabels.tif beside it) is
+    cleaned as that mask, from the TIFF the manifest names, with the rest
+    of its save, so the manifest is updated once and stays true. The other
+    image is then left as it is. Other images, including a label image
     beside a save that its manifest does not name, are cleaned on their own.
     """
     singles: List[Path] = []
@@ -527,25 +567,37 @@ def _plan(
     for image_path in image_paths:
         try:
             label_set = read_vc3d_label_set(image_path)
+            if label_set is None and output_path_for_input(image_path) != image_path:
+                label_set = read_vc3d_label_set(output_path_for_input(image_path))
         except ValueError as exc:
             errors.append({"input": str(image_path), "error": str(exc)})
             continue
-        member = None
+        destination = output_path_for_input(image_path).resolve()
+        member_path = None
         if label_set is not None:
-            member = next(
-                (
-                    candidate
-                    for candidate in label_set.members.values()
-                    if candidate.in_manifest
-                    and candidate.path.resolve() == image_path.resolve()
-                ),
-                None,
-            )
-        if member is None:
+            for member in label_set.members.values():
+                if member.in_manifest and member.path.resolve() in (
+                    image_path.resolve(),
+                    destination,
+                ):
+                    member_path = member.path
+                    break
+        if member_path is None:
             singles.append(image_path)
             continue
+        if member_path.resolve() != image_path.resolve():
+            results.append(
+                {
+                    "status": "skipped",
+                    "input": str(image_path),
+                    "output": str(member_path),
+                    "reason": f"{member_path.name} is the mask its VC3D save names; it is cleaned instead",
+                }
+            )
         key = (label_set.directory.resolve(), label_set.prefix.lower(), label_set.version)
-        groups.setdefault(key, (label_set, []))[1].append(image_path)
+        paths = groups.setdefault(key, (label_set, []))[1]
+        if member_path not in paths:
+            paths.append(member_path)
     return singles, list(groups.values())
 
 
@@ -579,7 +631,7 @@ def run_processing(
 ) -> Dict[str, List[Dict[str, str]]]:
     results: List[Dict[str, str]] = []
     errors: List[Dict[str, str]] = []
-    singles, groups = _plan(image_paths, errors)
+    singles, groups = _plan(image_paths, errors, results)
     options = dict(
         min_component_size=min_component_size,
         do_fill_holes=do_fill_holes,

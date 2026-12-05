@@ -81,13 +81,18 @@ is the one the sidecar names, so a save made during conversion fails the run
 instead of mixing masks. The save's masks are converted even when the scan
 missed one, are published together or not at all, and the command reports
 success only when every mask of the save has a Zarr from it, outputs it
-skipped included. A plain set is also published together, and only if the
-folder is still not a VC3D store: a first VC3D save made during the run fails
-the set. A label image beside a save that the sidecar does not name (a
-`.tiff` or `.TIFF` validation mask added by hand) joins the set as it is; it
-is matched as the scan matches, in any letter case. Discovery refuses Zarrs
-that mix saves, versions, or plain and VC3D conversions, and a VC3D set
-missing one of its masks.
+skipped included. A mask of a VC3D save is written as
+`<segment>_<kind>[_vN].zarr`, the name discovery selects, whatever the case
+of its TIFF's name. A plain set is also published together, and only if no
+sidecar or `.saving` record, in any spelling of the prefix, has appeared:
+a first VC3D save made during the run fails the set. A label image beside a
+save that the sidecar does not name (a `.tiff` or `.TIFF` validation mask
+added by hand) joins the set as it is; it is matched as the scan matches, in
+any letter case. When two images would write one Zarr (`seg_inklabels.png`
+beside `seg_inklabels.tif`), the mask a VC3D save names is converted, or
+else the first image in scan order, and the other is reported as skipped.
+Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
+conversions, and a VC3D set missing one of its masks.
 
 ## Volume paths and disk cache
 
@@ -221,11 +226,17 @@ uv run --extra models python -m vesuvius.ink_detection.preprocessing.download_re
 
 `validate_segments` checks label binary encodings and TIFF/Zarr spatial shape;
 `clean_labels` rewrites matching label images as `{0,255}` TIFFs after optional
-component and hole cleanup (masks of a VC3D save are cleaned together and
-recorded in its sidecar the way a VC3D save records them, with a `curated`
-entry naming the save they came from, so `create_label_zarrs` still converts
-them; a save in progress, or masks that no longer match their sidecar, are
-refused); `merge_predictions` aggregates directional
+component and hole cleanup. Masks of a VC3D save are cleaned the way a VC3D
+save replaces them: under VC3D's store lock (cleanup refuses while VC3D has
+the labels open), with a `.saving` record, a `.tif.prev` copy of each
+replaced file, and a sidecar recording the new hashes with a `curated` entry
+naming the save they came from, so `create_label_zarrs` still converts them
+and VC3D can finish or undo an interrupted cleanup. A save in progress,
+masks that no longer match their sidecar, or a mask another writer replaces
+during cleanup stop it with nothing changed. A legacy image whose cleaned
+output would be a mask the sidecar names (`seg_inklabels.png` beside
+`seg_inklabels.tif`) is left alone, and the TIFF is cleaned instead.
+`merge_predictions` aggregates directional
 prediction files; and `composite_from_zarr` writes max or mean TIFF projections.
 The downloader uses tifxyz patch geometry to copy only source chunks required
 by selected label patches. Use `--dry-run` to inspect its plan before writing.

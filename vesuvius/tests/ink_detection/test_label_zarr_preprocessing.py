@@ -931,3 +931,246 @@ def test_an_uppercase_tiff_validation_mask_joins_its_v1_vc3d_save(tmp_path):
     outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
     assert list(outcome["errors"]) == []
     _assert_one_complete_vc3d_set(tmp_path)
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_an_in_progress_first_save_in_any_spelling_stops_publication(
+    tmp_path, monkeypatch, workers
+):
+    """Seg_ images with a seg_ validation mask: the .saving record of VC3D's
+    first save, spelled as VC3D spells the prefix, fails the plain set."""
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    tifffile.imwrite(tmp_path / "Seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    supervision = np.zeros((16, 16), dtype=np.uint8)
+    supervision[3, 3] = 255
+    tifffile.imwrite(tmp_path / "Seg_supervision_mask.tif", supervision)
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(tmp_path / "seg_validation_mask.TIFF", validation)
+    inputs = find_target_images(tmp_path)
+    assert len(inputs) == 3
+
+    def first_save_in_progress() -> None:
+        # The save has written its record and installed its new supervision.
+        (tmp_path / "Seg_inklabels.json.saving").write_text("{}")
+        edited = np.zeros((16, 16), dtype=np.uint8)
+        edited[12, 12] = 255
+        tifffile.imwrite(tmp_path / "Seg_supervision_mask.tif", edited)
+
+    if workers == 1:
+        real_convert = create_label_zarrs_module.convert_image
+        calls = []
+
+        def convert_then_save(path, **kwargs):
+            result = real_convert(path, **kwargs)
+            calls.append(path)
+            if len(calls) == 1:
+                first_save_in_progress()
+            return result
+
+        monkeypatch.setattr(create_label_zarrs_module, "convert_image", convert_then_save)
+    else:
+        real_plan = create_label_zarrs_module._vc3d_work
+
+        def plan_then_save(*args, **kwargs):
+            planned = real_plan(*args, **kwargs)
+            first_save_in_progress()
+            return planned
+
+        monkeypatch.setattr(create_label_zarrs_module, "_vc3d_work", plan_then_save)
+    outcome = run_conversion(inputs, workers=workers, levels=2, overwrite=False)
+    assert len(list(outcome["errors"])) == 3
+    assert not [path for path in tmp_path.iterdir() if path.suffix == ".zarr"]
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_same_stem_plain_images_convert_once(tmp_path, workers):
+    """seg_inklabels.png and seg_inklabels.tif claim one output; as on main,
+    the first in scan order is converted and the other is skipped."""
+    from PIL import Image
+
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    Image.fromarray(np.full((16, 16), 255, dtype=np.uint8)).save(tmp_path / "seg_inklabels.png")
+    tifffile.imwrite(tmp_path / "seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    tifffile.imwrite(tmp_path / "seg_supervision_mask.tif", np.full((16, 16), 255, dtype=np.uint8))
+    outcome = run_conversion(find_target_images(tmp_path), workers=workers, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    assert (tmp_path / "seg_inklabels.zarr").exists()
+    assert (tmp_path / "seg_supervision_mask.zarr").exists()
+    skipped = [result for result in outcome["results"] if result["status"] == "skipped"]
+    assert [Path(result["input"]).name for result in skipped] == ["seg_inklabels.tif"]
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == 255
+
+
+def test_a_standalone_mask_in_any_case_converts_to_a_name_discovery_selects(tmp_path):
+    from vesuvius.ink_detection.config import InkDataConfig
+    from vesuvius.ink_detection.data.segment import discover_segment_labels
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+    from vesuvius.ink_detection.types import Segment
+
+    store = tmp_path / "seg"
+    store.mkdir()
+    _vc3d_store(store, 1, (3, 3))
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(store / "seg_VALIDATION_MASK.TIFF", validation)
+    outcome = run_conversion(find_target_images(store), workers=1, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    assert (store / "seg_validation_mask.zarr").exists()
+    assert not (store / "seg_VALIDATION_MASK.zarr").exists()
+    _assert_one_complete_vc3d_set(store)
+
+    config = InkDataConfig.from_mapping(
+        {
+            "mode": "flat",
+            "patch_size": [3, 2, 2],
+            "patch_overlap": 0.5,
+            "patch_min_labeled_coverage": 0.0,
+            "image_normalization": "none",
+            "out_dir": str(tmp_path),
+            "dataloader_workers": 1,
+            "datasets": [{"segments_path": str(tmp_path), "volume_scale": 0}],
+        }
+    )
+    segment = Segment(
+        data_config=config,
+        source=config.datasets[0],
+        dataset_idx=0,
+        segment_relpath="seg",
+        segment_dir=store,
+        segment_name="seg",
+        image_volume="image.zarr",
+    )
+    discovered = discover_segment_labels(segment)
+    assert discovered.validation_mask == store / "seg_validation_mask.zarr"
+
+
+def _clean_store(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "labels"
+    store = root / "seg"
+    store.mkdir(parents=True)
+    _vc3d_store(store, 1, (3, 3))
+    return root, store
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_cleanup_refuses_labels_vc3d_has_open(tmp_path):
+    import os
+    import socket
+    import sys
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    # VC3D's QLockFile: pid, application name, host name. This process runs.
+    (store / "seg_inklabels.lock").write_text(
+        f"{os.getpid()}\n{Path(sys.executable).name}\n{socket.gethostname()}\n"
+    )
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    after = {path.name: _sha(path) for path in store.iterdir()}
+    assert after == before
+
+
+def test_cleanup_keeps_a_newer_save_made_while_it_ran(tmp_path, monkeypatch):
+    import json
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    manifest = (store / "seg_inklabels.json").read_text()
+    ink = (store / "seg_inklabels.tif").read_bytes()
+    newer = np.zeros((16, 16), dtype=np.uint8)
+    newer[12, 12] = 255
+    real_write = clean_labels.write_tiff
+    writes = []
+
+    def write_then_another_writer_saves(path, image):
+        real_write(path, image)
+        writes.append(path)
+        if len(writes) == 2:
+            # Another writer replaces supervision after cleanup staged both.
+            tifffile.imwrite(store / "seg_supervision_mask.tif", newer)
+
+    monkeypatch.setattr(clean_labels, "write_tiff", write_then_another_writer_saves)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    # The newer supervision mask and everything else stay as they were.
+    supervision = tifffile.imread(store / "seg_supervision_mask.tif")
+    assert int(supervision[12, 12]) == 255
+    assert (store / "seg_inklabels.tif").read_bytes() == ink
+    assert (store / "seg_inklabels.json").read_text() == manifest
+    assert not (store / "seg_inklabels.json.saving").exists()
+    assert not [path for path in store.iterdir() if ".tmp-" in path.name]
+    assert json.loads(manifest)["files"]["supervision_mask"]["sha256"] != _sha(
+        store / "seg_supervision_mask.tif"
+    )
+
+
+def test_an_interrupted_cleanup_leaves_what_vc3d_needs_to_roll_it_back(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    root, store = _clean_store(tmp_path)
+    old = {
+        kind: _sha(store / f"seg_{kind}.tif") for kind in ("inklabels", "supervision_mask")
+    }
+    # The cleaner stops dead after installing the new ink TIFF, before the sidecar.
+    script = (
+        "import os, sys\n"
+        "from vesuvius.ink_detection.preprocessing import clean_labels\n"
+        "real = clean_labels._write_json_atomically\n"
+        "def stop_before_sidecar(path, value):\n"
+        "    if path.name.endswith('.json'):\n"
+        "        os._exit(3)\n"
+        "    real(path, value)\n"
+        "clean_labels._write_json_atomically = stop_before_sidecar\n"
+        "sys.exit(clean_labels.main([sys.argv[1], '--workers', '1']))\n"
+    )
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    run = subprocess.run([sys.executable, "-c", script, str(root)], env=env)
+    assert run.returncode == 3
+
+    # What VC3D's repair of an interrupted save reads: the record, each file's
+    # current hash, and the .tif.prev it restores from.
+    record = json.loads((store / "seg_inklabels.json.saving").read_text())
+    assert record["schema"] == "vc3d.ink_labels.saving/1"
+    for kind, replaced in record["replaces"].items():
+        path = store / f"seg_{kind}.tif"
+        new = record["sidecar"]["files"][kind]["sha256"]
+        assert replaced["sha256"] == old[kind]
+        assert _sha(path) in (new, old[kind])
+        if _sha(path) == new:
+            # Rolled back from .prev, which must hold exactly the previous save.
+            assert _sha(path.with_name(path.name + ".prev")) == old[kind]
+        assert replaced["temp"].startswith(path.name + ".tmp-")
+    # Readers refuse the store until it is settled.
+    assert main([str(root), "--workers", "1", "--levels", "2"]) == 1
+
+
+def test_a_legacy_png_does_not_replace_the_tiff_a_vc3d_save_names(tmp_path):
+    import json
+
+    from PIL import Image
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    Image.fromarray(np.full((16, 16), 255, dtype=np.uint8)).save(store / "seg_inklabels.png")
+    png = (store / "seg_inklabels.png").read_bytes()
+    assert clean_labels.main([str(root), "--workers", "1", "--overwrite"]) == 0
+    manifest = json.loads((store / "seg_inklabels.json").read_text())
+    # The TIFF the save names was cleaned and recorded; the PNG was left alone.
+    assert manifest["files"]["inklabels"]["sha256"] == _sha(store / "seg_inklabels.tif")
+    assert int(tifffile.imread(store / "seg_inklabels.tif")[3, 3]) in (0, 255)
+    assert (store / "seg_inklabels.png").read_bytes() == png
+    assert main([str(root), "--workers", "1", "--levels", "2", "--overwrite"]) == 0

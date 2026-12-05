@@ -126,9 +126,13 @@ each file (null for a kind the save does not have). It is the save's
 manifest: it is written last, atomically, once every TIFF is in place, and
 `create_label_zarrs` converts exactly the masks it names, from bytes whose
 hash matches, or fails. The trainer reads the converted Zarrs. Cleaning the
-masks with `clean_labels` updates the sidecar the same way a save does (with
-a `.saving` record while it runs), so the next open in VC3D and the next
-conversion see the cleaned masks as this store's labels.
+masks with `clean_labels` follows the same steps as a save: it takes the
+store's lock (it refuses while the labels are open in VC3D, and VC3D opens
+them read-only while it runs), writes a `.saving` record, keeps each
+replaced file as its `.prev`, and writes the sidecar with the new hashes
+last. The next open and the next conversion see the cleaned masks as this
+store's labels, and an interrupted cleanup is finished or undone on the
+next open like an interrupted save.
 
 * **Interrupted saves.** Before it replaces any file, a save writes
   `<seg>_inklabels[_vN].json.saving` with the new sidecar and the hash of

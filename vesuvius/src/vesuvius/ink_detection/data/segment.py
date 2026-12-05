@@ -180,17 +180,40 @@ def _vc3d_sidecar_paths(label_path: Path) -> tuple[Path, Path, str, int, str] | 
     version_suffix = f"_v{version_num}" if version_num > 1 else ""
     prefix = str(parsed["prefix"])
     sidecar = label_path.parent / f"{prefix}_inklabels{version_suffix}.json"
-    if not sidecar.exists():
+    if not sidecar.exists() and not sidecar.with_name(sidecar.name + ".saving").exists():
         # The sidecar is VC3D's spelling of the prefix; a label image named
-        # in another case belongs to it too.
-        wanted = sidecar.name.lower()
-        for candidate in sorted(label_path.parent.glob("*.json")):
-            if candidate.name.lower() == wanted:
-                sidecar = candidate
-                prefix = candidate.name[: len(prefix)]
-                break
+        # in another case belongs to it too, and so does a .saving record
+        # written before the first sidecar exists.
+        marker = vc3d_store_marker(label_path.parent, prefix, version_num)
+        if marker is not None:
+            prefix = marker.name[: len(prefix)]
+            sidecar = label_path.parent / f"{prefix}_inklabels{version_suffix}.json"
     saving = sidecar.with_name(sidecar.name + ".saving")
     return sidecar, saving, prefix, version_num, version_suffix
+
+
+def vc3d_store_marker(directory: str | Path, prefix: str, version: int) -> Path | None:
+    """The sidecar or .saving record of a VC3D store, in any letter case, or None.
+
+    Either one means VC3D has saved these labels or is saving them now.
+    """
+    directory = Path(directory)
+    version_suffix = f"_v{version}" if version > 1 else ""
+    sidecar = f"{prefix}_inklabels{version_suffix}.json".lower()
+    found = sorted(
+        path
+        for path in directory.iterdir()
+        if path.name.lower() in (sidecar, sidecar + ".saving")
+    )
+    # The sidecar's own spelling first.
+    found.sort(key=lambda path: path.name.lower().endswith(".saving"))
+    return found[0] if found else None
+
+
+def vc3d_output_name(prefix: str, kind: str, version: int) -> str:
+    """The Zarr name trainer discovery selects for a mask of a VC3D save."""
+    version_suffix = f"_v{version}" if version > 1 else ""
+    return f"{prefix}_{kind}{version_suffix}.zarr"
 
 
 def _standalone_label_image(
