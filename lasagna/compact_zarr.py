@@ -315,12 +315,19 @@ class CompactOutputAdapter:
             for level in range(native+1, self._level_stop(products[0])):
                 parent = self.array_path(products[0], level-1)
                 source = open_zarr(parent, threads=1)
-                dest = _writer(str(self.array_path(products[0], level)))
+                dest_path = str(self.array_path(products[0], level))
+                dest = _writer(dest_path)
                 # Discover only chunks with source data; never scan the full volume grid.
                 origins = {tuple((i*c//2//d)*d for i,c,d in zip(index[1:], source.chunks[1:], dest.chunks[1:]))
                            for index in ZarrWriter.open(parent).stored_chunks()}
+                tag = f"[pyramid sd{native} L{level}]"
+                pending = [
+                    origin for origin in sorted(origins)
+                    if not dest.chunk_exists(_chunk_index(dest_path, origin))
+                ]
+                if skipped := len(origins) - len(pending):
+                    print(f"{tag} skip_existing={skipped}", flush=True)
                 worker = partial(_build_compact_pyramid_chunk,
-                    source_path=str(parent), dest_path=str(self.array_path(products[0], level)),
+                    source_path=str(parent), dest_path=dest_path,
                     names=names, channel_dtypes=channel_dtypes, blank_invalid=self.blank_invalid)
-                _run_pool(sorted(origins), worker, workers=workers,
-                          tag=f"[pyramid sd{native} L{level}]", processes=True)
+                _run_pool(pending, worker, workers=workers, tag=tag, processes=True)
