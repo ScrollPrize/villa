@@ -106,8 +106,10 @@ def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHU
     budget = max_ram_gb * 2**30
     ny, nx = c1[1] - c0[1], c1[2] - c0[2]
     ty, tx = ny, nx
+    # Split y first and keep the full x width: windows run along x within a batch, so full-width tiles share
+    # batches with another tile only at their y edges (few windows read on their own); x is split only if needed.
     while need(ty, tx) > budget and (ty > ZARR_CHUNK or tx > ZARR_CHUNK):
-        if ty >= tx and ty > ZARR_CHUNK:
+        if ty > ZARR_CHUNK:
             ty = max(ZARR_CHUNK, -(-ty // 2 // ZARR_CHUNK) * ZARR_CHUNK)
         else:
             tx = max(ZARR_CHUNK, -(-tx // 2 // ZARR_CHUNK) * ZARR_CHUNK)
@@ -308,9 +310,11 @@ class InputBuffer:
             tx1 = -(-(sx + side) // MASK_TILE) * MASK_TILE
             if ty0 < self.y0 or ty1 > self.y1 or tx0 < self.x0 or tx1 > self.x1:
                 # a window of another tile that shares this batch (exact batches): read it on its own, as infer_bbox does
+                t_f = time.time()
                 r, v = _with_retry(lambda: _read_aligned_windows(self.volume, [(sz, sy, sx)], side, torch.device("cpu")), tries=self.retries,
                                    log=self.log, what=f"reading a window at z {sz}")
                 raws.append(r[0]); valids.append(v[0]); self.stats["foreign_windows_read"] = self.stats.get("foreign_windows_read", 0) + 1
+                self.stats["foreign_read_s"] = self.stats.get("foreign_read_s", 0.0) + time.time() - t_f
                 continue
             parts = []
             for k in range(sz // self.cz, (sz + side - 1) // self.cz + 1):
