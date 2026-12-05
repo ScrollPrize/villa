@@ -220,8 +220,28 @@ A strong ETag binds payload ranges to the index version. Missing inner chunks
 retain the normal fill/cache behavior. Decoded inner chunks use the existing
 v2 disk-cache representation, including offline reads and shared budgets.
 
-Index working storage is limited to 64 MiB. One remote index of at most 8 MiB
-can be retained per array; larger indexes are reread within the working limit.
+Index working storage is limited to 64 MiB. The remote reader retains shard indexes
+across visits within an 8 MiB budget that also counts their bookkeeping. One index
+of at most 8 MiB is always retained, alone and with its bookkeeping, as before.
+Larger indexes are reread within the working limit.
+For remote whole-chunk reads of sharded arrays, adjacent or overlapping inner-chunk
+misses from the same shard are coalesced into a single HTTP Range request (up to
+512 KiB and 16 chunks per batch window) when the shard index carries a strong ETag.
+Unrequested gaps are never bridged, partial raw-cache `slab` and `mmap` reads
+continue to serve warm hits before batching misses, and an HTTP 416 on a merged
+range falls back to individual inner-chunk ranges. Retained indexes are reused
+across shard visits only for present entries under a strong ETag, with bounded
+per-shard HTTP 412 recovery and in-request revision consistency for remote fetches.
+A batched read serves the chunks cached on disk and in memory when it begins
+without revalidation, as before. A cache entry that another reader in the same
+process finishes caching after the read began is reused when its exact bytes
+(or missing state) match a bounded in-memory receipt for a compatible shard
+revision (with receipts for an active batched read's misses retained until that
+read finishes), without issuing an extra source request. Incompatible or unverified
+late cache entries (including cross-process disk files without revision proof)
+are never silently mixed: the read fetches them under its pinned shard revision,
+or joins an in-flight load of the same revision. Cancelable,
+cache-only, streaming, and selective-channel reads keep their regular chunk path.
 Encoded payloads are capped at twice the decoded inner-chunk size plus 1 MiB.
 Arrays requiring larger indexes or unusual oversized encoded payloads raise.
 These limits never materialize an entire shard. Source chunk sizes and worker
