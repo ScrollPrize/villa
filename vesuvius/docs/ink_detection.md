@@ -91,7 +91,9 @@ added by hand) joins the set as it is; it is matched as the scan matches, in
 any letter case. When two images would write one Zarr (`seg_inklabels.png`
 beside `seg_inklabels.tif`), the mask a VC3D save names is converted, or
 else the image a serial conversion would leave there: the first in scan
-order, or the last with `--overwrite`. The other is reported as skipped.
+order, or the last with `--overwrite`. If that image cannot be decoded, it
+is reported and the next one is converted in its place, so the segment's
+other masks are still exported. The others are reported as skipped.
 Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
 conversions, and a VC3D set missing one of its masks.
 
@@ -228,8 +230,11 @@ uv run --extra models python -m vesuvius.ink_detection.preprocessing.download_re
 `validate_segments` checks label binary encodings and TIFF/Zarr spatial shape;
 `clean_labels` rewrites matching label images as `{0,255}` TIFFs after optional
 component and hole cleanup. Each image is cleaned under VC3D's lock on its
-folder and segment (`<segment>_inklabels.lock`), held once per segment
-across its versions, so cleanup refuses while VC3D has the labels open and
+folder and segment (`<segment>_inklabels.lock`, spelled as VC3D spells it:
+after the store folder, which VC3D names after the segment), held once per
+segment across its versions. A lock in any other spelling of that name
+stops cleanup, whether it is there when cleanup starts or appears before a
+file is replaced, so cleanup refuses while VC3D has the labels open and
 VC3D opens them read-only while cleanup runs. A lock file that is there
 already is never removed by cleanup; VC3D replaces a stale one when it
 next opens the labels. An image whose bytes change while it is cleaned is
@@ -240,9 +245,10 @@ they came from and the hash cleanup wrote for each mask, so
 `create_label_zarrs` still converts them. Until the sidecar is written, a
 failure puts the masks back; wherever cleanup stops, the `.saving` record
 stays until the masks match a sidecar again, so VC3D can finish or undo an
-interrupted cleanup. A mask is skipped as already cleaned when the sidecar
-records that cleanup wrote it, not because `label_backup` has a copy (a
-backup that is there already is kept unless `--overwrite`). A save in
+interrupted cleanup. A mask is skipped as already cleaned when its bytes
+are the ones the sidecar names and the sidecar records that cleanup wrote
+them, not because `label_backup` has a copy (a backup that is there
+already is kept unless `--overwrite`). A save in
 progress, or masks that no longer match their sidecar, stop cleanup with
 nothing changed. A legacy image whose cleaned
 output would be a mask the sidecar names (`seg_inklabels.png` beside

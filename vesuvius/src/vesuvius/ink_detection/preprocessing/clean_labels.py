@@ -25,7 +25,10 @@ from vesuvius.ink_detection.data.segment import (
     read_vc3d_label_set,
     read_vc3d_manifest,
 )
-from vesuvius.ink_detection.preprocessing.vc3d_store_lock import vc3d_store_lock
+from vesuvius.ink_detection.preprocessing.vc3d_store_lock import (
+    confirm_sole_lock,
+    vc3d_store_lock,
+)
 from vesuvius.ink_detection.preprocessing.staged_write import (
     create_staged_output,
     discard_staged_output,
@@ -314,7 +317,7 @@ def process_one(
     if lock:
         parsed = parse_target_image(input_path)
         prefix = str(parsed["prefix"]) if parsed else input_path.stem
-        with vc3d_store_lock(input_path.parent, _lock_prefix(input_path.parent, prefix)):
+        with vc3d_store_lock(input_path.parent, prefix):
             return process_one(
                 root,
                 input_path,
@@ -356,6 +359,8 @@ def process_one(
     staged_output = create_staged_output(output_path)
     try:
         write_tiff(staged_output, cleaned)
+        parsed = parse_target_image(input_path)
+        confirm_sole_lock(input_path.parent, str(parsed["prefix"]) if parsed else input_path.stem)
         if _file_sha256(input_path) != input_sha or (
             output_path != input_path and output_path.exists() and not overwrite
         ):
@@ -434,7 +439,7 @@ def process_vc3d_set(
     overwrite: bool,
 ) -> List[Dict[str, str]]:
     """Clean masks of one VC3D save under VC3D's lock on its store."""
-    with vc3d_store_lock(label_set.directory, _lock_prefix(label_set.directory, label_set.prefix)):
+    with vc3d_store_lock(label_set.directory, label_set.prefix):
         return _clean_vc3d_set(
             root,
             label_set,
@@ -508,6 +513,13 @@ def _clean_vc3d_set(
         kind = by_path[input_path.resolve()]
         member = label_set.members[kind]
         backup_path = backup_path_for_input(root, input_path)
+        # The bytes first: a file that is not the one the save names is
+        # reported and kept, even where the sidecar records a cleaned mask.
+        if _file_sha256(input_path) != member.sha256:
+            raise ValueError(
+                f"{input_path} is not the file its VC3D save names; open the labels "
+                f"in VC3D and save them before cleaning"
+            )
         if not overwrite and curated_sha.get(kind) == member.sha256:
             results.append(
                 {
@@ -519,11 +531,6 @@ def _clean_vc3d_set(
                 }
             )
             continue
-        if _file_sha256(input_path) != member.sha256:
-            raise ValueError(
-                f"{input_path} is not the file its VC3D save names; open the labels "
-                f"in VC3D and save them before cleaning"
-            )
         todo[kind] = (input_path, backup_path)
     if not todo:
         return results
@@ -571,6 +578,7 @@ def _clean_vc3d_set(
             if kind not in todo:
                 continue
             input_path, backup_path = todo[kind]
+            confirm_sole_lock(label_set.directory, label_set.prefix)
             if _file_sha256(input_path) != label_set.members[kind].sha256:
                 raise ValueError(
                     f"{input_path} changed during cleanup; it was kept and the "
@@ -638,25 +646,6 @@ def _clean_vc3d_set(
             }
         )
     return results
-
-
-def _lock_prefix(directory: Path, prefix: str) -> str:
-    """The segment name VC3D's lock in directory is named by.
-
-    VC3D names the lock after the segment, spelled as its sidecar is; one
-    lock covers every version.
-    """
-    pattern = re.compile(
-        re.escape(prefix) + r"_inklabels(?:_v\d+)?\.json(?:\.saving)?$", re.IGNORECASE
-    )
-    try:
-        names = sorted(path.name for path in Path(directory).iterdir())
-    except OSError:
-        return prefix
-    for name in names:
-        if pattern.match(name):
-            return name[: len(prefix)]
-    return prefix
 
 
 class _StoreWork:
@@ -759,7 +748,7 @@ def process_store(
     )
     results: List[Dict[str, str]] = []
     errors: List[Dict[str, str]] = []
-    with vc3d_store_lock(store.directory, _lock_prefix(store.directory, store.prefix)):
+    with vc3d_store_lock(store.directory, store.prefix):
         for label_set, paths in store.sets:
             try:
                 results.extend(_clean_vc3d_set(root, label_set, paths, **options))

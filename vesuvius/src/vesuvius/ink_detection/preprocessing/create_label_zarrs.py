@@ -616,6 +616,52 @@ def _convert_image_worker(
     )
 
 
+def _convert_candidates(
+    input_paths: list[str],
+    levels: int,
+    overwrite: bool,
+    chunk_workers: int,
+    label_set: Vc3dLabelSet | PlainLabelSet | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    """Convert the first of images with one output that decodes.
+
+    input_paths are in order of preference. An image that fails is
+    reported; when a later one converts, its error carries "replaced_by" so
+    the set it belongs to is still published. The images after the one
+    converted are skipped.
+    """
+    results: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    for index, path in enumerate(input_paths):
+        try:
+            result = convert_image(
+                Path(path),
+                levels=levels,
+                overwrite=overwrite,
+                chunk_workers=chunk_workers,
+                label_set=label_set,
+                stage_only=label_set is not None,
+            )
+        except Exception as exc:
+            errors.append({"input": path, "error": str(exc)})
+            continue
+        for error in errors:
+            error["replaced_by"] = path
+            error["error"] += f"; {Path(path).name} was converted to the same output instead"
+        results.append(result)
+        for other in input_paths[index + 1 :]:
+            results.append(
+                {
+                    "status": "skipped",
+                    "input": other,
+                    "output": result["output"],
+                    "reason": f"{Path(path).name} is converted to the same output",
+                }
+            )
+        break
+    return {"results": results, "errors": errors}
+
+
 def _vc3d_set_key(image_path: Path) -> tuple[Path, str, int] | None:
     """The segment version a label image belongs to, matched as the scan matches."""
     parsed = parse_label_image_path(image_path)
@@ -633,6 +679,7 @@ def _vc3d_work(
     errors: list[dict[str, str]],
     results: list[dict[str, str]] | None = None,
     overwrite: bool = False,
+    alternates: dict[Path, list[Path]] | None = None,
 ) -> tuple[
     list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]],
     dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet],
@@ -651,9 +698,14 @@ def _vc3d_work(
     output. Otherwise, of the images with the same output (seg_inklabels.png
     beside seg_inklabels.tif), the one main's serial conversion leaves there
     is converted: the first in scan order, or the last with overwrite, since
-    each conversion replaced the one before. The others are skipped, and
-    reported in results when given.
+    each conversion replaced the one before. When alternates is given, the
+    others are recorded there, in the order to try them should the chosen
+    image fail to decode (main went on to the next image then); otherwise
+    they are skipped, and reported in results when given.
     """
+    report_skipped = alternates is None
+    if alternates is None:
+        alternates = {}
     sets: dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet] = {}
     refused: dict[tuple[Path, str, int], str] = {}
     plain_paths: dict[tuple[Path, str, int], list[Path]] = {}
@@ -713,7 +765,19 @@ def _vc3d_work(
         output = _output_path_for(image_path, label_set).resolve()
         if output in claimed:
             earlier = claimed[output]
-            if not overwrite or output in member_outputs:
+            if output not in member_outputs and not overwrite:
+                alternates.setdefault(earlier, []).append(image_path)
+                if report_skipped and results is not None:
+                    results.append(
+                        {
+                            "status": "skipped",
+                            "input": str(image_path),
+                            "output": str(output),
+                            "reason": f"{earlier.name} is converted to the same output",
+                        }
+                    )
+                continue
+            if output in member_outputs:
                 if results is not None:
                     results.append(
                         {
@@ -730,7 +794,8 @@ def _vc3d_work(
             for paths in plain_paths.values():
                 if earlier in paths:
                     paths.remove(earlier)
-            if results is not None:
+            alternates[image_path] = [earlier] + alternates.pop(earlier, [])
+            if report_skipped and results is not None:
                 results.append(
                     {
                         "status": "skipped",
@@ -812,7 +877,10 @@ def _publish_vc3d_sets(
     the one read before conversion began. Then every mask of the save must
     have this save's Zarr, skipped outputs included, or the run fails.
     """
-    failed_keys = {_vc3d_set_key(Path(error["input"])) for error in errors}
+    # An image another one with the same output replaced did not fail its set.
+    failed_keys = {
+        _vc3d_set_key(Path(error["input"])) for error in errors if "replaced_by" not in error
+    }
     staged_by_set: dict[tuple[Path, str, int], list[dict[str, str]]] = {}
     published: list[dict[str, str]] = []
     for result in results:
@@ -907,33 +975,34 @@ def run_conversion(
     errors: list[dict[str, str]] = []
     # Each VC3D save is read from its manifest before any of it is
     # converted, so its Zarrs are published from that one save or not at all.
-    work, sets = _vc3d_work(image_paths, errors, results, overwrite)
+    alternates: dict[Path, list[Path]] = {}
+    work, sets = _vc3d_work(image_paths, errors, results, overwrite, alternates)
+
+    def candidates(image_path: Path) -> list[str]:
+        return [str(path) for path in [image_path, *alternates.get(image_path, [])]]
+
+    def collect(outcome: dict[str, list[dict[str, str]]]) -> None:
+        results.extend(outcome["results"])
+        errors.extend(outcome["errors"])
+
     if workers <= 1:
         chunk_workers = min(os.cpu_count() or 1, 8)
         for image_path, label_set in tqdm(
             work, total=len(work), desc="Converting", unit="file"
         ):
-            try:
-                results.append(
-                    convert_image(
-                        image_path,
-                        levels=levels,
-                        overwrite=overwrite,
-                        chunk_workers=chunk_workers,
-                        label_set=label_set,
-                        stage_only=label_set is not None,
-                    )
+            collect(
+                _convert_candidates(
+                    candidates(image_path), levels, overwrite, chunk_workers, label_set
                 )
-            except Exception as exc:
-                errors.append({"input": str(image_path), "error": str(exc)})
+            )
         results = _publish_vc3d_sets(results, errors, sets)
         return {"results": results, "errors": errors}
 
     with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(
-                _convert_image_worker,
-                str(image_path),
+                _convert_candidates,
+                candidates(image_path),
                 levels,
                 overwrite,
                 1,
@@ -950,7 +1019,7 @@ def run_conversion(
             ):
                 image_path = future_map[future]
                 try:
-                    results.append(future.result())
+                    collect(future.result())
                 except Exception as exc:
                     errors.append({"input": str(image_path), "error": str(exc)})
         except KeyboardInterrupt:

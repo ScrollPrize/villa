@@ -1508,3 +1508,112 @@ def test_same_stem_images_export_what_main_exports(tmp_path, overwrite):
     assert int(ink[0, 0]) == (1 if overwrite else 255)
     skipped = [Path(result["input"]).name for result in outcome["results"] if result["status"] == "skipped"]
     assert skipped == (["seg_inklabels.png"] if overwrite else ["seg_inklabels.tif"])
+
+
+def _first_edit_store(tmp_path: Path, folder: str) -> tuple[Path, Path]:
+    """Labels VC3D has opened but not yet saved: no sidecar, mixed-case names."""
+    from PIL import Image
+
+    root = tmp_path / "labels"
+    store = root / folder
+    store.mkdir(parents=True)
+    Image.fromarray(np.full((16, 16), 1, dtype=np.uint8)).save(store / "seg_inklabels.png")
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[4, 4] = 9
+    tifffile.imwrite(store / "Seg_validation_mask.tif", validation)
+    return root, store
+
+
+def test_cleanup_refuses_the_lock_vc3d_holds_before_its_first_save(tmp_path):
+    """The reviewer's case: VC3D holds Seg_inklabels.lock, named after its
+    store folder Seg, before its first sidecar; the images are spelled seg_
+    and Seg_. Cleanup takes VC3D's lock name, so it refuses."""
+    import os
+    import socket
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _first_edit_store(tmp_path, "Seg")
+    (store / "Seg_inklabels.lock").write_text(f"{os.getpid()}\nVC3D\n{socket.gethostname()}\n")
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    assert {path.name: _sha(path) for path in store.iterdir()} == before
+    assert not (root.parent / "label_backup").exists()
+
+
+def test_cleanup_takes_the_lock_under_the_store_folders_spelling(tmp_path, monkeypatch):
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _first_edit_store(tmp_path, "Seg")
+    held = []
+    real_write = clean_labels.write_tiff
+
+    def write_and_look(path, image):
+        held.extend(path.name for path in store.iterdir() if path.name.endswith(".lock"))
+        real_write(path, image)
+
+    monkeypatch.setattr(clean_labels, "write_tiff", write_and_look)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 0
+    assert set(held) == {"Seg_inklabels.lock"}
+    assert not [path for path in store.iterdir() if path.name.endswith(".lock")]
+
+
+def test_cleanup_stops_when_vc3d_locks_another_spelling_while_it_runs(tmp_path, monkeypatch):
+    """A lock VC3D takes in another spelling after cleanup started stops the
+    cleanup before it replaces anything."""
+    import os
+    import socket
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _first_edit_store(tmp_path, "segment_folder")
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    real_write = clean_labels.write_tiff
+
+    def write_then_vc3d_locks(path, image):
+        real_write(path, image)
+        lock = store / "Seg_inklabels.lock"
+        if not lock.exists():
+            lock.write_text(f"{os.getpid()}\nVC3D\n{socket.gethostname()}\n")
+
+    monkeypatch.setattr(clean_labels, "write_tiff", write_then_vc3d_locks)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    after = {path.name: _sha(path) for path in store.iterdir() if path.name != "Seg_inklabels.lock"}
+    assert after == before
+    assert not (root.parent / "label_backup").exists()
+
+
+def test_cleanup_does_not_take_a_changed_tiff_for_a_cleaned_one(tmp_path):
+    """The reviewer's case: after a cleanup, the original ink TIFF is put
+    back from label_backup; a rerun reports it and keeps every file."""
+    import shutil
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 0
+    shutil.copy2(root.parent / "label_backup" / "seg" / "seg_inklabels.tif", store / "seg_inklabels.tif")
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    assert {path.name: _sha(path) for path in store.iterdir()} == before
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_an_unreadable_duplicate_does_not_stop_the_usable_export(tmp_path, workers):
+    """The reviewer's case, as main ran it: with --overwrite the TIFF is
+    preferred, but it cannot be decoded; it is reported, and the PNG and
+    the supervision mask are exported."""
+    from PIL import Image
+
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    Image.fromarray(np.full((16, 16), 255, dtype=np.uint8)).save(tmp_path / "seg_inklabels.png")
+    (tmp_path / "seg_inklabels.tif").write_bytes(b"II*\x00not a tiff")
+    tifffile.imwrite(tmp_path / "seg_supervision_mask.tif", np.full((16, 16), 255, dtype=np.uint8))
+    outcome = run_conversion(find_target_images(tmp_path), workers=workers, levels=2, overwrite=True)
+    assert [Path(error["input"]).name for error in outcome["errors"]] == ["seg_inklabels.tif"]
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == 255
+    assert (tmp_path / "seg_supervision_mask.zarr").exists()
+    written = sorted(Path(result["input"]).name for result in outcome["results"] if result["status"] == "written")
+    assert written == ["seg_inklabels.png", "seg_supervision_mask.tif"]
