@@ -116,4 +116,5 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 The output has one pixel per stored vertex of the mesh: for a mesh stored every 20 voxels (`scale` 0.05 in
 `meta.json`), 1/20 of the segment's render size on each axis. Add `--full-resolution` to predict every pixel
 of the surface's full-resolution grid (`full_shape`, the size `vc_render_tifxyz` renders); stored vertex
-`(i, j)` is then pixel `(i / scale, j / scale)`. The surface is processed in 2048 x 2048 pixel tiles.
+`(i, j)` is then pixel `(i / scale, j / scale)`. The surface is processed in 2048 x 2048 pixel tiles; the
+whole output is held in memory as float32 before it is written.
