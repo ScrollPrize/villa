@@ -17,6 +17,7 @@ viewers place it exactly over that CT level.
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +30,8 @@ from vesuvius.ink_detection.stos.infer import (
     shifted_field_logits,
     tile_starts,
 )
-from vesuvius.ink_detection.stos.data import normalize_raw_ct
+from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity
+from vesuvius.ink_detection.volume_io import read_bboxes_with_padding
 
 ZARR_CHUNK = 128
 
@@ -146,6 +148,102 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
     return arrays
 
 
+class InputBuffer:
+    """Input voxels of one y/x tile, read once per z chunk row and kept while windows still need them.
+
+    Windows overlap by half their side, so reading every window from the volume touches most chunks several
+    times. This buffer reads the tile's y/x extent (mask-tile aligned, zero outside the volume, exactly as
+    ``_read_aligned_windows`` pads) one z chunk row at a time, prefetches the next row on a thread while the model
+    runs, and drops rows no later window needs. With ``coarse`` set (``--skip-empty``), chunks whose coarse
+    pyramid voxels are all zero are not read and stay zero.
+    """
+
+    def __init__(self, volume, y0: int, y1: int, x0: int, x1: int, *, chunk_z: int, prefetch: bool = True,
+                 coarse=None, coarse_factor: int = 8, stats: dict | None = None):
+        self.volume, self.y0, self.y1, self.x0, self.x1 = volume, y0, y1, x0, x1
+        self.cz = int(chunk_z)
+        ch = getattr(volume, "chunks", None) or (self.cz, 128, 128)
+        self.cy, self.cx = int(ch[1]), int(ch[2])
+        self.coarse, self.cf = coarse, int(coarse_factor)
+        self.rows: dict[int, np.ndarray] = {}
+        self.pool = ThreadPoolExecutor(max_workers=1) if prefetch else None
+        self.pending: dict[int, object] = {}
+        self.stats = stats if stats is not None else {}
+        for k in ("chunk_rows_read", "chunks_read", "chunks_skipped_empty", "input_bytes_read"):
+            self.stats.setdefault(k, 0)
+
+    def _chunk_empty(self, z0, z1, y0, y1, x0, x1) -> bool:
+        f = self.cf
+        zz0, zz1 = max(0, z0 // f), max(0, -(-z1 // f))
+        yy0, yy1 = max(0, y0 // f), max(0, -(-y1 // f))
+        xx0, xx1 = max(0, x0 // f), max(0, -(-x1 // f))
+        sh = self.coarse.shape
+        zz1, yy1, xx1 = min(zz1, sh[0]), min(yy1, sh[1]), min(xx1, sh[2])
+        if zz1 <= zz0 or yy1 <= yy0 or xx1 <= xx0:
+            return True
+        return not np.asarray(self.coarse[zz0:zz1, yy0:yy1, xx0:xx1]).any()
+
+    def _read_row(self, k: int) -> np.ndarray:
+        z0, z1 = k * self.cz, (k + 1) * self.cz
+        if self.coarse is None:
+            out = read_bboxes_with_padding(self.volume, [(z0, self.y0, self.x0, z1, self.y1, self.x1)], fill_value=0)[0][0]
+            n = (-(-(self.y1 - self.y0) // self.cy)) * (-(-(self.x1 - self.x0) // self.cx))
+            self.stats["chunks_read"] += n
+        else:
+            out = np.zeros((self.cz, self.y1 - self.y0, self.x1 - self.x0), dtype=np.dtype(self.volume.dtype))
+            boxes, dst = [], []
+            for ya in range((self.y0 // self.cy) * self.cy, self.y1, self.cy):
+                for xa in range((self.x0 // self.cx) * self.cx, self.x1, self.cx):
+                    by0, by1, bx0, bx1 = max(ya, self.y0), min(ya + self.cy, self.y1), max(xa, self.x0), min(xa + self.cx, self.x1)
+                    if self._chunk_empty(z0, z1, by0, by1, bx0, bx1):
+                        self.stats["chunks_skipped_empty"] += 1
+                        continue
+                    boxes.append((z0, by0, bx0, z1, by1, bx1)); dst.append((by0 - self.y0, by1 - self.y0, bx0 - self.x0, bx1 - self.x0))
+            for (arr, _), (a, b, c, d) in zip(read_bboxes_with_padding(self.volume, boxes, fill_value=0) if boxes else [], dst):
+                out[:, a:b, c:d] = arr
+            self.stats["chunks_read"] += len(boxes)
+        self.stats["chunk_rows_read"] += 1
+        self.stats["input_bytes_read"] += int(out.nbytes)
+        return out
+
+    def _get_row(self, k: int) -> np.ndarray:
+        if k not in self.rows:
+            fut = self.pending.pop(k, None)
+            self.rows[k] = fut.result() if fut is not None else self._read_row(k)
+        return self.rows[k]
+
+    def window_batch(self, origins: list[tuple[int, int, int]], side: int, device: torch.device):
+        """Same tensors as ``_read_aligned_windows(volume, origins, side, device)``, served from the buffer."""
+
+        zmin = min(o[0] for o in origins)
+        for k in [k for k in self.rows if (k + 1) * self.cz <= zmin]:
+            del self.rows[k]  # no later window starts below zmin
+        raws, valids = [], []
+        for sz, sy, sx in origins:
+            ty0 = (sy // MASK_TILE) * MASK_TILE
+            tx0 = (sx // MASK_TILE) * MASK_TILE
+            ty1 = -(-(sy + side) // MASK_TILE) * MASK_TILE
+            tx1 = -(-(sx + side) // MASK_TILE) * MASK_TILE
+            parts = []
+            for k in range(sz // self.cz, (sz + side - 1) // self.cz + 1):
+                row = self._get_row(k)
+                a, b = max(sz, k * self.cz) - k * self.cz, min(sz + side, (k + 1) * self.cz) - k * self.cz
+                parts.append(row[a:b, ty0 - self.y0:ty1 - self.y0, tx0 - self.x0:tx1 - self.x0])
+            full = torch.from_numpy(np.ascontiguousarray(np.concatenate(parts, axis=0)))
+            oy, ox = sy - ty0, sx - tx0
+            raws.append(full[:, oy:oy + side, ox:ox + side])
+            valids.append(tile_validity(full, MASK_TILE)[:, oy:oy + side, ox:ox + side])
+        if self.pool is not None:  # prefetch the next chunk row while the model runs
+            nxt = (max(o[0] for o in origins) + side - 1) // self.cz + 1
+            if nxt not in self.rows and nxt not in self.pending:
+                self.pending[nxt] = self.pool.submit(self._read_row, nxt)
+        return torch.stack(raws, 0).to(device), torch.stack(valids, 0).to(device)
+
+    def close(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+
+
 def _to_u8(total: np.ndarray, weight: np.ndarray) -> np.ndarray:
     prob = np.zeros(total.shape, dtype=np.float32)
     seen = weight > 0
@@ -172,6 +270,10 @@ def infer_bbox_tiled(
     slab: int = ZARR_CHUNK,
     tile_yx: int | None = None,
     levels: int = 4,
+    buffered: bool = True,
+    prefetch: bool = True,
+    coarse=None,
+    coarse_factor: int = 8,
     log=print,
 ) -> dict:
     """Write the ``infer_bbox`` result for ``bbox_6`` (input-level voxels) to ``out_path`` slab by slab.
@@ -197,6 +299,13 @@ def infer_bbox_tiled(
     with torch.no_grad():
         for ty0, ty1, tx0, tx1 in tiles:
             wins = [o for o in origins if o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0]
+            ib = None
+            if buffered and wins:
+                s_ = output_stride
+                ry0 = min((o[1] * s_ // MASK_TILE) * MASK_TILE for o in wins); ry1 = max(-(-(o[1] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
+                rx0 = min((o[2] * s_ // MASK_TILE) * MASK_TILE for o in wins); rx1 = max(-(-(o[2] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
+                cz_ = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
+                ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, coarse=coarse, coarse_factor=coarse_factor, stats=stats)
             buf: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             written: set[int] = set()
 
@@ -213,8 +322,12 @@ def infer_bbox_tiled(
                 batch = wins[i:i + batch_size]
                 flush(batch[0][0])
                 raw_origins = [(sz * output_stride, sy * output_stride, sx * output_stride) for sz, sy, sx in batch]
-                raw_BDHW, valid_BDHW = _read_aligned_windows(volume, raw_origins, side, device)
+                if ib is not None:
+                    raw_BDHW, valid_BDHW = ib.window_batch(raw_origins, side, device)
+                else:
+                    raw_BDHW, valid_BDHW = _read_aligned_windows(volume, raw_origins, side, device)
                 if not valid_BDHW.any():
+                    stats["skipped_empty_batches"] = stats.get("skipped_empty_batches", 0) + 1
                     continue
                 ct_BDHW = torch.where(valid_BDHW, normalize_raw_ct(raw_BDHW), 0.0)
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_autocast):
@@ -245,11 +358,13 @@ def infer_bbox_tiled(
                         total, weight = buf[s_idx]
                         lz = slice(oz0 - sz, oz1 - sz); ly = slice(oy0 - sy, oy1 - sy); lx = slice(ox0 - sx, ox1 - sx)
                         m = valid[k, lz, ly, lx]
-                        w = np.where(m, win[lz, ly, lx], 0.0)
+                        w = np.where(m, win[lz, ly, lx], np.float32(0.0))
                         dst = (slice(oz0 - za, oz1 - za), slice(oy0 - ty0, oy1 - ty0), slice(ox0 - tx0, ox1 - tx0))
                         total[dst] += w * logit[k, lz, ly, lx]
                         weight[dst] += w
             flush(c1[0] + slab)
+            if ib is not None:
+                ib.close()
     for level in range(1, levels):
         write_pyramid_level(out_path, level, threads=4)
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")

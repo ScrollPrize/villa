@@ -32,6 +32,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
+        "--skip-empty",
+        action="store_true",
+        help="With --max-ram-gb: do not read input chunks whose voxels are all zero in the CT pyramid level "
+        "--resolution + 3 (masked volumes: air outside the scroll); exact when that level is a mean or max reduction.",
+    )
+    parser.add_argument(
         "--max-ram-gb",
         type=float,
         default=None,
@@ -439,6 +445,16 @@ def main(argv: list[str] | None = None) -> None:
             overwrite=args.overwrite,
             input_level=int(args.resolution),
             ct_multiscales=read_ct_multiscales(args.volume, auth_json_path=args.auth_json),
+            coarse=open_volume(
+                args.volume,
+                int(args.resolution) + 3,
+                auth_json_path=args.auth_json,
+                cache_dir=args.cache_dir,
+                cache_max_gb=args.cache_max_gb,
+            )
+            if args.skip_empty
+            else None,
+            coarse_factor=8,
         )
         return
 
