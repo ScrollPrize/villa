@@ -32,6 +32,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
+        "--frame",
+        choices=("box", "volume"),
+        default="box",
+        help="With --max-ram-gb: 'box' writes an array of the box size with an OME translation; 'volume' writes the shape of "
+        "the CT level the output lies on (sparse, no translation) so vc_render_tifxyz and render_ink.py read it in place.",
+    )
+    parser.add_argument(
         "--skip-empty",
         action="store_true",
         help="With --max-ram-gb: do not read input chunks whose voxels are all zero in the CT pyramid level "
@@ -455,6 +462,10 @@ def main(argv: list[str] | None = None) -> None:
             if args.skip_empty
             else None,
             coarse_factor=8,
+            frame=args.frame,
+            volume_shape_out=(
+                tuple(-(-int(n) // args.output_stride) for n in volume.shape[:3]) if args.frame == "volume" else None
+            ),
         )
         return
 

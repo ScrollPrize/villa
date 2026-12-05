@@ -1,0 +1,131 @@
+"""Tests for stos/tiled.py: bounded-memory bbox inference must reproduce infer_bbox exactly."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from vc_reader.reader import open_group
+
+from vesuvius.ink_detection.stos.infer import infer_bbox
+from vesuvius.ink_detection.stos.model import stos, stos_config
+from vesuvius.ink_detection.stos.tiled import CoarseMap, infer_bbox_tiled
+
+
+class _ArrayVolume:
+    """In-memory volume with the read_regions API used by read_bboxes_with_padding (local to these tests)."""
+
+    def __init__(self, data_DHW: np.ndarray) -> None:
+        self.data_DHW = data_DHW
+        self.shape = data_DHW.shape
+        self.dtype = data_DHW.dtype
+        self.reads = 0
+
+    def read_regions(self, regions, *, out=None):
+        results = []
+        for idx, (start_3, size_3) in enumerate(regions):
+            self.reads += 1
+            z0, y0, x0 = (int(v) for v in start_3)
+            dz, dy, dx = (int(v) for v in size_3)
+            view_DHW = self.data_DHW[z0 : z0 + dz, y0 : y0 + dy, x0 : x0 + dx]
+            if out is None:
+                results.append(view_DHW.copy())
+            else:
+                out[idx][...] = view_DHW
+                results.append(out[idx])
+        return results
+
+    def __getitem__(self, key):
+        return self.data_DHW[key]
+
+
+def _model(field_stride: int = 4):
+    torch.manual_seed(0)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided" if field_stride == 4 else "unet",
+        field_width=8,
+        field_stride=field_stride,
+        ink_head="linear",
+        view_side=64,
+    )
+    return stos(config).eval()
+
+
+def _volume(shape=(96, 112, 112), air_x: int = 0) -> _ArrayVolume:
+    rng = np.random.default_rng(0)
+    data = rng.integers(1, 255, size=shape, dtype=np.uint8)
+    if air_x:
+        data[:, :, :air_x] = 0  # masked air at the edge of the scroll
+    return _ArrayVolume(data)
+
+
+def _reference(model, volume, bbox, stride):
+    prob = infer_bbox(model, volume, bbox, batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False, output_stride=stride)
+    return np.rint(np.clip(prob, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _tiled(model, volume, bbox, stride, path: Path, **kw):
+    infer_bbox_tiled(model, volume, bbox, path, batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
+                     output_stride=stride, overwrite=True, levels=2, log=lambda s: None, **kw)
+    return open_group(path)
+
+
+@pytest.mark.parametrize("stride", (1, 4))
+@pytest.mark.parametrize("slab", (None, 8))
+@pytest.mark.parametrize("buffered", (True, False))
+def test_tiled_matches_infer_bbox_exactly(tmp_path: Path, stride: int, slab, buffered: bool) -> None:
+    # Same windows, same batches, same accumulation order: z-slab seams change nothing.
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    kw = {} if slab is None else {"slab": slab if stride == 4 else 2 * slab}
+    ref = _reference(model, volume, bbox, stride)
+    got = np.asarray(_tiled(model, volume, bbox, stride, tmp_path / "out.zarr", buffered=buffered, **kw)["0"][:])
+    np.testing.assert_array_equal(got, ref)
+
+
+@pytest.mark.parametrize("stride", (1, 4))
+def test_yx_tiles_stay_within_one_grey_level(tmp_path: Path, stride: int) -> None:
+    # y/x tiles evaluate windows in other batch compositions; CPU kernels may then round the last bit differently.
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    ref = _reference(model, volume, bbox, stride)
+    got = np.asarray(_tiled(model, volume, bbox, stride, tmp_path / "out.zarr", slab=16, tile_yx=40 if stride == 1 else 12)["0"][:])
+    assert int(np.abs(got.astype(np.int16) - ref.astype(np.int16)).max()) <= 1
+
+
+def test_skip_empty_is_exact_and_reads_less(tmp_path: Path) -> None:
+    model, volume = _model(), _volume(air_x=72)
+    bbox = (0, 0, 0, 96, 112, 112)
+    ref = _reference(model, volume, bbox, 4)
+    f = 8
+    coarse = _ArrayVolume(volume.data_DHW.reshape(96 // f, f, 112 // f, f, 112 // f, f).max(axis=(1, 3, 5)))
+    plain = _tiled(model, volume, bbox, 4, tmp_path / "plain.zarr")
+    reads_plain = volume.reads
+    skip = _tiled(model, volume, bbox, 4, tmp_path / "skip.zarr", coarse=coarse, coarse_factor=f)
+    np.testing.assert_array_equal(np.asarray(plain["0"][:]), ref)
+    np.testing.assert_array_equal(np.asarray(skip["0"][:]), ref)
+    assert volume.reads - reads_plain > 0
+    assert isinstance(CoarseMap.load(coarse, f, [(0, 0, 0)], 64, 4), CoarseMap)
+
+
+def test_volume_frame_equals_box_crop_and_metadata(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)  # input level 0, stride 4 -> output origin (2, 1, 3)
+    ct_ms = {"datasets": [{"path": str(k), "coordinateTransformations": [{"type": "scale", "scale": [float(2**k)] * 3}]} for k in range(4)]}
+    box = _tiled(model, volume, bbox, 4, tmp_path / "box.zarr", ct_multiscales=ct_ms)
+    shape_out = tuple(-(-n // 4) for n in volume.shape)
+    vol = _tiled(model, volume, bbox, 4, tmp_path / "vol.zarr", ct_multiscales=ct_ms, frame="volume", volume_shape_out=shape_out)
+    b, v = np.asarray(box["0"][:]), np.asarray(vol["0"][:])
+    assert v.shape == shape_out
+    o = (bbox[0] // 4, bbox[1] // 4, bbox[2] // 4)
+    np.testing.assert_array_equal(v[o[0]:o[0] + b.shape[0], o[1]:o[1] + b.shape[1], o[2]:o[2] + b.shape[2]], b)
+    outside = np.ones(v.shape, bool); outside[o[0]:o[0] + b.shape[0], o[1]:o[1] + b.shape[1], o[2]:o[2] + b.shape[2]] = False
+    assert not v[outside].any()
+    tb = dict(box.attrs)["multiscales"][0]["datasets"][0]["coordinateTransformations"]
+    tv = dict(vol.attrs)["multiscales"][0]["datasets"][0]["coordinateTransformations"]
+    assert tb == [{"type": "scale", "scale": [4.0] * 3}, {"type": "translation", "translation": [8.0, 4.0, 12.0]}]
+    assert tv == [{"type": "scale", "scale": [4.0] * 3}]

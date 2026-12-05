@@ -114,12 +114,16 @@ def ct_transforms(ct_multiscales: dict | None, level: int) -> tuple[list[float],
     return [float(2**level)] * 3, [0.0, 0.0, 0.0]
 
 
-def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: bool, ct_multiscales: dict | None = None, levels: int = 4):
+def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: bool, ct_multiscales: dict | None = None, levels: int = 4,
+                frame: str = "box"):
     """OME-Zarr whose level k lies on CT level ``out_level + k``.
 
     Output voxel ``origin_c + j`` is CT voxel ``origin_c + j`` of level ``out_level`` (stos aligns its stride-4 output to
     the input level + 2), so each output level copies the CT level's scale and shifts the CT translation by the box
-    origin in physical (level-0 voxel) units.
+    origin in physical (level-0 voxel) units. With ``frame="volume"`` the arrays have the shape of that CT level
+    (``shape`` is then the CT level shape), stay sparse (empty chunks are not written) and keep the CT transforms
+    unchanged, like ``infer_full3d_tifxyz`` outputs, so tools that ignore OME translations (vc_render_tifxyz) read
+    them in volume coordinates.
     """
 
     from vc_reader.reader import create_group, ome_multiscales
@@ -132,9 +136,11 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
         sc, tr = ct_transforms(ct_multiscales, out_level + k)
         ds["coordinateTransformations"] = [
             {"type": "scale", "scale": sc},
-            {"type": "translation", "translation": [t + o * b for t, o, b in zip(tr, origin_c, base_scale)]},
+            {"type": "translation", "translation": [t + (o * b if frame == "box" else 0.0) for t, o, b in zip(tr, origin_c, base_scale)]},
         ]
-    ms["metadata"] = {"stos_output_level_of_ct": int(out_level), "box_origin_at_output_level": [int(v) for v in origin_c]}
+        if frame == "volume" and not any(tr):
+            ds["coordinateTransformations"] = ds["coordinateTransformations"][:1]
+    ms["metadata"] = {"stos_output_level_of_ct": int(out_level), "frame": frame, "box_origin_at_output_level": [int(v) for v in origin_c]}
     group = create_group(out_path, attrs={"multiscales": [ms]}, overwrite=overwrite, auth=None)
     arrays, s = [], tuple(int(v) for v in shape)
     for level in range(levels):
@@ -146,6 +152,36 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
         arrays.append(arr)
         s = tuple((v + 1) // 2 for v in s)
     return arrays
+
+
+class CoarseMap:
+    """Empty-voxel map for --skip-empty: the coarse CT level over the whole box, read once per run."""
+
+    def __init__(self, data: np.ndarray, origin: tuple[int, int, int], factor: int):
+        self.data, self.origin, self.factor = data, origin, int(factor)
+        self.shape = data.shape
+
+    @classmethod
+    def load(cls, coarse_volume, factor: int, origins, side: int, output_stride: int) -> "CoarseMap":
+        f = int(factor)
+        lo = [min(o[a] * output_stride for o in origins) for a in range(3)]
+        hi = [max(o[a] * output_stride for o in origins) + side for a in range(3)]
+        lo[1], lo[2] = lo[1] - MASK_TILE, lo[2] - MASK_TILE  # mask-tile alignment reaches a little further in y/x
+        hi[1], hi[2] = hi[1] + MASK_TILE, hi[2] + MASK_TILE
+        c0 = tuple(max(0, v // f) for v in lo)
+        c1 = tuple(min(int(coarse_volume.shape[a]), -(-hi[a] // f)) for a in range(3))
+        data = read_bboxes_with_padding(coarse_volume, [(*c0, *c1)], fill_value=0)[0][0]
+        return cls(np.ascontiguousarray(data), c0, f)
+
+    def empty(self, z0, z1, y0, y1, x0, x1) -> bool:
+        f, (oz, oy, ox) = self.factor, self.origin
+        zz0, zz1 = max(0, z0 // f - oz), -(-z1 // f) - oz
+        yy0, yy1 = max(0, y0 // f - oy), -(-y1 // f) - oy
+        xx0, xx1 = max(0, x0 // f - ox), -(-x1 // f) - ox
+        zz1, yy1, xx1 = min(zz1, self.shape[0]), min(yy1, self.shape[1]), min(xx1, self.shape[2])
+        if zz1 <= zz0 or yy1 <= yy0 or xx1 <= xx0:
+            return True
+        return not self.data[zz0:zz1, yy0:yy1, xx0:xx1].any()
 
 
 class InputBuffer:
@@ -173,15 +209,7 @@ class InputBuffer:
             self.stats.setdefault(k, 0)
 
     def _chunk_empty(self, z0, z1, y0, y1, x0, x1) -> bool:
-        f = self.cf
-        zz0, zz1 = max(0, z0 // f), max(0, -(-z1 // f))
-        yy0, yy1 = max(0, y0 // f), max(0, -(-y1 // f))
-        xx0, xx1 = max(0, x0 // f), max(0, -(-x1 // f))
-        sh = self.coarse.shape
-        zz1, yy1, xx1 = min(zz1, sh[0]), min(yy1, sh[1]), min(xx1, sh[2])
-        if zz1 <= zz0 or yy1 <= yy0 or xx1 <= xx0:
-            return True
-        return not np.asarray(self.coarse[zz0:zz1, yy0:yy1, xx0:xx1]).any()
+        return self.coarse.empty(z0, z1, y0, y1, x0, x1)
 
     def _read_row(self, k: int) -> np.ndarray:
         z0, z1 = k * self.cz, (k + 1) * self.cz
@@ -272,6 +300,8 @@ def infer_bbox_tiled(
     levels: int = 4,
     buffered: bool = True,
     prefetch: bool = True,
+    frame: str = "box",
+    volume_shape_out: tuple[int, int, int] | None = None,
     coarse=None,
     coarse_factor: int = 8,
     log=print,
@@ -288,13 +318,25 @@ def infer_bbox_tiled(
     c0, c1, out_span, origins = output_grid(model, bbox_6, step=step, output_stride=output_stride)
     shape = tuple(b - a for a, b in zip(c0, c1))
     out_level = input_level + int(round(math.log2(output_stride)))
-    arrays = open_output(out_path, shape, out_level=out_level, origin_c=c0, overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels)
+    if frame not in ("box", "volume"):
+        raise ValueError(f"frame {frame!r}: expected 'box' or 'volume'")
+    if frame == "volume":
+        if volume_shape_out is None:
+            raise ValueError("frame='volume' needs volume_shape_out (shape of CT level input_level + log2(output_stride))")
+        if any(b > v for b, v in zip(c1, volume_shape_out)):
+            raise ValueError(f"box end {c1} lies outside the CT level shape {tuple(volume_shape_out)}")
+    off = c0 if frame == "volume" else (0, 0, 0)
+    arrays = open_output(out_path, tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
+                         overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if tile_yx is None:
         tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab)
     else:  # explicit y/x tile size (tests: force tile seams)
         tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
     stats = {"tiles": len(tiles), "windows": len(origins), "evaluated": 0, "shape": shape}
+    if coarse is not None and not isinstance(coarse, CoarseMap):
+        coarse = CoarseMap.load(coarse, coarse_factor, origins, side, output_stride)
+        stats["coarse_map_voxels"] = int(coarse.data.size)
     log(f"stos tiled: output {shape} (stride {output_stride}), {len(origins)} windows, {len(tiles)} y/x tile(s)")
     with torch.no_grad():
         for ty0, ty1, tx0, tx1 in tiles:
@@ -315,7 +357,8 @@ def infer_bbox_tiled(
                     if za + slab <= upto_z:
                         total, weight = buf.pop(k)
                         zb = min(c1[0], za + slab)
-                        arrays[0][za - c0[0]:zb - c0[0], ty0 - c0[1]:ty1 - c0[1], tx0 - c0[2]:tx1 - c0[2]] = _to_u8(total, weight)[: zb - za]
+                        arrays[0][za - c0[0] + off[0]:zb - c0[0] + off[0], ty0 - c0[1] + off[1]:ty1 - c0[1] + off[1],
+                                  tx0 - c0[2] + off[2]:tx1 - c0[2] + off[2]] = _to_u8(total, weight)[: zb - za]
                         written.add(k)
 
             for i in range(0, len(wins), batch_size):
@@ -365,7 +408,12 @@ def infer_bbox_tiled(
             flush(c1[0] + slab)
             if ib is not None:
                 ib.close()
+    lo, hi = list(off), [o + n for o, n in zip(off, shape)]
     for level in range(1, levels):
-        write_pyramid_level(out_path, level, threads=4)
+        if frame == "volume":  # only the chunks under the box (the rest of the volume stays empty)
+            lo, hi = [v // 2 for v in lo], [(v + 1) // 2 for v in hi]; ch = arrays[level].chunks
+            write_pyramid_level(out_path, level, threads=4, chunk_range=([a // c for a, c in zip(lo, ch)], [-(-b // c) for b, c in zip(hi, ch)]))
+        else:
+            write_pyramid_level(out_path, level, threads=4)
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")
     return stats
