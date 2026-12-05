@@ -85,6 +85,129 @@ void routedExplicitSelection()
     require(work.uuidLiterals==selection.uuids.size(),"requested UUID predicates are routed once, not repeated on every physical shard");
 }
 
+void routedObjectVersionLookup()
+{
+    TemporaryDirectory dir;
+    constexpr size_t shards=32,count=320;
+    std::vector<std::string> ids;ids.reserve(count);
+    for(size_t i=0;i<count;++i)ids.push_back(util::nameUuid("routed-version-"+std::to_string(i)));
+    std::sort(ids.begin(),ids.end());
+    const auto build=[&](const std::filesystem::path& path,size_t shardCount,bool hashRouting){
+        InitialImportOptions options;options.store.author="routed-version";
+        options.uuidHashRouting=hashRouting;options.shards.resize(shardCount);
+        for(size_t i=0;i<shardCount;++i)options.shards[i].objectIds={int64_t(i*1000+1),int64_t((i+1)*1000)};
+        return importInitialCollection(path,options,[&](size_t shard,InitialShardImport& writer){
+            std::vector<InitialObjectRecord> rows;
+            for(size_t i=0;i<ids.size();++i){
+                const size_t target=hashRouting?uuidShardIndex(ids[i],shardCount):(uuidShardIndex(ids[i],shardCount)+1)%shardCount;
+                if(target!=shard)continue;
+                InitialObjectRecord row;row.record.uuid=ids[i];row.record.kind="fiber";
+                row.record.name="fiber-"+std::to_string(i);row.record.fiber.emplace();
+                rows.push_back(std::move(row));
+            }
+            writer.appendObjects(rows);
+        });
+    };
+    const auto imported32=build(dir.path/"sharded-32",shards,true);
+    const auto imported1=build(dir.path/"single-1",1,true);
+    auto store32=ObjectStore::open(imported32.path,OpenOptions{.readOnly=true});auto read32=store32.read();
+    auto store1=ObjectStore::open(imported1.path,OpenOptions{.readOnly=true});auto read1=store1.read();
+    const auto status32=store32.status(read32),status1=store1.status(read1);
+    const auto absent=util::nameUuid("absent-routed-version");
+    std::vector<ObjectVersion> refs32,refs1;refs32.reserve(ids.size()+1);refs1.reserve(ids.size()+1);
+    for(const auto& id:ids){
+        refs32.push_back({status32.storeUuid,status32.generation,id,1});
+        refs1.push_back({status1.storeUuid,status1.generation,id,1});
+    }
+    refs32.push_back({status32.storeUuid,status32.generation,absent,1});
+    refs1.push_back({status1.storeUuid,status1.generation,absent,1});
+
+    struct ProbeCounter {
+        size_t versionProbes=0,totalObjectProbes=0;
+        std::vector<sqlite3*> sources;
+        explicit ProbeCounter(sqlite3* root):sources(querySources(root)){
+            for(auto* source:sources)sqlite3_trace_v2(source,SQLITE_TRACE_STMT,[](unsigned,void* state,void* query,void*){
+                auto& counter=*static_cast<ProbeCounter*>(state);
+                const std::string_view sql=sqlite3_sql(static_cast<sqlite3_stmt*>(query));
+                if(sql.find(",state FROM objects WHERE uuid=")!=std::string_view::npos)++counter.versionProbes;
+                if(sql.find(" FROM objects WHERE uuid=")!=std::string_view::npos)++counter.totalObjectProbes;
+                return 0;
+            },this);
+        }
+        ~ProbeCounter(){for(auto* source:sources)sqlite3_trace_v2(source,0,nullptr,nullptr);}
+    };
+    std::vector<std::optional<ObjectRevision>> rows32,rows1;
+    size_t versionProbes32=0,totalProbes32=0,totalProbes1=0;
+    {
+        ProbeCounter trace32(ObjectStoreImplAccess::conn(read32));
+        rows32=store32.objectsAtVersions(read32,refs32);
+        versionProbes32=trace32.versionProbes;totalProbes32=trace32.totalObjectProbes;
+    }
+    {
+        ProbeCounter trace1(ObjectStoreImplAccess::conn(read1));
+        rows1=store1.objectsAtVersions(read1,refs1);
+        totalProbes1=trace1.totalObjectProbes;
+    }
+    require(rows32.size()==rows1.size()&&rows32.size()==ids.size()+1,"routed objectsAtVersions preserves result count");
+    for(size_t i=0;i<ids.size();++i){
+        require(rows32[i].has_value()&&rows1[i].has_value(),"every existing object version resolves on 32 shards and 1 shard");
+        require(rows32[i]->objectUuid==rows1[i]->objectUuid&&rows32[i]->version==rows1[i]->version&&
+            rows32[i]->deleted==rows1[i]->deleted&&rows32[i]->record.kind==rows1[i]->record.kind&&
+            rows32[i]->record.name==rows1[i]->record.name,"32-shard objectsAtVersions matches 1-shard parity");
+    }
+    require(!rows32.back().has_value()&&!rows1.back().has_value(),"absent UUID stays absent on 32 shards and 1 shard");
+    require(versionProbes32==refs32.size(),"objectsAtVersions probes exactly one designated shard per reference on 32 shards (including misses)");
+    require(totalProbes32==totalProbes1,"32-shard routed objectsAtVersions executes no more objects table probes than 1 shard");
+
+    // Overlay over 32 shards: shadowing and deletion keep base version lookup routed;
+    // overlay versions resolve locally without probing base shards.
+    for(const auto history:{HistoryMode::Off,HistoryMode::On}){
+        OpenOptions ovOpt;ovOpt.author="routed-overlay";ovOpt.history=history;ovOpt.spatialIndex=false;
+        const auto ovPath=dir.path/(history==HistoryMode::Off?"overlay-off.vcobj":"overlay-on.vcobj");
+        ObjectVersion ovRef0;
+        {
+            auto ov=ObjectCollection::create(ovPath,{imported32.path},ovOpt);
+            auto w=ov.write();
+            ov.setMeta(w,ObjectKey{imported32.storeUuid,ids[0]},"label","\"override\"");
+            ov.deleteObject(w,ObjectKey{imported32.storeUuid,ids[1]});
+            w.commit();
+            auto r=ov.read();
+            const auto rec=ov.object(r,ObjectKey{imported32.storeUuid,ids[0]})->record;
+            ovRef0={ov.uuid(r),rec.versionGeneration,ids[0],*rec.version};
+        }
+        auto nativeOv=ObjectStore::open(ovPath,OpenOptions{.readOnly=true});auto rOv=nativeOv.read();
+        {
+            ProbeCounter trace(ObjectStoreImplAccess::conn(rOv));
+            const auto baseShadowed=nativeOv.objectAtVersion(rOv,refs32[0]);
+            require(baseShadowed&&baseShadowed->record.meta.find("override")==std::string::npos,
+                "shadowed base version resolves through routed shard lookup");
+            require(trace.versionProbes==1,"shadowed base version probes only its designated base shard");
+        }
+        {
+            ProbeCounter trace(ObjectStoreImplAccess::conn(rOv));
+            const auto baseDeleted=nativeOv.objectAtVersion(rOv,refs32[1]);
+            require(baseDeleted&&!baseDeleted->deleted,"deleted base version remains readable through routed shard lookup");
+            require(trace.versionProbes==1,"deleted base version probes only its designated base shard");
+        }
+        {
+            ProbeCounter trace(ObjectStoreImplAccess::conn(rOv));
+            const auto ovCurrent=nativeOv.objectAtVersion(rOv,ovRef0);
+            require(ovCurrent&&ovCurrent->record.meta.find("override")!=std::string::npos,"overlay version resolves");
+            require(trace.versionProbes==(history==HistoryMode::Off?1u:0u),"overlay version lookup does not scan base shards");
+        }
+    }
+
+    // Compatibility: uuidHashRouting=false still scans all partitions when objects are not hash-placed.
+    const auto unrouted=build(dir.path/"unrouted-4",4,false);
+    auto storeUnrouted=ObjectStore::open(unrouted.path,OpenOptions{.readOnly=true});auto readUnrouted=storeUnrouted.read();
+    const auto statusUnrouted=storeUnrouted.status(readUnrouted);
+    std::vector<ObjectVersion> refsUnrouted;refsUnrouted.reserve(ids.size());
+    for(const auto& id:ids)refsUnrouted.push_back({statusUnrouted.storeUuid,statusUnrouted.generation,id,1});
+    const auto rowsUnrouted=storeUnrouted.objectsAtVersions(readUnrouted,refsUnrouted);
+    for(size_t i=0;i<ids.size();++i)
+        require(rowsUnrouted[i]&&rowsUnrouted[i]->objectUuid==ids[i],"uuidHashRouting=false preserves full shard fallback");
+}
+
 void compactReferenceSelectionPlan()
 {
     TemporaryDirectory dir;OpenOptions options;options.author="reference-plan";options.history=HistoryMode::Off;options.spatialIndex=false;
@@ -395,6 +518,7 @@ void metadataOverridesOfDeltaGeometry()
 int main()try{
     emptyRoutedSelectionValidation();
     routedExplicitSelection();
+    routedObjectVersionLookup();
     compactReferenceSelectionPlan();
     interleavedPartitionScan();
     boundedVisibleScan();
