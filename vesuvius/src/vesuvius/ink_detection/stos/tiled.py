@@ -85,23 +85,36 @@ def output_grid(model, bbox_6, *, step: int, output_stride: int):
     return c0, c1, out_span, origins
 
 
-def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHUNK):
-    """y/x tiles (multiples of the zarr chunk) whose open slabs fit in ``max_ram_gb``."""
+def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHUNK, input_stride: int = 1, side: int = 0,
+               chunk_z: int = ZARR_CHUNK, rows_ahead: int = 1, buffered: bool = True, base_gb: float = 1.5):
+    """y/x tiles (multiples of the zarr chunk) whose host memory fits in ``max_ram_gb``.
+
+    Counted per tile: the open float32 sum/weight slabs, the buffered input chunk rows (rows a window can still
+    reach, the rows read ahead, and one row being assembled) and ``base_gb`` for the model, CUDA context and
+    interpreter.
+    """
 
     open_slabs = math.ceil(out_span / slab) + 1
-    budget = max_ram_gb * 2**30 * 0.6  # sums/weights; the rest is model, reads and cache
+    n_rows = (math.ceil(side / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
+    halo = side + 2 * MASK_TILE
+
+    def need(ty, tx):
+        sums = open_slabs * slab * ty * tx * 8
+        rows = n_rows * chunk_z * (ty * input_stride + halo) * (tx * input_stride + halo)
+        return sums + rows + base_gb * 2**30
+
+    budget = max_ram_gb * 2**30
     ny, nx = c1[1] - c0[1], c1[2] - c0[2]
     ty, tx = ny, nx
-    while open_slabs * slab * ty * tx * 8 > budget and (ty > ZARR_CHUNK or tx > ZARR_CHUNK):
+    while need(ty, tx) > budget and (ty > ZARR_CHUNK or tx > ZARR_CHUNK):
         if ty >= tx and ty > ZARR_CHUNK:
             ty = max(ZARR_CHUNK, -(-ty // 2 // ZARR_CHUNK) * ZARR_CHUNK)
         else:
             tx = max(ZARR_CHUNK, -(-tx // 2 // ZARR_CHUNK) * ZARR_CHUNK)
-    need = open_slabs * slab * ty * tx * 8
-    if need > budget:
+    if need(ty, tx) > budget:
         raise MemoryError(
-            f"--max-ram-gb {max_ram_gb:g} is too small: the smallest tile ({ty} x {tx} output voxels, {open_slabs} open slabs of {slab}) "
-            f"needs about {need / 0.6 / 2**30:.2f} GB; raise --max-ram-gb"
+            f"--max-ram-gb {max_ram_gb:g} is too small: the smallest tile ({ty} x {tx} output voxels, {open_slabs} open slabs of {slab}, "
+            f"{n_rows} input chunk rows) needs about {need(ty, tx) / 2**30:.2f} GB; raise --max-ram-gb"
         )
     return [(c0[1] + a, min(c1[1], c0[1] + a + ty), c0[2] + b, min(c1[2], c0[2] + b + tx))
             for a in range(0, ny, ty) for b in range(0, nx, tx)]
@@ -459,7 +472,9 @@ def infer_bbox_tiled(
                              overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if tile_yx is None:
-        tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab)
+        cz_plan = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
+        tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
+                           rows_ahead=prefetch_rows, buffered=buffered)
     else:  # explicit y/x tile size (tests: force tile seams)
         tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
     stats = {"tiles": len(tiles), "windows": len(origins), "evaluated": 0, "shape": shape}
@@ -549,8 +564,12 @@ def infer_bbox_tiled(
                 done_batches += 1
                 if progress_s and time.time() - t_log >= progress_s:
                     el = time.time() - t_start; t_log = time.time()
+                    import resource
+
+                    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
                     log(f"stos tiled: {done_batches}/{total_batches} batches ({100.0 * done_batches / max(1, total_batches):.1f} %), "
-                        f"{el / 60:.1f} min elapsed, about {el / done_batches * (total_batches - done_batches) / 60:.1f} min left")
+                        f"{el / 60:.1f} min elapsed, about {el / done_batches * (total_batches - done_batches) / 60:.1f} min left, "
+                        f"peak RSS {rss:.1f} GiB")
                 if not valid_BDHW.any():
                     stats["skipped_empty_batches"] = stats.get("skipped_empty_batches", 0) + 1
                     continue

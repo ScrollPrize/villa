@@ -239,3 +239,13 @@ def test_two_shards_equal_one_run(tmp_path: Path, frame: str) -> None:
     two = open_group(tmp_path / "sharded.zarr")
     for level in ("0", "1"):
         np.testing.assert_array_equal(np.asarray(two[level][:]), np.asarray(one[level][:]))
+def test_ram_plan_counts_buffered_input_rows() -> None:
+    from vesuvius.ink_detection.stos.tiled import plan_tiles
+
+    box = ((0, 0, 0), (192, 4928, 5696))  # stride-4 output of a 768 x 19712 x 22784 input box
+    sums_only = plan_tiles(*box, 32, max_ram_gb=12.0, input_stride=4, side=128, buffered=False)
+    with_rows = plan_tiles(*box, 32, max_ram_gb=12.0, input_stride=4, side=128)
+    assert len(with_rows) > len(sums_only)
+    ty, tx = with_rows[0][1] - with_rows[0][0], with_rows[0][3] - with_rows[0][2]
+    rows = 4 * 128 * (ty * 4 + 128 + 2 * 16) * (tx * 4 + 128 + 2 * 16)
+    assert rows + 2 * 128 * ty * tx * 8 + 1.5 * 2**30 <= 12.0 * 2**30
