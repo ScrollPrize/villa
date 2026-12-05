@@ -33,6 +33,9 @@ public:
         // An image on this computer shown for this session (a plugin's
         // result); not published, so name and url are empty.
         bool local{false};
+        // Set for an image drawn from a channel of the active surface instead of
+        // a published file; localPath then only names the option.
+        std::string surfaceChannel;
     };
 
     explicit InkDetectionOverlayController(CState* state, QObject* parent = nullptr);
@@ -90,6 +93,8 @@ private:
     };
 
     void loadSelectedImage();
+    static Option inpaintSupportOption();
+    void refreshSurfaceChannelOption();
     QImage applyImageFlips(const QImage& image) const;
     QImage renderSingleChannelImage(const cv::Mat_<uint8_t>& scalar,
                                     const std::string& colormapId) const;

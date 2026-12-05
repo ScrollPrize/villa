@@ -13,6 +13,7 @@
 #include "vc/fiber_tracer/FiberHvClassification.hpp"
 #include "LineAnnotationFiberNaming.hpp"
 #include "LineAnnotationFiberSegments.hpp"
+#include "LineAnnotationSpanMetrics.hpp"
 #include "vc/lasagna/LineSpline.hpp"
 #include "LineAnnotationGeneratedViews.hpp"
 #include "LineAnnotationFiberLinks.hpp"
@@ -1612,20 +1613,27 @@ TEST_CASE("focus bounds keep paths from one outside control into the box")
     CHECK(line.displayFrameAnchorIndex == 6);
 }
 
-TEST_CASE("line annotation shift scroll uses viewer slice step size")
+TEST_CASE("line annotation shift scroll uses the z-scroll sensitivity unrounded")
 {
-    CHECK(vc3d::line_annotation::shiftScrollLineStepSize(0) == 1);
+    using vc3d::line_annotation::shiftScrollStepVoxels;
+    CHECK(shiftScrollStepVoxels(1.0) == 1.0);
+    CHECK(shiftScrollStepVoxels(0.3) == 0.3);
+    CHECK(shiftScrollStepVoxels(1.4) == 1.4);
+    CHECK(shiftScrollStepVoxels(12.5) == 12.5);
+    // Not a positive number: one voxel.
+    CHECK(shiftScrollStepVoxels(0.0) == 1.0);
+    CHECK(shiftScrollStepVoxels(-2.0) == 1.0);
+    CHECK(shiftScrollStepVoxels(std::numeric_limits<double>::quiet_NaN()) == 1.0);
+    CHECK(vc3d::line_annotation::shiftedLinePosition(40.0, 2, 0.5, 101) == 41.0);
     CHECK(vc3d::line_annotation::shiftedLinePosition(40.0, 2, 5, 101) == 50.0);
     CHECK(vc3d::line_annotation::shiftedLinePosition(40.0, -3, 4, 101) == 28.0);
     CHECK(vc3d::line_annotation::shiftedLinePosition(98.0, 2, 5, 101) == 100.0);
     CHECK(vc3d::line_annotation::shiftedLinePosition(2.0, -2, 5, 101) == 0.0);
 }
 
-TEST_CASE("line annotation shift scroll by arclength moves one strip column per notch")
+TEST_CASE("line annotation shift scroll by arclength moves the sensitivity in voxels per notch")
 {
-    using vc3d::line_annotation::kShiftScrollLineStepBaseVoxels;
     using vc3d::line_annotation::shiftedLinePositionByArclength;
-    CHECK(kShiftScrollLineStepBaseVoxels == doctest::Approx(8.0));
 
     // Mixed density: 4 vx vertices for positions 0..10 (arclength 0..40),
     // then 32 vx vertices for positions 11..15 (arclength 72..200).
@@ -1638,16 +1646,22 @@ TEST_CASE("line annotation shift scroll by arclength moves one strip column per 
     }
     REQUIRE(arclengths.size() == 16);
 
-    // One notch = 8 vx: two vertices in the dense region, a quarter vertex in
-    // the sparse one.
-    CHECK(shiftedLinePositionByArclength(2.0, 1, 1, arclengths) == doctest::Approx(4.0));
-    CHECK(shiftedLinePositionByArclength(12.0, 1, 1, arclengths) == doctest::Approx(12.25));
-    CHECK(shiftedLinePositionByArclength(12.0, -1, 1, arclengths) == doctest::Approx(11.75));
-    // Step size scales the notch; crossing the density boundary stays exact.
-    CHECK(shiftedLinePositionByArclength(8.0, 1, 5, arclengths) == doctest::Approx(11.0));
+    // Sensitivity 1: one notch = 1 vx, a quarter vertex in the dense region
+    // and 1/32 of one in the sparse region. A fraction stays a fraction.
+    CHECK(shiftedLinePositionByArclength(2.0, 1, 1.0, arclengths) == doctest::Approx(2.25));
+    CHECK(shiftedLinePositionByArclength(12.0, 1, 1.0, arclengths) == doctest::Approx(12.03125));
+    CHECK(shiftedLinePositionByArclength(2.0, 1, 0.5, arclengths) == doctest::Approx(2.125));
+    CHECK(shiftedLinePositionByArclength(2.0, 1, 1.4, arclengths) == doctest::Approx(2.35));
+    // Sensitivity 8: one notch = 8 vx, two vertices in the dense region, a
+    // quarter vertex in the sparse one.
+    CHECK(shiftedLinePositionByArclength(2.0, 1, 8.0, arclengths) == doctest::Approx(4.0));
+    CHECK(shiftedLinePositionByArclength(12.0, 1, 8.0, arclengths) == doctest::Approx(12.25));
+    CHECK(shiftedLinePositionByArclength(12.0, -1, 8.0, arclengths) == doctest::Approx(11.75));
+    // Crossing the density boundary stays exact (40 vx from arclength 32).
+    CHECK(shiftedLinePositionByArclength(8.0, 1, 40.0, arclengths) == doctest::Approx(11.0));
     // Clamped at both ends.
-    CHECK(shiftedLinePositionByArclength(15.0, 3, 1, arclengths) == doctest::Approx(15.0));
-    CHECK(shiftedLinePositionByArclength(0.5, -1, 1, arclengths) == doctest::Approx(0.0));
+    CHECK(shiftedLinePositionByArclength(15.0, 3, 8.0, arclengths) == doctest::Approx(15.0));
+    CHECK(shiftedLinePositionByArclength(0.5, -1, 8.0, arclengths) == doctest::Approx(0.0));
     // Without a usable map the index step applies.
     const std::vector<double> none;
     CHECK(shiftedLinePositionByArclength(3.0, 2, 1, none) == doctest::Approx(3.0));
@@ -1799,7 +1813,6 @@ TEST_CASE("line annotation straight-ahead direction follows the raw tangent and 
 
 TEST_CASE("line annotation straight-ahead distance follows the marker's actual arclength advance")
 {
-    using vc3d::line_annotation::kShiftScrollLineStepBaseVoxels;
     using vc3d::line_annotation::shiftedLinePositionByArclength;
     using vc3d::line_annotation::straightAheadDistanceForShiftScroll;
 
@@ -1814,29 +1827,32 @@ TEST_CASE("line annotation straight-ahead distance follows the marker's actual a
     }
     REQUIRE(arclengths.size() == 16);
 
-    // One notch inside the line: the plane travels exactly the marker's 8 vx,
-    // in both densities and in both directions.
+    // One notch inside the line: the plane travels exactly the marker's
+    // advance, the sensitivity in voxels, in both densities and directions.
     double from = 2.0;
-    double to = shiftedLinePositionByArclength(from, 1, 1, arclengths);
-    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) ==
-          doctest::Approx(kShiftScrollLineStepBaseVoxels));
+    double to = shiftedLinePositionByArclength(from, 1, 8.0, arclengths);
+    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(8.0));
     from = 12.0;
-    to = shiftedLinePositionByArclength(from, -1, 1, arclengths);
-    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) ==
-          doctest::Approx(-kShiftScrollLineStepBaseVoxels));
-    // Slice step size scales the notch.
+    to = shiftedLinePositionByArclength(from, -1, 8.0, arclengths);
+    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(-8.0));
     from = 2.0;
-    to = shiftedLinePositionByArclength(from, 1, 3, arclengths);
-    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) ==
-          doctest::Approx(3.0 * kShiftScrollLineStepBaseVoxels));
+    to = shiftedLinePositionByArclength(from, 1, 24.0, arclengths);
+    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(24.0));
+    // A fractional sensitivity moves the plane that fraction of a voxel: the
+    // same distance per notch as the side cut (shiftedPlaneOriginAlongNormal).
+    to = shiftedLinePositionByArclength(from, 1, 0.5, arclengths);
+    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(0.5));
+    from = 12.0;
+    to = shiftedLinePositionByArclength(from, 1, 1.0, arclengths);
+    CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(1.0));
 
     // A notch that clamps at the line end moves the plane only as far as the
     // marker got (196 -> 200 is 4 vx, not 8), and a notch AT the end moves nothing.
     from = vc3d::fiber_line::linePositionAtArclength(arclengths, 196.0);
-    to = shiftedLinePositionByArclength(from, 1, 1, arclengths);
+    to = shiftedLinePositionByArclength(from, 1, 8.0, arclengths);
     CHECK(to == doctest::Approx(15.0));
     CHECK(straightAheadDistanceForShiftScroll(from, to, arclengths) == doctest::Approx(4.0));
-    to = shiftedLinePositionByArclength(15.0, 1, 1, arclengths);
+    to = shiftedLinePositionByArclength(15.0, 1, 8.0, arclengths);
     CHECK(straightAheadDistanceForShiftScroll(15.0, to, arclengths) == doctest::Approx(0.0));
 
     // Without a usable map (the dialog passes an empty one) the marker does not
@@ -1859,6 +1875,11 @@ TEST_CASE("line annotation straight shift scroll clamps invalid step size but no
     CHECK(shifted[1] == doctest::Approx(0.0f));
     CHECK(shifted[2] == doctest::Approx(0.0f));
     CHECK(linePosition == doctest::Approx(8.0));
+    // A fractional sensitivity is a fractional voxel, not rounded up to one.
+    const cv::Vec3f half = vc3d::line_annotation::shiftedPlaneOriginAlongNormal(origin, normal, 1, 0.5);
+    CHECK(half[0] == doctest::Approx(10.5f));
+    const cv::Vec3f fine = vc3d::line_annotation::shiftedPlaneOriginAlongNormal(origin, normal, -3, 1.4);
+    CHECK(fine[0] == doctest::Approx(5.8f));
 }
 
 TEST_CASE("line annotation bottom shift scroll preserves generated slice spacing")
@@ -7325,3 +7346,43 @@ TEST_CASE("Auto-link choice facts: a stored record and a session-shaped view of 
     CHECK(stored.controls[1] == cv::Vec3d(10, 1, 2));
 }
 
+
+TEST_CASE("span labels without a normal source keep descriptors and drop normal measurements")
+{
+    using vc3d::line_annotation::FiberTraceSegmentMetadata;
+    using vc3d::line_annotation::GeneratedSpanAlignmentMetric;
+    using vc3d::line_annotation::SegmentInterpolationMode;
+
+    FiberTraceSegmentMetadata cspline;
+    cspline.interpMode = SegmentInterpolationMode::Cspline;
+    cspline.message = "cspline only";
+    cspline.tags = {std::string(vc3d::line_annotation::kGapSpanTag)};
+    GeneratedSpanAlignmentMetric csplineMetric;
+    vc3d::line_annotation::fillSpanMetricFromSegment(csplineMetric, cspline, false);
+    CHECK(csplineMetric.modeMarker == 'C');
+    CHECK(csplineMetric.kind == GeneratedSpanAlignmentMetric::Kind::Cspline);
+    CHECK(csplineMetric.message == "cspline only");
+    CHECK(csplineMetric.gap);
+
+    FiberTraceSegmentMetadata lasagna;
+    lasagna.interpMode = SegmentInterpolationMode::Lasagna;
+    lasagna.metric = 37.0;
+    GeneratedSpanAlignmentMetric withoutNormals;
+    vc3d::line_annotation::fillSpanMetricFromSegment(withoutNormals, lasagna, false);
+    CHECK(withoutNormals.modeMarker == 'L');
+    CHECK_FALSE(withoutNormals.available);
+    GeneratedSpanAlignmentMetric withNormals;
+    vc3d::line_annotation::fillSpanMetricFromSegment(withNormals, lasagna, true);
+    CHECK(withNormals.available);
+    CHECK(withNormals.maxErrorDegrees == doctest::Approx(37.0));
+
+    FiberTraceSegmentMetadata trace;
+    trace.interpMode = SegmentInterpolationMode::Trace;
+    trace.meetingErrorBaseVoxels = 2.5;
+    trace.failureCode = "no_meeting";
+    GeneratedSpanAlignmentMetric traceMetric;
+    vc3d::line_annotation::fillSpanMetricFromSegment(traceMetric, trace, false);
+    CHECK(traceMetric.kind == GeneratedSpanAlignmentMetric::Kind::NativeMeetingError);
+    CHECK(traceMetric.meetingErrorBaseVoxels == doctest::Approx(2.5));
+    CHECK(traceMetric.failureCode == "no_meeting");
+}

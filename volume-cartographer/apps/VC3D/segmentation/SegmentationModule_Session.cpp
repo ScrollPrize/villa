@@ -1,4 +1,5 @@
 #include "SegmentationModule.hpp"
+#include "SurfaceGridEdit.hpp"
 #include "SurfaceCorrections.hpp"
 #include "SurfaceStoreEdit.hpp"
 
@@ -16,6 +17,7 @@
 #include <QTimer>
 
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 #include "vc/ui/VCCollection.hpp"
 #include <vc_object_store/objects/StoreReader.hpp>
 
@@ -178,30 +180,26 @@ void SegmentationModule::onSurfaceCollectionChanged(std::string name, std::share
     setEditingEnabled(false);
 }
 
-bool SegmentationModule::captureUndoSnapshot()
+bool SegmentationModule::captureSurfaceUndoSnapshot()
 {
-    if (_suppressUndoCapture) {
-        return false;
-    }
-    if (!_editManager || !_editManager->hasSession()) {
-        return false;
-    }
-
-    const auto& previewPoints = _editManager->previewPoints();
-    if (previewPoints.empty()) {
-        return false;
-    }
-
-    const bool captured = _undoHistory.capture(previewPoints);
+    if (_suppressUndoCapture) return false;
+    const bool captured = _undoHistory.captureRepair(undoRepairSnapshot());
     notifyUndoAvailability();
     return captured;
 }
 
-bool SegmentationModule::captureUndoDelta()
+std::shared_ptr<QuadSurface> SegmentationModule::undoRepairSnapshot() const
 {
-    if (_suppressUndoCapture) {
-        return false;
-    }
+    if (!_editManager || !_editManager->hasSession()) return nullptr;
+    auto surface = _editManager->baseSurface();
+    if (!surface) return nullptr;
+    for (const auto* name : {"mask", "growth_exclusions", "generations", INPAINT_SUPPORT_CHANNEL})
+        (void)surface->channel(name, SURF_CHANNEL_NORESIZE);
+    return SurfaceStoreEdit::snapshotForSave(*surface);
+}
+
+bool SegmentationModule::captureUndoDelta(bool activateRepairedCells)
+{
     if (!_editManager || !_editManager->hasSession()) {
         return false;
     }
@@ -218,7 +216,22 @@ bool SegmentationModule::captureUndoDelta()
         deltas.push_back({edit.row, edit.col, edit.originalWorld});
     }
 
-    const bool captured = _undoHistory.captureDelta(deltas);
+    bool channelsChanged = false;
+    // An edited vertex is no longer the fill tracer inpaint scored: drop its
+    // flag, even when no undo entry is recorded for the edit.
+    if (segmentation::clearInpaintSupport(*_editManager->baseSurface(), deltas)) {
+        channelsChanged = true;
+    }
+    if (activateRepairedCells &&
+        segmentation::activateRepairedVertices(*_editManager->baseSurface(), deltas)) {
+        channelsChanged = true;
+    }
+    if (channelsChanged) {
+        // A vertex-only save would leave the stored channels as they were.
+        _autosaveFullSurfaceNeeded = true;
+        publishEditDraft();
+    }
+    const bool captured = !_suppressUndoCapture && _undoHistory.captureDelta(deltas);
     notifyUndoAvailability();
     return captured;
 }
@@ -256,17 +269,31 @@ bool SegmentationModule::applyHistoryEntry(bool redo)
             for (const auto& delta : replaced.deltas) {
                 autosaveEdits.push_back({delta.row, delta.col, {}, previewPoints(delta.row, delta.col), false});
             }
+            if (!replaced.isDelta()) {
+                // Reversed by a repair snapshot: the vertices to save are not
+                // listed, so the whole surface is.
+                _autosaveFullSurfaceNeeded = true;
+            }
 
             _editManager->applyPreview();
             if (auto surface = _editManager->previewSurface()) {
+                if (segmentation::restoreRepairedVertices(*surface, entry.deltas))
+                    _autosaveFullSurfaceNeeded = true;
+                if (segmentation::restoreInpaintSupport(*surface, entry.deltas))
+                    _autosaveFullSurfaceNeeded = true;
                 surface->invalidateCache();
             }
             applied = true;
         } else if (!entry.points.empty()) {
             // Full snapshot restore; a snapshot of another grid size
-            // does not apply
+            // does not apply. Repair snapshots carry validity and hidden
+            // coordinates as well as XYZ.
             applied = _editManager->setPreviewPoints(entry.points, false);
             if (applied) {
+                if (entry.repair) {
+                    segmentation::applyGrowthChannels(*_editManager->baseSurface(), *entry.repair);
+                    _autosaveFullSurfaceNeeded = true;
+                }
                 _editManager->applyPreview();
             }
         }
@@ -300,7 +327,10 @@ bool SegmentationModule::applyHistoryEntry(bool redo)
         return true;
     };
 
-    const bool applied = _undoHistory.step(redo, _editManager->previewPoints(), apply);
+    // A step that also changes channels is reversed from a repair snapshot
+    // of the surface as it was before the step.
+    const bool applied = _undoHistory.step(redo, _editManager->previewPoints(), apply,
+                                           [this] { return undoRepairSnapshot(); });
     if (applied) {
         refreshOverlay();
         emitPendingChanges();
@@ -524,7 +554,7 @@ void SegmentationModule::offerRecoveredDraft(const QString& objectUuid)
     const auto pin = storeEdit->pin();
     // The recovered grid must address this surface's grid in the frame it is open in.
     QString mismatch;
-    if (!points || contents->surface.rows != points->rows || contents->surface.columns != points->cols)
+    if (!points || !SessionDrafts::canRestoreSurface(*surface, contents->surface))
         mismatch = tr("its grid size differs from the surface as opened");
     else if (vc::objects::geometryCoordinates(contents->coordinates) != vc::objects::geometryCoordinates(editCoordinates(*storeEdit)))
         mismatch = tr("it was made in another volume or scale; open the surface in that volume to restore it");
@@ -565,7 +595,14 @@ void SegmentationModule::offerRecoveredDraft(const QString& objectUuid)
 
     // The recovered grid becomes the surface's, reapplied on the version on
     // screen, and the next autosave publishes all of it.
-    SessionDrafts::restoreSurface(*surface, contents->surface);
+    try {
+        SessionDrafts::restoreSurface(*surface, contents->surface);
+    } catch (const std::exception& error) {
+        QMessageBox::warning(_widget, tr("Recovered edits"),
+            tr("These recovered edits could not be restored. They remain available for another attempt.\n\n%1")
+                .arg(QString::fromUtf8(error.what())));
+        return;
+    }
     session->setDraft(uuid, contents->surface, contents->coordinates, pin.attachment, pin.reference());
     _state->recoveredDraftResolved(uuid, true);
     _saveSnapshot.reset();

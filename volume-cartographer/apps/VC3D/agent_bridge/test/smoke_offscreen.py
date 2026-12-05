@@ -235,6 +235,7 @@ def check_rpc_describe(
         "viewer.get_ink_overlay",
         "viewer.set_ink_overlay",
         "viewer.set_intersects",
+        "viewer.set_hud",
     }
     try:
         description, _ = client.call(
@@ -284,10 +285,10 @@ def check_rpc_describe(
         coverage = description.get("coverage", {})
         complete = (
             description.get("undocumented") == []
-            and coverage.get("described") == 140
-            and coverage.get("registered") == 140
+            and coverage.get("described") == 141
+            and coverage.get("registered") == 141
             and coverage.get("complete") is True
-            and len(snapshot["methods"]) == 140
+            and len(snapshot["methods"]) == 141
         )
         rendered = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
         if update_snapshot:

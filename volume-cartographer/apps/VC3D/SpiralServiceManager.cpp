@@ -1,4 +1,6 @@
 #include "SpiralServiceManager.hpp"
+#include "ServiceEndpoint.hpp"
+#include "DataActivity.hpp"
 
 #include "SpiralArtifactCache.hpp"
 #include "SpiralArtifactPins.hpp"
@@ -272,8 +274,9 @@ void SpiralServiceManager::connectToService(const SpiralServiceProfile& profile)
         startTunnel();
         return;
     }
-    if (!profile.baseUrl.isValid() || profile.baseUrl.host().isEmpty()) {
-        setConnectionState(ConnectionState::Failed, tr("The service URL is not valid"));
+    if (!vc3d::isSecureServiceEndpoint(profile.baseUrl)) {
+        setConnectionState(ConnectionState::Failed,
+                           tr("Use HTTPS for remote services, or an SSH profile. HTTP is allowed only on loopback."));
         return;
     }
     _baseUrl = profile.baseUrl;
@@ -1152,7 +1155,8 @@ void SpiralServiceManager::cacheLasagnaThenSend(
                                 .arg(QString::fromStdString(directory.string()))
                                 .arg(progress.done).arg(progress.total));
                     },
-                    [&]() { return cancel->load() || promise.isCanceled(); });
+                    [&]() { return cancel->load() || promise.isCanceled(); },
+                    vc3d::dataActivity().lasagna);
                 if (!done) {
                     promise.addResult(QObject::tr("cancelled"));
                     return;

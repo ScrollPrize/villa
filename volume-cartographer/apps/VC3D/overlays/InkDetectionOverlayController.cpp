@@ -11,6 +11,9 @@
 #include "vc/core/util/QuadSurface.hpp"
 
 #include "vc/core/util/ImageMat.hpp"
+#include "vc/tracer/Tracer.hpp"
+#include <QPolygonF>
+#include <QPainterPath>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -24,6 +27,51 @@
 
 namespace {
 constexpr qreal kInkDetectionZ = 18.0;
+constexpr const char* kInpaintSupportChannel = INPAINT_SUPPORT_CHANNEL;
+
+// Tracer inpaint's flags: weak fills yellow, fills the scan does not back red;
+// supported fills and untouched cells stay clear.
+QImage inpaintSupportImage(const cv::Mat& support)
+{
+    if (support.empty() || support.type() != CV_8UC1) {
+        return {};
+    }
+    QImage image(support.cols, support.rows, QImage::Format_ARGB32);
+    for (int y = 0; y < support.rows; ++y) {
+        auto* out = reinterpret_cast<QRgb*>(image.scanLine(y));
+        const auto* in = support.ptr<uint8_t>(y);
+        for (int x = 0; x < support.cols; ++x) {
+            switch (in[x]) {
+            case INPAINT_WEAK: out[x] = qRgba(255, 200, 0, 255); break;
+            case INPAINT_UNSUPPORTED: out[x] = qRgba(230, 30, 30, 255); break;
+            default: out[x] = qRgba(0, 0, 0, 0); break;
+            }
+        }
+    }
+    return image;
+}
+
+// Tracer inpaint's flags for the surface's current grid (loaded from the
+// store if needed), or empty when it has none set.
+cv::Mat inpaintSupportFlags(QuadSurface& surface)
+{
+    const auto names = surface.channelNames();
+    if (std::find(names.begin(), names.end(), kInpaintSupportChannel) == names.end()) {
+        return {};
+    }
+    const cv::Mat_<cv::Vec3f>* points = surface.rawPointsPtr();
+    cv::Mat support;
+    try {
+        support = surface.channel(kInpaintSupportChannel, SURF_CHANNEL_NORESIZE);
+    } catch (const std::exception&) {
+        return {};
+    }
+    if (!points || support.empty() || support.type() != CV_8UC1 || support.size() != points->size() ||
+        cv::countNonZero(support) == 0) {
+        return {};
+    }
+    return support;
+}
 
 cv::Mat_<uint8_t> toU8Scalar(const cv::Mat& src)
 {
@@ -135,6 +183,8 @@ InkDetectionOverlayController::InkDetectionOverlayController(CState* state, QObj
     if (_state) {
         connect(_state, &CState::surfaceChanged, this, [this](const std::string& name, std::shared_ptr<Surface>, bool isEditUpdate) {
             if (isEditUpdate && name == "segmentation" && activeSegmentKey() == _selectedSegmentKey) {
+                // An Inpaint run updates the surface in place: redraw its flags.
+                refreshSurfaceChannelOption();
                 return;
             }
             if (name.empty() || name == "segmentation") {
@@ -312,6 +362,55 @@ void InkDetectionOverlayController::collectPrimitives(
         return;
     }
 
+    const auto selectedOption = std::find_if(_options.begin(), _options.end(), [&](const Option& option) {
+        return option.localPath == _selectedPath;
+    });
+    if (selectedOption != _options.end() && !selectedOption->surfaceChannel.empty()) {
+        // Each flag is a cell centred on its own vertex, its corners mapped one
+        // by one, so it stays on the scored vertex under any projection of the
+        // grid (flipped or rotated axes, perspective).
+        const cv::Mat support = inpaintSupportFlags(*surface);
+        if (support.empty()) {
+            return;
+        }
+        auto cellToScene = [&](float row, float col) -> QPointF {
+            return viewer->surfaceCoordsToScene(col / surfScale[0] - center[0], row / surfScale[1] - center[1]);
+        };
+        QPainterPath weak;
+        QPainterPath unsupported;
+        for (int r = 0; r < support.rows; ++r) {
+            const auto* flags = support.ptr<uint8_t>(r);
+            for (int c = 0; c < support.cols; ++c) {
+                if (flags[c] != INPAINT_WEAK && flags[c] != INPAINT_UNSUPPORTED) continue;
+                if ((*points)(r, c)[0] == -1.f) continue;
+                const QPolygonF cell{cellToScene(r - 0.5f, c - 0.5f), cellToScene(r - 0.5f, c + 0.5f),
+                                     cellToScene(r + 0.5f, c + 0.5f), cellToScene(r + 0.5f, c - 0.5f)};
+                if (std::any_of(cell.begin(), cell.end(), [](const QPointF& p) {
+                        return !std::isfinite(p.x()) || !std::isfinite(p.y());
+                    })) {
+                    continue;
+                }
+                QPainterPath& path = flags[c] == INPAINT_WEAK ? weak : unsupported;
+                path.addPolygon(cell);
+                path.closeSubpath();
+            }
+        }
+        const int alpha = std::clamp(static_cast<int>(std::lround(_opacity * 255.0 / 100.0)), 0, 255);
+        OverlayStyle style;
+        style.penStyle = Qt::NoPen;
+        style.penColor = Qt::transparent;
+        style.z = kInkDetectionZ;
+        if (!weak.isEmpty()) {
+            style.brushColor = QColor(255, 200, 0, alpha);
+            builder.addPainterPath(weak, style);
+        }
+        if (!unsupported.isEmpty()) {
+            style.brushColor = QColor(230, 30, 30, alpha);
+            builder.addPainterPath(unsupported, style);
+        }
+        return;
+    }
+
     const QPointF grid00 = gridToScene(0, 0);
     const QPointF grid01 = gridToScene(0, 1);
     const QPointF grid10 = gridToScene(1, 0);
@@ -364,6 +463,10 @@ void InkDetectionOverlayController::refreshOptionsForActiveSurface()
         } catch (const std::exception&) {
             next.clear();
         }
+        if (const auto quad = std::dynamic_pointer_cast<QuadSurface>(surface);
+            quad && !inpaintSupportFlags(*quad).empty()) {
+            next.push_back(inpaintSupportOption());
+        }
     }
     // Images shown on this segment from this computer, after its published ones.
     if (const auto local = _localOptionsBySegment.find(nextSegmentKey); local != _localOptionsBySegment.end()) {
@@ -413,9 +516,56 @@ std::string InkDetectionOverlayController::activeSegmentKey() const
     return surface ? surface->id : std::string{};
 }
 
+InkDetectionOverlayController::Option InkDetectionOverlayController::inpaintSupportOption()
+{
+    Option option;
+    option.label = tr("Inpaint support (yellow weak, red unsupported)");
+    option.localPath = std::filesystem::path("surface-channel") / kInpaintSupportChannel;
+    option.surfaceChannel = kInpaintSupportChannel;
+    return option;
+}
+
+void InkDetectionOverlayController::refreshSurfaceChannelOption()
+{
+    auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+    const bool hasChannel = surface && !inpaintSupportFlags(*surface).empty();
+    const auto existing = std::find_if(_options.begin(), _options.end(), [](const Option& option) {
+        return option.surfaceChannel == kInpaintSupportChannel;
+    });
+    if (hasChannel != (existing != _options.end())) {
+        // Became available or went away: rebuild the list.
+        _selectedSegmentKey.clear();
+        refreshOptionsForActiveSurface();
+        return;
+    }
+    if (hasChannel && _selectedPath == existing->localPath) {
+        _selectedImage = {};
+        loadSelectedImage();
+        refreshAll();
+    }
+}
+
 void InkDetectionOverlayController::loadSelectedImage()
 {
     if (_selectedPath.empty()) {
+        return;
+    }
+
+    const auto selectedOption = std::find_if(_options.begin(), _options.end(), [&](const Option& option) {
+        return option.localPath == _selectedPath;
+    });
+    if (selectedOption != _options.end() && !selectedOption->surfaceChannel.empty()) {
+        auto surface = _state ? std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation")) : nullptr;
+        if (!surface) {
+            return;
+        }
+        // Kept for the option's state only: the flags are drawn on their
+        // vertices from the surface itself (collectPrimitives), so published
+        // ink flips and the image placement do not apply to them.
+        LoadedImage loaded;
+        loaded.baseImage = inpaintSupportImage(inpaintSupportFlags(*surface));
+        loaded.image = loaded.baseImage;
+        _selectedImage = std::move(loaded);
         return;
     }
 

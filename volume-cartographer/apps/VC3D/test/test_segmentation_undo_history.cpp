@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "Keybinds.hpp"
 #include "segmentation/SegmentationUndoHistory.hpp"
 
@@ -6,6 +7,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <vector>
 
 using segmentation::UndoHistory;
@@ -135,6 +137,56 @@ private slots:
         QCOMPARE(editor.grid(0, 0), cv::Vec3f(1.0f, 1.0f, 1.0f));
         QVERIFY(editor.redo());
         QCOMPARE(editor.grid(2, 4), cv::Vec3f(2.0f, 2.0f, 2.0f));
+    }
+
+    void channelStepsAreReversedFromARepairSnapshot()
+    {
+        // An edit that also cleared an exclusion: a delta cannot redo that,
+        // so the step is reversed from a repair snapshot of the surface.
+        UndoHistory history;
+        Grid grid = makeGrid(2, 2, 0.0f);
+        VertexDelta cleared{0, 0, cv::Vec3f(0.0f, 0.0f, 0.0f)};
+        cleared.previousExclusion = 255;
+        QVERIFY(history.captureDelta({cleared}));
+        grid(0, 0) = cv::Vec3f(5.0f, 5.0f, 5.0f);
+
+        const auto surface = std::make_shared<QuadSurface>(grid.clone(), cv::Vec2f(1.0f, 1.0f));
+        int snapshots = 0;
+        const auto snapshot = [&] {
+            ++snapshots;
+            return surface;
+        };
+        bool undidDelta = false;
+        QVERIFY(history.step(false, grid,
+                             [&](const UndoHistory::Entry& entry, const UndoHistory::Entry& inverse) {
+                                 undidDelta = entry.isDelta() && inverse.repair == surface;
+                                 UndoHistory::applyDeltas(grid, entry);
+                                 return true;
+                             },
+                             snapshot));
+        QVERIFY(undidDelta);
+        QCOMPARE(snapshots, 1);
+        QCOMPARE(grid(0, 0), cv::Vec3f(0.0f, 0.0f, 0.0f));
+
+        // Redo applies the snapshot, channels included.
+        bool redidRepair = false;
+        QVERIFY(history.step(true, grid,
+                             [&](const UndoHistory::Entry& entry, const UndoHistory::Entry&) {
+                                 redidRepair = !entry.isDelta() && entry.repair == surface &&
+                                               entry.points(0, 0) == cv::Vec3f(5.0f, 5.0f, 5.0f);
+                                 return true;
+                             },
+                             [] { return std::shared_ptr<QuadSurface>{}; }));
+        QVERIFY(redidRepair);
+
+        // Steps that only move vertices take no snapshot.
+        QVERIFY(history.captureDelta({{1, 1, cv::Vec3f(0.0f, 0.0f, 0.0f)}}));
+        QVERIFY(history.step(false, grid,
+                             [&](const UndoHistory::Entry& entry, const UndoHistory::Entry& inverse) {
+                                 return entry.isDelta() && inverse.isDelta();
+                             },
+                             snapshot));
+        QCOMPARE(snapshots, 1);
     }
 
     void newEditClearsRedo()
@@ -389,8 +441,11 @@ private slots:
 
     void keybindsHelpListsRedo()
     {
-        const QString help = vc3d::keybinds::buildKeybindsHelpText();
-        QVERIFY(help.contains(QString::fromUtf8(vc3d::keybinds::keypress::SegmentationRedo.description)));
+        const auto rows = vc3d::keybinds::helpRows();
+        const QString redo = QString::fromUtf8(vc3d::keybinds::keypress::SegmentationRedo.description);
+        QVERIFY(std::any_of(rows.begin(), rows.end(), [&redo](const vc3d::keybinds::HelpRow& row) {
+            return row.description == redo && row.id == QStringLiteral("segmentation_redo");
+        }));
     }
 };
 

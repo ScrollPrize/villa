@@ -1,4 +1,5 @@
 #include "MenuActionController.hpp"
+#include "DataActivity.hpp"
 #include <vc_object_store/objects/StoreReader.hpp>
 #include <vc_reader/zarr.hpp>
 #include "OpenedVolumes.hpp"
@@ -26,6 +27,10 @@
 #include "segmentation/SegmentationModule.hpp"
 #include "ui_VCMain.h"
 #include "Keybinds.hpp"
+#include "CommandCatalog.hpp"
+#include "CommandPalette.hpp"
+#include "StoreCommands.hpp"
+#include "KeybindsSheet.hpp"
 #include "LineAnnotationController.hpp"
 #include "LineAnnotationFiberNaming.hpp"
 
@@ -79,7 +84,6 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QProgressDialog>
-#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStringList>
 #include <QSettings>
@@ -186,6 +190,13 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _exitAct = new QAction(qWindow->style()->standardIcon(QStyle::SP_DialogCloseButton), QObject::tr("E&xit..."), this);
     connect(_exitAct, &QAction::triggered, this, &MenuActionController::exitApplication);
 
+    _commandPaletteAct = new QAction(QObject::tr("Command &Palette..."), this);
+    _commandPaletteAct->setShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CommandPalette));
+    // Application-wide like the window's other keyboard shortcuts, so the
+    // palette also opens from the workspaces and floating docks.
+    _commandPaletteAct->setShortcutContext(Qt::ApplicationShortcut);
+    connect(_commandPaletteAct, &QAction::triggered, this, &MenuActionController::showCommandPalette);
+
     _keybindsAct = new QAction(QObject::tr("&Keybinds"), this);
     connect(_keybindsAct, &QAction::triggered, this, &MenuActionController::showKeybindings);
 
@@ -208,6 +219,31 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
         _mirrorCursorAct->setChecked(qWindow->segmentationCursorMirroringEnabled());
     }
     connect(_mirrorCursorAct, &QAction::toggled, this, &MenuActionController::toggleCursorMirroring);
+
+    // Measurement overlays for the slice views, off by default each session.
+    const auto makeHudAction = [this](const QString& text, const QString& tip) {
+        auto* action = new QAction(text, this);
+        action->setCheckable(true);
+        action->setToolTip(tip);
+        connect(action, &QAction::toggled, this, &MenuActionController::applyMeasurementOverlays);
+        return action;
+    };
+    _hudHistogramAct = makeHudAction(
+        QObject::tr("Histogram"),
+        QObject::tr("Histogram of the gray values in each slice view, with 1st and 99th percentiles and the share clipped to black or white"));
+    _hudLineProfileAct = makeHudAction(
+        QObject::tr("Line Profile"),
+        QObject::tr("Plots the 8-bit samples along the profile line, before the display window; peaks mark bright crossings such as papyrus layers. Draw the line with Draw Profile Line."));
+    _hudDrawProfileAct = new QAction(QObject::tr("Draw Profile Line"), this);
+    _hudDrawProfileAct->setToolTip(
+        QObject::tr("The next left drag in a slice view draws the profile line (a click clears it, Escape cancels); other clicks stay with the active tool"));
+    connect(_hudDrawProfileAct, &QAction::triggered, this, [] { ViewerManager::armFleetProfileLine(); });
+    _hudGridAct = makeHudAction(
+        QObject::tr("Coordinate Grid"),
+        QObject::tr("Labeled lines at round volume coordinates on plane views"));
+    _hudLoupeAct = makeHudAction(
+        QObject::tr("Loupe"),
+        QObject::tr("Magnified pixels under the cursor, with the value and volume position"));
 
     _surfaceFromSelectionAct = new QAction(QObject::tr("Surface from Selection"), this);
     connect(_surfaceFromSelectionAct, &QAction::triggered, this, &MenuActionController::surfaceFromSelection);
@@ -252,7 +288,18 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _fileMenu->addAction(_attachVolumeAct);
     _storesMenu = new QMenu(QObject::tr("&Stores"), _fileMenu);
     _fileMenu->addMenu(_storesMenu);
+    // Owned by this controller, so they outlive each rebuild of the menu and
+    // stay registered in the command palette.
+    _storeCommands = new StoreCommands(
+        {[this]() { attachStore(false); },
+         [this]() { attachStore(true); },
+         [this]() { attachHostedStore(); },
+         [this]() { newStore(); },
+         [this]() { importIntoObjectStore(); },
+         [this]() { resetOpenDataProject(); }},
+        this);
     connect(_storesMenu, &QMenu::aboutToShow, this, &MenuActionController::refreshStoresMenu);
+    connect(qWindow->_state, &CState::vpkgChanged, this, [this]() { updateStoreCommands(); });
     refreshStoresMenu();
     connect(qWindow->_state, &CState::objectStoreObservationFailed, this,
         [qWindow](const QString& error) {
@@ -288,6 +335,13 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _viewMenu = new QMenu(QObject::tr("&View"), qWindow);
     qWindow->populateDockToggleMenu(_viewMenu);
     _viewMenu->addAction(_mirrorCursorAct);
+    _measurementMenu = _viewMenu->addMenu(QObject::tr("Measurement Overlays"));
+    _measurementMenu->setToolTipsVisible(true);
+    _measurementMenu->addAction(_hudHistogramAct);
+    _measurementMenu->addAction(_hudLineProfileAct);
+    _measurementMenu->addAction(_hudDrawProfileAct);
+    _measurementMenu->addAction(_hudGridAct);
+    _measurementMenu->addAction(_hudLoupeAct);
     _viewMenu->addSeparator();
     _viewMenu->addAction(_resetViewsAct);
     _viewMenu->addSeparator();
@@ -308,6 +362,7 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _selectionMenu->addAction(_selectionClearAct);
 
     _helpMenu = new QMenu(QObject::tr("&Help"), qWindow);
+    _helpMenu->addAction(_commandPaletteAct);
     _helpMenu->addAction(_keybindsAct);
     _helpMenu->addAction(_aboutAct);
 
@@ -318,6 +373,26 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     menuBar->addMenu(_selectionMenu);
     menuBar->addMenu(_helpMenu);
 
+    // Keep the menu in step when an agent or script changes the overlays.
+    if (_window->_viewerManager) {
+        connect(_window->_viewerManager.get(), &ViewerManager::hudOptionsChanged, this,
+                [this](const vc3d::hud::Options& options) {
+                    const std::pair<QAction*, bool> actions[] = {
+                        {_hudHistogramAct, options.histogram},
+                        {_hudLineProfileAct, options.lineProfile},
+                        {_hudGridAct, options.grid},
+                        {_hudLoupeAct, options.loupe},
+                    };
+                    for (const auto& [action, on] : actions) {
+                        if (action && action->isChecked() != on) {
+                            QSignalBlocker blocker(action);
+                            action->setChecked(on);
+                        }
+                    }
+                });
+    }
+
+    registerCommands();
     refreshRecentMenu();
 }
 
@@ -1170,8 +1245,10 @@ void MenuActionController::startOpenDataVolumePrefill(const std::shared_ptr<Volu
         try {
             // Populate disk only; opening without a memory cache keeps the level
             // from displacing chunks the viewers are using.
+            auto options = volume->sourceOpenOptions();
+            options.activity = vc3d::dataActivity().raw;  // its downloads show as raw data
             auto opened = vcr::zarr::openPyramidLevel(
-                volume->sourceLocation(), result.physicalLevel, volume->sourceOpenOptions());
+                volume->sourceLocation(), result.physicalLevel, options);
             static_cast<vcr::cache::PrefillResult&>(result) =
                 vcr::cache::prefill(*opened.array, cancelFlag.get());
         } catch (const std::exception& e) {
@@ -1342,6 +1419,65 @@ void MenuActionController::showAboutDialog()
             .arg(commitText));
 }
 
+void MenuActionController::registerCommands()
+{
+    CommandCatalog* catalog = _window ? _window->commandCatalog() : nullptr;
+    if (!catalog) {
+        return;
+    }
+
+    const QString file = QObject::tr("File");
+    catalog->add(QStringLiteral("new_project"), _newProjectAct, file);
+    catalog->add(QString::fromUtf8(vc3d::keybinds::shortcuts::OpenVolpkg.id), _openAct, file);
+    catalog->add(QStringLiteral("save_project_as"), _saveProjectAsAct, file);
+    catalog->add(QStringLiteral("attach_volume"), _attachVolumeAct, file);
+    if (_storeCommands) {
+        _storeCommands->registerCommands(*catalog, QObject::tr("Stores"));
+    }
+    catalog->add(QStringLiteral("attach_normal_grid"), _attachNormalGridAct, file);
+    catalog->add(QStringLiteral("import_umbilicus"), _importUmbilicusAct, file);
+    catalog->add(QStringLiteral("remove_umbilicus"), _removeUmbilicusAct, file);
+    catalog->add(QStringLiteral("attach_lasagna_manifest"), _attachLasagnaManifestAct, file);
+    catalog->add(QStringLiteral("attach_remote_lasagna_manifest"), _attachRemoteLasagnaManifestAct, file);
+    catalog->add(QStringLiteral("detach_entry"), _detachEntryAct, file);
+    catalog->add(QStringLiteral("attach_remote_zarr"), _attachRemoteZarrAct, file);
+    catalog->add(QStringLiteral("open_data_catalog"), _openDataCatalogAct, file);
+    catalog->add(QStringLiteral("settings"), _settingsAct, file);
+    catalog->add(QStringLiteral("exit"), _exitAct, file);
+
+    const QString view = QObject::tr("View");
+    catalog->add(QStringLiteral("sync_cursor"), _mirrorCursorAct, view);
+    catalog->add(QStringLiteral("reset_segmentation_views"), _resetViewsAct, view);
+    catalog->add(QStringLiteral("show_console_output"), _showConsoleAct, view);
+    catalog->add(QStringLiteral("hud_histogram"), _hudHistogramAct, view);
+    catalog->add(QStringLiteral("hud_line_profile"), _hudLineProfileAct, view);
+    catalog->add(QStringLiteral("hud_draw_profile_line"), _hudDrawProfileAct, view);
+    catalog->add(QStringLiteral("hud_coordinate_grid"), _hudGridAct, view);
+    catalog->add(QStringLiteral("hud_loupe"), _hudLoupeAct, view);
+
+    const QString actions = QObject::tr("Actions");
+    catalog->add(QStringLiteral("draw_bbox"), _drawBBoxAct, actions);
+    catalog->add(QStringLiteral("grow_track_patches"), _growTrackPatchesAct, actions);
+    catalog->add(QStringLiteral("rotate_surface"), _rotateSurfaceAct, QObject::tr("Transforms"));
+
+    const QString selection = QObject::tr("Selection");
+    catalog->add(QStringLiteral("surface_from_selection"), _surfaceFromSelectionAct, selection);
+    catalog->add(QStringLiteral("clear_selection"), _selectionClearAct, selection);
+
+    const QString help = QObject::tr("Help");
+    catalog->add(QString::fromUtf8(vc3d::keybinds::shortcuts::CommandPalette.id), _commandPaletteAct, help);
+    catalog->add(QStringLiteral("keybinds"), _keybindsAct, help);
+    catalog->add(QStringLiteral("about"), _aboutAct, help);
+}
+
+void MenuActionController::showCommandPalette()
+{
+    if (_window) {
+        updateStoreCommands();
+        CommandPalette::open(_window->commandCatalog(), vc3d::settingsFilePath(), _window);
+    }
+}
+
 void MenuActionController::showKeybindings()
 {
     if (!_window) {
@@ -1354,34 +1490,8 @@ void MenuActionController::showKeybindings()
         return;
     }
 
-    _keybindsDialog = new QDialog(_window);
+    _keybindsDialog = new KeybindsSheet(_window->commandCatalog(), _window);
     _keybindsDialog->setAttribute(Qt::WA_DeleteOnClose);
-    _keybindsDialog->setWindowTitle(QObject::tr("Keybindings for Volume Cartographer"));
-
-    auto* layout = new QVBoxLayout(_keybindsDialog);
-    auto* scrollArea = new QScrollArea(_keybindsDialog);
-    scrollArea->setWidgetResizable(true);
-
-    auto* content = new QWidget(scrollArea);
-    auto* contentLayout = new QVBoxLayout(content);
-    auto* label = new QLabel(content);
-    label->setTextFormat(Qt::PlainText);
-    label->setText(vc3d::keybinds::buildKeybindsHelpText());
-    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    label->setWordWrap(false);
-    contentLayout->addWidget(label);
-    contentLayout->addStretch();
-    content->setLayout(contentLayout);
-
-    scrollArea->setWidget(content);
-    layout->addWidget(scrollArea);
-
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok, _keybindsDialog);
-    connect(buttons, &QDialogButtonBox::accepted, _keybindsDialog, &QDialog::accept);
-    layout->addWidget(buttons);
-
-    _keybindsDialog->resize(640, 520);
-    _keybindsDialog->setMinimumHeight(360);
     _keybindsDialog->show();
     _keybindsDialog->raise();
     _keybindsDialog->activateWindow();
@@ -1433,6 +1543,17 @@ void MenuActionController::toggleDrawBBox(bool enabled)
             }
         }
     });
+}
+
+void MenuActionController::applyMeasurementOverlays()
+{
+    // Same scope as viewer.set_hud: every manager's viewers, keeping the grid step.
+    vc3d::hud::Options options = ViewerManager::fleetHudOptions();
+    options.histogram = _hudHistogramAct && _hudHistogramAct->isChecked();
+    options.lineProfile = _hudLineProfileAct && _hudLineProfileAct->isChecked();
+    options.grid = _hudGridAct && _hudGridAct->isChecked();
+    options.loupe = _hudLoupeAct && _hudLoupeAct->isChecked();
+    ViewerManager::setFleetHudOptions(options);
 }
 
 void MenuActionController::toggleCursorMirroring(bool enabled)
@@ -1531,6 +1652,13 @@ void MenuActionController::beginRotateSurfaceTransform()
         QMessageBox::information(_window,
                                  QObject::tr("Rotate Surface"),
                                  QObject::tr("Select a segmentation surface before rotating."));
+        return;
+    }
+    // Rotate shows an unsaved preview: an edit session's autosave would publish it outside Apply.
+    if (_window->_segmentationModule && _window->_segmentationModule->editingEnabled()) {
+        QMessageBox::information(_window,
+                                 QObject::tr("Rotate Surface"),
+                                 QObject::tr("Turn off segmentation editing before rotating the segment."));
         return;
     }
     // Rotation saves back to the store the surface was opened from.
@@ -2186,10 +2314,8 @@ void MenuActionController::refreshStoresMenu()
         if (hosted) name += QObject::tr(" [hosted]");
         return name.replace("&", "&&");
     };
-    _storesMenu->addAction(QObject::tr("Attach Store..."), this, [this]() { attachStore(false); })->setEnabled(project);
-    _storesMenu->addAction(QObject::tr("Attach Read-only Store..."), this, [this]() { attachStore(true); })->setEnabled(project);
-    _storesMenu->addAction(QObject::tr("Attach Hosted Store..."), this, [this]() { attachHostedStore(); })->setEnabled(project);
-    _storesMenu->addAction(tr("New Store..."), this, &MenuActionController::newStore)->setEnabled(project);
+    updateStoreCommands();
+    _storeCommands->addAttachActions(_storesMenu);
     _storesMenu->addSeparator();
     const std::vector<std::pair<std::string, QString>> kinds{
         {"surface", QObject::tr("Show Surfaces From")},
@@ -2227,8 +2353,7 @@ void MenuActionController::refreshStoresMenu()
         }
     }
     _storesMenu->addSeparator();
-    _storesMenu->addAction(QObject::tr("Import from Folder..."), this, &MenuActionController::importIntoObjectStore)
-        ->setEnabled(project);
+    _storeCommands->addImportAction(_storesMenu);
     auto* detach = _storesMenu->addMenu(QObject::tr("Detach Store"));
     detach->setEnabled(!attached.empty());
     for (const auto& attachment : attached)
@@ -2238,11 +2363,20 @@ void MenuActionController::refreshStoresMenu()
                 QMessageBox::critical(_window, QObject::tr("Cannot detach store"), QString::fromUtf8(error.what()));
             }
         });
-    if (project && vc3d::opendata::openDataProjectSample(*state.vpkg())) {
-        _storesMenu->addSeparator();
-        _storesMenu->addAction(QObject::tr("Reset Project to Open Data..."), this, &MenuActionController::resetOpenDataProject)
-            ->setEnabled(state.vpkg()->writable());
+    _storeCommands->addResetAction(_storesMenu);
+}
+
+void MenuActionController::updateStoreCommands()
+{
+    if (!_storeCommands || !_window || !_window->_state) return;
+    auto& state = *_window->_state;
+    StoreCommands::ProjectState project;
+    project.projectOpen = state.hasVpkg();
+    if (project.projectOpen) {
+        project.projectWritable = state.vpkg()->writable();
+        project.openDataProject = vc3d::opendata::openDataProjectSample(*state.vpkg()).has_value();
     }
+    _storeCommands->setProjectState(project);
 }
 
 void MenuActionController::importIntoObjectStore()

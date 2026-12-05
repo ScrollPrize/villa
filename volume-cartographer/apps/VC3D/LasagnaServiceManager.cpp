@@ -1,4 +1,5 @@
 #include "LasagnaServiceManager.hpp"
+#include "ServiceEndpoint.hpp"
 #include "ObjectStoreRegions.hpp"
 #include <vc_object_store/Uuid.hpp>
 
@@ -188,7 +189,7 @@ LasagnaServiceManager::~LasagnaServiceManager()
 
 QString LasagnaServiceManager::baseUrl() const
 {
-    return QStringLiteral("http://%1:%2").arg(_host).arg(_port);
+    return vc3d::serviceEndpoint(_host, _port).toString(QUrl::FullyEncoded);
 }
 
 QString LasagnaServiceManager::localSourceName() const
@@ -254,6 +255,13 @@ void LasagnaServiceManager::connectToExternal(const QString& host, int port)
     _statusRequestInFlight = false;
     _jobsRequestInFlight = false;
     _jobsRequestPending = false;
+
+    if (vc3d::serviceEndpoint(host, port).isEmpty()) {
+        _lastError = tr("Remote services require HTTPS. For a plain HTTP service, open an SSH "
+                        "tunnel and connect to 127.0.0.1 and its local forwarded port.");
+        emit serviceError(_lastError);
+        return;
+    }
 
     emit statusMessage(tr("Connecting to external service at %1:%2...").arg(host).arg(port));
 

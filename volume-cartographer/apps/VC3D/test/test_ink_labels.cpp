@@ -1,5 +1,6 @@
 // Ink labels: raster, history, files, controller, overlay and keys.
 
+#include <algorithm>
 #include "Keybinds.hpp"
 #include "CState.hpp"
 #include "InputOrigin.hpp"
@@ -1509,7 +1510,9 @@ void TestInkLabels::keysCollideWithNothing()
         }
     }
     QCOMPARE(kb::sequencesFor(kb::shortcuts::InkLabelUndo).front(), kb::sequenceFor(kb::keypress::SegmentationUndo));
-    QVERIFY(kb::buildKeybindsHelpText().contains(QStringLiteral("Ink Labels")));
+    const auto rows = kb::helpRows();
+    QVERIFY(std::any_of(rows.begin(), rows.end(),
+                        [](const kb::HelpRow& row) { return row.section == QStringLiteral("Ink Labels"); }));
 }
 
 void TestInkLabels::controllerSaveAndReopen()

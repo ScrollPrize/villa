@@ -1,4 +1,6 @@
 #pragma once
+#include "DataActivityTracker.hpp"
+#include <array>
 #include <vc_reader/catalog.hpp>
 
 #include <cstddef>
@@ -70,12 +72,14 @@ class SurfaceCatalog;
 class StoreSurfaceOverlayController;
 class MenuActionController;
 class PluginController;
+class CommandCatalog;
 class StoreImportController;
 class VolumeAttachmentController;
 class SegmentationGrower;
 class ViewerControlsPanel;
 class StatusMessageHistoryButton;
 class QLabel;
+class DataActivityIndicator;
 class QMainWindow;
 class QMenu;
 class QSpinBox;
@@ -128,6 +132,7 @@ public:
     // Each hosted store's freshness (current as of its last check, or
     // disconnected) and pending saves, in the status bar.
     void updateHostedStatus();
+    void updateDataActivityIndicators();
     enum class VolumeOpenError {
         None,
         PackageLoadFailed,
@@ -150,6 +155,8 @@ public:
 
     // Helper method to get the current volume path
     QString getCurrentVolumePath() const;
+    // Menu actions, keyboard shortcuts and status bar panels, by stable id.
+    CommandCatalog* commandCatalog() const { return _commandCatalog; }
     VCCollection* pointCollection() { return _state->pointCollection(); }
 
 protected:
@@ -310,6 +317,9 @@ private:
     QLabel* _sharedCacheStatsLabel{nullptr};
     QLabel* _persistentCacheLowSpaceLabel{nullptr};
     QLabel* _hostedStatusLabel{nullptr};
+    // Right-most in the status bar: raw data, fibre predictions, Lasagna.
+    std::array<DataActivityIndicator*, 3> _dataActivityIndicators{};
+    std::array<vc3d::DataActivityTracker, 3> _dataActivityTrackers;
     QLabel* _persistentCacheWarningText{nullptr};
     QFrame* _persistentCacheWarningBanner{nullptr};
     QTimer* _statusMessageTimer{nullptr};
@@ -376,6 +386,8 @@ private:
     std::unique_ptr<StoreImportController> _storeImportController;
     std::unique_ptr<MenuActionController> _menuController;
     PluginController* _pluginController{nullptr};
+    // A QObject child of this window.
+    CommandCatalog* _commandCatalog{nullptr};
     // runner for command line tools
     CommandLineToolRunner* _cmdRunner;
     bool _normalGridAvailable{false};
@@ -385,27 +397,27 @@ private:
     std::unique_ptr<SegmentationCommandHandler> _segmentationCommandHandler;
     std::unique_ptr<LineAnnotationController> _lineAnnotationController;
     // Keyboard shortcuts
-    QShortcut* fCompositeViewShortcut;
-    QShortcut* fSurfaceNormalsShortcut;
-    QShortcut* fAxisAlignedSlicesShortcut;
-    QShortcut* fZoomInShortcut;
-    QShortcut* fZoomOutShortcut;
-    QShortcut* fResetViewShortcut;
-    QShortcut* fZoomToFitShortcut;
-    QShortcut* fOpenLasagnaWorkspaceShortcut{nullptr};
-    QShortcut* fRepeatLasagnaActionShortcut{nullptr};
+    QAction* fCompositeViewShortcut;
+    QAction* fSurfaceNormalsShortcut;
+    QAction* fAxisAlignedSlicesShortcut;
+    QAction* fZoomInShortcut;
+    QAction* fZoomOutShortcut;
+    QAction* fResetViewShortcut;
+    QAction* fZoomToFitShortcut;
+    QAction* fOpenLasagnaWorkspaceShortcut{nullptr};
+    QAction* fRepeatLasagnaActionShortcut{nullptr};
 
     // Z offset shortcuts (Ctrl+,/. for normal direction)
-    QShortcut* fWorldOffsetZPosShortcut;  // Ctrl+. (further/deeper)
-    QShortcut* fWorldOffsetZNegShortcut;  // Ctrl+, (closer)
+    QAction* fWorldOffsetZPosShortcut;  // Ctrl+. (further/deeper)
+    QAction* fWorldOffsetZNegShortcut;  // Ctrl+, (closer)
 
     // Segment cycling shortcuts
-    QShortcut* fCycleNextSegmentShortcut;
-    QShortcut* fCyclePrevSegmentShortcut;
-    QShortcut* fApplyApprovedTagShortcut{nullptr};
-    QShortcut* fApplyDefectiveTagShortcut{nullptr};
+    QAction* fCycleNextSegmentShortcut;
+    QAction* fCyclePrevSegmentShortcut;
+    QAction* fApplyApprovedTagShortcut{nullptr};
+    QAction* fApplyDefectiveTagShortcut{nullptr};
 
-    QShortcut* fFocusedViewShortcut;
+    QAction* fFocusedViewShortcut;
     bool _focusedViewActive{false};
     struct SavedDockState {
         bool visible;

@@ -4,6 +4,8 @@
 #include <QList>
 #include <QString>
 
+#include <vector>
+
 class QKeyEvent;
 
 namespace vc3d::keybinds {
@@ -32,6 +34,9 @@ struct KeyPressDef {
 };
 
 namespace shortcuts {
+extern const ShortcutDef CommandPalette;
+extern const ShortcutDef OpenLasagnaWorkspace;
+extern const ShortcutDef RepeatLasagnaAction;
 extern const ShortcutDef OpenVolpkg;
 extern const ShortcutDef AxisAlignedSlices;
 extern const ShortcutDef SurfaceNormals;
@@ -125,6 +130,17 @@ enum class HistoryRequest {
 // undo test also accepts extra modifiers, so it would take Ctrl+Shift+Z.
 HistoryRequest historyRequestFor(const QKeyEvent& event);
 
-QString buildKeybindsHelpText();
+// One row of the keybinds help: a key or mouse gesture and what it does.
+struct HelpRow {
+    QString section;
+    QString description;
+    QString keys;           // display text, native format for registry keys
+    QString id;             // ShortcutDef or KeyPressDef id; empty for literal rows
+    QKeySequence sequence;  // the registry key; empty for literal rows
+};
+
+// Every user-visible key binding, in display order. An id may appear in more
+// than one section.
+std::vector<HelpRow> helpRows();
 
 } // namespace vc3d::keybinds

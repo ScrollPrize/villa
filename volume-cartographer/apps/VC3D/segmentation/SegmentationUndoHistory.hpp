@@ -1,12 +1,18 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include <opencv2/core.hpp>
+
+#include "SurfaceGridEdit.hpp"
+#include "vc/core/util/QuadSurface.hpp"
 
 namespace segmentation
 {
@@ -17,6 +23,19 @@ struct VertexDelta
     int row{0};
     int col{0};
     cv::Vec3f previousWorld{0.0f, 0.0f, 0.0f};  // Position before the edit
+    // Manual Add can also replace an exclusion and its retained coordinates.
+    cv::Mat previousMask;
+    uint8_t previousExclusion{0};
+    std::optional<cv::Vec3f> previousHiddenWorld;
+    // Tracer inpaint's support flag, cleared when the vertex is edited.
+    uint8_t previousInpaintSupport{0};
+
+    // Whether undoing the edit also restores surface channels, not only XYZ.
+    [[nodiscard]] bool restoresChannels() const
+    {
+        return !previousMask.empty() || previousExclusion != 0 || previousHiddenWorld.has_value() ||
+               previousInpaintSupport != 0;
+    }
 };
 
 // How deep an undo history may grow. Beyond minEntries, the oldest entries are
@@ -54,7 +73,8 @@ void trimOldest(Stack& stack, const UndoLimits& limits, BytesOf bytesOf)
 //
 // An entry holds the grid state that an edit, an undo or a redo replaced:
 // either the changed vertices (deltas) or a full copy of the grid
-// (snapshots). The two stacks together are held to UndoLimits, because a
+// (snapshots). A repair snapshot also holds the surface's channels and
+// hidden coordinates. The two stacks together are held to UndoLimits, because a
 // snapshot costs as much as the whole surface while a delta costs a few bytes
 // per vertex. The newest entry is always kept, so the last edit, undo or redo
 // can always be reversed.
@@ -65,13 +85,36 @@ public:
     {
         cv::Mat_<cv::Vec3f> points;        // Full snapshot (memory intensive)
         std::vector<VertexDelta> deltas;   // Delta-based (memory efficient)
+        // Optional channels and hidden coordinates of a snapshot.
+        std::shared_ptr<QuadSurface> repair;
 
         [[nodiscard]] bool isDelta() const { return !deltas.empty(); }
         [[nodiscard]] bool isEmpty() const { return deltas.empty() && points.empty(); }
+        // Whether applying the entry changes surface channels as well as XYZ.
+        [[nodiscard]] bool restoresChannels() const
+        {
+            if (repair) {
+                return true;
+            }
+            for (const auto& delta : deltas) {
+                if (delta.restoresChannels()) {
+                    return true;
+                }
+            }
+            return false;
+        }
         [[nodiscard]] std::size_t bytes() const
         {
-            return sizeof(Entry) + points.total() * sizeof(cv::Vec3f) +
-                   deltas.size() * sizeof(VertexDelta);
+            std::size_t total = sizeof(Entry) + points.total() * sizeof(cv::Vec3f) +
+                                deltas.size() * sizeof(VertexDelta);
+            for (const auto& delta : deltas) {
+                total += delta.previousMask.total() * delta.previousMask.elemSize();
+            }
+            if (repair) {
+                // The channels, about as many bytes again as the points.
+                total += points.total() * sizeof(cv::Vec3f);
+            }
+            return total;
         }
     };
 
@@ -97,6 +140,30 @@ public:
         entry.points = std::move(clone);
         recordNewEdit(std::move(entry));
         return true;
+    }
+
+    // Capture the whole surface: XYZ, channels and hidden coordinates. An
+    // owned repair snapshot also restores validity and retained hidden XYZ.
+    bool captureRepair(std::shared_ptr<QuadSurface> surface)
+    {
+        auto entry = repairEntry(std::move(surface));
+        if (entry.isEmpty()) {
+            return false;
+        }
+        recordNewEdit(std::move(entry));
+        return true;
+    }
+
+    // A snapshot entry for surface, or an empty entry when it has no grid.
+    [[nodiscard]] static Entry repairEntry(std::shared_ptr<QuadSurface> surface)
+    {
+        Entry entry;
+        if (!surface || surface->rawPoints().empty()) {
+            return entry;
+        }
+        entry.points = surface->rawPoints();
+        entry.repair = std::move(surface);
+        return entry;
     }
 
     // Capture only changed vertices (delta-based - memory efficient)
@@ -180,7 +247,12 @@ public:
                 delta.row += top;
                 delta.col += left;
             }
-            if (!entry.points.empty()) {
+            if (entry.repair) {
+                if (!resizeSurfaceGrid(*entry.repair, top, bottom, left, right)) {
+                    throw std::runtime_error("Cannot pad the repair undo snapshot's channels");
+                }
+                entry.points = entry.repair->rawPoints();
+            } else if (!entry.points.empty()) {
                 cv::Mat padded;
                 cv::copyMakeBorder(entry.points, padded, top, bottom, left, right,
                                    cv::BORDER_CONSTANT, cv::Scalar(-1.0, -1.0, -1.0));
@@ -249,25 +321,41 @@ public:
     }
 
     // One undo (redo false) or redo step on grid, the surface the entries
-    // address. Takes the next entry and reads the entry that reverses it from
-    // grid (inverseFor) before apply(entry, inverse) writes the entry into
-    // grid. apply returns whether it applied; an entry that does not apply is
-    // dropped, so it cannot block the steps behind it. The reverse entry goes
-    // on the opposite stack, so the step can be reversed. Returns whether a
-    // step was applied.
-    template <typename Apply>
-    bool step(bool redo, const cv::Mat_<cv::Vec3f>& grid, Apply&& apply)
+    // address. Takes the next entry and reads the entry that reverses it
+    // before apply(entry, inverse) writes the entry into grid: from grid
+    // (inverseFor), or, when the entry also changes surface channels, from
+    // snapshot(), a repair snapshot of the surface as it is now, since a
+    // delta cannot redo a channel change. apply returns whether it applied;
+    // an entry that does not apply is dropped, so it cannot block the steps
+    // behind it. The reverse entry goes on the opposite stack, so the step
+    // can be reversed. Returns whether a step was applied.
+    template <typename Apply, typename Snapshot>
+    bool step(bool redo, const cv::Mat_<cv::Vec3f>& grid, Apply&& apply, Snapshot&& snapshot)
     {
         auto entry = redo ? takeRedo() : takeUndo();
         if (!entry) {
             return false;
         }
-        Entry inverse = inverseFor(grid, *entry);
+        Entry inverse;
+        if (entry->restoresChannels()) {
+            inverse = repairEntry(snapshot());
+        }
+        if (inverse.isEmpty()) {
+            inverse = inverseFor(grid, *entry);
+        }
         if (!apply(static_cast<const Entry&>(*entry), static_cast<const Entry&>(inverse))) {
             return false;
         }
         pushReplaced(redo, std::move(inverse));
         return true;
+    }
+
+    // A step on a grid whose surface has no channels to keep.
+    template <typename Apply>
+    bool step(bool redo, const cv::Mat_<cv::Vec3f>& grid, Apply&& apply)
+    {
+        return step(redo, grid, std::forward<Apply>(apply),
+                    [] { return std::shared_ptr<QuadSurface>{}; });
     }
 
 private:
