@@ -1713,12 +1713,13 @@ To run the whole Python suite, run it in parallel with
 each test uses its own temporary directories and loopback servers:
 
 ```bash
-VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 64
+VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 32
 ```
 
 With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` add `-p xdist`. On a 240-core host the
-652 tests take 51 s with `-n 64` against 169 s serially; `-n auto` there starts
-240 workers and takes 110 s, so name a worker count on large machines.
+652 tests took 51 s with 64 workers against 169 s serially (one run each);
+`-n auto` starts one worker per core, 240 there, and took 110 s. Name a worker
+count such as 32, all the more on a shared machine.
 
 Run these commands from the monorepo root, substituting your existing CMake
 build and Python environment. Tests cover forward values, gradients, EDT edge

@@ -174,8 +174,10 @@ and never asked for again: in the process's memory, and on disk under
   kept files and the catalog's cache, and stored nowhere of its own.
 
 Writers encode every supported codec except LZW and replace chunk files
-atomically. A `Writer` works on a store this process changes: it drops what the
-process kept of the node it writes.
+atomically. A `Writer` reads and writes the store itself, never a cache. A
+local store is not cached, so what a process writes there it reads back as
+written. Reading a remote store through the cache while it is being written is
+not supported.
 
 `CreateOptions::version` defaults to 2; set it to 3 for `zarr.json` metadata
 and default `c/…` or `c.…` chunk keys, selected by `separator`. `Writer::open`

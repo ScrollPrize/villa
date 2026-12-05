@@ -397,9 +397,7 @@ void createObjectArray(const fs::path& path,const Index& shape,const Index& chun
 }
 ArrayInventory inventory(const fs::path& path,const Access& access,bool strict)
 {
-    detail::forgetSourceDocuments(utf8String(path), access, {});
-    OpenOptions options; options.access = access;
-    const auto metadata = readArrayDocument(utf8String(path), options);
+    const auto metadata = Store(path, access).arrayDocument();
     if (!metadata) throw NotFound("no Zarr array at " + utf8String(path));
     ArrayInventory out; out.metadata = *metadata;
     if(out.metadata.value("zarr_format",0)==3) {
@@ -472,10 +470,8 @@ Writer Writer::create(const fs::path& path, const CreateOptions& options, const 
 Writer Writer::open(const fs::path& path, const Access& access)
 {
     Store store(path, access);
-    // A writer works on the array as published now, not as this process last read it.
-    detail::forgetSourceDocuments(utf8String(path), access, {});
-    OpenOptions options; options.access = access;
-    const auto stored = readArrayDocument(utf8String(path), options);
+    // A writer works on the array as the store holds it; it never reads through a cache.
+    const auto stored = store.arrayDocument();
     if (!stored) throw NotFound("no Zarr array to write at " + utf8String(path));
     auto impl = std::make_unique<Impl>();
     impl->path = path;
@@ -489,10 +485,13 @@ Writer Writer::open(const fs::path& path, const Access& access)
     }
     impl->codec = parse_chunk_codec(impl->meta.codec());
     impl->encode = encodeOptions(impl->meta.compressor);
+    OpenOptions options;
+    options.access = access;
     options.threads = 4;
     // Mutable arrays must see atomic replacements by this or another writer.
     options.readMode = "slab";
-    impl->reader = std::move(openArray(impl->store->location(), options).array);
+    // Its reader, as the store's document describes the array: no cache in between.
+    impl->reader = std::move(detail::openArrayAs(impl->store->location(), options, stored).array);
     return Writer(std::move(impl));
 }
 

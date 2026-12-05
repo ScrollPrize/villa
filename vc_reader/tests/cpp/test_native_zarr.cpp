@@ -452,12 +452,19 @@ void remote(const fs::path& root, const std::vector<uint16_t>& v)
         budget->set_min_free_bytes(0);
     }
 
-    // Cached chunks that do not fit the array (a corrupt or foreign cache folder) are refused.
+    // Cached chunks that do not fit the array (a corrupt or foreign cache folder) are refused:
+    // here the cache folder of another array of the same name, read by a later process.
     write_text(group / "0/.zarray", R"({"zarr_format":2,"shape":[4,4,6],"chunks":[2,2,2],"dtype":"<u2",)"
                                     R"("compressor":null,"filters":null,"fill_value":7,"order":"C"})");
     options.offline = false;
-    vcr::zarr::detail::forgetSourceDocuments(groupUrl, options.access, options.cacheDirs);
-    must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "stale decoded cache refused");
+    vcr::zarr::detail::dropRememberedSourceDocuments();
+    std::vector<fs::path> kept;
+    for (const auto& entry : fs::recursive_directory_iterator(cache))
+        if (entry.path().filename() == ".vc_reader_source")
+            kept.push_back(entry.path());
+    for (const auto& folder : kept)
+        fs::remove_all(folder);
+    must_fail([&] { vcr::zarr::Group::open(groupUrl, options).array("0"); }, "a foreign decoded cache refused");
 }
 }  // namespace
 
