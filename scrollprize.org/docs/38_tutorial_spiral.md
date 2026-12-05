@@ -276,7 +276,13 @@ Two separate things configure a run: **where the data is** — an object store a
 
 Nothing is discovered from a directory layout: every input is named explicitly.
 
-- **Geometry** — patches, point collections (`abs_winding.json`, `relative_windings.json`, `same_windings.json`), fibers, tracks and the outer shell — is read only from an **object store** (`--object-store scroll.vcobj`). Import the downloaded files into one once with `vc_object_ingest`, as described under [One-time dataset ingest](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#one-time-dataset-ingest); the outer shell is the store surface tagged `spiral-outer-shell`. Every ingested object declares the reference volume its coordinates are in (`--volume-uuid`).
+- **Geometry** — patches, point collections (`abs_winding.json`, `relative_windings.json`, `same_windings.json`), fibers, tracks and the outer shell — is read only from an **object store** (`--object-store scroll.vcobj`). Import the downloaded files into one once with `vc_object_ingest`, as described under [One-time dataset ingest](https://github.com/ScrollPrize/villa/blob/main/spiral-fitting/README.md#one-time-dataset-ingest); the outer shell is the store surface tagged `spiral-outer-shell`. Every ingested object declares the reference volume its coordinates are in (`--volume-uuid`). A scroll with no geometry yet, fitted on its published umbilicus and Lasagna fields alone, has no object that declares its volume. Either set `fit_volume_uuid` to the input manifest's `volume_uuid` in the fit configuration (see below; this keeps any object selection and is the route on native Windows), or, in Bash or another POSIX shell, create a store whose only object is an empty point collection declaring the volume (from `spiral-fitting/`). The command refuses an existing store, so give it an unused path, pass that same path to the fit as `--object-store`, and ingest into that store later. The fit reads the collection only while it selects every point collection (no `object_store_pcl_uuids` or `object_store_pcl_tags`, and the `input_use_pcl_*` toggles on, the defaults); a fit that filters or disables point collections needs `fit_volume_uuid`.
+
+  ```bash
+  VOLUME_UUID=20250821151701   # the input manifest's volume_uuid
+  STORE=new-store.vcobj        # an unused path
+  .venv/bin/python -c 'import sys, vc_object_store as v; s = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); s.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", "meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), v.PointCollection([], []))' "$STORE" "$VOLUME_UUID" "$USER"
+  ```
 - **Everything else** is named in a JSON **input manifest** (`--inputs spiral-inputs.json`). Relative paths resolve against the manifest's own directory, so the files can be called anything and live anywhere:
 
 ```json
