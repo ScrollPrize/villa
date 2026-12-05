@@ -522,6 +522,17 @@ class Config:
         self.fiber_dt_target_update_interval = 100
         self.fiber_vertical_radial_offset_enabled = False
         self.fiber_vertical_radial_offset_voxels = 4.0
+        # Vertical fibers as barriers in the fiber loss instead of points held
+        # at the offset: no error while a vertical point lies between `margin`
+        # and `free` voxels behind (outward of) its sheet; inside the margin
+        # the usual error (the sheet may not pass the fiber); beyond `free`
+        # the error times `pull_weight` (0: none until the next sheet out is
+        # within the margin of the point, which always counts in full). The
+        # metrics keep the offset above.
+        self.fiber_vertical_barrier_enabled = False
+        self.fiber_vertical_barrier_margin_voxels = 0.0
+        self.fiber_vertical_barrier_free_voxels = 8.0
+        self.fiber_vertical_barrier_pull_weight = 0.0
         self.fiber_rejected_fraction_warn = 0.01
         self.fiber_label_step_mismatch_warn = 0.001
         self.track_min_sample_spacing = 20.0
@@ -672,6 +683,10 @@ class Config:
                 raise ValueError(f"Invalid dictionary value for {key}")
         if values["fiber_huber_delta_turns"] <= 0:
             raise ValueError("fiber_huber_delta_turns must be positive")
+        if not 0.0 <= values["fiber_vertical_barrier_pull_weight"] <= 1.0:
+            raise ValueError("fiber_vertical_barrier_pull_weight must be in [0, 1]")
+        if values["fiber_vertical_barrier_margin_voxels"] < 0 or values["fiber_vertical_barrier_free_voxels"] < 0:
+            raise ValueError("fiber_vertical_barrier margin and free distances must be >= 0")
         if values["model_gap_expander_capacity_windings"] < 3:
             raise ValueError(
                 "model_gap_expander_capacity_windings must be at least 3")

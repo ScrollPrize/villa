@@ -24,6 +24,12 @@ fiber_huber_delta_turns, linear above):
   refreshed every fiber_dt_target_update_interval steps (stateless: computed
   again at start or resume).
 
+With fiber_vertical_barrier_enabled the vertical points' term is one-sided
+instead (vertical_barrier_error): a vertical fiber lies somewhere behind its
+sheet, so it only stops the sheet passing it (and the next sheet out coming
+inside it) and, optionally, pulls weakly once it is far behind. The metrics
+and the other components' targets keep the fixed offset.
+
 The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
 (fiber_constraint_cut), which takes a mislabelled group out of the largest.
@@ -88,6 +94,28 @@ def vertical_radial_offset(config):
     if not config['fiber_vertical_radial_offset_enabled']:
         return 0.0
     return float(config['fiber_vertical_radial_offset_voxels'])
+
+
+def vertical_barrier_error(behind, stretch, dr, config):
+    """The three one-sided errors (spiral voxels, each >= 0) of a vertical
+    point ``behind`` its target sheet (spiral voxels outward of it, no offset
+    applied; ``stretch`` converts scroll voxels along the sheet normal to
+    spiral radius):
+
+    - wall: the sheet is less than fiber_vertical_barrier_margin_voxels
+      inward of the point (or outward of it);
+    - far: the point is more than fiber_vertical_barrier_free_voxels behind
+      the sheet (weighted by fiber_vertical_barrier_pull_weight in the loss);
+    - outer: the next sheet out (dr away) is less than the margin outward of
+      the point.
+
+    Between the margin and the free distance all three are zero."""
+    margin = float(config['fiber_vertical_barrier_margin_voxels']) * stretch
+    free = float(config['fiber_vertical_barrier_free_voxels']) * stretch
+    wall = torch.relu(margin - behind)
+    far = torch.relu(behind - torch.maximum(free, margin))
+    outer = torch.relu(behind - (dr - margin))
+    return wall, far, outer
 
 
 def largest_cc_gauge(solve, config):
@@ -350,16 +378,23 @@ class FiberCCLoss:
     def _evaluate(self, transform, dr, index):
         """(spiral, theta, n, rho, s_vox) at points ``index``: s_vox = s * dr,
         n and rho detached."""
+        return self._evaluate_with_stretch(transform, dr, index)[:5]
+
+    def _evaluate_with_stretch(self, transform, dr, index, need_stretch=False):
+        """_evaluate plus the normal stretch at the points (None when neither
+        the offsets nor ``need_stretch`` ask for it)."""
         zyx = self.zyx[index]
         spiral = _transform_shape_bucketed(transform, zyx)
         theta, _, shifted = get_theta_and_radii(spiral[..., 1:], dr)
         n, rho = branch_target(self.w_s[index], theta.detach())
-        if self.has_offsets:
+        stretch = None
+        if self.has_offsets or need_stretch:
             # Constant with respect to the fit: the offset is data, not a
             # lever the transform could shrink by compressing the normal.
             stretch = get_radial_normal_stretch(transform, zyx, spiral_zyx=spiral.detach())
+        if self.has_offsets:
             shifted = shifted - self.offset[index] * stretch
-        return spiral, theta, n, rho, shifted - n * dr
+        return spiral, theta, n, rho, shifted - n * dr, stretch
 
     def evaluate_points(self, transform, dr, index):
         """``(s, ok)`` at points ``index`` (int64 tensor), under no_grad in
@@ -407,7 +442,9 @@ class FiberCCLoss:
             int(config['sample_count_fiber_ccs']),
             int(config['sample_count_points_per_fiber_cc']), generator,
             exponent=config['fiber_sampling_length_exponent'])
-        spiral, theta, n, rho, s_vox = self._evaluate(transform, dr, index)
+        barrier = bool(config['fiber_vertical_barrier_enabled']) and bool(self.vertical.any())
+        spiral, theta, n, rho, s_vox, stretch = self._evaluate_with_stretch(
+            transform, dr, index, need_stretch=barrier)
         valid = accepted(rho)
         largest = self.cc_is_largest[cc]
         if dt_active:
@@ -423,7 +460,16 @@ class FiberCCLoss:
         target = torch.where(largest, torch.full_like(s_vox, float(self.c0)),
                              torch.where(has_target, other_target, torch.zeros_like(s_vox)))
         residual = s_vox - target * dr
-        per_point = _huber_abs(residual, float(config['fiber_huber_delta_turns']) * dr.detach())
+        delta = float(config['fiber_huber_delta_turns']) * dr.detach()
+        per_point = _huber_abs(residual, delta)
+        if barrier:
+            # The point's distance behind its sheet, without the fixed offset.
+            behind = residual + self.offset[index] * stretch if self.has_offsets else residual
+            wall, far, outer = vertical_barrier_error(behind, stretch, dr.detach(), config)
+            pull = float(config['fiber_vertical_barrier_pull_weight'])
+            one_sided = (_huber_abs(wall, delta) + pull * _huber_abs(far, delta)
+                         + (1.0 - pull) * _huber_abs(outer, delta))
+            per_point = torch.where(self.vertical[index], one_sided, per_point)
         weight = valid.to(per_point.dtype)
         loss = (per_point * weight).sum() / weight.sum().clamp(min=1)
         if diagnostics_enabled():
