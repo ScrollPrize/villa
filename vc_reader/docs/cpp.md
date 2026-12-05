@@ -93,6 +93,14 @@ authentication, storage-layer and sampling controls directly. Catalog lookup,
 Python DLPack wrappers are not C++ types. `vcr::zarr::openPyramidLevel` opens a
 level of local, HTTP/S3 and `sftp://` arrays of any dtype, with the access in its options.
 
+Every HTTP request of a process goes through one client lookup,
+`vcr::httpClient(options)`: readers with the same credentials and limits share
+one client, and with it its `connections` request slots. No component keeps
+clients of its own. Open connections, TLS sessions and DNS answers are shared
+process-wide below the clients. A client's credentials are fixed; a reader
+whose keys were refreshed asks for the client of the new keys. A forked child
+gets clients of its own.
+
 `sftp://[user@]host[:port]/path` (and the `ssh://` alias) work wherever an
 HTTP URL does, including `ArraySpec::remote_url` and `source_root`. Requests
 go through the system OpenSSH `ssh` program (`ssh -s host sftp`), so
@@ -151,18 +159,37 @@ and never asked for again: in the process's memory, and on disk under
 | chunks | the decoded cache array in the node's folder | `<key>.missing` |
 | the store's files: Zarr documents (`.zarray`, `zarr.json`, `.zgroup`, `.zattrs`, `.zmetadata`) and sidecars (`meta.json`, `metadata.json`) | `.vc_reader_source/<name>` in the node's folder | `.vc_reader_source/<name>.missing` |
 
+The cached chunks are stored decoded, not as the store publishes them, so the
+node's folder has two kinds of metadata at fixed places: the cache array's own
+`.zarray`/`.zattrs` (how the chunks are stored there, and the source URL) and,
+under `.vc_reader_source/`, the store's files as published. The cache key is
+the node's location alone: an array's group is not part of it.
+
 - A read asks the process, then the disk caches, then the store.
-  `OpenOptions::offline` is the same without the store.
-- Without cache directories only the process keeps what it read.
+  `OpenOptions::offline` is the same without the store; the disk lookup is the
+  same in both modes.
+- A probe for one of several files (`.zarray` or `zarr.json`) looks in the
+  process and on disk for all of them before it asks the store for any.
+- Without cache directories only the process keeps what it read. A file a
+  cache directory should hold but could not take (disk full) is not
+  remembered: the next read asks the store again and offers it again.
+- What the process remembers is its own: a forked child starts with nothing
+  remembered and reads from the disk caches.
+- A kept "missing" is as final as a kept file.
+- Cached chunks are used when they fit the array: data type, shape, chunk
+  shape, key separator and fill value, checked against the cache array's own
+  `.zarray`. This guards against a corrupt or foreign cache folder; it does
+  not detect a changed store.
+- A file that should be JSON and is not (a kept document, a cache folder's
+  `.zarray`, VC3D's `cache.json`) is an error naming the file, never taken for
+  absent.
+- Local stores keep nothing: their files are read at every call.
 - A failed request (no connection, a server error, no permission) is an error
   and is never kept as an answer.
 - A remote store never changes. Nothing re-reads one, and no interface has a
   refresh for a store. Not supported: a store that changes after it was read,
   including one published later at a location that was read while it had
   nothing.
-- The Open Data catalog does change. It has its own cache and its own refresh
-  (`catalog::loadCatalog`); code that does not use catalog metadata has
-  nothing to refresh.
 - A group's children are listed once and kept with its files, so they are the
   same online and offline.
 - A level (a digits-only path under its group) opens by its location as its
@@ -172,9 +199,13 @@ and never asked for again: in the process's memory, and on disk under
   its own location offline too.
 - A store is kept under its location, whatever credentials or endpoint it is
   reached with: an `s3://` location read through a custom endpoint and through
-  AWS shares one cache folder, files and chunks alike.
+  AWS shares one cache folder, files and chunks alike. Endpoints are taken to
+  be mirrors of each other; two unrelated servers that use the same bucket
+  name and key are not supported.
 - The Open Data catalog is not a file of a store and changes as data is
-  published: it has its own cache and refresh (`catalog.hpp`). What is known
+  published: it has its own cache and its own refresh (`catalog::loadCatalog`),
+  the only refresh there is; code that does not use catalog metadata has
+  nothing to refresh. What is known
   about a volume (`volumeMetadata`) is computed at each call from the store's
   kept files and the catalog's cache, and stored nowhere of its own.
 
@@ -191,7 +222,9 @@ also edits v3 arrays with v2 chunk key encoding. `readAttributes` and
 `zarr.json`, preserving its other fields. A writer cannot change a node's
 Zarr format in place. Chunk data uses the byte order declared by `dtype`.
 `setFillValue` updates absent-chunk fill without rewriting stored chunks;
-independently opened arrays must be reopened after metadata changes.
+independently opened arrays of a local store must be reopened after metadata
+changes. A remote store's metadata is read once (see above), so a reader of a
+remote store does not see a change written to it.
 
 For indexed shards, set `version = 3` and `shardShape` to the outer shape in
 elements, for example `{256, 256, 256}` with `{64, 64, 64}` chunks. Each shard
