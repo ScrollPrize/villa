@@ -630,6 +630,34 @@ def test_direct_write_smoothing_spreads_the_correction():
     assert smooth_misfit >= plain_misfit
 
 
+def test_direct_write_barriers_are_one_sided():
+    # Barrier points of sheet 6: those already between sheets 6 and 7 ask
+    # nothing (the write is the one without barriers); those the sheet has
+    # passed push it back inward of them.
+    from gap_pinning import direct_write
+
+    def run(extra):
+        params, make = _model()
+        pins = _pins(make, [4], 150, seed=7, extra=lambda sheet, theta, z: 0.3 * torch.sin(5 * theta))
+        barriers = None
+        if extra is not None:
+            points = _pins(make, [6], 150, seed=8, extra=lambda sheet, theta, z: extra + 0 * theta)
+            barriers = {'theta': points['theta'], 'z': points['z'], 'sheet': points['sheet'],
+                        'r_low': points['r'] - 0.5, 'r_high': points['r'] + 0.5}
+        out = direct_write(make, params.logits, pins,
+                           _settings(params, write_mode='direct', direct_steps=150, direct_anchor=0.0),
+                           log=lambda *_: None, barriers=barriers)
+        return out['barriers'], params.logits.detach().clone()
+
+    _, plain = run(None)
+    inside, logits = run(3.0)
+    assert inside[0]['violated'] == 0.0 and inside[-1]['violated'] == 0.0
+    assert torch.equal(logits, plain)
+    passed, logits = run(-2.0)
+    assert passed[0]['sheet_past_point'] == 1.0
+    assert passed[-1]['violated'] < 0.1 and not torch.equal(logits, plain)
+
+
 def test_zero_write_passes_write_nothing():
     for mode in ('pixel', 'direct'):
         params, make = _model()

@@ -943,7 +943,7 @@ def _write_once(plan, geom, make_gap_expander, logits, pins, holdout, changed_no
 
 def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, holdout=None,
                   diagnostics=None,
-                  log=print):
+                  log=print, barriers=None):
     """Build the target once (build_target), then ``iterations`` writes of
     the change from the current radii to it into ``logits`` (the stored
     parameter, in place). ``make_gap_expander()`` returns a fresh transform
@@ -1008,7 +1008,7 @@ def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, hold
     if settings.write_mode not in ('pixel', 'direct'):
         raise ValueError(f'write_mode {settings.write_mode!r}')
     if settings.write_mode == 'direct' and int(iterations) > 0:
-        direct = direct_write(make_gap_expander, logits, pins, settings, log=log)
+        direct = direct_write(make_gap_expander, logits, pins, settings, log=log, barriers=barriers)
     gap_expander = make_gap_expander()
     gaps_after = strip_gaps(gap_expander)
     changed = (logits.detach() != original_logits)
@@ -1153,7 +1153,7 @@ def direct_write_limits(gap_expander, theta, z, sheet, misfit, gap_below, off=0.
 
 
 def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_every=25,
-                 log=print):
+                 log=print, barriers=None):
     """Fit the stored gap logits to the pins directly: Adam on ``logits``
     minimising mean (R_k(pin) - r_pin)^2 with the transform's own radii
     (get_transformed_winding_radii) plus direct_anchor times the weighted mean
@@ -1162,7 +1162,12 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
     regions stay at the hole-filled target), plus, with direct_smoothing > 0, a
     membrane on that change (see the setting). The lower-bounded softplus keeps
     every gap above min_gap; logit 0 stays as stored (the transform pins it to
-    zero). Returns the pin misfit (voxels) at step 0 and every check_every
+    zero). ``barriers`` (theta, z, sheet, r_low, r_high, optional weight) are
+    one-sided: each asks R_k <= r_low and R_{k+1} >= r_high at its position
+    (a point that must stay between its sheet and the next one out) and adds
+    weight * (relu(R_k - r_low)^2 + relu(r_high - R_{k+1})^2) / n, so a
+    violated barrier weighs like a pin and a satisfied one nothing; their
+    footprints count as pinned for the anchor. Returns the pin misfit (voxels) at step 0 and every check_every
     steps, and the time and peak memory."""
     import time
     device = logits.device
@@ -1175,6 +1180,12 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
     with torch.no_grad():
         start_gaps = strip_gaps(gap_expander).detach().clone()
         footprint = pin_footprint(gap_expander, theta, z, sheet)
+        if barriers is not None:
+            b_sheet = barriers['sheet'].long()
+            footprint = (footprint | pin_footprint(gap_expander, barriers['theta'], barriers['z'], b_sheet)
+                         | pin_footprint(gap_expander, barriers['theta'], barriers['z'], b_sheet + 1))
+    barrier_weight = 1.0 if barriers is None else float(barriers.get('weight', 1.0))
+    barrier_history = []
     anchor = torch.where(footprint, torch.full_like(start_gaps, 1e-3), torch.ones_like(start_gaps))
     anchor[:, 0] = 0.0
     anchor_total = float(anchor.sum())
@@ -1198,6 +1209,29 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
             if step == steps:
                 below = torch.gather(radii, -1, (sheet[sl, None] - 1).clamp(min=0)).squeeze(-1)
                 gaps_below.append((torch.gather(radii, -1, sheet[sl, None]).squeeze(-1) - below).detach())
+        if barriers is not None:
+            over = []
+            for begin in range(0, b_sheet.numel(), chunk):
+                sl = slice(begin, begin + chunk)
+                current = make_gap_expander()
+                current.dr_per_winding = current.dr_per_winding.detach()
+                radii = current.get_transformed_winding_radii(barriers['theta'][sl], barriers['z'][sl])
+                inner = torch.gather(radii, -1, b_sheet[sl, None]).squeeze(-1) - barriers['r_low'][sl]
+                outer = barriers['r_high'][sl] - torch.gather(radii, -1, b_sheet[sl, None] + 1).squeeze(-1)
+                (barrier_weight * (torch.relu(inner).pow(2).sum() + torch.relu(outer).pow(2).sum()) / n).backward()
+                over.append(torch.stack([inner.detach(), outer.detach()], -1))
+            if step % check_every == 0 or step == steps:
+                over = torch.cat(over)
+                violated = (over > 0).any(-1)
+                barrier_history.append({
+                    'step': step, 'points': int(over.shape[0]),
+                    'sheet_past_point': float((over[:, 0] > 0).double().mean()),
+                    'next_sheet_inside_point': float((over[:, 1] > 0).double().mean()),
+                    'violated': float(violated.double().mean()),
+                    'violation': residual_stats(over.clamp(min=0).amax(-1)[violated]) if bool(violated.any()) else None})
+                log(f'direct write step {step}/{steps}: barriers violated {100 * barrier_history[-1]["violated"]:.2f}% '
+                    f'(sheet past the point {100 * barrier_history[-1]["sheet_past_point"]:.2f}%, next sheet inside it '
+                    f'{100 * barrier_history[-1]["next_sheet_inside_point"]:.2f}%)')
         current = make_gap_expander()
         gaps = lower_bounded_gap(current._get_pinned_scaled_logits()[0, 0],
                                  current.dr_per_winding.detach(), current.min_gap,
@@ -1229,7 +1263,7 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
     with torch.no_grad():
         final_gaps = strip_gaps(make_gap_expander())
     limits = direct_write_limits(gap_expander, theta, z, sheet, final_errors, gap_below)
-    return {'history': history, 'seconds': time.perf_counter() - started,
+    return {'history': history, 'barriers': barrier_history, 'seconds': time.perf_counter() - started,
             'peak_cuda_allocated_gib': (torch.cuda.max_memory_allocated() / 2**30
                                         if device.type == 'cuda' else None),
             'limits': limits,

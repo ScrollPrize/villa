@@ -158,6 +158,14 @@ def build_parser():
     parser.add_argument('--direct-smoothing', type=float, default=0.0,
                         help="weight of a membrane on the direct write's change of the gaps between "
                              'adjacent strip nodes, per edge relative to one pin (0: none)')
+    parser.add_argument('--v-barrier', type=float, default=None, metavar='VOXELS',
+                        help='with --pin-families H and --write-mode direct: vertical fibers act as '
+                             'barriers in the direct write instead of pins. Each accepted V point of '
+                             'sheet k must lie at least this many fit voxels outward of sheet k and '
+                             'inward of sheet k + 1 (one-sided penalties, gap_pinning.direct_write); '
+                             'a point already between its two sheets asks nothing')
+    parser.add_argument('--v-barrier-weight', type=float, default=1.0,
+                        help='weight of one violated barrier against one pin')
     parser.add_argument('--hole-membrane-reach', type=float, default=0.0,
                         help='coverage holes: re-solve every node of a sheet farther than this many '
                              'voxels (along the sheet) from every pinned node of that sheet as a '
@@ -999,10 +1007,26 @@ def main(argv=None):
     def make_gap_expander():
         return model.get_slice_to_intermediate_transform()[0]
 
+    barriers = None
+    if args.v_barrier is not None:
+        if args.pin_families != 'H' or args.write_mode != 'direct':
+            parser.error('--v-barrier needs --pin-families H and --write-mode direct')
+        b = vertical & phase_ok & in_range & (points['sheet'] <= G - 2) & (dist_before <= args.reject_turns)
+        winding = points['winding'][b]
+        gap = (pin_radii(gap_expander, points['theta'][b], points['z'][b], winding + 1)
+               - pin_radii(gap_expander, points['theta'][b], points['z'][b], winding))
+        radius, stretch = points['r'][b], points['stretch'][b]
+        barriers = {'theta': points['theta'][b], 'z': points['z'][b], 'sheet': points['sheet'][b],
+                    'r_low': offset_pin_radius(radius, args.v_barrier, stretch, gap, dr),
+                    'r_high': offset_pin_radius(radius, -args.v_barrier, stretch, gap, dr),
+                    'weight': args.v_barrier_weight}
+        report['pins']['barrier_v'] = int(b.sum())
+        print(f'V barriers: {int(b.sum()):,} points, margin {args.v_barrier} voxels')
+
     diagnostics = {}
     report['table'] = pin_gap_table(make_gap_expander, model.gap_expander_params.logits, pins,
                                     settings, args.iterations, holdout=held,
-                                    diagnostics=diagnostics)
+                                    diagnostics=diagnostics, barriers=barriers)
     build_seconds = time.perf_counter() - build_started
     report['build'] = {
         'seconds': build_seconds,
