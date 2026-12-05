@@ -1,4 +1,5 @@
 #include "../../src/cpp/sheet_normal/normal.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -84,7 +85,7 @@ int main()
                     case 1: v = static_cast<uint8_t>(lcg >> 24); break;  // noise
                     case 2: v = 43; break;                               // flat: no normal
                     case 3: v = (std::abs(z - 54 + (x - 54) / 4) < 5) ? 220 : 0; break;  // one sheet, zero background
-                    default: v = static_cast<uint8_t>(std::max(0.0, 255 * std::sin(.21 * (z + .3 * x)) + (lcg >> 28)));
+                    default: v = static_cast<uint8_t>(std::clamp(255 * std::sin(.21 * (z + .3 * x)) + (lcg >> 28), 0.0, 255.0));
                     }
                 }
         std::vector<float> g;
