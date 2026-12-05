@@ -39,6 +39,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
     prepare_model_for_inference,
     resolve_amp_dtype,
 )
+from vesuvius.models.utilities.streamed_execution import stream_large_activations
 from vesuvius.ink_detection.models.checkpoint import (
     config_from_checkpoint,
     load_checkpoint,
@@ -101,6 +102,7 @@ class NativeModelBundle:
     model: Any
     device: Any
     amp_dtype: Any
+    streamed: bool = False
 
 
 def parse_args(argv: Sequence[str] | None = None):
@@ -146,6 +148,30 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA.",
     )
     parser.add_argument("--gpus", default=None)
+    parser.add_argument(
+        "--stream-activations-above",
+        type=int,
+        default=None,
+        metavar="EDGE",
+        help=(
+            "Keep activations larger than EDGE^3 voxels in host memory and run the "
+            "layers that touch them on the GPU in depth slabs. Runs the full trained "
+            "patch with bounded GPU memory (e.g. 64 for 3 GB GPUs) at the cost of "
+            "host-device transfers and host RAM. Disables torch.compile. TTA mirrors "
+            "run one at a time unless --tta-batch-size is set."
+        ),
+    )
+    parser.add_argument(
+        "--stream-host-precision",
+        choices=("compute", "float32"),
+        default="compute",
+        help=(
+            "dtype of host-resident activations with --stream-activations-above: "
+            "'compute' keeps the dtype the GPU computed them in (float16/bfloat16 "
+            "under --amp-dtype, the same as a plain pass); 'float32' stores them "
+            "as float32 (about twice the host RAM)."
+        ),
+    )
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--max-target-chunks", type=int, default=None)
     parser.add_argument("--cache-dir", type=Path, default=None)
@@ -157,6 +183,10 @@ def parse_args(argv: Sequence[str] | None = None):
         (args.num_workers >= 0, "--num-workers must be >= 0"),
         (args.prefetch_factor > 0, "--prefetch-factor must be positive"),
         (args.downsample_workers > 0, "--downsample-workers must be positive"),
+        (
+            args.stream_activations_above is None or args.stream_activations_above > 0,
+            "--stream-activations-above must be positive",
+        ),
         (
             args.tta_batch_size is None or args.tta_batch_size > 0,
             "--tta-batch-size must be positive",
@@ -912,14 +942,27 @@ def _load_native_model(payload, config, args) -> NativeModelBundle:
         base_model.eval(),
         input_pad_depth_to=config.model.input_pad_depth_to,
     ).eval()
+    streamed = args.stream_activations_above is not None
+    if streamed and len(args.gpu_ids) > 1:
+        raise ValueError("--stream-activations-above supports a single GPU")
     model, device = prepare_model_for_inference(
         model,
         gpu_ids=args.gpu_ids,
         device_type=args.device,
-        compile_model=bool(args.compile_model),
+        compile_model=bool(args.compile_model) and not streamed,
         compile_mode=str(args.compile_mode),
     )
+    if streamed:
+        if device.type == "cpu":
+            raise ValueError("--stream-activations-above needs a GPU device")
+        model = stream_large_activations(
+            model,
+            device,
+            threshold_voxels=int(args.stream_activations_above) ** 3,
+            host_precision=args.stream_host_precision,
+        )
     return NativeModelBundle(
+        streamed=streamed,
         model=model,
         device=device,
         amp_dtype=resolve_amp_dtype(args.amp_dtype, payload, args.checkpoint),
@@ -967,18 +1010,23 @@ def run_native_inference(
         else nullcontext()
     )
     variants = tta_variants(bool(args.tta))
+    tta_batch_size = args.tta_batch_size
+    if tta_batch_size is None and bundle.streamed:
+        # Each mirror evaluated together adds a whole patch of host activations.
+        tta_batch_size = 1
     with torch.inference_mode(), autocast:
         for images, metadata in loader:
             # Only CUDA gets non_blocking: on torch 2.11/2.12 an MPS copy can
             # read this host batch after it is freed (pytorch/pytorch#189690).
-            images = images.to(
-                bundle.device, non_blocking=bundle.device.type == "cuda"
-            )
+            if not bundle.streamed:
+                images = images.to(
+                    bundle.device, non_blocking=bundle.device.type == "cuda"
+                )
             probabilities = predict_batch(
                 bundle.model,
                 images,
                 variants=variants,
-                tta_batch_size=args.tta_batch_size,
+                tta_batch_size=tta_batch_size,
                 patch_size_zyx=plan.patch_size_zyx,
             )
             probability_values = probabilities[:, 0].cpu().numpy()
