@@ -154,17 +154,22 @@ bool VolumeAttachmentController::start(
                         request.selection == VolumeAttachmentSelection::SelectAttached
                             ? outcome.volumeId
                             : QString{};
+                    QString keptVolumeId;
                     const auto result = _window->attachVolumeToCurrentPackage(
                         task.volume,
                         request.location,
                         std::move(request.tags),
                         preferredVolumeId,
-                        std::move(task.catalog));
+                        std::move(task.catalog),
+                        &keptVolumeId);
                     if (result == CWindow::VolumeAttachResult::VolumeIdConflict) {
                         outcome.error = QObject::tr(
                             "A different volume with id '%1' is already attached.")
                                             .arg(outcome.volumeId);
                     } else {
+                        // The copy the project holds, which a reattachment can keep
+                        // under the ID it was first opened with (agent bridge too).
+                        if (!keptVolumeId.isEmpty()) outcome.volumeId = keptVolumeId;
                         outcome.success = true;
                         outcome.alreadyAttached =
                             result == CWindow::VolumeAttachResult::AlreadyAttached;

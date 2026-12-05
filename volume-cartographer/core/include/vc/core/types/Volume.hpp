@@ -58,6 +58,9 @@ public:
     [[nodiscard]] const nlohmann::json& metadata() const noexcept { return metadata_; }
     [[nodiscard]] const std::string& remoteUrl() const noexcept { return remoteUrl_; }
     [[nodiscard]] const std::string& remoteLocator() const noexcept { return remoteLocator_; }
+    // The ID a remote scan has from its URL and its own Zarr metadata alone, before project or
+    // catalog naming: what VC3D named it without the Open Data catalog.
+    [[nodiscard]] const std::string& remoteSourceCacheId() const noexcept { return remoteSourceCacheId_; }
     [[nodiscard]] std::filesystem::path remoteCacheRoot() const noexcept { return remoteCacheRoot_; }
     // Source identity before project/catalog metadata overrides: annotation IDs
     // and working levels do not rename disk caches.

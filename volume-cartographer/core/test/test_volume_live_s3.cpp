@@ -152,12 +152,24 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
     REQUIRE(project->catalog() == catalog);
     CHECK_FALSE(project->catalogView(derivedId));
     CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
-    CHECK_FALSE(vc::project::urlDerivedScanId(project.get(), *project->volume(derivedId)));
+    CHECK_FALSE(vc::project::preCatalogScanId(project.get(), *project->volume(derivedId)));
+
+    // PHerc 0172's own Zarr metadata names it: work saved without the catalog is bound to that
+    // UUID, not to the ID derived from its URL, so recovery offers the UUID.
+    const auto unnamed = Volume::NewFromUrl(kVolumeUrl, nlohmann::json::object(), false);
+    const auto preCatalog = vc::project::preCatalogScanId(project.get(), *named);
+    REQUIRE(preCatalog);
+    CHECK(*preCatalog == unnamed->id());
+    CHECK(*preCatalog != vcr::zarr::vc3dVolumeId(kVolumeUrl));
+    MESSAGE("PHerc 0172 pre-catalog ID: " << *preCatalog);
 
     // Attaching the same scan again, at the same level, keeps the copy already open and its entry.
     const auto renamed = Volume::NewFromUrl(url, vc::project::catalogVolumeMetadata(catalog.get(), url), false);
-    CHECK(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog) ==
+    std::string kept;
+    CHECK(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog, &kept) ==
           VolumePkg::AttachVolumeResult::AlreadyAttached);
+    // The caller selects and reports the copy the project kept, not the one it prepared.
+    CHECK(kept == derivedId);
     const auto ids = project->volumeIDs();
     CHECK(std::find(ids.begin(), ids.end(), "20260102150214") == ids.end());
     REQUIRE(project->setVolumeLevel(derivedId, 2));
@@ -166,6 +178,21 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
     CHECK(vc::project::annotationVolume(project.get(), *project->volume(derivedId)).volume == derivedId);
     REQUIRE(project->setVolumeLevel(derivedId, 1));
     CHECK(project->volume(derivedId)->id() == derivedId);
+
+    // Attached again at another working level (here level 0 while it is open at level 1), the
+    // scan keeps its one entry and the copy open from it, and its level changes still work.
+    const auto entriesBefore = project->volumeEntries();
+    std::string keptAtOtherLevel;
+    CHECK(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog,
+                                        &keptAtOtherLevel) == VolumePkg::AttachVolumeResult::AlreadyAttached);
+    CHECK(keptAtOtherLevel == derivedId);
+    CHECK(project->volumeEntries() == entriesBefore);
+    CHECK(project->volumeIDs().size() == 2);
+    CHECK(project->volume(derivedId)->baseScaleLevel() == 1);
+    REQUIRE(project->setVolumeLevel(derivedId, 0));
+    CHECK(project->volume(derivedId)->id() == derivedId);
+    CHECK(project->volumeEntries().size() == entriesBefore.size());
+    CHECK(store.open()->volumeEntries().size() == entriesBefore.size());
 
     // A package that has the catalog refuses a scan named without it, before changing anything.
     const auto catalogStore = vc::test::createTestProject();
@@ -224,10 +251,11 @@ TEST_CASE("A scan listed by an Open Data refresh is attached under its catalog I
     const auto reopened = store.open({.failOnRemoteError = true, .catalog = refreshed})->volumeIDs();
     CHECK(std::find(reopened.begin(), reopened.end(), "20260102150214") != reopened.end());
 
-    // Recovery: the catalog scan offers its URL-derived ID, which names its own grid.
-    const auto offered = vc::project::urlDerivedScanId(project.get(), *project->volume("20260102150214"));
+    // Recovery: the catalog scan offers the ID VC3D gave it without the catalog, which names
+    // its own grid.
+    const auto offered = vc::project::preCatalogScanId(project.get(), *project->volume("20260102150214"));
     REQUIRE(offered);
-    CHECK(*offered == vcr::zarr::vc3dVolumeId(listed->remoteUrl()));
+    CHECK(*offered == Volume::NewFromUrl(url, nlohmann::json::object(), false)->id());
 
     // A scan the snapshot did not list, already open under its URL-derived ID, keeps its frame
     // and working levels when an unrelated attachment brings the refreshed catalog.
@@ -274,7 +302,7 @@ TEST_CASE("Register Transform offers no identity default for a prediction on a c
     REQUIRE(view);
     CHECK_FALSE(view->source);
     CHECK(view->level == 2);
-    CHECK_FALSE(vc::project::urlDerivedScanId(project.get(), *volume));
+    CHECK_FALSE(vc::project::preCatalogScanId(project.get(), *volume));
 }
 
 TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity")

@@ -2379,21 +2379,27 @@ CWindow::VolumeAttachResult CWindow::attachVolumeToCurrentPackage(
     const QString& location,
     std::vector<std::string> tags,
     const QString& preferredVolumeId,
-    std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog)
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog,
+    QString* keptVolumeId)
 {
     if (!_state || !_state->vpkg() || !volume) {
         throw std::logic_error("cannot attach a volume without an open project");
     }
 
+    std::string kept;
     const auto result = _state->vpkg()->attachPreparedVolume(
         location.toStdString(),
         std::move(tags),
         volume,
-        std::move(namingCatalog));
+        std::move(namingCatalog),
+        &kept);
     if (result == VolumePkg::AttachVolumeResult::VolumeIdConflict)
         return VolumeAttachResult::VolumeIdConflict;
+    if (keptVolumeId) *keptVolumeId = QString::fromStdString(kept);
 
-    refreshCurrentVolumePackageUi(preferredVolumeId);
+    // A request to select the attached volume selects the copy the project kept.
+    refreshCurrentVolumePackageUi(preferredVolumeId.isEmpty() ? preferredVolumeId
+                                                              : QString::fromStdString(kept));
     UpdateView();
     return result == VolumePkg::AttachVolumeResult::Attached
         ? VolumeAttachResult::Attached

@@ -148,11 +148,11 @@ void VolumeRegistrationsPanel::registerTransform()
         volumes.insert(registration.source);
         volumes.insert(registration.target);
     }
-    // A catalog scan opened before VC3D had the Open Data catalog was named by an ID derived from
-    // its URL, and work saved then is bound to that ID. Offered only when that ID names this scan's
-    // own full-resolution grid, where the identity registered from it, in the store that holds
-    // that work, shows the work here.
-    std::string historical = vc::project::urlDerivedScanId(_state->vpkg().get(), *volume).value_or(std::string{});
+    // A catalog scan opened before VC3D had the Open Data catalog was named by the UUID in its
+    // own Zarr metadata, or else by an ID derived from its URL, and work saved then is bound to
+    // that ID. Offered only when that ID names this scan's own full-resolution grid, where the
+    // identity registered from it, in the store that holds that work, shows the work here.
+    std::string historical = vc::project::preCatalogScanId(_state->vpkg().get(), *volume).value_or(std::string{});
     if (historical == target) historical.clear();
     volumes.erase(target);
     if (!historical.empty()) {
@@ -177,7 +177,7 @@ void VolumeRegistrationsPanel::registerTransform()
     const QString identity = QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 1 0");
     matrix->setPlaceholderText(identity);
     if (!historical.empty()) matrix->setPlainText(identity);
-    // Identity belongs to the URL-derived ID only: another source needs its own matrix.
+    // Identity belongs to the pre-catalog ID only: another source needs its own matrix.
     connect(source, &QComboBox::currentTextChanged, matrix, [=](const QString& text) {
         const bool fromHistorical = !historical.empty() && text == QString::fromStdString(historical);
         if (fromHistorical && matrix->toPlainText().trimmed().isEmpty())

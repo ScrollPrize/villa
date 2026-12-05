@@ -138,11 +138,15 @@ public:
     // the caller had no catalog). The package keeps that catalog when it has none, or when it
     // is newer (an Open Data refresh) and names every volume already open the same way, so the
     // volume's working-level changes name it the same way; nothing is fetched here.
+    // A scan has one entry and one loaded copy: attaching it again, at its level or another,
+    // keeps both (AlreadyAttached). `keptVolumeId`, when given, receives the ID of the copy the
+    // package holds afterwards, which can differ from `volume`'s.
     AttachVolumeResult attachPreparedVolume(
         const std::string& location,
         std::vector<std::string> tags,
         const std::shared_ptr<Volume>& volume,
-        std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog = nullptr);
+        std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog = nullptr,
+        std::string* keptVolumeId = nullptr);
     bool addNormalGridEntry(const std::string& location, std::vector<std::string> tags = {});
     bool addLasagnaDatasetEntry(const std::string& location,
                                 std::vector<std::string> tags = {});
@@ -264,9 +268,10 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
-// The ID a catalog scan had when VC3D opened it without the catalog (vcr::zarr::vc3dVolumeId of
-// its URL), offered for recovering work saved under it. Only for a scan's own zarr named by the
-// catalog, so both IDs name the same full-resolution grid; nullopt otherwise, including
-// predictions and other datasets derived from a scan, whose grid can be coarser.
-std::optional<std::string> urlDerivedScanId(const VolumePkg* pkg, const Volume& volume);
+// The ID a catalog scan had when VC3D opened it without the catalog (Volume::remoteSourceCacheId:
+// the UUID in the scan's own Zarr metadata when it has one, as PHerc 0172 does, else the ID
+// derived from its URL), offered for recovering work saved under it. Only for a scan's own zarr
+// named by the catalog, so both IDs name the same full-resolution grid; nullopt otherwise,
+// including predictions and other datasets derived from a scan, whose grid can be coarser.
+std::optional<std::string> preCatalogScanId(const VolumePkg* pkg, const Volume& volume);
 }

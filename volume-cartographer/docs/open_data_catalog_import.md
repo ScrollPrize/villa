@@ -125,11 +125,13 @@ An overlay is refused only when the catalog places it and the base volume in
 different frames (catalog volume and level, `VolumePkg::overlayCompatible`); a
 volume the catalog does not publish overlays any other.
 
-### Work saved under a URL-derived ID
+### Work saved under a pre-catalog ID
 
 A public scan opened without the catalog (before VC3D loaded it on first open,
-or while it could not be loaded) was named by an ID derived from its URL, and
-surfaces, fibers and point collections saved then are bound to that ID. Once
+or while it could not be loaded) was named by the UUID in the scan's own Zarr
+metadata when it has one (PHerc 0172 does), or else by an ID derived from its
+URL, and surfaces, fibers and point collections saved then are bound to that
+ID. Once
 the scan is named by the catalog they are not shown, but they are not changed.
 To show them, register the identity from the old ID to the catalog ID in the
 store that holds them:
@@ -138,9 +140,10 @@ store that holds them:
    Registrations. A registration is a record in the store, so back up the
    store, not only the `.vcproj`; a hosted store needs it registered on the host.
 2. Choose Register Transform. When the open volume is a catalog scan's own zarr,
-   the dialog lists the scan's URL-derived ID first, computed from the scan's
-   own URL (so both IDs name the same full-resolution grid), with the identity
-   matrix filled in. Keep both and confirm. A prediction or another dataset
+   the dialog lists the scan's pre-catalog ID first, the ID VC3D gives the
+   scan's own zarr without the catalog (so both IDs name the same
+   full-resolution grid), with the identity matrix filled in. Keep both and
+   confirm. A prediction or another dataset
    derived from a scan can lie on a coarser grid, so the dialog offers no default
    for it; identity would misplace its objects.
 
