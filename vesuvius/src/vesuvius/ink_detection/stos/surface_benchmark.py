@@ -7,8 +7,10 @@ scroll:
 
 * Evaluation points are the 2.403 um mesh grid points (one per 48 um) where both the supervision and the validation
   masks are set (inkbench's ``p0841`` ``human_strict_exact`` region); the class is the ink label there.
-* The same uv point on each segment's 9.366 um mesh gives the point in the 9.366 um scan (bilinear in the mesh grid,
-  through the two canvases), so both scans are scored on the same physical points.
+* Each point is carried to the segment's 9.366 um mesh with inkbench's canvas map (``canvasmap.py``; the rule is by
+  C. Thomas and S. Chicoineau): the two meshes share a source through a half-cell grid resample, and each render
+  centres its canvas on the grid. The 9.366 um point is bilinear in that mesh grid, so both scans are scored on the
+  same physical points, up to the residual of the scan-to-scan registration.
 * A 3D model reads ink in CT voxels, while a 2D reader sees a stack of layers around the surface. The model is
   therefore read at the mesh point and at offsets along the mesh normal (about 0.4 of the ~90 um sheet spacing either
   side), and the band maximum is scored as well as the point. No labels are used to choose an offset.

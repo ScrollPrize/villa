@@ -117,7 +117,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 
 `surface_benchmark` scores a checkpoint against the organisers' human ink labels for PHerc0841. The scroll is not in stos's training data or among the 3D Ink Detection Prize's reserved scrolls, and inkbench's training-exposure table lists no reader trained on it. It has a 2.403 µm and a 9.366 µm scan, so one run measures how a model reads ink at both resolutions on the same papyrus:
 
-- The evaluation points are the 2.403 µm mesh grid points (one every 48 µm) of the three labelled segments where both the supervision and validation masks are set. This is inkbench's `p0841` `human_strict_exact` region. The same uv point on each segment's 9.366 µm mesh places it in the 9.366 µm scan.
+- The evaluation points are the 2.403 µm mesh grid points (one every 48 µm) of the three labelled segments where both the supervision and validation masks are set. This is inkbench's `p0841` `human_strict_exact` region. Each point is carried to the segment's 9.366 µm mesh with inkbench's canvas map: the two meshes share a source through a half-cell grid resample, and each render centres its canvas on the grid. Plain index scaling would land about 7.5 px (70 µm) off on the 9.366 µm canvas.
 - The model is read at the mesh point, and as the maximum over offsets along the mesh normal: −16 to +16 voxels in steps of 4 at 2.403 µm, and −4 to +4 at 9.366 µm. That is about 0.4 of the sheet spacing either side. No labels are used to choose an offset.
 - AUC is computed per segment and averaged. The three segments overlap on one patch, so they are three meshes of one region rather than independent samples.
 
