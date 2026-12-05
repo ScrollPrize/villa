@@ -1,5 +1,8 @@
 """Selection, frames and relationship filtering of object-store fit inputs."""
 import json
+import shlex
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -249,6 +252,44 @@ def test_the_volume_is_inferred_configured_or_refused(db):
     for volume in (None, VOLUME):
         with pytest.raises(osi.ObjectStoreInputError, match='different volumes'):
             osi.read_snapshot(db, request(volume=volume))
+
+
+def test_an_undeclared_volume_names_the_command_creating_a_store_declaring_it(db, tmp_path):
+    # The refusal names the command; the store it creates holds one empty
+    # point collection, from which the fit volume is inferred.
+    with pytest.raises(osi.ObjectStoreInputError) as error:
+        osi.read_snapshot(db, request())
+    command = osi.declare_volume_command(VOLUME, str(tmp_path / 'declared.vcobj'))
+    assert error.value.problems == [osi.undeclared_volume_problem()]
+    assert osi.declare_volume_command() in error.value.problems[0]
+    python, *args = shlex.split(command)
+    assert python == sys.executable and args[-1] == '$USER'
+    # An unset $USER expands to '': the store's author falls back.
+    subprocess.run([python, *args[:-1], ''], check=True)
+    from vc_object_store import ObjectStore
+    with ObjectStore.open(str(tmp_path / 'declared.vcobj'), read_only=True) as store:
+        snapshot = osi.read_snapshot(store, request())
+        assert (snapshot.volume_uuid, snapshot.volume_source) == (VOLUME, 'inferred')
+        pcls, _ = osi.materialize_point_collections(store, snapshot, {})
+    assert [pcl['points'] for pcl in pcls.values()] == [{}]
+    # The report reads it as its store argument.
+    assert osi.main([str(tmp_path / 'declared.vcobj')]) == 0
+
+
+@pytest.mark.parametrize('selection', [[], ['--pcl-tag', 'walks']])
+def test_the_report_names_its_own_arguments_for_an_undeclared_volume(db, capsys, selection):
+    # The report takes the volume as --volume and a store as its positional
+    # argument, not the fit's fit_volume_uuid and --object-store; the store
+    # command applies only while it selects every point collection.
+    window = ['--z-begin', '0', '--z-end', '64']
+    assert osi.main([db.path, *window, *selection]) == 1
+    error = capsys.readouterr().err
+    assert '--object-store' not in error and 'fit_volume_uuid' not in error
+    assert "pass the fit volume's UUID as --volume VOLUME" in error
+    assert (osi.declare_volume_command() in error) == (not selection)
+    assert error == 'error: ' + osi.undeclared_volume_problem(
+        every_pcl_selected=not selection, tool='report') + '\n'
+    assert osi.main([db.path, *window, *selection, '--volume', VOLUME]) == 0
 
 
 def test_every_object_without_a_frame_is_reported(db):

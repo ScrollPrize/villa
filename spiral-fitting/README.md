@@ -376,6 +376,31 @@ make it relative, and none make it same-winding. `patch-overlap-pcls.json` is
 not ingested: the store's overlap detector replaces it. Ingest is not repeated
 to update a store; edit objects through the store's API instead.
 
+A scroll with no geometry yet (a fit on its published umbilicus and Lasagna
+fields alone) has no store object that declares the volume, so the fit stops
+with "no selected object declares a volume". Either name the volume in the
+configuration, setting `fit_volume_uuid` to the input manifest's
+`volume_uuid` (`FIT_SPIRAL_CONFIG_OVERRIDES='{"fit_volume_uuid": "VOLUME"}'`
+in Bash); this keeps any object selection and is the route on native
+Windows. Or, in a POSIX shell such as Bash, create a store whose only object
+is an empty point collection declaring the volume. The command refuses an
+existing store: give it an unused path, pass that same path to the fit as
+`--object-store`, and ingest into that store later:
+
+```sh
+VOLUME_UUID=20250821151701   # the input manifest's volume_uuid
+STORE=new-store.vcobj        # an unused path
+.venv/bin/python -c 'import sys, vc_object_store as v; s = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); s.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", "meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), v.PointCollection([], []))' "$STORE" "$VOLUME_UUID" "$USER"
+```
+
+The collection has no points, so it adds no constraint, but the fit reads it
+only while it selects every point collection: no `object_store_pcl_uuids` or
+`object_store_pcl_tags`, and the `input_use_pcl_*` toggles on (the defaults).
+A fit that filters or disables point collections needs `fit_volume_uuid`.
+The input report (`python object_store_inputs.py STORE --z-begin Z0 --z-end Z1`,
+below) stops the same way and names its own arguments: `--volume` for the
+volume, and the new store as its store argument.
+
 ### Running a fit
 
 The command-line fit reads its inputs from the store named by `--object-store`

@@ -38,6 +38,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 from collections import Counter
@@ -579,9 +580,58 @@ def infer_fit_volume(records, configured=None):
                 f'{next(iter(declared))} the selected objects declare'])
         return configured, 'configured'
     if not declared:
-        raise ObjectStoreInputError([
-            'no selected object declares a volume; configure fit_volume_uuid'])
+        raise ObjectStoreInputError([undeclared_volume_problem()])
     return next(iter(declared)), 'inferred'
+
+
+def declare_volume_command(volume='VOLUME', store='NEW_STORE.vcobj'):
+    """The POSIX-shell command (Bash, zsh) creating ``store``, which must not
+    exist yet: a store whose only object is an empty point collection
+    declaring ``volume``, the store a fit on its input manifest's inputs alone
+    (umbilicus and Lasagna fields) starts from. It runs this interpreter,
+    whose environment has vc_object_store."""
+    return (f"{shlex.quote(sys.executable)} -c 'import sys, vc_object_store as v; "
+            's = v.ObjectStore.create(sys.argv[1], author=sys.argv[3] or "spiral-fit"); '
+            's.put_geometry(s.upsert_object({"kind": "point_collection", "name": "fit volume", '
+            '"meta": {"coordinates": {"volume_uuid": sys.argv[2], "scale_factor": 1}}}), '
+            f"v.PointCollection([], []))' {shlex.quote(store)} {shlex.quote(volume)} \"$USER\"")
+
+
+# How each tool reading a selection takes what undeclared_volume_problem
+# suggests: the fit volume, the point-collection filters under which a new
+# store's collection goes unread, and the new store.
+_VOLUME_ROUTES = {
+    'fit': ('configure fit_volume_uuid: set it to {} in the configuration',
+            'by UUID or tag (object_store_pcl_uuids, object_store_pcl_tags) '
+            'or none (input_use_pcl_* off)', 'as --object-store'),
+    'report': ("pass the fit volume's UUID as --volume {}",
+               'by UUID or tag (--pcl-uuid, --pcl-tag)',
+               'as the positional store argument'),
+}
+
+
+def undeclared_volume_problem(volume='VOLUME', every_pcl_selected=None, tool='fit'):
+    """The problem of a selection no object of which declares a volume, in
+    the arguments of ``tool``: 'fit' (fit_volume_uuid, --object-store) or
+    'report' (this module's main: --volume, its store argument).
+
+    It names the volume setting, which keeps the selection and needs no
+    shell, and, unless ``every_pcl_selected`` is False (the tool selects
+    point collections by UUID or tag, or none: it would not read a new
+    store's collection), the command creating a store that declares the
+    volume."""
+    setting, filters, store = _VOLUME_ROUTES[tool]
+    problem = (f'no selected object declares a volume; {setting.format(volume)} '
+               '(this keeps the object selection and works in any shell)')
+    if every_pcl_selected is False:
+        return problem + ('; a store declaring the volume with an empty point '
+                          f'collection would not help: this {tool} selects point '
+                          f'collections {filters}')
+    return problem + ('; or, in a POSIX shell such as Bash, create a store at an '
+                      'unused path whose only object is an empty point collection '
+                      f'declaring the volume, read while the {tool} selects every point '
+                      f'collection (the default), and pass that same path {store}: '
+                      + declare_volume_command(volume))
 
 
 def object_frame(meta, volume_uuid, fit_scale=1):
@@ -3502,8 +3552,13 @@ def main(argv=None):
             else:
                 lines = snapshot_report(snapshot)
         except ValueError as error:
+            # This report takes the volume and a store as its own arguments,
+            # not the fit's.
+            undeclared = undeclared_volume_problem()
+            reported = undeclared_volume_problem(
+                every_pcl_selected=request.selector('point_collection').is_default, tool='report')
             for problem in getattr(error, 'problems', None) or [str(error)]:
-                print(f'error: {problem}', file=sys.stderr)
+                print(f'error: {problem.replace(undeclared, reported)}', file=sys.stderr)
             return 1
     print('\n'.join(lines))
     if args.json:
