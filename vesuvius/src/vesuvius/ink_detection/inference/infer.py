@@ -615,6 +615,27 @@ class FlatPatchReader:
             block = array[y0:y1, x0:x1, self.layer_indices]
         return np.asarray(block)
 
+    def source_slices(
+        self, y0: int, x0: int, out_h: int, out_w: int
+    ) -> tuple[slice, slice, slice] | None:
+        """H/W/Z slices of `read`'s output that hold source voxels, or None.
+
+        Everything outside them is zero padding (spatial overhang or a
+        short-depth window centred in the model's input depth).
+        """
+
+        source_y0, source_x0 = max(0, y0), max(0, x0)
+        source_y1 = min(self.height, y0 + out_h)
+        source_x1 = min(self.width, x0 + out_w)
+        if source_y1 <= source_y0 or source_x1 <= source_x0:
+            return None
+        depth_start = self.output_depth_start
+        return (
+            slice(source_y0 - y0, source_y1 - y0),
+            slice(source_x0 - x0, source_x1 - x0),
+            slice(depth_start, depth_start + self.layer_indices.size),
+        )
+
     def read(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
         """Read one padded H/W/Z patch with centered short-depth placement."""
 
@@ -678,7 +699,25 @@ class FlatBlockDataset(Dataset):
         # maps an all-zero patch to nonzero values.
         nonempty = int(patch_HWZ.any())
         patch_ZYX = np.moveaxis(patch_HWZ, -1, 0)
-        patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
+        source = self.reader.source_slices(
+            block.y0, block.x0, self.patch_size, self.patch_size
+        )
+        padded = source is not None and any(
+            (sl.stop - sl.start) != size
+            for sl, size in zip(source, patch_HWZ.shape)
+        )
+        if self.preprocessing == "tifxyz_robust" and padded:
+            # Robust statistics only over source voxels, padding stays zero,
+            # as in training (data/dataset.py normalizes image_valid_slices).
+            y_sl, x_sl, z_sl = source
+            normalized = np.zeros(patch_ZYX.shape, dtype=np.float32)
+            normalized[z_sl, y_sl, x_sl] = normalize_flat_patch(
+                np.ascontiguousarray(patch_ZYX[z_sl, y_sl, x_sl]),
+                self.preprocessing,
+            )
+            patch_ZYX = normalized
+        else:
+            patch_ZYX = normalize_flat_patch(patch_ZYX, self.preprocessing)
         image_CZYX = torch.from_numpy(patch_ZYX).unsqueeze(0)
         metadata = torch.tensor(
             [block.y0, block.x0, block.valid_h, block.valid_w, nonempty],

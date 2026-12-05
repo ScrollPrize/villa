@@ -550,3 +550,40 @@ def test_flat_inference_ignores_embedded_io_paths_and_keeps_reference_defaults(
     assert "stride=8 requested_overlap=0.500 blend_mode=hann" in caplog.text
     assert np.all(tifffile.imread(output) == 127)
     assert not any(path.name.startswith("ink_flat_infer_") for path in tmp_path.iterdir())
+
+
+def test_robust_normalization_ignores_short_depth_and_spatial_padding(tmp_path):
+    # #1481: with fewer source layers than the model's input depth (or a patch
+    # overhanging the canvas), the reader pads with zeros. Robust statistics must
+    # come from source voxels only and the padding must stay zero, as in training
+    # (data/dataset.py normalizes only image_valid_slices).
+    from vesuvius.ink_detection.inference.infer import Block, FlatBlockDataset
+
+    rng = np.random.default_rng(1481)
+    values_ZYX = rng.integers(90, 200, size=(4, 6, 6), dtype=np.uint8)
+    path = tmp_path / "short.zarr"
+    array = ZarrWriter.create(path, shape=values_ZYX.shape, chunks=values_ZYX.shape, dtype="u1")
+    array[:] = values_ZYX
+    layers = select_layer_indices(4, layer_start=None, layer_end=None, output_depth=8, direction="forward")
+    reader = FlatPatchReader(
+        input_path=path,
+        resolution="0",
+        depth_axis_first=True,
+        height=6,
+        width=6,
+        layer_indices=layers,
+        output_depth=8,
+        preprocessing="tifxyz_robust",
+    )
+    dataset = FlatBlockDataset(reader=reader, blocks=[Block(2, 2, 4, 4)], patch_size=8, preprocessing="tifxyz_robust")
+    image_CZYX, _ = dataset[0]
+    image = image_CZYX[0].numpy()
+
+    z, y, x = slice(2, 6), slice(0, 4), slice(0, 4)
+    expected = normalize_flat_patch(
+        np.ascontiguousarray(values_ZYX[:, 2:6, 2:6].astype(np.float32)), "tifxyz_robust"
+    )
+    np.testing.assert_allclose(image[z, y, x], expected, rtol=0, atol=1e-6)
+    padding = np.ones(image.shape, dtype=bool)
+    padding[z, y, x] = False
+    assert np.count_nonzero(image[padding]) == 0
