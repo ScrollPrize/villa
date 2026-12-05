@@ -1228,17 +1228,13 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
     const cv::Vec3f nearest = settings.reference_raycast.surface->coord(ptr);
     const cv::Vec3d target{nearest[0], nearest[1], nearest[2]};
 
-    {
-        auto* functor = new ReferenceRayOcclusionCost(trace_data.raw_volume,
-                                                      target,
-                                                      settings.reference_raycast.voxel_threshold,
-                                                      static_cast<double>(w),
-                                                      settings.reference_raycast.sample_step,
-                                                      settings.reference_raycast.max_distance);
-
-        auto* cost = new ceres::NumericDiffCostFunction<ReferenceRayOcclusionCost, ceres::CENTRAL, 1, 3>(functor);
-        problem.AddResidualBlock(cost, nullptr, &params.dpoints(p)[0]);
-    }
+    // ReferenceRayOcclusionCost is not added (#1914): its residual is
+    // weight * max(0, threshold - max_value) and it only reaches that line
+    // after a sample with max_value >= threshold, so it is zero on every path
+    // while still marching up to max_distance / sample_step samples seven
+    // times per evaluation (central differences). Adding it changed nothing
+    // but the solve time. Re-add it once a residual that charges papyrus met
+    // on the way to the reference is chosen.
 
     if (settings.reference_raycast.clearance_weight > 0.0 &&
         settings.reference_raycast.min_clearance > 0.0) {
