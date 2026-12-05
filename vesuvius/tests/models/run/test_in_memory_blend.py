@@ -127,6 +127,7 @@ def test_main_passes_in_memory_blend_settings(monkeypatch: pytest.MonkeyPatch, t
         "vesuvius.predict", *_required_args(tmp_path), "--device", "cpu",
         "--blend-in-memory", output, "--threshold", "--threshold_value", "0.3",
         "--blend_chunk_size", "128,128,128", "--blend_compression_level", "3",
+        "--blend-workers", "1",
     ])
 
     assert inference.main() == 0
@@ -134,6 +135,7 @@ def test_main_passes_in_memory_blend_settings(monkeypatch: pytest.MonkeyPatch, t
     assert config["output_path"] == output
     assert config["chunk_size"] == (128, 128, 128)
     assert config["compression_level"] == 3
+    assert config["num_workers"] == 1
     assert config["sigma_scale"] == 8.0
     assert config["finalize_config"].mode == "binary"
     assert config["finalize_config"].threshold == 0.3
