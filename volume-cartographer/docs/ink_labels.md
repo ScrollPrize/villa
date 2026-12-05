@@ -125,7 +125,10 @@ a few grid vertices with their positions (`grid_anchors`) and a SHA-256 of
 each file (null for a kind the save does not have). It is the save's
 manifest: it is written last, atomically, once every TIFF is in place, and
 `create_label_zarrs` converts exactly the masks it names, from bytes whose
-hash matches, or fails. The trainer reads the converted Zarrs.
+hash matches, or fails. The trainer reads the converted Zarrs. Cleaning the
+masks with `clean_labels` updates the sidecar the same way a save does (with
+a `.saving` record while it runs), so the next open in VC3D and the next
+conversion see the cleaned masks as this store's labels.
 
 * **Interrupted saves.** Before it replaces any file, a save writes
   `<seg>_inklabels[_vN].json.saving` with the new sidecar and the hash of

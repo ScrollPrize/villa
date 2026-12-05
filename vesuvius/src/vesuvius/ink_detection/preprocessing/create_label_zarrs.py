@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from dataclasses import dataclass
 import hashlib
 import logging
 from multiprocessing.process import BaseProcess
@@ -22,6 +23,7 @@ from vesuvius.ink_detection.data.segment import (
     Vc3dLabelMember,
     Vc3dLabelSet,
     parse_label_asset_path,
+    parse_label_image_path,
     read_vc3d_label_set,
     recorded_vc3d_generation,
     recorded_vc3d_label_kinds,
@@ -377,6 +379,21 @@ def _vc3d_output_problem(output_path: Path, label_set: Vc3dLabelSet) -> str | No
     )
 
 
+@dataclass(frozen=True)
+class PlainLabelSet:
+    """Label images of one segment version with no VC3D save: converted as found.
+
+    The run decides up front that a set is plain. Its Zarrs are staged and
+    published together, and only if the folder is still not a VC3D store
+    then; a first VC3D save made during the run fails the set instead.
+    """
+
+    directory: Path
+    prefix: str
+    version: int
+    paths: tuple[Path, ...]
+
+
 def _set_member(label_set: Vc3dLabelSet, input_path: Path) -> Vc3dLabelMember:
     parsed = parse_target_image(input_path)
     member = label_set.members.get(str(parsed["label_kind"])) if parsed else None
@@ -436,10 +453,14 @@ def convert_image(
     levels: int = DEFAULT_LEVELS,
     overwrite: bool = False,
     chunk_workers: int = 1,
-    label_set: Vc3dLabelSet | None = None,
+    label_set: Vc3dLabelSet | PlainLabelSet | None = None,
     stage_only: bool = False,
 ) -> dict[str, str]:
     """Convert one label or context image, skipping an existing output by default.
+
+    label_set is what the run decided the image belongs to: a VC3D save, a
+    plain set (no VC3D save; nothing is read to decide again), or None to
+    decide here for one image.
 
     A label TIFF of a VC3D save (label_set, read here when not given) is
     copied aside, and the copy is decoded only if its SHA-256 is the one the
@@ -454,6 +475,37 @@ def convert_image(
     )
     if label_set is None:
         label_set = read_vc3d_label_set(input_path)
+    if isinstance(label_set, PlainLabelSet):
+        if not overwrite and output_path.exists():
+            return {"status": "skipped", "input": str(input_path), "output": str(output_path)}
+        staged = _staging_path(output_path)
+        _remove_tree(staged)
+        try:
+            streamed = _convert_to(
+                input_path,
+                staged,
+                name=output_path.stem,
+                downsample_mode=downsample_mode,
+                levels=levels,
+                overwrite=True,
+                chunk_workers=chunk_workers,
+                extra_attrs=None,
+            )
+            if not stage_only:
+                _publish_staged_set([(staged, output_path)])
+        except BaseException:
+            _remove_tree(staged)
+            raise
+        result = {
+            "status": "staged" if stage_only else "written",
+            "input": str(input_path),
+            "output": str(output_path),
+            "downsample_mode": downsample_mode,
+            "streamed_tiled_tiff": str(streamed).lower(),
+        }
+        if stage_only:
+            result["staged"] = str(staged)
+        return result
     if label_set is None:
         if not overwrite and output_path.exists():
             return {"status": "skipped", "input": str(input_path), "output": str(output_path)}
@@ -534,7 +586,7 @@ def _convert_image_worker(
     levels: int,
     overwrite: bool,
     chunk_workers: int,
-    label_set: Vc3dLabelSet | None = None,
+    label_set: Vc3dLabelSet | PlainLabelSet | None = None,
 ) -> dict[str, str]:
     return convert_image(
         Path(input_path),
@@ -547,55 +599,119 @@ def _convert_image_worker(
 
 
 def _vc3d_set_key(image_path: Path) -> tuple[Path, str, int] | None:
-    parsed = parse_label_asset_path(image_path)
+    """The segment version a label image belongs to, matched as the scan matches."""
+    parsed = parse_label_image_path(image_path)
     if parsed is None:
         return None
-    return image_path.parent.resolve(), str(parsed["prefix"]), int(parsed["version_num"])
+    return (
+        image_path.parent.resolve(),
+        str(parsed["prefix"]).lower(),
+        int(parsed["version_num"]),
+    )
 
 
 def _vc3d_work(
     image_paths: Sequence[Path], errors: list[dict[str, str]]
-) -> tuple[list[tuple[Path, Vc3dLabelSet | None]], dict[tuple[Path, str, int], Vc3dLabelSet]]:
-    """Pair each input with its VC3D save, and add the save's other masks.
+) -> tuple[
+    list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]],
+    dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet],
+]:
+    """Decide, once and before converting anything, what each label set is.
 
-    A VC3D save's masks come from its manifest, not from the folder scan, so
-    a mask the scan missed (saved after it) is converted too. An input whose
-    save cannot be read (one in progress, for example) fails.
+    Each segment version's label images are either one VC3D save, read from
+    its manifest (its masks come from the manifest, not the scan, so a mask
+    the scan missed is converted too), or a plain set of the images the scan
+    found. Workers convert what this decides and never read a manifest on
+    their own. A set whose save cannot be read (one in progress, for
+    example) fails. Images that are not labels (context composites) are
+    converted on their own.
     """
-    sets: dict[tuple[Path, str, int], Vc3dLabelSet] = {}
+    sets: dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet] = {}
     refused: dict[tuple[Path, str, int], str] = {}
-    work: list[tuple[Path, Vc3dLabelSet | None]] = []
-    queued: set[Path] = set()
+    plain_paths: dict[tuple[Path, str, int], list[Path]] = {}
+    keyed: list[tuple[Path, tuple[Path, str, int] | None]] = []
     for image_path in image_paths:
         key = _vc3d_set_key(image_path)
-        label_set = None
-        if key is not None:
-            if key not in sets and key not in refused:
-                try:
-                    found = read_vc3d_label_set(image_path)
-                except ValueError as exc:
-                    refused[key] = str(exc)
+        if key is not None and key not in sets and key not in refused:
+            try:
+                found = read_vc3d_label_set(image_path)
+            except ValueError as exc:
+                refused[key] = str(exc)
+            else:
+                if found is not None:
+                    sets[key] = found
                 else:
-                    if found is not None:
-                        sets[key] = found
-            if key in refused:
-                errors.append({"input": str(image_path), "error": refused[key]})
-                continue
-            label_set = sets.get(key)
-        work.append((image_path, label_set))
+                    plain_paths[key] = []
+        if key in plain_paths:
+            plain_paths[key].append(image_path)
+        keyed.append((image_path, key))
+    for key, paths in plain_paths.items():
+        parsed = parse_label_image_path(paths[0])
+        sets[key] = PlainLabelSet(
+            paths[0].parent, str(parsed["prefix"]), int(parsed["version_num"]), tuple(paths)
+        )
+    work: list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]] = []
+    queued: set[Path] = set()
+    for image_path, key in keyed:
+        if key in refused:
+            errors.append({"input": str(image_path), "error": refused[key]})
+            continue
+        work.append((image_path, sets.get(key) if key is not None else None))
         queued.add(image_path.resolve())
     for label_set in sets.values():
-        for member in label_set.members.values():
-            if member.path.resolve() not in queued:
-                work.append((member.path, label_set))
-                queued.add(member.path.resolve())
+        if isinstance(label_set, Vc3dLabelSet):
+            for member in label_set.members.values():
+                if member.path.resolve() not in queued:
+                    work.append((member.path, label_set))
+                    queued.add(member.path.resolve())
     return work, sets
+
+
+def _publish_plain_set(
+    label_set: PlainLabelSet,
+    members: list[dict[str, str]],
+    failed: bool,
+    errors: list[dict[str, str]],
+    published: list[dict[str, str]],
+) -> None:
+    """Publish a plain set's staged Zarrs together, if it is still plain."""
+    problem = "another label image of this segment failed to convert" if failed else None
+    if problem is None and members:
+        try:
+            became = read_vc3d_label_set(label_set.paths[0]) is not None
+        except ValueError:
+            became = True
+        if became:
+            problem = (
+                f"{label_set.directory}: VC3D saved the {label_set.prefix} labels "
+                f"during conversion, so the images read may come from before and "
+                f"after that save; nothing was published, convert again"
+            )
+    if problem is None and members:
+        try:
+            _publish_staged_set(
+                [(Path(result["staged"]), Path(result["output"])) for result in members]
+            )
+        except OSError as exc:
+            problem = f"could not publish these label Zarrs ({exc}); the previous ones were kept"
+    if problem is not None:
+        reported = {Path(error["input"]).resolve() for error in errors}
+        for result in members:
+            _remove_tree(Path(result["staged"]))
+        for path in label_set.paths:
+            if path.resolve() not in reported:
+                errors.append({"input": str(path), "error": problem})
+        return
+    for result in members:
+        result.pop("staged")
+        result["status"] = "written"
+        published.append(result)
 
 
 def _publish_vc3d_sets(
     results: list[dict[str, str]],
     errors: list[dict[str, str]],
-    sets: dict[tuple[Path, str, int], Vc3dLabelSet],
+    sets: dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet],
 ) -> list[dict[str, str]]:
     """Publish each VC3D save's staged Zarrs together, or none of them.
 
@@ -614,6 +730,9 @@ def _publish_vc3d_sets(
             published.append(result)
     for key, label_set in sets.items():
         members = staged_by_set.get(key, [])
+        if isinstance(label_set, PlainLabelSet):
+            _publish_plain_set(label_set, members, key in failed_keys, errors, published)
+            continue
         problem = None
         if key in failed_keys:
             problem = "another mask of this VC3D save failed to convert"

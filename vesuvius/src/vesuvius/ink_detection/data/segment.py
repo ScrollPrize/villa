@@ -147,16 +147,106 @@ class Vc3dLabelSet:
         return [kind for _, kind in _LABEL_SUFFIXES if kind in self.members]
 
 
+# Label image extensions the converters accept, matched without regard to case.
+LABEL_IMAGE_EXTENSIONS = (".tif", ".tiff", ".png")
+
+
+def parse_label_image_path(path: str | Path) -> dict[str, object] | None:
+    """Parse a label image name as the converters do: any letter case, .png too.
+
+    Returns parse_label_asset_path's fields with the prefix spelled as in
+    the file name and the extension lower-cased, or None.
+    """
+    path = Path(path)
+    extension = path.suffix.lower()
+    if extension not in LABEL_IMAGE_EXTENSIONS:
+        return None
+    parser_suffix = ".tif" if extension == ".png" else extension
+    parsed = parse_label_asset_path(path.with_name(path.stem.lower() + parser_suffix))
+    if parsed is None:
+        return None
+    parsed["prefix"] = path.stem[: len(str(parsed["prefix"]))]
+    parsed["extension"] = extension
+    parsed["path"] = path
+    parsed["name"] = path.name
+    return parsed
+
+
 def _vc3d_sidecar_paths(label_path: Path) -> tuple[Path, Path, str, int, str] | None:
-    parsed = parse_label_asset_path(label_path)
-    if parsed is None or str(parsed["extension"]) not in {".tif", ".tiff"}:
+    parsed = parse_label_image_path(label_path)
+    if parsed is None:
         return None
     version_num = int(parsed["version_num"])
     version_suffix = f"_v{version_num}" if version_num > 1 else ""
     prefix = str(parsed["prefix"])
     sidecar = label_path.parent / f"{prefix}_inklabels{version_suffix}.json"
+    if not sidecar.exists():
+        # The sidecar is VC3D's spelling of the prefix; a label image named
+        # in another case belongs to it too.
+        wanted = sidecar.name.lower()
+        for candidate in sorted(label_path.parent.glob("*.json")):
+            if candidate.name.lower() == wanted:
+                sidecar = candidate
+                prefix = candidate.name[: len(prefix)]
+                break
     saving = sidecar.with_name(sidecar.name + ".saving")
     return sidecar, saving, prefix, version_num, version_suffix
+
+
+def _standalone_label_image(
+    directory: Path, prefix: str, suffix: str, version_suffix: str
+) -> Path | None:
+    """A label image of this kind beside a save, matched as the converters match.
+
+    The converters accept .tif, .tiff and .png in any letter case; when
+    several spellings exist, .tif comes first, then .tiff, then .png.
+    """
+    stem = f"{prefix}{suffix}{version_suffix}".lower()
+    found = [
+        path
+        for path in directory.iterdir()
+        if path.is_file()
+        and path.stem.lower() == stem
+        and path.suffix.lower() in LABEL_IMAGE_EXTENSIONS
+    ]
+    found.sort(key=lambda path: (LABEL_IMAGE_EXTENSIONS.index(path.suffix.lower()), path.name))
+    return found[0] if found else None
+
+
+def read_vc3d_manifest(sidecar: str | Path) -> dict:
+    """A VC3D sidecar whose "files" map names every mask kind with its hash.
+
+    Each kind maps to {"name", "sha256"} or null. Raises ValueError for
+    anything else.
+    """
+    sidecar = Path(sidecar)
+    problem = (
+        f"{sidecar}: not a complete VC3D label manifest; save the labels in VC3D "
+        f"again before converting them"
+    )
+    try:
+        manifest = json.loads(sidecar.read_text())
+        files = manifest["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError(problem) from None
+    if not isinstance(files, dict):
+        raise ValueError(problem)
+    for _, kind in _LABEL_SUFFIXES:
+        entry = files.get(kind)
+        if entry is not None and (
+            not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str)
+        ):
+            raise ValueError(problem)
+    return manifest
+
+
+def vc3d_generation(members: dict[str, "Vc3dLabelMember"]) -> str:
+    """The generation of a set of masks: a hash of each kind's hash."""
+    digest = hashlib.sha256()
+    for _, kind in _LABEL_SUFFIXES:
+        member = members.get(kind)
+        digest.update(f"{kind}:{member.sha256 if member else '-'}\n".encode())
+    return digest.hexdigest()
 
 
 def read_vc3d_label_set(label_path: str | Path) -> Vc3dLabelSet | None:
@@ -182,39 +272,21 @@ def read_vc3d_label_set(label_path: str | Path) -> Vc3dLabelSet | None:
         )
     if not sidecar.exists():
         return None
-    problem = (
-        f"{sidecar}: not a complete VC3D label manifest; save the labels in VC3D "
-        f"again before converting them"
-    )
-    try:
-        manifest = json.loads(sidecar.read_text())
-        files = manifest["files"]
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ValueError(problem) from None
-    if not isinstance(files, dict):
-        raise ValueError(problem)
+    files = read_vc3d_manifest(sidecar)["files"]
     members: dict[str, Vc3dLabelMember] = {}
     for suffix, kind in _LABEL_SUFFIXES:
         entry = files.get(kind)
         if entry is None:
-            # Not part of the save; a label TIFF of this kind beside it
+            # Not part of the save; a label image of this kind beside it
             # joins the set as it is now.
-            for extension in (".tif", ".tiff"):
-                path = directory / f"{prefix}{suffix}{version_suffix}{extension}"
-                if path.is_file():
-                    members[kind] = Vc3dLabelMember(path, _file_sha256(path), False)
-                    break
+            path = _standalone_label_image(directory, prefix, suffix, version_suffix)
+            if path is not None:
+                members[kind] = Vc3dLabelMember(path, _file_sha256(path), False)
             continue
-        if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
-            raise ValueError(problem)
         name = Path(str(entry.get("name") or "")).name
         path = directory / (name or f"{prefix}{suffix}{version_suffix}.tif")
         members[kind] = Vc3dLabelMember(path, entry["sha256"])
-    digest = hashlib.sha256()
-    for _, kind in _LABEL_SUFFIXES:
-        member = members.get(kind)
-        digest.update(f"{kind}:{member.sha256 if member else '-'}\n".encode())
-    return Vc3dLabelSet(directory, prefix, version_num, members, digest.hexdigest())
+    return Vc3dLabelSet(directory, prefix, version_num, members, vc3d_generation(members))
 
 
 def vc3d_label_generation(label_path: str | Path) -> str | None:

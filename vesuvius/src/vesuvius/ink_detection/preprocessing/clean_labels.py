@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
+from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +20,11 @@ from vc_reader import images
 from vc_reader.geometry import fill_holes as fill_mask_holes, label_components
 from tqdm.auto import tqdm
 
+from vesuvius.ink_detection.data.segment import (
+    Vc3dLabelSet,
+    read_vc3d_label_set,
+    read_vc3d_manifest,
+)
 from vesuvius.ink_detection.preprocessing.staged_write import (
     create_staged_output,
     discard_staged_output,
@@ -339,6 +348,207 @@ def process_one(
     }
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _write_json_atomically(path: Path, value: dict) -> None:
+    staged = create_staged_output(path)
+    try:
+        staged.write_text(json.dumps(value, indent=2))
+        publish_staged_output(staged, path)
+    finally:
+        discard_staged_output(staged)
+
+
+def _vc3d_paths(label_set: Vc3dLabelSet) -> tuple[Path, Path]:
+    version_suffix = f"_v{label_set.version}" if label_set.version > 1 else ""
+    sidecar = label_set.directory / f"{label_set.prefix}_inklabels{version_suffix}.json"
+    return sidecar, sidecar.with_name(sidecar.name + ".saving")
+
+
+def process_vc3d_set(
+    root: Path,
+    label_set: Vc3dLabelSet,
+    input_paths: Sequence[Path],
+    *,
+    min_component_size: int,
+    do_fill_holes: bool,
+    max_hole_area: int,
+    overwrite: bool,
+) -> List[Dict[str, str]]:
+    """Clean masks of one VC3D save and record them in its manifest.
+
+    The converter only trusts a VC3D store whose manifest names the bytes on
+    disk, so cleaning a save's masks updates the manifest the way a VC3D
+    save does: a .json.saving record first (readers refuse the store while
+    it exists), then the cleaned TIFFs, then the manifest with their hashes,
+    written atomically and marked as curated from the save's generation,
+    and only then the record is removed. A failure puts the original files
+    back. A save that is in progress or interrupted, or whose masks no
+    longer match its manifest, is refused.
+    """
+    sidecar, saving = _vc3d_paths(label_set)
+    by_path = {member.path.resolve(): kind for kind, member in label_set.members.items()}
+    results: List[Dict[str, str]] = []
+    todo: List[tuple[str, Path, Path, Path]] = []
+    for input_path in input_paths:
+        kind = by_path[input_path.resolve()]
+        member = label_set.members[kind]
+        output_path = output_path_for_input(input_path)
+        backup_path = backup_path_for_input(root, input_path)
+        if not overwrite and backup_path.exists():
+            if output_path == input_path:
+                results.append(
+                    {
+                        "status": "skipped",
+                        "input": str(input_path),
+                        "output": str(output_path),
+                        "backup": str(backup_path),
+                    }
+                )
+                continue
+            raise FileExistsError(
+                "Refusing to continue with partial prior output: "
+                f"backup_exists=True for input {input_path}"
+            )
+        if _file_sha256(input_path) != member.sha256:
+            raise ValueError(
+                f"{input_path} is not the file its VC3D save names; open the labels "
+                f"in VC3D and save them before cleaning"
+            )
+        todo.append((kind, input_path, output_path, backup_path))
+    if not todo:
+        return results
+
+    staged: Dict[Path, tuple[Path, str]] = {}
+    try:
+        for kind, input_path, output_path, _ in todo:
+            cleaned = clean_mask_image(
+                load_image(input_path),
+                min_component_size=min_component_size,
+                do_fill_holes=do_fill_holes,
+                max_hole_area=max_hole_area,
+            )
+            staged_output = create_staged_output(output_path)
+            staged[input_path] = (staged_output, "")
+            write_tiff(staged_output, cleaned)
+            staged[input_path] = (staged_output, _file_sha256(staged_output))
+
+        manifest = read_vc3d_manifest(sidecar)
+        updated = copy.deepcopy(manifest)
+        replaces: Dict[str, Dict[str, str]] = {}
+        for kind, input_path, output_path, _ in todo:
+            updated["files"][kind] = {
+                "name": output_path.name,
+                "sha256": staged[input_path][1],
+            }
+            replaces[kind] = {"sha256": label_set.members[kind].sha256}
+        updated["curated"] = {
+            "by": "vesuvius clean_labels",
+            "from_generation": label_set.generation,
+            "kinds": [kind for kind, *_ in todo],
+            "at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        if saving.exists():
+            raise ValueError(f"{saving} appeared: a VC3D save started; clean again later")
+        _write_json_atomically(
+            saving,
+            {"schema": "vc3d.ink_labels.saving/1", "sidecar": updated, "replaces": replaces},
+        )
+        done: List[tuple[Path, Path, Path]] = []
+        try:
+            for kind, input_path, output_path, backup_path in todo:
+                backup_path.parent.mkdir(parents=True, exist_ok=True)
+                if overwrite and backup_path.exists():
+                    backup_path.unlink()
+                shutil.move(str(input_path), str(backup_path))
+                done.append((input_path, output_path, backup_path))
+                publish_staged_output(staged[input_path][0], output_path)
+            _write_json_atomically(sidecar, updated)
+        except BaseException:
+            for input_path, output_path, backup_path in reversed(done):
+                if output_path != input_path:
+                    output_path.unlink(missing_ok=True)
+                shutil.move(str(backup_path), str(input_path))
+            saving.unlink(missing_ok=True)
+            raise
+        saving.unlink()
+    finally:
+        for staged_output, _ in staged.values():
+            discard_staged_output(staged_output)
+    for _, input_path, output_path, backup_path in todo:
+        results.append(
+            {
+                "status": "written",
+                "input": str(input_path),
+                "output": str(output_path),
+                "backup": str(backup_path),
+            }
+        )
+    return results
+
+
+def _process_set_worker(
+    root: str,
+    label_set: Vc3dLabelSet,
+    input_paths: List[str],
+    min_component_size: int,
+    do_fill_holes: bool,
+    max_hole_area: int,
+    overwrite: bool,
+) -> List[Dict[str, str]]:
+    return process_vc3d_set(
+        Path(root),
+        label_set,
+        [Path(path) for path in input_paths],
+        min_component_size=min_component_size,
+        do_fill_holes=do_fill_holes,
+        max_hole_area=max_hole_area,
+        overwrite=overwrite,
+    )
+
+
+def _plan(
+    image_paths: Sequence[Path], errors: List[Dict[str, str]]
+) -> tuple[List[Path], List[tuple[Vc3dLabelSet, List[Path]]]]:
+    """Split inputs into single images and the masks of each VC3D save.
+
+    A mask the save's manifest names is cleaned with the rest of that save,
+    so the manifest is updated once. Other images, including a label image
+    beside a save that its manifest does not name, are cleaned on their own.
+    """
+    singles: List[Path] = []
+    groups: Dict[tuple[Path, str, int], tuple[Vc3dLabelSet, List[Path]]] = {}
+    for image_path in image_paths:
+        try:
+            label_set = read_vc3d_label_set(image_path)
+        except ValueError as exc:
+            errors.append({"input": str(image_path), "error": str(exc)})
+            continue
+        member = None
+        if label_set is not None:
+            member = next(
+                (
+                    candidate
+                    for candidate in label_set.members.values()
+                    if candidate.in_manifest
+                    and candidate.path.resolve() == image_path.resolve()
+                ),
+                None,
+            )
+        if member is None:
+            singles.append(image_path)
+            continue
+        key = (label_set.directory.resolve(), label_set.prefix.lower(), label_set.version)
+        groups.setdefault(key, (label_set, []))[1].append(image_path)
+    return singles, list(groups.values())
+
+
 def _process_worker(
     root: str,
     input_path: str,
@@ -369,21 +579,25 @@ def run_processing(
 ) -> Dict[str, List[Dict[str, str]]]:
     results: List[Dict[str, str]] = []
     errors: List[Dict[str, str]] = []
+    singles, groups = _plan(image_paths, errors)
+    options = dict(
+        min_component_size=min_component_size,
+        do_fill_holes=do_fill_holes,
+        max_hole_area=max_hole_area,
+        overwrite=overwrite,
+    )
 
     if workers <= 1:
-        iterator = tqdm(image_paths, total=len(image_paths), desc="Cleaning", unit="file")
+        for label_set, paths in groups:
+            try:
+                results.extend(process_vc3d_set(root, label_set, paths, **options))
+            except Exception as exc:
+                for path in paths:
+                    errors.append({"input": str(path), "error": str(exc)})
+        iterator = tqdm(singles, total=len(singles), desc="Cleaning", unit="file")
         for image_path in iterator:
             try:
-                results.append(
-                    process_one(
-                        root,
-                        image_path,
-                        min_component_size=min_component_size,
-                        do_fill_holes=do_fill_holes,
-                        max_hole_area=max_hole_area,
-                        overwrite=overwrite,
-                    )
-                )
+                results.append(process_one(root, image_path, **options))
             except Exception as exc:
                 errors.append({"input": str(image_path), "error": str(exc)})
         return {"results": results, "errors": errors}
@@ -398,20 +612,39 @@ def run_processing(
                 do_fill_holes,
                 max_hole_area,
                 overwrite,
-            ): image_path
-            for image_path in image_paths
+            ): [image_path]
+            for image_path in singles
         }
+        for label_set, paths in groups:
+            future_map[
+                executor.submit(
+                    _process_set_worker,
+                    str(root),
+                    label_set,
+                    [str(path) for path in paths],
+                    min_component_size,
+                    do_fill_holes,
+                    max_hole_area,
+                    overwrite,
+                )
+            ] = paths
         for future in tqdm(
             concurrent.futures.as_completed(future_map),
             total=len(future_map),
             desc="Cleaning",
             unit="file",
         ):
-            image_path = future_map[future]
+            paths = future_map[future]
             try:
-                results.append(future.result())
+                outcome = future.result()
             except Exception as exc:
-                errors.append({"input": str(image_path), "error": str(exc)})
+                for path in paths:
+                    errors.append({"input": str(path), "error": str(exc)})
+                continue
+            if isinstance(outcome, list):
+                results.extend(outcome)
+            else:
+                results.append(outcome)
     return {"results": results, "errors": errors}
 
 

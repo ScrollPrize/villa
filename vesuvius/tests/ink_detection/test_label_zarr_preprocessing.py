@@ -795,3 +795,139 @@ def test_conversion_trusts_only_a_complete_vc3d_manifest(tmp_path):
     with pytest.raises(ValueError, match="not a complete VC3D label manifest"):
         convert_image(tmp_path / "seg_inklabels.tif", levels=2)
     assert not (tmp_path / "seg_inklabels.zarr").exists()
+
+
+def _first_vc3d_save(directory: Path) -> None:
+    """VC3D's first save over plain label TIFFs: new supervision, a validation mask."""
+    supervision = np.zeros((16, 16), dtype=np.uint8)
+    supervision[12, 12] = 255
+    tifffile.imwrite(directory / "seg_supervision_mask.tif", supervision)
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(directory / "seg_validation_mask.tif", validation)
+    _write_vc3d_manifest(directory)
+
+
+def _plain_labels(directory: Path) -> None:
+    tifffile.imwrite(directory / "seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    supervision = np.zeros((16, 16), dtype=np.uint8)
+    supervision[3, 3] = 255
+    tifffile.imwrite(directory / "seg_supervision_mask.tif", supervision)
+
+
+def _assert_one_complete_vc3d_set(directory: Path) -> None:
+    from vesuvius.ink_detection.data.segment import (
+        recorded_vc3d_generation,
+        recorded_vc3d_label_kinds,
+    )
+
+    kinds = ["inklabels", "supervision_mask", "validation_mask"]
+    outputs = [directory / f"seg_{kind}.zarr" for kind in kinds]
+    assert all(path.exists() for path in outputs)
+    assert len({recorded_vc3d_generation(path) for path in outputs}) == 1
+    assert all(recorded_vc3d_label_kinds(path) == kinds for path in outputs)
+
+
+def test_a_first_vc3d_save_during_a_one_worker_conversion_publishes_nothing(
+    tmp_path, monkeypatch
+):
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _plain_labels(tmp_path)
+    inputs = find_target_images(tmp_path)
+    real_convert = create_label_zarrs_module.convert_image
+    calls = []
+
+    def convert_then_first_save(path, **kwargs):
+        result = real_convert(path, **kwargs)
+        calls.append(path)
+        if len(calls) == 1:
+            _first_vc3d_save(tmp_path)
+        return result
+
+    monkeypatch.setattr(create_label_zarrs_module, "convert_image", convert_then_first_save)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
+    # The run decided the folder was plain TIFFs; it cannot publish that set
+    # once VC3D has saved over it.
+    assert list(outcome["errors"])
+    assert not [path for path in tmp_path.iterdir() if path.suffix == ".zarr"]
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(".")]
+
+    monkeypatch.setattr(create_label_zarrs_module, "convert_image", real_convert)
+    outcome = run_conversion(find_target_images(tmp_path), workers=1, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    _assert_one_complete_vc3d_set(tmp_path)
+
+
+def test_a_first_vc3d_save_during_a_four_worker_conversion_publishes_nothing(
+    tmp_path, monkeypatch
+):
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _plain_labels(tmp_path)
+    inputs = find_target_images(tmp_path)
+    real_plan = create_label_zarrs_module._vc3d_work
+
+    def plan_then_first_save(*args, **kwargs):
+        # The save lands after the run decided what it converts, before any
+        # worker reads a file.
+        planned = real_plan(*args, **kwargs)
+        _first_vc3d_save(tmp_path)
+        return planned
+
+    monkeypatch.setattr(create_label_zarrs_module, "_vc3d_work", plan_then_first_save)
+    outcome = run_conversion(inputs, workers=4, levels=2, overwrite=False)
+    assert list(outcome["errors"])
+    assert not [path for path in tmp_path.iterdir() if path.suffix == ".zarr"]
+
+    monkeypatch.setattr(create_label_zarrs_module, "_vc3d_work", real_plan)
+    outcome = run_conversion(find_target_images(tmp_path), workers=4, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    _assert_one_complete_vc3d_set(tmp_path)
+
+
+def test_cleaned_vc3d_labels_still_convert_and_interrupted_saves_are_refused(tmp_path):
+    import json
+
+    from vesuvius.ink_detection.data.segment import read_vc3d_label_set
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root = tmp_path / "labels"
+    store = root / "seg"
+    store.mkdir(parents=True)
+    _vc3d_store(store, 1, (3, 3))
+    before = read_vc3d_label_set(store / "seg_inklabels.tif")
+    assert main([str(root), "--workers", "1", "--levels", "2"]) == 0
+
+    # clean_labels rewrites the TIFFs and records them in the save's manifest.
+    assert clean_labels.main([str(root), "--workers", "1"]) == 0
+    after = read_vc3d_label_set(store / "seg_inklabels.tif")
+    assert after.generation != before.generation
+    manifest = json.loads((store / "seg_inklabels.json").read_text())
+    assert manifest["curated"]["from_generation"] == before.generation
+    assert not (store / "seg_inklabels.json.saving").exists()
+    assert main([str(root), "--workers", "1", "--levels", "2", "--overwrite"]) == 0
+    from vesuvius.ink_detection.data.segment import recorded_vc3d_generation
+
+    assert recorded_vc3d_generation(store / "seg_inklabels.zarr") == after.generation
+
+    # A save in progress is still refused by both commands.
+    (store / "seg_inklabels.json.saving").write_text("{}")
+    tiff_bytes = (store / "seg_inklabels.tif").read_bytes()
+    assert clean_labels.main([str(root), "--workers", "1", "--overwrite"]) == 1
+    assert (store / "seg_inklabels.tif").read_bytes() == tiff_bytes
+    assert main([str(root), "--workers", "1", "--levels", "2", "--overwrite"]) == 1
+
+
+def test_an_uppercase_tiff_validation_mask_joins_its_v1_vc3d_save(tmp_path):
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(tmp_path / "seg_validation_mask.TIFF", validation)
+    inputs = find_target_images(tmp_path)
+    assert len(inputs) == 3
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    _assert_one_complete_vc3d_set(tmp_path)

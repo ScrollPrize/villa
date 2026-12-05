@@ -68,19 +68,26 @@ A `label_version` in a `datasets` entry applies to that dataset and overrides
 the top-level one; entries without it use the top-level setting.
 
 Label Zarrs converted from a VC3D label store record which save they came
-from and which masks that save has. `create_label_zarrs` reads a save from
-its sidecar (`<segment>_inklabels[_vN].json`), which VC3D writes last and
-names every mask with its SHA-256; it refuses a store while a `.json.saving`
-record shows a save in progress, and a sidecar without that list. Each mask
-is copied aside and decoded only if the copy's hash is the one the sidecar
-names, so a save made during conversion fails the run instead of mixing
-masks. The save's masks are converted even when the folder scan missed one,
-are published together or not at all, and the command reports success only
-when every mask of the save has a Zarr from it, outputs it skipped included.
-A label TIFF beside a save that the sidecar does not name (a `.tiff`
-validation mask added by hand) joins the set as it is. Discovery refuses
-Zarrs that mix saves, versions, or plain and VC3D conversions, and a VC3D
-set missing one of its masks.
+from and which masks that save has. Before converting anything,
+`create_label_zarrs` decides once what each segment version's label images
+are: one VC3D save, read from its sidecar (`<segment>_inklabels[_vN].json`,
+which VC3D writes last and which names every mask with its SHA-256), or a
+plain set of the images the scan found. Workers convert what was decided and
+never read a sidecar on their own. A store is refused while a `.json.saving`
+record shows a save in progress, or when its sidecar has no file list.
+
+Each mask of a VC3D save is copied aside and decoded only if the copy's hash
+is the one the sidecar names, so a save made during conversion fails the run
+instead of mixing masks. The save's masks are converted even when the scan
+missed one, are published together or not at all, and the command reports
+success only when every mask of the save has a Zarr from it, outputs it
+skipped included. A plain set is also published together, and only if the
+folder is still not a VC3D store: a first VC3D save made during the run fails
+the set. A label image beside a save that the sidecar does not name (a
+`.tiff` or `.TIFF` validation mask added by hand) joins the set as it is; it
+is matched as the scan matches, in any letter case. Discovery refuses Zarrs
+that mix saves, versions, or plain and VC3D conversions, and a VC3D set
+missing one of its masks.
 
 ## Volume paths and disk cache
 
@@ -214,7 +221,11 @@ uv run --extra models python -m vesuvius.ink_detection.preprocessing.download_re
 
 `validate_segments` checks label binary encodings and TIFF/Zarr spatial shape;
 `clean_labels` rewrites matching label images as `{0,255}` TIFFs after optional
-component and hole cleanup; `merge_predictions` aggregates directional
+component and hole cleanup (masks of a VC3D save are cleaned together and
+recorded in its sidecar the way a VC3D save records them, with a `curated`
+entry naming the save they came from, so `create_label_zarrs` still converts
+them; a save in progress, or masks that no longer match their sidecar, are
+refused); `merge_predictions` aggregates directional
 prediction files; and `composite_from_zarr` writes max or mean TIFF projections.
 The downloader uses tifxyz patch geometry to copy only source chunks required
 by selected label patches. Use `--dry-run` to inspect its plan before writing.
