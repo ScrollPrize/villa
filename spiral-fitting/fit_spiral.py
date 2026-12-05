@@ -47,8 +47,9 @@ from checkpoint_migrations import (expand_gap_checkpoint_capacity,
 from devices import fit_device
 from fit_session import (AUTOSAVE_INTERVAL_ITERATIONS, check_fit_volume,
                          fit_level_scale, input_source_enabled, lasagna_enabled,
-                         lasagna_normal_inputs, outer_shell_required,
-                         resolve_lasagna_scale, scroll_at_fit_level,
+                         lasagna_normal_inputs, lasagna_packs_required,
+                         outer_shell_required, resolve_lasagna_scale,
+                         scroll_at_fit_level,
                          shell_losses_enabled, winding_inference_enabled)
 from lazy_moment_adamw import LazyMomentAdamW, robust_clip_
 
@@ -2102,8 +2103,7 @@ class FitContext:
         # lasagna stores
         # ==========================================================================
 
-        use_normals = (self.dense_normals_enabled
-                       and self.config['loss_weight_dense_normals'] > 0)
+        use_normals = 'normals' in lasagna_packs_required(self.config)
         self._ensure_sparse_volume_stores(
             use_normals=use_normals, progress=progress)
 

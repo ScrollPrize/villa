@@ -1105,8 +1105,11 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     z = torch.empty([num_points], device=device).uniform_(float(z_begin), float(z_end - 1))
     sin_theta, cos_theta = torch.sin(theta), torch.cos(theta)
     spiral_zyx = torch.stack([z, sin_theta * radius, cos_theta * radius], dim=-1)
-    radius_inner = radius - dr / 2
-    radius_outer = radius + dr / 2
+    # dense_spacing_trains_dr: the one-winding step carries the global spacing's gradient, so the spacing loss can
+    # move dr_per_winding (the fit's winding count) instead of only stretching the flow field.
+    step_dr = dr_per_winding if (compute_spacing and cfg['dense_spacing_trains_dr']) else dr
+    radius_inner = radius - step_dr / 2
+    radius_outer = radius + step_dr / 2
     spiral_inner = torch.stack([z, sin_theta * radius_inner, cos_theta * radius_inner], dim=-1)
     spiral_outer = torch.stack([z, sin_theta * radius_outer, cos_theta * radius_outer], dim=-1)
 
@@ -1144,10 +1147,11 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
     else:
         integration_zyx = None
 
+    sample_normals = compute_normals or (compute_spacing and cfg['dense_spacing_project_on_normal'])
     if backend == 'sparse_cuda':
         normal_indices = (
             torch.stack([zi, yi, xi], dim=-1)
-            if compute_normals
+            if sample_normals
             else torch.zeros([0, 3], dtype=torch.int64, device=device)
         )
         if compute_spacing:
@@ -1156,18 +1160,18 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
             grad_indices = torch.zeros([0, 3], dtype=torch.int64, device=device)
         normal_u8, grad_mag_u8 = lasagna_volume['store'].gather_pair(
             normal_indices, grad_indices, device)
-        if compute_normals:
+        if sample_normals:
             nx_u8, ny_u8 = normal_u8.unbind(dim=-1)
         if compute_spacing:
             grad_mag_u8 = grad_mag_u8.reshape(izi.shape)
     elif backend in ('dense', 'dense_test'):
-        if compute_normals:
+        if sample_normals:
             nx_u8 = volume[0, zi, yi, xi]
             ny_u8 = volume[1, zi, yi, xi]
         grad_mag_u8 = volume[2, izi, iyi, ixi] if compute_spacing else None
     else:
         raise ValueError(f'unsupported lasagna backend {backend!r}')
-    if compute_normals:
+    if sample_normals:
         target_normal, valid_normal = _decode_uint8_normal(nx_u8, ny_u8)  # zyx
         normal_weight = valid_normal * in_bounds.float()
 
@@ -1186,6 +1190,15 @@ def iter_lasagna_losses(slice_to_spiral_transform, dr_per_winding, lasagna_volum
         # Only score samples whose whole segment lies inside the valid field; a partially covered path
         # would under-integrate and unfairly compare against 1.
         spacing_weight = sample_valid.all(dim=-1).float()
+        if cfg['dense_spacing_project_on_normal']:
+            # grad_mag is |grad w|, so a segment at angle phi to the sheet normal crosses |grad w| * L * cos(phi)
+            # windings, not |grad w| * L: use density * |n . step| with the Lasagna normal n at the midpoint (a fixed
+            # target). Written this way, not as the length-weighted integral times cos, so the gradient moves the
+            # step only along n: through |step| it would also slide the surface along the sheet, where the tracks
+            # (per-slice curves) don't hold it, and the fit would tilt its steps instead of spacing them.
+            integrated_windings = ((density * sample_valid.float()).sum(dim=-1) / num_steps
+                                   * (target_normal * scroll_displacement).sum(dim=-1).abs())
+            spacing_weight = spacing_weight * normal_weight
         spacing_residual = (integrated_windings - 1.).abs()
         spacing_loss = (spacing_residual * spacing_weight).sum() / spacing_weight.sum().clamp(min=1)
         record_loss_samples('dense_spacing', spiral_zyx, spacing_residual,
