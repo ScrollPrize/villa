@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <tuple>
 
 namespace vc3d::fiber_map
@@ -157,6 +158,146 @@ double scaffoldControlPosition(const std::vector<double>& controlArcs, double ar
     const auto index = std::size_t(upper - controlArcs.begin()) - 1;
     const double span = controlArcs[index + 1] - controlArcs[index];
     return double(index) + (span > 0 ? (arc - controlArcs[index]) / span : 0.);
+}
+
+std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints)
+{
+    using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+    // A source is named by its edge (a link), its event (a crossing; an
+    // enclosure keeps the event that witnessed it but is a statement of its
+    // own), or by the constraint alone (a continuation link).
+    using Key = std::tuple<int, std::string, std::int64_t>;
+    std::map<Key, std::size_t> index;
+    std::vector<ScaffoldSourceConstraint> sources;
+    for (const auto& constraint : constraints) {
+        const auto kind = Kind(constraint.kind);
+        ScaffoldSourceKind source = ScaffoldSourceKind::Crossing;
+        Key key;
+        if (!constraint.edgeUuid.empty()) {
+            source = ScaffoldSourceKind::Link;
+            key = {0, constraint.edgeUuid, 0};
+        } else if (kind == Kind::Continuation) {
+            source = ScaffoldSourceKind::Continuation;
+            key = {1, std::string(), constraint.index};
+        } else if (constraint.event < 0) {
+            throw std::invalid_argument("scaffold sources: constraint " + std::to_string(constraint.index) +
+                                        " names neither its link nor its crossing");
+        } else if (kind == Kind::Enclosure) {
+            source = ScaffoldSourceKind::Enclosure;
+            key = {2, std::string(), constraint.event};
+        } else {
+            key = {3, std::string(), constraint.event};
+        }
+        auto found = index.find(key);
+        if (found == index.end()) {
+            ScaffoldSourceConstraint entry;
+            entry.kind = source;
+            entry.fiberA = constraint.fiberA;
+            entry.fiberB = constraint.fiberB;
+            entry.arcA = constraint.arcA;
+            entry.arcB = constraint.arcB;
+            found = index.emplace(key, sources.size()).first;
+            sources.push_back(std::move(entry));
+        }
+        if (!(constraint.residual > 0)) continue;
+        auto& entry = sources[found->second];
+        entry.cost += constraint.weight * constraint.residual;
+        if (kind == Kind::SignAtLeast || kind == Kind::SignAtMost) entry.signViolated = true;
+        else entry.windingViolated = true;
+    }
+    std::erase_if(sources, [](const ScaffoldSourceConstraint& source) { return !(source.cost > 0); });
+    return sources;
+}
+
+bool scaffoldSourceOn(const ScaffoldSourceConstraint& source, const std::string& fiberUuid, double arcFrom,
+                      double arcTo)
+{
+    const auto on = [&](const std::string& fiber, double arc) { return fiber == fiberUuid && arc >= arcFrom && arc <= arcTo; };
+    return on(source.fiberA, source.arcA) || on(source.fiberB, source.arcB);
+}
+
+std::vector<ScaffoldListedStretch> scaffoldListedStretches(
+    const std::vector<ScaffoldSourceConstraint>& violated,
+    const std::vector<vc::fiber_graph::ScaffoldStoredCrossing>& crossings,
+    const std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding>& windings,
+    const std::map<std::string, ScaffoldApprovalSpans>& approvals)
+{
+    std::vector<std::string> uuids;
+    std::map<std::string, std::int64_t> index;
+    std::vector<vc::fiber_graph::ScaffoldStretchFiber> fibers;
+    for (const auto& [uuid, spans] : approvals) {
+        // Only the fibers the run solved, placed among their controls.
+        if (!windings.contains(uuid) || spans.controlArcs.size() < 2) continue;
+        vc::fiber_graph::ScaffoldStretchFiber fiber;
+        fiber.length = spans.controlArcs.back();
+        fiber.cuts = spans.splitArcs;
+        fiber.broken = spans.brokenArcs;
+        for (const auto& ranges : spans.approvedArcs) fiber.approved.insert(fiber.approved.end(), ranges.begin(), ranges.end());
+        index.emplace(uuid, std::int64_t(fibers.size()));
+        uuids.push_back(uuid);
+        fibers.push_back(std::move(fiber));
+    }
+    const auto indexOf = [&](const std::string& uuid) {
+        const auto found = index.find(uuid);
+        return found == index.end() ? std::int64_t(-1) : found->second;
+    };
+    std::vector<vc::fiber_graph::ScaffoldStretchPlace> places;
+    for (const auto& crossing : crossings) {
+        const std::int64_t constraints = (crossing.signKnown ? 1 : 0) + (crossing.separation ? 1 : 0);
+        places.push_back({indexOf(crossing.fiberA), crossing.arcA, constraints});
+        places.push_back({indexOf(crossing.fiberB), crossing.arcB, constraints});
+    }
+    std::vector<vc::fiber_graph::ScaffoldStretchViolation> violations;
+    for (const auto& source : violated) {
+        const auto a = indexOf(source.fiberA), b = indexOf(source.fiberB);
+        violations.push_back({a, source.arcA, source.cost, b, source.arcB});
+        violations.push_back({b, source.arcB, source.cost, a, source.arcA});
+    }
+    vc::fiber_graph::ScaffoldStretchReport report;
+    std::vector<ScaffoldListedStretch> out;
+    for (const auto& computed : vc::fiber_graph::scaffoldStretches(fibers, places, violations, {}, report)) {
+        ScaffoldListedStretch stretch;
+        stretch.fiberUuid = uuids[std::size_t(computed.fiber)];
+        if (computed.other >= 0 && std::size_t(computed.other) < uuids.size())
+            stretch.otherUuid = uuids[std::size_t(computed.other)];
+        stretch.arcFrom = computed.piece.arcFrom;
+        stretch.arcTo = computed.piece.arcTo;
+        stretch.cost = computed.cost;
+        stretch.density = computed.cost / std::max(stretch.arcTo - stretch.arcFrom, 1.);
+        out.push_back(std::move(stretch));
+    }
+    return out;
+}
+
+std::optional<ScaffoldIterativePick> scaffoldIterativePick(const std::vector<ScaffoldListedStretch>& stretches,
+                                                           const std::vector<ScaffoldSourceConstraint>& violated,
+                                                           const std::optional<ScaffoldStretchRange>& skip)
+{
+    const auto rowOf = [](const ScaffoldListedStretch& stretch) {
+        return ScaffoldApprovalRow{stretch.cost, -1, stretch.arcTo - stretch.arcFrom, stretch.density};
+    };
+    const ScaffoldListedStretch* best = nullptr;
+    for (const auto& stretch : stretches) {
+        if (skip && stretch.fiberUuid == skip->fiberUuid && stretch.arcFrom < skip->arcTo && skip->arcFrom < stretch.arcTo)
+            continue;
+        if (!best || scaffoldApprovalRowBefore(rowOf(stretch), rowOf(*best), ScaffoldApprovalOrder::Density))
+            best = &stretch;
+    }
+    if (!best) return std::nullopt;
+    ScaffoldIterativePick pick;
+    pick.stretch = *best;
+    for (const auto& source : violated)
+        if (source.kind != ScaffoldSourceKind::Continuation && scaffoldSourceOn(source, best->fiberUuid, best->arcFrom, best->arcTo))
+            pick.marked.push_back(source);
+    std::stable_sort(pick.marked.begin(), pick.marked.end(), [](const auto& x, const auto& y) { return x.cost > y.cost; });
+    if (!pick.marked.empty()) {
+        const double half = 0.5 * pick.marked.front().cost;
+        pick.marked.erase(std::find_if(pick.marked.begin(), pick.marked.end(),
+                                       [&](const auto& source) { return source.cost < half; }),
+                          pick.marked.end());
+    }
+    return pick;
 }
 
 std::vector<ScaffoldSegment> scaffoldApprovalSegments(

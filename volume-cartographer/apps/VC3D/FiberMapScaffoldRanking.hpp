@@ -180,6 +180,73 @@ struct ScaffoldSegment {
     const std::vector<vc::fiber_graph::ScaffoldStoredResidual>& residuals,
     const std::map<std::string, ScaffoldApprovalSpans>& fibers, const ScaffoldSegmentOptions& options = {});
 
+// One raw constraint of a run - what a crossing measured, a map link states,
+// an enclosure bounds or a continuation link holds - with what the solve made
+// of it. The solve expands a raw constraint into several constraints: a
+// crossing into its sign bound and its separation, a fractional separation
+// into the two whole windings around it, each with its share of the weight.
+// A stored constraint names its source (ScaffoldStoredConstraint::event for a
+// crossing or an enclosure, edgeUuid for a link), so they are one here again.
+enum class ScaffoldSourceKind { Crossing, Link, Enclosure, Continuation };
+struct ScaffoldSourceConstraint {
+    ScaffoldSourceKind kind = ScaffoldSourceKind::Crossing;
+    std::string fiberA, fiberB;
+    double arcA = 0, arcB = 0;
+    // weight x residual summed over its constraints the solve left violated.
+    double cost = 0;
+    // Which of its statements the solve broke: a winding step (a separation,
+    // a link, an enclosure, a continuation) or a sign bound.
+    bool windingViolated = false, signViolated = false;
+};
+// The raw constraints of a run's constraints that the solve left violated, in
+// the order their first constraint appears.
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+
+// The stretches a stored run asks to be approved: what the approval dock
+// lists as "violated stretches" and iterative annotation walks through
+// (vc::fiber_graph::scaffoldStretches). Derived from the raw constraints the
+// run left violated, its crossings and what is approved now, on the fibers
+// the run solved that have at least two controls. Highest cost first.
+struct ScaffoldListedStretch {
+    std::string fiberUuid;
+    // The other fiber of the stretch's worst violation; empty when that is
+    // not a solved fiber.
+    std::string otherUuid;
+    double arcFrom = 0, arcTo = 0;
+    // Summed cost of the violated constraints on it, and cost per voxel.
+    double cost = 0, density = 0;
+};
+[[nodiscard]] std::vector<ScaffoldListedStretch> scaffoldListedStretches(
+    const std::vector<ScaffoldSourceConstraint>& violated,
+    const std::vector<vc::fiber_graph::ScaffoldStoredCrossing>& crossings,
+    const std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding>& windings,
+    const std::map<std::string, ScaffoldApprovalSpans>& approvals);
+
+// Whether a raw constraint is anchored on a stretch of a fiber.
+[[nodiscard]] bool scaffoldSourceOn(const ScaffoldSourceConstraint&, const std::string& fiberUuid, double arcFrom,
+                                    double arcTo);
+
+// A stretch of one fiber, as arcs of a run: what iterative annotation skips.
+struct ScaffoldStretchRange {
+    std::string fiberUuid;
+    double arcFrom = 0, arcTo = 0;
+};
+
+// What iterative annotation opens next: the listed stretch with the highest
+// cost per voxel that does not overlap `skip` (same fiber, overlapping arcs),
+// and the violated raw constraints on it that are marked: the most expensive
+// one and every one costing at least half of it. Continuation links lie on
+// the fiber itself and are never among them. nullopt when no stretch is left.
+struct ScaffoldIterativePick {
+    ScaffoldListedStretch stretch;
+    // Most expensive first.
+    std::vector<ScaffoldSourceConstraint> marked;
+};
+[[nodiscard]] std::optional<ScaffoldIterativePick> scaffoldIterativePick(
+    const std::vector<ScaffoldListedStretch>& stretches, const std::vector<ScaffoldSourceConstraint>& violated,
+    const std::optional<ScaffoldStretchRange>& skip);
+
 // What a selected row asks the map to show: the control ranges to draw - a
 // stretch, or the two pieces a constraint's anchors lie on - and the fibers
 // they are on. A row always names stretches: there is no whole-fiber form of

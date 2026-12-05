@@ -35,9 +35,10 @@
 #include "vc/core/util/Rect3D.hpp"
 #include "OpenDataVolumeOrientation.hpp"
 
+#include "FiberMapScaffoldRanking.hpp"
+#include "LineAnnotationController.hpp"
+
 class CState;
-class LineAnnotationController;
-namespace vc3d::fiber_map { struct ScaffoldCycleOpen; }
 struct FiberMapSnapshotDecodeState;
 class QCheckBox;
 class QDockWidget;
@@ -216,6 +217,26 @@ private:
     // tab, each a little past the cycle's relations at its ends, with those
     // relations marked.
     void openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle);
+    // The relations that end on a fiber, seen from it and placed on its
+    // stored line, as an approval window marks them.
+    [[nodiscard]] std::vector<LineAnnotationController::ApprovalCrossing> scaffoldMarkedRelations(
+        uint64_t fiberId, const std::string& fiberUuid,
+        const std::vector<vc3d::fiber_map::ScaffoldCycleOpen::Relation>& relations) const;
+    // Iterative annotation (docs/fiber_approval_workflow.md): the stretch
+    // with the highest cost per voxel opens for approval, the next one is
+    // prepared on a worker meanwhile, from the newest solve, and opens when
+    // the window closes.
+    struct IterativeAnnotation;
+    std::shared_ptr<IterativeAnnotation> _iterative;
+    void startIterativeAnnotation();
+    void stopIterativeAnnotation(const QString& why);
+    // Starts preparing the next stretch unless a preparation is running (it
+    // starts again when it finishes behind the current inputs).
+    void prepareIterativeStretch();
+    // What the pick reads changed: the selected solve or the approvals.
+    void iterativeInputsChanged();
+    // Opens the prepared stretch when it is ready for the current inputs.
+    void openPreparedIterativeStretch();
     // What opening a stretch needs: the fiber, the stretch as a range of its
     // stored line points (-1 when no arcs name one) and its length. Hands
     // the selected solve's normals over; says why in a dialog when it

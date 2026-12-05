@@ -391,20 +391,41 @@ std::optional<ScaffoldSolveController::RunFiberNormals> ScaffoldSolveController:
     const auto winding = view->windings.find(fiberUuid);
     if (winding == view->windings.end() || !winding->second.normalSign)
         return fail(tr("the selected solve solved no normal for this fiber"));
+    const auto source = runNormalsSource(why);
+    if (!source) return std::nullopt;
+    return readRunFiberNormals(*source, fiberUuid, *winding->second.normalSign, why);
+}
+
+std::optional<ScaffoldSolveController::RunNormalsSource> ScaffoldSolveController::runNormalsSource(QString* why) const
+{
+    const auto* view = selected();
     const auto store = attachment();
     const auto session = _state ? _state->objectStoreSession() : nullptr;
-    if (!store || !session) return fail(tr("no object store is attached"));
-    const double sign = double(*winding->second.normalSign);
+    if (!view || !store || !session) {
+        if (why) *why = !view ? tr("no solve is selected") : tr("no object store is attached");
+        return std::nullopt;
+    }
+    return RunNormalsSource{session, *store, _frameVolume, view->run.runUuid};
+}
+
+std::optional<ScaffoldSolveController::RunFiberNormals> ScaffoldSolveController::readRunFiberNormals(
+    const RunNormalsSource& source, const std::string& fiberUuid, std::int64_t normalSign, QString* why)
+{
+    const auto fail = [&](const QString& reason) -> std::optional<RunFiberNormals> {
+        if (why) *why = reason;
+        return std::nullopt;
+    };
+    const double sign = double(normalSign);
     std::optional<RunFiberNormals> out;
     QString reason;
     try {
-        session->readStore(*store, [&](const vc::objects::StoreReader& reader, const auto&) {
+        source.session->readStore(source.store, [&](const vc::objects::StoreReader& reader, const auto&) {
             const auto revision = reader.currentObject(fiberUuid);
             if (!revision) { reason = tr("the fiber is no longer in the store"); return; }
             auto content = vc::objects::fiberPieceContent(reader, *revision);
-            if (!_frameVolume.empty() && !content.linePoints.empty()) {
+            if (!source.frameVolume.empty() && !content.linePoints.empty()) {
                 const vc::objects::GeometrySnapshot snapshot(reader);
-                const auto transformed = snapshot.viewTransformedAt(*revision, _frameVolume, 1.);
+                const auto transformed = snapshot.viewTransformedAt(*revision, source.frameVolume, 1.);
                 content.linePoints = transformed.points("line_points", 0, content.linePoints.size());
                 content.controlPoints = transformed.points("control_points", 0, content.controlPoints.size());
             }
@@ -413,7 +434,7 @@ std::optional<ScaffoldSolveController::RunFiberNormals> ScaffoldSolveController:
             const auto range = vc::geometry::annotatedLineRange(content.controlPoints, content.linePoints);
             // The normals row the run itself references: no search, and an
             // error when the reference does not resolve.
-            const auto gauge = vc::fiber_graph::readScaffoldRunFiberNormals(reader, view->run.runUuid, fiberUuid, range.size());
+            const auto gauge = vc::fiber_graph::readScaffoldRunFiberNormals(reader, source.runUuid, fiberUuid, range.size());
             out.emplace();
             out->points.reserve(range.size());
             out->normals.reserve(range.size());
@@ -1204,6 +1225,16 @@ ScaffoldSolverPanel::ScaffoldSolverPanel(ScaffoldSolveController* controller, QW
     buttonLayout->addWidget(_cancelButton);
     layout->addWidget(buttons);
 
+    _iterativeButton = new QPushButton(tr("Iterative annotation"), this);
+    _iterativeButton->setObjectName(QStringLiteral("fiberMapIterativeAnnotation"));
+    _iterativeButton->setCheckable(true);
+    _iterativeButton->setToolTip(tr("Open the stretch with the highest cost per voxel of the selected solve for\n"
+                                    "approval, its most expensive violated constraints highlighted. Closing\n"
+                                    "the window opens the next one, prepared in the background from the\n"
+                                    "newest solve; a window that changed something solves again. Press\n"
+                                    "again to stop."));
+    layout->addWidget(_iterativeButton);
+
     _progressBar = new QProgressBar(this);
     _progressBar->setObjectName(QStringLiteral("fiberMapSolveProgressBar"));
     _progressBar->setTextVisible(false);
@@ -1229,6 +1260,7 @@ ScaffoldSolverPanel::ScaffoldSolverPanel(ScaffoldSolveController* controller, QW
     layout->addStretch(1);
 
     connect(_runButton, &QPushButton::clicked, this, [this]() { emit solveRequested(); });
+    connect(_iterativeButton, &QPushButton::toggled, this, [this](bool on) { emit iterativeToggled(on); });
     connect(_cancelButton, &QPushButton::clicked, this, [this]() {
         if (_controller) _controller->cancelSolve();
     });
@@ -1316,6 +1348,13 @@ void ScaffoldSolverPanel::updateEnabled()
     _runButton->setEnabled(!busy && !_volume.empty());
     _cancelButton->setEnabled(busy);
     if (_volume.empty()) _runButton->setToolTip(tr("The map has no annotation volume to solve in."));
+}
+
+void ScaffoldSolverPanel::setIterative(bool on)
+{
+    const QSignalBlocker block(_iterativeButton);
+    _iterativeButton->setChecked(on);
+    _iterativeButton->setText(on ? tr("Stop iterative annotation") : tr("Iterative annotation"));
 }
 
 ScaffoldSolveRequest ScaffoldSolverPanel::request() const
@@ -1777,48 +1816,34 @@ void ScaffoldApprovalPanel::rebuild()
         return entry;
     };
     // The stretches: derived here, from what the selected solve left violated
-    // and what is approved now (scaffoldStretches). A solve does not hold
-    // stretches; an approval moves this list at once.
+    // and what is approved now (scaffoldListedStretches). A solve does not
+    // hold stretches; an approval moves this list at once.
     static const std::map<std::string, ScaffoldApprovalSpans> noApprovals;
     const auto& approvals = _controller ? _controller->approvals() : noApprovals;
-    std::vector<std::string> stretchUuids;
-    std::map<std::string, std::int64_t> stretchIndex;
-    std::vector<vc::fiber_graph::ScaffoldStretchFiber> stretchFibers;
-    for (const auto& [uuid, spans] : approvals) {
-        // Only the fibers this run solved, placed among their controls.
-        if (!view->windings.contains(uuid) || spans.controlArcs.size() < 2) continue;
-        vc::fiber_graph::ScaffoldStretchFiber fiber;
-        fiber.length = spans.controlArcs.back();
-        fiber.cuts = spans.splitArcs;
-        fiber.broken = spans.brokenArcs;
-        for (const auto& ranges : spans.approvedArcs) fiber.approved.insert(fiber.approved.end(), ranges.begin(), ranges.end());
-        stretchIndex.emplace(uuid, std::int64_t(stretchFibers.size()));
-        stretchUuids.push_back(uuid);
-        stretchFibers.push_back(std::move(fiber));
+    const auto strategy = Strategy(_strategyCombo->currentData().toInt());
+    // The violated raw constraints: a crossing's split separation is one
+    // constraint with its summed cost, as the solve's rows name its source.
+    std::vector<ScaffoldSourceConstraint> violated;
+    std::vector<ScaffoldListedStretch> stretches;
+    if (strategy == Strategy::Stretches) {
+        if (view->constraints.empty()) {
+            _summaryLabel->setText(tr("The selected solve was saved without its constraints, so its stretches cannot "
+                                      "be listed. Press Solve in the scaffold solver dock."));
+            _rebuilding = false;
+            return;
+        }
+        try {
+            violated = scaffoldViolatedSources(view->constraints);
+        } catch (const std::exception& problem) {
+            _summaryLabel->setText(tr("The selected solve's constraints cannot be read: %1")
+                                       .arg(QString::fromUtf8(problem.what())));
+            _rebuilding = false;
+            return;
+        }
+        stretches = scaffoldListedStretches(violated, view->crossings, view->windings, approvals);
     }
-    const auto indexOf = [&](const std::string& uuid) {
-        const auto found = stretchIndex.find(uuid);
-        return found == stretchIndex.end() ? std::int64_t(-1) : found->second;
-    };
-    std::vector<vc::fiber_graph::ScaffoldStretchPlace> stretchPlaces;
-    for (const auto& crossing : view->crossings) {
-        const std::int64_t constraints = (crossing.signKnown ? 1 : 0) + (crossing.separation ? 1 : 0);
-        stretchPlaces.push_back({indexOf(crossing.fiberA), crossing.arcA, constraints});
-        stretchPlaces.push_back({indexOf(crossing.fiberB), crossing.arcB, constraints});
-    }
-    std::vector<vc::fiber_graph::ScaffoldStretchViolation> stretchViolations;
-    for (const auto& residual : view->residuals) {
-        const double cost = residual.weight * residual.residual;
-        const auto a = indexOf(residual.fiberA), b = indexOf(residual.fiberB);
-        stretchViolations.push_back({a, residual.arcA, cost, b, residual.arcB});
-        stretchViolations.push_back({b, residual.arcB, cost, a, residual.arcA});
-    }
-    vc::fiber_graph::ScaffoldStretchReport stretchReport;
-    const auto stretches =
-        vc::fiber_graph::scaffoldStretches(stretchFibers, stretchPlaces, stretchViolations, {}, stretchReport);
     std::map<std::string, std::vector<ScaffoldFiberCrossing>> crossingsOfFiber;
     const QString check = QStringLiteral("\u2713");
-    const auto strategy = Strategy(_strategyCombo->currentData().toInt());
     // How much of a stretch is approved, per aspect, 0 to 1.
     const auto approvedShares = [&](const std::string& uuid, double arcFrom, double arcTo) {
         std::array<double, 2> approved{0., 0.};
@@ -1933,21 +1958,7 @@ void ScaffoldApprovalPanel::rebuild()
             entries.push_back(std::move(entry));
         }
     }
-    for (const auto& computed : stretches) {
-        if (strategy != Strategy::Stretches) break;
-        // The row's values under the names the columns below read.
-        struct {
-            std::string fiberA, fiberB;
-            double residual = 0, weight = 0;
-            std::int64_t target = 0;
-        } stretch;
-        stretch.fiberA = stretchUuids[std::size_t(computed.fiber)];
-        if (computed.other >= 0 && std::size_t(computed.other) < stretchUuids.size())
-            stretch.fiberB = stretchUuids[std::size_t(computed.other)];
-        stretch.residual = computed.cost;
-        stretch.weight = double(computed.constraints);
-        stretch.target = computed.violations;
-        const auto& piece = computed.piece;
+    for (const auto& listed : stretches) {
         // Per aspect: how much of the stretch is approved, 0 to 1.
         std::array<double, 2> approved{0., 0.};
         // Violated on the stretch, by what the constraint is about: the side
@@ -1955,28 +1966,25 @@ void ScaffoldApprovalPanel::rebuild()
         std::int64_t crossings = 0, reviewed = 0, signed_ = 0, signViolated = 0, separations = 0, windingViolated = 0;
         std::int64_t continuations = 0, continuationsBroken = 0;
         for (const auto& link : view->continuations) {
-            if (link.fiber != stretch.fiberA || link.arc < piece.arcFrom || link.arc > piece.arcTo) continue;
+            if (link.fiber != listed.fiberUuid || link.arc < listed.arcFrom || link.arc > listed.arcTo) continue;
             ++continuations;
             if (link.residual > 0) ++continuationsBroken;
         }
-        for (const auto& residual : view->residuals) {
-            const auto on = [&](const std::string& fiber, double arc) {
-                return fiber == stretch.fiberA && arc >= piece.arcFrom && arc <= piece.arcTo;
-            };
-            if (!on(residual.fiberA, residual.arcA) && !on(residual.fiberB, residual.arcB)) continue;
+        for (const auto& source : violated) {
             // A broken continuation link has its own column.
-            if (residual.kind == std::int64_t(ScaffoldConstraintKind::Continuation)) continue;
-            const bool sign = residual.kind == std::int64_t(ScaffoldConstraintKind::SignAtLeast) ||
-                              residual.kind == std::int64_t(ScaffoldConstraintKind::SignAtMost);
-            ++(sign ? signViolated : windingViolated);
+            if (source.kind == ScaffoldSourceKind::Continuation ||
+                !scaffoldSourceOn(source, listed.fiberUuid, listed.arcFrom, listed.arcTo))
+                continue;
+            if (source.signViolated) ++signViolated;
+            if (source.windingViolated) ++windingViolated;
         }
         if (_controller) {
-            approved = approvedShares(stretch.fiberA, piece.arcFrom, piece.arcTo);
-            auto list = crossingsOfFiber.find(stretch.fiberA);
+            approved = approvedShares(listed.fiberUuid, listed.arcFrom, listed.arcTo);
+            auto list = crossingsOfFiber.find(listed.fiberUuid);
             if (list == crossingsOfFiber.end())
-                list = crossingsOfFiber.emplace(stretch.fiberA, _controller->crossingsOf(stretch.fiberA)).first;
+                list = crossingsOfFiber.emplace(listed.fiberUuid, _controller->crossingsOf(listed.fiberUuid)).first;
             for (const auto& crossing : list->second) {
-                if (crossing.arc < piece.arcFrom || crossing.arc > piece.arcTo) continue;
+                if (crossing.arc < listed.arcFrom || crossing.arc > listed.arcTo) continue;
                 ++crossings;
                 if (crossing.state != 0) ++reviewed;
                 if (crossing.signKnown) ++signed_;
@@ -1984,11 +1992,11 @@ void ScaffoldApprovalPanel::rebuild()
             }
         }
         QString where;
-        auto entry = stretchEntry(stretch.fiberA, piece.arcFrom, piece.arcTo, where);
-        const double length = piece.arcTo - piece.arcFrom;
-        entry.row.keys.cost = stretch.residual;
-        entry.row.keys.density = stretch.residual / std::max(length, 1.);
-        entry.row.otherUuid = stretch.fiberB;
+        auto entry = stretchEntry(listed.fiberUuid, listed.arcFrom, listed.arcTo, where);
+        const double length = listed.arcTo - listed.arcFrom;
+        entry.row.keys.cost = listed.cost;
+        entry.row.keys.density = listed.density;
+        entry.row.otherUuid = listed.otherUuid;
         entry.row.reviewedShare = crossings > 0 ? double(reviewed) / double(crossings) : 0.;
         entry.row.violated = double(windingViolated);
         entry.row.signViolated = double(signViolated);
@@ -1997,7 +2005,7 @@ void ScaffoldApprovalPanel::rebuild()
         // stretch only reaches a margin into an approved neighbour, which
         // is not an approval of it.
         const auto approvalText = [&](double share) {
-            const double length = piece.arcTo - piece.arcFrom;
+            const double length = listed.arcTo - listed.arcFrom;
             return share * length >= length - 0.5 ? check : QString();
         };
         entry.row.approvedShare = approved;
@@ -2006,9 +2014,9 @@ void ScaffoldApprovalPanel::rebuild()
                    << tr("%1/%2").arg(windingViolated).arg(std::max(separations, windingViolated))
                    << tr("%1/%2").arg(signViolated).arg(std::max(signed_, signViolated))
                    << tr("%1/%2").arg(continuationsBroken).arg(continuations) << where
-                   << QString::number(stretch.residual, 'f', 3)
+                   << QString::number(listed.cost, 'f', 3)
                    << QString::number(1000. * entry.row.keys.density, 'f', 3) << QString::number(length, 'f', 0)
-                   << label(stretch.fiberA);
+                   << label(listed.fiberUuid);
         entries.push_back(std::move(entry));
     }
     // Offer every component the rows actually name, keeping the chosen one
@@ -2092,9 +2100,9 @@ void ScaffoldApprovalPanel::rebuild()
     }
     _summaryLabel->setText(filter >= 0
         ? tr("%1 stretches to approve in component %2; the solve left %3 constraints violated")
-              .arg(entries.size()).arg(filter).arg(view->residuals.size())
+              .arg(entries.size()).arg(filter).arg(violated.size())
         : tr("%1 stretches to approve; the solve left %2 constraints violated")
-              .arg(entries.size()).arg(view->residuals.size()));
+              .arg(entries.size()).arg(violated.size()));
     _rebuilding = false;
     applySelection();
 }

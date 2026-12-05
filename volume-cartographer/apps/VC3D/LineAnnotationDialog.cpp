@@ -2668,18 +2668,15 @@ void LineAnnotationDialog::layoutApprovalCrossingBar()
         const QPoint onLine = toParent(vc3d::line_annotation::generatedStripLinePositionToScene(
             viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap));
         if (onLine.x() < area.left() || onLine.x() > area.right()) continue;
-        // The other fiber's crossing point in this strip decides the edge.
+        // The other fiber's crossing point in this strip decides the edge. It
+        // is placed in this crossing's cross-section: its offset across the
+        // strip there. A search for the nearest strip point instead finds
+        // anything for a point off the strip, the fiber itself included.
         QPoint target = onLine;
-        if (std::isfinite(crossing.otherPoint[0]) && !_generatedViews.lineBreaks.empty()) {
-            // A joined line: the other fiber may be a stretch of this same
-            // strip, so its point is placed in this crossing's cross-section.
+        if (std::isfinite(crossing.otherPoint[0]))
             if (const auto scene = vc3d::line_annotation::generatedStripCrossSectionPointToScene(
                     viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap, crossing.otherPoint))
                 target = toParent(*scene);
-        } else if (std::isfinite(crossing.otherPoint[0])) {
-            const QPointF scene = viewer->volumeToScene(crossing.otherPoint);
-            if (std::isfinite(scene.x()) && std::isfinite(scene.y())) target = toParent(scene);
-        }
         const int edge = target.y() > onLine.y() ? 1 : 0;
         // The dropdown where it fits beside what is placed on its edge, the
         // small button otherwise; the button moves to a further row if needed.

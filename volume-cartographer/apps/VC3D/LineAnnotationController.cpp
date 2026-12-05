@@ -183,7 +183,7 @@ struct LineAnnotationController::LineAnnotationSession {
     // The crossings last shown, in the order the window numbers them.
     std::vector<LineAnnotationController::ApprovalCrossing> approvalCrossings;
     // The relations of the opened cycle on this fiber.
-    std::vector<LineAnnotationController::ApprovalCrossing> approvalCycleRelations;
+    std::vector<LineAnnotationController::ApprovalCrossing> approvalMarkedRelations;
     // A cycle's approval window (openCycleApproval). Its session owns no
     // fiber: it shows the stretches of `cycleParts` end to end, each the
     // line points [firstPoint, lastPoint] of an approval session of its own
@@ -2331,9 +2331,11 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
         // members are gone: the cleanup installs a running save and applies
         // queued edits, none of which may reach the dialog any more.
         QString changedApproval;
+        bool approvalWindow = false;
         for (auto& pane : _panes)
             if (pane.dialog.data() == dialog) {
                 pane.dialog = nullptr;
+                approvalWindow = approvalWindow || (pane.session && pane.session->approvalMode);
                 if (pane.session && pane.session->approvalMode && pane.session->approvalChanged)
                     changedApproval = QString::fromStdString(pane.session->fiberUuid);
                 // A cycle's window: a change on any of its fibers.
@@ -2343,6 +2345,7 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
                             changedApproval = QString::fromStdString(part.session->fiberUuid);
             }
         closeWindowlessPane(surfaceName);
+        if (approvalWindow) emit approvalWindowClosed(QString::fromStdString(surfaceName), !changedApproval.isEmpty());
         if (!changedApproval.isEmpty()) emit fiberApprovalChanged(changedApproval);
     });
 
@@ -4454,9 +4457,9 @@ void LineAnnotationController::openFiberWithControlPoint(uint64_t fiberId,
                       sourcePlane,
                       camera,
                       {0.0, 0.0, 1.0},
-                      std::move(session)) &&
-        openEditable) {
-        enableSessionEditing(surfaceName);
+                      std::move(session))) {
+        if (approval && approval->launched) *approval->launched = surfaceName;
+        if (openEditable) enableSessionEditing(surfaceName);
     }
 }
 
@@ -19032,15 +19035,19 @@ void LineAnnotationController::readSavedFiberHeads(const FiberCommitJob& job, vc
 // (vc_object_store FiberApprovalExtension.hpp), written whole on every change
 // together with the normals the views show. The fiber is never saved.
 // ---------------------------------------------------------------------------
-void LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom,
-                                                 double lineTo, int controlFrom, int controlTo)
+std::string LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom,
+                                                        double lineTo, int controlFrom, int controlTo,
+                                                        std::vector<ApprovalCrossing> marked)
 {
     if (!_solverLineNormals.contains(fiberId)) {
         showError(tr("The fiber was not opened for approval: no scaffold solve's normals were handed over for it. "
                      "Select a solve that covers this fiber."));
-        return;
+        return {};
     }
+    std::string surfaceName;
     ApprovalOpen open;
+    open.markedRelations = std::move(marked);
+    open.launched = &surfaceName;
     open.runUuid = runUuid;
     open.lineFrom = lineFrom;
     open.lineTo = lineTo;
@@ -19051,6 +19058,7 @@ void LineAnnotationController::openFiberApproval(uint64_t fiberId, const std::st
     std::optional<int> controlIndex;
     if (!lineIndex && controlFrom >= 0) controlIndex = controlFrom;
     openFiberWithControlPoint(fiberId, controlIndex, lineIndex, std::nullopt, false, &open);
+    return surfaceName;
 }
 
 void LineAnnotationController::openCycleApproval(const std::string& runUuid,
@@ -19079,7 +19087,7 @@ void LineAnnotationController::openCycleApproval(const std::string& runUuid,
         open.runUuid = runUuid;
         open.lineFrom = stretch.lineFrom;
         open.lineTo = stretch.lineTo;
-        open.cycleRelations = stretch.relations;
+        open.markedRelations = stretch.relations;
         std::shared_ptr<LineAnnotationSession> part;
         open.prepared = &part;
         openFiberWithControlPoint(stretch.fiberId, std::nullopt, int(std::lround(stretch.lineFrom)), std::nullopt,
@@ -19212,7 +19220,7 @@ bool LineAnnotationController::loadApprovalLayer(LineAnnotationSession& session,
                         .arg(session.approvalLine.size()).arg(linePoints));
     session.approvalMode = true;
     session.approvalRun = open.runUuid;
-    session.approvalCycleRelations = open.cycleRelations;
+    session.approvalMarkedRelations = open.markedRelations;
     session.approvalStretches.clear();
     session.approvalStretchCurrent.clear();
     session.approvalGeneration = 0;
@@ -19273,6 +19281,15 @@ bool LineAnnotationController::loadApprovalLayer(LineAnnotationSession& session,
     from = std::clamp(from, 0.0, last);
     to = std::clamp(to, 0.0, last);
     if (to > from) session.approvalSelection = std::pair{from, to};
+    // A stretch that was asked for is worked from its start: the window
+    // opens there, at the zoom the last window was left at.
+    const bool stretchAsked = (open.lineFrom >= 0 && open.lineTo > open.lineFrom) ||
+                              (open.controlFrom >= 0 && open.controlTo > open.controlFrom);
+    if (stretchAsked && to > from) {
+        session.focusedLinePosition = from;
+        session.focusedControlPoint =
+            interpolatedPointAtLinePosition(linePointPositions(session.optimizedLine), session.focusedLinePosition);
+    }
     if (staleItems > 0)
         showError(tr("%1 stretch states or normal points of this fiber's approval layer are stale: the fiber was "
                      "edited where they lie. They are shown as undefined and are dropped with the next change.")
@@ -19900,9 +19917,10 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
         if (la::isNormalPoint(control)) ++display.normalPoints;
     session.approvalCrossings = _approvalCrossingProvider && session.fiberId
         ? _approvalCrossingProvider(session.fiberId) : std::vector<ApprovalCrossing>{};
-    // The opened cycle's relations: the crossing each one is, marked; one
-    // that is no crossing of the solve is listed after them as a mark.
-    for (const auto& relation : session.approvalCycleRelations) {
+    // The marked relations (a cycle's, or a stretch's expensive violations):
+    // the crossing each one is, marked; one that is no crossing of the solve
+    // is listed after them as a mark.
+    for (const auto& relation : session.approvalMarkedRelations) {
         ApprovalCrossing* match = nullptr;
         double nearest = kApprovalCycleRelationToleranceVx;
         if (!relation.marker)

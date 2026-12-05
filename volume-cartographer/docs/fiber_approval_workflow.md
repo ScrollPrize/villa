@@ -44,11 +44,32 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
 - The fibers of the cycle are not marked as intersections on the strip: every one of them lies on it.
 - Closing the window starts one solve if anything was changed on any of the fibers.
 
+## Iterative annotation
+
+- "Iterative annotation" in the solver dock walks the approval list stretch by stretch; pressing it again stops.
+- It opens the listed stretch with the highest cost per voxel of the selected solve, with the approvals as they
+  are now, in the fiber approval window: the whole fiber, the stretch selected, as a double-click on its row opens it.
+- The window marks the stretch's violated constraints as the cycle window marks a cycle's relations: the most
+  expensive one and every one costing at least half of it. Continuation links lie on the fiber itself and are not
+  marked. A constraint is a raw one - a crossing, a map link, an enclosure - not what the solve expanded it into
+  (see Dock).
+- The window opens on the start of the stretch, at the zoom the last window was left at; so does a stretch opened
+  from the list.
+- While the window is open, a worker prepares the next stretch: it picks it and reads the solve's normals for it.
+  The pick skips the stretch that is open (same fiber, overlapping arcs); earlier ones can come back.
+- Closing the window opens the prepared stretch. A window that changed something first has its approvals read
+  back and solves again (see Dock); the next stretch is then picked against the new approvals.
+- Whenever a newer solve is selected, the next stretch is prepared again from it.
+- A stretch on a fiber the solve solved no normal for is not picked. A selected solve that is outdated is waited
+  out. Iterative annotation ends when no stretch is left.
+
 ## Neighbour state of a crossing
 
 - Every crossing of the open fiber with another fiber of the selected solve has a dropdown on the bar between
   the two strips, at the crossing's position: undefined, direct (the two fibers lie on neighbouring sheets) or
   distant (farther apart).
+- A line runs from the dropdown to where the other fiber is in the crossing's cross-section of the strip: its
+  offset across the strip there. A fiber on another sheet lies above or below the strip, not on the fiber.
 - Beside it the measured separation, unsigned, in windings: 0.5 is a direct neighbour, 1.5 one sheet over,
   2.5 two. This is a display convention; it does not say which fiber lies outside.
 - The state is about the distance only. Which fiber lies outside is never part of it: that comes from the
@@ -94,6 +115,10 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
 - A stretch ties constraints together (an approval at one constraint alone says nothing): from a violated
   constraint to at least one other constraint of the fiber, at least 500 voxels, 100 voxels past its outer
   constraints; close constraints are covered by one stretch. Its cost is every violated constraint on it.
+- Constraints are counted and costed as raw constraints. The solve expands a crossing into its sign bound and its
+  separation, and a fractional separation into the two whole windings around it, each with a share of the weight;
+  its stored constraints name the crossing (or the map link) they came from, and the list joins them into one
+  constraint with their summed cost. A stored constraint that names neither is an error.
 - An approved stretch is fixed: it is listed exactly as approved and never cut or shifted. New stretches lie
   between approved ones and reach at most 100 voxels into one.
 - Columns: geometry and normals approved, approved w. (crossings with an approved winding distance, of all), violated winding constraints

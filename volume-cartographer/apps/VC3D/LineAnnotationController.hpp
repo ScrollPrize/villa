@@ -377,9 +377,12 @@ public:
     // normal points and the states of stretches are, stored in the fiber's
     // approval layer. The stretch to start on is a range of stored line
     // points, or of control points when that is -1; all -1 selects the
-    // annotated line.
-    void openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo, int controlFrom,
-                           int controlTo);
+    // annotated line. `marked`: relations on the fiber marked like a cycle's.
+    // Returns the window's surface name (approvalWindowClosed names it),
+    // empty when nothing was opened.
+    struct ApprovalCrossing;
+    std::string openFiberApproval(uint64_t fiberId, const std::string& runUuid, double lineFrom, double lineTo,
+                                  int controlFrom, int controlTo, std::vector<ApprovalCrossing> marked = {});
     struct ApprovalCycleStretch;
     // Opens a cycle of the solve `runUuid` for approval in one approval
     // window: its strips run along the stretches in the order given, one
@@ -654,6 +657,9 @@ signals:
     // The approval layer of a fiber changed while its approval window was
     // open; emitted once, when that window closes.
     void fiberApprovalChanged(QString fiberUuid);
+    // An approval window closed; `changed`: it changed an approval layer, and
+    // fiberApprovalChanged follows.
+    void approvalWindowClosed(QString surfaceName, bool changed);
     void volumeOverlayToggleRequested();
     void lineAnnotationWorkspaceRequested(LineAnnotationDialog* dialog, const QString& title);
     // Store fibers changed: a commit, an external change or a new attachment.
@@ -696,10 +702,13 @@ private:
         double lineFrom = -1, lineTo = -1;
         int controlFrom = -1, controlTo = -1;
         // A stretch of a cycle (openCycleApproval): the session is prepared
-        // and handed back here instead of getting a window of its own, with
-        // the cycle's relations on this fiber.
+        // and handed back here instead of getting a window of its own.
         std::shared_ptr<LineAnnotationSession>* prepared = nullptr;
-        std::vector<ApprovalCrossing> cycleRelations;
+        // Relations on this fiber marked like a cycle's: the cycle's own, or
+        // the violations iterative annotation points at.
+        std::vector<ApprovalCrossing> markedRelations;
+        // Receives the window's surface name when it opened.
+        std::string* launched = nullptr;
     };
     struct FiberMetricsTaskResult;
     struct ControlSpanRecord {

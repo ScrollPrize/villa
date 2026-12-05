@@ -317,6 +317,114 @@ private slots:
         QCOMPARE(diff.winding, 1);
     }
 
+    void splitConstraintsAreOneSourceWithTheirSummedCost()
+    {
+        using vc::fiber_graph::ScaffoldStoredConstraint;
+        using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+        const auto constraint = [](std::int64_t index, Kind kind, std::int64_t event, const std::string& edge,
+                                   double weight, double residual) {
+            ScaffoldStoredConstraint entry;
+            entry.index = index;
+            entry.kind = std::int64_t(kind);
+            entry.fiberA = "a";
+            entry.fiberB = "b";
+            entry.arcA = 100. + double(event);
+            entry.arcB = 200.;
+            entry.event = event;
+            entry.edgeUuid = edge;
+            entry.weight = weight;
+            entry.residual = residual;
+            return entry;
+        };
+        const std::vector<ScaffoldStoredConstraint> constraints{
+            // Crossing 7: a held sign bound and a separation split in two.
+            constraint(0, Kind::SignAtLeast, 7, "", 3., 0.), constraint(1, Kind::Perpendicular, 7, "", 0.7, 3.),
+            constraint(2, Kind::Perpendicular, 7, "", 0.3, 2.),
+            // Crossing 8: only its sign bound is broken.
+            constraint(3, Kind::SignAtMost, 8, "", 3., 1.), constraint(4, Kind::Perpendicular, 8, "", 1., 0.),
+            // Crossing 9 holds: not a violated source.
+            constraint(5, Kind::Perpendicular, 9, "", 1., 0.),
+            // A link with two relations.
+            constraint(6, Kind::Perpendicular, -1, "edge", 100., 1.), constraint(7, Kind::Parallel, -1, "edge", 100., 0.5)};
+        const auto sources = scaffoldViolatedSources(constraints);
+        QCOMPARE(sources.size(), std::size_t(3));
+        QCOMPARE(sources[0].kind, ScaffoldSourceKind::Crossing);
+        QCOMPARE(sources[0].cost, 0.7 * 3. + 0.3 * 2.);
+        QVERIFY(sources[0].windingViolated && !sources[0].signViolated);
+        QCOMPARE(sources[1].cost, 3.);
+        QVERIFY(!sources[1].windingViolated && sources[1].signViolated);
+        QCOMPARE(sources[2].kind, ScaffoldSourceKind::Link);
+        QCOMPARE(sources[2].cost, 150.);
+        // A measured constraint that names no crossing is refused, not guessed.
+        auto orphan = constraints;
+        orphan[1].event = -1;
+        QVERIFY_EXCEPTION_THROWN(scaffoldViolatedSources(orphan), std::invalid_argument);
+    }
+
+    void iterativePickTakesTheDensestStretchAndMarksItsExpensiveSources()
+    {
+        using vc::fiber_graph::ScaffoldStoredCrossing;
+        std::map<std::string, ScaffoldApprovalSpans> approvals;
+        for (const char* uuid : {"a", "b", "c"}) approvals[uuid].controlArcs = {0., 1000., 2000., 3000., 4000.};
+        std::map<std::string, ScaffoldStoredWinding> windings{
+            {"a", winding(0, 0, 1)}, {"b", winding(1, 0, 1)}, {"c", winding(2, 0, 1)}};
+        const auto crossing = [](const std::string& a, double arcA, const std::string& b, double arcB) {
+            ScaffoldStoredCrossing entry;
+            entry.fiberA = a;
+            entry.fiberB = b;
+            entry.arcA = arcA;
+            entry.arcB = arcB;
+            entry.separation = true;
+            return entry;
+        };
+        const std::vector<ScaffoldStoredCrossing> crossings{
+            crossing("a", 500., "b", 500.), crossing("a", 800., "c", 800.), crossing("a", 3500., "b", 3500.),
+            crossing("b", 1500., "c", 1500.)};
+        const auto source = [](ScaffoldSourceKind kind, const std::string& a, double arcA, const std::string& b,
+                               double arcB, double cost) {
+            ScaffoldSourceConstraint entry;
+            entry.kind = kind;
+            entry.fiberA = a;
+            entry.fiberB = b;
+            entry.arcA = arcA;
+            entry.arcB = arcB;
+            entry.cost = cost;
+            entry.windingViolated = true;
+            return entry;
+        };
+        const std::vector<ScaffoldSourceConstraint> violated{
+            source(ScaffoldSourceKind::Crossing, "a", 500., "b", 500., 4.),
+            source(ScaffoldSourceKind::Crossing, "a", 800., "c", 800., 1.),
+            source(ScaffoldSourceKind::Continuation, "a", 650., "a", 650., 3.),
+            source(ScaffoldSourceKind::Crossing, "a", 3500., "b", 3500., 2.5)};
+
+        const auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
+        QVERIFY(!stretches.empty());
+        const auto pick = scaffoldIterativePick(stretches, violated, std::nullopt);
+        QVERIFY(pick.has_value());
+        // The densest of the listed stretches.
+        for (const auto& stretch : stretches) QVERIFY(stretch.density <= pick->stretch.density);
+        // Marked: the most expensive source on the stretch and what costs at
+        // least half of it, never the continuation.
+        QVERIFY(!pick->marked.empty());
+        for (const auto& marked : pick->marked) {
+            QVERIFY(marked.cost >= 0.5 * pick->marked.front().cost);
+            QVERIFY(marked.kind != ScaffoldSourceKind::Continuation);
+            QVERIFY(scaffoldSourceOn(marked, pick->stretch.fiberUuid, pick->stretch.arcFrom, pick->stretch.arcTo));
+        }
+        QVERIFY(std::is_sorted(pick->marked.begin(), pick->marked.end(),
+                               [](const auto& x, const auto& y) { return x.cost > y.cost; }));
+
+        // The open stretch is skipped; the next pick does not overlap it.
+        const ScaffoldStretchRange open{pick->stretch.fiberUuid, pick->stretch.arcFrom, pick->stretch.arcTo};
+        const auto next = scaffoldIterativePick(stretches, violated, open);
+        QVERIFY(next.has_value());
+        QVERIFY(next->stretch.fiberUuid != open.fiberUuid || next->stretch.arcTo <= open.arcFrom ||
+                next->stretch.arcFrom >= open.arcTo);
+        // Nothing listed, nothing picked.
+        QVERIFY(!scaffoldIterativePick({}, violated, std::nullopt).has_value());
+    }
+
     void normalSignsAreComparedWhereBothRunsStateThem()
     {
         std::map<std::string, ScaffoldStoredWinding> first{

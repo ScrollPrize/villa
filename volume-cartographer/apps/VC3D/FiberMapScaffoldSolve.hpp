@@ -151,6 +151,18 @@ public:
         std::vector<cv::Vec3f> points, normals;
     };
     [[nodiscard]] std::optional<RunFiberNormals> runFiberNormals(const std::string& fiberUuid, QString* why = nullptr) const;
+    // The same off the GUI thread: what the read needs, captured from the
+    // selected run, and the read itself. `normalSign` is the run's sign for
+    // the fiber (ScaffoldStoredWinding::normalSign).
+    struct RunNormalsSource {
+        std::shared_ptr<vc::objects::ObjectStoreSession> session;
+        vc::objects::AttachmentIdentity store;
+        std::string frameVolume, runUuid;
+    };
+    [[nodiscard]] std::optional<RunNormalsSource> runNormalsSource(QString* why = nullptr) const;
+    [[nodiscard]] static std::optional<RunFiberNormals> readRunFiberNormals(const RunNormalsSource&,
+                                                                            const std::string& fiberUuid,
+                                                                            std::int64_t normalSign, QString* why = nullptr);
     // The span of a fiber covering an anchor arc, and whether it is approved.
     // Answers from the loaded approvals, so it needs loadApprovals().
     [[nodiscard]] ScaffoldAnchorSpan anchorSpan(const std::string& fiberUuid, double arc) const;
@@ -280,9 +292,13 @@ public:
     // the panel does not go looking for either.
     void setFrame(const std::string& volume, std::optional<int> fallbackHandedness);
     [[nodiscard]] ScaffoldSolveRequest request() const;
+    // Shows whether iterative annotation runs, without asking for it.
+    void setIterative(bool on);
 
 signals:
     void solveRequested();
+    // The iterative annotation button: start (true) or stop.
+    void iterativeToggled(bool on);
 
 private:
     void updateEnabled();
@@ -294,6 +310,7 @@ private:
     QCheckBox* _uvCheck = nullptr;
     QPushButton* _runButton = nullptr;
     QPushButton* _cancelButton = nullptr;
+    QPushButton* _iterativeButton = nullptr;
     QLabel* _statusLabel = nullptr;
     QLabel* _progressLabel = nullptr;
     QProgressBar* _progressBar = nullptr;

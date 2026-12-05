@@ -194,6 +194,94 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
         waitFor([update] { return update->isEnabled(); }, 600000);
     }
 
+    // BENCH_ITERATIVE=<windows>: iterative annotation on the newest solve, as
+    // its button starts it; every window that opens is reported (the marks
+    // are logged by the workspace), saved with BENCH_ITERATIVE_SHOT=<file
+    // prefix> - as it opens and over the whole fiber - and closed unchanged,
+    // which opens the next one.
+    if (const int windows = qEnvironmentVariableIntValue("BENCH_ITERATIVE"); windows > 0) {
+        auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
+        auto* button = map->findChild<QPushButton*>(QStringLiteral("fiberMapIterativeAnnotation"));
+        if (!solves || !button) {
+            std::cerr << "bench: no solve list or iterative annotation button" << std::endl;
+            return 2;
+        }
+        waitFor([solves] { return solves->topLevelItemCount() > 0; }, 120000);
+        if (solves->topLevelItemCount() == 0) {
+            std::cerr << "bench: no saved solve" << std::endl;
+            return 2;
+        }
+        solves->setCurrentItem(solves->topLevelItem(0));
+        std::cout << "bench iterative: solve " << solves->topLevelItem(0)->text(0).toStdString() << std::endl;
+        waitFor([] { return false; }, 3000);
+        // A stretch opens from the drawn map: it names the fibers.
+        waitFor([update] { return update->isEnabled(); }, 600000);
+        update->click();
+        if (!waitFor([update] { return !update->isEnabled(); }, 5000) ||
+            !waitFor([update] { return update->isEnabled(); }, 1800000)) {
+            std::cerr << "bench: the map was not drawn" << std::endl;
+            return 3;
+        }
+        // The approval window is a tab of this window: large enough for the
+        // strips and the crossing dropdowns.
+        window.resize(2400, 1500);
+        const auto prefix = qEnvironmentVariable("BENCH_ITERATIVE_SHOT");
+        const auto openWindow = [&window]() -> LineAnnotationDialog* {
+            for (auto* candidate : window.findChildren<LineAnnotationDialog*>())
+                if (candidate->approvalMode() && candidate->isVisible()) return candidate;
+            for (auto* candidate : QApplication::topLevelWidgets())
+                if (auto* dialog = qobject_cast<LineAnnotationDialog*>(candidate);
+                    dialog && dialog->approvalMode() && dialog->isVisible())
+                    return dialog;
+            return nullptr;
+        };
+        QElapsedTimer timer;
+        timer.start();
+        button->click();
+        for (int at = 0; at < windows; ++at) {
+            QPointer<LineAnnotationDialog> dialog;
+            waitFor([&] { return (dialog = openWindow()) != nullptr || !button->isChecked(); }, 600000);
+            if (!dialog) {
+                std::cout << "bench iterative: no window " << at + 1 << " ("
+                          << (button->isChecked() ? "timed out" : "iterative annotation stopped") << ")" << std::endl;
+                return at == 0 ? 3 : 0;
+            }
+            std::cout << "bench iterative: window " << at + 1 << " '" << dialog->windowTitle().toStdString()
+                      << "' after " << timer.elapsed() << " ms" << std::endl;
+            waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
+            int marked = 0, unmatched = 0;
+            for (auto* box : dialog->findChildren<QWidget*>()) {
+                if (box->objectName() == QLatin1String("approvalCycleCrossing")) ++marked;
+                if (box->objectName() == QLatin1String("approvalCycleMark")) ++unmatched;
+            }
+            std::cout << "bench iterative: " << marked << " marked crossings, " << unmatched
+                      << " marks without a crossing" << std::endl;
+            if (!prefix.isEmpty()) {
+                const auto opened = QStringLiteral("%1-%2-0.jpg").arg(prefix).arg(at);
+                dialog->grab().save(opened, "JPG", 90);
+                const auto points = dialog->generatedLinePointCount();
+                if (points > 1) {
+                    dialog->showLineRange(0.0, double(points - 1));
+                    waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
+                }
+                const auto whole = QStringLiteral("%1-%2-1.jpg").arg(prefix).arg(at);
+                dialog->grab().save(whole, "JPG", 90);
+                std::cout << "  bench shots: " << opened.toStdString() << ", " << whole.toStdString() << std::endl;
+            }
+            timer.restart();
+            dialog->close();
+            // The window deletes itself later, and its destruction is what
+            // tells iterative annotation it closed; no event loop runs here
+            // to delete it.
+            waitFor([&] {
+                QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+                return !dialog;
+            }, 10000);
+        }
+        button->click();
+        return 0;
+    }
+
     // BENCH_OPEN_CYCLE=<row> with BENCH_APPROVAL_STRATEGY=<a cycle list>: open
     // that cycle of the newest solve for approval, as a double-click on its
     // row does, report the relations marked in its window, and with
