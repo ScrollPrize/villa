@@ -27,8 +27,11 @@ fiber_huber_delta_turns, linear above):
 With fiber_vertical_barrier_enabled the vertical points' term is one-sided
 instead (vertical_barrier_error): a vertical fiber lies somewhere behind its
 sheet, so it only stops the sheet passing it (and the next sheet out coming
-inside it) and, optionally, pulls weakly once it is far behind. The metrics
-and the other components' targets keep the fixed offset.
+inside it) and, optionally, pulls weakly once it is far behind. The other components'
+references (the step median, T_CC) then come from their horizontal points
+alone, a vertical point being anywhere in the gap behind its sheet; a
+component without horizontal points uses the V_ONLY_QUANTILE of its vertical
+points (those nearest the sheet). The metrics keep the fixed offset.
 
 The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
@@ -60,6 +63,9 @@ from tracks import _transform_shape_bucketed
 RHO_MAX = 0.4
 # Accepted samples a non-largest CC needs in a step for its median target.
 MIN_MEDIAN_SAMPLES = 2
+# With the vertical barrier, the reference of a component holding no
+# horizontal points: this quantile of its vertical points' s.
+V_ONLY_QUANTILE = 0.1
 # Points (and consecutive-point pairs) the health metrics draw.
 METRIC_SAMPLES = 8192
 # Seed of the metrics' own generator (offset by the iteration), so measuring
@@ -113,7 +119,10 @@ def vertical_barrier_error(behind, stretch, dr, config):
     margin = float(config['fiber_vertical_barrier_margin_voxels']) * stretch
     free = float(config['fiber_vertical_barrier_free_voxels']) * stretch
     wall = torch.relu(margin - behind)
-    far = torch.relu(behind - torch.maximum(free, margin))
+    # The free zone ends at the next sheet's margin at the latest, so that
+    # beyond it far and outer coincide and pull * far + (1 - pull) * outer
+    # counts in full wherever the windings are tight.
+    far = torch.relu(behind - torch.minimum(torch.maximum(free, margin), dr - margin))
     outer = torch.relu(behind - (dr - margin))
     return wall, far, outer
 
@@ -145,29 +154,46 @@ def largest_cc_gauge(solve, config):
     }
 
 
-def _group_median(group, values, mask, num_groups):
-    """Per group, the (lower) median of ``values`` where ``mask``, and the
-    masked count. Returns (median [num_groups], count [num_groups]); the
-    median is meaningless where the count is 0."""
+def _group_median(group, values, mask, num_groups, fraction=0.5):
+    """Per group, the (lower) median of ``values`` where ``mask`` (or the
+    order statistic at ``fraction`` of the way up), and the masked count.
+    Returns (median [num_groups], count [num_groups]); the median is
+    meaningless where the count is 0."""
     keyed = torch.where(mask, values, torch.full_like(values, float('inf')))
     order = torch.argsort(keyed)
     order = order[torch.argsort(group[order], stable=True)]
     totals = torch.bincount(group, minlength=num_groups)
     counts = torch.bincount(group[mask], minlength=num_groups)
     starts = torch.cumsum(totals, 0) - totals
-    middle = (starts + torch.div((counts - 1).clamp(min=0), 2, rounding_mode='floor')).clamp(
-        max=max(int(values.numel()) - 1, 0))
+    rank = (torch.div((counts - 1).clamp(min=0), 2, rounding_mode='floor') if fraction == 0.5
+            else torch.floor((counts - 1).clamp(min=0) * fraction).long())
+    middle = (starts + rank).clamp(max=max(int(values.numel()) - 1, 0))
     sorted_values = keyed[order]
     if not sorted_values.numel():
         return torch.zeros(num_groups, dtype=values.dtype, device=values.device), counts
     return sorted_values[middle], counts
 
 
-def whole_winding_targets(group, s, ok, num_groups):
+def component_reference(group, s, ok, num_groups, vertical=None, min_count=1):
+    """Per group, the reference position of its accepted points and their
+    count: the median of s; with ``vertical`` (the vertical barrier is on),
+    the median of the horizontal points when at least ``min_count`` are
+    accepted, else the V_ONLY_QUANTILE of the vertical ones (and their
+    count)."""
+    if vertical is None:
+        return _group_median(group, s, ok, num_groups)
+    h_reference, h_count = _group_median(group, s, ok & ~vertical, num_groups)
+    v_reference, v_count = _group_median(group, s, ok & vertical, num_groups, V_ONLY_QUANTILE)
+    use_h = h_count >= min_count
+    return torch.where(use_h, h_reference, v_reference), torch.where(use_h, h_count, v_count)
+
+
+def whole_winding_targets(group, s, ok, num_groups, vertical=None):
     """Per group, round(median s) over its accepted points (``ok``), NaN for
-    a group with none; and the accepted count. The DT targets T_CC and the
-    satisfaction pass's targets are this."""
-    median, count = _group_median(group, s, ok, num_groups)
+    a group with none; and the accepted count (component_reference; pass
+    ``vertical`` when the vertical barrier is on). The DT targets T_CC and
+    the satisfaction pass's targets are this."""
+    median, count = component_reference(group, s, ok, num_groups, vertical)
     nan = torch.full_like(median, float('nan'))
     return torch.where(count > 0, torch.round(median), nan), count
 
@@ -367,6 +393,8 @@ class FiberCCLoss:
             self.vertical, torch.tensor(offset, device=self.device),
             torch.tensor(0.0, device=self.device))
         self.has_offsets = offset != 0.0 and bool(self.vertical.any())
+        self.vertical_barrier = (bool(config['fiber_vertical_barrier_enabled'])
+                                 and bool(self.vertical.any()))
         self.reset_targets()
 
     def reset_targets(self):
@@ -417,7 +445,9 @@ class FiberCCLoss:
         targets = torch.full((self.num_cc,), float('nan'), device=self.device)
         if self.other_points.numel():
             s, ok = self.evaluate_points(transform, dr, self.other_points)
-            targets, _ = whole_winding_targets(self.other_point_cc, s, ok, self.num_cc)
+            targets, _ = whole_winding_targets(
+                self.other_point_cc, s, ok, self.num_cc,
+                self.vertical[self.other_points] if self.vertical_barrier else None)
             targets[self.cc_is_largest] = float('nan')
         previous = self.targets
         has = torch.isfinite(targets)
@@ -442,7 +472,7 @@ class FiberCCLoss:
             int(config['sample_count_fiber_ccs']),
             int(config['sample_count_points_per_fiber_cc']), generator,
             exponent=config['fiber_sampling_length_exponent'])
-        barrier = bool(config['fiber_vertical_barrier_enabled']) and bool(self.vertical.any())
+        barrier = self.vertical_barrier
         spiral, theta, n, rho, s_vox, stretch = self._evaluate_with_stretch(
             transform, dr, index, need_stretch=barrier)
         valid = accepted(rho)
@@ -451,7 +481,9 @@ class FiberCCLoss:
             other_target = self.targets[cc]
             has_target = torch.isfinite(other_target)
         else:
-            median, count = _group_median(cc, (s_vox / dr).detach(), valid, self.num_cc)
+            median, count = component_reference(
+                cc, (s_vox / dr).detach(), valid, self.num_cc,
+                self.vertical[index] if barrier else None, MIN_MEDIAN_SAMPLES)
             other_target = median[cc]
             has_target = count[cc] >= MIN_MEDIAN_SAMPLES
         valid = valid & (largest | has_target)

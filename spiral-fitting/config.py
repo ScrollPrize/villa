@@ -527,8 +527,10 @@ class Config:
         # and `free` voxels behind (outward of) its sheet; inside the margin
         # the usual error (the sheet may not pass the fiber); beyond `free`
         # the error times `pull_weight` (0: none until the next sheet out is
-        # within the margin of the point, which always counts in full). The
-        # metrics keep the offset above.
+        # within the margin of the point, which always counts in full; the
+        # free zone ends there at the latest). Other components take their
+        # reference from their horizontal points. The metrics keep the
+        # offset above.
         self.fiber_vertical_barrier_enabled = False
         self.fiber_vertical_barrier_margin_voxels = 0.0
         self.fiber_vertical_barrier_free_voxels = 8.0

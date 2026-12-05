@@ -3343,6 +3343,7 @@ class FitContext:
         if fiber_loss is not None and changed & {
                 'fiber_vertical_radial_offset_enabled',
                 'fiber_vertical_radial_offset_voxels',
+                'fiber_vertical_barrier_enabled',
         }:
             # The per-point offsets come from each fiber's family and these
             # settings; the DT targets computed against the old ones go.

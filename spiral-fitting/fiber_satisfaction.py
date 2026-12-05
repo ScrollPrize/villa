@@ -80,7 +80,9 @@ def evaluate_fiber_satisfaction(loss, transform, dr):
     s, ok = loss.evaluate_points(transform, dr, torch.arange(loss.num_points, device=device))
     largest_local = loss.largest_local
 
-    targets, _ = whole_winding_targets(point_cc, s, ok, loss.num_cc)
+    targets, _ = whole_winding_targets(
+        point_cc, s, ok, loss.num_cc,
+        loss.vertical if getattr(loss, 'vertical_barrier', False) else None)
     other_cc = ~loss.cc_is_largest
     other_has_target = torch.isfinite(targets) & other_cc
     if largest_local >= 0:

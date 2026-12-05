@@ -1011,7 +1011,14 @@ def main(argv=None):
     if args.v_barrier is not None:
         if args.pin_families != 'H' or args.write_mode != 'direct':
             parser.error('--v-barrier needs --pin-families H and --write-mode direct')
-        b = vertical & phase_ok & in_range & (points['sheet'] <= G - 2) & (dist_before <= args.reject_turns)
+        # The point's own position, in turns behind its sheet (the offset
+        # taken back out of s): kept from reject_turns in front of the sheet
+        # to reject_turns past the next one, the range the barrier allows
+        # widened as the pins' is.
+        behind = (as_float64(s_before) - c0
+                  + float(points['offset']) * as_float64(points['stretch']) / drf).to(device)
+        b = (vertical & phase_ok & in_range & (points['sheet'] <= G - 2)
+             & (behind >= -args.reject_turns) & (behind <= 1.0 + args.reject_turns))
         winding = points['winding'][b]
         gap = (pin_radii(gap_expander, points['theta'][b], points['z'][b], winding + 1)
                - pin_radii(gap_expander, points['theta'][b], points['z'][b], winding))
