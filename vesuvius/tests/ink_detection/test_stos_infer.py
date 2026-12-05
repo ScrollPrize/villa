@@ -162,6 +162,46 @@ def test_infer_surface_arbitrary_step_matches_bruteforce(tmp_path: Path, step: i
     np.testing.assert_allclose(prob_HW, ref_HW, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("tile", (7, 2048))
+def test_infer_surface_full_resolution_samples_full_grid(tmp_path: Path, tile: int) -> None:
+    from vc_reader import tifxyz
+
+    torch.manual_seed(0)
+    config = stos_config(
+        widths=(4, 4, 8, 8, 8, 8),
+        blocks=(1, 1, 1, 1, 1, 1),
+        stem="strided",
+        field_width=8,
+        field_stride=4,
+        ink_head="linear",
+        view_side=64,
+    )
+    model = stos(config).eval()
+    rng = np.random.default_rng(3)
+    vol = _ArrayVolume(rng.integers(40, 220, size=(96, 96, 96), dtype=np.uint8))
+    rr_HW, cc_HW = np.meshgrid(np.arange(9, dtype=np.float32), np.arange(10, dtype=np.float32), indexing="ij")
+    xyz_HW3 = np.stack([14.0 + 4.0 * cc_HW, 12.0 + 4.0 * rr_HW, 40.0 + 0.5 * rr_HW + 0.1 * (cc_HW - 5.0) ** 2], axis=-1)
+    xyz_HW3[0, 0] = -1.0
+    surf_dir = tmp_path / "surf"
+    tifxyz.write(str(surf_dir), tifxyz.Surface(xyz_HW3, scale=(0.25, 0.25)), overwrite=True, mask=False)
+    kwargs = dict(scale=1.0, batch_size=4, step=32, device=torch.device("cpu"), use_autocast=False)
+
+    stored_HW = infer_surface(model, vol, surf_dir, **kwargs)
+    full_HW = infer_surface(model, vol, surf_dir, full_resolution=True, tile=tile, **kwargs)
+
+    surface = tifxyz.read(surf_dir, mask=False)
+    assert stored_HW.shape == (9, 10)
+    assert full_HW.shape == tuple(surface.full_shape) == (36, 40)
+    np.testing.assert_allclose(full_HW[::4, ::4], stored_HW, atol=1e-6)
+    assert np.isfinite(full_HW[4:32, 4:36]).all()
+
+    full_xyz_HW3, full_valid_HW = surface.resample_full((0, 0), (36, 40))
+    full_xyz_HW3 = np.where(full_valid_HW[..., None], full_xyz_HW3, -1.0).astype(np.float32)
+    dense_dir = tmp_path / "dense"
+    tifxyz.write(str(dense_dir), tifxyz.Surface(full_xyz_HW3, scale=(1.0, 1.0)), overwrite=True, mask=False)
+    np.testing.assert_allclose(full_HW, infer_surface(model, vol, dense_dir, **kwargs), atol=1e-6)
+
+
 @pytest.mark.parametrize("field_stride", (4, 2))
 def test_shifted_field_logits_matches_box_mean_and_sample_field(field_stride: int) -> None:
     torch.manual_seed(0)

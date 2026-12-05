@@ -23,6 +23,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-stride", type=int, default=1)
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument(
+        "--full-resolution",
+        action="store_true",
+        help="with --tifxyz: predict every pixel of the surface's full-resolution grid (the size vc_render_tifxyz "
+        "renders), not one value per stored vertex",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--step", type=int, default=None)
     parser.add_argument("--precision", choices=("bfloat16", "float32"), default="bfloat16")
@@ -220,23 +226,63 @@ def infer_surface(
     step: int,
     device: torch.device,
     use_autocast: bool,
+    full_resolution: bool = False,
+    tile: int = 2048,
 ) -> np.ndarray:
+    """One probability per stored vertex, or with ``full_resolution`` per pixel of the surface's
+    ``full_shape`` (the grid ``vc_render_tifxyz`` renders), predicted in ``tile`` x ``tile`` windows."""
     from vc_reader import tifxyz
 
     surface = tifxyz.read(tifxyz_dir, mask=False)
-    xyz_HW3 = surface.xyz.astype(np.float64) * float(scale)
-    pts_zyx_HW3 = xyz_HW3[..., [2, 1, 0]]
-    valid_HW = surface.valid
     side = model.config.view_side
     stride = model.config.field_stride
     reach_scalar = float(side - stride)
     if step < 1 or step > int(reach_scalar):
         raise ValueError(f"step {step}: expected integer in [1, {int(reach_scalar)}]")
+    kwargs = dict(scale=scale, batch_size=batch_size, step=step, device=device, use_autocast=use_autocast)
+    if not full_resolution:
+        prob_HW = _infer_grid(model, volume, surface.xyz, surface.valid, **kwargs)
+        if prob_HW is None:
+            raise ValueError(f"{tifxyz_dir}: no valid surface points")
+        return prob_HW
+
+    rows, cols = surface.full_shape
+    prob_HW = np.full((rows, cols), np.nan, dtype=np.float32)
+    found = False
+    for r0 in range(0, rows, tile):
+        for c0 in range(0, cols, tile):
+            xyz_hw3, valid_hw = surface.resample_full((r0, c0), (min(tile, rows - r0), min(tile, cols - c0)))
+            tile_hw = _infer_grid(model, volume, xyz_hw3, valid_hw, **kwargs)
+            if tile_hw is not None:
+                prob_HW[r0 : r0 + tile_hw.shape[0], c0 : c0 + tile_hw.shape[1]] = tile_hw
+                found = True
+    if not found:
+        raise ValueError(f"{tifxyz_dir}: no valid surface points")
+    return prob_HW
+
+
+def _infer_grid(
+    model,
+    volume,
+    xyz_HW3: np.ndarray,
+    valid_HW: np.ndarray,
+    *,
+    scale: float,
+    batch_size: int,
+    step: int,
+    device: torch.device,
+    use_autocast: bool,
+) -> np.ndarray | None:
+    xyz_HW3 = xyz_HW3.astype(np.float64) * float(scale)
+    pts_zyx_HW3 = xyz_HW3[..., [2, 1, 0]]
+    side = model.config.view_side
+    stride = model.config.field_stride
+    reach_scalar = float(side - stride)
     defined_HW = valid_HW & np.isfinite(pts_zyx_HW3).all(axis=-1)
     pts_zyx_P3 = pts_zyx_HW3[defined_HW]
     P = len(pts_zyx_P3)
     if P == 0:
-        raise ValueError(f"{tifxyz_dir}: no valid surface points")
+        return None
 
     cell_P3 = np.floor(pts_zyx_P3 / step).astype(np.int64)
     rem_P3 = pts_zyx_P3 - step * cell_P3
@@ -276,7 +322,7 @@ def infer_surface(
                 w_K3 = cell_P3[ok_P] + np.array([dz, dy, dx], dtype=np.int64)
                 win_key_parts.append(np.unique(_pack(w_K3, win_min_3, w_stride_y, w_stride_z)))
     if not win_key_parts:
-        raise ValueError(f"{tifxyz_dir}: no windows cover valid surface points")
+        raise ValueError("no windows cover valid surface points")
     uniq_win_keys_U = np.unique(np.concatenate(win_key_parts))
     wz_U = uniq_win_keys_U // w_stride_z
     wrem_U = uniq_win_keys_U - wz_U * w_stride_z
@@ -445,6 +491,7 @@ def main(argv: list[str] | None = None) -> None:
         step=step,
         device=device,
         use_autocast=use_autocast,
+        full_resolution=args.full_resolution,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.suffix == ".npz":
