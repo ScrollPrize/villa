@@ -85,3 +85,32 @@ def test_tifxyz_and_images(folder):
     with images.open(folder / 'a.tif') as reader:
         assert np.array_equal(reader[10:20, 5:9], image[10:20, 5:9])
     assert only_entry(folder.parent)
+
+def test_unwritable_catalog_cache_warns_with_the_name(folder):
+    # The cache folder cannot be made (its parent is a file). The catalog still loads, and the
+    # warning carries the folder's name instead of failing to become Python text.
+    import http.server, threading
+    from pathlib import Path
+    from vc_reader import Catalog
+
+    fixtures = Path(__file__).resolve().parent / 'fixtures/training'
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(fixtures), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    not_a_directory = folder / 'file'
+    not_a_directory.write_text('')
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.warns(UserWarning) as caught:
+            c = Catalog.load(f'http://127.0.0.1:{server.server_port}/catalog.json', cache_dir=not_a_directory / 'cache')
+        assert c.samples['PHerc0009B'].id == 'PHerc0009B'
+        assert any(NAME in str(w.message) for w in caught)
+    finally:
+        server.shutdown()
+        server.server_close()
