@@ -397,6 +397,9 @@ The collection has no points, so it adds no constraint, but the fit reads it
 only while it selects every point collection: no `object_store_pcl_uuids` or
 `object_store_pcl_tags`, and the `input_use_pcl_*` toggles on (the defaults).
 A fit that filters or disables point collections needs `fit_volume_uuid`.
+The input report (`python object_store_inputs.py STORE --z-begin Z0 --z-end Z1`,
+below) stops the same way and names its own arguments: `--volume` for the
+volume, and the new store as its store argument.
 
 ### Running a fit
 
