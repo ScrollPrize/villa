@@ -66,6 +66,14 @@ entry points, so also search `include/vc_reader/` before concluding something is
 
 ### Zarr, storage and caches
 
+For HTTPS origins and HTTPS proxies, the native reader uses the first nonempty
+CA bundle in `CURL_CA_BUNDLE`, `SSL_CERT_FILE`, `AWS_CA_BUNDLE` order in place of
+libcurl's default bundle. Both connections trust that one bundle, so with an
+HTTPS proxy whose certificate comes from a private CA, in front of a publicly
+signed origin such as S3, the bundle must hold both the private and the public
+roots. `SSL_CERT_DIR` adds a CA directory on TLS backends that support it, and is
+ignored on others.
+
 | Need | C++ API | Implementation | Python |
 | --- | --- | --- | --- |
 | Open a Zarr v2/v3 array, OME-Zarr group or pyramid level (local, HTTP, S3, SFTP; online or offline) | `zarr.hpp`: `zarr::openArray`, `openPyramidLevel`, `pyramidLevels`, `Group` | `zarr/open.cpp` | `reader/zarr_reader.py`, `reader/zarr_group.py`: `ZarrReader`, `open_zarr`, `ZarrGroup`, `open_group`, `open_node` |
