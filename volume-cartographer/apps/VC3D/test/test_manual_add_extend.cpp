@@ -83,6 +83,7 @@ private slots:
     void autoExtendGrowsAlongTheSheet();
     void autoExtendPreservesLazyChannelsWithoutResizing();
     void autoExtendReportsNormalFailures();
+    void foldBridgeSkipsUntracedAndGuardsGridJoins();
 };
 
 void TestManualAddExtend::paddingCoversOnlyTheMissingRoom()
@@ -951,6 +952,72 @@ void TestManualAddExtend::autoExtendReportsNormalFailures()
             QVERIFY(retry);
             QCOMPARE(retry->added, points.rows * options.cells);
         }
+    }
+}
+
+void TestManualAddExtend::foldBridgeSkipsUntracedAndGuardsGridJoins()
+{
+    // Base grid: 10 rows x 6 cols, valid on rows 5..9 across cols 0..5, plus col 0
+    // already extended in a prior round up through rows 2..4 (spacing 20 vx).
+    // Keep all coordinates strictly positive (>= 100) so row 0 lands well above z = 0.
+    cv::Mat_<cv::Vec3f> points(10, 6, kInvalid);
+    for (int row = 5; row < 10; ++row) {
+        for (int col = 0; col < 6; ++col) {
+            points(row, col) = cv::Vec3f(100.0f + col * 20.0f, 100.0f, 100.0f + row * 20.0f);
+        }
+    }
+    for (int row = 2; row < 5; ++row) {
+        points(row, 0) = cv::Vec3f(100.0f, 100.0f, 100.0f + row * 20.0f);
+    }
+
+    ManualAddTool::Config config = splineConfig();
+    config.sheetWalk.mode = ManualAddTool::SheetWalkMode::FoldBridge;
+    ManualAddTool tool;
+    QVERIFY(tool.begin(points, config));
+    QVERIFY(tool.beginExtension(ManualAddTool::ExtendSide::Up, 2));
+
+    const auto walk = tool.sheetWalk();
+    QVERIFY(walk.has_value());
+    const auto& fill = tool.fillVertices();
+    QCOMPARE(fill.size(), walk->origins.size() * static_cast<std::size_t>(walk->cells));
+
+    std::vector<cv::Vec3f> guess(fill.size());
+    std::vector<std::uint8_t> untraced(fill.size(), 0U);
+    for (std::size_t i = 0; i < walk->origins.size(); ++i) {
+        for (int k = 0; k < walk->cells; ++k) {
+            const std::size_t idx = i * static_cast<std::size_t>(walk->cells) + static_cast<std::size_t>(k);
+            guess[idx] = walk->origins[i] + walk->steps[i] * static_cast<float>(k + 1);
+            // Simulate a 248-vx tear on col 1 at k=1 against already-saved col 0 at row 3.
+            if (fill[idx].col == 1 && k == 1) {
+                guess[idx][1] += 248.0f;
+            }
+            // Mark col 5 explicitly untraced (e.g., FoldBridge rejected bend tail).
+            if (fill[idx].col == 5) {
+                untraced[idx] = 1U;
+            }
+        }
+    }
+
+    std::string status;
+    QVERIFY2(tool.applySheetWalk(walk->extensionId, guess, &status, &untraced), status.c_str());
+
+    const auto& preview = tool.previewPoints();
+    // Explicitly untraced col 5 must remain invalid and omitted from changedVertices().
+    for (int row = 3; row < 5; ++row) {
+        QVERIFY(!vc::geometry::validSurfacePoint(preview(row, 5)));
+    }
+    // Col 1 at row 3 (k=1) tore by 248 vx against already-saved (3, 0): must be omitted,
+    // while clean col 1 at row 4 (k=0) and clean cols 2..4 remain valid.
+    QVERIFY(vc::geometry::validSurfacePoint(preview(4, 1)));
+    QVERIFY(!vc::geometry::validSurfacePoint(preview(3, 1)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 2)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 3)));
+    QVERIFY(vc::geometry::validSurfacePoint(preview(3, 4)));
+
+    // changedVertices() must exclude all 3 omitted cells (2 on col 5 + 1 torn on col 1).
+    QCOMPARE(tool.changedVertices().size(), fill.size() - 3);
+    for (const auto& key : tool.changedVertices()) {
+        QVERIFY(vc::geometry::validSurfacePoint(preview(key.row, key.col)));
     }
 }
 

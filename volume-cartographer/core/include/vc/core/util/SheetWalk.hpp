@@ -8,8 +8,9 @@
 
 // Shared CT sheet integration used by manual extensions and GrowPatch seeds.
 namespace vc::sheet {
-enum class SheetWalkMode { Projection = 0, Streamline = 1 };
+enum class SheetWalkMode { Projection = 0, Streamline = 1, FoldBridge = 2 };
 enum class SheetIntegrator { Midpoint = 0, Heun = 1, RK4 = 2 };
+enum class FoldBridgePreset { Auto = 0, RawCT = 1, SurfacePrediction = 2 };
 struct SheetWalkOptions
 {
     // Maximum internal arc-length step in volume voxels; 0 uses one
@@ -17,7 +18,13 @@ struct SheetWalkOptions
     double maxStep{0.0};
     SheetWalkMode mode{SheetWalkMode::Projection};
     SheetIntegrator integrator{SheetIntegrator::Midpoint};
-    bool continuousNormals() const { return maxStep > 0 || mode == SheetWalkMode::Streamline; }
+    // Preset for SheetWalkMode::FoldBridge (kept trailing with default initializer
+    // to preserve 3-field aggregate initialization in existing callers and tests).
+    FoldBridgePreset foldBridgePreset{FoldBridgePreset::Auto};
+    bool continuousNormals() const
+    {
+        return mode != SheetWalkMode::FoldBridge && (maxStep > 0 || mode == SheetWalkMode::Streamline);
+    }
 };
 using SheetNormalFn = std::function<std::optional<cv::Vec3f>(const cv::Vec3f& world)>;
 struct SheetWalk
