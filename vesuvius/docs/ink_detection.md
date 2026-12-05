@@ -95,7 +95,8 @@ order, or the last with `--overwrite`. If that image cannot be decoded, it
 is reported and the next one is converted in its place, so the segment's
 other masks are still exported. With `--overwrite`, the images not
 exported are still decoded, as each was converted in turn before, and any
-that cannot be is reported. The others are reported as skipped.
+that cannot be is reported; they are decoded in memory and nothing is
+written for them. The others are reported as skipped.
 Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
 conversions, and a VC3D set missing one of its masks.
 
@@ -236,7 +237,10 @@ folder and segment (`<segment>_inklabels.lock`, spelled as VC3D spells it:
 after the store folder, which VC3D names after the segment), held once per
 segment across its versions. A lock in any other spelling of that name
 stops cleanup, whether it is there when cleanup starts or appears before a
-file is replaced, so cleanup refuses while VC3D has the labels open and
+file is replaced (a check made at those moments: in a folder that is not
+named after its segment, a writer locking another spelling between a check
+and the replacement that follows is not seen; in VC3D's own layout both
+take the same lock file, so this cannot happen), so cleanup refuses while VC3D has the labels open and
 VC3D opens them read-only while cleanup runs. A lock file that is there
 already is never removed by cleanup; VC3D replaces a stale one when it
 next opens the labels. An image whose bytes change while it is cleaned is

@@ -1632,7 +1632,7 @@ def test_an_unreadable_image_overwrite_replaced_is_still_reported_as_on_main(tmp
     ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
     assert int(ink[0, 0]) == 1
     assert (tmp_path / "seg_supervision_mask.zarr").exists()
-    assert not [path for path in tmp_path.iterdir() if "decode-check" in path.name]
+    assert not [path for path in tmp_path.iterdir() if "check" in path.name]
 
     # Without --overwrite main converted the first image, the PNG; it fails,
     # so the TIFF is converted, and nothing else is decoded.
@@ -1644,3 +1644,45 @@ def test_an_unreadable_image_overwrite_replaced_is_still_reported_as_on_main(tmp
     assert [Path(error["input"]).name for error in outcome["errors"]] == ["seg_inklabels.png"]
     ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
     assert int(ink[0, 0]) == 1
+
+
+def test_checking_overwrite_replaced_duplicates_needs_no_disk(tmp_path, monkeypatch):
+    """The reviewer's case: with room for the exports and their staging, and
+    no more, --overwrite succeeds. A disk that cannot take a third pyramid
+    (ENOSPC on it) does not fail the run, and no scratch output is made."""
+    import errno
+
+    from PIL import Image
+
+    from vesuvius.ink_detection.preprocessing import create_label_zarrs as module
+
+    Image.fromarray(np.full((16, 16), 255, dtype=np.uint8)).save(tmp_path / "seg_inklabels.png")
+    tifffile.imwrite(tmp_path / "seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    tifffile.imwrite(tmp_path / "seg_supervision_mask.tif", np.full((16, 16), 255, dtype=np.uint8))
+    real_create = module._create_ome_zarr_datasets
+    created = []
+
+    def disk_for_two_pyramids(output_path, **kwargs):
+        created.append(Path(output_path).name)
+        if len(created) > 2:
+            raise OSError(errno.ENOSPC, "No space left on device", str(output_path))
+        return real_create(output_path, **kwargs)
+
+    monkeypatch.setattr(module, "_create_ome_zarr_datasets", disk_for_two_pyramids)
+    assert module.main([str(tmp_path), "--workers", "1", "--overwrite"]) == 0
+    assert len(created) == 2
+    assert not [name for name in created if "check" in name]
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == 1
+    assert (tmp_path / "seg_supervision_mask.zarr").exists()
+    assert sorted(path.name for path in tmp_path.iterdir() if path.suffix == ".zarr") == [
+        "seg_inklabels.zarr",
+        "seg_supervision_mask.zarr",
+    ]
+
+    # A PNG that cannot be decoded is still reported, with nothing written for it.
+    (tmp_path / "seg_inklabels.png").write_bytes(b"\x89PNG\r\n\x1a\nnot a png")
+    created.clear()
+    outcome = module.run_conversion(find_target_images(tmp_path), workers=1, levels=2, overwrite=True)
+    assert [Path(error["input"]).name for error in outcome["errors"]] == ["seg_inklabels.png"]
+    assert len(created) == 2
