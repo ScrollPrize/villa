@@ -676,9 +676,9 @@ signals:
     // The approval layer of a fiber changed while its approval window was
     // open; emitted once, when that window closes.
     void fiberApprovalChanged(QString fiberUuid);
-    // An approval window closed; `changed`: it changed an approval layer, and
-    // fiberApprovalChanged follows.
-    void approvalWindowClosed(QString surfaceName, bool changed);
+    // An approval window closed; fiberApprovalChanged follows when it changed
+    // an approval layer.
+    void approvalWindowClosed(QString surfaceName);
     // The window's "Stop iterative" was pressed; it closes right after.
     void iterativeAnnotationStopRequested(QString surfaceName);
     void volumeOverlayToggleRequested();

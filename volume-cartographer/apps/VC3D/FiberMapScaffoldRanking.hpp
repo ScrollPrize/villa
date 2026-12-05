@@ -199,12 +199,16 @@ struct ScaffoldSourceConstraint {
     // weight x residual summed over its constraints the solve left violated,
     // and the part of it its winding steps (not its sign bound) cost.
     double cost = 0, windingCost = 0;
-    // Which of its statements the solve broke: a winding step (a separation,
-    // a link, an enclosure, a continuation) or a sign bound.
+    // What it states - a winding step (a separation, a link, an enclosure, a
+    // continuation) and/or a sign bound - and which of them the solve broke.
+    bool winding = false, sign = false;
     bool windingViolated = false, signViolated = false;
 };
-// The raw constraints of a run's constraints that the solve left violated, in
-// the order their first constraint appears.
+// Every raw constraint of a run's constraints, in the order their first
+// constraint appears.
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+// The ones the solve left violated (a cost above zero).
 [[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
     const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
 
@@ -249,18 +253,23 @@ struct ScaffoldListedStretch {
 struct ScaffoldStretchRange {
     std::string fiberUuid;
     double arcFrom = 0, arcTo = 0;
+    bool operator==(const ScaffoldStretchRange&) const = default;
 };
 
-// What violated raw constraints add up to: their summed cost, how many there
-// are, and how many broke a sign bound, a winding step (crossing separation,
-// link, enclosure) or a continuation link. A crossing that broke both its sign
-// and its separation counts under both.
+// What a run's raw constraints add up to, per statement: how many state a
+// sign bound, a winding step (crossing separation, link, enclosure) or a
+// continuation link, and how many of those the solve left violated - a
+// crossing a reviewer decided (`reviewed`) counts as not violated. A crossing
+// states both a sign bound and a separation and counts under both. `cost` is
+// the summed cost of the violated ones.
 struct ScaffoldViolationCounts {
     double cost = 0;
-    std::int64_t constraints = 0, sign = 0, winding = 0, continuation = 0;
+    std::int64_t sign = 0, winding = 0, continuation = 0;
+    std::int64_t signTotal = 0, windingTotal = 0, continuationTotal = 0;
 };
 // Over all of them, or over those anchored on `on`.
-[[nodiscard]] ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& violated,
+[[nodiscard]] ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& all,
+                                                              const std::set<std::string>& reviewed,
                                                               const std::optional<ScaffoldStretchRange>& on = std::nullopt);
 
 // What iterative annotation opens next: the listed stretch with the highest
@@ -272,8 +281,6 @@ struct ScaffoldIterativePick {
     ScaffoldListedStretch stretch;
     // Most expensive first.
     std::vector<ScaffoldSourceConstraint> marked;
-    // Every violated constraint on the stretch, continuation links included.
-    ScaffoldViolationCounts counts;
 };
 [[nodiscard]] std::optional<ScaffoldIterativePick> scaffoldIterativePick(
     const std::vector<ScaffoldListedStretch>& stretches, const std::vector<ScaffoldSourceConstraint>& violated,

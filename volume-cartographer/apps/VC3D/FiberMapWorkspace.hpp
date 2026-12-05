@@ -235,8 +235,12 @@ private:
     void prepareIterativeStretch();
     // What the pick reads changed: the selected solve or the approvals.
     void iterativeInputsChanged();
-    // Opens the prepared stretch when it is ready for the current inputs.
+    // Opens the prepared stretch, if one is ready that can be used now.
     void openPreparedIterativeStretch();
+    // Whether a stretch prepared from the solve `run`, skipping `skip`, can be
+    // opened now.
+    [[nodiscard]] bool iterativePreparedUsable(const std::string& run,
+                                               const std::optional<vc3d::fiber_map::ScaffoldStretchRange>& skip) const;
     // What opening a stretch needs: the fiber, the stretch as a range of its
     // stored line points (-1 when no arcs name one) and its length. Hands
     // the selected solve's normals over; says why in a dialog when it

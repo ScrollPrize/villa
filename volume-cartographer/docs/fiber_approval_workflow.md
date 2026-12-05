@@ -67,8 +67,8 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   violated and not decided.
 - While the window is open, a worker prepares the next stretch: it picks it and reads the solve's normals for it.
   The pick skips the stretch that is open (same fiber, overlapping arcs); earlier ones can come back.
-- Closing the window opens the prepared stretch. A window that changed something first has its approvals read
-  back and solves again (see Dock); the next stretch is then picked against the new approvals.
+- Closing the window opens the prepared stretch at once, one solve behind: a window that changed something has
+  its approvals read back and solves again in the background (see Dock), and those feed the stretch after it.
 - Whenever a newer solve is selected, the next stretch is prepared again from it.
 - A stretch on a fiber the solve solved no normal for is not picked. A selected solve that is outdated is waited
   out. Iterative annotation ends when no stretch is left.

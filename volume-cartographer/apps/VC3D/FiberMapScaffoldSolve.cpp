@@ -194,6 +194,7 @@ ScaffoldSolveController::ScaffoldSolveController(CState* state, QObject* parent)
 {
 }
 
+// The approval pool's destructor waits for a read still running.
 ScaffoldSolveController::~ScaffoldSolveController() = default;
 
 void ScaffoldSolveController::setWindingSampler(WindingSamplerResolver resolver)
@@ -366,6 +367,7 @@ ScaffoldRunDiff ScaffoldSolveController::diffRuns(const std::string& first, cons
 
 void ScaffoldSolveController::dropApprovals()
 {
+    ++_approvalReads;  // a background read still on its way is of the old store
     if (!_approvalsLoaded && _approvals.empty()) return;
     _approvals.clear();
     _approvalsLoaded = false;
@@ -538,52 +540,50 @@ ApprovedRanges approvedArcs(const ApprovedRanges& ranges, const std::vector<doub
 }
 } // namespace
 
-void ScaffoldSolveController::loadApprovals()
+std::map<std::string, ScaffoldApprovalSpans> ScaffoldSolveController::readApprovalSpans(
+    const std::shared_ptr<vc::objects::ObjectStoreSession>& session, const vc::objects::AttachmentIdentity& store,
+    const std::string& frame)
 {
-    const auto store = attachment();
-    const auto session = _state ? _state->objectStoreSession() : nullptr;
-    if (!store || !session) return;
     std::map<std::string, ScaffoldApprovalSpans> loaded;
-    try {
-        session->readStore(*store, [&](const vc::objects::StoreReader& reader, const auto&) {
-            vc::objects::ObjectSelection selection;
-            selection.kind = "fiber";
-            const vc::objects::GeometrySnapshot snapshot(reader);
-            for (const auto& record : reader.selectObjects(selection)) {
-                const auto revision = reader.currentObject(record.uuid);
-                if (!revision) continue;
-                auto content = vc::objects::fiberPieceContent(reader, *revision);
-                ScaffoldApprovalSpans entry;
-                // Taken over the stored line, before it is mapped below.
-                const auto ranges = approvedRangesOfLayer(reader, record.uuid, content);
-                const auto splits = splitPositionsOfLayer(reader, record.uuid, content);
-                ApprovedRanges brokenRanges;
-                brokenRanges[0] = brokenRangesOfLayer(reader, record.uuid, content);
-                entry.approved = approvedSpans(ranges, content);
-                // The line in the runs' frame, read as the solve reads it:
-                // the arcs below are then the arcs a run states.
-                if (!_frameVolume.empty() && !content.linePoints.empty()) {
-                    const auto view = snapshot.viewTransformedAt(*revision, _frameVolume, 1.);
-                    content.linePoints = view.points("line_points", 0, content.linePoints.size());
-                    content.controlPoints = view.points("control_points", 0, content.controlPoints.size());
-                }
-                entry.controlIds = content.controlIds;
-                entry.controlArcs = scaffoldControlArcs(content);
-                const auto lineArcs = scaffoldLineArcs(content);
-                entry.approvedArcs = approvedArcs(ranges, lineArcs);
-                // One range per split position, read back as its arc.
-                ApprovedRanges splitRanges;
-                for (const double position : splits) splitRanges[0].emplace_back(position, position);
-                for (const auto& [arc, same] : approvedArcs(splitRanges, lineArcs)[0]) entry.splitArcs.push_back(arc);
-                entry.brokenArcs = approvedArcs(brokenRanges, lineArcs)[0];
-                loaded.emplace(record.uuid, std::move(entry));
+    session->readStore(store, [&](const vc::objects::StoreReader& reader, const auto&) {
+        vc::objects::ObjectSelection selection;
+        selection.kind = "fiber";
+        const vc::objects::GeometrySnapshot snapshot(reader);
+        for (const auto& record : reader.selectObjects(selection)) {
+            const auto revision = reader.currentObject(record.uuid);
+            if (!revision) continue;
+            auto content = vc::objects::fiberPieceContent(reader, *revision);
+            ScaffoldApprovalSpans entry;
+            // Taken over the stored line, before it is mapped below.
+            const auto ranges = approvedRangesOfLayer(reader, record.uuid, content);
+            const auto splits = splitPositionsOfLayer(reader, record.uuid, content);
+            ApprovedRanges brokenRanges;
+            brokenRanges[0] = brokenRangesOfLayer(reader, record.uuid, content);
+            entry.approved = approvedSpans(ranges, content);
+            // The line in the runs' frame, read as the solve reads it:
+            // the arcs below are then the arcs a run states.
+            if (!frame.empty() && !content.linePoints.empty()) {
+                const auto view = snapshot.viewTransformedAt(*revision, frame, 1.);
+                content.linePoints = view.points("line_points", 0, content.linePoints.size());
+                content.controlPoints = view.points("control_points", 0, content.controlPoints.size());
             }
-        });
-    } catch (const std::exception& problem) {
-        _lastError = tr("The fiber approvals could not be read: %1").arg(QString::fromUtf8(problem.what()));
-        emit statusMessage(_lastError);
-        return;
-    }
+            entry.controlIds = content.controlIds;
+            entry.controlArcs = scaffoldControlArcs(content);
+            const auto lineArcs = scaffoldLineArcs(content);
+            entry.approvedArcs = approvedArcs(ranges, lineArcs);
+            // One range per split position, read back as its arc.
+            ApprovedRanges splitRanges;
+            for (const double position : splits) splitRanges[0].emplace_back(position, position);
+            for (const auto& [arc, same] : approvedArcs(splitRanges, lineArcs)[0]) entry.splitArcs.push_back(arc);
+            entry.brokenArcs = approvedArcs(brokenRanges, lineArcs)[0];
+            loaded.emplace(record.uuid, std::move(entry));
+        }
+    });
+    return loaded;
+}
+
+void ScaffoldSolveController::applyApprovals(std::map<std::string, ScaffoldApprovalSpans> loaded)
+{
     std::size_t unplaced = 0;
     for (const auto& [uuid, entry] : loaded)
         if (entry.controlArcs.empty()) ++unplaced;
@@ -592,6 +592,54 @@ void ScaffoldSolveController::loadApprovals()
     _approvals = std::move(loaded);
     _approvalsLoaded = true;
     emit approvalsChanged();
+}
+
+void ScaffoldSolveController::loadApprovals()
+{
+    const auto store = attachment();
+    const auto session = _state ? _state->objectStoreSession() : nullptr;
+    if (!store || !session) return;
+    ++_approvalReads;  // a background read still on its way is older
+    try {
+        applyApprovals(readApprovalSpans(session, *store, _frameVolume));
+    } catch (const std::exception& problem) {
+        _lastError = tr("The fiber approvals could not be read: %1").arg(QString::fromUtf8(problem.what()));
+        emit statusMessage(_lastError);
+    }
+}
+
+void ScaffoldSolveController::reloadApprovalsInBackground()
+{
+    const auto store = attachment();
+    const auto session = _state ? _state->objectStoreSession() : nullptr;
+    if (!store || !session) return;
+    if (!_approvalPool) {
+        _approvalPool = std::make_unique<QThreadPool>();
+        _approvalPool->setMaxThreadCount(1);
+    }
+    using Read = std::pair<std::map<std::string, ScaffoldApprovalSpans>, QString>;
+    const auto read = ++_approvalReads;
+    auto* watcher = new QFutureWatcher<Read>(this);
+    connect(watcher, &QFutureWatcher<Read>::finished, this,
+            [this, watcher, read, store = *store, frame = _frameVolume]() {
+                watcher->deleteLater();
+                // A newer read is on its way, or the store or frame changed.
+                if (read != _approvalReads || attachment() != store || frame != _frameVolume) return;
+                auto result = watcher->result();
+                if (!result.second.isEmpty()) {
+                    _lastError = tr("The fiber approvals could not be read: %1").arg(result.second);
+                    emit statusMessage(_lastError);
+                    return;
+                }
+                applyApprovals(std::move(result.first));
+            });
+    watcher->setFuture(QtConcurrent::run(_approvalPool.get(), [session, store = *store, frame = _frameVolume]() {
+        try {
+            return Read{readApprovalSpans(session, store, frame), QString()};
+        } catch (const std::exception& problem) {
+            return Read{{}, QString::fromUtf8(problem.what())};
+        }
+    }));
 }
 
 void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
@@ -993,8 +1041,9 @@ void ScaffoldSolveController::finishSolve()
     selectRun(job->runUuid);
     job->timings.emplace_back("select run", since(finishStarted));
     reloadConstraintApprovals();
-    if (_approvalsLoaded) loadApprovals();
-    job->timings.emplace_back("reload approvals", since(finishStarted));
+    // On a worker: a GUI-thread read stalled the window for seconds.
+    if (_approvalsLoaded) reloadApprovalsInBackground();
+    job->timings.emplace_back("approvals", since(finishStarted));
     {
         double total = 0;
         std::string line;

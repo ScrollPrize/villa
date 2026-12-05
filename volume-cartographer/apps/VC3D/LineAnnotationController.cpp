@@ -2345,7 +2345,7 @@ bool LineAnnotationController::launchSession(LineAnnotationController::SourceKin
                             changedApproval = QString::fromStdString(part.session->fiberUuid);
             }
         closeWindowlessPane(surfaceName);
-        if (approvalWindow) emit approvalWindowClosed(QString::fromStdString(surfaceName), !changedApproval.isEmpty());
+        if (approvalWindow) emit approvalWindowClosed(QString::fromStdString(surfaceName));
         if (!changedApproval.isEmpty()) emit fiberApprovalChanged(changedApproval);
     });
 

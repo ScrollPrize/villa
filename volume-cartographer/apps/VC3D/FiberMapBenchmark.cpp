@@ -199,8 +199,9 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
     // are logged by the workspace), saved with BENCH_ITERATIVE_SHOT=<file
     // prefix> - as it opens and over the whole fiber - and closed unchanged,
     // which opens the next one. BENCH_ITERATIVE_EDIT=1: the first window states
-    // its first marked crossing a direct neighbour before it closes, and the
-    // solve that starts is waited for.
+    // its first marked crossing a direct neighbour before it closes; the next
+    // window is to open at once, with the solve that change starts running
+    // behind it, which is waited for at the end.
     if (const int windows = qEnvironmentVariableIntValue("BENCH_ITERATIVE"); windows > 0) {
         auto* solves = map->findChild<QTreeWidget*>(QStringLiteral("fiberMapSolvesTree"));
         auto* button = map->findChild<QPushButton*>(QStringLiteral("fiberMapIterativeAnnotation"));
@@ -252,6 +253,7 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
                     return dialog;
             return nullptr;
         };
+        auto* cancel = map->findChild<QPushButton*>(QStringLiteral("fiberMapSolveCancel"));
         QElapsedTimer timer;
         timer.start();
         button->click();
@@ -264,7 +266,8 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
                 return at == 0 ? 3 : 0;
             }
             std::cout << "bench iterative: window " << at + 1 << " '" << dialog->windowTitle().toStdString()
-                      << "' after " << timer.elapsed() << " ms" << std::endl;
+                      << "' after " << timer.elapsed() << " ms"
+                      << (cancel && cancel->isEnabled() ? ", a solve running behind it" : "") << std::endl;
             waitFor([] { return false; }, qEnvironmentVariableIntValue("BENCH_SHOT_WAIT_MS"));
             int marked = 0, unmatched = 0;
             for (auto* box : dialog->findChildren<QWidget*>()) {
@@ -316,20 +319,14 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
                 QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
                 return !dialog;
             }, 10000);
-            if (edit) {
-                auto* cancel = map->findChild<QPushButton*>(QStringLiteral("fiberMapSolveCancel"));
-                const bool started = cancel && waitFor([cancel] { return cancel->isEnabled(); }, 15000);
-                std::cout << "bench iterative: " << (started ? "a solve started" : "NO solve started") << " after "
-                          << timer.elapsed() << " ms" << std::endl;
-                if (started) {
-                    QElapsedTimer solve;
-                    solve.start();
-                    const bool finished = waitFor([cancel] { return !cancel->isEnabled(); }, 1800000);
-                    std::cout << "bench iterative: the solve " << (finished ? "finished" : "is STILL RUNNING")
-                              << " after " << solve.elapsed() << " ms; newest solve "
-                              << solves->topLevelItem(0)->text(0).toStdString() << std::endl;
-                }
-            }
+        }
+        if (qEnvironmentVariableIntValue("BENCH_ITERATIVE_EDIT") == 1 && cancel) {
+            QElapsedTimer solve;
+            solve.start();
+            const bool finished = waitFor([cancel] { return !cancel->isEnabled(); }, 1800000);
+            std::cout << "bench iterative: solves " << (finished ? "done" : "STILL RUNNING") << " after another "
+                      << solve.elapsed() << " ms; newest solve " << solves->topLevelItem(0)->text(0).toStdString()
+                      << std::endl;
         }
         button->click();
         return 0;

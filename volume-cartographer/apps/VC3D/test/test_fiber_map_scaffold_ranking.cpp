@@ -363,7 +363,15 @@ private slots:
         QCOMPARE(unreviewed.size(), std::size_t(2));
         QCOMPARE(unreviewed[0].cost, 3.);
         QCOMPARE(unreviewed[1].kind, ScaffoldSourceKind::Link);
-        QCOMPARE(scaffoldViolationCounts(unreviewed).sign, std::int64_t(1));
+        // Violated of all, per statement: crossing 7 is decided, so of the
+        // three crossings' sign bounds one is violated (8), of their
+        // separations none, of the link's relations one.
+        const auto counts = scaffoldViolationCounts(scaffoldSources(constraints), {"c7"});
+        QCOMPARE(counts.sign, std::int64_t(1));
+        QCOMPARE(counts.signTotal, std::int64_t(2));
+        QCOMPARE(counts.winding, std::int64_t(1));
+        QCOMPARE(counts.windingTotal, std::int64_t(4));
+        QCOMPARE(counts.cost, 3. + 150.);
         // A measured constraint that names no crossing is refused, not guessed.
         auto orphan = constraints;
         orphan[1].crossing.clear();

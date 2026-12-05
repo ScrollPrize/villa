@@ -51,6 +51,7 @@ class QPushButton;
 class QRadioButton;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QThreadPool;
 class QTimer;
 template <class T> class QFutureWatcher;
 
@@ -137,7 +138,12 @@ public:
     // highlight checkboxes ask for them) and dropped when the store changes.
     [[nodiscard]] const std::map<std::string, ScaffoldApprovalSpans>& approvals() const { return _approvals; }
     [[nodiscard]] bool approvalsLoaded() const { return _approvalsLoaded; }
+    // Reads them now (a first use waits for them).
     void loadApprovals();
+    // Reads them again on a worker and swaps them in when read: what a
+    // changed approval or a finished solve asks for. Until then the ones read
+    // before stay. A read the store or the frame moved away from is dropped.
+    void reloadApprovalsInBackground();
     void dropApprovals();
     // The volume the runs are solved in. A run states its anchors and
     // stretches as arc lengths in that frame, so the control arcs they are
@@ -264,6 +270,11 @@ signals:
 private:
     struct SolveJob;
     void finishSolve();
+    // Every fiber's approved spans in `frame`, read from the store; throws.
+    [[nodiscard]] static std::map<std::string, ScaffoldApprovalSpans> readApprovalSpans(
+        const std::shared_ptr<vc::objects::ObjectStoreSession>&, const vc::objects::AttachmentIdentity&,
+        const std::string& frame);
+    void applyApprovals(std::map<std::string, ScaffoldApprovalSpans> loaded);
     [[nodiscard]] std::optional<vc::objects::AttachmentIdentity> attachment() const;
 
     CState* _state = nullptr;
@@ -276,6 +287,9 @@ private:
     std::int64_t _lastAnnotationCommit = 0;
     std::optional<ScaffoldRunView> _selected;
     std::map<std::string, ScaffoldApprovalSpans> _approvals;
+    // Background re-reads: one at a time, and only the newest one counts.
+    std::unique_ptr<QThreadPool> _approvalPool;
+    std::uint64_t _approvalReads = 0;
     std::string _frameVolume;
     bool _approvalsLoaded = false;
     bool _runsLoaded = false;

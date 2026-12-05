@@ -163,6 +163,14 @@ double scaffoldControlPosition(const std::vector<double>& controlArcs, double ar
 std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
     const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints)
 {
+    auto sources = scaffoldSources(constraints);
+    std::erase_if(sources, [](const ScaffoldSourceConstraint& source) { return !(source.cost > 0); });
+    return sources;
+}
+
+std::vector<ScaffoldSourceConstraint> scaffoldSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints)
+{
     using Kind = vc::fiber_graph::ScaffoldConstraintKind;
     // A source is named by its edge (a link), its crossing (an enclosure
     // keeps the crossing that witnessed it but is a statement of its own), or
@@ -201,18 +209,19 @@ std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
             found = index.emplace(key, sources.size()).first;
             sources.push_back(std::move(entry));
         }
-        if (!(constraint.residual > 0)) continue;
         auto& entry = sources[found->second];
+        const bool signBound = kind == Kind::SignAtLeast || kind == Kind::SignAtMost;
+        (signBound ? entry.sign : entry.winding) = true;
+        if (!(constraint.residual > 0)) continue;
         const double cost = constraint.weight * constraint.residual;
         entry.cost += cost;
-        if (kind == Kind::SignAtLeast || kind == Kind::SignAtMost) {
+        if (signBound) {
             entry.signViolated = true;
         } else {
             entry.windingViolated = true;
             entry.windingCost += cost;
         }
     }
-    std::erase_if(sources, [](const ScaffoldSourceConstraint& source) { return !(source.cost > 0); });
     return sources;
 }
 
@@ -308,20 +317,29 @@ std::vector<ScaffoldListedStretch> scaffoldListedStretches(
     return out;
 }
 
-ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& violated,
+ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& all,
+                                                const std::set<std::string>& reviewed,
                                                 const std::optional<ScaffoldStretchRange>& on)
 {
     ScaffoldViolationCounts counts;
-    for (const auto& source : violated) {
+    for (const auto& source : all) {
         if (on && !scaffoldSourceOn(source, on->fiberUuid, on->arcFrom, on->arcTo)) continue;
-        counts.cost += source.cost;
-        ++counts.constraints;
+        const bool decided = source.kind == ScaffoldSourceKind::Crossing && reviewed.contains(source.crossing);
+        const bool violated = source.cost > 0 && !decided;
+        if (violated) counts.cost += source.cost;
         if (source.kind == ScaffoldSourceKind::Continuation) {
-            ++counts.continuation;
+            ++counts.continuationTotal;
+            if (violated) ++counts.continuation;
             continue;
         }
-        if (source.signViolated) ++counts.sign;
-        if (source.windingViolated) ++counts.winding;
+        if (source.sign) {
+            ++counts.signTotal;
+            if (violated && source.signViolated) ++counts.sign;
+        }
+        if (source.winding) {
+            ++counts.windingTotal;
+            if (violated && source.windingViolated) ++counts.winding;
+        }
     }
     return counts;
 }
@@ -344,7 +362,6 @@ std::optional<ScaffoldIterativePick> scaffoldIterativePick(const std::vector<Sca
     if (!best) return std::nullopt;
     ScaffoldIterativePick pick;
     pick.stretch = *best;
-    pick.counts = scaffoldViolationCounts(violated, ScaffoldStretchRange{best->fiberUuid, best->arcFrom, best->arcTo});
     for (const auto& source : violated)
         if (source.kind != ScaffoldSourceKind::Continuation && scaffoldSourceOn(source, best->fiberUuid, best->arcFrom, best->arcTo))
             pick.marked.push_back(source);

@@ -1065,15 +1065,18 @@ struct FiberMapWorkspace::IterativeAnnotation {
     bool preparing = false;
     // The window closed: the next stretch opens once it is prepared.
     bool openWhenReady = true;
-    // The closed window changed approvals that are not read back yet.
-    bool awaitApprovals = false;
     struct Prepared {
         std::uint64_t generation = 0;
+        // What it was picked from: the solve, and the stretch it skipped.
+        std::string runUuid;
+        std::optional<vc3d::fiber_map::ScaffoldStretchRange> skip;
         std::optional<vc3d::fiber_map::ScaffoldIterativePick> pick;
-        // Every violated constraint of the solve.
-        vc3d::fiber_map::ScaffoldViolationCounts solve;
+        // The solve's raw constraints, and the picked stretch's, violated of all.
+        vc3d::fiber_map::ScaffoldViolationCounts solve, stretch;
         std::optional<vc3d::fiber_map::ScaffoldSolveController::RunFiberNormals> normals;
         QString error;
+        // Seconds the worker spent: listing and picking, reading the normals.
+        double pickSeconds = 0, normalsSeconds = 0;
     };
     std::optional<Prepared> prepared;
     // One worker: preparations never run side by side.
@@ -1458,10 +1461,8 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     // they are now.
     connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::selectionChanged, this,
             [this]() { iterativeInputsChanged(); });
-    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::approvalsChanged, this, [this]() {
-        if (_iterative) _iterative->awaitApprovals = false;
-        iterativeInputsChanged();
-    });
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::approvalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
     // A crossing given a neighbour state costs nothing any more.
     connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::constraintApprovalsChanged, this,
             [this]() { iterativeInputsChanged(); });
@@ -1562,17 +1563,15 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                         stopIterativeAnnotation(tr("Iterative annotation stopped"));
                 });
         connect(_controller, &LineAnnotationController::approvalWindowClosed, this,
-                [this](const QString& surface, bool changed) {
+                [this](const QString& surface) {
                     if (!_iterative || _iterative->surface != surface.toStdString()) return;
+                    Logger()->info("iterative annotation: window closed, {} prepared",
+                                   _iterative->prepared ? "a stretch is" : "nothing is");
                     _iterative->surface.clear();
                     _iterative->openWhenReady = true;
-                    // The changed approvals are read back first (below); the
-                    // next stretch is then picked against them.
-                    if (changed) {
-                        _iterative->awaitApprovals = true;
-                        setOperationStatus(tr("Iterative annotation: reading the changed approvals"));
-                        return;
-                    }
+                    // The stretch prepared meanwhile opens at once, one solve
+                    // behind: what the closed window changed is read back and
+                    // solved in the background, and feeds the stretch after it.
                     if (_iterative->prepared) openPreparedIterativeStretch();
                     else setOperationStatus(tr("Iterative annotation: the next stretch is still being prepared"));
                 });
@@ -1583,8 +1582,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             QTimer::singleShot(0, this, [this]() {
                 _approvalChangePending = false;
                 if (!_solveController || !_solverPanel) return;
-                // The list shows the new approvals at once, before the solve.
-                _solveController->loadApprovals();
+                // The list takes the new approvals in as soon as they are read
+                // (on a worker), before the solve.
+                _solveController->reloadApprovalsInBackground();
                 if (_solveController->busy()) {
                     _solveAgainWhenIdle = true;
                     setOperationStatus(tr("Approval changed - solving again when the running solve has finished"));
@@ -4996,11 +4996,23 @@ void FiberMapWorkspace::stopIterativeAnnotation(const QString& why)
     if (!why.isEmpty()) setOperationStatus(why);
 }
 
+bool FiberMapWorkspace::iterativePreparedUsable(const std::string& run,
+                                                const std::optional<vc3d::fiber_map::ScaffoldStretchRange>& skip) const
+{
+    // Of the selected solve - its normals are that solve's - and picked
+    // around the stretch open now. Approvals read since do not matter: the
+    // stretch after it is picked against them.
+    return _iterative && _solveController && _solveController->selected() &&
+           run == _solveController->selected()->run.runUuid && skip == _iterative->skip;
+}
+
 void FiberMapWorkspace::iterativeInputsChanged()
 {
     if (!_iterative) return;
     ++_iterative->generation;
-    _iterative->prepared.reset();
+    // A prepared stretch stays ready to open until a newer one replaces it.
+    if (_iterative->prepared && !iterativePreparedUsable(_iterative->prepared->runUuid, _iterative->prepared->skip))
+        _iterative->prepared.reset();
     prepareIterativeStretch();
 }
 
@@ -5008,7 +5020,7 @@ void FiberMapWorkspace::prepareIterativeStretch()
 {
     using namespace vc3d::fiber_map;
     auto iterative = _iterative;
-    if (!iterative || iterative->preparing || iterative->awaitApprovals || !_solveController) return;
+    if (!iterative || iterative->preparing || !_solveController) return;
     const auto* view = _solveController->selected();
     if (!view) {
         setOperationStatus(tr("Iterative annotation: waiting for a solve to be selected"));
@@ -5048,13 +5060,16 @@ void FiberMapWorkspace::prepareIterativeStretch()
         // Stopped, or stopped and started again, meanwhile.
         if (_iterative != iterative) return;
         auto result = watcher->result();
-        if (result.generation != iterative->generation) {
-            prepareIterativeStretch();
-            return;
-        }
-        iterative->prepared = std::move(result);
-        if (iterative->openWhenReady) openPreparedIterativeStretch();
-        else setOperationStatus(tr("Iterative annotation: the next stretch is ready"));
+        Logger()->info("iterative annotation: prepared in {:.2f} s pick + {:.2f} s normals (generation {}, now {})",
+                       result.pickSeconds, result.normalsSeconds, result.generation, iterative->generation);
+        const bool current = result.generation == iterative->generation;
+        // An older preparation still serves until the current one is ready.
+        if (iterativePreparedUsable(result.runUuid, result.skip) &&
+            (!iterative->prepared || iterative->prepared->generation < result.generation))
+            iterative->prepared = std::move(result);
+        if (!current) prepareIterativeStretch();
+        if (iterative->openWhenReady && iterative->prepared) openPreparedIterativeStretch();
+        else if (iterative->prepared) setOperationStatus(tr("Iterative annotation: the next stretch is ready"));
     });
     watcher->setFuture(QtConcurrent::run(
         &iterative->pool,
@@ -5062,16 +5077,22 @@ void FiberMapWorkspace::prepareIterativeStretch()
          constraints = view->constraints, crossings = view->crossings, windings = view->windings,
          approvals = _solveController->approvals(), reviewed = _solveController->approvedConstraints()]() {
             IterativeAnnotation::Prepared out;
+            const auto started = std::chrono::steady_clock::now();
             out.generation = generation;
-            std::vector<ScaffoldSourceConstraint> violated;
+            out.runUuid = source.runUuid;
+            out.skip = skip;
+            std::vector<ScaffoldSourceConstraint> all, violated;
             try {
-                // A crossing a reviewer decided costs nothing any more.
-                violated = scaffoldUnreviewedSources(scaffoldViolatedSources(constraints), reviewed);
+                all = scaffoldSources(constraints);
             } catch (const std::exception& problem) {
                 out.error = QString::fromUtf8(problem.what());
                 return out;
             }
-            out.solve = scaffoldViolationCounts(violated);
+            // A crossing a reviewer decided costs nothing any more.
+            for (const auto& source : all)
+                if (source.cost > 0) violated.push_back(source);
+            violated = scaffoldUnreviewedSources(std::move(violated), reviewed);
+            out.solve = scaffoldViolationCounts(all, reviewed);
             // A stretch is reviewed on its solve's normals: one on a fiber the
             // solve solved no normal for cannot open, so it is not picked.
             auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
@@ -5080,10 +5101,17 @@ void FiberMapWorkspace::prepareIterativeStretch()
                 return found == windings.end() || !found->second.normalSign;
             });
             out.pick = scaffoldIterativePick(stretches, violated, skip);
+            out.pickSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             if (!out.pick) return out;
+            out.stretch = scaffoldViolationCounts(
+                all, reviewed, ScaffoldStretchRange{out.pick->stretch.fiberUuid, out.pick->stretch.arcFrom,
+                                                    out.pick->stretch.arcTo});
             const auto& fiber = out.pick->stretch.fiberUuid;
+            const auto normalsStarted = std::chrono::steady_clock::now();
             out.normals = ScaffoldSolveController::readRunFiberNormals(
                 source, fiber, *windings.at(fiber).normalSign, &out.error);
+            out.normalsSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - normalsStarted).count();
             return out;
         }));
 }
@@ -5092,8 +5120,9 @@ void FiberMapWorkspace::openPreparedIterativeStretch()
 {
     using namespace vc3d::fiber_map;
     auto iterative = _iterative;
-    if (!iterative || !iterative->openWhenReady || iterative->awaitApprovals || !iterative->prepared ||
-        iterative->prepared->generation != iterative->generation || !_solveController || !_controller)
+    if (!iterative || !iterative->openWhenReady || !iterative->prepared ||
+        !iterativePreparedUsable(iterative->prepared->runUuid, iterative->prepared->skip) || !_solveController ||
+        !_controller)
         return;
     const auto prepared = std::move(*iterative->prepared);
     iterative->prepared.reset();
@@ -5133,18 +5162,20 @@ void FiberMapWorkspace::openPreparedIterativeStretch()
     // The geometry is to be approved on every stretch; the normals where a
     // sign bound on it is violated.
     marks.geometry = true;
-    marks.normals = pick.counts.sign > 0;
+    marks.normals = prepared.stretch.sign > 0;
     marks.iterative = true;
     const auto countsText = [](const ScaffoldViolationCounts& counts) {
-        return tr("%1 violated: %2 sign, %3 winding, %4 cont.")
-            .arg(counts.constraints).arg(counts.sign).arg(counts.winding).arg(counts.continuation);
+        return tr("violated, of all:\n  sign %1/%2\n  winding %3/%4\n  continuation %5/%6")
+            .arg(counts.sign).arg(counts.signTotal)
+            .arg(counts.winding).arg(counts.windingTotal)
+            .arg(counts.continuation).arg(counts.continuationTotal);
     };
     marks.costs = tr("Solve: cost %1\n%2\n\nStretch: cost %3\n%4 per 1000 vx\n%5")
                       .arg(prepared.solve.cost, 0, 'f', 1)
                       .arg(countsText(prepared.solve))
                       .arg(pick.stretch.cost, 0, 'f', 2)
                       .arg(1000. * pick.stretch.density, 0, 'f', 2)
-                      .arg(countsText(pick.counts));
+                      .arg(countsText(prepared.stretch));
     const auto& marked = marks.relations;
     // Where each mark lies: on this fiber and on the other one, so a mark the
     // window draws in the wrong place can be told from a crossing that is.
