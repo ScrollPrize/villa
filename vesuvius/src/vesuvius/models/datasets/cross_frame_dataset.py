@@ -13,7 +13,6 @@ transform checksum) tuple and cached on disk.
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import logging
@@ -146,7 +145,6 @@ class CrossFrameZarrDataset(Dataset):
         self._labels_array: Optional[ZarrReader] = None
         self._scan_array: Optional[ZarrReader] = None
         self._handle_pid: Optional[int] = None
-        self._atexit_pid: Optional[int] = None
         self._debug_calls_remaining: int = self._DEBUG_CALLS_PER_PID
 
         # Shape metadata is read once in the parent process so the patch index
@@ -341,15 +339,13 @@ class CrossFrameZarrDataset(Dataset):
     def __getstate__(self) -> dict:
         """Strip live zarr handles before pickling into DataLoader workers.
 
-        fsspec-backed stores (S3, HTTPS) keep asyncio loops and aiohttp
-        sessions that do not survive fork/spawn. Re-open them in the worker.
+        Native reader handles are process-local. Re-open them in the worker.
         """
         state = self.__dict__.copy()
         state["_image_array"] = None
         state["_labels_array"] = None
         state["_scan_array"] = None
         state["_handle_pid"] = None
-        state["_atexit_pid"] = None
         state["_debug_calls_remaining"] = self._DEBUG_CALLS_PER_PID
         # PatchInfo cache is trivially re-derived; don't ship it to workers.
         state["_valid_patches_cache"] = None
@@ -370,9 +366,6 @@ class CrossFrameZarrDataset(Dataset):
                 _open_zarr_any(self._scan_url(self._scan_level), self.storage_options_labels)
             )
         self._handle_pid = pid
-        if self._atexit_pid != pid:
-            atexit.register(self._close_handles)
-            self._atexit_pid = pid
 
     def _close_handles(self) -> None:
         self._image_array = None
@@ -437,8 +430,7 @@ class CrossFrameZarrDataset(Dataset):
         self._patches = positions
         self._save_cache(np.asarray(positions, dtype=np.int64))
         _stage(f"scan complete, cache saved to {cp}")
-        # Release handles after the main-process scan so the DataLoader
-        # workers don't inherit a live fsspec session via spawn pickling.
+        # Release the scan handles before starting DataLoader workers.
         self._close_handles()
 
     def _scan_foreground_positions(self) -> List[Tuple[int, int, int]]:
