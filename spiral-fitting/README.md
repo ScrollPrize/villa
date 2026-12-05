@@ -591,6 +591,14 @@ fewer fibers end within two voxels, slightly more stay within half a winding.
 `--refine-smoothing` (default 0.03) ties neighbouring pinned lattice nodes of a
 sheet together so a node its pins hold only weakly cannot run away; 0 turns it
 off.
+`--hole-membrane-reach R` (default 0, off) repairs coverage holes: every node
+of a sheet farther than R voxels along the sheet from all of that sheet's pins
+is re-solved as a membrane (harmonic) interpolation of the target radii
+around it, with no limit on how far that moves it from the fitted table, and
+then kept between the neighbouring sheets. Without it a hole keeps what the
+short fill and the cross-sheet solve give it, which is mostly the fitted
+table's own surface plus its neighbours' correction, including any spike the
+fit left there.
 
 `fiber_exclude_uuids_path` names a text file of winding-solve fibers to leave
 out (one per line, the 32 hex digits of the 16-byte fiber UUID, i.e.
