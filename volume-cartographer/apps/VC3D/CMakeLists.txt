@@ -155,6 +155,8 @@ set(srcs
     SeedingBatchTracker.hpp
     SeedingWidget.cpp
     SeedingWidget.hpp
+    VolumePointWrites.cpp
+    VolumePointWrites.hpp
     segmentation/SegmentationCommon.hpp
     segmentation/SegmentationWidget.cpp
     segmentation/SegmentationWidget.hpp

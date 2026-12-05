@@ -5,6 +5,7 @@
 #include "CState.hpp"
 #include "vc/ui/VCCollection.hpp"
 #include "SurfaceCatalog.hpp"
+#include "VolumePointWrites.hpp"
 #include "overlays/InkDetectionOverlayController.hpp"
 #include "vc/core/types/Volume.hpp"
 #include <nlohmann/json.hpp>
@@ -399,6 +400,63 @@ TEST_CASE("A failed point-collection save prevents switching its store")
     CHECK_THROWS(state.savePointCollections()); // Still pending, not silently dropped.
     CHECK_THROWS(state.closeAll());
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+}
+
+TEST_CASE("Point tools refuse new-volume points while the previous volume's edits wait to be written")
+{
+    // Analyze Paths and Add to point collection write through these helpers.
+    // After a switch whose outgoing write failed, the collections in memory
+    // are the previous volume's and their pending edits are retried under
+    // it, so points in the new volume's voxels must not reach them.
+    const auto project = vc::test::createTestProject();
+    CState state;
+    state.setVpkg(project.open());
+    const auto store = state.storeFor("point_collection");
+    REQUIRE(store);
+    const auto makeVolume = [](const std::string& name) {
+        const std::filesystem::path root = vc::test::testProjectDirectory() / name;
+        const vcr::zarr::CreateOptions levelZero{.shape = {4, 4, 4}, .chunks = {4, 4, 4}, .compressor = "", .overwrite = true};
+        vcr::zarr::Writer::create(root / "0", levelZero);
+        std::ofstream(root / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", name}, {"name", name}, {"format", "zarr"}, {"width", 4}, {"height", 4}, {"slices", 4}, {"voxelsize", 1.0}}.dump();
+        return Volume::New(root);
+    };
+    const auto first = makeVolume("point-tools-first");
+    const auto second = makeVolume("point-tools-second");
+    auto& points = *state.pointCollection();
+
+    state.setCurrentVolume(first);
+    REQUIRE(state.pointCollectionsCurrent());
+    REQUIRE(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{1, 1, 1}}));
+    state.objectStoreSession()->detach(*store);
+    state.setCurrentVolume(second);
+    REQUIRE_FALSE(state.pointCollectionsCurrent());
+    const auto collectionsBefore = points.getAllCollections().size();
+
+    // Analyze Paths in the second volume leaves the first volume's peaks as they were.
+    QString error;
+    CHECK_FALSE(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{3, 3, 3}, {2, 2, 2}}, &error));
+    CHECK(error == vc3d::previousVolumePointsPendingMessage());
+    const auto peaks = points.getPoints("seeding_peaks");
+    REQUIRE(peaks.size() == 1);
+    CHECK(peaks.front().p == cv::Vec3f(1, 1, 1));
+
+    // Add to point collection adds nothing to the first volume's collections.
+    error.clear();
+    CollectionMetadata meta;
+    meta.absolute_winding_number = false;
+    CHECK_FALSE(vc3d::addVolumePointCollection(state, points, "fiber", meta, {{3, 3, 3}}, &error).has_value());
+    CHECK_FALSE(error.isEmpty());
+    CHECK(points.getAllCollections().size() == collectionsBefore);
+
+    // Once the collections are the open volume's again, both write.
+    state.setCurrentVolume(first);
+    REQUIRE(state.pointCollectionsCurrent());
+    CHECK(vc3d::replaceVolumePoints(state, points, "seeding_peaks", {{2, 2, 2}, {3, 3, 3}}));
+    CHECK(points.getPoints("seeding_peaks").size() == 2);
+    const auto added = vc3d::addVolumePointCollection(state, points, "fiber", meta, {{3, 3, 3}});
+    REQUIRE(added.has_value());
+    CHECK(points.getAllCollections().at(*added).points.size() == 1);
+    CHECK_FALSE(points.getAllCollections().at(*added).metadata.absolute_winding_number);
 }
 
 TEST_CASE("A failed point write on a volume switch keeps the old volume's points apart from the new view")
