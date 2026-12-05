@@ -249,3 +249,19 @@ def test_ram_plan_counts_buffered_input_rows() -> None:
     ty, tx = with_rows[0][1] - with_rows[0][0], with_rows[0][3] - with_rows[0][2]
     rows = 4 * 128 * (ty * 4 + 128 + 2 * 16) * (tx * 4 + 128 + 2 * 16)
     assert rows + 2 * 128 * ty * tx * 8 + 1.5 * 2**30 <= 12.0 * 2**30
+
+
+@pytest.mark.parametrize("shape_out", ((192, 4928, 5696), (64, 4928, 5696), (512, 1024, 1024), (96, 8192, 256), (1024, 300, 9000)))
+@pytest.mark.parametrize("prefetch_rows", (1, 2, 4))
+@pytest.mark.parametrize("budget", (4.0, 8.0, 12.0))
+def test_ram_plan_stays_within_budget(shape_out, prefetch_rows: int, budget: float) -> None:
+    from vesuvius.ink_detection.stos.tiled import plan_tiles
+
+    side, s, cz, slab = 128, 4, 128, 128
+    tiles = plan_tiles((0, 0, 0), shape_out, 32, max_ram_gb=budget, input_stride=s, side=side, chunk_z=cz, rows_ahead=prefetch_rows)
+    covered = sum((t[1] - t[0]) * (t[3] - t[2]) for t in tiles)
+    assert covered == shape_out[1] * shape_out[2]
+    for ty0, ty1, tx0, tx1 in tiles:  # independent recount of what one tile holds at most
+        sums = 2 * slab * (ty1 - ty0) * (tx1 - tx0) * 8
+        rows = (1 + 1 + prefetch_rows + 1) * cz * ((ty1 - ty0) * s + side + 16) * ((tx1 - tx0) * s + side + 16)
+        assert sums + rows + 1.5 * 2**30 <= budget * 2**30
