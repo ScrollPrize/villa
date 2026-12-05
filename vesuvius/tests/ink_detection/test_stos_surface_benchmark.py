@@ -96,10 +96,10 @@ def test_segment_points_put_both_scans_on_the_same_uv(tmp_path: Path, monkeypatc
     val = np.ones((12, 16), dtype=bool)
     val[0:2] = False
     pts = sb.segment_points("seg", tmp_path, {"inklabels": ink, "supervision": sup, "validation": val})
-    # mesh point (i, j) <-> 2.403 canvas (2i, 2j) <-> 9.366 canvas (i, j) <-> 9.366 mesh (i/2, j/2)
-    np.testing.assert_allclose(pts.xyz["9.366um"][2, 2], [5 + 1.0, 7 + 1.0, 9.0])
-    np.testing.assert_allclose(pts.xyz["9.366um"][3, 5], [5 + 2.5, 7 + 1.5, 9.0])
-    np.testing.assert_allclose(pts.render_yx[3, 5], [3.0, 5.0])
+    # mesh point (i, j) <-> 9.366 mesh ((i + 0.5) / 2 - 0.5, (j + 0.5) / 2 - 0.5) <-> 9.366 canvas (i - 1, j - 1)
+    np.testing.assert_allclose(pts.xyz["9.366um"][2, 2], [5 + 0.75, 7 + 0.75, 9.0])
+    np.testing.assert_allclose(pts.xyz["9.366um"][3, 5], [5 + 2.25, 7 + 1.25, 9.0])
+    np.testing.assert_allclose(pts.render_yx[3, 5], [2.0, 4.0])
     assert not pts.strict[0].any()  # validation unset on canvas rows 0-1
     assert pts.strict[2, 2] and not pts.ink[2, 2] and pts.ink[2, 5]
     assert not pts.strict[5].any()  # no 9.366 um point below the last mesh row

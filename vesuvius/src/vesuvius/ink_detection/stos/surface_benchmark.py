@@ -141,7 +141,7 @@ class SegmentPoints:
 
 
 def segment_points(segment: str, cache_dir: Path, labels: dict[str, np.ndarray] | None = None) -> SegmentPoints:
-    """Evaluation points of one labelled segment on both scans (mesh index i <-> canvas pixel i / scale)."""
+    """Evaluation points of one labelled segment on both scans."""
     xyz24, scale24 = read_mesh(fetch_mesh(segment, "2.403um", cache_dir))
     xyz9, scale9 = read_mesh(fetch_mesh(segment, "9.366um", cache_dir))
     if labels is None:
@@ -153,12 +153,16 @@ def segment_points(segment: str, cache_dir: Path, labels: dict[str, np.ndarray] 
         }
     Hc, Wc = labels["inklabels"].shape
     H, W = xyz24.shape[:2]
+    H9, W9 = xyz9.shape[:2]
     iy, ix = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
     cy = np.clip(np.rint(iy / scale24).astype(np.int64), 0, Hc - 1)
     cx = np.clip(np.rint(ix / scale24).astype(np.int64), 0, Wc - 1)
-    H9c, W9c = round(xyz9.shape[0] / scale9), round(xyz9.shape[1] / scale9)
-    c9y, c9x = cy * (H9c / Hc), cx * (W9c / Wc)
-    xyz9_on24 = bilinear(xyz9, c9y * scale9, c9x * scale9)
+    # The meshes share a source through a half-cell grid resample, and renders centre the canvas on the grid
+    # (inkbench canvasmap.py); plain index scaling lands ~8 px off on the 9.366 um canvas.
+    g9y, g9x = (iy + 0.5) * (H9 / H) - 0.5, (ix + 0.5) * (W9 / W) - 0.5
+    c9y = (g9y - H9 / 2) / scale9 + round(H9 / scale9) / 2 - 0.5
+    c9x = (g9x - W9 / 2) / scale9 + round(W9 / scale9) / 2 - 0.5
+    xyz9_on24 = bilinear(xyz9, g9y, g9x)
     defined = np.isfinite(xyz24).all(-1) & np.isfinite(xyz9_on24).all(-1)
     strict = labels["supervision"][cy, cx] & labels["validation"][cy, cx] & defined
     return SegmentPoints(
@@ -242,6 +246,12 @@ def _open(location: str, cache_dir: str | None, cache_max_gb: float | None):
     return volume
 
 
+def _check_classes(what: str, points_HW: np.ndarray, ink_HW: np.ndarray) -> None:
+    n_points, n_ink = int(points_HW.sum()), int((points_HW & ink_HW).sum())
+    if n_ink == 0 or n_ink == n_points:
+        raise ValueError(f"{what}: {n_points} points, {n_ink} ink; AUC needs both classes")
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -301,6 +311,7 @@ def main(argv: list[str] | None = None) -> None:
             points = pts.strict
             if tiles is not None:
                 points = points & tile_mask(points.shape, [tuple(t) for t in tiles.get(segment, [])])
+            _check_classes(segment, points, pts.ink)
             predictions: dict[str, np.ndarray] = {}
             per_offset: dict[str, dict[int, np.ndarray]] = {}
             for scan in args.scans:
@@ -335,6 +346,7 @@ def main(argv: list[str] | None = None) -> None:
             ok = points.copy()
             for pred in predictions.values():
                 ok &= np.isfinite(pred)
+            _check_classes(f"{segment} (points every prediction defines)", ok, pts.ink)
             row["per_offset"] = {
                 scan: {str(o): roc_auc(p[ok & pts.ink], p[ok & ~pts.ink]) for o, p in band_maps.items()}
                 for scan, band_maps in per_offset.items()
@@ -353,7 +365,7 @@ def main(argv: list[str] | None = None) -> None:
         "mean_over_segments": mean,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=1))
+    args.out.write_text(json.dumps(result, indent=1, allow_nan=False))
     print("mean over segments:", {k: round(v, 3) for k, v in mean.items()})
 
 

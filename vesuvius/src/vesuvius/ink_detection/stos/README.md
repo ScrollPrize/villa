@@ -128,13 +128,3 @@ uv run --extra models python -m vesuvius.ink_detection.stos.surface_benchmark \
 ```
 
 The default points are six 5 mm tiles (60,213 points; about 12 GB read from the 2.403 µm scan). `--tiles all` scores every labelled point (about 26 GB). `--reference-dir` adds a 2D reader's predictions on the 9.366 µm renders to the same table, and `--volume SCAN=PATH` reads a local copy of a scan.
-
-For `stos-25.57m-linear-fs4.pt`, with Reader V3 on its 9.366 µm renders as the 2D reference, the mean AUC over the three segments is:
-
-| | AUC |
-|---|---:|
-| stos @ 2.403 µm, mesh point | 0.571 |
-| stos @ 2.403 µm, band max | 0.610 |
-| stos @ 9.366 µm, mesh point | 0.541 |
-| stos @ 9.366 µm, band max | 0.536 |
-| Reader V3 (2D, 9.366 µm renders) | 0.877 |
