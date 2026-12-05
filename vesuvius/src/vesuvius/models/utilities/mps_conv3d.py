@@ -82,7 +82,8 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
                     continue
                 first = lo * sd + k * dd - pd - i0
                 tap = xs[first:first + sd * (hi - lo - 1) + 1:sd].reshape((hi - lo) * b, c, h, w)
-                yk = F.conv2d(tap, conv.weight[:, :, k], None, stride, padding, dilation, conv.groups)
+                # MPS in torch < 2.14 reads a non-contiguous conv2d weight as if contiguous (pytorch#192212).
+                yk = F.conv2d(tap, conv.weight[:, :, k].contiguous(), None, stride, padding, dilation, conv.groups)
                 out_dtype = yk.dtype
                 # Under bf16 autocast, sum the taps in fp32 and round once, as a native 3-D convolution does: bf16
                 # partial sums double the error. fp16 partial sums cost little accuracy, and fp32 ones 23% more time.
