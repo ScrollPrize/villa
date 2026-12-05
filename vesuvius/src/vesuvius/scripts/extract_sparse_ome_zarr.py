@@ -19,9 +19,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 from vc_reader.reader import ZarrWriter, create_group, ome_multiscales, open_node
@@ -31,6 +31,19 @@ from vc_reader import tifxyz
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+# Cap dense boolean occupancy grid at 32M entries (~32 MB); larger chunk grids
+# fall back cleanly to deduplicated unique-box expansion with bounded RAM.
+_MAX_DENSE_GRID_CHUNKS = 32_000_000
+_POINT_BATCH_SIZE = 250_000
+
+# Per-process caches initialized once per worker in copy_sparse_chunks so source
+# and destination Zarr handles are not reopened on every individual chunk.
+_WORKER_SOURCE_PATH: Optional[str] = None
+_WORKER_DEST_PATH: Optional[str] = None
+_WORKER_SOURCE_NODE = None
+_WORKER_SRC_ARRAYS: Dict[int, object] = {}
+_WORKER_DEST_ARRAYS: Dict[int, object] = {}
 
 
 def discover_tifxyz_dirs(folder: Path) -> List[Path]:
@@ -79,6 +92,158 @@ def load_surface_points(tifxyz_paths: List[Path]) -> Tuple[np.ndarray, List[str]
     return np.vstack(all_points), surface_names
 
 
+def _unique_chunk_boxes(
+    boxes: np.ndarray,
+    max_cz: int,
+    max_cy: int,
+    max_cx: int,
+) -> np.ndarray:
+    """Return unique rows of a contiguous (N, 6) int32 array.
+
+    Uses single-word uint64 bit-packing when all 6 coordinates fit in 10 bits
+    (< 1024 chunks per axis, covering standard 64^3/128^3 OME-Zarr scrolls),
+    falling back to a 24-byte void view for arbitrary grid sizes.
+    """
+    if boxes.shape[0] <= 1:
+        return boxes
+    if max_cz < 1024 and max_cy < 1024 and max_cx < 1024:
+        b64 = boxes.astype(np.uint64)
+        packed = (
+            (b64[:, 0] << np.uint64(50))
+            | (b64[:, 1] << np.uint64(40))
+            | (b64[:, 2] << np.uint64(30))
+            | (b64[:, 3] << np.uint64(20))
+            | (b64[:, 4] << np.uint64(10))
+            | b64[:, 5]
+        )
+        u = np.unique(packed)
+        mask = np.uint64(1023)
+        out = np.empty((u.size, 6), dtype=np.int32)
+        out[:, 0] = (u >> np.uint64(50)) & mask
+        out[:, 1] = (u >> np.uint64(40)) & mask
+        out[:, 2] = (u >> np.uint64(30)) & mask
+        out[:, 3] = (u >> np.uint64(20)) & mask
+        out[:, 4] = (u >> np.uint64(10)) & mask
+        out[:, 5] = u & mask
+        return out
+    c_boxes = np.ascontiguousarray(boxes, dtype=np.int32)
+    row_view = c_boxes.view(np.dtype((np.void, c_boxes.strides[0]))).ravel()
+    _, uniq_idx = np.unique(row_view, return_index=True)
+    return c_boxes[uniq_idx]
+
+
+def _accumulate_relevant_chunks(
+    points: np.ndarray,
+    chunk_size: Tuple[int, int, int],
+    volume_shape: Tuple[int, int, int],
+    margin_voxels: int,
+    occupied: Optional[np.ndarray],
+    sparse_chunks: Optional[Set[Tuple[int, int, int]]],
+    batch_size: int = _POINT_BATCH_SIZE,
+) -> None:
+    """Accumulate affected chunk coordinates for *points* in bounded-RAM batches."""
+    n_points = len(points)
+    if n_points == 0:
+        return
+
+    cz_size, cy_size, cx_size = chunk_size
+    max_cz = (volume_shape[0] - 1) // cz_size
+    max_cy = (volume_shape[1] - 1) // cy_size
+    max_cx = (volume_shape[2] - 1) // cx_size
+    m = margin_voxels
+
+    for start in range(0, n_points, batch_size):
+        batch = points[start : start + batch_size]
+        px = batch[:, 0]
+        py = batch[:, 1]
+        pz = batch[:, 2]
+
+        cz_min = np.clip(np.floor((pz - m) / cz_size).astype(np.int32), 0, max_cz)
+        cz_max = np.clip(np.floor((pz + m) / cz_size).astype(np.int32), 0, max_cz)
+        cy_min = np.clip(np.floor((py - m) / cy_size).astype(np.int32), 0, max_cy)
+        cy_max = np.clip(np.floor((py + m) / cy_size).astype(np.int32), 0, max_cy)
+        cx_min = np.clip(np.floor((px - m) / cx_size).astype(np.int32), 0, max_cx)
+        cx_max = np.clip(np.floor((px + m) / cx_size).astype(np.int32), 0, max_cx)
+
+        # Fast O(batch) zero-sort path: when every point has 0 <= max - min <= 1 along
+        # each axis (always true when 0 <= 2*margin <= chunk_size, e.g. default margin=64
+        # on 128^3), the 8 box corners exhaust every affected chunk in [min..max]^3 exactly.
+        if occupied is not None:
+            dz = cz_max - cz_min
+            dy = cy_max - cy_min
+            dx = cx_max - cx_min
+            if (
+                int(dz.min()) >= 0 and int(dz.max()) <= 1
+                and int(dy.min()) >= 0 and int(dy.max()) <= 1
+                and int(dx.min()) >= 0 and int(dx.max()) <= 1
+            ):
+                occupied[cz_min, cy_min, cx_min] = True
+                occupied[cz_min, cy_min, cx_max] = True
+                occupied[cz_min, cy_max, cx_min] = True
+                occupied[cz_min, cy_max, cx_max] = True
+                occupied[cz_max, cy_min, cx_min] = True
+                occupied[cz_max, cy_min, cx_max] = True
+                occupied[cz_max, cy_max, cx_min] = True
+                occupied[cz_max, cy_max, cx_max] = True
+                continue
+
+        boxes = np.empty((len(batch), 6), dtype=np.int32)
+        boxes[:, 0] = cz_min
+        boxes[:, 1] = cz_max
+        boxes[:, 2] = cy_min
+        boxes[:, 3] = cy_max
+        boxes[:, 4] = cx_min
+        boxes[:, 5] = cx_max
+
+        uniq = _unique_chunk_boxes(boxes, max_cz, max_cy, max_cx)
+        if occupied is not None:
+            single = (
+                (uniq[:, 0] == uniq[:, 1])
+                & (uniq[:, 2] == uniq[:, 3])
+                & (uniq[:, 4] == uniq[:, 5])
+            )
+            if np.any(single):
+                s_rows = uniq[single]
+                occupied[s_rows[:, 0], s_rows[:, 2], s_rows[:, 4]] = True
+            multi = uniq[~single]
+            for z0, z1, y0, y1, x0, x1 in multi.tolist():
+                if z0 <= z1 and y0 <= y1 and x0 <= x1:
+                    occupied[z0 : z1 + 1, y0 : y1 + 1, x0 : x1 + 1] = True
+        else:
+            assert sparse_chunks is not None
+            for z0, z1, y0, y1, x0, x1 in uniq.tolist():
+                for cz in range(z0, z1 + 1):
+                    for cy in range(y0, y1 + 1):
+                        for cx in range(x0, x1 + 1):
+                            sparse_chunks.add((cz, cy, cx))
+
+
+def _finalize_chunk_accumulator(
+    occupied: Optional[np.ndarray],
+    sparse_chunks: Optional[Set[Tuple[int, int, int]]],
+) -> Set[Tuple[int, int, int]]:
+    if occupied is not None:
+        coords = np.argwhere(occupied)
+        if coords.size == 0:
+            return set()
+        return set(map(tuple, coords.tolist()))
+    assert sparse_chunks is not None
+    return sparse_chunks
+
+
+def _create_chunk_accumulator(
+    chunk_size: Tuple[int, int, int],
+    volume_shape: Tuple[int, int, int],
+) -> Tuple[Optional[np.ndarray], Optional[Set[Tuple[int, int, int]]], int]:
+    n_cz = (volume_shape[0] - 1) // chunk_size[0] + 1
+    n_cy = (volume_shape[1] - 1) // chunk_size[1] + 1
+    n_cx = (volume_shape[2] - 1) // chunk_size[2] + 1
+    total_chunks = n_cz * n_cy * n_cx
+    if total_chunks <= _MAX_DENSE_GRID_CHUNKS:
+        return np.zeros((n_cz, n_cy, n_cx), dtype=bool), None, total_chunks
+    return None, set(), total_chunks
+
+
 def compute_relevant_chunks(
     points: np.ndarray,
     chunk_size: Tuple[int, int, int],
@@ -106,61 +271,17 @@ def compute_relevant_chunks(
     Set[Tuple[int, int, int]]
         Set of chunk indices (cz, cy, cx) that are within margin of surface.
     """
-    cz_size, cy_size, cx_size = chunk_size
-
-    # Max valid chunk indices
-    max_cz = (volume_shape[0] - 1) // cz_size
-    max_cy = (volume_shape[1] - 1) // cy_size
-    max_cx = (volume_shape[2] - 1) // cx_size
-
-    # Points are (x, y, z) - extract coordinates
-    px = points[:, 0]  # x
-    py = points[:, 1]  # y
-    pz = points[:, 2]  # z
-
-    # For each point, find the range of chunks it could affect
-    # A point at (x,y,z) with margin m affects chunks where:
-    #   chunk contains any voxel within distance m of the point
-    #
-    # Conservatively, this is chunks in range:
-    #   z: floor((pz - m) / cz_size) to floor((pz + m) / cz_size)
-    #   y: floor((py - m) / cy_size) to floor((py + m) / cy_size)
-    #   x: floor((px - m) / cx_size) to floor((px + m) / cx_size)
-
-    m = margin_voxels
-
-    # Compute chunk ranges for all points at once
-    cz_min = np.floor((pz - m) / cz_size).astype(np.int32)
-    cz_max = np.floor((pz + m) / cz_size).astype(np.int32)
-    cy_min = np.floor((py - m) / cy_size).astype(np.int32)
-    cy_max = np.floor((py + m) / cy_size).astype(np.int32)
-    cx_min = np.floor((px - m) / cx_size).astype(np.int32)
-    cx_max = np.floor((px + m) / cx_size).astype(np.int32)
-
-    # Clip to valid range
-    cz_min = np.clip(cz_min, 0, max_cz)
-    cz_max = np.clip(cz_max, 0, max_cz)
-    cy_min = np.clip(cy_min, 0, max_cy)
-    cy_max = np.clip(cy_max, 0, max_cy)
-    cx_min = np.clip(cx_min, 0, max_cx)
-    cx_max = np.clip(cx_max, 0, max_cx)
-
-    logger.info(f"Computing affected chunks for {len(points):,} points with {m} voxel margin...")
-
-    # Collect all affected chunks
-    relevant_chunks: Set[Tuple[int, int, int]] = set()
-
-    # Process in batches to show progress
-    batch_size = 100000
-    for start in tqdm(range(0, len(points), batch_size), desc="Processing points"):
-        end = min(start + batch_size, len(points))
-        for i in range(start, end):
-            for cz in range(cz_min[i], cz_max[i] + 1):
-                for cy in range(cy_min[i], cy_max[i] + 1):
-                    for cx in range(cx_min[i], cx_max[i] + 1):
-                        relevant_chunks.add((int(cz), int(cy), int(cx)))
-
-    total_chunks = (max_cz + 1) * (max_cy + 1) * (max_cx + 1)
+    occupied, sparse_chunks, total_chunks = _create_chunk_accumulator(chunk_size, volume_shape)
+    logger.info(f"Computing affected chunks for {len(points):,} points with {margin_voxels} voxel margin...")
+    _accumulate_relevant_chunks(
+        points,
+        chunk_size,
+        volume_shape,
+        margin_voxels,
+        occupied,
+        sparse_chunks,
+    )
+    relevant_chunks = _finalize_chunk_accumulator(occupied, sparse_chunks)
     logger.info(f"Found {len(relevant_chunks):,} relevant chunks (from {total_chunks:,} total)")
     return relevant_chunks
 
@@ -183,12 +304,73 @@ def compute_chunks_for_level(
     Set[Tuple[int, int, int]]
         Set of chunk indices at the target level.
     """
-    factor = 2 ** level
-    level_chunks = set()
-    for cz, cy, cx in level0_chunks:
-        level_chunks.add((cz // factor, cy // factor, cx // factor))
-    return level_chunks
+    if level <= 0:
+        return set(level0_chunks)
+    return {(cz >> level, cy >> level, cx >> level) for cz, cy, cx in level0_chunks}
 
+
+def _copy_single_chunk(
+    chunk_idx: Tuple[int, int, int],
+    src_arr,
+    dest_arr,
+    level: int,
+    chunk_size: Tuple[int, int, int],
+    level_shape: Tuple[int, int, int],
+) -> Tuple[Tuple[int, int, int], bool]:
+    cz, cy, cx = chunk_idx
+    z_start = cz * chunk_size[0]
+    y_start = cy * chunk_size[1]
+    x_start = cx * chunk_size[2]
+    z_end = min(z_start + chunk_size[0], level_shape[0])
+    y_end = min(y_start + chunk_size[1], level_shape[1])
+    x_end = min(x_start + chunk_size[2], level_shape[2])
+
+    try:
+        chunk_data = src_arr[z_start:z_end, y_start:y_end, x_start:x_end]
+        if chunk_data.max() == 0:
+            return (chunk_idx, False)
+        dest_arr[z_start:z_end, y_start:y_end, x_start:x_end] = chunk_data
+        return (chunk_idx, True)
+    except Exception as e:
+        logger.warning(f"Failed to copy chunk {chunk_idx} at level {level}: {e}")
+        return (chunk_idx, False)
+
+
+def _init_copy_worker(source_path: str, dest_path: str) -> None:
+    """Initialize per-worker cached Zarr handles once per worker process."""
+    global _WORKER_SOURCE_PATH, _WORKER_DEST_PATH, _WORKER_SOURCE_NODE
+    global _WORKER_SRC_ARRAYS, _WORKER_DEST_ARRAYS
+    _WORKER_SOURCE_PATH = source_path
+    _WORKER_DEST_PATH = dest_path
+    _WORKER_SOURCE_NODE = None
+    _WORKER_SRC_ARRAYS = {}
+    _WORKER_DEST_ARRAYS = {}
+
+
+def _copy_chunk_cached_worker(
+    args: Tuple[Tuple[int, int, int], int, Tuple[int, int, int], Tuple[int, int, int]],
+) -> Tuple[Tuple[int, int, int], bool]:
+    """Copy one chunk reusing per-process cached source and destination handles."""
+    global _WORKER_SOURCE_NODE
+    chunk_idx, level, chunk_size, level_shape = args
+    try:
+        if _WORKER_SOURCE_NODE is None:
+            assert _WORKER_SOURCE_PATH is not None
+            _WORKER_SOURCE_NODE = open_node(_WORKER_SOURCE_PATH)
+        src_arr = _WORKER_SRC_ARRAYS.get(level)
+        if src_arr is None:
+            src_arr = _WORKER_SOURCE_NODE[str(level)]
+            _WORKER_SRC_ARRAYS[level] = src_arr
+        dest_arr = _WORKER_DEST_ARRAYS.get(level)
+        if dest_arr is None:
+            assert _WORKER_DEST_PATH is not None
+            dest_arr = ZarrWriter.open(f"{_WORKER_DEST_PATH}/{level}", skip_empty=True, auth=None)
+            _WORKER_DEST_ARRAYS[level] = dest_arr
+    except Exception as e:
+        logger.warning(f"Failed to open zarr arrays for chunk {chunk_idx} at level {level}: {e}")
+        return (chunk_idx, False)
+
+    return _copy_single_chunk(chunk_idx, src_arr, dest_arr, level, chunk_size, level_shape)
 
 
 def copy_chunk_worker(args: Tuple) -> Tuple[Tuple[int, int, int], bool]:
@@ -205,34 +387,14 @@ def copy_chunk_worker(args: Tuple) -> Tuple[Tuple[int, int, int], bool]:
         (chunk_idx, success) where success indicates if chunk was non-empty.
     """
     chunk_idx, source_path, dest_path, level, chunk_size, level_shape = args
-    cz, cy, cx = chunk_idx
-
-    # Calculate bounds
-    z_start = cz * chunk_size[0]
-    y_start = cy * chunk_size[1]
-    x_start = cx * chunk_size[2]
-    z_end = min(z_start + chunk_size[0], level_shape[0])
-    y_end = min(y_start + chunk_size[1], level_shape[1])
-    x_end = min(x_start + chunk_size[2], level_shape[2])
-
     try:
-        # Read from source
         source = open_node(source_path)
         src_arr = source[str(level)]
-        chunk_data = src_arr[z_start:z_end, y_start:y_end, x_start:x_end]
-
-        # Skip empty chunks
-        if chunk_data.max() == 0:
-            return (chunk_idx, False)
-
-        # Write to destination
         dest_arr = ZarrWriter.open(f"{dest_path}/{level}", skip_empty=True, auth=None)
-        dest_arr[z_start:z_end, y_start:y_end, x_start:x_end] = chunk_data
-
-        return (chunk_idx, True)
     except Exception as e:
         logger.warning(f"Failed to copy chunk {chunk_idx} at level {level}: {e}")
         return (chunk_idx, False)
+    return _copy_single_chunk(chunk_idx, src_arr, dest_arr, level, chunk_size, level_shape)
 
 
 def copy_sparse_chunks(
@@ -260,43 +422,103 @@ def copy_sparse_chunks(
         Number of non-empty chunks copied per level.
     """
     source = open_node(source_path)
-    copied_counts = {}
+    copied_counts: Dict[int, int] = {}
+    sorted_levels = sorted(chunks_by_level.keys())
+    has_work = any(chunks_by_level[lv] for lv in sorted_levels)
 
-    for level in sorted(chunks_by_level.keys()):
-        chunks_to_copy = chunks_by_level[level]
-        if not chunks_to_copy:
-            copied_counts[level] = 0
-            continue
+    if num_workers > 1 and has_work:
+        with ProcessPoolExecutor(
+            max_workers=num_workers,
+            initializer=_init_copy_worker,
+            initargs=(source_path, dest_path),
+        ) as executor:
+            for level in sorted_levels:
+                chunks_to_copy = chunks_by_level[level]
+                if not chunks_to_copy:
+                    copied_counts[level] = 0
+                    continue
 
-        src_arr = source[str(level)]
-        level_shape = src_arr.shape
-        chunk_size = src_arr.chunks
+                src_arr = source[str(level)]
+                level_shape = src_arr.shape
+                chunk_size = src_arr.chunks
 
-        tasks = [
-            (chunk_idx, source_path, dest_path, level, chunk_size, level_shape)
-            for chunk_idx in chunks_to_copy
-        ]
+                tasks = [
+                    (chunk_idx, level, chunk_size, level_shape)
+                    for chunk_idx in sorted(chunks_to_copy)
+                ]
+                logger.info(f"Level {level}: copying {len(tasks)} chunks")
 
-        logger.info(f"Level {level}: copying {len(tasks)} chunks")
-
-        copied = 0
-        if num_workers > 1:
-            with ProcessPoolExecutor(max_workers=num_workers) as executor:
-                futures = {executor.submit(copy_chunk_worker, task): task for task in tasks}
-                for future in tqdm(as_completed(futures), total=len(tasks), desc=f"Level {level}"):
-                    _, success = future.result()
+                copied = 0
+                map_chunksize = max(1, min(64, len(tasks) // max(1, num_workers * 4)))
+                for _, success in tqdm(
+                    executor.map(_copy_chunk_cached_worker, tasks, chunksize=map_chunksize),
+                    total=len(tasks),
+                    desc=f"Level {level}",
+                ):
                     if success:
                         copied += 1
-        else:
-            for task in tqdm(tasks, desc=f"Level {level}"):
-                _, success = copy_chunk_worker(task)
+
+                copied_counts[level] = copied
+                logger.info(f"  Copied {copied} non-empty chunks")
+    else:
+        for level in sorted_levels:
+            chunks_to_copy = chunks_by_level[level]
+            if not chunks_to_copy:
+                copied_counts[level] = 0
+                continue
+
+            src_arr = source[str(level)]
+            level_shape = src_arr.shape
+            chunk_size = src_arr.chunks
+            dest_arr = ZarrWriter.open(f"{dest_path}/{level}", skip_empty=True, auth=None)
+
+            ordered = sorted(chunks_to_copy)
+            logger.info(f"Level {level}: copying {len(ordered)} chunks")
+
+            copied = 0
+            for chunk_idx in tqdm(ordered, desc=f"Level {level}"):
+                _, success = _copy_single_chunk(
+                    chunk_idx, src_arr, dest_arr, level, chunk_size, level_shape
+                )
                 if success:
                     copied += 1
 
-        copied_counts[level] = copied
-        logger.info(f"  Copied {copied} non-empty chunks")
+            copied_counts[level] = copied
+            logger.info(f"  Copied {copied} non-empty chunks")
 
     return copied_counts
+
+
+def _stream_surface_chunks(
+    tifxyz_paths: Iterable[Path],
+    chunk_size: Tuple[int, int, int],
+    volume_shape: Tuple[int, int, int],
+    margin_voxels: int,
+) -> Tuple[Set[Tuple[int, int, int]], List[str], int]:
+    """Stream tifxyz surfaces one at a time directly into the chunk accumulator."""
+    occupied, sparse_chunks, total_chunks = _create_chunk_accumulator(chunk_size, volume_shape)
+    surface_names: List[str] = []
+    total_points = 0
+
+    for path in tqdm(list(tifxyz_paths), desc="Loading surfaces"):
+        surface = tifxyz.read(path)
+        points = surface.xyz[surface.valid]
+        surface_names.append(path.name)
+        total_points += len(points)
+        logger.info(f"  {path.name}: {len(points):,} valid points")
+        _accumulate_relevant_chunks(
+            points,
+            chunk_size,
+            volume_shape,
+            margin_voxels,
+            occupied,
+            sparse_chunks,
+        )
+        del points, surface
+
+    relevant_chunks = _finalize_chunk_accumulator(occupied, sparse_chunks)
+    logger.info(f"Found {len(relevant_chunks):,} relevant chunks (from {total_chunks:,} total)")
+    return relevant_chunks, surface_names, total_points
 
 
 def extract_sparse_ome_zarr(
@@ -312,29 +534,24 @@ def extract_sparse_ome_zarr(
     Parameters
     ----------
     source_zarr : str
-        Path or URI to source OME-Zarr.
+        Path or URI to source OME-Zarr volume.
     output_zarr : Path
-        Path to output sparse OME-Zarr.
+        Path to output sparse OME-Zarr volume.
     tifxyz_folder : Path
-        Folder containing tifxyz directories.
+        Folder containing tifxyz surface directories.
     margin_voxels : int
         Distance in voxels from surface to include.
     num_levels : int
-        Number of pyramid levels.
+        Number of pyramid levels to extract.
     num_workers : int
-        Number of parallel workers.
+        Number of parallel workers for chunk copying.
     """
     # Discover tifxyz directories
     logger.info(f"Discovering tifxyz directories in {tifxyz_folder}")
     tifxyz_dirs = discover_tifxyz_dirs(tifxyz_folder)
     logger.info(f"Found {len(tifxyz_dirs)} tifxyz directories")
 
-    # Load surface points
-    logger.info("Loading surface points...")
-    points, surface_names = load_surface_points(tifxyz_dirs)
-    logger.info(f"Loaded {len(points):,} total points from {len(surface_names)} surfaces")
-
-    # Open source zarr to get metadata
+    # Open source zarr to get metadata before streaming surfaces
     logger.info(f"Opening source zarr: {source_zarr}")
     source = open_node(source_zarr)
     src_arr = source["0"]
@@ -344,9 +561,12 @@ def extract_sparse_ome_zarr(
 
     logger.info(f"Source volume: shape={volume_shape}, chunks={chunk_size}, dtype={dtype}")
 
-    # Compute relevant chunks at level 0
-    logger.info(f"Computing relevant chunks (margin={margin_voxels} voxels)...")
-    level0_chunks = compute_relevant_chunks(points, chunk_size, volume_shape, margin_voxels)
+    # Stream surface points directly into relevant chunk set (avoids full vstack RAM)
+    logger.info(f"Loading surfaces and computing relevant chunks (margin={margin_voxels} voxels)...")
+    level0_chunks, surface_names, total_points = _stream_surface_chunks(
+        tifxyz_dirs, chunk_size, volume_shape, margin_voxels
+    )
+    logger.info(f"Loaded {total_points:,} total points from {len(surface_names)} surfaces")
 
     # Compute chunks for all levels
     chunks_by_level: Dict[int, Set[Tuple[int, int, int]]] = {0: level0_chunks}
