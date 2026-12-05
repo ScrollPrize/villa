@@ -122,10 +122,7 @@ def gap_smoothness_penalty(
     mean is over all edges of both directions, so the value does not depend
     on the lattice size.
     """
-    if norm not in GAP_SMOOTHNESS_NORMS:
-        raise ValueError(
-            f"gap smoothness norm must be one of {GAP_SMOOTHNESS_NORMS}, "
-            f"got {norm!r}")
+    check_gap_smoothness_norm(norm)
     gaps = lower_bounded_gap(
         effective_latents, dr_per_winding, min_gap, bias, softplus_scale)
     total = gaps.new_zeros([])
@@ -135,14 +132,54 @@ def gap_smoothness_penalty(
         if size < 2:
             continue
         difference = gaps.narrow(dim, 1, size - 1) - gaps.narrow(dim, 0, size - 1)
-        if norm == "l2":
-            total = total + difference.square().sum()
-        else:
-            total = total + (
-                torch.sqrt(difference.square() + GAP_SMOOTHNESS_L1_EPSILON ** 2)
-                - GAP_SMOOTHNESS_L1_EPSILON).sum()
+        total = total + gap_smoothness_cost(difference, norm).sum()
         count += difference.numel()
     return total / max(count, 1)
+
+
+def check_gap_smoothness_norm(norm: str) -> None:
+    if norm not in GAP_SMOOTHNESS_NORMS:
+        raise ValueError(
+            f"gap smoothness norm must be one of {GAP_SMOOTHNESS_NORMS}, "
+            f"got {norm!r}")
+
+
+def gap_smoothness_cost(difference: torch.Tensor, norm: str) -> torch.Tensor:
+    """Elementwise cost of a difference in voxels: ``d^2`` ("l2") or the
+    smoothed absolute value ``sqrt(d^2 + eps^2) - eps`` ("l1", eps =
+    GAP_SMOOTHNESS_L1_EPSILON)."""
+    if norm == "l2":
+        return difference.square()
+    return (torch.sqrt(difference.square() + GAP_SMOOTHNESS_L1_EPSILON ** 2)
+            - GAP_SMOOTHNESS_L1_EPSILON)
+
+
+def gap_fine_residual_penalty(
+    effective_latents: torch.Tensor,
+    coarse_latents: torch.Tensor | None,
+    dr_per_winding: torch.Tensor,
+    min_gap: float,
+    bias: float,
+    softplus_scale: float,
+    norm: str = "l2",
+) -> torch.Tensor:
+    """Mean cost (gap_smoothness_cost) over the lattice nodes of how far, in
+    voxels of gap, the full lattice ``effective_latents`` moves each gap from
+    the one its coarse level alone gives (``coarse_latents``, the same nodes
+    pinned and scaled the same way; None: no coarse level, so the reference
+    is the nominal spacing). Measured on gaps rather than on the fine logits
+    so it is in the same units as the other gap penalties and charges a
+    logit residual by what it does: near the minimum gap, where the
+    lower-bounded map is flat, a large residual moves a gap little."""
+    check_gap_smoothness_norm(norm)
+    gaps = lower_bounded_gap(
+        effective_latents, dr_per_winding, min_gap, bias, softplus_scale)
+    if coarse_latents is None:
+        reference = dr_per_winding
+    else:
+        reference = lower_bounded_gap(
+            coarse_latents, dr_per_winding, min_gap, bias, softplus_scale)
+    return gap_smoothness_cost(gaps - reference, norm).mean()
 
 
 def lower_bounded_dr(raw_logit: torch.Tensor, min_gap: float) -> torch.Tensor:

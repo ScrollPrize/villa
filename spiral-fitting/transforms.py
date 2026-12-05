@@ -20,6 +20,7 @@ from flow_fields import (
 )
 from gap_parameterization import (
     calibrated_gap_softplus_scale,
+    gap_fine_residual_penalty,
     gap_smoothness_penalty,
     initial_dr_logit,
     lower_bounded_dr,
@@ -90,14 +91,131 @@ class IntegratedFlowDiffeomorphism(pyro.distributions.transforms.Transform):
         return self._call(input_yx, inverse=True)
 
 
-class GapExpanderParams(nn.Module):
+def coarse_node_count(num_fine, factor):
+    """Nodes of a lattice with a node every ``factor`` nodes of a fine one of
+    ``num_fine`` nodes, from the first fine node to at or past the last."""
+    return -(-(int(num_fine) - 1) // int(factor)) + 1
 
-    def __init__(self, resolution, min_z, max_z, num_windings, dr_per_winding):
+
+def upsample_coarse_logits(coarse, factor, shape):
+    """Linear interpolation of the coarse lattice ``coarse`` onto the fine
+    nodes ``shape`` ([..., num_z, num_strip]), coarse node i sitting on fine
+    node i * factor along both axes. Fine nodes nest in coarse cells, so the
+    fine lattice's bilinear interpolation of the result is exactly the coarse
+    lattice's own bilinear field inside the fine lattice's domain."""
+    out = coarse
+    for dim, size in ((-1, shape[-1]), (-2, shape[-2])):
+        fine = torch.arange(size, device=coarse.device)
+        low = torch.div(fine, factor, rounding_mode='floor')
+        high = (low + 1).clamp(max=out.shape[dim] - 1)
+        weight = (fine - low * factor).to(coarse.dtype) / factor
+        weight = weight.view(-1, 1) if dim == -2 else weight
+        a = out.index_select(dim, low)
+        b = out.index_select(dim, high)
+        out = a * (1 - weight) + b * weight
+    return out
+
+
+def gap_coarse_factor(resolution, coarse_resolution):
+    """Fine nodes per coarse node of a multi-scale gap lattice (0: single
+    scale); the coarse spacing must be an integer multiple (>= 2) of the
+    fine one."""
+    if not coarse_resolution:
+        return 0
+    factor = float(coarse_resolution) / float(resolution)
+    if factor < 2 or factor != round(factor):
+        raise ValueError(
+            'model_gap_expander_coarse_logit_resolution must be 0 or an integer '
+            'multiple (at least 2) of model_gap_expander_logit_resolution')
+    return int(round(factor))
+
+
+def _coarse_interpolation_matrix(num_fine, factor):
+    """upsample_coarse_logits along one axis as a sparse [num_fine,
+    num_coarse] matrix (float64)."""
+    import scipy.sparse
+    fine = np.arange(int(num_fine))
+    low = fine // factor
+    num_coarse = coarse_node_count(num_fine, factor)
+    high = np.minimum(low + 1, num_coarse - 1)
+    weight = (fine - low * factor) / factor
+    return scipy.sparse.csr_matrix(
+        (np.concatenate([1 - weight, weight]),
+         (np.concatenate([fine, fine]), np.concatenate([low, high]))),
+        shape=(int(num_fine), num_coarse))
+
+
+def fit_coarse_logits(table, factor):
+    """The coarse lattice (``factor`` fine nodes per coarse node) whose
+    upsample_coarse_logits is the least-squares fit of the fine lattice
+    ``table`` ([..., num_z, num_strip], one 2D table): the separable normal
+    equations, solved in float64 on the CPU. Returns [1, 1, coarse z,
+    coarse strip] float64."""
+    import scipy.sparse.linalg
+    num_z, num_strip = table.shape[-2:]
+    values = table.detach().reshape(num_z, num_strip).to('cpu', torch.float64).numpy()
+    along_strip = _coarse_interpolation_matrix(num_strip, factor)
+    along_z = _coarse_interpolation_matrix(num_z, factor)
+    # min || U_z C U_x^T - T ||: C = (U_z^T U_z)^-1 U_z^T T U_x (U_x^T U_x)^-1.
+    rows = scipy.sparse.linalg.splu((along_strip.T @ along_strip).tocsc()).solve(
+        np.ascontiguousarray((along_strip.T @ values.T)))
+    coarse = scipy.sparse.linalg.splu((along_z.T @ along_z).tocsc()).solve(
+        np.ascontiguousarray(along_z.T @ rows.T))
+    return torch.from_numpy(coarse)[None, None]
+
+
+class GapExpanderParams(nn.Module):
+    """The gap expander's logit lattice on the unrolled (z, angle strip)
+    plane: ``logits`` [1, 1, num_z, total strip nodes], sampled by
+    grid_sample with align_corners=True, so fine node j along an axis of n
+    nodes spans that axis' range in n - 1 equal steps.
+
+    With ``coarse_factor`` >= 2 a second, coarse lattice ``coarse_logits``
+    has a node every ``coarse_factor`` fine nodes along both axes (the last
+    one at or past the fine lattice's end); its linear interpolation onto the
+    fine nodes, times ``coarse_scale``, is added to ``logits`` in logit
+    space (combined_logits), and the transform samples that sum exactly as it
+    samples a single lattice. Both start at zero (the identity)."""
+
+    def __init__(self, resolution, min_z, max_z, num_windings, dr_per_winding,
+                 coarse_factor=0, coarse_scale=1.0):
         super().__init__()
         self.num_by_winding = (2 * torch.pi * (torch.arange(1, num_windings) + 0.5) * dr_per_winding / resolution + 0.5).to(torch.int64)
         self.num_z = int((max_z - min_z) / resolution)
         self.logits = nn.Parameter(torch.zeros([1, 1, self.num_z, sum(self.num_by_winding)]))
         self.register_buffer('winding_first_logit_idx', torch.cat([torch.zeros([1]), torch.cumsum(self.num_by_winding, dim=0)]))
+        self.coarse_factor = int(coarse_factor or 0)
+        self.coarse_scale = float(coarse_scale)
+        if self.coarse_factor >= 2:
+            self.coarse_logits = nn.Parameter(torch.zeros([
+                1, 1, coarse_node_count(self.logits.shape[-2], self.coarse_factor),
+                coarse_node_count(self.logits.shape[-1], self.coarse_factor)]))
+        elif self.coarse_factor == 0:
+            self.register_parameter('coarse_logits', None)
+        else:
+            raise ValueError('coarse_factor must be 0 (off) or at least 2')
+
+    def coarse_part(self):
+        """The coarse level on the fine nodes (scaled), or None."""
+        if self.coarse_logits is None:
+            return None
+        coarse = self.coarse_logits
+        if self.coarse_scale != 1.0:
+            coarse = coarse * self.coarse_scale
+        return upsample_coarse_logits(coarse, self.coarse_factor, self.logits.shape)
+
+    def combined_logits(self):
+        """The single fine lattice the transform samples: ``logits`` itself
+        without a coarse level, else ``logits`` plus coarse_part()."""
+        coarse = self.coarse_part()
+        return self.logits if coarse is None else self.logits + coarse
+
+
+def pinned_scaled_gap_logits(logits, lr_scale):
+    """The lattice as the transform samples it: node 0 of every row (theta = 0
+    on winding 1) pinned to zero, to avoid a jump from winding 0 to winding
+    1, and the whole times model_gap_expander_lr_scale."""
+    return torch.cat([torch.zeros_like(logits[..., :1]), logits[..., 1:]], dim=-1) * lr_scale
 
 
 class GapExpandingTransform(pyro.distributions.transforms.Transform):
@@ -140,11 +258,10 @@ class GapExpandingTransform(pyro.distributions.transforms.Transform):
         needs_grad = self.params.logits.requires_grad and torch.is_grad_enabled()
         cached = self._pinned_scaled_logits
         if cached is None or (needs_grad and not cached.requires_grad):
-            # Pin the 0th logit (i.e. theta=0 on 1th winding) to be zero, to avoid a jump going from winding #0 to #1.
-            # Keep this in sync with SpiralAndTransform.get_shared_transform_tensors,
-            # which precomputes the same tensor for injection as a detached leaf.
-            logits = torch.cat([torch.zeros_like(self.params.logits[..., :1]), self.params.logits[..., 1:]], dim=-1)
-            self._pinned_scaled_logits = logits * self.gap_expander_lr_scale
+            # SpiralAndTransform.get_shared_transform_tensors precomputes the
+            # same tensor for injection as a detached leaf.
+            self._pinned_scaled_logits = pinned_scaled_gap_logits(
+                self.params.combined_logits(), self.gap_expander_lr_scale)
         return self._pinned_scaled_logits
 
     def _triton_consts(self):
@@ -439,11 +556,16 @@ class SpiralAndTransform(nn.Module):
         self.linear_logits = nn.Parameter(torch.zeros([int(flow_max_corner_zyx[0] - flow_min_corner_zyx[0]) // config['model_linear_z_resolution'], 2, 2], dtype=torch.float32))
 
         self.gap_expander_params = self.make_gap_expander_params(
-            config['model_gap_expander_logit_resolution'])
+            config['model_gap_expander_logit_resolution'],
+            config.get('model_gap_expander_coarse_logit_resolution', 0),
+            config.get('model_gap_expander_coarse_lr_scale', 1.0))
 
-    def make_gap_expander_params(self, resolution):
+    def make_gap_expander_params(self, resolution, coarse_resolution=0, coarse_lr_scale=1.0):
         """Fresh (identity) gap-expander parameters for this model's flow z
-        range and winding capacity at lattice ``resolution``."""
+        range and winding capacity at lattice ``resolution``, with a coarse
+        level of spacing ``coarse_resolution`` (an integer multiple of
+        ``resolution``; 0: none) whose logits are scaled by
+        ``coarse_lr_scale``."""
         config = self.cfg
         return GapExpanderParams(
             resolution=resolution,
@@ -453,18 +575,21 @@ class SpiralAndTransform(nn.Module):
                 'model_gap_expander_capacity_windings',
                 config['model_gap_expander_num_windings']),
             dr_per_winding=config['model_initial_dr_per_winding'],  # this is a nominal (fixed) winding spacing which we only use to calculate the number of logits
+            coarse_factor=gap_coarse_factor(resolution, coarse_resolution),
+            coarse_scale=coarse_lr_scale,
         )
 
     @property
     def device(self):
         return self.linear_logits.device
 
-    def _get_transform_parts(self, truncate_at_step=None, shared=None):
-        truncate_frac = None if truncate_at_step is None else truncate_at_step / (self.flow_integration_steps - 1)
-        diffeomorphism = IntegratedFlowDiffeomorphism(self.flow_field, self.flow_min_corner_zyx, self.flow_max_corner_zyx, num_steps=self.flow_integration_steps, solver=self.flow_integration_solver, truncate_at_step=truncate_at_step)
-        gap_expander = GapExpandingTransform(
-            self.gap_expander_params,
-            shared[0] if shared is not None else self.get_dr_per_winding(),
+    def make_gap_expander(self, params, dr_per_winding=None, truncate_frac=None):
+        """The gap-expanding transform of this model over the gap-expander
+        parameters ``params`` (the model's own or another lattice; dr: the
+        model's unless given)."""
+        return GapExpandingTransform(
+            params,
+            dr_per_winding if dr_per_winding is not None else self.get_dr_per_winding(),
             self.flow_min_corner_zyx[0],
             self.flow_max_corner_zyx[0],
             self.cfg['model_gap_expander_lr_scale'],
@@ -473,6 +598,13 @@ class SpiralAndTransform(nn.Module):
             self.gap_softplus_scale,
             truncate_frac,
         )
+
+    def _get_transform_parts(self, truncate_at_step=None, shared=None):
+        truncate_frac = None if truncate_at_step is None else truncate_at_step / (self.flow_integration_steps - 1)
+        diffeomorphism = IntegratedFlowDiffeomorphism(self.flow_field, self.flow_min_corner_zyx, self.flow_max_corner_zyx, num_steps=self.flow_integration_steps, solver=self.flow_integration_solver, truncate_at_step=truncate_at_step)
+        gap_expander = self.make_gap_expander(
+            self.gap_expander_params,
+            shared[0] if shared is not None else None, truncate_frac)
         if shared is not None:
             gap_expander._pinned_scaled_logits = shared[2]
         if self.spiral_outward_sense == 'CW':
@@ -559,14 +691,12 @@ class SpiralAndTransform(nn.Module):
         so each loss family's backward owns its whole graph and needs no
         retain_graph, then propagates the accumulated leaf gradients through
         these outputs once per step."""
-        gap_logits = self.gap_expander_params.logits
-        pinned_scaled_gap_logits = torch.cat(
-            [torch.zeros_like(gap_logits[..., :1]), gap_logits[..., 1:]], dim=-1,
-        ) * self.cfg['model_gap_expander_lr_scale']
         return (
             self.get_dr_per_winding(),
             self.linear_logits * self.linear_logits_scale,
-            pinned_scaled_gap_logits,
+            pinned_scaled_gap_logits(
+                self.gap_expander_params.combined_logits(),
+                self.cfg['model_gap_expander_lr_scale']),
         )
 
     def get_gap_smoothness_loss(self, norm, shared=None):
@@ -577,6 +707,21 @@ class SpiralAndTransform(nn.Module):
         return gap_smoothness_penalty(
             shared[2], shared[0], self.gap_min_gap, self.gap_softplus_bias,
             self.gap_softplus_scale, norm)
+
+    def get_gap_fine_residual_loss(self, norm):
+        """gap_fine_residual_penalty of the gap lattice: how far the fine
+        level moves each gap from the coarse level's (from the nominal
+        spacing without a coarse level). Built from the parameters directly
+        (a graph of its own), with dr detached so the penalty cannot shrink
+        the spacing to shrink the residual."""
+        params = self.gap_expander_params
+        lr_scale = self.cfg['model_gap_expander_lr_scale']
+        coarse = params.coarse_part()
+        return gap_fine_residual_penalty(
+            pinned_scaled_gap_logits(params.combined_logits(), lr_scale),
+            None if coarse is None else pinned_scaled_gap_logits(coarse, lr_scale),
+            self.get_dr_per_winding().detach(), self.gap_min_gap,
+            self.gap_softplus_bias, self.gap_softplus_scale, norm)
 
     def get_gap_expander(self, shared=None):
         """The gap-expanding transform alone; ``shared`` as in

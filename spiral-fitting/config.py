@@ -23,6 +23,7 @@ _ENUMS = {
     "track_radius_target": ["mean", "median"],
     "dense_spacing_mode": ["grad_mag", "winding_model"],
     "loss_gap_smoothness_norm": ["l2", "l1"],
+    "loss_gap_fine_residual_norm": ["l2", "l1"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
@@ -174,6 +175,8 @@ CHECKPOINT_MODEL_SHAPE_KEYS = (
     "model_num_flow_stages", "model_flow_bounds_z_margin",
     "model_flow_bounds_radius", "model_flow_voxel_resolution",
     "model_flow_field_type", "model_gap_expander_logit_resolution",
+    "model_gap_expander_coarse_logit_resolution",
+    "model_gap_expander_coarse_lr_scale",
     "model_gap_expander_capacity_windings",
     "model_gap_expander_lr_scale",
     "model_gap_expander_min_gap", "model_gap_expander_softplus_bias",
@@ -205,6 +208,8 @@ MODEL_STAGE_KEYS = frozenset({
     "model_flow_field_type",
     "model_flow_field_direct_lr",
     "model_gap_expander_logit_resolution",
+    "model_gap_expander_coarse_logit_resolution",
+    "model_gap_expander_coarse_lr_scale",
     "model_gap_expander_capacity_windings",
     "model_gap_expander_min_gap",
     "model_gap_expander_softplus_bias",
@@ -222,6 +227,8 @@ _MODEL_STRUCTURE_KEYS = frozenset({
     "model_flow_field_type",
     "model_flow_field_direct_lr",
     "model_gap_expander_logit_resolution",
+    "model_gap_expander_coarse_logit_resolution",
+    "model_gap_expander_coarse_lr_scale",
     "model_gap_expander_capacity_windings",
     "model_gap_expander_lr_scale",
     "model_gap_expander_min_gap",
@@ -436,6 +443,8 @@ class Config:
         self.model_gap_expander_capacity_windings = \
             DEFAULT_GAP_EXPANDER_CAPACITY
         self.model_gap_expander_lr_scale = 0.3
+        self.model_gap_expander_coarse_logit_resolution = 0
+        self.model_gap_expander_coarse_lr_scale = 1.0
         self.model_gap_expander_min_gap = 1.0
         self.model_gap_expander_softplus_bias = 4.0
         self.model_linear_z_resolution = 48
@@ -543,8 +552,11 @@ class Config:
         self.loss_weight_shell_outer = 1.0
         self.loss_weight_gap_smoothness = 0.0
         self.loss_weight_gap_surface_smoothness = 0.0
+        self.loss_gap_surface_smoothness_order = 2
         self.sample_count_gap_surface_smoothness_points = 20000
         self.loss_gap_smoothness_norm = "l2"
+        self.loss_weight_gap_fine_residual = 0.0
+        self.loss_gap_fine_residual_norm = "l2"
         self.dense_min_spacing_d_min_wv = 6.0
         self.dense_normals_finite_difference_epsilon = 8.0
         self.fiber_directions_finite_difference_epsilon = 8.0
@@ -664,6 +676,19 @@ class Config:
             raise ValueError(
                 "model_gap_expander_min_gap must be positive and smaller "
                 "than model_initial_dr_per_winding")
+        if values["loss_gap_surface_smoothness_order"] not in (1, 2):
+            raise ValueError(
+                "loss_gap_surface_smoothness_order must be 1 or 2")
+        coarse = values["model_gap_expander_coarse_logit_resolution"]
+        fine = values["model_gap_expander_logit_resolution"]
+        if coarse and (coarse % fine or coarse < 2 * fine):
+            raise ValueError(
+                "model_gap_expander_coarse_logit_resolution must be 0 or an "
+                "integer multiple (at least 2) of "
+                "model_gap_expander_logit_resolution")
+        if values["model_gap_expander_coarse_lr_scale"] <= 0:
+            raise ValueError(
+                "model_gap_expander_coarse_lr_scale must be positive")
         for key, value in overrides.items():
             setattr(self, key, value)
 

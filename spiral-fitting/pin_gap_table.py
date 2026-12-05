@@ -649,18 +649,15 @@ def swap_gap_lattice(ctx, resolution):
     keep the optimizer consistent (the new logits replace the old in their
     group, without moments) and record the resolution in the configuration
     the checkpoint stores. Returns the resample report."""
+    from fit_spiral import replace_gap_expander_params
     model = ctx.spiral_and_transform
     reference, _ = model.get_slice_to_intermediate_transform()
     old = model.gap_expander_params
-    new = model.make_gap_expander_params(resolution).to(ctx.device)
-    model.gap_expander_params = new
-    for group in ctx.optimiser.param_groups:
-        group['params'] = [new.logits if p is old.logits else p for p in group['params']]
-    ctx.optimiser.state.pop(old.logits, None)
-    ctx.gap_expander_params = list(new.parameters())
-    ctx.dist_grad_params = list(model.parameters())
-    ctx.dist_grad_named = list(model.named_parameters())
-    ctx.config.update({'model_gap_expander_logit_resolution': resolution})
+    new = replace_gap_expander_params(ctx, model.make_gap_expander_params(resolution))
+    # The new lattice is single-scale whatever the old one was.
+    ctx.config.update({'model_gap_expander_logit_resolution': resolution,
+                       'model_gap_expander_coarse_logit_resolution': 0,
+                       'model_gap_expander_coarse_lr_scale': 1.0})
     started = time.perf_counter()
     resampled = model.get_slice_to_intermediate_transform()[0]
     change = resample_gap_table(reference, resampled, new.logits)
@@ -738,7 +735,8 @@ def v_change_by_h_distance(geom, points, used_h, c0, dr, core, before_s, after_s
 
 def load_context(parser, args, check_out_dir=True):
     """The FitContext of a finished fit, loaded the way a resumed fit is
-    (refusing a used --out-dir and an unfinished checkpoint first)."""
+    (refusing a used --out-dir and an unfinished checkpoint first), with a
+    multi-scale gap lattice collapsed into one table."""
     checkpoint, _ = tolerate_checkpoint_config(load_checkpoint_cpu(args.checkpoint))
     if check_out_dir:
         refuse(parser, args, checkpoint)
@@ -763,6 +761,9 @@ def load_context(parser, args, check_out_dir=True):
     ctx.build_device_state()
     if ctx.num_training_steps != ctx.start_iteration:
         raise SystemExit('the resumed fit has training steps left; stage 1 takes none')
+    # A multi-scale gap lattice (a checkpoint saved by an interactive session)
+    # becomes the single table the pinning writes; the field is unchanged.
+    ctx.collapse_gap_expander_scales()
     ctx.load_started = started
     return ctx
 

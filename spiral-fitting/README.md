@@ -592,6 +592,42 @@ fewer fibers end within two voxels, slightly more stay within half a winding.
 sheet together so a node its pins hold only weakly cannot run away; 0 turns it
 off.
 
+### Gap-table regularisation
+
+Options for the gap expander, all off by default:
+
+- `model_gap_expander_coarse_logit_resolution` (0: off) adds a coarse lattice
+  to the gap lattice in logit space, before the map to positive gaps. Its
+  spacing must be an integer multiple (at least 2) of
+  `model_gap_expander_logit_resolution`; coarse node `i` sits on fine node
+  `i * factor` along z and along the unrolled angle strip (fine node `j` of an
+  axis of `n` nodes spans the axis in `n - 1` equal steps, as `grid_sample`
+  with `align_corners=True` reads it), and the coarse level is linearly
+  interpolated onto the fine nodes. The transform samples the sum exactly as
+  it samples a single table, so the field is the coarse lattice's bilinear
+  field plus the fine one's. Both levels start at zero. They share the gap
+  expander's optimizer group (learning rate, weight decay, AdamW per
+  element), so each coarse node moves per step as fast as a fine node;
+  `model_gap_expander_coarse_lr_scale` (default 1) multiplies the coarse
+  logits inside the model, which acts as the coarse level's relative learning
+  rate in the way `model_gap_expander_lr_scale` does for both.
+  The final checkpoint (`FitContext.write_final_outputs`) stores the sum as one
+  table at the fine spacing with the coarse keys back at their defaults: the
+  same field bit for bit, so `pin_gap_table.py`, the satisfaction metrics,
+  the mesh export and `flatten_spiral_checkpoint.py` see an ordinary fit. An
+  interrupted fit's autosave keeps both levels and resumes with them.
+- `loss_weight_gap_fine_residual` (norm `loss_gap_fine_residual_norm`, `l2`
+  or the smoothed `l1`) charges the mean over the lattice nodes of how far, in
+  voxels of gap, the fine level moves each gap from the coarse level's, so the
+  field leaves the coarse one only where the data pay for it. Without a coarse
+  level the reference is the nominal spacing.
+- `loss_gap_surface_smoothness_order` 1 turns the winding-surface smoothness
+  penalty (`loss_weight_gap_surface_smoothness`) from a curvature into a
+  membrane: first differences of each winding's radius along z and the angle
+  (less the spiral's own growth along the angle). A curvature penalty carries
+  slopes on into a hole in the fiber coverage and can overshoot the fibers
+  either side; a membrane interpolates across it.
+
 ### Frames and units
 
 The fit's unit is the reference-volume voxel (ZYX), whatever the stored

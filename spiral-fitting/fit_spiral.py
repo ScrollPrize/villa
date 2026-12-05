@@ -876,6 +876,39 @@ def patch_sampling_factors(patches, config):
     return factors
 
 
+def replace_gap_expander_params(ctx, new):
+    """Put the gap-expander parameters ``new`` in ``ctx``'s model (a
+    FitContext, or anything with its spiral_and_transform, optimiser, device
+    and gradient bookkeeping) in place of the current ones, keeping the
+    optimizer consistent (the new parameters take the old ones' place in
+    their group, without moments) and the bookkeeping current. The caller
+    sets the configuration keys that describe ``new``. Returns ``new`` on
+    ctx.device."""
+    model = ctx.spiral_and_transform
+    old = list(model.gap_expander_params.parameters())
+    new = new.to(ctx.device)
+    model.gap_expander_params = new
+    new_params = list(new.parameters())
+
+    def is_old(param):
+        return any(param is q for q in old)
+
+    for group in ctx.optimiser.param_groups:
+        if any(is_old(p) for p in group['params']):
+            group['params'] = new_params + [p for p in group['params'] if not is_old(p)]
+    for p in old:
+        ctx.optimiser.state.pop(p, None)
+    ctx.gap_expander_params = new_params
+    ctx.dist_grad_params = list(model.parameters())
+    ctx.dist_grad_named = list(model.named_parameters())
+    counts = getattr(ctx, 'nonfinite_grad_by_param', None)
+    if counts is not None:
+        for name, param in ctx.dist_grad_named:
+            counts.setdefault(name, torch.zeros((), device=param.device))
+    ctx.slice_to_spiral_transform = model.get_slice_to_spiral_transform()
+    return new
+
+
 class FitContext:
     """Owner of all mutable state and resources for one spiral fit.
 
@@ -2808,6 +2841,33 @@ class FitContext:
         if checkpoint.get('scheduler') is not None:
             self.lr_scheduler.load_state_dict(checkpoint['scheduler'])
 
+    def replace_gap_expander_params(self, new):
+        """See replace_gap_expander_params (module level)."""
+        return replace_gap_expander_params(self, new)
+
+    def collapse_gap_expander_scales(self):
+        """Replace a multi-scale gap lattice by the single fine lattice that
+        samples to the same field (GapExpanderParams.combined_logits: the
+        transform already samples exactly that sum) and record it in the
+        configuration as a plain single-scale table, so the checkpoint and
+        every tool reading it see an ordinary gap expander. Returns False
+        (and changes nothing) for a single-scale lattice."""
+        model = self.spiral_and_transform
+        params = model.gap_expander_params
+        if params.coarse_logits is None:
+            return False
+        single = model.make_gap_expander_params(
+            self.config['model_gap_expander_logit_resolution']).to(self.device)
+        with torch.no_grad():
+            single.logits.copy_(params.combined_logits())
+        self.replace_gap_expander_params(single)
+        self.config.update({
+            'model_gap_expander_coarse_logit_resolution': 0,
+            'model_gap_expander_coarse_lr_scale': 1.0})
+        print('collapsed the multi-scale gap lattice into a single table at '
+              f"{self.config['model_gap_expander_logit_resolution']} voxels")
+        return True
+
     def _prepare_png_visualization_inputs(self):
         zs = np.linspace(
             self.z_begin,
@@ -3488,8 +3548,16 @@ class FitContext:
                     self.config['sample_count_gap_surface_smoothness_points'],
                     self.config['model_gap_expander_logit_resolution'],
                     self.config['loss_gap_smoothness_norm'],
-                    z_begin=self.z_begin, z_end=self.z_end)
+                    z_begin=self.z_begin, z_end=self.z_end,
+                    order=self.config['loss_gap_surface_smoothness_order'])
                 * gap_surface_smoothness_weight)})
+
+        gap_fine_residual_weight = float(self.config['loss_weight_gap_fine_residual'])
+        if gap_fine_residual_weight > 0:
+            backward_family({'gap_fine_residual': (
+                self.spiral_and_transform.get_gap_fine_residual_loss(
+                    self.config['loss_gap_fine_residual_norm'])
+                * gap_fine_residual_weight)})
 
         if self.prepared_main_tracks is not None:
             track_radius_loss = get_track_radius_loss(
@@ -3892,6 +3960,9 @@ class FitContext:
         health metrics, the fiber and patch satisfaction passes and the mesh
         export."""
         progress = progress_or_null(self.progress)
+        # The finished fit is stored (and measured, and exported) as a
+        # single-scale table; an interrupted one keeps both levels to resume.
+        self.collapse_gap_expander_scales()
         progress.begin(
             'saving_checkpoint', 'Saving final checkpoint',
             detail=f'checkpoint_{suffix}.ckpt')

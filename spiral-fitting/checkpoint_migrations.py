@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 _GAP_LOGITS_KEY = "gap_expander_params.logits"
 _GAP_INDEX_KEY = "gap_expander_params.winding_first_logit_idx"
+_GAP_COARSE_LOGITS_KEY = "gap_expander_params.coarse_logits"
 _CONFIG_FIELDS = ("cfg", "requested_config", "resolved_config")
 
 
@@ -125,6 +126,11 @@ def expand_gap_checkpoint_capacity(checkpoint, target_capacity: int):
             f"{target_capacity} without discarding learned windings")
     if target_capacity == saved_capacity:
         return checkpoint
+    if model_state.get(_GAP_COARSE_LOGITS_KEY) is not None:
+        raise ValueError(
+            "gap-expander capacity of a multi-scale gap lattice cannot be "
+            "expanded (its coarse nodes span the saved strip); finish or "
+            "collapse it first")
 
     _, new_indices_cpu = _capacity_geometry(config, target_capacity)
     old_width = old_logits.shape[-1]

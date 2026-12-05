@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 import geom_utils
-from gap_parameterization import GAP_SMOOTHNESS_L1_EPSILON, GAP_SMOOTHNESS_NORMS
+from gap_parameterization import check_gap_smoothness_norm, gap_smoothness_cost
 import prefetch
 from dt_targets import patch_dt_target_in_sample_frame
 from loss_maps import diagnostics_enabled, record_loss_samples
@@ -713,24 +713,34 @@ def get_min_spacing_loss(
     return loss, metrics
 
 
-def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points, spacing, norm='l2', *, z_begin, z_end, generator=None):
+def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points, spacing, norm='l2', *, z_begin, z_end, generator=None, order=2):
     """Waviness of the winding surfaces the gap expander builds, at sampled (theta, z).
 
     A winding's radius R_k(theta, z) is the sum of the gaps beneath it, so a small
     bump shared by many gaps bends every surface above them; a penalty on each gap
     (gap_parameterization.gap_smoothness_penalty) hardly sees it. This one takes
-    the surfaces themselves: per sample and winding, the distance m (voxels) of
-    R_k from the midpoint of its two neighbours `spacing` voxels away, along z
-    and along the angle. Along the angle the neighbours are at theta +- spacing /
-    R_ref for one reference winding drawn per sample; windings whose arc for that
-    step is within a factor of two of `spacing` are used, with m rescaled to the
-    `spacing` step. The spiral's own radius is linear in theta and adds nothing.
+    the surfaces themselves, at a centre and its neighbours `spacing` voxels
+    away along z and along the angle. Along the angle the neighbours are at
+    theta +- spacing / R_ref for one reference winding drawn per sample; windings
+    whose arc for that step is within a factor of two of `spacing` are used,
+    with the difference rescaled to the `spacing` step.
+
+    order 2 (curvature): per sample and winding, the distance m (voxels) of
+    R_k from the midpoint of its two neighbours. The spiral's own radius is
+    linear in theta and adds nothing.
+    order 1 (membrane): the change m of R_k from the centre to each of its four
+    neighbours, less, along the angle, the spiral's own growth dr * step / 2 pi,
+    so a perfect spiral costs nothing. A membrane pulls a surface towards the
+    level of its surroundings, where a curvature penalty carries slopes on
+    across a gap in the data (and overshoots).
+
     Returns the mean of m^2 ('l2') or of sqrt(m^2 + eps^2) - eps ('l1', eps =
     GAP_SMOOTHNESS_L1_EPSILON) over windings 1..outer_winding_idx.
-    Second differences that straddle theta = 0 (the strip's seam) are not sampled.
+    Differences that straddle theta = 0 (the strip's seam) are not sampled.
     """
-    if norm not in GAP_SMOOTHNESS_NORMS:
-        raise ValueError(f'gap smoothness norm must be one of {GAP_SMOOTHNESS_NORMS}, got {norm!r}')
+    check_gap_smoothness_norm(norm)
+    if order not in (1, 2):
+        raise ValueError(f'gap surface smoothness order must be 1 or 2, got {order!r}')
     dr = gap_expander.dr_per_winding
     device = dr.device
     if outer_winding_idx is None or num_points <= 0:
@@ -748,15 +758,17 @@ def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points,
         torch.cat([theta, theta, theta, theta - step, theta + step]),
         torch.cat([z, z - spacing, z + spacing, z, z]))[..., 1:outer + 1]
     centre, z_low, z_high, theta_low, theta_high = radii.chunk(5, dim=0)
-    along_z = 0.5 * (z_low + z_high) - centre
     arc = centre.detach() * step[:, None]
     used = (arc >= 0.5 * spacing) & (arc <= 2.0 * spacing)
-    along_theta = (0.5 * (theta_low + theta_high) - centre) * (spacing / arc.clamp(min=1e-6)).square()
+    if order == 2:
+        along_z = 0.5 * (z_low + z_high) - centre
+        along_theta = (0.5 * (theta_low + theta_high) - centre) * (spacing / arc.clamp(min=1e-6)).square()
+    else:
+        growth = (dr * step / (2 * torch.pi))[:, None]
+        along_z = torch.cat([z_high - centre, centre - z_low])
+        along_theta = (torch.cat([theta_high - centre, centre - theta_low]) - growth.repeat(2, 1)) \
+            * (spacing / arc.clamp(min=1e-6)).repeat(2, 1)
+        used = used.repeat(2, 1)
 
-    def cost(m):
-        if norm == 'l2':
-            return m.square()
-        return torch.sqrt(m.square() + GAP_SMOOTHNESS_L1_EPSILON ** 2) - GAP_SMOOTHNESS_L1_EPSILON
-
-    total = cost(along_z).sum() + (cost(along_theta) * used).sum()
+    total = gap_smoothness_cost(along_z, norm).sum() + (gap_smoothness_cost(along_theta, norm) * used).sum()
     return total / (along_z.numel() + used.sum()).clamp(min=1)
