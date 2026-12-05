@@ -132,6 +132,11 @@ class PinTableSettings:
     # re-solved (larger unsupported regions, e.g. sheets or heights without
     # any fiber, keep their target); 0: no limit.
     hole_membrane_max_voxels: float = 0.0
+    # What the membrane interpolates over a hole: 'radius' (the sheet's
+    # target radius, then clamped between its neighbours) or 'gap_ratio'
+    # (where the sheet sits between the sheets below and above it, 0..1, so
+    # the filled sheet follows its neighbours' shape and stays between them).
+    hole_membrane_quantity: str = 'radius'
     hole_membrane_max_iterations: int = 3000
 
 
@@ -528,7 +533,9 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     column_held = (u_index < max(low, 1) * geom.T + 1) | (u_index >= (high + 1) * geom.T)
     held |= column_held[None, :]
     free = ~held
-    report = {'reach_voxels': reach, 'max_voxels': limit, 'half_width_z_rows': half_z,
+    report = {'reach_voxels': reach, 'max_voxels': limit,
+              'quantity': getattr(settings, 'hole_membrane_quantity', 'radius'),
+              'half_width_z_rows': half_z,
               'half_width_theta_nodes_min_max': [int(half_u.min()), int(half_u.max())],
               'free_nodes': int(free.sum()), 'grid_nodes': int(free.numel())}
     if not bool(free.any()):
@@ -554,8 +561,25 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     diag[:, 1:] += w_u[0]
     diag[:-1] += w_z
     diag[1:] += w_z
+    quantity = getattr(settings, 'hole_membrane_quantity', 'radius')
+    T = geom.T
+    if quantity == 'gap_ratio':
+        below = torch.full_like(A, float('nan'))
+        above = torch.full_like(A, float('nan'))
+        below[:, T:] = A[:, :-T]
+        above[:, :-T] = A[:, T:]
+        span = above - below
+        ratio = (A - below) / span
+        valid = torch.isfinite(ratio) & (span > 2 * min_step)
+        free &= valid
+        report['free_nodes'] = int(free.sum())
+        field = torch.where(valid, ratio, torch.zeros_like(ratio))
+    elif quantity == 'radius':
+        field = A
+    else:
+        raise ValueError(f'hole_membrane_quantity {quantity!r}')
     mask = free.to(torch.float32)
-    base = torch.nan_to_num(A)
+    base = torch.nan_to_num(field)
     # Solve L (base + x) = 0 on the free nodes with x = 0 on the held ones.
     rhs = -(apply(base.to(torch.float32)) * mask)
     del base
@@ -582,11 +606,15 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     report['cg_relative_residual'] = (math.sqrt(float((r.double() ** 2).sum())) / norm0
                                       if norm0 > 0 else 0.0)
     del r, zvec, p, rhs
-    filled = torch.where(free, A + x.to(A.dtype), A)
+    if quantity == 'gap_ratio':
+        ratio = (field + x.to(field.dtype)).clamp(min_step / span, 1 - min_step / span)
+        filled = torch.where(free, below + ratio * span, A)
+        del below, above, span, ratio, field
+    else:
+        filled = torch.where(free, A + x.to(A.dtype), A)
     del x
     # Between the neighbouring sheets (one turn along the strip either side).
     clamped = 0
-    T = geom.T
     for _ in range(4):
         below = torch.full_like(filled, -float('inf'))
         above = torch.full_like(filled, float('inf'))

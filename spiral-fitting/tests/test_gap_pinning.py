@@ -830,6 +830,33 @@ def test_hole_membrane_ramps_across_a_coverage_hole_and_leaves_supported_nodes()
     assert not torch.equal(limited.delta[:, 5], plain.delta[:, 5])
 
 
+def test_hole_membrane_gap_ratio_follows_the_neighbours_and_leaves_supported_nodes():
+    # The same hole, filled by interpolating where sheet 5 sits between
+    # sheets 4 and 6: monotone across the hole, strictly between the
+    # neighbours, supported nodes unchanged.
+    params, make = _model()
+
+    def extra(sheet, theta, z):
+        own = torch.where(z < 120, torch.full_like(z, 3.0), torch.full_like(z, 9.0))
+        return torch.where(sheet == 5, own, torch.full_like(z, 6.0))
+
+    near = _pins(make, [4, 6], 6000, seed=1, extra=extra)
+    low = _pins(make, [5], 3000, z_range=(5.0, 40.0), seed=2, extra=extra)
+    high = _pins(make, [5], 3000, z_range=(200.0, MAX_Z - 5.0), seed=3, extra=extra)
+    pins = {k: torch.cat([near[k], low[k], high[k]]) for k in near}
+    base = dict(fill_mode='holes', refine_iterations=5, fill_z_voxels=10.0, fill_theta_voxels=8.0)
+    plain = build_target(make(), pins, _settings(params, **base))
+    ratio = build_target(make(), pins, _settings(params, **base, hole_membrane_reach_voxels=10.0,
+                                                hole_membrane_quantity='gap_ratio'))
+    rows = plain.geom.z_rows
+    supported = (rows <= 54) | (rows >= 186)
+    torch.testing.assert_close(ratio.delta[:, 5, 1:-1][supported], plain.delta[:, 5, 1:-1][supported])
+    span = ratio.delta[:, 5, 1:-1].mean(dim=1)[(rows >= 50) & (rows <= 190)]
+    assert bool((span.diff() > 0).all()) and float(span.diff().max()) < 2.0
+    target = ratio.target
+    assert bool((target[:, 5] > target[:, 4]).all()) and bool((target[:, 5] < target[:, 6]).all())
+
+
 def test_hole_membrane_is_off_by_default():
     params, _ = _model()
     assert _cli_settings(params)[0].hole_membrane_reach_voxels == 0.0

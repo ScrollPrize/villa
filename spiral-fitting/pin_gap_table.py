@@ -167,6 +167,10 @@ def build_parser():
                         help='with --hole-membrane-reach: re-solve only nodes within this many voxels '
                              'of a pinned node of their sheet (larger unsupported regions keep their '
                              'target); 0: no limit')
+    parser.add_argument('--hole-membrane-quantity', choices=('radius', 'gap_ratio'), default='radius',
+                        help="with --hole-membrane-reach: interpolate the sheet's radius ('radius', then "
+                             "clamped between its neighbours) or its position between the sheets "
+                             "below and above it ('gap_ratio')")
     parser.add_argument('--pin-iterations', type=int, default=0,
                         help="with --fill-mode holes: rounds of correcting the target by the "
                              "pins' misfit under the written transform, then writing again")
@@ -220,7 +224,8 @@ def settings_from_args(args, max_num_by_winding, pin_spacing_voxels):
         direct_anchor=getattr(args, 'direct_anchor', 1.0),
         direct_smoothing=getattr(args, 'direct_smoothing', 0.0),
         hole_membrane_reach_voxels=getattr(args, 'hole_membrane_reach', 0.0),
-        hole_membrane_max_voxels=getattr(args, 'hole_membrane_max', 0.0))
+        hole_membrane_max_voxels=getattr(args, 'hole_membrane_max', 0.0),
+        hole_membrane_quantity=getattr(args, 'hole_membrane_quantity', 'radius'))
 
 
 def peak_rss_gib():
