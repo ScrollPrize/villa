@@ -1,6 +1,4 @@
 #include <nlohmann/json.hpp>
-#include "vc_objrefine_offset_report.hpp"
-#include "vc_objrefine_report_publish.hpp"
 
 
 #include <vc_reader/grid.hpp>
@@ -18,11 +16,9 @@
 #include "vc/core/util/StoreToolOptions.hpp"
 #include "vc/core/util/StreamOperators.hpp"
 #include "vc/core/util/Surface.hpp"
-#include <vc_reader/image_write.hpp>
 
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <optional>
 #include <vector>
 #include <iostream>
@@ -31,7 +27,6 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 
 enum class SurfaceInputType {
     Obj,
@@ -52,11 +47,6 @@ struct RefinementConfig {
     float reader_scale = 0.5f;
     std::string dataset_group = "1";
     std::size_t cache_bytes = static_cast<std::size_t>(10e9);
-    // tifxyz only: also save each vertex's offset and opacity as a report
-    // (see docs/objrefine.md). It never changes the surface written.
-    bool  offset_report = false;
-    float offset_threshold = 5.0f;
-    float offset_min_opacity = 0.5f;
 };
 
 static RefinementConfig parse_config(const nlohmann::json& params)
@@ -71,9 +61,6 @@ static RefinementConfig parse_config(const nlohmann::json& params)
     if (params.contains("gen_vertexcolor")) cfg.gen_vertexcolor = params.at("gen_vertexcolor").get<bool>();
     if (params.contains("overwrite")) cfg.overwrite = params.at("overwrite").get<bool>();
     if (params.contains("reader_scale")) cfg.reader_scale = params.at("reader_scale").get<float>();
-    if (params.contains("offset_report")) cfg.offset_report = params.at("offset_report").get<bool>();
-    if (params.contains("offset_threshold")) cfg.offset_threshold = params.at("offset_threshold").get<float>();
-    if (params.contains("offset_min_opacity")) cfg.offset_min_opacity = params.at("offset_min_opacity").get<float>();
     if (params.contains("cache_bytes")) {
         const auto bytes = params.at("cache_bytes").get<uint64_t>();
         cfg.cache_bytes = static_cast<std::size_t>(bytes);
@@ -150,7 +137,6 @@ struct DSReader {
     vcr::zarr::OpenedArray& level;
     vcr::zarr::LevelPlacement base;
     float scale;
-    std::filesystem::path path;  // the volume, for the offset report
 };
 
 // Trilinear samples at volume XYZ points (mapped through the levels' placements),
@@ -176,11 +162,8 @@ static cv::Mat_<uint8_t> sample(DSReader& reader, const cv::Mat_<cv::Vec3f>& xyz
 // The opacity-weighted offset along `normal` of the volume around `point`: the layers
 // of a d x d plane patch (pixel (0, 0) at the point, steps of the plane's basis / scale)
 // sampled linearly at start, start + step, ... stop, kept in float, blurred and
-// composited front to back at the patch's centre pixel. `opacity`, when given,
-// receives the accumulated opacity in [0, 1]; near 0 means no papyrus was found
-// between start and stop.
-float alphacomp_offset(DSReader &reader, cv::Vec3f point, cv::Vec3f normal, float start, float stop, float step, float low, float high, int r,
-                       float* opacity = nullptr)
+// composited front to back at the patch's centre pixel.
+float alphacomp_offset(DSReader &reader, cv::Vec3f point, cv::Vec3f normal, float start, float stop, float step, float low, float high, int r)
 {
     int d = 2*r+1;
     cv::Size size = {d,d};
@@ -224,9 +207,6 @@ float alphacomp_offset(DSReader &reader, cv::Vec3f point, cv::Vec3f normal, floa
     }
 
     integ_z /= (1-transparent+1e-5);
-    if (opacity) {
-        *opacity = 1 - transparent;
-    }
 
     return integ_z;
 }
@@ -300,10 +280,6 @@ int process_obj(const std::string& src,
     if (vs.size() != vns.size())
         throw std::runtime_error("sorry our taste in obj is quite peculiar ...");
 
-    if (cfg.offset_report) {
-        std::cerr << "warning: offset_report needs tifxyz input (it writes maps on the segment grid); ignoring\n";
-    }
-
     refine_vertices(vs, vns, cfg, reader);
 
     cv::Mat_<uint8_t> slice;
@@ -335,112 +311,9 @@ int process_obj(const std::string& src,
     return EXIT_SUCCESS;
 }
 
-namespace {
-
-namespace fs = std::filesystem;
-
-fs::path normalizedPath(const fs::path& p)
-{
-    // Absolute first: weakly_canonical leaves a fresh bare name ("out",
-    // "alphacomp_offset") relative, which would compare as unrelated to an
-    // absolute source and have no parent folder to lock in.
-    std::error_code ec;
-    fs::path abs = fs::absolute(p, ec);
-    if (ec) {
-        abs = p;
-    }
-    fs::path c = fs::weakly_canonical(abs, ec);
-    if (ec || c.empty()) {
-        c = abs.lexically_normal();
-    }
-    if (!c.has_filename() && c.has_parent_path() && c != c.root_path()) {
-        c = c.parent_path();
-    }
-    return c;
-}
-
-// Keep the final entry of a named segment report. Following a replacement
-// link here would select the linked report's lock and lose the segment journal.
-fs::path reportOnlyDestination(const fs::path& dst)
-{
-    auto entry = dst;
-    while (entry.has_relative_path() && (!entry.has_filename() || entry.filename() == ".")) {
-        entry = entry.parent_path();
-    }
-    if (vc_objrefine::hasSegmentReportSpelling(entry.filename())) {
-        const auto named = normalizedPath(entry.has_parent_path() ? entry.parent_path() : fs::path(".")) /
-                           entry.filename();
-        std::error_code ec;
-        // A missing or ordinary final entry needs no link resolution. A
-        // standalone link on a case-sensitive volume retains its normal target.
-        if (!fs::is_symlink(fs::symlink_status(named, ec)) || vc_objrefine::isSegmentReportEntry(named)) {
-            return named;
-        }
-    }
-    return normalizedPath(dst);
-}
-
-// Check both containment after resolving links and the report directory
-// entry itself. The lock step creates missing parent folders after validation.
-std::string reportOnlyRefusal(const fs::path& src, const fs::path& reportDir, bool overwrite)
-{
-    const fs::path rel = normalizedPath(reportDir).lexically_relative(normalizedPath(src));
-    if (!rel.empty() && *rel.begin() != "..") {
-        return "the output must not be the source segment or a folder inside it";
-    }
-    return vc_objrefine::reportFolderRefusal(reportDir, overwrite, reportDir);
-}
-
-// A refine with the report replaces the report in <dst>/alphacomp_offset,
-// so that folder may hold only an earlier vc_objrefine report (retired with
-// the old surface) and nothing else. Checked before the scan and again just
-// before the surface is saved, so a conflict never leaves a new surface
-// without the report it asked for. Empty when allowed.
-std::string refineReportRefusal(const fs::path& reportDir)
-{
-    return vc_objrefine::reportFolderRefusal(reportDir, /*overwrite=*/true, reportDir);
-}
-
-// Write the maps and report.json into a fresh staging folder beside `dir`,
-// then swap it in (vc_objrefine::publishReport), so `dir` ends up with the
-// whole new report or keeps what it had.
-void writeOffsetReport(const fs::path& dir,
-                       bool overwrite,
-                       const cv::Mat_<float>& offsetMap,
-                       const cv::Mat_<float>& opacityMap,
-                       const nlohmann::json& report,
-                       float dpi,
-                       fs::path* keptAt)
-{
-    const std::string warning = vc_objrefine::publishReport(dir, overwrite, [&](const fs::path& tmp) {
-        vcr::sources::TiffOptions tiff;
-        if (dpi > 0) tiff.pixelUm = 25400.0 / dpi;
-        const cv::Mat_<float> offsets = offsetMap.isContinuous() ? offsetMap : offsetMap.clone();
-        const cv::Mat_<float> opacities = opacityMap.isContinuous() ? opacityMap : opacityMap.clone();
-        vcr::sources::writeTiff(tmp / "offset.tif", offsets.ptr(), "<f4", offsets.rows, offsets.cols, 1, tiff);
-        vcr::sources::writeTiff(tmp / "opacity.tif", opacities.ptr(), "<f4", opacities.rows, opacities.cols, 1, tiff);
-        std::ofstream out(tmp / "report.json");
-        out << report.dump(4) << std::endl;
-        if (!out) {
-            throw std::runtime_error("cannot write " + (tmp / "report.json").string());
-        }
-    }, vc_objrefine::plainRename, keptAt);
-    if (!warning.empty()) {
-        std::cerr << "warning: " << warning << std::endl;
-    }
-}
-
-}  // namespace
-
 // The surface with every valid vertex moved along its normal by the
 // alpha-composited offset (unchanged without cfg.refine); null if it has no points.
-// With offsetMap and opacityMap (the offset report), each vertex's offset and
-// accumulated opacity also land there, on the surface grid; NaN marks vertices
-// where no ray was cast: the same ones refine leaves in place (loc_valid fails,
-// which includes the last row and column, or the surface has no valid normal there).
-std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader, const RefinementConfig& cfg,
-                                            cv::Mat_<float>* offsetMap = nullptr,
-                                            cv::Mat_<float>* opacityMap = nullptr)
+std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader, const RefinementConfig& cfg)
 {
     cv::Mat_<cv::Vec3f> original = surf.rawPoints().clone();
     if (original.empty()) {
@@ -450,13 +323,7 @@ std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader,
 
     cv::Mat_<cv::Vec3f> refined = original.clone();
 
-    const bool report = offsetMap && opacityMap;
-    if (report) {
-        *offsetMap = cv::Mat_<float>(original.size(), std::numeric_limits<float>::quiet_NaN());
-        *opacityMap = cv::Mat_<float>(original.size(), std::numeric_limits<float>::quiet_NaN());
-    }
-
-    if (cfg.refine || report) {
+    if (cfg.refine) {
         const int rows = original.rows;
         const int cols = original.cols;
 
@@ -473,7 +340,6 @@ std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader,
                     continue;
                 }
                 const cv::Vec3f& point = original(y, x);
-                float opacity = 0.0f;
                 const float off = alphacomp_offset(reader,
                                                    point,
                                                    normal,
@@ -482,15 +348,8 @@ std::unique_ptr<QuadSurface> refine_surface(QuadSurface& surf, DSReader& reader,
                                                    cfg.step,
                                                    cfg.low,
                                                    cfg.high,
-                                                   cfg.r,
-                                                   &opacity);
-                if (cfg.refine) {
-                    refined(y, x) = point + normal * (off + cfg.border_off);
-                }
-                if (report) {
-                    (*offsetMap)(y, x) = off;
-                    (*opacityMap)(y, x) = opacity;
-                }
+                                                   cfg.r);
+                refined(y, x) = point + normal * (off + cfg.border_off);
             }
         }
     }
@@ -510,54 +369,6 @@ int process_tifxyz(const std::filesystem::path& src,
                    DSReader& reader,
                    const RefinementConfig& cfg)
 {
-    // Report-only: measure the source and write only the report, no surface.
-    const bool reportOnly = cfg.offset_report && !cfg.refine;
-    // Every path below is absolute and normalized, however the output was
-    // spelled, so the same output gets the same lock and journal.
-    const fs::path dstN = normalizedPath(dst);
-    const fs::path reportDir = reportOnly ? reportOnlyDestination(dst) : dstN / "alphacomp_offset";
-    if (reportOnly) {
-        const std::string why = reportOnlyRefusal(src, reportDir, cfg.overwrite);
-        if (!why.empty()) {
-            std::cerr << "offset report: " << why << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-
-    const fs::path segment = reportOnly ? reportDir.parent_path() : dstN;
-    std::string lockError;
-    auto outputLock = vc_objrefine::lockRefineOutput(segment, reportDir, reportOnly, lockError);
-    if (!outputLock.lock) {
-        std::cerr << lockError << "; nothing was changed" << std::endl;
-        return EXIT_FAILURE;
-    }
-    if (outputLock.coversSegment) {
-        try {
-            const std::string done = vc_objrefine::recoverInterruptedRefine(segment);
-            if (!done.empty()) {
-                std::cerr << "recovered: " << done << std::endl;
-            }
-        } catch (const std::exception& e) {
-            std::cerr << "cannot finish an interrupted run on " << segment << ": " << e.what() << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-    if (reportOnly) {
-        // Checked again after locking and recovering any interrupted refine.
-        const std::string again = reportOnlyRefusal(src, reportDir, cfg.overwrite);
-        if (!again.empty()) {
-            std::cerr << "offset report: " << again << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-    if (!reportOnly && cfg.offset_report) {
-        const std::string why = refineReportRefusal(reportDir);
-        if (!why.empty()) {
-            std::cerr << "offset report: " << why << "; nothing was changed" << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-
     std::unique_ptr<QuadSurface> surf;
     try {
         surf = load_quad_from_tifxyz(src.string());
@@ -565,256 +376,16 @@ int process_tifxyz(const std::filesystem::path& src,
         std::cerr << "failed to load tifxyz: " << e.what() << std::endl;
         return EXIT_FAILURE;
     }
-
-    cv::Mat_<float> offsetMap;
-    cv::Mat_<float> opacityMap;
-    auto outSurf = refine_surface(*surf, reader, cfg,
-                                  cfg.offset_report ? &offsetMap : nullptr,
-                                  cfg.offset_report ? &opacityMap : nullptr);
+    auto outSurf = refine_surface(*surf, reader, cfg);
     if (!outSurf) return EXIT_FAILURE;
-
-    nlohmann::json report;
-    if (cfg.offset_report) {
-        report = nlohmann::json::object();
-        report["tool"] = "vc_objrefine";
-        report["schema_version"] = 1;
-        report["offset_map"] = "offset.tif";
-        report["opacity_map"] = "opacity.tif";
-        report["units"] = "source surface coordinates (full-resolution voxels) along the grid normal; positive is the normal direction";
-        nlohmann::json inputs = nlohmann::json::object();
-        inputs["volume"] = normalizedPath(reader.path).string();
-        inputs["source_surface"] = normalizedPath(src).string();
-        if (surf->meta.is_object() && surf->meta.contains("uuid") &&
-            surf->meta["uuid"].is_string()) {
-            inputs["source_uuid"] = surf->meta["uuid"].get<std::string>();
-        } else {
-            inputs["source_uuid"] = nullptr;
-        }
-        report["inputs"] = std::move(inputs);
-        nlohmann::json params = nlohmann::json::object();
-        params["refine"] = cfg.refine;
-        params["start"] = static_cast<double>(cfg.start);
-        params["stop"] = static_cast<double>(cfg.stop);
-        params["step"] = static_cast<double>(cfg.step);
-        params["low"] = static_cast<double>(cfg.low);
-        params["high"] = static_cast<double>(cfg.high);
-        params["r"] = cfg.r;
-        params["border_off"] = static_cast<double>(cfg.border_off);
-        params["reader_scale"] = static_cast<double>(cfg.reader_scale);
-        params["scale_group"] = cfg.dataset_group;
-        report["parameters"] = std::move(params);
-        report["summary"] = vc_objrefine::summarizeOffsets(
-            offsetMap, opacityMap, surf->validMask(),
-            cfg.offset_threshold, cfg.offset_min_opacity);
-
-    }
-    const auto publish = [&](fs::path* keptAt) {
-        writeOffsetReport(reportDir, cfg.overwrite, offsetMap, opacityMap, report, surf->dpi(), keptAt);
-    };
-
-    if (reportOnly) {
-        try {
-            publish(nullptr);
-        } catch (const std::exception& e) {
-            std::cerr << "failed to write the offset report: " << e.what() << std::endl;
-            return EXIT_FAILURE;
-        }
-        std::cout << "offset report: " << reportDir << std::endl;
-        return EXIT_SUCCESS;
-    }
-
-    outSurf->id = dstN.filename().string();  // also for "out/" or "."
-
-    // An earlier report describes the geometry about to be replaced, and
-    // saving over a segment keeps its subfolders. Retire it first, so it
-    // goes with the old surface: deleted once the new surface is saved, put
-    // back if anything fails before that. Only the files of a report
-    // vc_objrefine wrote move; anything else in that folder stays, and a
-    // report whose writer cannot be read stops the run. If the report
-    // cannot be moved, nothing is saved.
-    if (cfg.offset_report) {
-        // Files may have arrived during the scan; a conflict found now
-        // still leaves the surface unchanged.
-        const std::string why = refineReportRefusal(reportDir);
-        if (!why.empty()) {
-            std::cerr << "offset report: " << why << "; nothing was changed" << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-    // When the save replaces an existing surface (in place, or an existing
-    // output with overwrite), a journal beside it records what this run
-    // changes until it ends, so a run killed in between is finished by the
-    // next one (see recoverInterruptedRefine above) and never leaves the earlier
-    // surface beside the new report, or the new surface beside the earlier one.
-    // An existing folder without a surface in it is written like a new one.
-    const bool replacesSurface = vc_objrefine::holdsSurface(dstN);
-    std::optional<vc_objrefine::RefineJournal> journal;
-    struct JournalEnd {
-        std::optional<vc_objrefine::RefineJournal>* journal;
-        bool keep = false;
-        ~JournalEnd()
-        {
-            if (*journal && !keep) {
-                vc_objrefine::removeJournal((*journal)->surface);
-            }
-        }
-    } journalEnd{&journal};
-    // The journal (and the save id it pairs with) is only needed when a
-    // report must stay paired with the surface: this run writes one, or an
-    // earlier vc_objrefine report there is retired with the old surface. A
-    // plain refine of a segment without one writes exactly what main does.
-    bool needsJournal = false;
-    if (replacesSurface) {
-        needsJournal = cfg.offset_report ||
-                       vc_objrefine::reportOwner(reportDir) != vc_objrefine::ReportOwner::Foreign;
-    }
-    if (needsJournal) {
-        try {
-            vc_objrefine::RefineJournal j;
-            j.surface = dstN;
-            j.reportDir = dstN / "alphacomp_offset";
-            j.aside = vc_objrefine::freeSibling(j.reportDir, "stale");
-            j.saveId = vc_objrefine::newSaveId();
-            j.publishesReport = cfg.offset_report;
-            vc_objrefine::writeJournal(j);
-            journal = std::move(j);
-        } catch (const std::exception& e) {
-            std::cerr << "cannot record this run beside " << dst << ", so nothing was changed: " << e.what()
-                      << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-
-    // The save carries this run's id in meta.json when it replaces a surface,
-    // so recovery can tell a committed save from a rolled-back one even when
-    // the coordinates are identical; a stale id from an earlier run is dropped.
-    if (journal) {
-        if (!outSurf->meta.is_object()) {
-            outSurf->meta = nlohmann::json::object();
-        }
-        outSurf->meta[vc_objrefine::kSaveIdKey] = journal->saveId;
-        if (cfg.offset_report) {
-            report[vc_objrefine::kSaveIdKey] = journal->saveId;
-        }
-    } else if (outSurf->meta.is_object()) {
-        outSurf->meta.erase(vc_objrefine::kSaveIdKey);
-    }
-
-    std::optional<vc_objrefine::RetiredReport> staleReport;
-    try {
-        staleReport = vc_objrefine::retireReport(reportDir, vc_objrefine::plainRename,
-                                                 journal ? &journal->aside : nullptr);
-    } catch (const std::exception& e) {
-        if (journal && vc_objrefine::pathExists(journal->aside)) {
-            journalEnd.keep = true;
-        }
-        std::cerr << "cannot move the earlier offset report in " << reportDir
-                  << " aside; the surface was not saved: " << e.what() << std::endl;
-        return EXIT_FAILURE;
-    }
-    // Puts the earlier report back after a failure. The journal first records
-    // that the earlier report is no longer aside, so a run stopped while it
-    // comes back never takes it for this run's report; if that cannot be
-    // recorded, the earlier report stays aside and the journal stays, and the
-    // next run on this output puts it back.
-    const auto restoreStale = [&] {
-        if (journal && journal->retired) {
-            journal->retired = false;
-            try {
-                vc_objrefine::writeJournal(*journal);
-            } catch (const std::exception& e) {
-                std::cerr << "cannot record the rollback beside " << dst << " (" << e.what()
-                          << "); the earlier offset report stays in " << journal->aside
-                          << " until the next vc_objrefine run on " << dst << " puts it back" << std::endl;
-                journalEnd.keep = true;
-                return;
-            }
-        }
-        if (staleReport) {
-            const std::string where = vc_objrefine::restoreRetiredReport(*staleReport);
-            if (!where.empty()) {
-                journalEnd.keep = true;
-                std::cerr << where << std::endl;
-            }
-        }
-    };
-
-    if (journal) {
-        journal->retired = true;
-        try {
-            vc_objrefine::writeJournal(*journal);
-        } catch (const std::exception& e) {
-            std::cerr << "cannot record this run beside " << dst << ", so nothing was changed: " << e.what()
-                      << std::endl;
-            restoreStale();
-            return EXIT_FAILURE;
-        }
-    }
-
-    // When the save replaces an existing surface, the new report is
-    // published first: a file that arrives in the report folder during the
-    // scan or the save can then only stop the run before the surface
-    // changes, never leave a replaced surface without the report it asked
-    // for. A save into a new folder replaces nothing, so its report follows it.
-    bool reportPublished = false;
-    if (cfg.offset_report && replacesSurface) {
-        try {
-            publish(nullptr);
-        } catch (const std::exception& e) {
-            std::cerr << "failed to write the offset report, so the surface was not saved: " << e.what()
-                      << std::endl;
-            restoreStale();
-            return EXIT_FAILURE;
-        }
-        reportPublished = true;
-    }
+    outSurf->id = dst.filename().string();
 
     try {
-        outSurf->saveEdited(src, dstN, cfg.overwrite);
+        outSurf->saveEdited(src, dst, cfg.overwrite);
     } catch (const std::exception& e) {
         std::cerr << "failed to save tifxyz: " << e.what() << std::endl;
-        if (reportPublished) {
-            // The new report describes a surface that was not saved: take
-            // back only its own files, then put the earlier one back.
-            try {
-                vc_objrefine::removeOwnReport(reportDir, journal->saveId);
-            } catch (const std::exception& retire) {
-                std::cerr << "the new offset report in " << reportDir
-                          << " describes a surface that was not saved and could not be removed: "
-                          << retire.what() << "; the next vc_objrefine run on " << dst
-                          << " tries again" << std::endl;
-                journalEnd.keep = true;
-                return EXIT_FAILURE;
-            }
-        }
-        restoreStale();
         return EXIT_FAILURE;
     }
-
-    if (staleReport) {
-        const std::string warning = vc_objrefine::dropRetiredReport(*staleReport);
-        if (!warning.empty()) {
-            std::cerr << "warning: " << warning << std::endl;
-        }
-    }
-
-    if (cfg.offset_report && !reportPublished) {
-        try {
-            // The surface is already saved, in a folder that did not exist,
-            // so a report that cannot be put in place is kept beside it
-            // rather than lost.
-            fs::path keptAt;
-            publish(&keptAt);
-        } catch (const std::exception& e) {
-            std::cerr << "the surface was saved to " << dst << ", but failed to write the offset report: "
-                      << e.what() << std::endl;
-            return EXIT_FAILURE;
-        }
-    }
-    if (cfg.offset_report) {
-        std::cout << "offset report: " << reportDir << std::endl;
-    }
-
     return EXIT_SUCCESS;
 }
 
@@ -824,17 +395,6 @@ int process_tifxyz(const std::filesystem::path& src,
 int process_stored(StoreSurfaces& store, const StoreToolOptions& options, const nlohmann::json& parameters,
                    DSReader& reader, const RefinementConfig& cfg)
 {
-    // The offset report writes files beside a tifxyz folder; a stored surface
-    // has none, so it needs a tifxyz path. Report-only would store an
-    // unchanged revision, so refuse it; with refine, refine and skip the report.
-    if (cfg.offset_report && !cfg.refine) {
-        std::cerr << "offset report: needs a tifxyz folder, not a stored surface; nothing was changed" << std::endl;
-        return EXIT_FAILURE;
-    }
-    if (cfg.offset_report) {
-        std::cerr << "warning: offset_report needs a tifxyz folder, not a stored surface; ignoring\n";
-    }
-
     const auto& uuid = options.surfaces.front();
     try {
         auto surf = store.load(uuid, true, options.volume);
@@ -909,13 +469,6 @@ int main(int argc, char *argv[])
 
     const nlohmann::json params = nlohmann::json::parse(std::ifstream(params_path));
     const RefinementConfig cfg = parse_config(params);
-    if (cfg.offset_report &&
-        !(std::isfinite(cfg.offset_threshold) && cfg.offset_threshold >= 0.0f &&
-          std::isfinite(cfg.offset_min_opacity) && cfg.offset_min_opacity >= 0.0f &&
-          cfg.offset_min_opacity <= 1.0f)) {
-        std::cerr << "offset_threshold must be >= 0 and offset_min_opacity in [0, 1]" << std::endl;
-        return EXIT_FAILURE;
-    }
 
     const int level = std::stoi(cfg.dataset_group);
     vcr::zarr::OpenOptions options;
@@ -938,7 +491,7 @@ int main(int argc, char *argv[])
               << "[" << chunk_shape[0] << ", " << chunk_shape[1] << ", " << chunk_shape[2] << "]" << std::endl;
     std::cout << "memory cache size (bytes) " << cfg.cache_bytes << std::endl;
 
-    DSReader reader{*opened, base, cfg.reader_scale, vol_path};
+    DSReader reader{*opened, base, cfg.reader_scale};
 
     MeasureLife timer("processing surface ...\n");
 
