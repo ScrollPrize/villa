@@ -9,7 +9,8 @@
 #include <nlohmann/json.hpp>
 
 // Isolate normal sampling on real imported geometry. Both implementations use
-// one warmed decoded cache, identical batches and the same outer worker pool.
+// the dataset's one warmed decoded cache, identical batches and the same outer
+// worker pool.
 inline nlohmann::json benchmarkFiberNormalSampling(const nlohmann::json& config,
     const std::vector<vc::fiber_tracer::FiberletCropTraceLine>& lines,
     const vc::lasagna::LasagnaDataset& dataset,vc::lasagna::LasagnaNormalSamplerOptions options)
@@ -34,7 +35,6 @@ inline nlohmann::json benchmarkFiberNormalSampling(const nlohmann::json& config,
     if(seed.empty())throw std::invalid_argument("normal sampling benchmark needs nonempty geometry");
     std::vector<cv::Vec3f> points;points.reserve(count);
     for(size_t i=0;i<count;++i)points.push_back(seed[i%seed.size()]);
-    if(!options.memoryCache)options.memoryCache=std::make_shared<vcr::MemoryCache>(options.maxCachedBytes);
     options.pointInterpolation=false;
     vc::lasagna::LasagnaNormalSampler reference(dataset,options);
     options.pointInterpolation=true;
@@ -88,6 +88,6 @@ inline nlohmann::json benchmarkFiberNormalSampling(const nlohmann::json& config,
     const auto valid=std::count_if(actual.begin(),actual.end(),[](const auto& n){return n.valid;});
     return {{"points",count},{"unique_points",seed.size()},{"batch_points",batch},{"workers",workers},
         {"repetitions",repetitions},{"minimum_measurement_seconds",minimumSeconds},
-        {"valid_normals",valid},{"bit_exact",true},{"cache_bytes",options.memoryCache->nbytes()},
+        {"valid_normals",valid},{"bit_exact",true},{"cache_bytes",vcr::cache::processMemoryCache()->nbytes()},
         {"channel_cache",options.channelCache},{"corners",summary(oldTimes)},{"policy",summary(newTimes)},{"runs",runs}};
 }

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -55,6 +56,10 @@ struct HttpOptions {
 struct HttpResponse {
     long status = 0;
     std::string etag, modified, content_range;
+    // Whether etag names these exact bytes. A weak HTTP tag (W/...) does not,
+    // nor does the SFTP adapter's, made from the file's size and modification
+    // time: a file rewritten with both unchanged keeps its tag.
+    bool etag_names_bytes = true;
     std::size_t bytes = 0;
     std::optional<std::size_t> content_length;
     std::string content_encoding, content_type;
@@ -145,6 +150,38 @@ inline void configure_ca_trust(CURL* h)
     }
 }
 
+inline long processId()
+{
+#ifdef _WIN32
+    return static_cast<long>(::_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+// One T for this process, made on first use. A forked child gets a new one:
+// the parent's may hold state of threads the child does not have (connections
+// in use, a lock held across fork), so the inherited one is left alone
+// (leaked, never touched). Never destroyed: requests may still end during
+// static destruction.
+template <class T>
+T& perProcess()
+{
+    struct Slot {
+        long owner;
+        T value;
+    };
+    static std::atomic<Slot*> current{new Slot{processId(), {}}};
+    Slot* slot = current.load(std::memory_order_acquire);
+    if (slot->owner == processId())
+        return slot->value;
+    auto* fresh = new Slot{processId(), {}};
+    if (current.compare_exchange_strong(slot, fresh, std::memory_order_acq_rel))
+        return fresh->value;
+    delete fresh;  // another thread of this process replaced it first
+    return slot->value;
+}
+
 // The libcurl easy handles of every HttpClient in the process. A handle keeps
 // its open connections between requests, and since libcurl 8 also a wakeup
 // descriptor of its own (an eventfd on Linux, a socket pair elsewhere), so a
@@ -158,21 +195,20 @@ class CurlHandles {
 public:
     static constexpr std::size_t kMaxIdle = 64;
 
-    // This process's pool. A forked child gets a new, empty one: the parent's
-    // handles share the parent's connections, and its lock may have been held
-    // across fork, so the inherited pool is left alone (leaked, never touched).
-    static CurlHandles& instance()
+    // This process's pool (perProcess: a forked child gets a new, empty one).
+    static CurlHandles& instance() { return perProcess<CurlHandles>(); }
+
+    CurlHandles()
     {
-        // Never destroyed: requests may still end during static destruction.
-        static std::atomic<CurlHandles*> current{new CurlHandles};
-        CurlHandles* pool = current.load(std::memory_order_acquire);
-        if (pool->owner_ == pid())
-            return *pool;
-        auto* fresh = new CurlHandles;
-        if (current.compare_exchange_strong(pool, fresh, std::memory_order_acq_rel))
-            return *fresh;
-        delete fresh;  // another thread of this process replaced it first
-        return *pool;
+        idle_.reserve(kMaxIdle);
+        share_ = curl_share_init();
+        if (share_) {
+            curl_share_setopt(share_, CURLSHOPT_LOCKFUNC, &CurlHandles::lock_share);
+            curl_share_setopt(share_, CURLSHOPT_UNLOCKFUNC, &CurlHandles::unlock_share);
+            curl_share_setopt(share_, CURLSHOPT_USERDATA, this);
+            curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+            curl_share_setopt(share_, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+        }
     }
 
     CURL* acquire()
@@ -209,19 +245,26 @@ public:
         return idle_.size();
     }
 
+    // DNS answers and TLS sessions shared by every handle in the process: many
+    // requests in parallel to one host (range reads) otherwise each look the
+    // host up and negotiate TLS from scratch whenever a handle is new. (Open
+    // connections are not shared: libcurl does not support sharing them between
+    // handles running at once on different threads.)
+    CURLSH* share() const noexcept { return share_; }
+
 private:
-    CurlHandles() : owner_(pid()) { idle_.reserve(kMaxIdle); }
-
-    static long pid()
+    static void lock_share(CURL*, curl_lock_data data, curl_lock_access, void* self) noexcept
     {
-#ifdef _WIN32
-        return static_cast<long>(::_getpid());
-#else
-        return static_cast<long>(::getpid());
-#endif
+        static_cast<CurlHandles*>(self)->share_locks_[static_cast<std::size_t>(data) % kShareLocks].lock();
     }
+    static void unlock_share(CURL*, curl_lock_data data, void* self) noexcept
+    {
+        static_cast<CurlHandles*>(self)->share_locks_[static_cast<std::size_t>(data) % kShareLocks].unlock();
+    }
+    static constexpr std::size_t kShareLocks = 16;
+    CURLSH* share_ = nullptr;
+    std::mutex share_locks_[kShareLocks];
 
-    const long owner_;
     mutable std::mutex mutex_;
     std::vector<CURL*> idle_;
 };
@@ -237,14 +280,6 @@ public:
         auth_ = std::make_shared<const Auth>(options_.auth);
         if (!auth_->kind.empty() && auth_->kind != "basic" && auth_->kind != "s3")
             throw std::invalid_argument("unknown auth kind '" + auth_->kind + "'");
-    }
-
-    // Replaces the credentials of later requests (e.g. refreshed temporary S3 keys).
-    void set_auth(Auth auth)
-    {
-        auto next = std::make_shared<const Auth>(std::move(auth));
-        std::lock_guard lock(mutex_);
-        auth_ = std::move(next);
     }
 
     ~HttpClient() = default;
@@ -364,6 +399,7 @@ private:
             Transfer transfer{write, body_status, begin_body};
             transfer.any_status = any_status;
             curl_easy_reset(h);
+            if (CURLSH* shared = lease.pool.share()) curl_easy_setopt(h, CURLOPT_SHARE, shared);
             curl_easy_setopt(h, CURLOPT_URL, url.c_str());
             if (options_.bypass_proxy) curl_easy_setopt(h, CURLOPT_PROXY, "");
             curl_easy_setopt(h, CURLOPT_PATH_AS_IS, options_.path_as_is ? 1L : 0L);
@@ -484,6 +520,7 @@ private:
                     throw std::runtime_error("sftp range starts past the end of " + url);
                 response.status = ranged ? 206 : 200;
                 response.etag = "\"" + std::to_string(a.modified.value_or(0)) + "-" + std::to_string(*a.size) + "\"";
+                response.etag_names_bytes = false;
                 if (!if_match.empty() && if_match != response.etag)
                     throw std::runtime_error("sftp object changed between reads: " + url);
                 if (ranged)
@@ -649,5 +686,33 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
 };
+
+// The client of this process for requests with these options. Every request
+// goes through one of these: readers with the same credentials and limits
+// share one client, and with it its `connections` request slots. (Open
+// connections, TLS sessions and DNS answers are process-wide below that.)
+// A forked child gets clients of its own (perProcess): an inherited client's
+// request slots may be held by requests only the parent's threads finish.
+inline std::shared_ptr<HttpClient> httpClient(const HttpOptions& options = {})
+{
+    struct Clients {
+        std::mutex mutex;
+        std::map<std::string, std::shared_ptr<HttpClient>> byOptions;
+    };
+    auto& clients = perProcess<Clients>();
+    const auto& a = options.auth;
+    std::string key;
+    for (const auto* text : {&a.kind, &a.user, &a.secret, &a.token, &a.region})
+        key += *text + '\0';
+    for (const long number : {long(options.connections), options.connect_timeout_ms, options.stall_timeout_s,
+                              long(options.retries), options.request_timeout_ms, long(options.path_as_is),
+                              long(options.bypass_proxy)})
+        key += std::to_string(number) + '\0';
+    std::lock_guard lock(clients.mutex);
+    auto& client = clients.byOptions[key];
+    if (!client)
+        client = std::make_shared<HttpClient>(options);
+    return client;
+}
 
 }  // namespace vcr

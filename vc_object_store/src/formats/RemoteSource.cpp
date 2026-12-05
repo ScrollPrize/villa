@@ -14,8 +14,8 @@ bool isRemoteSource(const std::string& location)
 static void fetchRemoteSurface(const std::string& location, const std::filesystem::path& directory)
 {
     auto base = vcr::catalog::resolveOpenDataUrl(location);
-    while (base.size() > 1 && base.back() == '/') base.pop_back();
-    vcr::HttpClient client(vcr::HttpOptions{});
+    base = vcr::withoutTrailingSlashes(std::move(base), true);
+    auto& client = *vcr::httpClient();
     for (const auto& [name, required] : std::initializer_list<std::pair<const char*, bool>>{
              {"meta.json", true}, {"x.tif", true}, {"y.tif", true}, {"z.tif", true},
              {"mask.tif", false}}) {

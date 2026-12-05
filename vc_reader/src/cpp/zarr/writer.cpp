@@ -176,6 +176,18 @@ Json storedMetadata(const ArrayMeta& meta)
     return meta.v3 ? meta.v3->metadata : meta.raw;
 }
 
+// The array in `store` as `document` describes it, read from the store with
+// no cache in between, in slab mode so it sees atomic replacements by this or
+// another writer.
+OpenedArray openStored(const Store& store, Json document)
+{
+    OpenOptions options;
+    options.access = store.access();
+    options.threads = 4;
+    options.readMode = "slab";
+    return detail::openArrayAs(store.location(), options, std::optional<Json>(std::move(document)));
+}
+
 const char* metadataName(const ArrayMeta& meta)
 {
     return meta.v3 ? "zarr.json" : ".zarray";
@@ -262,11 +274,8 @@ struct Writer::Impl {
         if (const auto stored = store->read(key))
             atomicWrite(local.path, *stored);
         const bool result = patchShard(local.path, target, replacement);
-        std::ifstream in(local.path, std::ios::binary);
-        if (in) {
-            std::ostringstream text;
-            text << in.rdbuf();
-            store->write(key, text.str());
+        if (const auto text = detail::readTextFile(local.path)) {
+            store->write(key, *text);
         } else {
             store->discard(key);
         }
@@ -400,9 +409,7 @@ void createObjectArray(const fs::path& path,const Index& shape,const Index& chun
 }
 ArrayInventory inventory(const fs::path& path,const Access& access,bool strict)
 {
-    detail::forgetKnownArrays(utf8String(path), access);
-    OpenOptions options; options.access = access;
-    const auto metadata = readArrayDocument(utf8String(path), options);
+    const auto metadata = Store(path, access).arrayDocument();
     if (!metadata) throw NotFound("no Zarr array at " + utf8String(path));
     ArrayInventory out; out.metadata = *metadata;
     if(out.metadata.value("zarr_format",0)==3) {
@@ -475,10 +482,8 @@ Writer Writer::create(const fs::path& path, const CreateOptions& options, const 
 Writer Writer::open(const fs::path& path, const Access& access)
 {
     Store store(path, access);
-    // A writer works on the array as published now, not as this process last read it.
-    detail::forgetKnownArrays(utf8String(path), access);
-    OpenOptions options; options.access = access;
-    const auto stored = readArrayDocument(utf8String(path), options);
+    // A writer works on the array as the store holds it; it never reads through a cache.
+    const auto stored = store.arrayDocument();
     if (!stored) throw NotFound("no Zarr array to write at " + utf8String(path));
     auto impl = std::make_unique<Impl>();
     impl->path = path;
@@ -492,16 +497,14 @@ Writer Writer::open(const fs::path& path, const Access& access)
     }
     impl->codec = parse_chunk_codec(impl->meta.codec());
     impl->encode = encodeOptions(impl->meta.compressor);
-    options.threads = 4;
-    // Mutable arrays must see atomic replacements by this or another writer.
-    options.readMode = "slab";
-    impl->reader = std::move(openArray(impl->store->location(), options).array);
+    impl->reader = std::move(openStored(*impl->store, *stored).array);
     return Writer(std::move(impl));
 }
 
 const ArrayMeta& Writer::meta() const { return impl_->meta; }
 const fs::path& Writer::path() const { return impl_->path; }
 Array& Writer::reader() { return *impl_->reader; }
+OpenedArray Writer::openReader() const { return openStored(*impl_->store, storedMetadata(impl_->meta)); }
 
 void Writer::setFillValue(const Json& value)
 {
@@ -511,13 +514,8 @@ void Writer::setFillValue(const Json& value)
         raw = Json::parse(impl_->store->read(metadataName(impl_->meta)).value());
     raw["fill_value"] = value;
     auto meta = parseArrayMeta(raw);
-    OpenOptions options;
-    options.access = impl_->store->access();
-    options.threads = 4;
-    options.readMode = "slab";
-    ArrayHints hints;
-    hints.metadata = raw;
-    auto opened = openArray(impl_->store->location(), options, hints);
+    // As the changed document describes it, before the store holds it.
+    auto opened = openStored(*impl_->store, raw);
     impl_->store->write(metadataName(meta), raw.dump(2) + "\n");
     impl_->meta = std::move(meta);
     impl_->reader = std::move(opened.array);

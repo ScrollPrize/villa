@@ -1177,9 +1177,8 @@ void OpenDataCatalogWindow::loadOverviewPhoto(const vcr::catalog::OpenDataSample
         result.sampleId = sampleId;
         result.url = url;
         try {
-            vcr::HttpClient http{vcr::HttpOptions{}};
             std::vector<std::uint8_t> received;
-            http.get(url.toStdString(), received);
+            vcr::httpClient()->get(url.toStdString(), received);
             const auto* bytes = reinterpret_cast<const std::byte*>(received.data());
             result.image = imageFromBytes(std::vector<std::byte>(bytes, bytes + received.size()));
             if (result.image.isNull()) {

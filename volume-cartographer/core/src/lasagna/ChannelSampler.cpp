@@ -363,9 +363,9 @@ using vc::core::portable::principalFloatTensorAxis;
 } // namespace
 
 LasagnaChannelBinding bindLasagnaChannel(
-    const LasagnaDatasetManifest& manifest,
-    std::string_view channel, LasagnaGroupArrays& arrays, bool allowFloat32)
+    LasagnaGroupArrays& arrays, std::string_view channel, bool allowFloat32)
 {
+    const LasagnaDatasetManifest& manifest = arrays.dataset->manifest();
     const LasagnaChannelGroup* group = manifest.groupForChannel(channel);
     if (group == nullptr) {
         throw std::runtime_error("Lasagna dataset missing required channel '" + std::string(channel) + "'");
@@ -376,7 +376,8 @@ LasagnaChannelBinding bindLasagnaChannel(
     }
     auto& opened = arrays.arrays[group];
     if (!opened)
-        opened = std::make_shared<vcr::zarr::OpenedArray>(openLasagnaGroupArray(*group, arrays.cache,arrays.readerThreads));
+        opened = std::make_shared<vcr::zarr::OpenedArray>(openLasagnaGroupArray(
+            *arrays.dataset, *group, arrays.memoryCached, arrays.memoryCached ? arrays.readerThreads : 0));
     const auto& meta = opened->meta;
     LasagnaChannelBinding binding;
     binding.group = group;
@@ -474,16 +475,16 @@ bool LasagnaChunkInventory::storedAt(int64_t x, int64_t y, int64_t z)
 }
 
 LasagnaChannelBinding bindLasagnaValidity(
-    const LasagnaDatasetManifest& manifest,
-    const LasagnaChannelBinding& lattice,
-    LasagnaGroupArrays& arrays)
+    LasagnaGroupArrays& arrays,
+    const LasagnaChannelBinding& lattice)
 {
+    const LasagnaDatasetManifest& manifest = arrays.dataset->manifest();
     if (manifest.validityChannel.empty())
         throw std::runtime_error("Lasagna dataset declares no validity channel");
     // A validity channel may lie on its own grid (Lasagna grad_mag at another
     // scaledown); callers that need one grid check sameLasagnaSamplingGrid.
     if (!manifest.validityByChunks())
-        return bindLasagnaChannel(manifest, manifest.validityChannel, arrays);
+        return bindLasagnaChannel(arrays, manifest.validityChannel);
     LasagnaChannelBinding binding = lattice;
     binding.cuda = nullptr;
     binding.float32 = false;
@@ -530,9 +531,9 @@ void readLasagnaChunkValidityBox(
 }
 
 std::vector<LasagnaChannelBinding> bindLasagnaEmbeddingChannels(
-    const LasagnaDatasetManifest& manifest, const LasagnaChannelBinding& lattice,
-    LasagnaGroupArrays& arrays)
+    LasagnaGroupArrays& arrays, const LasagnaChannelBinding& lattice)
 {
+    const LasagnaDatasetManifest& manifest = arrays.dataset->manifest();
     size_t count = 0;
     for (const auto& group : manifest.groups)
         for (const auto& channel : group.channels)
@@ -542,8 +543,7 @@ std::vector<LasagnaChannelBinding> bindLasagnaEmbeddingChannels(
     std::vector<LasagnaChannelBinding> bindings;
     for (size_t i = 0; i < count; ++i) {
         const auto digits = std::to_string(i);
-        auto binding = bindLasagnaChannel(manifest, "embedding_" + std::string(3-digits.size(), '0') + digits,
-                                          arrays, true);
+        auto binding = bindLasagnaChannel(arrays, "embedding_" + std::string(3-digits.size(), '0') + digits, true);
         if (!binding.float32 || binding.spacing != lattice.spacing || binding.shapeZYX != lattice.shapeZYX)
             throw std::runtime_error("embedding channels must be float32 on the prediction lattice");
         bindings.push_back(std::move(binding));

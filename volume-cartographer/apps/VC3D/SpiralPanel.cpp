@@ -133,7 +133,7 @@ SpiralPanel::SpiralPanel(SpiralServiceManager* service, QWidget* parent)
     auto* endpointLayout = new QHBoxLayout(_endpointRow);
     endpointLayout->setContentsMargins(0, 0, 0, 0);
     _endpointUrl = new QLineEdit(_endpointRow);
-    _endpointUrl->setPlaceholderText(QStringLiteral("http://gpu-host:8765"));
+    _endpointUrl->setPlaceholderText(QStringLiteral("https://gpu-host:8765"));
     endpointLayout->addWidget(_endpointUrl);
     serviceForm->addRow(tr("Endpoint"), _endpointRow);
     describe(QStringLiteral("service_endpoint"), {_endpointRow});

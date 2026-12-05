@@ -1,3 +1,5 @@
+#include <atomic>
+#include <stdexcept>
 #include <utility>
 #include "vc/tracer/SheetGrowth.hpp"
 #include "GrowPatchStraightLoss.hpp"
@@ -1988,7 +1990,7 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 
     return sqrt(summary.final_cost/summary.num_residual_blocks);
 }
-QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
@@ -2218,6 +2220,12 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         ? int(std::min<int64_t>(int64_t(start_gen) + std::max(0, params.at("grow_steps").get<int>()) + 1,
                                int64_t(std::numeric_limits<uint16_t>::max()) + 1))
         : params.value("generations", 100);
+    // Optional budget for growth, in seconds of this function's growth timer (0: none). It is checked between
+    // generations, so a trace stops at a generation boundary and its surface is returned and saved as usual.
+    const double time_limit_s = std::max(0.0, params.value("time_limit_s", 0.0));
+    // Why growth ended, written to meta.json: "running" in a snapshot, else "generations", "time_limit" or
+    // "fringe_empty" or "read_failures".
+    std::string stop_reason = "running";
 
     // Load normal grid first if provided, so we can use its spiral-step
     std::unique_ptr<vc::core::util::NormalGridVolume> ngv;
@@ -2234,6 +2242,34 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                   << ", output_spiral_step=" << ngv->outputSpiralStep()
                   << ")" << std::endl;
     }
+    // A slice read a part at a time whose region could not be read, nor the
+    // slice read whole, answers with no paths: its normals are missing, not
+    // absent. A patch grown on that is not saved: snapshots stop and the
+    // trace fails at the end instead of returning it.
+    auto normal_grid_read_failures = [&]() -> uint64_t { return ngv ? ngv->readFailures() : 0; };
+    // However this returns (a grown patch, --inpaint, any later path), the
+    // count is reported to tracer(), which refuses the patch.
+    // Failures `excused` are not counted: reads after the patch's geometry is
+    // final (inpaint's support scoring) that cannot change it.
+    struct ReportReadFailures {
+        const vc::core::util::NormalGridVolume* volume;
+        uint64_t& out;
+        uint64_t excused = 0;
+        ~ReportReadFailures()
+        {
+            const uint64_t all = volume ? volume->readFailures() : 0;
+            out = all > excused ? all - excused : 0;
+        }
+    } report_read_failures{ngv.get(), normal_read_failures};
+    std::atomic<bool> skipped_snapshot_reported{false};
+    auto snapshot_allowed = [&]() {
+        const uint64_t failures = normal_grid_read_failures();
+        if (failures == 0) return true;
+        if (!skipped_snapshot_reported.exchange(true))
+            std::cerr << "normal grid reads failed " << failures
+                      << " time(s): not saving snapshots of a patch missing normal constraints" << std::endl;
+        return false;
+    };
 
     // Determine step size with priority: explicit param > normal_grid > resume_surf > default
     float step;
@@ -2412,6 +2448,12 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < static_cast<int>(contours.size()); ++i) {
             HoleResult& out = hole_results[i];
+            // Once a normal-grid read has failed for good the patch is not saved
+            // (see tracer()), so the holes not yet solved are not solved.
+            if (normal_grid_read_failures()) {
+                out.skipped = true;
+                continue;
+            }
             if (hierarchy[i][3] == -1) {
                 out.skipped = true;
                 continue;
@@ -2542,6 +2584,8 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         vc::surface::storeAreaMeta(surf->meta, area_est_vx2,
                                    static_cast<double>(voxelsize));
         surf->meta["max_gen"] = stop_gen;
+        // ROI-only inpainting runs no growth generations, so time_limit_s does not apply.
+        surf->meta["stop_reason"] = "roi_inpaint";
         surf->meta["elapsed_time_s"] = f_timer.seconds();
 
         delete timer;
@@ -2565,8 +2609,13 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             use_growth_scale ? growth_scale_factor : 1,
             exact_output_size, {}, input_exclusions, corrected_resume, repaired_input_cells, inpaint_repairs);
         if (trace_data.ngv) {
+            // The fill is final: a read that fails while scoring its support
+            // cannot change it. Scoring withholds the flags then (not_scored, as
+            // main does for a slice it cannot read), and the fill is kept.
+            const uint64_t before_scoring = normal_grid_read_failures();
             score_inpaint_support(*output, inpaint_repairs, *trace_data.ngv,
                                   use_growth_scale ? growth_scale_factor : 1);
+            report_read_failures.excused += normal_grid_read_failures() - before_scoring;
         }
         return output;
     }
@@ -2667,6 +2716,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         vc::surface::storeAreaMeta(surf->meta, area_est_vx2,
                                    static_cast<double>(voxelsize));
         surf->meta["max_gen"] = generation;
+        surf->meta["stop_reason"] = stop_reason;
         if (anchor_requested) {
             auto a = nlohmann::json::object();
             a["version"] = 1; a["mode"] = "fixed-vertex";
@@ -2708,6 +2758,9 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
     int loss_count = 0;
     double last_elapsed_seconds = 0.0;
     int last_succ = 0;
+    // Wall time of the last four generations. Late generations solve locally around new points on every
+    // fourth row and column, so one generation in four can take ten times as long as the others.
+    std::array<double, 4> recent_gen_seconds{};
 
     std::cout << "lets go! " << std::endl;
 
@@ -2956,7 +3009,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
             //     delete surf;
             // }
 
-            if (!tgt_path.empty() && snapshot_interval > 0) {
+            if (!tgt_path.empty() && snapshot_interval > 0 && snapshot_allowed()) {
                 QuadSurface* surf = create_surface_from_state();
                 surf->save(tgt_path, true);
                 delete surf;
@@ -3182,6 +3235,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
     #pragma omp parallel for schedule(dynamic)
             for (int i = 0; i < contours.size(); i++) {
+                if (normal_grid_read_failures()) continue;  // not saved anyway (see tracer())
                 if (hierarchy[i][3] != -1) { // It's a hole
                     cv::Rect roi = cv::boundingRect(contours[i]);
 
@@ -3270,7 +3324,7 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
     #pragma omp critical
                     {
-                        if (snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0) {
+                        if (snapshot_interval > 0 && !tgt_path.empty() && inpaint_count % snapshot_interval == 0 && snapshot_allowed()) {
                             QuadSurface* surf = create_surface_from_state();
                             surf->save(tgt_path, true);
                             delete surf;
@@ -3320,7 +3374,28 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         generation++;
         if (stop_gen && generation >= stop_gen) {
             if (relative_growth) --generation;
+            stop_reason = "generations";
             break;
+        }
+        if (const uint64_t failures = normal_grid_read_failures()) {
+            std::cerr << "normal grid reads failed " << failures << " time(s): stopping at generation " << generation
+                      << "; the patch will not be saved" << std::endl;
+            stop_reason = "read_failures";
+            break;
+        }
+        if (time_limit_s > 0.0) {
+            // Generations get slower as the patch grows, so the slowest of the last four is a cheap estimate
+            // of the next one: stop before a generation that would not end within the budget.
+            const double used_s = f_timer.seconds();
+            const double next_s = *std::max_element(recent_gen_seconds.begin(), recent_gen_seconds.end());
+            if (used_s + next_s >= time_limit_s) {
+                std::cout << "stopping before generation " << generation << ": " << used_s << " s used, the next "
+                          << "generation would take about " << next_s << " s, time_limit_s " << time_limit_s
+                          << std::endl;
+                if (relative_growth) --generation;
+                stop_reason = "time_limit";
+                break;
+            }
         }
 
         auto is_loc_valid = [&](const cv::Vec2i& p) {
@@ -3645,11 +3720,12 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
 
         last_elapsed_seconds = elapsed_seconds;
         last_succ = succ;
+        recent_gen_seconds[generation % recent_gen_seconds.size()] = seconds_this_gen;
 
         timer_gen.unit = succ_gen * vx_per_quad;
         timer_gen.unit_string = "vx^2";
 
-        if (!tgt_path.empty() && snapshot_interval > 0 && generation % snapshot_interval == 0) {
+        if (!tgt_path.empty() && snapshot_interval > 0 && generation % snapshot_interval == 0 && snapshot_allowed()) {
             QuadSurface* surf = create_surface_from_state();
             surf->save(tgt_path, true);
             delete surf;
@@ -3657,9 +3733,12 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
         }
 
     }  // end while fringe is non-empty
-    delete timer;
+    if (stop_reason == "running")
+        stop_reason = "fringe_empty";
 
+    // create_surface_from_state reads its elapsed time from *timer, so delete timer only after it.
     QuadSurface* surf = create_surface_from_state();
+    delete timer;
 
     const double area_est_vx2 = ([&] { const auto& points = *std::as_const(*surf).rawPointsPtr(); return vc::geometry::surfaceGridArea(points.rows, points.cols,
             [&](int64_t r, int64_t c) -> const cv::Vec3f& { return points(int(r), int(c)); },
@@ -3673,5 +3752,22 @@ QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlo
                area_est_vx2);
     }
 
+    return surf;
+}
+
+QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
+{
+    uint64_t normal_read_failures = 0;
+    QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
+                                    corrections, allowed_growth_mask, normal_read_failures);
+    // A slice read a part at a time that could not be read (nor read whole)
+    // answered with no paths: its normals are missing, not absent. Callers
+    // save what tracer returns, so such a patch is not returned at all.
+    if (normal_read_failures) {
+        delete surf;
+        throw std::runtime_error("normal grid reads failed " + std::to_string(normal_read_failures) +
+                                 " time(s) (see the messages above); the patch would be missing normal "
+                                 "constraints, so it is not saved");
+    }
     return surf;
 }
