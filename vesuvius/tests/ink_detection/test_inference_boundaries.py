@@ -22,6 +22,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
     maybe_compile_model,
     parse_gpu_ids,
     prepare_model_for_inference,
+    resolve_amp_dtype,
 )
 from vesuvius.ink_detection.inference.infer import load_flat_inference_state
 from vesuvius.ink_detection.volume_io import (
@@ -108,6 +109,29 @@ def test_runtime_gpu_and_amp_boundaries():
     assert checkpoint_amp_dtype({"config": {"mixed_precision": "fp16"}}) is torch.float16
     assert checkpoint_amp_dtype({"config": {"mixed_precision": "bfloat16"}}) is torch.bfloat16
     assert checkpoint_amp_dtype({"config": {"mixed_precision": "no"}}) is None
+
+
+@pytest.mark.parametrize(
+    "requested, device, expected",
+    [
+        ("auto", "cuda:1", torch.float16),
+        ("auto", "cuda:0", torch.bfloat16),
+        ("bf16", "cuda:1", torch.bfloat16),
+    ],
+)
+def test_auto_amp_avoids_emulated_bf16_on_cuda(monkeypatch, caplog, requested, device, expected):
+    """Card 0 has native bfloat16 (capability 8.6), card 1 is older (7.5)."""
+
+    capability = {torch.device("cuda:0"): (8, 6), torch.device("cuda:1"): (7, 5)}
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability[device])
+    checkpoint = {"config": {"mixed_precision": "bf16"}}
+    with caplog.at_level("WARNING"):
+        resolved = resolve_amp_dtype(requested, checkpoint, "model.pth", device=torch.device(device))
+    assert resolved is expected
+    assert ("no native bfloat16" in caplog.text) == (requested == "auto" and device == "cuda:1")
+    for elsewhere in (None, torch.device("cpu"), torch.device("mps")):
+        assert resolve_amp_dtype("auto", checkpoint, device=elsewhere) is torch.bfloat16
 
 
 def test_compile_fallback_returns_eager_model_when_compiler_is_unavailable(monkeypatch):
