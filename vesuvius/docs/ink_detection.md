@@ -68,9 +68,19 @@ A `label_version` in a `datasets` entry applies to that dataset and overrides
 the top-level one; entries without it use the top-level setting.
 
 Label Zarrs converted from a VC3D label store record which save they came
-from. `create_label_zarrs` publishes a store's Zarrs only when every TIFF of
-that save converted and none changed meanwhile, and discovery refuses ink and
-supervision Zarrs of one version converted from different saves.
+from and which masks that save has. `create_label_zarrs` reads a save from
+its sidecar (`<segment>_inklabels[_vN].json`), which VC3D writes last and
+names every mask with its SHA-256; it refuses a store while a `.json.saving`
+record shows a save in progress, and a sidecar without that list. Each mask
+is copied aside and decoded only if the copy's hash is the one the sidecar
+names, so a save made during conversion fails the run instead of mixing
+masks. The save's masks are converted even when the folder scan missed one,
+are published together or not at all, and the command reports success only
+when every mask of the save has a Zarr from it, outputs it skipped included.
+A label TIFF beside a save that the sidecar does not name (a `.tiff`
+validation mask added by hand) joins the set as it is. Discovery refuses
+Zarrs that mix saves, versions, or plain and VC3D conversions, and a VC3D
+set missing one of its masks.
 
 ## Volume paths and disk cache
 

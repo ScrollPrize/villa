@@ -516,6 +516,24 @@ def test_conversion_refuses_masks_from_an_interrupted_vc3d_save(tmp_path):
     assert not (tmp_path / "seg_inklabels.zarr").exists()
 
 
+def _write_vc3d_manifest(directory: Path, prefix: str = "seg") -> None:
+    """Write the sidecar VC3D writes last: every mask kind with its SHA-256."""
+    import hashlib
+    import json
+
+    files = {}
+    for kind in ("inklabels", "supervision_mask", "validation_mask"):
+        path = directory / f"{prefix}_{kind}.tif"
+        files[kind] = (
+            {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            if path.is_file()
+            else None
+        )
+    (directory / f"{prefix}_inklabels.json").write_text(
+        json.dumps({"schema": "vc3d.ink_labels/1", "files": files})
+    )
+
+
 def _vc3d_store(directory: Path, ink_value: int, supervised_at: tuple[int, int]) -> None:
     """Write one VC3D save: ink everywhere ink_value, one supervised pixel."""
     tifffile.imwrite(
@@ -524,7 +542,7 @@ def _vc3d_store(directory: Path, ink_value: int, supervised_at: tuple[int, int])
     supervision = np.zeros((16, 16), dtype=np.uint8)
     supervision[supervised_at] = 255
     tifffile.imwrite(directory / "seg_supervision_mask.tif", supervision)
-    (directory / "seg_inklabels.json").write_text(f'{{"save": {ink_value}}}')
+    _write_vc3d_manifest(directory)
 
 
 def test_vc3d_save_during_conversion_publishes_no_mixed_set(tmp_path, monkeypatch):
@@ -687,3 +705,93 @@ def test_v1_vc3d_export_with_a_tiff_validation_mask_converts_as_one_set(tmp_path
             "supervision_mask",
             "validation_mask",
         ]
+
+
+def test_masks_are_decoded_from_the_bytes_their_vc3d_save_names(tmp_path, monkeypatch):
+    """Save, undo, save again while a mask is decoded: the Zarr is still that save's."""
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    supervision_path = tmp_path / "seg_supervision_mask.tif"
+    first_save = supervision_path.read_bytes()
+    edited = np.zeros((16, 16), dtype=np.uint8)
+    edited[12, 12] = 255
+    other = tmp_path / "other"
+    other.mkdir()
+    tifffile.imwrite(other / "edited.tif", edited)
+    edited_save = (other / "edited.tif").read_bytes()
+
+    inputs = find_target_images(tmp_path)
+    real_open = create_label_zarrs_module.images.open
+    real_levels = create_label_zarrs_module._write_levels_above_zero
+    swap = {"state": "waiting"}
+
+    def open_during_edit(path, *args, **kwargs):
+        # An edit is saved over the supervision mask as it is decoded...
+        if swap["state"] == "waiting" and "supervision" in Path(path).name:
+            supervision_path.write_bytes(edited_save)
+            swap["state"] = "edited"
+        return real_open(path, *args, **kwargs)
+
+    def levels_after_undo(*args, **kwargs):
+        # ...and undone, putting the save's bytes back, before any recheck.
+        if swap["state"] == "edited":
+            supervision_path.write_bytes(first_save)
+            swap["state"] = "undone"
+        return real_levels(*args, **kwargs)
+
+    monkeypatch.setattr(create_label_zarrs_module.images, "open", open_during_edit)
+    monkeypatch.setattr(create_label_zarrs_module, "_write_levels_above_zero", levels_after_undo)
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=True)
+    assert swap["state"] == "undone"
+    assert list(outcome["errors"]) == []
+
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    supervision = open_group(tmp_path / "seg_supervision_mask.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[3, 3]) == 1
+    # The supervision mask is the save's, not the edit that was undone.
+    assert int(supervision[3, 3]) == 255
+    assert int(supervision[12, 12]) == 0
+    assert not [path for path in tmp_path.iterdir() if "snapshot" in path.name]
+
+
+def test_a_mask_saved_after_the_folder_scan_is_converted_or_the_run_fails(tmp_path):
+    from vesuvius.ink_detection.data.segment import recorded_vc3d_label_kinds
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    _vc3d_store(tmp_path, 1, (3, 3))
+    inputs = find_target_images(tmp_path)
+    assert len(inputs) == 2
+    # The first validation mark: VC3D saves a validation mask after the scan.
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 255
+    tifffile.imwrite(tmp_path / "seg_validation_mask.tif", validation)
+    _write_vc3d_manifest(tmp_path)
+
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
+    assert list(outcome["errors"]) == []
+    kinds = ["inklabels", "supervision_mask", "validation_mask"]
+    for kind in kinds:
+        output = tmp_path / f"seg_{kind}.zarr"
+        assert output.exists(), output
+        assert recorded_vc3d_label_kinds(output) == kinds
+
+    # The manifest decides what the save holds, not the files present: with
+    # the validation mask gone from disk, the run fails rather than
+    # reporting the save's other two outputs as complete.
+    import shutil
+
+    shutil.rmtree(tmp_path / "seg_validation_mask.zarr")
+    (tmp_path / "seg_validation_mask.tif").rename(tmp_path / "moved.tif")
+    outcome = run_conversion(inputs, workers=1, levels=2, overwrite=False)
+    errors = list(outcome["errors"])
+    assert {Path(error["input"]).name for error in errors} >= {"seg_validation_mask.tif"}
+    assert not (tmp_path / "seg_validation_mask.zarr").exists()
+
+
+def test_conversion_trusts_only_a_complete_vc3d_manifest(tmp_path):
+    _vc3d_store(tmp_path, 1, (3, 3))
+    (tmp_path / "seg_inklabels.json").write_text('{"schema": "vc3d.ink_labels/1"}')
+    with pytest.raises(ValueError, match="not a complete VC3D label manifest"):
+        convert_image(tmp_path / "seg_inklabels.tif", levels=2)
+    assert not (tmp_path / "seg_inklabels.zarr").exists()

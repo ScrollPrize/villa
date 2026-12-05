@@ -119,11 +119,13 @@ writes nothing.
 
 **Save (Ctrl+S)** writes the three TIFFs as uint8 0/255, one sample, tiled
 1024, LZW, at the canvas size `vc_render_tifxyz --scale 1` produces for the
-segment, then the sidecar. The trainer and `create_label_zarrs` read the TIFFs
-and ignore the other files. The sidecar records the canvas (grid size and the
+segment, then the sidecar. The sidecar records the canvas (grid size and the
 scale's exact float bits), the segment uuid, a hash of the segment's geometry,
 a few grid vertices with their positions (`grid_anchors`) and a SHA-256 of
-each file.
+each file (null for a kind the save does not have). It is the save's
+manifest: it is written last, atomically, once every TIFF is in place, and
+`create_label_zarrs` converts exactly the masks it names, from bytes whose
+hash matches, or fails. The trainer reads the converted Zarrs.
 
 * **Interrupted saves.** Before it replaces any file, a save writes
   `<seg>_inklabels[_vN].json.saving` with the new sidecar and the hash of

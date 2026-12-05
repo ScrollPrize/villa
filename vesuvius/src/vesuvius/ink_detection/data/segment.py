@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -112,58 +112,125 @@ VC3D_GENERATION_ATTR = "vc3d_label_generation"
 VC3D_KINDS_ATTR = "vc3d_label_kinds"
 
 
-def _vc3d_label_files(label_path: str | Path) -> dict[str, Path] | None:
-    """The label TIFFs of a VC3D save by kind, or None outside a VC3D store.
+@dataclass(frozen=True)
+class Vc3dLabelMember:
+    """One mask of a VC3D save: its TIFF and the SHA-256 of its bytes."""
 
-    A label TIFF belongs to a VC3D store when its version's
-    ``<segment>_inklabels[_vN].json`` sidecar or ``.json.saving`` record
-    exists. VC3D writes ``.tif``; a ``.tiff`` beside them (a validation
-    mask added by hand, for example) belongs to the set too.
+    path: Path
+    sha256: str
+    # True when the save's manifest names the file. A label TIFF beside the
+    # save that the manifest does not name (a validation mask added by hand)
+    # joins the set with the hash it had when the set was read.
+    in_manifest: bool = True
+
+
+@dataclass(frozen=True)
+class Vc3dLabelSet:
+    """The masks of one complete VC3D save, read from its sidecar manifest.
+
+    VC3D writes ``<segment>_inklabels[_vN].json`` last and atomically, after
+    every label TIFF of the save is in place, and names each kind with the
+    SHA-256 of its bytes (null for a kind the save does not have). While a
+    save runs, a ``.json.saving`` record exists. So a sidecar read with no
+    ``.saving`` record describes one complete save; a converter that checks
+    the bytes it decodes against these hashes reads that save or nothing.
     """
-    label_path = Path(label_path)
+
+    directory: Path
+    prefix: str
+    version: int
+    members: dict[str, Vc3dLabelMember]
+    generation: str
+
+    @property
+    def kinds(self) -> list[str]:
+        return [kind for _, kind in _LABEL_SUFFIXES if kind in self.members]
+
+
+def _vc3d_sidecar_paths(label_path: Path) -> tuple[Path, Path, str, int, str] | None:
     parsed = parse_label_asset_path(label_path)
     if parsed is None or str(parsed["extension"]) not in {".tif", ".tiff"}:
         return None
     version_num = int(parsed["version_num"])
     version_suffix = f"_v{version_num}" if version_num > 1 else ""
     prefix = str(parsed["prefix"])
-    directory = label_path.parent
-    sidecar = directory / f"{prefix}_inklabels{version_suffix}.json"
-    if not sidecar.exists() and not sidecar.with_name(sidecar.name + ".saving").exists():
+    sidecar = label_path.parent / f"{prefix}_inklabels{version_suffix}.json"
+    saving = sidecar.with_name(sidecar.name + ".saving")
+    return sidecar, saving, prefix, version_num, version_suffix
+
+
+def read_vc3d_label_set(label_path: str | Path) -> Vc3dLabelSet | None:
+    """The VC3D save a label TIFF belongs to, or None outside a VC3D store.
+
+    Raises ValueError while a save is in progress or was interrupted (a
+    ``.saving`` record exists), or when the sidecar is not a complete
+    manifest. Label TIFFs of the version that the manifest does not name are
+    added with their current hashes.
+    """
+    label_path = Path(label_path)
+    paths = _vc3d_sidecar_paths(label_path)
+    if paths is None:
         return None
-    files: dict[str, Path] = {}
+    sidecar, saving, prefix, version_num, version_suffix = paths
+    directory = label_path.parent
+    if saving.exists():
+        raise ValueError(
+            interrupted_vc3d_save(label_path)
+            or f"{directory}: a VC3D save of the {prefix} labels is in progress or "
+            f"was interrupted ({saving.name}); convert again once it has finished, "
+            f"or open the labels in VC3D to complete it"
+        )
+    if not sidecar.exists():
+        return None
+    problem = (
+        f"{sidecar}: not a complete VC3D label manifest; save the labels in VC3D "
+        f"again before converting them"
+    )
+    try:
+        manifest = json.loads(sidecar.read_text())
+        files = manifest["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError(problem) from None
+    if not isinstance(files, dict):
+        raise ValueError(problem)
+    members: dict[str, Vc3dLabelMember] = {}
     for suffix, kind in _LABEL_SUFFIXES:
-        for extension in (".tif", ".tiff"):
-            path = directory / f"{prefix}{suffix}{version_suffix}{extension}"
-            if path.is_file():
-                files[kind] = path
-                break
-    return files
+        entry = files.get(kind)
+        if entry is None:
+            # Not part of the save; a label TIFF of this kind beside it
+            # joins the set as it is now.
+            for extension in (".tif", ".tiff"):
+                path = directory / f"{prefix}{suffix}{version_suffix}{extension}"
+                if path.is_file():
+                    members[kind] = Vc3dLabelMember(path, _file_sha256(path), False)
+                    break
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
+            raise ValueError(problem)
+        name = Path(str(entry.get("name") or "")).name
+        path = directory / (name or f"{prefix}{suffix}{version_suffix}.tif")
+        members[kind] = Vc3dLabelMember(path, entry["sha256"])
+    digest = hashlib.sha256()
+    for _, kind in _LABEL_SUFFIXES:
+        member = members.get(kind)
+        digest.update(f"{kind}:{member.sha256 if member else '-'}\n".encode())
+    return Vc3dLabelSet(directory, prefix, version_num, members, digest.hexdigest())
 
 
 def vc3d_label_generation(label_path: str | Path) -> str | None:
-    """Content hash of a VC3D store's label TIFF set, or None outside one.
+    """The generation of the VC3D save a label TIFF belongs to, or None.
 
-    The hash covers every label kind of the TIFF's version, so a save that
-    replaces any of them changes it. Other TIFFs have no generation.
+    A hash of the save's mask hashes, so any save that changes a mask
+    changes it. Other TIFFs have no generation.
     """
-    files = _vc3d_label_files(label_path)
-    if files is None:
-        return None
-    digest = hashlib.sha256()
-    for _, kind in _LABEL_SUFFIXES:
-        path = files.get(kind)
-        sha = _file_sha256(path) if path is not None else "-"
-        digest.update(f"{kind}:{sha}\n".encode())
-    return digest.hexdigest()
+    label_set = read_vc3d_label_set(label_path)
+    return None if label_set is None else label_set.generation
 
 
 def vc3d_label_kinds(label_path: str | Path) -> list[str] | None:
     """The label kinds of a VC3D save, in label order, or None outside one."""
-    files = _vc3d_label_files(label_path)
-    if files is None:
-        return None
-    return [kind for _, kind in _LABEL_SUFFIXES if kind in files]
+    label_set = read_vc3d_label_set(label_path)
+    return None if label_set is None else label_set.kinds
 
 
 def _zarr_attrs(zarr_path: Path) -> dict | None:

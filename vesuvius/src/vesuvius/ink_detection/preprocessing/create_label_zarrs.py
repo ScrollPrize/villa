@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import logging
 from multiprocessing.process import BaseProcess
 import os
@@ -18,12 +19,12 @@ from vc_reader.reader import ZarrWriter, create_group, ome_multiscales, write_py
 from vesuvius.ink_detection.data.segment import (
     VC3D_GENERATION_ATTR,
     VC3D_KINDS_ATTR,
-    interrupted_vc3d_save,
+    Vc3dLabelMember,
+    Vc3dLabelSet,
     parse_label_asset_path,
+    read_vc3d_label_set,
     recorded_vc3d_generation,
     recorded_vc3d_label_kinds,
-    vc3d_label_generation,
-    vc3d_label_kinds,
 )
 from vesuvius.ink_detection.label_zarr import (
     ARRAY_DIMENSIONS,
@@ -302,6 +303,13 @@ def _staging_path(output_path: Path) -> Path:
     return output_path.with_name(f".{output_path.name}.converting-{os.getpid()}")
 
 
+def _snapshot_path(input_path: Path, output_path: Path) -> Path:
+    """Where a VC3D label TIFF is copied to be checked and decoded."""
+    return output_path.with_name(
+        f".{input_path.name}.snapshot-{os.getpid()}{input_path.suffix}"
+    )
+
+
 def _remove_tree(path: Path) -> None:
     if path.is_dir():
         shutil.rmtree(path)
@@ -309,28 +317,14 @@ def _remove_tree(path: Path) -> None:
         path.unlink()
 
 
-def _vc3d_generation_problem(input_path: Path, generation: str) -> str | None:
-    """Explain why a VC3D TIFF set is no longer ``generation``, or return None."""
-    problem = interrupted_vc3d_save(input_path)
-    if problem is not None:
-        return problem
-    if vc3d_label_generation(input_path) != generation:
-        return (
-            f"{input_path.parent}: VC3D saved new {input_path.name} labels during "
-            f"conversion, so the converted masks would come from different saves; "
-            f"nothing was published, convert again"
-        )
-    return None
-
-
-def _publish_staged(staged: Path, output_path: Path) -> None:
-    _remove_tree(output_path)
-    os.replace(staged, output_path)
-
-
-def _previous_path(output_path: Path) -> Path:
-    """Where a published Zarr waits while its set is replaced."""
-    return output_path.with_name(f".{output_path.name}.previous-{os.getpid()}")
+def _copy_and_hash(source: Path, destination: Path) -> str:
+    """Copy source to destination and return the SHA-256 of the bytes copied."""
+    digest = hashlib.sha256()
+    with source.open("rb") as reader, destination.open("wb") as writer:
+        for block in iter(lambda: reader.read(1 << 20), b""):
+            digest.update(block)
+            writer.write(block)
+    return digest.hexdigest()
 
 
 def _publish_staged_set(pairs: list[tuple[Path, Path]]) -> None:
@@ -346,7 +340,9 @@ def _publish_staged_set(pairs: list[tuple[Path, Path]]) -> None:
     try:
         for _, output_path in pairs:
             if output_path.exists():
-                previous = _previous_path(output_path)
+                previous = output_path.with_name(
+                    f".{output_path.name}.previous-{os.getpid()}"
+                )
                 _remove_tree(previous)
                 os.replace(output_path, previous)
                 moved.append((previous, output_path))
@@ -363,11 +359,16 @@ def _publish_staged_set(pairs: list[tuple[Path, Path]]) -> None:
         _remove_tree(previous)
 
 
-def _vc3d_output_problem(output_path: Path, generation: str, kinds: list[str]) -> str | None:
-    """Explain why an existing Zarr is not this VC3D save's, or return None."""
+def _vc3d_output_problem(output_path: Path, label_set: Vc3dLabelSet) -> str | None:
+    """Explain why output_path is not this VC3D save's Zarr, or return None."""
+    if not output_path.exists():
+        return (
+            f"{output_path} is missing, but the VC3D save of these labels has that "
+            f"mask; convert the labels again"
+        )
     if (
-        recorded_vc3d_generation(output_path) == generation
-        and recorded_vc3d_label_kinds(output_path) == kinds
+        recorded_vc3d_generation(output_path) == label_set.generation
+        and recorded_vc3d_label_kinds(output_path) == label_set.kinds
     ):
         return None
     return (
@@ -376,104 +377,155 @@ def _vc3d_output_problem(output_path: Path, generation: str, kinds: list[str]) -
     )
 
 
+def _set_member(label_set: Vc3dLabelSet, input_path: Path) -> Vc3dLabelMember:
+    parsed = parse_target_image(input_path)
+    member = label_set.members.get(str(parsed["label_kind"])) if parsed else None
+    if member is None or member.path.resolve() != input_path.resolve():
+        raise ValueError(
+            f"{input_path} is not a mask of the VC3D save of these labels "
+            f"({label_set.directory / (label_set.prefix + '_inklabels.json')}); "
+            f"save the labels in VC3D again, or move the file aside"
+        )
+    return member
+
+
+def _convert_to(
+    source_path: Path,
+    target_path: Path,
+    *,
+    name: str,
+    downsample_mode: Literal["nearest", "mean"],
+    levels: int,
+    overwrite: bool,
+    chunk_workers: int,
+    extra_attrs: dict[str, object] | None,
+) -> bool:
+    """Write source_path's image as a label Zarr; return whether it streamed."""
+    streamable_metadata = _get_streamable_tiff_metadata(source_path)
+    if streamable_metadata is not None:
+        image_shape, dtype = streamable_metadata
+        datasets = _create_ome_zarr_datasets(
+            target_path,
+            image_shape=image_shape,
+            dtype=dtype,
+            levels=levels,
+            reduction=downsample_mode,
+            overwrite=overwrite,
+            name=name,
+            extra_attrs=extra_attrs,
+        )
+        _write_streamed_tiff_level_zero(source_path, datasets[0])
+        _write_levels_above_zero(target_path, levels, downsample_mode, chunk_workers)
+        return True
+    write_label_pyramid(
+        load_image(source_path),
+        target_path,
+        levels=levels,
+        downsample_mode=downsample_mode,
+        overwrite=overwrite,
+        chunk_workers=chunk_workers,
+        name=name,
+        extra_attrs=extra_attrs,
+    )
+    return False
+
+
 def convert_image(
     input_path: Path,
     *,
     levels: int = DEFAULT_LEVELS,
     overwrite: bool = False,
     chunk_workers: int = 1,
-    expected_generation: str | None = None,
+    label_set: Vc3dLabelSet | None = None,
     stage_only: bool = False,
 ) -> dict[str, str]:
     """Convert one label or context image, skipping an existing output by default.
 
-    A label TIFF from a VC3D store is converted to a staging Zarr that records
-    the store's generation, and published only if the TIFF set is still that
-    generation afterwards. With ``stage_only`` the staging Zarr is left for the
-    caller to publish together with the rest of its set.
+    A label TIFF of a VC3D save (label_set, read here when not given) is
+    copied aside, and the copy is decoded only if its SHA-256 is the one the
+    save's manifest names, so the Zarr holds exactly that save's mask. The
+    Zarr is written to a staging path and records the save's generation and
+    kinds. With ``stage_only`` the staging Zarr is left for the caller to
+    publish together with the rest of its set.
     """
-    problem = interrupted_vc3d_save(input_path)
-    if problem is not None:
-        raise ValueError(problem)
     output_path = input_path.with_suffix(".zarr")
-    generation = vc3d_label_generation(input_path)
-    kinds = vc3d_label_kinds(input_path) if generation is not None else None
-    if not overwrite and output_path.exists():
-        # An existing Zarr of a VC3D save is kept only when it is this save's
-        # conversion; keeping an older one would pair masks of two saves.
-        if generation is not None:
-            stale = _vc3d_output_problem(output_path, generation, kinds or [])
-            if stale is not None:
-                raise ValueError(stale)
-        return {
-            "status": "skipped",
-            "input": str(input_path),
-            "output": str(output_path),
-        }
-    if expected_generation is not None and generation != expected_generation:
-        raise ValueError(
-            _vc3d_generation_problem(input_path, expected_generation)
-            or f"{input_path}: VC3D labels changed before conversion"
-        )
-    target_path = output_path if generation is None else _staging_path(output_path)
-    extra_attrs = (
-        None
-        if generation is None
-        else {VC3D_GENERATION_ATTR: generation, VC3D_KINDS_ATTR: kinds}
-    )
-    if generation is not None:
-        _remove_tree(target_path)
     downsample_mode: Literal["nearest", "mean"] = (
         "mean" if is_composite_image(input_path) else "nearest"
     )
+    if label_set is None:
+        label_set = read_vc3d_label_set(input_path)
+    if label_set is None:
+        if not overwrite and output_path.exists():
+            return {"status": "skipped", "input": str(input_path), "output": str(output_path)}
+        streamed = _convert_to(
+            input_path,
+            output_path,
+            name=output_path.stem,
+            downsample_mode=downsample_mode,
+            levels=levels,
+            overwrite=overwrite,
+            chunk_workers=chunk_workers,
+            extra_attrs=None,
+        )
+        return {
+            "status": "written",
+            "input": str(input_path),
+            "output": str(output_path),
+            "downsample_mode": downsample_mode,
+            "streamed_tiled_tiff": str(streamed).lower(),
+        }
+
+    member = _set_member(label_set, input_path)
+    if not overwrite and output_path.exists():
+        # An existing Zarr is kept only when it is this save's conversion;
+        # keeping an older one would pair masks of two saves.
+        stale = _vc3d_output_problem(output_path, label_set)
+        if stale is not None:
+            raise ValueError(stale)
+        return {"status": "skipped", "input": str(input_path), "output": str(output_path)}
+
+    staged = _staging_path(output_path)
+    snapshot = _snapshot_path(input_path, output_path)
+    _remove_tree(staged)
+    _remove_tree(snapshot)
     try:
-        streamable_metadata = _get_streamable_tiff_metadata(input_path)
-        if streamable_metadata is not None:
-            image_shape, dtype = streamable_metadata
-            datasets = _create_ome_zarr_datasets(
-                target_path,
-                image_shape=image_shape,
-                dtype=dtype,
-                levels=levels,
-                reduction=downsample_mode,
-                overwrite=overwrite,
-                name=output_path.stem,
-                extra_attrs=extra_attrs,
+        if _copy_and_hash(input_path, snapshot) != member.sha256:
+            raise ValueError(
+                f"{input_path} is not the file its VC3D save names: VC3D saved new "
+                f"labels after this conversion read the save; nothing was "
+                f"published, convert again"
             )
-            _write_streamed_tiff_level_zero(input_path, datasets[0])
-            _write_levels_above_zero(target_path, levels, downsample_mode, chunk_workers)
-        else:
-            write_label_pyramid(
-                load_image(input_path),
-                target_path,
-                levels=levels,
-                downsample_mode=downsample_mode,
-                overwrite=overwrite,
-                chunk_workers=chunk_workers,
-                name=output_path.stem,
-                extra_attrs=extra_attrs,
-            )
-        if generation is not None:
-            problem = _vc3d_generation_problem(input_path, generation)
-            if problem is not None:
-                raise ValueError(problem)
-            if not stage_only:
-                _publish_staged(target_path, output_path)
+        streamed = _convert_to(
+            snapshot,
+            staged,
+            name=output_path.stem,
+            downsample_mode=downsample_mode,
+            levels=levels,
+            overwrite=True,
+            chunk_workers=chunk_workers,
+            extra_attrs={
+                VC3D_GENERATION_ATTR: label_set.generation,
+                VC3D_KINDS_ATTR: label_set.kinds,
+            },
+        )
+        if not stage_only:
+            _publish_staged_set([(staged, output_path)])
     except BaseException:
-        if generation is not None:
-            _remove_tree(target_path)
+        _remove_tree(staged)
         raise
+    finally:
+        _remove_tree(snapshot)
     result = {
         "status": "written",
         "input": str(input_path),
         "output": str(output_path),
         "downsample_mode": downsample_mode,
-        "streamed_tiled_tiff": str(streamable_metadata is not None).lower(),
+        "streamed_tiled_tiff": str(streamed).lower(),
     }
-    if generation is not None and stage_only:
+    if stage_only:
         result["status"] = "staged"
-        result["staged"] = str(target_path)
-        result["generation"] = generation
+        result["staged"] = str(staged)
+        result["generation"] = label_set.generation
     return result
 
 
@@ -482,15 +534,15 @@ def _convert_image_worker(
     levels: int,
     overwrite: bool,
     chunk_workers: int,
-    expected_generation: str | None = None,
+    label_set: Vc3dLabelSet | None = None,
 ) -> dict[str, str]:
     return convert_image(
         Path(input_path),
         levels=levels,
         overwrite=overwrite,
         chunk_workers=chunk_workers,
-        expected_generation=expected_generation,
-        stage_only=expected_generation is not None,
+        label_set=label_set,
+        stage_only=label_set is not None,
     )
 
 
@@ -498,60 +550,115 @@ def _vc3d_set_key(image_path: Path) -> tuple[Path, str, int] | None:
     parsed = parse_label_asset_path(image_path)
     if parsed is None:
         return None
-    return image_path.parent, str(parsed["prefix"]), int(parsed["version_num"])
+    return image_path.parent.resolve(), str(parsed["prefix"]), int(parsed["version_num"])
+
+
+def _vc3d_work(
+    image_paths: Sequence[Path], errors: list[dict[str, str]]
+) -> tuple[list[tuple[Path, Vc3dLabelSet | None]], dict[tuple[Path, str, int], Vc3dLabelSet]]:
+    """Pair each input with its VC3D save, and add the save's other masks.
+
+    A VC3D save's masks come from its manifest, not from the folder scan, so
+    a mask the scan missed (saved after it) is converted too. An input whose
+    save cannot be read (one in progress, for example) fails.
+    """
+    sets: dict[tuple[Path, str, int], Vc3dLabelSet] = {}
+    refused: dict[tuple[Path, str, int], str] = {}
+    work: list[tuple[Path, Vc3dLabelSet | None]] = []
+    queued: set[Path] = set()
+    for image_path in image_paths:
+        key = _vc3d_set_key(image_path)
+        label_set = None
+        if key is not None:
+            if key not in sets and key not in refused:
+                try:
+                    found = read_vc3d_label_set(image_path)
+                except ValueError as exc:
+                    refused[key] = str(exc)
+                else:
+                    if found is not None:
+                        sets[key] = found
+            if key in refused:
+                errors.append({"input": str(image_path), "error": refused[key]})
+                continue
+            label_set = sets.get(key)
+        work.append((image_path, label_set))
+        queued.add(image_path.resolve())
+    for label_set in sets.values():
+        for member in label_set.members.values():
+            if member.path.resolve() not in queued:
+                work.append((member.path, label_set))
+                queued.add(member.path.resolve())
+    return work, sets
 
 
 def _publish_vc3d_sets(
     results: list[dict[str, str]],
     errors: list[dict[str, str]],
-    generations: dict[Path, str],
+    sets: dict[tuple[Path, str, int], Vc3dLabelSet],
 ) -> list[dict[str, str]]:
-    """Publish each VC3D set's staged Zarrs together, or none of them.
+    """Publish each VC3D save's staged Zarrs together, or none of them.
 
-    A set is published only when every member converted and the TIFF set is
-    still the generation read before conversion began.
+    A set is published only when every mask converted and the save is still
+    the one read before conversion began. Then every mask of the save must
+    have this save's Zarr, skipped outputs included, or the run fails.
     """
-    failed = {Path(error["input"]) for error in errors}
+    failed_keys = {_vc3d_set_key(Path(error["input"])) for error in errors}
     staged_by_set: dict[tuple[Path, str, int], list[dict[str, str]]] = {}
     published: list[dict[str, str]] = []
     for result in results:
-        if result["status"] != "staged":
-            published.append(result)
-            continue
-        key = _vc3d_set_key(Path(result["input"]))
-        staged_by_set.setdefault(key, []).append(result)
-    failed_sets = {_vc3d_set_key(path) for path in failed}
-    for key, members in staged_by_set.items():
-        first = Path(members[0]["input"])
-        problem = None
-        if key in failed_sets:
-            problem = "another label file of this VC3D save failed to convert"
+        if result["status"] == "staged":
+            key = _vc3d_set_key(Path(result["input"]))
+            staged_by_set.setdefault(key, []).append(result)
         else:
-            problem = _vc3d_generation_problem(first, generations[first])
-        if problem is not None:
-            for result in members:
-                _remove_tree(Path(result["staged"]))
-                errors.append({"input": result["input"], "error": problem})
-            continue
-        try:
-            _publish_staged_set(
-                [(Path(result["staged"]), Path(result["output"])) for result in members]
-            )
-        except OSError as exc:
-            for result in members:
-                _remove_tree(Path(result["staged"]))
-                errors.append(
-                    {
-                        "input": result["input"],
-                        "error": f"could not publish this VC3D save's label Zarrs "
-                        f"({exc}); the previous ones were kept",
-                    }
+            published.append(result)
+    for key, label_set in sets.items():
+        members = staged_by_set.get(key, [])
+        problem = None
+        if key in failed_keys:
+            problem = "another mask of this VC3D save failed to convert"
+        else:
+            first = next(iter(label_set.members.values())).path
+            try:
+                current = read_vc3d_label_set(first)
+            except ValueError as exc:
+                current, problem = None, str(exc)
+            if problem is None and (
+                current is None or current.generation != label_set.generation
+            ):
+                problem = (
+                    f"{label_set.directory}: VC3D saved new {label_set.prefix} labels "
+                    f"during conversion, so the masks would come from different "
+                    f"saves; nothing was published, convert again"
                 )
+        if problem is None and members:
+            try:
+                _publish_staged_set(
+                    [(Path(result["staged"]), Path(result["output"])) for result in members]
+                )
+            except OSError as exc:
+                problem = (
+                    f"could not publish this VC3D save's label Zarrs ({exc}); the "
+                    f"previous ones were kept"
+                )
+        if problem is not None:
+            reported = {Path(error["input"]).resolve() for error in errors}
+            for result in members:
+                _remove_tree(Path(result["staged"]))
+            for member in label_set.members.values():
+                if member.path.resolve() not in reported:
+                    errors.append({"input": str(member.path), "error": problem})
             continue
         for result in members:
             result.pop("staged")
             result["status"] = "written"
             published.append(result)
+        # Success means every mask of the save is converted from it, the
+        # outputs this run skipped included.
+        for member in label_set.members.values():
+            missing = _vc3d_output_problem(member.path.with_suffix(".zarr"), label_set)
+            if missing is not None:
+                errors.append({"input": str(member.path), "error": missing})
     return published
 
 
@@ -586,22 +693,13 @@ def run_conversion(
     """Convert discovered inputs, collecting per-file failures for command reporting."""
     results: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
-    # Each VC3D store's TIFF set is read as one generation before any of it
-    # is converted, so its Zarrs are published from one save or not at all.
-    generations: dict[Path, str] = {}
-    set_generations: dict[tuple[Path, str, int], str | None] = {}
-    for image_path in image_paths:
-        key = _vc3d_set_key(image_path)
-        if key is None:
-            continue
-        if key not in set_generations:
-            set_generations[key] = vc3d_label_generation(image_path)
-        if set_generations[key] is not None:
-            generations[image_path] = set_generations[key]
+    # Each VC3D save is read from its manifest before any of it is
+    # converted, so its Zarrs are published from that one save or not at all.
+    work, sets = _vc3d_work(image_paths, errors)
     if workers <= 1:
         chunk_workers = min(os.cpu_count() or 1, 8)
-        for image_path in tqdm(
-            image_paths, total=len(image_paths), desc="Converting", unit="file"
+        for image_path, label_set in tqdm(
+            work, total=len(work), desc="Converting", unit="file"
         ):
             try:
                 results.append(
@@ -610,13 +708,13 @@ def run_conversion(
                         levels=levels,
                         overwrite=overwrite,
                         chunk_workers=chunk_workers,
-                        expected_generation=generations.get(image_path),
-                        stage_only=image_path in generations,
+                        label_set=label_set,
+                        stage_only=label_set is not None,
                     )
                 )
             except Exception as exc:
                 errors.append({"input": str(image_path), "error": str(exc)})
-        results = _publish_vc3d_sets(results, errors, generations)
+        results = _publish_vc3d_sets(results, errors, sets)
         return {"results": results, "errors": errors}
 
     with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
@@ -627,9 +725,9 @@ def run_conversion(
                 levels,
                 overwrite,
                 1,
-                generations.get(image_path),
+                label_set,
             ): image_path
-            for image_path in image_paths
+            for image_path, label_set in work
         }
         try:
             for future in tqdm(
@@ -649,7 +747,7 @@ def run_conversion(
                 if result.get("staged"):
                     _remove_tree(Path(result["staged"]))
             raise
-    results = _publish_vc3d_sets(results, errors, generations)
+    results = _publish_vc3d_sets(results, errors, sets)
     return {"results": results, "errors": errors}
 
 
