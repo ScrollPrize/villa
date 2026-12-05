@@ -52,7 +52,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from spiral_helpers import classify_fiber_hv  # noqa: E402
+from fiber_trace_geometry import classify_fiber_hv, nearest_fiber_line_indices  # noqa: E402
 from umbilicus import json_umbilicus_z_to_yx  # noqa: E402
 
 TWO_PI = 2.0 * np.pi
@@ -109,8 +109,7 @@ def load_fiber(path: str, umbilicus, *, coordinate_scale: float,
     controls = _control_positions(data)
     if line_xyz.ndim != 2 or len(line_xyz) < 3 or len(controls) < 2:
         return None
-    squared = ((line_xyz[None, :, :] - controls[:, None, :]) ** 2).sum(axis=-1)
-    control_line_indices = squared.argmin(axis=1)
+    control_line_indices = nearest_fiber_line_indices(line_xyz, controls)
     if not np.all(np.diff(control_line_indices) > 0):
         print(f'WARNING: {os.path.basename(path)}: control points are not an '
               'ordered subset of line_points; skipping')
@@ -499,7 +498,7 @@ def verify_documents(docs: dict[str, dict], fibers: dict[str, Fiber]):
             continue
         line = np.asarray(d['line_points'], dtype=np.float64)
         controls = np.asarray(parsed.control_points_xyz, dtype=np.float64)
-        idx = ((line[None] - controls[:, None]) ** 2).sum(-1).argmin(1)
+        idx = nearest_fiber_line_indices(line, controls)
         if np.any(((line[idx] - controls) ** 2).sum(-1) > 1e-12):
             problems.append(f'{name}: a control point is not a line point')
         if not np.all(np.diff(idx) > 0):
