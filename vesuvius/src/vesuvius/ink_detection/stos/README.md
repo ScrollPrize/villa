@@ -112,3 +112,29 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--tifxyz /path/to/segment \
 	--out /path/to/pred.tif
 ```
+
+## Held-out surface benchmark (PHerc0841)
+
+`surface_benchmark` scores a checkpoint against the organisers' human ink labels for PHerc0841. The scroll is not in stos's training data or among the 3D Ink Detection Prize's reserved scrolls, and inkbench's training-exposure table lists no reader trained on it. It has a 2.403 µm and a 9.366 µm scan, so one run measures how a model reads ink at both resolutions on the same papyrus:
+
+- The evaluation points are the 2.403 µm mesh grid points (one every 48 µm) of the three labelled segments where both the supervision and validation masks are set. This is inkbench's `p0841` `human_strict_exact` region. The same uv point on each segment's 9.366 µm mesh places it in the 9.366 µm scan.
+- The model is read at the mesh point, and as the maximum over offsets along the mesh normal: −16 to +16 voxels in steps of 4 at 2.403 µm, and −4 to +4 at 9.366 µm. That is about 0.4 of the sheet spacing either side. No labels are used to choose an offset.
+- AUC is computed per segment and averaged. The three segments overlap on one patch, so they are three meshes of one region rather than independent samples.
+
+```bash
+uv run --extra models python -m vesuvius.ink_detection.stos.surface_benchmark \
+	--checkpoint stos-25.57m-linear-fs4.pt \
+	--out scores.json
+```
+
+The default points are six 5 mm tiles (60,213 points; about 12 GB read from the 2.403 µm scan). `--tiles all` scores every labelled point (about 26 GB). `--reference-dir` adds a 2D reader's predictions on the 9.366 µm renders to the same table, and `--volume SCAN=PATH` reads a local copy of a scan.
+
+For `stos-25.57m-linear-fs4.pt`, with Reader V3 on its 9.366 µm renders as the 2D reference, the mean AUC over the three segments is:
+
+| | AUC |
+|---|---:|
+| stos @ 2.403 µm, mesh point | 0.571 |
+| stos @ 2.403 µm, band max | 0.610 |
+| stos @ 9.366 µm, mesh point | 0.541 |
+| stos @ 9.366 µm, band max | 0.536 |
+| Reader V3 (2D, 9.366 µm renders) | 0.877 |
