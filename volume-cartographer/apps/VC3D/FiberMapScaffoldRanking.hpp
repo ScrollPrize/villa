@@ -240,6 +240,21 @@ struct ScaffoldListedStretch {
     const std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding>& windings,
     const std::map<std::string, ScaffoldApprovalSpans>& approvals);
 
+// The separation of each crossing as a run solved it (turns; 0.5 is a direct
+// neighbour, 1.5 one sheet over), reconstructed from the run's stored
+// constraints of that crossing:
+// - the step the solve realized, winding_b - winding_a of a separation
+//   constraint;
+// - the fractional target the measurement asserted, the lower target plus the
+//   upper one's share of the two split weights;
+// - the direction the step moves with the separation, the side of the
+//   crossing's sign bound (at least: +1, at most: -1).
+// solved = max(measured, 0.5) + side * (realized - fractional target), a
+// measurement below a direct neighbour asserting one. A crossing without a
+// separation constraint or a sign bound has none.
+[[nodiscard]] std::map<std::string, double> scaffoldSolvedSeparations(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+
 // Whether a range of a fiber is approved from end to end, per aspect (0
 // geometry, 1 normals), by the approved stretches of its layer.
 [[nodiscard]] std::array<bool, 2> scaffoldRangeApproved(const ScaffoldApprovalSpans&, double arcFrom, double arcTo);

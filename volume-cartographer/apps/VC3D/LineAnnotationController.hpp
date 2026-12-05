@@ -432,8 +432,11 @@ public:
         int estimateHalves = 0;  // 1: 0.5 windings, 3: 1.5, ...; 0: not measured
         bool signKnown = false;
         int state = 0;
-        // The crossing's winding cost in the solve (ApprovalDisplay::Crossing).
+        // The crossing's winding cost in the solve, and its separation as
+        // solved and as measured (ApprovalDisplay::Crossing).
         double windingCost = 0;
+        double solvedDistance = std::numeric_limits<double>::quiet_NaN();
+        double measuredDistance = std::numeric_limits<double>::quiet_NaN();
         // Where the other fiber crosses (volume); NaN when it cannot be read.
         cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
         // A relation of the cycle the window was opened for.

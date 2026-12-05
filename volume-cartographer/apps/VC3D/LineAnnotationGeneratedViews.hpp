@@ -387,6 +387,10 @@ struct ApprovalDisplay {
         // What the crossing's winding steps cost in the solve (its sign bound
         // not counted); 0 when they hold or the crossing is decided.
         double windingCost = 0;
+        // The separation in turns (0.5 a direct neighbour) as the solve put
+        // it and as measured; NaN for none.
+        double solvedDistance = std::numeric_limits<double>::quiet_NaN();
+        double measuredDistance = std::numeric_limits<double>::quiet_NaN();
         // A relation of the cycle this window was opened for: drawn in a
         // colour of its own, fatter, and placed before the others.
         bool cycle = false;

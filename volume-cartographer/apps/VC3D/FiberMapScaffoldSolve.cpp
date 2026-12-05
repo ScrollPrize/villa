@@ -341,6 +341,7 @@ void ScaffoldSolveController::selectRun(const std::string& runUuid)
         return;
     }
     view.pieces = rankScaffoldPieces(view.residuals);
+    view.solvedSeparations = scaffoldSolvedSeparations(view.constraints);
     _selected = std::move(view);
     emit selectionChanged();
 }
@@ -1108,6 +1109,10 @@ std::vector<ScaffoldFiberCrossing> ScaffoldSolveController::crossingsOf(const st
         entry.signKnown = crossing.signKnown;
         entry.separation = crossing.separation;
         entry.crossing = crossing.crossing;
+        entry.measuredDistance = crossing.distance;
+        if (const auto solved = _selected->solvedSeparations.find(crossing.crossing);
+            solved != _selected->solvedSeparations.end())
+            entry.solvedDistance = solved->second;
         const auto found = _constraintApprovals.find(crossing.crossing);
         if (found != _constraintApprovals.end())
             entry.state = found->second.distance == vc::objects::FiberConstraintDistance::Distant ? 2 : 1;

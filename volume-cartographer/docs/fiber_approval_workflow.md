@@ -83,8 +83,11 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
 - The cut views circle the other fiber's point of each crossing whose point lies near the cut (marked crossings in
   the marks' colour). The X there is something else: where a fiber passes through the strip itself, from the
   fibers as stored now; a crossing with a neighbour one sheet over has a circle but no X.
-- Beside it the measured separation, unsigned, in windings: 0.5 is a direct neighbour, 1.5 one sheet over,
-  2.5 two. This is a display convention; it does not say which fiber lies outside.
+- Beside it the separation as the solve put it and as measured, "solved / measured", unsigned, in windings: 0.5
+  is a direct neighbour, 1.5 one sheet over, 2.5 two; "?" where there is none. This is a display convention; it
+  does not say which fiber lies outside. The solved one is reconstructed from the run's stored constraints of the
+  crossing: the step the solve realized, the fractional target the split states, and the side of the crossing's
+  sign bound.
 - The state is about the distance only. Which fiber lies outside is never part of it: that comes from the
   normals. "sign ?" marks a crossing whose normals do not say it.
 - A change is stored at once (`ext_fiber_constraint_approval`), whatever the geometry's state.

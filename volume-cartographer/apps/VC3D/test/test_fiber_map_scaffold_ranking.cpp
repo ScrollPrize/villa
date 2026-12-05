@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -376,6 +377,49 @@ private slots:
         auto orphan = constraints;
         orphan[1].crossing.clear();
         QVERIFY_EXCEPTION_THROWN(scaffoldViolatedSources(orphan), std::invalid_argument);
+    }
+
+    void solvedSeparationsComeFromTheStoredConstraints()
+    {
+        using vc::fiber_graph::ScaffoldStoredConstraint;
+        using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+        const auto constraint = [](Kind kind, const std::string& crossing, std::int64_t target, double weight,
+                                   double distance, std::int64_t windingA, std::int64_t windingB) {
+            ScaffoldStoredConstraint entry;
+            entry.kind = std::int64_t(kind);
+            entry.fiberA = "a";
+            entry.fiberB = "b";
+            entry.crossing = crossing;
+            entry.target = target;
+            entry.weight = weight;
+            entry.distance = distance;
+            entry.windingA = windingA;
+            entry.windingB = windingB;
+            return entry;
+        };
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const std::vector<ScaffoldStoredConstraint> constraints{
+            // A run's crossing as stored: measured 0.78, split over the
+            // targets 3 and 4, realized step 6, the sign bound "at least".
+            constraint(Kind::SignAtLeast, "x", 3, 2.92, nan, 0, 6),
+            constraint(Kind::Perpendicular, "x", 3, 0.698, 0.78, 0, 6),
+            constraint(Kind::Perpendicular, "x", 4, 0.275, 0.78, 0, 6),
+            // The same with the sign bound "at most": the step moves the
+            // other way with the separation.
+            constraint(Kind::SignAtMost, "y", -3, 2.9, nan, 0, -4),
+            constraint(Kind::Perpendicular, "y", -3, 1., 1.5, 0, -4),
+            // A measurement below a direct neighbour asserts one.
+            constraint(Kind::SignAtLeast, "z", 0, 3., nan, 2, 2),
+            constraint(Kind::Perpendicular, "z", 0, 1., 0.2, 2, 2),
+            // No sign bound: the side is unknown, nothing is stated.
+            constraint(Kind::Perpendicular, "w", 1, 1., 1.0, 0, 1)};
+        const auto solved = scaffoldSolvedSeparations(constraints);
+        QCOMPARE(solved.size(), std::size_t(3));
+        QVERIFY(std::abs(solved.at("x") - (0.78 + (6. - (3. + 0.275 / (0.698 + 0.275))))) < 1e-12);
+        QVERIFY(std::abs(solved.at("x") - 3.5) < 0.01);
+        QVERIFY(std::abs(solved.at("y") - (1.5 - (-4. - -3.))) < 1e-12);
+        QVERIFY(std::abs(solved.at("z") - 0.5) < 1e-12);
+        QVERIFY(!solved.contains("w"));
     }
 
     void iterativePickTakesTheDensestStretchAndMarksItsExpensiveSources()

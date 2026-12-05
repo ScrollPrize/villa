@@ -19948,6 +19948,8 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
                                                               crossing.state, crossing.otherPoint};
         shown.cycle = crossing.cycle;
         shown.windingCost = crossing.windingCost;
+        shown.solvedDistance = crossing.solvedDistance;
+        shown.measuredDistance = crossing.measuredDistance;
         shown.marker = crossing.marker;
         shown.kind = crossing.kind;
         display.crossings.push_back(std::move(shown));

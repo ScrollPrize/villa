@@ -2561,9 +2561,13 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
     for (size_t i = 0; i < _approvalDisplay.crossings.size(); ++i) {
         const auto& crossing = _approvalDisplay.crossings[i];
         const int state = std::clamp(crossing.state, 0, 2);
-        const QString estimate = crossing.estimateHalves > 0
-            ? QStringLiteral("±%1").arg(crossing.estimateHalves / 2.0, 0, 'f', 1)
-            : QStringLiteral("±?");
+        // The separation as solved / as measured, in windings (0.5 a direct
+        // neighbour); "?" where there is none.
+        const auto windings = [](double value) {
+            return std::isfinite(value) ? QString::number(value, 'f', 2) : QStringLiteral("?");
+        };
+        const QString estimate = QStringLiteral("%1 / %2").arg(windings(crossing.solvedDistance),
+                                                              windings(crossing.measuredDistance));
         const QString cycleFrame = QStringLiteral("border: 2px solid %1;").arg(vc3d::line_annotation::approvalMarkedColor().name());
         if (crossing.marker) {
             // A relation of the cycle that is no crossing: a named mark.
@@ -2593,10 +2597,8 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         if (crossing.windingCost > 0)
             tip += tr("Its winding steps cost %1 in the solve (its sign bound not counted).\n")
                        .arg(crossing.windingCost, 0, 'f', 3);
-        tip += crossing.estimateHalves > 0
-            ? tr("Measured separation: %1 windings (0.5 is a direct neighbour, 1.5 one sheet over; "
-                 "it does not say which fiber lies outside).\n").arg(estimate)
-            : tr("No separation was measured here.\n");
+        tip += tr("Separation in windings, as solved / as measured: %1 (0.5 is a direct neighbour, 1.5 one sheet "
+                  "over; it does not say which fiber lies outside).\n").arg(estimate);
         if (!crossing.signKnown)
             tip += tr("The normals do not say which of the two fibers lies outside: a direct neighbour "
                       "states nothing in the solve until they do.\n");
@@ -2648,9 +2650,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
             compact->setStyleSheet(QStringLiteral("QToolButton { %1 font-weight: bold; padding: 2px 5px; }")
                                        .arg(cycleFrame));
         auto* menu = new QMenu(compact);
-        // The measured estimate as a heading, then the state to choose.
-        auto* heading = menu->addAction(crossing.signKnown ? tr("estimate %1").arg(estimate)
-                                                           : tr("estimate %1, sign ?").arg(estimate));
+        // The separation as solved / as measured as a heading, then the state to choose.
+        auto* heading = menu->addAction(crossing.signKnown ? tr("solved / measured %1").arg(estimate)
+                                                           : tr("solved / measured %1, sign ?").arg(estimate));
         heading->setEnabled(false);
         menu->addSeparator();
         for (int choice = 0; choice < states.size(); ++choice) {

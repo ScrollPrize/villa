@@ -100,6 +100,9 @@ struct ScaffoldRunView {
     vc::fiber_graph::ScaffoldStoredUv uv;
     // The accused stretches, highest score first (rankScaffoldPieces).
     std::vector<ScaffoldRankedPiece> pieces;
+    // Per crossing, its separation as the run solved it
+    // (scaffoldSolvedSeparations).
+    std::map<std::string, double> solvedSeparations;
 };
 
 // One crossing of a fiber as the approval window offers it.
@@ -117,6 +120,10 @@ struct ScaffoldFiberCrossing {
     bool separation = false;
     // What a reviewer stated: 0 undefined, 1 direct neighbour, 2 distant.
     int state = 0;
+    // The separation in turns (0.5 a direct neighbour) as the run solved it
+    // and as measured; NaN for none.
+    double solvedDistance = std::numeric_limits<double>::quiet_NaN();
+    double measuredDistance = std::numeric_limits<double>::quiet_NaN();
 };
 
 // Runs the solve, saves it, and holds the selected run for the docks. Owns no

@@ -234,6 +234,48 @@ std::vector<ScaffoldSourceConstraint> scaffoldUnreviewedSources(std::vector<Scaf
     return violated;
 }
 
+std::map<std::string, double> scaffoldSolvedSeparations(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints)
+{
+    using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+    struct Crossing {
+        int side = 0;
+        std::vector<const vc::fiber_graph::ScaffoldStoredConstraint*> separations;
+    };
+    std::map<std::string, Crossing> crossings;
+    for (const auto& constraint : constraints) {
+        if (constraint.crossing.empty() || !constraint.edgeUuid.empty()) continue;
+        const auto kind = Kind(constraint.kind);
+        auto& crossing = crossings[constraint.crossing];
+        if (kind == Kind::SignAtLeast) crossing.side = 1;
+        else if (kind == Kind::SignAtMost) crossing.side = -1;
+        else if (kind == Kind::Perpendicular) crossing.separations.push_back(&constraint);
+    }
+    std::map<std::string, double> out;
+    for (const auto& [uuid, crossing] : crossings) {
+        if (crossing.side == 0 || crossing.separations.empty()) continue;
+        const auto& first = *crossing.separations.front();
+        if (!std::isfinite(first.distance)) continue;
+        // The split states the two whole windings around the target; their
+        // weights are 1 - fraction and fraction of the crossing's weight.
+        const auto* lower = crossing.separations.front();
+        const vc::fiber_graph::ScaffoldStoredConstraint* upper = nullptr;
+        for (const auto* separation : crossing.separations) {
+            if (separation->target < lower->target) {
+                upper = lower;
+                lower = separation;
+            } else if (separation->target > lower->target) {
+                upper = separation;
+            }
+        }
+        const double total = lower->weight + (upper ? upper->weight : 0.);
+        const double target = double(lower->target) + (upper && total > 0 ? upper->weight / total : 0.);
+        const double realized = double(first.windingB - first.windingA);
+        out.emplace(uuid, std::max(first.distance, 0.5) + double(crossing.side) * (realized - target));
+    }
+    return out;
+}
+
 std::array<bool, 2> scaffoldRangeApproved(const ScaffoldApprovalSpans& spans, double arcFrom, double arcTo)
 {
     std::array<bool, 2> approved{false, false};

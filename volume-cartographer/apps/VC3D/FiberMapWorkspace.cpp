@@ -1541,6 +1541,8 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                     entry.otherArc = crossing.otherArc;
                     entry.otherUuid = crossing.otherUuid;
                     entry.estimateHalves = int(crossing.estimateHalves);
+                    entry.solvedDistance = crossing.solvedDistance;
+                    entry.measuredDistance = crossing.measuredDistance;
                     entry.signKnown = crossing.signKnown;
                     entry.state = crossing.state;
                     entry.otherLabel = QString::fromStdString(crossing.otherUuid).left(8);
