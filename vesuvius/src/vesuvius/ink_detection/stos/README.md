@@ -112,3 +112,66 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--tifxyz /path/to/segment \
 	--out /path/to/pred.tif
 ```
+
+## Large boxes: tiled inference
+
+`--bbox` normally keeps float32 sum and weight arrays for the whole box in RAM. With `--max-ram-gb` the same windows are evaluated in the same batches, but the result is streamed z-slab by z-slab into an OME-Zarr (`stos/tiled.py`), so a box of any size runs in bounded memory. `--bbox` is then given in level-0 voxels.
+
+```bash
+uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+	--checkpoint /path/to/stos-25.57m-linear-fs4.pt \
+	--volume s3://vesuvius-challenge-open-data/PHercParis4/volumes/20260411134726-2.400um-0.2m-78keV-masked.zarr \
+	--bbox 37248 5120 7552 38016 24832 30336 \
+	--output-stride 4 --precision float32 \
+	--max-ram-gb 8 --skip-empty --frame volume \
+	--out /path/to/paris4_ink.zarr
+```
+
+**Exactness.** The output is bit-identical to `--bbox` without `--max-ram-gb` (same precision, same batch size), whatever the slab and tile sizes, with and without `--skip-empty`, and after an interrupted run is resumed. Checked on PHercParis4 (CPU and RTX 3080, fp32 and bf16, forced seams with ≥ 4 slab and tile boundaries: max |Δ| 0) and by the tests in `tests/ink_detection/test_stos_tiled_infer.py`. Bit-identity across y/x tiles holds because each tile evaluates exactly the batches the untiled run forms and keeps its share; with other batch compositions CPU kernels may round the last bit differently (≤ 1 grey level).
+
+**Options.**
+
+- `--frame box` (default) writes an array of the box size whose OME transforms place it over the CT (scale of the CT level, translation = box origin). `--frame volume` writes the full shape of the CT level the output lies on (level `--resolution` + 2 for stride 4), sparse (only chunks under the box are stored), with the CT's own transforms and no translation. Use `--frame volume` for tools that ignore OME translations, for example `vc_render_tifxyz --volume pred.zarr --group-idx 0 --scale-segmentation 0.25` to sample the prediction along a tifxyz mesh traced on the 2.4 µm volume.
+- `--skip-empty` does not read input chunks whose voxels are all zero on CT level `--resolution` + 3 (masked air around the scroll). Exact for mean or max pyramids; on a box at the edge of PHercParis4 it read 27 of 84 chunks with the same output.
+- `--resume` continues an interrupted run into the same `--out` (same command otherwise). A journal in the output records every finished slab; the run restarts at the first batch that reaches the first open slab, so the result equals an uninterrupted run. A resume with other settings is refused.
+- `--retries 5` (default) repeats a read after a network error with backoff.
+- `--shard I/N` computes the I-th of N z ranges into the same output (one process per GPU or machine, any order, no `--overwrite`); afterwards run the same command once with `--pyramid-only`. The result equals a single run.
+- `--read-workers` and `--prefetch-rows` read a chunk row in parallel requests and further ahead. On a home connection they did not help (below), so the defaults are 1.
+
+**Precision.** The CLI default `--precision bfloat16` on CUDA is fast, but on PHercParis4 its ink probability differs from float32 by up to 0.16 (mean 0.0016; 4.5 % of voxels by more than 0.01), concentrated at ink edges, while being only 1.36× faster. Use `--precision float32` when the output is used as labels.
+
+**Speed and memory (RTX 3080, 10 GB, PHercParis4 2.4 µm, `--output-stride 4`).**
+
+| Input | Precision, batch | MVox/s (level-0 voxels of the box) | VRAM peak | Host RAM |
+|---|---|---|---|---|
+| local copy | float32, 8 | 19.8 (`--bbox` without tiling: 20.6) | 0.93 GB | ≤ 3.5 GB |
+| local copy | bfloat16, 16 | 23.3 | 1.59 GB | |
+| S3, no disk cache, `--skip-empty` | float32, 8 | 14.8 | 0.93 GB | 6.7 GB (`--max-ram-gb 8`) |
+| S3, overnight run, 345 GVox | float32, 8 | <!-- NACHT: MVox/s --> | | <!-- NACHT --> |
+
+Batch 16 or 32 in float32 is not faster and differs from batch 8 by ≤ 1 grey level in 0.18 % of voxels; `cudnn.benchmark` changes nothing.
+
+**Network use.** The public 2.4 µm volumes are stored uncompressed (`"compressor": null`, 1 byte per voxel; empty chunks are absent). On a 192 × 384 × 384 box (median of three rounds, each mode in its own process, no disk cache):
+
+| Mode | Time | Downloaded |
+|---|---|---|
+| `--bbox` without `--max-ram-gb` (every window reads its own region) | 55.0 s | 880 MB |
+| `--max-ram-gb` (each chunk read once per tile) | 4.4 s | 104 MB |
+| `--max-ram-gb --skip-empty` | 4.9 s | 86 MB |
+
+On a large box the tiled run reads about 1.6 bytes per level-0 voxel of the box (the box plus the window margin), so each MVox/s needs about 1.6 MB/s: at 15 MVox/s the run downloads about 23 MB/s. Parallel requests (4, 8 or 16) changed neither speed (14.8 to 15.1 MVox/s) nor GPU load (62 to 64 %), so the connection, not the GPU, was the limit.
+
+**Whole scrolls.** Time on one RTX 3080 at 18 MVox/s over the occupied chunks only (`--skip-empty`; occupancy from the level-5 pyramid), and the download that implies:
+
+| Volume (2.4 µm) | Level-0 shape | Occupied | 1 GPU | 4 GPUs (`--shard`) | Download |
+|---|---|---|---|---|---|
+| PHerc1667 | 37076 × 15229 × 15229 | 24 % | ≈ 32 h | ≈ 8 h | ≈ 2.1 TB |
+| PHerc0332 | 33592 × 15761 × 15761 | 24 % | ≈ 30 h | ≈ 8 h | ≈ 2.0 TB |
+| PHercParis4 | 75784 × 32693 × 32693 | 26 % | ≈ 13 days | ≈ 3.4 days | ≈ 21 TB |
+
+The stride-4 output compresses well: a 3.6 GVox box with ink wrote 19 MB (all levels).
+
+**Harvesting labels.** stos output is a natural source of pseudo-labels for 2D and 3D ink models. Regions reserved by the current prize rules must not be used for that (see the 3D Ink Detection Prize terms on scrollprize.org, which reserve the highest-z third of the Grand Prize volumes); this tool does not enforce it.
+
+<!-- E: Bild der Ausgabe in VC3D über dem CT (Screenshot So 06.12.) -->
+<!-- E: Abschnitt "Harvesting: from tiled inference to surface images" (End-to-End-Beleg: vc_render_tifxyz vs --tifxyz, Korrelation/IoU/Versatz) -->
