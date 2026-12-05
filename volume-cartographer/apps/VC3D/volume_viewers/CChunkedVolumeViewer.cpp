@@ -2912,6 +2912,11 @@ void CChunkedVolumeViewer::clearSameWrapAnnotationPreview()
 
 bool CChunkedVolumeViewer::commitSameWrapAnnotationPreview()
 {
+    // The preview is in the open volume's voxels; the collections in memory
+    // may still be the previous volume's while its edits wait to be saved.
+    if (_state && !_state->pointCollectionsCurrent()) {
+        return false;
+    }
     return _sameWrapAnnotation.commit(
         _pointCollection,
         [this](const cv::Vec3f& point) { return volumeToScene(point); },

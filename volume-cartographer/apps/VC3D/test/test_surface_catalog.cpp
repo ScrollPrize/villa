@@ -1166,8 +1166,9 @@ void checkPaddingRepairUndoSaves(const fs::path& directory)
             require((*applied.surface->rawPointsPtr())(padding) == repaired,
                     "Apply saves the padding repair as usable XYZ");
 
-            const auto undo = history.takeLastDelta();
-            require(undo.has_value(), "the padding repair has an Undo delta");
+            const auto undoEntry = history.takeUndo();
+            require(undoEntry.has_value() && undoEntry->isDelta(), "the padding repair has an Undo delta");
+            const auto* undo = &undoEntry->deltas;
             for (const auto& delta : *undo)
                 (*opened.surface->rawPointsPtr())(delta.row, delta.col) = delta.previousWorld;
             require(segmentation::restoreRepairedVertices(*opened.surface, *undo),
