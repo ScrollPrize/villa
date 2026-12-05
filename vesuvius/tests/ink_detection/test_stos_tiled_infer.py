@@ -88,13 +88,14 @@ def test_tiled_matches_infer_bbox_exactly(tmp_path: Path, stride: int, slab, buf
 
 
 @pytest.mark.parametrize("stride", (1, 4))
-def test_yx_tiles_stay_within_one_grey_level(tmp_path: Path, stride: int) -> None:
-    # y/x tiles evaluate windows in other batch compositions; CPU kernels may then round the last bit differently.
+def test_yx_tiles_match_infer_bbox_exactly(tmp_path: Path, stride: int) -> None:
+    # Default batching="reference": each tile evaluates exactly the batches infer_bbox forms over all windows,
+    # so every forward pass sees the same tensor and the result is bit-identical regardless of tiling.
     model, volume = _model(), _volume()
     bbox = (8, 4, 12, 88, 108, 100)
     ref = _reference(model, volume, bbox, stride)
     got = np.asarray(_tiled(model, volume, bbox, stride, tmp_path / "out.zarr", slab=16, tile_yx=40 if stride == 1 else 12)["0"][:])
-    assert int(np.abs(got.astype(np.int16) - ref.astype(np.int16)).max()) <= 1
+    np.testing.assert_array_equal(got, ref)
 
 
 def test_skip_empty_is_exact_and_reads_less(tmp_path: Path) -> None:

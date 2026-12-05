@@ -302,6 +302,7 @@ def infer_bbox_tiled(
     prefetch: bool = True,
     frame: str = "box",
     volume_shape_out: tuple[int, int, int] | None = None,
+    batching: str = "reference",
     coarse=None,
     coarse_factor: int = 8,
     log=print,
@@ -340,7 +341,15 @@ def infer_bbox_tiled(
     log(f"stos tiled: output {shape} (stride {output_stride}), {len(origins)} windows, {len(tiles)} y/x tile(s)")
     with torch.no_grad():
         for ty0, ty1, tx0, tx1 in tiles:
-            wins = [o for o in origins if o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0]
+            hit = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
+            if batching == "reference" and len(tiles) > 1:
+                # evaluate exactly the batches infer_bbox forms over all windows (same tensors -> same kernels), keep this tile's share
+                batches = [origins[i:i + batch_size] for i in range(0, len(origins), batch_size) if any(hit(o) for o in origins[i:i + batch_size])]
+            elif batching == "pad":
+                tw = [o for o in origins if hit(o)]; batches = [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
+            else:
+                tw = [o for o in origins if hit(o)]; batches = [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
+            wins = [o for b_ in batches for o in b_]
             ib = None
             if buffered and wins:
                 s_ = output_stride
@@ -361,8 +370,10 @@ def infer_bbox_tiled(
                                   tx0 - c0[2] + off[2]:tx1 - c0[2] + off[2]] = _to_u8(total, weight)[: zb - za]
                         written.add(k)
 
-            for i in range(0, len(wins), batch_size):
-                batch = wins[i:i + batch_size]
+            for batch in batches:
+                n_real = len(batch)
+                if batching == "pad" and n_real < batch_size:  # same tensor shape as a full batch; padding outputs are discarded
+                    batch = batch + [batch[-1]] * (batch_size - n_real)
                 flush(batch[0][0])
                 raw_origins = [(sz * output_stride, sy * output_stride, sx * output_stride) for sz, sy, sx in batch]
                 if ib is not None:
@@ -387,7 +398,7 @@ def infer_bbox_tiled(
                         .any(dim=(2, 4, 6)).cpu().numpy()
                     )
                 stats["evaluated"] += len(batch)
-                for k, (sz, sy, sx) in enumerate(batch):
+                for k, (sz, sy, sx) in enumerate(batch[:n_real]):
                     oy0, oy1 = max(ty0, sy), min(ty1, sy + out_span)
                     ox0, ox1 = max(tx0, sx), min(tx1, sx + out_span)
                     if oy1 <= oy0 or ox1 <= ox0:
