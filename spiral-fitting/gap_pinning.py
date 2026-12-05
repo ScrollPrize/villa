@@ -121,6 +121,14 @@ class PinTableSettings:
     # count, so one edge weighs direct_smoothing against one pin's squared
     # misfit. 0 (the default) leaves each pin's correction on its own nodes.
     direct_smoothing: float = 0.0
+    # Coverage holes: every grid node of a sheet farther than this many voxels
+    # (along the sheet: arc and z) from every node holding a pin of that
+    # sheet is re-solved as a membrane (harmonic) interpolation of the target
+    # radii around it, then kept between its neighbouring sheets
+    # (membrane_hole_fill). 0 (the default) leaves holes as the fill and the
+    # cross-sheet solve make them.
+    hole_membrane_reach_voxels: float = 0.0
+    hole_membrane_max_iterations: int = 3000
 
 
 def z_row(z, min_z, max_z, rows):
@@ -470,6 +478,123 @@ def solve_across_sheets(fill, confidence, geom, stiffness, rows_per_chunk=32):
     return D
 
 
+def radii_on_strip(radii, geom):
+    """[Z, G, T + 1] sheet radii as the [Z, num_u] strip (u = k + t / T;
+    the columns of sheet G past t = 0, which no sheet radius covers, are
+    NaN). Inverse of residual_on_sheets on the columns it fills."""
+    strip = torch.full((geom.Z, geom.num_u), float('nan'), dtype=radii.dtype, device=radii.device)
+    strip[:, :geom.G * geom.T] = radii[:, :, :geom.T].reshape(geom.Z, geom.G * geom.T)
+    strip[:, geom.G * geom.T] = radii[:, geom.G - 1, geom.T]
+    return strip
+
+
+def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, min_step):
+    """(D, report) with the coverage holes re-solved: on the [Z, num_u] strip,
+    a node is supported when a node holding a pin (``pinned_nodes``) lies
+    within hole_membrane_reach_voxels of it along the sheet (arc at the
+    node's nominal radius, and z); nodes of sheets outside ``sheet_range``
+    (the pinned sheets), sheet 0, u = 1 and the strip past sheet G are held
+    too. The free nodes' target radii A = radii + D become the membrane
+    (harmonic) interpolation of the held ones, in the sheet's own metric
+    (edge weights 1 / h^2 with h the arc per node along the angle and the row
+    spacing in z; the strip runs on from one sheet into the next at the
+    seam, and the spiral's linear growth along it is harmonic), by Jacobi-
+    preconditioned conjugate gradients; then each free node is kept between
+    the sheets below and above it (min_step from each, or midway when they
+    are closer). A harmonic interpolation has no interior extremum, so it
+    cannot overshoot the supported surroundings; it is not capped by how far
+    it moves a node from the fitted table. Held nodes are unchanged."""
+    reach = float(settings.hole_membrane_reach_voxels)
+    A = radii_on_strip(radii, geom) + D
+    held = pinned_nodes.to(torch.float64)
+    u_index = torch.arange(geom.num_u, device=geom.work, dtype=torch.float64)
+    arc = 2 * math.pi * (u_index / geom.T).clamp(min=0.5) * float(dr) / geom.T
+    half_u = (reach / arc).round().long()
+    half_z = int(round(reach / geom.row_spacing))
+    held = _box_sum_last(held, half_u)
+    held = _box_sum_last(held.transpose(0, 1), half_z).transpose(0, 1) > 0.5
+    low, high = sheet_range
+    column_held = (u_index < max(low, 1) * geom.T + 1) | (u_index >= (high + 1) * geom.T)
+    held |= column_held[None, :]
+    free = ~held
+    report = {'reach_voxels': reach, 'half_width_z_rows': half_z,
+              'half_width_theta_nodes_min_max': [int(half_u.min()), int(half_u.max())],
+              'free_nodes': int(free.sum()), 'grid_nodes': int(free.numel())}
+    if not bool(free.any()):
+        return D, report
+    # Edge weights: along u between nodes i, i + 1 (the arc at their midpoint),
+    # along z between rows.
+    edge_arc = 0.5 * (arc[:-1] + arc[1:])
+    w_u = (1.0 / edge_arc.square()).to(torch.float32)[None, :]
+    w_z = float(1.0 / geom.row_spacing ** 2)
+
+    def apply(x):
+        out = torch.zeros_like(x)
+        step = w_u * (x[:, 1:] - x[:, :-1])
+        out[:, :-1] -= step
+        out[:, 1:] += step
+        step = w_z * (x[1:] - x[:-1])
+        out[:-1] -= step
+        out[1:] += step
+        return -out  # the weighted graph Laplacian L x (positive semidefinite)
+
+    diag = torch.zeros(geom.Z, geom.num_u, dtype=torch.float32, device=geom.work)
+    diag[:, :-1] += w_u[0]
+    diag[:, 1:] += w_u[0]
+    diag[:-1] += w_z
+    diag[1:] += w_z
+    mask = free.to(torch.float32)
+    base = torch.nan_to_num(A)
+    # Solve L (base + x) = 0 on the free nodes with x = 0 on the held ones.
+    rhs = -(apply(base.to(torch.float32)) * mask)
+    del base
+    x = torch.zeros_like(rhs)
+    r = rhs
+    zvec = r / diag
+    p = zvec.clone()
+    rz = float((r * zvec).sum(dtype=torch.float64))
+    norm0 = math.sqrt(float((rhs.double() ** 2).sum()))
+    iterations = 0
+    for iterations in range(1, int(settings.hole_membrane_max_iterations) + 1):
+        Ap = apply(p) * mask
+        alpha = rz / float((p * Ap).sum(dtype=torch.float64))
+        x += alpha * p
+        r -= alpha * Ap
+        del Ap
+        if math.sqrt(float((r.double() ** 2).sum())) <= 1e-6 * max(norm0, 1e-30):
+            break
+        zvec = r / diag
+        rz_new = float((r * zvec).sum(dtype=torch.float64))
+        p = zvec + (rz_new / rz) * p
+        rz = rz_new
+    report['cg_iterations'] = iterations
+    report['cg_relative_residual'] = (math.sqrt(float((r.double() ** 2).sum())) / norm0
+                                      if norm0 > 0 else 0.0)
+    del r, zvec, p, rhs
+    filled = torch.where(free, A + x.to(A.dtype), A)
+    del x
+    # Between the neighbouring sheets (one turn along the strip either side).
+    clamped = 0
+    T = geom.T
+    for _ in range(4):
+        below = torch.full_like(filled, -float('inf'))
+        above = torch.full_like(filled, float('inf'))
+        below[:, T:] = filled[:, :-T] + min_step
+        above[:, :-T] = filled[:, T:] - min_step
+        below, above = torch.nan_to_num(below, nan=-float('inf')), torch.nan_to_num(above, nan=float('inf'))
+        within = torch.where(below <= above, filled.clamp(min=below, max=above), 0.5 * (below + above))
+        moved = free & (within != filled)
+        clamped = max(clamped, int(moved.sum()))
+        filled = torch.where(moved, within, filled)
+        if not bool(moved.any()):
+            break
+    report['clamped_nodes'] = clamped
+    change = (filled - A)[free]
+    report['change_voxels'] = residual_stats(change)
+    D = torch.where(free, filled - radii_on_strip(radii, geom), D)
+    return D, report
+
+
 def residual_on_sheets(D, geom):
     """D as [Z, G, T + 1]: sheet k at t = 0..T (t = T is sheet k + 1 at t = 0)."""
     index = (torch.arange(geom.G, device=D.device)[:, None] * geom.T
@@ -708,9 +833,16 @@ def build_target(gap_expander, pins, settings):
     pin_fill = pin_old + interpolate_grid_at_pins(residual_on_sheets(fill, geom), geom, u, z)
     del fill
     radii = radii_grid(gap_expander, geom)
+    min_step = gap_expander.min_gap + settings.min_gap_eps
+    hole_report = None
+    if float(settings.hole_membrane_reach_voxels) > 0:
+        pinned_nodes = splat(geom, u, z, torch.ones_like(residual), torch.ones_like(residual))[1] > 1e-12
+        D, hole_report = membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr,
+                                            sheet_range=(int(sheet.min()), int(sheet.max())),
+                                            min_step=min_step)
+        del pinned_nodes
     D_sheets = residual_on_sheets(D, geom)
     pinned = radii + D_sheets
-    min_step = gap_expander.min_gap + settings.min_gap_eps
     target, fired = clamp_min_gap(pinned, min_step)
     # The radius change per node: D, or the clamp's value where it fired.
     delta = torch.where(fired, target - radii, D_sheets)
@@ -733,6 +865,7 @@ def build_target(gap_expander, pins, settings):
         'cell_spread_residual': cell_spread(geom, u, z, residual / dr),
         'table_vs_pins': residual_stats(as_float64(r).to(geom.work) - pin_intended),
         'refinement_misfit_per_iteration': refinement,
+        'hole_membrane': hole_report,
     }
     return PinTarget(geom, radii, radii + delta, delta, fired, pin_old, pin_intended, report,
                      pin_splat, pin_fill, pin_solve, pin_intended.clone())

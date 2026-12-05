@@ -778,3 +778,50 @@ def test_refinement_without_smoothing_is_the_previous_least_squares():
               0.14261982465443976, 0.12483963448145258, 0.1117510846414761]
     assert [r['mean'] for r in plan.report['refinement_misfit_per_iteration']] == \
         pytest.approx(misfit, rel=1e-12)
+
+
+def test_hole_membrane_ramps_across_a_coverage_hole_and_leaves_supported_nodes():
+    # Sheet 5 has fibers at z < 40 asking +3 voxels and at z > 200 asking +9,
+    # none between; sheets 4 and 6 have fibers everywhere asking +6. The
+    # short fill reaches into the hole from each side and leaves a cliff
+    # where the reaches meet (the coverage-hole spike); the membrane makes it
+    # a monotone ramp from +3 to +9 with no overshoot, and changes no node
+    # within reach of a sheet-5 pin, nor the fully pinned sheets.
+    params, make = _model()
+
+    def extra(sheet, theta, z):
+        own = torch.where(z < 120, torch.full_like(z, 3.0), torch.full_like(z, 9.0))
+        return torch.where(sheet == 5, own, torch.full_like(z, 6.0))
+
+    near = _pins(make, [4, 6], 6000, seed=1, extra=extra)
+    low = _pins(make, [5], 3000, z_range=(5.0, 40.0), seed=2, extra=extra)
+    high = _pins(make, [5], 3000, z_range=(200.0, MAX_Z - 5.0), seed=3, extra=extra)
+    pins = {k: torch.cat([near[k], low[k], high[k]]) for k in near}
+    base = dict(fill_mode='holes', refine_iterations=5, fill_z_voxels=10.0, fill_theta_voxels=8.0)
+    plain = build_target(make(), pins, _settings(params, **base))
+    reach = 10.0
+    membrane = build_target(make(), pins, _settings(params, **base,
+                                                   hole_membrane_reach_voxels=reach))
+    report = membrane.report['hole_membrane']
+    assert report['free_nodes'] > 0 and report['cg_relative_residual'] < 1e-4
+    rows = plain.geom.z_rows
+    # Rows holding sheet-5 pins (bilinear splat) and the hole between them.
+    supported = (rows <= 54) | (rows >= 186)
+    hole = ~supported
+    # Away from the seam (t = 0 / T are shared with sheets 4 and 6).
+    sheet5 = membrane.delta[:, 5, 1:-1]
+    torch.testing.assert_close(sheet5[supported], plain.delta[:, 5, 1:-1][supported])
+    before = plain.delta[:, 5, 1:-1].mean(dim=1)
+    after = sheet5.mean(dim=1)
+    assert float(before.diff().abs().max()) > 4  # the cliff
+    span = after[(rows >= 50) & (rows <= 190)]  # the hole and its supported ends
+    assert bool((span.diff() > 0).all()) and float(span.diff().max()) < 1.5
+    # No overshoot of the supported levels.
+    assert float(sheet5[hole].min()) >= 3 - 1e-6 and float(sheet5[hole].max()) <= 9 + 1e-6
+    torch.testing.assert_close(membrane.delta[:, 4], plain.delta[:, 4])
+    torch.testing.assert_close(membrane.delta[:, 6], plain.delta[:, 6])
+
+
+def test_hole_membrane_is_off_by_default():
+    params, _ = _model()
+    assert _cli_settings(params)[0].hole_membrane_reach_voxels == 0.0

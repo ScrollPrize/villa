@@ -158,6 +158,11 @@ def build_parser():
     parser.add_argument('--direct-smoothing', type=float, default=0.0,
                         help="weight of a membrane on the direct write's change of the gaps between "
                              'adjacent strip nodes, per edge relative to one pin (0: none)')
+    parser.add_argument('--hole-membrane-reach', type=float, default=0.0,
+                        help='coverage holes: re-solve every node of a sheet farther than this many '
+                             'voxels (along the sheet) from every pinned node of that sheet as a '
+                             'membrane interpolation of the target around it, kept between the '
+                             'neighbouring sheets (gap_pinning.membrane_hole_fill); 0: off')
     parser.add_argument('--pin-iterations', type=int, default=0,
                         help="with --fill-mode holes: rounds of correcting the target by the "
                              "pins' misfit under the written transform, then writing again")
@@ -209,7 +214,8 @@ def settings_from_args(args, max_num_by_winding, pin_spacing_voxels):
         direct_steps=getattr(args, 'direct_steps', 200),
         direct_lr=getattr(args, 'direct_lr', 2e-4),
         direct_anchor=getattr(args, 'direct_anchor', 1.0),
-        direct_smoothing=getattr(args, 'direct_smoothing', 0.0))
+        direct_smoothing=getattr(args, 'direct_smoothing', 0.0),
+        hole_membrane_reach_voxels=getattr(args, 'hole_membrane_reach', 0.0))
 
 
 def peak_rss_gib():
