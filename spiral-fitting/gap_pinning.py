@@ -543,8 +543,9 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     # Edge weights: along u between nodes i, i + 1 (the arc at their midpoint),
     # along z between rows.
     edge_arc = 0.5 * (arc[:-1] + arc[1:])
-    w_u = (1.0 / edge_arc.square()).to(torch.float32)[None, :]
-    w_z = float(1.0 / geom.row_spacing ** 2)
+    w_u = (1.0 / edge_arc.square()).to(torch.float32)[None, :].expand(geom.Z, -1)
+    w_z = torch.full((geom.Z - 1, geom.num_u), float(1.0 / geom.row_spacing ** 2),
+                     dtype=torch.float32, device=geom.work)
 
     def apply(x):
         out = torch.zeros_like(x)
@@ -556,11 +557,6 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
         out[1:] += step
         return -out  # the weighted graph Laplacian L x (positive semidefinite)
 
-    diag = torch.zeros(geom.Z, geom.num_u, dtype=torch.float32, device=geom.work)
-    diag[:, :-1] += w_u[0]
-    diag[:, 1:] += w_u[0]
-    diag[:-1] += w_z
-    diag[1:] += w_z
     quantity = getattr(settings, 'hole_membrane_quantity', 'radius')
     T = geom.T
     if quantity == 'gap_ratio':
@@ -573,11 +569,26 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
         valid = torch.isfinite(ratio) & (span > 2 * min_step)
         free &= valid
         report['free_nodes'] = int(free.sum())
+        if not bool(free.any()):
+            return D, report
         field = torch.where(valid, ratio, torch.zeros_like(ratio))
+        # A node without a ratio (no sheet above or below it, or its
+        # neighbours at the minimum gap) is absent, not a ratio of 0: no
+        # edge reaches it.
+        present = valid.to(torch.float32)
+        w_u = w_u * present[:, 1:] * present[:, :-1]
+        w_z = w_z * present[1:] * present[:-1]
+        del present
     elif quantity == 'radius':
         field = A
     else:
         raise ValueError(f'hole_membrane_quantity {quantity!r}')
+    diag = torch.zeros(geom.Z, geom.num_u, dtype=torch.float32, device=geom.work)
+    diag[:, :-1] += w_u
+    diag[:, 1:] += w_u
+    diag[:-1] += w_z
+    diag[1:] += w_z
+    diag = torch.where(diag > 0, diag, torch.ones_like(diag))  # a node with no edge keeps x = 0
     mask = free.to(torch.float32)
     base = torch.nan_to_num(field)
     # Solve L (base + x) = 0 on the free nodes with x = 0 on the held ones.
@@ -590,9 +601,13 @@ def membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr, sheet_range, 
     rz = float((r * zvec).sum(dtype=torch.float64))
     norm0 = math.sqrt(float((rhs.double() ** 2).sum()))
     iterations = 0
-    for iterations in range(1, int(settings.hole_membrane_max_iterations) + 1):
+    # Nothing to solve when the field is already harmonic on the free nodes.
+    for iterations in (range(1, int(settings.hole_membrane_max_iterations) + 1) if norm0 > 0 else ()):
         Ap = apply(p) * mask
-        alpha = rz / float((p * Ap).sum(dtype=torch.float64))
+        curvature = float((p * Ap).sum(dtype=torch.float64))
+        if curvature == 0:  # (apply is -L: the sign cancels in alpha)
+            break
+        alpha = rz / curvature
         x += alpha * p
         r -= alpha * Ap
         del Ap

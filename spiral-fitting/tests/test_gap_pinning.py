@@ -888,3 +888,48 @@ def test_hole_membrane_gap_ratio_follows_the_neighbours_and_leaves_supported_nod
 def test_hole_membrane_is_off_by_default():
     params, _ = _model()
     assert _cli_settings(params)[0].hole_membrane_reach_voxels == 0.0
+
+
+def _hole_fill_change(quantity, hole_sheets, pinch=None):
+    # A table that needs no change (D = 0), every node of sheets 3..G-1
+    # pinned except a z band on ``hole_sheets``: the fill should leave it be.
+    from gap_pinning import membrane_hole_fill, radii_grid
+    params, make = _model()
+    settings = _settings(params, hole_membrane_reach_voxels=10.0, hole_membrane_quantity=quantity)
+    geom = StripGeometry(make(), settings.theta_nodes)
+    radii = radii_grid(make(), geom)
+    if pinch is not None:
+        # Sheets pinch[0] - 1 and pinch[0] + 1 at the minimum gap at one node.
+        sheet, row, t = pinch
+        radii[row, sheet + 1, t] = radii[row, sheet - 1, t] + 1.0
+    D = torch.zeros(geom.Z, geom.num_u, dtype=torch.float64, device=geom.work)
+    T, G = geom.T, geom.G
+    pinned = torch.zeros(geom.Z, geom.num_u, dtype=torch.bool, device=geom.work)
+    pinned[:, 3 * T:G * T] = True
+    rows = slice(geom.Z // 3, 2 * geom.Z // 3)
+    for sheet in hole_sheets:
+        pinned[rows, sheet * T:(sheet + 1) * T] = False
+    out, report = membrane_hole_fill(D, radii, pinned, geom, settings, DR,
+                                     sheet_range=(3, G - 1), min_step=1.001)
+    return float(out.abs().max()), report
+
+
+def test_hole_membrane_gap_ratio_treats_nodes_without_a_ratio_as_absent():
+    # A hole reaching the outermost pinned sheet (no ratio on the sheet past
+    # it) and one next to a pinched node: neither drags the fill toward the
+    # sheet below. The radius fill is the reference.
+    G = len(_model()[0].num_by_winding)
+    outer_radius, _ = _hole_fill_change('radius', [G - 2, G - 1])
+    outer_ratio, report = _hole_fill_change('gap_ratio', [G - 2, G - 1])
+    assert report['free_nodes'] > 0
+    assert outer_radius < 0.5 and outer_ratio < 0.5
+    Z = _model()[0].logits.shape[-2]
+    pinched, _ = _hole_fill_change('gap_ratio', [6], pinch=(6, Z // 2, 5))
+    assert pinched < 0.5
+
+
+def test_hole_membrane_with_nothing_to_solve_returns_the_input():
+    G = len(_model()[0].num_by_winding)
+    # The only hole on the sheet past the pinned range's ratio support.
+    change, report = _hole_fill_change('gap_ratio', [])
+    assert change == 0.0 and report['free_nodes'] == 0
