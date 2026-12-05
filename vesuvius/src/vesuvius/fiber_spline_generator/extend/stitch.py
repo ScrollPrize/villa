@@ -16,6 +16,7 @@ from typing import Callable, Iterable, Sequence
 import numpy as np
 from scipy.spatial import cKDTree
 
+from . import overlap
 from .candidates import bridge, collect
 from .catalog import Catalog, point_count
 from .expander import Expander
@@ -46,6 +47,12 @@ KEEP_OVERLAP = MIN_OVERLAP + 4.
 # Once their bent ends are dropped, two distinct traces that close would join,
 # so a trimmed spline joined over a median distance above JOIN_MEDIAN is restored.
 JOIN_MEDIAN = 1.
+# Two distinct traces crossing at a shallow angle can lie within JOIN_MEDIAN at
+# the median, but one lies to one side of the other at one end of their overlap
+# and to the other side at the other end; two copies of one fiber keep to one
+# side. A trimmed spline joined over an overlap whose ends cross by more than
+# JOIN_CROSSING voxels is restored too.
+JOIN_CROSSING = .7
 
 
 def _length(points):
@@ -181,16 +188,33 @@ def _uncovered(fibers, written, radius, apart=CUT_END):
     return [fiber for n, fiber in enumerate(fibers) if n in failed]
 
 
+def _crossing(a, b, match):
+    """How far the traces ``a`` and ``b`` cross over the overlap ``match`` (overlap.compare(a, b)) joins them by: the
+    smaller of ``b``'s mean offsets from ``a`` over the first and the last four voxels of the overlap where the two
+    point to opposite sides, else 0. ``a`` is sampled every voxel."""
+    a, sa = overlap._curve(np.asarray(a, dtype=np.float64)[::-1] if match["flipA"] else a)
+    b, sb = overlap._curve(np.asarray(b, dtype=np.float64)[::-1] if match["flipB"] else b)
+    at = np.r_[np.arange(match["metrics"]["uniquePrefixA"], sa[-1], 1.), sa[-1]]
+    points = overlap._at(a, sa, at)
+    offset = overlap._at(b, sb, overlap._project(points, b, sb)[1]) - points
+    first, last = offset[at - at[0] <= 4.].mean(axis=0), offset[at >= sa[-1] - 4.].mean(axis=0)
+    return float(min(np.linalg.norm(first), np.linalg.norm(last))) if first @ last < 0 else 0.
+
+
 def _distant_joins(catalog, names, changed):
     """The trimmed splines, as (block, index) of ``changed``, that ``catalog`` joins by an overlap whose median
-    distance exceeds JOIN_MEDIAN. ``names`` gives each block's index by its name."""
+    distance exceeds JOIN_MEDIAN or whose ends cross by more than JOIN_CROSSING (_crossing). ``names`` gives each
+    block's index by its name."""
     found = set()
-    for info, job_a, index_a, job_b, index_b in catalog.db.execute(
-            "SELECT c.info, sa.job_id, sa.source_index, sb.job_id, sb.source_index FROM links l "
+    for info, a, job_a, index_a, b, job_b, index_b in catalog.db.execute(
+            "SELECT c.info, l.a, sa.job_id, sa.source_index, l.b, sb.job_id, sb.source_index FROM links l "
             "JOIN candidates c ON c.id = l.id JOIN sources sa ON sa.id = l.a JOIN sources sb ON sb.id = l.b "
             "WHERE c.kind = 'overlap'"):
-        if json.loads(info)["metrics"]["medianDistance"] > JOIN_MEDIAN:
-            found.update(key for key in ((names[job_a], index_a), (names[job_b], index_b)) if key in changed)
+        keys = [key for key in ((names[job_a], index_a), (names[job_b], index_b)) if key in changed]
+        match = json.loads(info)
+        if keys and (match["metrics"]["medianDistance"] > JOIN_MEDIAN or _crossing(
+                catalog.source(a)["geometry"], catalog.source(b)["geometry"], match) > JOIN_CROSSING):
+            found.update(keys)
     return found
 
 
@@ -207,8 +231,8 @@ def trim_zone(root, blocks, reach_xyz, writes, main, radius=MATCH_RADIUS, rounds
     that none is lost, shortened, split or absorbed, whatever the catalogue or the extension then joins.
     Otherwise the trimmed splines near a fiber that fails are restored and the zone is stitched again; after
     ``rounds`` attempts every trim is dropped. Each time the zone is stitched, a trimmed spline the catalogue
-    joins by an overlap more than JOIN_MEDIAN voxels away at the median is first restored and the zone stitched
-    again.
+    joins by an overlap more than JOIN_MEDIAN voxels away at the median, or whose ends cross by more than
+    JOIN_CROSSING voxels, is first restored and the zone stitched again.
     """
     boxes = [(np.asarray(low, dtype=int), np.asarray(low, dtype=int) + np.asarray(size, dtype=int))
              for _, low, size, _, _ in blocks]

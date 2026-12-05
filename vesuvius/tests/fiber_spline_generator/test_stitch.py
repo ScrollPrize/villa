@@ -527,3 +527,112 @@ def test_the_trim_keeps_both_traces_where_one_block_fits_both(tmp_path):
     main = zone(tmp_path / "main", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
     trimmed = zone(tmp_path / "trimmed", TWO_BLOCKS, fitted, (1024, 160, 160))
     assert spans(main) == spans(trimmed) == [(300, 543), (480, 760)]
+
+
+# ScrollGT's hand traces of fibers 777 and 261 in Scroll 3's cube s3_03494_01494_00494_512 (ZYX nodes, the runs
+# around where each crosses the cube's x 341), the distinct pair the review of cfd5ae0cf found the trim joins.
+FIBER_777 = np.array([
+    312, 408, 261, 316, 407, 268, 320, 407, 272, 327, 405, 276, 335, 404, 280, 341, 403, 284, 347, 403, 288, 356,
+    403, 289, 361, 403, 291, 369, 403, 294, 377, 403, 295, 384, 403, 296, 390, 402, 296, 397, 402, 295, 401, 402,
+    293, 406, 402, 289, 411, 403, 283, 417, 403, 278, 422, 402, 277, 426, 403, 275, 426, 403, 275, 431, 403, 275,
+    431, 403, 275, 436, 403, 274, 436, 403, 274, 440, 403, 273, 440, 403, 273, 445, 403, 272, 445, 403, 272, 453,
+    403, 270, 453, 403, 270, 459, 402, 268, 459, 402, 268, 465, 399, 271, 465, 399, 271, 469, 399, 275, 469, 399,
+    275, 472, 397, 281, 473, 396, 286, 473, 396, 292, 473, 396, 297, 474, 395, 303, 474, 394, 308, 472, 392, 314,
+    472, 392, 322, 474, 393, 328, 477, 392, 335, 479, 391, 341, 480, 390, 347, 481, 389, 352, 480, 388, 359, 482,
+    387, 367, 484, 388, 374, 485, 388, 380, 488, 387, 387, 492, 387, 393, 494, 386, 399, 498, 385, 406, 504, 385,
+    410, 512, 387, 413, 518, 386, 415, 524, 387, 416, 530, 386, 418, 536, 385, 421
+]).reshape(-1, 3)
+FIBER_261 = np.array([
+    530, 392, 411, 526, 392, 413, 521, 388, 416, 516, 390, 416, 512, 390, 414, 508, 391, 412, 504, 392, 407, 500,
+    392, 401, 497, 391, 397, 494, 391, 391, 491, 391, 388, 487, 391, 382, 484, 390, 374, 483, 390, 368, 482, 389,
+    363, 480, 389, 358, 480, 390, 351, 479, 391, 344, 478, 392, 337, 476, 392, 331, 475, 393, 324, 474, 393, 318,
+    475, 394, 310, 476, 394, 302, 477, 394, 295, 477, 395, 288, 478, 396, 282, 477, 397, 275, 472, 398, 268, 468,
+    398, 266, 462, 397, 266, 456, 396, 266, 450, 395, 268, 444, 395, 269, 437, 393, 270, 431, 393, 272, 426, 393,
+    275, 421, 394, 276, 414, 395, 278, 408, 396, 282, 404, 397, 288, 401, 397, 290, 394, 396, 292, 388, 396, 293,
+    383, 397, 293, 378, 397, 292, 372, 398, 289, 368, 398, 287, 363, 399, 283, 357, 399, 283, 352, 399, 283, 346,
+    400, 281, 342, 400, 277, 338, 399, 273, 335, 399, 272, 329, 398, 270, 325, 399, 270, 319, 400, 267, 315, 400,
+    262, 311, 399, 255
+]).reshape(-1, 3)
+
+
+def _fitted_run(nodes, low=268, high=421, seam=341, step=.5, sigma=2.):
+    """A fiber's nodes as a fit would trace them: resampled every ``step`` voxels, smoothed over ``sigma`` voxels, the
+    run through the cube's x ``low``..``high`` around its crossing of ``seam``, in increasing x, moved so that ``seam``
+    lies on the 512 border."""
+    from scipy.ndimage import gaussian_filter1d
+
+    nodes = nodes.astype(float)
+    arc = np.concatenate([[0.], np.cumsum(np.linalg.norm(np.diff(nodes, axis=0), axis=1))])
+    at = np.arange(0., arc[-1], step)
+    points = gaussian_filter1d(np.stack([np.interp(at, arc, nodes[:, k]) for k in range(3)], axis=1), sigma / step,
+                               axis=0, mode="nearest")
+    k = lo = hi = int(np.argmin(np.abs(points[:, 2] - seam)))
+    while lo > 0 and low <= points[lo - 1, 2] <= high:
+        lo -= 1
+    while hi < len(points) - 1 and low <= points[hi + 1, 2] <= high:
+        hi += 1
+    run = points[lo:hi + 1] if points[lo, 2] < points[hi, 2] else points[lo:hi + 1][::-1]
+    return run + np.array([0., 0., 512. - seam])
+
+
+def crossing_pair():
+    """Fibers 777 and 261 fitted, centred in a 1024 x 160 x 320 zone, as (777, 261)."""
+    a, b = _fitted_run(FIBER_777), _fitted_run(FIBER_261)
+    both = np.concatenate([a, b])
+    centre = np.array([160., 80., 0.]) - np.array([*(both[:, :2].min(0) + both[:, :2].max(0)) / 2, 0.])
+    return a + centre, b + centre
+
+
+TALL_BLOCKS = [((0, 0, 0), (512, 160, 320)), ((512, 0, 0), (512, 160, 320))]
+
+
+def test_the_trim_keeps_two_distinct_fibers_crossing_at_the_seam_apart(tmp_path):
+    # The review of cfd5ae0cf: block 0 fits only 777, up to its reach at x 543, and block 1 only 261, from x 480,
+    # each bent where its border cuts it, opposite ways. Main writes both. Trimmed, the catalogue joins them over a
+    # 31-voxel overlap a median 0.86 voxels apart, within JOIN_MEDIAN, but the traces cross over it: 261 lies 1.5
+    # voxels to one side of 777 at one end and 1.0 to the other side at the other.
+    a, b = crossing_pair()
+    fitted = [[("V", hooked(a[a[:, 2] <= 543], 543, offset=1.6))], [("V", hooked(b[b[:, 2] >= 480], 480, offset=-1.6))]]
+    main = zone(tmp_path / "main", TALL_BLOCKS, fitted, (1024, 160, 320), trim=False)
+    assert spans(main) == [(439, 543), (480, 587)]
+    trimmed = zone(tmp_path / "trimmed", TALL_BLOCKS, fitted, (1024, 160, 320))
+    assert spans(trimmed) == spans(main)
+
+
+def test_the_crossing_is_what_keeps_the_distinct_fibers_apart(tmp_path, monkeypatch):
+    from vesuvius.fiber_spline_generator.extend import stitch
+
+    monkeypatch.setattr(stitch, "JOIN_CROSSING", np.inf)
+    a, b = crossing_pair()
+    fitted = [[("V", hooked(a[a[:, 2] <= 543], 543, offset=1.6))], [("V", hooked(b[b[:, 2] >= 480], 480, offset=-1.6))]]
+    assert spans(zone(tmp_path / "trimmed", TALL_BLOCKS, fitted, (1024, 160, 320))) == [(439, 587)]
+
+
+def test_the_trim_still_joins_two_blocks_jittered_copies_of_one_fiber(tmp_path):
+    # Each block fits 777 with its own noise (0.25 voxels, smoothed), bent opposite ways at its border: one fiber.
+    from scipy.ndimage import gaussian_filter1d
+
+    a, _ = crossing_pair()
+    rng = np.random.default_rng(0)
+    one, two = (gaussian_filter1d(a + rng.normal(0, .25, a.shape), 2, axis=0, mode="nearest") for _ in range(2))
+    fitted = [[("V", hooked(one[one[:, 2] <= 543], 543, offset=1.6))],
+              [("V", hooked(two[two[:, 2] >= 480], 480, offset=-1.6))]]
+    (fiber,) = zone(tmp_path / "trimmed", TALL_BLOCKS, fitted, (1024, 160, 320))
+    main = zone(tmp_path / "main", TALL_BLOCKS, fitted, (1024, 160, 320), trim=False)
+    assert not uncovered(main, [fiber])
+
+
+def test_the_trim_keeps_two_straight_traces_crossing_at_four_degrees_apart(tmp_path):
+    # One trace per block, crossing at x 512 at 4 degrees in z, each bent at its border: over the trimmed overlap
+    # they lie a median 0.56 voxels apart, and cross by 0.9.
+    slope = np.tan(np.radians(4.)) / 2
+
+    def tilted(x0, x1, s):
+        points = straight((x0, x1), 48, 12)
+        points[:, 0] += s * (points[:, 2] - 512)
+        return points
+
+    fitted = [[("V", hooked(tilted(300, 543, slope), 543))], [("V", hooked(tilted(480, 760, -slope), 480))]]
+    main = zone(tmp_path / "main", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
+    assert spans(main) == [(300, 543), (480, 760)]
+    assert spans(zone(tmp_path / "trimmed", TWO_BLOCKS, fitted, (1024, 160, 160))) == spans(main)
