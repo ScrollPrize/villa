@@ -3,6 +3,7 @@
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
+#include "vc_object_store/geometry/SurfaceWinding.hpp"
 #include "FiberUvEventBindings.hpp"
 #include <nanobind/stl/array.h>
 #include <array>
@@ -212,7 +213,69 @@ void bindFiberWinding(nb::module_& module){
           "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
-          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32);
+          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32)
+        .def("surface_winding_arcs",[](const PyPackedWindingGeometry& self,WindingI64 rows,WindingI64 columns,
+            nb::ndarray<const float,nb::ndim<1>,nb::c_contig,nb::device::cpu> points,
+            nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> valid,
+            WindingI64 fiber,WindingI64 surface,WindingF64 arc,WindingF64 column,WindingF64 row,WindingXYZ hit,
+            WindingI64 side,WindingF64 distance,
+            WindingI64 first,WindingI64 second,WindingF64 firstColumn,WindingF64 firstRow,
+            WindingF64 secondColumn,WindingF64 secondRow,WindingXYZ point,WindingI64 family,
+            int64_t surfaceNode,double contactWeight,double overlapWeight,double verticalOffset,bool damp){
+            // Surfaces as one packed grid column: surface s has rows[s] x columns[s] vertices.
+            const size_t surfaces=rows.shape(0),contacts=fiber.shape(0),overlaps=first.shape(0);
+            if(columns.shape(0)!=surfaces)throw std::invalid_argument("surface rows and columns differ in length");
+            for(const size_t n:{surface.shape(0),arc.shape(0),column.shape(0),row.shape(0),hit.shape(0),side.shape(0),distance.shape(0)})
+                if(n!=contacts)throw std::invalid_argument("surface contact columns differ in length");
+            for(const size_t n:{second.shape(0),firstColumn.shape(0),firstRow.shape(0),secondColumn.shape(0),secondRow.shape(0),point.shape(0)})
+                if(n!=overlaps)throw std::invalid_argument("surface overlap columns differ in length");
+            if(hit.shape(1)!=3||point.shape(1)!=3)throw std::invalid_argument("expected XYZ columns");
+            auto values=std::make_unique<vc::geometry::SurfaceArcs>();
+            int64_t validVertices=0,reachedVertices=0;
+            {nb::gil_scoped_release release;
+                std::vector<vc::geometry::SurfaceTurns> turns(surfaces);
+                size_t vertex=0;
+                for(size_t s=0;s<surfaces;++s){
+                    const auto count=size_t(rows.data()[s]*columns.data()[s]);
+                    if(vertex+count>valid.shape(0)||3*(vertex+count)>points.shape(0))
+                        throw std::invalid_argument("surface grids are shorter than their rows and columns state");
+                    turns[s]=vc::geometry::surfaceGridTurns(rows.data()[s],columns.data()[s],
+                        std::span(points.data()+3*vertex,3*count),std::span(valid.data()+vertex,count),self.geometry.seam());
+                    vertex+=count;
+                }
+                if(vertex!=valid.shape(0)||3*vertex!=points.shape(0))
+                    throw std::invalid_argument("surface grids are longer than their rows and columns state");
+                std::vector<vc::geometry::SurfaceContact> contactRows(contacts);
+                for(size_t i=0;i<contacts;++i)
+                    contactRows[i]={fiber.data()[i],surface.data()[i],arc.data()[i],column.data()[i],row.data()[i],
+                                    windingPoint(hit,i),int(side.data()[i]),distance.data()[i]};
+                std::vector<vc::geometry::SurfaceOverlapPoint> overlapRows(overlaps);
+                for(size_t i=0;i<overlaps;++i)
+                    overlapRows[i]={first.data()[i],second.data()[i],firstColumn.data()[i],firstRow.data()[i],
+                                    secondColumn.data()[i],secondRow.data()[i],windingPoint(point,i)};
+                vc::geometry::SurfaceContactOptions options;
+                options.verticalOffset=verticalOffset;options.weight=contactWeight;options.dampByWindingDistance=damp;
+                *values=vc::geometry::surfaceWindingArcs(self.geometry,turns,contactRows,overlapRows,surfaceNode,
+                                                         windingSpan(family),options,overlapWeight);
+                for(const auto& t:turns){validVertices+=t.validVertices;reachedVertices+=t.reachedVertices;}
+            }
+            auto* raw=values.get();auto owner=windingOwner(values);nb::dict result;
+            result["a"]=windingColumn(raw->a,owner);result["b"]=windingColumn(raw->b,owner);
+            result["target"]=windingColumn(raw->target,owner);result["weight"]=windingColumn(raw->weight,owner);
+            result["pair_fiber"]=windingColumn(raw->pairFiber,owner);result["pair_surface"]=windingColumn(raw->pairSurface,owner);
+            result["pair_samples"]=windingColumn(raw->pairSamples,owner);result["pair_target"]=windingColumn(raw->pairTarget,owner);
+            nb::dict counts;
+            counts["contacts"]=raw->contacts;counts["contacts_without_turn"]=raw->contactsWithoutTurn;counts["pairs"]=raw->pairs;
+            counts["overlap_points"]=raw->overlapPoints;counts["overlap_points_without_turn"]=raw->overlapPointsWithoutTurn;
+            counts["overlap_pairs"]=raw->overlapPairs;counts["overlap_pairs_disagreeing"]=raw->overlapPairsDisagreeing;
+            counts["valid_vertices"]=validVertices;counts["reached_vertices"]=reachedVertices;
+            result["counts"]=counts;
+            return result;
+        },"rows"_a,"columns"_a,"points"_a,"valid"_a,"fiber"_a,"surface"_a,"arc"_a,"column"_a,"row"_a,"hit"_a,"side"_a,
+          "distance"_a,"first"_a,"second"_a,"first_column"_a,"first_row"_a,"second_column"_a,"second_row"_a,"point"_a,"family"_a,
+          "surface_node"_a,"contact_weight"_a=1.,"overlap_weight"_a=1.,"vertical_offset"_a=.5,"damp_by_winding_distance"_a=false,
+          "Arcs from fibers to surfaces (nodes surface_node + index) and between overlapping surfaces "
+          "(geometry/SurfaceWinding.hpp); surfaces are packed grids, rows[s] x columns[s] vertices each.");
     module.def("fiber_crossing_use",[](nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> findings,
                                        WindingF64 alternative,WindingF64 dot,WindingI64 signProduct,int unsignedDrop){
         const size_t n=findings.shape(0);
