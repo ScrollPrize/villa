@@ -16,7 +16,11 @@ viewers place it exactly over that CT level.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -195,8 +199,12 @@ class InputBuffer:
     """
 
     def __init__(self, volume, y0: int, y1: int, x0: int, x1: int, *, chunk_z: int, prefetch: bool = True,
-                 coarse=None, coarse_factor: int = 8, stats: dict | None = None):
+                 coarse=None, coarse_factor: int = 8, stats: dict | None = None, retries: int = 1, log=print,
+                 read_workers: int = 1, prefetch_rows: int = 1):
         self.volume, self.y0, self.y1, self.x0, self.x1 = volume, y0, y1, x0, x1
+        self.retries, self.log = max(1, int(retries)), log
+        self.read_pool = ThreadPoolExecutor(max_workers=int(read_workers)) if int(read_workers) > 1 else None
+        self.nw, self.ahead = int(read_workers), max(1, int(prefetch_rows))
         self.cz = int(chunk_z)
         ch = getattr(volume, "chunks", None) or (self.cz, 128, 128)
         self.cy, self.cx = int(ch[1]), int(ch[2])
@@ -214,7 +222,7 @@ class InputBuffer:
     def _read_row(self, k: int) -> np.ndarray:
         z0, z1 = k * self.cz, (k + 1) * self.cz
         if self.coarse is None:
-            out = read_bboxes_with_padding(self.volume, [(z0, self.y0, self.x0, z1, self.y1, self.x1)], fill_value=0)[0][0]
+            out = self._read([(z0, self.y0, self.x0, z1, self.y1, self.x1)])[0][0]
             n = (-(-(self.y1 - self.y0) // self.cy)) * (-(-(self.x1 - self.x0) // self.cx))
             self.stats["chunks_read"] += n
         else:
@@ -227,11 +235,31 @@ class InputBuffer:
                         self.stats["chunks_skipped_empty"] += 1
                         continue
                     boxes.append((z0, by0, bx0, z1, by1, bx1)); dst.append((by0 - self.y0, by1 - self.y0, bx0 - self.x0, bx1 - self.x0))
-            for (arr, _), (a, b, c, d) in zip(read_bboxes_with_padding(self.volume, boxes, fill_value=0) if boxes else [], dst):
+            for (arr, _), (a, b, c, d) in zip(self._read(boxes) if boxes else [], dst):
                 out[:, a:b, c:d] = arr
             self.stats["chunks_read"] += len(boxes)
         self.stats["chunk_rows_read"] += 1
         self.stats["input_bytes_read"] += int(out.nbytes)
+        return out
+
+    def _read(self, boxes):
+        one = lambda bx: _with_retry(lambda: read_bboxes_with_padding(self.volume, bx, fill_value=0), tries=self.retries, log=self.log,
+                                     what=f"reading {len(bx)} region(s) at z {bx[0][0]}")
+        if self.read_pool is None:
+            return one(boxes)
+        if len(boxes) == 1:  # one chunk row: split into y chunk strips read in parallel, then put back together
+            z0, y0, x0, z1, y1, x1 = boxes[0]
+            cuts = list(range(y0, y1, self.cy))[1:] if y1 - y0 > self.cy else []
+            ys = [y0] + [c - c % self.cy for c in cuts] + [y1]
+            strips = [(z0, a, x0, z1, b, x1) for a, b in zip(ys, ys[1:]) if b > a]
+            parts = list(self.read_pool.map(lambda b: one([b])[0], strips))
+            return [(np.concatenate([p[0] for p in parts], axis=1), parts[0][1])]
+        groups = [boxes[i::self.nw] for i in range(self.nw) if boxes[i::self.nw]]
+        res = list(self.read_pool.map(one, groups))
+        out = [None] * len(boxes)
+        for i, r in enumerate(res):
+            for j, item in enumerate(r):
+                out[i + j * self.nw] = item
         return out
 
     def _get_row(self, k: int) -> np.ndarray:
@@ -261,15 +289,87 @@ class InputBuffer:
             oy, ox = sy - ty0, sx - tx0
             raws.append(full[:, oy:oy + side, ox:ox + side])
             valids.append(tile_validity(full, MASK_TILE)[:, oy:oy + side, ox:ox + side])
-        if self.pool is not None:  # prefetch the next chunk row while the model runs
+        if self.pool is not None:  # prefetch the next chunk row(s) while the model runs
             nxt = (max(o[0] for o in origins) + side - 1) // self.cz + 1
-            if nxt not in self.rows and nxt not in self.pending:
-                self.pending[nxt] = self.pool.submit(self._read_row, nxt)
+            for k in range(nxt, nxt + self.ahead):
+                if k not in self.rows and k not in self.pending:
+                    self.pending[k] = self.pool.submit(self._read_row, k)
         return torch.stack(raws, 0).to(device), torch.stack(valids, 0).to(device)
 
     def close(self) -> None:
         if self.pool is not None:
             self.pool.shutdown(wait=True)
+        if self.read_pool is not None:
+            self.read_pool.shutdown(wait=True)
+
+
+def _with_retry(fn, *, tries: int, log, what: str):
+    """Run ``fn`` again after network/storage errors (values are read again, so results do not change)."""
+
+    for attempt in range(1, tries + 1):
+        try:
+            return fn()
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            if attempt == tries:
+                raise RuntimeError(f"{what} failed after {tries} attempts: {exc}") from exc
+            wait = min(60.0, 2.0 ** attempt)
+            log(f"stos tiled: {what} failed ({exc!r}); retry {attempt}/{tries - 1} in {wait:.0f} s")
+            time.sleep(wait)
+
+
+class Journal:
+    """Append-only record of finished (tile, slab) writes, so an interrupted run resumes where it stopped.
+
+    The first line fingerprints everything that decides the output (box, grid, batching, tiles, precision, model
+    weights); a resume with other settings is refused. A slab is recorded only after its level-0 write returned.
+    """
+
+    NAME = "stos_tiled_journal.jsonl"
+
+    def __init__(self, out_path: Path, fingerprint: dict, *, resume: bool):
+        self.path = Path(out_path) / self.NAME
+        self.done: set[tuple[int, int]] = set()
+        self.pyramid = False
+        if resume:
+            if not self.path.exists():
+                raise FileNotFoundError(f"--resume: no journal at {self.path}; start without --resume")
+            lines = self.path.read_text().splitlines()
+            head = json.loads(lines[0]) if lines else {}
+            if head.get("fingerprint") != fingerprint:
+                diff = sorted(k for k in set(head.get("fingerprint", {})) | set(fingerprint) if head.get("fingerprint", {}).get(k) != fingerprint.get(k))
+                raise ValueError(f"--resume: settings differ from the interrupted run ({', '.join(diff)}); use the same command")
+            for line in lines[1:]:
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:  # torn last line of a killed run
+                    continue
+                if "pyramid" in rec:
+                    self.pyramid = True
+                else:
+                    self.done.add((int(rec["tile"]), int(rec["slab"])))
+            self._fh = open(self.path, "a")
+        else:
+            self._fh = open(self.path, "w")
+            self._write({"fingerprint": fingerprint})
+
+    def _write(self, rec: dict) -> None:
+        self._fh.write(json.dumps(rec) + "\n"); self._fh.flush(); os.fsync(self._fh.fileno())
+
+    def slab_done(self, tile: int, slab: int) -> None:
+        self.done.add((tile, slab)); self._write({"tile": tile, "slab": slab})
+
+    def pyramid_done(self) -> None:
+        self.pyramid = True; self._write({"pyramid": True})
+
+    def close(self) -> None:
+        self._fh.close()
+
+
+def _model_digest(model) -> str:
+    h = hashlib.sha256()
+    for name, t in sorted(model.state_dict().items()):
+        h.update(name.encode()); h.update(t.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()[:16]
 
 
 def _to_u8(total: np.ndarray, weight: np.ndarray) -> np.ndarray:
@@ -303,6 +403,11 @@ def infer_bbox_tiled(
     frame: str = "box",
     volume_shape_out: tuple[int, int, int] | None = None,
     batching: str = "reference",
+    resume: bool = False,
+    retries: int = 5,
+    read_workers: int = 1,
+    prefetch_rows: int = 1,
+    progress_s: float = 60.0,
     coarse=None,
     coarse_factor: int = 8,
     log=print,
@@ -327,8 +432,18 @@ def infer_bbox_tiled(
         if any(b > v for b, v in zip(c1, volume_shape_out)):
             raise ValueError(f"box end {c1} lies outside the CT level shape {tuple(volume_shape_out)}")
     off = c0 if frame == "volume" else (0, 0, 0)
-    arrays = open_output(out_path, tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
-                         overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame)
+    if resume and overwrite:
+        raise ValueError("--resume continues an existing output; do not combine it with --overwrite")
+    if resume:
+        from vc_reader.reader import create_group
+
+        if not Path(out_path).exists():
+            raise FileNotFoundError(f"--resume: output {out_path} does not exist")
+        group = create_group(out_path, overwrite=False, auth=None)  # kept as it is
+        arrays = [group[str(level)] for level in range(levels)]
+    else:
+        arrays = open_output(out_path, tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
+                             overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if tile_yx is None:
         tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab)
@@ -336,19 +451,38 @@ def infer_bbox_tiled(
         tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
     stats = {"tiles": len(tiles), "windows": len(origins), "evaluated": 0, "shape": shape}
     if coarse is not None and not isinstance(coarse, CoarseMap):
-        coarse = CoarseMap.load(coarse, coarse_factor, origins, side, output_stride)
+        coarse = _with_retry(lambda: CoarseMap.load(coarse, coarse_factor, origins, side, output_stride), tries=max(1, retries), log=log,
+                             what="reading the --skip-empty map")
         stats["coarse_map_voxels"] = int(coarse.data.size)
+    def tile_batches(ty0, ty1, tx0, tx1):
+        hit = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
+        if batching == "reference" and len(tiles) > 1:
+            # evaluate exactly the batches infer_bbox forms over all windows (same tensors -> same kernels), keep this tile's share
+            return [origins[i:i + batch_size] for i in range(0, len(origins), batch_size) if any(hit(o) for o in origins[i:i + batch_size])]
+        tw = [o for o in origins if hit(o)]
+        return [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
+
+    n_slabs = -(-shape[0] // slab)
+    fingerprint = {"bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
+                   "bf16": bool(use_autocast), "slab": int(slab), "tiles": [list(map(int, t)) for t in tiles], "frame": frame,
+                   "batching": batching, "levels": int(levels), "input_level": int(input_level), "model": _model_digest(model)}
+    journal = Journal(out_path, fingerprint, resume=resume)
+    plan = []  # (tile index, tile, batches still to evaluate, first open slab)
+    for ti, t in enumerate(tiles):
+        open_slabs = [k for k in range(n_slabs) if (ti, k) not in journal.done]
+        if not open_slabs:
+            continue
+        bt = tile_batches(*t)
+        z_open = c0[0] + open_slabs[0] * slab  # earlier windows end below every open slab: start at the first batch reaching it
+        first = next((i for i, b_ in enumerate(bt) if any(o[0] + out_span > z_open for o in b_)), len(bt))
+        plan.append((ti, t, bt[first:]))
+    total_batches = sum(len(p_[2]) for p_ in plan)
+    if resume:
+        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written")
     log(f"stos tiled: output {shape} (stride {output_stride}), {len(origins)} windows, {len(tiles)} y/x tile(s)")
+    t_start, t_log, done_batches = time.time(), time.time(), 0
     with torch.no_grad():
-        for ty0, ty1, tx0, tx1 in tiles:
-            hit = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
-            if batching == "reference" and len(tiles) > 1:
-                # evaluate exactly the batches infer_bbox forms over all windows (same tensors -> same kernels), keep this tile's share
-                batches = [origins[i:i + batch_size] for i in range(0, len(origins), batch_size) if any(hit(o) for o in origins[i:i + batch_size])]
-            elif batching == "pad":
-                tw = [o for o in origins if hit(o)]; batches = [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
-            else:
-                tw = [o for o in origins if hit(o)]; batches = [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
+        for ti, (ty0, ty1, tx0, tx1), batches in plan:
             wins = [o for b_ in batches for o in b_]
             ib = None
             if buffered and wins:
@@ -356,7 +490,8 @@ def infer_bbox_tiled(
                 ry0 = min((o[1] * s_ // MASK_TILE) * MASK_TILE for o in wins); ry1 = max(-(-(o[1] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
                 rx0 = min((o[2] * s_ // MASK_TILE) * MASK_TILE for o in wins); rx1 = max(-(-(o[2] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
                 cz_ = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
-                ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, coarse=coarse, coarse_factor=coarse_factor, stats=stats)
+                ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, coarse=coarse, coarse_factor=coarse_factor, stats=stats,
+                                 retries=retries, log=log, read_workers=read_workers, prefetch_rows=prefetch_rows)
             buf: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             written: set[int] = set()
 
@@ -365,10 +500,13 @@ def infer_bbox_tiled(
                     za = c0[0] + k * slab
                     if za + slab <= upto_z:
                         total, weight = buf.pop(k)
+                        if (ti, k) in journal.done:
+                            continue
                         zb = min(c1[0], za + slab)
                         arrays[0][za - c0[0] + off[0]:zb - c0[0] + off[0], ty0 - c0[1] + off[1]:ty1 - c0[1] + off[1],
                                   tx0 - c0[2] + off[2]:tx1 - c0[2] + off[2]] = _to_u8(total, weight)[: zb - za]
                         written.add(k)
+                        journal.slab_done(ti, k)
 
             for batch in batches:
                 n_real = len(batch)
@@ -379,7 +517,13 @@ def infer_bbox_tiled(
                 if ib is not None:
                     raw_BDHW, valid_BDHW = ib.window_batch(raw_origins, side, device)
                 else:
-                    raw_BDHW, valid_BDHW = _read_aligned_windows(volume, raw_origins, side, device)
+                    raw_BDHW, valid_BDHW = _with_retry(lambda: _read_aligned_windows(volume, raw_origins, side, device), tries=max(1, retries),
+                                                       log=log, what=f"reading windows at z {raw_origins[0][0]}")
+                done_batches += 1
+                if progress_s and time.time() - t_log >= progress_s:
+                    el = time.time() - t_start; t_log = time.time()
+                    log(f"stos tiled: {done_batches}/{total_batches} batches ({100.0 * done_batches / max(1, total_batches):.1f} %), "
+                        f"{el / 60:.1f} min elapsed, about {el / done_batches * (total_batches - done_batches) / 60:.1f} min left")
                 if not valid_BDHW.any():
                     stats["skipped_empty_batches"] = stats.get("skipped_empty_batches", 0) + 1
                     continue
@@ -407,6 +551,8 @@ def infer_bbox_tiled(
                     for s_idx in range((oz0_all - c0[0]) // slab, (oz1_all - 1 - c0[0]) // slab + 1):
                         za = c0[0] + s_idx * slab
                         oz0, oz1 = max(oz0_all, za), min(oz1_all, za + slab)
+                        if (ti, s_idx) in journal.done:
+                            continue
                         if s_idx not in buf:
                             buf[s_idx] = (np.zeros((slab, ty1 - ty0, tx1 - tx0), np.float32), np.zeros((slab, ty1 - ty0, tx1 - tx0), np.float32))
                         total, weight = buf[s_idx]
@@ -420,11 +566,12 @@ def infer_bbox_tiled(
             if ib is not None:
                 ib.close()
     lo, hi = list(off), [o + n for o, n in zip(off, shape)]
-    for level in range(1, levels):
+    for level in range(1, levels if not journal.pyramid else 1):
         if frame == "volume":  # only the chunks under the box (the rest of the volume stays empty)
             lo, hi = [v // 2 for v in lo], [(v + 1) // 2 for v in hi]; ch = arrays[level].chunks
             write_pyramid_level(out_path, level, threads=4, chunk_range=([a // c for a, c in zip(lo, ch)], [-(-b // c) for b, c in zip(hi, ch)]))
         else:
             write_pyramid_level(out_path, level, threads=4)
+    journal.pyramid_done(); journal.close()
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")
     return stats

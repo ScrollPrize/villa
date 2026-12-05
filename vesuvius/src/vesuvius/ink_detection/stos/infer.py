@@ -32,6 +32,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="With --max-ram-gb: continue an interrupted run into the same --out (same command otherwise); slabs already "
+        "written are kept, the rest is computed exactly as in an uninterrupted run.",
+    )
+    parser.add_argument("--retries", type=int, default=5, help="With --max-ram-gb: attempts per read after network errors.")
+    parser.add_argument(
+        "--read-workers",
+        type=int,
+        default=1,
+        help="With --max-ram-gb: parallel requests per chunk row (helps on slow remote stores; values unchanged).",
+    )
+    parser.add_argument(
+        "--prefetch-rows",
+        type=int,
+        default=1,
+        help="With --max-ram-gb: chunk rows read ahead (each costs 128 x tile height x tile width bytes of RAM).",
+    )
+    parser.add_argument(
         "--frame",
         choices=("box", "volume"),
         default="box",
@@ -463,6 +482,10 @@ def main(argv: list[str] | None = None) -> None:
             else None,
             coarse_factor=8,
             frame=args.frame,
+            resume=args.resume,
+            retries=args.retries,
+            read_workers=args.read_workers,
+            prefetch_rows=args.prefetch_rows,
             volume_shape_out=(
                 tuple(-(-int(n) // args.output_stride) for n in volume.shape[:3]) if args.frame == "volume" else None
             ),

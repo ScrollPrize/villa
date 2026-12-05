@@ -130,3 +130,78 @@ def test_volume_frame_equals_box_crop_and_metadata(tmp_path: Path) -> None:
     tv = dict(vol.attrs)["multiscales"][0]["datasets"][0]["coordinateTransformations"]
     assert tb == [{"type": "scale", "scale": [4.0] * 3}, {"type": "translation", "translation": [8.0, 4.0, 12.0]}]
     assert tv == [{"type": "scale", "scale": [4.0] * 3}]
+
+
+class _Abort(Exception):
+    pass
+
+
+@pytest.mark.parametrize("tile_yx", (None, 40))
+def test_resume_after_abort_is_exact(tmp_path: Path, monkeypatch, tile_yx) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    ref = _reference(model, volume, bbox, 1)
+    real, calls = tiled.Journal.slab_done, {"n": 0}
+
+    def dying(self, tile, slab):  # the run is killed right after the third slab write was recorded
+        real(self, tile, slab)
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise _Abort
+
+    monkeypatch.setattr(tiled.Journal, "slab_done", dying)
+    with pytest.raises(_Abort):
+        _tiled(model, volume, bbox, 1, tmp_path / "out.zarr", slab=16, tile_yx=tile_yx)
+    monkeypatch.setattr(tiled.Journal, "slab_done", real)
+    infer_bbox_tiled(model, volume, bbox, tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
+                     output_stride=1, levels=2, log=lambda s: None, slab=16, tile_yx=tile_yx, resume=True)
+    np.testing.assert_array_equal(np.asarray(open_group(tmp_path / "out.zarr")["0"][:]), ref)
+
+
+def test_resume_refuses_other_settings(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    _tiled(model, volume, bbox, 4, tmp_path / "out.zarr")
+    with pytest.raises(ValueError, match="batch_size"):
+        infer_bbox_tiled(model, volume, bbox, tmp_path / "out.zarr", batch_size=2, step=32, device=torch.device("cpu"), use_autocast=False,
+                         output_stride=4, levels=2, log=lambda s: None, resume=True)
+
+
+class _FlakyVolume(_ArrayVolume):
+    def __init__(self, data_DHW, fail_every: int):
+        super().__init__(data_DHW)
+        self.fail_every, self.failed = fail_every, 0
+
+    def read_regions(self, regions, *, out=None):
+        if (self.reads + self.failed) % self.fail_every == 0:
+            self.failed += 1
+            raise OSError("connection reset by peer")
+        return super().read_regions(regions, out=out)
+
+
+@pytest.mark.parametrize("buffered", (True, False))
+def test_retry_after_read_errors_is_exact(tmp_path: Path, monkeypatch, buffered: bool) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    monkeypatch.setattr(tiled.time, "sleep", lambda s: None)
+    model = _model()
+    volume = _FlakyVolume(_volume().data_DHW, fail_every=3)
+    bbox = (8, 4, 12, 88, 108, 100)
+    ref = _reference(model, _volume(), bbox, 4)
+    got = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr", buffered=buffered, retries=5)["0"][:])
+    assert volume.failed > 0
+    np.testing.assert_array_equal(got, ref)
+
+
+@pytest.mark.parametrize("read_workers", (4, 8))
+def test_parallel_reads_are_exact(tmp_path: Path, read_workers: int) -> None:
+    model, volume = _model(), _volume((96, 300, 300), air_x=40)
+    bbox = (8, 4, 12, 88, 290, 280)
+    ref = _reference(model, volume, bbox, 4)
+    f = 8
+    coarse = _ArrayVolume(volume.data_DHW[:, :296, :296].reshape(12, f, 37, f, 37, f).max(axis=(1, 3, 5)))
+    for kw in ({}, {"coarse": coarse, "coarse_factor": f}):
+        got = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr", read_workers=read_workers, prefetch_rows=2, **kw)["0"][:])
+        np.testing.assert_array_equal(got, ref)
