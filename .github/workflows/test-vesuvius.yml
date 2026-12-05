@@ -38,6 +38,9 @@ jobs:
           # configurations of volume-cartographer (apps, UI tracer, flatboi,
           # tests: OFF) and vc_object_store (tools: OFF).
           # qt6-base-dev: utils links Qt6::Core (SFTP remote access, #1941).
+          # libsqlite3-dev, libssl-dev: vc_reader and vc_object_store need SQLite3,
+          # vc_object_store also OpenSSL Crypto (the runner image already ships
+          # both; a clean Ubuntu does not).
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             curl \
@@ -55,6 +58,8 @@ jobs:
             libsuitesparse-dev \
             libjpeg-dev \
             libpng-dev \
+            libsqlite3-dev \
+            libssl-dev \
             libtiff-dev \
             libzstd-dev \
             ninja-build \
