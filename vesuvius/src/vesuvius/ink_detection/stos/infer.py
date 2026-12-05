@@ -439,6 +439,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if (args.bbox is None) == (args.tifxyz is None):
         raise ValueError("pass exactly one of --bbox or --tifxyz")
+    if args.full_resolution and args.tifxyz is None:
+        raise ValueError("--full-resolution is only supported with --tifxyz")
     device = torch.device(args.device) if args.device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, _ = load_checkpoint(args.checkpoint, weights=args.weights, device=device)
     model.eval()

@@ -12,6 +12,7 @@ from vesuvius.ink_detection.stos.infer import (
     dense_window_logits,
     infer_bbox,
     infer_surface,
+    main,
     shifted_field_logits,
 )
 from vesuvius.ink_detection.stos.model import ink_logits, sample_field, stos, stos_config
@@ -200,6 +201,13 @@ def test_infer_surface_full_resolution_samples_full_grid(tmp_path: Path, tile: i
     dense_dir = tmp_path / "dense"
     tifxyz.write(str(dense_dir), tifxyz.Surface(full_xyz_HW3, scale=(1.0, 1.0)), overwrite=True, mask=False)
     np.testing.assert_allclose(full_HW, infer_surface(model, vol, dense_dir, **kwargs), atol=1e-6)
+
+
+def test_full_resolution_requires_tifxyz(tmp_path: Path) -> None:
+    argv = ["--checkpoint", str(tmp_path / "missing.pt"), "--volume", str(tmp_path / "missing.zarr")]
+    argv += ["--out", str(tmp_path / "out.zarr"), "--bbox", "0", "0", "0", "8", "8", "8", "--full-resolution"]
+    with pytest.raises(ValueError, match="--full-resolution is only supported with --tifxyz"):
+        main(argv)
 
 
 @pytest.mark.parametrize("field_stride", (4, 2))
