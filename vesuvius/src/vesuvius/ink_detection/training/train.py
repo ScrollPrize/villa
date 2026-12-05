@@ -38,6 +38,7 @@ from vesuvius.ink_detection.training.dilation import (
     apply_label_dilation,
     resolve_dilation_distances,
 )
+from vesuvius.ink_detection.models.hybrid_3d2d import Local3DStem2DUNet
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
 from vesuvius.ink_detection.training.metrics import BalancedAccuracy, Confusion
 from vesuvius.ink_detection.training.stitching import run_model_forward
@@ -625,7 +626,9 @@ def _run_training(request: TrainingRequest) -> int:
         loss = DeepSupervisionWrapper(loss, weights)
 
     speed_up_3d_convs_on_mps(model, accelerator.device)
-    speed_up_3d_convs_on_rocm(model, accelerator.device)
+    # The hybrid stem's rewrite is unmeasured on ROCm at its recipe's batch 64 and retains more memory for backward.
+    if not isinstance(model, Local3DStem2DUNet):
+        speed_up_3d_convs_on_rocm(model, accelerator.device)
     model, optimizer, train_loader, val_loader = accelerator.prepare(
         model, optimizer, train_loader, val_loader
     )
