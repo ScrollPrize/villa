@@ -1289,6 +1289,7 @@ class Inferer():
             chunk_size=config.get('chunk_size'),
             finalize_config=config.get('finalize_config'),
             verbose=self.verbose,
+            num_workers=config.get('num_workers'),
         )
 
     def infer(self):
@@ -1427,6 +1428,9 @@ def build_parser():
     parser.add_argument('--blend_chunk_size', type=str, default=None,
                         help='With --blend_in_memory: spatial chunk size (Z,Y,X) of the output. '
                              'Default: the patch size')
+    parser.add_argument('--blend_workers', type=int, default=None, metavar='N',
+                        help='With --blend_in_memory: threads for finalizing and writing output chunks. '
+                             'Use fewer threads to reduce peak memory (default: up to 8 usable CPUs).')
     parser.add_argument('--blend_compression_level', type=int, default=1, choices=range(10),
                         help='With --blend_in_memory: compression level (0-9, 0=none) of the output, '
                              'as blend_and_finalize --compression_level. Default: 1')
@@ -1466,6 +1470,8 @@ def main():
                          "share one fresh ID across all parts of each run.")
         if args.blend_wait_timeout <= 0:
             parser.error("--blend_wait_timeout must be positive.")
+        if args.blend_workers is not None and args.blend_workers < 1:
+            parser.error("--blend_workers must be positive.")
         blend_chunk_size = None
         if args.blend_chunk_size:
             try:
@@ -1481,6 +1487,7 @@ def main():
             'sigma_scale': args.blend_sigma_scale,
             'chunk_size': blend_chunk_size,
             'compression_level': args.blend_compression_level,
+            'num_workers': args.blend_workers,
             'finalize_config': FinalizeConfig(mode=args.mode, threshold=resolve_threshold(parser, args)),
         }
 
