@@ -19,6 +19,8 @@ set(srcs
     CommandCatalog.hpp
     CommandPalette.cpp
     CommandPalette.hpp
+    StoreCommands.cpp
+    StoreCommands.hpp
     CWindow.cpp
     FiberCollectionGenerator.cpp
     FiberCollectionGeneratorDialog.cpp

@@ -132,6 +132,31 @@ vc_register_ctest(command_palette test_command_palette)
 set_tests_properties(command_palette PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+# The File > Stores commands in the command catalog and the palette.
+add_executable(test_store_commands
+    test_store_commands.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/StoreCommands.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/StoreCommands.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/CommandPalette.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/CommandPalette.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/CommandCatalog.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/CommandCatalog.hpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/Keybinds.cpp
+    ${PROJECT_SOURCE_DIR}/apps/VC3D/Keybinds.hpp)
+set_target_properties(test_store_commands PROPERTIES
+    AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+# CommandPalette.cpp includes VCSettings.hpp, which includes a vc_core header.
+target_include_directories(test_store_commands PRIVATE
+    ${PROJECT_SOURCE_DIR}/apps/VC3D
+    ${PROJECT_SOURCE_DIR}/core/include)
+target_link_libraries(test_store_commands PRIVATE
+    vc_core Qt6::Core Qt6::Gui Qt6::Test Qt6::Widgets)
+add_test(NAME store_commands COMMAND test_store_commands)
+vc_register_test_target(test_store_commands)
+vc_register_ctest(store_commands test_store_commands)
+set_tests_properties(store_commands PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_surface_rotation_transform
     test_surface_rotation_transform.cpp)
 

@@ -20,6 +20,7 @@ class QAction;
 class QDialog;
 class QMenu;
 class QMenuBar;
+class StoreCommands;
 class CWindow;
 class Volume;
 
@@ -154,6 +155,9 @@ signals:
 private:
     // The Stores menu: the stores beside the project and the store each kind uses.
     void refreshStoresMenu();
+    // Enables the Stores commands for the open project, for the menu and the
+    // command palette alike.
+    void updateStoreCommands();
     QStringList loadRecentPaths() const;
     void saveRecentPaths(const QStringList& paths);
     void ensureRecentActions();
@@ -211,6 +215,7 @@ private:
     QMenu* _recentMenu{nullptr};
     QMenu* _measurementMenu{nullptr};
     QMenu* _storesMenu{nullptr};
+    StoreCommands* _storeCommands{nullptr};
 
     QAction* _newProjectAct{nullptr};
     QAction* _saveProjectAsAct{nullptr};

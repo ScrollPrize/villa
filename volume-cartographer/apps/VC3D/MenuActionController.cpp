@@ -29,6 +29,7 @@
 #include "Keybinds.hpp"
 #include "CommandCatalog.hpp"
 #include "CommandPalette.hpp"
+#include "StoreCommands.hpp"
 #include "KeybindsSheet.hpp"
 #include "LineAnnotationController.hpp"
 #include "LineAnnotationFiberNaming.hpp"
@@ -268,7 +269,18 @@ void MenuActionController::populateMenus(QMenuBar* menuBar)
     _fileMenu->addAction(_attachVolumeAct);
     _storesMenu = new QMenu(QObject::tr("&Stores"), _fileMenu);
     _fileMenu->addMenu(_storesMenu);
+    // Owned by this controller, so they outlive each rebuild of the menu and
+    // stay registered in the command palette.
+    _storeCommands = new StoreCommands(
+        {[this]() { attachStore(false); },
+         [this]() { attachStore(true); },
+         [this]() { attachHostedStore(); },
+         [this]() { newStore(); },
+         [this]() { importIntoObjectStore(); },
+         [this]() { resetOpenDataProject(); }},
+        this);
     connect(_storesMenu, &QMenu::aboutToShow, this, &MenuActionController::refreshStoresMenu);
+    connect(qWindow->_state, &CState::vpkgChanged, this, [this]() { updateStoreCommands(); });
     refreshStoresMenu();
     connect(qWindow->_state, &CState::objectStoreObservationFailed, this,
         [qWindow](const QString& error) {
@@ -1387,6 +1399,9 @@ void MenuActionController::registerCommands()
     catalog->add(QString::fromUtf8(vc3d::keybinds::shortcuts::OpenVolpkg.id), _openAct, file);
     catalog->add(QStringLiteral("save_project_as"), _saveProjectAsAct, file);
     catalog->add(QStringLiteral("attach_volume"), _attachVolumeAct, file);
+    if (_storeCommands) {
+        _storeCommands->registerCommands(*catalog, QObject::tr("Stores"));
+    }
     catalog->add(QStringLiteral("attach_normal_grid"), _attachNormalGridAct, file);
     catalog->add(QStringLiteral("import_umbilicus"), _importUmbilicusAct, file);
     catalog->add(QStringLiteral("remove_umbilicus"), _removeUmbilicusAct, file);
@@ -1426,6 +1441,7 @@ void MenuActionController::registerCommands()
 void MenuActionController::showCommandPalette()
 {
     if (_window) {
+        updateStoreCommands();
         CommandPalette::open(_window->commandCatalog(), vc3d::settingsFilePath(), _window);
     }
 }
@@ -2266,10 +2282,8 @@ void MenuActionController::refreshStoresMenu()
         if (hosted) name += QObject::tr(" [hosted]");
         return name.replace("&", "&&");
     };
-    _storesMenu->addAction(QObject::tr("Attach Store..."), this, [this]() { attachStore(false); })->setEnabled(project);
-    _storesMenu->addAction(QObject::tr("Attach Read-only Store..."), this, [this]() { attachStore(true); })->setEnabled(project);
-    _storesMenu->addAction(QObject::tr("Attach Hosted Store..."), this, [this]() { attachHostedStore(); })->setEnabled(project);
-    _storesMenu->addAction(tr("New Store..."), this, &MenuActionController::newStore)->setEnabled(project);
+    updateStoreCommands();
+    _storeCommands->addAttachActions(_storesMenu);
     _storesMenu->addSeparator();
     const std::vector<std::pair<std::string, QString>> kinds{
         {"surface", QObject::tr("Show Surfaces From")},
@@ -2307,8 +2321,7 @@ void MenuActionController::refreshStoresMenu()
         }
     }
     _storesMenu->addSeparator();
-    _storesMenu->addAction(QObject::tr("Import from Folder..."), this, &MenuActionController::importIntoObjectStore)
-        ->setEnabled(project);
+    _storeCommands->addImportAction(_storesMenu);
     auto* detach = _storesMenu->addMenu(QObject::tr("Detach Store"));
     detach->setEnabled(!attached.empty());
     for (const auto& attachment : attached)
@@ -2318,11 +2331,20 @@ void MenuActionController::refreshStoresMenu()
                 QMessageBox::critical(_window, QObject::tr("Cannot detach store"), QString::fromUtf8(error.what()));
             }
         });
-    if (project && vc3d::opendata::openDataProjectSample(*state.vpkg())) {
-        _storesMenu->addSeparator();
-        _storesMenu->addAction(QObject::tr("Reset Project to Open Data..."), this, &MenuActionController::resetOpenDataProject)
-            ->setEnabled(state.vpkg()->writable());
+    _storeCommands->addResetAction(_storesMenu);
+}
+
+void MenuActionController::updateStoreCommands()
+{
+    if (!_storeCommands || !_window || !_window->_state) return;
+    auto& state = *_window->_state;
+    StoreCommands::ProjectState project;
+    project.projectOpen = state.hasVpkg();
+    if (project.projectOpen) {
+        project.projectWritable = state.vpkg()->writable();
+        project.openDataProject = vc3d::opendata::openDataProjectSample(*state.vpkg()).has_value();
     }
+    _storeCommands->setProjectState(project);
 }
 
 void MenuActionController::importIntoObjectStore()
