@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import itertools
 import logging
 import math
+import platform
 import shutil
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -15,7 +18,12 @@ from typing import Any, Iterable, Sequence
 from urllib.parse import urlparse
 
 import numpy as np
-from vc_reader.reader import create_group, ome_multiscales, write_pyramid_level
+from vc_reader.reader import (
+    ZarrWriter,
+    create_group,
+    ome_multiscales,
+    write_pyramid_level,
+)
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
@@ -30,6 +38,7 @@ from vesuvius.ink_detection.data.geometry import (
     select_flat_pixels_via_stored_resolution,
 )
 from vesuvius.ink_detection.data.normalization import normalize_image
+from vesuvius.ink_detection.inference import resume_journal
 from vesuvius.ink_detection.inference.inference_runtime import (
     DEVICE_CHOICES,
     TargetModel,
@@ -117,6 +126,15 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("output_zarr", type=Path)
     parser.add_argument("--resolution", default="0")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Journal finished chunks so that rerunning the same command after an "
+            "interruption continues where it stopped. Starts a new output when none "
+            "exists; refuses an output made with different inputs or settings."
+        ),
+    )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument(
         "--num-workers", "--workers", dest="num_workers", type=int, default=4
@@ -153,6 +171,14 @@ def parse_args(argv: Sequence[str] | None = None):
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
     checks = (
+        (
+            not (args.resume and args.overwrite),
+            "--resume and --overwrite cannot be combined",
+        ),
+        (
+            not (args.resume and args.compile_model),
+            "--resume requires --no-compile",
+        ),
         (args.batch_size > 0, "--batch-size must be positive"),
         (args.num_workers >= 0, "--num-workers must be >= 0"),
         (args.prefetch_factor > 0, "--prefetch-factor must be positive"),
@@ -565,11 +591,13 @@ class ChunkAccumulator3D:
         target_chunks: set[ChunkId],
         contribution_counts: dict[ChunkId, int],
         chunk_shape_zyx: tuple[int, int, int],
+        on_flush: Callable[[ChunkId, np.ndarray], None] | None = None,
     ) -> None:
         self.output = output
         self.target_chunks = set(target_chunks)
         self.contribution_counts = dict(contribution_counts)
         self.chunk_shape_zyx = chunk_shape_zyx
+        self.on_flush = on_flush
         self.array_shape_zyx = tuple(int(value) for value in output.shape)
         self.seen_counts: dict[ChunkId, int] = {}
         self.buffers: dict[ChunkId, tuple[np.ndarray, np.ndarray]] = {}
@@ -650,6 +678,8 @@ class ChunkAccumulator3D:
         self.output[
             starts[0] : stops[0], starts[1] : stops[1], starts[2] : stops[2]
         ] = encoded
+        if self.on_flush is not None:
+            self.on_flush(chunk, encoded)
 
     def flush_remaining(self) -> None:
         for chunk in list(self.buffers):
@@ -934,10 +964,17 @@ def run_native_inference(
     plan: NativePlan,
     output,
     importance_map: np.ndarray,
+    target_chunks: Iterable[ChunkId] | None = None,
+    on_flush: Callable[[ChunkId, np.ndarray], None] | None = None,
 ) -> None:
-    """Execute native patch loading, prediction, and chunk accumulation."""
+    """Execute native patch loading, prediction, and chunk accumulation.
 
-    effective_batch_size = int(args.batch_size) * max(1, len(args.gpu_ids))
+    ``target_chunks`` restricts writing to a subset of the plan's chunks (a resumed run);
+    every such chunk keeps its planned contribution count, so the dataset must hold every
+    planned patch that overlaps it.
+    """
+
+    effective_batch_size = _effective_batch_size(args)
     loader_kwargs = {
         "dataset": dataset,
         "batch_size": effective_batch_size,
@@ -953,11 +990,15 @@ def run_native_inference(
             multiprocessing_context="spawn",
         )
     loader = DataLoader(**loader_kwargs)
+    targets = set(plan.target_chunks if target_chunks is None else target_chunks)
     accumulator = ChunkAccumulator3D(
         output=output,
-        target_chunks=set(plan.target_chunks),
-        contribution_counts=plan.contribution_counts,
+        target_chunks=targets,
+        contribution_counts={
+            chunk: plan.contribution_counts[chunk] for chunk in targets
+        },
         chunk_shape_zyx=plan.chunk_shape_zyx,
+        on_flush=on_flush,
     )
     autocast = (
         torch.autocast(
@@ -1072,25 +1113,263 @@ def summarize_plan(plan: NativePlan) -> None:
     )
 
 
-def run_command(args) -> int:
-    """Plan occupied work, then execute model and output lifecycles."""
+def _effective_batch_size(args) -> int:
+    return int(args.batch_size) * max(1, len(args.gpu_ids))
 
-    plan, payload, config = _plan_from_args(args)
-    summarize_plan(plan)
-    if args.plan_only:
-        return 0
-    bundle = _load_native_model(payload, config, args)
-    arrays = create_output_zarr(
-        args.output_zarr,
-        shape_zyx=plan.array_shape_zyx,
-        chunks_zyx=plan.chunk_shape_zyx,
-        overwrite=args.overwrite,
+
+# Arguments that cannot change a single output value. Every other argument, including any
+# added later, is part of the resume fingerprint, so a changed setting refuses to resume.
+RESUME_EXECUTION_ONLY_ARGS = frozenset(
+    {
+        "output_zarr",
+        "overwrite",
+        "resume",
+        "plan_only",
+        "num_workers",
+        "prefetch_factor",
+        "downsample_workers",
+        "cache_dir",
+        "cache_max_gb",
+        "log_level",
+    }
+)
+
+
+def _json_value(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _without_credentials(source: str) -> str:
+    """``source`` without URL userinfo, query or fragment, which can hold access tokens."""
+
+    if not is_url_like(source):
+        return source
+    parsed = urlparse(source)
+    return parsed._replace(
+        netloc=parsed.netloc.rpartition("@")[2], query="", fragment=""
+    ).geturl()
+
+
+def resume_fingerprint(args, plan: NativePlan) -> dict[str, dict[str, Any]]:
+    """Inputs (by content), output-defining settings, and the plan of a native run."""
+
+    settings = {
+        name: _json_value(value)
+        for name, value in sorted(vars(args).items())
+        if name not in RESUME_EXECUTION_ONLY_ARGS
+        and name not in {"checkpoint", "tifxyz_dir"}
+    }
+    volume = _open_shared_volume(
+        plan.volume_path,
+        args.resolution,
+        cache_dir=args.cache_dir,
+        cache_max_gb=args.cache_max_gb,
     )
+    # The CT volume is too large to hash. Hashing the raw input of the first, middle and
+    # last planned patches detects a volume replaced at the same path, not a local edit.
+    samples = sorted({0, len(plan.patches) // 2, len(plan.patches) - 1})
+    sample_digests = []
+    for index in samples:
+        patch = plan.patches[index]
+        starts = (patch.z0, patch.y0, patch.x0)
+        stops = tuple(start + size for start, size in zip(starts, plan.patch_size_zyx))
+        crop, _ = read_bbox_with_padding(volume, (*starts, *stops), fill_value=0)
+        sample_digests.append(
+            resume_journal.sha256_bytes(np.ascontiguousarray(crop).tobytes())
+        )
+    return {
+        "inputs": {
+            "checkpoint_sha256": resume_journal.sha256_file(Path(args.checkpoint)),
+            "tifxyz_sha256": {
+                name: resume_journal.sha256_file(path)
+                for name in ("x.tif", "y.tif", "z.tif", "meta.json")
+                if (path := Path(args.tifxyz_dir) / name).is_file()
+            },
+            "volume_path": _without_credentials(plan.volume_path),
+            "volume_dtype": str(np.dtype(volume.dtype)),
+            "volume_sample_sha256": resume_journal.canonical_digest(sample_digests),
+        },
+        "settings": settings,
+        "plan": {
+            "array_shape_zyx": list(plan.array_shape_zyx),
+            "chunk_shape_zyx": list(plan.chunk_shape_zyx),
+            "patch_size_zyx": list(plan.patch_size_zyx),
+            "stride_zyx": list(plan.stride_zyx),
+            "target_chunks": len(plan.target_chunks),
+            "target_chunks_sha256": resume_journal.canonical_digest(
+                [[c.z, c.y, c.x] for c in sorted(plan.target_chunks)]
+            ),
+            "patches": len(plan.patches),
+            "patches_sha256": resume_journal.canonical_digest(
+                [[p.z0, p.y0, p.x0] for p in plan.patches]
+            ),
+        },
+    }
+
+
+def _runtime_record(bundle: NativeModelBundle, gpu_ids) -> dict[str, Any]:
+    """Everything outside the arguments that can change a predicted value."""
+
+    device = bundle.device
+    if device.type == "cuda":
+        accelerator = ", ".join(
+            torch.cuda.get_device_name(gpu) for gpu in (gpu_ids or [device])
+        )
+    else:
+        accelerator = platform.processor() or platform.machine()
+    try:
+        vc_reader_version = importlib.metadata.version("vc_reader")
+    except importlib.metadata.PackageNotFoundError:
+        vc_reader_version = None
+    # The inference code itself, one entry per source file, so a refusal names the file.
+    package = Path(__file__).resolve().parents[2]  # .../vesuvius
+    code = {}
+    for subpackage in ("ink_detection", "models"):
+        code.update(
+            {
+                f"code:{subpackage}/{name}": digest
+                for name, digest in resume_journal.sha256_tree(
+                    package / subpackage
+                ).items()
+                if name.endswith(".py")
+            }
+        )
+    return {
+        **code,
+        "device": str(device.type),
+        "amp_dtype": str(bundle.amp_dtype),
+        "accelerator": accelerator,
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "cudnn": torch.backends.cudnn.version() if device.type == "cuda" else None,
+        "numpy": np.__version__,
+        "vc_reader": vc_reader_version,
+    }
+
+
+def open_output_zarr(
+    output_path: Path,
+    *,
+    shape_zyx: tuple[int, int, int],
+    chunks_zyx: tuple[int, int, int],
+    levels: int = DEFAULT_LEVELS,
+):
+    """Open an existing prediction pyramid for writing, checking its geometry."""
+
+    arrays = []
+    for level, shape in enumerate(pyramid_shapes(shape_zyx, levels)):
+        array = ZarrWriter.open(Path(output_path) / str(level), skip_empty=True)
+        chunks = tuple(min(chunks_zyx[axis], shape[axis]) for axis in range(3))
+        if tuple(array.shape) != tuple(shape) or tuple(array.chunks) != chunks:
+            raise resume_journal.ResumeRefused(
+                f"{output_path} level {level} has shape {array.shape} chunks "
+                f"{array.chunks}; this run needs shape {shape} chunks {chunks}"
+            )
+        arrays.append(array)
+    return arrays
+
+
+def _chunk_digest(encoded: np.ndarray) -> str:
+    return resume_journal.sha256_bytes(np.ascontiguousarray(encoded).tobytes())
+
+
+def verify_journalled_chunks(
+    level0, plan: NativePlan, journalled: Mapping[tuple[int, int, int], str]
+) -> tuple[set[ChunkId], set[ChunkId]]:
+    """Split journalled target chunks into (verified, damaged) by re-hashing stored data."""
+
+    verified, damaged = set(), set()
+    for key, digest in journalled.items():
+        chunk = ChunkId(*key)
+        if chunk not in plan.target_chunks:
+            continue
+        starts, stops = chunk_bounds(
+            chunk,
+            chunk_shape_zyx=plan.chunk_shape_zyx,
+            array_shape_zyx=plan.array_shape_zyx,
+        )
+        try:
+            stored = level0[
+                starts[0] : stops[0], starts[1] : stops[1], starts[2] : stops[2]
+            ]
+            ok = _chunk_digest(np.asarray(stored, dtype=np.uint8)) == digest
+        except Exception as exc:  # an unreadable chunk is recomputed, never trusted
+            LOGGER.warning("Resume: chunk %s is unreadable (%s)", key, exc)
+            ok = False
+        (verified if ok else damaged).add(chunk)
+    return verified, damaged
+
+
+def resume_patch_subset(
+    plan: NativePlan, remaining: set[ChunkId], effective_batch_size: int
+) -> list[PatchSpec]:
+    """Planned patches needed for ``remaining`` chunks, in whole original batches.
+
+    Keeping the original batch boundaries means every recomputed patch is predicted in
+    the same batch, and every remaining chunk receives the same contributions in the same
+    order, as in an uninterrupted run.
+    """
+
+    if not remaining:
+        return []
+    size = max(1, int(effective_batch_size))
+    subset = []
+    for start in range(0, len(plan.patches), size):
+        batch = plan.patches[start : start + size]
+        if any(
+            chunk in remaining
+            for patch in batch
+            for chunk in chunks_overlapping_box(
+                (patch.z0, patch.y0, patch.x0),
+                tuple(
+                    origin + extent
+                    for origin, extent in zip(
+                        (patch.z0, patch.y0, patch.x0), plan.patch_size_zyx
+                    )
+                ),
+                chunk_shape_zyx=plan.chunk_shape_zyx,
+                array_shape_zyx=plan.array_shape_zyx,
+            )
+        ):
+            subset.extend(batch)
+    return subset
+
+
+def _refuse_on_fingerprint_change(header, fingerprint, output_path) -> None:
+    if header.get("format") != resume_journal.JOURNAL_FORMAT:
+        raise resume_journal.ResumeRefused(
+            f"{output_path}: unsupported resume journal format {header.get('format')!r}"
+        )
+    differences = []
+    for section in ("inputs", "settings", "plan"):
+        recorded = header.get(section)
+        differences += [
+            f"{section}.{line}"
+            for line in resume_journal.describe_differences(
+                recorded if isinstance(recorded, dict) else {}, fingerprint[section]
+            )
+        ]
+    if differences:
+        raise resume_journal.ResumeRefused(
+            f"Refusing to resume {output_path}: it was made with different inputs or "
+            "settings. Nothing was changed. Differences (recorded -> requested):\n  "
+            + "\n  ".join(differences)
+            + "\nRerun with the original command, or use --overwrite to start again."
+        )
+
+
+def _run_patches(args, bundle, config, plan, output, patches, targets, on_flush):
     dataset = NativePatchDataset(
         tifxyz_dir=args.tifxyz_dir,
         volume_path=plan.volume_path,
         resolution=args.resolution,
-        patches=plan.patches,
+        patches=tuple(patches),
         patch_size_zyx=plan.patch_size_zyx,
         config=config,
         cache_dir=args.cache_dir,
@@ -1101,10 +1380,194 @@ def run_command(args) -> int:
         bundle=bundle,
         dataset=dataset,
         plan=plan,
-        output=arrays[0],
+        output=output,
         importance_map=create_importance_map(
             plan.patch_size_zyx, mode=args.blend_mode
         ),
+        target_chunks=targets,
+        on_flush=on_flush,
+    )
+
+
+def _resume_lock_path(output_path: Path) -> Path:
+    return output_path.with_name(output_path.name + ".resume.lock")
+
+
+def _refuse_unless_empty(output_path: Path, journal_path: Path) -> None:
+    """Allow restarting an output whose journal header is unreadable only if it is empty."""
+
+    if not journal_path.exists():
+        raise resume_journal.ResumeRefused(
+            f"Refusing to resume {output_path}: it has no resume journal (it was not "
+            "started with --resume). Nothing was changed. Use --overwrite to replace it."
+        )
+    lines = [line for line in journal_path.read_bytes().splitlines() if line.strip()]
+    try:
+        level0 = output_path / "0"
+        stored = ZarrWriter.open(level0).stored_chunks() if level0.exists() else []
+    except Exception:  # an unreadable level 0 cannot be proven empty
+        stored = [None]
+    if len(lines) > 1 or stored:
+        raise resume_journal.ResumeRefused(
+            f"Refusing to resume {output_path}: its resume journal header is unreadable "
+            "but the output already holds predictions. Nothing was changed. Inspect "
+            f"{journal_path}, or use --overwrite to replace the output."
+        )
+    # The header is written before any chunk is computed, so a lone unreadable header
+    # with an empty level 0 means the previous run stopped before predicting anything.
+    LOGGER.info("Resume: %s holds no predictions yet; starting it again", output_path)
+
+
+def run_resumable(args, plan: NativePlan, payload, config) -> int:
+    """Start or continue a journalled run of ``plan`` into ``args.output_zarr``."""
+
+    output_path = Path(args.output_zarr)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with resume_journal.exclusive_lock(_resume_lock_path(output_path)):
+        return _run_resumable_locked(args, plan, payload, config, output_path)
+
+
+def _run_resumable_locked(args, plan, payload, config, output_path: Path) -> int:
+    journal_path = output_path / resume_journal.JOURNAL_NAME
+    fingerprint = resume_fingerprint(args, plan)
+    state = resume_journal.read_journal(journal_path)
+
+    if output_path.exists() and state.header is None:
+        _refuse_unless_empty(output_path, journal_path)
+
+    if state.header is None:
+        bundle = _load_native_model(payload, config, args)
+        # An output published without its journal would be refused as a plain run's.
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{output_path.name}.", dir=output_path.parent)
+        )
+        try:
+            staged = staging / output_path.name
+            create_output_zarr(
+                staged,
+                shape_zyx=plan.array_shape_zyx,
+                chunks_zyx=plan.chunk_shape_zyx,
+            )
+            resume_journal.JournalWriter.create(
+                staged / resume_journal.JOURNAL_NAME,
+                {
+                    "format": resume_journal.JOURNAL_FORMAT,
+                    **fingerprint,
+                    "runtime": _runtime_record(bundle, args.gpu_ids),
+                },
+            ).close()
+            if output_path.exists():
+                shutil.rmtree(output_path)
+            staged.rename(output_path)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        arrays = open_output_zarr(
+            output_path,
+            shape_zyx=plan.array_shape_zyx,
+            chunks_zyx=plan.chunk_shape_zyx,
+        )
+        writer = resume_journal.JournalWriter(journal_path)
+        remaining = set(plan.target_chunks)
+        patches = list(plan.patches)
+        LOGGER.info("Resume journal started: %s", journal_path)
+    else:
+        _refuse_on_fingerprint_change(state.header, fingerprint, output_path)
+        arrays = open_output_zarr(
+            output_path,
+            shape_zyx=plan.array_shape_zyx,
+            chunks_zyx=plan.chunk_shape_zyx,
+        )
+        verified, damaged = verify_journalled_chunks(arrays[0], plan, state.chunks)
+        remaining = set(plan.target_chunks) - verified
+        stored = {ChunkId(*key) for key in arrays[0].stored_chunks()}
+        unjournalled = (stored & remaining) - damaged
+        patches = resume_patch_subset(plan, remaining, _effective_batch_size(args))
+        LOGGER.info(
+            "Resume: %d/%d chunks verified, %d damaged, %d written but not journalled, "
+            "%d torn journal lines; recomputing %d chunks from %d of %d patches",
+            len(verified),
+            len(plan.target_chunks),
+            len(damaged),
+            len(unjournalled),
+            state.torn_lines,
+            len(remaining),
+            len(patches),
+            len(plan.patches),
+        )
+        if not remaining:
+            LOGGER.info(
+                "Resume: every level-0 chunk of %s is verified; re-deriving the lower "
+                "levels from it",
+                output_path,
+            )
+        else:
+            bundle = _load_native_model(payload, config, args)
+            runtime = _runtime_record(bundle, args.gpu_ids)
+            recorded = state.header.get("runtime")
+            changes = resume_journal.describe_differences(
+                recorded if isinstance(recorded, dict) else {}, runtime
+            )
+            if changes:
+                raise resume_journal.ResumeRefused(
+                    f"Refusing to resume {output_path}: the software or hardware changed "
+                    "since it was started, so new chunks could differ from the existing "
+                    "ones. Nothing was changed. Differences (recorded -> now):\n  "
+                    + "\n  ".join(changes)
+                    + "\nRestore the original environment, or use --overwrite to start again."
+                )
+        # Unverified level-0 chunks are rewritten whole, and the lower levels (not
+        # journalled) are always rebuilt from the verified level 0. A skip-empty write of
+        # an all-zero chunk discards any stored key, so no stale chunk can survive either.
+        writer = resume_journal.JournalWriter(journal_path)
+
+    try:
+        if remaining:
+            _run_patches(
+                args,
+                bundle,
+                config,
+                plan,
+                arrays[0],
+                patches,
+                remaining,
+                lambda chunk, encoded: writer.chunk(
+                    (chunk.z, chunk.y, chunk.x), _chunk_digest(encoded)
+                ),
+            )
+        build_downsample_levels(
+            arrays,
+            level0_written_chunks=set(plan.target_chunks),
+            workers=args.downsample_workers,
+        )
+        writer.levels_done()
+    finally:
+        writer.close()
+    return 0
+
+
+def run_command(args) -> int:
+    """Plan occupied work, then execute model and output lifecycles."""
+
+    plan, payload, config = _plan_from_args(args)
+    summarize_plan(plan)
+    if args.plan_only:
+        return 0
+    if getattr(args, "resume", False):
+        return run_resumable(args, plan, payload, config)
+    bundle = _load_native_model(payload, config, args)
+    output_path = Path(args.output_zarr)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    # The existence check must be under the lock, or a resumable run started after it
+    # could be deleted.
+    with resume_journal.exclusive_lock(_resume_lock_path(output_path)):
+        arrays = create_output_zarr(
+            output_path,
+            shape_zyx=plan.array_shape_zyx,
+            chunks_zyx=plan.chunk_shape_zyx,
+            overwrite=args.overwrite,
+        )
+    _run_patches(
+        args, bundle, config, plan, arrays[0], plan.patches, None, None
     )
     build_downsample_levels(
         arrays,
@@ -1124,7 +1587,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
-    return run_command(args)
+    try:
+        return run_command(args)
+    except resume_journal.ResumeRefused as exc:
+        LOGGER.error("%s", exc)
+        return 2
 
 
 if __name__ == "__main__":
