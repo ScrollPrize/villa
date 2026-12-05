@@ -209,11 +209,14 @@ private:
         AlreadyAttached,
         VolumeIdConflict,
     };
+    // `namingCatalog`: the catalog `volume` was named with (VolumePkg::attachPreparedVolume).
     VolumeAttachResult attachVolumeToCurrentPackage(
         const std::shared_ptr<Volume>& volume,
         const QString& location,
         std::vector<std::string> tags = {},
-        const QString& preferredVolumeId = {});
+        const QString& preferredVolumeId = {},
+        std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog = nullptr,
+        QString* keptVolumeId = nullptr);
     void refreshCurrentVolumePackageUi(const QString& preferredVolumeId = QString());
     void syncVolumeSelectionControls(const QString& activeVolumeId = QString());
     QWidget* createAnnotationVolumeSelector(QWidget* parent);

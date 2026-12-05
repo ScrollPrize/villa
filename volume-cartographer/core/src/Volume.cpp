@@ -479,11 +479,10 @@ std::shared_ptr<Volume> Volume::NewFromUrl(
         Logger()->warn("Failed to load remote volume metadata for '{}': {}", remoteUrl, e.what());
     }
 
-    // Preserve the historical source cache name before project metadata can
-    // replace the annotation UUID (for example, with an open-data catalog ID).
-    // Upstream metadata UUIDs still name their existing caches; otherwise the
-    // name remains URL-derived. Every working level shares the physical pyramid's
-    // cache.
+    // The ID before project metadata can replace the annotation UUID (for example, with an
+    // Open Data catalog ID): the UUID in the scan's own metadata, else the URL-derived ID.
+    // Work saved while VC3D opened the scan without the catalog is bound to it.
+    vol->preCatalogId_ = vol->id();
 
     if (metadata.is_object()) {
         if (metadata.contains("voxelsize") && metadata["voxelsize"].is_number()) {

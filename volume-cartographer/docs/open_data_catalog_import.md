@@ -98,8 +98,18 @@ refreshed automatically.
 Project entries carry no catalog tags. What a remote volume shows is asked of the
 catalog the project was loaded with: `VolumePkg::catalogView(volumeId)` (sample,
 catalog volume, level, and whether it is the volume's own zarr or a dataset
-derived from it). Normal-grid and Lasagna entries are local caches whose remote
-marker records the published URL; `normalGridsCatalogView` and
+derived from it). A volume opened while the project had no catalog (the lookup
+failed) keeps the ID it was opened with for the rest of the session, even if a
+later attachment brings the catalog, and so does one the project's catalog did
+not list when it was opened: `catalogView` gives it no view, and its working
+levels reopen it under the same ID. Attaching such a scan again keeps the copy
+already open. Overlay checks still compare its catalog grid. Attach Remote Zarr
+names a scan with the latest cached catalog, so a scan listed by an Open Data
+refresh gets its catalog ID; the project takes that catalog unless it would move
+a volume it named with its catalog, in which case the attachment asks to reopen
+the project.
+Normal-grid and Lasagna entries are local caches whose remote marker records the
+published URL; `normalGridsCatalogView` and
 `lasagnaCatalogView` resolve it through the catalog. Normal grids and Lasagna pair
 with the open volume by catalog volume and level. Artifacts without
 `parameters.level` are not paired.
@@ -114,3 +124,28 @@ their original labels. Ordering within each priority group remains unchanged.
 An overlay is refused only when the catalog places it and the base volume in
 different frames (catalog volume and level, `VolumePkg::overlayCompatible`); a
 volume the catalog does not publish overlays any other.
+
+### Work saved under a pre-catalog ID
+
+A public scan opened without the catalog (before VC3D loaded it on first open,
+or while it could not be loaded) was named by the UUID in the scan's own Zarr
+metadata when it has one (PHerc 0172 does), or else by an ID derived from its
+URL, and surfaces, fibers and point collections saved then are bound to that
+ID. Once
+the scan is named by the catalog they are not shown, but they are not changed.
+To show them, register the identity from the old ID to the catalog ID in the
+store that holds them:
+
+1. Open the scan and, in the Project workspace, select that store for
+   Registrations. A registration is a record in the store, so back up the
+   store, not only the `.vcproj`; a hosted store needs it registered on the host.
+2. Choose Register Transform. When the open volume is a catalog scan's own zarr,
+   the dialog lists the scan's pre-catalog ID first, the ID VC3D gives the
+   scan's own zarr without the catalog (so both IDs name the same
+   full-resolution grid), with the identity matrix filled in. Keep both and
+   confirm. A prediction or another dataset
+   derived from a scan can lie on a coarser grid, so the dialog offers no default
+   for it; identity would misplace its objects.
+
+The objects keep their stored coordinates and `scale_factor`; queries in the
+catalog scan's frame now reach them through the registration.

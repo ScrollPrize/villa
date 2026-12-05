@@ -20,6 +20,8 @@
 
 struct VolumeAttachmentController::TaskResult {
     std::shared_ptr<Volume> volume;
+    // The catalog the volume was named with; the package records the volume with it.
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
     QString error;
 };
 
@@ -115,6 +117,8 @@ bool VolumeAttachmentController::start(
 
     const auto targetPackage = _window->_state->vpkg();
     const VolumeAttachmentRequest loadRequest = request;
+    // Used only when the catalog lookup below fails.
+    auto packageCatalog = targetPackage->catalog();
     auto* watcher = new QFutureWatcher<TaskResult>(this);
     connect(
         watcher,
@@ -150,16 +154,22 @@ bool VolumeAttachmentController::start(
                         request.selection == VolumeAttachmentSelection::SelectAttached
                             ? outcome.volumeId
                             : QString{};
+                    QString keptVolumeId;
                     const auto result = _window->attachVolumeToCurrentPackage(
                         task.volume,
                         request.location,
                         std::move(request.tags),
-                        preferredVolumeId);
+                        preferredVolumeId,
+                        std::move(task.catalog),
+                        &keptVolumeId);
                     if (result == CWindow::VolumeAttachResult::VolumeIdConflict) {
                         outcome.error = QObject::tr(
                             "A different volume with id '%1' is already attached.")
                                             .arg(outcome.volumeId);
                     } else {
+                        // The copy the project holds, which a reattachment can keep
+                        // under the ID it was first opened with (agent bridge too).
+                        if (!keptVolumeId.isEmpty()) outcome.volumeId = keptVolumeId;
                         outcome.success = true;
                         outcome.alreadyAttached =
                             result == CWindow::VolumeAttachResult::AlreadyAttached;
@@ -178,7 +188,7 @@ bool VolumeAttachmentController::start(
 
     _inFlight = true;
     watcher->setFuture(QtConcurrent::run(
-        [request = loadRequest]() {
+        [request = loadRequest, packageCatalog = std::move(packageCatalog)]() {
             TaskResult result;
             try {
                 const std::string location = request.location.toStdString();
@@ -187,10 +197,15 @@ bool VolumeAttachmentController::start(
                         request.tags.begin(), request.tags.end(),
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
+                    // Named as the project names it on every open (VolumePkg::loadCatalogFor).
+                    // The only catalog lookup of the attachment, off the GUI thread. The cached
+                    // catalog is the latest one (an Open Data refresh rewrites it), so a newly
+                    // listed scan is named as a reopen will name it.
+                    result.catalog = vc::project::openDataCatalogFor(location);
+                    if (!result.catalog) result.catalog = packageCatalog;
                     result.volume = Volume::NewFromUrl(
                         location,
-                        vc::project::catalogVolumeMetadata(
-                            vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl))).get(), location),
+                        vc::project::catalogVolumeMetadata(result.catalog.get(), location),
                         !anonymous);
                 } else {
                     result.volume = Volume::New(std::filesystem::path(location), nlohmann::json::object());

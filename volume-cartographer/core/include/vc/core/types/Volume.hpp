@@ -67,6 +67,9 @@ public:
     [[nodiscard]] const nlohmann::json& metadata() const noexcept { return metadata_; }
     [[nodiscard]] const std::string& remoteUrl() const noexcept { return remoteUrl_; }
     [[nodiscard]] const std::string& remoteLocator() const noexcept { return remoteLocator_; }
+    // The ID a remote scan has from its URL and its own Zarr metadata alone, before project or
+    // catalog naming: what VC3D named it without the Open Data catalog. Empty for a local one.
+    [[nodiscard]] const std::string& preCatalogId() const noexcept { return preCatalogId_; }
     // The disk cache root of a remote volume (its caches' root); empty for a local one.
     [[nodiscard]] std::filesystem::path remoteCacheRoot() const;
     // Source identity before project/catalog metadata overrides: annotation IDs
@@ -131,5 +134,6 @@ protected:
     bool hasExplicitVoxelSizeOverride_ = false;
     std::optional<std::int64_t> channel_, channelCount_;
     std::string sourceVolumeId_;
+    std::string preCatalogId_;
     vcr::zarr::Access remoteAccess_;
 };

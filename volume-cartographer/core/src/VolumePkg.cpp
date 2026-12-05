@@ -22,6 +22,7 @@
 #include "vc/core/util/Logging.hpp"
 #include "vc/core/util/RemoteUrl.hpp"
 #include "vc/core/util/NormalGridVolume.hpp"
+#include "vc/core/util/RemoteCacheSettings.hpp"
 #include <vc_reader/zarr.hpp>
 
 namespace fs = std::filesystem;
@@ -332,6 +333,23 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
     }
 }
 
+std::shared_ptr<const vcr::catalog::OpenDataManifest> openDataCatalogFor(const std::string& location)
+{
+    const std::string source(vcr::catalog::kDefaultManifestUrl);
+    const auto file = vcr::catalog::catalogCacheFile(source);
+    if (auto cached = vcr::catalog::cachedManifest(file)) return cached;
+    if (!vcr::zarr::isRemote(location) || !vcr::zarr::isPublicLocation(location) ||
+        vc::settings::remoteOffline() != vc::settings::RemoteOffline::Off)
+        return nullptr;
+    try {
+        return std::make_shared<const vcr::catalog::OpenDataManifest>(
+            vcr::catalog::loadCatalog(source, {file, false, 3600, 15}).manifest);
+    } catch (const std::exception& ex) {
+        Logger()->warn("Open Data catalog unavailable, so '{}' is named by its URL: {}", location, ex.what());
+        return nullptr;
+    }
+}
+
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest* catalog, const std::string& location)
 {
     auto metadata = nlohmann::json::object();
@@ -418,6 +436,21 @@ std::shared_ptr<VolumePkg> VolumePkg::open(const fs::path& path, const vc::proje
     p->readDocument();
     if (!opts.deferResolution) p->resolveAll();
     return p;
+}
+
+// A remote volume the catalog publishes is named by it (catalogVolumeMetadata), and objects
+// bound to that volume store the name. Callers pass the catalog only when it is already
+// cached; once something caches it (VC3D's Open Data catalog window, or vc_reader reading a
+// public volume's metadata), every later open names the volume by the catalog. Load it here
+// first (vc::project::openDataCatalogFor), so a project opened before then names its volumes
+// the same way, and later working-level changes see the same catalog.
+void VolumePkg::loadCatalogFor(const std::string& location)
+{
+    if (opts_.catalog || catalogLoadTried_ || !vcr::zarr::isRemote(location) ||
+        !vcr::zarr::isPublicLocation(location))
+        return;
+    catalogLoadTried_ = true;
+    opts_.catalog = vc::project::openDataCatalogFor(location);
 }
 
 bool VolumePkg::writable() const { return document_.writable(); }
@@ -655,7 +688,9 @@ bool VolumePkg::addVolumeEntry(const std::string& location, std::vector<std::str
 VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
     const std::string& location,
     std::vector<std::string> tags,
-    const std::shared_ptr<Volume>& volume)
+    const std::shared_ptr<Volume>& volume,
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog,
+    std::string* keptVolumeId)
 {
     if (location.empty() || !volume)
         throw std::invalid_argument("volume location and prepared volume are required");
@@ -665,6 +700,53 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
         const auto spec = vc::parseRemoteVolumeSpec(location);
         if (spec.hasBaseScaleSelector)
             persistedLocation = spec.portableLocator;
+        // A remote scan has one working-level entry, whose level the level control changes.
+        // Attached again at another level it is refused before anything changes, so no caller
+        // is told it has a grid the project does not hold, and no second entry's level changes
+        // can collide with the first's.
+        bool atThisLevel = false;
+        std::optional<int> atOtherLevel;
+        for (const auto& candidate : volumes_) {
+            if (!vcr::zarr::isRemote(candidate.location)) continue;
+            try {
+                const auto held = vc::parseRemoteVolumeSpec(candidate.location);
+                if (held.sourceUrl != spec.sourceUrl) continue;
+                if (held.baseScaleLevel == spec.baseScaleLevel) atThisLevel = true;
+                else atOtherLevel = held.baseScaleLevel;
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        if (atOtherLevel && !atThisLevel)
+            throw std::runtime_error("'" + location + "' is already in the project at working level " +
+                                     std::to_string(*atOtherLevel) +
+                                     "; change its level instead of attaching it again.");
+        // The volume's annotation frame and working levels follow the package's catalog, so the
+        // package must name it as the caller did. Nothing is fetched here: VC3D calls this on its
+        // GUI thread.
+        if (namingCatalog != opts_.catalog) {
+            if (!namingCatalog) {
+                if (vc::project::catalogVolumeMetadata(opts_.catalog.get(), location).contains("uuid"))
+                    throw std::runtime_error("The Open Data catalog became available while '" + location +
+                                             "' was loading; attach it again.");
+            } else {
+                // A newer catalog (an Open Data refresh) replaces the package's only if every
+                // volume the package named with its catalog keeps its frame under it.
+                for (const auto& entry : loadedVolumes_) {
+                    const auto& loaded = entry.second;
+                    if (!loaded->isRemote() || !catalogNamedVolumes_.contains(loaded->sourceVolumeId())) continue;
+                    const auto before = vc::project::catalogVolumeView(opts_.catalog.get(), loaded->remoteLocator());
+                    const auto after = vc::project::catalogVolumeView(namingCatalog.get(), loaded->remoteLocator());
+                    if (before.has_value() != after.has_value() ||
+                        (before && (!before->sameGrid(*after) || before->source != after->source)))
+                        throw std::runtime_error("The refreshed Open Data catalog places '" + loaded->remoteLocator() +
+                                                 "' differently; reopen the project before attaching '" + location +
+                                                 "'.");
+                }
+                // Volumes opened without a catalog keep their IDs (catalogView).
+                opts_.catalog = std::move(namingCatalog);
+                catalogLoadTried_ = true;
+            }
+        }
     }
     if (!loadedVolumeMatchesLocation(
             volume, persistedLocation, directory())) {
@@ -679,8 +761,21 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
                 persistedLocation,
                 directory());
         });
+    const auto copyOpenedFrom = [&](const vc::project::Entry& e) {
+        return std::find_if(loadedVolumes_.begin(), loadedVolumes_.end(), [&](const auto& candidate) {
+            return loadedVolumeMatchesLocation(candidate.second, e.location, directory());
+        });
+    };
     const bool backingEntryExists = entry != volumes_.end();
     const std::string volumeId = volume->id();
+    // The scan is already open from this entry, under the ID it was opened with: keep that copy,
+    // so the entry and the working levels of its views stay one, and report its ID.
+    if (backingEntryExists && !loadedVolumes_.contains(volumeId)) {
+        if (const auto kept = copyOpenedFrom(*entry); kept != loadedVolumes_.end()) {
+            if (keptVolumeId) *keptVolumeId = kept->first;
+            return AttachVolumeResult::AlreadyAttached;
+        }
+    }
     auto loaded = loadedVolumes_.find(volumeId);
     if (loaded != loadedVolumes_.end() &&
         !loadedVolumeMatchesLocation(
@@ -690,6 +785,7 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
 
     const bool insertVolume = loaded == loadedVolumes_.end();
     const bool insertEntry = !backingEntryExists;
+    if (keptVolumeId) *keptVolumeId = volumeId;
     if (!insertVolume && !insertEntry)
         return AttachVolumeResult::AlreadyAttached;
 
@@ -699,8 +795,11 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
         writeEntry("volume", added);
         volumes_.push_back(std::move(added));
     }
-    if (insertVolume)
+    if (insertVolume) {
         loadedVolumes_.emplace(volumeId, volume);
+        if (volume->isRemote() && vc::project::catalogVolumeView(opts_.catalog.get(), volume->remoteLocator()))
+            catalogNamedVolumes_.insert(volume->sourceVolumeId());
+    }
 
     if (backingEntryExists && !entry->tags.empty())
         volumeTagsByID_[volumeId] = entry->tags;
@@ -954,7 +1053,9 @@ bool VolumePkg::setVolumeLevel(const std::string& volumeId, int level)
 
     // Opened before the entry changes: a level that fails to open leaves the
     // project and the loaded volume as they were.
-    auto reopened = openRemoteVolumeEntry(updated, opts_.catalog.get());
+    // Named as the volume was first opened, with or without the catalog.
+    auto reopened = openRemoteVolumeEntry(
+        updated, catalogNamedVolumes_.contains(loaded->second->sourceVolumeId()) ? opts_.catalog.get() : nullptr);
     if (reopened->id() != loaded->second->sourceVolumeId())
         throw std::runtime_error("volume " + volumeId + " opens as " + reopened->id() + " at level " +
                                  std::to_string(level));
@@ -1077,17 +1178,27 @@ std::vector<std::string> VolumePkg::volumeTags(const std::string& volumeId) cons
     return it->second;
 }
 
-std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogView(const std::string& volumeId) const
+std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogGrid(const std::string& volumeId) const
 {
     const auto loaded = loadedVolumes_.find(volumeId);
     if (!opts_.catalog || loaded == loadedVolumes_.end() || !loaded->second->isRemote()) return std::nullopt;
     return opts_.catalog->volumeAt(loaded->second->remoteUrl(), loaded->second->baseScaleLevel());
 }
 
+std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogView(const std::string& volumeId) const
+{
+    const auto loaded = loadedVolumes_.find(volumeId);
+    if (loaded == loadedVolumes_.end() || !loaded->second->isRemote() ||
+        !catalogNamedVolumes_.contains(loaded->second->sourceVolumeId()))
+        return std::nullopt;
+    return catalogGrid(volumeId);
+}
+
 bool VolumePkg::overlayCompatible(const std::string& baseId, const std::string& overlayId) const
 {
-    const auto base = catalogView(baseId);
-    const auto overlay = catalogView(overlayId);
+    // Geometry only, so every remote volume the catalog places is checked, whatever its ID.
+    const auto base = catalogGrid(baseId);
+    const auto overlay = catalogGrid(overlayId);
     return !base || !overlay || base->sameGrid(*overlay);
 }
 
@@ -1103,6 +1214,7 @@ bool VolumePkg::isRemote() const
 void VolumePkg::resolveAll()
 {
     loadedVolumes_.clear();
+    catalogNamedVolumes_.clear();
     volumeTagsByID_.clear();
     resolvedNormalGridPaths_.clear();
     struct RemoteVolumeResult {
@@ -1119,6 +1231,7 @@ void VolumePkg::resolveAll()
     }
 
     std::vector<RemoteVolumeResult> remoteResults(volumes_.size());
+    for (const auto i : remoteIndices) loadCatalogFor(volumes_[i].location);
     if (!remoteIndices.empty()) {
         auto loadRemote = [this, &remoteResults](std::size_t i) {
             const auto& entry = volumes_[i];
@@ -1186,7 +1299,11 @@ void VolumePkg::resolveAll()
                            entry.location, resolved.error);
             continue;
         }
-        try { registerVolumeViews(resolved.volume, entry); }
+        try {
+            registerVolumeViews(resolved.volume, entry);
+            if (vc::project::catalogVolumeView(opts_.catalog.get(), resolved.volume->remoteLocator()))
+                catalogNamedVolumes_.insert(resolved.volume->id());
+        }
         catch (const std::exception& ex) {
             if (opts_.failOnRemoteError) throw;
             Logger()->warn("Failed to load remote volume '{}': {}", entry.location, ex.what());
@@ -1244,8 +1361,11 @@ void VolumePkg::resolveVolumeEntry(const vc::project::Entry& e)
                                e.location, kDirectRemoteZarrRequired);
                 return;
             }
+            loadCatalogFor(e.location);
             auto v = openRemoteVolumeEntry(e, opts_.catalog.get());
             registerVolumeViews(v, e);
+            if (vc::project::catalogVolumeView(opts_.catalog.get(), v->remoteLocator()))
+                catalogNamedVolumes_.insert(v->id());
             return;
         } catch (const std::exception& ex) {
             if (opts_.failOnRemoteError) {
@@ -1333,4 +1453,15 @@ vc::project::AnnotationVolume vc::project::annotationVolume(const VolumePkg* pkg
     }
     const double scale = std::ldexp(1.0, -volume.baseScaleLevel());
     return {{volume.sourceVolumeId(), scale}, positive(volume.voxelSize() * scale)};
+}
+
+std::optional<std::string> vc::project::preCatalogScanId(const VolumePkg* pkg, const Volume& volume)
+{
+    const auto view = pkg ? pkg->catalogView(volume.id()) : std::nullopt;
+    if (!view || !view->source || !volume.isRemote()) return std::nullopt;
+    // Named as Volume::NewFromUrl names the scan before any catalog or project metadata, which
+    // is the ID that work saved without the catalog is bound to.
+    const auto& id = volume.preCatalogId();
+    if (id.empty() || id == view->volumeId) return std::nullopt;
+    return id;
 }

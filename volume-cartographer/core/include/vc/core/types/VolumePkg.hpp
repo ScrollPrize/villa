@@ -65,6 +65,11 @@ std::optional<vcr::catalog::OpenDataVolumeView> catalogVolumeView(const vcr::cat
 // catalog volume's ID at every level and the voxel size of the opened grid.
 // Empty for other locations.
 nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest*, const std::string& location);
+// The catalog to name `location` with: the cached one or, for a public remote location
+// with none cached and remote access online, the catalog loaded the way vc_reader loads it
+// for volume metadata (its cache file, one-hour reuse, 15 s timeout). nullptr otherwise,
+// and when loading fails (the location then keeps its URL-derived ID).
+std::shared_ptr<const vcr::catalog::OpenDataManifest> openDataCatalogFor(const std::string& location);
 
 // The open volume's voxels in the store: those of the volume objects made on it
 // are kept in (the catalog volume it shows, so every working level and derived
@@ -129,11 +134,21 @@ public:
 
     bool addVolumeEntry(const std::string& location, std::vector<std::string> tags = {});
     // Record an already-loaded volume and its tags as one project change.
-    // `volume` must have been loaded from `location`.
+    // `volume` must have been loaded from `location`, named with `namingCatalog` (nullptr when
+    // the caller had no catalog). The package keeps that catalog when it has none, or when it
+    // is newer (an Open Data refresh) and names every volume already open the same way, so the
+    // volume's working-level changes name it the same way; nothing is fetched here.
+    // A scan has one entry and one loaded copy: attaching it again at its working level keeps
+    // both (AlreadyAttached); at another working level it throws std::runtime_error before
+    // anything changes (the level control changes a scan's level). `keptVolumeId`, when given,
+    // receives the ID of the copy the package holds afterwards, which can differ from
+    // `volume`'s.
     AttachVolumeResult attachPreparedVolume(
         const std::string& location,
         std::vector<std::string> tags,
-        const std::shared_ptr<Volume>& volume);
+        const std::shared_ptr<Volume>& volume,
+        std::shared_ptr<const vcr::catalog::OpenDataManifest> namingCatalog = nullptr,
+        std::string* keptVolumeId = nullptr);
     bool addNormalGridEntry(const std::string& location, std::vector<std::string> tags = {});
     bool addLasagnaDatasetEntry(const std::string& location,
                                 std::vector<std::string> tags = {});
@@ -189,7 +204,9 @@ public:
 
     // The catalog the package was loaded with (LoadOptions::catalog).
     [[nodiscard]] const std::shared_ptr<const vcr::catalog::OpenDataManifest>& catalog() const { return opts_.catalog; }
-    // What a loaded remote volume shows in that catalog; nullopt for other volumes.
+    // What a loaded remote volume shows in that catalog; nullopt for other volumes, including a
+    // catalog scan opened under its URL-derived ID before the package had the catalog (it keeps
+    // that ID, its annotation frame and its working levels for the rest of the session).
     [[nodiscard]] std::optional<vcr::catalog::OpenDataVolumeView> catalogView(const std::string& volumeId) const;
     // An overlay samples in the base volume's voxels; refused only when the
     // catalog places the two on different grids (catalog volume and level).
@@ -207,6 +224,7 @@ private:
     std::filesystem::path path_;
     std::string name_;
     vc::project::LoadOptions opts_;
+    bool catalogLoadTried_ = false;
 
     std::vector<vc::project::Entry> volumes_;
     std::vector<vc::project::Entry> normalGrids_;
@@ -220,14 +238,22 @@ private:
     std::string currentVolumeId_;
 
     std::map<std::string, std::shared_ptr<Volume>> loadedVolumes_;
+    // Source IDs of loaded remote volumes the package's catalog listed when they were opened. One
+    // opened before the package had a catalog that listed it keeps its URL-derived ID, so the
+    // catalog gives it no view.
+    std::set<std::string> catalogNamedVolumes_;
     std::map<std::string, std::vector<std::string>> volumeTagsByID_;
     std::vector<std::filesystem::path> resolvedNormalGridPaths_;
 
     void resolveAll();
     void resolveVolumeEntry(const vc::project::Entry& e);
+    // Loads the Open Data catalog before a public remote volume is named, when the caller had none cached.
+    void loadCatalogFor(const std::string& location);
     bool registerVolumeViews(const std::shared_ptr<Volume>& volume, const vc::project::Entry& entry,
                              bool replace = false);
     void resolveNormalGridEntry(const vc::project::Entry& e);
+    // The catalog grid a loaded remote volume lies on, whatever ID it was opened under.
+    std::optional<vcr::catalog::OpenDataVolumeView> catalogGrid(const std::string& volumeId) const;
 
     // Read resources and view state from the document.
     void readDocument();
@@ -244,4 +270,10 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
+// The ID a catalog scan had when VC3D opened it without the catalog (Volume::preCatalogId:
+// the UUID in the scan's own Zarr metadata when it has one, as PHerc 0172 does, else the ID
+// derived from its URL), offered for recovering work saved under it. Only for a scan's own zarr
+// named by the catalog, so both IDs name the same full-resolution grid; nullopt otherwise,
+// including predictions and other datasets derived from a scan, whose grid can be coarser.
+std::optional<std::string> preCatalogScanId(const VolumePkg* pkg, const Volume& volume);
 }

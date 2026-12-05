@@ -148,15 +148,43 @@ void VolumeRegistrationsPanel::registerTransform()
         volumes.insert(registration.source);
         volumes.insert(registration.target);
     }
+    // A catalog scan opened before VC3D had the Open Data catalog was named by the UUID in its
+    // own Zarr metadata, or else by an ID derived from its URL, and work saved then is bound to
+    // that ID. Offered only when that ID names this scan's own full-resolution grid, where the
+    // identity registered from it, in the store that holds that work, shows the work here.
+    std::string historical = vc::project::preCatalogScanId(_state->vpkg().get(), *volume).value_or(std::string{});
+    if (historical == target) historical.clear();
     volumes.erase(target);
+    if (!historical.empty()) {
+        volumes.erase(historical);
+        source->addItem(QString::fromStdString(historical));
+    }
     for (const auto& id : volumes) source->addItem(QString::fromStdString(id));
-    source->setCurrentText({});
+    source->setCurrentText(QString::fromStdString(historical));
     form->addRow(tr("Source volume"), source);
+    if (!historical.empty()) {
+        auto* note = new QLabel(tr("%1 is the ID this scan had when VC3D opened it without the Open Data catalog. "
+                                   "To show work saved under it, register the identity matrix from it in the "
+                                   "store that holds that work.").arg(QString::fromStdString(historical)),
+                                &dialog);
+        note->setWordWrap(true);
+        form->addRow(note);
+    }
     auto* name = new QLineEdit(&dialog);
     name->setPlaceholderText(tr("e.g. the registration's provenance"));
     form->addRow(tr("Name"), name);
     auto* matrix = new QPlainTextEdit(&dialog);
-    matrix->setPlaceholderText(QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 1 0"));
+    const QString identity = QStringLiteral("1 0 0 0\n0 1 0 0\n0 0 1 0");
+    matrix->setPlaceholderText(identity);
+    if (!historical.empty()) matrix->setPlainText(identity);
+    // Identity belongs to the pre-catalog ID only: another source needs its own matrix.
+    connect(source, &QComboBox::currentTextChanged, matrix, [=](const QString& text) {
+        const bool fromHistorical = !historical.empty() && text == QString::fromStdString(historical);
+        if (fromHistorical && matrix->toPlainText().trimmed().isEmpty())
+            matrix->setPlainText(identity);
+        else if (!fromHistorical && matrix->toPlainText() == identity)
+            matrix->clear();
+    });
     form->addRow(tr("Matrix"), matrix);
     form->addRow(new QLabel(tr("Three or four rows of four numbers mapping full-resolution source-volume voxels "
                                "(x, y, z) to full-resolution voxels of %1.").arg(QString::fromStdString(target)),
