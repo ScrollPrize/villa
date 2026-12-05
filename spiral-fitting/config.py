@@ -60,6 +60,7 @@ _PREPARED_INPUT_FIELDS = {
     "dense_spacing_mode",
     "fiber_min_point_spacing",
     "fiber_constraint_cut_turns",
+    "fiber_exclude_uuids_path",
     "fiber_largest_cc_min_winding",
     "fiber_largest_cc_min_percentile",
     "fiber_outlier_margin_turns",
@@ -508,6 +509,7 @@ class Config:
         # turns are cut and its components found again
         # (fiber_constraint_cut); None or 0 keeps the run's components.
         self.fiber_constraint_cut_turns = 4.0
+        self.fiber_exclude_uuids_path = ""
         # The fiber CC loss (fiber_cc_loss): the largest component's gauge
         # and outlier backstop, the Huber width, the other components' DT-target
         # cadence, the vertical fibers' outward shift and the label health

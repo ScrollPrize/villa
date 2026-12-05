@@ -25,6 +25,7 @@ transform, and sets ``w_s = w - c`` at the kept points; fiber_cc_loss reads
 them.
 """
 import dataclasses
+import hashlib
 import json
 import math
 import time
@@ -264,6 +265,9 @@ class WindingSolve:
     w_s: np.ndarray = None
     n0: np.ndarray = None
     constraint_cut: dict = None
+    # The fibers dropped by an exclusion list (read_fiber_uuid_list): its
+    # log ``lines`` and checkpoint ``identity``; None without one.
+    exclusion: dict = None
 
     def fiber_name(self, index):
         return str(uuid.UUID(bytes=self.fiber_uuid[index].tobytes()))
@@ -272,15 +276,20 @@ class WindingSolve:
         """The startup log lines."""
         kept_fibers = np.unique(self.point_fiber)
         in_largest = int((self.fiber_cc[kept_fibers] == self.largest_cc).sum())
-        without_row = self.store_fiber_count - len(self.fiber_uuid) - self.disabled_count
+        excluded = self.exclusion['dropped'] if self.exclusion else 0
+        without_row = (self.store_fiber_count - len(self.fiber_uuid) - self.disabled_count
+                       - excluded)
         z0, z1 = self.z_window
         return [
             f'winding solve: run {self.run_uuid} (handedness {self.handedness:+d}) of '
             f'{self.store_fiber_count:,} fibers: {len(self.fiber_uuid):,} in the run; '
-            f'dropped {without_row:,} without a run row and {self.disabled_count:,} '
-            f'disabled; '
-            f'{int((self.family == FAMILY_H).sum()):,} H, '
+            + (f'dropped {without_row:,} without a run row, {self.disabled_count:,} '
+               f'disabled and {excluded:,} excluded; ' if self.exclusion else
+               f'dropped {without_row:,} without a run row and {self.disabled_count:,} '
+               f'disabled; ')
+            + f'{int((self.family == FAMILY_H).sum()):,} H, '
             f'{int((self.family == FAMILY_V).sum()):,} V',
+            *(self.exclusion['lines'] if self.exclusion else []),
             *(self.constraint_cut['lines'] if self.constraint_cut else []),
             f'winding solve: {len(self.cc_component):,} components'
             + (' after the constraint cut' if self.constraint_cut else '') + ', largest '
@@ -320,6 +329,40 @@ class WindingSolve:
                 f'99th-percentile deviation {spread:.4f} turns over {len(self.w):,} points')
 
 
+def read_fiber_uuid_list(path):
+    """The fiber UUIDs a text file lists, uint8 [N, 16] in sorted byte order
+    without repeats: one per line, written as the 32 hex digits of the 16
+    stored bytes (``bytes.hex()`` of a ``fiber_uuid`` row, which is also
+    ``uuid.UUID(bytes=row).hex``; the dashed form is accepted). Blank lines
+    and text after '#' are ignored. A malformed line is refused
+    (WindingSolveError)."""
+    rows = []
+    with open(path) as stream:
+        for number, line in enumerate(stream, 1):
+            text = line.split('#', 1)[0].strip()
+            if not text:
+                continue
+            try:
+                rows.append(uuid.UUID(text).bytes)
+            except ValueError:
+                raise WindingSolveError(
+                    f'{path}:{number}: not a fiber UUID (32 hex digits): {text!r}') from None
+    if not rows:
+        return np.zeros((0, 16), dtype=np.uint8)
+    keys = np.unique(np.array(rows, dtype='S16'))
+    return np.frombuffer(b''.join(bytes(key).ljust(16, b'\0') for key in keys),
+                         dtype=np.uint8).reshape(-1, 16).copy()
+
+
+def _exclusion_identity(matched_uuids):
+    """What identifies an exclusion in a checkpoint: the fibers of the run it
+    dropped (their count and the SHA-256 of their sorted UUID bytes), not the
+    list's path or the UUIDs it names outside the run."""
+    keys = np.sort(np.ascontiguousarray(matched_uuids, dtype=np.uint8).view('S16').reshape(-1))
+    digest = hashlib.sha256(b''.join(bytes(key).ljust(16, b'\0') for key in keys)).hexdigest()
+    return {'fibers': int(len(keys)), 'sha256': digest}
+
+
 def _run_settings(reader, run_uuid):
     """``(stage, settings)`` of the run's row in the runs table."""
     from vc_object_store import fiber_graph_solve_table
@@ -355,6 +398,7 @@ def _consumed_position(run_reader, fiber_source, fibers_path):
 def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
                        fit_scale, axis_xyz, spiral_outward_sense, z_window,
                        min_point_spacing, constraint_cut_turns=None,
+                       exclude_fiber_uuids=None, exclude_source='',
                        chunk_fibers=READ_CHUNK_FIBERS):
     """Read one winding solve (WindingSolve) for a fit.
 
@@ -366,6 +410,14 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
     ``constraint_cut_turns`` (fiber_constraint_cut_turns) cuts the crossings
     the solve violates by more than that many turns and uses the components
     of the rest (fiber_constraint_cut); None or non-positive keeps the run's.
+    ``exclude_fiber_uuids`` (uint8 [N, 16], read_fiber_uuid_list of the file
+    ``exclude_source``) drops the run's fibers it names as if their rows were
+    disabled, before anything else is derived from the run: they have no
+    points, take no part in the rebuilt crossings, and so neither hold a
+    component together after the constraint cut nor count towards the
+    largest. Without the cut the run's own components are kept (an excluded
+    fiber cannot split them; only their fiber counts change). Listed UUIDs
+    not in the run are counted and reported, not refused.
     """
     from vc_object_store import CollectionReader, ObjectStore, pack_winding_geometry
     from object_store_inputs import ObjectFrame
@@ -397,6 +449,15 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
     values, valid = values[enabled], valid[enabled]
     required = [index[name] for name in ('family', 'enabled', 'selected_winding', 'component')]
     fiber_uuid = np.ascontiguousarray(columns['fiber_uuid'][enabled])
+    excluded_uuid = None
+    if exclude_fiber_uuids is not None:
+        from fiber_constraint_cut import _align
+        listed = np.ascontiguousarray(exclude_fiber_uuids, dtype=np.uint8).reshape(-1, 16)
+        drop = _align(listed, fiber_uuid) >= 0
+        excluded_uuid = fiber_uuid[drop]
+        unmatched = listed[_align(fiber_uuid, listed) < 0]
+        values, valid = values[~drop], valid[~drop]
+        fiber_uuid = np.ascontiguousarray(fiber_uuid[~drop])
     name = lambda i: str(uuid.UUID(bytes=fiber_uuid[i].tobytes()))  # noqa: E731
     unusable = ~valid[:, required].all(axis=1)
     unusable |= values[:, index['enabled']] != 1
@@ -419,6 +480,8 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
         packed = []
         with CollectionReader(run_store_path) as reader:
             measurements = read_measurements(reader, run_uuid, settings, fiber_uuid, volume_uuid)
+        if excluded_uuid is not None:
+            measurements['fibers_excluded'] = int(len(excluded_uuid))
         read_seconds = time.perf_counter() - started
 
     with ObjectStore.open(str(fibers_path), read_only=True, position=position) as store:
@@ -480,6 +543,12 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
             piece_fiber.append(owner[keep][np.searchsorted(piece, pieces)])
             del zyx, w
 
+    exclusion = None
+    if excluded_uuid is not None:
+        exclusion = _exclusion_report(
+            fibers_path, position, volume_uuid, frame, (z0, z1), excluded_uuid, unmatched,
+            exclude_source, chunk_fibers)
+
     constraint_cut = None
     if cutting:
         constraint_cut = _cut_constraints(
@@ -510,7 +579,46 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
         zyx=joined(kept_zyx, np.float32, (0, 3)), w=joined(kept_w, np.float64),
         point_fiber=joined(kept_fiber, np.int64),
         piece_offsets=np.concatenate([[0], np.cumsum(joined(piece_lengths, np.int64))]),
-        piece_fiber=joined(piece_fiber, np.int64), constraint_cut=constraint_cut)
+        piece_fiber=joined(piece_fiber, np.int64), constraint_cut=constraint_cut,
+        exclusion=exclusion)
+
+
+def _exclusion_report(fibers_path, position, volume_uuid, frame, z_window, excluded_uuid,
+                      unmatched, source, chunk_fibers):
+    """The log lines and identity of an exclusion: how many listed fibers
+    were in the run and dropped, how many listed UUIDs were not (a few
+    named), and how many of the dropped fibers' vertices lay in the z
+    window (read here for the count only, before thinning)."""
+    from vc_object_store import CollectionReader
+    z0, z1 = z_window
+    window_points, window_fibers = 0, 0
+    if len(excluded_uuid):
+        with CollectionReader(fibers_path, position=position) as reader:
+            for begin in range(0, len(excluded_uuid), chunk_fibers):
+                chunk = excluded_uuid[begin:begin + chunk_fibers]
+                read = reader.geometry_array_columns(
+                    chunk, 'line_points', object_kind='fiber', volume=volume_uuid,
+                    expected_position=position)
+                geometry = read['geometry']
+                offsets = np.asarray(geometry.offsets, dtype=np.int64)
+                z = frame.xyz_to_fit_zyx(geometry.values)[:, 0]
+                inside = (z >= z0) & (z < z1)
+                window_points += int(inside.sum())
+                owner = np.repeat(np.arange(len(chunk)), np.diff(offsets))
+                window_fibers += int(len(np.unique(owner[inside])))
+    named = ', '.join(str(uuid.UUID(bytes=row.tobytes())) for row in unmatched[:3])
+    lines = [
+        f'winding solve: fiber exclusion list {source or "(given)"}: '
+        f'{len(excluded_uuid) + len(unmatched):,} UUIDs, {len(excluded_uuid):,} of the run\'s '
+        f'fibers dropped ({window_fibers:,} of them in the z window, with {window_points:,} '
+        f'vertices there before thinning); {len(unmatched):,} not in the run'
+        + (f' (e.g. {named})' if len(unmatched) else '')
+        + ' (unknown, disabled or without a run row)']
+    return {'lines': lines, 'identity': _exclusion_identity(excluded_uuid),
+            'listed': int(len(excluded_uuid) + len(unmatched)),
+            'dropped': int(len(excluded_uuid)), 'not_in_run': int(len(unmatched)),
+            'window_fibers': window_fibers, 'window_points': window_points,
+            'source': str(source)}
 
 
 def _cut_constraints(measurements, family, selected_winding, component, packed, axis_xyz,

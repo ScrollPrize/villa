@@ -11,7 +11,7 @@ import torch
 from config import Config, FitConfig
 
 
-def _finished_fixture_fit(tmp_path, monkeypatch, **extra_config):
+def _finished_fixture_fit(tmp_path, monkeypatch, with_fibers=False, **extra_config):
     """A 12-step CPU fit with the fiber loss on the object-store fixture
     (test_fiber_smoke_fit's), saved finished, and its input manifest."""
     pytest.importorskip('vc_object_store')
@@ -66,6 +66,8 @@ def _finished_fixture_fit(tmp_path, monkeypatch, **extra_config):
         'winding_solve': {'fibers': solve['fibers'], 'run_store': solve['run_store'],
                           'run_uuid': solve['run_uuid']}}))
     source = fit.spiral_and_transform.gap_expander_params.combined_logits().detach().clone()
+    if with_fibers:
+        return checkpoint, str(manifest), source, fit.fiber_solve
     return checkpoint, str(manifest), source
 
 

@@ -222,6 +222,7 @@ def build_crossings(measurements, family, geometry, axis_xyz, handedness):
     graph = dict(measurements)
     measurements.clear()
     run_uuid, settings = graph['run_uuid'], graph['settings']
+    excluded = int(graph.get('fibers_excluded', 0))
     offsets, arc, xyz, turns = geometry
     axis = np.ascontiguousarray(axis_xyz, dtype=np.float64)
     native = PackedWindingGeometry(offsets, arc, xyz, turns, axis, SEAM_ANGLE, int(handedness))
@@ -259,9 +260,10 @@ def build_crossings(measurements, family, geometry, axis_xyz, handedness):
     recorded = int(settings.get('automatic_used', -1))
     filtered = int(settings.get('automatic_crossing_filtered', 0))
     lines = [f'fiber constraints: {used:,} usable crossings of {read:,} measured '
-             f'(the run recorded {recorded:,})']
+             + (f'(without the {excluded:,} excluded fibers\' ones; the run recorded '
+                f'{recorded:,} with them)' if excluded else f'(the run recorded {recorded:,})')]
     caveats = []
-    if filtered:
+    if filtered and not excluded:
         caveats.append(f'its crossing filter removed {filtered:,} crossings this build cannot '
                        f'identify, so {used - recorded:,} extra ones are rebuilt and scored')
     unread = [name for name, present in (
@@ -273,7 +275,7 @@ def build_crossings(measurements, family, geometry, axis_xyz, handedness):
                        'kept joined, never cut')
     if caveats:
         lines.append('fiber constraints: NOT FULLY REPRODUCED: the run: ' + '; '.join(caveats))
-    if not filtered and recorded >= 0 and used != recorded:
+    if not excluded and not filtered and recorded >= 0 and used != recorded:
         lines.append(f'fiber constraints: WARNING: {used:,} usable crossings rebuilt, the run '
                      f'recorded {recorded:,}: the rebuild does not select the run\'s crossings')
     return a, b, target, lines

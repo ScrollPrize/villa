@@ -14,7 +14,8 @@ steps through the fit's own step (FitContext.step: the same losses at the
 configuration's weights, gradients and optimizer), with a fresh learning-rate
 schedule from --lr down to --lr-final-factor times it over the steps. The
 loss configuration (the penalties' weights, norms, order) comes from
---overrides on top of the checkpoint's.
+--overrides on top of the checkpoint's; those that shape what is read (e.g.
+fiber_exclude_uuids_path) apply before the inputs load.
 
 Then, in a NEW output directory, it writes the final outputs exactly as a fit
 does (FitContext.write_final_outputs: a multi-scale table collapsed into one
@@ -93,17 +94,21 @@ def parse_overrides(text):
     return overrides
 
 
-def check_overrides(config, overrides):
-    """Refuse unknown keys and model keys other than the gap lattice's, and
-    validate the result. Returns the configuration with the overrides."""
-    defaults = Config().as_dict()
-    unknown = sorted(set(overrides) - set(defaults))
+def check_override_keys(overrides):
+    """Refuse unknown keys and model keys other than the gap lattice's."""
+    unknown = sorted(set(overrides) - set(Config().as_dict()))
     if unknown:
         raise SystemExit(f'unknown configuration keys: {unknown}')
     frozen = sorted(key for key in overrides
                     if key.startswith('model_') and key not in GAP_LATTICE_KEYS)
     if frozen:
         raise SystemExit(f'a refit cannot change the frozen model: {frozen}')
+
+
+def check_overrides(config, overrides):
+    """check_override_keys, then validate ``config`` with the overrides.
+    Returns the configuration with the overrides."""
+    check_override_keys(overrides)
     merged = dict(config)
     merged.update(overrides)
     try:
@@ -160,9 +165,13 @@ def main(argv=None):
     if args.steps < 1:
         parser.error('--steps must be positive')
     overrides = parse_overrides(args.overrides)
+    check_override_keys(overrides)
     from fit_spiral import realign_optimizer_lr_schedule, replace_gap_expander_params
 
-    ctx = load_context(parser, args)
+    # Settings that shape what is read (e.g. fiber_exclude_uuids_path) must
+    # be in place before the inputs load; the gap lattice is replaced later.
+    ctx = load_context(parser, args, config_updates={
+        key: value for key, value in overrides.items() if key not in GAP_LATTICE_KEYS})
     started = ctx.load_started
     print(f'loaded in {time.perf_counter() - started:.0f}s')
     merged = check_overrides(ctx.config, overrides)

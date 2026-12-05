@@ -737,7 +737,29 @@ def winding_solve_identity(solve):
     cut = getattr(solve, 'constraint_cut', None)
     if cut is not None:
         identity['constraint_cut'] = dict(cut['identity'])
+    exclusion = getattr(solve, 'exclusion', None)
+    if exclusion is not None:
+        identity['fiber_exclusion'] = dict(exclusion['identity'])
     return identity
+
+
+def winding_solve_differs_only_by_exclusion(recorded, solve):
+    """Whether two winding_solve_identity values name the same run, read at
+    the same positions and cut at the same threshold, and differ only in the
+    fibers an exclusion list dropped (and so in the components the cut
+    left). Nothing a checkpoint stores is indexed by fiber or component, so
+    such a checkpoint resumes against the other fiber set."""
+    if not isinstance(recorded, Mapping) or not isinstance(solve, Mapping):
+        return False
+    if recorded.get('fiber_exclusion') == solve.get('fiber_exclusion'):
+        return False
+
+    def stable(identity):
+        out = {k: v for k, v in identity.items() if k not in ('fiber_exclusion', 'constraint_cut')}
+        cut = identity.get('constraint_cut')
+        out['cut_turns'] = cut.get('turns') if isinstance(cut, Mapping) else None
+        return out
+    return stable(recorded) == stable(solve)
 
 
 def get_dt_loss_eligibility(cfg, iteration, run_dt_resume_iteration=None,
@@ -1482,12 +1504,23 @@ class FitContext:
             axis_xyz=axis_zyx[:, ::-1], spiral_outward_sense=self.spiral_outward_sense,
             z_window=(self.z_begin - margin, self.z_end + margin),
             min_point_spacing=self.config['fiber_min_point_spacing'],
-            constraint_cut_turns=self.config['fiber_constraint_cut_turns'])
+            constraint_cut_turns=self.config['fiber_constraint_cut_turns'],
+            **self._fiber_exclusion())
         if self.dist.is_main_process:
             for line in solve.report():
                 self.input_log(line)
             self.input_log(f'winding solve: read ({_startup_resource_suffix(started)})')
         return solve
+
+    def _fiber_exclusion(self):
+        """read_winding_solve's exclusion arguments from
+        fiber_exclude_uuids_path (none when it is empty)."""
+        path = self.config.get('fiber_exclude_uuids_path') or ''
+        if not path:
+            return {}
+        from fiber_solve_inputs import read_fiber_uuid_list
+        path = os.path.abspath(os.path.expanduser(path))
+        return {'exclude_fiber_uuids': read_fiber_uuid_list(path), 'exclude_source': path}
 
     def _measure_fiber_seam_offset(self):
         """c, the solve's seam against Spiral's theta = 0 under the step-0
@@ -2612,7 +2645,11 @@ class FitContext:
         if solve is not None:
             recorded = (checkpoint.get('input_manifest') or {}).get('winding_solve')
             recorded = recorded if isinstance(recorded, Mapping) else None
-            if recorded != solve:
+            if winding_solve_differs_only_by_exclusion(recorded, solve):
+                print('NOTE: the checkpoint was fitted to another set of the winding solve\'s '
+                      f'fibers (fiber exclusion {recorded.get("fiber_exclusion")}, this fit '
+                      f'{solve.get("fiber_exclusion")}); resuming on this fit\'s fibers')
+            elif recorded != solve:
                 problem = ('checkpoint records no winding solve' if recorded is None else
                            'checkpoint winding solve differs from this fit\'s in '
                            + ', '.join(key for key in sorted(set(recorded) | set(solve))

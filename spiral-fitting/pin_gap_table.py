@@ -87,6 +87,10 @@ def build_parser():
                         help="default: the checkpoint's object_store_location")
     parser.add_argument('--out-dir', required=True, help='new output directory (must not exist)')
     parser.add_argument('--run-tag', default='hpin')
+    parser.add_argument('--exclude-fibers', default=None,
+                        help='text file of winding-solve fiber UUIDs to leave out (one per line, '
+                             '32 hex digits; fiber_exclude_uuids_path): they are neither pinned '
+                             'nor measured, and the saved checkpoint records the list')
     parser.add_argument('--reject-turns', type=parse_turns, default=0.5,
                         help='exclude pins farther than this from the current fit (turns; '
                              "'inf'/'none' pins every point at its absolute label)")
@@ -733,10 +737,13 @@ def v_change_by_h_distance(geom, points, used_h, c0, dr, core, before_s, after_s
     return out
 
 
-def load_context(parser, args, check_out_dir=True):
+def load_context(parser, args, check_out_dir=True, config_updates=None):
     """The FitContext of a finished fit, loaded the way a resumed fit is
     (refusing a used --out-dir and an unfinished checkpoint first), with a
-    multi-scale gap lattice collapsed into one table."""
+    multi-scale gap lattice collapsed into one table. ``config_updates``
+    replace the checkpoint's configuration values before anything is built
+    (settings that shape what is read, e.g. fiber_exclude_uuids_path; not
+    the model's shape). ``args.exclude_fibers``, when set, is one of them."""
     checkpoint, _ = tolerate_checkpoint_config(load_checkpoint_cpu(args.checkpoint))
     if check_out_dir:
         refuse(parser, args, checkpoint)
@@ -749,6 +756,9 @@ def load_context(parser, args, check_out_dir=True):
     config.update(checkpoint['resolved_config'])
     if args.object_store:
         config['object_store_location'] = args.object_store
+    config.update(config_updates or {})
+    if getattr(args, 'exclude_fibers', None):
+        config['fiber_exclude_uuids_path'] = os.path.abspath(args.exclude_fibers)
     del checkpoint
     scroll_spec, input_paths = load_input_manifest(args.inputs, cache_directory=args.cache)
     input_paths = replace(input_paths, cache_directory=args.cache)

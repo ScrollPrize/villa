@@ -592,6 +592,17 @@ fewer fibers end within two voxels, slightly more stay within half a winding.
 sheet together so a node its pins hold only weakly cannot run away; 0 turns it
 off.
 
+`fiber_exclude_uuids_path` names a text file of winding-solve fibers to leave
+out (one per line, the 32 hex digits of the 16-byte fiber UUID, i.e.
+`bytes.hex()` of a `fiber_uuid` row; `#` comments allowed). They are dropped
+as the solve is read, before the constraint cut rebuilds the components, so
+they give no loss points, pins or satisfaction counts and cannot hold a
+component together; the startup log says how many listed UUIDs were in the
+run and how many vertices that removed. For a fit, put it in
+`FIT_SPIRAL_CONFIG_OVERRIDES`; for `refit_gap_table.py` in `--overrides`; for
+`pin_gap_table.py` pass `--exclude-fibers FILE`. A checkpoint records the
+dropped set; one fitted to another set resumes with a notice.
+
 ### Gap-table regularisation and re-fitting the gap table alone
 
 Options for the gap expander, all off by default:
