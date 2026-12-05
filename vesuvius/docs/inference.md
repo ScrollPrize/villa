@@ -36,6 +36,7 @@ vesuvius.predict \
 | `--bbox` | Restrict inference to a region of interest: `"z0:z1,y0:y1,x0:x1"` in global voxel coordinates, half-open. Omit a bound to reach the volume edge (`"1000:1400,:,2000:"`). See [Region-of-interest inference](#region-of-interest-inference).
 | `--blend_in_memory OUTPUT_PATH` | Blend the patches in RAM and write the finalized output (what `blend_and_finalize` would write) to `OUTPUT_PATH`, with no per-patch logits on disk. Takes `--mode`, `--threshold`/`--threshold_value`, `--blend_sigma_scale`, `--blend_chunk_size` and `--blend_compression_level`. See [Blending in memory](#blending-in-memory).
 | `--chunk_cache_mb` | Keep up to this many MB of fetched input chunks in an in-memory LRU cache (zarr 3), so overlapping patches do not download the same chunks again. Each DataLoader worker keeps its own cache. Default `0` (off).
+| `--conv3d_slabs` | Run each large 3x3x3 convolution in this many depth slabs (the same convolution, up to rounding). Use `8` on an AMD Radeon Instinct MI50 (ROCm, gfx906), where MIOpen is very slow on the full-resolution layers in one call. `0` or `1` is one call (off). Default `0`.
 | `--overlap` | Fractional patch overlap (0–1, default `0.5`).
 | `--batch_size` | Inference batch size (default `1`).
 | `--patch_size` | Override the model patch size using a comma-separated list (e.g. `192,192,192`).
