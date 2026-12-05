@@ -93,7 +93,9 @@ beside `seg_inklabels.tif`), the mask a VC3D save names is converted, or
 else the image a serial conversion would leave there: the first in scan
 order, or the last with `--overwrite`. If that image cannot be decoded, it
 is reported and the next one is converted in its place, so the segment's
-other masks are still exported. The others are reported as skipped.
+other masks are still exported. With `--overwrite`, the images not
+exported are still decoded, as each was converted in turn before, and any
+that cannot be is reported. The others are reported as skipped.
 Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
 conversions, and a VC3D set missing one of its masks.
 

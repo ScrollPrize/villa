@@ -616,6 +616,30 @@ def _convert_image_worker(
     )
 
 
+def _decode_problem(
+    input_path: Path, output_path: Path, levels: int, chunk_workers: int
+) -> str | None:
+    """Why input_path cannot be converted, or None; nothing is published."""
+    scratch = output_path.with_name(f"{output_path.name}.decode-check-{os.getpid()}")
+    _remove_tree(scratch)
+    try:
+        _convert_to(
+            input_path,
+            scratch,
+            name=output_path.stem,
+            downsample_mode="mean" if is_composite_image(input_path) else "nearest",
+            levels=levels,
+            overwrite=True,
+            chunk_workers=chunk_workers,
+            extra_attrs=None,
+        )
+    except Exception as exc:
+        return str(exc)
+    finally:
+        _remove_tree(scratch)
+    return None
+
+
 def _convert_candidates(
     input_paths: list[str],
     levels: int,
@@ -628,7 +652,10 @@ def _convert_candidates(
     input_paths are in order of preference. An image that fails is
     reported; when a later one converts, its error carries "replaced_by" so
     the set it belongs to is still published. The images after the one
-    converted are skipped.
+    converted are skipped. With overwrite, main's serial loop decoded every
+    one of them (each conversion replaced the one before), so they are
+    still decoded, into a scratch Zarr that is then removed, and any that
+    cannot be is reported the same way; what is exported does not change.
     """
     results: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
@@ -650,6 +677,20 @@ def _convert_candidates(
             error["error"] += f"; {Path(path).name} was converted to the same output instead"
         results.append(result)
         for other in input_paths[index + 1 :]:
+            if overwrite:
+                problem = _decode_problem(Path(other), Path(result["output"]), levels, chunk_workers)
+                if problem is not None:
+                    errors.append(
+                        {
+                            "input": other,
+                            "error": (
+                                f"{problem}; {Path(path).name} was converted to the same "
+                                f"output instead"
+                            ),
+                            "replaced_by": path,
+                        }
+                    )
+                    continue
             results.append(
                 {
                     "status": "skipped",

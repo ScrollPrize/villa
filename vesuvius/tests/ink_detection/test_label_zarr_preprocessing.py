@@ -1617,3 +1617,30 @@ def test_an_unreadable_duplicate_does_not_stop_the_usable_export(tmp_path, worke
     assert (tmp_path / "seg_supervision_mask.zarr").exists()
     written = sorted(Path(result["input"]).name for result in outcome["results"] if result["status"] == "written")
     assert written == ["seg_inklabels.png", "seg_supervision_mask.tif"]
+
+
+def test_an_unreadable_image_overwrite_replaced_is_still_reported_as_on_main(tmp_path):
+    """main at eb294084 converted seg_inklabels.png, then seg_inklabels.tif,
+    under --overwrite: a bad PNG was reported and the TIFF (1) exported."""
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    (tmp_path / "seg_inklabels.png").write_bytes(b"\x89PNG\r\n\x1a\nnot a png")
+    tifffile.imwrite(tmp_path / "seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    tifffile.imwrite(tmp_path / "seg_supervision_mask.tif", np.full((16, 16), 255, dtype=np.uint8))
+    outcome = run_conversion(find_target_images(tmp_path), workers=1, levels=2, overwrite=True)
+    assert [Path(error["input"]).name for error in outcome["errors"]] == ["seg_inklabels.png"]
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == 1
+    assert (tmp_path / "seg_supervision_mask.zarr").exists()
+    assert not [path for path in tmp_path.iterdir() if "decode-check" in path.name]
+
+    # Without --overwrite main converted the first image, the PNG; it fails,
+    # so the TIFF is converted, and nothing else is decoded.
+    for path in tmp_path.glob("*.zarr"):
+        import shutil
+
+        shutil.rmtree(path)
+    outcome = run_conversion(find_target_images(tmp_path), workers=1, levels=2, overwrite=False)
+    assert [Path(error["input"]).name for error in outcome["errors"]] == ["seg_inklabels.png"]
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == 1
