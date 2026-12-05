@@ -592,13 +592,6 @@ void MenuActionController::showOpenDataCatalog()
     dialog->setRefreshSampleHandler([this](const vcr::catalog::OpenDataSample& sample) -> QString {
         if (!_window || !_window->_state) return tr("No viewer state.");
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        // Volume metadata is kept as immutable; a refresh is how a sample
-        // republished in place is picked up on its next open.
-        vcr::zarr::OpenOptions options;
-        options.cacheDirs = {vc::settings::remoteCachePath().string()};
-        for (const auto& volume : sample.volumes)
-            for (const auto& artifact : volume.artifacts)
-                vcr::zarr::forgetKeptMetadata(artifact.url(), options);
         try {
             auto& state = *_window->_state;
             const auto project = state.sampleStore();
@@ -1213,7 +1206,7 @@ void MenuActionController::startOpenDataVolumePrefill(const std::shared_ptr<Volu
         try {
             // Populate disk only; opening without a memory cache keeps the level
             // from displacing chunks the viewers are using.
-            auto options = volume->sourceOpenOptions();
+            auto options = volume->uncachedSourceOpenOptions();
             options.activity = vc3d::dataActivity().raw;  // its downloads show as raw data
             auto opened = vcr::zarr::openPyramidLevel(
                 volume->sourceLocation(), result.physicalLevel, options);
@@ -2030,24 +2023,9 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
         if (errorMessage) *errorMessage = QObject::tr("A Lasagna manifest attachment is already in progress.");
         return false;
     }
-    const bool remote = vcr::zarr::isRemote(location.toStdString());
     // Requests are signed with the environment's AWS credentials where a bucket needs
-    // them (vcr::zarr::resolveAccess); a remote manifest or group needs a cache root.
+    // them (vcr::zarr::resolveAccess).
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
-    bool needsRemoteCache = remote;
-    if (!remote) {
-        try {
-            const auto parsed = vc::lasagna::LasagnaDatasetManifest::parseFile(std::filesystem::path(location.toStdString()));
-            needsRemoteCache = std::any_of(parsed.groups.begin(), parsed.groups.end(), [](const auto& group) {
-                return vcr::zarr::isRemote(group.relativeZarrKey);
-            });
-        } catch (...) {
-            // The background loader reports manifest parse errors uniformly.
-        }
-    }
-    if (needsRemoteCache) {
-        openOptions.remoteCacheRoot = vc3d::remoteCachePathFs();
-    }
 
     const auto targetPackage = _window->_state->vpkg();
     const std::string persistedLocation = location.toStdString();

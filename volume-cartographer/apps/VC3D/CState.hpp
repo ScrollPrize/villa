@@ -54,7 +54,10 @@ class CState : public QObject
     Q_OBJECT
 
 public:
-    // cacheBytes sizes the opened volumes' memory cache (0: the RAM cache setting).
+    // cacheBytes is the budget of the process memory cache (0: the RAM cache
+    // setting), set by the first state of the process; every volume and
+    // Lasagna dataset the application opens shares that cache
+    // (vcr::cache::processMemoryCache).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 

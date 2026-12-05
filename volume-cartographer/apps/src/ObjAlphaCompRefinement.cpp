@@ -4,6 +4,8 @@
 #include <vc_reader/grid.hpp>
 #include <vc_reader/display.hpp>
 #include <vc_reader/zarr.hpp>
+#include "vc/core/types/Volume.hpp"
+#include <vc_reader/cache.hpp>
 #include <vc_reader/array.hpp>
 
 #include <opencv2/core.hpp>
@@ -511,13 +513,14 @@ int main(int argc, char *argv[])
     const RefinementConfig cfg = parse_config(params);
 
     const int level = std::stoi(cfg.dataset_group);
-    vcr::zarr::OpenOptions options;
-    options.memoryCache = std::make_shared<vcr::MemoryCache>(cfg.cache_bytes);
+    // The volume is read through the process caches, of the configured budget.
+    vcr::cache::configureProcessCaches({.memoryBytes = cfg.cache_bytes});
     std::optional<vcr::zarr::OpenedArray> opened;
     vcr::zarr::LevelPlacement base;
     try {
-        opened = vcr::zarr::openPyramidLevel(vol_path.string(), level, options);
-        base = level == 0 ? opened->placement : vcr::zarr::openPyramidLevel(vol_path.string(), 0, {}).placement;
+        const auto volume = Volume::Open(vol_path.string());
+        opened = volume->openPhysicalLevel(level);
+        base = level == 0 ? opened->placement : volume->openPhysicalLevel(0).placement;
     } catch (const std::exception& e) {
         std::cerr << "Error: dataset group " << cfg.dataset_group << ": " << e.what() << std::endl;
         return EXIT_FAILURE;

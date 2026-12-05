@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "support/TempDir.hpp"
 #include "vc/lasagna/ArrayObjectDownload.hpp"
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LasagnaNormalSampler.hpp"
@@ -26,16 +27,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-struct TempDir {
-    fs::path path;
-    TempDir()
-    {
-        std::mt19937_64 rng(std::random_device{}());
-        path = fs::temp_directory_path() / ("vc_lasagna_activity_" + std::to_string(rng()));
-        fs::create_directories(path);
-    }
-    ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
-};
+using vc::test::TempDir;
 
 // A local packed dataset whose one chunk holds a +X normal everywhere.
 fs::path writeDataset(const fs::path& dir)
@@ -65,7 +57,7 @@ fs::path writeDataset(const fs::path& dir)
 
 TEST_CASE("A dataset's meter sees the reads of the samplers built from it, and keeps them")
 {
-    const TempDir dir;
+    const TempDir dir("lasagna_activity");
     const auto manifestPath = writeDataset(dir.path);
     const auto meter = std::make_shared<vcr::ActivityMeter>();
     vc::lasagna::LasagnaDatasetOpenOptions options;
@@ -82,11 +74,18 @@ TEST_CASE("A dataset's meter sees the reads of the samplers built from it, and k
     CHECK(meter->disk_active == 0);
     CHECK(meter->network_started == 0);
 
-    // A copy of the manifest (how VC3D derives rescaled and fibre-normal
-    // datasets) reports into the same meter; a fresh sampler reads again.
-    auto copied = dataset.manifest();
-    copied.workingToBaseScale = 1.0;
-    const vc::lasagna::LasagnaDataset derived(std::move(copied));
+    // A derived dataset (how VC3D makes rescaled and fibre-normal datasets)
+    // reports into the same meter and reads through the same caches: a fresh
+    // sampler finds the chunk in memory and reads nothing.
+    const auto derived = dataset.atWorkingScale(1.0);
+    CHECK(derived.manifest().activity == meter);
+    {
+        const vc::lasagna::LasagnaNormalSampler sampler(derived);
+        CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);
+    }
+    CHECK(meter->disk_completed == afterFirst);
+    // With the memory cache emptied it reads the chunk again, into that meter.
+    vcr::cache::processMemoryCache()->clear();
     {
         const vc::lasagna::LasagnaNormalSampler sampler(derived);
         CHECK(sampler.sampleNormal({0.5, 0.5, 0.5}).valid);

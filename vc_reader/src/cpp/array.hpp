@@ -281,12 +281,9 @@ private:
 struct LayerSpec {
     // "array": the array itself (a local store; an absent chunk is not stored).
     // "decoded": vc_reader / vesuvius decoded cache (<key>.missing markers).
-    // "vc3d-mirror": VC3D source mirror (<key>.empty markers).
-    // "vc3d-delta3d": VC3D Delta3D cache (<empty_root>/<key>.empty markers).
     std::string kind;
     std::string root;
     std::string codec;       // how this layer stores chunks: "" (raw), "blosc", "vc-delta3d"
-    std::string empty_root;  // vc3d-delta3d only
     bool allow_lossy = false;
 };
 
@@ -363,7 +360,7 @@ public:
             codecs_.push_back(parse_chunk_codec(l.codec));
         remote_codec_ = parse_chunk_codec(spec_.remote_codec);
         if (!spec_.remote_url.empty() && !spec_.offline)
-            http_ = std::make_unique<HttpClient>(spec_.http);
+            http_ = httpClient(spec_.http);
         if (!spec_.source_root.empty() && !spec_.offline)
             source_ = std::make_unique<ZarrStorage>(spec_.source_root, spec_.source_prefix, spec_.separator,
                 spec_.shard_chunks, spec_.shard_index_end, spec_.shard_index_crc, chunk_bytes_, http_.get(),
@@ -432,13 +429,6 @@ public:
     }
     void parallel_for(std::size_t n, const std::function<void(std::size_t)>& fn) { pool_->parallel_for(n,fn); }
     std::size_t itemsize() const noexcept { return spec_.itemsize; }
-
-    // Credentials for later fetches (e.g. refreshed temporary keys).
-    void set_auth(Auth auth)
-    {
-        if (http_)
-            http_->set_auth(std::move(auth));
-    }
 
     enum class Bounds { Fill, Strict };
 
@@ -1793,10 +1783,6 @@ private:
     {
         if (l.kind == "decoded")
             return l.root + "/" + k + ".missing";
-        if (l.kind == "vc3d-mirror")
-            return l.root + "/" + k + ".empty";
-        if (l.kind == "vc3d-delta3d")
-            return l.empty_root + "/" + k + ".empty";
         return {};
     }
 
@@ -2248,9 +2234,7 @@ private:
         const LayerSpec& l = spec_.layers[spec_.write_layer];
         try {
             const std::string path = l.root + "/" + k;
-            if (l.kind == "vc3d-mirror") {
-                store_bytes(path, payload.data(), payload.size());  // the source's bytes, verbatim
-            } else if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded / VC3D Delta3D
+            if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded cache
                 const std::array<int, 3> shape{static_cast<int>(spec_.chunks[0]), static_cast<int>(spec_.chunks[1]),
                                                static_cast<int>(spec_.chunks[2])};
                 auto enc = encode_delta3d(decoded.data(), decoded.size(), shape, spec_.itemsize);
@@ -2313,7 +2297,7 @@ private:
     std::shared_ptr<MemoryCache> cache_;
     std::shared_ptr<ThreadPool> pool_;  // shared with arrays asking for as many workers
     MapCache maps_;
-    std::unique_ptr<HttpClient> http_;
+    std::shared_ptr<HttpClient> http_;
     std::vector<ChunkCodec> codecs_;
     ChunkCodec remote_codec_;
     Index chunk_strides_, grid_;

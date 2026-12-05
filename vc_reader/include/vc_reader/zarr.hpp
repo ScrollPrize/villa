@@ -120,11 +120,6 @@ std::optional<Auth> awsCredentials(const std::string& profile = {});
 // A bucket's region from S3's x-amz-bucket-region header (cached); nullopt if unknown.
 std::optional<std::string> bucketRegion(const std::string& bucket);
 
-// Reads one metadata object (e.g. ".zarray") of a node. nullopt only when it does not
-// exist; any other failure throws (std::filesystem::filesystem_error for a local one).
-using MetadataReader = std::function<std::optional<std::string>(const std::string& location, const std::string& name)>;
-MetadataReader metadataReader(const Access& access, int connections = 4);
-
 // ---- disk caches ---------------------------------------------------------------------
 
 // VC3D's cache directory name for a remote volume: <last path part>-<fnv1a64 hex>.
@@ -140,45 +135,23 @@ std::optional<std::filesystem::path> vc3dCacheRoot();
 // Where a writer puts the cache: the first of that order, whether or not it exists. Nothing
 // is created.
 std::filesystem::path selectedVc3dCacheRoot();
-// A new VC3D cache directory for a volume (opened through OpenOptions::vc3dVolumeDir),
-// storing chunks as Delta3D when asked. An existing directory keeps its format.
-void createVc3dVolumeDir(const std::filesystem::path& volumeDir, bool delta3d);
 // cache_dir/<scheme>/<host or bucket>/<path>; public buckets are keyed by their s3:// form.
 std::filesystem::path decodedCachePath(const std::filesystem::path& cacheDir, const std::string& url);
 // One SQLite eviction index per directory and process, shared by writers. No maxBytes keeps
 // the limit stored in the directory, unlimited for a new one; a value replaces it.
 std::shared_ptr<DiskCache> diskBudget(const std::string& root, std::optional<std::int64_t> maxBytes);
 
-// VC3D's shared lease on one of its cache directories (flock LOCK_SH).
-class Vc3dLease {
-public:
-    explicit Vc3dLease(const std::filesystem::path& volumeDir);
-    ~Vc3dLease();
-    Vc3dLease(const Vc3dLease&) = delete;
-    Vc3dLease& operator=(const Vc3dLease&) = delete;
-    bool acquire();
-    void release();
-
-private:
-    std::filesystem::path path_;
-    int fd_ = -1;
-};
-
 // One cache directory holding chunks of one array, in one format.
 struct CacheLayer {
-    std::string kind;          // "decoded", "vc3d-mirror" or "vc3d-delta3d"
+    std::string kind;          // "decoded"
     std::string root;          // directory of the level's chunk files
     ArrayMeta stored;          // how the layer stores chunks
-    std::string emptyRoot;     // vc3d-delta3d: where missing-chunk markers live
     bool allowLossy = false;
-    std::shared_ptr<Vc3dLease> lease;
     std::string budgetRoot;    // the selected writer's shared cache root when a byte limit applies
     LayerSpec spec() const;
 };
 
 struct LayerOptions {
-    std::optional<std::string> groupUrl, levelKey;  // OME-Zarr group and level path; finds VC3D caches
-    std::optional<std::filesystem::path> vc3dVolumeDir;  // a VC3D cache directory named by its owner
     bool writable = true, allowLossy = false, compress = false;
     std::optional<std::int64_t> maxBytes;
     std::optional<std::int64_t> minFreeBytes;  // the free-space floor new layer documents obey
@@ -186,21 +159,16 @@ struct LayerOptions {
 
 // Every existing cache of `url` under `cacheDirs` (in order), and the index of the
 // layer to append fetched chunks to (-1: none). "vc3d" in cacheDirs stands for
-// VC3D's cache root. Appends go to the first layer that holds the array; if none
+// VC3D's cache root. Every cache lies at the URL's own place under its
+// directory (decodedCachePath). Appends go to the first layer that holds the array; if none
 // does and writing is allowed, a new decoded cache is created under the first directory.
 struct Layers {
     std::vector<CacheLayer> layers;
     int writer = -1;
-    std::vector<std::string> busy;  // VC3D caches skipped: another process is replacing them
 };
 Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& url, const ArrayMeta& source,
                   const LayerOptions& options);
-// The source metadata of `url` as the caches record it, for opening offline.
-std::optional<Json> cachedSourceZarray(const std::vector<std::string>& cacheDirs, const std::string& url,
-                                       const std::optional<std::string>& groupUrl,
-                                       const std::optional<std::string>& levelKey,
-                                       const std::optional<std::filesystem::path>& vc3dVolumeDir = {});
-// Every cache directory that mirrors the remote node (group or array) at `url`.
+// Every cache directory that holds the remote node (group or array) at `url`.
 std::vector<std::filesystem::path> cachedNodeDirs(const std::vector<std::string>& cacheDirs, const std::string& url);
 std::vector<std::filesystem::path> cacheRoots(const std::vector<std::string>& cacheDirs);
 // Whether a published file has reached the disk: Fast leaves that to the OS (chunk and
@@ -218,7 +186,6 @@ void atomicWrite(const std::filesystem::path& path, const void* data, std::size_
 struct OpenOptions {
     Access access;
     std::vector<std::string> cacheDirs;
-    std::optional<std::filesystem::path> vc3dVolumeDir;
     bool cacheWrites = true;
     std::optional<std::int64_t> cacheMaxBytes;
     std::optional<std::int64_t> cacheMinFreeBytes;  // with cacheMaxBytes: below this much free disk, stop caching (nothing is deleted)
@@ -232,7 +199,6 @@ struct OpenOptions {
     // offline: a chunk in no cache reads as fill and is recorded (Array::offline_misses)
     // instead of raising CacheMiss. Metadata must still be cached.
     bool offlineFill = false;
-    MetadataReader metadata;        // replaces direct metadata requests (e.g. a caller's metadata cache)
 };
 
 // Where a pyramid level's voxels sit in level-0 voxel coordinates, per spatial axis
@@ -269,7 +235,6 @@ struct OpenedArray {
     std::unique_ptr<Array> array;
     std::string store;         // the group holding this level, else the array's own location
     std::string levelKey;      // the array's path in `store`; empty for a root array
-    std::vector<std::string> busy;  // VC3D caches skipped: another process is replacing them
     bool attributesRead = false;    // `attributes` holds what the array's .zattrs say
 
     OpenedArray();
@@ -277,7 +242,7 @@ struct OpenedArray {
     OpenedArray(OpenedArray&&) noexcept;
     OpenedArray& operator=(OpenedArray&&) noexcept;
 
-    // Finishes queued cache writes and releases VC3D's leases. Reads must have ended.
+    // Finishes queued cache writes. Reads must have ended.
     void close();
 };
 
@@ -289,12 +254,12 @@ grid::Level gridLevel(const OpenedArray& opened, const LevelPlacement& working =
 // opening offline). CacheMiss offline when no cache holds them.
 const Json& arrayAttributes(OpenedArray& array, const OpenOptions& options);
 
-struct ArrayHints {
-    std::optional<std::string> group, levelKey;  // inferred from a digits-only last path part when absent
-    std::optional<Json> metadata;                // already-read .zarray/zarr.json
-    std::optional<Json> attributes;              // already-read array attributes
-};
-OpenedArray openArray(const std::string& location, const OpenOptions& options, ArrayHints hints = {});
+// Opens the array at `location`: a path or a URL is all an open takes. The files of a
+// remote store are read once and then come from this process and the disk caches
+// (OpenOptions::cacheDirs), its metadata like its chunks; a remote store is immutable to
+// its readers. A digits-only last path part is a
+// level of the store above it (OpenedArray::store, levelKey).
+OpenedArray openArray(const std::string& location, const OpenOptions& options);
 // Whether the node at a location is an array (otherwise open it as a Group).
 bool isArrayNode(const std::string& location, const OpenOptions& options);
 
@@ -326,16 +291,11 @@ LevelPlacement levelPlacement(const Json& groupAttributes, const std::string& pa
 LevelPlacement declaredPlacement(const Json& groupAttributes, const std::string& path);
 
 struct StoreMetadata;
-// Drops the metadata kept with a remote volume's caches (see Group::open, volumeMetadata) and
-// the array documents this process knows at or below it, by either S3 or HTTPS spelling (see
-// readArrayDocument), so its next open reads it as published.
-void forgetKeptMetadata(const std::string& location, const OpenOptions& options);
-
 // Raw array metadata without constructing a numeric decoder (also object arrays).
 // Uses the same metadata readers and offline caches as openArray; absent for groups.
-// A public remote array's document is read once per process and then reused, until
-// forgetKeptMetadata, a Writer opened on it, this process writing or removing its metadata, or
-// (Python) an open with refresh=True.
+// A remote array's document is read once and then kept. The array's own
+// documents decide; a node with none is looked up in the consolidated metadata
+// (.zmetadata) of the nearest group above it that has one.
 std::optional<Json> readArrayDocument(const std::string& location, const OpenOptions& options = {});
 
 class Group {
@@ -370,7 +330,7 @@ public:
     // Those of keys() that are arrays.
     std::vector<std::string> arrayKeys();
     // The volume's metadata (see volumeMetadata), memoized with the group.
-    const StoreMetadata& metadata(bool refresh = false);
+    const StoreMetadata& metadata();
 
     enum class NodeKind { Array, Group };
     // The child at a path, its metadata when it is an array; nullopt when absent.
