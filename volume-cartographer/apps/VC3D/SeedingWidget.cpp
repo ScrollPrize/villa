@@ -5,6 +5,7 @@
 #include "VolumeCommandPath.hpp"
 #include "ObjectStoreRegions.hpp"
 #include "SurfaceCatalog.hpp"
+#include "VolumePointWrites.hpp"
 #include <iostream>
 #include "CState.hpp"
 #include "ViewerManager.hpp"
@@ -668,17 +669,23 @@ void SeedingWidget::updateModeUI()
     resetPointsButton->setEnabled(hasPaths || !_point_collection->getPoints("seeding_peaks").empty());
 }
 
-void SeedingWidget::analyzePaths()
+bool SeedingWidget::analyzePaths(QString* error)
 {
     auto currentVolume = _state ? _state->currentVolume() : nullptr;
     if (!currentVolume || paths.empty()) {
-        return;
+        return false;
     }
-    
-    // Reset previous peaks
-    if (const auto id = _point_collection->getCollectionId("seeding_peaks"))
-        _point_collection->clearCollection(*id);
-    
+    // The peaks are in the open volume's voxels. Check before sampling, so the
+    // previous volume's 'seeding_peaks' stays as it is and its retried write
+    // cannot carry them.
+    if (!_state->pointCollectionsCurrent()) {
+        const QString message = vc3d::previousVolumePointsPendingMessage();
+        infoLabel->setText(message);
+        emit sendStatusMessageAvailable(message, 5000);
+        if (error) *error = message;
+        return false;
+    }
+
     // Compute distance transform once
     computeDistanceTransform();
     
@@ -690,9 +697,10 @@ void SeedingWidget::analyzePaths()
     progressUtil->startProgress(totalPaths, &options);
 
     // For each path
+    std::vector<cv::Vec3f> peaks;
     for (const auto& path : paths) {
         // Analyze along this path
-        findPeaksAlongPath(path);
+        findPeaksAlongPath(path, peaks);
 
         // Update progress
         pathIndex++;
@@ -701,7 +709,17 @@ void SeedingWidget::analyzePaths()
     }
 
     progressUtil->stopProgress();
-    
+
+    // Replace the previous peaks in one write, checked again in case the
+    // collections changed while sampling.
+    QString writeError;
+    if (!vc3d::replaceVolumePoints(*_state, *_point_collection, "seeding_peaks", peaks, &writeError)) {
+        infoLabel->setText(writeError);
+        emit sendStatusMessageAvailable(writeError, 5000);
+        if (error) *error = writeError;
+        return false;
+    }
+
     // Enable segmentation button if we found peaks
     runSegmentationButton->setEnabled(!_point_collection->getPoints("seeding_peaks").empty());
     
@@ -713,6 +731,7 @@ void SeedingWidget::analyzePaths()
     emit sendStatusMessageAvailable(
         QString("Analyzed %1 paths and found %2 intensity peaks").arg(paths.size()).arg(_point_collection->getPoints("seeding_peaks").size()),
         5000);
+    return true;
 }
 
 bool SeedingWidget::runAnalyzePathsHeadless(QString* errorMessage, int* pathsAnalyzed,
@@ -729,7 +748,9 @@ bool SeedingWidget::runAnalyzePathsHeadless(QString* errorMessage, int* pathsAna
     }
 
     // analyzePaths is synchronous and completes before this returns.
-    analyzePaths();
+    if (!analyzePaths(errorMessage)) {
+        return false;
+    }
 
     if (pathsAnalyzed) *pathsAnalyzed = static_cast<int>(paths.size());
     if (peaksFound) {
@@ -738,7 +759,7 @@ bool SeedingWidget::runAnalyzePathsHeadless(QString* errorMessage, int* pathsAna
     return true;
 }
 
-void SeedingWidget::findPeaksAlongPath(const PathPrimitive& path)
+void SeedingWidget::findPeaksAlongPath(const PathPrimitive& path, std::vector<cv::Vec3f>& peaks)
 {
     auto currentVolume = _state ? _state->currentVolume() : nullptr;
     if (!currentVolume || path.points.empty()) {
@@ -822,7 +843,7 @@ void SeedingWidget::findPeaksAlongPath(const PathPrimitive& path)
             }
         }
 
-        _point_collection->addPoint("seeding_peaks", positions[best_idx]);
+        peaks.push_back(positions[best_idx]);
     };
 
     for (size_t i = 0; i < intensities.size(); ++i) {
@@ -917,6 +938,15 @@ void SeedingWidget::finalizePathLabelWraps(bool shiftHeld)
         isDrawing = false;
         currentPath.points.clear();
         displayPaths();
+        return;
+    }
+    // The path is in the open volume's voxels; the collections in memory may
+    // still be the previous volume's while its edits wait to be saved.
+    if (_state && !_state->pointCollectionsCurrent()) {
+        isDrawing = false;
+        currentPath.points.clear();
+        displayPaths();
+        infoLabel->setText(tr("Points were not added: the previous volume's point edits are not saved yet."));
         return;
     }
 
