@@ -4,6 +4,7 @@ import copy
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from vesuvius.models.utilities.mps_conv3d import (
@@ -164,6 +165,22 @@ def test_swapped_training_step_on_mps_matches_cpu():
         opt.step()
     for (name, a), b in zip(ref.named_parameters(), net.parameters()):
         torch.testing.assert_close(b.detach().cpu(), a.detach(), rtol=1e-4, atol=1e-5, msg=name)
+
+
+@requires_mps
+@pytest.mark.parametrize("stack_limit_bytes", [0, 1 << 40])  # per-tap path, stacked path
+def test_depth_tap_conv_matches_native_conv3d_on_mps(stack_limit_bytes):
+    # The per-tap path passes conv.weight[:, :, k] to F.conv2d. That slice is not contiguous when kd > 1, and MPS
+    # conv2d on torch 2.12.1 returned wrong values for it.
+    torch.manual_seed(0)
+    conv = nn.Conv3d(8, 8, 3, padding=1)
+    x = torch.randn(1, 8, 16, 32, 32)
+    conv, x = conv.to("mps"), x.to("mps")
+    with torch.no_grad():
+        want = F.conv3d(x, conv.weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+        got = conv3d_as_conv2d(conv, x, stack_limit_bytes)
+    rel = ((got - want).abs().max() / want.abs().max()).item()
+    assert rel < 1e-4, f"relative max error {rel:.3g}"
 
 
 def test_per_tap_path_sums_low_precision_taps_in_fp32():
