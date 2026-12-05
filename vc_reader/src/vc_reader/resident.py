@@ -149,3 +149,85 @@ def project_mask(mask, positions, normals, valid, origin, shape, *, half_thickne
     output = _empty(tuple(shape), np.uint32, device)
     _reader._project_mask(*map(_array_view, (positions, normals, mask, valid)), tuple(origin), float(half_thickness), _array_view(output))
     return output
+
+
+def grid_vertex_query(sorted_points, unique_cell_ids, cell_offsets, order,
+                      origin, cell_size, grid_shape, queries, k, *,
+                      max_distance=float('inf'), workers=0):
+    """Exact 3x3x3 cell-neighbourhood k-nearest vertex search in float64."""
+    sorted_points = np.ascontiguousarray(sorted_points, dtype=np.float64)
+    unique_cell_ids = np.ascontiguousarray(unique_cell_ids, dtype=np.int64)
+    cell_offsets = np.ascontiguousarray(cell_offsets, dtype=np.int64)
+    order = np.ascontiguousarray(order, dtype=np.int64)
+    queries = np.ascontiguousarray(queries, dtype=np.float64)
+    k = int(k)
+    if queries.ndim != 2 or k < 1:
+        raise ValueError("queries must be 2D and k must be positive")
+    q = queries.shape[0]
+    distances = np.empty((q, k), dtype=np.float64)
+    indices = np.empty((q, k), dtype=np.int64)
+    _reader._grid_vertex_query(
+        _array_view(sorted_points), _array_view(unique_cell_ids),
+        _array_view(cell_offsets), _array_view(order),
+        (float(origin[0]), float(origin[1]), float(origin[2])),
+        float(cell_size),
+        (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2])),
+        _array_view(queries), k, float(max_distance), int(workers),
+        _array_view(distances), _array_view(indices),
+    )
+    return distances, indices
+
+
+def locate_surface_triangles(queries, neighbor_indices, valid_flat, tx, ty, tz,
+                             quad_valid, max_distance, *, workers=0):
+    """Exact float64 nearest-triangle UV lookup over candidate source vertices."""
+    queries = np.ascontiguousarray(queries, dtype=np.float64)
+    neighbor_indices = np.ascontiguousarray(neighbor_indices, dtype=np.int64)
+    valid_flat = np.ascontiguousarray(valid_flat, dtype=np.int64)
+    tx = np.ascontiguousarray(tx, dtype=np.float64)
+    ty = np.ascontiguousarray(ty, dtype=np.float64)
+    tz = np.ascontiguousarray(tz, dtype=np.float64)
+    quad_valid = np.ascontiguousarray(quad_valid, dtype=np.uint8)
+    if queries.ndim != 2:
+        raise ValueError("queries must be 2D")
+    q = queries.shape[0]
+    out_row = np.empty(q, dtype=np.float64)
+    out_col = np.empty(q, dtype=np.float64)
+    out_accepted = np.empty(q, dtype=np.bool_)
+    out_distance = np.empty(q, dtype=np.float64)
+    _reader._locate_surface_triangles(
+        _array_view(queries), _array_view(neighbor_indices), _array_view(valid_flat),
+        _array_view(tx), _array_view(ty), _array_view(tz), _array_view(quad_valid),
+        float(max_distance), int(workers),
+        _array_view(out_row), _array_view(out_col),
+        _array_view(out_accepted), _array_view(out_distance),
+    )
+    return out_row, out_col, out_accepted, out_distance
+
+
+def jacobi_fill_uv(field, fill_mask, iterations, *, workers=0):
+    """Float64 edge-clamped 4-neighbour Jacobi relaxation over fill_mask.
+
+    Updates ``field`` in-place when it is already a C-contiguous float64 array,
+    otherwise operates on and returns a contiguous float64 copy.
+    """
+    field = np.ascontiguousarray(field, dtype=np.float64)
+    fill_mask = np.ascontiguousarray(fill_mask, dtype=np.bool_)
+    _reader._jacobi_fill_uv(_array_view(field), _array_view(fill_mask), int(iterations), int(workers))
+    return field
+
+
+def prepare_surface_quads(tx, ty, tz, valid):
+    """Return ``(quad_valid, valid_quad_count, max_tri_edge)`` for a source surface."""
+    tx = np.ascontiguousarray(tx, dtype=np.float64)
+    ty = np.ascontiguousarray(ty, dtype=np.float64)
+    tz = np.ascontiguousarray(tz, dtype=np.float64)
+    valid = np.ascontiguousarray(valid, dtype=np.bool_)
+    if tx.ndim != 2 or tx.shape[0] < 2 or tx.shape[1] < 2:
+        raise ValueError("surface must be 2D and at least 2x2")
+    quad_valid = np.empty((tx.shape[0] - 1, tx.shape[1] - 1), dtype=np.uint8)
+    valid_count, max_tri_edge = _reader._prepare_surface_quads(
+        _array_view(tx), _array_view(ty), _array_view(tz),
+        _array_view(valid), _array_view(quad_valid),
+    )
+    return quad_valid, int(valid_count), float(max_tri_edge)
