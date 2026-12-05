@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
-import fcntl
 import itertools
 import json
 import math
@@ -18,6 +17,12 @@ import subprocess
 import sys
 import threading
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl; output_lock uses msvcrt there.
+    fcntl = None
+    import msvcrt
 
 from . import fiber_trace as ft
 from .fiber_evaluation import CHUNK_KEYS, _keys, _settings
@@ -86,8 +91,13 @@ def output_lock(output):
     # owners of different inodes. flock releases automatically even on a crash.
     with (output / ".writer.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                # One byte at offset 0; the OS drops it when the handle closes.
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
             raise RuntimeError(f"another writer owns {output}") from exc
         yield
 
@@ -110,13 +120,14 @@ def load_config(path):
 
 
 def open_inputs(cfg):
-    budget = cfg.get("cache_bytes", 512 << 20)
-    field = ft.open_prediction_field(cfg["prediction_manifest"], cache_bytes=budget,
+    # cache_bytes is the process memory budget the prediction and the normals share.
+    ft.configure_caches(memory_bytes=cfg.get("cache_bytes"))
+    field = ft.open_prediction_field(cfg["prediction_manifest"],
         scaledown_power=cfg.get("scaledown_power", 0), enable_width=cfg.get("enable_width", True))
     if cfg.get("normal_manifest"):
-        normals = ft.open_normal_sampler(cfg["normal_manifest"], field.trace_to_base_scale, cache_bytes=budget)
+        normals = ft.open_normal_sampler(cfg["normal_manifest"], field.trace_to_base_scale)
     else:
-        normals = ft.open_fiber_normal_sampler(field, cache_bytes=budget)
+        normals = ft.open_fiber_normal_sampler(field)
     trace = dict(parallel_threads=1, step_voxels=16 / field.trace_to_base_scale,
                  trace_to_base_scale=field.trace_to_base_scale)
     trace.update(cfg.get("trace", {}))

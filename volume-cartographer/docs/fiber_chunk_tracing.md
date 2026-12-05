@@ -367,8 +367,9 @@ print(len(result.failures), result.seed_search_skipped_base, result.filtered_sto
 Width sampling is opt-in; omit `enable_width` and keep width tolerance/join
 weight disabled for models without a width channel. The source identity must
 identify immutable model, volume, normal data and coordinate transforms, not
-just a generic model name. Existing callers of `open_prediction_field` retain
-their previous behavior by default.
+just a generic model name. `open_prediction_field` and `open_normal_sampler` take
+no cache arguments: every dataset reads through the caches of the process, set
+once with `ft.configure_caches(memory_bytes=..., remote_cache_root=...)`.
 
 `cache.route(center_base, direction, metric, maximum_distance_base,
 maximum_steps)` traces without GT evaluation. `metric` is the positive-definite
@@ -922,7 +923,7 @@ replacement for the manager-controlled end-to-end tracing benchmark.
 ### Reading channels
 
 Chunk tensors read their channels through the opened `vcr::Array`s of the prediction
-and normal bindings, which share the field's memory cache (`cache_bytes`). There is no
+and normal bindings, which share the process memory cache (`cache_bytes`). There is no
 loader to configure: vc_reader fetches and decodes in parallel. The numbers reported in
 `channel_loader_20261025_v1` measured the removed VC chunk cache and queued loader; they
 do not describe this path.

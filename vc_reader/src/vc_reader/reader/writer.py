@@ -15,7 +15,7 @@ import numpy as np
 from .. import _reader
 from ._indexing import parse_index
 from .auth import resolve_access
-from .zarr_reader import ZarrReader
+from .zarr_reader import ZarrReader, _make_settings
 
 
 def _plain(value: Any) -> Any:
@@ -198,8 +198,8 @@ class ZarrWriter:
     ) -> ZarrWriter:
         """Create an array. ``compressor``: None, blosc, zstd, zlib, gzip, lz4, vc-delta3d or volcomp;
         ``cname`` and ``shuffle`` (0 none, 1 byte, 2 bit) configure blosc. ``level`` <= 0 is the codec's
-        default. ``overwrite`` replaces whatever is at the path. ``skip_empty`` does not store chunks that
-        come out entirely ``fill_value``. ``shards`` is a v3 array's outer shape in elements. ``packbits``
+        default. vc-delta3d stores 3-D and channel-first 4-D (CZYX) uint8 or uint16 chunks. ``overwrite``
+        replaces whatever is at the path. ``skip_empty`` does not store chunks that come out entirely ``fill_value``. ``shards`` is a v3 array's outer shape in elements. ``packbits``
         stores a bool array's elements as bits, in front of the compressor.
         """
         path = os.fspath(path)
@@ -279,7 +279,9 @@ class ZarrWriter:
     def __getitem__(self, key: Any) -> np.ndarray:
         """What is stored now, by the indexing of :class:`ZarrReader`."""
         if self._reader is None:
-            self._reader = ZarrReader.open(self.path, read_mode="slab", auth=self._access)
+            # The writer's own reader: the store as it is, never the caches.
+            settings, _ = _make_settings(self.path, cache_writes=False, read_mode="slab", auth=self._access)
+            self._reader = ZarrReader(settings, None, self._native.open_reader())
         return self._reader[key]
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:

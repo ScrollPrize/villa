@@ -11,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace vc::meshing {
 
@@ -266,22 +267,19 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
         int gw_src = std::max(2, static_cast<int>(std::lround(uv_range[0] * src_scale[0])) + 1);
         int gh_src = std::max(2, static_cast<int>(std::lround(uv_range[1] * src_scale[1])) + 1);
         // Honor any further user decimation / pixel cap on top of source density.
-        gw_src = apply_decimation(gw_src, decim);
-        gh_src = apply_decimation(gh_src, decim);
-        grid_size[0] = gw_src;
-        grid_size[1] = gh_src;
-        scale[0] = src_scale[0];
-        scale[1] = src_scale[1];
+        grid_size[0] = apply_decimation(gw_src, decim);
+        grid_size[1] = apply_decimation(gh_src, decim);
+        // The source scale, divided by the decimation actually applied.
+        scale[0] = float(src_scale[0] * double(grid_size[0] - 1) / double(gw_src - 1));
+        scale[1] = float(src_scale[1] * double(grid_size[1] - 1) / double(gh_src - 1));
         std::cout << "Source-scale mode: grid " << grid_size[0] << " x " << grid_size[1]
                   << "  scale: " << scale[0] << ", " << scale[1]
                   << "  (matched to input tifxyz)" << std::endl;
     } else if (uv_is_metric) {
-        // --- Preserve physical pixel size (scale) from the RAW grid ---
-        // du_raw/dv_raw are UV units per pixel *before* decimation.
-        const float du_raw = (gw_raw > 1) ? uv_range[0] / float(gw_raw - 1) : 0.f;
-        const float dv_raw = (gh_raw > 1) ? uv_range[1] / float(gh_raw - 1) : 0.f;
-        scale[0] = du_raw * uv_to_obj; // OBJ units per pixel (unchanged by decimation)
-        scale[1] = dv_raw * uv_to_obj;
+        // The tifxyz scale is grid cells per OBJ unit (as QuadSurface::size, vc_render_tifxyz and
+        // vc_tifxyz2obj read it, and GrowPatch writes 1/step), on the grid actually written.
+        scale[0] = (uv_range[0] > 0.f) ? float((grid_size[0] - 1) / (double(uv_range[0]) * uv_to_obj)) : 1.f;
+        scale[1] = (uv_range[1] > 0.f) ? float((grid_size[1] - 1) / (double(uv_range[1]) * uv_to_obj)) : 1.f;
 
         std::cout << "UV-metric mode: grid " << grid_size[0] << " x " << grid_size[1]
                   << "  scale(OBJ units): " << scale[0] << ", " << scale[1] << std::endl;
@@ -371,9 +369,41 @@ QuadSurface* UvGridRasterizer::createQuadSurface(float mesh_units) {
         // Scale was adopted verbatim from the source tifxyz; do not rescale.
         std::cout << "Scale (from source tifxyz): " << scale[0] << ", " << scale[1] << std::endl;
     } else if (uv_is_metric) {
-        scale[0] *= mesh_units;
-        scale[1] *= mesh_units;
-        std::cout << "Scale from UV (micrometers): " << scale[0] << ", " << scale[1] << std::endl;
+        // The UV extent need not be in voxels (a normalized import spans [0, 1]), so the scale is calibrated to the
+        // geometry actually written, per axis: grid cells per OBJ unit, the inverse of the mean spacing of
+        // neighbouring points. Positions stay in OBJ units, so mesh_units does not apply.
+        const float uv_scale[2] = {scale[0], scale[1]};
+        // Median spacing per axis over every pair of neighbouring points that the output keeps: the median
+        // is not moved by a few stretched triangles (a mean of every fourth interior row and column is).
+        const auto kept = [this](const cv::Vec3f& p) {
+            return vc::geometry::validSurfacePoint(p) && (keep_negative_xy || (p[0] >= 0.f && p[1] >= 0.f));
+        };
+        std::vector<float> dx, dy;
+        for (int j = 0; j < points->rows; ++j) {
+            for (int i = 0; i < points->cols; ++i) {
+                if (!kept((*points)(j, i))) continue;
+                if (i + 1 < points->cols && kept((*points)(j, i + 1)))
+                    dx.push_back(static_cast<float>(cv::norm((*points)(j, i + 1) - (*points)(j, i))));
+                if (j + 1 < points->rows && kept((*points)(j + 1, i)))
+                    dy.push_back(static_cast<float>(cv::norm((*points)(j + 1, i) - (*points)(j, i))));
+            }
+        }
+        const auto median = [](std::vector<float>& v) {
+            v.erase(std::remove_if(v.begin(), v.end(), [](float d) { return !(d > 0.f); }), v.end());
+            if (v.empty()) return 0.f;
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+        const float sx = median(dx), sy = median(dy);
+        if (sx > 0.f && sy > 0.f) {
+            scale[0] = 1.f / sx;
+            scale[1] = 1.f / sy;
+        } else {
+            std::cerr << "Warning: could not measure the scale from the grid, using the UV extent" << std::endl;
+            scale[0] = uv_scale[0];
+            scale[1] = uv_scale[1];
+        }
+        std::cout << "Scale from the written geometry (grid cells per OBJ unit): " << scale[0] << ", " << scale[1] << std::endl;
     } else {
         // Measure from 3D to preserve anisotropy and noise-robustness (already compensated in determineGridDimensions)
         calculateScaleFromGrid(*points, mesh_units);

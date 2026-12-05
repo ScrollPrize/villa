@@ -51,6 +51,9 @@ public:
     // Whether the location holds Zarr v2 or v3 node metadata / is an array.
     bool isNode() const;
     bool isArray() const;
+    // The array document the store holds now (.zarray, else an array's zarr.json), read
+    // from the store itself: never through a reader's caches.
+    std::optional<Json> arrayDocument() const;
 
 private:
     struct Impl;
@@ -73,7 +76,8 @@ void createObjectArray(const std::filesystem::path& path, const Index& shape, co
 // ---- codecs on plain bytes -------------------------------------------------------------
 
 // `data` encoded by a numcodecs compressor config ({"id": "blosc", "cname": ...}; null copies),
-// as a chunk of `itemsize`-byte elements. `shape` is only read by vc-delta3d and volcomp.
+// as a chunk of `itemsize`-byte elements. `shape` is only read by vc-delta3d and volcomp. vc-delta3d
+// stores 3-D shapes, and 4-D ones when the config has a "channel_axis" of "first" or "last".
 // vc-delta3d reads an optional "predictor" (CreateOptions::delta3dPredictor).
 std::vector<std::uint8_t> compressBytes(const Json& compressor, std::span<const std::uint8_t> data, std::size_t itemsize = 1,
                                         const Index& shape = {});
@@ -94,6 +98,7 @@ struct CreateOptions {
     int level = -1;
     std::string cname = "lz4";  // blosc inner codec: lz4, zstd, zlib, ...
     int shuffle = 1;            // blosc: 0 none, 1 byte, 2 bit
+    std::string channelAxis;    // vc-delta3d, 4-D chunks: "first" (CZYX, also if empty) or "last" (ZYXC)
     bool overwrite = false;     // replace whatever is at the path, stored chunks included
     std::string separator = ".";
     Json fillValue = 0;
@@ -133,6 +138,9 @@ public:
     void setDelta3dPredictor(const std::string& name);
     // Reads the stored array (no memory cache: always what is stored).
     Array& reader();
+    // A new reader of the stored array, as this writer's document describes
+    // it, with no cache in between: what a writer reads, never the caches.
+    OpenedArray openReader() const;
 
     // Change the fill used for absent chunks, preserving stored chunks and all
     // other metadata. Invalidates references returned by reader(); separately
