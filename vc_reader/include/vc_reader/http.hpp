@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -40,6 +41,10 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     Response request(const char* method, const std::string& url, std::string_view body = {}, const Headers& headers = {});
+    // Stream a GET response directly into a caller-owned sink (zero-copy), returning the HTTP status code.
+    long get_stream(const std::string& url, std::function<void()> reset,
+                    std::function<void(const char*, std::size_t)> write,
+                    const Headers& headers = {}, long bodyStatus = 200);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
