@@ -17,6 +17,7 @@
 // Config:
 //   samples            signed strip samples (.vcstrip) of the fibers, with their `.json` statement
 //   surfaces           the surface store
+//   surface_tag        only the surfaces with this tag (default: every surface)
 //   volume             volume the surfaces are read in (default: the samples' volume_uuid)
 //   winding.manifest   Lasagna dataset with the grad_mag winding density
 //   caches             memory_bytes, remote_cache (the process caches)
@@ -124,6 +125,7 @@ int run(const std::string& configPath)
     const vc::objects::LocalStoreReader reader(store, txn);
     vc::objects::ObjectSelection selection;
     selection.kind = "surface";
+    if (cfg.contains("surface_tag")) selection.tag = cfg.at("surface_tag").get<std::string>();
     std::vector<std::string> surfaceUuids;
     for (const auto& record : store.selectObjects(txn, selection)) surfaceUuids.push_back(record.uuid);
     std::vector<std::shared_ptr<vc::object_links::SurfaceGrid>> grids(surfaceUuids.size());
