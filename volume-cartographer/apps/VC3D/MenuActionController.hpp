@@ -17,7 +17,6 @@
 #include <functional>
 
 class QAction;
-class QActionGroup;
 class QDialog;
 class QMenu;
 class QMenuBar;
@@ -147,21 +146,12 @@ private slots:
     void clearSelection();
     void beginRotateSurfaceTransform();
     void exitApplication();
-    void rebuildThemeMenu();
-    void importThemeFile();
-    void importThemeFolder();
-    void exportTheme();
-    void openThemesFolder();
-    void reloadThemes();
 
 signals:
     void growTrackPatchesFromMenuRequested();
     void openDataCatalogVisibilityChanged(bool visible);
 
 private:
-    void applyTheme(const QString& id);
-    void importThemeFrom(const QString& path);
-
     // The Stores menu: the stores beside the project and the store each kind uses.
     void refreshStoresMenu();
     QStringList loadRecentPaths() const;
@@ -219,8 +209,6 @@ private:
     QMenu* _selectionMenu{nullptr};
     QMenu* _helpMenu{nullptr};
     QMenu* _recentMenu{nullptr};
-    QMenu* _themeMenu{nullptr};
-    QPointer<QActionGroup> _themeActions;
     QMenu* _measurementMenu{nullptr};
     QMenu* _storesMenu{nullptr};
 
