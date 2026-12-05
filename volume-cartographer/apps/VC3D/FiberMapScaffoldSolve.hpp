@@ -218,6 +218,9 @@ public:
     void reloadConstraintApprovals();
     // The crossings a reviewer gave a neighbour state.
     [[nodiscard]] std::set<std::string> approvedConstraints() const;
+    // Per crossing of the selected solve, what its winding steps cost (its
+    // sign bound not counted); crossings that hold or are decided are absent.
+    [[nodiscard]] std::map<std::string, double> crossingWindingCosts() const;
     // The crossings of one fiber in the selected solve, along the fiber,
     // with the state a reviewer gave each.
     [[nodiscard]] std::vector<ScaffoldFiberCrossing> crossingsOf(const std::string& fiberUuid) const;

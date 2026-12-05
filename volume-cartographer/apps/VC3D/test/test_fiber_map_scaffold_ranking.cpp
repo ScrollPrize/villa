@@ -432,6 +432,20 @@ private slots:
                 next->stretch.arcFrom >= open.arcTo);
         // Nothing listed, nothing picked.
         QVERIFY(!scaffoldIterativePick({}, violated, std::nullopt).has_value());
+
+        // Its geometry approved (and no sign bound violated on it): done, it
+        // costs nothing and is not picked again.
+        auto approved = approvals;
+        approved[pick->stretch.fiberUuid].approvedArcs[0] = {{pick->stretch.arcFrom - 1., pick->stretch.arcTo + 1.}};
+        QVERIFY(scaffoldRangeApproved(approved[pick->stretch.fiberUuid], pick->stretch.arcFrom, pick->stretch.arcTo)[0]);
+        const auto after = scaffoldListedStretches(violated, crossings, windings, approved);
+        for (const auto& stretch : after)
+            if (stretch.fiberUuid == pick->stretch.fiberUuid && stretch.arcFrom >= pick->stretch.arcFrom - 1. &&
+                stretch.arcTo <= pick->stretch.arcTo + 1.)
+                QCOMPARE(stretch.cost, 0.);
+        const auto again = scaffoldIterativePick(after, violated, std::nullopt);
+        QVERIFY(!again || again->stretch.fiberUuid != pick->stretch.fiberUuid ||
+                again->stretch.arcTo <= pick->stretch.arcFrom || again->stretch.arcFrom >= pick->stretch.arcTo);
     }
 
     void normalSignsAreComparedWhereBothRunsStateThem()

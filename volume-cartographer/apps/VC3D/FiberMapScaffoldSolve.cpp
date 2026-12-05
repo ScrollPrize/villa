@@ -1034,6 +1034,17 @@ std::set<std::string> ScaffoldSolveController::approvedConstraints() const
     return out;
 }
 
+std::map<std::string, double> ScaffoldSolveController::crossingWindingCosts() const
+{
+    std::map<std::string, double> out;
+    if (!_selected) return out;
+    for (const auto& source : scaffoldUnreviewedSources(scaffoldViolatedSources(_selected->constraints),
+                                                        approvedConstraints()))
+        if (source.kind == ScaffoldSourceKind::Crossing && source.windingCost > 0)
+            out.emplace(source.crossing, source.windingCost);
+    return out;
+}
+
 std::vector<ScaffoldFiberCrossing> ScaffoldSolveController::crossingsOf(const std::string& fiberUuid) const
 {
     std::vector<ScaffoldFiberCrossing> out;

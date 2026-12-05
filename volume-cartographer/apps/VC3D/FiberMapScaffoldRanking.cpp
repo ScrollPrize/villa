@@ -203,9 +203,14 @@ std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
         }
         if (!(constraint.residual > 0)) continue;
         auto& entry = sources[found->second];
-        entry.cost += constraint.weight * constraint.residual;
-        if (kind == Kind::SignAtLeast || kind == Kind::SignAtMost) entry.signViolated = true;
-        else entry.windingViolated = true;
+        const double cost = constraint.weight * constraint.residual;
+        entry.cost += cost;
+        if (kind == Kind::SignAtLeast || kind == Kind::SignAtMost) {
+            entry.signViolated = true;
+        } else {
+            entry.windingViolated = true;
+            entry.windingCost += cost;
+        }
     }
     std::erase_if(sources, [](const ScaffoldSourceConstraint& source) { return !(source.cost > 0); });
     return sources;
@@ -218,6 +223,23 @@ std::vector<ScaffoldSourceConstraint> scaffoldUnreviewedSources(std::vector<Scaf
         return source.kind == ScaffoldSourceKind::Crossing && approved.contains(source.crossing);
     });
     return violated;
+}
+
+std::array<bool, 2> scaffoldRangeApproved(const ScaffoldApprovalSpans& spans, double arcFrom, double arcTo)
+{
+    std::array<bool, 2> approved{false, false};
+    for (std::size_t aspect = 0; aspect < 2; ++aspect) {
+        // Walk the approved ranges in order: covered while they reach on.
+        auto ranges = spans.approvedArcs[aspect];
+        std::sort(ranges.begin(), ranges.end());
+        double reached = arcFrom;
+        for (const auto& [first, last] : ranges) {
+            if (first > reached) break;
+            reached = std::max(reached, last);
+        }
+        approved[aspect] = reached >= arcTo;
+    }
+    return approved;
 }
 
 bool scaffoldSourceOn(const ScaffoldSourceConstraint& source, const std::string& fiberUuid, double arcFrom,
@@ -275,6 +297,12 @@ std::vector<ScaffoldListedStretch> scaffoldListedStretches(
         stretch.arcTo = computed.piece.arcTo;
         stretch.cost = computed.cost;
         stretch.density = computed.cost / std::max(stretch.arcTo - stretch.arcFrom, 1.);
+        // Done: nothing on it is left to approve, so it asks for no look.
+        const auto approved = scaffoldRangeApproved(approvals.at(stretch.fiberUuid), stretch.arcFrom, stretch.arcTo);
+        const bool signViolated = std::any_of(violated.begin(), violated.end(), [&](const ScaffoldSourceConstraint& source) {
+            return source.signViolated && scaffoldSourceOn(source, stretch.fiberUuid, stretch.arcFrom, stretch.arcTo);
+        });
+        if (approved[0] && (approved[1] || !signViolated)) stretch.cost = stretch.density = 0;
         out.push_back(std::move(stretch));
     }
     return out;
@@ -307,6 +335,7 @@ std::optional<ScaffoldIterativePick> scaffoldIterativePick(const std::vector<Sca
     };
     const ScaffoldListedStretch* best = nullptr;
     for (const auto& stretch : stretches) {
+        if (!(stretch.cost > 0)) continue;  // done: nothing to look at
         if (skip && stretch.fiberUuid == skip->fiberUuid && stretch.arcFrom < skip->arcTo && skip->arcFrom < stretch.arcTo)
             continue;
         if (!best || scaffoldApprovalRowBefore(rowOf(stretch), rowOf(*best), ScaffoldApprovalOrder::Density))

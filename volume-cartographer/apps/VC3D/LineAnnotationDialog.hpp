@@ -390,6 +390,9 @@ signals:
     // A crossing's neighbour state (ApprovalDisplay::Crossing::state), by its
     // index in the display's crossings.
     void approvalCrossingStateRequested(int index, int state);
+    // "Stop iterative" in an iterative annotation window; the window closes
+    // after it.
+    void iterativeStopRequested();
     void closeFinalizationRequested(QCloseEvent* event);
     void reoptimizationModeChanged(LineAnnotationDialog::ReoptimizationMode mode);
     void fiberOptimizationModeChanged(
@@ -740,9 +743,13 @@ private:
     bool _approvalMode = false;
     QWidget* _approvalPanel = nullptr;
     QLabel* _approvalLabel = nullptr;
+    // The approval window's costs (ApprovalDisplay::costs), in a dock of its
+    // own above the Fibers 3D dock; made with the first costs shown.
+    QPointer<QDockWidget> _approvalCostDock;
     QLabel* _approvalCostLabel = nullptr;
     QComboBox* _approvalGeometryCombo = nullptr;
     QComboBox* _approvalNormalsCombo = nullptr;
+    QPushButton* _approvalStopButton = nullptr;
     ApprovalDisplay _approvalDisplay;
     // The neighbour dropdowns: one per crossing along the top or bottom edge
     // of the side strip (the side the other fiber crosses on), moved with the

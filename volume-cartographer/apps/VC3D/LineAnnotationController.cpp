@@ -19365,6 +19365,9 @@ void LineAnnotationController::connectApprovalEditing(LineAnnotationDialog* dial
             [this, surfaceName](int aspect, int state) { approvalSetState(surfaceName, aspect, state); });
     connect(dialog, &LineAnnotationDialog::approvalCrossingStateRequested, this,
             [this, surfaceName](int index, int state) { approvalSetCrossingState(surfaceName, index, state); });
+    connect(dialog, &LineAnnotationDialog::iterativeStopRequested, this, [this, surfaceName]() {
+        emit iterativeAnnotationStopRequested(QString::fromStdString(surfaceName));
+    });
 }
 
 // The views of an approval session after a change of its normal points. A
@@ -19877,8 +19880,6 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
     LineAnnotationDialog::ApprovalDisplay display;
     display.selection = session.approvalSelection;
     display.costs = session.approvalMarks.costs;
-    display.markGeometry = session.approvalMarks.geometry;
-    display.markNormals = session.approvalMarks.normals;
     for (size_t i = 0; i < session.approvalStretches.size(); ++i) {
         const auto& stretch = session.approvalStretches[i];
         const bool current = i >= session.approvalStretchCurrent.size() || session.approvalStretchCurrent[i];
@@ -19911,6 +19912,11 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
         }
         (aspect == 0 ? display.geometryState : display.normalsState) = state;
     }
+    // A state to set is framed until it is set: what is approved already
+    // asks for nothing.
+    display.markGeometry = session.approvalMarks.geometry && display.geometryState != 1;
+    display.markNormals = session.approvalMarks.normals && display.normalsState != 1;
+    display.iterative = session.approvalMarks.iterative;
     for (const auto& control : session.controlPoints)
         if (la::isNormalPoint(control)) ++display.normalPoints;
     session.approvalCrossings = _approvalCrossingProvider && session.fiberId
@@ -19943,6 +19949,7 @@ LineAnnotationDialog::ApprovalDisplay LineAnnotationController::approvalDisplayO
                                                               crossing.estimateHalves, crossing.signKnown,
                                                               crossing.state, crossing.otherPoint};
         shown.cycle = crossing.cycle;
+        shown.windingCost = crossing.windingCost;
         shown.marker = crossing.marker;
         shown.kind = crossing.kind;
         display.crossings.push_back(std::move(shown));

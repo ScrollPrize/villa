@@ -1276,11 +1276,17 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
         _approvalLabel = new QLabel(_approvalPanel);
         _approvalLabel->setObjectName(QStringLiteral("lineAnnotationApprovalLabel"));
         layout->addWidget(_approvalLabel);
-        _approvalCostLabel = new QLabel(_approvalPanel);
-        _approvalCostLabel->setObjectName(QStringLiteral("lineAnnotationApprovalCosts"));
-        _approvalCostLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        _approvalCostLabel->hide();
-        layout->addWidget(_approvalCostLabel);
+        _approvalStopButton = new QPushButton(tr("Stop iterative"), _approvalPanel);
+        _approvalStopButton->setObjectName(QStringLiteral("lineAnnotationApprovalStopIterative"));
+        _approvalStopButton->setToolTip(tr("Stop iterative annotation and close this window; closing it otherwise "
+                                           "(Esc) opens the next stretch."));
+        _approvalStopButton->hide();
+        layout->addWidget(_approvalStopButton);
+        connect(_approvalStopButton, &QPushButton::clicked, this, [this]() {
+            // Stopped first, so that the closing window opens nothing.
+            emit iterativeStopRequested();
+            close();
+        });
     }
     // A row of its own under the tool row, which has no room left for it.
     static_cast<QHBoxLayout*>(_approvalPanel->layout())->addStretch(1);
@@ -2454,8 +2460,27 @@ void LineAnnotationDialog::setApprovalDisplay(const ApprovalDisplay& display)
     text += tr(" · %1 normal points").arg(display.normalPoints);
     if (!display.stale.empty()) text += tr(" · %1 stale").arg(display.stale.size());
     _approvalLabel->setText(text);
-    _approvalCostLabel->setText(display.costs);
-    _approvalCostLabel->setVisible(!display.costs.isEmpty());
+    _approvalStopButton->setVisible(display.iterative);
+    if (!display.costs.isEmpty() && !_approvalCostDock) {
+        auto* dock = new QDockWidget(tr("Costs"), this);
+        dock->setObjectName(QStringLiteral("lineAnnotationApprovalCostDock"));
+        dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+        _approvalCostLabel = new QLabel(dock);
+        _approvalCostLabel->setObjectName(QStringLiteral("lineAnnotationApprovalCosts"));
+        _approvalCostLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        _approvalCostLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        _approvalCostLabel->setMargin(6);
+        dock->setWidget(_approvalCostLabel);
+        addDockWidget(Qt::LeftDockWidgetArea, dock);
+        // Above the Fibers 3D dock, in its column.
+        if (_fibers3DDock && dockWidgetArea(_fibers3DDock) == Qt::LeftDockWidgetArea)
+            splitDockWidget(dock, _fibers3DDock, Qt::Vertical);
+        _approvalCostDock = dock;
+    }
+    if (_approvalCostDock) {
+        _approvalCostLabel->setText(display.costs);
+        _approvalCostDock->setVisible(!display.costs.isEmpty());
+    }
     const QString frame = QStringLiteral("QComboBox { border: 2px solid %1; }")
                               .arg(vc3d::line_annotation::approvalMarkedColor().name());
     _approvalGeometryCombo->setStyleSheet(display.markGeometry ? frame : QString());
@@ -2565,6 +2590,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         }
         QString tip = crossing.cycle ? tr("Relation of the opened cycle.\n") : QString();
         tip += tr("Crossing with fiber %1.\n").arg(crossing.other);
+        if (crossing.windingCost > 0)
+            tip += tr("Its winding steps cost %1 in the solve (its sign bound not counted).\n")
+                       .arg(crossing.windingCost, 0, 'f', 3);
         tip += crossing.estimateHalves > 0
             ? tr("Measured separation: %1 windings (0.5 is a direct neighbour, 1.5 one sheet over; "
                  "it does not say which fiber lies outside).\n").arg(estimate)
@@ -2586,7 +2614,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         auto* layout = new QHBoxLayout(full);
         layout->setContentsMargins(3, 1, 3, 1);
         layout->setSpacing(3);
-        auto* label = new QLabel(crossing.signKnown ? estimate : tr("%1 sign ?").arg(estimate), full);
+        QString text = crossing.signKnown ? estimate : tr("%1 sign ?").arg(estimate);
+        if (crossing.windingCost > 0) text += tr(" · cost %1").arg(crossing.windingCost, 0, 'f', 2);
+        auto* label = new QLabel(text, full);
         if (!crossing.signKnown) label->setStyleSheet(QStringLiteral("color: #d99a2b;"));
         layout->addWidget(label);
         auto* combo = new QComboBox(full);

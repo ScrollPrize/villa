@@ -46,7 +46,8 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
 
 ## Iterative annotation
 
-- "Iterative annotation" in the solver dock walks the approval list stretch by stretch; pressing it again stops.
+- "Iterative annotation" in the solver dock walks the approval list stretch by stretch; pressing it again stops, as
+  does "Stop iterative" in its window, which also closes the window. Closing the window otherwise (Esc) goes on.
 - It opens the listed stretch with the highest cost per voxel of the selected solve, with the approvals as they
   are now, in the fiber approval window: the whole fiber, the stretch selected, as a double-click on its row opens it.
 - The window marks the stretch's violated constraints as the cycle window marks a cycle's relations: the most
@@ -55,10 +56,15 @@ Store format: `vc_object_store/docs/fiber-approval.md`. Solver: [fiber_map_scaff
   (see Dock).
 - The window opens on the start of the stretch, at the zoom the last window was left at; so does a stretch opened
   from the list.
-- A line beside the state dropdowns gives the costs: the solve's (summed cost and violated constraints: sign,
-  winding, continuation) and the stretch's (cost, cost per 1000 voxels, its violated constraints the same way).
-- The geometry dropdown is framed in the marks' colour on every stretch: the geometry is always to be approved. The
-  normals dropdown is framed too when a sign constraint on the stretch is violated.
+- A Costs dock, above the Fibers 3D dock, lists the solve's cost and violated constraints (sign, winding,
+  continuation) and the stretch's cost, cost per 1000 voxels and violated constraints the same way.
+- The geometry dropdown is framed in the marks' colour until the selected stretch's geometry is approved: the
+  geometry is always to be approved. The normals dropdown is framed too, until approved, when a sign constraint on
+  the stretch is violated.
+- A stretch that is done - its geometry approved, and its normals too where a sign constraint on it is violated -
+  costs nothing: the list ranks it last and iterative annotation does not open it.
+- Every crossing dropdown shows the crossing's winding cost in the solve (its sign bound not counted) when it is
+  violated and not decided.
 - While the window is open, a worker prepares the next stretch: it picks it and reads the solve's normals for it.
   The pick skips the stretch that is open (same fiber, overlapping arcs); earlier ones can come back.
 - Closing the window opens the prepared stretch. A window that changed something first has its approvals read

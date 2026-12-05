@@ -208,10 +208,25 @@ int runFiberMapBenchmark(const QString& project, bool followSolve, int runs, con
             std::cerr << "bench: no solve list or iterative annotation button" << std::endl;
             return 2;
         }
-        waitFor([solves] { return solves->topLevelItemCount() > 0; }, 120000);
+        waitFor([solves] { return solves->topLevelItemCount() > 0; }, 30000);
         if (solves->topLevelItemCount() == 0) {
-            std::cerr << "bench: no saved solve" << std::endl;
-            return 2;
+            // A store without a solve (a clean one): solve first, as Solve does.
+            auto* solve = map->findChild<QPushButton*>(QStringLiteral("fiberMapSolveRun"));
+            auto* cancel = map->findChild<QPushButton*>(QStringLiteral("fiberMapSolveCancel"));
+            if (!solve || !cancel || !waitFor([solve] { return solve->isEnabled(); }, 120000)) {
+                std::cerr << "bench: no saved solve, and Solve cannot be pressed" << std::endl;
+                return 2;
+            }
+            QElapsedTimer solving;
+            solving.start();
+            solve->click();
+            waitFor([cancel] { return cancel->isEnabled(); }, 15000);
+            waitFor([cancel] { return !cancel->isEnabled(); }, 3600000);
+            std::cout << "bench iterative: no saved solve; solved in " << solving.elapsed() << " ms" << std::endl;
+            if (!waitFor([solves] { return solves->topLevelItemCount() > 0; }, 30000)) {
+                std::cerr << "bench: the solve saved nothing" << std::endl;
+                return 3;
+            }
         }
         solves->setCurrentItem(solves->topLevelItem(0));
         std::cout << "bench iterative: solve " << solves->topLevelItem(0)->text(0).toStdString() << std::endl;

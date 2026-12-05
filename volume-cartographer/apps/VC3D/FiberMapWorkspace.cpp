@@ -1525,9 +1525,17 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (!_solveController) return out;
                 const auto uuid = uuidOfFiber(fiberId);
                 if (uuid.empty()) return out;
+                std::map<std::string, double> costs;
+                try {
+                    costs = _solveController->crossingWindingCosts();
+                } catch (const std::exception& problem) {
+                    setOperationStatus(tr("The crossings' costs cannot be read: %1").arg(QString::fromUtf8(problem.what())));
+                }
                 for (const auto& crossing : _solveController->crossingsOf(uuid)) {
                     LineAnnotationController::ApprovalCrossing entry;
                     entry.crossing = crossing.crossing;
+                    if (const auto cost = costs.find(crossing.crossing); cost != costs.end())
+                        entry.windingCost = cost->second;
                     entry.arc = crossing.arc;
                     entry.otherArc = crossing.otherArc;
                     entry.otherUuid = crossing.otherUuid;
@@ -1548,6 +1556,11 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (!_solveController) return tr("no solve is selected");
                 return _solveController->setCrossingApproval(crossing.crossing, state);
             });
+        connect(_controller, &LineAnnotationController::iterativeAnnotationStopRequested, this,
+                [this](const QString& surface) {
+                    if (_iterative && _iterative->surface == surface.toStdString())
+                        stopIterativeAnnotation(tr("Iterative annotation stopped"));
+                });
         connect(_controller, &LineAnnotationController::approvalWindowClosed, this,
                 [this](const QString& surface, bool changed) {
                     if (!_iterative || _iterative->surface != surface.toStdString()) return;
@@ -5121,11 +5134,12 @@ void FiberMapWorkspace::openPreparedIterativeStretch()
     // sign bound on it is violated.
     marks.geometry = true;
     marks.normals = pick.counts.sign > 0;
+    marks.iterative = true;
     const auto countsText = [](const ScaffoldViolationCounts& counts) {
-        return tr("%1 violated: %2 sign, %3 winding, %4 continuation")
+        return tr("%1 violated: %2 sign, %3 winding, %4 cont.")
             .arg(counts.constraints).arg(counts.sign).arg(counts.winding).arg(counts.continuation);
     };
-    marks.costs = tr("solve: cost %1, %2 · stretch: cost %3 (%4 per 1000 vx), %5")
+    marks.costs = tr("Solve: cost %1\n%2\n\nStretch: cost %3\n%4 per 1000 vx\n%5")
                       .arg(prepared.solve.cost, 0, 'f', 1)
                       .arg(countsText(prepared.solve))
                       .arg(pick.stretch.cost, 0, 'f', 2)

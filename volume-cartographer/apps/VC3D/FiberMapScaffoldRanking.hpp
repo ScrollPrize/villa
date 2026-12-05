@@ -196,8 +196,9 @@ struct ScaffoldSourceConstraint {
     std::string crossing;
     std::string fiberA, fiberB;
     double arcA = 0, arcB = 0;
-    // weight x residual summed over its constraints the solve left violated.
-    double cost = 0;
+    // weight x residual summed over its constraints the solve left violated,
+    // and the part of it its winding steps (not its sign bound) cost.
+    double cost = 0, windingCost = 0;
     // Which of its statements the solve broke: a winding step (a separation,
     // a link, an enclosure, a continuation) or a sign bound.
     bool windingViolated = false, signViolated = false;
@@ -217,7 +218,9 @@ struct ScaffoldSourceConstraint {
 // lists as "violated stretches" and iterative annotation walks through
 // (vc::fiber_graph::scaffoldStretches). Derived from the raw constraints the
 // run left violated, its crossings and what is approved now, on the fibers
-// the run solved that have at least two controls. Highest cost first.
+// the run solved that have at least two controls. A stretch that is done -
+// its geometry approved, and its normals too where a sign bound on it is
+// violated - costs nothing. Highest cost first.
 struct ScaffoldListedStretch {
     std::string fiberUuid;
     // The other fiber of the stretch's worst violation; empty when that is
@@ -232,6 +235,10 @@ struct ScaffoldListedStretch {
     const std::vector<vc::fiber_graph::ScaffoldStoredCrossing>& crossings,
     const std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding>& windings,
     const std::map<std::string, ScaffoldApprovalSpans>& approvals);
+
+// Whether a range of a fiber is approved from end to end, per aspect (0
+// geometry, 1 normals), by the approved stretches of its layer.
+[[nodiscard]] std::array<bool, 2> scaffoldRangeApproved(const ScaffoldApprovalSpans&, double arcFrom, double arcTo);
 
 // Whether a raw constraint is anchored on a stretch of a fiber.
 [[nodiscard]] bool scaffoldSourceOn(const ScaffoldSourceConstraint&, const std::string& fiberUuid, double arcFrom,

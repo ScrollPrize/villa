@@ -372,6 +372,8 @@ struct ApprovalDisplay {
     QString costs;
     // The state dropdowns framed in the approval colour: the ones to set.
     bool markGeometry = false, markNormals = false;
+    // The window is a step of iterative annotation: it offers to stop it.
+    bool iterative = false;
     // The fiber's crossings with other fibers, in line order: a dropdown
     // each between the two strips, at the crossing's position.
     struct Crossing {
@@ -382,6 +384,9 @@ struct ApprovalDisplay {
         int state = 0;  // 0 undefined, 1 direct neighbour, 2 distant neighbour
         // Where the other fiber crosses (volume); NaN when unknown.
         cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+        // What the crossing's winding steps cost in the solve (its sign bound
+        // not counted); 0 when they hold or the crossing is decided.
+        double windingCost = 0;
         // A relation of the cycle this window was opened for: drawn in a
         // colour of its own, fatter, and placed before the others.
         bool cycle = false;

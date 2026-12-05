@@ -432,6 +432,8 @@ public:
         int estimateHalves = 0;  // 1: 0.5 windings, 3: 1.5, ...; 0: not measured
         bool signKnown = false;
         int state = 0;
+        // The crossing's winding cost in the solve (ApprovalDisplay::Crossing).
+        double windingCost = 0;
         // Where the other fiber crosses (volume); NaN when it cannot be read.
         cv::Vec3f otherPoint{std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
         // A relation of the cycle the window was opened for.
@@ -449,8 +451,11 @@ public:
         // A line of costs shown in the window (iterative annotation: the
         // solve's and the stretch's); empty for none.
         QString costs;
-        // The state dropdowns to set, framed like the marked relations.
+        // The state dropdowns to set, framed like the marked relations while
+        // the selection is not approved in that aspect.
         bool geometry = false, normals = false;
+        // A step of iterative annotation: the window offers to stop it.
+        bool iterative = false;
     };
     // One stretch of a cycle opened for approval: a range of the fiber's
     // stored line points, its length, and the cycle's relations that end on
@@ -674,6 +679,8 @@ signals:
     // An approval window closed; `changed`: it changed an approval layer, and
     // fiberApprovalChanged follows.
     void approvalWindowClosed(QString surfaceName, bool changed);
+    // The window's "Stop iterative" was pressed; it closes right after.
+    void iterativeAnnotationStopRequested(QString surfaceName);
     void volumeOverlayToggleRequested();
     void lineAnnotationWorkspaceRequested(LineAnnotationDialog* dialog, const QString& title);
     // Store fibers changed: a commit, an external change or a new attachment.
