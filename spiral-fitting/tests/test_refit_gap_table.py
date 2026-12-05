@@ -155,3 +155,26 @@ def test_pin_load_context_collapses_a_multi_scale_checkpoint(tmp_path, monkeypat
     assert ctx.config['model_gap_expander_coarse_logit_resolution'] == 0
     assert torch.equal(params.logits.detach(), combined)
     assert float(combined.abs().max()) > 0
+
+
+def test_refit_harness_train_all_continues_the_whole_model_with_the_slice_penalty(tmp_path, monkeypatch):
+    import refit_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
+    before = load_checkpoint_cpu(checkpoint)['spiral_and_transform']
+    out = tmp_path / 'all'
+    overrides = {'loss_weight_gap_surface_smoothness': 1.0,
+                 'loss_gap_surface_smoothness_space': 'slice',
+                 'sample_count_gap_surface_smoothness_points': 200}
+    assert refit_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--steps', '4', '--init', 'warm', '--train', 'all', '--lr', '1e-3',
+        '--overrides', json.dumps(overrides), '--no-export', '--log-every', '1']) == 0
+    report = json.loads((out / 'refit_report.json').read_text())
+    assert 'gap_surface_smoothness' in report['training']['history'][-1]
+    after = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))['spiral_and_transform']
+    assert not torch.equal(after['gap_expander_params.logits'], before['gap_expander_params.logits'])
+    assert any(not torch.equal(after[k], before[k]) for k in after if k.startswith('flow_field'))
+    with pytest.raises(SystemExit):
+        refit_gap_table.main(['--checkpoint', checkpoint, '--inputs', manifest, '--cache', 'c',
+                              '--out-dir', str(tmp_path / 'x'), '--steps', '1', '--train', 'all'])

@@ -71,6 +71,11 @@ def build_parser():
     parser.add_argument('--init', choices=('cold', 'warm'), default='cold',
                         help="'cold': the new table starts at the identity (uniform gaps); "
                              "'warm': at the checkpoint's gap field")
+    parser.add_argument('--train', choices=('gap', 'all'), default='gap',
+                        help="'gap': only a new gap table trains (the rest frozen); 'all': every "
+                             'parameter of the loaded fit trains on from the checkpoint (a warm '
+                             'continuation of the whole model; no new gap lattice, --init warm '
+                             'only, the optimizer state kept)')
     parser.add_argument('--lr', type=float, default=None,
                         help="initial learning rate (default: the configuration's "
                              'optimizer_learning_rate)')
@@ -166,6 +171,8 @@ def main(argv=None):
         parser.error('--steps must be positive')
     overrides = parse_overrides(args.overrides)
     check_override_keys(overrides)
+    if args.train == 'all' and (args.init != 'warm' or any(k in overrides for k in GAP_LATTICE_KEYS)):
+        parser.error('--train all continues the loaded model: --init warm, no gap-lattice overrides')
     from fit_spiral import realign_optimizer_lr_schedule, replace_gap_expander_params
 
     # Settings that shape what is read (e.g. fiber_exclude_uuids_path) must
@@ -187,19 +194,20 @@ def main(argv=None):
             model.get_slice_to_spiral_transform(), model.get_dr_per_winding().detach(),
             iteration0)
 
-    # Freeze everything, then put the new (trainable) gap lattice in.
-    for param in model.parameters():
-        param.requires_grad_(False)
     ctx.config.update(merged)
-    previous = model.gap_expander_params
-    new = model.make_gap_expander_params(
-        ctx.config['model_gap_expander_logit_resolution'],
-        ctx.config['model_gap_expander_coarse_logit_resolution'],
-        ctx.config['model_gap_expander_coarse_lr_scale']).to(ctx.device)
-    if args.init == 'warm':
-        report['warm_start_max_logit_error'] = warm_start(ctx, new, previous)
-        print(f'warm start: max |combined - source| {report["warm_start_max_logit_error"]:.2e} logits')
-    replace_gap_expander_params(ctx, new)
+    if args.train == 'gap':
+        # Freeze everything, then put the new (trainable) gap lattice in.
+        for param in model.parameters():
+            param.requires_grad_(False)
+        previous = model.gap_expander_params
+        new = model.make_gap_expander_params(
+            ctx.config['model_gap_expander_logit_resolution'],
+            ctx.config['model_gap_expander_coarse_logit_resolution'],
+            ctx.config['model_gap_expander_coarse_lr_scale']).to(ctx.device)
+        if args.init == 'warm':
+            report['warm_start_max_logit_error'] = warm_start(ctx, new, previous)
+            print(f'warm start: max |combined - source| {report["warm_start_max_logit_error"]:.2e} logits')
+        replace_gap_expander_params(ctx, new)
     trainable = [name for name, p in model.named_parameters() if p.requires_grad]
     print(f'trainable: {trainable}; gap lattice '
           + ', '.join(f'{key} {ctx.config[key]}' for key in GAP_LATTICE_KEYS))
@@ -248,7 +256,7 @@ def main(argv=None):
     ctx.config.update({'optimizer_learning_rate': merged['optimizer_learning_rate']})
     ctx.checkpoint_annotations = {'gap_refit': {
         'source_checkpoint': os.path.abspath(args.checkpoint),
-        'init': args.init, 'steps': args.steps, 'seed': args.seed,
+        'train': args.train, 'init': args.init, 'steps': args.steps, 'seed': args.seed,
         'lr': report['lr'], 'overrides': overrides,
         'gap_lattice': {key: ctx.config[key] for key in GAP_LATTICE_KEYS}}}
     report['gap_lattice'] = dict(ctx.checkpoint_annotations['gap_refit']['gap_lattice'])
