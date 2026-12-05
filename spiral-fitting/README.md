@@ -726,6 +726,24 @@ layouts, pass `--umbilicus /path/to/umbilicus.json`. Use `--lasagna-dir` if
 the Lasagna repository is not in its standard sibling or `~/villa` location.
 An existing output path is never overwritten.
 
+### Even cells before ink rendering
+
+Renderers draw one tifxyz cell as `1/scale` pixels. The flattened grid's cells
+are not all that long: on a PHerc0846B patch they were about 28 x 18 voxels
+for a scale of 0.05 (20 voxels), so the papyrus is drawn squeezed one way and
+stretched the other. `regrid_tifxyz.py` re-grids a patch to cells of exactly
+`1/scale` voxels (libigl ARAP from the patch's own grid, then a regular grid
+sampled on the same surface) before rendering:
+
+```sh
+python regrid_tifxyz.py /path/to/output.tifxyz /path/to/patch.tifxyz \
+    --rows 60:280 --cols 43440:43680
+```
+
+It works on patches (tested up to about 60k vertices), leaves out folded and
+torn cells, keeps the axis directions, and refuses to write a result that is
+not close to isometric. `tests/test_regrid_tifxyz.py` covers it.
+
 ## Hover descriptions (descriptions.json)
 
 The text VC3D shows when hovering a Spiral tab control or a setting in the
