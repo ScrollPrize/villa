@@ -3,7 +3,8 @@ import torch
 import torch.nn.functional as F
 
 import geom_utils
-from gap_parameterization import check_gap_smoothness_norm, gap_smoothness_cost
+from gap_parameterization import (GAP_SMOOTHNESS_L1_EPSILON, check_gap_smoothness_norm,
+                                  gap_smoothness_cost)
 import prefetch
 from dt_targets import patch_dt_target_in_sample_frame
 from loss_maps import diagnostics_enabled, record_loss_samples
@@ -713,6 +714,22 @@ def get_min_spacing_loss(
     return loss, metrics
 
 
+def _surface_smoothness_samples(dr, outer, num_points, spacing, z_begin, z_end, generator):
+    """The winding-surface smoothness penalty's samples: per sample a
+    reference winding in 1..outer, an angle theta, the angle step that is
+    ``spacing`` voxels of arc on the reference winding in spiral space, and
+    a height z, all kept ``spacing`` clear of theta = 0 / 2pi and the z ends.
+    Returns (reference, theta, step, z)."""
+    uniform = torch.rand([3, int(num_points)], device=dr.device, generator=generator)
+    reference = 1 + torch.floor(uniform[0] * outer)
+    # R_ref >= dr, so the angle step is at most spacing / dr.
+    max_step = spacing / float(dr.detach())
+    theta = max_step + uniform[1] * (2 * torch.pi - 2 * max_step)
+    step = spacing / (dr.detach() * (reference + theta / (2 * torch.pi)))
+    z = z_begin + spacing + uniform[2] * (z_end - z_begin - 2 * spacing)
+    return reference, theta, step, z
+
+
 def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points, spacing, norm='l2', *, z_begin, z_end, generator=None, order=2):
     """Waviness of the winding surfaces the gap expander builds, at sampled (theta, z).
 
@@ -747,13 +764,8 @@ def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points,
         return torch.zeros([], device=device)
     outer = int(outer_winding_idx)
     spacing = float(spacing)
-    uniform = torch.rand([3, int(num_points)], device=device, generator=generator)
-    reference = 1 + torch.floor(uniform[0] * outer)
-    # R_ref >= dr, so the angle step is at most spacing / dr.
-    max_step = spacing / float(dr.detach())
-    theta = max_step + uniform[1] * (2 * torch.pi - 2 * max_step)
-    step = spacing / (dr.detach() * (reference + theta / (2 * torch.pi)))
-    z = z_begin + spacing + uniform[2] * (z_end - z_begin - 2 * spacing)
+    reference, theta, step, z = _surface_smoothness_samples(
+        dr, outer, num_points, spacing, z_begin, z_end, generator)
     radii = gap_expander.get_transformed_winding_radii(
         torch.cat([theta, theta, theta, theta - step, theta + step]),
         torch.cat([z, z - spacing, z + spacing, z, z]))[..., 1:outer + 1]
@@ -772,3 +784,41 @@ def get_gap_surface_smoothness_loss(gap_expander, outer_winding_idx, num_points,
 
     total = gap_smoothness_cost(along_z, norm).sum() + (gap_smoothness_cost(along_theta, norm) * used).sum()
     return total / (along_z.numel() + used.sum()).clamp(min=1)
+
+
+def get_slice_surface_smoothness_loss(slice_to_spiral_transform, dr_per_winding, outer_winding_idx, num_points, spacing, norm='l2', *, z_begin, z_end, generator=None):
+    """Waviness of the fitted winding surfaces in slice (scroll) space.
+
+    The same samples as get_gap_surface_smoothness_loss (a winding, an angle
+    and a height, and their neighbours ``spacing`` voxels away along z and
+    along the winding in spiral space), but one winding per sample, the
+    sample's reference winding: its five spiral-space points are mapped
+    through the whole spiral -> slice transform (gap expander, flow, linear
+    map, umbilicus; slice_to_spiral_transform.inv, as the other spiral-space
+    losses do), and the penalty is the distance m, in fit voxels, of the
+    mapped centre from the midpoint of its two mapped neighbours (half the
+    3D second difference), along z and along the angle. It sees what the
+    flow does to a surface as well as what the gap table does; the
+    table-space penalty sees only the table. A flat winding costs nothing;
+    the spiral's own curvature costs about spacing^2 / (2 R) (0.03 voxels at
+    spacing 8, R 1000). Returns the mean of |m|^2 ('l2') or of
+    sqrt(|m|^2 + eps^2) - eps ('l1')."""
+    check_gap_smoothness_norm(norm)
+    dr = dr_per_winding
+    device = dr.device
+    if outer_winding_idx is None or num_points <= 0:
+        return torch.zeros([], device=device)
+    spacing = float(spacing)
+    reference, theta, step, z = _surface_smoothness_samples(
+        dr, int(outer_winding_idx), num_points, spacing, z_begin, z_end, generator)
+    thetas = torch.cat([theta, theta, theta, theta - step, theta + step])
+    zs = torch.cat([z, z - spacing, z + spacing, z, z])
+    radius = (reference.repeat(5) + thetas / (2 * torch.pi)) * dr.detach()
+    spiral = torch.stack([zs, torch.sin(thetas) * radius, torch.cos(thetas) * radius], dim=-1)
+    slice_points = slice_to_spiral_transform.inv(spiral)
+    centre, z_low, z_high, theta_low, theta_high = slice_points.chunk(5, dim=0)
+    m = torch.cat([0.5 * (z_low + z_high) - centre, 0.5 * (theta_low + theta_high) - centre])
+    squared = m.square().sum(dim=-1)
+    if norm == 'l2':
+        return squared.mean()
+    return (torch.sqrt(squared + GAP_SMOOTHNESS_L1_EPSILON ** 2) - GAP_SMOOTHNESS_L1_EPSILON).mean()

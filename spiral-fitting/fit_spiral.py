@@ -96,6 +96,7 @@ from sample_spiral import (
 from losses import (
     get_fiber_direction_loss,
     get_gap_surface_smoothness_loss,
+    get_slice_surface_smoothness_loss,
     get_min_spacing_loss,
     iter_lasagna_losses,
     get_patch_and_umbilicus_losses,
@@ -3576,7 +3577,18 @@ class FitContext:
 
         gap_surface_smoothness_weight = float(
             self.config['loss_weight_gap_surface_smoothness'])
-        if gap_surface_smoothness_weight > 0:
+        if (gap_surface_smoothness_weight > 0
+                and self.config['loss_gap_surface_smoothness_space'] == 'slice'):
+            backward_family({'gap_surface_smoothness': (
+                get_slice_surface_smoothness_loss(
+                    self.slice_to_spiral_transform, self.dr_per_winding,
+                    self.shell_outer_winding_idx,
+                    self.config['sample_count_gap_surface_smoothness_points'],
+                    self.config['model_gap_expander_logit_resolution'],
+                    self.config['loss_gap_smoothness_norm'],
+                    z_begin=self.z_begin, z_end=self.z_end)
+                * gap_surface_smoothness_weight)})
+        elif gap_surface_smoothness_weight > 0:
             backward_family({'gap_surface_smoothness': (
                 get_gap_surface_smoothness_loss(
                     self.spiral_and_transform.get_gap_expander(

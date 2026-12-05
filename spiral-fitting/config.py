@@ -24,6 +24,7 @@ _ENUMS = {
     "dense_spacing_mode": ["grad_mag", "winding_model"],
     "loss_gap_smoothness_norm": ["l2", "l1"],
     "loss_gap_fine_residual_norm": ["l2", "l1"],
+    "loss_gap_surface_smoothness_space": ["table", "slice"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
@@ -555,6 +556,7 @@ class Config:
         self.loss_weight_gap_smoothness = 0.0
         self.loss_weight_gap_surface_smoothness = 0.0
         self.loss_gap_surface_smoothness_order = 2
+        self.loss_gap_surface_smoothness_space = "table"
         self.sample_count_gap_surface_smoothness_points = 20000
         self.loss_gap_smoothness_norm = "l2"
         self.loss_weight_gap_fine_residual = 0.0
@@ -681,6 +683,11 @@ class Config:
         if values["loss_gap_surface_smoothness_order"] not in (1, 2):
             raise ValueError(
                 "loss_gap_surface_smoothness_order must be 1 or 2")
+        if (values["loss_gap_surface_smoothness_space"] == "slice"
+                and values["loss_gap_surface_smoothness_order"] != 2):
+            raise ValueError(
+                "loss_gap_surface_smoothness_space slice needs "
+                "loss_gap_surface_smoothness_order 2")
         coarse = values["model_gap_expander_coarse_logit_resolution"]
         fine = values["model_gap_expander_logit_resolution"]
         if coarse and (coarse % fine or coarse < 2 * fine):
