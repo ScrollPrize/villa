@@ -179,13 +179,23 @@ TEST_CASE("An attached catalog scan keeps the ID it was named with for the sessi
     REQUIRE(project->setVolumeLevel(derivedId, 1));
     CHECK(project->volume(derivedId)->id() == derivedId);
 
-    // Attached again at another working level (here level 0 while it is open at level 1), the
-    // scan keeps its one entry and the copy open from it, and its level changes still work.
+    // Attached again at another working level (here level 0, then an explicit level 2, while it
+    // is open at level 1), the scan is refused before anything changes: it keeps its one entry
+    // and the copy open from it, no caller is told it has a grid it does not, and its level
+    // changes still work.
     const auto entriesBefore = project->volumeEntries();
+    const auto catalogBefore = project->catalog();
     std::string keptAtOtherLevel;
-    CHECK(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog,
-                                        &keptAtOtherLevel) == VolumePkg::AttachVolumeResult::AlreadyAttached);
-    CHECK(keptAtOtherLevel == derivedId);
+    CHECK_THROWS_AS(project->attachPreparedVolume(url, {"vc-remote-auth:anonymous"}, renamed, catalog,
+                                                  &keptAtOtherLevel),
+                    std::runtime_error);
+    CHECK(keptAtOtherLevel.empty());
+    const auto levelTwo = Volume::NewFromUrl(url + "#vc-base-scale=2",
+                                             vc::project::catalogVolumeMetadata(catalog.get(), url), false);
+    CHECK_THROWS_AS(project->attachPreparedVolume(url + "#vc-base-scale=2", {"vc-remote-auth:anonymous"},
+                                                  levelTwo, catalog),
+                    std::runtime_error);
+    CHECK(project->catalog() == catalogBefore);
     CHECK(project->volumeEntries() == entriesBefore);
     CHECK(project->volumeIDs().size() == 2);
     CHECK(project->volume(derivedId)->baseScaleLevel() == 1);
@@ -344,14 +354,11 @@ TEST_CASE("Catalog PHerc0139 scan reopens with the object-store volume identity"
     CHECK(volume->shape() == untagged->shape());
     // Changing the annotation identity must reuse the pre-existing URL cache,
     // including the process cache shared with manually opened remote volumes.
-    const auto ownFolder = untagged->remoteCacheRoot() / untagged->id();
     CHECK(untagged->remotePersistentCachePath() ==
-          (std::filesystem::is_directory(ownFolder) ? ownFolder
-                                       : vcr::zarr::decodedCachePath(untagged->remoteCacheRoot(), untagged->sourceLocation())));
+          vcr::zarr::decodedCachePath(untagged->remoteCacheRoot(), untagged->sourceLocation()));
     CHECK(volume->remotePersistentCachePath() == untagged->remotePersistentCachePath());
-    // vc_reader opens both at the same source with the same VC3D cache directory.
+    // vc_reader opens both at the same source, so in the same cache folder.
     CHECK(volume->sourceLocation() == untagged->sourceLocation());
-    CHECK(volume->sourceOpenOptions().vc3dVolumeDir == untagged->sourceOpenOptions().vc3dVolumeDir);
     CHECK(vc::objects::geometryScaleToVolume(fiber, volume->id()) == 1.0);
     CHECK(vc::objects::volumeCoordinates(volume->id(), 1) == fiber.at("coordinates"));
     REQUIRE(project->volumeIDs() == std::vector<std::string>{"20260102150214"});

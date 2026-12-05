@@ -3409,12 +3409,15 @@ class FiberTrace3DLoader:
         baked = sample_baked_normals(record.fiber, points, material=material, segment_indices=segment_indices)
         if baked is not None:
             return baked
-        from vc.volume import NormalSampler
+        from vc.volume import NormalSampler, configure_caches
         manifest = _resolve_path(record.dataset_config["lasagna_manifest_path"], self.config.config_dir)
         if manifest not in self._embedding_normal_records:
             opened = time.perf_counter()
-            self._embedding_normal_records[manifest] = NormalSampler(
-                manifest, self.config.volume_cache_dir or "")
+            # The native samplers of this process share one cache; its remote
+            # disk cache root is the configured volume cache directory.
+            if self.config.volume_cache_dir:
+                configure_caches(remote_cache_root=self.config.volume_cache_dir)
+            self._embedding_normal_records[manifest] = NormalSampler(manifest)
             if timings is not None:
                 timings["embedding_normal_open_ms"] = (time.perf_counter()-opened)*1000
         sampler = self._embedding_normal_records[manifest]

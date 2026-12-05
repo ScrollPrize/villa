@@ -120,13 +120,14 @@ def load_config(path):
 
 
 def open_inputs(cfg):
-    budget = cfg.get("cache_bytes", 512 << 20)
-    field = ft.open_prediction_field(cfg["prediction_manifest"], cache_bytes=budget,
+    # cache_bytes is the process memory budget the prediction and the normals share.
+    ft.configure_caches(memory_bytes=cfg.get("cache_bytes"))
+    field = ft.open_prediction_field(cfg["prediction_manifest"],
         scaledown_power=cfg.get("scaledown_power", 0), enable_width=cfg.get("enable_width", True))
     if cfg.get("normal_manifest"):
-        normals = ft.open_normal_sampler(cfg["normal_manifest"], field.trace_to_base_scale, cache_bytes=budget)
+        normals = ft.open_normal_sampler(cfg["normal_manifest"], field.trace_to_base_scale)
     else:
-        normals = ft.open_fiber_normal_sampler(field, cache_bytes=budget)
+        normals = ft.open_fiber_normal_sampler(field)
     trace = dict(parallel_threads=1, step_voxels=16 / field.trace_to_base_scale,
                  trace_to_base_scale=field.trace_to_base_scale)
     trace.update(cfg.get("trace", {}))

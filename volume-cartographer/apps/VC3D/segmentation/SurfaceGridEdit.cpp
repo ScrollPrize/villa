@@ -2,6 +2,7 @@
 #include "SegmentationUndoHistory.hpp"
 
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -282,6 +283,63 @@ void applyGrowthChannels(QuadSurface& surface, QuadSurface& result)
     if (exclusions.empty()) exclusions = cv::Mat_<uint8_t>(surface.rawPointsPtr()->size(), uint8_t{0});
     surface.setChannel("growth_exclusions", exclusions);
     surface.maskedVertices = result.maskedVertices;
+
+    const auto size = surface.rawPointsPtr()->size();
+    const auto names = surface.channelNames();
+    const bool hadSupport = std::find(names.begin(), names.end(), INPAINT_SUPPORT_CHANNEL) != names.end();
+    const auto support = result.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+    const bool installed = !support.empty() && support.size() == size && support.type() == CV_8UC1;
+    if (installed) {
+        surface.setChannel(INPAINT_SUPPORT_CHANNEL, support);
+    } else if (hadSupport) {
+        surface.setChannel(INPAINT_SUPPORT_CHANNEL, cv::Mat_<uint8_t>(size, uint8_t{INPAINT_SUPPORT_NONE}));
+    }
+    if (!surface.meta.is_object()) surface.meta = nlohmann::json::object();
+    const auto summary = result.meta.find(INPAINT_SUPPORT_CHANNEL);
+    if (summary != result.meta.end() &&
+        (installed || (summary->is_object() && summary->value("status", std::string()) == "not_scored")))
+        surface.meta[INPAINT_SUPPORT_CHANNEL] = *summary;
+    else
+        surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
+}
+
+bool clearInpaintSupport(QuadSurface& surface, std::vector<VertexDelta>& deltas)
+{
+    cv::Mat support = surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+    const auto size = surface.rawPointsPtr()->size();
+    if (support.empty() || support.size() != size || support.type() != CV_8UC1) return false;
+    bool changed = false;
+    for (auto& delta : deltas) {
+        if (delta.row < 0 || delta.col < 0 || delta.row >= size.height || delta.col >= size.width) continue;
+        const uint8_t flag = support.at<uint8_t>(delta.row, delta.col);
+        if (flag == INPAINT_SUPPORT_NONE) continue;
+        if (!changed) support = support.clone();
+        delta.previousInpaintSupport = flag;
+        support.at<uint8_t>(delta.row, delta.col) = INPAINT_SUPPORT_NONE;
+        changed = true;
+    }
+    if (!changed) return false;
+    surface.setChannel(INPAINT_SUPPORT_CHANNEL, support);
+    // The summary counted the flags as they were.
+    if (surface.meta.is_object()) surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
+    return true;
+}
+
+bool restoreInpaintSupport(QuadSurface& surface, const std::vector<VertexDelta>& deltas)
+{
+    cv::Mat support = surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+    const auto size = surface.rawPointsPtr()->size();
+    if (support.empty() || support.size() != size || support.type() != CV_8UC1) return false;
+    bool changed = false;
+    for (const auto& delta : deltas) {
+        if (delta.previousInpaintSupport == INPAINT_SUPPORT_NONE) continue;
+        if (delta.row < 0 || delta.col < 0 || delta.row >= size.height || delta.col >= size.width) continue;
+        if (!changed) support = support.clone();
+        support.at<uint8_t>(delta.row, delta.col) = delta.previousInpaintSupport;
+        changed = true;
+    }
+    if (changed) surface.setChannel(INPAINT_SUPPORT_CHANNEL, support);
+    return changed;
 }
 
 } // namespace segmentation

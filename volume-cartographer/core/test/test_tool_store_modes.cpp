@@ -316,6 +316,27 @@ TEST_CASE("vc_objrefine refines a stored surface into a new object or in place")
     CHECK(db.objectByUuid(txn, created)->name == "refined");
 }
 
+TEST_CASE("vc_objrefine reports a chunk it cannot read instead of aborting")
+{
+    Fixture f;
+    writeRampVolume(f.dir / "volume.zarr");
+    // A chunk under the surface that cannot be read: its file is a directory.
+    const fs::path chunk = f.dir / "volume.zarr" / "0" / "1.1.1";
+    REQUIRE(fs::is_regular_file(chunk));
+    fs::remove(chunk);
+    fs::create_directory(chunk);
+    std::ofstream(f.dir / "params.json") << R"({"refine": true, "start": -3, "stop": 3, "step": 1, "r": 1, "scale_group": "0", "reader_scale": 1})";
+    const auto log = f.dir / "unreadable.log";
+    const std::string command = tool("VC_OBJREFINE_BIN") + " " + f.storeArgs() + " --name refined \"" +
+                                (f.dir / "volume.zarr").string() + "\" \"" + (f.dir / "params.json").string() + "\"";
+    const int status = std::system((command + " > \"" + log.string() + "\" 2>&1").c_str());
+    const auto output = readFile(log);
+    const bool reported = output.find("failed to refine stored surface") != std::string::npos;
+    if (status == 0 || !reported) MESSAGE(command << "\n" << output);
+    CHECK(status != 0);
+    CHECK(reported);
+}
+
 TEST_CASE("vc_objrefine retains fractional intensities when computing offsets")
 {
     Fixture f;

@@ -96,7 +96,7 @@ bool isDirectRemoteZarrLocation(std::string location)
     location = asciiLower(std::move(location));
     const auto query = location.find('?');
     if (query != std::string::npos) location.erase(query);
-    while (!location.empty() && location.back() == '/') location.pop_back();
+    location = vcr::withoutTrailingSlashes(std::move(location));
     constexpr std::string_view suffix = ".zarr";
     return location.size() >= suffix.size()
         && location.compare(location.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -700,6 +700,26 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
         const auto spec = vc::parseRemoteVolumeSpec(location);
         if (spec.hasBaseScaleSelector)
             persistedLocation = spec.portableLocator;
+        // A remote scan has one working-level entry, whose level the level control changes.
+        // Attached again at another level it is refused before anything changes, so no caller
+        // is told it has a grid the project does not hold, and no second entry's level changes
+        // can collide with the first's.
+        bool atThisLevel = false;
+        std::optional<int> atOtherLevel;
+        for (const auto& candidate : volumes_) {
+            if (!vcr::zarr::isRemote(candidate.location)) continue;
+            try {
+                const auto held = vc::parseRemoteVolumeSpec(candidate.location);
+                if (held.sourceUrl != spec.sourceUrl) continue;
+                if (held.baseScaleLevel == spec.baseScaleLevel) atThisLevel = true;
+                else atOtherLevel = held.baseScaleLevel;
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        if (atOtherLevel && !atThisLevel)
+            throw std::runtime_error("'" + location + "' is already in the project at working level " +
+                                     std::to_string(*atOtherLevel) +
+                                     "; change its level instead of attaching it again.");
         // The volume's annotation frame and working levels follow the package's catalog, so the
         // package must name it as the caller did. Nothing is fetched here: VC3D calls this on its
         // GUI thread.
@@ -746,28 +766,6 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
             return loadedVolumeMatchesLocation(candidate.second, e.location, directory());
         });
     };
-    // A remote scan has one working-level entry. Attached again at another level, the entry and
-    // the copy opened from it stay as they are (setVolumeLevel changes the level), so the
-    // project never holds two entries whose level changes would collide.
-    if (entry == volumes_.end() && vcr::zarr::isRemote(location)) {
-        const auto source = vc::parseRemoteVolumeSpec(location).sourceUrl;
-        const auto sameScan = std::find_if(volumes_.begin(), volumes_.end(), [&](const auto& candidate) {
-            if (!vcr::zarr::isRemote(candidate.location)) return false;
-            try {
-                return vc::parseRemoteVolumeSpec(candidate.location).sourceUrl == source;
-            } catch (const std::invalid_argument&) {
-                return false;
-            }
-        });
-        if (sameScan != volumes_.end()) {
-            const auto kept = copyOpenedFrom(*sameScan);
-            if (kept == loadedVolumes_.end())
-                throw std::runtime_error("'" + location + "' is already in the project at another working "
-                                         "level; open it and change its level instead.");
-            if (keptVolumeId) *keptVolumeId = kept->first;
-            return AttachVolumeResult::AlreadyAttached;
-        }
-    }
     const bool backingEntryExists = entry != volumes_.end();
     const std::string volumeId = volume->id();
     // The scan is already open from this entry, under the ID it was opened with: keep that copy,
@@ -1463,7 +1461,7 @@ std::optional<std::string> vc::project::preCatalogScanId(const VolumePkg* pkg, c
     if (!view || !view->source || !volume.isRemote()) return std::nullopt;
     // Named as Volume::NewFromUrl names the scan before any catalog or project metadata, which
     // is the ID that work saved without the catalog is bound to.
-    const auto& id = volume.remoteSourceCacheId();
+    const auto& id = volume.preCatalogId();
     if (id.empty() || id == view->volumeId) return std::nullopt;
     return id;
 }

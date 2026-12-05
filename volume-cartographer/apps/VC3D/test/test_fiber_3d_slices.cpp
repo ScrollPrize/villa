@@ -32,7 +32,7 @@ private slots:
                 for (int x = 0; x < 32; ++x)
                     data(z, y, x) = uint8_t(x + 2 * y + 3 * z);
         vc3d::test::writeZYX(*volume, data, {0, 0, 0});
-        OpenedVolumes opened(std::size_t(1) << 26);
+        OpenedVolumes opened;
         for (const auto& p : std::vector<
                  slices::Plane>{{0, {8, 8, 8}, {8, 0, 0}, {0, 8, 0}, 9, 9}, {1, {8, 8, 8}, {8, 0, 0}, {0, 0, 8}, 9, 9}, {2, {8, 8, 8}, {0, 8, 0}, {0, 0, 8}, 9, 9}, {0, {8, 8, 8}, {8, 0, 4}, {0, 8, 0}, 9, 9}}) {
             auto image = slices::sample(p, opened, *volume);
@@ -78,7 +78,7 @@ private slots:
                 for (int x = 0; x < 32; ++x)
                     data(z, y, x) = uint8_t(x + 2 * y + 3 * z);
         vc3d::test::writeZYX(*volume, data, {0, 0, 0});
-        OpenedVolumes opened(std::size_t(1) << 26);
+        OpenedVolumes opened;
         slices::Plane p{0, {8, 8, 12}, {8, 0, 0}, {0, 8, 0}, 9, 9, true, {0, 0, 1}, 3, 2};
         auto image = slices::sample(p, opened, *volume);
         QVERIFY(image->slab.has_value());

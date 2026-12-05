@@ -138,9 +138,11 @@ public:
     // the caller had no catalog). The package keeps that catalog when it has none, or when it
     // is newer (an Open Data refresh) and names every volume already open the same way, so the
     // volume's working-level changes name it the same way; nothing is fetched here.
-    // A scan has one entry and one loaded copy: attaching it again, at its level or another,
-    // keeps both (AlreadyAttached). `keptVolumeId`, when given, receives the ID of the copy the
-    // package holds afterwards, which can differ from `volume`'s.
+    // A scan has one entry and one loaded copy: attaching it again at its working level keeps
+    // both (AlreadyAttached); at another working level it throws std::runtime_error before
+    // anything changes (the level control changes a scan's level). `keptVolumeId`, when given,
+    // receives the ID of the copy the package holds afterwards, which can differ from
+    // `volume`'s.
     AttachVolumeResult attachPreparedVolume(
         const std::string& location,
         std::vector<std::string> tags,
@@ -268,7 +270,7 @@ namespace vc::project {
 // Where `volume`'s annotations are kept (AnnotationVolume), from `pkg`'s
 // catalog when it has one.
 AnnotationVolume annotationVolume(const VolumePkg* pkg, const Volume& volume);
-// The ID a catalog scan had when VC3D opened it without the catalog (Volume::remoteSourceCacheId:
+// The ID a catalog scan had when VC3D opened it without the catalog (Volume::preCatalogId:
 // the UUID in the scan's own Zarr metadata when it has one, as PHerc 0172 does, else the ID
 // derived from its URL), offered for recovering work saved under it. Only for a scan's own zarr
 // named by the catalog, so both IDs name the same full-resolution grid; nullopt otherwise,

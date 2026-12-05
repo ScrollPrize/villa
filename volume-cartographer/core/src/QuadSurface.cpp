@@ -1439,6 +1439,12 @@ void QuadSurface::rotate(float angleDeg)
         for (auto& [name, values] : _channels) {
             if (values.empty() || name == "mask" || name == "growth_exclusions") continue;
             const double sx = double(values.cols) / sourceSize.width, sy = double(values.rows) / sourceSize.height;
+            if (name == "inpaint_support") {
+                // The flags were scored on vertices that resampling replaces.
+                values = cv::Mat(int(dstSize.height * sy), int(dstSize.width * sx), values.type(), cv::Scalar::all(0));
+                if (meta.is_object()) meta.erase(name);
+                continue;
+            }
             const cv::Matx33d toGrid(1/sx, 0, .5/sx-.5, 0, 1/sy, .5/sy-.5, 0, 0, 1);
             const cv::Matx33d toChannel(sx, 0, .5*sx-.5, 0, sy, .5*sy-.5, 0, 0, 1);
             const cv::Matx33d gridRotation(rotation.at<double>(0,0), rotation.at<double>(0,1), rotation.at<double>(0,2),

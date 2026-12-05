@@ -105,7 +105,7 @@ private slots:
         Fiber f;
         f.key = "one";
         f.runs =
-            {Run{{{-2, 0, 0}, {2, 0, 0}, {5, 0, 0}, {7, 0, 0}, {12, 0, 0}}, 100, {SpanStyle::Solid, SpanStyle::Solid, SpanStyle::Gap, SpanStyle::Gap}},
+            {Run{{{-2, 0, 0}, {2, 0, 0}, {5, 0, 0}, {7, 0, 0}, {12, 0, 0}}, 100, {SpanStyle::Tail, SpanStyle::Solid, SpanStyle::Gap, SpanStyle::Gap}},
              Run{{{1, .5, 0}, {9, .5, 0}}, 900}};
         scene->fibers.push_back(f);
         auto g = render::build(scene);
@@ -227,7 +227,7 @@ private slots:
         Run run;
         for (int i = 0; i < 300; ++i) {
             run.points.push_back({double(i), std::sin(i * .08), std::cos(i * .03)});
-            run.styles.push_back(i < 150 ? SpanStyle::Solid : SpanStyle::Gap);
+            run.styles.push_back(i < 100 ? SpanStyle::Tail : i < 200 ? SpanStyle::Solid : SpanStyle::Gap);
         }
         f.runs.push_back(run);
         scene->fibers.push_back(f);
