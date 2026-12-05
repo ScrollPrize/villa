@@ -265,3 +265,24 @@ def test_ram_plan_stays_within_budget(shape_out, prefetch_rows: int, budget: flo
         sums = 2 * slab * (ty1 - ty0) * (tx1 - tx0) * 8
         rows = (1 + 1 + prefetch_rows + 1) * cz * ((ty1 - ty0) * s + side + 16) * ((tx1 - tx0) * s + side + 16)
         assert sums + rows + 1.5 * 2**30 <= budget * 2**30
+
+
+def test_input_buffer_covers_only_its_tile(tmp_path: Path, monkeypatch) -> None:
+    # Exact batching evaluates whole batches of infer_bbox, which may wrap to the start of the next window row.
+    # The buffer must still cover only the tile (plus window reach); the few foreign windows are read on their own.
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    seen, real = [], tiled.InputBuffer.__init__
+
+    def spy(self, volume, y0, y1, x0, x1, **kw):
+        seen.append((y1 - y0, x1 - x0)); real(self, volume, y0, y1, x0, x1, **kw)
+
+    monkeypatch.setattr(tiled.InputBuffer, "__init__", spy)
+    model, volume = _model(), _volume((96, 112, 400))
+    bbox = (8, 4, 12, 88, 108, 396)
+    ref = _reference(model, volume, bbox, 4)
+    stats = infer_bbox_tiled(model, volume, bbox, tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
+                             output_stride=4, overwrite=True, levels=2, log=lambda s: None, tile_yx=24)
+    np.testing.assert_array_equal(np.asarray(open_group(tmp_path / "out.zarr")["0"][:]), ref)
+    assert stats.get("foreign_windows_read", 0) > 0
+    assert max(w for _, w in seen) <= 24 * 4 + 64 + 2 * 8 + 16 * 4  # tile + window side + mask-tile rounding + one window step

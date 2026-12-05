@@ -264,15 +264,22 @@ class InputBuffer:
     def _read(self, boxes):
         one = lambda bx: _with_retry(lambda: read_bboxes_with_padding(self.volume, bx, fill_value=0), tries=self.retries, log=self.log,
                                      what=f"reading {len(bx)} region(s) at z {bx[0][0]}")
-        if self.read_pool is None:
-            return one(boxes)
-        if len(boxes) == 1:  # one chunk row: split into y chunk strips read in parallel, then put back together
+        if len(boxes) == 1:
+            # One chunk row is read as y chunk strips (in parallel with read_workers > 1) into one preallocated row:
+            # a whole row in one request lets the reader hold every chunk of the row at once, several times the row.
             z0, y0, x0, z1, y1, x1 = boxes[0]
             cuts = list(range(y0, y1, self.cy))[1:] if y1 - y0 > self.cy else []
             ys = [y0] + [c - c % self.cy for c in cuts] + [y1]
             strips = [(z0, a, x0, z1, b, x1) for a, b in zip(ys, ys[1:]) if b > a]
-            parts = list(self.read_pool.map(lambda b: one([b])[0], strips))
-            return [(np.concatenate([p[0] for p in parts], axis=1), parts[0][1])]
+            row = np.empty((z1 - z0, y1 - y0, x1 - x0), dtype=np.dtype(self.volume.dtype))
+
+            def put(b):
+                row[:, b[1] - y0:b[4] - y0] = one([b])[0][0]
+
+            list(self.read_pool.map(put, strips)) if self.read_pool is not None else [put(b) for b in strips]
+            return [(row, None)]
+        if self.read_pool is None:
+            return one(boxes)
         groups = [boxes[i::self.nw] for i in range(self.nw) if boxes[i::self.nw]]
         res = list(self.read_pool.map(one, groups))
         out = [None] * len(boxes)
@@ -299,6 +306,12 @@ class InputBuffer:
             tx0 = (sx // MASK_TILE) * MASK_TILE
             ty1 = -(-(sy + side) // MASK_TILE) * MASK_TILE
             tx1 = -(-(sx + side) // MASK_TILE) * MASK_TILE
+            if ty0 < self.y0 or ty1 > self.y1 or tx0 < self.x0 or tx1 > self.x1:
+                # a window of another tile that shares this batch (exact batches): read it on its own, as infer_bbox does
+                r, v = _with_retry(lambda: _read_aligned_windows(self.volume, [(sz, sy, sx)], side, torch.device("cpu")), tries=self.retries,
+                                   log=self.log, what=f"reading a window at z {sz}")
+                raws.append(r[0]); valids.append(v[0]); self.stats["foreign_windows_read"] = self.stats.get("foreign_windows_read", 0) + 1
+                continue
             parts = []
             for k in range(sz // self.cz, (sz + side - 1) // self.cz + 1):
                 row = self._get_row(k)
@@ -525,7 +538,8 @@ def infer_bbox_tiled(
     t_start, t_log, done_batches = time.time(), time.time(), 0
     with torch.no_grad():
         for ti, (ty0, ty1, tx0, tx1), batches in plan:
-            wins = [o for b_ in batches for o in b_]
+            own = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
+            wins = [o for b_ in batches for o in b_ if own(o)]  # the buffer covers this tile's windows only
             ib = None
             if buffered and wins:
                 s_ = output_stride
