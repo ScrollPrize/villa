@@ -98,7 +98,7 @@ class OrientedField:
         normal_sampler = require_normal_sampler()
         points = np.vstack((start.reshape(-1, 3), fit.reshape(-1, 3)))
         self.density = WindingDensity(manifest, points.min(0) - 240., points.max(0) + 240.,
-                                      normals=True)
+                                      check_normal_grid=True)
         self._remote = getattr(self.density, "_remote", False)
         location = getattr(self.density, "_manifest_location", manifest)
         self._normal_sampler, self._normal_cache = _open_shared_normal_sampler(

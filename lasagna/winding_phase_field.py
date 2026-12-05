@@ -110,20 +110,20 @@ def _chunk_support(reader, location, spatial, channel=None):
 
 
 class WindingDensity:
-    """One cropped density grid, optionally holding the two oriented-flow components."""
+    """Crop density and optionally validate or load the two co-registered normals."""
 
-    def __init__(self, manifest, lo_xyz, hi_xyz, *, normals=False):
+    def __init__(self, manifest, lo_xyz, hi_xyz, *, normals=False, check_normal_grid=False):
         # Downstream exceptions may contain a signed URL or a remote response.
         # Keep schema diagnostics readable while never returning the locator.
         self._remote = _is_remote(manifest)
         try:
-            self._read(manifest, np.asarray(lo_xyz), np.asarray(hi_xyz), normals)
+            self._read(manifest, np.asarray(lo_xyz), np.asarray(hi_xyz), normals, check_normal_grid)
         except Exception as exc:
             if self._remote:
                 raise ValueError(f"Cannot read remote Lasagna winding field ({type(exc).__name__})") from None
             raise
 
-    def _read(self, manifest, lo_xyz, hi_xyz, normals):
+    def _read(self, manifest, lo_xyz, hi_xyz, normals, check_normal_grid):
         from vc_reader.reader import open_zarr
 
         self._manifest_location, _, _ = _split_location(manifest)
@@ -149,7 +149,7 @@ class WindingDensity:
                 if not isinstance(name, str) or name in channels or name == "chunks":
                     raise ValueError("Unknown or duplicate Lasagna channel binding")
                 channels[name] = (group_name, idx)
-        required = ["grad_mag", "nx", "ny"] if normals else ["grad_mag"]
+        required = ["grad_mag", "nx", "ny"] if normals or check_normal_grid else ["grad_mag"]
         if any(name not in channels for name in required):
             raise ValueError("Expected sheet winding density and the requested Lasagna normal channels")
         validity = spec.get("validity_channel") if compact else spec.get("validity_channel", "grad_mag")
@@ -167,7 +167,9 @@ class WindingDensity:
         requested = {}
         for name in required:
             group, index = channels[name]
-            requested.setdefault(group, []).append((name, index))
+            selections = requested.setdefault(group, [])
+            if name == "grad_mag" or normals:
+                selections.append((name, index))
         decoded = {}
         # Keep each group open only for its bounded read. Packed grad/nx/ny
         # are fetched together, including when their stored channel order varies.
@@ -190,6 +192,9 @@ class WindingDensity:
                 if base * 2 ** group["scaledown"] != self.spacing or (shape is not None and not np.array_equal(grid, shape)):
                     raise ValueError("Density and normals have different native coordinate grids")
                 shape = grid
+                if not selections:
+                    # The native sampler reads these normals on demand.
+                    continue
                 self.corner = np.maximum(0, np.floor(lo_xyz / self.spacing).astype(int) - 1)
                 hi = np.minimum(grid, np.ceil(hi_xyz / self.spacing).astype(int) + 2)
                 if np.any(hi <= self.corner):

@@ -87,6 +87,8 @@ parameters, CT region read, identity of the CT).
 For `--winding-field`, VC interpolates the normal tensor and selects its principal axis. The transport aligns that axis
 with the incoming direction and requires an absolute cosine of at least 0.65. If the binding is unavailable, the command
 exits 3 before reading the scan or writing a surface. The default CT-only command runs independently of this binding.
+Field transport checks the spatial shape and voxel spacing of both normal channels against the density grid.
+Python loads the density crop, and the native sampler reads the normals at the queried points.
 See the [native sampling documentation](../../volume-cartographer/docs/native_sampling.md).
 
 ## Requirements on the Offset fit

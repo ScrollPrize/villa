@@ -125,6 +125,77 @@ def test_chunk_validity_distinguishes_stored_zero_from_missing_inner_shard(tmp_p
     assert np.isnan(field.normals[0][:, :, 8:]).all()
 
 
+def separate_normal_field(root, *, ny_shape=(8, 8, 16), ny_scaledown=0):
+    groups = {}
+    for name, value in (("grad_mag", 100), ("nx", 255), ("ny", 128)):
+        shape = ny_shape if name == "ny" else (8, 8, 16)
+        path = root / (name + ".zarr")
+        ZarrWriter.create(path, shape=shape, chunks=(4, 4, 4), dtype="uint8",
+                          compressor=None)[:] = np.full(shape, value, dtype=np.uint8)
+        groups[name] = {"zarr": path.name, "scaledown": ny_scaledown if name == "ny" else 0,
+                        "channels": [name]}
+    manifest = root / "field.lasagna.json"
+    manifest.write_text(json.dumps({"version": 2, "grad_mag_factor": .25, "groups": groups}))
+    return manifest
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["separate", "packed"])
+def test_normal_grid_check_reads_only_the_density_crop(tmp_path, monkeypatch, packed):
+    import vc_reader.reader as reader
+
+    spatial = (slice(0, 8), slice(0, 8), slice(0, 16))
+    if packed:
+        manifest = tmp_path / "compact.zarr"
+        writer = compact_volume(manifest, 3, "grad_mag", None)
+        writer[:] = np.full((3, 8, 8, 16), 100, np.uint8)
+        density_path = manifest / "sd0/0"
+        expected_groups = {density_path}
+        expected_key = (slice(2, 3),) + spatial  # grad_mag is last in this manifest
+    else:
+        manifest = separate_normal_field(tmp_path)
+        density_path = tmp_path / "grad_mag.zarr"
+        expected_groups = {density_path, tmp_path / "nx.zarr", tmp_path / "ny.zarr"}
+        expected_key = spatial
+
+    opened, reads = [], []
+
+    class ObservedReader:
+        def __init__(self, path):
+            self.path = Path(path)
+            self.reader = open_zarr(path)
+            opened.append(self.path)
+
+        def __getattr__(self, name):
+            return getattr(self.reader, name)
+
+        def __getitem__(self, key):
+            reads.append((self.path, key))
+            return self.reader[key]
+
+    monkeypatch.setattr(reader, "open_zarr", ObservedReader)
+    field = phase.WindingDensity(manifest, [0, 0, 0], [15, 7, 7], check_normal_grid=True)
+    assert set(opened) == expected_groups
+    assert reads == [(density_path, expected_key)]
+    assert field.normals == []
+    np.testing.assert_allclose(field.values, .025)
+
+
+@pytest.mark.parametrize(("shape", "scale"), [((8, 7, 16), 0), ((8, 8, 16), 1)],
+                         ids=["different-shape", "different-spacing"])
+def test_oriented_field_refuses_mismatched_normal_grid_before_sampling(tmp_path, monkeypatch, shape, scale):
+    from lasagna import oriented_winding_flow as flow
+
+    manifest = separate_normal_field(tmp_path, ny_shape=shape, ny_scaledown=scale)
+    points = np.array([[3., 3., 3.]])
+
+    def unexpected_sampler(*args, **kwargs):
+        pytest.fail("native sampler opened before the grid mismatch was rejected")
+
+    monkeypatch.setattr(flow, "require_normal_sampler", lambda: unexpected_sampler)
+    with pytest.raises(ValueError, match="different native coordinate grids"):
+        flow.OrientedField(manifest, points, points)
+
+
 def test_http_sidecar_and_dotted_chunks_with_nonzero_fill(tmp_path):
     path = tmp_path / "density"
     writer = ZarrWriter.create(path, shape=(8, 8, 16), chunks=(8, 8, 8), dtype="uint8",
@@ -334,6 +405,7 @@ def test_oriented_field_delegates_to_shared_vc_normal_sampler_when_installed(tmp
     pts = np.array([[[3.5, 3.0, 3.0], [4.0, 3.0, 3.0]]])
     field = OrientedField(root, pts, pts)
     assert field._normal_sampler is not None
+    assert field.density.normals == []
     incoming = np.array([[[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]])
     direction, magnitude, supported = field.vector(pts, incoming)
     assert any(c[0] == "init" for c in calls)
