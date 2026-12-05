@@ -8,8 +8,10 @@ store's files. ``vc3d_store_lock`` takes the same lock in the same format, so
 VC3D refuses to open the labels for editing while a Python tool rewrites
 them, and the tool refuses to start while VC3D has them open.
 
-A lock is stale, and is replaced, only as Qt decides: it was written on this
-host, its process no longer runs, and no one holds its native lock.
+A lock file that is already there is never removed, even one whose process
+has gone: VC3D may be replacing a stale lock at that moment, and removing the
+file then could remove the lock VC3D has just taken. VC3D removes a stale
+lock when it next opens the labels; the error names the file and its holder.
 """
 
 from __future__ import annotations
@@ -67,37 +69,6 @@ def _read_holder(path: Path) -> tuple[int | None, str, str]:
     return pid, app, host
 
 
-def _process_runs(pid: int) -> bool:
-    if os.name == "nt":
-        return True  # Cannot tell safely; treat the lock as held.
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _remove_if_stale(path: Path) -> bool:
-    pid, _, host = _read_holder(path)
-    if pid is None or (host and host != socket.gethostname()) or _process_runs(pid):
-        return False
-    try:
-        fd = os.open(path, os.O_WRONLY)
-    except OSError:
-        return False
-    try:
-        if not _native_lock(fd):
-            return False
-        path.unlink()
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-
-
 def _describe_holder(path: Path) -> str:
     pid, app, host = _read_holder(path)
     if pid is None:
@@ -105,32 +76,48 @@ def _describe_holder(path: Path) -> str:
     return f"{app or 'a process'} (pid {pid} on {host or 'an unknown host'})"
 
 
+def _release(path: Path, fd: int) -> None:
+    # As Qt's QLockFile::unlock: close, then remove. Windows cannot remove a
+    # file that is open.
+    os.close(fd)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 @contextmanager
 def vc3d_store_lock(directory: Path, prefix: str) -> Iterator[Path]:
-    """Hold VC3D's lock on a label store, or raise Vc3dStoreLocked."""
+    """Hold VC3D's lock on a label store, or raise Vc3dStoreLocked.
+
+    Raises OSError when the lock file cannot be removed afterwards, since
+    VC3D then cannot open the labels for editing until it is removed.
+    """
     path = store_lock_path(directory, prefix)
-    fd = -1
-    for attempt in range(2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            break
-        except FileExistsError:
-            if attempt == 0 and _remove_if_stale(path):
-                continue
-            raise Vc3dStoreLocked(
-                f"{directory}: the {prefix} labels are open in {_describe_holder(path)}; "
-                f"close them there and run again"
-            ) from None
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise Vc3dStoreLocked(
+            f"{directory}: the {prefix} labels are open in {_describe_holder(path)} "
+            f"({path.name}); close them there and run again. If nothing has them "
+            f"open, opening them in VC3D removes the stale lock, or delete {path}"
+        ) from None
     try:
         _native_lock(fd)
         os.write(
             fd,
             f"{os.getpid()}\n{_application_name()}\n{socket.gethostname()}\n".encode(),
         )
+    except BaseException:
+        _release(path, fd)
+        raise
+    try:
         yield path
-    finally:
+    except BaseException as exc:
         try:
-            path.unlink()
-        except OSError:
-            pass
-        os.close(fd)
+            _release(path, fd)
+        except OSError as release_error:
+            if hasattr(exc, "add_note"):
+                exc.add_note(f"the lock {path} could not be removed: {release_error}")
+        raise
+    _release(path, fd)

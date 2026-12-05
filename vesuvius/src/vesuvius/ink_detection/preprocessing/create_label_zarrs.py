@@ -632,6 +632,7 @@ def _vc3d_work(
     image_paths: Sequence[Path],
     errors: list[dict[str, str]],
     results: list[dict[str, str]] | None = None,
+    overwrite: bool = False,
 ) -> tuple[
     list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]],
     dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet],
@@ -646,9 +647,12 @@ def _vc3d_work(
     example) fails. Images that are not labels (context composites) are
     converted on their own.
 
-    Each output is claimed once: a mask of a VC3D save first, then images in
-    scan order. Another image with the same output (seg_inklabels.png beside
-    seg_inklabels.tif) is skipped, and reported in results when given.
+    Each output is converted once. A mask of a VC3D save always takes its
+    output. Otherwise, of the images with the same output (seg_inklabels.png
+    beside seg_inklabels.tif), the one main's serial conversion leaves there
+    is converted: the first in scan order, or the last with overwrite, since
+    each conversion replaced the one before. The others are skipped, and
+    reported in results when given.
     """
     sets: dict[tuple[Path, str, int], Vc3dLabelSet | PlainLabelSet] = {}
     refused: dict[tuple[Path, str, int], str] = {}
@@ -675,6 +679,7 @@ def _vc3d_work(
     candidates.extend(keyed)
     work: list[tuple[Path, Vc3dLabelSet | PlainLabelSet | None]] = []
     claimed: dict[Path, Path] = {}
+    member_outputs: set[Path] = set()
     queued: set[Path] = set()
     for image_path, key in candidates:
         if image_path.resolve() in queued:
@@ -707,17 +712,39 @@ def _vc3d_work(
                 continue
         output = _output_path_for(image_path, label_set).resolve()
         if output in claimed:
+            earlier = claimed[output]
+            if not overwrite or output in member_outputs:
+                if results is not None:
+                    results.append(
+                        {
+                            "status": "skipped",
+                            "input": str(image_path),
+                            "output": str(output),
+                            "reason": f"{earlier.name} is converted to the same output",
+                        }
+                    )
+                continue
+            # With overwrite, main converted both in scan order and the later
+            # one replaced the earlier: convert the later one only.
+            work = [entry for entry in work if entry[0] != earlier]
+            for paths in plain_paths.values():
+                if earlier in paths:
+                    paths.remove(earlier)
             if results is not None:
                 results.append(
                     {
                         "status": "skipped",
-                        "input": str(image_path),
+                        "input": str(earlier),
                         "output": str(output),
-                        "reason": f"{claimed[output].name} is converted to the same output",
+                        "reason": (
+                            f"{image_path.name} is converted to the same output after it "
+                            f"and, with --overwrite, replaces it"
+                        ),
                     }
                 )
-            continue
         claimed[output] = image_path
+        if isinstance(label_set, Vc3dLabelSet):
+            member_outputs.add(output)
         if key is not None and key in plain_paths:
             plain_paths[key].append(image_path)
         work.append((image_path, label_set))
@@ -880,7 +907,7 @@ def run_conversion(
     errors: list[dict[str, str]] = []
     # Each VC3D save is read from its manifest before any of it is
     # converted, so its Zarrs are published from that one save or not at all.
-    work, sets = _vc3d_work(image_paths, errors, results)
+    work, sets = _vc3d_work(image_paths, errors, results, overwrite)
     if workers <= 1:
         chunk_workers = min(os.cpu_count() or 1, 8)
         for image_path, label_set in tqdm(

@@ -127,10 +127,11 @@ manifest: it is written last, atomically, once every TIFF is in place, and
 `create_label_zarrs` converts exactly the masks it names, from bytes whose
 hash matches, or fails. The trainer reads the converted Zarrs. Cleaning the
 masks with `clean_labels` follows the same steps as a save: it takes the
-store's lock (it refuses while the labels are open in VC3D, and VC3D opens
-them read-only while it runs), writes a `.saving` record, keeps each
-replaced file as its `.prev`, and writes the sidecar with the new hashes
-last. The next open and the next conversion see the cleaned masks as this
+store's lock (it refuses while the labels are open in VC3D, VC3D opens
+them read-only while it runs, and it never removes a lock file it did not
+create), writes a `.saving` record, keeps each replaced file as its
+`.prev`, and writes the sidecar with the new hashes last. The record is
+removed only once the masks match a sidecar again. The next open and the next conversion see the cleaned masks as this
 store's labels, and an interrupted cleanup is finished or undone on the
 next open like an interrupted save.
 

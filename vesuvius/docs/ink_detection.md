@@ -90,7 +90,8 @@ save that the sidecar does not name (a `.tiff` or `.TIFF` validation mask
 added by hand) joins the set as it is; it is matched as the scan matches, in
 any letter case. When two images would write one Zarr (`seg_inklabels.png`
 beside `seg_inklabels.tif`), the mask a VC3D save names is converted, or
-else the first image in scan order, and the other is reported as skipped.
+else the image a serial conversion would leave there: the first in scan
+order, or the last with `--overwrite`. The other is reported as skipped.
 Discovery refuses Zarrs that mix saves, versions, or plain and VC3D
 conversions, and a VC3D set missing one of its masks.
 
@@ -226,14 +227,24 @@ uv run --extra models python -m vesuvius.ink_detection.preprocessing.download_re
 
 `validate_segments` checks label binary encodings and TIFF/Zarr spatial shape;
 `clean_labels` rewrites matching label images as `{0,255}` TIFFs after optional
-component and hole cleanup. Masks of a VC3D save are cleaned the way a VC3D
-save replaces them: under VC3D's store lock (cleanup refuses while VC3D has
-the labels open), with a `.saving` record, a `.tif.prev` copy of each
-replaced file, and a sidecar recording the new hashes with a `curated` entry
-naming the save they came from, so `create_label_zarrs` still converts them
-and VC3D can finish or undo an interrupted cleanup. A save in progress,
-masks that no longer match their sidecar, or a mask another writer replaces
-during cleanup stop it with nothing changed. A legacy image whose cleaned
+component and hole cleanup. Each image is cleaned under VC3D's lock on its
+folder and segment (`<segment>_inklabels.lock`), held once per segment
+across its versions, so cleanup refuses while VC3D has the labels open and
+VC3D opens them read-only while cleanup runs. A lock file that is there
+already is never removed by cleanup; VC3D replaces a stale one when it
+next opens the labels. An image whose bytes change while it is cleaned is
+kept. Masks of a VC3D save are cleaned the way a VC3D save replaces them:
+with a `.saving` record, a `.tif.prev` copy of each replaced file, and a
+sidecar recording the new hashes with a `curated` entry naming the save
+they came from and the hash cleanup wrote for each mask, so
+`create_label_zarrs` still converts them. Until the sidecar is written, a
+failure puts the masks back; wherever cleanup stops, the `.saving` record
+stays until the masks match a sidecar again, so VC3D can finish or undo an
+interrupted cleanup. A mask is skipped as already cleaned when the sidecar
+records that cleanup wrote it, not because `label_backup` has a copy (a
+backup that is there already is kept unless `--overwrite`). A save in
+progress, or masks that no longer match their sidecar, stop cleanup with
+nothing changed. A legacy image whose cleaned
 output would be a mask the sidecar names (`seg_inklabels.png` beside
 `seg_inklabels.tif`) is left alone, and the TIFF is cleaned instead.
 `merge_predictions` aggregates directional

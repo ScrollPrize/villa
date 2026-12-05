@@ -1174,3 +1174,337 @@ def test_a_legacy_png_does_not_replace_the_tiff_a_vc3d_save_names(tmp_path):
     assert int(tifffile.imread(store / "seg_inklabels.tif")[3, 3]) in (0, 255)
     assert (store / "seg_inklabels.png").read_bytes() == png
     assert main([str(root), "--workers", "1", "--levels", "2", "--overwrite"]) == 0
+
+
+def _vc3d_repair(store: Path, prefix: str = "seg") -> str:
+    """What VC3D's repairInterruptedSave does with a store, in Python.
+
+    Mirrors InkLabelStore.cpp: all files new finishes the save from the
+    record, all old drops the record, and a mix is put back from each
+    file's .prev only when every changed file can be.
+    """
+    import json
+
+    saving = store / f"{prefix}_inklabels.json.saving"
+    if not saving.exists():
+        return "settled"
+    record = json.loads(saving.read_text())
+    files = record["sidecar"]["files"]
+    touched = {
+        kind: (files[kind]["sha256"], entry["sha256"]) for kind, entry in record["replaces"].items()
+    }
+    path = {kind: store / files[kind]["name"] for kind in touched}
+    current = {kind: _sha(path[kind]) for kind in touched}
+
+    def drop_record() -> None:
+        saving.unlink()
+        for entry in record["replaces"].values():
+            if entry.get("temp"):
+                (store / entry["temp"]).unlink(missing_ok=True)
+
+    if all(current[kind] == new for kind, (new, _) in touched.items()):
+        (store / f"{prefix}_inklabels.json").write_text(json.dumps(record["sidecar"]))
+        drop_record()
+        return "finished"
+    restore = []
+    for kind, (new, old) in touched.items():
+        if current[kind] == old:
+            continue
+        prev = path[kind].with_name(path[kind].name + ".prev")
+        assert current[kind] == new and prev.exists() and _sha(prev) == old, (
+            f"VC3D cannot repair {path[kind].name}"
+        )
+        restore.append(kind)
+    for kind in restore:
+        prev = path[kind].with_name(path[kind].name + ".prev")
+        prev.replace(path[kind])
+    drop_record()
+    return "rolled back"
+
+
+def _assert_store_consistent(store: Path, prefix: str = "seg") -> None:
+    import json
+
+    sidecar = json.loads((store / f"{prefix}_inklabels.json").read_text())
+    assert not (store / f"{prefix}_inklabels.json.saving").exists()
+    for kind, entry in sidecar["files"].items():
+        if entry is not None:
+            assert _sha(store / entry["name"]) == entry["sha256"], kind
+
+
+def test_cleanup_never_removes_a_lock_it_did_not_take(tmp_path):
+    """A lock whose process has gone is left for VC3D to replace: removing it
+    could remove the lock VC3D has just taken in its place."""
+    import socket
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    lock = store / "seg_inklabels.lock"
+    lock.write_text(f"{gone.pid}\nVC3D\n{socket.gethostname()}\n")
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    assert {path.name: _sha(path) for path in store.iterdir()} == before
+
+
+def test_the_lock_is_closed_before_it_is_removed_and_a_failed_removal_is_reported(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from vesuvius.ink_detection.preprocessing import vc3d_store_lock as lock_module
+
+    steps = []
+    real_close = os.close
+    real_unlink = Path.unlink
+
+    def close(fd):
+        steps.append("close")
+        real_close(fd)
+
+    def unlink(self, *args, **kwargs):
+        if self.name.endswith(".lock"):
+            steps.append("unlink")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(lock_module.os, "close", close)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with lock_module.vc3d_store_lock(tmp_path, "seg"):
+        pass
+    # Windows cannot remove a file that is still open.
+    assert steps == ["close", "unlink"]
+
+    def refuse(self, *args, **kwargs):
+        if self.name.endswith(".lock"):
+            raise PermissionError("in use")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    with pytest.raises(PermissionError):
+        with lock_module.vc3d_store_lock(tmp_path, "seg"):
+            pass
+
+
+def _standalone_validation(store: Path) -> np.ndarray:
+    validation = np.zeros((16, 16), dtype=np.uint8)
+    validation[5, 5] = 7
+    tifffile.imwrite(store / "seg_validation_mask.tif", validation)
+    return validation
+
+
+def test_a_single_image_beside_a_vc3d_save_is_cleaned_under_its_lock(tmp_path):
+    import os
+    import socket
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    _standalone_validation(store)
+    (store / "seg_inklabels.lock").write_text(
+        f"{os.getpid()}\nVC3D\n{socket.gethostname()}\n"
+    )
+    before = {path.name: _sha(path) for path in store.iterdir()}
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    assert {path.name: _sha(path) for path in store.iterdir()} == before
+    assert not (root.parent / "label_backup").exists()
+
+
+def test_a_single_image_replaced_during_cleanup_is_kept(tmp_path, monkeypatch):
+    """The reviewer's case: a newer standalone validation TIFF written while
+    cleanup staged its copy is not replaced by the staged copy."""
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    _standalone_validation(store)
+    newer = np.zeros((16, 16), dtype=np.uint8)
+    newer[9, 9] = 255
+    real_write = clean_labels.write_tiff
+
+    def write_then_validation_is_replaced(path, image):
+        real_write(path, image)
+        if "validation" in path.name:
+            tifffile.imwrite(store / "seg_validation_mask.tif", newer)
+
+    monkeypatch.setattr(clean_labels, "write_tiff", write_then_validation_is_replaced)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    assert np.array_equal(tifffile.imread(store / "seg_validation_mask.tif"), newer)
+    assert not (root.parent / "label_backup" / "seg" / "seg_validation_mask.tif").exists()
+    # The save's own masks were cleaned and recorded.
+    _assert_store_consistent(store)
+
+
+@pytest.mark.parametrize("workers", ["1", "2"])
+def test_parallel_cleanup_of_a_store_needs_no_other_writer_to_succeed(tmp_path, workers):
+    """Two versions of one store, and a standalone validation TIFF beside a
+    save: one lock covers them all, and cleaning one is not a new save."""
+    import json
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    _standalone_validation(store)
+    tifffile.imwrite(store / "seg_inklabels_v2.tif", np.full((16, 16), 3, dtype=np.uint8))
+    tifffile.imwrite(store / "seg_supervision_mask_v2.tif", np.full((16, 16), 255, dtype=np.uint8))
+    (store / "seg_inklabels_v2.json").write_text(
+        json.dumps(
+            {
+                "schema": "vc3d.ink_labels/1",
+                "files": {
+                    "inklabels": {"name": "seg_inklabels_v2.tif", "sha256": _sha(store / "seg_inklabels_v2.tif")},
+                    "supervision_mask": {
+                        "name": "seg_supervision_mask_v2.tif",
+                        "sha256": _sha(store / "seg_supervision_mask_v2.tif"),
+                    },
+                    "validation_mask": None,
+                },
+            }
+        )
+    )
+    assert clean_labels.main([str(root), "--workers", workers]) == 0
+    for sidecar in ("seg_inklabels.json", "seg_inklabels_v2.json"):
+        manifest = json.loads((store / sidecar).read_text())
+        assert sorted(manifest["curated"]["kinds"]) == ["inklabels", "supervision_mask"]
+        for entry in manifest["files"].values():
+            if entry is not None:
+                assert _sha(store / entry["name"]) == entry["sha256"]
+    assert int(tifffile.imread(store / "seg_validation_mask.tif")[5, 5]) == 255
+    assert not (store / "seg_inklabels.lock").exists()
+
+
+def test_every_interrupt_of_a_cleanup_leaves_a_store_vc3d_can_repair(tmp_path, monkeypatch):
+    """Interrupt the cleanup after each file operation it makes (and before
+    it removes its record): VC3D's repair always ends with masks that match
+    the sidecar, either all cleaned or all as they were."""
+    import os
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    real_replace = os.replace
+    real_unlink = Path.unlink
+    calls = {"replace": 0}
+
+    def counting_replace(src, dst, *args, **kwargs):
+        real_replace(src, dst, *args, **kwargs)
+        calls["replace"] += 1
+
+    monkeypatch.setattr(clean_labels.os, "replace", counting_replace)
+    root, store = _clean_store(tmp_path / "count")
+    assert clean_labels.main([str(root), "--workers", "1"]) == 0
+    total = calls["replace"]
+    assert total >= 5
+
+    points = [("replace", n) for n in range(1, total + 1)] + [("record", 0)]
+    for point, n in points:
+        root, store = _clean_store(tmp_path / f"{point}{n}")
+        original = {kind: _sha(store / f"seg_{kind}.tif") for kind in ("inklabels", "supervision_mask")}
+        calls["replace"] = 0
+
+        def interrupting_replace(src, dst, *args, **kwargs):
+            real_replace(src, dst, *args, **kwargs)
+            calls["replace"] += 1
+            if point == "replace" and calls["replace"] == n:
+                raise KeyboardInterrupt
+
+        def interrupting_unlink(self, *args, **kwargs):
+            if point == "record" and self.name.endswith(".json.saving"):
+                raise KeyboardInterrupt
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(clean_labels.os, "replace", interrupting_replace)
+        monkeypatch.setattr(Path, "unlink", interrupting_unlink)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                clean_labels.main([str(root), "--workers", "1"])
+        finally:
+            monkeypatch.setattr(clean_labels.os, "replace", real_replace)
+            monkeypatch.setattr(Path, "unlink", real_unlink)
+        outcome = _vc3d_repair(store)
+        try:
+            _assert_store_consistent(store)
+        except AssertionError as exc:
+            raise AssertionError(f"interrupted at {point} {n} ({outcome})") from exc
+        now = {kind: _sha(store / f"seg_{kind}.tif") for kind in original}
+        assert now == original or all(now[kind] != original[kind] for kind in now), (point, n, outcome)
+        assert not (store / "seg_inklabels.lock").exists()
+
+
+def test_a_cleanup_that_was_undone_is_redone_on_retry(tmp_path, monkeypatch):
+    """The reviewer's case: backups left by an undone cleanup do not make the
+    retry skip masks and report success."""
+    import json
+    import os
+
+    from vesuvius.ink_detection.preprocessing import clean_labels
+
+    root, store = _clean_store(tmp_path)
+    original = {kind: _sha(store / f"seg_{kind}.tif") for kind in ("inklabels", "supervision_mask")}
+    real_replace = os.replace
+
+    def ink_fails(src, dst, *args, **kwargs):
+        if Path(dst).name == "seg_inklabels.tif" and ".tmp-clean" in Path(src).name:
+            raise OSError("disk full")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(clean_labels.os, "replace", ink_fails)
+    assert clean_labels.main([str(root), "--workers", "1"]) == 1
+    monkeypatch.setattr(clean_labels.os, "replace", real_replace)
+    assert {kind: _sha(store / f"seg_{kind}.tif") for kind in original} == original
+    assert (root.parent / "label_backup" / "seg" / "seg_supervision_mask.tif").exists()
+    _assert_store_consistent(store)
+
+    outcome = clean_labels.run_processing(
+        root,
+        clean_labels.find_target_images(root),
+        workers=1,
+        min_component_size=1,
+        do_fill_holes=False,
+        max_hole_area=0,
+        overwrite=False,
+    )
+    assert outcome["errors"] == []
+    assert sorted(Path(result["input"]).name for result in outcome["results"] if result["status"] == "written") == [
+        "seg_inklabels.tif",
+        "seg_supervision_mask.tif",
+    ]
+    _assert_store_consistent(store)
+    assert all(_sha(store / f"seg_{kind}.tif") != original[kind] for kind in original)
+    # The backups hold the masks as they were before any cleanup.
+    for kind in original:
+        assert _sha(root.parent / "label_backup" / "seg" / f"seg_{kind}.tif") == original[kind]
+
+    # Now that the sidecar records the cleaned masks, a rerun skips them.
+    cleaned = (store / "seg_inklabels.json").read_text()
+    again = clean_labels.run_processing(
+        root,
+        clean_labels.find_target_images(root),
+        workers=1,
+        min_component_size=1,
+        do_fill_holes=False,
+        max_hole_area=0,
+        overwrite=False,
+    )
+    assert again["errors"] == []
+    assert {result["status"] for result in again["results"]} == {"skipped"}
+    assert (store / "seg_inklabels.json").read_text() == cleaned
+    assert json.loads(cleaned)["curated"]["sha256"]["inklabels"] == _sha(store / "seg_inklabels.tif")
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_same_stem_images_export_what_main_exports(tmp_path, overwrite):
+    """main converted seg_inklabels.png, then seg_inklabels.tif, one after the
+    other into one Zarr: without --overwrite the TIFF was skipped and the PNG
+    (255) stayed; with it the TIFF (1) replaced the PNG. The same is exported."""
+    from PIL import Image
+
+    from vesuvius.ink_detection.preprocessing.create_label_zarrs import run_conversion
+
+    Image.fromarray(np.full((16, 16), 255, dtype=np.uint8)).save(tmp_path / "seg_inklabels.png")
+    tifffile.imwrite(tmp_path / "seg_inklabels.tif", np.ones((16, 16), dtype=np.uint8))
+    outcome = run_conversion(find_target_images(tmp_path), workers=1, levels=2, overwrite=overwrite)
+    assert list(outcome["errors"]) == []
+    ink = open_group(tmp_path / "seg_inklabels.zarr")["0"][DEFAULT_LABEL_SLICE]
+    assert int(ink[0, 0]) == (1 if overwrite else 255)
+    skipped = [Path(result["input"]).name for result in outcome["results"] if result["status"] == "skipped"]
+    assert skipped == (["seg_inklabels.png"] if overwrite else ["seg_inklabels.tif"])
