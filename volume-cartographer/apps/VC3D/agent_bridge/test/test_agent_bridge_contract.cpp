@@ -218,11 +218,18 @@ int main()
         AgentBridgeParams::optionalArray(
             QString(),
             AgentBridgeParams::optionalNumber(QString())));
+    // Built with append: a braced QJsonArray holding one QJsonArray can be
+    // taken as a copy of it (clang does), which would not nest.
+    const auto nested = [](const QJsonArray& inner) {
+        QJsonArray outer;
+        outer.append(inner);
+        return outer;
+    };
     expectNoThrow("nested-array<-valid", [&] {
-        nestedArray.validate(QJsonArray{QJsonArray{1.0, 2.0}});
+        nestedArray.validate(nested(QJsonArray{1.0, 2.0}));
     });
     expectParamError("nested-array<-invalid-item", "points", [&] {
-        nestedArray.validate(QJsonArray{QJsonArray{1.0, "two"}});
+        nestedArray.validate(nested(QJsonArray{1.0, "two"}));
     });
     AgentBridgeParam stringOrInteger{
         .name = QStringLiteral("id"),

@@ -706,6 +706,8 @@ TEST_CASE("A failed point write on a volume switch keeps the old volume's points
     state.setCurrentVolume(first);
     CHECK(state.pointCollectionsCurrent());
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+}
+
 TEST_CASE("inpaint support flags are drawn on their own vertices under a non-affine, axis-swapped view")
 {
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
