@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -14,7 +16,7 @@ from vesuvius.ink_detection.stos.infer import (
     infer_surface,
     shifted_field_logits,
 )
-from vesuvius.ink_detection.stos.model import ink_logits, sample_field, stos, stos_config
+from vesuvius.ink_detection.stos.model import cell_encoding, ink_logits, sample_field, stos, stos_config
 
 
 class _ArrayVolume:
@@ -247,3 +249,118 @@ def test_infer_bbox_output_stride_matches_single_window_shifted_logits() -> None
         output_stride=4,
     )
     assert odd_prob_DHW.shape == (16, 15, 13)
+
+
+def _reference_cell_encoding(sides, width, device, dtype):
+    count = width // 6
+    frequencies = 10_000.0 ** (-torch.arange(count, device=device, dtype=torch.float64) / count)
+    axes = torch.meshgrid(*[torch.arange(n, device=device, dtype=torch.float64) for n in sides], indexing="ij")
+    angles = torch.stack([axis.flatten() for axis in axes], dim=1)[:, :, None] * frequencies
+    values = torch.cat([angles.sin().flatten(1), angles.cos().flatten(1)], dim=1)
+    return torch.nn.functional.pad(values, (0, width - 6 * count)).to(dtype)
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
+def test_cell_encoding_cpu_preserves_reference_bits(dtype) -> None:
+    device = torch.device("cpu")
+    expected = _reference_cell_encoding((2, 3, 4), 26, device, dtype)
+    actual = cell_encoding((2, 3, 4), 26, device, dtype)
+    assert torch.equal(actual, expected)
+
+
+def test_cell_encoding_builds_float64_off_the_target_device(monkeypatch) -> None:
+    original_arange = torch.arange
+    construction_devices = []
+
+    def checked_arange(*args, **kwargs):
+        if kwargs.get("dtype") == torch.float64:
+            device = torch.device(kwargs.get("device", "cpu"))
+            assert device.type == "cpu"
+            construction_devices.append(device)
+        return original_arange(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "arange", checked_arange)
+    encoding = cell_encoding((2, 3, 4), 26, torch.device("meta"), torch.float32)
+    assert encoding.device.type == "meta"
+    assert encoding.dtype == torch.float32
+    assert encoding.shape == (24, 26)
+    assert len(construction_devices) == 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cell_encoding_cuda_preserves_reference_bits() -> None:
+    device = torch.device("cuda")
+    expected = _reference_cell_encoding((2, 3, 4), 160, device, torch.float32)
+    actual = cell_encoding((2, 3, 4), 160, device, torch.float32)
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_cell_encoding_mps_matches_cpu_bits() -> None:
+    expected = cell_encoding((2, 3, 4), 160, torch.device("cpu"), torch.float32)
+    actual = cell_encoding((2, 3, 4), 160, torch.device("mps"), torch.float32)
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual.cpu(), expected)
+
+
+def _small_attention_model(attention):
+    torch.manual_seed(31)
+    model = stos(stos_config(widths=(4, 4, 8, 8, 8, 8), blocks=(1, 1, 1, 1, 1, 1),
+                             field_width=8, ink_head="linear", view_side=64, attention=attention)).eval()
+    # Exercise attention's contribution as well as constructing its encoding.
+    with torch.no_grad():
+        for block in model.attention:
+            block.mixed.weight.normal_(std=0.05)
+            block.mlp[2].weight.normal_(std=0.05)
+    return model
+
+
+@pytest.mark.parametrize("attention", (0, 1))
+def test_default_spacing_preserves_cpu_output(attention) -> None:
+    model = _small_attention_model(attention)
+    ct = torch.rand(1, 64, 64, 64)
+    valid = torch.ones_like(ct, dtype=torch.bool)
+    with torch.no_grad():
+        expected = model(ct, valid, torch.ones(1, dtype=torch.float64))
+        with patch.object(model.encoder, "forward", wraps=model.encoder.forward) as encoder:
+            actual = model(ct, valid)
+        assert encoder.call_args.args[2].dtype == torch.float64
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+@pytest.mark.parametrize("attention", (0, 1))
+def test_stos_forward_mps_matches_cpu(attention) -> None:
+    model = _small_attention_model(attention)
+    ct = torch.rand(1, 64, 64, 64)
+    valid = torch.ones_like(ct, dtype=torch.bool)
+    valid[:, :8, :8, :8] = False
+    with torch.no_grad():
+        expected = model(ct, valid)
+        actual = copy.deepcopy(model).to("mps")(ct.to("mps"), valid.to("mps"))
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=5e-4, atol=5e-4)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+@pytest.mark.parametrize("output_stride", (1, 4))
+def test_infer_bbox_mps_matches_cpu(output_stride) -> None:
+    model = _small_attention_model(1)
+    data = np.random.default_rng(12).integers(40, 220, size=(64, 64, 64), dtype=np.uint8)
+    kwargs = dict(batch_size=1, step=32, use_autocast=False, output_stride=output_stride)
+    expected = infer_bbox(model, _ArrayVolume(data), (0, 0, 0, 64, 64, 64), device=torch.device("cpu"), **kwargs)
+    actual = infer_bbox(copy.deepcopy(model).to("mps"), _ArrayVolume(data), (0, 0, 0, 64, 64, 64),
+                        device=torch.device("mps"), **kwargs)
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(actual, expected, rtol=5e-4, atol=5e-4)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")
+def test_sample_field_mps_matches_cpu() -> None:
+    torch.manual_seed(23)
+    field = torch.randn(8, 5, 5, 5)
+    coordinates = torch.tensor([[0., 0., 0.], [1.25, 2.5, 3.75], [8., 10., 12.], [16., 16., 16.]])
+    expected = sample_field(field, coordinates, 4)
+    actual = sample_field(field.to("mps"), coordinates.to("mps"), 4)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
