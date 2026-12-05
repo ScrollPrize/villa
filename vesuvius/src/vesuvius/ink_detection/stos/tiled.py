@@ -97,6 +97,12 @@ def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHU
             ty = max(ZARR_CHUNK, -(-ty // 2 // ZARR_CHUNK) * ZARR_CHUNK)
         else:
             tx = max(ZARR_CHUNK, -(-tx // 2 // ZARR_CHUNK) * ZARR_CHUNK)
+    need = open_slabs * slab * ty * tx * 8
+    if need > budget:
+        raise MemoryError(
+            f"--max-ram-gb {max_ram_gb:g} is too small: the smallest tile ({ty} x {tx} output voxels, {open_slabs} open slabs of {slab}) "
+            f"needs about {need / 0.6 / 2**30:.2f} GB; raise --max-ram-gb"
+        )
     return [(c0[1] + a, min(c1[1], c0[1] + a + ty), c0[2] + b, min(c1[2], c0[2] + b + tx))
             for a in range(0, ny, ty) for b in range(0, nx, tx)]
 
@@ -479,6 +485,10 @@ def infer_bbox_tiled(
     total_batches = sum(len(p_[2]) for p_ in plan)
     if resume:
         log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written")
+    if ct_multiscales is None:
+        log("stos tiled: warning: the CT volume has no OME multiscales metadata; the output gets scale 2^level and no translation")
+    elif not any(str(d.get("path")) == str(out_level) for d in ct_multiscales.get("datasets", [])):
+        log(f"stos tiled: warning: the output lies on CT level {out_level}, which the CT pyramid does not list; scale 2^{out_level} assumed")
     log(f"stos tiled: output {shape} (stride {output_stride}), {len(origins)} windows, {len(tiles)} y/x tile(s)")
     t_start, t_log, done_batches = time.time(), time.time(), 0
     with torch.no_grad():

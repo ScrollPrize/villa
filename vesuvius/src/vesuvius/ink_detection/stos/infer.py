@@ -454,6 +454,16 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError("--max-ram-gb writes an OME-Zarr; pass a directory --out, not .npz")
         from vesuvius.ink_detection.stos.tiled import infer_bbox_tiled, read_ct_multiscales
 
+        import re
+        import sys
+
+        um = re.search(r"(\d+(?:\.\d+)?)um", str(args.volume))
+        if um and not 2.0 <= float(um.group(1)) * 2 ** int(args.resolution) <= 2.8:
+            print(
+                f"stos: warning: the checkpoint was trained on ~2.4 um CT; --resolution {args.resolution} of this volume is "
+                f"{float(um.group(1)) * 2 ** int(args.resolution):.2f} um per voxel (use the level closest to 2.4 um)",
+                file=sys.stderr,
+            )
         f = 2 ** int(args.resolution)  # --bbox is in level-0 voxels here; the volume is read at --resolution
         z0, y0, x0, z1, y1, x1 = args.bbox
         bbox_in = (z0 // f, y0 // f, x0 // f, -(-z1 // f), -(-y1 // f), -(-x1 // f))

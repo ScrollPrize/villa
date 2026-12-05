@@ -205,3 +205,19 @@ def test_parallel_reads_are_exact(tmp_path: Path, read_workers: int) -> None:
     for kw in ({}, {"coarse": coarse, "coarse_factor": f}):
         got = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr", read_workers=read_workers, prefetch_rows=2, **kw)["0"][:])
         np.testing.assert_array_equal(got, ref)
+
+
+def test_too_small_ram_budget_says_what_it_needs() -> None:
+    from vesuvius.ink_detection.stos.tiled import plan_tiles
+
+    with pytest.raises(MemoryError, match="raise --max-ram-gb"):
+        plan_tiles((0, 0, 0), (512, 4096, 4096), 32, max_ram_gb=0.01)
+    assert len(plan_tiles((0, 0, 0), (512, 4096, 4096), 32, max_ram_gb=2.0)) > 1
+
+
+def test_missing_ct_metadata_is_reported(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    lines: list[str] = []
+    infer_bbox_tiled(model, volume, (8, 4, 12, 88, 108, 100), tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"),
+                     use_autocast=False, output_stride=4, levels=2, log=lines.append)
+    assert any("no OME multiscales" in line for line in lines)
