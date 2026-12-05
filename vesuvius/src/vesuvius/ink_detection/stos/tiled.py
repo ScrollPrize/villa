@@ -332,8 +332,8 @@ class Journal:
 
     NAME = "stos_tiled_journal.jsonl"
 
-    def __init__(self, out_path: Path, fingerprint: dict, *, resume: bool):
-        self.path = Path(out_path) / self.NAME
+    def __init__(self, out_path: Path, fingerprint: dict, *, resume: bool, name: str | None = None):
+        self.path = Path(out_path) / (name or self.NAME)
         self.done: set[tuple[int, int]] = set()
         self.pyramid = False
         if resume:
@@ -410,6 +410,8 @@ def infer_bbox_tiled(
     volume_shape_out: tuple[int, int, int] | None = None,
     batching: str = "reference",
     resume: bool = False,
+    shard: tuple[int, int] = (0, 1),
+    pyramid_only: bool = False,
     retries: int = 5,
     read_workers: int = 1,
     prefetch_rows: int = 1,
@@ -440,11 +442,16 @@ def infer_bbox_tiled(
     off = c0 if frame == "volume" else (0, 0, 0)
     if resume and overwrite:
         raise ValueError("--resume continues an existing output; do not combine it with --overwrite")
-    if resume:
+    si, sn = (int(v) for v in shard)
+    if not (sn >= 1 and 0 <= si < sn):
+        raise ValueError(f"--shard {si}/{sn}: expected 0 <= i < N")
+    if sn > 1 and overwrite:
+        raise ValueError("--shard writes into one shared output; create it once (shard 0 without --overwrite on a new path)")
+    if resume or pyramid_only or (sn > 1 and Path(out_path).exists()):
         from vc_reader.reader import create_group
 
         if not Path(out_path).exists():
-            raise FileNotFoundError(f"--resume: output {out_path} does not exist")
+            raise FileNotFoundError(f"output {out_path} does not exist")
         group = create_group(out_path, overwrite=False, auth=None)  # kept as it is
         arrays = [group[str(level)] for level in range(levels)]
     else:
@@ -460,21 +467,31 @@ def infer_bbox_tiled(
         coarse = _with_retry(lambda: CoarseMap.load(coarse, coarse_factor, origins, side, output_stride), tries=max(1, retries), log=log,
                              what="reading the --skip-empty map")
         stats["coarse_map_voxels"] = int(coarse.data.size)
+    n_slabs = -(-shape[0] // slab)
+    k0, k1 = n_slabs * si // sn, n_slabs * (si + 1) // sn  # this shard's z slabs
+    zs0, zs1 = c0[0] + k0 * slab, min(c1[0], c0[0] + k1 * slab)
+    if sn > 1 and frame == "volume" and (c0[0] % slab):
+        raise ValueError(f"--shard with --frame volume needs the box start z/{output_stride} ({c0[0]}) to be a multiple of {slab} (shards must not share chunks)")
+
     def tile_batches(ty0, ty1, tx0, tx1):
-        hit = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
-        if batching == "reference" and len(tiles) > 1:
+        hit = lambda o: (o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
+                         and o[0] < zs1 and o[0] + out_span > zs0)
+        if batching == "reference" and (len(tiles) > 1 or sn > 1):
             # evaluate exactly the batches infer_bbox forms over all windows (same tensors -> same kernels), keep this tile's share
             return [origins[i:i + batch_size] for i in range(0, len(origins), batch_size) if any(hit(o) for o in origins[i:i + batch_size])]
         tw = [o for o in origins if hit(o)]
         return [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
 
-    n_slabs = -(-shape[0] // slab)
     fingerprint = {"bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
                    "bf16": bool(use_autocast), "slab": int(slab), "tiles": [list(map(int, t)) for t in tiles], "frame": frame,
-                   "batching": batching, "levels": int(levels), "input_level": int(input_level), "model": _model_digest(model)}
-    journal = Journal(out_path, fingerprint, resume=resume)
+                   "batching": batching, "levels": int(levels), "input_level": int(input_level), "model": _model_digest(model),
+                   "shard": [si, sn]}
+    journal = Journal(out_path, fingerprint, resume=resume or pyramid_only,
+                      name=None if sn == 1 else f"stos_tiled_journal.shard{si}of{sn}.jsonl") if not pyramid_only else None
+    if journal is not None:  # slabs of other shards count as done here
+        journal.done |= {(t, k) for t in range(len(tiles)) for k in range(n_slabs) if not k0 <= k < k1}
     plan = []  # (tile index, tile, batches still to evaluate, first open slab)
-    for ti, t in enumerate(tiles):
+    for ti, t in enumerate(tiles if journal is not None else []):
         open_slabs = [k for k in range(n_slabs) if (ti, k) not in journal.done]
         if not open_slabs:
             continue
@@ -483,8 +500,8 @@ def infer_bbox_tiled(
         first = next((i for i, b_ in enumerate(bt) if any(o[0] + out_span > z_open for o in b_)), len(bt))
         plan.append((ti, t, bt[first:]))
     total_batches = sum(len(p_[2]) for p_ in plan)
-    if resume:
-        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written")
+    if resume and journal is not None:
+        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written or outside this shard")
     if ct_multiscales is None:
         log("stos tiled: warning: the CT volume has no OME multiscales metadata; the output gets scale 2^level and no translation")
     elif not any(str(d.get("path")) == str(out_level) for d in ct_multiscales.get("datasets", [])):
@@ -576,12 +593,18 @@ def infer_bbox_tiled(
             if ib is not None:
                 ib.close()
     lo, hi = list(off), [o + n for o, n in zip(off, shape)]
-    for level in range(1, levels if not journal.pyramid else 1):
+    build = pyramid_only or (sn == 1 and not journal.pyramid)
+    if sn > 1:
+        log(f"stos tiled: shard {si}/{sn} done; after all shards run once with --pyramid-only to write levels 1..{levels - 1}")
+    for level in range(1, levels if build else 1):
         if frame == "volume":  # only the chunks under the box (the rest of the volume stays empty)
             lo, hi = [v // 2 for v in lo], [(v + 1) // 2 for v in hi]; ch = arrays[level].chunks
             write_pyramid_level(out_path, level, threads=4, chunk_range=([a // c for a, c in zip(lo, ch)], [-(-b // c) for b, c in zip(hi, ch)]))
         else:
             write_pyramid_level(out_path, level, threads=4)
-    journal.pyramid_done(); journal.close()
+    if journal is not None:
+        if sn == 1:
+            journal.pyramid_done()
+        journal.close()
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")
     return stats

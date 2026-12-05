@@ -221,3 +221,21 @@ def test_missing_ct_metadata_is_reported(tmp_path: Path) -> None:
     infer_bbox_tiled(model, volume, (8, 4, 12, 88, 108, 100), tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"),
                      use_autocast=False, output_stride=4, levels=2, log=lines.append)
     assert any("no OME multiscales" in line for line in lines)
+
+
+@pytest.mark.parametrize("frame", ("box", "volume"))
+def test_two_shards_equal_one_run(tmp_path: Path, frame: str) -> None:
+    model, volume = _model(), _volume()
+    bbox = (0, 4, 12, 96, 108, 100)  # z start 0: shard boundaries fall on chunk boundaries in both frames
+    kw = {"slab": 8, "tile_yx": 12}
+    if frame == "volume":
+        kw.update(frame="volume", volume_shape_out=tuple(-(-n // 4) for n in volume.shape))
+    one = _tiled(model, volume, bbox, 4, tmp_path / "one.zarr", **kw)
+    run = lambda **extra: infer_bbox_tiled(model, volume, bbox, tmp_path / "sharded.zarr", batch_size=3, step=32, device=torch.device("cpu"),
+                                           use_autocast=False, output_stride=4, levels=2, log=lambda s: None, **kw, **extra)
+    run(shard=(1, 2))  # the order of the shards does not matter
+    run(shard=(0, 2))
+    run(pyramid_only=True)
+    two = open_group(tmp_path / "sharded.zarr")
+    for level in ("0", "1"):
+        np.testing.assert_array_equal(np.asarray(two[level][:]), np.asarray(one[level][:]))

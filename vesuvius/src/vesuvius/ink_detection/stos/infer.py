@@ -37,6 +37,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="With --max-ram-gb: continue an interrupted run into the same --out (same command otherwise); slabs already "
         "written are kept, the rest is computed exactly as in an uninterrupted run.",
     )
+    parser.add_argument(
+        "--shard",
+        type=str,
+        default="0/1",
+        metavar="I/N",
+        help="With --max-ram-gb: compute only the I-th of N z ranges of the box (run I = 0..N-1, e.g. one per GPU, into the "
+        "same --out, without --overwrite); then run once with --pyramid-only. Values equal a single run.",
+    )
+    parser.add_argument("--pyramid-only", action="store_true", help="With --max-ram-gb: only write levels 1.. from level 0 (after --shard runs).")
     parser.add_argument("--retries", type=int, default=5, help="With --max-ram-gb: attempts per read after network errors.")
     parser.add_argument(
         "--read-workers",
@@ -493,6 +502,8 @@ def main(argv: list[str] | None = None) -> None:
             coarse_factor=8,
             frame=args.frame,
             resume=args.resume,
+            shard=tuple(int(v) for v in args.shard.split("/")),
+            pyramid_only=args.pyramid_only,
             retries=args.retries,
             read_workers=args.read_workers,
             prefetch_rows=args.prefetch_rows,
