@@ -127,7 +127,11 @@ else:
  cli._write_json=write
 cli.write_surface(Path(destination),*small_output())
 '''
-    env = dict(os.environ, PYTHONPATH='lasagna/tests:lasagna:.')
+    env = os.environ.copy()
+    python_paths = ['lasagna/tests', 'lasagna', '.']
+    if env.get('PYTHONPATH'):
+        python_paths.append(env['PYTHONPATH'])
+    env['PYTHONPATH'] = os.pathsep.join(python_paths)
     child = subprocess.Popen([sys.executable, '-B', '-c', code, str(destination), str(ready), phase],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
