@@ -55,6 +55,12 @@ constexpr const char* kSourceDocuments = ".vc_reader_source";
 // `known` (optional): false when, offline, no cache says whether there is one.
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
                                           const OpenOptions& options, bool* known = nullptr);
+// Keeps `text` as the remote node's document `name` (nullopt: it has none),
+// as another document of its store states it (a group's consolidated
+// metadata): the node then opens by its own location, also offline. A
+// document already known stays as it is. Local nodes keep nothing.
+void keepSourceDocument(const std::string& location, const std::string& name, const std::optional<std::string>& text,
+                        const OpenOptions& options);
 // Drops what this process remembers, not what the disk caches hold: the state
 // a later process starts from. For tests of the disk copies.
 void dropRememberedSourceDocuments();

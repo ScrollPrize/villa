@@ -182,6 +182,48 @@ void pyramids(const fs::path& root)
             "offline lists the levels from what is kept");
 }
 
+// A group with consolidated metadata (.zmetadata): its arrays open by their
+// own locations as the group opens them, also offline after the group was read.
+void consolidated(const fs::path& root)
+{
+    const auto store = root / "consolidated-store";
+    makeStore(store);
+    array(store / "a.zarr" / "nested" / "0");
+    write(store / "a.zarr" / "nested" / ".zgroup", R"({"zarr_format": 2})");
+    Json metadata = Json::object();
+    for (const char* name : {".zgroup", ".zattrs", "0/.zarray", "0/.zattrs", "1/.zarray", "nested/.zgroup",
+                             "nested/0/.zarray"})
+        metadata[name] = *detail::readJsonFile(store / "a.zarr" / name);
+    write(store / "a.zarr" / ".zmetadata", Json({{"metadata", metadata}, {"zarr_consolidated_format", 1}}).dump());
+    LoopbackHttpServer server;
+    server.serveDirectory(store);
+    const std::string url = server.url() + "/a.zarr";
+    OpenOptions options;
+    options.cacheDirs = {(root / "consolidated-cache").string()};
+
+    auto group = Group::open(url, options);
+    require(group.array("0").meta.shape == vcr::Index{2, 2, 2} && group.array("nested/0").meta.shape == vcr::Index{2, 2, 2},
+            "the group opens its arrays from its consolidated metadata");
+    require(asked(server, "/a.zarr/0/.zarray") == 0 && asked(server, "/a.zarr/nested/0/.zarray") == 0,
+            "and asks for no array's own document");
+    const auto read = askedAll(server);
+    auto offline = options;
+    offline.offline = true;
+    detail::dropRememberedSourceDocuments();
+    auto level = openArray(url + "/0", offline);
+    require(level.meta.shape == vcr::Index{2, 2, 2} && arrayAttributes(level, offline).value("note", "") == "zero",
+            "offline, a level opens by its own location, with its attributes");
+    auto nested = openArray(url + "/nested/0", offline);
+    require(nested.meta.shape == vcr::Index{2, 2, 2} && arrayAttributes(nested, offline).empty(),
+            "so does an array deeper in the group");
+    require(askedAll(server) == read, "from what the group's read kept");
+
+    auto fresh = options;
+    fresh.cacheDirs = {(root / "consolidated-cache-2").string()};
+    require(openArray(url + "/1", fresh).meta.shape == vcr::Index{2, 2, 2} && asked(server, "/a.zarr/1/.zarray") == 0,
+            "a level opened by its location reads its group's consolidated metadata first");
+}
+
 // A store's sidecar files are kept the same way; the volume's metadata is
 // computed from them at every call and stored nowhere of its own.
 void sidecars(const fs::path& root)
@@ -352,6 +394,7 @@ int main()
         arrays(root);
         failures(root);
         pyramids(root);
+        consolidated(root);
         sidecars(root);
         catalog(root);
         children(root);

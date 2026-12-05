@@ -165,6 +165,11 @@ and never asked for again: in the process's memory, and on disk under
   nothing to refresh.
 - A group's children are listed once and kept with its files, so they are the
   same online and offline.
+- A level (a digits-only path under its group) opens by its location as its
+  group opens it: from the group's consolidated metadata (`.zmetadata`) when
+  it has one, else from its own documents. An array opened from consolidated
+  metadata also keeps its `.zarray` and `.zattrs` as its own, so it opens by
+  its own location offline too.
 - A store is kept under its location, whatever credentials or endpoint it is
   reached with: an `s3://` location read through a custom endpoint and through
   AWS shares one cache folder, files and chunks alike.

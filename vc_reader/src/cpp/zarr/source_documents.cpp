@@ -4,6 +4,7 @@
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "files.hpp"
+#include "../http.hpp"
 
 #include <functional>
 #include <map>
@@ -21,9 +22,12 @@ constexpr const char* kMissing = ".missing";
 // What this process has read, by the node's place in the cache (so an S3
 // location and its HTTPS alias share an entry), the document's name and the
 // cache directories asked: an answer is remembered for the directories that
-// hold it. nullopt: the store has no such document.
-std::mutex knownMutex;
-std::map<std::string, std::optional<std::string>> known;
+// hold it. nullopt: the store has no such document. Per process: a forked
+// child must not wait on a lock another thread of its parent held at fork.
+struct Known {
+    std::mutex mutex;
+    std::map<std::string, std::optional<std::string>> answers;
+};
 
 // What is known of one file of a node: nothing, that the store has none, or
 // its text.
@@ -46,9 +50,10 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     auto key = *node + "\n" + name + "\n";
     for (const auto& root : roots)
         key += utf8String(root) + "\n";
+    auto& known = perProcess<Known>();
     {
-        std::lock_guard lock(knownMutex);
-        if (const auto it = known.find(key); it != known.end())
+        std::lock_guard lock(known.mutex);
+        if (const auto it = known.answers.find(key); it != known.answers.end())
             return it->second;
     }
     Answer out;
@@ -80,8 +85,8 @@ Answer remoteAnswer(const std::string& location, const std::string& name, const 
     // Remembered, unless a cache directory should hold it and none took it
     // (its disk is full): then the next read asks again and offers it again.
     if (kept || roots.empty() || !options.cacheWrites) {
-        std::lock_guard lock(knownMutex);
-        known[key] = *out;
+        std::lock_guard lock(known.mutex);
+        known.answers[key] = *out;
     }
     return out;
 }
@@ -113,10 +118,18 @@ fs::path sourceDocumentFile(const fs::path& cacheRoot, const std::string& node, 
     return cacheRoot / utf8Path(node) / kSourceDocuments / utf8Path(name);
 }
 
+void keepSourceDocument(const std::string& location, const std::string& name, const std::optional<std::string>& text,
+                        const OpenOptions& options)
+{
+    if (isRemote(location))
+        remoteAnswer(location, name, options, true, [&] { return text; });
+}
+
 void dropRememberedSourceDocuments()
 {
-    std::lock_guard lock(knownMutex);
-    known.clear();
+    auto& known = perProcess<Known>();
+    std::lock_guard lock(known.mutex);
+    known.answers.clear();
 }
 
 std::optional<std::string> sourceDocument(const std::string& location, const std::string& name,
