@@ -11,12 +11,17 @@
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#define VCR_GRID_ROWS 1  // sampleEightPixels: AVX2, when the CPU has it
+#elif defined(__aarch64__) && defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#define VCR_GRID_ROWS 1  // sampleEightPixels: NEON
 #endif
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <memory>
@@ -433,6 +438,13 @@ using TilePoints = std::function<void(int i0, int j0, int w, int h, float* xyz, 
 
 constexpr int kTile = 64;
 
+#ifdef VCR_GRID_ROWS
+// A group of eight with fewer requested pixels than this goes one by one: for a pixel or
+// two, sampleEightPixels costs more than the scalar samples it saves.
+constexpr int kMinBatchLanes = 2;
+static_assert(kTile <= 64, "a tile row's requested pixels are one 64-bit word");
+#endif
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 // sampling::point (order 1) for eight points at once, for the common case
 // only: 8-bit voxels, a lane being a full trilinear cell (off the grid on all three axes)
@@ -549,14 +561,135 @@ __attribute__((target("avx2"))) unsigned sampleEightPixels(ChunkLookup<Load>& L,
     }
     return sampleEightAt(L, m, at, want, out);
 }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))
+// The AVX2 sampleEightAt above for arm64: the same eight lanes, in two NEON halves of four
+// (at[h] are lanes 4h to 4h + 3), with each lane's float operations in the same order.
+// NEON has no gather: each lane's eight voxels are read as four pairs of bytes, the
+// voxel and its +x neighbour.
+template <class Load>
+inline unsigned sampleEightAt(ChunkLookup<Load>& L, const LevelMap& m, const float32x4_t (&at)[2][3], unsigned want, float* out)
+{
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t inf = vdupq_n_f32(std::numeric_limits<float>::infinity());
+    const uint32x4_t bit = {1, 2, 4, 8};
+    float32x4_t frac[2][3];
+    alignas(16) std::int32_t chunks[3][8], offset[8];
+    const int s0 = int(L.stride[0]), s1 = int(L.stride[1]);
+    unsigned left = 0;
+    for (int h = 0; h < 2; ++h) {
+        uint32x4_t ok = vdupq_n_u32(~0u), good = ok;
+        for (int b = 0; b < 3; ++b)
+            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(at[h][b]), inf));
+        int32x4_t within[3];
+        for (int a = 0; a < 3; ++a) {
+            const float32x4_t c = vaddq_f32(vmulq_f32(vdupq_n_f32(m.scale[a]), vsubq_f32(at[h][2 - a], vdupq_n_f32(m.ref[2 - a]))),
+                                            vdupq_n_f32(m.local[a]));
+            ok = vandq_u32(ok, vcgtq_f32(c, vdupq_n_f32(float(-1 - m.base[a]))));
+            ok = vandq_u32(ok, vcltq_f32(c, vdupq_n_f32(float(L.shape[a] - m.base[a]))));
+            const float32x4_t low = vrndmq_f32(c);
+            frac[h][a] = vsubq_f32(c, low);
+            ok = vandq_u32(ok, vorrq_u32(vcltq_f32(frac[h][a], zero), vcgtq_f32(frac[h][a], zero)));  // != 0, ordered
+            const int32x4_t lo = vaddq_s32(vdupq_n_s32(int(m.base[a])), vcvtq_s32_f32(low));
+            good = vandq_u32(good, vcgtq_s32(lo, vdupq_n_s32(-1)));
+            good = vandq_u32(good, vcgtq_s32(vdupq_n_s32(int(L.shape[a]) - 1), lo));
+            within[a] = vandq_s32(lo, vdupq_n_s32(int(L.block[a]) - 1));
+            good = vandq_u32(good, vcgtq_s32(vdupq_n_s32(int(L.block[a]) - 1), within[a]));
+            vst1q_s32(chunks[a] + 4 * h, vshlq_s32(lo, vdupq_n_s32(-L.shift[a])));
+        }
+        vst1q_s32(offset + 4 * h, vaddq_s32(vaddq_s32(vmulq_s32(within[0], vdupq_n_s32(s0)), vmulq_s32(within[1], vdupq_n_s32(s1))),
+                                            within[2]));
+        left |= vaddvq_u32(vandq_u32(vandq_u32(ok, good), bit)) << (4 * h);
+    }
+    left &= want;
+    if (!left)
+        return 0;
+    // Corner pairs at +0, +s0, +s1 and +s0 + s1: lane l's voxel in byte 2l, its +x neighbour in 2l + 1.
+    alignas(16) std::uint8_t pairs[4][16]{};
+    const int step[4]{0, s0, s1, s0 + s1};
+    unsigned done = 0;
+    while (left) {  // one round per chunk the remaining lanes are in
+        const int l = std::countr_zero(left);
+        const std::int64_t c[3]{chunks[0][l], chunks[1][l], chunks[2][l]};
+        unsigned lanes = 0;
+        for (unsigned rest = left; rest; rest &= rest - 1) {
+            const int k = std::countr_zero(rest);
+            if (chunks[0][k] == chunks[0][l] && chunks[1][k] == chunks[1][l] && chunks[2][k] == chunks[2][l])
+                lanes |= 1u << k;
+        }
+        left &= ~lanes;
+        const std::int64_t key = L.keyOffset + (c[0] * L.grid[1] + c[1]) * L.grid[2] + c[2];
+        const auto& slot = L.slots[L.last].key == key ? L.slots[L.last] : L.find(key, c);
+        if (!slot.available || !slot.chunk)
+            continue;
+        // A lane reads up to offset + s0 + s1 + 1.
+        const std::int64_t room = std::int64_t(slot.chunk->size()) - L.channelOffset - s0 - s1 - 1;
+        const unsigned char* data = slot.chunk->data() + L.channelOffset;
+        for (int k = 0; k < 8; ++k)
+            if (offset[k] >= room)
+                lanes &= ~(1u << k);
+        for (int k = 0; k < 8; ++k)
+            if (lanes >> k & 1)
+                for (int q = 0; q < 4; ++q)
+                    std::memcpy(&pairs[q][2 * k], data + offset[k] + step[q], 2);
+        done |= lanes;
+    }
+    if (!done)
+        return 0;
+    // z y x: v[q][x][h] is corner pair q's voxel (x 0) or +x neighbour (x 1), lanes of half h.
+    float32x4_t v[4][2][2];
+    for (int q = 0; q < 4; ++q) {
+        const uint8x8x2_t bytes = vld2_u8(pairs[q]);
+        for (int x = 0; x < 2; ++x) {
+            const uint16x8_t wide = vmovl_u8(bytes.val[x]);
+            v[q][x][0] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(wide)));
+            v[q][x][1] = vcvtq_f32_u32(vmovl_high_u16(wide));
+        }
+    }
+    // sampling::trilinear, term by term.
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (int h = 0; h < 2; ++h) {
+        const float32x4_t* f = frac[h];
+        const float32x4_t g0 = vsubq_f32(one, f[0]), g1 = vsubq_f32(one, f[1]), g2 = vsubq_f32(one, f[2]);
+        const float32x4_t w00 = vmulq_f32(g0, g1), w10 = vmulq_f32(f[0], g1), w01 = vmulq_f32(g0, f[1]), w11 = vmulq_f32(f[0], f[1]);
+        float32x4_t s = zero;
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w00, g2), v[0][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w10, g2), v[1][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w01, g2), v[2][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w11, g2), v[3][0][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w00, f[2]), v[0][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w10, f[2]), v[1][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w01, f[2]), v[2][1][h]));
+        s = vaddq_f32(s, vmulq_f32(vmulq_f32(w11, f[2]), v[3][1][h]));
+        vst1q_f32(out + 4 * h, s);
+    }
+    return done;
+}
+
+// As the AVX2 sampleEightPixels above.
+template <class Load>
+unsigned sampleEightPixels(ChunkLookup<Load>& L, const LevelMap& m, const float* p, const float* n, float off, unsigned want,
+                           float* out)
+{
+    float32x4_t at[2][3];
+    for (int h = 0; h < 2; ++h) {
+        const float32x4x3_t point = vld3q_f32(p + 12 * h);  // four XYZ points, split by axis
+        float32x4x3_t normal{};
+        if (off != 0)
+            normal = vld3q_f32(n + 12 * h);
+        for (int b = 0; b < 3; ++b)
+            at[h][b] = vaddq_f32(point.val[b], off != 0 ? vmulq_f32(normal.val[b], vdupq_n_f32(off)) : vdupq_n_f32(0.0f));
+    }
+    return sampleEightAt(L, m, at, want, out);
+}
 #endif
 
 // Samples a raster tile by tile, each tile on one thread of the first level's pool:
 // the tile's points, then per pixel its layers, each from the first level holding
 // it, reduced and written once. Level indices are taken about `centre`; General: some
-// level has a general (non-axis-aligned) map.
+// level has a general (non-axis-aligned) map. `plane`: the points are that plane's.
 template <bool General, class Load>
-Result sampleTiles(int width, int height, const Request& request, const TilePoints& points, const float* centre, Load load)
+Result sampleTiles(int width, int height, const Request& request, const TilePoints& points, const float* centre, Load load,
+                   const Plane* plane)
 {
     const std::size_t pixels = std::size_t(width) * std::size_t(height);
     const std::size_t layers = request.offsets.size();
@@ -564,6 +697,25 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
     std::vector<LevelMap> maps;
     for (const auto& L : request.levels)
         maps.push_back(levelMap(L.scale, L.offset, L.linear ? &*L.linear : nullptr, centre));
+#ifdef VCR_GRID_ROWS
+    // The layers of a plane that lie on a whole level-0 index along an axis the plane does not
+    // move along (an axis-aligned slice at a whole voxel): no pixel there has a full trilinear
+    // cell, so sampleEightPixels would hand every one back, and those layers go one by one.
+    std::vector<char> flat(layers, 0);
+    if (plane && !General)
+        for (std::size_t k = 0; k < layers; ++k) {
+            const float off = request.offsets[k];
+            float at[3], c[3];
+            for (int b = 0; b < 3; ++b)
+                at[b] = plane->origin[b] + (off != 0 ? plane->normal[b] * off : 0.0f);
+            levelIndex<false>(maps[0], at[0], at[1], at[2], c);
+            for (int a = 0; a < 3; ++a)
+                if (plane->dx[2 - a] == 0 && plane->dy[2 - a] == 0 && c[a] == std::floor(c[a]))
+                    flat[k] = 1;
+        }
+#else
+    (void)plane;
+#endif
     Result result;
     result.width = width;
     result.height = height;
@@ -592,14 +744,18 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
         for (const auto& L : request.levels)
             lookups.emplace_back(L, load, request.cachedOnly, request.cancel);
         std::vector<float> xyz(std::size_t(w) * h * 3), nrm(needNormals ? xyz.size() : 0);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef VCR_GRID_ROWS
         // Whether sampleEightPixels applies: trilinear, layer by layer, 8-bit voxels in
         // power-of-two chunks, indices that fit its 32-bit lanes, a row of eight pixels.
         // reportInside stays eligible: lanes the vectorized path takes are inside by construction,
         // and pixels it hands back to the scalar path test their footprint there.
-        static const bool avx2 = __builtin_cpu_supports("avx2");
+#if defined(__x86_64__)
+        static const bool simd = __builtin_cpu_supports("avx2");
+#else
+        constexpr bool simd = true;  // NEON
+#endif
         constexpr bool bytes = !General && std::is_same_v<std::invoke_result_t<Load, const std::uint8_t*>, std::uint8_t>;
-        bool rows = bytes && avx2 && w >= 8 && request.order != 0 && !request.composite &&
+        bool rows = bytes && simd && w >= 8 && request.order != 0 && !request.composite &&
                     lookups[0].stride[2] == 1 &&
                     lookups[0].block[0] * lookups[0].stride[0] < INT32_MAX;
         for (int a = 0; a < 3 && rows; ++a)
@@ -629,7 +785,7 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
             }
             return int(li);
         };
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifdef VCR_GRID_ROWS
         if constexpr (bytes) {
             if (rows) {
                 // Layer by layer, eight pixels of a row at a time from the finest level; a row's
@@ -637,6 +793,7 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 std::array<std::int8_t, kTile * kTile> levels;
                 std::array<bool, kTile * kTile> missed{};
                 std::array<bool, kTile * kTile> insideAll{};
+                std::array<std::uint64_t, kTile> requested{};  // per row, bit i: pixel i is requested
                 insideAll.fill(true);
                 levels.fill(Result::kNone);
                 const auto one = [&](int j, int i, std::size_t k) {
@@ -658,19 +815,62 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 };
                 for (std::size_t k = 0; k < layers; ++k) {
                     const float off = request.offsets[k];
+                    // A group whose requested pixels all lie on a whole level-0 index along one axis
+                    // has no full trilinear cell, so sampleEightPixels would hand it back. The first
+                    // group to batch in each of two rows is checked for that, requested pixels only
+                    // and without reading a chunk; when both are flat along the same axis, as on
+                    // an axis-aligned slice at a whole voxel, the rest of the layer goes one by one.
+                    bool batch = !flat[k];
+                    unsigned flatAxes = 7;
+                    int probes = 0, probeRow = -1;
                     for (int j = 0; j < h; ++j) {
                         const std::size_t q0 = std::size_t(j0 + j) * std::size_t(width) + std::size_t(i0);
                         for (int i = 0; i < w;) {
                             const int first = std::min(i, w - 8);
                             unsigned want = (0xffu << (i - first)) & 0xff;  // not the lanes the group before took
-                            if (request.pixels)
-                                for (int l = 0; l < 8; ++l)
-                                    if (!request.pixels[q0 + first + l])
-                                        want &= ~(1u << l);
-                            float values[8];
+                            if (request.pixels) {  // the group's eight mask bytes at once: bit l when byte l is not 0
+                                static_assert(std::endian::native == std::endian::little);
+                                std::uint64_t m;
+                                std::memcpy(&m, request.pixels + q0 + first, 8);
+                                m |= m >> 4;
+                                m |= m >> 2;
+                                m |= m >> 1;
+                                want &= unsigned(((m & 0x0101010101010101u) * 0x0102040810204080u) >> 56);
+                            }
+                            i = first + 8;
+                            requested[std::size_t(j)] |= std::uint64_t(want) << first;
+                            if (!want)
+                                continue;
                             const float* p = &xyz[(std::size_t(j) * w + first) * 3];
                             const float* n = needNormals ? &nrm[(std::size_t(j) * w + first) * 3] : nullptr;
-                            const unsigned done = want ? sampleEightPixels(lookups[0], maps[0], p, n, off, want, values) : 0;
+                            bool eight = batch && std::popcount(want) >= kMinBatchLanes;
+                            if (eight && probes < 2 && j == probeRow) {
+                                eight = false;  // the rest of a flat first row waits for the second
+                            } else if (eight && probes < 2) {
+                                unsigned axes = 7;
+                                for (unsigned r = want; r; r &= r - 1) {
+                                    const int l = std::countr_zero(r);
+                                    float c[3];
+                                    levelIndex<false>(maps[0], p[3 * l] + (off != 0 ? n[3 * l] * off : 0.0f),
+                                                      p[3 * l + 1] + (off != 0 ? n[3 * l + 1] * off : 0.0f),
+                                                      p[3 * l + 2] + (off != 0 ? n[3 * l + 2] * off : 0.0f), c);
+                                    for (int a = 0; a < 3; ++a)
+                                        if (!(c[a] == std::floor(c[a])))
+                                            axes &= ~(1u << a);
+                                }
+                                flatAxes &= axes;
+                                probeRow = j;
+                                probes = axes ? probes + 1 : 2;
+                                eight = !axes;
+                                batch = !(probes == 2 && flatAxes);
+                            }
+                            if (!eight) {
+                                for (unsigned r = want; r; r &= r - 1)
+                                    one(j, first + std::countr_zero(r), k);
+                                continue;
+                            }
+                            float values[8];
+                            const unsigned done = sampleEightPixels(lookups[0], maps[0], p, n, off, want, values);
                             for (int l = 0; l < 8; ++l) {
                                 if (done >> l & 1) {
                                     const int ii = first + l;
@@ -686,21 +886,18 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                                     one(j, first + l, k);
                                 }
                             }
-                            i = first + 8;
                         }
                     }
                 }
                 for (int j = 0; j < h; ++j)
-                    for (int i = 0; i < w; ++i) {
+                    for (std::uint64_t r = requested[std::size_t(j)]; r; r &= r - 1) {
+                        const int i = std::countr_zero(r);
                         const std::size_t q = std::size_t(j0 + j) * std::size_t(width) + std::size_t(i0 + i);
-                        if (!request.pixels || request.pixels[q]) {
-                            const std::size_t t = std::size_t(j) * w + i;
-                            const std::int8_t level = missed[t] ? Result::kMissing : levels[t];
-                            result.level[q] = level;
-                            if (request.reportInside)
-                                result.inside[q] =
-                                    !missed[t] && levels[t] != Result::kNone && insideAll[t] ? 1 : 0;
-                        }
+                        const std::size_t t = std::size_t(j) * w + i;
+                        const std::int8_t level = missed[t] ? Result::kMissing : levels[t];
+                        result.level[q] = level;
+                        if (request.reportInside)
+                            result.inside[q] = !missed[t] && levels[t] != Result::kNone && insideAll[t] ? 1 : 0;
                     }
             }
         }
@@ -781,14 +978,15 @@ void checkRequest(const Request& request, int width, int height)
 }
 
 // The tile loop with the levels' element load chosen once.
-Result sampleRaster(int width, int height, const Request& request, const TilePoints& points, const float* centre)
+Result sampleRaster(int width, int height, const Request& request, const TilePoints& points, const float* centre,
+                    const Plane* plane = nullptr)
 {
     checkRequest(request, width, height);
     Result result;
     const bool general = std::any_of(request.levels.begin(), request.levels.end(), [](const Level& L) { return L.linear.has_value(); });
     request.levels.front().type.visit_load([&](auto load) {
-        result = general ? sampleTiles<true>(width, height, request, points, centre, load)
-                         : sampleTiles<false>(width, height, request, points, centre, load);
+        result = general ? sampleTiles<true>(width, height, request, points, centre, load, plane)
+                         : sampleTiles<false>(width, height, request, points, centre, load, plane);
     });
     return result;
 }
@@ -860,7 +1058,7 @@ Result sampleHost(const Plane& plane, const Request& request)
                         nrm[(std::size_t(j) * w + i) * 3 + a] = plane.normal[a];
                 }
             }
-    }, centre.data());
+    }, centre.data(), &plane);
 }
 
 }  // namespace
