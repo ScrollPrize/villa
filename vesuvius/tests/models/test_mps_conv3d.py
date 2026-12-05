@@ -8,12 +8,15 @@ from torch import nn
 
 from vesuvius.models.utilities.mps_conv3d import (
     ENV_KEEP_NATIVE,
+    ENV_KEEP_NATIVE_ROCM,
     MPSConv3d,
     MPSConvTranspose3d,
+    ROCmConv3d,
     conv3d_as_conv2d,
     conv_transpose3d_by_blocks,
     speed_up_3d_convs,
     speed_up_3d_convs_on_mps,
+    speed_up_3d_convs_on_rocm,
 )
 
 
@@ -28,6 +31,9 @@ def _mps_works() -> bool:
 
 
 requires_mps = pytest.mark.skipif(not _mps_works(), reason="requires a working MPS device")
+requires_rocm = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.version.hip is not None), reason="requires a ROCm GPU"
+)
 
 CONV_CASES = [
     dict(in_channels=3, out_channels=5, kernel_size=3, padding=1),
@@ -159,6 +165,48 @@ def test_swapped_training_step_on_mps_matches_cpu():
     net.to("mps")
     x = torch.randn(2, 1, 8, 8, 8)
     for model, dev in ((ref, "cpu"), (net, "mps")):
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        model(x.to(dev)).square().mean().backward()
+        opt.step()
+    for (name, a), b in zip(ref.named_parameters(), net.parameters()):
+        torch.testing.assert_close(b.detach().cpu(), a.detach(), rtol=1e-4, atol=1e-5, msg=name)
+
+
+def test_rocm_swap_only_on_a_rocm_gpu(monkeypatch):
+    torch.manual_seed(0)
+    net = _Net()
+    params = [id(p) for p in net.parameters()]
+    keys = list(net.state_dict())
+    x = torch.randn(1, 1, 8, 8, 8)
+    before = net(x)
+    monkeypatch.setattr(torch.version, "hip", None)  # a CUDA build: NVIDIA keeps cuDNN's 3-D kernels
+    assert speed_up_3d_convs_on_rocm(net, "cuda") == 0
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    assert speed_up_3d_convs_on_rocm(net, "cpu") == 0
+    assert speed_up_3d_convs_on_rocm(net, torch.device("mps")) == 0
+    monkeypatch.setenv(ENV_KEEP_NATIVE_ROCM, "1")
+    assert speed_up_3d_convs_on_rocm(net, "cuda") == 0
+    monkeypatch.delenv(ENV_KEEP_NATIVE_ROCM)
+    assert speed_up_3d_convs_on_rocm(net, "cuda") == 2
+    assert type(net.enc[3]) is ROCmConv3d and type(net.head) is ROCmConv3d
+    assert type(net.enc[0]) is nn.Conv3d  # single input channel: stays on PyTorch's kernel
+    assert type(net.up) is nn.ConvTranspose3d and type(net.odd_up) is nn.ConvTranspose3d
+    assert type(net.circular) is nn.Conv3d and type(net.same) is nn.Conv3d
+    assert [id(p) for p in net.parameters()] == params
+    assert list(net.state_dict()) == keys
+    torch.testing.assert_close(net(x), before)  # off the GPU the swapped modules run PyTorch's kernels
+    assert speed_up_3d_convs_on_rocm(net, "cuda") == 0  # idempotent
+
+
+@requires_rocm
+def test_swapped_training_step_on_rocm_matches_cpu():
+    torch.manual_seed(0)
+    net = _Net()
+    ref = copy.deepcopy(net)
+    net.to("cuda")
+    assert speed_up_3d_convs_on_rocm(net, "cuda") == 2
+    x = torch.randn(2, 1, 8, 8, 8)
+    for model, dev in ((ref, "cpu"), (net, "cuda")):
         opt = torch.optim.SGD(model.parameters(), lr=0.1)
         model(x.to(dev)).square().mean().backward()
         opt.step()
