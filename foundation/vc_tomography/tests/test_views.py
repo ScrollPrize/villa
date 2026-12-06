@@ -146,6 +146,18 @@ def middle(r):
     return (lo + hi) // 2
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_missing_frame_preserves_inferred_grid(tmp_path, device, direction):
+    p = np.delete(np.arange(NG), NG // 2)
+    scan = raw_scan(tmp_path / "gap.h5", np.full((len(p), NR, ND), 35000, np.uint16),
+                    direction * p * (360. / NG))
+    r = recon(scan, device, n_grid=0)
+    assert r.info["n_grid"] == NG
+    dbg = r.reconstruct(10, 11, debug=True)
+    assert np.isfinite(dbg["slices"]).all()
+    assert np.count_nonzero(dbg["weights"][:, 0, ND // 2]) == NG - 1
+
+
 def error(sl, truth):
     return float(np.abs(sl - truth).max())
 

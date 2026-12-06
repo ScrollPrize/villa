@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <tuple>
 
 namespace vc_tomography {
@@ -154,10 +155,18 @@ double recorded_angle_step(const std::vector<double>& a) {
 }
 
 int grid_angle_count(const std::vector<double>& a) {
-    double sum = 0;
-    for (std::size_t i = 1; i < a.size(); ++i) sum += a[i] - a[i - 1];
-    const double step = std::fabs(sum / static_cast<double>(a.size() - 1));
-    return static_cast<int>(std::nearbyint(360.0 / step));
+    const double nominal = recorded_angle_step(a);
+    if (!(nominal > 0 && std::isfinite(nominal))) throw Error("cannot infer an angular grid without a finite nonzero frame step");
+    // Encoder rounding cancels over the scan. Count each gap by the steps it spans.
+    double travel = 0, steps = 0;
+    for (std::size_t i = 1; i < a.size(); ++i) {
+        const double delta = std::fabs(a[i] - a[i - 1]);
+        travel += delta;
+        steps += std::round(delta / nominal);
+    }
+    const double count = std::nearbyint(360.0 * steps / travel);
+    if (!(count >= 2 && count <= std::numeric_limits<int>::max())) throw Error("invalid number of grid angles");
+    return static_cast<int>(count);
 }
 
 double angle_grid_phase(const std::vector<double>& a, int n_grid) {

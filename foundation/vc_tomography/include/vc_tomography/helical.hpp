@@ -137,7 +137,7 @@ int max_chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int lo, in
 // throws for fewer than two frames
 double recorded_angle_step(const std::vector<double>& angles_deg);
 
-// number of grid angles: round(360 / |mean step|) over the whole scan
+// number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
 int grid_angle_count(const std::vector<double>& angles_deg);
 
 // Nearest-bin angular gridding. The reference splits every projection between the two grid angles around its own
