@@ -249,8 +249,9 @@ void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int 
 // R += d * W_prev - (d * (rep + 100) / 200) * RW, with d = lum_TA - lum_HA computed from
 // (A_ha, B_ha) and the TA sums A_tot - A_ha ... exactly as nabuxx (two contributions)
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
-                      const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition);
-// R = RW > 0 ? R / RW : 0
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition, bool require_pair = false);
+// Supply filter context to columns without measured support, preserving W.
+void fill_unweighted(float* R, const float* W, const float* context, std::size_t n);
 void divide(float* R, const float* RW, std::size_t n);
 // R += A (the sums of one row of scans added to those of the rows before)
 void add_into(float* R, const float* A, std::size_t n);
@@ -266,7 +267,8 @@ void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int 
                      float* A, float* B, void* stream = nullptr);
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
                       const float* A_tot, const float* B_tot, int L, int H, int NX, float repartition,
-                      void* stream = nullptr);
+                      void* stream = nullptr, bool require_pair = false);
+void fill_unweighted(float* R, const float* W, const float* context, std::size_t n, void* stream = nullptr);
 void divide(float* R, const float* RW, std::size_t n, void* stream = nullptr);
 void add_into(float* R, const float* A, std::size_t n, void* stream = nullptr);
 void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float threshold, int x0, int x1,

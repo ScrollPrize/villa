@@ -170,6 +170,62 @@ def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):
     np.testing.assert_allclose(merged, separate, atol=1e-6)
 
 
+@pytest.mark.parametrize("shift", [0, 40])
+def test_merged_views_keep_each_measured_angle_and_signal(tmp_path, device, shift):
+    p = np.arange(NG)
+    step = 360 / NG
+    angles = [p * step, (p + .4) * step]
+    col = np.arange(ND) - (ND - 1) / 2
+    scans = []
+    for i, theta in enumerate(angles):
+        center = (8 + 4*i) * np.cos(np.deg2rad(theta))
+        line = (.1 + .2*i) * np.exp(-.5 * ((col - center[:, None]) / 3.)**2)
+        raw = np.broadcast_to(np.rint(50000 * np.exp(-line))[:, None, :], (NG, NR, ND)).astype(np.uint16)
+        scans.append(raw_scan(tmp_path / f"camera{i}.h5", raw, theta, shift_x=i*shift))
+    dbg = recon(scans, device).reconstruct(10, 11, debug=True)
+    b = 32
+    active = np.flatnonzero(dbg["weights"][:, 0].max(axis=1) > 0)
+    active = active[(dbg["first_bin"] + active) % NG == b]
+    np.testing.assert_allclose(np.rad2deg(dbg["angles"][0, active]), [a[b] for a in angles], atol=2e-5)
+    assert len(active) == 2
+    if shift:
+        weights = dbg["weights"][active, 0]
+        assert np.any((weights[0] > 0) & (weights[1] == 0))
+        assert np.any((weights[1] > 0) & (weights[0] == 0))
+        assert np.any((weights[0] > 0) & (weights[1] > 0))
+    else:
+        single = [recon(s, device).reconstruct(10, 11, debug=True) for s in scans]
+        for j, r in enumerate(active):
+            np.testing.assert_allclose(dbg["sino"][r, 0], single[j]["sino"][b, 0], atol=1e-6)
+        np.testing.assert_allclose(dbg["slices"], .5*(single[0]["slices"] + single[1]["slices"]), atol=2e-6)
+
+
+def test_two_frames_of_one_scan_in_same_bin(tmp_path, device):
+    positions = np.insert(np.arange(NG, dtype=float), 33, 32.2)
+    raw = np.full((len(positions), NR, ND), 40000, np.uint16)
+    raw[33] = 30000
+    scan = raw_scan(tmp_path / "extra.h5", raw, positions * (360 / NG))
+    dbg = recon(scan, device).reconstruct(10, 11, debug=True)
+    b = (np.arange(len(dbg["weights"])) + dbg["first_bin"]) % NG
+    rows = (dbg["weights"][:, 0, ND // 2] > 0) & (b == 32)
+    np.testing.assert_allclose(np.rad2deg(dbg["angles"][0, rows]), positions[32:34] * (360 / NG), atol=2e-5)
+    np.testing.assert_allclose(dbg["sino"][rows, 0, ND // 2], -np.log([.8, .6]), atol=1e-6)
+
+
+def test_separate_views_share_luminosity_only_with_joint_support(tmp_path, device):
+    p = np.arange(NG)
+    keep = p != 37
+    raw = np.full((NG, NR, ND), 40000, np.uint16)
+    a = raw_scan(tmp_path / "a.h5", raw[keep], p[keep] * (360 / NG))
+    b = raw_scan(tmp_path / "b.h5", raw // 2, (p + .2) * (360 / NG))
+    dbg = recon([a, b], device, luminosity_repartition=100.).reconstruct(10, 11, debug=True)
+    values = dbg["sino"][:, 0, ND // 2]
+    bins = (np.arange(len(values)) + dbg["first_bin"]) % NG
+    support = dbg["weights"][:, 0, ND // 2] > 0
+    np.testing.assert_allclose(values[support & (bins == 32)], [-np.log(.8)] * 2, atol=1e-5)
+    np.testing.assert_allclose(values[support & (bins == 37)], [-np.log(.4)], atol=1e-5)
+
+
 def error(sl, truth):
     return float(np.abs(sl - truth).max())
 

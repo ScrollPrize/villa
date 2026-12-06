@@ -241,19 +241,20 @@ void luminosity_sums(const float* R, const float* RW, int L, int H, int NX, int 
 }
 
 void luminosity_apply(float* R, const float* RW, const float* W_prev, const float* A_ha, const float* B_ha,
-                      const float* A_tot, const float* B_tot, int L, int H, int NX, float rep) {
+                      const float* A_tot, const float* B_tot, int L, int H, int NX, float rep, bool require_pair) {
 #pragma omp parallel for collapse(2)
     for (int j = 0; j < L; ++j)
         for (int t = 0; t < H; ++t) {
             const int q = j * H + t;
-            const float d = luminosity_diff(A_ha[q], B_ha[q], A_tot[q], B_tot[q]);
+            const float d = luminosity_diff(A_ha[q], B_ha[q], A_tot[q], B_tot[q], require_pair);
             const float dfin = (d * (rep + 100.0f)) / 200.0f;
             const std::size_t o = static_cast<std::size_t>(q) * NX;
-            for (int x = 0; x < NX; ++x) R[o + x] += d * W_prev[o + x] - dfin * RW[o + x];
+            for (int x = 0; x < NX; ++x) R[o + x] += d * (W_prev ? W_prev[o + x] : 0.f) - dfin * RW[o + x];
         }
 }
 
 void add_into(float* R, const float* A, std::size_t n) { each(n, elementwise::AddInto{R, A}); }
+void fill_unweighted(float* R, const float* W, const float* context, std::size_t n) { each(n, elementwise::FillUnweighted{R, W, context}); }
 void divide(float* R, const float* RW, std::size_t n) { each(n, elementwise::Divide{R, RW}); }
 
 void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float thr, int x0, int x1) {

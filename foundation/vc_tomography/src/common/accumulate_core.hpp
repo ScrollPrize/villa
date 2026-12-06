@@ -471,9 +471,10 @@ HR_HD void window_sum(const float* R, const float* RW, int H, int NX, int j, int
     }
 }
 
-HR_HD float luminosity_diff(float A_ha, float B_ha, float A_tot, float B_tot) {
+HR_HD float luminosity_diff(float A_ha, float B_ha, float A_tot, float B_tot, bool require_pair = false) {
     // slot 0: HA sums; slot 1: -HA + total (accumulated as in store_luminosity_infos)
     const float c1 = add(-A_ha, A_tot), w1 = add(-B_ha, B_tot);
+    if (require_pair && !(B_ha > 0.f && w1 > 0.f)) return 0.f;
     const float lum0 = (B_ha != 0.0f) ? div(A_ha, B_ha) : 0.0f;
     const float lum1 = (w1 != 0.0f) ? div(c1, w1) : 0.0f;
     return sub(lum1, lum0);

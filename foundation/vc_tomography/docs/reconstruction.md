@@ -229,7 +229,7 @@ changed with `--set paganin.delta_beta=500`.
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
 | `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
 | `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. |
-| `angle_interp` | `views` | `views`: every projection backprojected at its own measured angle. `nearest`: projections binned to one turn. |
+| `angle_interp` | `views` | `views`: each scan contributes at its own measured angles. Overlapping scans share the reconstruction weight per detector column. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |
 | `x_interp` | `sinc` | resampling of a scan at a fractional column offset (`sinc` is exact) |
 | `exposure_arc` | `0` | `auto` deconvolves the blur from rotation during each exposure. Requires `angle_interp=nearest`. |

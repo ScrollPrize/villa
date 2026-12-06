@@ -46,7 +46,6 @@ __global__ void ramp_crop_kernel(const float* padded, float* out, RampGeometry g
 }
 
 // ---- rebalance
-constexpr int kMaxContrib = 32;   // (the legacy table has 6; a sinogram of 16 turns, one row per view, 31)
 struct DevContrib { int k0, k1; float alpha; int flags; };  // flags: 1 has_two, 2 odd
 
 __global__ void nonempty_kernel(const float* W, size_t plane, size_t row_off, int n_cols, int n_proj, char* out) {
@@ -102,15 +101,15 @@ __device__ inline float mapped_dev(const float* row, int c, const int2* osrc, co
 
 // Wsrc: (n_proj, n_cols) row `row` of W; writes the balanced weights into W
 __global__ void rebalance_row_kernel(const float* __restrict__ Wsrc, float* W, size_t plane, size_t row_off, int n_proj,
-                                     int n_cols, const DevContrib* table, const int* count, const int2* osrc,
+                                     int n_cols, const DevContrib* table, const int* count, int stride, const int2* osrc,
                                      const float2* ow) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int i = blockIdx.y;
+    const int i = blockIdx.y + 65535 * blockIdx.z;
     if (c >= n_cols || i >= n_proj) return;
     const float wi = Wsrc[static_cast<size_t>(i) * n_cols + c];
     float B = wi;
     for (int t = 0; t < count[i]; ++t) {
-        const DevContrib m = table[i * kMaxContrib + t];
+        const DevContrib m = table[static_cast<size_t>(i) * stride + t];
         const float* r0 = Wsrc + static_cast<size_t>(m.k0) * n_cols;
         const float* r1 = (m.flags & 1) ? Wsrc + static_cast<size_t>(m.k1) * n_cols : nullptr;
         using rebalance_core::between;
@@ -174,14 +173,15 @@ namespace {
 void balance_with_table(float* W, int n_proj, int n_rows, int n_cols, const std::vector<std::vector<rebalance_core::Contribution>>& table,
                         const std::vector<rebalance_core::OddMap>& omap, cudaStream_t s) {
     const size_t plane = static_cast<size_t>(n_rows) * n_cols;
-    std::vector<DevContrib> tab(static_cast<size_t>(n_proj) * kMaxContrib);
+    int stride = 0;
+    for (const auto& row : table) stride = std::max(stride, static_cast<int>(row.size()));
+    std::vector<DevContrib> tab(static_cast<size_t>(n_proj) * stride);
     std::vector<int> cnt(n_proj);
     for (int i = 0; i < n_proj; ++i) {
-        if (table[i].size() > static_cast<size_t>(kMaxContrib)) throw Error("rebalance: too many contributions for the CUDA table");
         cnt[i] = static_cast<int>(table[i].size());
         for (size_t t = 0; t < table[i].size(); ++t) {
             const auto& m = table[i][t];
-            tab[i * kMaxContrib + t] = {m.k0, m.k1, m.alpha, (m.has_two ? 1 : 0) | (m.odd ? 2 : 0)};
+            tab[static_cast<size_t>(i) * stride + t] = {m.k0, m.k1, m.alpha, (m.has_two ? 1 : 0) | (m.odd ? 2 : 0)};
         }
     }
     std::vector<int2> osrc(n_cols);
@@ -203,9 +203,9 @@ void balance_with_table(float* W, int n_proj, int n_rows, int n_cols, const std:
         const size_t row_off = static_cast<size_t>(row) * n_cols;
         VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpy2DAsync(Wsrc.data(), n_cols * sizeof(float), W + row_off, plane * sizeof(float),
                                              n_cols * sizeof(float), n_proj, cudaMemcpyDeviceToDevice, s));
-        dim3 grid((n_cols + 255) / 256, n_proj);
+        dim3 grid((n_cols + 255) / 256, std::min(n_proj, 65535), (n_proj - 1) / 65535 + 1);
         rebalance_row_kernel<<<grid, 256, 0, s>>>(Wsrc.data(), W, plane, row_off, n_proj, n_cols, d_tab.data(),
-                                                  d_cnt.data(), d_osrc.data(), d_ow.data());
+                                                  d_cnt.data(), stride, d_osrc.data(), d_ow.data());
         VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     }
     VC_TOMOGRAPHY_CUDA_CHECK(cudaStreamSynchronize(s));

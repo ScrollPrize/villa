@@ -77,9 +77,9 @@ struct ReconConfig {
     // or a turn at rest and the helix) are not averaged at their mean angle but each filtered and backprojected at
     // its own, with its share of the weight (sino.hpp rebalance_turns). They differ in angle by the turn's excess
     // over a whole number of steps and, with a rolling shutter, by the rows between them. The sinogram then has as
-    // many rows as bins the chunk's projections span (at most 16 turns), and gridding, filters and backprojection
-    // cost in proportion. It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc
-    // (exposure_arc below) is not deconvolved with it.
+    // many rows as the chunk's measured views require. Scans with differing angles have separate rows,
+    // with overlap weights shared across scans. The physical span is limited to 16 turns per chunk.
+    // It needs the exact backprojector (fbp, bands): the others use nearest. The exposure arc is not deconvolved with it.
     std::string angle_interp = "nearest";
     // continuous rotation: fraction of the angular step between projections swept during one exposure (0: none, or
     // step scans). > 0: that box blur along the angle is deconvolved in every sinogram (sino.hpp angular_fir).
@@ -177,7 +177,7 @@ struct ReconConfig {
 struct ChunkDebug {
     bool keep = false;
     // n_rows: the rows of the chunk's sinogram: n_grid, or with a row per view (angle_interp "views") the bins its
-    // projections span, at least n_grid (row r: bin first_bin + r, at the grid angle of that bin modulo n_grid)
+    // projections require, at least n_grid (row r belongs to grid bin (first_bin + r) modulo n_grid; angles gives its measured angle)
     int n_rows = 0;
     long first_bin = 0;
     std::vector<float> sino;      // (n_rows, DY, NX) -log sinogram before rebalance
