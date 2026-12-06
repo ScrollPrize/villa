@@ -42,11 +42,13 @@ MATCH_RADIUS = 3.
 MATCH_SHARE = .8
 SHARED_RADIUS = 2.
 KEEP_OVERLAP = MIN_OVERLAP + 4.
-# Two blocks' copies of one fiber lie within a voxel of each other where both
-# read it, but the catalogue joins overlapping traces up to 1.5 voxels apart.
-# Once their bent ends are dropped, two distinct traces that close would join,
-# so a trimmed spline joined over a median distance above JOIN_MEDIAN is restored.
-JOIN_MEDIAN = 1.
+# Two blocks' copies of one fiber lie a third of a voxel apart at the median
+# where both read it (on ScrollGT's Scroll-3 cubes, all but 1% of the trim's
+# joins of two fits of one hand-traced fiber lie within 0.8 voxels), but the
+# catalogue joins overlapping traces up to 1.5 voxels apart. Once their bent
+# ends are dropped, two distinct traces that close would join, so a trimmed
+# spline joined over a median distance above JOIN_MEDIAN is restored.
+JOIN_MEDIAN = .8
 # Two distinct traces crossing at a shallow angle can lie within JOIN_MEDIAN at
 # the median, but one lies to one side of the other at one end of their overlap
 # and to the other side at the other end; two copies of one fiber keep to one

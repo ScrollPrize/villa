@@ -497,12 +497,13 @@ def test_main_joins_two_blocks_traces_within_the_catalogues_median_distance(tmp_
 def test_the_trim_joins_bent_traces_only_as_close_as_two_copies_of_one_fiber(tmp_path):
     # Bent at the borders, the traces fail the overlap test and main writes both. Trimmed, the catalogue would join
     # them up to its 1.5 voxels apart; the trim lets it join them only within JOIN_MEDIAN, as two blocks' copies of one
-    # fiber lie. So the review's traces 1.4 voxels apart stay two fibers, and copies a voxel apart or less become one.
+    # fiber lie. So the review's traces 1.4 voxels apart stay two fibers, and copies 0.7 voxels apart or less become one.
     from vesuvius.fiber_spline_generator.extend.stitch import JOIN_MEDIAN
 
-    assert JOIN_MEDIAN == 1.
-    for apart, joined in ((0., [(300, 760)]), (.5, [(300, 760)]), (.9, [(300, 760)]),
-                          (1.1, [(300, 543), (480, 760)]), (1.4, [(300, 543), (480, 760)])):
+    assert JOIN_MEDIAN == .8
+    for apart, joined in ((0., [(300, 760)]), (.5, [(300, 760)]), (.7, [(300, 760)]),
+                          (.9, [(300, 543), (480, 760)]), (1.1, [(300, 543), (480, 760)]),
+                          (1.4, [(300, 543), (480, 760)])):
         fitted = staggered(apart, bent=True)
         main = zone(tmp_path / f"main-{apart}", TWO_BLOCKS, fitted, (1024, 160, 160), trim=False)
         assert spans(main) == [(300, 543), (480, 760)]
@@ -575,9 +576,10 @@ def _fitted_run(nodes, low=268, high=421, seam=341, step=.5, sigma=2.):
     return run + np.array([0., 0., 512. - seam])
 
 
-def crossing_pair():
-    """Fibers 777 and 261 fitted, centred in a 1024 x 160 x 320 zone, as (777, 261)."""
-    a, b = _fitted_run(FIBER_777), _fitted_run(FIBER_261)
+def crossing_pair(seam=341):
+    """Fibers 777 and 261 fitted, with the cube's x ``seam`` on the border, centred in a 1024 x 160 x 320 zone, as
+    (777, 261)."""
+    a, b = _fitted_run(FIBER_777, seam=seam), _fitted_run(FIBER_261, seam=seam)
     both = np.concatenate([a, b])
     centre = np.array([160., 80., 0.]) - np.array([*(both[:, :2].min(0) + both[:, :2].max(0)) / 2, 0.])
     return a + centre, b + centre
@@ -599,13 +601,42 @@ def test_the_trim_keeps_two_distinct_fibers_crossing_at_the_seam_apart(tmp_path)
     assert spans(trimmed) == spans(main)
 
 
-def test_the_crossing_is_what_keeps_the_distinct_fibers_apart(tmp_path, monkeypatch):
+def test_the_median_and_the_crossing_each_keep_the_distinct_fibers_apart(tmp_path, monkeypatch):
+    # Over the overlap 777 and 261 lie a median 0.86 voxels apart, over JOIN_MEDIAN, and cross by 1.0, over
+    # JOIN_CROSSING: either alone keeps them two fibers, and with neither the trim writes one path.
     from vesuvius.fiber_spline_generator.extend import stitch
 
-    monkeypatch.setattr(stitch, "JOIN_CROSSING", np.inf)
     a, b = crossing_pair()
     fitted = [[("V", hooked(a[a[:, 2] <= 543], 543, offset=1.6))], [("V", hooked(b[b[:, 2] >= 480], 480, offset=-1.6))]]
-    assert spans(zone(tmp_path / "trimmed", TALL_BLOCKS, fitted, (1024, 160, 320))) == [(439, 587)]
+    for median, crossing, written in ((stitch.JOIN_MEDIAN, np.inf, [(439, 543), (480, 587)]),
+                                      (1., stitch.JOIN_CROSSING, [(439, 543), (480, 587)]),
+                                      (1., np.inf, [(439, 587)])):
+        monkeypatch.setattr(stitch, "JOIN_MEDIAN", median)
+        monkeypatch.setattr(stitch, "JOIN_CROSSING", crossing)
+        assert spans(zone(tmp_path / f"{median}-{crossing}", TALL_BLOCKS, fitted, (1024, 160, 320))) == written
+
+
+def test_the_trim_keeps_the_distinct_fibers_apart_with_the_seam_anywhere_from_341_to_350(tmp_path):
+    # The review of b8b66c13d moves the seam to the cube's x 347. There 261 keeps to one side of 777 over the overlap,
+    # so they do not cross, and lie a median 0.87 voxels apart; from 348 to 350, 0.90 to 0.96. Main writes both at
+    # every seam from 341 to 350, bent either way round, and so does the trim.
+    for seam in range(341, 351):
+        a, b = crossing_pair(seam)
+        for bend in (1.6, -1.6):
+            fitted = [[("V", hooked(a[a[:, 2] <= 543], 543, offset=bend))],
+                      [("V", hooked(b[b[:, 2] >= 480], 480, offset=-bend))]]
+            main = zone(tmp_path / f"main-{seam}-{bend}", TALL_BLOCKS, fitted, (1024, 160, 320), trim=False)
+            assert len(main) == 2, (seam, bend)
+            trimmed = zone(tmp_path / f"trimmed-{seam}-{bend}", TALL_BLOCKS, fitted, (1024, 160, 320))
+            assert spans(trimmed) == spans(main), (seam, bend)
+
+
+def test_main_itself_joins_the_distinct_fibers_with_the_seam_at_351(tmp_path):
+    # One voxel further, bent as the review bends them, the two traces pass the catalogue's overlap test with their
+    # bends on, and main writes them as one path.
+    a, b = crossing_pair(351)
+    fitted = [[("V", hooked(a[a[:, 2] <= 543], 543, offset=1.6))], [("V", hooked(b[b[:, 2] >= 480], 480, offset=-1.6))]]
+    assert spans(zone(tmp_path / "main", TALL_BLOCKS, fitted, (1024, 160, 320), trim=False)) == [(429, 577)]
 
 
 def test_the_trim_still_joins_two_blocks_jittered_copies_of_one_fiber(tmp_path):
