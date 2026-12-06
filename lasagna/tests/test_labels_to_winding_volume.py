@@ -8,7 +8,7 @@ import types
 import numpy as np
 import pytest
 import tifffile
-import zarr
+zarr = pytest.importorskip("zarr")
 from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter
 
 
