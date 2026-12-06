@@ -179,11 +179,11 @@ public:
     using AxisSamplerResolver = std::function<AxisSamplerOpener()>;
     void setAxisSampler(AxisSamplerResolver);
 
-    // The signed strip samples a neighbours run reads: a file of this name
-    // next to the fiber store (`vc_fiber_constraints`,
-    // `signed_strip_samples_output`). Fixed for now; the run is refused when
-    // the file is missing.
-    // The opened file, kept between runs and re-read when it changed.
+    // The signed strip normals a neighbours run reads: the volume's sign store
+    // (or a link to it) next to the fiber store under the name
+    // scaffoldNeighbourSignStorePath gives. Fixed for now; the run is refused
+    // when it is missing. The opened field, kept between runs and re-read when
+    // the store changed.
     struct NeighbourNormals {
         std::mutex mutex;
         std::filesystem::path path;

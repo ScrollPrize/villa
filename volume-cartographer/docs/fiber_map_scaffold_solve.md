@@ -284,16 +284,15 @@ fiber (strip solve, sign stage). A scaffold fiber lies among those fibers, so
 its normal can be read off them instead of being solved from its own geometry
 and signed by the scaffold's few crossings:
 
-1. The full-volume extraction writes its solved normals at a regular arc
-   spacing (`strip_samples_output`, vesuvius `docs/fiber_workflows.md`).
-2. `vc_fiber_constraints` with `signed_strip_samples_output` multiplies every
-   sample by its fiber's sign of a sign store's normal-sign run (`strip_samples`,
-   `sign_store`, optional `sign_run`) and writes the signed samples with a
-   statement next to them (`<output>.json`: `coordinate_space`, `volume_uuid` -
-   the volume the points are voxels of, as the scaffold store names it - the
-   sign store and run, the counts).
-3. A run with `normals.source: neighbours` opens that file
-   (`openScaffoldNeighbourSource`) and asks the field every 16 voxels along
+1. The full-volume extraction stores its solved normals at a regular arc
+   spacing as its run's strip samples (`strip_samples`, vesuvius
+   `docs/fiber_workflows.md`); the sign stage's store references it.
+2. A sign store and its normal-sign run state each fiber's sign; the reader
+   (`vc/fiber_tracer/FiberStripStore.hpp`, `readSignedStripField`) multiplies
+   every sample by it and takes the frame (`coordinate_space`, the volume the
+   points are voxels of) from the extraction.
+3. A run with `normals.source: neighbours` opens that store
+   (`makeScaffoldNeighbourSource` over the signed samples) and asks the field every 16 voxels along
    each fiber's annotated line (`FiberNeighbourField::infer`, the full-volume
    pipeline's own fiber frame: crossing scales 128 / 32 / 128, parallel scales
    192 / 192 / 64, radius 384; a parallel contact is measured in the frame of
@@ -538,7 +537,7 @@ vc_scaffold_solve config.json
 | `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |
 | `normals.adjacent_links` | `true` | whether adjacent links fix a fiber's facing |
 | `normals.source` | `neighbours` | `geometry` (variant A), `fused` (variant B) or `neighbours` |
-| `neighbours.samples` | `<store>.neighbour_normals.vcstrip` | the signed strip samples a `neighbours` run reads; by default the file beside the store that the dock reads too. A missing file fails the run |
+| `neighbours.sign_store`, `.sign_run` | `<store>.neighbour_signs.vcobj` | the volume's sign store a `neighbours` run reads its signed strip normals from (`sign_run` selects one of several runs); by default the store (or a link to it) beside the scaffold store that the dock reads too. A missing store fails the run |
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
 | `normals.axis_weight`, `.presence_floor`, `.presence_full` | `100`, `0`, `128` | the fused axis term and its presence mapping |
 | `prediction.manifest` | — | the fiber-inference dataset a fused run reads |
@@ -776,9 +775,9 @@ Three docks (`FiberMapScaffoldSolve.hpp`, with the Qt-free ranking in
   geometry. The run is saved in the store, and its one-line report lands in
   the map's status line.
   *Full-volume neighbours* is the first choice of the normals combo. It
-  reads `<fiber store>.neighbour_normals.vcstrip` (and its `.json` statement)
-  from the fiber store's directory - a fixed name for now - once, and keeps
-  it for later runs until the file changes. Without the file the run is
+  reads the volume's sign store `<fiber store>.neighbour_signs.vcobj` (or a
+  link to it) from the fiber store's directory - a fixed name for now - once,
+  and keeps it for later runs until the store changes. Without it the run is
   refused and names the path it looked for.
 - **Solves.** Every run saved in the store, newest first, with its method,
   fibers, components, arcs, weighted L1, violated constraints, largest
@@ -1021,7 +1020,7 @@ dock is for.
 
 | Key | Meaning |
 |---|---|
-| `field_comparison.samples` | the volume's signed strip samples: its fibers as polylines with their signed normals |
+| `field_comparison.sign_store`, `.sign_run` | the volume's sign store: its extraction run's strip samples signed by its normal-sign run, the fibers as polylines with their signed normals |
 | `field_comparison.winding_store` | the volume's winding result store (families and solved windings); `winding_run` selects a run when it holds several |
 | `field_comparison.weights` | optional `perpendicular` / `parallel` / `sign` weights of the cross constraints (default 1 / 0 / 3), independent of the scaffold solve's own weights, so a links-only solve can be compared too |
 | `field_comparison.output` | the cross constraints as doubles, 11 per row (scaffold fiber, volume fiber, kind, target, weight, winding distance, scored, step, residual, the two arcs), and `<output>.json` with the fiber ids and the summary |

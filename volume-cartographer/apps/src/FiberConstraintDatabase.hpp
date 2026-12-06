@@ -12,6 +12,9 @@
 #include <unordered_map>
 #include <vc_reader/affine.hpp>
 #include <vc_object_store/objects/PackedStore.hpp>
+#include <vc_object_store/objects/Extensions.hpp>
+#include <optional>
+#include <utility>
 namespace vc::objects { class InitialShardImport; }
 
 struct FiberConstraintNormalSamples {
@@ -68,6 +71,14 @@ struct FiberConstraintDatabaseOptions {
         vc::fiber_tracer::FiberRibbonOptions o;o.halfHeight=512.;o.maxTangentCosine=1.;return o;
     }();
     vc::fiber_tracer::FiberCrossingFilterOptions crossingFilter;
+    // The same samples, borrowed, written as the extraction run's strip samples
+    // (vc_object_store objects/FiberStripSamples.hpp) with a spatial cell index of
+    // stripCellSize; null writes none. Samples without a valid normal are absent.
+    const std::vector<std::vector<vc::fiber_tracer::FiberStripSample>>* stripSamples=nullptr;
+    double stripSpacing=16.,stripCellSize=384.;
+    // The neighbours run (and its store) whose inferred normals the strip solve
+    // used, recorded as the extraction run's `neighbour_normals` input.
+    std::optional<std::pair<std::string,vc::objects::ExtensionSource>> neighbourInput;
     double crossingEncounterArcGap=3000.;
     // Transfer transient measurements after local-frame reconciliation. Native
     // edges are inserted immediately; only corrected standard-v2 measurements

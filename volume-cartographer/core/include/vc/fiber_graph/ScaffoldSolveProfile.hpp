@@ -25,7 +25,7 @@ struct ScaffoldSolveProfile {
     // Where the strip normals come from: "geometry" (the fibers' own),
     // "fused" (pulled towards the fiber-inference prediction's sheet axis) or
     // "neighbours" (pulled towards, and faced by, the signed normals of the
-    // resolved fiber volume around the scaffold; scaffoldNeighbourNormalsPath).
+    // resolved fiber volume around the scaffold; scaffoldNeighbourSignStorePath).
     std::string normalSource = "neighbours";
     // Manual links (approved and pending) at weight 100, continuation links.
     ScaffoldSolveOptions solve;
@@ -46,11 +46,12 @@ struct ScaffoldSolveProfile {
     return profile;
 }
 
-// The resolved fiber volume's signed strip normals a `neighbours` run reads:
-// the file beside the scaffold store, under this name.
-[[nodiscard]] inline std::filesystem::path scaffoldNeighbourNormalsPath(const std::filesystem::path& fiberStore)
+// The resolved fiber volume a `neighbours` run reads its signed strip normals
+// from: the sign stage's store (or a link to it) beside the scaffold store,
+// under this name.
+[[nodiscard]] inline std::filesystem::path scaffoldNeighbourSignStorePath(const std::filesystem::path& fiberStore)
 {
-    return fiberStore.string() + ".neighbour_normals.vcstrip";
+    return fiberStore.string() + ".neighbour_signs.vcobj";
 }
 
 } // namespace vc::fiber_graph

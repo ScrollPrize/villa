@@ -13,6 +13,7 @@
 // normal dataset (`winding.manifest`), whose grad_mag winding density is the
 // measure; without one the relations keep no separation and witness
 // enclosures only.
+#include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "vc/fiber_graph/ScaffoldCache.hpp"
 #include "vc/fiber_graph/ScaffoldConstraints.hpp"
 #include <future>
@@ -109,13 +110,15 @@ std::string normalSourceFrom(const Json& cfg)
     return cfg.value("normals", Json::object()).value("source", kProfile.normalSource);
 }
 
-// The signed strip samples a `neighbours` run reads: `neighbours.samples`, or
-// the file beside the store under the name the dock looks for.
-std::string neighbourSamplesFrom(const Json& cfg)
+// The volume's sign store a `neighbours` run reads its signed strip normals
+// from: `neighbours.sign_store` (`sign_run` selects one of several), or the
+// store beside the scaffold store under the name the dock looks for.
+vc::fiber_tracer::SignedStripField signedStripsFrom(const Json& section, const std::string& fallbackStore)
 {
-    const auto section = cfg.value("neighbours", Json::object());
-    if (section.contains("samples")) return section.at("samples").get<std::string>();
-    return vc::fiber_graph::scaffoldNeighbourNormalsPath(cfg.at("store").get<std::string>()).string();
+    const auto store = section.contains("sign_store") ? section.at("sign_store").get<std::string>() : fallbackStore;
+    if (store.empty()) throw std::invalid_argument("signed strips: name sign_store");
+    return vc::fiber_tracer::readSignedStripField(store,
+        section.contains("sign_run") ? std::optional<std::string>(section.at("sign_run").get<std::string>()) : std::nullopt);
 }
 
 ScaffoldNormalOptions normalOptionsFrom(const Json& cfg)
@@ -395,8 +398,11 @@ int run(const std::string& configPath)
     if (measureFrom(cfg) && normalSourceFrom(cfg) == "neighbours")
         neighbourOpening = std::async(std::launch::async, [&] {
             const auto started = Clock::now();
-            auto source = vc::fiber_graph::openScaffoldNeighbourSource(
-                neighbourSamplesFrom(cfg), kProfile.normals.neighbours.variant.radius);
+            auto strips = signedStripsFrom(cfg.value("neighbours", Json::object()),
+                vc::fiber_graph::scaffoldNeighbourSignStorePath(cfg.at("store").get<std::string>()).string());
+            auto source = vc::fiber_graph::makeScaffoldNeighbourSource(std::move(strips.samples),
+                "sign_run " + strips.signRun + " strip_run " + strips.stripRun, strips.volume, strips.coordinateSpace,
+                kProfile.normals.neighbours.variant.radius);
             neighbourSeconds = seconds(started);
             return source;
         });
@@ -602,7 +608,7 @@ int run(const std::string& configPath)
             throw std::invalid_argument("field_comparison needs constraints.enabled: it uses the run's normals and signs");
         const auto section = cfg.at("field_comparison");
         const auto started = Clock::now();
-        auto file = vc::fiber_tracer::readFiberStripSampleFile(section.at("samples").get<std::string>());
+        auto file = signedStripsFrom(section, {});
         vc::objects::OpenOptions storeOptions;
         storeOptions.readOnly = true;
         auto store = vc::objects::ObjectCollection::open(section.at("winding_store").get<std::string>(), storeOptions);
@@ -615,7 +621,7 @@ int run(const std::string& configPath)
         std::map<vc::objects::FiberGraphUuid, std::size_t> rowOf;
         for (std::size_t r = 0; r < solved.fiberUuids.size(); ++r) rowOf[solved.fiberUuids[r]] = r;
         ScaffoldFieldVolume volume;
-        const auto fibers = file.ids.size();
+        const auto fibers = file.fibers.size();
         volume.uuids.resize(fibers);
         volume.family.assign(fibers, -1);
         volume.winding.assign(fibers, 0);
@@ -623,8 +629,8 @@ int run(const std::string& configPath)
         volume.solved.assign(fibers, 0);
         std::int64_t unknown = 0;
         for (std::size_t f = 0; f < fibers; ++f) {
-            volume.uuids[f] = vc::objects::fiberGraphUuid(file.ids[f]);
-            const auto found = rowOf.find(file.ids[f]);
+            volume.uuids[f] = vc::objects::fiberGraphUuid(file.fibers[f]);
+            const auto found = rowOf.find(file.fibers[f]);
             if (found == rowOf.end()) { ++unknown; continue; }
             const auto& values = solved.integers[found->second];
             const auto& valid = solved.valid[found->second];

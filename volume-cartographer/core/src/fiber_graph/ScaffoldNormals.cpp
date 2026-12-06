@@ -66,26 +66,17 @@ std::optional<std::pair<std::int64_t, std::int64_t>> adjacentPair(const Scaffold
 
 } // namespace
 
-ScaffoldNeighbourSource openScaffoldNeighbourSource(const std::filesystem::path& signedSamples, const double radius)
+ScaffoldNeighbourSource makeScaffoldNeighbourSource(std::vector<std::vector<fiber_tracer::FiberStripSample>> signedSamples,
+                                                    std::string identity, std::string volume, std::string coordinateSpace,
+                                                    const double radius)
 {
-    // The statement written next to the file says what it is; a strip samples
-    // file without one is unsigned as far as anyone can tell.
-    const auto statementPath = signedSamples.string() + ".json";
-    std::ifstream in(statementPath);
-    if (!in) throw std::runtime_error("neighbour normals: no statement " + statementPath);
-    const auto statement = nlohmann::json::parse(in, nullptr, false);
-    if (!statement.is_object() || statement.value("format", std::string{}) != "signed_strip_samples")
-        throw std::runtime_error("neighbour normals: " + statementPath + " does not state signed strip samples");
-    auto file = fiber_tracer::readFiberStripSampleFile(signedSamples);
-    std::vector<int> signs(file.samples.size(), 1);
+    if (volume.empty()) throw std::runtime_error("neighbour normals: the signed strips name no volume");
     ScaffoldNeighbourSource source;
-    source.coordinateSpace = statement.value("coordinate_space", std::string{});
-    source.volume = statement.value("volume_uuid", std::string{});
-    if (source.volume.empty())
-        throw std::runtime_error("neighbour normals: " + statementPath + " names no volume_uuid");
-    auto field = std::make_shared<fiber_tracer::FiberNeighbourField>(std::move(file.samples), std::move(signs), radius);
-    source.identity = "sign_run " + statement.value("sign_run", std::string{}) + " store " +
-                      statement.value("sign_store", std::string{}) + " samples " + std::to_string(field->sampleCount());
+    std::vector<int> signs(signedSamples.size(), 1);
+    auto field = std::make_shared<fiber_tracer::FiberNeighbourField>(std::move(signedSamples), std::move(signs), radius);
+    source.identity = std::move(identity) + " samples " + std::to_string(field->sampleCount());
+    source.volume = std::move(volume);
+    source.coordinateSpace = std::move(coordinateSpace);
     source.field = std::move(field);
     return source;
 }

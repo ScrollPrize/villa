@@ -15,10 +15,11 @@
 // each located vertex is one shared point.
 //
 // Config:
-//   samples            signed strip samples (.vcstrip) of the fibers, with their `.json` statement
+//   sign_store         the volume's sign store: its extraction run's strip samples,
+//                      signed by its normal-sign run (`sign_run` selects one of several)
 //   surfaces           the surface store
 //   surface_tag        only the surfaces with this tag (default: every surface)
-//   volume             volume the surfaces are read in (default: the samples' volume_uuid)
+//   volume             volume the surfaces are read in (default: the extraction's volume)
 //   winding.manifest   Lasagna dataset with the grad_mag winding density
 //   caches             memory_bytes, remote_cache (the process caches)
 //   sample_step        voxels of arc between asked samples (default 64; a multiple of the samples' spacing)
@@ -36,6 +37,7 @@
 //                      `<output>.json`: fiber and surface UUIDs, the samples' statement, the
 //                      settings and counts.
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
+#include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/LasagnaNormalSampler.hpp"
 #include <vc_object_store/ParallelFor.hpp>
@@ -86,16 +88,13 @@ int run(const std::string& configPath)
     std::ifstream configFile(configPath);
     if (!configFile) throw std::invalid_argument("cannot read " + configPath);
     const Json cfg = Json::parse(configFile);
-    const std::string samplesPath = cfg.at("samples").get<std::string>();
-    Json statement;
-    {
-        std::ifstream file(samplesPath + ".json");
-        if (!file) throw std::invalid_argument("the strip samples need their statement " + samplesPath + ".json");
-        statement = Json::parse(file);
-    }
-    if (statement.value("format", "") != "signed_strip_samples")
-        throw std::invalid_argument("samples: the statement does not state signed strip samples");
-    const std::string volume = cfg.value("volume", statement.at("volume_uuid").get<std::string>());
+    const std::string signStore = cfg.at("sign_store").get<std::string>();
+    const auto file = vc::fiber_tracer::readSignedStripField(signStore,
+        cfg.contains("sign_run") ? std::optional<std::string>(cfg.at("sign_run").get<std::string>()) : std::nullopt);
+    const Json statement{{"sign_run", file.signRun}, {"strip_run", file.stripRun},
+                         {"sign_store", file.source.storeUuid}, {"coordinate_space", file.coordinateSpace},
+                         {"volume_uuid", file.volume}, {"fibers", file.fibers.size()}, {"samples", file.sampleCount}};
+    const std::string volume = cfg.value("volume", file.volume);
     const double sampleStep = cfg.value("sample_step", 64.);
     const double radius = cfg.value("radius", 128.);
     const double minCosine = cfg.value("min_cosine", .1);
@@ -145,8 +144,7 @@ int run(const std::string& configPath)
 
     // Contacts.
     phase = Clock::now();
-    const auto file = vc::fiber_tracer::readFiberStripSampleFile(samplesPath);
-    const auto fibers = file.ids.size();
+    const auto fibers = file.fibers.size();
     std::vector<std::vector<Contact>> perFiber(fibers);
     std::int64_t asked = 0, hits = 0, offAxis = 0;
     std::mutex tally;
@@ -256,14 +254,14 @@ int run(const std::string& configPath)
     const double overlapSeconds = seconds(phase);
 
     Json fiberIds = Json::array();
-    for (const auto& id : file.ids) fiberIds.push_back(vc::objects::fiberGraphUuid(id));
+    for (const auto& id : file.fibers) fiberIds.push_back(vc::objects::fiberGraphUuid(id));
     Json counts{{"fibers", std::int64_t(fibers)}, {"surfaces", std::int64_t(grids.size())},
                 {"asked_samples", asked}, {"hits", hits}, {"off_axis", offAxis},
                 {"without_distance", withoutDistance}, {"beyond_maximum_winding_distance", beyondMaximum},
                 {"contacts", std::int64_t(rows.size() / 12)},
                 {"overlap_edges", std::int64_t(pairs.size())}, {"overlap_edges_without_point", pairsWithoutPoint},
                 {"overlap_points", std::int64_t(overlapRows.size() / 9)}};
-    Json summary{{"samples", samplesPath}, {"statement", statement}, {"surfaces_store", cfg.at("surfaces")},
+    Json summary{{"sign_store", signStore}, {"statement", statement}, {"surfaces_store", cfg.at("surfaces")},
                  {"volume", volume}, {"winding_manifest", section.at("manifest")},
                  {"settings", {{"sample_step", sampleStep}, {"radius", radius}, {"min_cosine", minCosine},
                                {"maximum_winding_distance", maximumWindingDistance},

@@ -6,7 +6,7 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
     add_executable(vc_fiber_bake_annotations src/vc_fiber_bake_annotations.cpp)
     target_link_libraries(vc_fiber_bake_annotations PRIVATE vc_fiber_tracer vc_lasagna)
     add_executable(vc_fiber_constraints src/vc_fiber_constraints.cpp
-        src/FiberConstraintExtraction.cpp src/FiberConstraintDatabase.cpp src/FiberConstraintChunks.cpp src/FiberCrossingAxes.cpp src/FiberNeighbourNormals.cpp src/FiberGeometryStageBenchmark.cpp)
+        src/FiberConstraintExtraction.cpp src/FiberConstraintDatabase.cpp src/FiberConstraintChunks.cpp src/FiberGeometryStageBenchmark.cpp)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     target_link_libraries(vc_fiber_constraints PRIVATE vc_fiber_tracer vc_lasagna vc_object_store::vc_objects OpenSSL::Crypto)
     add_executable(vc_fiber_sign src/vc_fiber_sign.cpp)
@@ -16,12 +16,14 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
     add_executable(vc_fiber_surface_contacts src/vc_fiber_surface_contacts.cpp)
     target_link_libraries(vc_fiber_surface_contacts PRIVATE vc_fiber_tracer vc_lasagna vc_object_store::vc_objects
         vc_object_store::vc_resident_geometry nlohmann_json::nlohmann_json)
+    add_executable(vc_fiber_neighbours src/vc_fiber_neighbours.cpp)
+    target_link_libraries(vc_fiber_neighbours PRIVATE vc_fiber_tracer vc_object_store::vc_objects nlohmann_json::nlohmann_json)
     add_executable(vc_winding_handedness src/vc_winding_handedness.cpp)
     target_link_libraries(vc_winding_handedness PRIVATE vc_object_store::vc_objects vc_reader::catalog nlohmann_json::nlohmann_json)
     add_executable(bench_fiber_projection EXCLUDE_FROM_ALL src/bench_fiber_projection.cpp)
     target_link_libraries(bench_fiber_projection PRIVATE vc_fiber_tracer vc_object_store::vc_objects)
     add_executable(test_fiber_normal_publication EXCLUDE_FROM_ALL
-        src/test_fiber_normal_publication.cpp src/FiberConstraintDatabase.cpp src/FiberConstraintChunks.cpp src/FiberCrossingAxes.cpp src/FiberNeighbourNormals.cpp)
+        src/test_fiber_normal_publication.cpp src/FiberConstraintDatabase.cpp src/FiberConstraintChunks.cpp)
     target_link_libraries(test_fiber_normal_publication PRIVATE vc_fiber_tracer vc_lasagna vc_object_store::vc_objects)
     # Wheel libraries live at its root, immediately above bin/.
     if(VC_BUILD_PYTHON AND NOT VC_BUILD_APPS)
@@ -30,11 +32,11 @@ if(VC_BUILD_FIBERLETS OR VC_BUILD_APPS OR VC_BUILD_PYTHON)
         elseif(NOT WIN32)
             set(_vc_headless_rpath "$ORIGIN/..")
         endif()
-        set_target_properties(vc_fiber_bake_annotations vc_fiber_constraints vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
+        set_target_properties(vc_fiber_bake_annotations vc_fiber_constraints vc_fiber_neighbours vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
             vc_fiber_trace_metric vc_cache_root
             PROPERTIES INSTALL_RPATH "${_vc_headless_rpath}")
     endif()
-    install(TARGETS vc_fiber_bake_annotations vc_fiber_constraints vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
+    install(TARGETS vc_fiber_bake_annotations vc_fiber_constraints vc_fiber_neighbours vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
         vc_fiber_trace_metric vc_cache_root
         RUNTIME DESTINATION bin COMPONENT vc_runtime)
 endif()
@@ -116,7 +118,7 @@ set(VC_CLI_TARGETS
     vc_grow_seg_from_segments vc_tifxyz2obj vc_obj2tifxyz
     vc_obj2tifxyz_legacy
     vc_fiber_trace_metric vc_cache_root vc_fiber_bake_annotations vc_fiber_constraints
-    vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
+    vc_fiber_neighbours vc_fiber_sign vc_fiber_surface_contacts vc_scaffold_solve vc_winding_handedness
 
     vc_gen_normalgrids vc_gen_umbilicus vc_ngrids
     vc_thinning)

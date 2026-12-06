@@ -1,3 +1,4 @@
+#include "vc/fiber_tracer/FiberStripStore.hpp"
 #include "FiberMapScaffoldSolve.hpp"
 
 #include "vc/core/util/Logging.hpp"
@@ -609,7 +610,7 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
     _job->openSampler = std::move(openSampler);
     _job->openAxes = std::move(openAxes);
     if (request.profile.measureCrossings && request.profile.normalSource == "neighbours") {
-        _job->neighbourPath = vc::fiber_graph::scaffoldNeighbourNormalsPath(session->path(*store));
+        _job->neighbourPath = vc::fiber_graph::scaffoldNeighbourSignStorePath(session->path(*store));
         _job->neighbours = _neighbours;
     }
     if (const auto path = session->path(*store); !_kept || _kept->store != path) {
@@ -692,7 +693,10 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                         if (!job->neighbours->source.field || job->neighbours->path != job->neighbourPath ||
                             job->neighbours->written != written) {
                             job->neighbours->source = {};
-                            job->neighbours->source = vc::fiber_graph::openScaffoldNeighbourSource(job->neighbourPath);
+                            auto strips = vc::fiber_tracer::readSignedStripField(job->neighbourPath);
+                            job->neighbours->source = vc::fiber_graph::makeScaffoldNeighbourSource(
+                                std::move(strips.samples), "sign_run " + strips.signRun + " strip_run " + strips.stripRun,
+                                strips.volume, strips.coordinateSpace);
                             job->neighbours->path = job->neighbourPath;
                             job->neighbours->written = written;
                         }

@@ -107,10 +107,11 @@ struct ScaffoldPredictedAxis {
 using ScaffoldAxisSampler =
     std::function<std::vector<ScaffoldPredictedAxis>(std::span<const geometry::Point> points, std::size_t workers)>;
 
-// The signed strip normals of a resolved fiber volume, opened from a signed
-// strip samples file (`vc_fiber_constraints`, `signed_strip_samples_output`)
-// and the statement next to it. Its normals are signed by the sign stage,
-// which faces them the way this gauge faces an anchored fiber.
+// The signed strip normals of a resolved fiber volume: the strip samples of a
+// sign store's extraction run, signed by its normal-sign run
+// (vc/fiber_tracer/FiberStripStore.hpp readSignedStripField). Its normals are
+// signed by the sign stage, which faces them the way this gauge faces an
+// anchored fiber.
 struct ScaffoldNeighbourSource {
     std::shared_ptr<const fiber_tracer::FiberNeighbourField> field;
     // What the field is, for the cache: the sign run and the sample count.
@@ -119,8 +120,9 @@ struct ScaffoldNeighbourSource {
     std::string volume;
     std::string coordinateSpace;
 };
-[[nodiscard]] ScaffoldNeighbourSource openScaffoldNeighbourSource(const std::filesystem::path& signedSamples,
-                                                                  double radius = 384.0);
+[[nodiscard]] ScaffoldNeighbourSource makeScaffoldNeighbourSource(std::vector<std::vector<fiber_tracer::FiberStripSample>> signedSamples,
+                                                                  std::string identity, std::string volume,
+                                                                  std::string coordinateSpace, double radius = 384.0);
 
 // How the neighbour normals enter a run. The defaults are the full-volume
 // pipeline's own (fiber frame, crossing scales 128 / 32 / 128, parallel

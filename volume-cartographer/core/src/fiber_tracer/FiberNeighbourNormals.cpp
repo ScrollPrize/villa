@@ -14,8 +14,6 @@ namespace vc::fiber_tracer
 {
 namespace
 {
-constexpr char kMagic[8] = {'V', 'C', 'S', 'T', 'R', 'I', 'P', '2'};
-constexpr std::size_t kRecord = 10;  // arc, point xyz, normal xyz, prediction axis xyz
 
 cv::Vec3d unitOrZero(const cv::Vec3d& v)
 {
@@ -25,96 +23,6 @@ cv::Vec3d unitOrZero(const cv::Vec3d& v)
 
 struct Contact { double ownArc, gap, partnerArc; bool crossing; };
 }  // namespace
-
-FiberStripSampleFile readFiberStripSampleFile(const std::filesystem::path& path)
-{
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("strip samples: cannot read " + path.string());
-    const auto truncated = [&] { return std::runtime_error("strip samples: truncated " + path.string()); };
-    const auto get = [&](void* data, std::size_t bytes) {
-        if (!file.read(static_cast<char*>(data), std::streamsize(bytes))) throw truncated();
-    };
-    char magic[8];
-    get(magic, sizeof magic);
-    if (std::memcmp(magic, kMagic, sizeof magic) != 0) throw std::runtime_error("strip samples: not a strip samples file " + path.string());
-    std::uint64_t listed = 0;
-    get(&listed, sizeof listed);
-    std::error_code sizeError;
-    const auto fileBytes = std::filesystem::file_size(path, sizeError);
-    if (sizeError) throw std::runtime_error("strip samples: cannot read " + path.string());
-    FiberStripSampleFile out;
-    out.ids.resize(listed);
-    out.samples.resize(listed);
-    // The headers in file order - each fiber's id, its sample count and where
-    // its samples start - then the samples themselves on several threads.
-    std::vector<std::uint64_t> counts(listed), offsets(listed);
-    std::uint64_t at = sizeof magic + sizeof listed;
-    for (std::uint64_t f = 0; f < listed; ++f) {
-        file.seekg(std::streamoff(at));
-        get(out.ids[f].data(), out.ids[f].size());
-        get(&counts[f], sizeof counts[f]);
-        offsets[f] = at + out.ids[f].size() + sizeof counts[f];
-        if (counts[f] > (fileBytes - std::min<std::uint64_t>(fileBytes, offsets[f])) / (kRecord * sizeof(double)))
-            throw truncated();
-        at = offsets[f] + counts[f] * kRecord * sizeof(double);
-    }
-    const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
-    std::atomic<std::uint64_t> next{0};
-    std::atomic<bool> failed{false};
-    const auto work = [&] {
-        std::ifstream own(path, std::ios::binary);
-        std::vector<double> buffer;
-        constexpr std::uint64_t block = 256;
-        for (std::uint64_t first; !failed && (first = next.fetch_add(block)) < listed;)
-            for (std::uint64_t f = first; f < std::min(first + block, listed); ++f) {
-                const auto n = counts[f];
-                buffer.resize(n * kRecord);
-                own.seekg(std::streamoff(offsets[f]));
-                if (!own.read(reinterpret_cast<char*>(buffer.data()), std::streamsize(buffer.size() * sizeof(double)))) {
-                    failed = true;
-                    return;
-                }
-                auto& list = out.samples[f];
-                list.resize(n);
-                for (std::size_t j = 0; j < n; ++j) {
-                    const double* v = &buffer[j * kRecord];
-                    list[j] = {v[0], {v[1], v[2], v[3]}, {v[4], v[5], v[6]}, {v[7], v[8], v[9]}};
-                }
-            }
-    };
-    std::vector<std::thread> pool;
-    for (std::size_t t = 1; t < threads; ++t) pool.emplace_back(work);
-    work();
-    for (auto& thread : pool) thread.join();
-    if (failed) throw truncated();
-    return out;
-}
-
-void writeFiberStripSampleFile(const std::filesystem::path& output, std::span<const FiberStripUuid> ids,
-                               std::span<const std::vector<FiberStripSample>> samples)
-{
-    if (ids.size() != samples.size()) throw std::invalid_argument("strip samples: ids and samples differ in size");
-    std::ofstream file(output, std::ios::binary);
-    if (!file) throw std::runtime_error("strip samples: cannot write " + output.string());
-    const auto put = [&](const void* data, std::size_t bytes) { file.write(static_cast<const char*>(data), std::streamsize(bytes)); };
-    put(kMagic, sizeof kMagic);
-    std::uint64_t listed = 0;
-    for (const auto& s : samples) listed += !s.empty();
-    put(&listed, sizeof listed);
-    std::vector<double> buffer;
-    for (std::size_t f = 0; f < ids.size(); ++f) {
-        if (samples[f].empty()) continue;
-        put(ids[f].data(), ids[f].size());
-        const std::uint64_t n = samples[f].size();
-        put(&n, sizeof n);
-        buffer.clear();
-        for (const auto& s : samples[f])
-            buffer.insert(buffer.end(), {s.arc, s.point[0], s.point[1], s.point[2], s.normal[0], s.normal[1], s.normal[2],
-                                         s.prediction[0], s.prediction[1], s.prediction[2]});
-        put(buffer.data(), buffer.size() * sizeof(double));
-    }
-    if (!file) throw std::runtime_error("strip samples: write failed " + output.string());
-}
 
 FiberNeighbourField::FiberNeighbourField(std::vector<std::vector<FiberStripSample>> samples, std::vector<int> signs, const double radius)
     : samples_(std::move(samples)), signs_(std::move(signs)), cell_(radius)

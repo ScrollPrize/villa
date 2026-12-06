@@ -37,19 +37,6 @@ struct FiberStripSample {
     cv::Vec3d prediction{0., 0., 0.};
 };
 
-using FiberStripUuid = std::array<unsigned char, 16>;
-
-// A strip samples file: the fibers it lists (in file order) with their samples.
-struct FiberStripSampleFile {
-    std::vector<FiberStripUuid> ids;
-    std::vector<std::vector<FiberStripSample>> samples;
-};
-
-[[nodiscard]] FiberStripSampleFile readFiberStripSampleFile(const std::filesystem::path& path);
-// Fibers without samples are left out of the file.
-void writeFiberStripSampleFile(const std::filesystem::path& path, std::span<const FiberStripUuid> ids,
-                               std::span<const std::vector<FiberStripSample>> samples);
-
 // Weighting of one inference: the falloff of the neighbour offset, measured
 // per axis in a frame (own tangent, side, normal) whose normal comes from
 // `frame`: isotropic (no frame, scales[0] for all axes), own (the query's own

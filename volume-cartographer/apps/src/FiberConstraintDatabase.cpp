@@ -1,4 +1,5 @@
 #include "FiberConstraintDatabase.hpp"
+#include <vc_object_store/objects/FiberStripSamples.hpp>
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
 #include "vc/core/util/SpatialBatches.hpp"
@@ -175,6 +176,10 @@ nlohmann::json streamFiberConstraintDatabase(const std::filesystem::path& output
     constraintDefinition.provisioning=provisioning.dump();
     options.extensions.push_back(std::move(constraintDefinition));
     resultDefinitions(options,pin);
+    if(settings.stripSamples)
+        for(auto kind:{vo::FiberGraphTable::Strips,vo::FiberGraphTable::StripFibers,vo::FiberGraphTable::StripCells}){
+            auto table=vo::fiberGraphSolveTable(kind);table.basedOn={pin};options.extensions.push_back(std::move(table));
+        }
     if(settings.finalizeMeasurements)options.edges.stagedExtensions={vo::kFiberConstraintTable};
     std::vector<double> transferSeconds(settings.workers);
     std::vector<int64_t> transferRows(settings.workers);
@@ -185,6 +190,24 @@ nlohmann::json streamFiberConstraintDatabase(const std::filesystem::path& output
         auto row=vo::fiberGraphSolveRow(vo::FiberGraphTable::FiberResults,
             {{"fiber_uuid",vo::extensionUuid(id)},{"run_uuid",vo::extensionUuid(run)}});
         participants[vo::uuidShardIndex(id,settings.workers)].push_back(std::move(row.values));
+    }
+    // Strip samples: one row per fiber in its shard, the fiber ordinals and the
+    // cell index once (shard 0, beside the run rows).
+    std::vector<std::vector<vo::ExtensionRow>> strips(settings.workers);vo::StripIndexRows stripIndex;
+    if(settings.stripSamples){
+        const auto& samples=*settings.stripSamples;
+        if(samples.size()!=ids.size())throw std::invalid_argument("strip samples: one list per source fiber");
+        std::vector<vo::StripFiberSamples> fibers;fibers.reserve(ids.size());
+        for(size_t f=0;f<ids.size();++f){
+            if(samples[f].empty())continue;
+            vo::StripFiberSamples fiber;fiber.fiber=vo::fiberGraphUuid(ids[f]);fiber.spacing=settings.stripSpacing;
+            fiber.samples.reserve(samples[f].size());
+            for(const auto& s:samples[f])fiber.samples.push_back({s.arc,{s.point[0],s.point[1],s.point[2]},
+                {s.normal[0],s.normal[1],s.normal[2]},{s.prediction[0],s.prediction[1],s.prediction[2]}});
+            strips[vo::uuidShardIndex(ids[f],settings.workers)].push_back(vo::stripSampleRow(run,fiber));
+            fiber.samples.shrink_to_fit();fibers.push_back(std::move(fiber));
+        }
+        stripIndex=vo::stripIndexRows(run,settings.stripCellSize,fibers);
     }
     vo::imports::ParallelImportOptions queueOptions;
     queueOptions.shards=settings.workers;queueOptions.readers=settings.preparationWorkers;
@@ -319,12 +342,24 @@ nlohmann::json streamFiberConstraintDatabase(const std::filesystem::path& output
     try{result=vo::importInitialCollection(output,options,[&](size_t shard,auto& writer){
         if(shard==0) {
             appendRun(writer,run,"constraint_extraction",pin);
+            if(settings.neighbourInput){
+                const auto r=vo::fiberGraphInputRow(run,"neighbour_normals",settings.neighbourInput->second,settings.neighbourInput->first);
+                writer.appendExtensionRows(r.table,std::span(&r.values,1));
+            }
             if(!normalRun.empty())appendRun(writer,normalRun,"normal_orientation",pin,
                 {{"sample_spacing_base",settings.normalSamples?
                     settings.normalSamples->statistics.at("sample_spacing_base").get<double>():
                     metadata.at("config").value("normal_sample_spacing",4.)}});
         }
         writer.appendExtensionRows(vo::fiberGraphSolveTable(vo::FiberGraphTable::FiberResults).name,participants[shard]);
+        if(settings.stripSamples){
+            writer.appendExtensionRows(vo::fiberGraphSolveTable(vo::FiberGraphTable::Strips).name,strips[shard]);
+            std::vector<vo::ExtensionRow>().swap(strips[shard]);
+            if(shard==0){
+                writer.appendExtensionRows(vo::fiberGraphSolveTable(vo::FiberGraphTable::StripFibers).name,stripIndex.fibers);
+                writer.appendExtensionRows(vo::fiberGraphSolveTable(vo::FiberGraphTable::StripCells).name,stripIndex.cells);
+            }
+        }
     },[&](size_t shard,auto& writer){
         writer.importEdges([&](auto& batch){return stream.popEdges(shard,batch,[&]{writer.checkCancelled();});});
         if(settings.finalizeMeasurements) {

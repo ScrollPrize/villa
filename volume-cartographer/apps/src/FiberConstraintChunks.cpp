@@ -1,6 +1,6 @@
 #include "FiberConstraintChunks.hpp"
-#include "FiberCrossingAxes.hpp"
-#include "FiberNeighbourNormals.hpp"
+#include "vc/fiber_tracer/FiberStripStore.hpp"
+using vc::fiber_tracer::FiberStripSample;
 #include "vc/fiber_tracer/FiberGapFalloff.hpp"
 #include "vc/fiber_tracer/FiberStripNormals.hpp"
 #include "vc/lasagna/ChannelSampler.hpp"
@@ -222,6 +222,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     if(preparationFailure)std::rethrow_exception(preparationFailure);
     std::unique_ptr<StripNormals> strips;
     std::unique_ptr<std::vector<std::vector<FiberStripSample>>> stripSamples;
+    std::optional<vc::fiber_tracer::StoredStripRun> neighbourRun;
     const auto normalSource=cfg.value("normal_source",std::string("lasagna"));
     if(normalSource=="geometry"||normalSource=="fused"){
         const auto stripStarted=Clock::now();
@@ -397,62 +398,18 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                 }
                 fusion["anchors"]=Json{{"weight",anchorWeight},{"anchors_used",used},{"anchors_for_unknown_fibers",unknown},{"anchored_nodes",anchoredNodes}};
             }
-            // Sign-free axes from crossing fibers (own tangent x crossing tangent),
-            // read from a crossing axes file (FiberCrossingAxes). Each spreads to the
-            // chain nodes within 2 sigma of its arc with a Gaussian falloff, scaled
-            // by a falloff of its 3D offset to the crossing fiber
-            // (crossing_gap_falloff: none, inverse, inverse_square, gaussian, cauchy,
-            // inverse_smooth). The offset is scaled per axis by crossing_gap_scales
-            // (own tangent, side, normal) in crossing_gap_frame: isotropic (|offset|
-            // / first scale), crossing (own tangent and crossing axis) or prediction
-            // (per node: the prediction axis and the own tangent perpendicular to
-            // it), and by |axis . prediction axis|^crossing_prediction_power (entries
-            // below crossing_prediction_min are dropped). A node takes the principal
-            // axis of the weighted outer products and the weight crossing_weight *
-            // min(1, summed weight) * coherence^crossing_coherence_power, where
-            // coherence = (l1 - l2) / (l1 + l2 + l3) of the scatter eigenvalues.
-            if(cfg.contains("crossing_axes")){
-                const double crossingWeight=cfg.value("crossing_weight",100.),sigma=cfg.value("crossing_sigma",64.);
-                if(!(sigma>0.)||crossingWeight<0.)throw std::invalid_argument("crossing_sigma must be positive and crossing_weight >= 0");
-                const std::string gapFalloff=cfg.value("crossing_gap_falloff",std::string("none")),gapFrame=cfg.value("crossing_gap_frame",std::string("isotropic"));
-                const auto scales=cfg.value("crossing_gap_scales",std::vector<double>{64.,64.,64.});
-                const double predictionPower=cfg.value("crossing_prediction_power",0.),
-                    predictionMin=cfg.value("crossing_prediction_min",0.),coherencePower=cfg.value("crossing_coherence_power",0.);
-                vc::fiber_tracer::FiberCrossingTargetOptions crossingOptions;
-                crossingOptions.weight=crossingWeight;crossingOptions.sigma=sigma;
-                crossingOptions.falloff=parseGapFalloff(gapFalloff);
-                crossingOptions.frame=gapFrame=="isotropic"?vc::fiber_tracer::FiberCrossingGapFrame::Isotropic
-                    :gapFrame=="crossing"?vc::fiber_tracer::FiberCrossingGapFrame::Crossing
-                    :gapFrame=="prediction"?vc::fiber_tracer::FiberCrossingGapFrame::Prediction
-                    :throw std::invalid_argument("crossing_gap_frame must be isotropic, crossing or prediction");
-                if(scales.size()!=3)throw std::invalid_argument("crossing_gap_scales must be 3 positive values (own tangent, side, normal), crossing powers >= 0");
-                crossingOptions.scales={scales[0],scales[1],scales[2]};
-                crossingOptions.predictionPower=predictionPower;crossingOptions.predictionMin=predictionMin;crossingOptions.coherencePower=coherencePower;
-                size_t unknown=0;
-                const auto crossings=readFiberCrossingAxes(cfg.at("crossing_axes").get<std::string>(),ids,unknown);
-                std::atomic<size_t> usedTotal{0},crossedTotal{0},predictionTotal{0},crossingTotal{0};
-                cv::parallel_for_(cv::Range(0,int(crossings.size())),[&](const cv::Range& range){
-                for(int fi=range.start;fi<range.end;++fi){
-                    const size_t i=size_t(fi);
-                    vc::fiber_tracer::FiberCrossingTargetCounts counts;
-                    vc::fiber_tracer::setFiberCrossingTargets(chains[i],crossings[i],crossingOptions,(*targets)[i],&counts);
-                    usedTotal+=counts.used;crossedTotal+=counts.crossedNodes;predictionTotal+=counts.predictionFrames;crossingTotal+=counts.crossingFrames;
-                }
-                },int(workers));
-                const size_t used=usedTotal.load(),crossedNodes=crossedTotal.load(),predictionFrames=predictionTotal.load(),crossingFrames=crossingTotal.load();
-                fusion["crossings"]=Json{{"weight",crossingWeight},{"sigma",sigma},{"gap_falloff",gapFalloff},{"gap_frame",gapFrame},{"gap_scales",scales},
-                    {"prediction_frames",predictionFrames},{"crossing_frames",crossingFrames},
-                    {"prediction_power",predictionPower},{"prediction_min",predictionMin},{"coherence_power",coherencePower},{"used",used},{"for_unknown_fibers",unknown},{"crossed_nodes",crossedNodes}};
-            }
             if(cfg.contains("neighbour_normals")){
-                // Signed normals of other fibers (neighbour_normals: strip samples of inferred
-                // normals), gathered per chain node with a Gaussian of neighbour_sigma along
+                // Signed normals of other fibers (neighbour_normals: the store of a neighbours
+                // stage, its run selected by neighbour_run when it holds several), gathered per chain node with a Gaussian of neighbour_sigma along
                 // the arc: the signed mean direction, weight neighbour_weight * min(1, summed
                 // Gaussian) * |mean| / summed Gaussian (agreement of the samples).
                 const double neighbourWeight=cfg.value("neighbour_weight",100.),sigma=cfg.value("neighbour_sigma",32.);
                 if(!(sigma>0.)||neighbourWeight<0.)throw std::invalid_argument("neighbour_sigma must be positive and neighbour_weight >= 0");
                 size_t unknown=0;
-                const auto inferred=readFiberStripSamples(cfg.at("neighbour_normals").get<std::string>(),ids,unknown);
+                vc::fiber_tracer::StoredStripRun used;
+                const auto inferred=vc::fiber_tracer::readStoredStripSamples(cfg.at("neighbour_normals").get<std::string>(),"neighbours",
+                    cfg.contains("neighbour_run")?std::optional<std::string>(cfg.at("neighbour_run").get<std::string>()):std::nullopt,ids,unknown,&used);
+                neighbourRun=used;
                 std::atomic<size_t> nodesTotal{0};
                 cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
                     for(int fi=range.start;fi<range.end;++fi){
@@ -472,9 +429,10 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
             {"max_iterations",options.maxIterations},{"fibers",lines.size()},{"degenerate_fibers",degenerate},
             {"unconverged_fibers",unconverged},{"final_cost",cost},{"seconds",elapsed(stripStarted)}};
         if(!fusion.is_null())metadata["strip_normals"]["fusion"]=fusion;
-        if(cfg.contains("strip_samples_output")||cfg.value("crossing_findings",false)){
-            // The solved normals at a regular arc spacing: for neighbour-normal inference
-            // (strip_samples_output) and for the crossings' normal-surface findings.
+        if(cfg.value("strip_samples",false)||cfg.value("crossing_findings",false)){
+            // The solved normals at a regular arc spacing: stored as the run's strip
+            // samples (strip_samples, for the neighbours stage) and for the crossings'
+            // normal-surface findings.
             const double step=cfg.value("strip_samples_spacing",16.);
             if(!(step>0.))throw std::invalid_argument("strip_samples_spacing must be positive");
             // With the fused prediction, each sample also carries the unit prediction axis
@@ -500,7 +458,6 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                     }
                 }
             },int(workers));
-            if(cfg.contains("strip_samples_output"))writeFiberStripSamples(cfg.at("strip_samples_output").get<std::string>(),ids,samples);
         }
         if(cfg.contains("strip_targets_output")){
             // Diagnostic: every chain node's targets next to the solved normal. Doubles per
@@ -558,6 +515,14 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     double geometrySeconds=0.;FiberTraceConstraintReport geometryReport;
     std::optional<Json> benchmarkResult;
     databaseOptions.batchNormalSamples=[&](size_t worker){return workerNormals.at(worker);};
+    if(neighbourRun)databaseOptions.neighbourInput=std::pair(neighbourRun->run,neighbourRun->source);
+    if(cfg.value("strip_samples",false)){
+        if(!stripSamples)throw std::invalid_argument("strip_samples needs solved strip normals (a strip normal source)");
+        databaseOptions.stripSamples=stripSamples.get();
+        databaseOptions.stripSpacing=cfg.value("strip_samples_spacing",16.);
+        databaseOptions.stripCellSize=cfg.value("strip_cell_size",384.);
+        if(!(databaseOptions.stripCellSize>0.))throw std::invalid_argument("strip_cell_size must be positive");
+    }
     if(cfg.value("crossing_findings",false)){
         // Every perpendicular crossing is followed through its two fibers' normal
         // surfaces and the findings are stored with its constraint row.

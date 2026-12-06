@@ -8,8 +8,6 @@
 #include <vc_object_store/geometry/ArrayBytes.hpp>
 #include "FiberConstraintDatabase.hpp"
 #include "FiberConstraintChunks.hpp"
-#include "FiberCrossingAxes.hpp"
-#include "FiberNeighbourNormals.hpp"
 #include "FiberConstraintParallelism.hpp"
 #include "FiberNormalSamplingBenchmark.hpp"
 #include "FiberConstraintSources.hpp"
@@ -166,18 +164,6 @@ int runFiberConstraintExtraction(int argc, char** argv)
     using Json = nlohmann::json;
     if (argc != 2) throw std::invalid_argument("usage: vc_fiber_constraints CONFIG.json [--cuda] [--cuda-cache-gb N]");
     Json cfg; std::ifstream input(argv[1]); input >> cfg;
-    if(cfg.contains("neighbour_normals_output")) {
-        std::cout<<"neighbour normals "<<inferFiberNeighbourNormals(cfg).dump()<<std::endl;
-        return 0;
-    }
-    if(cfg.contains("ribbon_crossings_output")) {
-        std::cout<<"ribbon crossings "<<writeFiberRibbonCrossings(cfg).dump()<<std::endl;
-        return 0;
-    }
-    if(cfg.contains("signed_strip_samples_output")) {
-        std::cout<<"signed strip samples "<<writeSignedFiberStripSamples(cfg).dump()<<std::endl;
-        return 0;
-    }
     if(!cfg.value("sqlite_memory_statistics",true) && sqlite3_config(SQLITE_CONFIG_MEMSTATUS,0)!=SQLITE_OK)
         throw std::runtime_error("SQLite memory statistics must be configured before opening any store");
     for(const auto* key:{"sqlite_serialize_memory","sqlite_in_memory","sqlite_page_size","sqlite_insert_batch_rows"})
@@ -367,25 +353,6 @@ int runFiberConstraintExtraction(int argc, char** argv)
     progress({"load",lines.size(),ids.size()});
     const double loadSeconds=seconds(loadStart);
     auto options=extractionOptions(cfg,threads,crossQueryPrefix,lines.size());
-    if(cfg.contains("crossing_axes_output")) {
-        // Crossing-axis extraction: the geometry of every perpendicular crossing
-        // of a crossing search store (crossing_search_store) against the loaded
-        // fibers, written once for later normal solves (crossing_axes).
-        const auto axesStarted=Clock::now();
-        std::vector<std::vector<cv::Vec3d>> polylines(lines.size());
-        for(size_t i=0;i<lines.size();++i)polylines[i]=lines[i].pointsBaseXYZ;
-        const auto axesPath=std::filesystem::path(cfg.at("crossing_axes_output").get<std::string>());
-        std::filesystem::create_directories(axesPath.parent_path());
-        writeFiberCrossingAxes(axesPath,cfg.at("crossing_search_store").get<std::string>(),ids,polylines,size_t(threads));
-        Json result={{"config",cfg},{"crossing_axes_output",axesPath.string()},{"selected_fibers",lines.size()},
-            {"query_seconds",querySeconds},{"load_seconds",loadSeconds},{"axes_seconds",seconds(axesStarted)},
-            {"wall_seconds",seconds(started)},{"resources",processResources()}};
-        const auto output=std::filesystem::path(cfg.at("output").get<std::string>());
-        std::filesystem::create_directories(output.parent_path());
-        vcr::zarr::atomicWrite(output,result.dump(2)+"\n");
-        std::cout<<"crossing axes "<<result.dump()<<std::endl;
-        return 0;
-    }
     if(cfg.contains("bend_seeds_output")) {
         // Bend-surface seeds (FiberBendSeeds.hpp) over the smoothed, resampled chains of the
         // loaded fibers, with the families of the classification run in bend_seed_classes.

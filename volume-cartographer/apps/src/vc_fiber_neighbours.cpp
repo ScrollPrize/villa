@@ -1,0 +1,299 @@
+// vc_fiber_neighbours: the neighbours stage of the winding chain. Infers every
+// signed fiber's normal along its strip samples from the signed strip samples
+// of OTHER fibers nearby (vc::fiber_tracer::FiberNeighbourField) and stores
+// them as the strip samples of a new `neighbours` run (vc_object_store
+// objects/FiberStripSamples.hpp), which a later extraction reads as
+// `neighbour_normals`.
+//
+// Config:
+//   database        input store: a sign stage's output (its normal-sign run,
+//                   and through its references the extraction's strip samples
+//                   and constraints)
+//   result_store    new output store
+//   sign_run, extraction_run   select runs when the store holds several
+//   variant         {falloff, frame, scales, parallel_scales, radius, first_sigma, fiber_cap};
+//                   default the PHerc0332 setting: gaussian, fiber frame, scales
+//                   128/32/128, parallel scales 192/192/64, radius 384
+//   batch_fibers    query fibers per region batch (default 20000)
+//   cell_size       cell size of the output's spatial index (default: the input's)
+//   workers         default 32
+//
+// Every signed fiber is a query; it leaves out its strict crossing partners
+// (perpendicular, both normals valid, |dot| > cos 30 deg, |winding distance| < 1,
+// both signed), so a strict-crossing check stays independent of the result.
+// Queries run in batches of nearby fibers (Morton order of their first cell);
+// a batch loads only the fibers with samples within the radius of its query
+// samples, which is exactly what the field would gather.
+#include "vc/fiber_tracer/FiberGapFalloff.hpp"
+#include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
+#include <vc_object_store/objects/FiberConstraintGraph.hpp>
+#include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
+#include <vc_object_store/objects/FiberStripSamples.hpp>
+#include <vc_object_store/objects/ObjectCollection.hpp>
+#include <vc_object_store/objects/ObjectStore.hpp>
+#include <vc_object_store/Uuid.hpp>
+
+#include <nlohmann/json.hpp>
+#include <opencv2/core.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <unordered_map>
+
+namespace {
+using Json = nlohmann::json;
+namespace vo = vc::objects;
+using vc::fiber_tracer::FiberNeighbourFrame;
+using vc::fiber_tracer::FiberNeighbourVariant;
+using Clock = std::chrono::steady_clock;
+
+FiberNeighbourVariant parseVariant(const Json& v)
+{
+    const auto frameName = v.value("frame", std::string("fiber"));
+    const FiberNeighbourFrame frame = frameName == "isotropic" ? FiberNeighbourFrame::Isotropic : frameName == "own" ? FiberNeighbourFrame::Own
+        : frameName == "prediction" ? FiberNeighbourFrame::Prediction : frameName == "two_pass" ? FiberNeighbourFrame::TwoPass
+        : frameName == "fiber" ? FiberNeighbourFrame::Fiber
+        : throw std::invalid_argument("variant: frame must be isotropic, own, prediction, two_pass or fiber");
+    const auto three = [&](const char* key, std::array<double, 3> fallback) {
+        if (!v.contains(key)) return fallback;
+        const auto s = v.at(key).get<std::vector<double>>();
+        if (s.size() != 3) throw std::invalid_argument(std::string("variant: ") + key + " are (tangent, side, normal)");
+        return std::array<double, 3>{s[0], s[1], s[2]};
+    };
+    FiberNeighbourVariant variant;
+    variant.falloff = parseGapFalloff(v.value("falloff", std::string("gaussian")));
+    variant.frame = frame;
+    variant.scales = three("scales", {128., 32., 128.});
+    variant.parallelScales = three("parallel_scales", {192., 192., 64.});
+    variant.radius = v.value("radius", 384.);
+    variant.firstSigma = v.value("first_sigma", 64.);
+    variant.fiberCap = v.value("fiber_cap", false);
+    for (const auto x : {variant.radius, variant.firstSigma, variant.scales[0], variant.scales[1], variant.scales[2],
+                         variant.parallelScales[0], variant.parallelScales[1], variant.parallelScales[2]})
+        if (!(x > 0.)) throw std::invalid_argument("variant: positive radius, scales and first_sigma required");
+    return variant;
+}
+
+vc::fiber_tracer::FiberStripSample toTracer(const vo::StripSample& s)
+{
+    return {s.arc, {s.point[0], s.point[1], s.point[2]}, {s.normal[0], s.normal[1], s.normal[2]},
+            {s.prediction[0], s.prediction[1], s.prediction[2]}};
+}
+
+uint64_t morton(const std::array<int64_t, 3>& c)
+{
+    uint64_t out = 0;
+    for (int bit = 0; bit < 21; ++bit)
+        for (int k = 0; k < 3; ++k) out |= ((uint64_t(c[k] + (int64_t(1) << 20)) >> bit) & 1u) << (3 * bit + k);
+    return out;
+}
+
+Json run(const Json& cfg)
+{
+    const auto started = Clock::now();
+    const size_t workers = cfg.value("workers", size_t{32});
+    const size_t batchFibers = cfg.value("batch_fibers", size_t{20000});
+    if (!workers || !batchFibers) throw std::invalid_argument("workers and batch_fibers must be positive");
+    const auto variant = parseVariant(cfg.value("variant", Json::object()));
+    const std::filesystem::path input = cfg.at("database").get<std::string>(), output = cfg.at("result_store").get<std::string>();
+    if (std::filesystem::exists(output)) throw std::invalid_argument("result_store exists: " + output.string());
+
+    vo::OpenOptions readOnly;
+    readOnly.readOnly = true;
+    auto store = vo::ObjectCollection::open(input, readOnly);
+    const auto txn = store.read();
+    const auto optionalRun = [&](const char* key) {
+        return cfg.contains(key) ? std::optional<std::string>(cfg.at(key).get<std::string>()) : std::nullopt;
+    };
+    const auto signRun = vo::selectFiberGraphRun(store, txn, "normal_sign", optionalRun("sign_run"));
+    const auto stripRun = vo::selectFiberGraphRun(store, txn, "constraint_extraction", optionalRun("extraction_run"));
+    vo::StripSampleReader reader(store, txn, stripRun);
+    reader.preload();
+    const auto& fibers = reader.fibers();
+    const size_t n = fibers.size();
+
+    // Signs of the sign run, by strip ordinal (0: unsigned, no source and no query).
+    std::vector<int> sign(n, 0);
+    {
+        const auto columns = vo::readFiberGraphResultColumns(store, txn, signRun);
+        for (size_t i = 0; i < columns.fiberUuids.size(); ++i)
+            if (columns.valid[i][2])
+                if (const auto o = reader.ordinal(columns.fiberUuids[i])) sign[*o] = int(columns.integers[i][2]);
+    }
+    // Strict crossing partners to leave out.
+    std::vector<std::vector<uint32_t>> excluded(n);
+    size_t strict = 0;
+    {
+        const double cos30 = std::cos(M_PI / 6.);
+        for (const auto& c : vo::readCompactFiberConstraintGraph(store, txn, workers)) {
+            if (c.parallel || !c.validA || !c.validB || !std::isfinite(c.windingDistance) || !(std::abs(c.windingDistance) < 1.)) continue;
+            const double dot = c.normalA[0] * c.normalB[0] + c.normalA[1] * c.normalB[1] + c.normalA[2] * c.normalB[2];
+            if (!(std::abs(dot) > cos30)) continue;
+            const auto a = reader.ordinal(c.a), b = reader.ordinal(c.b);
+            if (!a || !b || !sign[*a] || !sign[*b]) continue;
+            excluded[*a].push_back(*b);
+            excluded[*b].push_back(*a);
+            ++strict;
+        }
+        for (auto& e : excluded) {
+            std::sort(e.begin(), e.end());
+            e.erase(std::unique(e.begin(), e.end()), e.end());
+        }
+    }
+    // Query order: Morton order of each signed fiber's first cell (in cell-key Morton order).
+    std::vector<uint32_t> queries;
+    {
+        std::vector<std::pair<uint64_t, int64_t>> cells;
+        for (const auto& [key, ordinals] : reader.cells()) cells.emplace_back(morton(vo::stripCellIndices(key)), key);
+        std::sort(cells.begin(), cells.end());
+        std::vector<char> placed(n, 0);
+        for (const auto& [code, key] : cells)
+            for (const auto o : reader.cells().at(key))
+                if (!placed[o] && sign[o]) { placed[o] = 1; queries.push_back(o); }
+    }
+
+    std::vector<vo::StripFiberSamples> inferred;
+    std::atomic<size_t> querySamples{0}, inferredSamples{0}, frameFallbacks{0};
+    size_t loadedFibers = 0, batches = 0;
+    double loadSeconds = 0., inferSeconds = 0.;
+    for (size_t begin = 0; begin < queries.size(); begin += batchFibers, ++batches) {
+        const auto batch = std::span(queries).subspan(begin, std::min(batchFibers, queries.size() - begin));
+        auto t = Clock::now();
+        // The batch's query samples, then every fiber within the radius of them.
+        std::unordered_map<uint32_t, vo::StripFiberSamples> loaded;
+        std::vector<std::array<double, 3>> points;
+        for (const auto o : batch) {
+            auto s = reader.samples(o);
+            if (!s) throw std::runtime_error("neighbours: fiber listed without samples");
+            for (const auto& x : s->samples) points.push_back(x.point);
+            loaded.emplace(o, std::move(*s));
+        }
+        const auto near = reader.fibersNear(points, variant.radius);
+        for (const auto o : near)
+            if (!loaded.contains(o) && sign[o]) {
+                auto s = reader.samples(o);
+                if (s) loaded.emplace(o, std::move(*s));
+            }
+        loadedFibers += loaded.size();
+        std::vector<uint32_t> members;
+        for (const auto& [o, s] : loaded) members.push_back(o);
+        std::sort(members.begin(), members.end());
+        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> fieldSamples(members.size());
+        std::vector<int> fieldSigns(members.size());
+        for (size_t m = 0; m < members.size(); ++m) {
+            const auto& s = loaded.at(members[m]).samples;
+            fieldSamples[m].reserve(s.size());
+            for (const auto& x : s) fieldSamples[m].push_back(toTracer(x));
+            fieldSigns[m] = sign[members[m]];
+        }
+        const auto position = [&](uint32_t o) { return uint32_t(std::lower_bound(members.begin(), members.end(), o) - members.begin()); };
+        loadSeconds += std::chrono::duration<double>(Clock::now() - t).count();
+        t = Clock::now();
+        const vc::fiber_tracer::FiberNeighbourField field(std::move(fieldSamples), std::move(fieldSigns), variant.radius);
+        std::vector<vo::StripFiberSamples> out(batch.size());
+        const std::array<FiberNeighbourVariant, 1> variants{variant};
+        cv::parallel_for_(cv::Range(0, int(batch.size())), [&](const cv::Range& r) {
+            for (int qi = r.start; qi < r.end; ++qi) {
+                const auto o = batch[size_t(qi)];
+                const auto self = position(o);
+                std::set<uint32_t> skip;
+                for (const auto e : excluded[o])
+                    if (std::binary_search(members.begin(), members.end(), e)) skip.insert(position(e));
+                const auto& own = field.fiber(self);
+                vc::fiber_tracer::FiberNeighbourCounts counts;
+                const auto estimates = field.infer(own, variants, int64_t(self), &skip, &counts);
+                auto& result = out[size_t(qi)];
+                result.fiber = fibers[o];
+                result.spacing = loaded.at(o).spacing;
+                for (size_t s = 0; s < own.size(); ++s) {
+                    const auto& e = estimates[s];
+                    if (!(e.count > 0.)) continue;
+                    result.samples.push_back({own[s].arc, {own[s].point[0], own[s].point[1], own[s].point[2]},
+                                              {e.axis[0], e.axis[1], e.axis[2]},
+                                              {own[s].prediction[0], own[s].prediction[1], own[s].prediction[2]}});
+                    result.weights.push_back(float(e.weight));
+                }
+                querySamples += own.size();
+                inferredSamples += result.samples.size();
+                frameFallbacks += counts.frameFallbacks;
+            }
+        }, int(workers));
+        for (auto& r : out)
+            if (!r.samples.empty()) inferred.push_back(std::move(r));
+        inferSeconds += std::chrono::duration<double>(Clock::now() - t).count();
+        std::cout << Json{{"event", "neighbours_progress"}, {"queries", begin + batch.size()}, {"total", queries.size()},
+                          {"batch_fibers_loaded", loaded.size()},
+                          {"elapsed_seconds", std::chrono::duration<double>(Clock::now() - started).count()}}.dump()
+                  << std::endl;
+    }
+
+    // Output store: the neighbours run, its inputs and its strip samples.
+    const auto runUuid = vo::util::newUuid();
+    const auto status = store.provisioning(txn);
+    const vo::ExtensionSource source{store.uuid(txn), status.generation, status.commitSequence};
+    const double cellSize = cfg.value("cell_size", reader.cellSize());
+    const std::map<std::string, vo::FiberGraphSetting> settings{
+        {"radius", variant.radius}, {"scale_tangent", variant.scales[0]}, {"scale_side", variant.scales[1]},
+        {"scale_normal", variant.scales[2]}, {"parallel_scale_tangent", variant.parallelScales[0]},
+        {"parallel_scale_side", variant.parallelScales[1]}, {"parallel_scale_normal", variant.parallelScales[2]},
+        {"first_sigma", variant.firstSigma}, {"fiber_cap", variant.fiberCap}, {"cell_size", cellSize},
+        {"frame", int64_t(variant.frame)}, {"falloff", int64_t(variant.falloff)}};
+    {
+        vo::OpenOptions create;
+        create.author = "vc_fiber_neighbours";
+        auto result = vo::ObjectStore::create(output, create);
+        auto write = result.write();
+        for (auto kind : {vo::FiberGraphTable::Runs, vo::FiberGraphTable::Inputs, vo::FiberGraphTable::Strips,
+                          vo::FiberGraphTable::StripFibers, vo::FiberGraphTable::StripCells}) {
+            auto table = vo::fiberGraphSolveTable(kind);
+            table.basedOn = {source};
+            result.createExtensionTable(write, table);
+        }
+        const auto append = [&](const vo::InitialExtensionRow& row) {
+            result.appendExtensionRows(write, row.table, std::span(&row.values, 1));
+        };
+        append(vo::fiberGraphRunRow(runUuid, "neighbours", "native", settings));
+        append(vo::fiberGraphInputRow(runUuid, "signs", source, signRun));
+        append(vo::fiberGraphInputRow(runUuid, "strip_samples", source, stripRun));
+        std::vector<vo::ExtensionRow> rows;
+        rows.reserve(inferred.size());
+        for (const auto& f : inferred) rows.push_back(vo::stripSampleRow(runUuid, f));
+        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::Strips).name, rows);
+        std::vector<vo::ExtensionRow>().swap(rows);
+        const auto index = vo::stripIndexRows(runUuid, cellSize, inferred);
+        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripFibers).name, index.fibers);
+        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripCells).name, index.cells);
+        write.commit();
+    }
+    return {{"run_uuid", runUuid}, {"sign_run", signRun}, {"extraction_run", stripRun}, {"fibers", n},
+            {"signed_fibers", queries.size()}, {"fibers_with_inferred_normals", inferred.size()},
+            {"query_samples", querySamples.load()}, {"inferred_samples", inferredSamples.load()},
+            {"strict_crossings_left_out", strict}, {"frame_fallbacks", frameFallbacks.load()}, {"batches", batches},
+            {"fibers_loaded", loadedFibers}, {"load_seconds", loadSeconds}, {"infer_seconds", inferSeconds},
+            {"seconds", std::chrono::duration<double>(Clock::now() - started).count()}};
+}
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 2) {
+        std::cerr << "usage: vc_fiber_neighbours config.json\n";
+        return 2;
+    }
+    try {
+        std::ifstream in(argv[1]);
+        if (!in) throw std::runtime_error(std::string("cannot read ") + argv[1]);
+        const auto summary = run(Json::parse(in));
+        std::cout << "NEIGHBOURS_COMPLETE " << summary.dump() << std::endl;
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "vc_fiber_neighbours: " << e.what() << "\n";
+        return 1;
+    }
+}
