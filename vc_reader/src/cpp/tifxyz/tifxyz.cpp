@@ -34,7 +34,7 @@ namespace {
 [[noreturn]] void bad(const std::string& message) { throw std::invalid_argument(message); }
 std::string trimmed(std::string text)
 {
-    while (text.size() > 1 && text.back() == '/') text.pop_back();
+    text = withoutTrailingSlashes(std::move(text), true);
     return text;
 }
 std::string child(const std::string& location, const std::string& name) { return trimmed(location) + "/" + name; }

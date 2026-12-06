@@ -139,6 +139,12 @@ VCR_SHEET_HD inline bool principal(const double* sums, double* normal, double& g
 VCR_SHEET_HD inline float magnitude(float x,float y,float z) {
     return float(sqrt(double(x)*x+double(y)*y+double(z)*z));
 }
+// The first pass's weight of site i, exactly as contribution() computes it.
+VCR_SHEET_HD inline double plain_weight(int i,const float* center) {
+    double x=3*(i%sites)-center[0], y=3*((i/sites)%sites)-center[1], z=3*(i/(sites*sites))-center[2];
+    double exponent=(x*x+y*y+z*z)/576.;
+    return exp(-.5*exponent);
+}
 VCR_SHEET_HD inline void contribution(int i,const float* g,const float* center,
                                     const double* normal,float floor,bool refine,double* sums) {
     double x=3*(i%sites)-center[0], y=3*((i/sites)%sites)-center[1], z=3*(i/(sites*sites))-center[2];
@@ -1212,6 +1218,15 @@ inline void fill_inv_denom_scalar(const float* VCR_SHEET_RESTRICT mags, float fl
 
 // Filtered gradients depend only on the patch, not the query center. Keep
 // them immutable while evaluating nearby centers (e.g. integration stages).
+inline const double* lattice_weights() {
+    static const std::vector<double> weights=[] {
+        const float center[3]={48.f,48.f,48.f};
+        std::vector<double> w(count);
+        for(int i=0;i<count;++i) w[i]=plain_weight(i,center);
+        return w;
+    }();
+    return weights.data();
+}
 struct CpuPatch {
     std::unique_ptr<float[]> gradients=std::make_unique_for_overwrite<float[]>(6*count);
     // Precomputed 1 / max(mag, floor) for refinement passes; populated by CpuWorkspace::prepare().
@@ -1246,9 +1261,24 @@ struct CpuPatch {
             return;
         }
         double normal[3]{},gap=0; bool valid=true;
+        // The first pass's weights depend only on the center. At the lattice point
+        // itself (center 48,48,48, every query of a lattice-cached field) they are
+        // the same for every patch, so they come from a table computed once.
+        const bool lattice=center[0]==48.f && center[1]==48.f && center[2]==48.f;
         for(int pass=0;pass<4 && valid;++pass) {
             double sums[7]{};
-            for(int i=0;i<count;++i) contribution(i,gradients.get()+(pass ? 3*count : 0),center,normal,floor,pass!=0,sums);
+            if(pass==0 && lattice) {
+                const double* weights=lattice_weights();
+                const float* g=gradients.get();
+                for(int i=0;i<count;++i) {
+                    double gx=g[i], gy=g[count+i], gz=g[2*count+i];
+                    double weight=weights[i];
+                    sums[0]+=weight*gx*gx; sums[1]+=weight*gx*gy; sums[2]+=weight*gx*gz;
+                    sums[3]+=weight*gy*gy; sums[4]+=weight*gy*gz; sums[5]+=weight*gz*gz; sums[6]+=weight;
+                }
+            } else {
+                for(int i=0;i<count;++i) contribution(i,gradients.get()+(pass ? 3*count : 0),center,normal,floor,pass!=0,sums);
+            }
             valid=principal(sums,normal,gap);
         }
         if(valid) { for(int j=0;j<3;++j) output[j]=float(normal[j]); output[3]=float(gap); }

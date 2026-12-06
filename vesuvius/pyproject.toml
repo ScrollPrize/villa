@@ -69,6 +69,7 @@ models = [
     "fastremap>=1.15",
     "numcodecs>=0.15.1,<0.17",  # fiber_trace_3d route and stream imports decode Zstd-packed pages
     "opencv-python-headless>=4.11.0.86",
+    "pyarrow>=18.0.0",
 ]
 # Rendering and geometry utilities
 render = [
@@ -156,6 +157,7 @@ all = [
     # Data pipeline / I/O and compression
     "fastremap>=1.15",
     "numcodecs>=0.15.1,<0.17",
+    "pyarrow>=18.0.0",
 ]
 
 [project.urls]

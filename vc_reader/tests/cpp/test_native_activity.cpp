@@ -81,7 +81,7 @@ int main()
         local.chunks = {4, 4, 4};
         local.fill = {7};
         local.identity = store.string();
-        local.layers = {{"array", store.string(), "", "", false}};
+        local.layers = {{"array", store.string(), "", false}};
         local.activity = meter;
         write_chunk(store, "0.0.0", 1);
         write_chunk(store, "0.0.1", 2);
@@ -119,7 +119,7 @@ int main()
         remote.chunks = {4, 4, 4};
         remote.fill = {7};
         remote.identity = "remote";
-        remote.layers = {{"decoded", cache.string(), "", "", false}};
+        remote.layers = {{"decoded", cache.string(), "", false}};
         remote.remote_url = "http://127.0.0.1:9/never-served";
         remote.http.retries = 0;
         remote.activity = meter;

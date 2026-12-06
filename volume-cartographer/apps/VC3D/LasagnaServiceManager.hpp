@@ -66,7 +66,8 @@ public:
                               const QString& dataDirectory = QString());
 
     /**
-     * Connect to an externally started service.
+     * Connect to an externally started service. Remote hosts default to HTTPS;
+     * loopback uses HTTP for local services and user-managed SSH forwards.
      * Pings GET /health; on success marks the service as ready.
      */
     void connectToExternal(const QString& host, int port);

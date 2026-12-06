@@ -7,8 +7,8 @@
 #include <vc_reader/array.hpp>
 #include <vc_reader/cuda_available.hpp>
 
-OpenedVolumes::OpenedVolumes(std::size_t cacheBytes, std::size_t gpuCacheBytes)
-    : cache_(std::make_shared<vcr::MemoryCache>(cacheBytes))
+OpenedVolumes::OpenedVolumes(std::size_t gpuCacheBytes)
+    : cache_(vcr::cache::processMemoryCache())
     , gpuCacheBytes_(vcr::cuda::available() ? gpuCacheBytes : 0)
 {
     if (gpuCacheBytes && !gpuCacheBytes_)
@@ -70,7 +70,6 @@ std::shared_ptr<vcr::zarr::OpenedArray> OpenedVolumes::open(const Volume& volume
     auto& opened = levels_[{volume.sourceLocation(), physical, stream}];
     if (!opened) {
         auto options = volume.sourceOpenOptions();
-        options.memoryCache = cache_;
         options.activity = vc3d::dataActivity().meter(stream);
         opened = std::make_shared<vcr::zarr::OpenedArray>(
             vcr::zarr::openPyramidLevel(volume.sourceLocation(), physical, options));
@@ -108,7 +107,7 @@ const OpenedVolumes::Pyramid& OpenedVolumes::pyramid(const Volume& volume)
     if (const auto found = pyramids_.find(key); found != pyramids_.end())
         return found->second;
     Pyramid result;
-    for (const auto& level : vcr::zarr::pyramidLevels(key.first, volume.sourceOpenOptions())) {
+    for (const auto& level : vcr::zarr::pyramidLevels(key.first, volume.uncachedSourceOpenOptions())) {
         if (level.level >= key.second)
             result.levels.push_back(level.level - key.second);
         result.dtype = level.meta.dtype;
