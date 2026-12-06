@@ -125,6 +125,7 @@ struct Surface::Impl {
             g.destination[a * 5] = 1.0f / options.spacing[std::size_t(a)];
         }
         g.orientation = options.flipNormals ? -1.0f : 1.0f;
+        g.patchNormalFallback = options.patchNormalFallback;
         return g;
     }
 
@@ -138,6 +139,25 @@ struct Surface::Impl {
         for(std::size_t i=0;i<n;++i)d.firstAt(int(i),du.data(),dv.data());
         for(std::size_t i=0;i<n;++i)d.mixedAt(int(i),duv.data());
         buildCoreDerivatives();
+    }
+
+    // Unit normals at valid vertices from the same differences as the bicubic derivatives, taken in
+    // physical space and oriented like the patch normal (spacing, flipNormals); NaN where invalid or
+    // where the cross product has no direction.
+    void buildVertexNormals()
+    {
+        const std::size_t n = std::size_t(v.rows) * v.cols;
+        packedNormals.assign(n * 3, std::numeric_limits<float>::quiet_NaN());
+        const Derivatives d{view(), v.rows, v.cols};
+        const PointMap g = map();
+        for (std::size_t i = 0; i < n; ++i) {
+            const int r = int(i / v.cols), c = int(i % v.cols);
+            if (!d.ok(r, c)) continue;
+            const auto m = geometry::cross(geometry::linear(g.physical, d.first(r, c, true)),
+                                           geometry::linear(g.physical, d.first(r, c, false))) * g.orientation;
+            const float len = std::sqrt(geometry::dot(m, m));
+            if (len > 0) geometry::store(packedNormals.data() + 3 * i, m * (1.0f / len));
+        }
     }
 
     // Only perimeter vertices change when the grid is restricted to the core.
@@ -250,6 +270,8 @@ Surface::Surface(Vertices vertices, SurfaceOptions options) : impl_(std::make_un
     }
     if (s.options.interpolation == Interpolation::Bicubic)
         s.buildDerivatives();
+    else if (s.options.vertexNormals && !vertices.normals)
+        s.buildVertexNormals();
 }
 
 std::shared_ptr<const Surface> Surface::snapshot(Vertices vertices, SurfaceOptions options)
@@ -548,6 +570,8 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
     result.layers = int(layers);
     result.values.assign(request.composite ? pixels : pixels * layers, kNaN);
     result.level.assign(pixels, Result::kNone);
+    if (request.reportInside)
+        result.inside.assign(pixels, 0);
     if (request.cachedOnly)
         result.missingChunks.resize(request.levels.size());
     std::mutex missesMutex;
@@ -571,9 +595,12 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         // Whether sampleEightPixels applies: trilinear, layer by layer, 8-bit voxels in
         // power-of-two chunks, indices that fit its 32-bit lanes, a row of eight pixels.
+        // reportInside stays eligible: lanes the vectorized path takes are inside by construction,
+        // and pixels it hands back to the scalar path test their footprint there.
         static const bool avx2 = __builtin_cpu_supports("avx2");
         constexpr bool bytes = !General && std::is_same_v<std::invoke_result_t<Load, const std::uint8_t*>, std::uint8_t>;
-        bool rows = bytes && avx2 && w >= 8 && request.order != 0 && !request.composite && lookups[0].stride[2] == 1 &&
+        bool rows = bytes && avx2 && w >= 8 && request.order != 0 && !request.composite &&
+                    lookups[0].stride[2] == 1 &&
                     lookups[0].block[0] * lookups[0].stride[0] < INT32_MAX;
         for (int a = 0; a < 3 && rows; ++a)
             rows = lookups[0].shift[a] >= 0 && lookups[0].shape[a] < (1 << 30) && maps[0].base[a] > -(1 << 30) && maps[0].base[a] < (1 << 30);
@@ -583,7 +610,8 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
         points(i0, j0, w, h, xyz.data(), needNormals ? nrm.data() : nullptr);
         // Layer k of the pixel at p (normal n) from the first level holding it: that level,
         // lookups.size() when no level holds it, -1 when the layer has no point.
-        const auto layer = [&](const float* p, const float* n, std::size_t k, float& value) {
+        // With `inside`, it is cleared when the sample's interpolation footprint leaves the level's array.
+        const auto layer = [&](const float* p, const float* n, std::size_t k, float& value, bool* inside = nullptr) {
             const float off = request.offsets[k];
             const float at[3]{p[0] + (off != 0 ? n[0] * off : 0.0f), p[1] + (off != 0 ? n[1] * off : 0.0f),
                               p[2] + (off != 0 ? n[2] * off : 0.0f)};
@@ -593,8 +621,11 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
             for (; li < lookups.size(); ++li) {
                 float c[3];
                 levelIndex<General>(maps[li], at[0], at[1], at[2], c);
-                if (sampling::point(lookups[li], maps[li].base, c, request.order, value))
+                if (sampling::point(lookups[li], maps[li].base, c, request.order, value)) {
+                    if (inside)
+                        *inside = *inside && sampling::pointInside(lookups[li].shape, maps[li].base, c, request.order);
                     break;
+                }
             }
             return int(li);
         };
@@ -605,17 +636,23 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 // last group overlaps the one before it. Pixels a group cannot take go one by one.
                 std::array<std::int8_t, kTile * kTile> levels;
                 std::array<bool, kTile * kTile> missed{};
+                std::array<bool, kTile * kTile> insideAll{};
+                insideAll.fill(true);
                 levels.fill(Result::kNone);
                 const auto one = [&](int j, int i, std::size_t k) {
                     const std::size_t t = std::size_t(j) * w + i;
                     float value = kNaN;
-                    const int li = layer(&xyz[t * 3], needNormals ? &nrm[t * 3] : nullptr, k, value);
+                    bool in = true;
+                    const int li = layer(&xyz[t * 3], needNormals ? &nrm[t * 3] : nullptr, k, value,
+                                         request.reportInside ? &in : nullptr);
                     if (li < 0)
                         return;  // no point in this layer
                     if (li == int(lookups.size())) {
                         missed[t] = true;
                         return;
                     }
+                    if (request.reportInside)
+                        insideAll[t] = insideAll[t] && in;
                     levels[t] = std::max(levels[t], std::int8_t(li));
                     result.values[k * pixels + std::size_t(j0 + j) * std::size_t(width) + std::size_t(i0 + i)] = value;
                 };
@@ -636,9 +673,15 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                             const unsigned done = want ? sampleEightPixels(lookups[0], maps[0], p, n, off, want, values) : 0;
                             for (int l = 0; l < 8; ++l) {
                                 if (done >> l & 1) {
-                                    result.values[k * pixels + q0 + first + l] = values[l];
-                                    std::int8_t& level = levels[std::size_t(j) * w + first + l];
+                                    const int ii = first + l;
+                                    const std::size_t q = q0 + ii, t = std::size_t(j) * w + ii;
+                                    result.values[k * pixels + q] = values[l];
+                                    std::int8_t& level = levels[t];
                                     level = std::max(level, std::int8_t(0));
+                                    // reportInside: a lane sampleEightPixels takes is a full trilinear
+                                    // cell with its low corner in [0, shape - 2] on every axis of level 0,
+                                    // so sampling::pointInside holds for it and insideAll[t] stays as is;
+                                    // only lanes handed to the scalar path (one) test their footprint.
                                 } else if (want >> l & 1) {
                                     one(j, first + l, k);
                                 }
@@ -650,8 +693,14 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 for (int j = 0; j < h; ++j)
                     for (int i = 0; i < w; ++i) {
                         const std::size_t q = std::size_t(j0 + j) * std::size_t(width) + std::size_t(i0 + i);
-                        if (!request.pixels || request.pixels[q])
-                            result.level[q] = missed[std::size_t(j) * w + i] ? Result::kMissing : levels[std::size_t(j) * w + i];
+                        if (!request.pixels || request.pixels[q]) {
+                            const std::size_t t = std::size_t(j) * w + i;
+                            const std::int8_t level = missed[t] ? Result::kMissing : levels[t];
+                            result.level[q] = level;
+                            if (request.reportInside)
+                                result.inside[q] =
+                                    !missed[t] && levels[t] != Result::kNone && insideAll[t] ? 1 : 0;
+                        }
                     }
             }
         }
@@ -667,10 +716,10 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 if (request.composite)
                     reduce.emplace(*request.composite);
                 std::int8_t level = Result::kNone;
-                bool missing = false;
+                bool missing = false, inside = true;
                 const auto one = [&](std::size_t k) {
                     float value = kNaN;
-                    const int li = layer(p, n, k, value);
+                    const int li = layer(p, n, k, value, request.reportInside ? &inside : nullptr);
                     if (li < 0)
                         return;  // no point in this layer
                     if (li == int(lookups.size())) {
@@ -688,6 +737,8 @@ Result sampleTiles(int width, int height, const Request& request, const TilePoin
                 if (reduce)
                     result.values[q] = reduce->result();
                 result.level[q] = missing ? Result::kMissing : level;
+                if (request.reportInside)
+                    result.inside[q] = !missing && level != Result::kNone && inside ? 1 : 0;
             }
         if (request.cachedOnly) {
             std::lock_guard lock(missesMutex);
@@ -929,6 +980,8 @@ Result sampleDevice(int width, int height, const Request& request, const std::ve
     result.layers = int(layers);
     result.values.resize(request.composite ? pixels : pixels * layers);
     result.level.resize(pixels);
+    if (request.reportInside)
+        result.inside.resize(pixels);
     if (!pixels)
         return result;
 
@@ -936,6 +989,7 @@ Result sampleDevice(int width, int height, const Request& request, const std::ve
     const auto mask = request.pixels ? upload(request.pixels, pixels, deviceId) : device::Storage{};
     const auto values = device::allocate(result.values.size() * sizeof(float), deviceId);
     const auto levels = device::allocate(pixels, deviceId);
+    const auto inside = request.reportInside ? device::allocate(pixels, deviceId) : device::Storage{};
     std::vector<cuda_detail::DeviceLevel> host(readers.size());
     for (std::size_t li = 0; li < readers.size(); ++li)
         host[li].map = levelMap(request.levels[li].scale, request.levels[li].offset,
@@ -985,6 +1039,7 @@ Result sampleDevice(int width, int height, const Request& request, const std::ve
             P.levelCount = int(readers.size());
             P.values = static_cast<float*>(values->ptr);
             P.level = static_cast<std::int8_t*>(levels->ptr);
+            P.inside = inside ? static_cast<std::uint8_t*>(inside->ptr) : nullptr;
             P.lacking = lackingSet;
             cuda_detail::launch(P);
         });
@@ -1015,6 +1070,8 @@ Result sampleDevice(int width, int height, const Request& request, const std::ve
     device::check(cudaMemcpyAsync(result.values.data(), values->ptr, result.values.size() * sizeof(float),
                                   cudaMemcpyDeviceToHost, device::stream()));
     device::check(cudaMemcpyAsync(result.level.data(), levels->ptr, pixels, cudaMemcpyDeviceToHost, device::stream()));
+    if (inside)
+        device::check(cudaMemcpyAsync(result.inside.data(), inside->ptr, pixels, cudaMemcpyDeviceToHost, device::stream()));
     device::complete();
     return result;
 }

@@ -54,7 +54,10 @@ class CState : public QObject
     Q_OBJECT
 
 public:
-    // cacheBytes sizes the opened volumes' memory cache (0: the RAM cache setting).
+    // cacheBytes is the budget of the process memory cache (0: the RAM cache
+    // setting), set by the first state of the process; every volume and
+    // Lasagna dataset the application opens shares that cache
+    // (vcr::cache::processMemoryCache).
     explicit CState(QObject* parent = nullptr, CState* objectStoreOwner = nullptr, std::size_t cacheBytes = 0);
     ~CState();
 
@@ -62,6 +65,11 @@ public:
     std::shared_ptr<vc::objects::ObjectStoreSession> objectStoreSession() const { return _objectStoreSession; }
     // The opened volume levels the tools sample, shared with the object-store owner's windows.
     std::shared_ptr<OpenedVolumes> openedVolumes() const { return _openedVolumes; }
+    // Tell the opened volumes which data stream (raw, Lasagna, fibre) each
+    // project volume is, from its tags and the project's datasets. Call after
+    // any change to the project's volumes, their tags or its datasets, before
+    // a reader can be acquired for the changed state. GUI thread.
+    void publishVolumeStreams();
     // Decoded surface geometry kept for every store VC3D opens (all workspaces),
     // up to the surface geometry cache setting; re-read after Settings change.
     static std::shared_ptr<vc::objects::SurfaceTileCache> surfaceGeometryCache();

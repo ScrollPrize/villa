@@ -13,6 +13,73 @@ namespace vcr::cache {
 
 namespace {
 
+struct ProcessCaches {
+    std::mutex mutex;
+    std::size_t bytes = kDefaultProcessMemoryCacheBytes;
+    double availableFraction = 0;
+    std::shared_ptr<MemoryCache> cache;
+    std::filesystem::path root;
+};
+
+ProcessCaches& processCaches()
+{
+    static ProcessCaches state;
+    return state;
+}
+
+} // namespace
+
+std::shared_ptr<MemoryCache> processMemoryCache()
+{
+    auto& state = processCaches();
+    std::lock_guard lock(state.mutex);
+    if (!state.cache)
+        state.cache = state.availableFraction > 0 ? MemoryCache::automatic(state.availableFraction)
+                                                  : std::make_shared<MemoryCache>(state.bytes);
+    return state.cache;
+}
+
+void configureProcessCaches(const ProcessCacheSettings& settings)
+{
+    auto& state = processCaches();
+    std::lock_guard lock(state.mutex);
+    if (settings.memoryBytes || settings.memoryAvailableFraction) {
+        const auto bytes = settings.memoryBytes.value_or(state.bytes);
+        const auto fraction = settings.memoryAvailableFraction.value_or(0);
+        if (!(fraction >= 0 && fraction < 1))
+            throw std::invalid_argument("process memory cache fraction must be in [0, 1)");
+        if (state.cache && (bytes != state.bytes || fraction != state.availableFraction)) {
+            // Readers already share the cache: a byte budget is resized in place, but the
+            // kind of budget is fixed at creation.
+            if (state.availableFraction > 0 || fraction > 0)
+                throw std::logic_error("the process memory cache already exists: its budget cannot change to, from "
+                                       "or between shares of available memory; configure it before the first "
+                                       "volume read");
+            state.cache->set_max_bytes(bytes);
+        }
+        state.bytes = bytes;
+        state.availableFraction = fraction;
+    }
+    if (!settings.diskRoot.empty())
+        state.root = std::filesystem::absolute(settings.diskRoot).lexically_normal();
+}
+
+bool processMemoryCacheCreated()
+{
+    auto& state = processCaches();
+    std::lock_guard lock(state.mutex);
+    return state.cache != nullptr;
+}
+
+std::filesystem::path processCacheRoot()
+{
+    auto& state = processCaches();
+    std::lock_guard lock(state.mutex);
+    return state.root;
+}
+
+namespace {
+
 // Reads chunks 0..total-1 (chunkAt maps one to its grid index) through the array's caches.
 template <typename ChunkAt>
 PrefillResult prefillChunks(Array& array, std::size_t total, ChunkAt chunkAt, const std::atomic<bool>* cancel,

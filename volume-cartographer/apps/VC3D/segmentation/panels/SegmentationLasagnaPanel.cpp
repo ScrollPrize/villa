@@ -226,7 +226,7 @@ SegmentationLasagnaPanel::SegmentationLasagnaPanel(
     hostLabel->setFixedWidth(60);
     _hostEdit = new QLineEdit(_hostPortWidget);
     _hostEdit->setText(QStringLiteral("127.0.0.1"));
-    _hostEdit->setPlaceholderText(QStringLiteral("127.0.0.1"));
+    _hostEdit->setPlaceholderText(QStringLiteral("127.0.0.1 or HTTPS hostname"));
     auto* portLabel = new QLabel(tr("Port:"), _hostPortWidget);
     _portEdit = new QLineEdit(_hostPortWidget);
     _portEdit->setText(QStringLiteral("9999"));

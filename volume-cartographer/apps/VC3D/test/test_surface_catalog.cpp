@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
 #include <vc_object_store/Uuid.hpp>
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -319,8 +320,10 @@ void checkHistoryGenerationSaves(const fs::path& directory)
     SurfaceStoreEdit current(session, opened.pin);
     const auto publication = opened.pin.reference();
     // An explicit unchanged channel submits a no-op transaction and exercises repinning.
-    current.save(*opened.surface, {0, 0, 2, 2}, {"review"});
+    session->setDraft(record.uuid, quad_surface_grid(*opened.surface), volumeCoordinates("vol", 1), attachment, publication);
+    current.save(*opened.surface, {0, 0, 2, 2}, {"review"}, session->draftRevision(record.uuid));
     require(current.pin().reference() == publication, "no-op save preserves the historical reference");
+    require(session->draftState(record.uuid)->saved, "no-op save records its draft as saved");
     (*opened.surface->rawPointsPtr())(0, 0)[2] = 3;
     current.save(*opened.surface, {0, 0, 2, 2}, {});
     require(current.pin().reference().version == publication.version + 1 &&
@@ -341,6 +344,10 @@ void checkHistoryGenerationSaves(const fs::path& directory)
     (*loaded->rawPointsPtr())(0, 0)[2] = 6;
     require(tool.update(record.uuid, *loaded) == publication.version + 3,
             "reloaded tool input saves in the active generation");
+    rejected = false;
+    try { current.save(*opened.surface, {0, 0, 2, 2}, {"review"}); }
+    catch (const TransactionConflict&) { rejected = true; }
+    require(rejected, "a no-op save of a stale surface conflicts");
 }
 
 void checkToolMappingGuards(const fs::path& directory)
@@ -460,6 +467,157 @@ void checkReferencedSurfaceSelections(const fs::path& directory)
 
 // Optional real-data check: copy one stored surface, checkpoint a mask edit,
 // recover it in a new session, then verify that saving preserves every XYZ.
+// Tracer inpaint's support flags describe the vertices of one fill. They are
+// stored with the surface, follow an Inpaint run and its Undo, and are cleared
+// (in memory and in the saved revision) when the geometry they describe
+// changes: a regrowth, or an edit of a flagged vertex.
+void checkInpaintSupportFollowsGeometry(const fs::path& directory)
+{
+    const auto path = directory / "inpaint-support.vcobj";
+    OpenOptions options; options.author = "inpaint-support-test";
+    { auto store = ObjectStore::create(path, options); }
+    auto session = std::make_shared<ObjectStoreSession>();
+    const auto attachment = session->attach(path, options);
+    cv::Mat_<cv::Vec3f> initial(3, 3);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) initial(r, c) = {float(c), float(r), 10.f};
+    initial(1, 1) = {-1, -1, -1};
+    QuadSurface original(initial, {1.f, 1.f});
+    original.setChannel("mask", original.validMask());
+    ObjectRecord record; record.uuid = util::newUuid(); record.kind = "surface";
+    record.meta = nlohmann::json{{"coordinates", volumeCoordinates("vol", 1)}}.dump();
+    storeSurface(*session, attachment, record, quad_surface_geometry(original));
+
+    auto opened = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    auto& surface = *opened.surface;
+
+    // An Inpaint run fills (1,1) and flags it unsupported.
+    QuadSurface inpainted(surface.rawPoints().clone(), {1.f, 1.f});
+    (*inpainted.rawPointsPtr())(1, 1) = {1.f, 1.f, 10.f};
+    inpainted.setChannel("mask", inpainted.validMask());
+    cv::Mat_<uint8_t> flags(3, 3, uint8_t{INPAINT_SUPPORT_NONE});
+    flags(1, 1) = INPAINT_UNSUPPORTED;
+    inpainted.setChannel(INPAINT_SUPPORT_CHANNEL, flags);
+    const nlohmann::json summary = {{"status", "scored"}, {"filled_cells", 1}, {"unsupported_cells", 1}};
+    inpainted.meta = {{INPAINT_SUPPORT_CHANNEL, summary}};
+    const auto beforeInpaint = SurfaceStoreEdit::snapshotForSave(surface);
+    inpainted.rawPoints().copyTo(*surface.rawPointsPtr());
+    surface.invalidateCache();
+    segmentation::applyGrowthChannels(surface, inpainted);
+    require(surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE).at<uint8_t>(1, 1) == INPAINT_UNSUPPORTED &&
+            surface.meta.at(INPAINT_SUPPORT_CHANNEL) == summary,
+            "Inpaint installs its flags and summary");
+
+    SurfaceStoreEdit edit(session, opened.pin, opened.view);
+    auto saveAll = [&] {
+        const auto snapshot = SurfaceStoreEdit::snapshotForSave(surface);
+        edit.save(*snapshot, {0, 0, 3, 3}, snapshot->channelNames());
+    };
+    auto reopenFlags = [&](nlohmann::json* meta) {
+        auto reopened = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        if (meta) *meta = reopened.surface->meta;
+        return cv::Mat(reopened.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)).clone();
+    };
+    saveAll();
+    nlohmann::json storedMeta;
+    auto stored = reopenFlags(&storedMeta);
+    require(!stored.empty() && stored.at<uint8_t>(1, 1) == INPAINT_UNSUPPORTED,
+            "the flags are stored with the surface");
+    require(storedMeta.contains(INPAINT_SUPPORT_CHANNEL) && storedMeta.at(INPAINT_SUPPORT_CHANNEL) == summary,
+            "the summary is stored with the flags");
+    {
+        auto recovered = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        QuadSurface moved(surface.rawPoints().clone(), {1.f, 1.f});
+        (*moved.rawPointsPtr())(1, 1)[2] = 20.f;
+        moved.setChannel("mask", moved.validMask());
+        SessionDrafts::restoreSurface(*recovered.surface, SessionDrafts::surfaceForDraft(moved));
+        require(cv::countNonZero(recovered.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)) == 0 &&
+                !recovered.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "recovering a draft that moved a flagged vertex drops its flag and the summary");
+        auto resized = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        QuadSurface grown(cv::Mat_<cv::Vec3f>(3, 4, cv::Vec3f(1.f, 1.f, 10.f)), {1.f, 1.f});
+        grown.setChannel("mask", grown.validMask());
+        grown.setChannel("growth_exclusions", cv::Mat_<uint8_t>(3, 4, uint8_t{0}));
+        const auto grownDraft = SessionDrafts::surfaceForDraft(grown);
+        require(SessionDrafts::canRestoreSurface(*resized.surface, grownDraft), "a resized draft can replace the flags");
+        SessionDrafts::restoreSurface(*resized.surface, grownDraft);
+        const auto resizedSupport = resized.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+        require(resizedSupport.size() == cv::Size(4, 3) && cv::countNonZero(resizedSupport) == 0 &&
+                !resized.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "recovering a resized draft drops the flags and the summary");
+        auto rotated = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+        rotated.surface->rotate(37.f);
+        require(cv::countNonZero(rotated.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)) == 0 &&
+                !rotated.surface->meta.contains(INPAINT_SUPPORT_CHANNEL),
+                "an oblique rotation drops the flags and the summary");
+    }
+
+    // Undo of the Inpaint restores the snapshot taken before it: no flags.
+    initial.copyTo(*surface.rawPointsPtr());
+    surface.invalidateCache();
+    segmentation::applyGrowthChannels(surface, *beforeInpaint);
+    require(cv::countNonZero(surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE)) == 0 &&
+            !surface.meta.contains(INPAINT_SUPPORT_CHANNEL),
+            "Undo of an Inpaint clears its flags");
+    // ... and Redo-like reapplication brings them back.
+    inpainted.rawPoints().copyTo(*surface.rawPointsPtr());
+    surface.invalidateCache();
+    segmentation::applyGrowthChannels(surface, inpainted);
+
+    // Dragging the flagged vertex clears its flag; Undo of the drag restores it.
+    std::vector<segmentation::VertexDelta> deltas{{1, 1, {1.f, 1.f, 10.f}}, {0, 0, {0.f, 0.f, 10.f}}};
+    require(segmentation::clearInpaintSupport(surface, deltas), "editing a flagged vertex clears its flag");
+    require(surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE).at<uint8_t>(1, 1) == INPAINT_SUPPORT_NONE &&
+            deltas[0].previousInpaintSupport == INPAINT_UNSUPPORTED && deltas[1].previousInpaintSupport == 0 &&
+            !surface.meta.contains(INPAINT_SUPPORT_CHANNEL),
+            "the cleared flag is kept for Undo and the stale summary dropped");
+    saveAll();
+    stored = reopenFlags(&storedMeta);
+    require(!stored.empty() && cv::countNonZero(stored) == 0,
+            "the saved revision drops the edited vertex's flag");
+    require(!storedMeta.contains(INPAINT_SUPPORT_CHANNEL) || storedMeta.at(INPAINT_SUPPORT_CHANNEL).is_null(),
+            "the saved revision drops the stale summary");
+    require(segmentation::restoreInpaintSupport(surface, deltas) &&
+            surface.channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE).at<uint8_t>(1, 1) == INPAINT_UNSUPPORTED,
+            "Undo of the edit restores the flag");
+    saveAll();
+
+    // A reopened surface (flags stored, not yet loaded) regrown by the tracer:
+    // the result has no flags, so the stored ones must not be inherited.
+    auto regrown = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    require(!regrown.surface->channelLoaded(INPAINT_SUPPORT_CHANNEL), "a reopened surface loads its flags on demand");
+    // The tracer grew the grid by one row.
+    cv::Mat_<cv::Vec3f> grownPoints(4, 3, cv::Vec3f(-1, -1, -1));
+    regrown.surface->rawPoints().copyTo(grownPoints(cv::Rect(0, 0, 3, 3)));
+    grownPoints(1, 1) = {1.2f, 1.f, 11.f};
+    grownPoints(3, 1) = {1.f, 3.f, 10.f};
+    QuadSurface grown(grownPoints, {1.f, 1.f});
+    grown.setChannel("mask", grown.validMask());
+    *regrown.surface->rawPointsPtr() = grown.rawPoints().clone();
+    regrown.surface->invalidateCache();
+    segmentation::applyGrowthChannels(*regrown.surface, grown);
+    const cv::Mat inMemory = regrown.surface->channel(INPAINT_SUPPORT_CHANNEL, SURF_CHANNEL_NORESIZE);
+    require(inMemory.rows == 4 && inMemory.cols == 3 && cv::countNonZero(inMemory) == 0,
+            "regrowth replaces the flags in memory, at the new grid size");
+    SurfaceStoreEdit regrowEdit(session, regrown.pin, regrown.view);
+    const auto regrowSnapshot = SurfaceStoreEdit::snapshotForSave(*regrown.surface);
+    regrowEdit.save(*regrowSnapshot, {0, 0, 3, 4}, regrowSnapshot->channelNames());
+    stored = reopenFlags(&storedMeta);
+    require(stored.rows == 4 && stored.cols == 3 && cv::countNonZero(stored) == 0,
+            "regrowth replaces the stored flags");
+    require(!storedMeta.contains(INPAINT_SUPPORT_CHANNEL) || storedMeta.at(INPAINT_SUPPORT_CHANNEL).is_null(),
+            "regrowth drops the stored summary");
+
+    // A resize of a surface with stored, unloaded flags pads them with the grid and saves.
+    auto resized = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+    require(segmentation::resizeSurfaceGrid(*resized.surface, 1, 0, 0, 1), "the grid grows");
+    SurfaceStoreEdit resizeEdit(session, resized.pin, resized.view);
+    const auto resizeSnapshot = SurfaceStoreEdit::snapshotForSave(*resized.surface);
+    resizeEdit.save(*resizeSnapshot, {0, 0, 4, 5}, resizeSnapshot->channelNames());
+    stored = reopenFlags(nullptr);
+    require(stored.rows == 5 && stored.cols == 4, "resized flags keep the grid's size");
+}
+
 void checkGrowthExclusionSaves(const fs::path& directory)
 {
     const auto path = directory / "growth-exclusions.vcobj";
@@ -1232,6 +1390,7 @@ int main(int argc, char** argv)
         checkToolMappingGuards(fs::path(dir.path().toStdString()));
         checkSelectedRegionInput(fs::path(dir.path().toStdString()));
         checkGrowthExclusionSaves(fs::path(dir.path().toStdString()));
+        checkInpaintSupportFollowsGeometry(fs::path(dir.path().toStdString()));
         checkPartialDraftHiddenCoordinates(fs::path(dir.path().toStdString()));
         checkFlipOverlayCheckpoint(fs::path(dir.path().toStdString()));
         checkMaskOnlyFlipSaves(fs::path(dir.path().toStdString()));

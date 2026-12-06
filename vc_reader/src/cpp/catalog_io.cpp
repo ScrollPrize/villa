@@ -43,7 +43,7 @@ std::string decode(std::string body) {
 std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
     HttpOptions options;options.request_timeout_ms=std::max(1L,long(timeout*1000));options.retries=0;
-    HttpClient client(options);std::string body;
+    auto& client=*httpClient(options);std::string body;
     std::vector<std::pair<std::string,std::string>> headers;
     if(!etag.empty())headers.emplace_back("If-None-Match",etag);
     const auto response=client.get_stream(url,[&]{body.clear();},[&](const char* p,size_t n){

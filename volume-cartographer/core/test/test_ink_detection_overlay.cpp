@@ -15,8 +15,16 @@
 #include "support/TestProject.hpp"
 #include "vc/core/types/VolumePkg.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/PlaneSurface.hpp"
+#include "vc/tracer/Tracer.hpp"
+#include "overlays/ViewerOverlayControllerBase.hpp"
+#include "volume_viewers/CVolumeViewerView.hpp"
+#include "volume_viewers/VolumeViewerBase.hpp"
 
+#include <QApplication>
 #include <QCoreApplication>
+#include <QGraphicsScene>
+#include <QPainterPath>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QThread>
@@ -144,6 +152,213 @@ struct CatalogFixture {
         catalog.reset();
         std::error_code ec;
         fs::remove_all(root, ec);
+    }
+};
+
+class SupportFakeViewer final : public QObject, public VolumeViewerBase {
+
+public:
+    SupportFakeViewer()
+    {
+        view_.setScene(&scene_);
+    }
+
+    std::optional<SurfaceProjection> projectVolumePoint(
+        const cv::Vec3f& point, float) const override
+    {
+        ++projectionCalls_;
+        return SurfaceProjection{point[0], point[1], 0.0f, false};
+    }
+    QPointF surfaceProjectionToScene(const SurfaceProjection& projection) const override
+    {
+        return surfaceCoordsToScene(projection.u, projection.v);
+    }
+    SurfaceProjectionContext surfaceProjectionContext() const override
+    {
+        SurfaceProjectionContext context;
+        context.surface = surface_.get();
+        context.surfaceEditEpoch = projectionGeneration_;
+        context.depthLo = depthLo_;
+        context.depthHi = depthHi_;
+        if (auto* plane = dynamic_cast<PlaneSurface*>(surface_.get())) {
+            context.planeOrigin = plane->origin();
+            context.planeBasisX = plane->basisX();
+            context.planeBasisY = plane->basisY();
+        }
+        return context;
+    }
+    // Test hooks: how many times the expensive half of the mapping ran, and a
+    // way to invalidate it the way a patch-index rebuild would.
+    int projectionCalls() const { return projectionCalls_; }
+    void resetProjectionCalls() { projectionCalls_ = 0; }
+    void bumpProjectionGeneration() { ++projectionGeneration_; }
+    // Displayed signed-depth band (normal offset / composite slab).
+    void setDepthBand(float lo, float hi)
+    {
+        depthLo_ = lo;
+        depthHi_ = hi;
+    }
+    QPointF volumeToScene(const cv::Vec3f& point) override
+    {
+        return {point[0] * surfaceScale_ + surfaceOffset_.x(),
+                point[1] * surfaceScale_ + surfaceOffset_.y()};
+    }
+    cv::Vec3f sceneToVolume(const QPointF&) const override { return {}; }
+    cv::Vec2f sceneToSurfaceCoords(const QPointF&) const override { return {}; }
+    // Not affine, like a perspective view: the scale shrinks with y, and the
+    // axes are swapped (a rotated view).
+    QPointF surfaceCoordsToScene(float surfX, float surfY) const override
+    {
+        const qreal depth = 1.0 + 0.05 * (surfY + 5.0);
+        return {surfY * surfaceScale_ / depth + surfaceOffset_.x(),
+                surfX * surfaceScale_ / depth + surfaceOffset_.y()};
+    }
+    QPointF lastScenePosition() const override { return {}; }
+    void setLinkedCursorVolumePoint(const std::optional<cv::Vec3f>&) override {}
+
+    void setSurface(const std::string&) override {}
+    void setIntersects(const std::set<std::string>&) override {}
+    void renderVisible(const char*, std::source_location) override {}
+    void requestRender(const char*, std::source_location) override {}
+    void invalidateVis() override {}
+    void centerOnVolumePoint(const cv::Vec3f&) override {}
+    void centerOnSurfacePoint(const cv::Vec2f&) override {}
+    void adjustZoomByFactor(float) override {}
+    void adjustSurfaceOffset(float) override {}
+    void resetSurfaceOffsets() override {}
+    void fitSurfaceInView() override {}
+
+    Surface* currentSurface() const override { return surface_.get(); }
+    std::string surfName() const override { return surfName_; }
+    void setSurfName(std::string name) { surfName_ = std::move(name); }
+    void setCurrentSurface(std::shared_ptr<Surface> surface) { surface_ = std::move(surface); }
+    void setSurfaceSceneTransform(qreal scale, QPointF offset)
+    {
+        surfaceScale_ = scale;
+        surfaceOffset_ = offset;
+    }
+    std::shared_ptr<Volume> currentVolume() const override { return {}; }
+    VCCollection* pointCollection() const override { return pointCollection_; }
+    void setPointCollection(VCCollection* collection) { pointCollection_ = collection; }
+
+    float getCurrentScale() const override { return 1.0f; }
+    float normalOffset() const override { return 0.0f; }
+
+    bool isShowSurfaceNormals() const override { return false; }
+    float normalArrowLengthScale() const override { return 1.0f; }
+    int normalMaxArrows() const override { return 0; }
+    void setNormalArrowLengthScale(float) override {}
+    void setNormalMaxArrows(int) override {}
+
+    const CompositeRenderSettings& compositeRenderSettings() const override { return compositeSettings_; }
+    bool isCompositeEnabled() const override { return false; }
+    bool isPlaneCompositeEnabled() const override { return false; }
+    void setCompositeRenderSettings(const CompositeRenderSettings& settings) override { compositeSettings_ = settings; }
+    void setVolumeWindow(float, float) override {}
+    void setResetViewOnSurfaceChange(bool) override {}
+    void setPlaneIntersectionLinesVisible(bool) override {}
+    void setShowSurfaceNormals(bool) override {}
+    void setSegmentationCursorMirroring(bool) override {}
+    void setOverlayVolume(std::shared_ptr<Volume>) override {}
+    void setOverlayOpacity(float) override {}
+    void setOverlayColormap(const std::string&) override {}
+    void setOverlaySamplingMethod(int) override {}
+    void setOverlayIntensityAsAlpha(bool) override {}
+    void setOverlayWindow(float, float) override {}
+    void setOverlayMaxDisplayedResolution(int) override {}
+    void setOverlayComposite(const OverlayCompositeSettings&) override {}
+    void reloadPerfSettings() override {}
+
+    std::optional<vc::PointRef> highlightedPoint() const override { return highlightedPoint_; }
+    std::optional<vc::PointRef> selectedPoint() const override { return selectedPoint_; }
+    void setHighlightedPoint(std::optional<vc::PointRef> point) { highlightedPoint_ = point; }
+    void setSelectedPoint(std::optional<vc::PointRef> point) { selectedPoint_ = point; }
+    bool isSameWrapAnnotationModeEnabled() const override { return false; }
+    double sameWrapAnnotationPolylineOpacity() const override { return 1.0; }
+    const std::vector<ViewerOverlayControllerBase::PathPrimitive>& drawingPaths() const override { return paths_; }
+
+    void setOverlayGroup(const std::string& key, const std::vector<QGraphicsItem*>& items) override
+    {
+        clearOverlayGroup(key);
+        overlayGroups_[key] = items;
+    }
+
+    void clearOverlayGroup(const std::string& key) override
+    {
+        auto it = overlayGroups_.find(key);
+        if (it == overlayGroups_.end()) {
+            return;
+        }
+        for (auto* item : it->second) {
+            delete item;
+        }
+        overlayGroups_.erase(it);
+    }
+
+    std::vector<std::pair<QRectF, QColor>> selections() const override { return {}; }
+    std::optional<QRectF> activeBBoxSceneRect() const override { return std::nullopt; }
+    void setBBoxMode(bool) override {}
+    QuadSurface* makeBBoxFilteredSurfaceFromSceneRect(const QRectF&) override { return nullptr; }
+    void clearSelections() override {}
+
+    const std::set<std::string>& intersects() const override { return intersects_; }
+    bool planeIntersectionLinesVisible() const override { return true; }
+    float intersectionOpacity() const override { return 1.0f; }
+    float intersectionThickness() const override { return 0.0f; }
+    void setIntersectionOpacity(float) override {}
+    void setIntersectionThickness(float) override {}
+
+    bool surfaceOverlayEnabled() const override { return false; }
+    const std::map<std::string, cv::Vec3b>& surfaceOverlays() const override { return surfaceOverlays_; }
+    std::uint64_t surfaceOverlaysRevision() const override { return surfaceOverlaysRevision_; }
+    float surfaceOverlapThreshold() const override { return 0.0f; }
+    void setSurfaceOverlayEnabled(bool) override {}
+    void setSurfaceOverlays(const std::map<std::string, cv::Vec3b>& overlays) override
+    {
+        if (surfaceOverlays_ == overlays) return;
+        surfaceOverlays_ = overlays;
+        ++surfaceOverlaysRevision_;
+    }
+
+    CVolumeViewerView* graphicsView() const override { return const_cast<CVolumeViewerView*>(&view_); }
+    QObject* asQObject() override { return this; }
+    QMetaObject::Connection connectOverlaysUpdated(QObject*, const std::function<void()>&) override { return {}; }
+
+    const QGraphicsScene& scene() const { return scene_; }
+
+private:
+    CVolumeViewerView view_;
+    QGraphicsScene scene_;
+    std::shared_ptr<Surface> surface_;
+    qreal surfaceScale_{10.0};
+    QPointF surfaceOffset_{1.0, 2.0};
+    CompositeRenderSettings compositeSettings_;
+    std::vector<ViewerOverlayControllerBase::PathPrimitive> paths_;
+    std::map<std::string, cv::Vec3b> surfaceOverlays_;
+    std::uint64_t surfaceOverlaysRevision_{0};
+    std::map<std::string, std::vector<QGraphicsItem*>> overlayGroups_;
+    std::string surfName_{"fake"};
+    VCCollection* pointCollection_{nullptr};
+    std::optional<vc::PointRef> highlightedPoint_;
+    std::optional<vc::PointRef> selectedPoint_;
+    mutable int projectionCalls_{0};
+    std::uint64_t projectionGeneration_{0};
+    std::set<std::string> intersects_;
+    float depthLo_{0.0f};
+    float depthHi_{0.0f};
+};
+
+
+
+// Exposes the overlay's primitives for a viewer.
+class SupportProbeOverlay final : public InkDetectionOverlayController {
+public:
+    using InkDetectionOverlayController::InkDetectionOverlayController;
+    std::vector<OverlayPrimitive> primitivesFor(VolumeViewerBase* viewer)
+    {
+        OverlayBuilder builder(viewer);
+        collectPrimitives(viewer, builder);
+        return builder.takePrimitives();
     }
 };
 
@@ -360,4 +575,68 @@ TEST_CASE("A failed point-collection save prevents switching its store")
     CHECK_THROWS(state.savePointCollections()); // Still pending, not silently dropped.
     CHECK_THROWS(state.closeAll());
     CHECK(state.pointCollection()->getCollectionId("unsaved").has_value());
+}
+
+TEST_CASE("inpaint support flags are drawn on their own vertices under a non-affine, axis-swapped view")
+{
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    int argc = 0;
+    QApplication app(argc, nullptr);
+    CState state;
+
+    cv::Mat_<cv::Vec3f> points(3, 3);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            points(r, c) = cv::Vec3f(float(c), float(r), 5.0f);
+    points(1, 1) = cv::Vec3f(-1.0f, -1.0f, -1.0f);
+    auto surface = std::make_shared<QuadSurface>(points, cv::Vec2f(1.0f, 1.0f));
+    surface->id = "support-surface";
+
+    SupportProbeOverlay overlay(&state);
+
+    // An all-zero raster (flags invalidated by an edit) offers nothing.
+    surface->setChannel(INPAINT_SUPPORT_CHANNEL, cv::Mat_<uint8_t>(3, 3, uint8_t(0)));
+    state.setSurface("segmentation", surface, false, false);
+    CHECK(overlay.options().empty());
+
+    cv::Mat_<uint8_t> flags(3, 3, uint8_t(INPAINT_SUPPORTED));
+    flags(0, 0) = INPAINT_WEAK;
+    flags(2, 1) = INPAINT_UNSUPPORTED;
+    flags(1, 1) = INPAINT_UNSUPPORTED; // on the invalid vertex: not drawn
+    surface->setChannel(INPAINT_SUPPORT_CHANNEL, flags);
+    state.setSurface("segmentation", surface, false, false);
+    state.setSurface("segmentation", nullptr, false, false);
+    state.setSurface("segmentation", surface, false, false);
+    REQUIRE(overlay.options().size() == 1);
+    overlay.setSelectedPath(overlay.options().front().localPath);
+    // Published-image flips do not move flags that belong to vertices.
+    overlay.setHorizontalFlip(true);
+
+    SupportFakeViewer viewer;
+    viewer.setCurrentSurface(surface);
+    const auto primitives = overlay.primitivesFor(&viewer);
+
+    const cv::Vec3f center = surface->center();
+    auto vertexToScene = [&](int row, int col) {
+        return viewer.surfaceCoordsToScene(float(col) - center[0], float(row) - center[1]);
+    };
+    std::vector<QPainterPath> weak;
+    std::vector<QPainterPath> unsupported;
+    for (const auto& primitive : primitives) {
+        const auto* path = std::get_if<ViewerOverlayControllerBase::PainterPathPrimitive>(&primitive);
+        REQUIRE(path != nullptr);
+        if (path->style.brushColor.red() == 255) weak.push_back(path->path);
+        else unsupported.push_back(path->path);
+    }
+    REQUIRE(weak.size() == 1);
+    REQUIRE(unsupported.size() == 1);
+    CHECK(weak.front().contains(vertexToScene(0, 0)));
+    CHECK(!weak.front().contains(vertexToScene(0, 2))); // where a flip would put it
+    CHECK(!weak.front().contains(vertexToScene(0, 1)));
+    CHECK(unsupported.front().contains(vertexToScene(2, 1)));
+    CHECK(!unsupported.front().contains(vertexToScene(1, 1)));
+    CHECK(!unsupported.front().contains(vertexToScene(1, 2)));
+    CHECK(!unsupported.front().contains(vertexToScene(2, 0)));
 }
