@@ -269,6 +269,18 @@ def test_short_unclamped_layer_window_warns_about_zero_padding(caplog):
     assert "clamped" not in caplog.text
 
 
+def test_fallback_warning_describes_the_fallback_layers(caplog):
+    # Review of 9ea6a79: 3-layer source, 5-layer model input, --layer-start 5 --layer-end 8
+    # discards [5, 8) and uses [0, 3); the padding belongs to the fallback, not to [5, 8).
+    with caplog.at_level("WARNING"):
+        layers = select_layer_indices(3, layer_start=5, layer_end=8, output_depth=5, direction="forward")
+    assert layers.tolist() == [0, 1, 2]
+    assert "[5, 8) is empty after clamping to depth=3; falling back to the full depth [0, 3)" in caplog.text
+    assert "In the fallback, only 3 real layers fill the model's 5-layer input; the other 2 are zeros, 1 before and 1 after" in caplog.text
+    assert "[5, 8) holds" not in caplog.text
+    assert len(caplog.records) == 1
+
+
 def test_clamp_warning_names_the_side_that_is_outside(caplog):
     def warn(layer_start, layer_end):
         caplog.clear()
@@ -613,3 +625,22 @@ def test_robust_normalization_ignores_short_depth_and_spatial_padding(tmp_path):
     padding = np.ones(image.shape, dtype=bool)
     padding[z, y, x] = False
     assert np.count_nonzero(image[padding]) == 0
+
+
+def test_read_places_source_voxels_exactly_where_source_slices_says(tmp_path):
+    rng = np.random.default_rng(1646)
+    values_ZYX = rng.integers(1, 255, size=(4, 9, 7), dtype=np.uint8)  # no zeros: every source voxel is visible
+    path = tmp_path / "src.zarr"
+    array = ZarrWriter.create(path, shape=values_ZYX.shape, chunks=(4, 4, 4), dtype="u1")
+    array[:] = values_ZYX
+    for direction in ("forward", "reverse"):
+        layers = select_layer_indices(4, layer_start=None, layer_end=None, output_depth=7, direction=direction)
+        reader = FlatPatchReader(input_path=path, resolution="0", depth_axis_first=True, height=9, width=7,
+                                 layer_indices=layers, output_depth=7, preprocessing="divide_255")
+        for y0, x0 in ((-3, -2), (0, 0), (5, 4), (8, 6), (20, 0)):
+            patch = reader.read(y0, x0, 6, 6)
+            placed = reader.source_slices(y0, x0, 6, 6)
+            expected = np.zeros(patch.shape, dtype=bool)
+            if placed is not None:
+                expected[placed] = True
+            np.testing.assert_array_equal(patch != 0, expected)

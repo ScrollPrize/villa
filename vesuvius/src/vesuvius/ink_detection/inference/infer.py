@@ -250,17 +250,8 @@ def select_layer_indices(
     start = max(0, start)
     stop = min(depth, stop)
     clamped = stop > start and (start, stop) != requested
-    if stop <= start:
-        if layer_start is not None or layer_end is not None:
-            LOGGER.warning(
-                "Requested source-Z window [%s, %s) is empty after clamping to "
-                "depth=%d; falling back to the full depth [0, %d). This run is "
-                "therefore identical to one with no window requested.",
-                layer_start,
-                layer_end,
-                depth,
-                depth,
-            )
+    fell_back = stop <= start
+    if fell_back:
         start, stop = 0, depth
     indices = center_crop_layer_indices(
         np.arange(start, stop, dtype=np.int64),
@@ -275,7 +266,21 @@ def select_layer_indices(
         if padding > 0
         else ""
     )
-    if clamped:
+    if fell_back:
+        if layer_start is not None or layer_end is not None:
+            # The padding note describes the fallback layers [0, depth), which
+            # are what the model receives, not the discarded window.
+            LOGGER.warning(
+                "Requested source-Z window [%s, %s) is empty after clamping to "
+                "depth=%d; falling back to the full depth [0, %d). This run is "
+                "therefore identical to one with no window requested.%s",
+                layer_start,
+                layer_end,
+                depth,
+                depth,
+                padding_note.replace(" Only ", " In the fallback, only ", 1),
+            )
+    elif clamped:
         reasons = []
         if requested[0] < 0:
             reasons.append("starts before layer 0")
@@ -656,14 +661,13 @@ class FlatPatchReader:
     def read(self, y0: int, x0: int, out_h: int, out_w: int) -> np.ndarray:
         """Read one padded H/W/Z patch with centered short-depth placement."""
 
-        y1, x1 = y0 + out_h, x0 + out_w
-        source_y0, source_x0 = max(0, y0), max(0, x0)
-        source_y1, source_x1 = min(self.height, y1), min(self.width, x1)
         dtype = np.float32 if self.preprocessing == "tifxyz_robust" else np.uint8
         output = np.zeros((out_h, out_w, self.output_depth), dtype=dtype)
-        if source_y1 <= source_y0 or source_x1 <= source_x0:
+        placed = self.source_slices(y0, x0, out_h, out_w)  # one placement for reading and normalization
+        if placed is None:
             return output
-        block = self._read_raw(source_y0, source_y1, source_x0, source_x1)
+        y_sl, x_sl, z_sl = placed
+        block = self._read_raw(y0 + y_sl.start, y0 + y_sl.stop, x0 + x_sl.start, x0 + x_sl.stop)
         if self.preprocessing == "tifxyz_robust":
             block = np.asarray(block, dtype=np.float32)
         elif self.preprocessing == "divide_255":
@@ -676,12 +680,7 @@ class FlatPatchReader:
             block = np.ascontiguousarray(block)
         else:
             raise ValueError(f"Unsupported flat preprocessing {self.preprocessing!r}")
-        depth_start = self.output_depth_start
-        output[
-            source_y0 - y0 : source_y1 - y0,
-            source_x0 - x0 : source_x1 - x0,
-            depth_start : depth_start + self.layer_indices.size,
-        ] = block
+        output[y_sl, x_sl, z_sl] = block
         return output
 
 
