@@ -360,7 +360,22 @@ def test_zarr_level_follows_declared_ome_order(tmp_path):
                       [{"version": "0.4", "datasets": [{"path": "10"}, {"path": "3"}, {"path": "0"}]}])
     assert lta.open_volume(src, 0).shape == (8, 8, 8)
     assert lta.open_volume(src, 1).shape == (4, 4, 4)
-    assert lta.open_volume(src, "10").shape == (8, 8, 8)       # a declared path by name
+    assert lta.open_volume(src, "path:10").shape == (8, 8, 8)  # a declared path by name
+    with pytest.raises(SystemExit, match="path:NAME"):         # a bare number is never a path
+        lta.open_volume(src, "10")
+
+
+def test_zarr_numeric_path_colliding_with_an_index_is_unambiguous(tmp_path):
+    # declared paths "1", "3", "0": --level 1 used to be read as an index and audit path "3"
+    # while the caller meant the array named "1", so a gate passed on the wrong array
+    a1, a3, a0 = (np.full((n, n, n), v, np.uint8) for n, v in ((16, 1), (8, 0), (4, 0)))
+    src = _zarr_group(tmp_path / "v.zarr", {"1": a1, "3": a3, "0": a0},
+                      [{"version": "0.4", "datasets": [{"path": "1"}, {"path": "3"}, {"path": "0"}]}])
+    assert lta.open_volume(src, "1").shape == (8, 8, 8)        # index 1 -> second declared path
+    assert lta.open_volume(src, "path:1").shape == (16, 16, 16)
+    assert lta.open_volume(src, "path:0").shape == (4, 4, 4)
+    with pytest.raises(SystemExit, match="no declared path '7'"):
+        lta.open_volume(src, "path:7")
 
 
 def test_zarr_plain_group_level_is_an_array_name(tmp_path):

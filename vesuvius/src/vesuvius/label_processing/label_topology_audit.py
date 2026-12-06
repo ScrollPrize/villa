@@ -402,16 +402,23 @@ def open_volume(src: str, level: str = "0"):
     if hasattr(node, "shape"):
         return node
     level = str(level)
-    if node.multiscales:                         # OME-Zarr: a number is a position in the declared order
-        levels = node.levels
-        if level.isdigit() and int(level) < len(levels):
-            return node.level(int(level))
-        if level in levels:
-            return node[level]
-        raise SystemExit(f"{src}: no level {level!r} (OME levels, finest first: {list(levels)})")
-    if level in node.array_keys():               # plain group: the array with that name, never a substitute
-        return node[level]
-    raise SystemExit(f"{src}: no array {level!r} in the group (arrays: {sorted(node.array_keys())})")
+    by_path = level.startswith("path:")
+    name = level[len("path:"):] if by_path else level
+    if node.multiscales:
+        # OME-Zarr: a bare number is only ever a position in the declared order and
+        # "path:NAME" only ever a declared path, so "1" can never mean the array named "1"
+        levels = list(node.levels)
+        if not by_path and level.isdigit():
+            if int(level) < len(levels):
+                return node.level(int(level))
+            raise SystemExit(f"{src}: no level {level} ({len(levels)} OME levels, finest first: {levels}; "
+                             f"use path:NAME to select a declared path by name)")
+        if name in levels:
+            return node[name]
+        raise SystemExit(f"{src}: no declared path {name!r} (OME levels, finest first: {levels})")
+    if name in node.array_keys():                # plain group: the array with that name, never a substitute
+        return node[name]
+    raise SystemExit(f"{src}: no array {name!r} in the group (arrays: {sorted(node.array_keys())})")
 
 
 def parse_roi(spec: str | None, shape: Sequence[int]) -> tuple[slice, ...]:
@@ -499,8 +506,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tile", type=int, metavar="N",
                     help="split the volume (or --roi) into N-voxel cubes audited as separate crops; "
                          "partial cubes at the far edge are dropped")
-    ap.add_argument("--level", default="0", help="for an OME-Zarr group, the position in its declared multiscales order (default 0, "
-                         "the finest) or a declared path; for a plain group, the array name")
+    ap.add_argument("--level", default="0", help="for an OME-Zarr group, a number N is always the Nth level in its declared "
+                         "multiscales order (default 0, the finest) and path:NAME is the declared path "
+                         "NAME, so a path named like a number needs path:; for a plain group, the "
+                         "array name")
     ap.add_argument("--threshold", metavar="T[,T2,...]",
                     help="binarise the label input as value >= T (e.g. 128 for uint8 probabilities, "
                          "1 for 0/255 masks); implies --surface-value 1 and no ignore value. Several "

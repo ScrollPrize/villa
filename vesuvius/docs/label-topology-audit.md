@@ -36,9 +36,11 @@ vesuvius.label_topology_audit \
 OME-Zarr group on local disk (a name ending in `.zarr`, or a directory holding
 `.zarray`, `.zattrs` or `zarr.json`), read through `vc_reader`. URLs are refused;
 download the volume first.
-For an OME-Zarr group, `--level N` picks the Nth level in the order the
+For an OME-Zarr group, `--level N` always picks the Nth level in the order the
 `multiscales` metadata declares (default `0`, the finest, whatever its array is
-called; a declared path such as `--level 10` also works). A plain group without
+called). To pick a declared path by name, write `--level path:NAME`; with paths
+`1`, `3`, `0`, `--level 1` is the second level (path `3`) and `--level path:1` is
+the array named `1`. Passing the array directory itself also works. A plain group without
 `multiscales` has no declared order, so `--level` is the array name and a missing
 name is an error. Use the full resolution: the pyramid levels of a binary mask are
 max-pooled and not meaningful for topology. Zarr input is read lazily, so:
