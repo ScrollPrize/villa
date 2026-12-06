@@ -158,6 +158,18 @@ def test_missing_frame_preserves_inferred_grid(tmp_path, device, direction):
     assert np.count_nonzero(dbg["weights"][:, 0, ND // 2]) == NG - 1
 
 
+def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):
+    step = 360 / NG
+    raw = np.full((NG, NR, ND), 35000, np.uint16)
+    anchor = raw_scan(tmp_path / "anchor.h5", raw, np.arange(NG) * step,
+                      weight=np.zeros((NR, ND), np.float32))
+    donor = raw_scan(tmp_path / "reverse.h5", raw, -np.arange(NG) * step)
+    kw = dict(rolling_shutter=1., angle_interp="nearest")
+    separate = recon(donor, device, **kw).nearest_view_angles(20, 21)
+    merged = recon([anchor, donor], device, **kw).nearest_view_angles(20, 21)
+    np.testing.assert_allclose(merged, separate, atol=1e-6)
+
+
 def error(sl, truth):
     return float(np.abs(sl - truth).max())
 

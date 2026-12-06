@@ -359,7 +359,7 @@ struct Reconstruction::Impl {
             // (the merged frame's axis as a stored position, its scans' offsets as stored lengths)
             terms[k] = geometry::reconstruction_terms(given, whole ? H[k] : part_of(H[k], used[k]), member(lay, "row_sign").number, rows_stored, g.stored(intensity.rot_center),
                                                       (pl.shift_x - pl.x_readjustment) * f, pl.z_readjustment * f, origin);
-            if (f > 1) terms_of_reduced_frames(terms[k], g, rows_stored, frames_per_row * recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
+            if (f > 1) terms_of_reduced_frames(terms[k], g, rows_stored, frames_per_row * signed_recorded_angle_step(part_of(angles[k], used[k])) * (M_PI / 180.0), geometry->rows_from_middle());
         }
         map = f > 1 ? geometry->map().reduced(f, g.origin) : geometry->map();
         // the time from the first row to the last of the frames read, in frame periods
@@ -812,7 +812,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         // (row_origin: reconstruction_terms adds it to the poses' rows, and the slice h is read at the row h + row + origin)
         out.terms = geometry::reconstruction_terms(own, height_rows, row_sign, rows_full, rot_center, 0.0, 0.0, out.row_origin);
         if (angle.size() < 2) throw Error("tile " + label + ": one frame on disk");
-        step_deg = recorded_angle_step(angle);
+        step_deg = signed_recorded_angle_step(angle);
         rad_per_row = member(member(cal, "row_time"), "frames_per_row").number * step_deg * (M_PI / 180.0);
         rows_from_middle = own.rows_from_middle = all.rows_from_middle;
     }

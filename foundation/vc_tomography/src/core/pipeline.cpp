@@ -221,6 +221,7 @@ struct SliceReconstructor::Impl {
     // exposure arc: taps of its inverse along the angle (empty: none), and the arc in grid angles
     std::vector<float> arc_taps;
     double arc_bins = 0;
+    std::vector<double> signed_steps;  // degrees per original frame period for each scan
     double recorded_step = 0;   // degrees between consecutive recorded projections of the main scan
     double subset_phase = 0;    // phase used by angle_subset (0 when angle_subsets == 1)
     double grid_phase = 0;      // phase used by nearest_angle_bins (0 when not nearest)
@@ -523,7 +524,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
             s.traj.map.ev.size() != s.traj.map.i.size())
             throw Error("ScanData: the detector map's terms (map_i, map_j, map_eu, map_ev) have inconsistent lengths");
     if (I.scans.empty() || I.scans[0].traj.n() < 2) throw Error("SliceReconstructor: no scan");
-    I.recorded_step = recorded_angle_step(I.scans[0].traj.angles_deg);
+    for (const auto& scan : I.scans) I.signed_steps.push_back(signed_recorded_angle_step(scan.traj.angles_deg));
+    I.recorded_step = std::fabs(I.signed_steps.front());
     // the scans' places across the beam: one per scan, or several scans above each other at one
     I.place.assign(I.scans.size(), 0);
     for (std::size_t s = 0, places = 0; s < I.scans.size(); ++s) {
@@ -1062,8 +1064,6 @@ std::vector<float> SliceReconstructor::nearest_view_angles(int lo, int hi) {
 void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m) {
     const int NG = n_grid, NR = chunk_rows;
     // (bins per detector row: the scan's signed angular step, in bins, over the frame's rows)
-    const auto& a0 = scans[0].traj.angles_deg;
-    const double shutter_bins = cfg.rolling_shutter * (a0.back() >= a0.front() ? recorded_step : -recorded_step) * NG / 360.0;
     slice_fbp_angles.resize(static_cast<std::size_t>(DY) * NR);
     if (views) slice_opposite.resize(static_cast<std::size_t>(DY) * NR);
     std::vector<double> sw(NR), sd(NR);
@@ -1072,6 +1072,7 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
         std::fill(sd.begin(), sd.end(), 0.0);
         for (std::size_t s = 0; s < cs.size(); ++s) {
             const auto& c = *cs[s];
+            const double shutter_bins = cfg.rolling_shutter * signed_steps[s] * NG / 360.0;
             const auto& prof = row_weight[s];
             const int rows = scans[s].traj.det_rows;
             for (int k = 0; k < c.p1 - c.p0; ++k) {

@@ -154,6 +154,11 @@ double recorded_angle_step(const std::vector<double>& a) {
     return steps[steps.size() / 2];
 }
 
+double signed_recorded_angle_step(const std::vector<double>& a) {
+    const double step = recorded_angle_step(a);
+    return a.back() >= a.front() ? step : -step;
+}
+
 int grid_angle_count(const std::vector<double>& a) {
     const double nominal = recorded_angle_step(a);
     if (!(nominal > 0 && std::isfinite(nominal))) throw Error("cannot infer an angular grid without a finite nonzero frame step");

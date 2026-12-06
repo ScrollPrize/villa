@@ -136,6 +136,7 @@ int max_chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int lo, in
 // the angle per recorded frame [deg]: the upper median of |a[i+1] - a[i]|, which skipped frames do not stretch;
 // throws for fewer than two frames
 double recorded_angle_step(const std::vector<double>& angles_deg);
+double signed_recorded_angle_step(const std::vector<double>& angles_deg);
 
 // number of grid angles: round(360 / mean encoder step), counting gaps as multiple steps
 int grid_angle_count(const std::vector<double>& angles_deg);
