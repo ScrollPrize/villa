@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity, try_open_raw_zarr
 from vesuvius.ink_detection.stos.model import ink_logits, load_checkpoint, sample_field
-from vesuvius.ink_detection.volume_io import open_volume, read_bboxes_with_padding
+from vesuvius.ink_detection.volume_io import normalized_source_path, open_volume, read_bboxes_with_padding
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -496,6 +496,7 @@ def main(argv: list[str] | None = None) -> None:
             resume=args.resume,
             shard=tuple(int(v) for v in args.shard.split("/")),
             pyramid_only=args.pyramid_only,
+            input_id={"url": normalized_source_path(args.volume), "level": int(args.resolution)},
             retries=args.retries,
             read_workers=args.read_workers,
             prefetch_rows=args.prefetch_rows,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -532,3 +533,90 @@ def test_too_small_budget_leaves_an_existing_output_untouched(tmp_path: Path) ->
         infer_bbox_tiled(model, volume, bbox, tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
                          output_stride=4, overwrite=True, levels=2, max_ram_gb=0.01, log=lambda s: None)
     np.testing.assert_array_equal(np.asarray(open_group(tmp_path / "out.zarr")["0"][:]), first)
+
+
+def _run(model, volume, bbox, path, **kw):
+    base = dict(batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False, output_stride=4, levels=2, log=lambda s: None)
+    return infer_bbox_tiled(model, volume, bbox, path, **{**base, **kw})
+
+
+def test_resume_refuses_another_input_store(tmp_path: Path, monkeypatch) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    real = tiled.Journal.slab_done
+
+    def dying(self, tile, slab):
+        real(self, tile, slab)
+        raise _Abort
+
+    monkeypatch.setattr(tiled.Journal, "slab_done", dying)
+    with pytest.raises(_Abort):
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, input_id={"url": "/data/ct_a.zarr", "level": 0})
+    monkeypatch.setattr(tiled.Journal, "slab_done", real)
+    with pytest.raises(ValueError, match="input"):
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, input_id={"url": "/data/ct_b.zarr", "level": 0}, resume=True)
+
+
+def test_interrupted_creation_leaves_no_output(tmp_path: Path, monkeypatch) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model, volume = _model(), _volume()
+    bbox = (0, 4, 12, 96, 108, 100)
+    real = tiled.open_output
+
+    def half(path, **kw):  # killed after the group and some arrays exist, before the rest
+        real(path, **{**kw, "levels": 1})
+        raise _Abort
+
+    monkeypatch.setattr(tiled, "open_output", half)
+    with pytest.raises(_Abort):
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, shard=(0, 2))
+    assert not (tmp_path / "out.zarr").exists()  # a concurrent shard never sees a half-created store
+    monkeypatch.setattr(tiled, "open_output", real)
+    lines = []
+    _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, shard=(1, 2), log=lines.append)
+    assert any("interrupted while creating" in line for line in lines)
+    assert (tmp_path / "out.zarr" / "stos_tiled_journal.shard1of2.jsonl").exists()
+
+
+def test_shards_refuse_another_input_box_or_shard_count(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (0, 4, 12, 96, 108, 100)
+    out = tmp_path / "out.zarr"
+    _run(model, volume, bbox, out, slab=8, shard=(0, 2), input_id={"url": "/data/ct_a.zarr", "level": 0})
+    before = np.asarray(open_group(out)["0"][:]).copy()
+    with pytest.raises(ValueError, match="input"):  # the wrong input never writes
+        _run(model, volume, bbox, out, slab=8, shard=(1, 2), input_id={"url": "/data/ct_b.zarr", "level": 0})
+    with pytest.raises(ValueError, match="bbox"):  # a shifted crop never writes or finalizes into it
+        _run(model, volume, (0, 8, 12, 96, 108, 100), out, slab=8, shard=(1, 2), input_id={"url": "/data/ct_a.zarr", "level": 0})
+    with pytest.raises(ValueError, match="shards"):
+        _run(model, volume, bbox, out, slab=8, shard=(1, 3), input_id={"url": "/data/ct_a.zarr", "level": 0})
+    np.testing.assert_array_equal(np.asarray(open_group(out)["0"][:]), before)
+
+
+def test_pyramid_only_needs_every_shard(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (0, 4, 12, 96, 108, 100)
+    out = tmp_path / "out.zarr"
+    _run(model, volume, bbox, out, slab=8, shard=(0, 2))
+    with pytest.raises(RuntimeError, match="1/2 not finished"):
+        _run(model, volume, bbox, out, slab=8, pyramid_only=True)
+    _run(model, volume, bbox, out, slab=8, shard=(1, 2))
+    _run(model, volume, bbox, out, slab=8, pyramid_only=True)
+    assert (out / "stos_tiled_shard0of2.done").exists() and (out / "stos_tiled_shard1of2.done").exists()
+    with pytest.raises(ValueError, match="bbox"):  # finalizing with another box is refused
+        _run(model, volume, (0, 8, 12, 96, 108, 100), out, slab=8, pyramid_only=True)
+
+
+def test_output_without_a_record_is_not_resumed(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    out = tmp_path / "out.zarr"
+    _run(model, volume, bbox, out, slab=8)
+    attrs = json.loads((out / ".zattrs").read_text())
+    del attrs["stos_tiled"]
+    (out / ".zattrs").write_text(json.dumps(attrs))
+    with pytest.raises(ValueError, match="no 'stos_tiled' record"):
+        _run(model, volume, bbox, out, slab=8, resume=True)

@@ -263,7 +263,7 @@ def output_level_transforms(ct_multiscales: dict | None, *, input_level: int, ou
 
 
 def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: bool, ct_multiscales: dict | None = None, levels: int = 4,
-                frame: str = "box", input_level: int = 0, output_stride: int | None = None):
+                frame: str = "box", input_level: int = 0, output_stride: int | None = None, extra_attrs: dict | None = None):
     """OME-Zarr whose level k lies on CT level ``out_level + k``, with transforms that place every voxel where it was computed.
 
     The transforms come from ``output_level_transforms`` (voxel centres, including the half-cell offset of a strided
@@ -288,7 +288,7 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
     ms["metadata"] = {"stos_output_level_of_ct": int(out_level), "frame": frame, "box_origin_at_output_level": [int(v) for v in origin_c],
                       "output_stride": stride, "input_level": int(input_level),
                       "voxel_centres": "level k voxel j at input voxel stride*(origin+2^k*j)+(stride*2^k-1)/2"}
-    group = create_group(out_path, attrs={"multiscales": [ms]}, overwrite=overwrite, auth=None)
+    group = create_group(out_path, attrs={"multiscales": [ms], **(extra_attrs or {})}, overwrite=overwrite, auth=None)
     arrays, s = [], tuple(int(v) for v in shape)
     for level in range(levels):
         arr = group.create_array(
@@ -299,6 +299,69 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
         arrays.append(arr)
         s = tuple((v + 1) // 2 for v in s)
     return arrays
+
+
+STORE_ATTR = "stos_tiled"
+
+
+def _store_attrs(out_path: Path) -> dict:
+    meta = Path(out_path) / ".zattrs"
+    return json.loads(meta.read_text()) if meta.exists() else {}
+
+
+def check_store(out_path: Path, store_fp: dict, *, what: str) -> dict:
+    """Refuse to write into an output created for another input, grid, model or shard count; returns its record."""
+
+    if not Path(out_path).exists():
+        raise FileNotFoundError(f"{what}: output {out_path} does not exist")
+    have = _store_attrs(out_path).get(STORE_ATTR)
+    if not have:
+        raise ValueError(f"{what}: {out_path} has no '{STORE_ATTR}' record (not created by this version, or its creation was "
+                         "interrupted); write to a new path")
+    diff = sorted(k for k in set(have) | set(store_fp) if have.get(k) != store_fp.get(k))
+    if diff:
+        raise ValueError(f"{what}: {out_path} was created for other settings ({', '.join(diff)}); use the same input, box and "
+                         "options, or a new path")
+    return have
+
+
+def _shard_marker(out_path: Path, si: int, sn: int) -> Path:
+    return Path(out_path) / f"stos_tiled_shard{si}of{sn}.done"
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: str, journal_fp: dict, log, **open_kw) -> None:
+    """Create group, arrays and the creating shard's journal in a sibling directory, then rename it into place.
+
+    Another process sees either no output or a complete one. A start interrupted while creating leaves only the
+    sibling ``.<name>.creating.<pid>`` directory (reported, never used). If another shard created the output first,
+    this one's copy is removed again and the existing output is checked instead (by the caller).
+    """
+
+    import shutil
+
+    out_path = Path(out_path)
+    for stale in out_path.parent.glob(f".{out_path.name}.creating.*"):
+        log(f"stos tiled: note: {stale} is left from a start interrupted while creating the output; it is not used")
+    tmp = out_path.parent / f".{out_path.name}.creating.{os.getpid()}"
+    if tmp.exists():
+        shutil.rmtree(tmp)  # our own pid: a previous attempt of this very process
+    open_output(tmp, overwrite=False, **open_kw)
+    with open(tmp / journal_name, "w") as fh:
+        fh.write(json.dumps({"fingerprint": journal_fp}) + "\n"); fh.flush(); os.fsync(fh.fileno())
+    if out_path.exists() and overwrite:
+        shutil.rmtree(out_path)  # replaced only now, after the new output is complete
+    try:
+        os.rename(tmp, out_path)
+    except OSError:
+        if not out_path.exists():
+            raise
+        shutil.rmtree(tmp)  # another shard was faster; the caller checks its output
 
 
 class StoredChunks:
@@ -611,6 +674,7 @@ def infer_bbox_tiled(
     prefetch_rows: int = 1,
     progress_s: float = 60.0,
     stored: StoredChunks | None = None,
+    input_id: dict | None = None,
     plan_only: bool = False,
     log=print,
 ) -> dict:
@@ -660,17 +724,37 @@ def infer_bbox_tiled(
     if plan_only:
         stats["batches"] = sum(grid.count_batches(batch_size, *t, zs0, zs1) for t in tiles)
         return stats
-    if resume or pyramid_only or (sn > 1 and Path(out_path).exists()):
-        from vc_reader.reader import create_group
+    from vc_reader.reader import create_group
 
-        if not Path(out_path).exists():
-            raise FileNotFoundError(f"output {out_path} does not exist")
-        group = create_group(out_path, overwrite=False, auth=None)  # kept as it is
-        arrays = [group[str(level)] for level in range(levels)]
+    store_fp = {"input": {**(dict(input_id) if input_id else {}), "shape": [int(v) for v in volume.shape],
+                          "dtype": str(np.dtype(volume.dtype)), "chunks": [int(v) for v in (getattr(volume, "chunks", None) or ())]},
+                "bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
+                "bf16": bool(use_autocast), "slab": int(slab), "frame": frame, "batching": batching, "levels": int(levels),
+                "input_level": int(input_level), "model": _model_digest(model), "shards": sn,
+                "out_shape": [int(v) for v in (volume_shape_out if frame == "volume" else shape)], "box_origin_out": [int(v) for v in c0]}
+    fingerprint = {**{k: v for k, v in store_fp.items() if k not in ("input", "shards", "out_shape", "box_origin_out")},
+                   "tiles": [list(map(int, t)) for t in tiles], "shard": [si, sn]}
+    journal_name = Journal.NAME if sn == 1 else f"stos_tiled_journal.shard{si}of{sn}.jsonl"
+    if pyramid_only:
+        have = _store_attrs(out_path).get(STORE_ATTR) if Path(out_path).exists() else None
+        n_all = int(have.get("shards", sn)) if have else sn
+        check_store(out_path, {**store_fp, "shards": n_all}, what="--pyramid-only")
+        missing = [i for i in range(n_all) if not _shard_marker(out_path, i, n_all).exists()]
+        if missing:
+            raise RuntimeError(f"--pyramid-only: shard(s) {', '.join(f'{i}/{n_all}' for i in missing)} not finished in {out_path}; run them first")
+    elif resume:
+        check_store(out_path, store_fp, what="--resume")
+    elif sn > 1 or not Path(out_path).exists() or overwrite:
+        if not (sn > 1 and Path(out_path).exists()):
+            create_output_atomically(out_path, overwrite=overwrite, journal_name=journal_name, journal_fp=fingerprint, log=log,
+                                     shape=tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
+                                     ct_multiscales=ct_multiscales, levels=levels, frame=frame, input_level=input_level,
+                                     output_stride=output_stride, extra_attrs={STORE_ATTR: store_fp})
+        check_store(out_path, store_fp, what="--shard" if sn > 1 else "output")
     else:
-        arrays = open_output(out_path, tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
-                             overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame,
-                             input_level=input_level, output_stride=output_stride)
+        raise FileExistsError(f"output already exists: {out_path}")
+    group = create_group(out_path, overwrite=False, auth=None)  # opened as it is, after the checks
+    arrays = [group[str(level)] for level in range(levels)]
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if stored is not None:
         stats["skip_mode"] = "listing"
@@ -694,12 +778,10 @@ def infer_bbox_tiled(
             if cur and (started or any(w[0] + out_span > z_from for w in cur)):
                 yield cur
 
-    fingerprint = {"bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
-                   "bf16": bool(use_autocast), "slab": int(slab), "tiles": [list(map(int, t)) for t in tiles], "frame": frame,
-                   "batching": batching, "levels": int(levels), "input_level": int(input_level), "model": _model_digest(model),
-                   "shard": [si, sn]}
-    journal = Journal(out_path, fingerprint, resume=resume or pyramid_only,
-                      name=None if sn == 1 else f"stos_tiled_journal.shard{si}of{sn}.jsonl") if not pyramid_only else None
+    journal = None
+    if not pyramid_only:
+        jpath = Path(out_path) / journal_name
+        journal = Journal(out_path, fingerprint, resume=resume or jpath.exists(), name=journal_name)
     if journal is not None:  # slabs of other shards count as done here
         journal.done |= {(t, k) for t in range(len(tiles)) for k in range(n_slabs) if not k0 <= k < k1}
     plan = []  # (tile index, tile, first z a window must reach)
@@ -806,6 +888,8 @@ def infer_bbox_tiled(
             flush(c1[0] + slab)
             if ib is not None:
                 ib.close()
+    if journal is not None and all((t, k) in journal.done for t in range(len(tiles)) for k in range(n_slabs)):
+        _write_atomic(_shard_marker(out_path, si, sn), json.dumps({STORE_ATTR: store_fp, "shard": [si, sn]}))
     lo, hi = list(off), [o + n for o, n in zip(off, shape)]
     build = pyramid_only or (sn == 1 and not journal.pyramid)
     if sn > 1:
