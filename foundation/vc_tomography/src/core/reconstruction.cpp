@@ -147,6 +147,12 @@ std::vector<T> part_of(const std::vector<T>& v, const std::array<std::size_t, 2>
     return std::vector<T>(v.begin() + static_cast<std::ptrdiff_t>(run[0]), v.begin() + static_cast<std::ptrdiff_t>(run[1]));
 }
 
+int full_slice_size(double axis, double detector_width) {
+    // Centre the axis in the slice and include the more distant detector column.
+    const double reach = std::max(axis, detector_width - 1.0 - axis);
+    return static_cast<int>(std::nearbyint(2.0 * reach)) + 1;
+}
+
 }  // namespace
 
 std::string build_revision() {
@@ -481,11 +487,7 @@ struct Reconstruction::Impl {
             width = d.traj.det_cols;
             data.push_back(std::move(d));
         }
-        // The slice reaches as far from the axis as the columns do: 2 x axis rounded to even, + 1 where the columns
-        // lie on the axis' left (the reference's layout); where they lie on its right (the axis in the first
-        // scan's left half), twice their reach on that side.
-        const double reach = std::max(axis, width - 1.0 - axis);
-        if (!cfg.grid_size) cfg.grid_size = static_cast<int>(std::nearbyint(2.0 * reach)) + 1;
+        if (!cfg.grid_size) cfg.grid_size = full_slice_size(axis, width);
         cfg.exposure_arc = exposure_arc();
         cfg.sharpness_weighting = legacy_mode ? std::string() : sharpness_weighting();
         cfg.rolling_shutter = legacy_mode ? 0.0 : rolling_shutter;
@@ -738,9 +740,8 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     }
     const double axis_column = joined.axis_column(joint_scan);
     const int f = grid.factor;
-    // The slice's grid has its centre on a pixel or between two, and the reconstruction puts the axis there: the axis'
-    // column is rounded to half a pixel of the reconstruction (the rest goes into every frame's column offset), so
-    // that rot_center is where the axis lies in the slice. (Here a stored position: of the frames read below.)
+    // Round the detector-axis column to the nearest half pixel on the reconstruction grid.
+    // Keep the residual in the per-frame column offsets. rot_center is in stored detector pixels here.
     double rot_center = grid.stored(std::nearbyint(2 * grid.read(axis_column)) / 2.0);
     // The darks and flats: the detector's files reduced at full resolution; or, where a projection store is given
     // and the detector's dark files are not on disk (a tile kept in the store alone), the store's float images at
@@ -887,7 +888,7 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     cfg.rot_center = static_cast<float>(rot_center);
     cfg.legacy_reference = false;
     apply_parameters(p, cfg, o.external_backprojector, nullptr);
-    if (!cfg.grid_size) cfg.grid_size = static_cast<int>(std::nearbyint(2.0 * rot_center)) + 1;
+    if (!cfg.grid_size) cfg.grid_size = full_slice_size(rot_center, cols);
     cfg.exposure_arc = 0.0;
     cfg.sharpness_weighting.clear();
     cfg.rolling_shutter = rad_per_row / (step_deg * (M_PI / 180.0)) * (rows - 1);

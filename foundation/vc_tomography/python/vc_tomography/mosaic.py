@@ -38,8 +38,8 @@ def tile_reconstructor(master, cal, label, device="cuda", params=None, row_origi
     lower resolution (RawReader(reduce=): decoding 3.4, 12 and 44 times faster), the darks and flats taken
     through the same low-pass (calibration.at_resolution), and the whole geometry divided by 2^reduce, nothing
     added: slice h of a reduced reconstruction is slice h 2^reduce of the full one, and its pixel at (x, y) from
-    the axis is the full one's at (x, y) 2^reduce from the axis. The result's rot_center, where the axis lies in
-    the slice, is in reduced pixels. row_origin stays in stored rows.
+    the axis is the full one's at (x, y) 2^reduce from the axis. The result's rot_center is the detector column
+    of the axis in reduced pixels. The default slice extends to the farther detector edge. row_origin stays in stored rows.
     projections: the tile's group of a projection store (STORE.zarr/<tile>, made by vc_tomography_projections_zarr): the
     helix frames are read from its level `reduce` instead of the detector's files (values within one count of those). Darks
     and flats are read from the detector's files where those are on disk, and otherwise from the store's level.

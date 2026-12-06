@@ -33,6 +33,24 @@ def test_files_without_the_joint_model_are_refused():
         G.rolling_shutter_of(old)
 
 
+def test_layout_uses_each_helix_and_their_common_frames():
+    from helpers import joint_calibration
+
+    cal = joint_calibration(["HA.h5", "TA.h5"], [10, 20], np.zeros(7), rows=32, cols=64, frames_per_turn=4, pixel_um=1)
+    # Different preceding rest lengths, helix lengths and first frames on disk.
+    for scan, offset, size, first in zip(cal["layout"]["scans"], (2, 1), (7, 6), (0, 2)):
+        scan["stretches"] = [dict(scan["stretches"][0], offset=offset, frames=size, first=first, end=size)]
+    poses = [dict(axis=np.arange(9.), row=np.arange(9.) - 2),
+             dict(axis=np.arange(7.) + 20, row=np.arange(7.) - 1 + 4)]
+    heights = [np.zeros(9), np.zeros(7)]
+    layout = G.merged_layout(cal, poses, heights)
+    assert layout["axis_first_scan"] == 5
+    np.testing.assert_array_equal(layout["measured"], [[24.5, 4.]])
+    cal["layout"]["scans"][0]["stretches"][0]["end"] = 2
+    with pytest.raises(ValueError, match="no common helix frames"):
+        G.merged_layout(cal, poses, heights)
+
+
 def test_failed_geometry_save_preserves_previous_file(tmp_path):
     import subprocess
     import sys

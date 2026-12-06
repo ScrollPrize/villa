@@ -3,11 +3,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <tuple>
 
 namespace vc_tomography {
 
 SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps) {
+    if (t.z_translation_m.empty()) throw Error("make_span_info: bad trajectory");
+    return make_span_info(t, tol_steps, t.z_translation_m.front());
+}
+
+SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps, double z_origin_m) {
     const int n = static_cast<int>(t.n());
     if (n < 2 || static_cast<int>(t.z_translation_m.size()) != n) throw Error("make_span_info: bad trajectory");
     if (!(t.z_translation_scale > 0)) throw Error("make_span_info: z_translation_scale must be positive");
@@ -24,20 +30,21 @@ SpanInfo make_span_info(const ScanTrajectory& t, double tol_steps) {
     s.x_pix_per_proj.resize(n);
     s.integer_shift_v.resize(n);
     s.fract_complement.resize(n);
-    const double zp0 = t.z_translation_m[0] / t.pixel_size_m;
+    const double zp0 = z_origin_m / t.pixel_size_m;
+    float zmin = 0.f, zmax = 0.f;
     for (int i = 0; i < n; ++i) {
         s.z_pix_per_proj[i] = static_cast<float>((t.z_translation_m[i] / t.pixel_size_m - zp0) * t.z_translation_scale);
         const double lat = t.lateral_correction_m.empty() ? 0.0 : t.lateral_correction_m[i] / t.pixel_size_m;
         s.x_pix_per_proj[i] = static_cast<float>(lat) + t.x_readjustment;
         const float trans_v = s.z_pix_per_proj[i] + t.z_readjustment + (t.row_offset.empty() ? 0.f : t.row_offset[i]);
+        zmin = std::min(zmin, trans_v);
+        zmax = std::max(zmax, trans_v);
         const int c = static_cast<int>(std::ceil(trans_v));
         s.integer_shift_v[i] = c;
         s.fract_complement[i] = static_cast<float>(c) - trans_v;
     }
-    const float zmax = *std::max_element(s.z_pix_per_proj.begin(), s.z_pix_per_proj.end());
-    const float zmin = *std::min_element(s.z_pix_per_proj.begin(), s.z_pix_per_proj.end());
-    const int top = std::max(t.det_rows, static_cast<int>(std::ceil(static_cast<float>(t.det_rows) + zmax + t.z_readjustment)));
-    const int bottom = std::min(0, static_cast<int>(std::floor(0.0f + zmin + t.z_readjustment)));
+    const int top = t.det_rows + static_cast<int>(std::ceil(zmax));
+    const int bottom = static_cast<int>(std::floor(zmin));
     s.h_first = bottom;
     const int nh = top - bottom + 1;
     s.sunshine_start.assign(nh, -1);
@@ -214,13 +221,15 @@ std::vector<int32_t> angle_subset(const std::vector<double>& a, int n_grid, doub
 }
 
 FlatInterpolation interpolate_flats(const FlatSeriesInfo& flats, float ang) {
-    const auto& fa=flats.angles_deg;
-    const int nf=static_cast<int>(fa.size());
-    if(nf==0) throw Error("flat interpolation: no flats");
-    const int i1=static_cast<int>(std::lower_bound(fa.begin(),fa.end(),ang)-fa.begin());
-    if(i1==0) return {0,0,0};
-    if(i1==nf) return {nf-1,nf-1,0};
-    return {i1-1,i1,(ang-fa[i1-1])/(fa[i1]-fa[i1-1])};
+    const auto& angles = flats.angles_deg;
+    if (angles.empty()) throw Error("flat interpolation: no flats");
+    const auto next = angles.front() > angles.back()
+        ? std::lower_bound(angles.begin(), angles.end(), ang, std::greater<float>{})
+        : std::lower_bound(angles.begin(), angles.end(), ang);
+    const int i = static_cast<int>(next - angles.begin());
+    if (next == angles.begin()) return {0, 0, 0};
+    if (next == angles.end()) return {i - 1, i - 1, 0};
+    return {i - 1, i, (ang - angles[i - 1]) / (angles[i] - angles[i - 1])};
 }
 
 std::pair<int, int> chunk_projections(const ScanTrajectory& t, const SpanInfo& s, int h_lo, int h_hi, int margin,

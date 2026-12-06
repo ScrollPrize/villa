@@ -74,6 +74,8 @@ struct SpanInfo {
 
 // float compare tolerance: angular_tolerance_steps (5 in the reference)
 SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps);
+// For a projection subset, keep the full trajectory's vertical origin.
+SpanInfo make_span_info(const ScanTrajectory& t, double angular_tolerance_steps, double z_origin_m);
 
 // intersection over scans (same z direction assumed): [lo, hi) with hi EXCLUSIVE,
 // i.e. heights lo..hi-1 can be reconstructed (the reference never uses the last valid height)

@@ -473,6 +473,13 @@ std::vector<std::int64_t> mirrored_windows(double axis, int cols, int W, int max
     return whole(linspace(lo, hi, count));
 }
 
+// Mirroring reverses the column fan, so conjugate views differ by twice its angle.
+// The fan is in units of the unsigned angular step; frame indices follow B's acquisition direction.
+double opposite_frame_shear(double fan, const StretchLayout& b) {
+    const auto& angle = b.course.angle_deg;
+    return angle[b.end - 1] < angle[b.first] ? -2 * fan : 2 * fan;
+}
+
 ViewRequest opposite_request(const StretchLayout& st, int scan, std::int64_t frame, int per_turn, double axis, int W, std::int64_t col_a, int rows, int row_a, double fan, int frames = 32) {
     ViewRequest q;
     q.label = "opposite";
@@ -483,7 +490,7 @@ ViewRequest opposite_request(const StretchLayout& st, int scan, std::int64_t fra
     q.frames = frames, q.rows = rows, q.cols = W;
     q.row_a = row_a, q.col_a = static_cast<int>(col_a);
     q.col_b = static_cast<int>(std::nearbyint(2 * axis)) - (W - 1) - static_cast<int>(col_a);
-    q.frame_shear = 2 * fan;  // the opposite view of a ray at the fan angle g lies half a turn and 2 g on
+    q.frame_shear = opposite_frame_shear(fan, st);
     return q;
 }
 
@@ -1138,7 +1145,7 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
                         q.angle_offset_deg = 180.0, q.mirror = true;
                         q.sway_px = apart, q.sway_phase_deg = phase_deg;
                         q.sway_row_deg = acq.row_time * step_deg, q.sway_rows_from_middle = acq.rows_from_middle;
-                        q.frame_shear = 2 * acq.fan;
+                        q.frame_shear = opposite_frame_shear(acq.fan, sb);
                         out.push_back(t);
                     }
             }
@@ -1206,6 +1213,8 @@ void to_stored_pixels(Acquisition& acq, GeometrySolution& solution, GeometryRepo
     // the stored rows from the middle row read to the stored middle row: (f - 1) / 2 at a reduced resolution
     const double to_middle = (rows - 1) / 2.0 - (F * (acq.rows - 1) / 2.0 + origin);
     acq.rows = rows, acq.cols = cols;
+    // Half-open row indices bound groups of f stored rows. The last group of a pyramid level can be partial.
+    for (int& boundary : acq.lit_rows) boundary = static_cast<int>(std::clamp(F * boundary, 0.0, static_cast<double>(rows)));
     acq.pixel_um /= F, acq.row_time /= F, acq.fan /= F, acq.per_depth /= F, acq.width *= f;
     for (ScanLayout& sc : acq.scans) {
         sc.mid_height *= F, sc.axis = sc.axis * F + origin, sc.on_stage[0] *= F, sc.on_stage[1] *= F, sc.across_beam *= F;

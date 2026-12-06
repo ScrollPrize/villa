@@ -259,7 +259,7 @@ struct TileOptions {
 };
 struct TileReconstruction {
     std::shared_ptr<SliceReconstructor> reconstructor;
-    double rot_center = 0;            // where the axis lies in the slice (reduced pixels)
+    double rot_center = 0;            // detector column of the rotation axis, in pixels of the frames read
     std::int64_t first_frame = 0, end_frame = 0;
     geometry::Terms terms;            // as given to the reconstructor (reduced)
     double row_origin = 0;            // stored rows

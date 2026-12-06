@@ -115,6 +115,42 @@ def test_angle_subsets(tmp_path, device):
         recon(scan, device, angle_subsets=2, angle_subset=0, legacy_reference=True, **kw)
 
 
+@pytest.mark.parametrize("sense", [-1, 1])
+def test_subsets_sample_the_same_calibrated_height(tmp_path, device, sense):
+    # Travel is +1/4 row per projection. A detector row v sees sample height v - sense * travel.
+    frames = np.arange(321)
+    travel = frames / 4.
+    height = np.arange(32) - sense * travel[:, None]
+    signal = (30000 + 200 * height).astype(np.uint16)
+    raw = np.broadcast_to(signal[:, :, None], (len(frames), 32, 24))
+    scan = raw_scan(tmp_path / "ramp.h5", raw, frames * 360. / 32, travel * .01,
+                    row_offset=(-(sense + 1) * travel).tolist())
+    target = -sense * 40
+    for subset in range(4):
+        r = recon(scan, device, n_grid=0, backprojector="fbp", angle_subsets=4, angle_subset=subset, z_interp="linear")
+        lo, hi = r.info["doable"]
+        assert lo <= target < hi
+        sino = r.reconstruct(target, target + 1, debug=True)["sino"]
+        sampled_height = (50000 * np.exp(-np.median(sino[:, 0, 10])) - 30000) / 200
+        assert sampled_height == pytest.approx(target, abs=1e-3)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_flat_drift_follows_the_rotation_direction(tmp_path, device, direction):
+    frames = np.arange(65)
+    angles = direction * frames * 360. / 64
+    levels = [20000, 40000, 30000]
+    flat_frames = [8, 24, 56]
+    transmission = 0.5
+    raw = np.rint(transmission * np.interp(frames, flat_frames, levels)).astype(np.uint16)
+    scan = raw_scan(tmp_path / "flats.h5", np.broadcast_to(raw[:, None, None], (65, 16, 24)), angles,
+                    flats=np.broadcast_to(np.float32(levels)[:, None, None], (3, 16, 24)).copy(),
+                    flat_angles_deg=angles[flat_frames])
+    r = recon(scan, device, backprojector="fbp", angle_interp="nearest")
+    sino = r.reconstruct(8, 9, debug=True)["sino"]
+    np.testing.assert_allclose(sino[:, 0, 10], -np.log(transmission), atol=5e-5)
+
+
 def rolled_scan(tmp_path, offset, slope, nu=0.2, nr=40, nd=48, c0=20.25):
     """a stationary scan whose frames show 1 + 5 % cos(2 pi nu row), displaced along the rows by `offset` and sheared
     by `slope` rows per column about column c0; with its registration (row_offset, row_slope) when `register`"""

@@ -545,6 +545,7 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
     if (I.cfg.angle_bin > 1 && I.cfg.legacy_reference) throw Error("legacy reference mode has no angular binning");
     if (I.cfg.angle_bin > 1 && I.cfg.angle_subsets != 1) throw Error("angle_bin and angle_subset cannot be combined");
     std::pair<int, int> whole_doable{0, 0};
+    std::vector<double> subset_z_origins;
     if (I.cfg.angle_subsets != 1) {
         if (I.cfg.legacy_reference) throw Error("legacy reference mode has no projection subsets");
         if (I.cfg.angle_subsets < 1 || I.cfg.angle_subset < 0 || I.cfg.angle_subset >= I.cfg.angle_subsets)
@@ -558,6 +559,7 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         for (auto& s : I.scans) {
             const std::vector<int32_t> keep = angle_subset(s.traj.angles_deg, full, phase, I.cfg.angle_subsets, I.cfg.angle_subset);
             if (keep.size() < 2) throw Error("angle_subset: no projections left");
+            subset_z_origins.push_back(s.traj.z_translation_m.front());
             auto take = [&](auto& v) {
                 if (v.empty()) return;
                 std::decay_t<decltype(v)> out(keep.size());
@@ -582,7 +584,8 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         const std::size_t plane = static_cast<std::size_t>(s.traj.det_rows) * s.traj.det_cols;
         if (s.dark.size() != plane || s.weight.size() != plane || s.flats.size() != plane * s.flat_info.angles_deg.size())
             throw Error("ScanData: calibration arrays have wrong sizes");
-        I.spans.push_back(make_span_info(s.traj, I.cfg.angular_tolerance_steps));
+        I.spans.push_back(subset_z_origins.empty() ? make_span_info(s.traj, I.cfg.angular_tolerance_steps)
+            : make_span_info(s.traj, I.cfg.angular_tolerance_steps, subset_z_origins[I.spans.size()]));
     }
     I.doable = doable_span(I.spans, I.place);
     if (I.cfg.angle_subsets != 1) {   // (a subset's wider angular tolerance may reach a few heights further, or lose a boundary slice on short scans)

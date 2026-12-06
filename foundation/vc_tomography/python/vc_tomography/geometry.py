@@ -406,8 +406,8 @@ def merged_layout(cal, poses, heights_rows, quantum=0.25, first_frame=None):
     first], measured=[(axis column, rows) of each, unrounded], axis_first_scan, quantum). first_frame: per scan, the
     first frame the reconstruction is given, from which its record's heights count.
 
-    They are the medians over the frames of the first scan's helix the calibration was made on, of the axis' column
-    in each scan and of every other scan's rows against the first's at equal frames, rounded to `quantum` pixels. The
+    Each axis is the median over its scan's calibrated frames. Relative rows for helices are median differences at
+    matching frame indices within both helices. The placement is rounded to `quantum` pixels. The
     frame is a nominal one: every projection's own axis and row are in its terms (reconstruction_terms), which are
     counted from this frame, so the rounding moves nothing; it fixes the slices' grid, and it is what mode
     legacy_reference, which has no terms per projection, places the scans by (one axis and one vector, on the grid

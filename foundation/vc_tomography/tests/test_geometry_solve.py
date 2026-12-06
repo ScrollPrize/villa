@@ -848,6 +848,33 @@ def _layout(rows, cols, per_turn, travel, axis, stretches, sense=-1.0, second_ax
     return G.acquisition(dict(rows=rows, cols=cols, per_turn=per_turn, row_sign=sense, fan=1e-5, width=512, scans=scans))
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("fan", [-.002, .002])
+def test_opposite_views_match_the_fan_in_both_sweep_directions(direction, fan):
+    frames = np.arange(1080)
+    stretch = dict(name="helix", helix=True, angle_deg=direction * frames, rows=-frames / 10.)
+    scans = [dict(name="main", axis=512., stretches=[stretch]),
+             dict(name="tile", axis=512., stretches=[stretch], moved_on_stage=True, on_stage=[128., 0.])]
+    acq = dict(rows=1024, cols=1024, per_turn=360, width=128, fan=fan, scans=scans)
+    places = dict(scans=[dict(axis=512.), dict(axis=512., d=[128., 0.])])
+    for plan in [G.plan_comparisons(acq), G.plan_tiles(acq, places, [(0, 1)])]:
+        mirrored = [p for p in plan if p["mirror"]]
+        assert mirrored
+        # A step across mirrored columns contributes opposite fan angles to the two rays.
+        for p in mirrored:
+            assert direction * p["frame_shear"] - fan == pytest.approx(fan)
+
+
+@pytest.mark.parametrize("origin,stored_rows,lit,expected", [
+    (0.5, 2048, [100, 900], [200, 1800]), (0., 2047, [100, 1024], [200, 2047]),
+])
+def test_stored_calibration_scales_lit_row_boundaries(origin, stored_rows, lit, expected):
+    stretch = dict(name="helix", helix=True, angle_deg=[0., 1.], rows=[0., 0.])
+    acq = dict(rows=1024, cols=1024, lit_rows=lit, scans=[dict(name="main", axis=512., stretches=[stretch])])
+    _, layout = G.to_stored_pixels(acq, dict(scans=[dict(axis=512.)]), stored_rows, 2048, 2, origin)
+    assert layout["lit_rows"] == expected
+
+
 def test_plan_of_a_helix_alone_stays_in_the_strip():
     """Paris4's layout: a helix of which three turns are on disk, the axis 306 columns from the detector's edge, a
     turn's travel 65 rows short of the detector's height."""
