@@ -115,7 +115,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 
 ## Large boxes: tiled inference
 
-`--bbox` normally keeps float32 sum and weight arrays for the whole box in RAM. With `--max-ram-gb` the same windows are evaluated in the same batches, but the result is streamed z-slab by z-slab into an OME-Zarr (`stos/tiled.py`), so a box of any size runs in bounded memory. `--bbox` is then given in level-0 voxels.
+`--bbox` normally keeps float32 sum and weight arrays for the whole box in RAM. With `--max-ram-gb` the same windows are evaluated in the same batches, but the result is streamed z-slab by z-slab into an OME-Zarr (`stos/tiled.py`), so a box of any size runs within the given RAM budget (two overnight boxes of 345 and 339 GVox from S3 with `--max-ram-gb 12`: peak RSS 11.6 and 10.4 GiB). `--bbox` is then given in level-0 voxels.
 
 ```bash
 uv run --extra models python -m vesuvius.ink_detection.stos.infer \
@@ -127,7 +127,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/paris4_ink.zarr
 ```
 
-**Exactness.** The output is bit-identical to `--bbox` without `--max-ram-gb` (same precision, same batch size), whatever the slab and tile sizes, with and without `--skip-empty`, and after an interrupted run is resumed. Checked on PHercParis4 (CPU and RTX 3080, fp32 and bf16, forced seams with ≥ 4 slab and tile boundaries: max |Δ| 0) and by the tests in `tests/ink_detection/test_stos_tiled_infer.py`. Bit-identity across y/x tiles holds because each tile evaluates exactly the batches the untiled run forms and keeps its share; with other batch compositions CPU kernels may round the last bit differently (≤ 1 grey level).
+**Exactness.** The output is bit-identical to `--bbox` without `--max-ram-gb` (same precision, same batch size), whatever the slab and tile sizes, with and without `--skip-empty`, and after an interrupted run is resumed. Checked on PHercParis4 (CPU and RTX 3080, fp32 and bf16, forced seams with ≥ 4 slab and tile boundaries, and on the GPU with 9 and 16 forced y/x tiles that read 1 848 and 2 814 windows of neighbouring tiles: max |Δ| 0; a 345 GVox run killed with `kill -9` after 25 min and resumed matched an uninterrupted control bit for bit over 10 slabs, 0.7 GVox) and by the tests in `tests/ink_detection/test_stos_tiled_infer.py`. Bit-identity across y/x tiles holds because each tile evaluates exactly the batches the untiled run forms and keeps its share; with other batch compositions CPU kernels may round the last bit differently (≤ 1 grey level).
 
 **Options.**
 
@@ -144,34 +144,33 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 
 | Input | Precision, batch | MVox/s (level-0 voxels of the box) | VRAM peak | Host RAM |
 |---|---|---|---|---|
-| local copy | float32, 8 | 19.8 (`--bbox` without tiling: 20.6) | 0.93 GB | ≤ 3.5 GB |
+| local copy | float32, 8 | 19.8 (`--bbox` without tiling: 20.6) | 0.93 GB | ≤ 3.5 GB (peak RSS) |
 | local copy | bfloat16, 16 | 23.3 | 1.59 GB | |
 | S3, no disk cache, `--skip-empty` | float32, 8 | 14.8 | 0.93 GB | 6.7 GB (`--max-ram-gb 8`) |
-| S3, overnight run, 345 GVox | float32, 8 | <!-- NACHT: MVox/s --> | | <!-- NACHT --> |
+| S3, two overnight boxes (345 and 339 GVox, 69 % occupied), `--skip-empty`, `--max-ram-gb 12` | float32, 8 | 20.2 and 21.6 (over occupied chunks: 14.0 and 14.7) | 0.93 GB | 11.6 and 10.4 GiB (peak RSS) |
 
-Batch 16 or 32 in float32 is not faster and differs from batch 8 by ≤ 1 grey level in 0.18 % of voxels; `cudnn.benchmark` changes nothing.
+The tiled run is about 4 % slower than `--bbox` from a local copy (19.8 vs 20.6 MVox/s). Not measured separately; most likely the uint8 conversion, compression and write of each finished slab, which run in the main thread between batches. Batch 16 or 32 in float32 is not faster and differs from batch 8 by ≤ 1 grey level in 0.18 % of voxels; `cudnn.benchmark` changes nothing.
 
-**Network use.** The public 2.4 µm volumes are stored uncompressed (`"compressor": null`, 1 byte per voxel; empty chunks are absent). On a 192 × 384 × 384 box (median of three rounds, each mode in its own process, no disk cache):
+**Network use.** The public 2.4 µm volumes are stored uncompressed (`"compressor": null`, 1 byte per voxel; empty chunks are absent). On a 192 × 384 × 384 box (no disk cache, each run in its own process, median of three rounds; bytes counted inside the process at the HTTP layer; time includes opening the volume; all runs bit-identical):
 
 | Mode | Time | Downloaded |
 |---|---|---|
-| `--bbox` without `--max-ram-gb` (every window reads its own region) | 55.0 s | 880 MB |
-| `--max-ram-gb` (each chunk read once per tile) | 4.4 s | 104 MB |
-| `--max-ram-gb --skip-empty` | 4.9 s | 86 MB |
+| `--bbox` without `--max-ram-gb` (every window reads its own region) | 50.1 s | 858 MB |
+| `--max-ram-gb` (each chunk read once per tile) | 8.0 s | 101 MB |
+| `--max-ram-gb --skip-empty` | 5.9 s | 84 MB |
 
-On a large box the tiled run reads about 1.6 bytes per level-0 voxel of the box (the box plus the window margin), so each MVox/s needs about 1.6 MB/s: at 15 MVox/s the run downloads about 23 MB/s. Parallel requests (4, 8 or 16) changed neither speed (14.8 to 15.1 MVox/s) nor GPU load (62 to 64 %), so the connection, not the GPU, was the limit.
+On the two overnight boxes (896 × 19200 × 19712 and 768 × 19712 × 22784 level-0 voxels, `--skip-empty`, 4.4 and 4.8 h) the tiled run downloaded 1.20 and 1.27 bytes per level-0 voxel of the box, or 1.75 and 1.83 per voxel of the occupied chunks (the box plus the window margin; the second box includes the part recomputed after the kill test), at 25.9 and 25.6 MB/s with 0 retried reads (machine-wide counter, nothing else used the network; on the small box above the machine counter was 2–3 % above the process count). The GPU was busy 72 % of the time. So each MVox/s over occupied chunks needs about 1.75 MB/s, and a home connection of about 25 MB/s, not the GPU, sets the speed from S3. Parallel requests (4, 8 or 16) changed neither speed (14.8 to 15.1 MVox/s) nor GPU load (62 to 64 %) on a smaller box.
 
-**Whole scrolls.** Time on one RTX 3080 at 18 MVox/s over the occupied chunks only (`--skip-empty`; occupancy from the level-5 pyramid), and the download that implies:
+**Whole scrolls.** Time over the occupied chunks only (`--skip-empty`; occupancy from the level-5 pyramid) on one RTX 3080, from a local copy at 19.8 MVox/s and from S3 at the 14.7 MVox/s measured overnight (≈ 25 MB/s), and the download at 1.75 bytes per occupied voxel:
 
-| Volume (2.4 µm) | Level-0 shape | Occupied | 1 GPU | 4 GPUs (`--shard`) | Download |
+| Volume (2.4 µm) | Level-0 shape | Occupied | 1 GPU, local copy | 1 GPU, S3 at 25 MB/s | Download |
 |---|---|---|---|---|---|
-| PHerc1667 | 37076 × 15229 × 15229 | 24 % | ≈ 32 h | ≈ 8 h | ≈ 2.1 TB |
-| PHerc0332 | 33592 × 15761 × 15761 | 24 % | ≈ 30 h | ≈ 8 h | ≈ 2.0 TB |
-| PHercParis4 | 75784 × 32693 × 32693 | 26 % | ≈ 13 days | ≈ 3.4 days | ≈ 21 TB |
+| PHerc1667 | 37076 × 15229 × 15229 | 24 % | ≈ 29 h | ≈ 39 h | ≈ 3.6 TB |
+| PHerc0332 | 33592 × 15761 × 15761 | 24 % | ≈ 28 h | ≈ 37 h | ≈ 3.5 TB |
+| PHercParis4 | 75784 × 32693 × 32693 | 26 % | ≈ 12 days | ≈ 16 days | ≈ 36 TB |
 
-The stride-4 output compresses well: a 3.6 GVox box with ink wrote 19 MB (all levels).
+With `--shard I/N` the time divides by the number of GPUs, as long as each has its own connection or local copy.
 
-**Harvesting labels.** stos output is a natural source of pseudo-labels for 2D and 3D ink models. Regions reserved by the current prize rules must not be used for that (see the 3D Ink Detection Prize terms on scrollprize.org, which reserve the highest-z third of the Grand Prize volumes); this tool does not enforce it.
+The stride-4 output compresses well: each overnight box (≈ 340 GVox of input) wrote 1.2 GB (all levels).
 
-<!-- E: Bild der Ausgabe in VC3D über dem CT (Screenshot So 06.12.) -->
-<!-- E: Abschnitt "Harvesting: from tiled inference to surface images" (End-to-End-Beleg: vc_render_tifxyz vs --tifxyz, Korrelation/IoU/Versatz) -->
+**Harvesting labels.** stos output is a natural source of pseudo-labels for 2D and 3D ink models. Regions reserved by the current prize rules must not be used for that. The [3D Ink Detection Prize terms](https://scrollprize.org/prizes#3d-ink-detection-prize) reserve the highest-z third of each 8–9 µm volume listed under the 2027 Grand Prize, plus any other scan, at any resolution, covering the same physical region, and no data from them may be used for training in any form, including pseudo-labels. This tool does not enforce it; check the current terms before harvesting.
