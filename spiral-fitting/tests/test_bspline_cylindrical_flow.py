@@ -6,7 +6,7 @@ import scipy.ndimage
 import torch
 
 import flow_triton
-from flow_fields import BSplineCylindricalFlowField
+from flow_fields import BSplineCylindricalFlowField, CylindricalFlowField
 
 
 def _points_from_cylindrical(z_cont, r_cont, phi, nz, nr):
@@ -169,6 +169,48 @@ class BSplineCylindricalGradientTests(unittest.TestCase):
         torch.testing.assert_close(flow.flows[0].grad, reference_lr.grad)
         torch.testing.assert_close(flow.flows[1].grad, reference_hr.grad)
         self.assertIsNone(flow._pending_field_graphs)
+
+    def _accumulator_and_reference(self, dtype):
+        # The training sampler of CylindricalFlowField (persistent accumulator)
+        # and the plain _sample_lattice on a copy of the parameters, both
+        # backpropagated from the same loss.
+        torch.manual_seed(5)
+        flow = CylindricalFlowField(torch.tensor([12, 12, 12]), num_stages=2).to(dtype)
+        with torch.no_grad():
+            flow.flows[0].normal_(std=0.1)
+            flow.flows[1].normal_(std=0.1)
+        pts = torch.rand(53, 3, dtype=dtype, requires_grad=True)
+        ref_pts = pts.detach().clone().requires_grad_(True)
+        ref = [p.detach().clone().requires_grad_(True) for p in flow.flows]
+        ref_out = 0.
+        for param, num_phi, offsets in ((ref[0], flow._lr_num_phi, flow._lr_offsets),
+                                        (ref[1], flow._hr_num_phi, flow._hr_offsets)):
+            n0 = int(num_phi[0])
+            field = torch.cat([torch.zeros_like(param[1][..., :n0]), param[1][..., n0:]], dim=-1)
+            ref_out = ref_out + CylindricalFlowField._sample_lattice(field, num_phi, offsets, ref_pts)
+        ref_out.square().mean().backward()
+        out = flow.get_sampler(1)(pts)
+        self.assertTrue(flow._cyl_acc_armed)
+        out.square().mean().backward()
+        flow.apply_accumulated_field_grad()
+        return flow, pts, out, ref, ref_pts, ref_out
+
+    def test_accumulator_backward_matches_eager_indexing(self):
+        # Outputs and every gradient match indexing.
+        flow, pts, out, ref, ref_pts, ref_out = self._accumulator_and_reference(torch.float32)
+        torch.testing.assert_close(out, ref_out, rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(pts.grad, ref_pts.grad, rtol=1e-5, atol=1e-7)
+        for param, reference in zip(flow.flows, ref):
+            torch.testing.assert_close(param.grad, reference.grad, rtol=1e-5, atol=1e-7)
+
+    def test_accumulator_backward_float64_differs_only_in_summation_order(self):
+        # In float64 the forward is identical and the gradients agree to 1e-10
+        # relative: the only difference is the order of the additions.
+        flow, pts, out, ref, ref_pts, ref_out = self._accumulator_and_reference(torch.float64)
+        np.testing.assert_array_equal(out.detach().numpy(), ref_out.detach().numpy())
+        torch.testing.assert_close(pts.grad, ref_pts.grad, rtol=1e-10, atol=1e-14)
+        for param, reference in zip(flow.flows, ref):
+            torch.testing.assert_close(param.grad, reference.grad, rtol=1e-10, atol=1e-14)
 
     def test_eager_integrator_matches_manual_sampler_loop(self):
         # On CPU the inherited integrator runs the eager slab loop over the
