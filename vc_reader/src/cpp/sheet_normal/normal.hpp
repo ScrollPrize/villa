@@ -52,9 +52,15 @@
 #endif
 
 #if VCR_SHEET_AVX2_RUNTIME
-// Target AVX2 without FMA so float32 filters keep unfused rounding like CUDA (--fmad=false).
+#ifdef __FMA__
+// Match the translation unit's FMA availability so contraction agrees with plain C++ code.
+#define VCR_SHEET_AVX2_ENTRY inline __attribute__((noinline, target("avx2,fma")))
+#define VCR_SHEET_AVX2_HELPER inline __attribute__((target("avx2,fma")))
+#else
+// Target AVX2 without FMA so float32 filters match non-FMA builds.
 #define VCR_SHEET_AVX2_ENTRY inline __attribute__((noinline, target("avx2")))
 #define VCR_SHEET_AVX2_HELPER inline __attribute__((target("avx2")))
+#endif
 #else
 #define VCR_SHEET_AVX2_ENTRY inline
 #define VCR_SHEET_AVX2_HELPER inline
@@ -312,8 +318,26 @@ inline void prepare_driver(
     inv_denom_fn(mags, out_floor, inv_denom);
 }
 
-// ------------------------- AVX2 unfused CPU kernels -------------------------
+// ---------------------------- AVX2 CPU kernels ----------------------------
 #if VCR_SHEET_HAS_AVX2
+// Use vector arithmetic operators on GCC/Clang so FMA contraction matches the build's
+// floating-point contraction mode (identical to plain C++ scalar multiply-accumulate).
+VCR_SHEET_AVX2_HELPER __m256 mul_add_ps(__m256 acc, __m256 a, __m256 b) {
+#if defined(__GNUC__) || defined(__clang__)
+    return acc + a * b;
+#else
+    return _mm256_add_ps(acc, _mm256_mul_ps(a, b));
+#endif
+}
+
+VCR_SHEET_AVX2_HELPER __m256d mul_add_pd(__m256d acc, __m256d a, __m256d b) {
+#if defined(__GNUC__) || defined(__clang__)
+    return acc + a * b;
+#else
+    return _mm256_add_pd(acc, _mm256_mul_pd(a, b));
+#endif
+}
+
 VCR_SHEET_AVX2_HELPER double hsum256_pd(__m256d v) {
     const __m128d lo = _mm256_castpd256_pd128(v);
     const __m128d hi = _mm256_extractf128_pd(v, 1);
@@ -345,12 +369,12 @@ VCR_SHEET_AVX2_ENTRY void eval_pass0_avx2(
                 const __m256d wgx = _mm256_mul_pd(w, gx);
                 const __m256d wgy = _mm256_mul_pd(w, gy);
                 const __m256d wgz = _mm256_mul_pd(w, gz);
-                s0 = _mm256_add_pd(s0, _mm256_mul_pd(wgx, gx));
-                s1 = _mm256_add_pd(s1, _mm256_mul_pd(wgx, gy));
-                s2 = _mm256_add_pd(s2, _mm256_mul_pd(wgx, gz));
-                s3 = _mm256_add_pd(s3, _mm256_mul_pd(wgy, gy));
-                s4 = _mm256_add_pd(s4, _mm256_mul_pd(wgy, gz));
-                s5 = _mm256_add_pd(s5, _mm256_mul_pd(wgz, gz));
+                s0 = mul_add_pd(s0, wgx, gx);
+                s1 = mul_add_pd(s1, wgx, gy);
+                s2 = mul_add_pd(s2, wgx, gz);
+                s3 = mul_add_pd(s3, wgy, gy);
+                s4 = mul_add_pd(s4, wgy, gz);
+                s5 = mul_add_pd(s5, wgz, gz);
                 s6 = _mm256_add_pd(s6, w);
             }
             const double w = wx[32];
@@ -402,12 +426,12 @@ VCR_SHEET_AVX2_ENTRY void eval_refine_avx2(
                 const __m256d wgx = _mm256_mul_pd(w, gx);
                 const __m256d wgy = _mm256_mul_pd(w, gy);
                 const __m256d wgz = _mm256_mul_pd(w, gz);
-                s0 = _mm256_add_pd(s0, _mm256_mul_pd(wgx, gx));
-                s1 = _mm256_add_pd(s1, _mm256_mul_pd(wgx, gy));
-                s2 = _mm256_add_pd(s2, _mm256_mul_pd(wgx, gz));
-                s3 = _mm256_add_pd(s3, _mm256_mul_pd(wgy, gy));
-                s4 = _mm256_add_pd(s4, _mm256_mul_pd(wgy, gz));
-                s5 = _mm256_add_pd(s5, _mm256_mul_pd(wgz, gz));
+                s0 = mul_add_pd(s0, wgx, gx);
+                s1 = mul_add_pd(s1, wgx, gy);
+                s2 = mul_add_pd(s2, wgx, gz);
+                s3 = mul_add_pd(s3, wgy, gy);
+                s4 = mul_add_pd(s4, wgy, gz);
+                s5 = mul_add_pd(s5, wgz, gz);
                 s6 = _mm256_add_pd(s6, w);
             }
             const double w = (ex[32] * _mm256_cvtsd_f64(p)) * invd_row[32];
@@ -446,62 +470,21 @@ VCR_SHEET_AVX2_ENTRY void convert_plane_avx2(const T* VCR_SHEET_RESTRICT src, fl
     }
 }
 
-VCR_SHEET_AVX2_HELPER void xpass_13_avx2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
+VCR_SHEET_AVX2_HELPER void xpass_avx2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], float* VCR_SHEET_RESTRICT out) {
     alignas(32) float m0[40]{}, m1[40]{}, m2[40]{};
     deinterleave_row(yrow, 0, m0, m1, m2);
-    const __m256 t0 = _mm256_set1_ps(taps[0]),  t1 = _mm256_set1_ps(taps[1]),  t2 = _mm256_set1_ps(taps[2]);
-    const __m256 t3 = _mm256_set1_ps(taps[3]),  t4 = _mm256_set1_ps(taps[4]),  t5 = _mm256_set1_ps(taps[5]);
-    const __m256 t6 = _mm256_set1_ps(taps[6]),  t7 = _mm256_set1_ps(taps[7]),  t8 = _mm256_set1_ps(taps[8]);
-    const __m256 t9 = _mm256_set1_ps(taps[9]),  t10 = _mm256_set1_ps(taps[10]), t11 = _mm256_set1_ps(taps[11]);
-    const __m256 t12 = _mm256_set1_ps(taps[12]);
+    const float* const ptrs[13] = {
+        m0, m1, m2, m0 + 1, m1 + 1, m2 + 1, m0 + 2, m1 + 2, m2 + 2, m0 + 3, m1 + 3, m2 + 3, m0 + 4
+    };
     for (int x = 0; x < 32; x += 8) {
         __m256 v = _mm256_setzero_ps();
-        v = _mm256_add_ps(v, _mm256_mul_ps(t0,  _mm256_loadu_ps(m0 + x)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t1,  _mm256_loadu_ps(m1 + x)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t2,  _mm256_loadu_ps(m2 + x)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t3,  _mm256_loadu_ps(m0 + x + 1)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t4,  _mm256_loadu_ps(m1 + x + 1)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t5,  _mm256_loadu_ps(m2 + x + 1)));
-        if (!skip_mid) v = _mm256_add_ps(v, _mm256_mul_ps(t6, _mm256_loadu_ps(m0 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t7,  _mm256_loadu_ps(m1 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t8,  _mm256_loadu_ps(m2 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t9,  _mm256_loadu_ps(m0 + x + 3)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t10, _mm256_loadu_ps(m1 + x + 3)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t11, _mm256_loadu_ps(m2 + x + 3)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t12, _mm256_loadu_ps(m0 + x + 4)));
+        for (int j = 0; j < 13; ++j)
+            v = mul_add_ps(v, _mm256_set1_ps(taps[j]), _mm256_loadu_ps(ptrs[j] + x));
         _mm256_storeu_ps(out + x, v);
     }
     float v = 0.f;
-    v += taps[0]*m0[32]; v += taps[1]*m1[32]; v += taps[2]*m2[32];
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34];
-    v += taps[9]*m0[35]; v += taps[10]*m1[35]; v += taps[11]*m2[35];
-    v += taps[12]*m0[36];
-    out[32] = v;
-}
-
-VCR_SHEET_AVX2_HELPER void xpass_7_avx2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
-    alignas(32) float m0[40]{}, m1[40]{}, m2[40]{};
-    deinterleave_row(yrow, 1, m0, m1, m2);
-    const __m256 t3 = _mm256_set1_ps(taps[3]), t4 = _mm256_set1_ps(taps[4]), t5 = _mm256_set1_ps(taps[5]);
-    const __m256 t6 = _mm256_set1_ps(taps[6]), t7 = _mm256_set1_ps(taps[7]), t8 = _mm256_set1_ps(taps[8]);
-    const __m256 t9 = _mm256_set1_ps(taps[9]);
-    for (int x = 0; x < 32; x += 8) {
-        __m256 v = _mm256_setzero_ps();
-        v = _mm256_add_ps(v, _mm256_mul_ps(t3, _mm256_loadu_ps(m0 + x + 1)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t4, _mm256_loadu_ps(m1 + x + 1)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t5, _mm256_loadu_ps(m2 + x + 1)));
-        if (!skip_mid) v = _mm256_add_ps(v, _mm256_mul_ps(t6, _mm256_loadu_ps(m0 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t7, _mm256_loadu_ps(m1 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t8, _mm256_loadu_ps(m2 + x + 2)));
-        v = _mm256_add_ps(v, _mm256_mul_ps(t9, _mm256_loadu_ps(m0 + x + 3)));
-        _mm256_storeu_ps(out + x, v);
-    }
-    float v = 0.f;
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34]; v += taps[9]*m0[35];
+    for (int j = 0; j < 13; ++j)
+        v += taps[j] * yrow[3 * 32 + j];
     out[32] = v;
 }
 
@@ -514,59 +497,45 @@ VCR_SHEET_AVX2_ENTRY void zpass_slice_avx2(const float* const planes[13], const 
         const int off = py * row_stride;
         float* r0 = z0 + off;
         float* r1 = z1 + off;
+        std::memset(r0, 0, row_stride * sizeof(float));
+        std::memset(r1, 0, row_stride * sizeof(float));
         if (py >= 3 && py <= 105) {
             float* r2 = z2 + off;
             float* r3 = z3 + off;
-            for (int xx = 0; xx < row_stride; xx += 8) {
-                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-                __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-                for (int j = 0; j < 3; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
+            std::memset(r2, 0, row_stride * sizeof(float));
+            std::memset(r3, 0, row_stride * sizeof(float));
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const __m256 w0 = _mm256_set1_ps(k.taps[0][j]);
+                const __m256 w1 = _mm256_set1_ps(k.taps[1][j]);
+                if (j >= 3 && j < 10) {
+                    const __m256 w2 = _mm256_set1_ps(k.taps[2][j]);
+                    const __m256 w3 = _mm256_set1_ps(k.taps[3][j]);
+                    for (int xx = 0; xx < row_stride; xx += 8) {
+                        const __m256 v = _mm256_loadu_ps(p + xx);
+                        _mm256_storeu_ps(r0 + xx, mul_add_ps(_mm256_loadu_ps(r0 + xx), w0, v));
+                        _mm256_storeu_ps(r1 + xx, mul_add_ps(_mm256_loadu_ps(r1 + xx), w1, v));
+                        _mm256_storeu_ps(r2 + xx, mul_add_ps(_mm256_loadu_ps(r2 + xx), w2, v));
+                        _mm256_storeu_ps(r3 + xx, mul_add_ps(_mm256_loadu_ps(r3 + xx), w3, v));
+                    }
+                } else {
+                    for (int xx = 0; xx < row_stride; xx += 8) {
+                        const __m256 v = _mm256_loadu_ps(p + xx);
+                        _mm256_storeu_ps(r0 + xx, mul_add_ps(_mm256_loadu_ps(r0 + xx), w0, v));
+                        _mm256_storeu_ps(r1 + xx, mul_add_ps(_mm256_loadu_ps(r1 + xx), w1, v));
+                    }
                 }
-                for (int j = 3; j < 6; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
-                    a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(k.taps[2][j]), v));
-                    a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(k.taps[3][j]), v));
-                }
-                {
-                    const __m256 v = _mm256_loadu_ps(planes[6] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][6]), v));
-                    a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(k.taps[2][6]), v));
-                }
-                for (int j = 7; j < 10; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
-                    a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_set1_ps(k.taps[2][j]), v));
-                    a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_set1_ps(k.taps[3][j]), v));
-                }
-                for (int j = 10; j < 13; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
-                }
-                _mm256_storeu_ps(r0 + xx, a0); _mm256_storeu_ps(r1 + xx, a1);
-                _mm256_storeu_ps(r2 + xx, a2); _mm256_storeu_ps(r3 + xx, a3);
             }
         } else {
-            for (int xx = 0; xx < row_stride; xx += 8) {
-                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-                for (int j = 0; j < 6; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const __m256 w0 = _mm256_set1_ps(k.taps[0][j]);
+                const __m256 w1 = _mm256_set1_ps(k.taps[1][j]);
+                for (int xx = 0; xx < row_stride; xx += 8) {
+                    const __m256 v = _mm256_loadu_ps(p + xx);
+                    _mm256_storeu_ps(r0 + xx, mul_add_ps(_mm256_loadu_ps(r0 + xx), w0, v));
+                    _mm256_storeu_ps(r1 + xx, mul_add_ps(_mm256_loadu_ps(r1 + xx), w1, v));
                 }
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][6]), _mm256_loadu_ps(planes[6] + off + xx)));
-                for (int j = 7; j < 13; ++j) {
-                    const __m256 v = _mm256_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v));
-                }
-                _mm256_storeu_ps(r0 + xx, a0); _mm256_storeu_ps(r1 + xx, a1);
             }
         }
     }
@@ -586,74 +555,51 @@ VCR_SHEET_AVX2_ENTRY void yx_slice_avx2(const float* VCR_SHEET_RESTRICT zslice, 
         const float* z1_b = z1 + zrow_off;
         const float* z2_b = z2 + zrow_off;
         const float* z3_b = z3 + zrow_off;
-        for (int xx = 0; xx < row_stride; xx += 8) {
-            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps();
-            for (int j = 0; j < 6; ++j) {
-                const __m256 v0 = _mm256_loadu_ps(z0_b + j * row_stride + xx);
-                const __m256 v1 = _mm256_loadu_ps(z1_b + j * row_stride + xx);
-                const __m256 ws = _mm256_set1_ps(k.taps[0][j]);
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(ws, v0));
-                a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v0));
-                a2 = _mm256_add_ps(a2, _mm256_mul_ps(ws, v1));
+        std::memset(yrow, 0, sizeof(yrow));
+        for (int j = 0; j < 13; ++j) {
+            const float* r0 = z0_b + j * row_stride;
+            const float* r1 = z1_b + j * row_stride;
+            const __m256 ws = _mm256_set1_ps(k.taps[0][j]);
+            const __m256 wd = _mm256_set1_ps(k.taps[1][j]);
+            for (int xx = 0; xx < row_stride; xx += 8) {
+                const __m256 v0 = _mm256_loadu_ps(r0 + xx);
+                const __m256 v1 = _mm256_loadu_ps(r1 + xx);
+                _mm256_storeu_ps(yrow[0] + xx, mul_add_ps(_mm256_loadu_ps(yrow[0] + xx), ws, v0));
+                _mm256_storeu_ps(yrow[1] + xx, mul_add_ps(_mm256_loadu_ps(yrow[1] + xx), wd, v0));
+                _mm256_storeu_ps(yrow[2] + xx, mul_add_ps(_mm256_loadu_ps(yrow[2] + xx), ws, v1));
             }
-            {
-                const __m256 ws = _mm256_set1_ps(k.taps[0][6]);
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(ws, _mm256_loadu_ps(z0_b + 6 * row_stride + xx)));
-                a2 = _mm256_add_ps(a2, _mm256_mul_ps(ws, _mm256_loadu_ps(z1_b + 6 * row_stride + xx)));
+        }
+        for (int j = 3; j < 10; ++j) {
+            const float* r2 = z2_b + j * row_stride;
+            const float* r3 = z3_b + j * row_stride;
+            const __m256 ws = _mm256_set1_ps(k.taps[2][j]);
+            const __m256 wd = _mm256_set1_ps(k.taps[3][j]);
+            for (int xx = 0; xx < row_stride; xx += 8) {
+                const __m256 v2 = _mm256_loadu_ps(r2 + xx);
+                const __m256 v3 = _mm256_loadu_ps(r3 + xx);
+                _mm256_storeu_ps(yrow[3] + xx, mul_add_ps(_mm256_loadu_ps(yrow[3] + xx), ws, v2));
+                _mm256_storeu_ps(yrow[4] + xx, mul_add_ps(_mm256_loadu_ps(yrow[4] + xx), wd, v2));
+                _mm256_storeu_ps(yrow[5] + xx, mul_add_ps(_mm256_loadu_ps(yrow[5] + xx), ws, v3));
             }
-            for (int j = 7; j < 13; ++j) {
-                const __m256 v0 = _mm256_loadu_ps(z0_b + j * row_stride + xx);
-                const __m256 v1 = _mm256_loadu_ps(z1_b + j * row_stride + xx);
-                const __m256 ws = _mm256_set1_ps(k.taps[0][j]);
-                a0 = _mm256_add_ps(a0, _mm256_mul_ps(ws, v0));
-                a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_set1_ps(k.taps[1][j]), v0));
-                a2 = _mm256_add_ps(a2, _mm256_mul_ps(ws, v1));
-            }
-            _mm256_storeu_ps(yrow[0] + xx, a0); _mm256_storeu_ps(yrow[1] + xx, a1); _mm256_storeu_ps(yrow[2] + xx, a2);
-
-            __m256 a3 = _mm256_setzero_ps(), a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-            for (int j = 3; j < 6; ++j) {
-                const __m256 v2 = _mm256_loadu_ps(z2_b + j * row_stride + xx);
-                const __m256 v3 = _mm256_loadu_ps(z3_b + j * row_stride + xx);
-                const __m256 ws = _mm256_set1_ps(k.taps[2][j]);
-                a3 = _mm256_add_ps(a3, _mm256_mul_ps(ws, v2));
-                a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(k.taps[3][j]), v2));
-                a5 = _mm256_add_ps(a5, _mm256_mul_ps(ws, v3));
-            }
-            {
-                const __m256 ws = _mm256_set1_ps(k.taps[2][6]);
-                a3 = _mm256_add_ps(a3, _mm256_mul_ps(ws, _mm256_loadu_ps(z2_b + 6 * row_stride + xx)));
-                a5 = _mm256_add_ps(a5, _mm256_mul_ps(ws, _mm256_loadu_ps(z3_b + 6 * row_stride + xx)));
-            }
-            for (int j = 7; j < 10; ++j) {
-                const __m256 v2 = _mm256_loadu_ps(z2_b + j * row_stride + xx);
-                const __m256 v3 = _mm256_loadu_ps(z3_b + j * row_stride + xx);
-                const __m256 ws = _mm256_set1_ps(k.taps[2][j]);
-                a3 = _mm256_add_ps(a3, _mm256_mul_ps(ws, v2));
-                a4 = _mm256_add_ps(a4, _mm256_mul_ps(_mm256_set1_ps(k.taps[3][j]), v2));
-                a5 = _mm256_add_ps(a5, _mm256_mul_ps(ws, v3));
-            }
-            _mm256_storeu_ps(yrow[3] + xx, a3); _mm256_storeu_ps(yrow[4] + xx, a4); _mm256_storeu_ps(yrow[5] + xx, a5);
         }
 
         const int row_base = (zz * sites + yy) * sites;
-        xpass_13_avx2(yrow[0], k.taps[1], true,  g + 0 * count + row_base);
-        xpass_13_avx2(yrow[1], k.taps[0], false, g + 1 * count + row_base);
-        xpass_13_avx2(yrow[2], k.taps[0], false, g + 2 * count + row_base);
+        xpass_avx2(yrow[0], k.taps[1], g + 0 * count + row_base);
+        xpass_avx2(yrow[1], k.taps[0], g + 1 * count + row_base);
+        xpass_avx2(yrow[2], k.taps[0], g + 2 * count + row_base);
         float* g3 = g + 3 * count + row_base;
         float* g4 = g + 4 * count + row_base;
         float* g5 = g + 5 * count + row_base;
-        xpass_7_avx2(yrow[3], k.taps[3], true,  g3);
-        xpass_7_avx2(yrow[4], k.taps[2], false, g4);
-        xpass_7_avx2(yrow[5], k.taps[2], false, g5);
+        xpass_avx2(yrow[3], k.taps[3], g3);
+        xpass_avx2(yrow[4], k.taps[2], g4);
+        xpass_avx2(yrow[5], k.taps[2], g5);
 
         float* mrow = mags + row_base;
         for (int x = 0; x < 32; x += 4) {
             const __m256d vx = _mm256_cvtps_pd(_mm_loadu_ps(g3 + x));
             const __m256d vy = _mm256_cvtps_pd(_mm_loadu_ps(g4 + x));
             const __m256d vz = _mm256_cvtps_pd(_mm_loadu_ps(g5 + x));
-            const __m256d m2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)),
-                                             _mm256_mul_pd(vz, vz));
+            const __m256d m2 = mul_add_pd(mul_add_pd(_mm256_mul_pd(vx, vx), vy, vy), vz, vz);
             _mm_storeu_ps(mrow + x, _mm256_cvtpd_ps(_mm256_sqrt_pd(m2)));
         }
         mrow[32] = magnitude(g3[32], g4[32], g5[32]);
@@ -760,8 +706,24 @@ inline void eval_refine_portable(
 }
 #endif // !VCR_SHEET_AVX2_STATIC
 
-// ------------------------- SSE2 unfused filter kernels -------------------------
+// ---------------------------- SSE2 filter kernels ----------------------------
 #if VCR_SHEET_HAS_SSE2 && !VCR_SHEET_AVX2_STATIC
+inline __m128 mul_add_sse_ps(__m128 acc, __m128 a, __m128 b) {
+#if defined(__GNUC__) || defined(__clang__)
+    return acc + a * b;
+#else
+    return _mm_add_ps(acc, _mm_mul_ps(a, b));
+#endif
+}
+
+inline __m128d mul_add_sse_pd(__m128d acc, __m128d a, __m128d b) {
+#if defined(__GNUC__) || defined(__clang__)
+    return acc + a * b;
+#else
+    return _mm_add_pd(acc, _mm_mul_pd(a, b));
+#endif
+}
+
 template<class T>
 inline void convert_plane_sse2(const T* VCR_SHEET_RESTRICT src, float* VCR_SHEET_RESTRICT dst) {
     constexpr float inv255 = 1.f / 255.f;
@@ -786,62 +748,21 @@ inline void convert_plane_sse2(const T* VCR_SHEET_RESTRICT src, float* VCR_SHEET
     }
 }
 
-inline void xpass_13_sse2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
+inline void xpass_sse2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], float* VCR_SHEET_RESTRICT out) {
     alignas(16) float m0[40]{}, m1[40]{}, m2[40]{};
     deinterleave_row(yrow, 0, m0, m1, m2);
-    const __m128 t0 = _mm_set1_ps(taps[0]),  t1 = _mm_set1_ps(taps[1]),  t2 = _mm_set1_ps(taps[2]);
-    const __m128 t3 = _mm_set1_ps(taps[3]),  t4 = _mm_set1_ps(taps[4]),  t5 = _mm_set1_ps(taps[5]);
-    const __m128 t6 = _mm_set1_ps(taps[6]),  t7 = _mm_set1_ps(taps[7]),  t8 = _mm_set1_ps(taps[8]);
-    const __m128 t9 = _mm_set1_ps(taps[9]),  t10 = _mm_set1_ps(taps[10]), t11 = _mm_set1_ps(taps[11]);
-    const __m128 t12 = _mm_set1_ps(taps[12]);
+    const float* const ptrs[13] = {
+        m0, m1, m2, m0 + 1, m1 + 1, m2 + 1, m0 + 2, m1 + 2, m2 + 2, m0 + 3, m1 + 3, m2 + 3, m0 + 4
+    };
     for (int x = 0; x < 32; x += 4) {
         __m128 v = _mm_setzero_ps();
-        v = _mm_add_ps(v, _mm_mul_ps(t0,  _mm_loadu_ps(m0 + x)));
-        v = _mm_add_ps(v, _mm_mul_ps(t1,  _mm_loadu_ps(m1 + x)));
-        v = _mm_add_ps(v, _mm_mul_ps(t2,  _mm_loadu_ps(m2 + x)));
-        v = _mm_add_ps(v, _mm_mul_ps(t3,  _mm_loadu_ps(m0 + x + 1)));
-        v = _mm_add_ps(v, _mm_mul_ps(t4,  _mm_loadu_ps(m1 + x + 1)));
-        v = _mm_add_ps(v, _mm_mul_ps(t5,  _mm_loadu_ps(m2 + x + 1)));
-        if (!skip_mid) v = _mm_add_ps(v, _mm_mul_ps(t6, _mm_loadu_ps(m0 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t7,  _mm_loadu_ps(m1 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t8,  _mm_loadu_ps(m2 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t9,  _mm_loadu_ps(m0 + x + 3)));
-        v = _mm_add_ps(v, _mm_mul_ps(t10, _mm_loadu_ps(m1 + x + 3)));
-        v = _mm_add_ps(v, _mm_mul_ps(t11, _mm_loadu_ps(m2 + x + 3)));
-        v = _mm_add_ps(v, _mm_mul_ps(t12, _mm_loadu_ps(m0 + x + 4)));
+        for (int j = 0; j < 13; ++j)
+            v = mul_add_sse_ps(v, _mm_set1_ps(taps[j]), _mm_loadu_ps(ptrs[j] + x));
         _mm_storeu_ps(out + x, v);
     }
     float v = 0.f;
-    v += taps[0]*m0[32]; v += taps[1]*m1[32]; v += taps[2]*m2[32];
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34];
-    v += taps[9]*m0[35]; v += taps[10]*m1[35]; v += taps[11]*m2[35];
-    v += taps[12]*m0[36];
-    out[32] = v;
-}
-
-inline void xpass_7_sse2(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
-    alignas(16) float m0[40]{}, m1[40]{}, m2[40]{};
-    deinterleave_row(yrow, 1, m0, m1, m2);
-    const __m128 t3 = _mm_set1_ps(taps[3]), t4 = _mm_set1_ps(taps[4]), t5 = _mm_set1_ps(taps[5]);
-    const __m128 t6 = _mm_set1_ps(taps[6]), t7 = _mm_set1_ps(taps[7]), t8 = _mm_set1_ps(taps[8]);
-    const __m128 t9 = _mm_set1_ps(taps[9]);
-    for (int x = 0; x < 32; x += 4) {
-        __m128 v = _mm_setzero_ps();
-        v = _mm_add_ps(v, _mm_mul_ps(t3, _mm_loadu_ps(m0 + x + 1)));
-        v = _mm_add_ps(v, _mm_mul_ps(t4, _mm_loadu_ps(m1 + x + 1)));
-        v = _mm_add_ps(v, _mm_mul_ps(t5, _mm_loadu_ps(m2 + x + 1)));
-        if (!skip_mid) v = _mm_add_ps(v, _mm_mul_ps(t6, _mm_loadu_ps(m0 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t7, _mm_loadu_ps(m1 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t8, _mm_loadu_ps(m2 + x + 2)));
-        v = _mm_add_ps(v, _mm_mul_ps(t9, _mm_loadu_ps(m0 + x + 3)));
-        _mm_storeu_ps(out + x, v);
-    }
-    float v = 0.f;
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34]; v += taps[9]*m0[35];
+    for (int j = 0; j < 13; ++j)
+        v += taps[j] * yrow[3 * 32 + j];
     out[32] = v;
 }
 
@@ -854,59 +775,45 @@ inline void zpass_slice_sse2(const float* const planes[13], const Kernels& k, fl
         const int off = py * row_stride;
         float* r0 = z0 + off;
         float* r1 = z1 + off;
+        std::memset(r0, 0, row_stride * sizeof(float));
+        std::memset(r1, 0, row_stride * sizeof(float));
         if (py >= 3 && py <= 105) {
             float* r2 = z2 + off;
             float* r3 = z3 + off;
-            for (int xx = 0; xx < row_stride; xx += 4) {
-                __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
-                __m128 a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
-                for (int j = 0; j < 3; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
+            std::memset(r2, 0, row_stride * sizeof(float));
+            std::memset(r3, 0, row_stride * sizeof(float));
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const __m128 w0 = _mm_set1_ps(k.taps[0][j]);
+                const __m128 w1 = _mm_set1_ps(k.taps[1][j]);
+                if (j >= 3 && j < 10) {
+                    const __m128 w2 = _mm_set1_ps(k.taps[2][j]);
+                    const __m128 w3 = _mm_set1_ps(k.taps[3][j]);
+                    for (int xx = 0; xx < row_stride; xx += 4) {
+                        const __m128 v = _mm_loadu_ps(p + xx);
+                        _mm_storeu_ps(r0 + xx, mul_add_sse_ps(_mm_loadu_ps(r0 + xx), w0, v));
+                        _mm_storeu_ps(r1 + xx, mul_add_sse_ps(_mm_loadu_ps(r1 + xx), w1, v));
+                        _mm_storeu_ps(r2 + xx, mul_add_sse_ps(_mm_loadu_ps(r2 + xx), w2, v));
+                        _mm_storeu_ps(r3 + xx, mul_add_sse_ps(_mm_loadu_ps(r3 + xx), w3, v));
+                    }
+                } else {
+                    for (int xx = 0; xx < row_stride; xx += 4) {
+                        const __m128 v = _mm_loadu_ps(p + xx);
+                        _mm_storeu_ps(r0 + xx, mul_add_sse_ps(_mm_loadu_ps(r0 + xx), w0, v));
+                        _mm_storeu_ps(r1 + xx, mul_add_sse_ps(_mm_loadu_ps(r1 + xx), w1, v));
+                    }
                 }
-                for (int j = 3; j < 6; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
-                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_set1_ps(k.taps[2][j]), v));
-                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_set1_ps(k.taps[3][j]), v));
-                }
-                {
-                    const __m128 v = _mm_loadu_ps(planes[6] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][6]), v));
-                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_set1_ps(k.taps[2][6]), v));
-                }
-                for (int j = 7; j < 10; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
-                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_set1_ps(k.taps[2][j]), v));
-                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_set1_ps(k.taps[3][j]), v));
-                }
-                for (int j = 10; j < 13; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
-                }
-                _mm_storeu_ps(r0 + xx, a0); _mm_storeu_ps(r1 + xx, a1);
-                _mm_storeu_ps(r2 + xx, a2); _mm_storeu_ps(r3 + xx, a3);
             }
         } else {
-            for (int xx = 0; xx < row_stride; xx += 4) {
-                __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
-                for (int j = 0; j < 6; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const __m128 w0 = _mm_set1_ps(k.taps[0][j]);
+                const __m128 w1 = _mm_set1_ps(k.taps[1][j]);
+                for (int xx = 0; xx < row_stride; xx += 4) {
+                    const __m128 v = _mm_loadu_ps(p + xx);
+                    _mm_storeu_ps(r0 + xx, mul_add_sse_ps(_mm_loadu_ps(r0 + xx), w0, v));
+                    _mm_storeu_ps(r1 + xx, mul_add_sse_ps(_mm_loadu_ps(r1 + xx), w1, v));
                 }
-                a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][6]), _mm_loadu_ps(planes[6] + off + xx)));
-                for (int j = 7; j < 13; ++j) {
-                    const __m128 v = _mm_loadu_ps(planes[j] + off + xx);
-                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_set1_ps(k.taps[0][j]), v));
-                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v));
-                }
-                _mm_storeu_ps(r0 + xx, a0); _mm_storeu_ps(r1 + xx, a1);
             }
         }
     }
@@ -926,73 +833,51 @@ inline void yx_slice_sse2(const float* VCR_SHEET_RESTRICT zslice, const Kernels&
         const float* z1_b = z1 + zrow_off;
         const float* z2_b = z2 + zrow_off;
         const float* z3_b = z3 + zrow_off;
-        for (int xx = 0; xx < row_stride; xx += 4) {
-            __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps();
-            for (int j = 0; j < 6; ++j) {
-                const __m128 v0 = _mm_loadu_ps(z0_b + j * row_stride + xx);
-                const __m128 v1 = _mm_loadu_ps(z1_b + j * row_stride + xx);
-                const __m128 ws = _mm_set1_ps(k.taps[0][j]);
-                a0 = _mm_add_ps(a0, _mm_mul_ps(ws, v0));
-                a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v0));
-                a2 = _mm_add_ps(a2, _mm_mul_ps(ws, v1));
+        std::memset(yrow, 0, sizeof(yrow));
+        for (int j = 0; j < 13; ++j) {
+            const float* r0 = z0_b + j * row_stride;
+            const float* r1 = z1_b + j * row_stride;
+            const __m128 ws = _mm_set1_ps(k.taps[0][j]);
+            const __m128 wd = _mm_set1_ps(k.taps[1][j]);
+            for (int xx = 0; xx < row_stride; xx += 4) {
+                const __m128 v0 = _mm_loadu_ps(r0 + xx);
+                const __m128 v1 = _mm_loadu_ps(r1 + xx);
+                _mm_storeu_ps(yrow[0] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[0] + xx), ws, v0));
+                _mm_storeu_ps(yrow[1] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[1] + xx), wd, v0));
+                _mm_storeu_ps(yrow[2] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[2] + xx), ws, v1));
             }
-            {
-                const __m128 ws = _mm_set1_ps(k.taps[0][6]);
-                a0 = _mm_add_ps(a0, _mm_mul_ps(ws, _mm_loadu_ps(z0_b + 6 * row_stride + xx)));
-                a2 = _mm_add_ps(a2, _mm_mul_ps(ws, _mm_loadu_ps(z1_b + 6 * row_stride + xx)));
+        }
+        for (int j = 3; j < 10; ++j) {
+            const float* r2 = z2_b + j * row_stride;
+            const float* r3 = z3_b + j * row_stride;
+            const __m128 ws = _mm_set1_ps(k.taps[2][j]);
+            const __m128 wd = _mm_set1_ps(k.taps[3][j]);
+            for (int xx = 0; xx < row_stride; xx += 4) {
+                const __m128 v2 = _mm_loadu_ps(r2 + xx);
+                const __m128 v3 = _mm_loadu_ps(r3 + xx);
+                _mm_storeu_ps(yrow[3] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[3] + xx), ws, v2));
+                _mm_storeu_ps(yrow[4] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[4] + xx), wd, v2));
+                _mm_storeu_ps(yrow[5] + xx, mul_add_sse_ps(_mm_loadu_ps(yrow[5] + xx), ws, v3));
             }
-            for (int j = 7; j < 13; ++j) {
-                const __m128 v0 = _mm_loadu_ps(z0_b + j * row_stride + xx);
-                const __m128 v1 = _mm_loadu_ps(z1_b + j * row_stride + xx);
-                const __m128 ws = _mm_set1_ps(k.taps[0][j]);
-                a0 = _mm_add_ps(a0, _mm_mul_ps(ws, v0));
-                a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_set1_ps(k.taps[1][j]), v0));
-                a2 = _mm_add_ps(a2, _mm_mul_ps(ws, v1));
-            }
-            _mm_storeu_ps(yrow[0] + xx, a0); _mm_storeu_ps(yrow[1] + xx, a1); _mm_storeu_ps(yrow[2] + xx, a2);
-
-            __m128 a3 = _mm_setzero_ps(), a4 = _mm_setzero_ps(), a5 = _mm_setzero_ps();
-            for (int j = 3; j < 6; ++j) {
-                const __m128 v2 = _mm_loadu_ps(z2_b + j * row_stride + xx);
-                const __m128 v3 = _mm_loadu_ps(z3_b + j * row_stride + xx);
-                const __m128 ws = _mm_set1_ps(k.taps[2][j]);
-                a3 = _mm_add_ps(a3, _mm_mul_ps(ws, v2));
-                a4 = _mm_add_ps(a4, _mm_mul_ps(_mm_set1_ps(k.taps[3][j]), v2));
-                a5 = _mm_add_ps(a5, _mm_mul_ps(ws, v3));
-            }
-            {
-                const __m128 ws = _mm_set1_ps(k.taps[2][6]);
-                a3 = _mm_add_ps(a3, _mm_mul_ps(ws, _mm_loadu_ps(z2_b + 6 * row_stride + xx)));
-                a5 = _mm_add_ps(a5, _mm_mul_ps(ws, _mm_loadu_ps(z3_b + 6 * row_stride + xx)));
-            }
-            for (int j = 7; j < 10; ++j) {
-                const __m128 v2 = _mm_loadu_ps(z2_b + j * row_stride + xx);
-                const __m128 v3 = _mm_loadu_ps(z3_b + j * row_stride + xx);
-                const __m128 ws = _mm_set1_ps(k.taps[2][j]);
-                a3 = _mm_add_ps(a3, _mm_mul_ps(ws, v2));
-                a4 = _mm_add_ps(a4, _mm_mul_ps(_mm_set1_ps(k.taps[3][j]), v2));
-                a5 = _mm_add_ps(a5, _mm_mul_ps(ws, v3));
-            }
-            _mm_storeu_ps(yrow[3] + xx, a3); _mm_storeu_ps(yrow[4] + xx, a4); _mm_storeu_ps(yrow[5] + xx, a5);
         }
 
         const int row_base = (zz * sites + yy) * sites;
-        xpass_13_sse2(yrow[0], k.taps[1], true,  g + 0 * count + row_base);
-        xpass_13_sse2(yrow[1], k.taps[0], false, g + 1 * count + row_base);
-        xpass_13_sse2(yrow[2], k.taps[0], false, g + 2 * count + row_base);
+        xpass_sse2(yrow[0], k.taps[1], g + 0 * count + row_base);
+        xpass_sse2(yrow[1], k.taps[0], g + 1 * count + row_base);
+        xpass_sse2(yrow[2], k.taps[0], g + 2 * count + row_base);
         float* g3 = g + 3 * count + row_base;
         float* g4 = g + 4 * count + row_base;
         float* g5 = g + 5 * count + row_base;
-        xpass_7_sse2(yrow[3], k.taps[3], true,  g3);
-        xpass_7_sse2(yrow[4], k.taps[2], false, g4);
-        xpass_7_sse2(yrow[5], k.taps[2], false, g5);
+        xpass_sse2(yrow[3], k.taps[3], g3);
+        xpass_sse2(yrow[4], k.taps[2], g4);
+        xpass_sse2(yrow[5], k.taps[2], g5);
 
         float* mrow = mags + row_base;
         for (int x = 0; x < 32; x += 2) {
             const __m128d vx = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(g3 + x))));
             const __m128d vy = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(g4 + x))));
             const __m128d vz = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(g5 + x))));
-            const __m128d m2 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(vx, vx), _mm_mul_pd(vy, vy)), _mm_mul_pd(vz, vz));
+            const __m128d m2 = mul_add_sse_pd(mul_add_sse_pd(_mm_mul_pd(vx, vx), vy, vy), vz, vz);
             _mm_storel_epi64(reinterpret_cast<__m128i*>(mrow + x), _mm_castps_si128(_mm_cvtpd_ps(_mm_sqrt_pd(m2))));
         }
         mrow[32] = magnitude(g3[32], g4[32], g5[32]);
@@ -1027,55 +912,13 @@ inline void convert_plane_scalar(const T* VCR_SHEET_RESTRICT src, float* VCR_SHE
     }
 }
 
-inline void xpass_13_scalar(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
-    float m0[40]{}, m1[40]{}, m2[40]{};
-    deinterleave_row(yrow, 0, m0, m1, m2);
-    for (int x = 0; x < 32; x += 8) {
-        float v[8]{};
-        for (int l = 0; l < 8; ++l) v[l] += taps[0]*m0[x+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[1]*m1[x+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[2]*m2[x+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[3]*m0[x+1+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[4]*m1[x+1+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[5]*m2[x+1+l];
-        if (!skip_mid) for (int l = 0; l < 8; ++l) v[l] += taps[6]*m0[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[7]*m1[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[8]*m2[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[9]*m0[x+3+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[10]*m1[x+3+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[11]*m2[x+3+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[12]*m0[x+4+l];
-        for (int l = 0; l < 8; ++l) out[x+l] = v[l];
+inline void xpass_scalar(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], float* VCR_SHEET_RESTRICT out) {
+    for (int x = 0; x < sites; ++x) {
+        float v = 0.f;
+        for (int j = 0; j < 13; ++j)
+            v += taps[j] * yrow[3 * x + j];
+        out[x] = v;
     }
-    float v = 0.f;
-    v += taps[0]*m0[32]; v += taps[1]*m1[32]; v += taps[2]*m2[32];
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34];
-    v += taps[9]*m0[35]; v += taps[10]*m1[35]; v += taps[11]*m2[35];
-    v += taps[12]*m0[36];
-    out[32] = v;
-}
-
-inline void xpass_7_scalar(const float* VCR_SHEET_RESTRICT yrow, const float taps[13], bool skip_mid, float* VCR_SHEET_RESTRICT out) {
-    float m0[40]{}, m1[40]{}, m2[40]{};
-    deinterleave_row(yrow, 1, m0, m1, m2);
-    for (int x = 0; x < 32; x += 8) {
-        float v[8]{};
-        for (int l = 0; l < 8; ++l) v[l] += taps[3]*m0[x+1+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[4]*m1[x+1+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[5]*m2[x+1+l];
-        if (!skip_mid) for (int l = 0; l < 8; ++l) v[l] += taps[6]*m0[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[7]*m1[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[8]*m2[x+2+l];
-        for (int l = 0; l < 8; ++l) v[l] += taps[9]*m0[x+3+l];
-        for (int l = 0; l < 8; ++l) out[x+l] = v[l];
-    }
-    float v = 0.f;
-    v += taps[3]*m0[33]; v += taps[4]*m1[33]; v += taps[5]*m2[33];
-    if (!skip_mid) v += taps[6]*m0[34];
-    v += taps[7]*m1[34]; v += taps[8]*m2[34]; v += taps[9]*m0[35];
-    out[32] = v;
 }
 
 inline void zpass_slice_scalar(const float* const planes[13], const Kernels& k, float* VCR_SHEET_RESTRICT zslice) {
@@ -1087,55 +930,38 @@ inline void zpass_slice_scalar(const float* const planes[13], const Kernels& k, 
         const int off = py * row_stride;
         float* r0 = z0 + off;
         float* r1 = z1 + off;
+        std::memset(r0, 0, width * sizeof(float));
+        std::memset(r1, 0, width * sizeof(float));
         if (py >= 3 && py <= 105) {
             float* r2 = z2 + off;
             float* r3 = z3 + off;
-            for (int xx = 0; xx < row_stride; xx += 8) {
-                float a0[8]{}, a1[8]{}, a2[8]{}, a3[8]{};
-                for (int j = 0; j < 3; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) { const float v = s[l]; a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; }
-                }
-                for (int j = 3; j < 6; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) {
-                        const float v = s[l];
-                        a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; a2[l] += k.taps[2][j]*v; a3[l] += k.taps[3][j]*v;
+            std::memset(r2, 0, width * sizeof(float));
+            std::memset(r3, 0, width * sizeof(float));
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const float w0 = k.taps[0][j], w1 = k.taps[1][j];
+                if (j >= 3 && j < 10) {
+                    const float w2 = k.taps[2][j], w3 = k.taps[3][j];
+                    for (int xx = 0; xx < width; ++xx) {
+                        const float v = p[xx];
+                        r0[xx] += w0 * v; r1[xx] += w1 * v;
+                        r2[xx] += w2 * v; r3[xx] += w3 * v;
+                    }
+                } else {
+                    for (int xx = 0; xx < width; ++xx) {
+                        const float v = p[xx];
+                        r0[xx] += w0 * v; r1[xx] += w1 * v;
                     }
                 }
-                {
-                    const float* s = planes[6] + off + xx;
-                    for (int l = 0; l < 8; ++l) { const float v = s[l]; a0[l] += k.taps[0][6]*v; a2[l] += k.taps[2][6]*v; }
-                }
-                for (int j = 7; j < 10; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) {
-                        const float v = s[l];
-                        a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; a2[l] += k.taps[2][j]*v; a3[l] += k.taps[3][j]*v;
-                    }
-                }
-                for (int j = 10; j < 13; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) { const float v = s[l]; a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; }
-                }
-                for (int l = 0; l < 8; ++l) { r0[xx+l] = a0[l]; r1[xx+l] = a1[l]; r2[xx+l] = a2[l]; r3[xx+l] = a3[l]; }
             }
         } else {
-            for (int xx = 0; xx < row_stride; xx += 8) {
-                float a0[8]{}, a1[8]{};
-                for (int j = 0; j < 6; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) { const float v = s[l]; a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; }
+            for (int j = 0; j < 13; ++j) {
+                const float* p = planes[j] + off;
+                const float w0 = k.taps[0][j], w1 = k.taps[1][j];
+                for (int xx = 0; xx < width; ++xx) {
+                    const float v = p[xx];
+                    r0[xx] += w0 * v; r1[xx] += w1 * v;
                 }
-                {
-                    const float* s = planes[6] + off + xx;
-                    for (int l = 0; l < 8; ++l) a0[l] += k.taps[0][6]*s[l];
-                }
-                for (int j = 7; j < 13; ++j) {
-                    const float* s = planes[j] + off + xx;
-                    for (int l = 0; l < 8; ++l) { const float v = s[l]; a0[l] += k.taps[0][j]*v; a1[l] += k.taps[1][j]*v; }
-                }
-                for (int l = 0; l < 8; ++l) { r0[xx+l] = a0[l]; r1[xx+l] = a1[l]; }
             }
         }
     }
@@ -1155,54 +981,38 @@ inline void yx_slice_scalar(const float* VCR_SHEET_RESTRICT zslice, const Kernel
         const float* z1_b = z1 + zrow_off;
         const float* z2_b = z2 + zrow_off;
         const float* z3_b = z3 + zrow_off;
-        for (int xx = 0; xx < row_stride; xx += 8) {
-            float a0[8]{}, a1[8]{}, a2[8]{};
-            for (int j = 0; j < 6; ++j) {
-                const float* s0 = z0_b + j * row_stride + xx;
-                const float* s1 = z1_b + j * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a0[l] += k.taps[0][j]*s0[l]; a1[l] += k.taps[1][j]*s0[l]; a2[l] += k.taps[0][j]*s1[l]; }
+        std::memset(yrow, 0, sizeof(yrow));
+        for (int j = 0; j < 13; ++j) {
+            const float* r0 = z0_b + j * row_stride;
+            const float* r1 = z1_b + j * row_stride;
+            const float ws = k.taps[0][j], wd = k.taps[1][j];
+            for (int xx = 0; xx < width; ++xx) {
+                yrow[0][xx] += ws * r0[xx];
+                yrow[1][xx] += wd * r0[xx];
+                yrow[2][xx] += ws * r1[xx];
             }
-            {
-                const float* s0 = z0_b + 6 * row_stride + xx;
-                const float* s1 = z1_b + 6 * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a0[l] += k.taps[0][6]*s0[l]; a2[l] += k.taps[0][6]*s1[l]; }
+        }
+        for (int j = 3; j < 10; ++j) {
+            const float* r2 = z2_b + j * row_stride;
+            const float* r3 = z3_b + j * row_stride;
+            const float ws = k.taps[2][j], wd = k.taps[3][j];
+            for (int xx = 0; xx < width; ++xx) {
+                yrow[3][xx] += ws * r2[xx];
+                yrow[4][xx] += wd * r2[xx];
+                yrow[5][xx] += ws * r3[xx];
             }
-            for (int j = 7; j < 13; ++j) {
-                const float* s0 = z0_b + j * row_stride + xx;
-                const float* s1 = z1_b + j * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a0[l] += k.taps[0][j]*s0[l]; a1[l] += k.taps[1][j]*s0[l]; a2[l] += k.taps[0][j]*s1[l]; }
-            }
-            for (int l = 0; l < 8; ++l) { yrow[0][xx+l] = a0[l]; yrow[1][xx+l] = a1[l]; yrow[2][xx+l] = a2[l]; }
-
-            float a3[8]{}, a4[8]{}, a5[8]{};
-            for (int j = 3; j < 6; ++j) {
-                const float* s2 = z2_b + j * row_stride + xx;
-                const float* s3 = z3_b + j * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a3[l] += k.taps[2][j]*s2[l]; a4[l] += k.taps[3][j]*s2[l]; a5[l] += k.taps[2][j]*s3[l]; }
-            }
-            {
-                const float* s2 = z2_b + 6 * row_stride + xx;
-                const float* s3 = z3_b + 6 * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a3[l] += k.taps[2][6]*s2[l]; a5[l] += k.taps[2][6]*s3[l]; }
-            }
-            for (int j = 7; j < 10; ++j) {
-                const float* s2 = z2_b + j * row_stride + xx;
-                const float* s3 = z3_b + j * row_stride + xx;
-                for (int l = 0; l < 8; ++l) { a3[l] += k.taps[2][j]*s2[l]; a4[l] += k.taps[3][j]*s2[l]; a5[l] += k.taps[2][j]*s3[l]; }
-            }
-            for (int l = 0; l < 8; ++l) { yrow[3][xx+l] = a3[l]; yrow[4][xx+l] = a4[l]; yrow[5][xx+l] = a5[l]; }
         }
 
         const int row_base = (zz * sites + yy) * sites;
-        xpass_13_scalar(yrow[0], k.taps[1], true,  g + 0 * count + row_base);
-        xpass_13_scalar(yrow[1], k.taps[0], false, g + 1 * count + row_base);
-        xpass_13_scalar(yrow[2], k.taps[0], false, g + 2 * count + row_base);
+        xpass_scalar(yrow[0], k.taps[1], g + 0 * count + row_base);
+        xpass_scalar(yrow[1], k.taps[0], g + 1 * count + row_base);
+        xpass_scalar(yrow[2], k.taps[0], g + 2 * count + row_base);
         float* g3 = g + 3 * count + row_base;
         float* g4 = g + 4 * count + row_base;
         float* g5 = g + 5 * count + row_base;
-        xpass_7_scalar(yrow[3], k.taps[3], true,  g3);
-        xpass_7_scalar(yrow[4], k.taps[2], false, g4);
-        xpass_7_scalar(yrow[5], k.taps[2], false, g5);
+        xpass_scalar(yrow[3], k.taps[3], g3);
+        xpass_scalar(yrow[4], k.taps[2], g4);
+        xpass_scalar(yrow[5], k.taps[2], g5);
 
         float* mrow = mags + row_base;
         for (int x = 0; x < sites; ++x) mrow[x] = magnitude(g3[x], g4[x], g5[x]);
