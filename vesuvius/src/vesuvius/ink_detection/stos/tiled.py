@@ -368,18 +368,20 @@ class StoredChunks:
     """Which chunks of the input level the store holds, listed per (z, y) chunk row of the box (exact ``--skip-empty``).
 
     Open Data CT stores no chunk that is entirely empty, so a chunk missing from the listing reads as the fill value
-    anyway: skipping it changes nothing but saves one request. A box up to ``ROW_LISTING_FROM`` y chunk rows wide lists
-    each (z, y) chunk row as one prefix (``z<sep>y<sep>``, no StartAfter: unpadded chunk numbers do not sort
-    numerically) in parallel through vc_reader's ``ObjectStore.list_page`` with paging; a wider box lists the whole z
-    row (``ObjectStore.keys``). The next z row is listed in the background while the current one is read.
+    anyway: skipping it changes nothing but saves one request. A narrow box lists each (z, y) chunk row as one prefix (``z<sep>y<sep>``, no StartAfter: unpadded chunk numbers do not sort
+    numerically) in parallel through vc_reader's ``ObjectStore.list_page`` with paging; when the cost model
+    (``whole_row_is_cheaper``) says so, the whole z row is listed instead (``ObjectStore.keys``). The next z row is listed in the background while the current one is read.
     When the store cannot be listed (plain HTTP, no list permission, a failure mid-run) every chunk is read.
     """
 
-    def __init__(self, store, sep: str, *, n_y: int, log=print, label: str = "", workers: int = 16, page_keys: int = 1000):
+    def __init__(self, store, sep: str, *, n_y: int, n_x: int | None = None, log=print, label: str = "", workers: int = 16,
+                 page_keys: int = 1000):
         import threading
 
         self.store, self.sep, self.log, self.label = store, sep, log, label
         self.y_range = (0, int(n_y))
+        self.n_y = int(n_y)
+        self.chunks_per_plane = int(n_y) * int(n_x if n_x is not None else n_y)
         self.page_keys = int(page_keys)
         self.rows: dict[int, object] = {}
         self.lock = threading.Lock()
@@ -406,7 +408,8 @@ class StoredChunks:
             sep = meta.get("dimension_separator", ".")
             if sep not in (".", "/"):
                 raise ValueError(f"dimension_separator {sep!r}")
-            stored = cls(store, sep, n_y=-(-int(meta["shape"][1]) // int(meta["chunks"][1])), log=log, label=url, **kw)
+            stored = cls(store, sep, n_y=-(-int(meta["shape"][1]) // int(meta["chunks"][1])),
+                         n_x=-(-int(meta["shape"][2]) // int(meta["chunks"][2])), log=log, label=url, **kw)
             stored._list_prefix(f"0{sep}0{sep}")  # fails here, not mid-run, when listing is not permitted
         except Exception as e:  # noqa: BLE001 - any listing problem falls back to plain reads
             log(f"stos tiled: --skip-empty: cannot list {url} ({e}); reading every chunk (an absent chunk costs one request)")
@@ -432,7 +435,16 @@ class StoredChunks:
             if not token:
                 return keys
 
-    ROW_LISTING_FROM = 32  # y chunk rows; above this one paged listing of the whole z row is faster (S3, measured)
+    # Listing cost model (defaults measured on S3 from a home connection, PHercParis4 2.4 um, 06.12.2026):
+    # one (z, y) prefix costs about PREFIX_S seconds of wall time when PARALLEL of them run at once (16 in flight,
+    # ~1.7 s each -> ~0.11 s effective), one page of a whole z-row listing about PAGE_S seconds (19 pages, 3.9 s).
+    PREFIX_S, PAGE_S, PAGE_KEYS = 0.11, 0.2, 1000
+
+    def whole_row_is_cheaper(self, n_y_rows: int, chunks_per_plane: int) -> bool:
+        """Per-(z, y) prefixes cost n_y_rows * PREFIX_S; one paged z-row listing costs pages * PAGE_S, where the
+        pages hold every stored chunk of the plane. Before the first row is listed only the plane's chunk count bounds
+        that; afterwards ``chunks_per_plane`` is the stored count seen (scaled from the listed y rows)."""
+        return math.ceil(chunks_per_plane / self.PAGE_KEYS) * self.PAGE_S < n_y_rows * self.PREFIX_S
 
     def _list_whole_row(self, zc: int) -> list[str]:
         t = time.time()
@@ -444,18 +456,23 @@ class StoredChunks:
         return keys
 
     def _list_row(self, zc: int) -> set:
-        if self.y_range[1] - self.y_range[0] > self.ROW_LISTING_FROM:
+        n_rows = self.y_range[1] - self.y_range[0]
+        whole = self.whole_row_is_cheaper(n_rows, self.chunks_per_plane)
+        if whole:
             lists = [self._list_whole_row(zc)]
         else:
             lists = [f.result() for f in [self.prefix_pool.submit(self._list_prefix, f"{int(zc)}{self.sep}{yc}{self.sep}")
                                           for yc in range(*self.y_range)]]
-        got = set()
+        got, plane = set(), 0
         for keys in lists:
             for key in keys:
                 parts = key.split(self.sep)[-3:]
-                if (len(parts) == 3 and all(p.isdigit() for p in parts) and int(parts[0]) == int(zc)
-                        and self.y_range[0] <= int(parts[1]) < self.y_range[1]):
-                    got.add((int(parts[1]), int(parts[2])))
+                if len(parts) == 3 and all(p.isdigit() for p in parts) and int(parts[0]) == int(zc):
+                    plane += 1
+                    if self.y_range[0] <= int(parts[1]) < self.y_range[1]:
+                        got.add((int(parts[1]), int(parts[2])))
+        with self.lock:  # stored chunks per plane for the next decision: exact from a whole row, scaled from prefixes
+            self.chunks_per_plane = max(1, plane if whole else round(plane / max(1, n_rows) * self.n_y))
         return got
 
     def _submit(self, zc: int):

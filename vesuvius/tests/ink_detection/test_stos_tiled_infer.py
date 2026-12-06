@@ -190,15 +190,16 @@ def test_stored_chunks_parses_long_listings_and_separators() -> None:
         keys += [".zarray", ".zattrs"]
         store = _FakeStore(keys)
         stored = StoredChunks(store, sep, n_y=40, log=lambda s: None, page_keys=7)  # 40 keys per (z, y) row -> 6 pages each
-        stored.limit(0, 20, zc_last=7)  # a narrow box: one prefix per (z, y) row; no background listing after row 7
-        assert stored.row(29) == {(y, x) for y in range(20) for x in range(40)}
+        stored.limit(0, 3, zc_last=7)  # a narrow box (3 rows x 0.11 s < 2 pages x 0.2 s): one prefix per (z, y) row
+        assert stored.row(29) == {(y, x) for y in range(3) for x in range(40)}
+        assert stored.chunks_per_plane == 1600  # learned: 120 chunks in 3 of 40 rows
         assert stored.row(7) == set()  # an entirely empty row
-        assert {p for p, _ in store.calls} == {f"{z}{sep}{y}{sep}" for z in (7, 29) for y in range(20)}
-        assert stored.stats["listing_pages"] == 20 * math.ceil(40 / 7) + 20
-        assert sum(1 for p, t in store.calls if t) == 20 * (math.ceil(40 / 7) - 1)  # continued pages
+        assert {p for p, _ in store.calls} == {f"{z}{sep}{y}{sep}" for z in (7, 29) for y in range(3)}
+        assert stored.stats["listing_pages"] == 3 * math.ceil(40 / 7) + 3
+        assert sum(1 for p, t in store.calls if t) == 3 * (math.ceil(40 / 7) - 1)  # continued pages
         wide_store = _FakeStore(keys)
         wide = StoredChunks(wide_store, sep, n_y=40, log=lambda s: None)
-        wide.limit(0, 40, zc_last=29)  # wider than ROW_LISTING_FROM: the whole z row in one (paged) listing
+        wide.limit(0, 40, zc_last=29)  # 40 rows x 0.11 s > 2 pages x 0.2 s: the whole z row in one (paged) listing
         assert wide.row(29) == {(y, x) for y in range(40) for x in range(40)}
         assert wide_store.calls == [(f"29{sep}", "whole")]
         wide.close()
@@ -643,3 +644,23 @@ def test_output_without_a_record_is_not_resumed(tmp_path: Path) -> None:
     (out / ".zattrs").write_text(json.dumps(attrs))
     with pytest.raises(ValueError, match="no 'stos_tiled' record"):
         _run(model, volume, bbox, out, slab=8, resume=True)
+
+
+
+def test_listing_cost_model_crossover_on_paris4() -> None:
+    stored = StoredChunks(_FakeStore([]), "/", n_y=256, n_x=256, log=lambda s: None)
+    # PHercParis4 2.4 um level 0 at z chunk row 291: 18,756 stored chunks of 256 x 256 -> 19 pages x 0.2 s = 3.8 s
+    crossover = next(n for n in range(1, 257) if stored.whole_row_is_cheaper(n, 18_756))
+    assert 32 <= crossover <= 36  # what the probe measured (5 rows: prefixes; full width: one z-row listing)
+    # before anything is listed only the plane's chunk count bounds the pages: prefixes are kept longer
+    assert not stored.whole_row_is_cheaper(64, 256 * 256)
+    stored.close()
+
+
+def test_listing_learns_the_stored_chunks_per_plane() -> None:
+    keys = [f"5/{y}/{x}" for y in range(64) for x in range(10, 30)]  # 20 stored chunks in every y row of a 64 x 64 plane
+    stored = StoredChunks(_FakeStore(keys), "/", n_y=64, n_x=64, log=lambda s: None)
+    stored.limit(0, 8, zc_last=5)
+    assert len(stored.row(5)) == 8 * 20
+    assert stored.chunks_per_plane == 64 * 20  # scaled from the 8 listed y rows
+    stored.close()
