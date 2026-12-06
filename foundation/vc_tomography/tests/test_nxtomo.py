@@ -119,6 +119,21 @@ def test_a_record_shorter_than_its_frame_file_and_flats_at_both_ends(tmp_path):
     assert s.unwrapped_angles_deg[-1] > 360                                        # a turn and a frame, not wrapped
 
 
+def test_rotation_angle_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    expected = bliss.open_scan(str(master))
+    with h5py.File(master, "r+") as f:
+        angle = f["entry1/tomo_entry/sample/rotation_angle"]
+        angle[:] = np.deg2rad(angle[:])
+        angle.attrs["units"] = "rad"
+    actual = bliss.open_scan(str(master))
+    np.testing.assert_allclose(actual.unwrapped_angles_deg, expected.unwrapped_angles_deg, atol=1e-12, rtol=0)
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/sample/rotation_angle"].attrs["units"] = "mm"
+    with pytest.raises(ValueError, match="rotation_angle units"):
+        bliss.open_scan(str(master))
+
+
 def test_the_pixel_size_must_be_given(tmp_path):
     master, *_ = _write(tmp_path, 146079, "sample_r1c1", supplement=None)
     with pytest.raises(ValueError, match="states no pixel size.*vc_tomography_acquisition.json"):

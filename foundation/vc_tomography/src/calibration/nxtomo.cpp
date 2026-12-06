@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <sstream>
 
 #include "io/h5.hpp"
@@ -259,7 +260,13 @@ Master read_master(const std::string& path) {
     for (const std::string& p : {tomo + "/sample/rotation_angle", tomo + "/data/rotation_angle"})
         if (angle_path.empty() && is_number(f, p)) angle_path = p;
     if (angle_path.empty()) throw Error(m.path + ": no rotation_angle in " + tomo);
-    const std::vector<double> angle = h5::read_doubles(f, angle_path);
+    std::vector<double> angle = h5::read_doubles(f, angle_path);
+    const std::string angle_unit = h5::attribute_text(f, angle_path, "units");
+    if (angle_unit == "rad" || angle_unit == "radian" || angle_unit == "radians") {
+        for (double& value : angle) value *= 180.0 / std::numbers::pi;
+    } else if (!angle_unit.empty() && angle_unit != "deg" && angle_unit != "degree" && angle_unit != "degrees" && angle_unit != "°") {
+        throw Error(m.path + ": unsupported rotation_angle units '" + angle_unit + "'");
+    }
     // the frames the record describes (it may be shorter than the frame file by a frame)
     std::size_t n = std::min(key.size(), angle.size());
     if (m.frames_present) n = std::min<std::size_t>(n, static_cast<std::size_t>(m.frames_in_file));
