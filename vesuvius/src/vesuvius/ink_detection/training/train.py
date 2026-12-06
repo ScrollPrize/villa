@@ -6,11 +6,13 @@ import argparse
 from copy import deepcopy
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import random
 import time
 from typing import Any, Mapping, Sequence
+import zipfile
 
 import torch
 import torch.nn.functional as F
@@ -746,6 +748,30 @@ def _run_training(request: TrainingRequest) -> int:
     latest_val_loss = None
     latest_ema_val_loss = None
     best_checkpoint_value = None
+    best_record = config.out_dir / "best_checkpoint.json"
+    if (
+        accelerator.is_main_process
+        and request.checkpoint is not None
+        and not config.ink.checkpoint.weights_only
+        and config.best_checkpoint_metric is not None
+    ):
+        try:
+            best = json.loads(best_record.read_text(encoding="utf-8"))
+            value = best["value"]
+            # An interrupted write or a damaged best model starts from None, as before.
+            if (
+                best["metric"] == config.best_checkpoint_metric
+                and type(value) in (int, float)
+                and math.isfinite(value)
+            ):
+                best_model = (
+                    config.out_dir / f"best_{config.best_checkpoint_metric}.pth"
+                )
+                with zipfile.ZipFile(best_model) as archive:
+                    if archive.testzip() is None:
+                        best_checkpoint_value = float(value)
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+            pass
     confusion_metric = Confusion()
     progress = tqdm(
         range(start_step, config.num_iterations),
