@@ -140,6 +140,26 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
         table.primaryKey = {"run_uuid", "constraint_index"};
         table.indexes = {{{"run_uuid", "fiber_a"}, false}, {{"run_uuid", "fiber_b"}, false}};
         break;
+    case FiberGraphTable::Strips:
+        fiberTable("_strips");
+        table.columns.push_back(required("spacing", Type::Real));
+        table.columns.push_back(required("count", Type::Integer));
+        for (auto name : {"arcs", "points", "normals", "predictions"})
+            table.columns.push_back(required(name, Type::Blob));
+        table.columns.push_back(optional("weights", Type::Blob));
+        break;
+    case FiberGraphTable::StripFibers:
+        table.name = std::string(kFiberGraphSolveExtension) + "_strip_fibers";
+        table.columns = {required("run_uuid", Type::Blob), required("ordinal", Type::Integer),
+                         required("fiber_uuid", Type::Blob)};
+        table.primaryKey = {"run_uuid", "ordinal"};
+        break;
+    case FiberGraphTable::StripCells:
+        table.name = std::string(kFiberGraphSolveExtension) + "_strip_cells";
+        table.columns = {required("run_uuid", Type::Blob), required("cell", Type::Integer),
+                         required("cell_size", Type::Real), required("entries", Type::Blob)};
+        table.primaryKey = {"run_uuid", "cell"};
+        break;
     case FiberGraphTable::Metrics:
         table.name = std::string(kFiberGraphSolveExtension) + "_metrics";
         table.columns = {required("run_uuid", Type::Blob), required("iteration", Type::Integer),

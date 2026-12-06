@@ -20,7 +20,10 @@ enum class FiberGraphTable {
     // Every constraint a winding run was asked to satisfy, with what the run
     // made of it: enough to analyse the run's relations afterwards without
     // assembling them again.
-    RunConstraints
+    RunConstraints,
+    // Strip samples of a run, their fiber ordinals and spatial cell index
+    // (FiberStripSamples.hpp).
+    Strips, StripFibers, StripCells
 };
 enum class FiberGraphLayer : int64_t { Shared = 0, Intermediate = 1, Final = 2, Refined = 3 };
 
