@@ -129,7 +129,8 @@ sheet; it takes part in no sign constraint.
 2. Link overlapping surfaces: `vc_object_links --link-surface-overlaps` writes `same-surface` edges. In a store that
    holds other surfaces too (strips, other patch sets), `--surface-tag TAG` restricts the search to the tagged ones.
 3. Measure the contacts: `vc_fiber_surface_contacts config.json` reads the fibers' signed strip samples (the
-   `.vcstrip` of the sign run the solve uses, with its `.json` statement), the surface store (only the surfaces
+   sign store the solve uses, `sign_store` and optional `sign_run`: its extraction run's strip samples, signed by its
+   normal-sign run), the surface store (only the surfaces
    tagged `surface_tag`, when given) and the Lasagna winding density. Every `sample_step` voxels of arc (default 64) a fiber sample takes the nearest point of every surface
    within `radius` (default 128, the extraction's maximum distance) whose connector runs along the fiber's signed
    normal (`|cos| >= min_cosine`, default 0.1); the Lasagna winding distance along the connector (step 8 voxels)

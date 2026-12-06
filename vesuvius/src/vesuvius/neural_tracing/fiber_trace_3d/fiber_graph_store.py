@@ -63,11 +63,7 @@ def catalog_handedness(volume):
     ``z_direction_is_top_to_bottom`` and ``left_handed_coordinates`` holds."""
     try:
         from vc_reader import Catalog
-        catalog=Catalog.load()
-        record=catalog.volumes.get(str(volume)) if hasattr(catalog.volumes,'get') else None
-        if record is None:
-            matches=[v for v in catalog.volumes if getattr(v,'id',None)==str(volume)]
-            record=matches[0] if len(matches)==1 else None
+        record=Catalog.load().samples.volumes.get(id=str(volume)).record
     except Exception as error:  # offline or unknown volume: the catalog states nothing
         print(json.dumps(dict(stage='catalog_handedness_unavailable',volume=str(volume),error=str(error)[:200])),flush=True)
         return None

@@ -14,11 +14,11 @@ import re
 import time
 
 
-STAGES = ('import', 'extract', 'hvb', 'sign', 'winding', 'uv')
+STAGES = ('import', 'extract', 'hvb', 'sign', 'neighbours', 'winding', 'uv')
 STORE_KEYS = {
     'import': ('source', 'output'),
     'extract': ('fibers', 'database'),
-    **{stage: ('database', 'result_store') for stage in ('hvb', 'sign', 'winding', 'uv')},
+    **{stage: ('database', 'result_store') for stage in ('hvb', 'sign', 'neighbours', 'winding', 'uv')},
 }
 BUILTIN_PROFILES = Path(__file__).with_name('wgraph_profiles')
 
@@ -125,12 +125,12 @@ def _run_native(stage: str, config: dict):
     if stage == 'extract' and settings.get('umbilicus') and not settings.get('umbilicus_sha256'):
         from lasagna.inference_provenance import sha256_file
         settings['umbilicus_sha256'] = sha256_file(settings['umbilicus'])
-    binary = {'import': 'vc_object_import_afv', 'extract': 'vc_fiber_constraints'}[stage]
+    binary = {'import': 'vc_object_import_afv', 'extract': 'vc_fiber_constraints', 'neighbours': 'vc_fiber_neighbours'}[stage]
     return native_step(settings, stage, binary, settings, timeout=settings.get('native_timeout_seconds'))
 
 
 def run_stage(stage: str, config: dict):
-    if stage in ('import', 'extract'):
+    if stage in ('import', 'extract', 'neighbours'):
         return _run_native(stage, config)
     from vesuvius.neural_tracing.fiber_trace_3d.fiber_wgraph_stages import run_stage as run_derived_stage
     return run_derived_stage(stage, config)
