@@ -4,6 +4,7 @@
 #include "vc_reader/publication.hpp"
 #include "publication_files.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -14,7 +15,12 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 using vcr::files::publishDirectory;
@@ -53,7 +59,10 @@ static bool holds(const fs::path& dir, const std::string& tag)
 {
     for (const auto& name : kNames)
         if (get(dir / name) != tag + name) return false;
-    return std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == std::ptrdiff_t(kNames.size());
+    // On exFAT macOS keeps each file's extended attributes in a ._ file beside it.
+    std::size_t files = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) files += !entry.path().filename().string().starts_with("._");
+    return files == kNames.size();
 }
 
 // The error a call reports, empty when it succeeds.
@@ -77,6 +86,52 @@ static bool refuses(Call&& call)
         return true;
     }
     return false;
+}
+
+// Runs one save per staged directory at the same moment, in threads or in processes,
+// which share no lock, and returns the error each save reports.
+template <class Save>
+static std::vector<std::error_code> race(const std::vector<fs::path>& staged, bool processes, const Save& save)
+{
+    std::vector<std::error_code> errors(staged.size());
+#ifndef _WIN32
+    if (processes) {
+        int gate[2];
+        CHECK(::pipe(gate) == 0);
+        std::vector<pid_t> children;
+        for (const auto& from : staged) {
+            const pid_t child = ::fork();
+            CHECK(child >= 0);
+            if (child == 0) {
+                ::close(gate[1]);
+                char byte;
+                (void)!::read(gate[0], &byte, 1);  // returns once the parent closes the gate
+                const auto error = failure([&] { save(from); });
+                ::_exit(!error ? 0 : error == std::errc::file_exists ? 1 : 2);
+            }
+            children.push_back(child);
+        }
+        ::close(gate[0]);
+        ::close(gate[1]);
+        for (std::size_t i = 0; i < children.size(); ++i) {
+            int status = 0;
+            CHECK(::waitpid(children[i], &status, 0) == children[i] && WIFEXITED(status));
+            const int code = WEXITSTATUS(status);
+            if (code) errors[i] = std::make_error_code(code == 1 ? std::errc::file_exists : std::errc::io_error);
+        }
+        return errors;
+    }
+#endif
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (std::size_t i = 0; i < staged.size(); ++i)
+        threads.emplace_back([&, i] {
+            while (!go) std::this_thread::yield();
+            errors[i] = failure([&] { save(staged[i]); });
+        });
+    go = true;
+    for (auto& thread : threads) thread.join();
+    return errors;
 }
 
 int main(int argc, char** argv)
@@ -169,6 +224,59 @@ int main(int argc, char** argv)
     put(root / "file.tmp", "x");
     CHECK(refuses([&] { renameNewDirectory(root / "file.tmp", root / "h"); }) && !fs::exists(root / "h"));
     CHECK(refuses([&] { renameNewDirectory(root / "f.tmp", root / "f.tmp" / "h"); }) && holds(root / "f.tmp", "f"));
+
+    // The name is reserved before the rename, so an empty directory cannot be made there in
+    // between and then be replaced.
+    stage(root / "n.tmp", "n");
+    bool made = false;
+    renameNewDirectory(root / "n.tmp", root / "n", [&](const fs::path& from, const fs::path& to) {
+        made = fs::create_directory(to);
+        fs::rename(from, to);
+    });
+    CHECK(!made && holds(root / "n", "n") && !fs::exists(root / "n.tmp"));
+
+    // A new segment is published whole without overwrite too, and with either setting a
+    // file, a segment or an empty directory that appeared after the save began is kept.
+    stage(root / "l.tmp", "l");
+    CHECK(!failure([&] { publishStaged(root / "l.tmp", root / "l", false, false); }));
+    CHECK(holds(root / "l", "l") && !fs::exists(root / "l.tmp"));
+    put(root / "file", "file");
+    stage(root / "m.tmp", "m");
+    for (const auto& taken : {root / "file", root / "b", root / "empty"})
+        for (const bool overwrite : {false, true}) {
+            CHECK(failure([&] { publishStaged(root / "m.tmp", taken, overwrite, false); }) == std::errc::file_exists);
+            CHECK(get(root / "file") == "file" && holds(root / "b", "j") && fs::is_empty(root / "empty"));
+            CHECK(holds(root / "m.tmp", "m"));
+        }
+
+    // Saves of one new segment that run at once, as threads and as processes: exactly one
+    // publishes whole, and the others fail with file_exists and keep their staged
+    // directories. The plain rename is raced on its own too, so that runs everywhere.
+    int round = 0;
+    for (const bool processes : {false, true})
+        for (const bool plain : {false, true})
+            for (int repeat = 0; repeat < 10; ++repeat, ++round) {
+                const auto target = root / ("race" + std::to_string(round));
+                std::vector<fs::path> staged;
+                for (int i = 0; i < 4; ++i) {
+                    staged.push_back(root / ("race" + std::to_string(round) + "." + std::to_string(i)));
+                    stage(staged.back(), std::to_string(i));
+                }
+                const auto errors = race(staged, processes, [&](const fs::path& from) {
+                    if (plain) renameNewDirectory(from, target);
+                    else publishStaged(from, target, false, false);
+                });
+                int published = 0;
+                for (std::size_t i = 0; i < staged.size(); ++i) {
+                    if (errors[i]) {
+                        CHECK(errors[i] == std::errc::file_exists && holds(staged[i], std::to_string(i)));
+                        continue;
+                    }
+                    ++published;
+                    CHECK(holds(target, std::to_string(i)) && !fs::exists(staged[i]));
+                }
+                CHECK(published == 1);
+            }
 
     fs::remove_all(root);
     std::puts("publication checks passed");

@@ -90,7 +90,13 @@ void renameNewDirectory(const fs::path& source, const fs::path& destination, con
 {
     if (!fs::is_directory(fs::symlink_status(source)) || inside(source, destination))
         throw std::invalid_argument("publication needs a staged directory outside the destination");
-    if (fs::exists(fs::symlink_status(destination))) throw destinationExists(source, destination);
+    // A plain rename replaces an empty directory, so reserve the name first: mkdir fails
+    // on anything already there, and then the rename can only replace our reservation.
+    std::error_code reserved;
+    if (!fs::create_directory(destination, reserved)) {
+        if (!reserved || reserved == std::errc::file_exists) throw destinationExists(source, destination);
+        throw fs::filesystem_error("publication reservation", source, destination, reserved);
+    }
     try {
         if (rename) rename(source, destination);
         else fs::rename(source, destination);
@@ -101,6 +107,8 @@ void renameNewDirectory(const fs::path& source, const fs::path& destination, con
         if (fs::symlink_status(source, ignored).type() == fs::file_type::not_found &&
             fs::is_directory(fs::symlink_status(destination, ignored)))
             return;
+        // rmdir removes the reservation only while it is empty, never what another writer put in it.
+        fs::remove(destination, ignored);
         if (error.code() == std::errc::directory_not_empty || error.code() == std::errc::file_exists)
             throw destinationExists(source, destination);
         throw;
@@ -120,8 +128,8 @@ void publishNewDirectory(const fs::path& source, const fs::path& destination)
 
 void publishStaged(const fs::path& source, const fs::path& destination, bool overwrite, bool existed)
 {
-    if (overwrite && !existed) publishNewDirectory(source, destination);
-    else publishDirectory(source, destination, overwrite);
+    if (overwrite && existed) publishDirectory(source, destination, true);
+    else publishNewDirectory(source, destination);
 }
 }  // namespace detail
 
