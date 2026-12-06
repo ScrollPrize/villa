@@ -746,6 +746,15 @@ def _run_training(request: TrainingRequest) -> int:
     latest_val_loss = None
     latest_ema_val_loss = None
     best_checkpoint_value = None
+    best_record = config.out_dir / "best_checkpoint.json"
+    if (
+        request.checkpoint is not None
+        and not config.ink.checkpoint.weights_only
+        and best_record.is_file()
+    ):
+        best = json.loads(best_record.read_text(encoding="utf-8"))
+        if best.get("metric") == config.best_checkpoint_metric:
+            best_checkpoint_value = float(best["value"])
     confusion_metric = Confusion()
     progress = tqdm(
         range(start_step, config.num_iterations),

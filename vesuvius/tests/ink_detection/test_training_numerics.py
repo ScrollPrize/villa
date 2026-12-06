@@ -458,3 +458,94 @@ def test_real_training_entry_preserves_prepare_sync_and_ema_numerics(
     torch.testing.assert_close(checkpoint["ema_model"]["value"], torch.tensor(0.9))
     assert checkpoint["model"]["counter"].item() == 2
     assert checkpoint["ema_model"]["counter"].item() == 2
+
+
+def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
+    tmp_path: Path, monkeypatch
+):
+    import vesuvius.ink_detection.data.dataset as dataset_module
+    import vesuvius.ink_detection.models.model as model_module
+    import vesuvius.ink_detection.training.losses as losses_module
+    import vesuvius.ink_detection.training.optimizers as optimizers_module
+    import vesuvius.ink_detection.training.samplers as samplers_module
+
+    class _ValidatedDataset(_SyntheticTrainingDataset):
+        def __init__(self, config, *, do_augmentations, patches=None, segments=None):
+            super().__init__(
+                config,
+                do_augmentations=do_augmentations,
+                patches=patches,
+                segments=segments,
+            )
+            self.validation_patches = [0]
+
+    monkeypatch.setattr(dataset_module, "InkDataset", _ValidatedDataset)
+    monkeypatch.setattr(
+        model_module, "make_model", lambda config: _SyntheticTrainingModel()
+    )
+    monkeypatch.setattr(
+        losses_module, "create_loss", lambda config: _SyntheticTrainingLoss()
+    )
+    monkeypatch.setattr(
+        optimizers_module,
+        "create_training_optimizer",
+        lambda model, config: torch.optim.SGD(model.parameters(), lr=0.1),
+    )
+    monkeypatch.setattr(
+        samplers_module,
+        "build_sampling_policy",
+        lambda patches, config, batch_size: SimpleNamespace(
+            batch_sampler=None,
+            shuffle=False,
+            sampler=None,
+            generator=None,
+            audit={},
+        ),
+    )
+    monkeypatch.setattr(
+        train_module,
+        "create_training_scheduler",
+        lambda optimizer, config: torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda step: 1.0
+        ),
+    )
+
+    output = tmp_path / "output"
+    authored = _training_mapping()
+    authored.update(
+        {
+            "num_iterations": 2,
+            "out_dir": str(output),
+            "mixed_precision": "no",
+            "dataloader_workers": 0,
+            "pin_memory": False,
+            "val_every": 1,
+            "val_steps": 1,
+            "save_every": 1,
+            "log_every": 99,
+            "best_checkpoint_metric": "val_loss",
+        }
+    )
+    authored["model_config"]["pretrained_backbone"] = "synthetic"
+    first_path = tmp_path / "first.json"
+    first_path.write_text(json.dumps(authored), encoding="utf-8")
+    assert train_module._run_training(stage_training_request(first_path)) == 0
+
+    record_path = output / "best_checkpoint.json"
+    best_path = output / "best_val_loss.pth"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["metric"] == "val_loss"
+    # An earlier launch reached a loss that no later validation here can beat.
+    record["value"] = -1.0
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    best_bytes = best_path.read_bytes()
+
+    authored.update(
+        {"num_iterations": 3, "checkpoint": str(output / "ckpt_000001.pth")}
+    )
+    second_path = tmp_path / "second.json"
+    second_path.write_text(json.dumps(authored), encoding="utf-8")
+    assert train_module._run_training(stage_training_request(second_path)) == 0
+
+    assert json.loads(record_path.read_text(encoding="utf-8"))["value"] == -1.0
+    assert best_path.read_bytes() == best_bytes
