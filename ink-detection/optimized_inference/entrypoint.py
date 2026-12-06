@@ -405,6 +405,12 @@ def load_layers_to_numpy(layer_paths: List[str]) -> np.ndarray:
     return stacked_layers
 
 
+def _epoch_key(path: str):
+    import re
+    m = re.search(r"epoch=(\d+)", os.path.basename(path))
+    return (int(m.group(1)) if m else -1, os.path.basename(path))
+
+
 def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[WorkflowProfiler] = None) -> str:
     """
     Resolve model weights by checking S3 registry first, then fall back to Hugging Face.
@@ -423,8 +429,8 @@ def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[Wo
         for ext in order:
             matches = [w for w in weights if w.lower().endswith(ext)]
             if matches:
-                return sorted(matches)[0]
-        return sorted(weights)[0]
+                return max(matches, key=_epoch_key)
+        return max(weights, key=_epoch_key)
 
     # 1) Try S3 registry first
     logger.info(
