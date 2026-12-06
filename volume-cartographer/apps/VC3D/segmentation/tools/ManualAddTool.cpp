@@ -1345,19 +1345,26 @@ std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         std::copy(grown.begin(), grown.end(), guess.begin() + first * walk.cells);
     };
     const unsigned threads = std::max(1u, workers);
-    const auto stripWorkers = [&](std::size_t s) {
-        return static_cast<unsigned>(std::min<std::size_t>(threads, strips[s].second - strips[s].first));
-    };
-    // A strip cannot use more workers than it has lines, so consecutive strips
-    // grow together while their workers fit in the budget. Batches run in edge
-    // order, so the first failing strip's error is reported and later batches
-    // are not grown.
-    for (std::size_t first = 0; first < strips.size();) {
-        std::size_t last = first;
-        for (unsigned used = 0; last < strips.size() && used + stripWorkers(last) <= threads; ++last)
-            used += stripWorkers(last);
-        vc::sheet::forEachIndex(last - first, threads, [&](std::size_t k) { grow(first + k, stripWorkers(first + k)); });
-        first = last;
+    if (walk.options.mode == SheetWalkMode::FoldBridge) {
+        // Run FoldBridge strips sequentially so combined working memory stays
+        // within a single strip's bounded budget even on fragmented edges.
+        for (std::size_t s = 0; s < strips.size(); ++s)
+            grow(s, threads);
+    } else {
+        const auto stripWorkers = [&](std::size_t s) {
+            return static_cast<unsigned>(std::min<std::size_t>(threads, strips[s].second - strips[s].first));
+        };
+        // A strip cannot use more workers than it has lines, so consecutive strips
+        // grow together while their workers fit in the budget. Batches run in edge
+        // order, so the first failing strip's error is reported and later batches
+        // are not grown.
+        for (std::size_t first = 0; first < strips.size();) {
+            std::size_t last = first;
+            for (unsigned used = 0; last < strips.size() && used + stripWorkers(last) <= threads; ++last)
+                used += stripWorkers(last);
+            vc::sheet::forEachIndex(last - first, threads, [&](std::size_t k) { grow(first + k, stripWorkers(first + k)); });
+            first = last;
+        }
     }
     std::vector<bool> untraced(guess.size(), false);
     for (std::size_t i = 0; i < untracedBytes.size(); ++i)
