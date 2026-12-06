@@ -12,6 +12,7 @@ from pathlib import Path
 import random
 import time
 from typing import Any, Mapping, Sequence
+import zipfile
 
 import torch
 import torch.nn.functional as F
@@ -749,7 +750,8 @@ def _run_training(request: TrainingRequest) -> int:
     best_checkpoint_value = None
     best_record = config.out_dir / "best_checkpoint.json"
     if (
-        request.checkpoint is not None
+        accelerator.is_main_process
+        and request.checkpoint is not None
         and not config.ink.checkpoint.weights_only
         and config.best_checkpoint_metric is not None
     ):
@@ -761,10 +763,14 @@ def _run_training(request: TrainingRequest) -> int:
                 best["metric"] == config.best_checkpoint_metric
                 and type(value) in (int, float)
                 and math.isfinite(value)
-                and (config.out_dir / best["checkpoint"]).stat().st_size > 0
             ):
-                best_checkpoint_value = float(value)
-        except (OSError, ValueError, KeyError, TypeError):
+                best_model = (
+                    config.out_dir / f"best_{config.best_checkpoint_metric}.pth"
+                )
+                with zipfile.ZipFile(best_model) as archive:
+                    if archive.testzip() is None:
+                        best_checkpoint_value = float(value)
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
             pass
     confusion_metric = Confusion()
     progress = tqdm(

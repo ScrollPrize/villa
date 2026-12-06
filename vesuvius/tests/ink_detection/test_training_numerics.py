@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -606,16 +607,20 @@ def test_resume_ignores_an_unusable_best_record_value(
     assert record["value"] != value
 
 
-@pytest.mark.parametrize("damage", ["missing", "empty"])
-def test_resume_replaces_a_best_model_that_is_gone_or_empty(
+@pytest.mark.parametrize("damage", ["missing", "empty", "truncated"])
+def test_resume_replaces_a_best_model_that_is_gone_or_unreadable(
     tmp_path: Path, monkeypatch, damage
 ):
     def break_model(output):
         _write_record(output, value=-1.0)
         model = output / "best_val_loss.pth"
-        model.unlink() if damage == "missing" else model.write_bytes(b"")
+        if damage == "missing":
+            model.unlink()
+        else:
+            size = model.stat().st_size // 2 if damage == "truncated" else 0
+            os.truncate(model, size)
 
     output = _train_then_resume(tmp_path, monkeypatch, break_model)
     record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
     assert record["value"] != -1.0
-    assert (output / "best_val_loss.pth").stat().st_size > 0
+    train_module.load_checkpoint(output / "best_val_loss.pth")
