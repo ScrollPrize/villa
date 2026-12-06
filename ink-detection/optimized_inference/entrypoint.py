@@ -459,7 +459,8 @@ def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[Wo
     # 2) Fall back to Hugging Face
     logger.info(f"Downloading model from Hugging Face: {model_name}")
     with scoped_timer(profiler, "download_seconds", flag=FLAG_ESTIMATED):
-        local_dir = snapshot_download(repo_id=model_name, local_dir=dest_dir, local_dir_use_symlinks=False)
+        # The cache's per-revision snapshot holds only that revision's files; a shared local_dir keeps stale ones.
+        local_dir = snapshot_download(repo_id=model_name, cache_dir=dest_dir)
     candidates = []
     for root, _, files in os.walk(local_dir):
         for f in files:

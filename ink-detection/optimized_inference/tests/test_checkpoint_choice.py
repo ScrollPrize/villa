@@ -32,11 +32,12 @@ def _from_s3(monkeypatch, tmp_path, names):
     return os.path.basename(entrypoint.download_model_weights("m", str(tmp_path / "dest")))
 
 
-def _from_hf(monkeypatch, tmp_path, names):
+def _from_hf(monkeypatch, tmp_path, names, revision="r1"):
     def no_s3(bucket):
         raise RuntimeError("no s3")
 
-    def snapshot(repo_id, local_dir, **kwargs):
+    def snapshot(repo_id, cache_dir, **kwargs):
+        local_dir = os.path.join(cache_dir, "snapshots", revision)
         os.makedirs(local_dir, exist_ok=True)
         for n in names:
             with open(os.path.join(local_dir, n), "wb") as f:
@@ -79,3 +80,8 @@ def test_extension_order_is_unchanged(branch, monkeypatch, tmp_path):
 )
 def test_highest_epoch_when_names_have_the_same_width(branch, names, expected, monkeypatch, tmp_path):
     assert branch(monkeypatch, tmp_path, names) == expected
+
+
+def test_hf_ignores_weights_from_an_earlier_revision(monkeypatch, tmp_path):
+    _from_hf(monkeypatch, tmp_path, ["epoch=9.ckpt"], revision="r1")
+    assert _from_hf(monkeypatch, tmp_path, ["epoch=2.ckpt"], revision="r2") == "epoch=2.ckpt"
