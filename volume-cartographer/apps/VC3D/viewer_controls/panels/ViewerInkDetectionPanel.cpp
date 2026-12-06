@@ -55,6 +55,23 @@ ViewerInkDetectionPanel::ViewerInkDetectionPanel(ViewerManager* viewerManager, Q
     flipRow->addStretch(1);
     layout->addWidget(flipRow);
 
+    // Reading safety on inpainted fills, from the second opinion's trust classes.
+    auto* safetyRow = new LabeledControlRow(tr("Fills"), this);
+    _readSafetyCombo = new QComboBox(safetyRow);
+    _readSafetyCombo->addItem(tr("Show ink on all fills"),
+                              static_cast<int>(vc3d::inpaint_trust::ReadSafety::Off));
+    _readSafetyCombo->addItem(tr("Hide ink on \"do not read\" fills"),
+                              static_cast<int>(vc3d::inpaint_trust::ReadSafety::HideDoNotRead));
+    _readSafetyCombo->addItem(tr("Hide ink on \"check\" and \"do not read\" fills"),
+                              static_cast<int>(vc3d::inpaint_trust::ReadSafety::HideCheck));
+    _readSafetyCombo->setToolTip(tr("Uses the surface's Inpaint trust classes. If they are out of date, "
+                                    "ink is hidden on every scored fill."));
+    safetyRow->addControl(_readSafetyCombo, 1);
+    layout->addWidget(safetyRow);
+    _readSafetyNote = new QLabel(this);
+    _readSafetyNote->setWordWrap(true);
+    layout->addWidget(_readSafetyNote);
+
     populateColormaps();
     populateDetections();
 
@@ -63,6 +80,7 @@ ViewerInkDetectionPanel::ViewerInkDetectionPanel(ViewerManager* viewerManager, Q
         _opacityValue->setText(QStringLiteral("%1%").arg(overlay->opacity()));
         _horizontalFlipButton->setChecked(overlay->horizontalFlip());
         _verticalFlipButton->setChecked(overlay->verticalFlip());
+        _readSafetyCombo->setCurrentIndex(_readSafetyCombo->findData(static_cast<int>(overlay->readSafety())));
         connect(overlay, &InkDetectionOverlayController::availableDetectionsChanged,
                 this, &ViewerInkDetectionPanel::populateDetections);
         connect(overlay, &InkDetectionOverlayController::selectionChanged,
@@ -121,6 +139,13 @@ ViewerInkDetectionPanel::ViewerInkDetectionPanel(ViewerManager* viewerManager, Q
         }
         if (auto* overlay = _viewerManager ? _viewerManager->inkDetectionOverlay() : nullptr) {
             overlay->setOpacity(value);
+        }
+    });
+
+    connect(_readSafetyCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (auto* overlay = _viewerManager ? _viewerManager->inkDetectionOverlay() : nullptr; overlay && index >= 0) {
+            overlay->setReadSafety(static_cast<vc3d::inpaint_trust::ReadSafety>(
+                _readSafetyCombo->itemData(index).toInt()));
         }
     });
 
@@ -205,5 +230,13 @@ void ViewerInkDetectionPanel::updateControlState()
     }
     if (_verticalFlipButton) {
         _verticalFlipButton->setEnabled(hasSelection);
+    }
+    const bool safety = hasSelection && overlay->readSafetyApplies();
+    if (_readSafetyCombo) {
+        _readSafetyCombo->setEnabled(safety);
+    }
+    if (_readSafetyNote) {
+        _readSafetyNote->setVisible(safety && overlay->readSafety() != vc3d::inpaint_trust::ReadSafety::Off);
+        _readSafetyNote->setText(safety ? tr("Ink hidden on %1 surface cells.").arg(overlay->hiddenInkCells()) : QString());
     }
 }

@@ -401,6 +401,12 @@ void SegmentationModule::requestAutosaveFromGrowth()
     markAutosaveNeeded();
 }
 
+void SegmentationModule::requestFullAutosaveFromGrowth()
+{
+    _autosaveFullSurfaceNeeded = true;
+    markAutosaveNeeded();
+}
+
 void SegmentationModule::applyCorrectionAnchorOffset(float offsetX, float offsetY)
 {
     if (_pointCollection) {

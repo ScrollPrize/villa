@@ -136,6 +136,9 @@ public:
     bool applySurfaceUpdateFromGrowth(const cv::Rect& vertexRect);
     void requestAutosaveFromGrowth();
     [[nodiscard]] bool captureSurfaceUndoSnapshot();
+    // Autosave the whole surface with its loaded channels and meta (after channels
+    // such as the inpaint trust classes were attached), not just queued vertex edits.
+    void requestFullAutosaveFromGrowth();
     void applyCorrectionAnchorOffset(float offsetX, float offsetY);
     // The active surface's correction point collections in the store.
     void loadCorrections(QuadSurface* surface);

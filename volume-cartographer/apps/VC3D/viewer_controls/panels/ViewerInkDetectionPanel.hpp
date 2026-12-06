@@ -27,4 +27,6 @@ private:
     QLabel* _opacityValue{nullptr};
     QPushButton* _horizontalFlipButton{nullptr};
     QPushButton* _verticalFlipButton{nullptr};
+    QComboBox* _readSafetyCombo{nullptr};
+    QLabel* _readSafetyNote{nullptr};
 };

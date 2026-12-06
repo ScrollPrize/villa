@@ -8,6 +8,10 @@
 
 using namespace vc::objects;
 
+namespace {
+constexpr const char* kPersistedTrustKey = "inpaint_trust";
+}
+
 SurfaceStoreEdit::SurfaceStoreEdit(std::shared_ptr<ObjectStoreSession> session, PinnedObject pin,
                                  std::optional<vc::objects::ViewFrame> view)
     : _session(std::move(session)), _uuid(pin.reference().objectUuid), _pin(pin), _origin(std::move(pin)),
@@ -191,9 +195,12 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
                 request.operations.push_back(std::move(*edit));
         }
         // Surface meta VC3D computes and keeps with the channels it describes:
-        // tracer inpaint's summary of its support flags. Written when it differs
-        // from the stored value, and cleared when the surface dropped it.
-        for (const char* key : {INPAINT_SUPPORT_CHANNEL}) {
+        // tracer inpaint's summary of its support flags, and the second opinion's
+        // report, whose fingerprint ties the inpaint_trust channel to the fill it
+        // scored (without it a reopened surface shows every scored fill as out of
+        // date). Written when it differs from the stored value, and cleared when
+        // the surface dropped it.
+        for (const char* key : {INPAINT_SUPPORT_CHANNEL, kPersistedTrustKey}) {
             const auto current = reader.currentObject(_uuid);
             const auto stored = current && !current->record.meta.empty()
                                     ? nlohmann::json::parse(current->record.meta, nullptr, false)
