@@ -2,6 +2,7 @@
 ResNet3D-152 + 3D decoder model for ink detection inference.
 """
 import logging
+import os
 from collections import OrderedDict
 
 import torch
@@ -220,6 +221,12 @@ def load_model(model_path: str, device: torch.device, num_frames: int = 62) -> R
 
         model = RegressionModel(with_norm=with_norm)
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
+        if (missing_keys or unexpected_keys) and os.getenv("ALLOW_PARTIAL_CHECKPOINT", "0") != "1":
+            raise RuntimeError(
+                f"Checkpoint does not match the model: {len(missing_keys)} missing keys (first {missing_keys[:3]}), "
+                f"{len(unexpected_keys)} unexpected keys (first {unexpected_keys[:3]}). "
+                "Set ALLOW_PARTIAL_CHECKPOINT=1 to load anyway."
+            )
         if missing_keys:
             logger.warning("Missing checkpoint keys: %s", missing_keys[:10])
         if unexpected_keys:
