@@ -10,7 +10,7 @@ import types
 import numpy as np
 import pytest
 import tifffile
-import zarr
+zarr = pytest.importorskip("zarr")
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "vesuvius" / "scripts"
