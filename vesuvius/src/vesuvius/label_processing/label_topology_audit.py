@@ -396,23 +396,17 @@ def open_volume(src: str, level: str = "0"):
     if not _is_zarr(src):
         import tifffile
         return tifffile.imread(src)
-    try:
-        import zarr
-    except ImportError as exc:  # pragma: no cover
-        raise SystemExit(f"zarr input needs the zarr package: {exc}")
-    node = zarr.open(str(src), mode="r")
+    from vc_reader.reader import open_node
+
+    node = open_node(src)
     if hasattr(node, "shape"):
         return node
-    path = str(level)
-    for ms in node.attrs.get("multiscales", []):
-        datasets = ms.get("datasets", [])
-        if str(level).isdigit() and int(level) < len(datasets):
-            path = datasets[int(level)]["path"]
-            break
-    try:
-        return node[path]
-    except KeyError:
-        raise SystemExit(f"{src}: no array {path!r} in the group (levels: {sorted(node.array_keys())})") from None
+    levels = node.levels
+    if str(level) in node:                       # a path such as "0" or "s2"
+        return node[str(level)]
+    if str(level).isdigit() and int(level) < len(levels):
+        return node.level(int(level))            # a position in the pyramid, e.g. 0 for "s0"
+    raise SystemExit(f"{src}: no array {level!r} in the group (levels: {list(levels)})")
 
 
 def parse_roi(spec: str | None, shape: Sequence[int]) -> tuple[slice, ...]:

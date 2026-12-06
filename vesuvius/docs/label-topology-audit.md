@@ -34,7 +34,8 @@ vesuvius.label_topology_audit \
 
 `--label`, `--after` and `--image` accept a `.tif` file or a zarr array or
 OME-Zarr group on local disk (a name ending in `.zarr`, or a directory holding
-`.zarray`, `.zattrs` or `zarr.json`). URLs are refused; download the volume first.
+`.zarray`, `.zattrs` or `zarr.json`), read through `vc_reader`. URLs are refused;
+download the volume first.
 For a group, `--level` picks the multiscale level (default `0`, the full
 resolution; the pyramid levels of a binary mask are max-pooled and not
 meaningful for topology). Zarr input is read lazily, so:
@@ -108,8 +109,8 @@ vesuvius.label_topology_audit --batch DATA_DIR --hole-masks --out audit_out
 #    answer f (fill), c (cut: leave open), u (unclear), s (skip) or q (quit).
 #    Resumable; holes already answered are not shown again.
 python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --out review --limit 20
-#    writes review/verdicts.csv (every call), review/veto.csv (the CUT holes, in the
-#    format fix_holes.py --veto reads), review/tiles/<crop>_<n>.png, and
+#    writes review/verdicts.csv (every call), review/veto.csv (the CUT holes only),
+#    review/tiles/<crop>_<n>.png, and
 #    review/fix_in/<crop>/ (label + hole mask, the layout fix_holes.py --in-dir reads).
 #    Both CSVs are replaced whole after each call, and a crop is staged before its
 #    first verdict, so a killed session never leaves a veto without its folder.
@@ -122,22 +123,12 @@ python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --
 python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --out review --stage-only --limit 20
 python src/vesuvius/scripts/hole_viewer.py --root-dir review/fix_in --suffix1 _surf.tif
 
-# 3. fill the remaining holes, leaving the CUT ones open
-python src/vesuvius/scripts/fix_holes.py --in-dir review/fix_in --veto review/veto.csv \
+# 3. fill the remaining holes, leaving the CUT ones open. --veto takes the CUT rows
+#    from verdicts.csv itself, so a session killed between the two CSV writes cannot
+#    leave a CUT unprotected (a veto.csv that disagrees with the verdicts.csv beside
+#    it stops the repair)
+python src/vesuvius/scripts/fix_holes.py --in-dir review/fix_in --veto review/verdicts.csv \
   --ignore-value 2 --method close --closing-kernel 2
-
-# 3b. optional: keep the verdicts as training examples (CT + label + hole-mask cube
-#    around each hole with the FILL/CUT call), for a model that learns the reviewer's
-#    calls once there are enough of them. Nothing is trained here.
-#    --predictions DIR adds the surface model's output per crop (DIR/<crop>.tif) as a
-#    pred cube, so each example holds what the model drew, the label, and the call;
-#    provenance.json records inputs, reviewer and time. The same cubes also go out
-#    as images/<id>.zarr + labels/<id>_<target>.zarr (the layout the trainer's
-#    zarr dataset discovers; --target, default surface) with the verdict applied to
-#    that hole only: FILL -> 1, CUT -> 0, UNCLEAR -> --ignore-value (2). A neighbour
-#    hole inside the same cube keeps its label value.
-python src/vesuvius/scripts/review_holes.py --data DATA_DIR --audit audit_out --out review \
-  --export-training review/train --predictions predictions/
 
 # 4. count again; this sees filled holes but not a fill that welded two sheets,
 #    so look at the added voxels on the CT for anything you did not review
@@ -256,8 +247,7 @@ sheets.
   repairing individual crops. The viewer's Review panel records fill/cut calls
   on the staged holes and shows the CT under the label when one is staged.
 - `scripts/review_holes.py` walks the audit's ranked holes, records fill/cut calls
-  and writes the veto list and the folder layout the two scripts above read;
-  `--export-training` turns the verdicts into labelled cubes.
+  and writes the veto list and the folder layout the two scripts above read.
 - This audit is the dataset-level pass that runs before them:
   - it adds cavities, fusion, junction and thickness checks
   - it separates holes on crop faces from interior ones

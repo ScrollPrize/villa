@@ -18,37 +18,26 @@ Writes under ``--out``:
 ``--stage-only`` stages the top crops without asking anything, for reviewing in
 ``hole_viewer.py --root-dir OUT/fix_in`` (its Review panel writes the same two CSVs).
 
-``--export-training DIR`` turns ``verdicts.csv`` into training examples: one ``.npz``
-per verdict with the CT, label and hole-mask cube around the hole and the verdict,
-plus ``index.csv``, ``provenance.json`` (inputs, reviewer, time) and the trainer layout
-``images/<id>.zarr`` + ``labels/<id>_<target>.zarr``. A verdict changes only its own
-hole (the mask component nearest its centre), never a neighbour that shares the cube. The cubes are
-``--half`` voxels on a side. ``--predictions DIR`` adds the surface model's output
-(``DIR/<crop>.tif``) as a ``pred`` cube, so each example holds what the model drew, what
-the label says, and what the reviewer called.
+Next step after a review session (from ``vesuvius/``). ``fix_holes.py`` takes the CUT
+rows straight from ``verdicts.csv``, so a session killed between the two writes cannot
+leave a CUT unprotected::
 
-Next step after a review session (from ``vesuvius/``)::
-
-  python src/vesuvius/scripts/fix_holes.py --in-dir OUT/fix_in --veto OUT/veto.csv \\
+  python src/vesuvius/scripts/fix_holes.py --in-dir OUT/fix_in --veto OUT/verdicts.csv \\
       --ignore-value 2 --method close --closing-kernel 2
 """
 import argparse
 import csv
-import getpass
 import json
 import io
 import os
 import shutil
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from vc_reader import images
-from vc_reader.reader import ZarrWriter, atomic_write
-
-from vesuvius.scripts.fix_holes import label_holes, nearest_components
+from vc_reader.reader import atomic_write
 
 VERDICTS = {"f": "FILL", "c": "CUT", "u": "UNCLEAR"}
 FIELDS = ["crop", "center_zyx", "voxels", "interior", "verdict"]
@@ -128,89 +117,6 @@ def stage_ranked(data: Path, audit: Path, out: Path, limit: Optional[int] = None
     return staged
 
 
-def _cube(arr: np.ndarray, center, half: int) -> np.ndarray:
-    """``2*half`` cube around ``center``, zero-padded where it leaves the array."""
-    out = np.zeros((2 * half,) * 3, arr.dtype)
-    lo = [int(c) - half for c in center]
-    src = tuple(slice(max(l, 0), min(l + 2 * half, n)) for l, n in zip(lo, arr.shape))
-    dst = tuple(slice(s.start - l, s.stop - l) for s, l in zip(src, lo))
-    out[dst] = arr[src]
-    return out
-
-
-def _write_zarr(path: Path, arr: np.ndarray) -> None:
-    w = ZarrWriter.create(path, shape=arr.shape, chunks=arr.shape, dtype=arr.dtype, overwrite=True)
-    w[...] = arr
-
-
-def write_trainer_pair(dest: Path, stem: str, ct: np.ndarray, label: np.ndarray, target: str) -> None:
-    """Write one example in the layout the villa trainer discovers (``models/datasets/zarr_dataset.py``):
-    ``images/<stem>.zarr`` and ``labels/<stem>_<target>.zarr``."""
-    (dest / "images").mkdir(parents=True, exist_ok=True)
-    (dest / "labels").mkdir(parents=True, exist_ok=True)
-    _write_zarr(dest / "images" / f"{stem}.zarr", ct)
-    _write_zarr(dest / "labels" / f"{stem}_{target}.zarr", label)
-
-
-def export_training(data: Path, audit: Path, out: Path, dest: Path, half: int = 16,
-                    predictions: Optional[Path] = None, reviewer: str = "",
-                    target: str = "surface", ignore_value: int = 2) -> List[dict]:
-    """Write one ``.npz`` (ct, label, mask, center_zyx, verdict, pred with ``predictions``)
-    per verdict, plus ``index.csv`` and ``provenance.json``, and the same cubes in the
-    layout the villa trainer reads: ``images/<id>.zarr`` (CT) and ``labels/<id>_<target>.zarr``
-    (the label with the verdict applied to that one hole: a FILL hole set to 1, a CUT hole
-    left 0, an UNCLEAR hole set to ``ignore_value``). The hole is the hole-mask component
-    nearest the verdict's centre; a verdict with no component within reach is skipped and
-    counted in provenance as ``unmatched``.
-
-    This is the labelled set a FILL/CUT model would train on: the reviewer's call with the
-    CT it was made from, and the surface model's own output there when ``predictions`` holds
-    ``<crop>.tif`` per crop. Nothing is trained here; the export only keeps the pairs.
-    """
-    rows = list(load_verdicts(out / "verdicts.csv").values())
-    dest.mkdir(parents=True, exist_ok=True)
-    index, cache, components, unmatched = [], {}, {}, []
-    for i, r in enumerate(rows):
-        crop = r["crop"]
-        if crop not in cache:
-            vols = {"ct": images.read(data / "images" / f"{crop}.tif"),
-                    "label": images.read(data / "labels" / f"{crop}.tif"),
-                    "mask": images.read(audit / f"{crop}.hole_mask.tif")}
-            if predictions is not None:
-                vols["pred"] = images.read(predictions / f"{crop}.tif")
-            cache[crop] = vols
-            components[crop] = label_holes(vols["mask"])
-        center = json.loads(r["center_zyx"])
-        lbl, n = components[crop]
-        hole_id = nearest_components(lbl, n, [center])[0]
-        if not hole_id:
-            print(f"[WARN] {crop} {center}: no hole-mask component near the verdict, skipped", file=sys.stderr)
-            unmatched.append({"crop": crop, "center_zyx": center})
-            continue
-        stem = f"{crop}_{i:04d}"
-        cubes = {k: _cube(v, center, half) for k, v in cache[crop].items()}
-        np.savez_compressed(dest / f"{stem}.npz", center_zyx=np.array(center), verdict=r["verdict"], **cubes)
-        corrected = cubes["label"].copy()
-        hole = _cube(lbl, center, half) == hole_id
-        if r["verdict"] == "FILL":
-            corrected[hole] = 1
-        elif r["verdict"] != "CUT":
-            corrected[hole] = ignore_value
-        write_trainer_pair(dest, stem, cubes["ct"], corrected, target)
-        index.append({"file": f"{stem}.npz", **r})
-    with open(dest / "index.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["file", *FIELDS])
-        w.writeheader()
-        w.writerows(index)
-    prov = {"data": str(data), "audit": str(audit), "verdicts": str(out / "verdicts.csv"),
-            "predictions": str(predictions) if predictions else None, "cube": 2 * half,
-            "target": target, "ignore_value": ignore_value,
-            "reviewer": reviewer, "n": len(index), "unmatched": unmatched,
-            "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    (dest / "provenance.json").write_text(json.dumps(prov, indent=1))
-    return index
-
-
 def render_hole(data: Path, audit: Path, crop: str, hole: dict, png: Path, half: int) -> Path:
     from vesuvius.label_processing.label_topology_audit import hole_tiles
 
@@ -287,23 +193,9 @@ def main(argv=None):
     ap.add_argument("--half", type=int, default=32, help="half-width of each slice in voxels")
     ap.add_argument("--stage-only", action="store_true",
                     help="stage the top crops into OUT/fix_in for hole_viewer.py and ask nothing")
-    ap.add_argument("--export-training", type=Path, metavar="DIR",
-                    help="write OUT/verdicts.csv as training cubes (.npz + index.csv, plus images/*.zarr and labels/*.zarr in the trainer layout) into DIR and ask nothing")
-    ap.add_argument("--predictions", type=Path, metavar="DIR",
-                    help="with --export-training: surface model output per crop (DIR/<crop>.tif), stored as pred")
-    ap.add_argument("--reviewer", default=getpass.getuser(), help="who made the calls (provenance)")
-    ap.add_argument("--target", default="surface",
-                    help="with --export-training: target name in labels/<id>_<target>.zarr (trainer layout)")
-    ap.add_argument("--ignore-value", type=int, default=2,
-                    help="with --export-training: label value written into UNCLEAR holes")
     a = ap.parse_args(argv)
     if not (a.audit / "ranked.csv").exists():
         ap.error(f"{a.audit}/ranked.csv missing: run vesuvius.label_topology_audit --batch first")
-    if a.export_training:
-        n = export_training(a.data, a.audit, a.out, a.export_training, max(a.half // 2, 8),
-                            a.predictions, a.reviewer, a.target, a.ignore_value)
-        print(f"exported {len(n)} verdict cubes to {a.export_training}")
-        return
     if a.stage_only:
         staged = stage_ranked(a.data, a.audit, a.out, a.limit)
         print(f"staged {len(staged)} crops in {a.out / 'fix_in'}; open with "
@@ -311,7 +203,7 @@ def main(argv=None):
         return
     v = review(a.data, a.audit, a.out, ask_terminal, a.limit, a.half)
     n = {k: sum(1 for r in v.values() if r["verdict"] == k) for k in VERDICTS.values()}
-    print(f"{len(v)} verdicts ({n}); veto list: {a.out / 'veto.csv'}; staged crops: {a.out / 'fix_in'}")
+    print(f"{len(v)} verdicts ({n}); veto: --veto {a.out / 'verdicts.csv'}; staged crops: {a.out / 'fix_in'}")
 
 
 if __name__ == "__main__":

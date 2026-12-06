@@ -308,14 +308,35 @@ def _list_subfolders(root: Path) -> List[Path]:
 
 
 def _load_veto(path: Optional[Path]) -> dict:
-    """CSV with columns crop,center_zyx (e.g. the audit's errata list) -> {crop: [(z, y, x), ...]}."""
+    """Holes to leave open -> {crop: [(z, y, x), ...]}.
+
+    ``path`` is either a ``crop,center_zyx`` list (e.g. the audit's errata list) or a file
+    with a ``verdict`` column such as review_holes.py's ``verdicts.csv``, whose CUT rows are
+    used. A two-column file with a ``verdicts.csv`` beside it must hold the same CUTs, so a
+    review session killed between its two writes stops the repair instead of filling a CUT.
+    """
     import csv, json
+
+    def read(p: Path) -> Tuple[set, bool]:
+        with open(p, newline="") as f:
+            rows = csv.DictReader(f)
+            has_verdict = "verdict" in (rows.fieldnames or [])
+            cuts = {(r["crop"], tuple(json.loads(r["center_zyx"]))) for r in rows
+                    if not has_verdict or r["verdict"] == "CUT"}
+        return cuts, has_verdict
+
     out: dict = {}
     if path is None:
         return out
-    with open(path, newline="") as f:
-        for row in csv.DictReader(f):
-            out.setdefault(row["crop"], []).append(tuple(json.loads(row["center_zyx"])))
+    cuts, has_verdict = read(path)
+    sibling = path.parent / "verdicts.csv"
+    if not has_verdict and sibling.exists():
+        expected, sibling_has_verdict = read(sibling)
+        if sibling_has_verdict and expected != cuts:
+            raise SystemExit(f"{path} does not match the CUT rows of {sibling} (a review session stopped "
+                             f"between its two writes?): pass --veto {sibling} or rerun review_holes.py")
+    for crop, center in sorted(cuts):
+        out.setdefault(crop, []).append(center)
     return out
 
 
@@ -488,8 +509,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--suffix", type=str, default=None,
                     help="Suffix for output file (default depends on method).")
     ap.add_argument("--veto", type=Path, default=None,
-                    help="CSV with columns crop,center_zyx: holes to leave open (e.g. the audit's errata list "
-                         "filtered to CUT verdicts). The hole-mask component nearest each centre, within 8 voxels, "
+                    help="CSV with columns crop,center_zyx: holes to leave open (e.g. the audit's errata list), "
+                         "or review_holes.py's verdicts.csv, whose CUT rows are used. The hole-mask component nearest each centre, within 8 voxels, "
                          "is protected: its voxels stay unchanged through --mask-dilate, every method and every "
                          "iteration. Centres with no hole within 8 voxels are reported.")
     ap.add_argument("--workers", type=int, default=0,

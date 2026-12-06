@@ -6,8 +6,8 @@ session must resume without re-asking, and the staged folder must be what --in-d
 import csv
 import json
 import numpy as np
+import pytest
 import tifffile
-from vc_reader.reader import open_zarr
 from vesuvius.scripts import fix_holes, review_holes
 
 
@@ -97,67 +97,35 @@ def test_stage_only_lays_out_what_hole_viewer_reads(tmp_path):
     assert (out / "fix_in" / "order.txt").read_text().split() == ["crop_1"]
 
 
-def test_export_training_keeps_each_verdict_with_the_ct_it_was_made_from(tmp_path):
-    """A FILL/CUT model trains on the reviewer's call plus the CT around the hole; the
-    export must centre the cube on the hole and carry the verdict unchanged."""
+def test_veto_from_verdicts_uses_only_cut_rows(tmp_path):
+    """fix_holes.py --veto verdicts.csv must protect the CUT holes and nothing else."""
     data, audit = _dataset(tmp_path)
     out = tmp_path / "rev"
     answers = iter(["c", "f"])
     review_holes.review(data, audit, out, lambda png, p: next(answers))
-    dest = tmp_path / "train"
-    (data / "pred").mkdir()
-    pred = np.zeros((20, 40, 40), np.uint8)
-    pred[10] = 1                                   # the model drew the sheet with no holes
-    tifffile.imwrite(data / "pred" / "crop_1.tif", pred)
-    review_holes.main(["--data", str(data), "--audit", str(audit), "--out", str(out),
-                       "--export-training", str(dest), "--half", "16", "--predictions", str(data / "pred"),
-                       "--reviewer", "tester"])
-    rows = list(csv.DictReader(open(dest / "index.csv")))
-    prov = json.loads((dest / "provenance.json").read_text())
-    assert prov["reviewer"] == "tester" and prov["n"] == 2 and prov["cube"] == 16
-    assert [r["verdict"] for r in rows] == ["CUT", "FILL"]
-    ex = np.load(dest / rows[0]["file"])
-    assert ex["ct"].shape == ex["label"].shape == ex["mask"].shape == (16, 16, 16)
-    assert str(ex["verdict"]) == "CUT" and list(ex["center_zyx"]) == [10, 30, 30]
-    assert ex["mask"][8, 8, 8] == 1 and ex["label"][8, 8, 8] == 0     # cube centred on the hole
-    assert ex["label"][8, 0, 0] == 1                                     # sheet around it
-    assert ex["pred"][8, 8, 8] == 1 and ex["label"][8, 8, 8] == 0        # model drew it, label did not
-    # trainer layout (zarr_dataset.py): images/<id>.zarr + labels/<id>_<target>.zarr,
-    # with the verdict applied so the label cube is what a corrected label would be
-    cut = open_zarr(dest / "labels" / "crop_1_0000_surface.zarr")[...]
-    fill = open_zarr(dest / "labels" / "crop_1_0001_surface.zarr")[...]
-    assert open_zarr(dest / "images" / "crop_1_0000.zarr")[...].shape == (16, 16, 16)
-    assert cut[8, 8, 8] == 0 and fill[8, 8, 8] == 1 and fill[8, 0, 0] == 1
-    assert prov["target"] == "surface" and prov["ignore_value"] == 2 and prov["unmatched"] == []
+    assert fix_holes._load_veto(out / "verdicts.csv") == {"crop_1": [(10, 30, 30)]}
 
 
-def test_export_applies_a_verdict_to_its_own_hole_only(tmp_path):
-    """Two holes close enough to share a cube: FILL on one must not fill the CUT
-    neighbour, or the trainer learns to close a hole the reviewer said is real."""
+def test_stale_veto_beside_verdicts_stops_the_repair(tmp_path):
+    """A session killed after verdicts.csv but before veto.csv leaves a CUT missing from
+    veto.csv; repairing from that file would fill a hole the reviewer said is real."""
     data, audit = _dataset(tmp_path)
-    label = tifffile.imread(data / "labels" / "crop_1.tif")
-    mask = tifffile.imread(audit / "crop_1.hole_mask.tif")
-    label[10, 8:12, 16:20] = 0                     # hole C, 4 voxels right of hole A
-    mask[10, 8:12, 16:20] = 1
-    tifffile.imwrite(data / "labels" / "crop_1.tif", label)
-    tifffile.imwrite(audit / "crop_1.hole_mask.tif", mask)
-    holes = [{"center_zyx": [10, 10, 10], "voxels": 16, "interior": True},
-             {"center_zyx": [10, 10, 18], "voxels": 16, "interior": True}]
-    (audit / "crop_1.json").write_text(json.dumps({"holes": holes}))
     out = tmp_path / "rev"
-    answers = iter(["f", "c"])                       # A: FILL, C: CUT
+    answers = iter(["c", "f"])
     review_holes.review(data, audit, out, lambda png, p: next(answers))
-    dest = tmp_path / "train"
-    review_holes.main(["--data", str(data), "--audit", str(audit), "--out", str(out),
-                       "--export-training", str(dest), "--half", "16"])
-    rows = list(csv.DictReader(open(dest / "index.csv")))
-    assert [r["verdict"] for r in rows] == ["FILL", "CUT"]
-    fill = open_zarr(dest / "labels" / "crop_1_0000_surface.zarr")[...]   # centred on A (index 8)
-    assert fill[8, 8, 8] == 1                        # A filled
-    assert fill[8, 8, 14] == 0                       # C, 6 voxels right of A's centre, still open
-    assert fill[8, 8, 12] == 1                       # the sheet between them
-    cut = open_zarr(dest / "labels" / "crop_1_0001_surface.zarr")[...]    # centred on C
-    assert cut[8, 8, 8] == 0 and cut[8, 8, 0] == 0   # C left open; A not filled by C's example
+    (out / "veto.csv").write_text("crop,center_zyx\n")          # the CUT never reached it
+    with pytest.raises(SystemExit, match="does not match"):
+        fix_holes._load_veto(out / "veto.csv")
+    # a matching veto.csv beside it is still accepted
+    review_holes.write_outputs(out, review_holes.load_verdicts(out / "verdicts.csv"))
+    assert fix_holes._load_veto(out / "veto.csv") == {"crop_1": [(10, 30, 30)]}
+
+
+def test_standalone_two_column_veto_still_works(tmp_path):
+    """The audit's errata list has no verdicts.csv beside it and must keep working."""
+    p = tmp_path / "errata.csv"
+    p.write_text('crop,center_zyx\ncrop_1,"[10, 30, 30]"\ncrop_2,"[1, 2, 3]"\n')
+    assert fix_holes._load_veto(p) == {"crop_1": [(10, 30, 30)], "crop_2": [(1, 2, 3)]}
 
 
 def test_killed_session_keeps_every_verdict_with_its_staged_crop(tmp_path):
