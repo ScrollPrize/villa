@@ -100,7 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         fix=args.fix,
     )
     print(json.dumps(rep, indent=2))
-    return 0 if rep["scale_guard"]["pr2686_pass"] else 2
+    ok_exit = bool(rep["scale_guard"]["pr2686_pass"]) and rep.get("verdict") != "FAIL_NO_VOLUME_OVERLAP"
+    return 0 if ok_exit else 2
 
 
 if __name__ == "__main__":

@@ -113,6 +113,91 @@ def _load_surface_and_normals(
     return surf, x, y, z, nx, ny, nz, ok, has_normals
 
 
+def _ray_aabb_dz_bounds(
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    nx: np.ndarray,
+    ny: np.ndarray,
+    nz: np.ndarray,
+    x_max: float,
+    y_max: float,
+    z_max: float,
+    max_off: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact [dz_lo, dz_hi] keeping p + dz * n inside [0, x_max] x [0, y_max] x [0, z_max]."""
+    in_box = (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & np.isfinite(z)
+        & (x >= 0.0)
+        & (x <= float(x_max))
+        & (y >= 0.0)
+        & (y <= float(y_max))
+        & (z >= 0.0)
+        & (z <= float(z_max))
+    )
+    lo = np.full(x.shape, -float(max_off), dtype=np.float32)
+    hi = np.full(x.shape, float(max_off), dtype=np.float32)
+    feasible = in_box.copy()
+    for p, d, hi_b in ((x, nx, float(x_max)), (y, ny, float(y_max)), (z, nz, float(z_max))):
+        moving = np.abs(d) > 1e-6
+        safe_d = np.where(moving, d, 1.0)
+        t0 = (0.0 - p) / safe_d
+        t1 = (hi_b - p) / safe_d
+        ax_lo = np.minimum(t0, t1)
+        ax_hi = np.maximum(t0, t1)
+        lo = np.where(moving, np.maximum(lo, ax_lo), lo)
+        hi = np.where(moving, np.minimum(hi, ax_hi), hi)
+        feasible &= moving | ((p >= 0.0) & (p <= hi_b))
+    feasible &= lo <= hi
+    lo = np.where(feasible, lo, 0.0).astype(np.float32)
+    hi = np.where(feasible, hi, 0.0).astype(np.float32)
+    return lo, hi, in_box
+
+
+def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv_step: int) -> np.ndarray:
+    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`."""
+    dz_f = np.asarray(dz_native, dtype=np.float32)
+    H_nat, W_nat = dz_f.shape
+    if (H_nat, W_nat) == (H_orig, W_orig) and uv_step == 1:
+        return dz_f.copy()
+    Hg = len(range(0, H_orig, uv_step))
+    Wg = len(range(0, W_orig, uv_step))
+    if Wg > 1 and W_nat > 1:
+        col_u = np.minimum(np.arange(W_orig, dtype=np.float32) / float(uv_step), float(Wg - 1))
+        mx_1d = col_u * (float(W_nat - 1) / float(Wg - 1))
+    else:
+        mx_1d = np.zeros(W_orig, dtype=np.float32)
+    if Hg > 1 and H_nat > 1:
+        row_v = np.minimum(np.arange(H_orig, dtype=np.float32) / float(uv_step), float(Hg - 1))
+        my_1d = row_v * (float(H_nat - 1) / float(Hg - 1))
+    else:
+        my_1d = np.zeros(H_orig, dtype=np.float32)
+    map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
+    map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
+    return cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _upsample_stored_to_native(
+    arr_orig: np.ndarray,
+    ok_orig: np.ndarray,
+    H_nat: int,
+    W_nat: int,
+    uv_step: int,
+) -> np.ndarray:
+    """Exact endpoint-aligned upsampling from stored `(H_orig, W_orig)` matching `upsample_tifxyz_to_native`."""
+    arr_g = arr_orig[::uv_step, ::uv_step]
+    ok_g = ok_orig[::uv_step, ::uv_step]
+    Hg, Wg = arr_g.shape
+    if (H_nat, W_nat) == (Hg, Wg):
+        return arr_g.astype(np.float32, copy=True)
+    filled = _fill_invalid_nearest(arr_g, ok_g)
+    map_x = np.linspace(0.0, float(max(Wg - 1, 0)), W_nat, dtype=np.float32)[None, :].repeat(H_nat, axis=0)
+    map_y = np.linspace(0.0, float(max(Hg - 1, 0)), H_nat, dtype=np.float32)[:, None].repeat(W_nat, axis=1)
+    return cv2.remap(filled.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def export_repaired_tifxyz(
     src_tdir: Path,
     dst_tdir: Path,
@@ -120,11 +205,14 @@ def export_repaired_tifxyz(
     report: dict,
     *,
     uv_step: int = 1,
+    vol_bounds_l0: tuple[float, float, float] | None = None,
 ) -> None:
     """Apply smooth normal offset `dz_grid` and write a new VC3D-compatible .tifxyz (never overwrites source).
 
     Uses exact endpoint-aligned (`align_corners=True`) inverse sampling matching `upsample_tifxyz_to_native`
     and `x[::uv_step, ::uv_step]`, preventing half-cell shift, narrow-pocket attenuation, and `--uv-step > 1` drift.
+    When `vol_bounds_l0=(z_max, y_max, x_max)` is provided, vertices outside CT bounds are left untouched and
+    displaced in-scan vertices are clipped strictly inside `[0, x_max] x [0, y_max] x [0, z_max]`.
     """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
@@ -135,32 +223,24 @@ def export_repaired_tifxyz(
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
 
     surf, x, y, z, nx, ny, nz, ok, has_normals = _load_surface_and_normals(src_tdir, uv_step=1)
-
-    dz_f = np.asarray(dz_grid, dtype=np.float32)
     H_orig, W_orig = x.shape
-    H_nat, W_nat = dz_f.shape
-    if (H_nat, W_nat) == (H_orig, W_orig) and step == 1:
-        dz_g = dz_f
-    else:
-        Hg = len(range(0, H_orig, step))
-        Wg = len(range(0, W_orig, step))
-        if Wg > 1 and W_nat > 1:
-            col_u = np.minimum(np.arange(W_orig, dtype=np.float32) / float(step), float(Wg - 1))
-            mx_1d = col_u * (float(W_nat - 1) / float(Wg - 1))
-        else:
-            mx_1d = np.zeros(W_orig, dtype=np.float32)
-        if Hg > 1 and H_nat > 1:
-            row_v = np.minimum(np.arange(H_orig, dtype=np.float32) / float(step), float(Hg - 1))
-            my_1d = row_v * (float(H_nat - 1) / float(Hg - 1))
-        else:
-            my_1d = np.zeros(H_orig, dtype=np.float32)
-        map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
-        map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
-        dz_g = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    dz_g = _sample_native_to_stored(dz_grid, H_orig, W_orig, step)
 
-    x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
-    y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
-    z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
+    if vol_bounds_l0 is not None:
+        z_max_l0, y_max_l0, x_max_l0 = (float(vol_bounds_l0[0]), float(vol_bounds_l0[1]), float(vol_bounds_l0[2]))
+        max_step = float(np.max(np.abs(dz_g))) + 1.0 if dz_g.size else 1.0
+        s_lo, s_hi, in_scan = _ray_aabb_dz_bounds(x, y, z, nx, ny, nz, x_max_l0, y_max_l0, z_max_l0, max_step)
+        dz_g = np.where(ok & in_scan, np.clip(dz_g, s_lo, s_hi), 0.0).astype(np.float32)
+        x_disp = np.clip(x + dz_g * nx, 0.0, x_max_l0)
+        y_disp = np.clip(y + dz_g * ny, 0.0, y_max_l0)
+        z_disp = np.clip(z + dz_g * nz, 0.0, z_max_l0)
+        x_new = np.where(ok, np.where(in_scan, x_disp, x), -1.0).astype(np.float32)
+        y_new = np.where(ok, np.where(in_scan, y_disp, y), -1.0).astype(np.float32)
+        z_new = np.where(ok, np.where(in_scan, z_disp, z), -1.0).astype(np.float32)
+    else:
+        x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
+        y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
+        z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
     xyz_new = np.ascontiguousarray(np.stack([x_new, y_new, z_new], axis=-1), dtype=np.float32)
 
     channels: dict[str, np.ndarray] | None = None
@@ -464,7 +544,18 @@ def verify_and_repair_tifxyz(
     scale_res = check_pr2686_scale_guard(tdir)
     atlas_mod = _load_atlas_module(atlas_dir)
 
-    _, x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g, _ = _load_surface_and_normals(tdir, uv_step=uv_step)
+    surf_orig, x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, ok_orig, _ = _load_surface_and_normals(
+        tdir, uv_step=1
+    )
+    H_orig, W_orig = x_orig.shape
+    x_g = x_orig[::uv_step, ::uv_step]
+    y_g = y_orig[::uv_step, ::uv_step]
+    z_g = z_orig[::uv_step, ::uv_step]
+    nx_g = nx_orig[::uv_step, ::uv_step]
+    ny_g = ny_orig[::uv_step, ::uv_step]
+    nz_g = nz_orig[::uv_step, ::uv_step]
+    ok_g = ok_orig[::uv_step, ::uv_step]
+    Hg, Wg = x_g.shape
     x, y, z, nx, ny, nz, ok, eff_vx_per_px = upsample_tifxyz_to_native(
         x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g, target_vx_per_px=level_scale, max_native_side=max_native_side
     )
@@ -477,11 +568,22 @@ def verify_and_repair_tifxyz(
         if len(reader.shape) != 3:
             raise ValueError(f"Expected 3D ZYX Zarr array, got shape {reader.shape}.")
         Z_vol, Y_vol, X_vol = (int(reader.shape[0]), int(reader.shape[1]), int(reader.shape[2]))
+        z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
+        z_max_l0, y_max_l0, x_max_l0 = z_max_lvl * level_scale, y_max_lvl * level_scale, x_max_lvl * level_scale
 
         # Scale mesh coordinates into pyramid level space when zarr_level != "0"
         x_lvl = np.where(ok, x / level_scale, -1.0)
         y_lvl = np.where(ok, y / level_scale, -1.0)
         z_lvl = np.where(ok, z / level_scale, -1.0)
+        in_vol = (
+            ok
+            & (x_lvl >= 0.0)
+            & (x_lvl <= x_max_lvl)
+            & (y_lvl >= 0.0)
+            & (y_lvl <= y_max_lvl)
+            & (z_lvl >= 0.0)
+            & (z_lvl <= z_max_lvl)
+        )
 
         # Sample raw CT normal stack directly via vc_reader.grid.sample_grid
         xyz_lvl = np.ascontiguousarray(np.stack([x_lvl, y_lvl, z_lvl], axis=-1), dtype=np.float32)
@@ -494,7 +596,7 @@ def verify_and_repair_tifxyz(
             normals=nrm_xyz,
             order=1,
             offsets=offsets,
-            pixels=ok.astype(np.uint8),
+            pixels=in_vol.astype(np.uint8),
         ).values
         ct_stack = _ct_stack_to_uint8(ct_raw, reader.dtype)
 
@@ -502,7 +604,7 @@ def verify_and_repair_tifxyz(
         stride_tile = min(96, max(16, side - 2 * max_off))
         ray_m = min(max_off, (side - stride_tile) // 2)
         tiles = collect_sparse_tiles(
-            z_lvl[ok], y_lvl[ok], x_lvl[ok], (Z_vol, Y_vol, X_vol), side=side, stride_tile=stride_tile, ray_margin=ray_m
+            z_lvl[in_vol], y_lvl[in_vol], x_lvl[in_vol], (Z_vol, Y_vol, X_vol), side=side, stride_tile=stride_tile, ray_margin=ray_m
         )
 
         D_b = 2 * max_off + 1
@@ -514,13 +616,13 @@ def verify_and_repair_tifxyz(
         for z0, y0, x0 in tiles:
             z1, y1, x1 = z0 + side, y0 + side, x0 + side
             in_tile = (
-                ok
+                in_vol
                 & (z_lvl >= z0 + (0 if z0 == 0 else ray_m))
-                & (z_lvl < z1 - (0 if z1 >= Z_vol else ray_m))
+                & (z_lvl <= min(float(z1 - (0 if z1 >= Z_vol else ray_m)) - 1e-6, z_max_lvl))
                 & (y_lvl >= y0 + (0 if y0 == 0 else ray_m))
-                & (y_lvl < y1 - (0 if y1 >= Y_vol else ray_m))
+                & (y_lvl <= min(float(y1 - (0 if y1 >= Y_vol else ray_m)) - 1e-6, y_max_lvl))
                 & (x_lvl >= x0 + (0 if x0 == 0 else ray_m))
-                & (x_lvl < x1 - (0 if x1 >= X_vol else ray_m))
+                & (x_lvl <= min(float(x1 - (0 if x1 >= X_vol else ray_m)) - 1e-6, x_max_lvl))
             )
             if not in_tile.any():
                 continue
@@ -553,52 +655,228 @@ def verify_and_repair_tifxyz(
                     0.05,
                     1.0,
                 ).astype(np.float32)
-                sz = np.clip(z_lvl[vi, ui][None, :] + offs_col * nz[vi, ui][None, :] - float(z0), 0.0, float(side - 1))
-                sy = np.clip(y_lvl[vi, ui][None, :] + offs_col * ny[vi, ui][None, :] - float(y0), 0.0, float(side - 1))
-                sx = np.clip(x_lvl[vi, ui][None, :] + offs_col * nx[vi, ui][None, :] - float(x0), 0.0, float(side - 1))
+                rz = z_lvl[vi, ui][None, :] + offs_col * nz[vi, ui][None, :]
+                ry = y_lvl[vi, ui][None, :] + offs_col * ny[vi, ui][None, :]
+                rx = x_lvl[vi, ui][None, :] + offs_col * nx[vi, ui][None, :]
+                ray_in_vol = (
+                    (rz >= 0.0)
+                    & (rz <= z_max_lvl)
+                    & (ry >= 0.0)
+                    & (ry <= y_max_lvl)
+                    & (rx >= 0.0)
+                    & (rx <= x_max_lvl)
+                )
+                sz = np.clip(rz - float(z0), 0.0, float(side - 1))
+                sy = np.clip(ry - float(y0), 0.0, float(side - 1))
+                sx = np.clip(rx - float(x0), 0.0, float(side - 1))
                 pts = np.ascontiguousarray(np.stack([sz, sy, sx], axis=-1), dtype=np.float32)
                 b_vals = resident.sample_array(b_prob, pts, order=1, boundary="border")
+                b_vals = np.where(ray_in_vol, b_vals, 0.0)
                 b_sum[:, vi, ui] += b_vals * wt[None, :]
                 if aff_map is not None:
                     aff_vals = resident.sample_array(aff_map, pts[max_off], order=1, boundary="border")
                     aff_sum[vi, ui] += aff_vals * wt
                 w_sum[vi, ui] += wt
 
-    valid = ok & (w_sum > 0)
-    if not valid.all():
-        ct_stack[:, ~valid] = 0
-    denom = np.maximum(w_sum, 1e-6)
-    b_stack = b_sum / denom[None]
-    # eff_vx_per_px is measured on level-0 coordinates, so 2D physical spacing is always eff_vx_per_px * voxel_um
-    dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(
-        b_stack,
-        max_off=max_off,
-        valley_thr=valley_thr,
-        vx_per_px=eff_vx_per_px,
-        voxel_um=float(voxel_um),
-    )
-    dz_final, hv_span = g3_hv_corridor_refine(
-        ct_stack,
-        dz_atlas,
-        dz_lo,
-        dz_hi,
-        max_off=max_off,
-        vx_per_px=eff_vx_per_px,
-        voxel_um=float(voxel_um),
-    )
-    if max_slope > 0.0:
-        # Mask out zero-signal physical holes (so holes stay 0.0 and never pull repaired sheets down)
-        # and convert eff_vx_per_px (level-0) into level-k voxels per pixel to match dz_final units!
-        sig_mask = valid & (b_stack.max(axis=0) >= valley_thr)
-        dz_final = smooth_dz_slope_limited(
-            dz_final,
-            sig_mask,
-            max_slope=max_slope,
-            vx_per_px=eff_vx_per_px / level_scale,
+        valid = in_vol & (w_sum > 0)
+        if not valid.all():
+            ct_stack[:, ~valid] = 0
+        denom = np.maximum(w_sum, 1e-6)
+        b_stack = b_sum / denom[None]
+        if not valid.all():
+            b_stack[:, ~valid] = 0.0
+
+        # eff_vx_per_px is measured on level-0 coordinates, so 2D physical spacing is always eff_vx_per_px * voxel_um
+        dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(
+            b_stack,
+            max_off=max_off,
+            valley_thr=valley_thr,
+            vx_per_px=eff_vx_per_px,
+            voxel_um=float(voxel_um),
         )
+        scan_lo_nat, scan_hi_nat, _ = _ray_aabb_dz_bounds(
+            x_lvl, y_lvl, z_lvl, nx, ny, nz, x_max_lvl, y_max_lvl, z_max_lvl, float(max_off)
+        )
+        dz_lo = np.where(valid, np.clip(dz_lo, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+        dz_hi = np.where(valid, np.clip(dz_hi, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+        dz_lo = np.minimum(dz_lo, dz_hi)
+        dz_atlas = np.where(valid, np.clip(dz_atlas, dz_lo, dz_hi), 0.0).astype(np.float32)
+
+        dz_final, hv_span = g3_hv_corridor_refine(
+            ct_stack,
+            dz_atlas,
+            dz_lo,
+            dz_hi,
+            max_off=max_off,
+            vx_per_px=eff_vx_per_px,
+            voxel_um=float(voxel_um),
+        )
+        if max_slope > 0.0:
+            # Project every diffusion step back onto [dz_lo, dz_hi] so smoothing never pushes a valid
+            # vertex outside its selected corridor or pulls initially on-band samples off-sheet.
+            sig_mask = valid & (b_stack.max(axis=0) >= valley_thr)
+            dz_final = smooth_dz_slope_limited(
+                dz_final,
+                sig_mask,
+                max_slope=max_slope,
+                vx_per_px=eff_vx_per_px / level_scale,
+                dz_lo=dz_lo,
+                dz_hi=dz_hi,
+            )
+        dz_final = np.where(valid, np.clip(dz_final, dz_lo, dz_hi), 0.0).astype(np.float32)
+
+        # Project dense offsets onto the actual stored .tifxyz vertex grid and damp any coarse vertex
+        # whose linear or bicubic interpolation would leave CT scan bounds or the safe corridor.
+        dz_stored_lvl = np.zeros((H_orig, W_orig), dtype=np.float32)
+        dz_eff_lvl = np.zeros((H, W), dtype=np.float32)
+        ct_rep = ct_stack[max_off].copy()
+        if valid.any():
+            dz_stored_lvl = _sample_native_to_stored(
+                np.where(valid, dz_final, 0.0).astype(np.float32), H_orig, W_orig, uv_step
+            )
+            s_lo_v, s_hi_v, in_scan_v = _ray_aabb_dz_bounds(
+                x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, x_max_l0, y_max_l0, z_max_l0, float(max_off) * level_scale
+            )
+            dz_stored_lvl = np.where(
+                ok_orig & in_scan_v,
+                np.clip(dz_stored_lvl, s_lo_v / level_scale, s_hi_v / level_scale),
+                0.0,
+            ).astype(np.float32)
+
+            safe_lo = np.minimum(dz_lo, 0.0)
+            safe_hi = np.maximum(dz_hi, 0.0)
+            rows_q = np.linspace(0.0, float((Hg - 1) * uv_step), H, dtype=np.float32)[:, None].repeat(W, axis=1)
+            cols_q = np.linspace(0.0, float((Wg - 1) * uv_step), W, dtype=np.float32)[None, :].repeat(H, axis=0)
+            orig_bic_xyz, orig_bic_ok = surf_orig.points_at(
+                np.ascontiguousarray(rows_q, dtype=np.float32),
+                np.ascontiguousarray(cols_q, dtype=np.float32),
+            )
+            orig_bic_in_box = (
+                orig_bic_ok
+                & (orig_bic_xyz[..., 0] >= -1e-3)
+                & (orig_bic_xyz[..., 0] <= x_max_l0 + 1e-3)
+                & (orig_bic_xyz[..., 1] >= -1e-3)
+                & (orig_bic_xyz[..., 1] <= y_max_l0 + 1e-3)
+                & (orig_bic_xyz[..., 2] >= -1e-3)
+                & (orig_bic_xyz[..., 2] <= z_max_l0 + 1e-3)
+            )
+            mask_orig_u8 = np.ascontiguousarray(ok_orig, dtype=np.uint8)
+            x_rep_nat, y_rep_nat, z_rep_nat = x.copy(), y.copy(), z.copy()
+
+            for it_damp in range(8):
+                dz_l0 = dz_stored_lvl * level_scale
+                x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
+                y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
+                z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
+
+                x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, uv_step)
+                y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, uv_step)
+                z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, uv_step)
+                dz_lin_lvl = np.where(
+                    valid, ((x_lin - x) * nx + (y_lin - y) * ny + (z_lin - z) * nz) / level_scale, 0.0
+                ).astype(np.float32)
+
+                xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
+                rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
+                rep_bic_xyz, rep_bic_ok = rep_surf.points_at(
+                    np.ascontiguousarray(rows_q, dtype=np.float32),
+                    np.ascontiguousarray(cols_q, dtype=np.float32),
+                )
+                use_bic = valid & orig_bic_in_box & rep_bic_ok
+                dz_bic_lvl = np.where(
+                    use_bic,
+                    (
+                        (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
+                        + (rep_bic_xyz[..., 1] - orig_bic_xyz[..., 1]) * ny
+                        + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
+                    )
+                    / level_scale,
+                    dz_lin_lvl,
+                ).astype(np.float32)
+
+                x_rep_nat = np.where(use_bic, rep_bic_xyz[..., 0], x_lin).astype(np.float32)
+                y_rep_nat = np.where(use_bic, rep_bic_xyz[..., 1], y_lin).astype(np.float32)
+                z_rep_nat = np.where(use_bic, rep_bic_xyz[..., 2], z_lin).astype(np.float32)
+                dz_eff_lvl = np.where(use_bic, dz_bic_lvl, dz_lin_lvl).astype(np.float32)
+
+                bad_corr = valid & (
+                    (dz_lin_lvl < safe_lo - 1e-3)
+                    | (dz_lin_lvl > safe_hi + 1e-3)
+                    | (dz_bic_lvl < safe_lo - 1e-3)
+                    | (dz_bic_lvl > safe_hi + 1e-3)
+                )
+                bad_oob = valid & (
+                    (x_rep_nat < -1e-3)
+                    | (x_rep_nat > x_max_l0 + 1e-3)
+                    | (y_rep_nat < -1e-3)
+                    | (y_rep_nat > y_max_l0 + 1e-3)
+                    | (z_rep_nat < -1e-3)
+                    | (z_rep_nat > z_max_l0 + 1e-3)
+                )
+                bad = bad_corr | bad_oob
+                if not bad.any():
+                    break
+                bi, bj = np.where(bad)
+                rf = rows_q[bi, bj]
+                cf = cols_q[bi, bj]
+                bad_v = np.zeros((H_orig, W_orig), dtype=bool)
+                r0 = np.clip(np.floor(rf).astype(np.int32), 0, H_orig - 1)
+                c0 = np.clip(np.floor(cf).astype(np.int32), 0, W_orig - 1)
+                for dr in (0, 1):
+                    rr = np.clip(r0 + dr, 0, H_orig - 1)
+                    for dc in (0, 1):
+                        cc = np.clip(c0 + dc, 0, W_orig - 1)
+                        bad_v[rr, cc] = True
+                if it_damp < 7:
+                    dz_stored_lvl = np.where(bad_v, dz_stored_lvl * 0.5, dz_stored_lvl).astype(np.float32)
+                else:
+                    dz_stored_lvl = np.where(bad_v, 0.0, dz_stored_lvl).astype(np.float32)
+
+            # Finalize reopened native surface after any final zeroing on iteration 7
+            dz_l0 = dz_stored_lvl * level_scale
+            x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
+            y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
+            z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
+            x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, uv_step)
+            y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, uv_step)
+            z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, uv_step)
+            xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
+            rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
+            rep_bic_xyz, rep_bic_ok = rep_surf.points_at(
+                np.ascontiguousarray(rows_q, dtype=np.float32),
+                np.ascontiguousarray(cols_q, dtype=np.float32),
+            )
+            use_bic = valid & orig_bic_in_box & rep_bic_ok
+            x_rep_nat = np.where(use_bic, rep_bic_xyz[..., 0], x_lin).astype(np.float32)
+            y_rep_nat = np.where(use_bic, rep_bic_xyz[..., 1], y_lin).astype(np.float32)
+            z_rep_nat = np.where(use_bic, rep_bic_xyz[..., 2], z_lin).astype(np.float32)
+            dz_eff_lvl = np.where(
+                use_bic,
+                (
+                    (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
+                    + (rep_bic_xyz[..., 1] - orig_bic_xyz[..., 1]) * ny
+                    + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
+                )
+                / level_scale,
+                np.where(valid, ((x_lin - x) * nx + (y_lin - y) * ny + (z_lin - z) * nz) / level_scale, 0.0),
+            ).astype(np.float32)
+
+            xyz_rep_lvl = np.ascontiguousarray(
+                np.stack([x_rep_nat / level_scale, y_rep_nat / level_scale, z_rep_nat / level_scale], axis=-1),
+                dtype=np.float32,
+            )
+            ct_rep_raw = grid.sample_grid(
+                [glevel],
+                xyz=xyz_rep_lvl,
+                order=1,
+                offsets=(0.0,),
+                pixels=valid.astype(np.uint8),
+            ).values[0]
+            ct_rep = _ct_stack_to_uint8(ct_rep_raw, reader.dtype)
+
     tilt_deg = detect_fiber_tilt_deg(ct_stack[max_off], voxel_um=float(voxel_um) * eff_vx_per_px)
     valley_cross_pct = compute_valley_crossing_pct(
-        b_stack, dz_final, valid, max_off=max_off, valley_thr=valley_thr
+        b_stack, dz_eff_lvl, valid, max_off=max_off, valley_thr=valley_thr
     )
 
     # Convert level-k voxel drift to physical level-0 voxels before applying 2.0 / 4.5 vx thresholds
@@ -607,10 +885,13 @@ def verify_and_repair_tifxyz(
     pct_on_sheet_2vx = float((abs_drift <= 2.0).mean() * 100.0) if valid.any() else 0.0
     pct_drifted_45vx = float((abs_drift > 4.5).mean() * 100.0) if valid.any() else 0.0
     yy, xx = np.indices((H, W))
-    k_rep = np.clip(np.rint(dz_final + max_off).astype(np.int32), 0, 2 * max_off)
-    ct_rep = ct_stack[k_rep, yy, xx]
+    kf_rep = np.clip(dz_eff_lvl + float(max_off), 0.0, float(D_b - 1))
+    k0_rep = np.floor(kf_rep).astype(np.int32)
+    k1_rep = np.minimum(k0_rep + 1, D_b - 1)
+    w1_rep = (kf_rep - k0_rep).astype(np.float32)
+    b_rep_map = (1.0 - w1_rep) * b_stack[k0_rep, yy, xx] + w1_rep * b_stack[k1_rep, yy, xx]
     mean_band_raw = float(b_stack[max_off][valid].mean()) if valid.any() else 0.0
-    mean_band_rep = float(b_stack[k_rep, yy, xx][valid].mean()) if valid.any() else 0.0
+    mean_band_rep = float(b_rep_map[valid].mean()) if valid.any() else 0.0
     aff_mean = float((aff_sum / denom)[valid].mean()) if (has_aff and valid.any()) else None
 
     if not scale_res["pr2686_pass"]:
@@ -680,9 +961,15 @@ def verify_and_repair_tifxyz(
     )
     cv2.imwrite(str(out_dir / "same_sheet_verification.png"), diag)
 
-    if fix:
-        dz_export = _fill_invalid_nearest(dz_final, valid) * level_scale
-        export_repaired_tifxyz(tdir, out_dir / "repaired_tifxyz", dz_export, report, uv_step=uv_step)
+    if fix and valid.any():
+        export_repaired_tifxyz(
+            tdir,
+            out_dir / "repaired_tifxyz",
+            dz_stored_lvl * level_scale,
+            report,
+            uv_step=1,
+            vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
+        )
         report["repaired_tifxyz"] = str(out_dir / "repaired_tifxyz")
     (out_dir / "same_sheet_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

@@ -692,3 +692,159 @@ def test_export_uv_step_narrow_pocket_crack_mask_and_pr2686_10pct(tmp_path: Path
     tifffile.imwrite(bad_sc / "z.tif", np.full_like(gx_s, 10.0))
     (bad_sc / "meta.json").write_text('{"scale": [0.1, 0.1]}', encoding="utf-8")
     assert check_pr2686_scale_guard(bad_sc)["pr2686_pass"] is False
+
+
+def test_corridor_projected_smoothing_never_pulls_onband_offsheet() -> None:
+    """Default slope diffusion must stay strictly inside [dz_lo, dz_hi] around sharp pockets."""
+    D, H, W = 17, 64, 64
+    max_off = 8
+    z = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((H, W), dtype=np.float32)
+    pocket = (np.abs(yy - 32.0) <= 10.0) & (np.abs(xx - 32.0) <= 10.0)
+    center = np.where(pocket, 4.0, 0.0).astype(np.float32)
+    b_stack = np.exp(-0.5 * ((z - center[None]) / 1.1) ** 2).astype(np.float32)
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(b_stack, max_off=max_off, valley_thr=0.20, vx_per_px=1.0)
+    vol_stack = np.clip(20.0 + 200.0 * b_stack, 0, 255).astype(np.uint8)
+    dz_ref, _ = g3_hv_corridor_refine(vol_stack, dz_a, dz_lo, dz_hi, max_off=max_off, vx_per_px=1.0)
+    sig_mask = b_stack.max(axis=0) >= 0.20
+    dz_sm = smooth_dz_slope_limited(dz_ref, sig_mask, max_slope=0.10, vx_per_px=1.0, dz_lo=dz_lo, dz_hi=dz_hi)
+
+    assert (dz_sm >= dz_lo - 1e-5).all() and (dz_sm <= dz_hi + 1e-5).all()
+    # Zero initially on-band pixels may be pushed below the 0.20 band threshold by smoothing
+    k_sm = np.clip(np.rint(dz_sm + max_off).astype(np.int32), 0, D - 1)
+    y_idx, x_idx = np.indices((H, W))
+    started_on = b_stack[max_off] >= 0.20
+    assert int((started_on & (b_stack[k_sm, y_idx, x_idx] < 0.20)).sum()) == 0
+    assert compute_valley_crossing_pct(b_stack, dz_sm, np.ones((H, W), dtype=bool), max_off=max_off) == 0.0
+
+
+def _write_stub_atlas(atlas_dir: Path) -> Path:
+    atlas_dir.mkdir(parents=True, exist_ok=True)
+    (atlas_dir / "model.py").write_text(
+        "import torch\n"
+        "from torch import nn\n"
+        "class AtlasMiniH(nn.Module):\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls):\n"
+        "        return cls()\n"
+        "    def forward(self, ct):\n"
+        "        b_log = ((ct.float() - 100.0) / 15.0).unsqueeze(1)\n"
+        "        nrm = torch.zeros((ct.shape[0], 3, *ct.shape[1:]), dtype=torch.float32, device=ct.device)\n"
+        "        nrm[:, 2] = 1.0\n"
+        "        return b_log, nrm\n",
+        encoding="utf-8",
+    )
+    return atlas_dir
+
+
+def test_audit_matches_exported_coarse_grid_no_subvertex_credit(tmp_path: Path) -> None:
+    """Sub-vertex pocket between 20-vx stored vertices must not inflate audit lift when export is unchanged."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 128^3 volume with sheet at z=64 everywhere except a tiny 6-vx-radius blister at (x=50, y=50) -> z=68
+    z_ax = np.arange(128, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    blister = np.hypot(yy - 50.0, xx - 50.0) <= 4.0
+    z_sheet = np.where(blister, 69.0, 64.0).astype(np.float32)
+    vol = np.clip(np.rint(18.0 + 190.0 * np.exp(-0.5 * ((z_ax - z_sheet[None]) / 1.3) ** 2)), 0, 255).astype(np.uint8)
+    zarr_root = tmp_path / "subvx.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(64, 64, 64), dtype="u1")[:] = vol
+
+    # Coarse 20-vx grid with vertices at x, y in {20, 40, 60, 80, 100}: (50, 50) lies strictly between vertices!
+    gy, gx = np.indices((5, 5), dtype=np.float32)
+    xyz = np.stack([20.0 + gx * 20.0, 20.0 + gy * 20.0, np.full_like(gx, 64.0)], axis=-1).astype(np.float32)
+    mesh_dir = tmp_path / "coarse20.tifxyz"
+    tifxyz.write(mesh_dir, tifxyz.Surface(xyz, scale=(0.05, 0.05)))
+
+    out_dir = tmp_path / "out_subvx"
+    rep = verify_and_repair_tifxyz(
+        mesh_dir, str(zarr_root), out_dir=out_dir, atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True
+    )
+    rep_back = tifxyz.read(out_dir / "repaired_tifxyz")
+    # Since all stored vertices sit on-sheet at z=64, repaired mesh stays near z=64 and audit reports ~0 lift
+    assert float(np.max(np.abs(rep_back.xyz[..., 2] - 64.0))) < 0.75
+    assert abs(rep["band_prob_lift"]) < 0.03
+
+
+def test_small_zarr_oob_zero_overlap_no_export_and_uv_step_scan_bounds(tmp_path: Path) -> None:
+    """64^3 Zarr: planes at z=90 and z=200 must fail with 0% overlap, exit 2, no export; uv-step must not move OOB vertices."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 64^3 Zarr with papyrus sheet at z=34
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    vol = np.clip(np.rint(18.0 + 190.0 * np.exp(-0.5 * ((z_ax - 34.0) / 1.4) ** 2)), 0, 255).astype(np.uint8)
+    vol = np.broadcast_to(vol, (64, 64, 64)).copy()
+    zarr_root = tmp_path / "small64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    # 1. Plane at z=90 (inside padded 128^3 tile, OUTSIDE 64^3 scan!) & z=200: must FAIL_NO_VOLUME_OVERLAP, no export, exit 2
+    for z_oob in (90.0, 200.0):
+        gy, gx = np.indices((8, 8), dtype=np.float32)
+        xyz = np.stack([10.0 + gx * 4.0, 10.0 + gy * 4.0, np.full_like(gx, z_oob)], axis=-1).astype(np.float32)
+        mdir = tmp_path / f"oob_{int(z_oob)}.tifxyz"
+        tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+        odir = tmp_path / f"out_oob_{int(z_oob)}"
+        rc = cli_main(
+            [str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(odir), "--device", "cpu", "--fix"]
+        )
+        assert rc == 2
+        rep = json.loads((odir / "same_sheet_report.json").read_text(encoding="utf-8"))
+        assert rep["verdict"] == "FAIL_NO_VOLUME_OVERLAP"
+        assert rep["valid_vertex_pct"] == 0.0
+        assert not (odir / "repaired_tifxyz").exists()
+
+    # 2. Mixed mesh with --uv-step 2 where an omitted odd vertex sits outside scan at z=90 and scan vertices sit at z=30
+    gy, gx = np.indices((10, 10), dtype=np.float32)
+    z_mix = np.full_like(gx, 30.0)
+    z_mix[1, 1] = 90.0  # omitted by [::2, ::2] and outside 64^3 scan
+    xyz_mix = np.stack([12.0 + gx * 4.0, 12.0 + gy * 4.0, z_mix], axis=-1).astype(np.float32)
+    mix_dir = tmp_path / "mix_uv2.tifxyz"
+    tifxyz.write(mix_dir, tifxyz.Surface(xyz_mix, scale=(0.25, 0.25)))
+    out_mix = tmp_path / "out_mix"
+    verify_and_repair_tifxyz(
+        mix_dir, str(zarr_root), out_dir=out_mix, atlas_dir=atlas_dir, uv_step=2, max_off=8, device="cpu", fix=True
+    )
+    rep_mix = tifxyz.read(out_mix / "repaired_tifxyz")
+    # Omitted OOB vertex must NOT move from z=90.0; in-scan vertices stay strictly within [0, 63]
+    assert float(rep_mix.xyz[1, 1, 2]) == pytest.approx(90.0, abs=1e-4)
+    in_scan_mask = np.ones((10, 10), dtype=bool)
+    in_scan_mask[1, 1] = False
+    z_in = rep_mix.xyz[in_scan_mask, 2]
+    assert float(z_in.min()) >= 0.0 and float(z_in.max()) <= 63.0
+    assert float(np.median(z_in)) >= 32.5
+
+
+def test_exported_reopened_surface_stays_inside_scan_bounds(tmp_path: Path) -> None:
+    """Near top boundary of a 64^3 scan, reopened bicubic surface must stay inside [0, 63] with 0% valley crossing."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    vol = np.clip(np.rint(18.0 + 190.0 * np.exp(-0.5 * ((z_ax - 62.0) / 1.5) ** 2)), 0, 255).astype(np.uint8)
+    vol = np.broadcast_to(vol, (64, 64, 64)).copy()
+    zarr_root = tmp_path / "edge64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((12, 12), dtype=np.float32)
+    xyz = np.stack([8.0 + gx * 4.0, 8.0 + gy * 4.0, np.full_like(gx, 59.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "edge.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+    odir = tmp_path / "out_edge"
+    rep = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True
+    )
+    assert rep["repair_valley_crossing_pct"] == 0.0
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    rows_q, cols_q = np.meshgrid(
+        np.linspace(0.0, 11.0, 45, dtype=np.float32),
+        np.linspace(0.0, 11.0, 45, dtype=np.float32),
+        indexing="ij",
+    )
+    pts, ok_p = reopened.points_at(rows_q, cols_q)
+    assert ok_p.any()
+    assert float(pts[ok_p, 2].min()) >= 0.0 and float(pts[ok_p, 2].max()) <= 63.001

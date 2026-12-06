@@ -514,8 +514,15 @@ def g3_hv_corridor_refine(
     return dz_final, hv_span
 
 
-def _excess_slope_diffuse(u: np.ndarray, v: np.ndarray, thr: float, n_iters: int) -> np.ndarray:
-    """Explicit 4-neighbor excess-slope diffusion (dt=0.22 <= 0.25 unconditionally stable)."""
+def _excess_slope_diffuse(
+    u: np.ndarray,
+    v: np.ndarray,
+    thr: float,
+    n_iters: int,
+    lo: np.ndarray | None = None,
+    hi: np.ndarray | None = None,
+) -> np.ndarray:
+    """Explicit 4-neighbor excess-slope diffusion (dt=0.22 <= 0.25 unconditionally stable), optionally projected to [lo, hi]."""
     u = u.astype(np.float32, copy=True)
     mr = v[:, :-1] & v[:, 1:]
     md = v[:-1, :] & v[1:, :]
@@ -529,7 +536,12 @@ def _excess_slope_diffuse(u: np.ndarray, v: np.ndarray, thr: float, n_iters: int
         div[:, 1:] -= fr
         div[:-1, :] += fd
         div[1:, :] -= fd
-        u = np.where(v, u + 0.22 * div, 0.0)
+        u = u + 0.22 * div
+        if lo is not None:
+            u = np.maximum(u, lo)
+        if hi is not None:
+            u = np.minimum(u, hi)
+        u = np.where(v, u, 0.0)
     return u.astype(np.float32)
 
 
@@ -541,12 +553,16 @@ def smooth_dz_slope_limited(
     vx_per_px: float = 1.0,
     n_iters: int = 40,
     config: CorridorConfig | None = None,
+    dz_lo: np.ndarray | None = None,
+    dz_hi: np.ndarray | None = None,
 ) -> np.ndarray:
     """Multi-scale (4x -> 2x -> 1x) anisotropic excess-slope diffusion preventing steep cliffs from shearing 3D ink stacks.
 
     Flux is identically zero where `|grad dz| <= max_slope * vx_per_px`, preserving smooth real sheet
     undulations and tears while rapidly converging across wide air-gap canyons to eliminate 3D slab
-    shear and background smudge in downstream ink detectors. Set `max_slope=0.0` to disable.
+    shear and background smudge in downstream ink detectors. When `dz_lo` and/or `dz_hi` are given,
+    every scale update and fine diffusion step is projected back onto `[dz_lo, dz_hi]` so smoothing
+    can never push a valid vertex outside its selected same-sheet corridor. Set `max_slope=0.0` to disable.
     """
     eff_slope = float(max_slope) if max_slope is not None else (float(config.max_slope) if config is not None else 0.10)
     if not (math.isfinite(eff_slope) and eff_slope >= 0.0):
@@ -565,6 +581,22 @@ def smooth_dz_slope_limited(
         u = np.where(v, u, 0.0)
     else:
         v = np.ones(u.shape, dtype=bool)
+    lo_arr: np.ndarray | None = None
+    hi_arr: np.ndarray | None = None
+    if dz_lo is not None:
+        lo_arr = np.nan_to_num(np.asarray(dz_lo, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if lo_arr.shape != u.shape:
+            raise ValueError(f"dz_lo shape {lo_arr.shape} must match dz shape {u.shape}")
+    if dz_hi is not None:
+        hi_arr = np.nan_to_num(np.asarray(dz_hi, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if hi_arr.shape != u.shape:
+            raise ValueError(f"dz_hi shape {hi_arr.shape} must match dz shape {u.shape}")
+    if lo_arr is not None and hi_arr is not None:
+        lo_arr = np.minimum(lo_arr, hi_arr)
+    if lo_arr is not None:
+        u = np.where(v, np.maximum(u, lo_arr), 0.0).astype(np.float32)
+    if hi_arr is not None:
+        u = np.where(v, np.minimum(u, hi_arr), 0.0).astype(np.float32)
     H, W = u.shape
     if eff_slope == 0.0 or int(n_iters) == 0 or H < 2 or W < 2:
         return u
@@ -573,7 +605,7 @@ def smooth_dz_slope_limited(
     for scale in (4, 2, 1):
         if scale == 1 or min(H, W) < 4 * scale:
             if scale == 1:
-                u = _excess_slope_diffuse(u, v, base_thr, int(n_iters))
+                u = _excess_slope_diffuse(u, v, base_thr, int(n_iters), lo=lo_arr, hi=hi_arr)
             continue
         hs, ws = max(2, H // scale), max(2, W // scale)
         num_c = cv2.resize(u * wf, (ws, hs), interpolation=cv2.INTER_AREA)
@@ -585,6 +617,10 @@ def smooth_dz_slope_limited(
         delta_f = cv2.resize(delta_c, (W, H), interpolation=cv2.INTER_LINEAR)
         vc_fine = cv2.resize(vc.astype(np.float32), (W, H), interpolation=cv2.INTER_NEAREST) > 0.5
         u = np.where(v & vc_fine, u + delta_f, u).astype(np.float32)
+        if lo_arr is not None:
+            u = np.maximum(u, lo_arr)
+        if hi_arr is not None:
+            u = np.minimum(u, hi_arr)
         u = np.where(v, u, 0.0).astype(np.float32)
     return u.astype(np.float32)
 
