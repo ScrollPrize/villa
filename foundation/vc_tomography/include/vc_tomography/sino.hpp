@@ -125,7 +125,8 @@ struct RampGeometry {
     bool legacy = false;   // padding reflection about lround(2 rot_center) (reference) instead of 2 rot_center
 };
 // padded length: 2 * smallest 2^a 3^b 5^c 7^d >= n_bins (a in [2,15], b<=9, c<=6, d<=5) * pad_factor
-RampGeometry ramp_geometry(int n_bins, int n_proj, float rot_center, int pad_factor = 1, bool legacy = false);
+// measured_angles allows odd view counts when the caller provides measured-angle padding or reads raw rows.
+RampGeometry ramp_geometry(int n_bins, int n_proj, float rot_center, int pad_factor = 1, bool legacy = false, bool measured_angles = false);
 // Ram-Lak half spectrum (npad/2+1) in cycles per pixel (h[0] = 1/4, h[odd n] = -1/(pi n)^2), times `scale`.
 // scale = the angular quadrature weight: for n_proj views over a full turn with pair-balanced weights (an opposite
 // pair sums to 1, rebalance) attenuation needs 2 pi / n_proj (ramp_scale); the reference uses pi / n_proj, i.e.

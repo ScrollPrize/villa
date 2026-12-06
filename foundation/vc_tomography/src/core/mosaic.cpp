@@ -166,7 +166,7 @@ struct MosaicCanvas::Impl {
 MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) : impl_(std::make_unique<Impl>(config.device)) {
     Impl& I = *impl_;
     if (tiles.empty()) throw Error("mosaic canvas: no tiles");
-    if (config.n_angles < 2 || config.n_angles % 2) throw Error("mosaic canvas: the angles of a turn must be an even number");
+    if (config.n_angles < 2) throw Error("mosaic canvas: a turn needs at least two angles");
     if (!(config.pixel_size_m > 0)) throw Error("mosaic canvas: no pixel size");
     if (config.bp_oversample < 1 || config.bp_oversample > 8) throw Error("bp_oversample must be 1..8");
     if (config.anchor < 0 || config.anchor >= static_cast<int>(tiles.size())) throw Error("mosaic canvas: the anchor is not one of the tiles");
@@ -188,6 +188,7 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
         reach = std::max(reach, std::hypot(t.ax, t.ay) + std::max(t.rot_center, t.cols - 1 - t.rot_center));
     }
     I.cfg = std::move(config);
+    if (!I.measured() && I.cfg.n_angles % 2) throw Error("mosaic canvas: folding opposite rows needs an even number of angles");
     I.tiles = std::move(tiles);
     I.NG = I.cfg.n_angles;
     I.half = I.cfg.half > 0 ? I.cfg.half : static_cast<int>(std::ceil(reach)) + 1;
@@ -203,7 +204,7 @@ MosaicCanvas::MosaicCanvas(CanvasConfig config, std::vector<CanvasTile> tiles) :
     }
     I.gain.put(gain.data(), gain.size());
     // one ramp over rows as wide as the canvas, the axis at their middle; half the turn is backprojected
-    I.rg = ramp_geometry(I.size, I.NG, static_cast<float>(I.half), 1, false);
+    I.rg = ramp_geometry(I.size, I.NG, static_cast<float>(I.half), 1, false, I.measured());
     I.rg_half = I.rg;
     I.rg_half.n_proj = I.NG / 2;
     I.ramp = make_fourier_filter(I.cfg.device, ramp_filter_spec(I.rg, ramp_scale(I.NG, false), I.cfg.ramp_filter_name, I.cfg.ramp_filter_par));
@@ -498,6 +499,8 @@ void MosaicCanvas::Impl::direct_angles(int y) {
     const std::size_t T = tiles.size();
     // the angle of every row: the tiles' by the weight each has in the row; then of the two rows folded onto each other
     std::vector<double> sum_w(static_cast<std::size_t>(NG), 0.0), sum_a(static_cast<std::size_t>(NG), 0.0);
+    const std::size_t any = static_cast<std::size_t>(std::find_if(K.begin(), K.end(), [](const Kept& k) { return k.have; }) - K.begin());
+    if (any == T) throw Error("mosaic canvas: a slice no tile was added to");
     std::vector<std::vector<double>> row_w(T);
     for (std::size_t k = 0; k < T; ++k) {
         if (!K[k].have) continue;
@@ -510,20 +513,20 @@ void MosaicCanvas::Impl::direct_angles(int y) {
             for (int c = 0; c < n; ++c) s += row[c] > 0.f ? row[c] : 0.f;
             row_w[k][static_cast<std::size_t>(r)] = s;
         }
-        for (int r = 0; r < NG; ++r) sum_w[static_cast<std::size_t>(r)] += row_w[k][static_cast<std::size_t>(r)], sum_a[static_cast<std::size_t>(r)] += row_w[k][static_cast<std::size_t>(r)] * K[k].angles[static_cast<std::size_t>(r)];
+        for (int r = 0; r < NG; ++r) {
+            const double ref = K[any].angles[r];
+            sum_w[r] += row_w[k][r];
+            sum_a[r] += row_w[k][r] * (ref + std::remainder(K[k].angles[r] - ref, 2 * M_PI));
+        }
     }
-    const std::size_t any = static_cast<std::size_t>(std::find_if(K.begin(), K.end(), [](const Kept& k) { return k.have; }) - K.begin());
-    if (any == T) throw Error("mosaic canvas: a slice no tile was added to");
     const int H = NG / 2;
     const double step = 2 * M_PI / NG;
     M.angles.resize(static_cast<std::size_t>(H));
     std::vector<double> at(static_cast<std::size_t>(NG));
     for (int r = 0; r < NG; ++r) at[static_cast<std::size_t>(r)] = sum_w[static_cast<std::size_t>(r)] > 0 ? sum_a[static_cast<std::size_t>(r)] / sum_w[static_cast<std::size_t>(r)] : K[any].angles[static_cast<std::size_t>(r)];
-    // (the rows' angles run one way round the turn, half a turn between row r and row r + H: its sign is the grid's)
-    const double half_turn = at[static_cast<std::size_t>(H)] > at[0] ? M_PI : -M_PI;
     for (int r = 0; r < H; ++r) {
         const double wa = sum_w[static_cast<std::size_t>(r)], wb = sum_w[static_cast<std::size_t>(r + H)];
-        const double a = at[static_cast<std::size_t>(r)], b = at[static_cast<std::size_t>(r + H)] - half_turn;
+        const double a = at[static_cast<std::size_t>(r)], b = a + std::remainder(at[r + H] - a - M_PI, 2 * M_PI);
         M.angles[static_cast<std::size_t>(r)] = static_cast<float>(wa + wb > 0 ? (wa * a + wb * b) / (wa + wb) : a);
     }
     M.spread = 0;
@@ -531,8 +534,8 @@ void MosaicCanvas::Impl::direct_angles(int y) {
         if (!K[k].have) continue;
         for (int r = 0; r < NG; ++r) {
             if (!(row_w[k][static_cast<std::size_t>(r)] > 0)) continue;
-            const double mine = K[k].angles[static_cast<std::size_t>(r)] - (r < H ? 0.0 : half_turn);
-            M.spread = std::max(M.spread, std::fabs(mine - M.angles[static_cast<std::size_t>(r % H)]) / step);
+            const double mine = K[k].angles[static_cast<std::size_t>(r)] - (r < H ? 0.0 : M_PI);
+            M.spread = std::max(M.spread, std::fabs(std::remainder(mine - M.angles[r % H], 2 * M_PI)) / step);
         }
     }
 }
@@ -1035,6 +1038,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
     I.angle_bin = ab_j && ab_j->is(Json::Number) ? static_cast<int>(ab_j->number) : 1;
     if (I.angle_bin < 1) throw Error("mosaic: angle_bin must be >= 1");
     const bool sync_grid = has_angle_subset || I.angle_bin > 1;
+    const bool measured_angles = I.options.rebin_angles && (I.options.rebin_kernel == "measured" || I.options.rebin_kernel == "exposure");
     // the anchor first: its numbering of the slices and its angles are everyone's (kept open, no redundant reopen)
     {
         const std::size_t a = static_cast<std::size_t>(I.anchor);
@@ -1044,7 +1048,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         I.cols = t.reconstructor->merged_width();
         I.pixel_size_m = t.reconstructor->config().pixel_size_m;
         if (has_angle_subset) I.angle_subset_phase = t.reconstructor->angle_subset_phase();
-        if (I.n_angles % 2) {
+        if (I.n_angles % 2 && !measured_angles) {
             if (!sync_grid || I.n_angles < 2)
                 throw Error("mosaic: the tiles' turn must have an even number of angles");
             I.n_angles &= ~1;
@@ -1107,7 +1111,7 @@ MosaicReconstruction::MosaicReconstruction(const std::string& projections, const
         if (I.options.device == Device::CUDA) {
             std::size_t free_vram = 0, total_vram = 0;
             if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
-                const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>(I.canvas->half()), 1, false);
+                const RampGeometry rg = ramp_geometry(static_cast<int>(size), I.n_angles, static_cast<float>(I.canvas->half()), 1, false, measured_angles);
                 const std::size_t pad_bytes = sizeof(float) * ng * static_cast<std::size_t>(rg.npad);
                 const std::size_t up_bytes = sino_bytes * static_cast<std::size_t>(std::max(1, c.bp_oversample));
                 const std::size_t img_bytes = sizeof(float) * size * size;

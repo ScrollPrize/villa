@@ -1030,17 +1030,18 @@ def test_plan_of_scans_above_each_other_sharing_few_rows():
         assert lit[0] <= p["row_a"] + up - 40 and p["row_a"] + up + p["rows"] + 40 <= lit[1]
 
 
-def test_plan_of_tiles_follows_their_places():
+@pytest.mark.parametrize("encoder_turns", [0, -10, 10])
+def test_plan_of_tiles_follows_their_places(encoder_turns):
     """Two tiles of a mosaic as Paris4's at a quarter: 1736 px apart, the axis 77 columns from the detector's edge.
     At equal angle the second holds the first's rays (d_k - d_j) . (cos th, sin th) columns further on, which leaves
     a window on both detectors only about the two angles at which the tiles line up along the beam; elsewhere the
     second is taken half a turn on, mirrored."""
     rows, cols, N, W, axis = 592, 1104, 10000, 64, 1027.6
     f = np.arange(3 * N + 600)
-    stretch = lambda: dict(name="helix", helix=True, angle_deg=f * 360.0 / N, rows=-f * 575.8 / N, first=300, end=3 * N + 300)
+    stretch = lambda turns=0: dict(name="helix", helix=True, angle_deg=f * 360.0 / N + 360 * turns, rows=-f * 575.8 / N, first=300, end=3 * N + 300)
     d = (1500.0, -874.0)
     acq = G.acquisition(dict(rows=rows, cols=cols, per_turn=N, row_sign=-1.0, fan=1e-5, width=W, scans=[
-        dict(name="T0", axis=axis, on_stage=[0.0, 0.0], stretches=[stretch()]), dict(name="T1", axis=axis + 0.4, on_stage=list(d), moved_on_stage=True, stretches=[stretch()])]))
+        dict(name="T0", axis=axis, on_stage=[0.0, 0.0], stretches=[stretch()]), dict(name="T1", axis=axis + 0.4, on_stage=list(d), moved_on_stage=True, stretches=[stretch(encoder_turns)])]))
     places = dict(scans=[dict(axis=axis), dict(axis=axis + 0.4, d=list(d), height=5.0)])
     plan = G.plan_tiles(acq, places, [(0, 1)])
     kinds = {p["kind"] for p in plan}

@@ -291,7 +291,7 @@ def test_http_range_coalescing_reduces_requests(tmp_path, no_stream_directory):
 
 def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
-    (including odd subsetted n_grid rounded to even and synchronized angle_grid_phase across tiles)."""
+    (including odd measured-view counts and synchronized angle_grid_phase across tiles)."""
     import json
     from vc_tomography import mosaic
 
@@ -374,7 +374,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         return master
 
     bucket = tmp_path / "bucket" / "mosaic"
-    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> tests odd-to-even rounding!
+    # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> preserve all 31 measured angles.
     m0 = write_helical_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
     m1 = write_helical_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
 
@@ -418,11 +418,11 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         remote_slice = remote_rec.reconstruct(mid, mid + 1)
         np.testing.assert_allclose(remote_slice, local_slice, atol=1e-6)
 
-        # angle_subset="0/2" on 62 angles/turn -> 31 -> rounded to even 30, with synchronized phases across both tiles
+        # angle_subset="0/2" on 62 angles/turn -> 31 measured angles, with synchronized phases across both tiles
         progress_logs: list[str] = []
         sub_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, params={"angle_subset": "0/2"}, log=progress_logs.append)
         sub_info = json.loads(sub_rec.info())
-        assert sub_info["n_angles"] % 2 == 0 and sub_info["n_angles"] == 30
+        assert sub_info["n_angles"] == 31
         progress_logs.clear()
         sub_slice = sub_rec.reconstruct(mid, mid + 1)
         assert any("tile 1/2" in line and "left" in line for line in progress_logs)
@@ -449,7 +449,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         bin_info = json.loads(bin_rec.info())
         assert bin_info["bin"] == 2
         assert bin_info["angle_bin"] == 2
-        assert bin_info["n_angles"] % 2 == 0 and bin_info["n_angles"] == 30
+        assert bin_info["n_angles"] == 31
         assert bin_rec.max_chunk > 1
         blo, bhi = bin_rec.doable
         bmid = (blo + bhi) // 2

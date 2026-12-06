@@ -604,6 +604,8 @@ def test_frames_at_reduced_resolution(tmp_path):
             want = np.concatenate([np.swapaxes(_low_band_53(np.swapaxes(want[:, a:a + (chunk >> _)], 1, 2)), 1, 2) for a in range(0, want.shape[1], chunk >> _)], 1)
             want = _low_band_53(want)
         assert np.array_equal(got, want), r
+        from vc_tomography import calibration
+        np.testing.assert_array_equal(calibration.at_resolution(data, r, chunk, reversible=True), got)
         inner = (slice(4, chunk // f - 4), slice(4, -4))                        # where no edge of the chunk is felt
         assert np.array_equal(got[0][inner], data[0, ::f, ::f][inner])          # not the mean of f x f pixels (that would be 24 (f - 1) more)
         rd.set_cache_bytes(1 << 24)
@@ -617,13 +619,36 @@ def test_frames_at_reduced_resolution(tmp_path):
             _core.RawReader([str(tmp_path / "plain.h5")], dataset, rows, cols, reduce=r).read_frames(zero[:1], zero[:1])
     with pytest.raises(Exception, match="reduce must be"):
         _core.RawReader([str(tmp_path / "j.h5")], dataset, rows, cols, reduce=4)
-    with pytest.raises(Exception, match="not multiples"):
-        _core.RawReader([str(tmp_path / "j.h5")], dataset, rows, cols + 2, reduce=2)
+    # The low band includes the even sample at the last odd-sized edge of a frame.
+    odd = data[:1, :253, :151].copy()
+    _write_frames(tmp_path / "odd.h5", odd, chunk_rows=128)
+    reader = _core.RawReader([str(tmp_path / "odd.h5")], dataset, *odd.shape[1:], reduce=2)
+    decoded = reader.read_frames(zero[:1], zero[:1])
+    expected = calibration.at_resolution(odd, 2, 128, reversible=True)
+    np.testing.assert_array_equal(expected, decoded)
     # a codestream of small chunks has fewer levels than asked for
     small = rng.integers(1000, 60000, (1, 64, 96)).astype(np.uint16)
     _write_frames(tmp_path / "small.h5", small, chunk_rows=32)
     with pytest.raises(Exception, match="levels"):
         _core.RawReader([str(tmp_path / "small.h5")], dataset, 64, 96, reduce=1).read_frames(zero[:1], zero[:1])
+
+
+def test_open_beam_at_reversible_reduced_resolution(tmp_path, monkeypatch):
+    if not _core.jpeg2000_frames_supported():
+        pytest.skip("built without OpenJPEG")
+    monkeypatch.setitem(globals(), "ROWS", 127)
+    monkeypatch.setitem(globals(), "COLS", 129)
+    rng = np.random.default_rng(591)
+    flat = rng.integers(16000, 24000, (ROWS, COLS), dtype=np.uint16)
+    dark = rng.integers(300, 500, (ROWS, COLS), dtype=np.uint16)
+    # Dead pixels have flat counts below dark. Clip the gain only after the wavelet transform.
+    flat[20::10, 30::10] = 100
+    frames = {entry: np.broadcast_to(image, (n, ROWS, COLS))
+              for entry, image, n in [("2.1", dark, 4), ("3.1", flat, 4), ("7.1", flat, 4), ("4.1", flat, PER_TURN)]}
+    master = _write_record(tmp_path, rng, compressed=("4.1",), chunk_rows=64, frames=frames)
+    session = _core.CalibrationSession([str(master)], reduce=1)
+    raw = session.read_rows(0, 2, np.array([0], np.int64), 0, (ROWS + 1) // 2)[0]
+    np.testing.assert_array_equal(np.maximum(1, raw - session.dark(0)), session.gain(0))
 
 
 def test_session_at_reduced_resolution(tmp_path, monkeypatch):
@@ -755,6 +780,13 @@ def test_images_at_reduced_resolution():
             inner = (slice(a + 8, a + 256 // f - 8), slice(8, 160 // f - 8))
             assert np.allclose(got[inner], ramp[::f, ::f][inner], atol=2e-3), r
         assert np.allclose(calibration.at_resolution(np.full((2, 512, 160), 41.0), r, 256), 41.0, atol=1e-4)      # a stack, and unit gain
+    for reversible in (False, True):
+        for r in (1, 2, 3):
+            odd = ramp[:125, :113]
+            got = calibration.at_resolution(odd, r, 64, reversible=reversible)
+            padded = np.pad(odd, ((0, 3), (0, 0)))
+            expected = calibration.at_resolution(padded, r, 64, reversible=reversible)
+            np.testing.assert_array_equal(got, expected[:len(odd[::1 << r])])
     one = calibration.at_resolution(ramp, 1, 256)
     assert np.allclose(one[:128], calibration.at_resolution(ramp[:256], 1, 256), atol=1e-4)   # a chunk does not see the next
     part = calibration.at_resolution(np.full((48, 80), 100.0), 1, 32)                          # 48 rows in chunks of 32: 16 rows of zeros below
@@ -1066,6 +1098,22 @@ def test_ceres_peak_curvature_inactive_axis_and_no_texture(device):
         assert not reg.run(field[:,16:-16,16:-16].copy(),field)["converged"]
 
 
+@pytest.mark.parametrize("mismatch", ["frame period", "rotation direction"])
+def test_joint_calibration_requires_compatible_stretches(tmp_path, monkeypatch, mismatch):
+    monkeypatch.setitem(globals(), "PER_TURN", 66)
+    master = _write_record(tmp_path, np.random.default_rng(42))
+    with h5py.File(master, "r+") as f:
+        inst = f["5.1/instrument"]
+        if mismatch == "frame period":
+            inst["timer_period/data"][:] *= 2
+        else:
+            for motor in ("mrsrot_trig", "mrsrot_delta"):
+                inst[motor + "/data"][:] *= -1
+    sess = _core.CalibrationSession([str(master)], 2)
+    with pytest.raises(ValueError, match=mismatch):
+        _core.geometry_read_acquisition(sess, "cpu")
+
+
 def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     """A 2x2-binned 2208-column BM18 pair (PHerc0125 geometry): HA's rotation axis is 73.5 px from the detector's
     edge (147-column opposite-view strip) and TA overlaps HA by 147 columns. least_in_common(2208) must not skip
@@ -1079,7 +1127,9 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "COLS", cols)
     monkeypatch.setattr(module, "PER_TURN", n)
     rng = np.random.default_rng(77)
-    angles = np.arange(n, dtype=np.float64) * (2 * np.pi / n)
+    frame_steps = np.arange(n)
+    frame_steps[n // 2:] += 6  # missing exposures between opposite views
+    angles = frame_steps * (2 * np.pi / n)
     # Parallel-beam scatterers distributed across the full sample disk (no artificial hollow ring in TA)
     r_inner = rng.uniform(8.0, 68.0, 40)
     p_inner = rng.uniform(0.0, 2 * np.pi, 40)
@@ -1111,6 +1161,8 @@ def test_read_acquisition_binned_narrow_overlap(tmp_path, monkeypatch):
             "4.1": rest, "5.1": np.zeros((1, rows, cols), np.uint16), "6.1": np.zeros((1, rows, cols), np.uint16),
         })
         with h5py.File(master, "r+") as f:
+            trigger = f["4.1/instrument/mrsrot_trig/data"]
+            trigger[:] = trigger[0] + np.rad2deg(angles)
             for e in ("4.1", "5.1", "6.1"):
                 for where in ("positioners_start", "positioners_end"):
                     f[f"{e}/instrument/{where}/yrot"][...] = yrot_mm

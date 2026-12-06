@@ -208,13 +208,16 @@ by 0.9 to 1.6 px at the edge of a tile's field.
 The row time is measured from a ring refill when one falls in the data. Otherwise give it with `--row-time-us`
 (or `--set row_time_us=` on `vc_tomography_reconstruct`). It is a property of the camera's configuration, not of
 the scan, so a value measured on one scan holds for other scans recorded with the same settings. The sign gives
-the reading direction. The value is per stored row, whatever `--reduce` is.
+the reading direction. The value is per stored row, whatever `--reduce` is. Joint calibration compares stretches acquired in the same
+rotation direction with a common frame period. Their median periods must agree within 0.1%.
 
 ### Reduced resolution
 
 With `--reduce 1` or `--reduce 2` the step reads frames at a half or a quarter of the detector's resolution: from
 the JPEG 2000 files' own lower resolutions or from a projection store. The result is still written in stored
-(full-resolution) pixels. The patches cover the same area of the detector, so they contain fewer pixels.
+(full-resolution) pixels. With JPEG 2000, the dark and flat use the projection codestream's wavelet,
+reversible 5/3 or irreversible 9/7. Each detector dimension rounds up at the reduced resolution.
+The patches cover the same area of the detector, so they contain fewer pixels.
 
 With `--bin B` the step reads any stored frames in bins of B × B pixels, each the bin's mean, with the darks and
 flats binned the same way. Binned pixel q sits at stored position B q + (B − 1) / 2. The result is written in stored
@@ -238,6 +241,7 @@ The step does not run at 1/8: the overlap strips become too narrow.
 | Key | Content |
 |---|---|
 | `scans` | the master files the calibration was made from. The reconstruction refuses a calibration of other scans. |
+| `scan_identities` | sample name and acquisition start time for verifying a relocated master with the same filename. Older files use the original master to verify a move. |
 | `layout` | detector size, frames per turn, pixel size, fan, lit rows, and per scan its stretches, coarse axis and place |
 | `row_time` | seconds per row and how it was found |
 | `map` | the detector map's polynomial coefficients |

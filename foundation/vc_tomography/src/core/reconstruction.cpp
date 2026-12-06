@@ -43,7 +43,32 @@ void check_reduce(int reduce) {
 using io::exists;
 using io::read_text;
 
-std::string base_name(const std::string& p) { return io::basename(p); }
+bool same_acquisition(const Json& doc, std::size_t k, const std::string& saved, const std::string& master,
+                      const calibration::Scan* scan = nullptr) {
+    const bool same_path = io::source::absolute(saved) == io::source::absolute(master);
+    const Json* identities = doc.find("scan_identities");
+    if (!same_path && io::basename(saved) != io::basename(master)) return false;
+    std::string start, sample;
+    if (identities) {
+        if (!identities->is(Json::Array) || k >= identities->array.size()) return false;
+        const auto& id = identities->array[k];
+        const auto* time = id.find("start_time");
+        const auto* name = id.find("sample_name");
+        if (!time || !name || !time->is(Json::String) || !name->is(Json::String)) return false;
+        start = time->string;
+        sample = name->string;
+    } else {
+        if (same_path) return true;
+        if (!io::source::is_file(saved)) return false;
+        const auto original = calibration::read_record(saved, false);
+        start = original.start_time;
+        sample = original.sample_name;
+    }
+    if (!same_path && start.empty()) return false;
+    if (scan) return start == scan->start_time && sample == scan->sample_name;
+    const auto record = calibration::read_record(master, false);
+    return start == record.start_time && sample == record.sample_name;
+}
 
 std::string absolute(const std::string& p) { return std::filesystem::absolute(p).lexically_normal().string(); }
 
@@ -222,7 +247,7 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
             const Json* scans = doc.find("scans");
             if (scans && scans->is(Json::Array) && scans->array.size() == masters.size()) {
                 same = true;
-                for (std::size_t k = 0; k < masters.size(); ++k) same = same && base_name(text_of(scans->array[k])) == base_name(masters[k]);
+                for (std::size_t k = 0; k < masters.size(); ++k) same = same && same_acquisition(doc, k, text_of(scans->array[k]), masters[k]);
             }
             // measured on the frames this run reads: as stored, reduced or binned alike (a file without the entry:
             // as stored; one without a bin: none)
@@ -310,7 +335,7 @@ struct Reconstruction::Impl {
         const std::vector<std::string> made = geometry->scans();
         const std::size_t S = scans.size();
         for (std::size_t k = 0; k < S; ++k)
-            if (made.size() != S || base_name(made[k]) != base_name(scans[k].master))
+            if (made.size() != S || !same_acquisition(geometry_doc, k, made[k], scans[k].master, &scans[k]))
                 throw Error("geometry " + geometry_path + " was made from " + (made.size() > k ? made[k] : "other scans") + ", not from " + scans[k].master +
                             " (first scan: the one with the rotation axis in its field)");
         std::vector<std::vector<double>> angles(S), H(S);
@@ -692,6 +717,9 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
     // a joint geometry calibration (vc_tomography_calibration geometry), of which `label` names a scan
     const geometry::Calibration joined = geometry::Calibration::parse(description);
     const std::size_t joint_scan = joined.scan_named(label);
+    const auto masters = joined.scans();
+    if (joint_scan >= masters.size() || !same_acquisition(cal, joint_scan, masters[joint_scan], scan.master, &scan))
+        throw Error("tile " + label + ": geometry was made from another acquisition");
     if (joined.rows() != rows_full || joined.cols() != cols_full) throw Error("the geometry calibration is of frames of another size than " + scan.name + "'s");
     // the helix among the scan's projections (they are kept one stretch after the other)
     std::int64_t before = 0;
@@ -828,11 +856,11 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         const int wx = (cols_full + f - 1) / f;
         if (!on_grid) {  // (a store's and binned ones are of the grid already)
             RawReader probe(source.files, source.dataset, rows_full, cols_full);
-            const int chunk_rows = probe.storage(file_index[0]).chunk_rows;
+            const auto storage = probe.storage(file_index[0]);
             const std::vector<double> d64(dark.begin(), dark.end()), f64(flats.begin(), flats.end());
             int ry = 0, rx = 0;
-            dark = calibration::at_resolution(d64.data(), 1, rows_full, cols_full, o.reduce, chunk_rows, &ry, &rx);
-            flats = calibration::at_resolution(f64.data(), red.series(), rows_full, cols_full, o.reduce, chunk_rows, &ry, &rx);
+            dark = calibration::at_resolution(d64.data(), 1, rows_full, cols_full, o.reduce, storage.chunk_rows, &ry, &rx, storage.reversible, storage.bit_depth);
+            flats = calibration::at_resolution(f64.data(), red.series(), rows_full, cols_full, o.reduce, storage.chunk_rows, &ry, &rx, storage.reversible, storage.bit_depth);
             std::vector<float> wr(static_cast<std::size_t>((rows_full + f - 1) / f) * ((cols_full + f - 1) / f));
             const int wy = (rows_full + f - 1) / f;
             for (int y = 0; y < wy; ++y)

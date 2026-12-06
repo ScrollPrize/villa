@@ -99,11 +99,11 @@ struct ReconConfig {
     bool rolling_shutter_from_middle = false;
     // The beam's divergence (a source at a finite distance) [rad per detector column, signed]: the ray a scan records
     // at its column c is the parallel beam's at the projection's angle + fan_per_column x (c - the middle column).
-    // Two things follow, both taken by the exact backprojector (fbp, bands) as one table of the merged columns
+    // Two things follow, both taken by the exact backprojector (fbp, bands) through tables of the merged columns
     // (BackprojectParams::fan): a scan that stands elsewhere across the beam sees the sample turned by the fan of
     // the columns between, and within a frame a point nearer the source is recorded further from the axis. Where
-    // scans share a merged column (the blend between two columns of a grid) the table holds the mean of their
-    // fans by their weights. The filter stays the parallel beam's; the divergence along the axis (rows) is not
+    // scans share a merged column, independent view rows retain their own detector fan. Angularly merged
+    // rows use the column-weighted mean fan. The filter stays the parallel beam's; the divergence along the axis (rows) is not
     // taken. 0: a parallel beam. Not with ghbp (its own: axis_source_meters), the whole-slice methods or the legacy
     // reference mode: SliceReconstructor::fan_per_column() tells what is in use.
     double fan_per_column = 0;

@@ -25,7 +25,7 @@ long cround(double x) { return std::lround(x); }  // half away from zero (C lrou
 }  // namespace
 
 // ------------------------------------------------------------------ ramp geometry/filter
-RampGeometry ramp_geometry(int n_bins, int n_proj, float rot_center, int pad_factor, bool legacy) {
+RampGeometry ramp_geometry(int n_bins, int n_proj, float rot_center, int pad_factor, bool legacy, bool measured_angles) {
     static const std::vector<long> powers = [] {
         std::set<long> p;
         for (int a = 2; a <= 15; ++a)
@@ -51,7 +51,7 @@ RampGeometry ramp_geometry(int n_bins, int n_proj, float rot_center, int pad_fac
     g.R = std::max(R, 0);
     g.switch_pos = g.npad - g.pad_l;
     g.legacy = legacy;
-    if (n_proj % 2 != 0) throw Error("ramp filter: odd number of grid angles is not supported");
+    if (n_proj % 2 != 0 && !measured_angles) throw Error("ramp filter: odd number of grid angles is not supported");
     return g;
 }
 

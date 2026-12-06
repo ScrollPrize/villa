@@ -200,6 +200,37 @@ def test_merged_views_keep_each_measured_angle_and_signal(tmp_path, device, shif
         np.testing.assert_allclose(dbg["slices"], .5*(single[0]["slices"] + single[1]["slices"]), atol=2e-6)
 
 
+def test_coarse_nearest_grid_covers_the_turn(tmp_path, device):
+    theta = np.arange(NG) * (360. / NG)
+    raw = np.full((NG, NR, ND), 40000, np.uint16)
+    scan = raw_scan(tmp_path / "coarse.h5", raw, theta)
+    result = recon(scan, device, n_grid=NG // 4, angle_interp="nearest").reconstruct(10, 11, debug=True)
+    assert np.all(result["weights"][:, 0, ND // 2] > 0)
+    # Interior bins contain four frames from two steps below their centre to one step above.
+    np.testing.assert_allclose(np.rad2deg(result["angles"][0, 1:]), theta[4::4] - .5 * 360 / NG, atol=3e-5)
+
+
+def test_separated_views_use_their_own_detector_fan(tmp_path, device):
+    theta = np.arange(NG) * (360. / NG)
+    rng = np.random.default_rng(44)
+    scans = []
+    shifts = [0, 40]
+    for shift in shifts:
+        raw = np.broadcast_to(rng.integers(30000, 45000, (NG, 1, ND), dtype=np.uint16), (NG, NR, ND))
+        scans.append(raw_scan(tmp_path / f"fan{shift}.h5", raw, theta, shift_x=shift))
+    k = 1e-3
+    dbg = recon(scans, device, fan_per_column=k, bp_interp="linear", bp_oversample=1, clip_outer_circle=False).reconstruct(10, 11, debug=True)
+    groups = np.split(dbg["filtered"][0], 2)
+    angles = np.split(-dbg["angles"][0], 2)
+    assert len(groups[0]) == NG
+    expected = np.zeros((ND, ND), np.float32)
+    for shift, rows, a in zip(shifts, groups, angles):
+        fan = k * (np.arange(rows.shape[1]) - shift - (ND - 1) / 2)
+        expected += vc_tomography.backproject(rows, a, ny=ND, nx=ND, rot_center=(ND - 1) / 2,
+                                              scale=1., clip_outer_circle=False, interp=0, device=device, fan=fan.tolist())
+    np.testing.assert_allclose(dbg["slices"][0], expected, atol=1e-6)
+
+
 def test_two_frames_of_one_scan_in_same_bin(tmp_path, device):
     positions = np.insert(np.arange(NG, dtype=float), 33, 32.2)
     raw = np.full((len(positions), NR, ND), 40000, np.uint16)

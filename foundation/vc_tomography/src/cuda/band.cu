@@ -25,7 +25,7 @@ template <int K>
 __global__ void backproject_list_kernel(const float* __restrict__ sino, const float2* __restrict__ cs_sn, int n_angles,
                                         int n_det, const int32_t* __restrict__ list, int count, BandBox box,
                                         float rot_center, float scale, float c, bool clip, float r2, float us,
-                                        float* __restrict__ img, const float* __restrict__ fan, int n_fan) {
+                                        float* __restrict__ img, const float* __restrict__ fan, int n_fan, int group_rows) {
     __shared__ float2 s_cs[kAngleChunk];
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     int li = 0;
@@ -48,7 +48,8 @@ __global__ void backproject_list_kernel(const float* __restrict__ sino, const fl
             if (fan) {
                 for (int t = 0; t < na; ++t, row += n_det) {
                     const float at = x * s_cs[t].x + y * s_cs[t].y + rot_center;
-                    acc += interp_core::sample_row<K>(row, n_det, (at + fan[interp_core::fan_column(at, n_fan)] * (x * s_cs[t].y - y * s_cs[t].x)) * us);
+                    const size_t base = group_rows ? static_cast<size_t>((a0 + t) / group_rows) * n_fan : 0;
+                    acc += interp_core::sample_row<K>(row, n_det, (at + fan[base + interp_core::fan_column(at, n_fan)] * (x * s_cs[t].y - y * s_cs[t].x)) * us);
                 }
             } else {
                 for (int t = 0; t < na; ++t, row += n_det)
@@ -116,12 +117,12 @@ void backproject_list(const float* sino, const void* cs_sn, int n_angles, int n_
     thread_local ThreadScratch scratch(d_fan);
     if (p.fan && p.n_fan < 1) throw Error("backproject_list: a fan without columns");
     if (p.fan) {
-        d_fan.ensure(static_cast<size_t>(p.n_fan));
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_fan.data(), p.fan, p.n_fan * sizeof(float), cudaMemcpyHostToDevice, as_stream(stream)));
+        d_fan.ensure(p.fan_values(n_angles));
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(d_fan.data(), p.fan, p.fan_values(n_angles) * sizeof(float), cudaMemcpyHostToDevice, as_stream(stream)));
     }
 #define VC_TOMOGRAPHY_BPL(K) backproject_list_kernel<K><<<grid_1d(count, 128), 128, 0, as_stream(stream)>>>( \
         sino, static_cast<const float2*>(cs_sn), n_angles, n_det, list, static_cast<int>(count), box, p.rot_center, \
-        p.scale, c, p.clip_outer_circle, r * r, p.u_scale, img, p.fan ? d_fan.data() : nullptr, p.n_fan)
+        p.scale, c, p.clip_outer_circle, r * r, p.u_scale, img, p.fan ? d_fan.data() : nullptr, p.n_fan, p.fan_group_rows)
     interp_core::dispatch_interp(p.interp, "backproject_list", [&](auto k) { VC_TOMOGRAPHY_BPL(decltype(k)::value); });
 #undef VC_TOMOGRAPHY_BPL
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());

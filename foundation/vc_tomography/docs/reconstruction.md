@@ -307,7 +307,8 @@ travel for fine detail. The blend happens in the ramp-filtered detector rows bef
   each tile's frames, before the rows are joined. Only `fbp` is available.
 - Whole-canvas FBP sets each tile's `angle_interp` to `nearest`, including when the input requests `views`.
   Repeated turns contribute to one row per angular bin. The `tile_rebin` setting controls how the canvas
-  combines those rows across tiles. Standalone FBP with `angle_interp=views` keeps the turns separate.
+  combines those rows across tiles. Measured-angle and exposure-weighted mosaics retain odd view counts
+  after angular subsetting or binning. Standalone FBP with `angle_interp=views` keeps the turns separate.
 - The default is `--set tile_rebin=exposure` (Python `rebin_angles="exposure"`). Each region is centred
   on a tile axis and uses projections from all tiles on the measured-angle grid. For a feature at the
   centre of that region, let `L` be the predicted detector travel in pixels during one recorded exposure.

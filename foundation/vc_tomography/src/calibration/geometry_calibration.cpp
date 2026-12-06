@@ -12,8 +12,10 @@
 #include "calibration/util.hpp"
 #include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/calibration/solve.hpp"
+#include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
+#include "io/source.hpp"
 
 namespace vc_tomography::calibration::geometry_calibration {
 
@@ -377,19 +379,34 @@ struct AxisPairSpec {
 };
 constexpr int kCoarseBand = 256;
 
+// Closest recorded encoder angle on a monotone stretch, including either endpoint.
+std::int64_t nearest_frame(const std::vector<double>& angles, std::int64_t lo, std::int64_t hi, double target) {
+    const bool increasing = angles[hi] >= angles[lo];
+    auto end = angles.begin() + hi + 1;
+    auto it = std::lower_bound(angles.begin() + lo, end, target,
+                               [increasing](double a, double b) { return increasing ? a < b : a > b; });
+    if (it != angles.begin() + lo && (it == end || std::fabs(it[-1] - target) <= std::fabs(*it - target))) --it;
+    return it - angles.begin();
+}
+
 std::vector<AxisPairSpec> coarse_axis_pairs(int rows, const StretchLayout& st, int per_turn, double sense) {
     if (rows < kCoarseBand) throw Error("geometry calibration: the detector has fewer than 256 rows");
     const int N = per_turn;
     std::vector<AxisPairSpec> specs;
     for (const std::int64_t offset : whole(linspace(N / 20, N / 2 - N / 20, 8))) {
         const std::int64_t p = st.first + offset;
-        if (p + N / 2 >= st.end) continue;
-        const int D = static_cast<int>(std::lround(sense * (st.course.rows[static_cast<std::size_t>(p + N / 2)] - st.course.rows[static_cast<std::size_t>(p)])));
+        if (p >= st.end) continue;
+        const auto& angles = st.course.angle_deg;
+        const double direction = angles[st.end - 1] >= angles[p] ? 1.0 : -1.0;
+        const double target = angles[p] + direction * 180.0;
+        const auto opposite = nearest_frame(angles, p, st.end - 1, target);
+        if (std::fabs(angles[opposite] - target) > 180.0 / N + 1e-7) continue;
+        const int D = static_cast<int>(std::lround(sense * (st.course.rows[static_cast<std::size_t>(opposite)] - st.course.rows[static_cast<std::size_t>(p)])));
         const int lo = std::max(0, -D), hi = rows - kCoarseBand - std::max(0, D);
         if (hi < lo) return {};  // half a turn's travel leaves no rows in common
         // the rows nearest the middle that hold nothing across the whole width in either frame
         int r0 = (lo + hi) / 2;
-        const auto is_free = [&](int r) { return !st.blocked.holds(static_cast<double>(p), r, r + kCoarseBand) && !st.blocked.holds(static_cast<double>(p + N / 2), r + D, r + D + kCoarseBand); };
+        const auto is_free = [&](int r) { return !st.blocked.holds(static_cast<double>(p), r, r + kCoarseBand) && !st.blocked.holds(static_cast<double>(opposite), r + D, r + D + kCoarseBand); };
         if (!is_free(r0)) {
             int best = -1;
             for (int r = lo; r <= hi; r += 16)
@@ -397,7 +414,7 @@ std::vector<AxisPairSpec> coarse_axis_pairs(int rows, const StretchLayout& st, i
             if (best < 0) continue;
             r0 = best;
         }
-        specs.push_back({p, p + N / 2, static_cast<std::int32_t>(r0), static_cast<std::int32_t>(r0 + D)});
+        specs.push_back({p, opposite, static_cast<std::int32_t>(r0), static_cast<std::int32_t>(r0 + D)});
     }
     return specs;
 }
@@ -601,17 +618,18 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
     double step_deg = 0;
     for (int k = 0; k < S; ++k) {
         const ScanLayout& sc = acq.scans[static_cast<std::size_t>(k)];
-        const StretchLayout* st = &sc.stretches.front();
-        for (const StretchLayout& t : sc.stretches)
-            if (t.helix) st = &t;
-        const std::vector<double>& angle = st->course.angle_deg;
-        if (angle.size() < 2) throw Error("geometry calibration: a stretch holds fewer than two frames");
-        std::vector<double> d(angle.size() - 1);
-        for (std::size_t i = 0; i + 1 < angle.size(); ++i) d[i] = angle[i + 1] - angle[i];
-        const double step = median_of(d);
-        const int per_turn = static_cast<int>(std::nearbyint(360.0 / std::fabs(step)));
-        if (k == 0) acq.per_turn = per_turn, step_deg = step;
-        else if (per_turn != acq.per_turn) throw Error("geometry calibration: scan " + sc.name + " has another number of frames per turn than the first");
+        for (const StretchLayout& st : sc.stretches) {
+            const auto& angle = st.course.angle_deg;
+            if (angle.size() < 2) throw Error("geometry calibration: a stretch holds fewer than two encoder angles");
+            const bool increasing = angle.back() >= angle.front();
+            if (!std::is_sorted(angle.begin(), angle.end(), [increasing](double a, double b) { return increasing ? a < b : a > b; }))
+                throw Error("geometry calibration: encoder reverses direction within a projection stretch");
+            const int per_turn = grid_angle_count(angle);
+            const double step = std::copysign(360.0 / per_turn, angle.back() - angle.front());
+            if (!step_deg) acq.per_turn = per_turn, step_deg = step;
+            if (per_turn != acq.per_turn) throw Error("geometry calibration: " + sc.name + " has another number of frames per turn");
+            if (step * step_deg < 0) throw Error("geometry calibration: opposite rotation directions across stretches are unsupported");
+        }
     }
     const int N = acq.per_turn;
     {
@@ -626,11 +644,19 @@ Acquisition read_acquisition(Session& session, Device device, const Log& log, bo
             say(log, "  the record states no source distance: the beam's divergence is left out of the comparisons (no fan)");
     }
     {
-        const StretchLayout* st = &acq.scans[0].stretches.front();
-        for (const StretchLayout& t : acq.scans[0].stretches)
-            if (t.helix) st = &t;
-        const std::vector<double>& period = session.record(0).stretches[static_cast<std::size_t>(st->index)].timer_period;
-        if (!period.empty()) acq.period_s = median_of(period);
+        bool have_period = false, missing_period = false;
+        for (int k = 0; k < S; ++k)
+            for (const auto& st : acq.scans[k].stretches) {
+                const auto& periods = session.record(k).stretches[st.index].timer_period;
+                if (periods.empty()) { missing_period = true; continue; }
+                const double period = median_of(periods);
+                if (!(period > 0 && std::isfinite(period))) throw Error("geometry calibration: invalid frame period");
+                if (have_period && !same_frame_period(period, acq.period_s))
+                    throw Error("geometry calibration: different frame periods cannot share a rolling-shutter calibration");
+                if (!have_period) acq.period_s = period;
+                have_period = true;
+            }
+        if (have_period && missing_period) throw Error("geometry calibration: frame period missing for one of the projection stretches");
     }
     // the rows the beam lights, in every scan
     acq.lit_rows[0] = 0, acq.lit_rows[1] = rows;
@@ -1081,16 +1107,36 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
         const double phase_deg = std::atan2(d1, d0) * (180.0 / kPi);
         // the rows by which B holds, in its frame q, what A holds in its frame p: the model's, without what a turn does
         const auto higher = [&](std::int64_t q, std::size_t p) {
-            return static_cast<int>(std::lround(pb.height + (1.0 + pb.axial_scale) * sb.course.rows[static_cast<std::size_t>(q)] - pa.height - (1.0 + pa.axial_scale) * sa.course.rows[p]));
+            return pb.height + (1.0 + pb.axial_scale) * sb.course.rows[q] - pa.height - (1.0 + pa.axial_scale) * sa.course.rows[p];
         };
+        const int half_block = n.block_frames / 2;
         // the offset's course over a block's frames (32 and the registration's margins), which the cut must hold
-        const double step_deg = sa.course.angle_deg[static_cast<std::size_t>(sa.first + 1)] - sa.course.angle_deg[static_cast<std::size_t>(sa.first)];
-        if (step_deg == 0.0) continue;
+        const double step_deg = std::copysign(360.0 / N, sa.course.angle_deg[sa.end - 1] - sa.course.angle_deg[sa.first]);
+        if (step_deg * (sb.course.angle_deg[sb.end - 1] - sb.course.angle_deg[sb.first]) < 0)
+            throw Error("geometry calibration: blocks with opposite rotation directions are unsupported");
         const double step = std::fabs(step_deg) * (kPi / 180.0);
         const int edge = 13 + static_cast<int>(std::ceil(apart * step * 30.0));
-        // B's frame less A's at equal angle, by the records (Session::measure finds the frames themselves from them)
-        const std::int64_t shift = static_cast<std::int64_t>(std::llround((sa.course.angle_deg[static_cast<std::size_t>(sa.first)] - sb.course.angle_deg[static_cast<std::size_t>(sb.first)]) / step_deg)) +
-                                   (sb.first - sa.first);
+        // Try equivalent turns of B and prefer the one with the most axial overlap.
+        const auto matching_block = [&](std::int64_t p, double offset) -> std::int64_t {
+            const auto& angles = sb.course.angle_deg;
+            const auto lo = sb.first + 16 + half_block, hi = sb.end - 80 + half_block;  // midpoint and margins of a usable block
+            if (lo > hi) return -1;
+            const double phase = sa.course.angle_deg[p + half_block] + offset;
+            const double tolerance = 0.5 * std::fabs(step_deg) + 1e-7;
+            const auto first = static_cast<long>(std::ceil((std::min(angles[lo], angles[hi]) - tolerance - phase) / 360.0));
+            const auto last = static_cast<long>(std::floor((std::max(angles[lo], angles[hi]) + tolerance - phase) / 360.0));
+            std::int64_t best = -1;
+            double distance = std::numeric_limits<double>::infinity();
+            for (long turn = first; turn <= last; ++turn) {
+                const double target = phase + 360.0 * turn;
+                const auto q = nearest_frame(angles, lo, hi, target);
+                if (std::fabs(angles[q] - target) > tolerance) continue;
+                const double dz = std::fabs(higher(q, p + half_block));
+                if (dz < distance || (dz == distance && std::abs(q - half_block - p) < std::abs(best - p)))
+                    best = q - half_block, distance = dz;
+            }
+            return best;
+        };
         const std::int64_t p_lo = sa.first + 16, p_hi = sa.end - 80;
         if (p_hi < p_lo) continue;
         // positions evenly around the turn, as the opposite views' (the angles in turn along the helix)
@@ -1103,20 +1149,20 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
             return whole(linspace(lo, hi, count));
         };
         for (const std::int64_t p : positions) {
-            const std::size_t mid = static_cast<std::size_t>(p + 16);
+            const std::size_t mid = static_cast<std::size_t>(p + half_block);
             const double th = sa.course.angle_deg[mid] * (kPi / 180.0);
             const double sway = d0 * std::cos(th) + d1 * std::sin(th);  // (d_k - d_j) . n(th)
             // at equal angle
-            const std::int64_t q_same = p + shift;
+            const std::int64_t q_same = matching_block(p, 0);
             if (q_same - 16 >= sb.first && q_same + 80 <= sb.end) {
                 const int move = static_cast<int>(std::lround(pb.axis - pa.axis + sway));
-                const int Nr = higher(q_same + 16, mid);
+                const int Nr = static_cast<int>(std::lround(higher(q_same + half_block, mid)));
                 if (std::abs(move) >= 48 || std::abs(Nr) >= 48)  // (else a pattern fixed to the detector would register)
                     for (const std::int64_t row_a : bands(Nr))
                         for (const std::int64_t ca : windows(std::max(0, -move) + edge, std::min(C - W, C - W - move) - edge)) {
                             Planned t;
                             t.kind = "tiles", t.scan_a = j, t.scan_b = k, t.a = ha, t.b = hb, t.from_block = true;
-                            t.request = block_request(j, sa.index, k, sb.index, p, shift, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
+                            t.request = block_request(j, sa.index, k, sb.index, p, q_same - p, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
                                                       static_cast<int>(ca) + static_cast<int>(std::lround(pb.axis - pa.axis)), n.block_frames);
                             ViewRequest& q = t.request;
                             q.label = t.kind;
@@ -1126,19 +1172,16 @@ std::vector<Planned> plan_tiles(const Acquisition& acq, const Parameters& places
                         }
             }
             // half a turn on, mirrored: B's columns (before the reversal) are sum - A's, sum = axis_j + axis_k - (d_k - d_j) . n(th_a)
-            // (half a turn later; where B's frames end before that, half a turn earlier)
-            std::int64_t half = N / 2;
-            if (p + shift + half + 80 > sb.end) half = -half;
-            const std::int64_t q_opp = p + shift + half;
+            const std::int64_t q_opp = matching_block(p, 180);
             if (q_opp - 16 >= sb.first && q_opp + 80 <= sb.end) {
                 const int sum = static_cast<int>(std::lround(pa.axis + pb.axis - sway));
-                const int Nr = higher(q_opp + 16, mid);
+                const int Nr = static_cast<int>(std::lround(higher(q_opp + half_block, mid)));
                 for (const std::int64_t row_a : bands(Nr))
                     for (const std::int64_t ca : windows(std::max(0, sum - (W - 1) - (C - W)) + edge, std::min(C - W, sum - (W - 1)) - edge)) {
                         Planned t;
                         t.kind = "tiles_opposite", t.scan_a = j, t.scan_b = k, t.a = ha, t.b = hb, t.from_block = true;
                         // (the sway is of B's own angle, half a turn on: there it is +(d_k - d_j) . n, the same statement)
-                        t.request = block_request(j, sa.index, k, sb.index, p, shift + half, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
+                        t.request = block_request(j, sa.index, k, sb.index, p, q_opp - p, nrows, W, static_cast<int>(row_a), static_cast<int>(ca),
                                                   static_cast<int>(std::lround(pa.axis + pb.axis)) - (W - 1) - static_cast<int>(ca), n.block_frames);
                         ViewRequest& q = t.request;
                         q.label = t.kind;
@@ -1571,7 +1614,12 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     if (mosaic)
         say(log, fmt("  pitch of the rotation axis towards the beam %+.1f urad at the sample origin; roll %+.1f urad", solution.parameters.pitch * 1e6, solution.parameters.roll * 1e6));
     Json names = Json::list();
-    for (const std::string& s : scans) names.add(Json::of(s));
+    Json identities = Json::list();
+    for (std::size_t k = 0; k < scans.size(); ++k) {
+        const auto& rec = session.record(static_cast<int>(k));
+        names.add(Json::of(io::source::absolute(rec.path)));
+        identities.add(Json::dict().set("sample_name", Json::of(rec.sample_name)).set("start_time", Json::of(rec.start_time)));
+    }
     Json counts = Json::dict();
     for (const auto& [kind, n] : accepted) counts.set(kind, count(n));
     Json found = Json::parse(solution_json(acq, solution));
@@ -1583,7 +1631,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         else solve.set(key, value);
     }
     Json cal = Json::dict();
-    cal.set("step", Json::of(std::string("geometry"))).set("model", Json::of(std::string("joint"))).set("scans", names).set("seconds", num(std::nearbyint(seconds_since(t_start) * 10) / 10));
+    cal.set("step", Json::of(std::string("geometry"))).set("model", Json::of(std::string("joint"))).set("scans", names).set("scan_identities", identities).set("seconds", num(std::nearbyint(seconds_since(t_start) * 10) / 10));
     // what the frames were that it was measured on (the values below are in stored pixels whatever they were)
     cal.set("frames", Json::dict().set("reduce", count(options.reduce)).set("bin", count(options.bin)).set("projections", Json::of(options.projections)));
     cal.set("layout", Json::parse(acquisition_json(acq)));

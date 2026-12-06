@@ -203,7 +203,7 @@ struct SliceReconstructor::Impl {
     std::vector<float> slice_fbp_angles;
     // The beam's divergence as the exact backprojector takes it (ReconConfig::fan_per_column): the fan [rad] of
     // every merged column; empty: a parallel beam.
-    std::vector<float> fan;
+    std::vector<float> fan, view_fans;
     // One row per view (angle_interp "views": nearest-bin gridding without the wrap to one turn). The chunk's sinogram
     // has chunk_rows >= n_grid rows, with row r at grid bin (row_base + r) modulo n_grid, so that views
     // a turn apart, which share a grid angle but were not recorded at the same angle, stay apart and are each
@@ -723,8 +723,12 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
                                    : vc_tomography::angle_grid_phase(m.angles_deg, I.n_grid));
         I.grid_phase = phase;
         for (const auto& s : I.scans) {
-            I.bins.push_back(I.cfg.angle_bin > 1 ? binned_angle_bins(s.traj.angles_deg, I.n_grid, I.cfg.angle_bin, phase)
-                                                 : nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase));
+            double view_step = 0;
+            if (I.views && I.cfg.angle_bin == 1) {
+                const double step = recorded_angle_step(s.traj.angles_deg);
+                if (std::lround(360.0 / step) == I.n_grid) view_step = step;
+            }
+            I.bins.push_back(nearest_angle_bins(s.traj.angles_deg, I.n_grid, phase, view_step));
             std::vector<double> prof(s.traj.det_rows, 0.0);
             for (int r = 0; r < s.traj.det_rows; ++r) {
                 for (int c = 0; c < s.traj.det_cols; ++c) prof[r] += s.weight[static_cast<std::size_t>(r) * s.traj.det_cols + c];
@@ -800,6 +804,13 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
                 sum[x] += w * (c - 0.5 * (C - 1));
                 wsum[x] += w;
             }
+        }
+        if (I.views && I.scans.size() > 1) {
+            const auto optical_axis = [](const ScanData& s) {
+                return s.traj.shift_x - static_cast<double>(s.traj.x_readjustment) + 0.5 * (s.traj.det_cols - 1);
+            };
+            for (const auto& scan : I.scans)
+                if (optical_axis(scan) != optical_axis(I.scans.front())) I.separate_scan_views = true;
         }
         I.fan.resize(I.NX);
         for (int x = 0; x < I.NX; ++x) {
@@ -1148,7 +1159,7 @@ void SliceReconstructor::Impl::setup_invariants() {
     fbp_angles.resize(NG);
     for (int i = 0; i < NG; ++i) fbp_angles[i] = -angles[i];
     const bool legacy = cfg.legacy_reference;
-    rg = ramp_geometry(NX, NG, cfg.rot_center, 1, legacy);
+    rg = ramp_geometry(NX, NG, cfg.rot_center, 1, legacy, measured && !cfg.external->filtered() && !fbp_start);
     gp.grid_size = grid_size;
     gp.rot_center = cfg.rot_center;
     gp.scale_factor = static_cast<float>(1.0 / (cfg.pixel_size_m * 1e2));
@@ -1704,6 +1715,16 @@ std::pair<int, int> SliceReconstructor::Impl::layout_views(std::vector<ScanChunk
         if (stride > std::numeric_limits<int>::max() / groups) throw Error("too many measured views");
         grid_rows = static_cast<int>(stride);
         for (int i = 0; i < groups; ++i) offsets[active[i]] = i * grid_rows;
+    }
+    if (separate_scan_views && !fan.empty() && !active.empty()) {
+        view_fans.resize(active.size() * NX);
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            const auto& t = scans[active[i]].traj;
+            const double center = t.shift_x - static_cast<double>(t.x_readjustment) + 0.5 * (t.det_cols - 1);
+            for (int x = 0; x < NX; ++x) view_fans[i * NX + x] = static_cast<float>(cfg.fan_per_column * (x - center));
+        }
+        bp.fan = view_fans.data();
+        bp.fan_group_rows = groups > 1 ? grid_rows : 0;
     }
     return {grid_rows, groups};
 }
@@ -2393,6 +2414,10 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         I.have_plan = true;
     }
     BackprojectParams bp = I.bp;
+    const auto use_chunk_fan = [&] {
+        bp.fan = I.bp.fan;
+        bp.fan_group_rows = I.bp.fan_group_rows;
+    };
     bp.x0 = computed.x0;
     bp.y0 = computed.y0;
     // uint8 slices alone under a mask: the exact backprojector computes only the tiles holding a pixel the mask
@@ -2476,6 +2501,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
         std::vector<float> full(use_ghbp ? N2 : 0);
         const auto P = I.pipeline(I.cfg.filters);
         I.run(h_lo, h_hi, dbg, {P.get()}, I.margin, I.filter_margin, [&](int, int y, float* row, float* wrow) {
+            use_chunk_fan();
             host_sink(y, [&](float* dst) {
                 if (external) {
                     Start held;
@@ -2504,6 +2530,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
     const std::size_t at = static_cast<std::size_t>(B.y0) * rx + B.x0;   // the block in an output slice
     const auto P = I.pipeline(I.cfg.filters);
     I.run(h_lo, h_hi, dbg, {P.get()}, I.margin, I.filter_margin, [&](int, int y, float* row, float* wrow) {
+        use_chunk_fan();
         if (external) {
             host_sink(y, [&](float* dst) {
                 Start held;

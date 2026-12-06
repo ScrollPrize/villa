@@ -481,9 +481,9 @@ IntensityCalibration calibrate_intensity(const std::vector<const Scan*>& scans, 
             const std::string group = projection_store_tile_group(projection_store, scans[k]->sample_name.empty() ? scans[k]->name : scans[k]->sample_name);
             say(log, "[" + tag(k) + "] darks and flats of " + scans[k]->name + " from " + group + " at 1/" + std::to_string(f));
             cal.reduced[k] = store_darks_flats(*scans[k], group, reduce);
-            if (cal.reduced[k].rows != main.rows / f || cal.reduced[k].cols != main.cols / f) throw Error(group + ": the store's darks and flats are not of the level's size");
+            if (cal.reduced[k].rows != grid.size(main.rows) || cal.reduced[k].cols != grid.size(main.cols)) throw Error(group + ": the store's darks and flats are not of the level's size");
         }
-        cal.rows = main.rows / f, cal.cols = main.cols / f;
+        cal.rows = grid.size(main.rows), cal.cols = grid.size(main.cols);
     } else if (binned) {
         // each scan's darks and flats reduced as stored (kept in cache_dir by scan), then binned as the frames are
         cal.fingerprint = acquisition_fingerprint(scans);

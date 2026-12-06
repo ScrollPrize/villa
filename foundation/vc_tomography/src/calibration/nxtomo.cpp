@@ -19,6 +19,7 @@
 #include "io/h5.hpp"
 #include "calibration/iso_time.hpp"
 #include "calibration/unwrap.hpp"
+#include "vc_tomography/helical.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
 #include "calibration/stats.hpp"
@@ -113,7 +114,7 @@ struct Master {
     bool has_monitor = false;
     std::vector<Run> runs;           // of equal image_key, in order
     double count_time_s = kNaN, period_s = kNaN;  // of the projections (medians); NaN: not recorded
-    double step_deg = kNaN;                       // median angular step of the projections
+    double step_deg = kNaN;                       // angular travel per recorded step
     std::string frame_file, frame_dataset, dtype;
     bool frames_present = false;
     std::int64_t frames_in_file = 0;
@@ -309,10 +310,16 @@ Master read_master(const std::string& path) {
     for (std::size_t i = 0; i < n; ++i)
         if (m.image_key[i] == 0) proj.push_back(i);
     {
-        std::vector<double> step;
-        for (std::size_t k = 1; k < proj.size(); ++k)
-            if (proj[k] == proj[k - 1] + 1) step.push_back(m.angle_deg[proj[k]] - m.angle_deg[proj[k - 1]]);
-        m.step_deg = median(step);
+        // A flat or dark interrupts a sweep. Estimate the exposure step within the longest run.
+        const Run* longest = nullptr;
+        for (const Run& run : m.runs)
+            if (run.key == 0 && (!longest || run.count > longest->count)) longest = &run;
+        if (longest && longest->count >= 2) {
+            const auto first = m.angle_deg.begin() + longest->first;
+            const std::vector<double> run(first, first + longest->count);
+            const auto angles = unwrap_360(run);
+            if (angles.front() != angles.back()) m.step_deg = signed_recorded_angle_step(angles);
+        }
     }
     std::vector<double> capture;
     for (const std::string& g : h5::children(f, e + "/instrument")) {
@@ -334,6 +341,13 @@ Master read_master(const std::string& path) {
         for (std::size_t k = 1; k < proj.size(); ++k)
             if (proj[k] == proj[k - 1] + 1) dt.push_back(capture[proj[k]] - capture[proj[k - 1]]);
         const double period = median(dt);
+        for (const Run& run : m.runs) {
+            if (run.key != 0 || run.count < 2 || run.count == static_cast<std::int64_t>(proj.size())) continue;
+            std::vector<double> intervals;
+            for (auto i = run.first + 1; i < run.first + run.count; ++i) intervals.push_back(capture[i] - capture[i - 1]);
+            if (period > 0 && !same_frame_period(median(std::move(intervals)), period))
+                throw Error(m.path + ": projection runs with different frame periods cannot share an exposure calibration");
+        }
         double lasted = kNaN;  // the entry, seconds
         try {
             lasted = static_cast<double>(iso_ms(m.end_time) - iso_ms(m.start_time)) * 1e-3;
@@ -366,6 +380,10 @@ Master read_master(const std::string& path) {
     if (const std::string theta = text_if(f, before + "/flyscan_cfg/tomography_flyscan_theta"); !theta.empty()) m.rotation = theta;
 
     m.pixel_um = stated_length_m(f, det + "/x_pixel_size") * 1e6;
+    const double pitch_y = stated_length_m(f, det + "/y_pixel_size") * 1e6;
+    if (pitch_y > 0 && m.pixel_um > 0 && std::fabs(pitch_y - m.pixel_um) > 1e-6 * std::max(pitch_y, m.pixel_um))
+        throw Error(m.path + ": reconstruction requires square detector pixels (x_pixel_size and y_pixel_size differ)");
+    if (!(m.pixel_um > 0)) m.pixel_um = pitch_y;
     m.propagation_m = stated_length_m(f, det + "/distance");
     read_supplement(m);
     if (!(std::isfinite(m.pixel_um) && m.pixel_um > 0))
@@ -469,6 +487,7 @@ Record read_record(const std::string& path, bool frame_files) {
         if (role == Role::Projection) {
             const std::size_t a = static_cast<std::size_t>(run.first), c = static_cast<std::size_t>(run.count);
             s.rot_trig.assign(m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a), m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a + c));
+            s.rot_trig = unwrap_360(s.rot_trig);
             s.rot_delta.assign(c, arc);
             s.rot_period.assign(c, m.step_deg);
             s.rot_center.resize(c);

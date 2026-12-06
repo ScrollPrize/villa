@@ -93,10 +93,10 @@ def test_open_scan(tmp_path):
     np.testing.assert_array_equal(got, frames[proj])
     s.check_files()
 
-    # the angle at the middle of the exposure: the captured one plus half the arc swept (median step x exposure / period)
+    # the angle at the middle of the exposure: the captured one plus half the arc swept (mean step x exposure / period)
     arc = EXPOSURE / (PERIOD_MS * 1e-3)
     assert s.exposure_arc == arc and s.count_time_s == EXPOSURE
-    np.testing.assert_array_equal(s.angles_deg, angle + 0.5 * arc * np.median(np.diff(angle)))
+    np.testing.assert_array_equal(s.angles_deg, angle + 0.5 * arc * np.mean(np.diff(angle)))
     np.testing.assert_array_equal(s.unwrapped_angles_deg, s.angles_deg)
     np.testing.assert_array_equal(s.flats_unwrapped_angles_deg, s.angles_deg[:1])
 
@@ -132,6 +132,64 @@ def test_rotation_angle_units(tmp_path):
         f["entry1/tomo_entry/sample/rotation_angle"].attrs["units"] = "mm"
     with pytest.raises(ValueError, match="rotation_angle units"):
         bliss.open_scan(str(master))
+
+
+def test_detector_pitches_are_compared_in_physical_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1", supplement=None)
+    with h5py.File(master, "r+") as f:
+        det = f["entry1/tomo_entry/instrument/detector"]
+        det["x_pixel_size"][()] = 8.0
+        det["x_pixel_size"].attrs["units"] = "um"
+        det["y_pixel_size"][()] = .008
+        det["y_pixel_size"].attrs["units"] = "mm"
+    assert bliss.open_scan(str(master)).pixel_size_m == pytest.approx(8e-6)
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/instrument/detector/y_pixel_size"][()] = .016
+    with pytest.raises(ValueError, match="square detector pixels"):
+        bliss.open_scan(str(master))
+
+
+def test_geometry_cache_verifies_relocated_masters(tmp_path):
+    import shutil
+    original, *_ = _write(tmp_path / "source", 146079, "sample")
+    moved = tmp_path / "copy" / original.name
+    shutil.copytree(original.parent, moved.parent)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    raw = json.dumps(dict(scans=[str(original)], scan_identities=[
+        dict(sample_name="sample", start_time=bliss.open_scan(str(original)).start_time)]))
+    (cache / "geometry.json").write_text(raw)
+    def lookup():
+        return _core.geometry_calibration_file("", str(cache), [str(moved)], make=lambda *_: "{}")[1]
+    assert lookup() == raw
+    with h5py.File(moved, "r+") as f:
+        f["entry1/start_time"][()] = "2024-07-16T14:54:35.408+01"
+    assert json.loads(lookup()) == {}
+
+
+def test_nxtomo_projection_runs_with_different_periods(tmp_path):
+    master, _, _, proj = _write(tmp_path, 146079, "sample")
+    with h5py.File(master, "r+") as f:
+        inst = f["entry1/instrument"]
+        mid = proj[len(proj) // 2]
+        inst["image_key/image_key"][mid] = 1
+        capture = inst["zebraContinuousMoveController/CaptureTime"]
+        capture[mid + 1:] = capture[mid] + np.arange(1, len(capture) - mid) * (2 * PERIOD_MS)
+    with pytest.raises(ValueError, match="different frame periods"):
+        bliss.open_scan(str(master))
+
+
+def test_quantized_encoder_step(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "N_PROJ", 5001)
+    monkeypatch.setitem(globals(), "STEP", 360. / 5000)
+    master, angles, _, proj = _write(tmp_path, 146079, "sample")
+    angles += 173.
+    with h5py.File(master, "r+") as f:
+        f["entry1/tomo_entry/sample/rotation_angle"][proj] = angles % 360.
+    sess = _core.CalibrationSession([str(master)], 2)
+    assert sess.info(0)["frames_per_turn"] == 5000
+    expected = np.mean(np.diff(angles)) * EXPOSURE / (PERIOD_MS * 1e-3)
+    np.testing.assert_allclose(sess.series(0, 2, "angle_deg"), angles + expected / 2, atol=1e-12)
 
 
 def test_optional_beam_monitor(tmp_path):
@@ -272,7 +330,7 @@ def test_the_record_of_a_calibration_session(tmp_path):
     assert [(s["entry"], s["role"], s["n_frames"], s["latched"], s["helical"]) for s in st] == [
         ("darks", "dark", N_DARK, False, False), ("flats", "flat", N_FLAT, False, False), ("projections", "projection", N_PROJ - 1, True, False)]
     assert all(s["on_disk"] == [(0, s["n_frames"])] for s in st)
-    arc = np.median(np.diff(angle)) * EXPOSURE / (PERIOD_MS * 1e-3)
+    arc = np.mean(np.diff(angle[:-1])) * EXPOSURE / (PERIOD_MS * 1e-3)
     np.testing.assert_array_equal(sess.series(0, 2, "angle_deg"), angle[:-1] + 0.5 * arc)
     np.testing.assert_array_equal(sess.series(0, 2, "height_mm"), np.full(N_PROJ - 1, 38.5))
     np.testing.assert_array_equal(sess.series(0, 2, "timer_period"), np.full(N_PROJ - 1, PERIOD_MS * 1e-3))

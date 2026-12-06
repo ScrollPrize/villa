@@ -208,7 +208,7 @@ struct Acquisition {
     // first and last row first, the middle row last (Diamond I12 at PHerc. 172: -25.9 us per row, measured from
     // the frames between scans at two heights). The record does not say it: the caller sets it.
     bool rows_from_middle = false;
-    double period_s = 0;    // of a frame (the median of the first scan's helix, or of its first stretch); 0: not known
+    double period_s = 0;    // common median frame period across calibrated stretches; 0: not known
     // The beam's divergence: frames of angle per column (pixel / source distance / angle per frame), signed. Above
     // nothing the ray recorded at a higher column is a parallel beam's further on in angle (ESRF BM18: PHerc0343P's
     // opposite views); below nothing further back: the sample turns the other way against the columns for the same

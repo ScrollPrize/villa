@@ -51,17 +51,18 @@ def keep_darks_flats(scan, cache_dir, dark, flats):
     _core.keep_darks_flats(scan, str(cache_dir), np.ascontiguousarray(dark, np.float32), np.ascontiguousarray(flats, np.float32))
 
 
-def at_resolution(image, reduce, chunk_rows):
+def at_resolution(image, reduce, chunk_rows, reversible=False, bit_depth=16):
     """An image of the detector (a dark, a flat, a weight: (..., rows, cols)) as RawReader(reduce=) gives the
-    frames stored as JPEG 2000 in chunks of chunk_rows rows: `reduce` levels of the 9/7 wavelet's low band, each
-    chunk of rows an image of its own, sample (j, k) at the stored pixel (j, k) 2^reduce. A flat reduced so
+    frames stored as JPEG 2000 in chunks of chunk_rows rows: `reduce` levels of the codestream's low band (5/3 if reversible, otherwise 9/7), each
+    chunk of rows an image of its own, sample (j, k) at the stored pixel (j, k) 2^reduce. For reversible coding,
+    bit_depth is the precision of the unsigned component in the projection codestream. A flat reduced so
     divides a frame's fixed pattern out as the full-resolution flat does; a mean of 2^reduce pixels would not.
     A last chunk that reaches beyond the frame holds zeros there (as the detector software stores it), which
     change the frame's last two or three reduced rows, here as in the frames. On a Paris4 frame this differs
     from the reader's reduced frame by 0.3 counts rms (the rounding), at 1, 2 and 3 levels.
     (vc_tomography::calibration::at_resolution)"""
     x = np.asarray(image, np.float64)
-    out = _core.at_resolution(np.ascontiguousarray(x.reshape((-1,) + x.shape[-2:])), int(reduce), int(chunk_rows))
+    out = _core.at_resolution(np.ascontiguousarray(x.reshape((-1,) + x.shape[-2:])), int(reduce), int(chunk_rows), reversible, int(bit_depth))
     return out.reshape(x.shape[:-2] + out.shape[-2:])
 
 
