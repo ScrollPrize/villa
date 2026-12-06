@@ -369,3 +369,68 @@ def test_ct_metadata_is_read_with_the_auth_json(monkeypatch) -> None:
     monkeypatch.setattr(volume_io, "open_volume_root", fake_open_root)
     assert read_ct_multiscales("https://example.org/ct.zarr", auth_json_path="/secrets/auth.json") == {"datasets": [{"path": "0"}]}
     assert seen["auth"] == "/secrets/auth.json"
+
+
+def test_window_grid_batches_equal_the_materialised_plan() -> None:
+    from vesuvius.ink_detection.stos.tiled import WindowGrid
+
+    rng = np.random.default_rng(1)
+    starts = [sorted(set(rng.integers(0, 200, 9).tolist())) for _ in range(3)]
+    grid = WindowGrid(starts, 15)
+    origins = [(z, y, x) for z in starts[0] for y in starts[1] for x in starts[2]]
+    assert len(grid) == len(origins) and [grid.origin(i) for i in range(len(origins))] == origins
+    for B in (1, 3, 8):
+        for _ in range(20):
+            ty0, tx0, zs0 = (int(v) for v in rng.integers(0, 150, 3))
+            ty1, tx1, zs1 = ty0 + int(rng.integers(1, 80)), tx0 + int(rng.integers(1, 80)), zs0 + int(rng.integers(1, 80))
+            z_from = None if rng.random() < 0.5 else int(rng.integers(0, 200))
+            hit = lambda o: (o[1] < ty1 and o[1] + 15 > ty0 and o[2] < tx1 and o[2] + 15 > tx0 and o[0] < zs1 and o[0] + 15 > zs0
+                             and (z_from is None or o[0] + 15 > z_from))
+            want = [k for k in range(-(-len(origins) // B)) if any(hit(o) for o in origins[k * B:(k + 1) * B])]
+            got = [k for a, b in grid.batch_ranges(B, ty0, ty1, tx0, tx1, zs0, zs1, z_from=z_from) for k in range(a, b + 1)]
+            assert got == want
+            assert grid.count_batches(B, ty0, ty1, tx0, tx1, zs0, zs1, z_from=z_from) == len(want)
+            assert all(grid.batch(k, B) == origins[k * B:(k + 1) * B] for k in got)
+
+
+class _ShapeOnlyVolume:
+    """A volume that only has a shape (planning must not read it)."""
+
+    def __init__(self, shape):
+        self.shape, self.chunks, self.dtype = tuple(shape), (128, 128, 128), np.uint8
+
+    def read_regions(self, *a, **k):
+        raise AssertionError("planning read the volume")
+
+
+class _ConfigOnlyModel:
+    class config:
+        view_side, field_stride = 128, 4  # the published stos checkpoint; CLI default step = view_side // 2
+
+
+@pytest.mark.parametrize("shard", ((0, 1), (2, 4)))
+def test_whole_paris4_plan_stays_small(tmp_path: Path, shard) -> None:
+    import tracemalloc
+
+    shape = (75784, 32693, 32693)  # PHercParis4 2.4 um, level 0
+    tracemalloc.start()
+    stats = infer_bbox_tiled(_ConfigOnlyModel(), _ShapeOnlyVolume(shape), (0, 0, 0, *shape), tmp_path / "never.zarr", batch_size=8, step=64,
+                             device=torch.device("cpu"), use_autocast=False, output_stride=4, max_ram_gb=12, frame="volume",
+                             volume_shape_out=tuple(-(-n // 4) for n in shape), shard=shard, plan_only=True, log=lambda s: None)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert stats["windows"] == 307_958_400  # the count from the review: no longer materialised
+    assert stats["ram_plan_gb"] <= 12 and stats["batches"] > 0
+    assert peak < 64 * 2**20, f"planning allocated {peak / 2**20:.0f} MiB"
+    assert not (tmp_path / "never.zarr").exists()
+
+
+def test_too_small_budget_leaves_an_existing_output_untouched(tmp_path: Path) -> None:
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    first = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr")["0"][:])
+    assert first.any()
+    with pytest.raises(MemoryError):
+        infer_bbox_tiled(model, volume, bbox, tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
+                         output_stride=4, overwrite=True, levels=2, max_ram_gb=0.01, log=lambda s: None)
+    np.testing.assert_array_equal(np.asarray(open_group(tmp_path / "out.zarr")["0"][:]), first)

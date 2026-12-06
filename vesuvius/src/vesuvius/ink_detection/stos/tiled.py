@@ -81,8 +81,95 @@ def output_grid(model, bbox_6, *, step: int, output_stride: int):
         c1 = (-(-z1 // output_stride), -(-y1 // output_stride), -(-x1 // output_stride))
         out_step = step // output_stride
     starts = [tile_starts(a, b, out_span, out_step) for a, b in zip(c0, c1)]
-    origins = [(sz, sy, sx) for sz in starts[0] for sy in starts[1] for sx in starts[2]]
-    return c0, c1, out_span, origins
+    return c0, c1, out_span, WindowGrid(starts, out_span)
+
+
+class WindowGrid:
+    """The window origins of ``infer_bbox`` (z-major, then y, then x) without materialising them.
+
+    Origin ``i`` is ``(sz[i // (ny * nx)], sy[(i // nx) % ny], sx[i % nx])``; batch ``k`` holds origins
+    ``k * B .. (k + 1) * B - 1``, exactly the batches ``infer_bbox`` forms. Only the per-axis start lists are kept, so
+    planning a whole scroll needs a few MB instead of one Python tuple per window.
+    """
+
+    def __init__(self, starts, out_span: int):
+        self.sz, self.sy, self.sx = (np.asarray(v, dtype=np.int64) for v in starts)
+        self.out_span = int(out_span)
+        self.nz, self.ny, self.nx = len(self.sz), len(self.sy), len(self.sx)
+
+    def __len__(self) -> int:
+        return self.nz * self.ny * self.nx
+
+    def extent(self) -> tuple[list[int], list[int]]:
+        """Lowest origin and highest origin + span per axis (output voxels)."""
+        return [int(a[0]) for a in (self.sz, self.sy, self.sx)], [int(a[-1]) + self.out_span for a in (self.sz, self.sy, self.sx)]
+
+    def origin(self, i: int) -> tuple[int, int, int]:
+        iz, r = divmod(int(i), self.ny * self.nx)
+        iy, ix = divmod(r, self.nx)
+        return int(self.sz[iz]), int(self.sy[iy]), int(self.sx[ix])
+
+    def batch(self, k: int, batch_size: int) -> list[tuple[int, int, int]]:
+        return [self.origin(i) for i in range(k * batch_size, min(len(self), (k + 1) * batch_size))]
+
+    def _hits(self, starts, lo, hi):
+        """Index range [a, b) of the starts whose window [s, s + span) overlaps [lo, hi)."""
+        a = int(np.searchsorted(starts, lo - self.out_span, side="right"))
+        b = int(np.searchsorted(starts, hi, side="left"))
+        return a, max(a, b)
+
+    def own_extent(self, ty0, ty1, tx0, tx1):
+        """y/x origin range of the windows overlapping a tile (None when there are none)."""
+        ay, by = self._hits(self.sy, ty0, ty1); ax, bx = self._hits(self.sx, tx0, tx1)
+        if by <= ay or bx <= ax:
+            return None
+        return int(self.sy[ay]), int(self.sy[by - 1]), int(self.sx[ax]), int(self.sx[bx - 1])
+
+    def batch_ranges(self, batch_size: int, ty0, ty1, tx0, tx1, zs0, zs1, z_from=None):
+        """Inclusive ranges of batch ids, increasing, of the batches holding a window that overlaps the tile and [zs0, zs1).
+
+        ``z_from``: only windows reaching beyond it (resume: windows that end below every open slab are done).
+        """
+        ay, by = self._hits(self.sy, ty0, ty1); ax, bx = self._hits(self.sx, tx0, tx1)
+        az, bz = self._hits(self.sz, zs0, zs1)
+        if z_from is not None:
+            az = max(az, int(np.searchsorted(self.sz, z_from - self.out_span, side="right")))
+        if by <= ay or bx <= ax or bz <= az:
+            return
+        B, last = int(batch_size), -1
+        iy = np.arange(ay, by, dtype=np.int64)
+        for iz in range(az, bz):
+            base = iz * self.ny * self.nx + iy * self.nx
+            lo, hi = (base + ax) // B, (base + bx - 1) // B
+            for a, b in zip(lo.tolist(), hi.tolist()):
+                a = max(a, last + 1)
+                if a <= b:
+                    yield a, b
+                    last = b
+
+    def count_batches(self, batch_size: int, *args, **kw) -> int:
+        return sum(b - a + 1 for a, b in self.batch_ranges(batch_size, *args, **kw))
+
+    def own_windows(self, ty0, ty1, tx0, tx1, zs0, zs1):
+        """The windows overlapping the tile and [zs0, zs1), in infer_bbox order (``batching='pad'``)."""
+        ay, by = self._hits(self.sy, ty0, ty1); ax, bx = self._hits(self.sx, tx0, tx1); az, bz = self._hits(self.sz, zs0, zs1)
+        for iz in range(az, bz):
+            for iy in range(ay, by):
+                for ix in range(ax, bx):
+                    yield int(self.sz[iz]), int(self.sy[iy]), int(self.sx[ix])
+
+
+def plan_ram_bytes(out_span: int, ty: int, tx: int, *, slab: int, input_stride: int, side: int, chunk_z: int, rows_ahead: int,
+                   buffered: bool, base_gb: float = 1.5) -> float:
+    """Host memory of one tile: open float32 sum/weight slabs, buffered input chunk rows, and a fixed base for the
+    model, CUDA context and interpreter. Windows and batches are generated on the fly (``WindowGrid``), not held."""
+
+    open_slabs = math.ceil(out_span / slab) + 1
+    n_rows = (math.ceil(side / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
+    halo = side + 2 * MASK_TILE
+    sums = open_slabs * slab * ty * tx * 8
+    rows = n_rows * chunk_z * (ty * input_stride + halo) * (tx * input_stride + halo)
+    return sums + rows + base_gb * 2**30
 
 
 def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHUNK, input_stride: int = 1, side: int = 0,
@@ -96,12 +183,10 @@ def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHU
 
     open_slabs = math.ceil(out_span / slab) + 1
     n_rows = (math.ceil(side / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
-    halo = side + 2 * MASK_TILE
 
     def need(ty, tx):
-        sums = open_slabs * slab * ty * tx * 8
-        rows = n_rows * chunk_z * (ty * input_stride + halo) * (tx * input_stride + halo)
-        return sums + rows + base_gb * 2**30
+        return plan_ram_bytes(out_span, ty, tx, slab=slab, input_stride=input_stride, side=side, chunk_z=chunk_z,
+                              rows_ahead=rows_ahead, buffered=buffered, base_gb=base_gb)
 
     budget = max_ram_gb * 2**30
     ny, nx = c1[1] - c0[1], c1[2] - c0[2]
@@ -226,8 +311,10 @@ class CoarseMap:
     @classmethod
     def load(cls, coarse_volume, factor: int, origins, side: int, output_stride: int) -> "CoarseMap":
         f = int(factor)
-        lo = [min(o[a] * output_stride for o in origins) for a in range(3)]
-        hi = [max(o[a] * output_stride for o in origins) + side for a in range(3)]
+        olo, ohi = origins.extent() if hasattr(origins, "extent") else ([min(o[a] for o in origins) for a in range(3)], None)
+        lo = [v * output_stride for v in olo]
+        hi = ([(v - origins.out_span) * output_stride + side for v in ohi] if ohi is not None
+              else [max(o[a] * output_stride for o in origins) + side for a in range(3)])
         lo[1], lo[2] = lo[1] - MASK_TILE, lo[2] - MASK_TILE  # mask-tile alignment reaches a little further in y/x
         hi[1], hi[2] = hi[1] + MASK_TILE, hi[2] + MASK_TILE
         c0 = tuple(max(0, v // f) for v in lo)
@@ -485,6 +572,7 @@ def infer_bbox_tiled(
     progress_s: float = 60.0,
     coarse=None,
     coarse_factor: int = 8,
+    plan_only: bool = False,
     log=print,
 ) -> dict:
     """Write the ``infer_bbox`` result for ``bbox_6`` (input-level voxels) to ``out_path`` slab by slab.
@@ -496,7 +584,7 @@ def infer_bbox_tiled(
     from vc_reader.reader import write_pyramid_level
 
     side = model.config.view_side
-    c0, c1, out_span, origins = output_grid(model, bbox_6, step=step, output_stride=output_stride)
+    c0, c1, out_span, grid = output_grid(model, bbox_6, step=step, output_stride=output_stride)
     shape = tuple(b - a for a, b in zip(c0, c1))
     out_level = input_level + int(round(math.log2(output_stride)))
     if frame not in ("box", "volume"):
@@ -514,6 +602,25 @@ def infer_bbox_tiled(
         raise ValueError(f"--shard {si}/{sn}: expected 0 <= i < N")
     if sn > 1 and overwrite:
         raise ValueError("--shard writes into one shared output; create it once (shard 0 without --overwrite on a new path)")
+    # this shard's z slabs first: everything below is planned for them only
+    n_slabs = -(-shape[0] // slab)
+    k0, k1 = n_slabs * si // sn, n_slabs * (si + 1) // sn
+    zs0, zs1 = c0[0] + k0 * slab, min(c1[0], c0[0] + k1 * slab)
+    if sn > 1 and frame == "volume" and (c0[0] % slab):
+        raise ValueError(f"--shard with --frame volume needs the box start z/{output_stride} ({c0[0]}) to be a multiple of {slab} (shards must not share chunks)")
+    # the whole plan is checked against the budget before anything is created, replaced or read
+    cz_plan = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
+    if tile_yx is None:
+        tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
+                           rows_ahead=prefetch_rows, buffered=buffered)
+    else:  # explicit y/x tile size (tests: force tile seams)
+        tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
+    ram_need = max(plan_ram_bytes(out_span, t[1] - t[0], t[3] - t[2], slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
+                                  rows_ahead=prefetch_rows, buffered=buffered) for t in tiles)
+    stats = {"tiles": len(tiles), "windows": len(grid), "evaluated": 0, "shape": shape, "ram_plan_gb": round(ram_need / 2**30, 3)}
+    if plan_only:
+        stats["batches"] = sum(grid.count_batches(batch_size, *t, zs0, zs1) for t in tiles)
+        return stats
     if resume or pyramid_only or (sn > 1 and Path(out_path).exists()):
         from vc_reader.reader import create_group
 
@@ -526,31 +633,29 @@ def infer_bbox_tiled(
                              overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame,
                              input_level=input_level, output_stride=output_stride)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
-    if tile_yx is None:
-        cz_plan = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
-        tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
-                           rows_ahead=prefetch_rows, buffered=buffered)
-    else:  # explicit y/x tile size (tests: force tile seams)
-        tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
-    stats = {"tiles": len(tiles), "windows": len(origins), "evaluated": 0, "shape": shape}
     if coarse is not None and not isinstance(coarse, CoarseMap):
-        coarse = _with_retry(lambda: CoarseMap.load(coarse, coarse_factor, origins, side, output_stride), tries=max(1, retries), log=log,
+        coarse = _with_retry(lambda: CoarseMap.load(coarse, coarse_factor, grid, side, output_stride), tries=max(1, retries), log=log,
                              what="reading the --skip-empty map")
         stats["coarse_map_voxels"] = int(coarse.data.size)
-    n_slabs = -(-shape[0] // slab)
-    k0, k1 = n_slabs * si // sn, n_slabs * (si + 1) // sn  # this shard's z slabs
-    zs0, zs1 = c0[0] + k0 * slab, min(c1[0], c0[0] + k1 * slab)
-    if sn > 1 and frame == "volume" and (c0[0] % slab):
-        raise ValueError(f"--shard with --frame volume needs the box start z/{output_stride} ({c0[0]}) to be a multiple of {slab} (shards must not share chunks)")
 
-    def tile_batches(ty0, ty1, tx0, tx1):
-        hit = lambda o: (o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
-                         and o[0] < zs1 and o[0] + out_span > zs0)
-        if batching == "reference" and (len(tiles) > 1 or sn > 1):
-            # evaluate exactly the batches infer_bbox forms over all windows (same tensors -> same kernels), keep this tile's share
-            return [origins[i:i + batch_size] for i in range(0, len(origins), batch_size) if any(hit(o) for o in origins[i:i + batch_size])]
-        tw = [o for o in origins if hit(o)]
-        return [tw[i:i + batch_size] for i in range(0, len(tw), batch_size)]
+    def tile_batches(ty0, ty1, tx0, tx1, z_from):
+        if batching == "reference":
+            # exactly the batches infer_bbox forms over all windows (same tensors -> same kernels); the tile keeps its share
+            for a, b in grid.batch_ranges(batch_size, ty0, ty1, tx0, tx1, zs0, zs1, z_from=z_from):
+                for k in range(a, b + 1):
+                    yield grid.batch(k, batch_size)
+        else:
+            started = z_from is None  # resume: from the first batch with a window reaching z_from, all later batches
+            cur = []
+            for o in grid.own_windows(ty0, ty1, tx0, tx1, zs0, zs1):
+                cur.append(o)
+                if len(cur) == batch_size:
+                    started = started or any(w[0] + out_span > z_from for w in cur)
+                    if started:
+                        yield cur
+                    cur = []
+            if cur and (started or any(w[0] + out_span > z_from for w in cur)):
+                yield cur
 
     fingerprint = {"bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
                    "bf16": bool(use_autocast), "slab": int(slab), "tiles": [list(map(int, t)) for t in tiles], "frame": frame,
@@ -560,33 +665,30 @@ def infer_bbox_tiled(
                       name=None if sn == 1 else f"stos_tiled_journal.shard{si}of{sn}.jsonl") if not pyramid_only else None
     if journal is not None:  # slabs of other shards count as done here
         journal.done |= {(t, k) for t in range(len(tiles)) for k in range(n_slabs) if not k0 <= k < k1}
-    plan = []  # (tile index, tile, batches still to evaluate, first open slab)
+    plan = []  # (tile index, tile, first z a window must reach)
     for ti, t in enumerate(tiles if journal is not None else []):
         open_slabs = [k for k in range(n_slabs) if (ti, k) not in journal.done]
         if not open_slabs:
             continue
-        bt = tile_batches(*t)
-        z_open = c0[0] + open_slabs[0] * slab  # earlier windows end below every open slab: start at the first batch reaching it
-        first = next((i for i, b_ in enumerate(bt) if any(o[0] + out_span > z_open for o in b_)), len(bt))
-        plan.append((ti, t, bt[first:]))
-    total_batches = sum(len(p_[2]) for p_ in plan)
+        plan.append((ti, t, c0[0] + open_slabs[0] * slab))  # earlier windows end below every open slab
+    total_batches = sum(grid.count_batches(batch_size, *t, zs0, zs1, z_from=zf) for _, t, zf in plan)
     if resume and journal is not None:
         log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written or outside this shard")
     if ct_multiscales is None:
         log("stos tiled: warning: the CT volume has no OME multiscales metadata; the output gets scale 2^level and no translation")
     elif not any(str(d.get("path")) == str(out_level) for d in ct_multiscales.get("datasets", [])):
         log(f"stos tiled: warning: the output lies on CT level {out_level}, which the CT pyramid does not list; scale 2^{out_level} assumed")
-    log(f"stos tiled: output {shape} (stride {output_stride}), {len(origins)} windows, {len(tiles)} y/x tile(s)")
+    log(f"stos tiled: output {shape} (stride {output_stride}), {len(grid)} windows, {len(tiles)} y/x tile(s), RAM plan {ram_need / 2**30:.1f} GB")
     t_start, t_log, done_batches = time.time(), time.time(), 0
     with torch.no_grad():
-        for ti, (ty0, ty1, tx0, tx1), batches in plan:
-            own = lambda o: o[1] < ty1 and o[1] + out_span > ty0 and o[2] < tx1 and o[2] + out_span > tx0
-            wins = [o for b_ in batches for o in b_ if own(o)]  # the buffer covers this tile's windows only
+        for ti, (ty0, ty1, tx0, tx1), z_from in plan:
+            batches = tile_batches(ty0, ty1, tx0, tx1, z_from)
+            ext = grid.own_extent(ty0, ty1, tx0, tx1)  # the buffer covers this tile's own windows only
             ib = None
-            if buffered and wins:
+            if buffered and ext is not None:
                 s_ = output_stride
-                ry0 = min((o[1] * s_ // MASK_TILE) * MASK_TILE for o in wins); ry1 = max(-(-(o[1] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
-                rx0 = min((o[2] * s_ // MASK_TILE) * MASK_TILE for o in wins); rx1 = max(-(-(o[2] * s_ + side) // MASK_TILE) * MASK_TILE for o in wins)
+                ry0 = (ext[0] * s_ // MASK_TILE) * MASK_TILE; ry1 = -(-(ext[1] * s_ + side) // MASK_TILE) * MASK_TILE
+                rx0 = (ext[2] * s_ // MASK_TILE) * MASK_TILE; rx1 = -(-(ext[3] * s_ + side) // MASK_TILE) * MASK_TILE
                 cz_ = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
                 ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, coarse=coarse, coarse_factor=coarse_factor, stats=stats,
                                  retries=retries, log=log, read_workers=read_workers, prefetch_rows=prefetch_rows)
