@@ -301,6 +301,14 @@ def test_infer_surface_full_resolution_refuses_interpolating_across_components(t
     with pytest.raises(ValueError, match="between stored columns 1 and 2"):
         infer_surface(model, vol, joined, full_resolution=True, **kwargs)
 
+    empty_range = tmp_path / "empty_range"  # [0, -1) has no columns, as in vc_reader's grid
+    surface = tifxyz.Surface(
+        np.insert(xyz_HW3, 4, -1.0, axis=1), scale=(0.5, 0.5), extra={"components": [[0, 2], [2, 4], [0, -1]]}
+    )
+    tifxyz.write(str(empty_range), surface, overwrite=True, mask=False)
+    with pytest.raises(ValueError, match="between stored columns 1 and 2"):
+        infer_surface(model, vol, empty_range, full_resolution=True, **kwargs)
+
     padded = tmp_path / "padded"  # as Lasagna's export: an invalid column between the pieces
     padded_HW3 = np.insert(xyz_HW3, 2, -1.0, axis=1)
     surface = tifxyz.Surface(padded_HW3, scale=(0.5, 0.5), extra={"components": [[0, 2], [3, 5]]})

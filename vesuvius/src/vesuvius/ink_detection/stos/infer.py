@@ -297,7 +297,7 @@ def _check_component_seams(surface, tifxyz_dir: Path) -> None:
     pieces = 0
     for r in ranges:
         if isinstance(r, (list, tuple)) and len(r) >= 2 and all(isinstance(v, (int, float)) for v in r[:2]):
-            piece[max(int(r[0]), 0) : min(int(r[1]), cols)] = pieces
+            piece[max(int(r[0]), 0) : max(min(int(r[1]), cols), 0)] = pieces
             pieces += 1
     if pieces == 0:
         return
