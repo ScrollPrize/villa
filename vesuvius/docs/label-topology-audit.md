@@ -41,7 +41,8 @@ For an OME-Zarr group, `--level N` always picks the Nth level in the order the
 called). To pick a declared path by name, write `--level path:NAME`; with paths
 `1`, `3`, `0`, `--level 1` is the second level (path `3`) and `--level path:1` is
 the array named `1`. Passing the array directory itself also works. A plain group without
-`multiscales` has no declared order, so `--level` is the array name and a missing
+`multiscales` has no declared order, so `--level` is the array name (an array literally
+named `path:1` is read before one named `1`) and a missing
 name is an error. Use the full resolution: the pyramid levels of a binary mask are
 max-pooled and not meaningful for topology. Zarr input is read lazily, so:
 

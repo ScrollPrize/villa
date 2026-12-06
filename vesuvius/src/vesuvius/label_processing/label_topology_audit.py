@@ -416,9 +416,12 @@ def open_volume(src: str, level: str = "0"):
         if name in levels:
             return node[name]
         raise SystemExit(f"{src}: no declared path {name!r} (OME levels, finest first: {levels})")
-    if name in node.array_keys():                # plain group: the array with that name, never a substitute
-        return node[name]
-    raise SystemExit(f"{src}: no array {name!r} in the group (arrays: {sorted(node.array_keys())})")
+    # plain group: an array literally named LEVEL wins (even "path:1"); otherwise "path:NAME" means NAME
+    keys = set(node.array_keys())
+    for candidate in (level, name):
+        if candidate in keys:
+            return node[candidate]
+    raise SystemExit(f"{src}: no array {name!r} in the group (arrays: {sorted(keys)})")
 
 
 def parse_roi(spec: str | None, shape: Sequence[int]) -> tuple[slice, ...]:

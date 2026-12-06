@@ -387,6 +387,17 @@ def test_zarr_plain_group_level_is_an_array_name(tmp_path):
     assert lta.open_volume(src, 3).shape == (4, 4, 4)
 
 
+def test_zarr_plain_group_literal_path_name_wins(tmp_path):
+    # an array literally named "path:1" must be the one read, not its namesake "1",
+    # so a curator never audits a different array than the one they named
+    src = _zarr_group(tmp_path / "v.zarr", {"path:1": np.zeros((16, 16, 16), np.uint8),
+                                            "1": np.zeros((8, 8, 8), np.uint8)})
+    assert lta.open_volume(src, "path:1").shape == (16, 16, 16)
+    assert lta.open_volume(src, "1").shape == (8, 8, 8)
+    src2 = _zarr_group(tmp_path / "w.zarr", {"1": np.zeros((8, 8, 8), np.uint8)})
+    assert lta.open_volume(src2, "path:1").shape == (8, 8, 8)  # no literal match: prefix is stripped
+
+
 def test_cli_zarr_roi_tile_threshold(tmp_path):
     # a 0/255 mask in an OME-Zarr group with a hole in one tile only: the tiled run must find
     # the hole in that tile and name tiles by their window so results map back to the volume
