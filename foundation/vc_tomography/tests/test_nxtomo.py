@@ -241,6 +241,19 @@ def test_the_pixel_size_must_be_given(tmp_path):
     assert s.pixel_size_m == 3.24 * 1e-6 and s.distance_m == 0.5 and np.isnan(s.energy_kev)
 
 
+def test_stage_units_before_stacking_and_placement(tmp_path):
+    master, *_ = _write(tmp_path, 120001, "grid", height=38500., in_beam=-8000.,
+                        motors=dict(ss1_y3=-0.005), supplement=dict(pixel_size_um=8., height_stage=["ss1_y1", "ss1_y3"]))
+    with h5py.File(master, "r+") as f:
+        stages = f["entry1/before_scan/ss1"]
+        stages["ss1_y1"].attrs["units"] = "um"
+        stages["ss1_y3"].attrs["units"] = "m"
+        stages["ss1_x"].attrs["units"] = "um"
+    scan = bliss.open_scan(str(master))
+    np.testing.assert_allclose(scan.z_translation_m, .0335)
+    assert scan.y_translation_m == pytest.approx(-.008)
+
+
 def test_a_height_from_stacked_stages(tmp_path):
     """PHerc0051.04.08 at I12 (130049..130051): ss1_y1 moves between the first two scans and ss1_y3 between the last
     two. The supplement names both and the height is their sum."""

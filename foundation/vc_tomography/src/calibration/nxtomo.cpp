@@ -55,7 +55,7 @@ std::string tomo_entry_of(hid_t f) {
 
 // metres per unit of a length; 0: not a length this reader knows
 double metres_per(const std::string& unit) {
-    static const std::map<std::string, double> table = {{"m", 1.0}, {"mm", 1e-3}, {"um", 1e-6}, {"micron", 1e-6}, {"nm", 1e-9}};
+    static const std::map<std::string, double> table = {{"m", 1.0}, {"mm", 1e-3}, {"um", 1e-6}, {"µm", 1e-6}, {"μm", 1e-6}, {"micron", 1e-6}, {"cm", 1e-2}, {"nm", 1e-9}};
     const auto it = table.find(unit);
     return it == table.end() ? 0.0 : it->second;
 }
@@ -132,6 +132,7 @@ struct Master {
     std::int64_t frames_in_file = 0;
     int rows = 0, cols = 0;
     std::map<std::string, double> positions;      // every motor before the scan
+    std::map<std::string, double> mm_per_motor_unit;
     std::string command;
     std::map<std::string, std::string> arguments; // of the command
     std::string rotation = "rotation_angle", translation, height_stage, on_rotation[2];
@@ -140,7 +141,10 @@ struct Master {
     // the translation stage's position during the frames of a role: the command's, else the snapshot's
     double across_beam(Role role) const {
         const double stated = argument(arguments, role == Role::Flat ? "outOfBeamPosition" : "inBeamPosition");
-        if (std::isfinite(stated) && role != Role::Dark) return stated;
+        if (std::isfinite(stated) && role != Role::Dark) {
+            const auto scale = mm_per_motor_unit.find(translation);
+            return scale == mm_per_motor_unit.end() ? stated : stated * scale->second;
+        }
         const auto it = positions.find(translation);
         return it == positions.end() ? kNaN : it->second;
     }
@@ -383,16 +387,26 @@ Master read_master(const std::string& path) {
 
     // every motor before the scan, the command and the stages it names
     const std::string before = e + "/before_scan";
+    const auto read_motor = [&](const std::string& name, const std::string& path) {
+        double value = h5::read_double(f, path);
+        const double per = metres_per(h5::attribute_text(f, path, "units"));
+        if (per > 0) {
+            const double scale = per / 1e-3;
+            m.mm_per_motor_unit[name] = scale;
+            value *= scale;
+        }
+        m.positions[name] = value;
+    };
     for (const std::string& g : h5::children(f, before)) {
         const std::string group = before + "/" + g;
         hsize_t count = 0;
         if (is_number(f, group, &count)) {
-            if (count == 1) m.positions[g] = h5::read_double(f, group);
+            if (count == 1) read_motor(g, group);
             continue;
         }
         if (!is_group(f, group)) continue;
         for (const std::string& name : h5::children(f, group))
-            if (is_number(f, group + "/" + name, &count) && count == 1) m.positions[name] = h5::read_double(f, group + "/" + name);
+            if (is_number(f, group + "/" + name, &count) && count == 1) read_motor(name, group + "/" + name);
     }
     m.command = text_if(f, before + "/flyscan_cfg/tomography_cmd");
     m.arguments = command_arguments(m.command);
