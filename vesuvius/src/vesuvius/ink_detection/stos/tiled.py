@@ -301,36 +301,70 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
     return arrays
 
 
-class CoarseMap:
-    """Empty-voxel map for --skip-empty: the coarse CT level over the whole box, read once per run."""
+class StoredChunks:
+    """Which chunks of the input level the store holds, listed one z chunk row at a time (exact ``--skip-empty``).
 
-    def __init__(self, data: np.ndarray, origin: tuple[int, int, int], factor: int):
-        self.data, self.origin, self.factor = data, origin, int(factor)
-        self.shape = data.shape
+    Open Data CT stores no chunk that is entirely empty, so a chunk missing from the listing reads as the fill value
+    anyway: skipping it changes nothing but saves one request. The listing uses vc_reader's ``ObjectStore.keys`` (as
+    ``vesuvius.data.zarr_chunk_index`` does for whole arrays), only for the z chunk rows the run reaches. When the
+    store cannot be listed (plain HTTP, no list permission) every chunk is read and an absent one costs a request.
+    """
+
+    def __init__(self, keys, sep: str, *, log=print, label: str = ""):
+        import threading
+
+        self.keys, self.sep, self.log, self.label = keys, sep, log, label
+        self.rows: dict[int, set | None] = {}
+        self.lock = threading.Lock()
+        self.listing = True
 
     @classmethod
-    def load(cls, coarse_volume, factor: int, origins, side: int, output_stride: int) -> "CoarseMap":
-        f = int(factor)
-        olo, ohi = origins.extent() if hasattr(origins, "extent") else ([min(o[a] for o in origins) for a in range(3)], None)
-        lo = [v * output_stride for v in olo]
-        hi = ([(v - origins.out_span) * output_stride + side for v in ohi] if ohi is not None
-              else [max(o[a] * output_stride for o in origins) + side for a in range(3)])
-        lo[1], lo[2] = lo[1] - MASK_TILE, lo[2] - MASK_TILE  # mask-tile alignment reaches a little further in y/x
-        hi[1], hi[2] = hi[1] + MASK_TILE, hi[2] + MASK_TILE
-        c0 = tuple(max(0, v // f) for v in lo)
-        c1 = tuple(min(int(coarse_volume.shape[a]), -(-hi[a] // f)) for a in range(3))
-        data = read_bboxes_with_padding(coarse_volume, [(*c0, *c1)], fill_value=0)[0][0]
-        return cls(np.ascontiguousarray(data), c0, f)
+    def open(cls, array_url: str, *, log=print):
+        """Listing of a local or ``s3://`` zarr v2 array; None (read every chunk) when it cannot be listed."""
+        url = str(array_url).rstrip("/")
+        try:
+            if "://" in url and not url.startswith("s3://"):
+                raise ValueError("only local and s3:// stores can be listed")
+            from vc_reader.reader import ObjectStore
 
-    def empty(self, z0, z1, y0, y1, x0, x1) -> bool:
-        f, (oz, oy, ox) = self.factor, self.origin
-        zz0, zz1 = max(0, z0 // f - oz), -(-z1 // f) - oz
-        yy0, yy1 = max(0, y0 // f - oy), -(-y1 // f) - oy
-        xx0, xx1 = max(0, x0 // f - ox), -(-x1 // f) - ox
-        zz1, yy1, xx1 = min(zz1, self.shape[0]), min(yy1, self.shape[1]), min(xx1, self.shape[2])
-        if zz1 <= zz0 or yy1 <= yy0 or xx1 <= xx0:
-            return True
-        return not self.data[zz0:zz1, yy0:yy1, xx0:xx1].any()
+            store = ObjectStore(url, auth=None if "vesuvius-challenge-open-data" in url else "aws")
+            meta = store.read(".zarray")
+            if meta is None:
+                raise ValueError("no .zarray (not a zarr v2 array)")
+            sep = json.loads(meta).get("dimension_separator", ".")
+            if sep not in (".", "/"):
+                raise ValueError(f"dimension_separator {sep!r}")
+            stored = cls(store.keys, sep, log=log, label=url)
+            stored.row(0)  # fails here, not mid-run, when listing is not permitted
+        except Exception as e:  # noqa: BLE001 - any listing problem falls back to plain reads
+            log(f"stos tiled: --skip-empty: cannot list {url} ({e}); reading every chunk (an absent chunk costs one request)")
+            return None
+        log(f"stos tiled: --skip-empty: chunks absent from the listing of {url} are not requested")
+        return stored
+
+    def row(self, zc: int):
+        """The (y, x) chunk indices stored in z chunk row ``zc``; None when the listing failed (read everything)."""
+        with self.lock:
+            if zc in self.rows:
+                return self.rows[zc]
+        got = None
+        if self.listing:
+            prefix = f"{int(zc)}{self.sep}"
+            try:
+                got = set()
+                for key in self.keys(prefix):
+                    parts = key.split(self.sep)[-3:]
+                    if len(parts) == 3 and all(p.isdigit() for p in parts) and int(parts[0]) == int(zc):
+                        got.add((int(parts[1]), int(parts[2])))
+            except Exception as e:  # noqa: BLE001
+                self.listing = False
+                got = None
+                self.log(f"stos tiled: --skip-empty: listing row {zc} failed ({e}); reading every chunk from now on")
+        with self.lock:
+            self.rows[zc] = got
+            for old in [k for k in self.rows if k < zc - 2]:  # rows are visited in increasing z
+                del self.rows[old]
+        return got
 
 
 class InputBuffer:
@@ -339,12 +373,12 @@ class InputBuffer:
     Windows overlap by half their side, so reading every window from the volume touches most chunks several
     times. This buffer reads the tile's y/x extent (mask-tile aligned, zero outside the volume, exactly as
     ``_read_aligned_windows`` pads) one z chunk row at a time, prefetches the next row on a thread while the model
-    runs, and drops rows no later window needs. With ``coarse`` set (``--skip-empty``), chunks whose coarse
-    pyramid voxels are all zero are not read and stay zero.
+    runs, and drops rows no later window needs. With ``stored`` (``--skip-empty``), chunks the store does not hold
+    are not requested and read as the fill value, exactly what reading them returns.
     """
 
     def __init__(self, volume, y0: int, y1: int, x0: int, x1: int, *, chunk_z: int, prefetch: bool = True,
-                 coarse=None, coarse_factor: int = 8, stats: dict | None = None, retries: int = 1, log=print,
+                 stored: StoredChunks | None = None, stats: dict | None = None, retries: int = 1, log=print,
                  read_workers: int = 1, prefetch_rows: int = 1):
         self.volume, self.y0, self.y1, self.x0, self.x1 = volume, y0, y1, x0, x1
         self.retries, self.log = max(1, int(retries)), log
@@ -353,31 +387,37 @@ class InputBuffer:
         self.cz = int(chunk_z)
         ch = getattr(volume, "chunks", None) or (self.cz, 128, 128)
         self.cy, self.cx = int(ch[1]), int(ch[2])
-        self.coarse, self.cf = coarse, int(coarse_factor)
+        self.stored = stored
+        self.fill = getattr(volume, "fill_value", 0) or 0
         self.rows: dict[int, np.ndarray] = {}
         self.pool = ThreadPoolExecutor(max_workers=1) if prefetch else None
         self.pending: dict[int, object] = {}
         self.stats = stats if stats is not None else {}
-        for k in ("chunk_rows_read", "chunks_read", "chunks_skipped_empty", "input_bytes_read"):
+        for k in ("chunk_rows_read", "chunks_read", "chunks_skipped_absent", "input_bytes_read"):
             self.stats.setdefault(k, 0)
 
-    def _chunk_empty(self, z0, z1, y0, y1, x0, x1) -> bool:
-        return self.coarse.empty(z0, z1, y0, y1, x0, x1)
 
     def _read_row(self, k: int) -> np.ndarray:
         z0, z1 = k * self.cz, (k + 1) * self.cz
-        if self.coarse is None:
+        held = self.stored.row(k) if self.stored is not None else None
+        if held is None:
             out = self._read([(z0, self.y0, self.x0, z1, self.y1, self.x1)])[0][0]
             n = (-(-(self.y1 - self.y0) // self.cy)) * (-(-(self.x1 - self.x0) // self.cx))
             self.stats["chunks_read"] += n
         else:
-            out = np.zeros((self.cz, self.y1 - self.y0, self.x1 - self.x0), dtype=np.dtype(self.volume.dtype))
+            out = np.zeros((self.cz, self.y1 - self.y0, self.x1 - self.x0), dtype=np.dtype(self.volume.dtype))  # padding: 0
             boxes, dst = [], []
             for ya in range((self.y0 // self.cy) * self.cy, self.y1, self.cy):
                 for xa in range((self.x0 // self.cx) * self.cx, self.x1, self.cx):
                     by0, by1, bx0, bx1 = max(ya, self.y0), min(ya + self.cy, self.y1), max(xa, self.x0), min(xa + self.cx, self.x1)
-                    if self._chunk_empty(z0, z1, by0, by1, bx0, bx1):
-                        self.stats["chunks_skipped_empty"] += 1
+                    if by1 <= by0 or bx1 <= bx0:
+                        continue
+                    if (ya // self.cy, xa // self.cx) not in held:  # absent or outside the volume: what a read returns
+                        self.stats["chunks_skipped_absent"] += 1
+                        inside = [(max(by0, 0), min(by1, int(self.volume.shape[1]))), (max(bx0, 0), min(bx1, int(self.volume.shape[2])))]
+                        if self.fill and all(b > a for a, b in inside) and 0 <= z0 < int(self.volume.shape[0]):
+                            zz = min(z1, int(self.volume.shape[0])) - z0
+                            out[:zz, inside[0][0] - self.y0:inside[0][1] - self.y0, inside[1][0] - self.x0:inside[1][1] - self.x0] = self.fill
                         continue
                     boxes.append((z0, by0, bx0, z1, by1, bx1)); dst.append((by0 - self.y0, by1 - self.y0, bx0 - self.x0, bx1 - self.x0))
             for (arr, _), (a, b, c, d) in zip(self._read(boxes) if boxes else [], dst):
@@ -570,8 +610,7 @@ def infer_bbox_tiled(
     read_workers: int = 1,
     prefetch_rows: int = 1,
     progress_s: float = 60.0,
-    coarse=None,
-    coarse_factor: int = 8,
+    stored: StoredChunks | None = None,
     plan_only: bool = False,
     log=print,
 ) -> dict:
@@ -633,10 +672,8 @@ def infer_bbox_tiled(
                              overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame,
                              input_level=input_level, output_stride=output_stride)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
-    if coarse is not None and not isinstance(coarse, CoarseMap):
-        coarse = _with_retry(lambda: CoarseMap.load(coarse, coarse_factor, grid, side, output_stride), tries=max(1, retries), log=log,
-                             what="reading the --skip-empty map")
-        stats["coarse_map_voxels"] = int(coarse.data.size)
+    if stored is not None:
+        stats["skip_mode"] = "listing"
 
     def tile_batches(ty0, ty1, tx0, tx1, z_from):
         if batching == "reference":
@@ -690,7 +727,7 @@ def infer_bbox_tiled(
                 ry0 = (ext[0] * s_ // MASK_TILE) * MASK_TILE; ry1 = -(-(ext[1] * s_ + side) // MASK_TILE) * MASK_TILE
                 rx0 = (ext[2] * s_ // MASK_TILE) * MASK_TILE; rx1 = -(-(ext[3] * s_ + side) // MASK_TILE) * MASK_TILE
                 cz_ = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
-                ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, coarse=coarse, coarse_factor=coarse_factor, stats=stats,
+                ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, stored=stored, stats=stats,
                                  retries=retries, log=log, read_workers=read_workers, prefetch_rows=prefetch_rows)
             buf: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             written: set[int] = set()

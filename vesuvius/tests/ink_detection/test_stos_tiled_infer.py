@@ -11,17 +11,20 @@ from vc_reader.reader import open_group
 
 from vesuvius.ink_detection.stos.infer import infer_bbox
 from vesuvius.ink_detection.stos.model import stos, stos_config
-from vesuvius.ink_detection.stos.tiled import CoarseMap, infer_bbox_tiled
+from vesuvius.ink_detection.stos.tiled import StoredChunks, infer_bbox_tiled
 
 
 class _ArrayVolume:
     """In-memory volume with the read_regions API used by read_bboxes_with_padding (local to these tests)."""
 
-    def __init__(self, data_DHW: np.ndarray) -> None:
+    def __init__(self, data_DHW: np.ndarray, chunks=None) -> None:
         self.data_DHW = data_DHW
         self.shape = data_DHW.shape
         self.dtype = data_DHW.dtype
         self.reads = 0
+        self.regions = []
+        if chunks is not None:
+            self.chunks = tuple(chunks)
 
     def read_regions(self, regions, *, out=None):
         results = []
@@ -29,6 +32,7 @@ class _ArrayVolume:
             self.reads += 1
             z0, y0, x0 = (int(v) for v in start_3)
             dz, dy, dx = (int(v) for v in size_3)
+            self.regions.append((z0, y0, x0, dz, dy, dx))
             view_DHW = self.data_DHW[z0 : z0 + dz, y0 : y0 + dy, x0 : x0 + dx]
             if out is None:
                 results.append(view_DHW.copy())
@@ -98,19 +102,113 @@ def test_yx_tiles_match_infer_bbox_exactly(tmp_path: Path, stride: int) -> None:
     np.testing.assert_array_equal(got, ref)
 
 
-def test_skip_empty_is_exact_and_reads_less(tmp_path: Path) -> None:
-    model, volume = _model(), _volume(air_x=72)
+def _stored_listing(data, chunks, sep="/"):
+    """Keys a zarr v2 store would hold for ``data``: chunks with any nonzero voxel (Open Data stores no empty chunk)."""
+    keys = []
+    c = chunks
+    for zc in range(-(-data.shape[0] // c[0])):
+        for yc in range(-(-data.shape[1] // c[1])):
+            for xc in range(-(-data.shape[2] // c[2])):
+                if data[zc * c[0]:(zc + 1) * c[0], yc * c[1]:(yc + 1) * c[1], xc * c[2]:(xc + 1) * c[2]].any():
+                    keys.append(sep.join(map(str, (zc, yc, xc))))
+    return keys
+
+
+def _chunks_touched(regions, chunks, shape):
+    out = set()
+    for z0, y0, x0, dz, dy, dx in regions:
+        lo = [max(0, v) for v in (z0, y0, x0)]
+        hi = [min(n, v + d) for n, v, d in zip(shape, (z0, y0, x0), (dz, dy, dx))]
+        if any(h <= l for l, h in zip(lo, hi)):
+            continue
+        rng = [range(l // c, (h - 1) // c + 1) for l, h, c in zip(lo, hi, chunks)]
+        out |= {(a, b, c_) for a in rng[0] for b in rng[1] for c_ in rng[2]}
+    return out
+
+
+def _air_volume_with_one_bright_voxel():
+    data = np.random.default_rng(0).integers(1, 255, size=(96, 112, 112), dtype=np.uint8)
+    data[:, :, :72] = 0  # masked air: x chunks 0 and 1 are empty (32^3 chunks), chunk 2 partly
+    data[:32] = 0  # z chunk row 0 entirely empty
+    data[50, 20, 10] = 255  # one bright voxel in an otherwise empty chunk: stored, and must be read
+    return data
+
+
+def test_skip_empty_requests_only_stored_chunks_and_is_exact(tmp_path: Path) -> None:
+    model = _model()
+    data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
+    keys = _stored_listing(data, ch)
+    stored = StoredChunks(lambda prefix: [k for k in keys if k.startswith(prefix)], "/", log=lambda s: None)
     bbox = (0, 0, 0, 96, 112, 112)
-    ref = _reference(model, volume, bbox, 4)
-    f = 8
-    coarse = _ArrayVolume(volume.data_DHW.reshape(96 // f, f, 112 // f, f, 112 // f, f).max(axis=(1, 3, 5)))
-    plain = _tiled(model, volume, bbox, 4, tmp_path / "plain.zarr")
-    reads_plain = volume.reads
-    skip = _tiled(model, volume, bbox, 4, tmp_path / "skip.zarr", coarse=coarse, coarse_factor=f)
+    ref = _reference(model, _ArrayVolume(data), bbox, 4)
+    plain_vol, skip_vol = _ArrayVolume(data, ch), _ArrayVolume(data, ch)
+    plain = _tiled(model, plain_vol, bbox, 4, tmp_path / "plain.zarr")
+    skip = _tiled(model, skip_vol, bbox, 4, tmp_path / "skip.zarr", stored=stored)
     np.testing.assert_array_equal(np.asarray(plain["0"][:]), ref)
     np.testing.assert_array_equal(np.asarray(skip["0"][:]), ref)
-    assert volume.reads - reads_plain > 0
-    assert isinstance(CoarseMap.load(coarse, f, [(0, 0, 0)], 64, 4), CoarseMap)
+    held = {tuple(int(v) for v in k.split("/")) for k in keys}
+    touched_plain = _chunks_touched(plain_vol.regions, ch, data.shape)
+    touched_skip = _chunks_touched(skip_vol.regions, ch, data.shape)
+    assert (1, 0, 0) in held and (1, 0, 0) in touched_skip  # the chunk with the single bright voxel is read
+    assert touched_skip == touched_plain & held  # the same chunks as without skipping, minus the absent ones
+    assert len(touched_skip) < len(touched_plain)
+    assert not any(c[0] == 0 for c in touched_skip)  # the entirely empty z chunk row is not requested at all
+
+
+def test_stored_chunks_parses_long_listings_and_separators() -> None:
+    for sep in ("/", "."):
+        keys = [sep.join(map(str, (29, y, x))) for y in range(40) for x in range(40)]  # 1,600 keys: more than one S3 page
+        keys += [sep.join(map(str, (291, 0, 0))), sep.join(map(str, (2, 9, 1)))]  # neighbouring rows whose names share digits
+        keys += [".zarray", ".zattrs"]
+        calls = []
+
+        def listing(prefix):
+            calls.append(prefix)
+            return [k for k in keys if k.startswith(prefix)]
+
+        stored = StoredChunks(listing, sep, log=lambda s: None)
+        assert stored.row(29) == {(y, x) for y in range(40) for x in range(40)}
+        assert stored.row(7) == set()  # an entirely empty row
+        assert calls == [f"29{sep}", f"7{sep}"]
+
+
+def test_skip_empty_without_listing_reads_everything(tmp_path: Path) -> None:
+    lines = []
+    assert StoredChunks.open("https://example.org/ct.zarr/0", log=lines.append) is None  # plain HTTP: no listing
+    assert StoredChunks.open(str(tmp_path / "missing.zarr" / "0"), log=lines.append) is None
+    assert sum("reading every chunk" in line for line in lines) == 2
+    model = _model()
+    data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
+    keys = _stored_listing(data, ch)
+    n = {"calls": 0}
+
+    def flaky(prefix):  # no permission after the first row: from then on everything is read
+        n["calls"] += 1
+        if n["calls"] > 1:
+            raise PermissionError("AccessDenied")
+        return [k for k in keys if k.startswith(prefix)]
+
+    msgs = []
+    stored = StoredChunks(flaky, "/", log=msgs.append)
+    bbox = (0, 0, 0, 96, 112, 112)
+    ref = _reference(model, _ArrayVolume(data), bbox, 4)
+    got = np.asarray(_tiled(model, _ArrayVolume(data, ch), bbox, 4, tmp_path / "flaky.zarr", stored=stored)["0"][:])
+    np.testing.assert_array_equal(got, ref)
+    assert sum("reading every chunk from now on" in m for m in msgs) == 1
+
+
+def test_skip_empty_lists_a_local_store(tmp_path: Path) -> None:
+    from vc_reader.reader import create_group
+
+    data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
+    g = create_group(tmp_path / "ct.zarr", auth=None)
+    arr = g.create_array("0", shape=data.shape, chunks=ch, dtype=np.uint8, separator="/", fill_value=0, skip_empty=True)
+    arr[...] = data
+    stored = StoredChunks.open(str(tmp_path / "ct.zarr" / "0"), log=lambda s: None)
+    held = {tuple(int(v) for v in k.split("/")) for k in _stored_listing(data, ch)}
+    for zc in range(3):
+        assert stored.row(zc) == {(y, x) for z, y, x in held if z == zc}
+    assert stored.row(0) == set()
 
 
 def test_volume_frame_equals_box_crop_and_metadata(tmp_path: Path) -> None:
@@ -201,9 +299,9 @@ def test_parallel_reads_are_exact(tmp_path: Path, read_workers: int) -> None:
     model, volume = _model(), _volume((96, 300, 300), air_x=40)
     bbox = (8, 4, 12, 88, 290, 280)
     ref = _reference(model, volume, bbox, 4)
-    f = 8
-    coarse = _ArrayVolume(volume.data_DHW[:, :296, :296].reshape(12, f, 37, f, 37, f).max(axis=(1, 3, 5)))
-    for kw in ({}, {"coarse": coarse, "coarse_factor": f}):
+    keys = _stored_listing(volume.data_DHW, (128, 128, 128))
+    stored = StoredChunks(lambda prefix: [k for k in keys if k.startswith(prefix)], "/", log=lambda s: None)
+    for kw in ({}, {"stored": stored}):
         got = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr", read_workers=read_workers, prefetch_rows=2, **kw)["0"][:])
         np.testing.assert_array_equal(got, ref)
 

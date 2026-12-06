@@ -69,8 +69,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-empty",
         action="store_true",
-        help="With --max-ram-gb: do not read input chunks whose voxels are all zero in the CT pyramid level "
-        "--resolution + 3 (masked volumes: air outside the scroll); exact when that level is a mean or max reduction.",
+        help="With --max-ram-gb: list which input chunks the store holds (local or s3://, one listing per z chunk row) and "
+        "do not request the absent ones; they read as the fill value either way, so the output is unchanged. Without a "
+        "listing (plain HTTP, no list permission) every chunk is read.",
     )
     parser.add_argument(
         "--max-ram-gb",
@@ -461,7 +462,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.bbox is not None and args.max_ram_gb is not None:
         if args.out.suffix == ".npz":
             raise ValueError("--max-ram-gb writes an OME-Zarr; pass a directory --out, not .npz")
-        from vesuvius.ink_detection.stos.tiled import infer_bbox_tiled, read_ct_multiscales
+        from vesuvius.ink_detection.stos.tiled import StoredChunks, infer_bbox_tiled, read_ct_multiscales
 
         import re
         import sys
@@ -490,16 +491,7 @@ def main(argv: list[str] | None = None) -> None:
             overwrite=args.overwrite,
             input_level=int(args.resolution),
             ct_multiscales=read_ct_multiscales(args.volume, auth_json_path=args.auth_json),
-            coarse=open_volume(
-                args.volume,
-                int(args.resolution) + 3,
-                auth_json_path=args.auth_json,
-                cache_dir=args.cache_dir,
-                cache_max_gb=args.cache_max_gb,
-            )
-            if args.skip_empty
-            else None,
-            coarse_factor=8,
+            stored=StoredChunks.open(f"{str(args.volume).rstrip('/')}/{int(args.resolution)}") if args.skip_empty else None,
             frame=args.frame,
             resume=args.resume,
             shard=tuple(int(v) for v in args.shard.split("/")),
