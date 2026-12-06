@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -44,14 +45,19 @@ const bool raisedLimit = [] {
 
 // Answers /slow after `delay`, counting the requests in flight at once.
 struct SlowServer {
-    explicit SlowServer(std::chrono::milliseconds delay)
+    explicit SlowServer(std::chrono::milliseconds delay, int holdUntil = 0)
     {
-        server.setHandler([this, delay](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        server.setHandler([this, delay, holdUntil, ready = release.get_future().share()](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
             if (request.path != "/slow")
                 return std::nullopt;
             const int now = ++inFlight;
             for (int seen = maxInFlight; now > seen && !maxInFlight.compare_exchange_weak(seen, now);) {}
-            std::this_thread::sleep_for(delay);
+            if (holdUntil) {
+                if (++arrived == holdUntil) release.set_value();
+                ready.wait_for(std::chrono::seconds(8));
+            } else {
+                std::this_thread::sleep_for(delay);
+            }
             --inFlight;
             return LoopbackHttpServer::Response{200, "hello", {}, false};
         });
@@ -59,6 +65,8 @@ struct SlowServer {
     std::string url() const { return server.url() + "/slow"; }
 
     std::atomic<int> inFlight{0}, maxInFlight{0};
+    std::atomic<int> arrived{0};
+    std::promise<void> release;
     LoopbackHttpServer server;  // last: stopped before the counters go
 };
 
@@ -138,10 +146,7 @@ TEST_CASE("Many clients keep at most kMaxIdle handles open")
 
 TEST_CASE("A burst beyond kMaxIdle is cut back to kMaxIdle when it ends")
 {
-    // Each request is held long enough that the whole burst is in flight at
-    // once even on a small CI runner, where starting kBurst threads and
-    // connections takes most of a second.
-    SlowServer slow(std::chrono::milliseconds(2000));
+    SlowServer slow(std::chrono::milliseconds(0), static_cast<int>(kMaxIdle) + 1);
     const auto before = openDescriptors();
     constexpr int kBurst = static_cast<int>(kMaxIdle) + 36;
     vcr::HttpClient wide(localOptions(kBurst));
