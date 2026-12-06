@@ -80,6 +80,7 @@ def test_pickled_writers_write_distinct_chunks_from_processes(tmp_path):
 def test_v3_sharded(tmp_path):
     w = ZarrWriter.create(tmp_path / "a", shape=(8, 8), chunks=(2, 2), dtype="u1", version=3, shards=(4, 4), fill_value=0)
     w[:] = 5
+    assert w.chunks_exist((0, 0), (3, 3))
     assert zarr.open_array(tmp_path / "a", mode="r").shards == (4, 4)
     np.testing.assert_array_equal(open_zarr(tmp_path / "a")[:], np.full((8, 8), 5))
 
