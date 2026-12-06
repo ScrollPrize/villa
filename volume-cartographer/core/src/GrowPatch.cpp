@@ -260,8 +260,8 @@ static QuadSurface* make_output_scale_surface(QuadSurface* coarse,
     cv::Mat_<cv::Vec3f> row(1, output_size.width);
     for (int r = 0; r < output_size.height; ++r) {
         for (int c = 0; c < output_size.width; ++c) {
-            xy[2*c] = std::clamp(float((c+.5)*coarse_points.cols/output_size.width-.5), 0.f, float(coarse_points.cols-1));
-            xy[2*c+1] = std::clamp(float((r+.5)*coarse_points.rows/output_size.height-.5), 0.f, float(coarse_points.rows-1));
+            xy[2*c] = std::min(float(c) / factor, float(coarse_points.cols-1));
+            xy[2*c+1] = std::min(float(r) / factor, float(coarse_points.rows-1));
         }
         surface->pointsAt(xy.data(), output_size.width, row.ptr<float>(), nullptr);
         for (int c = 0; c < output_size.width; ++c)

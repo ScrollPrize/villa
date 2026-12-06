@@ -665,3 +665,145 @@ TEST_CASE("A masked generation survives rewind without limiting later growth")
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
+
+TEST_CASE("A growth_scale round trip keeps the grid registration of a plane patch")
+{
+    // R1-1: the factor-2 working grid keeps source vertex 2k as coarse vertex k
+    // (sample_growth_grid), so the up-sampling back to the output grid must map
+    // output cell c to coarse position c / factor, not (c + .5) / factor - .5.
+    const fs::path dir = fs::temp_directory_path() / ("vc-grow-roundtrip-" + util::newUuid());
+    writeSheets(dir, {64});
+    const cv::Size size(31, 31);
+    cv::Mat_<cv::Vec3f> points(size, cv::Vec3f(-1, -1, -1));
+    cv::Mat_<uint8_t> mask(size, uint8_t(0));
+    cv::Mat_<uint16_t> generations(size, uint16_t(0));
+    for (int r = 2; r < size.height - 2; ++r)
+        for (int c = 2; c < size.width - 2; ++c) {
+            points(r, c) = {float(20 + 4 * c), float(20 + 4 * r), 64.f};
+            mask(r, c) = 255;
+            generations(r, c) = 1;
+        }
+    {
+        QuadSurface plane(points, {0.25f, 0.25f});
+        plane.setChannel("mask", mask);
+        plane.setChannel("generations", generations);
+        plane.save(dir / "plane", true);
+    }
+    auto source = load_quad_from_tifxyz(dir / "plane");
+    vcr::zarr::OpenOptions openOptions;
+    openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+    auto volume = vcr::zarr::openPyramidLevel((dir / "volume.zarr").string(), 0, openOptions);
+    // growth_scale is a level: 1 means factor 2.
+    const nlohmann::json params{{"generations", 1}, {"growth_scale", 1}, {"resume_opt", "skip"},
+                                {"disable_grid_expansion", true}, {"thread_limit", 1}, {"min_area_cm", 0}};
+    std::unique_ptr<QuadSurface> out(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
+    REQUIRE(out);
+    const auto offset = out->meta.at("grid_offset").get<std::vector<int>>();
+    const auto& result = *std::as_const(*out).rawPointsPtr();
+    double worst = 0.0;
+    double first_error = 0.0;
+    int compared = 0;
+    for (int r = 0; r < result.rows; ++r)
+        for (int c = 0; c < result.cols; ++c) {
+            const int ir = r - offset[1];
+            const int ic = c - offset[0];
+            // away from the border, where the interpolation meets invalid vertices
+            if (ir < 5 || ic < 5 || ir >= size.height - 5 || ic >= size.width - 5) continue;
+            if (!vc::geometry::validSurfacePoint(result(r, c))) continue;
+            const double ex = 20 + 4 * ic;
+            const double ey = 20 + 4 * ir;
+            const double err = std::max(std::abs(result(r, c)[0] - ex), std::abs(result(r, c)[1] - ey));
+            if (compared == 0) first_error = err;
+            worst = std::max(worst, err);
+            ++compared;
+        }
+    MESSAGE("compared " << compared << " vertices, first error " << first_error
+            << " voxels, worst error " << worst << " voxels, grid_offset " << offset[0] << "," << offset[1]);
+    REQUIRE(compared > 100);
+    CHECK(worst < 0.01);
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+}
+
+TEST_CASE("A growth_scale round trip on a committed real segment, slide against its own vertices")
+{
+    // R1-1 real data row: the committed PHerc 0172 fixture (129x129, scale 1/128) is the coarse input.
+    // The reference is the segment's own vertices. VC_R1_1_FIXTURE names the segment folder,
+    // VC_R1_1_OUT the folder that receives one slide file per factor.
+    const char* fixtureEnv = std::getenv("VC_R1_1_FIXTURE");
+    const char* outEnv = std::getenv("VC_R1_1_OUT");
+    if (!fixtureEnv || !outEnv) { MESSAGE("VC_R1_1_FIXTURE and VC_R1_1_OUT are not set, skipped"); return; }
+    for (const int level : {1, 2}) {
+        const int factor = 1 << level;
+        const fs::path dir = fs::temp_directory_path() / ("vc-grow-real-" + util::newUuid());
+        fs::create_directories(dir);
+        const std::filesystem::path volumeRoot = dir / "volume.zarr";
+        // sparse level 0 big enough for the segment coordinates (up to about 8000 x 5000 x 5600); only the seed sheet is written
+        const vcr::zarr::CreateOptions big{.shape = {8192, 8192, 8192}, .chunks = {64, 64, 64}, .compressor = "", .overwrite = true};
+        vcr::zarr::Writer::create(volumeRoot / "0", big);
+        std::ofstream(volumeRoot / "meta.json") << nlohmann::json{{"type", "vol"}, {"uuid", "test-volume"}, {"name", "test-volume"}, {"format", "zarr"}, {"width", 8192}, {"height", 8192}, {"slices", 8192}, {"voxelsize", 1.0}}.dump();
+        {
+            std::vector<uint8_t> sheet(128 * 128 * 128, 0);
+            for (int z = 60; z <= 68; ++z)
+                std::fill_n(sheet.begin() + size_t(z) * 128 * 128, 128 * 128, uint8_t(255 - 20 * std::abs(z - 64)));
+            vcr::zarr::Writer::open(volumeRoot / "0").writeRegion({0, 0, 0}, {128, 128, 128}, sheet.data());
+        }
+        QuadSurface fixture{fs::path(fixtureEnv)};
+        fixture.ensureLoaded();
+        const cv::Mat_<cv::Vec3f> original = fixture.rawPoints().clone();
+        const cv::Vec2f scale = fixture.scale();
+        cv::Mat_<uint8_t> mask(original.size(), uint8_t(0));
+        cv::Mat_<uint16_t> generations(original.size(), uint16_t(0));
+        int validSource = 0;
+        for (int r = 0; r < original.rows; ++r)
+            for (int c = 0; c < original.cols; ++c)
+                if (vc::geometry::validSurfacePoint(original(r, c))) { mask(r, c) = 255; generations(r, c) = 1; ++validSource; }
+        {
+            QuadSurface copy(original, scale);
+            copy.setChannel("mask", mask);
+            copy.setChannel("generations", generations);
+            copy.save(dir / "real", true);
+        }
+        auto source = load_quad_from_tifxyz(dir / "real");
+        vcr::zarr::OpenOptions openOptions;
+        openOptions.memoryCache = std::make_shared<vcr::MemoryCache>(16 * 1024 * 1024);
+        auto volume = vcr::zarr::openPyramidLevel(volumeRoot.string(), 0, openOptions);
+        const nlohmann::json params{{"generations", 1}, {"growth_scale", level}, {"resume_opt", "skip"},
+                                    {"disable_grid_expansion", true}, {"thread_limit", 1}, {"min_area_cm", 0}};
+        std::unique_ptr<QuadSurface> out(tracer(*volume.array, 1.f, {64, 64, 64}, params, 1.f, source.get()));
+        REQUIRE(out);
+        const auto offset = out->meta.at("grid_offset").get<std::vector<int>>();
+        const auto& result = *std::as_const(*out).rawPointsPtr();
+        // mean adjacent vertex spacing in voxels (the model's voxels per cell)
+        double spacingSum = 0.0; int spacingN = 0;
+        for (int r = 0; r < original.rows; ++r)
+            for (int c = 0; c < original.cols; ++c) {
+                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
+                if (c + 1 < original.cols && vc::geometry::validSurfacePoint(original(r, c + 1))) { spacingSum += cv::norm(original(r, c + 1) - original(r, c)); ++spacingN; }
+                if (r + 1 < original.rows && vc::geometry::validSurfacePoint(original(r + 1, c))) { spacingSum += cv::norm(original(r + 1, c) - original(r, c)); ++spacingN; }
+            }
+        std::ofstream slides(fs::path(outEnv) / ("slides-f" + std::to_string(factor) + ".txt"));
+        slides << "# validSource " << validSource << " rows " << original.rows << " cols " << original.cols
+               << " scale " << scale[0] << " spacing " << (spacingSum / std::max(1, spacingN))
+               << " out_rows " << result.rows << " out_cols " << result.cols << " grid_offset " << offset[0] << "," << offset[1] << "\n";
+        double anchorWorst = 0.0; int anchors = 0, compared = 0;
+        for (int r = 0; r < original.rows; ++r)
+            for (int c = 0; c < original.cols; ++c) {
+                if (!vc::geometry::validSurfacePoint(original(r, c))) continue;
+                const int orow = r + offset[1], ocol = c + offset[0];
+                if (orow < 0 || ocol < 0 || orow >= result.rows || ocol >= result.cols) continue;
+                if (!vc::geometry::validSurfacePoint(result(orow, ocol))) continue;
+                const double d = cv::norm(result(orow, ocol) - original(r, c));
+                const int anchor = (r % factor == 0 && c % factor == 0) ? 1 : 0;
+                slides << r << " " << c << " " << anchor << " " << d << "\n";
+                ++compared;
+                if (anchor) { anchorWorst = std::max(anchorWorst, d); ++anchors; }
+            }
+        MESSAGE("factor " << factor << " valid source " << validSource << " compared " << compared << " anchors " << anchors
+                << " worst anchor slide " << anchorWorst << " voxels, grid_offset " << offset[0] << "," << offset[1]);
+        REQUIRE(anchors > 100);
+        CHECK(anchorWorst < 1.0);
+        std::error_code ignored;
+        fs::remove_all(dir, ignored);
+    }
+}
