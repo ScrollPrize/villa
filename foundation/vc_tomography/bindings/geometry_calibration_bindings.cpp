@@ -85,7 +85,7 @@ gc::Acquisition acquisition_of(const std::string& text) {
             st.end = static_cast<std::int64_t>(number(tj, "end", static_cast<double>(st.course.rows.size())));
             st.offset = sc.stretches.empty() ? 0 : sc.stretches.back().offset + static_cast<std::int64_t>(sc.stretches.back().course.rows.size());
             if (st.first < 0 || st.end > static_cast<std::int64_t>(st.course.rows.size()) || st.end < st.first) throw Error("geometry: a stretch's frames on disk are not among its frames");
-            if (acq.fan != 0 && !acq.per_turn && st.course.angle_deg.size() >= 2)
+            if (!acq.per_turn && st.course.angle_deg.size() >= 2 && st.course.angle_deg.front() != st.course.angle_deg.back())
                 acq.per_turn = grid_angle_count(st.course.angle_deg);
             sc.stretches.push_back(std::move(st));
         }

@@ -366,7 +366,7 @@ inline double timing_rows(const Acquisition& acq, double row) {
 }
 // the frame at whose time the sighting's row was exposed under a rows' timing [frames per row], which counts from
 // the middle row; and the rows' timing the parameters hold, or the acquisition's where they hold none
-inline double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g) { return g.frame + row_time * timing_rows(acq, g.row); }
+double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g);
 inline double row_time_of(const Acquisition& acq, const Parameters& p) { return std::isfinite(p.row_time) ? p.row_time : acq.row_time; }
 struct Comparison {
     std::string kind;       // "opposite", "turn", "resthelix", "pair", "tiles", "tiles_opposite": what the report groups by

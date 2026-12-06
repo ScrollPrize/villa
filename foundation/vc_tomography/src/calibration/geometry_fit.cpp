@@ -8,6 +8,7 @@
 
 #include "calibration/ceres_support.hpp"
 #include "calibration/geometry_model.hpp"
+#include "calibration/frame_timing.hpp"
 #include "calibration/util.hpp"
 #include "vc_tomography/calibration/geometry_calibration.hpp"
 #include "io/json.hpp"
@@ -29,15 +30,15 @@ const StretchLayout& stretch_of(const Acquisition& acq, const Sighting& g) {
 
 double mid_row(const Acquisition& acq) { return (acq.rows - 1) / 2.0; }
 
-double time_of(const Acquisition& acq, double row_time, const Sighting& g) { return exposure_frame(acq, row_time, g); }
-
 // the record at a sighting under a rows' timing, and what a change of that timing moves it by (model::now)
 model::At at_of(const Acquisition& acq, double row_time, const Sighting& g) {
     const StretchLayout& st = stretch_of(acq, g);
-    const double t = time_of(acq, row_time, g), lever = timing_rows(acq, g.row);
+    const double lever = timing_rows(acq, g.row);
+    const auto index = [&](double dt) { return offset_frame(st.course.angle_deg, acq.per_turn, g.frame, row_time * lever + dt); };
+    const double t = index(0), after = index(0.5), before = index(-0.5);
     model::At at{at_frame(st.course.angle_deg, t) * (kPi / 180.0), at_frame(st.course.rows, t), acq.scans[static_cast<std::size_t>(g.scan)].mid_height, mid_row(acq), (acq.cols - 1) / 2.0, acq.per_depth};
-    at.th_per_timing = lever * (at_frame(st.course.angle_deg, t + 0.5) - at_frame(st.course.angle_deg, t - 0.5)) * (kPi / 180.0);
-    at.H_per_timing = lever * (at_frame(st.course.rows, t + 0.5) - at_frame(st.course.rows, t - 0.5));
+    at.th_per_timing = lever * (at_frame(st.course.angle_deg, after) - at_frame(st.course.angle_deg, before)) * (kPi / 180.0);
+    at.H_per_timing = lever * (at_frame(st.course.rows, after) - at_frame(st.course.rows, before));
     return at;
 }
 
@@ -354,14 +355,20 @@ std::array<double, 3> residual_of(const Acquisition& acq, const Parameters& p, B
     const double row_time = row_time_of(acq, p);
     const StretchLayout& sb = stretch_of(acq, c.b);
     // B's angle per frame around the sighting
-    const double t = time_of(acq, row_time, c.b);
-    const double step = at_frame(sb.course.angle_deg, t + 0.5) - at_frame(sb.course.angle_deg, t - 0.5);
+    const auto& angles = sb.course.angle_deg;
+    const double dt = row_time * timing_rows(acq, c.b.row);
+    const double step = at_frame(angles, offset_frame(angles, acq.per_turn, c.b.frame, dt + 0.5))
+                      - at_frame(angles, offset_frame(angles, acq.per_turn, c.b.frame, dt - 0.5));
     const double dth = wrap180(b.angle_deg - a.angle_deg - (c.opposite ? 180.0 : 0.0));
     return {step != 0 ? dth / step : 0.0, r[1], r[0]};
 }
 
 
 }  // namespace
+
+double exposure_frame(const Acquisition& acq, double row_time, const Sighting& g) {
+    return offset_frame(stretch_of(acq, g).course.angle_deg, acq.per_turn, g.frame, row_time * timing_rows(acq, g.row));
+}
 
 Parameters empty_parameters(const Acquisition& acq) {
     Parameters p;

@@ -210,6 +210,29 @@ def test_column_fan_is_constant_across_an_encoder_gap(direction):
     np.testing.assert_allclose(rays[:, 0] - angles[frames], .1, atol=1e-12)
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_shutter_timing_across_dropped_exposures(direction):
+    periods = np.array([0., 1., 2., 8., 9., 10.])
+    scan = Scan([("helix", len(periods))], axis=50.)
+    scan.stretches[0].update(angle_deg=direction * periods, rows=2 * periods)
+    acq = dict(rows=101, cols=101, row_time=.01, per_turn=360, scans=[scan.layout()])
+    sightings = [[0, 0, 2, 75, 50], [0, 0, 3, 25, 50]]
+    times = np.array([2.25, 7.75])
+    rays = G.rays(acq, scan.parameters(), sightings)
+    np.testing.assert_allclose(rays[:, 0], direction * times)
+    np.testing.assert_allclose(rays[:, 2], [75, 25] - 2 * times)
+
+    layout = dict(rows=101, cols=101, frames_per_turn=360, row_sign=-1., scans=[dict(
+        name="scan", coarse_axis=50., stretches=[dict(name="helix", helix=True, frames=len(periods), offset=0)])])
+    params = scan.parameters()
+    params["scans"][0]["mid_height"] = 0.
+    cal = dict(step="geometry", model="joint", layout=layout, parameters=params, map=G.empty_map(101, 101, 0),
+               row_time=dict(seconds_per_row=.0003, frame_period_s=.03, frames_per_row=.01))
+    poses, _ = G.scan_poses(cal, [direction * periods], [2 * periods])
+    np.testing.assert_allclose(poses[0]["angle_deg_per_row"], direction * .01)
+    np.testing.assert_allclose(poses[0]["row_scale"], -.02)
+
+
 def _helix_comparisons(rng, scan, stretch, n, noise):
     out = []
     for p, t in _points(rng, scan, stretch, 4 * n):

@@ -1,6 +1,7 @@
 // vc_tomography/geometry.hpp: the detector's map, the poses of every frame from a geometry calibration, and the
 // reconstruction's per-projection terms.
 #include "vc_tomography/geometry.hpp"
+#include "vc_tomography/helical.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <string_view>
 
 #include "calibration/util.hpp"
+#include "calibration/frame_timing.hpp"
 #include "io/json.hpp"
 #include "io/text_file.hpp"
 
@@ -304,9 +306,24 @@ Poses joint_scan_poses(const Json& cal, int rows, std::size_t s, const std::vect
         const Json* given = heights.find(st.name);  // (a stretch without one stands at the scan's height)
         const double h = given ? number_of(*given, "a stretch's height") : 0.0;
         for (std::size_t k = st.offset; k < st.offset + st.frames; ++k) extra[k] = h, placed[k] = 1;
-        if (st.frames < 2) continue;
+        if (st.frames < 2 || per_row == 0.0) continue;
         gradient(ang.data() + st.offset, st.frames, step.data() + st.offset);
         travel_per_frame(H.data() + st.offset, st.frames, travel.data() + st.offset);
+        const Json* count = member(cal, "layout", "the geometry").find("frames_per_turn");
+        const auto first = ang.begin() + st.offset;
+        const int per_turn = count ? static_cast<int>(count->number) :
+            (first[0] == first[st.frames - 1] ? 0 : grid_angle_count(std::vector<double>(first, first + st.frames)));
+        std::vector<double> time(st.frames, 0.0);
+        for (std::size_t k = 1; k < st.frames; ++k)
+            time[k] = time[k - 1] + calibration::exposure_periods(first[k] - first[k - 1], per_turn);
+        if (time.back() > st.frames - 1) {
+            // Use the same derivative stencil for the elapsed time as for each recorded coordinate.
+            std::vector<double> periods(st.frames);
+            gradient(time.data(), st.frames, periods.data());
+            for (std::size_t k = 0; k < st.frames; ++k) step[st.offset + k] /= periods[k];
+            travel_per_frame(time.data(), st.frames, periods.data());
+            for (std::size_t k = 0; k < st.frames; ++k) travel[st.offset + k] /= periods[k];
+        }
     }
     Poses q;
     for (auto* v : {&q.row, &q.row_per_col, &q.axis, &q.col_per_row, &q.col_scale, &q.row_scale, &q.angle_deg, &q.angle_deg_per_row}) v->assign(n, 0.0);
