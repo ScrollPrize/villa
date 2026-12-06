@@ -581,6 +581,22 @@ void CChunkedVolumeViewer::setPinnedSurfaceY(std::optional<float> surfaceY)
     emit overlaysUpdated();
 }
 
+void CChunkedVolumeViewer::openOverlayLevels()
+{
+    _overlayLevels.reset();
+    if (!_overlayVolume || !_state || !_state->openedVolumes())
+        return;
+    try {
+        // Placed over the base by both volumes' OME transforms (a 4x coarser prediction
+        // over a full-resolution CT); the base's grid when they declare the same frame.
+        _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
+            _volume ? vc3d::openOverlayLevels(*_state->openedVolumes(), *_overlayVolume, *_volume)
+                    : vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
+    } catch (const std::exception& e) {
+        Logger()->warn("overlay volume unavailable: {}", e.what());
+    }
+}
+
 void CChunkedVolumeViewer::openLevels()
 {
     _levels.reset();
@@ -671,6 +687,8 @@ void CChunkedVolumeViewer::OnVolumeChanged(std::shared_ptr<Volume> vol)
     _pendingLoad.reset();
     _loadError.clear();
     openLevels();
+    if (_overlayVolume)
+        openOverlayLevels();  // the overlay's placement depends on the base
     if (!_volume) {
         // No volume means submitRender() below will skip; drop the previous
         // volume's framebuffer so the view goes blank instead of showing it.
@@ -2335,12 +2353,7 @@ void CChunkedVolumeViewer::setOverlayVolume(std::shared_ptr<Volume> volume)
     _overlayVolume = std::move(volume);
     _overlayLevels.reset();
     if (_overlayVolume && _state && _state->openedVolumes()) {
-        try {
-            _overlayLevels = std::make_shared<const vc3d::ViewerLevels>(
-                vc3d::openViewerLevels(*_state->openedVolumes(), *_overlayVolume));
-        } catch (const std::exception& e) {
-            Logger()->warn("overlay volume unavailable: {}", e.what());
-        }
+        openOverlayLevels();
     }
     submitRender("overlay volume changed");
 }
