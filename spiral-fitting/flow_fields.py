@@ -703,10 +703,16 @@ class _GatherCorners(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g00, g01, g10, g11):
         z_lo, z_hi, flat_lo, flat_hi = ctx.saved_tensors
-        flat = ctx.acc[ctx.stage].view(ctx.acc.shape[1], -1)
+        # Scatter into the whole buffer, not a view of the stage: before
+        # macOS 15, MPS drops in-place writes to views with a storage offset.
+        acc = ctx.acc
+        channels = acc.shape[1]
+        rows = (ctx.stage * channels
+                + torch.arange(channels, device=acc.device)) * acc[0, 0].numel()
+        flat = acc.view(1, -1)
         for g, z, f in ((g00, z_lo, flat_lo), (g01, z_lo, flat_hi),
                         (g10, z_hi, flat_lo), (g11, z_hi, flat_hi)):
-            flat.index_add_(1, z * ctx.total_phi + f, g.contiguous())
+            flat.index_add_(1, (rows[:, None] + (z * ctx.total_phi + f)).view(-1), g.reshape(1, -1))
         return (None,) * 7
 
 
