@@ -667,6 +667,20 @@ python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spira
 `--overrides` may change any loss or sampling setting and the gap lattice's
 own model keys, nothing else of the model.
 
+`splice_patches.py` splices patches into the outputs of a fit trained without
+them (the fibers-only fit, or a checkpoint `pin_gap_table.py` wrote from one),
+whose own `_spliced` meshes equal the plain ones. It loads the finished
+checkpoint with the store's patches selected and writes the end-of-fit outputs
+again (satisfaction passes, meshes and their `_spliced` variants) into a new
+run directory; the patches serve the splice only, nothing is trained and the
+model is unchanged. The patches may come from another store than the fit's
+and be selected by tag:
+
+```sh
+python splice_patches.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \
+  --cache cache-dir --object-store patches.vcobj --patch-tags ws-cov-wc21 --out-dir spliced-run
+```
+
 ### Frames and units
 
 The fit's unit is the reference-volume voxel (ZYX), whatever the stored
