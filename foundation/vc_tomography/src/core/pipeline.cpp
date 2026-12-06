@@ -17,6 +17,7 @@
 
 #include "vc_tomography/accumulate.hpp"
 #include "vc_tomography/band.hpp"
+#include "vc_tomography/calibration/intensity.hpp"
 #include "vc_tomography/tomo.hpp"
 #include "vc_tomography/fourier.hpp"
 #include "vc_tomography/kernels.hpp"
@@ -759,10 +760,13 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
             I.arc_taps = arc_deblur_taps(I.arc_bins);
         }
     }
-    // merged width: main width + ceil(max |companion offset|)
-    float max_off = 0.f;
-    for (const auto& s : I.scans) max_off = std::max(max_off, std::abs(static_cast<float>(s.traj.shift_x) - s.traj.x_readjustment - static_cast<float>(I.scans[0].traj.shift_x) + I.scans[0].traj.x_readjustment));
-    I.NX = m.det_cols + static_cast<int>(std::ceil(max_off));
+    const double first_column = m.shift_x - static_cast<double>(m.x_readjustment);
+    std::vector<std::array<double, 2>> offsets;
+    for (std::size_t k = 1; k < I.scans.size(); ++k) {
+        const auto& t = I.scans[k].traj;
+        offsets.push_back({0.0, t.shift_x - static_cast<double>(t.x_readjustment) - first_column});
+    }
+    I.NX = calibration::placement_from_vectors(offsets, m.det_cols).width;
     // GHBP grid: reference rule  w = round_half_even(2 * rot_center), start = round(rot - w/2 ...) -> w + 1
     if (I.cfg.grid_size > 0) I.grid_size = I.cfg.grid_size;
     else I.grid_size = static_cast<int>(std::nearbyint(2.0 * I.cfg.rot_center)) + 1;

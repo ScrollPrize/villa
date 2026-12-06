@@ -147,6 +147,14 @@ def middle(r):
     return (lo + hi) // 2
 
 
+def test_merged_width_includes_staggered_upper_scan(tmp_path):
+    raw = np.full((NG, NR, ND), 40000, np.uint16)
+    scans = [raw_scan(tmp_path / f"{x}.h5", raw, np.arange(NG) * 360 / NG,
+                      shift_x=x, z_readjustment=z, x_readjustment=dx)
+             for x, z, dx in ((16, 0, 0.), (0, 0, 0.), (17, 10, -.25))]
+    assert recon(scans, "cpu").info["merged_width"] == ND + 18
+
+
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_missing_frame_preserves_inferred_grid(tmp_path, device, direction):
     p = np.delete(np.arange(NG), NG // 2)
