@@ -5,7 +5,10 @@ import contextlib
 import importlib.util
 import json
 import math
+import os
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -13,10 +16,9 @@ from typing import Any
 import cv2
 import numpy as np
 from vc_reader import grid, images, resident, tifxyz
-from vc_reader.reader import open_zarr
+from vc_reader.reader import atomic_write, open_zarr
 
 from .corridor_refine import (
-    _fill_invalid_nearest,
     compute_masked_normals,
     compute_non_valley_corridor,
     compute_valley_crossing_pct,
@@ -75,15 +77,29 @@ def _load_surface_and_normals(
     tdir: Path,
     *,
     uv_step: int = 1,
-) -> tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Load a .tifxyz surface via ``vc_reader.tifxyz.read`` and return hole-safe unit normals."""
+) -> tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray]:
+    """Load a .tifxyz surface via ``vc_reader.tifxyz.read`` keeping hidden-mask XYZ recoverable.
+
+    Returns `(surf_masked, x, y, z, nx, ny, nz, ok, has_normals, xyz_raw, geom_valid)` where
+    `surf_masked` reflects `mask.tif` exclusions, `xyz_raw` preserves raw unmasked stored coordinates
+    (for VC3D recoverability on export), and `ok` marks active non-sentinel vertices.
+    """
     tdir = Path(tdir)
-    surf = tifxyz.read(tdir)
-    xyz = surf.xyz
-    x = np.asarray(xyz[..., 0][::uv_step, ::uv_step], dtype=np.float32)
-    y = np.asarray(xyz[..., 1][::uv_step, ::uv_step], dtype=np.float32)
-    z = np.asarray(xyz[..., 2][::uv_step, ::uv_step], dtype=np.float32)
-    ok = np.asarray(surf.valid[::uv_step, ::uv_step], dtype=bool) & valid_tifxyz_mask(x, y, z)
+    surf_raw = tifxyz.read(tdir, mask=False)
+    xyz_raw = np.asarray(surf_raw.xyz[::uv_step, ::uv_step], dtype=np.float32)
+    mask_arr = tifxyz.read_mask(tdir, surf_raw.shape)
+    x_raw = xyz_raw[..., 0]
+    y_raw = xyz_raw[..., 1]
+    z_raw = xyz_raw[..., 2]
+    geom_valid = valid_tifxyz_mask(x_raw, y_raw, z_raw)
+    if mask_arr is not None:
+        ok = geom_valid & np.asarray(mask_arr[::uv_step, ::uv_step], dtype=bool)
+    else:
+        ok = geom_valid
+    x = np.where(ok, x_raw, -1.0).astype(np.float32)
+    y = np.where(ok, y_raw, -1.0).astype(np.float32)
+    z = np.where(ok, z_raw, -1.0).astype(np.float32)
+    surf_masked = tifxyz.read(tdir, mask=True)
 
     has_normals = (tdir / "nx.tif").is_file() and (tdir / "ny.tif").is_file() and (tdir / "nz.tif").is_file()
     if has_normals:
@@ -110,7 +126,7 @@ def _load_surface_and_normals(
     else:
         nx, ny, nz = compute_masked_normals(x, y, z, ok)
 
-    return surf, x, y, z, nx, ny, nz, ok, has_normals
+    return surf_masked, x, y, z, nx, ny, nz, ok, has_normals, xyz_raw, geom_valid
 
 
 def _ray_aabb_dz_bounds(
@@ -157,7 +173,11 @@ def _ray_aabb_dz_bounds(
 
 
 def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv_step: int) -> np.ndarray:
-    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`."""
+    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`.
+
+    Any unsampled trailing rows or columns past `((Hg - 1) * uv_step, (Wg - 1) * uv_step)` are frozen at `0.0`
+    so `--uv-step > 1` never extrapolates offsets onto unchecked edges.
+    """
     dz_f = np.asarray(dz_native, dtype=np.float32)
     H_nat, W_nat = dz_f.shape
     if (H_nat, W_nat) == (H_orig, W_orig) and uv_step == 1:
@@ -176,26 +196,85 @@ def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv
         my_1d = np.zeros(H_orig, dtype=np.float32)
     map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
     map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
-    return cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    out = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    max_r = (Hg - 1) * uv_step
+    max_c = (Wg - 1) * uv_step
+    if max_r + 1 < H_orig:
+        out[max_r + 1 :, :] = 0.0
+    if max_c + 1 < W_orig:
+        out[:, max_c + 1 :] = 0.0
+    return out
 
 
-def _upsample_stored_to_native(
-    arr_orig: np.ndarray,
-    ok_orig: np.ndarray,
-    H_nat: int,
-    W_nat: int,
-    uv_step: int,
-) -> np.ndarray:
-    """Exact endpoint-aligned upsampling from stored `(H_orig, W_orig)` matching `upsample_tifxyz_to_native`."""
-    arr_g = arr_orig[::uv_step, ::uv_step]
-    ok_g = ok_orig[::uv_step, ::uv_step]
-    Hg, Wg = arr_g.shape
-    if (H_nat, W_nat) == (Hg, Wg):
-        return arr_g.astype(np.float32, copy=True)
-    filled = _fill_invalid_nearest(arr_g, ok_g)
-    map_x = np.linspace(0.0, float(max(Wg - 1, 0)), W_nat, dtype=np.float32)[None, :].repeat(H_nat, axis=0)
-    map_y = np.linspace(0.0, float(max(Hg - 1, 0)), H_nat, dtype=np.float32)[:, None].repeat(W_nat, axis=1)
-    return cv2.remap(filled.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+def _sample_b_at_world_xyz(
+    xyz_l0: np.ndarray,
+    mask_eval: np.ndarray,
+    level_scale: float,
+    vol_shape: tuple[int, int, int],
+    cached_b_tiles: list[tuple[int, int, int, np.ndarray]],
+    side: int = 128,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Directly sample cached 3D Atlas `b_prob` tiles at world-level-0 XYZ coordinates `(H, W, 3)`."""
+    H, W = mask_eval.shape
+    Z_vol, Y_vol, X_vol = vol_shape
+    z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
+    x_q = xyz_l0[..., 0] / level_scale
+    y_q = xyz_l0[..., 1] / level_scale
+    z_q = xyz_l0[..., 2] / level_scale
+    in_vol = (
+        mask_eval
+        & np.isfinite(x_q) & np.isfinite(y_q) & np.isfinite(z_q)
+        & (x_q >= 0.0) & (x_q <= x_max_lvl)
+        & (y_q >= 0.0) & (y_q <= y_max_lvl)
+        & (z_q >= 0.0) & (z_q <= z_max_lvl)
+    )
+    b_acc = np.zeros((H, W), dtype=np.float32)
+    w_acc = np.zeros((H, W), dtype=np.float32)
+    for z0, y0, x0, b_tile in cached_b_tiles:
+        z1, y1, x1 = z0 + side, y0 + side, x0 + side
+        in_t = (
+            in_vol
+            & (z_q >= float(z0)) & (z_q <= float(z1 - 1))
+            & (y_q >= float(y0)) & (y_q <= float(y1 - 1))
+            & (x_q >= float(x0)) & (x_q <= float(x1 - 1))
+        )
+        if not in_t.any():
+            continue
+        vi, ui = np.where(in_t)
+        wt = np.clip(
+            (1.0 - np.abs((z_q[vi, ui] - z0) / (side / 2.0) - 1.0))
+            * (1.0 - np.abs((y_q[vi, ui] - y0) / (side / 2.0) - 1.0))
+            * (1.0 - np.abs((x_q[vi, ui] - x0) / (side / 2.0) - 1.0)),
+            0.05,
+            1.0,
+        ).astype(np.float32)
+        pts = np.ascontiguousarray(
+            np.stack([z_q[vi, ui] - float(z0), y_q[vi, ui] - float(y0), x_q[vi, ui] - float(x0)], axis=-1),
+            dtype=np.float32,
+        )
+        b_f32 = b_tile if b_tile.dtype == np.float32 else b_tile.astype(np.float32)
+        vals = resident.sample_array(b_f32, pts, order=1, boundary="border")
+        b_acc[vi, ui] += vals * wt
+        w_acc[vi, ui] += wt
+    covered = w_acc > 0.0
+    out = np.where(covered, b_acc / np.maximum(w_acc, 1e-6), 0.0).astype(np.float32)
+    return out, covered
+
+
+def _publish_staged_directory(stage_dir: Path, dst_tdir: Path) -> None:
+    """Atomically swap `stage_dir` into `dst_tdir`, restoring any prior directory on failure."""
+    backup_dir: Path | None = None
+    if dst_tdir.exists():
+        backup_dir = dst_tdir.parent / f".{dst_tdir.name}_bak_{os.getpid()}_{int(time.time() * 1e6)}"
+        os.replace(dst_tdir, backup_dir)
+    try:
+        os.replace(stage_dir, dst_tdir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not dst_tdir.exists():
+            os.replace(backup_dir, dst_tdir)
+        raise
+    if backup_dir is not None and backup_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def export_repaired_tifxyz(
@@ -207,12 +286,12 @@ def export_repaired_tifxyz(
     uv_step: int = 1,
     vol_bounds_l0: tuple[float, float, float] | None = None,
 ) -> None:
-    """Apply smooth normal offset `dz_grid` and write a new VC3D-compatible .tifxyz (never overwrites source).
+    """Apply smooth normal offset `dz_grid` and atomically write a VC3D-compatible .tifxyz (never overwrites source).
 
-    Uses exact endpoint-aligned (`align_corners=True`) inverse sampling matching `upsample_tifxyz_to_native`
-    and `x[::uv_step, ::uv_step]`, preventing half-cell shift, narrow-pocket attenuation, and `--uv-step > 1` drift.
-    When `vol_bounds_l0=(z_max, y_max, x_max)` is provided, vertices outside CT bounds are left untouched and
-    displaced in-scan vertices are clipped strictly inside `[0, x_max] x [0, y_max] x [0, z_max]`.
+    Preserves coordinates hidden by `mask.tif` (matching VC3D recoverability) while excluding them from
+    sampling, displacement, and active `meta.json["bbox"]`. All files and metadata are staged in a sibling
+    temporary directory before swapping into `dst_tdir` so an interrupted write never leaves an existing
+    export unreadable.
     """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
@@ -222,10 +301,12 @@ def export_repaired_tifxyz(
     if step < 1:
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
 
-    surf, x, y, z, nx, ny, nz, ok, has_normals = _load_surface_and_normals(src_tdir, uv_step=1)
+    surf, x, y, z, nx, ny, nz, ok, has_normals, xyz_raw, geom_valid = _load_surface_and_normals(src_tdir, uv_step=1)
     H_orig, W_orig = x.shape
     dz_g = _sample_native_to_stored(dz_grid, H_orig, W_orig, step)
 
+    x_raw, y_raw, z_raw = xyz_raw[..., 0], xyz_raw[..., 1], xyz_raw[..., 2]
+    hidden_valid = geom_valid & (~ok)
     if vol_bounds_l0 is not None:
         z_max_l0, y_max_l0, x_max_l0 = (float(vol_bounds_l0[0]), float(vol_bounds_l0[1]), float(vol_bounds_l0[2]))
         max_step = float(np.max(np.abs(dz_g))) + 1.0 if dz_g.size else 1.0
@@ -234,37 +315,59 @@ def export_repaired_tifxyz(
         x_disp = np.clip(x + dz_g * nx, 0.0, x_max_l0)
         y_disp = np.clip(y + dz_g * ny, 0.0, y_max_l0)
         z_disp = np.clip(z + dz_g * nz, 0.0, z_max_l0)
-        x_new = np.where(ok, np.where(in_scan, x_disp, x), -1.0).astype(np.float32)
-        y_new = np.where(ok, np.where(in_scan, y_disp, y), -1.0).astype(np.float32)
-        z_new = np.where(ok, np.where(in_scan, z_disp, z), -1.0).astype(np.float32)
+        x_act = np.where(in_scan, x_disp, x)
+        y_act = np.where(in_scan, y_disp, y)
+        z_act = np.where(in_scan, z_disp, z)
     else:
-        x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
-        y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
-        z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
+        x_act = np.maximum(x + dz_g * nx, 0.0)
+        y_act = np.maximum(y + dz_g * ny, 0.0)
+        z_act = np.maximum(z + dz_g * nz, 0.0)
+
+    # Preserve raw XYZ hidden by mask.tif (so VC3D can recover them later); invalid holes stay -1.0
+    x_new = np.where(ok, x_act, np.where(hidden_valid, x_raw, -1.0)).astype(np.float32)
+    y_new = np.where(ok, y_act, np.where(hidden_valid, y_raw, -1.0)).astype(np.float32)
+    z_new = np.where(ok, z_act, np.where(hidden_valid, z_raw, -1.0)).astype(np.float32)
     xyz_new = np.ascontiguousarray(np.stack([x_new, y_new, z_new], axis=-1), dtype=np.float32)
 
-    channels: dict[str, np.ndarray] | None = None
+    channels: dict[str, np.ndarray] = {"mask": np.ascontiguousarray(np.where(ok, 255, 0), dtype=np.uint8)}
     if has_normals:
         nx_new, ny_new, nz_new = compute_masked_normals(x_new, y_new, z_new, ok)
         dot = nx_new * nx + ny_new * ny + nz_new * nz
         flip = np.where(dot < 0.0, -1.0, 1.0).astype(np.float32)
-        channels = {
-            "nx": np.ascontiguousarray(nx_new * flip, dtype=np.float32),
-            "ny": np.ascontiguousarray(ny_new * flip, dtype=np.float32),
-            "nz": np.ascontiguousarray(nz_new * flip, dtype=np.float32),
-        }
+        channels["nx"] = np.ascontiguousarray(nx_new * flip, dtype=np.float32)
+        channels["ny"] = np.ascontiguousarray(ny_new * flip, dtype=np.float32)
+        channels["nz"] = np.ascontiguousarray(nz_new * flip, dtype=np.float32)
 
     extra = dict(surf.extra) if isinstance(surf.extra, dict) else {}
     extra["fix_airgaps"] = report
     repaired = tifxyz.Surface(
         xyz_new,
-        mask=np.ascontiguousarray(ok, dtype=np.uint8),
+        mask=None,
         scale=surf.scale,
         uuid=surf.uuid,
         area=surf.area,
         extra=extra,
     )
-    tifxyz.write(dst_tdir, repaired, mask=True, overwrite=True, channels=channels)
+    dst_tdir.parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_stage_", dir=str(dst_tdir.parent)))
+    stage_dir = stage_parent / "tifxyz"
+    try:
+        tifxyz.write(stage_dir, repaired, mask=False, overwrite=False, channels=channels)
+        if hidden_valid.any():
+            meta_path = stage_dir / "meta.json"
+            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            if ok.any():
+                doc["bbox"] = [
+                    [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
+                    [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
+                ]
+            else:
+                doc["bbox"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+            atomic_write(meta_path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+        _publish_staged_directory(stage_dir, dst_tdir)
+    finally:
+        if stage_parent.exists():
+            shutil.rmtree(stage_parent, ignore_errors=True)
 
 
 def _load_atlas_module(atlas_dir: Path) -> Any:
@@ -544,7 +647,7 @@ def verify_and_repair_tifxyz(
     scale_res = check_pr2686_scale_guard(tdir)
     atlas_mod = _load_atlas_module(atlas_dir)
 
-    surf_orig, x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, ok_orig, _ = _load_surface_and_normals(
+    surf_orig, x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, ok_orig, _, _, _ = _load_surface_and_normals(
         tdir, uv_step=1
     )
     H_orig, W_orig = x_orig.shape
@@ -556,10 +659,46 @@ def verify_and_repair_tifxyz(
     nz_g = nz_orig[::uv_step, ::uv_step]
     ok_g = ok_orig[::uv_step, ::uv_step]
     Hg, Wg = x_g.shape
-    x, y, z, nx, ny, nz, ok, eff_vx_per_px = upsample_tifxyz_to_native(
+    # Determine native evaluation grid dimensions (H, W) and physical spacing from the coarse mesh,
+    # then sample the actual bicubic surface that vc_reader / VC3D reopens (never substituting linear
+    # coordinates where a stored bicubic patch is invalid).
+    x_lin_ref, _, _, nx_lin_ref, ny_lin_ref, nz_lin_ref, _, eff_vx_per_px = upsample_tifxyz_to_native(
         x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g, target_vx_per_px=level_scale, max_native_side=max_native_side
     )
-    H, W = x.shape
+    H, W = x_lin_ref.shape
+    rows_q = np.ascontiguousarray(
+        np.linspace(0.0, float((Hg - 1) * uv_step), H, dtype=np.float32)[:, None].repeat(W, axis=1),
+        dtype=np.float32,
+    )
+    cols_q = np.ascontiguousarray(
+        np.linspace(0.0, float((Wg - 1) * uv_step), W, dtype=np.float32)[None, :].repeat(H, axis=0),
+        dtype=np.float32,
+    )
+    orig_bic_xyz, orig_bic_ok, orig_bic_nrm = surf_orig.points_at(
+        rows_q, cols_q, interpolation="bicubic", normals=True
+    )
+    orig_bic_xyz = np.asarray(orig_bic_xyz, dtype=np.float32)
+    orig_bic_nrm = np.asarray(orig_bic_nrm, dtype=np.float32)
+    ok = (
+        np.asarray(orig_bic_ok, dtype=bool)
+        & valid_tifxyz_mask(orig_bic_xyz[..., 0], orig_bic_xyz[..., 1], orig_bic_xyz[..., 2])
+    )
+    x = np.where(ok, orig_bic_xyz[..., 0], -1.0).astype(np.float32)
+    y = np.where(ok, orig_bic_xyz[..., 1], -1.0).astype(np.float32)
+    z = np.where(ok, orig_bic_xyz[..., 2], -1.0).astype(np.float32)
+    n_fin_b = ok & np.isfinite(orig_bic_nrm).all(axis=-1)
+    n_len_b = np.sqrt(np.where(n_fin_b, np.sum(orig_bic_nrm**2, axis=-1), 0.0))
+    good_nb = n_fin_b & (n_len_b > 1e-6)
+    nx_b = np.where(good_nb, orig_bic_nrm[..., 0] / np.maximum(n_len_b, 1e-6), nx_lin_ref)
+    ny_b = np.where(good_nb, orig_bic_nrm[..., 1] / np.maximum(n_len_b, 1e-6), ny_lin_ref)
+    nz_b = np.where(good_nb, orig_bic_nrm[..., 2] / np.maximum(n_len_b, 1e-6), nz_lin_ref)
+    if good_nb.any():
+        align_dot = nx_b[good_nb] * nx_lin_ref[good_nb] + ny_b[good_nb] * ny_lin_ref[good_nb] + nz_b[good_nb] * nz_lin_ref[good_nb]
+        if float(np.median(align_dot)) < 0.0:
+            nx_b, ny_b, nz_b = -nx_b, -ny_b, -nz_b
+    nx = np.where(ok, nx_b, 0.0).astype(np.float32)
+    ny = np.where(ok, ny_b, 0.0).astype(np.float32)
+    nz = np.where(ok, nz_b, 0.0).astype(np.float32)
 
     dev, use_amp, amp_dtype = _select_device_and_amp(device)
     model, is_plus, has_aff = _load_atlas_checkpoint(atlas_mod, ckpt_path, dev)
@@ -571,7 +710,7 @@ def verify_and_repair_tifxyz(
         z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
         z_max_l0, y_max_l0, x_max_l0 = z_max_lvl * level_scale, y_max_lvl * level_scale, x_max_lvl * level_scale
 
-        # Scale mesh coordinates into pyramid level space when zarr_level != "0"
+        # Scale bicubic mesh coordinates into pyramid level space when zarr_level != "0"
         x_lvl = np.where(ok, x / level_scale, -1.0)
         y_lvl = np.where(ok, y / level_scale, -1.0)
         z_lvl = np.where(ok, z / level_scale, -1.0)
@@ -585,7 +724,7 @@ def verify_and_repair_tifxyz(
             & (z_lvl <= z_max_lvl)
         )
 
-        # Sample raw CT normal stack directly via vc_reader.grid.sample_grid
+        # Sample raw CT normal stack directly via vc_reader.grid.sample_grid at exact bicubic positions
         xyz_lvl = np.ascontiguousarray(np.stack([x_lvl, y_lvl, z_lvl], axis=-1), dtype=np.float32)
         nrm_xyz = np.ascontiguousarray(np.stack([nx, ny, nz], axis=-1), dtype=np.float32)
         offsets = tuple(float(o) for o in range(-max_off, max_off + 1))
@@ -629,6 +768,10 @@ def verify_and_repair_tifxyz(
             vi, ui = np.where(in_tile)
             active_tiles.append((z0, y0, x0, vi, ui))
 
+        # Cache 3D Atlas b_prob tiles (float32 up to 64 tiles, float16 up to 128 tiles) so the audit
+        # and damping loop can score the reopened bicubic surface directly at its exact 3D coordinates.
+        cache_mode = "f32" if len(active_tiles) <= 64 else ("f16" if len(active_tiles) <= 128 else "none")
+        cached_b_tiles: list[tuple[int, int, int, np.ndarray]] = []
         offs_col = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None]
         eff_bs = 4 if dev.type == "cuda" else 1
         for bi in range(0, len(active_tiles), eff_bs):
@@ -647,6 +790,10 @@ def verify_and_repair_tifxyz(
             aff_maps = torch.sigmoid(aff_log)[:, :6].mean(dim=1).float().cpu().numpy() if aff_log is not None else None
             for idx_b, (z0, y0, x0, vi, ui) in enumerate(batch):
                 b_prob = b_probs[idx_b]
+                if cache_mode == "f32":
+                    cached_b_tiles.append((z0, y0, x0, b_prob.copy()))
+                elif cache_mode == "f16":
+                    cached_b_tiles.append((z0, y0, x0, b_prob.astype(np.float16)))
                 aff_map = aff_maps[idx_b] if aff_maps is not None else None
                 wt = np.clip(
                     (1.0 - np.abs((z_lvl[vi, ui] - z0) / (side / 2.0) - 1.0))
@@ -725,10 +872,21 @@ def verify_and_repair_tifxyz(
             )
         dz_final = np.where(valid, np.clip(dz_final, dz_lo, dz_hi), 0.0).astype(np.float32)
 
-        # Project dense offsets onto the actual stored .tifxyz vertex grid and damp any coarse vertex
-        # whose linear or bicubic interpolation would leave CT scan bounds or the safe corridor.
+        # Direct input band score at exact bicubic reopened input coordinates
+        yy, xx = np.indices((H, W))
+        if cached_b_tiles and valid.any():
+            b_raw_dir, cov_raw = _sample_b_at_world_xyz(
+                orig_bic_xyz, valid, level_scale, (Z_vol, Y_vol, X_vol), cached_b_tiles, side=side
+            )
+            b_raw_map = np.where(cov_raw, b_raw_dir, b_stack[max_off]).astype(np.float32)
+        else:
+            b_raw_map = b_stack[max_off].copy()
+
+        # Project dense offsets onto stored .tifxyz vertices, freeze unsampled trailing edges, and
+        # damp/zero full 4x4 Catmull-Rom support vertices with re-checking until 0 violations remain.
         dz_stored_lvl = np.zeros((H_orig, W_orig), dtype=np.float32)
         dz_eff_lvl = np.zeros((H, W), dtype=np.float32)
+        b_rep_map = b_raw_map.copy()
         ct_rep = ct_stack[max_off].copy()
         if valid.any():
             dz_stored_lvl = _sample_native_to_stored(
@@ -745,45 +903,21 @@ def verify_and_repair_tifxyz(
 
             safe_lo = np.minimum(dz_lo, 0.0)
             safe_hi = np.maximum(dz_hi, 0.0)
-            rows_q = np.linspace(0.0, float((Hg - 1) * uv_step), H, dtype=np.float32)[:, None].repeat(W, axis=1)
-            cols_q = np.linspace(0.0, float((Wg - 1) * uv_step), W, dtype=np.float32)[None, :].repeat(H, axis=0)
-            orig_bic_xyz, orig_bic_ok = surf_orig.points_at(
-                np.ascontiguousarray(rows_q, dtype=np.float32),
-                np.ascontiguousarray(cols_q, dtype=np.float32),
-            )
-            orig_bic_in_box = (
-                orig_bic_ok
-                & (orig_bic_xyz[..., 0] >= -1e-3)
-                & (orig_bic_xyz[..., 0] <= x_max_l0 + 1e-3)
-                & (orig_bic_xyz[..., 1] >= -1e-3)
-                & (orig_bic_xyz[..., 1] <= y_max_l0 + 1e-3)
-                & (orig_bic_xyz[..., 2] >= -1e-3)
-                & (orig_bic_xyz[..., 2] <= z_max_l0 + 1e-3)
-            )
             mask_orig_u8 = np.ascontiguousarray(ok_orig, dtype=np.uint8)
-            x_rep_nat, y_rep_nat, z_rep_nat = x.copy(), y.copy(), z.copy()
+            rep_bic_xyz = orig_bic_xyz.copy()
 
-            for it_damp in range(8):
+            for it_damp in range(24):
                 dz_l0 = dz_stored_lvl * level_scale
                 x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
                 y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
                 z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
 
-                x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, uv_step)
-                y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, uv_step)
-                z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, uv_step)
-                dz_lin_lvl = np.where(
-                    valid, ((x_lin - x) * nx + (y_lin - y) * ny + (z_lin - z) * nz) / level_scale, 0.0
-                ).astype(np.float32)
-
                 xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
                 rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
-                rep_bic_xyz, rep_bic_ok = rep_surf.points_at(
-                    np.ascontiguousarray(rows_q, dtype=np.float32),
-                    np.ascontiguousarray(cols_q, dtype=np.float32),
-                )
-                use_bic = valid & orig_bic_in_box & rep_bic_ok
-                dz_bic_lvl = np.where(
+                rep_bic_xyz, rep_bic_ok = rep_surf.points_at(rows_q, cols_q, interpolation="bicubic")
+                rep_bic_xyz = np.asarray(rep_bic_xyz, dtype=np.float32)
+                use_bic = valid & np.asarray(rep_bic_ok, dtype=bool)
+                dz_eff_lvl = np.where(
                     use_bic,
                     (
                         (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
@@ -791,30 +925,38 @@ def verify_and_repair_tifxyz(
                         + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
                     )
                     / level_scale,
-                    dz_lin_lvl,
+                    0.0,
                 ).astype(np.float32)
 
-                x_rep_nat = np.where(use_bic, rep_bic_xyz[..., 0], x_lin).astype(np.float32)
-                y_rep_nat = np.where(use_bic, rep_bic_xyz[..., 1], y_lin).astype(np.float32)
-                z_rep_nat = np.where(use_bic, rep_bic_xyz[..., 2], z_lin).astype(np.float32)
-                dz_eff_lvl = np.where(use_bic, dz_bic_lvl, dz_lin_lvl).astype(np.float32)
+                kf_rep = np.clip(dz_eff_lvl + float(max_off), 0.0, float(D_b - 1))
+                k0_rep = np.floor(kf_rep).astype(np.int32)
+                k1_rep = np.minimum(k0_rep + 1, D_b - 1)
+                w1_rep = (kf_rep - k0_rep).astype(np.float32)
+                b_rep_proj = (1.0 - w1_rep) * b_stack[k0_rep, yy, xx] + w1_rep * b_stack[k1_rep, yy, xx]
+                if cached_b_tiles:
+                    b_rep_dir, cov_rep = _sample_b_at_world_xyz(
+                        rep_bic_xyz, use_bic, level_scale, (Z_vol, Y_vol, X_vol), cached_b_tiles, side=side
+                    )
+                    b_rep_map = np.where(cov_rep, b_rep_dir, b_rep_proj).astype(np.float32)
+                else:
+                    b_rep_map = b_rep_proj.astype(np.float32)
 
-                bad_corr = valid & (
-                    (dz_lin_lvl < safe_lo - 1e-3)
-                    | (dz_lin_lvl > safe_hi + 1e-3)
-                    | (dz_bic_lvl < safe_lo - 1e-3)
-                    | (dz_bic_lvl > safe_hi + 1e-3)
+                bad_corr = use_bic & (
+                    (dz_eff_lvl < safe_lo - 0.05) | (dz_eff_lvl > safe_hi + 0.05)
                 )
-                bad_oob = valid & (
-                    (x_rep_nat < -1e-3)
-                    | (x_rep_nat > x_max_l0 + 1e-3)
-                    | (y_rep_nat < -1e-3)
-                    | (y_rep_nat > y_max_l0 + 1e-3)
-                    | (z_rep_nat < -1e-3)
-                    | (z_rep_nat > z_max_l0 + 1e-3)
+                bad_oob = use_bic & (
+                    ((rep_bic_xyz[..., 0] < 0.0) & (rep_bic_xyz[..., 0] < orig_bic_xyz[..., 0]))
+                    | ((rep_bic_xyz[..., 0] > x_max_l0) & (rep_bic_xyz[..., 0] > orig_bic_xyz[..., 0]))
+                    | ((rep_bic_xyz[..., 1] < 0.0) & (rep_bic_xyz[..., 1] < orig_bic_xyz[..., 1]))
+                    | ((rep_bic_xyz[..., 1] > y_max_l0) & (rep_bic_xyz[..., 1] > orig_bic_xyz[..., 1]))
+                    | ((rep_bic_xyz[..., 2] < 0.0) & (rep_bic_xyz[..., 2] < orig_bic_xyz[..., 2]))
+                    | ((rep_bic_xyz[..., 2] > z_max_l0) & (rep_bic_xyz[..., 2] > orig_bic_xyz[..., 2]))
                 )
-                bad = bad_corr | bad_oob
+                bad_band = use_bic & (b_raw_map >= valley_thr) & (b_rep_map < valley_thr) & (b_rep_map < b_raw_map - 1e-4)
+                bad = bad_corr | bad_oob | bad_band
                 if not bad.any():
+                    break
+                if not np.any(dz_stored_lvl != 0.0):
                     break
                 bi, bj = np.where(bad)
                 rf = rows_q[bi, bj]
@@ -822,47 +964,25 @@ def verify_and_repair_tifxyz(
                 bad_v = np.zeros((H_orig, W_orig), dtype=bool)
                 r0 = np.clip(np.floor(rf).astype(np.int32), 0, H_orig - 1)
                 c0 = np.clip(np.floor(cf).astype(np.int32), 0, W_orig - 1)
-                for dr in (0, 1):
+                # Full 4x4 Catmull-Rom bicubic stencil support around every violating pixel
+                for dr in (-1, 0, 1, 2):
                     rr = np.clip(r0 + dr, 0, H_orig - 1)
-                    for dc in (0, 1):
+                    for dc in (-1, 0, 1, 2):
                         cc = np.clip(c0 + dc, 0, W_orig - 1)
                         bad_v[rr, cc] = True
-                if it_damp < 7:
+                if it_damp < 16:
                     dz_stored_lvl = np.where(bad_v, dz_stored_lvl * 0.5, dz_stored_lvl).astype(np.float32)
-                else:
+                elif it_damp < 22:
                     dz_stored_lvl = np.where(bad_v, 0.0, dz_stored_lvl).astype(np.float32)
-
-            # Finalize reopened native surface after any final zeroing on iteration 7
-            dz_l0 = dz_stored_lvl * level_scale
-            x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
-            y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
-            z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
-            x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, uv_step)
-            y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, uv_step)
-            z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, uv_step)
-            xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
-            rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
-            rep_bic_xyz, rep_bic_ok = rep_surf.points_at(
-                np.ascontiguousarray(rows_q, dtype=np.float32),
-                np.ascontiguousarray(cols_q, dtype=np.float32),
-            )
-            use_bic = valid & orig_bic_in_box & rep_bic_ok
-            x_rep_nat = np.where(use_bic, rep_bic_xyz[..., 0], x_lin).astype(np.float32)
-            y_rep_nat = np.where(use_bic, rep_bic_xyz[..., 1], y_lin).astype(np.float32)
-            z_rep_nat = np.where(use_bic, rep_bic_xyz[..., 2], z_lin).astype(np.float32)
-            dz_eff_lvl = np.where(
-                use_bic,
-                (
-                    (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
-                    + (rep_bic_xyz[..., 1] - orig_bic_xyz[..., 1]) * ny
-                    + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
-                )
-                / level_scale,
-                np.where(valid, ((x_lin - x) * nx + (y_lin - y) * ny + (z_lin - z) * nz) / level_scale, 0.0),
-            ).astype(np.float32)
+                else:
+                    dz_stored_lvl.fill(0.0)
 
             xyz_rep_lvl = np.ascontiguousarray(
-                np.stack([x_rep_nat / level_scale, y_rep_nat / level_scale, z_rep_nat / level_scale], axis=-1),
+                np.where(
+                    valid[..., None],
+                    rep_bic_xyz / level_scale,
+                    -1.0,
+                ),
                 dtype=np.float32,
             )
             ct_rep_raw = grid.sample_grid(
@@ -884,13 +1004,7 @@ def verify_and_repair_tifxyz(
     valid_vertex_pct = float(valid.sum() / max(int(ok.sum()), 1) * 100.0)
     pct_on_sheet_2vx = float((abs_drift <= 2.0).mean() * 100.0) if valid.any() else 0.0
     pct_drifted_45vx = float((abs_drift > 4.5).mean() * 100.0) if valid.any() else 0.0
-    yy, xx = np.indices((H, W))
-    kf_rep = np.clip(dz_eff_lvl + float(max_off), 0.0, float(D_b - 1))
-    k0_rep = np.floor(kf_rep).astype(np.int32)
-    k1_rep = np.minimum(k0_rep + 1, D_b - 1)
-    w1_rep = (kf_rep - k0_rep).astype(np.float32)
-    b_rep_map = (1.0 - w1_rep) * b_stack[k0_rep, yy, xx] + w1_rep * b_stack[k1_rep, yy, xx]
-    mean_band_raw = float(b_stack[max_off][valid].mean()) if valid.any() else 0.0
+    mean_band_raw = float(b_raw_map[valid].mean()) if valid.any() else 0.0
     mean_band_rep = float(b_rep_map[valid].mean()) if valid.any() else 0.0
     aff_mean = float((aff_sum / denom)[valid].mean()) if (has_aff and valid.any()) else None
 

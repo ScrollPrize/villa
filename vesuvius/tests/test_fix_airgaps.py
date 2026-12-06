@@ -809,13 +809,16 @@ def test_small_zarr_oob_zero_overlap_no_export_and_uv_step_scan_bounds(tmp_path:
         mix_dir, str(zarr_root), out_dir=out_mix, atlas_dir=atlas_dir, uv_step=2, max_off=8, device="cpu", fix=True
     )
     rep_mix = tifxyz.read(out_mix / "repaired_tifxyz")
-    # Omitted OOB vertex must NOT move from z=90.0; in-scan vertices stay strictly within [0, 63]
+    # Omitted OOB vertex must NOT move from z=90.0; unsampled trailing edge stays frozen at 30.0;
+    # in-scan vertices stay strictly within [0, 63] and clean sampled interior snaps to z=34
     assert float(rep_mix.xyz[1, 1, 2]) == pytest.approx(90.0, abs=1e-4)
+    assert np.allclose(rep_mix.xyz[9, :, 2], 30.0, atol=1e-4)
+    assert np.allclose(rep_mix.xyz[:, 9, 2], 30.0, atol=1e-4)
     in_scan_mask = np.ones((10, 10), dtype=bool)
     in_scan_mask[1, 1] = False
     z_in = rep_mix.xyz[in_scan_mask, 2]
     assert float(z_in.min()) >= 0.0 and float(z_in.max()) <= 63.0
-    assert float(np.median(z_in)) >= 32.5
+    assert float(np.median(rep_mix.xyz[5:9, 5:9, 2])) >= 33.0
 
 
 def test_exported_reopened_surface_stays_inside_scan_bounds(tmp_path: Path) -> None:
@@ -848,3 +851,111 @@ def test_exported_reopened_surface_stays_inside_scan_bounds(tmp_path: Path) -> N
     pts, ok_p = reopened.points_at(rows_q, cols_q)
     assert ok_p.any()
     assert float(pts[ok_p, 2].min()) >= 0.0 and float(pts[ok_p, 2].max()) <= 63.001
+
+
+def test_curved_aligned_bicubic_surface_is_not_degraded(tmp_path: Path) -> None:
+    """An already-aligned curved bicubic surface must stay aligned (zero linear-vs-bicubic drift)."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 128^3 Zarr with a smooth curved sheet z_true(y, x) = 52 + 0.008*(x-64)^2 + 0.005*(y-64)^2
+    # carrying recto papyrus fiber contrast centered directly at z_true
+    z_ax = np.arange(128, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    z_true = 52.0 + 0.008 * (xx - 64.0) ** 2 + 0.005 * (yy - 64.0) ** 2
+    fibers = 1.0 + 0.22 * np.sin(2.0 * np.pi * xx / 4.0)
+    vol = np.clip(
+        np.rint(18.0 + 180.0 * fibers[None] * np.exp(-0.5 * ((z_ax - z_true[None]) / 1.4) ** 2)),
+        0,
+        255,
+    ).astype(np.uint8)
+    zarr_root = tmp_path / "curved.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(64, 64, 64), dtype="u1")[:] = vol
+
+    # Coarse 12-vx grid lying exactly on z_true
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    xg = 22.0 + gx * 12.0
+    yg = 22.0 + gy * 12.0
+    zg = 52.0 + 0.008 * (xg - 64.0) ** 2 + 0.005 * (yg - 64.0) ** 2
+    xyz = np.stack([xg, yg, zg], axis=-1).astype(np.float32)
+    mdir = tmp_path / "curved_aligned.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(1.0 / 12.0, 1.0 / 12.0)))
+
+    odir = tmp_path / "out_curved"
+    rep = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True
+    )
+    assert rep["repair_valley_crossing_pct"] == 0.0
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    rows_q, cols_q = np.meshgrid(
+        np.linspace(0.0, 7.0, 85, dtype=np.float32),
+        np.linspace(0.0, 7.0, 85, dtype=np.float32),
+        indexing="ij",
+    )
+    pts, ok_p = reopened.points_at(rows_q, cols_q, interpolation="bicubic")
+    z_expected = 52.0 + 0.008 * (pts[..., 0] - 64.0) ** 2 + 0.005 * (pts[..., 1] - 64.0) ** 2
+    mae_z = float(np.mean(np.abs(pts[ok_p, 2] - z_expected[ok_p])))
+    assert mae_z < 0.20, f"Curved aligned bicubic surface degraded: mean |dz|={mae_z:.3f} vx"
+
+
+def test_uv_step_freezes_unsampled_trailing_edge(tmp_path: Path) -> None:
+    """With --uv-step 2 on an 8-col mesh, unsampled col 7 must stay frozen (never receive col 6's offset)."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 64^3 Zarr: sheet at z=38 for x <= 38 (cols 0..6), z=32 at col 7 (x=42)
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((64, 64), dtype=np.float32)
+    z_sh = np.where(xx <= 39.0, 38.0, 32.0).astype(np.float32)
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - z_sh[None]) / 1.3) ** 2)), 0, 255).astype(np.uint8)
+    zarr_root = tmp_path / "trail64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    xyz = np.stack([14.0 + gx * 4.0, 14.0 + gy * 4.0, np.full_like(gx, 32.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "trail8.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+
+    odir = tmp_path / "out_trail"
+    verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, uv_step=2, max_off=8, device="cpu", fix=True
+    )
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    # Unsampled trailing row 7 and col 7 must stay strictly at z=32.0
+    assert np.allclose(reopened.xyz[:, 7, 2], 32.0, atol=1e-4)
+    assert np.allclose(reopened.xyz[7, :, 2], 32.0, atol=1e-4)
+
+
+def test_export_preserves_hidden_mask_xyz_and_active_bbox(tmp_path: Path) -> None:
+    """Export must keep XYZ hidden by mask.tif recoverable while excluding it from active valid mask and meta bbox."""
+    gy, gx = np.indices((6, 6), dtype=np.float32)
+    x = 40.0 + gx * 8.0
+    y = 40.0 + gy * 8.0
+    z = np.full_like(gx, 50.0)
+    # Vertex (0, 0) has valid hidden geometry at (20, 20, 32) excluded by mask.tif
+    x[0, 0], y[0, 0], z[0, 0] = 20.0, 20.0, 32.0
+    src = tmp_path / "hidden_src"
+    src.mkdir()
+    tifffile.imwrite(src / "x.tif", x)
+    tifffile.imwrite(src / "y.tif", y)
+    tifffile.imwrite(src / "z.tif", z)
+    mask = np.full((6, 6), 255, dtype=np.uint8)
+    mask[0, 0] = 0
+    tifffile.imwrite(src / "mask.tif", mask)
+    (src / "meta.json").write_text('{"scale": [0.125, 0.125]}', encoding="utf-8")
+
+    dst = tmp_path / "hidden_dst"
+    export_repaired_tifxyz(src, dst, np.full((6, 6), 2.0, dtype=np.float32), {"verdict": "OK"})
+
+    surf_masked = tifxyz.read(dst, mask=True)
+    surf_unmasked = tifxyz.read(dst, mask=False)
+    assert not surf_masked.valid[0, 0]
+    assert surf_masked.valid[1:, 1:].all()
+    # Hidden vertex XYZ is preserved intact for VC3D recovery
+    assert np.allclose(surf_unmasked.xyz[0, 0], [20.0, 20.0, 32.0], atol=1e-4)
+    # Active vertices moved to z=52.0 and meta.json bbox excludes hidden (20, 20, 32)
+    assert np.allclose(surf_masked.xyz[1:, 1:, 2], 52.0, atol=1e-4)
+    meta = json.loads((dst / "meta.json").read_text(encoding="utf-8"))
+    assert meta["bbox"][0][0] >= 39.9 and meta["bbox"][0][2] >= 51.9
