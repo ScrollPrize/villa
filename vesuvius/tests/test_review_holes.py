@@ -128,6 +128,29 @@ def test_standalone_two_column_veto_still_works(tmp_path):
     assert fix_holes._load_veto(p) == {"crop_1": [(10, 30, 30)], "crop_2": [(1, 2, 3)]}
 
 
+def test_errata_veto_uses_only_cut_rows(tmp_path):
+    """The audit's errata.csv records FILL and UNCLEAR holes too (human_verdict column);
+    vetoing those would leave label gaps open that the reviewer said to fill."""
+    p = tmp_path / "errata.csv"
+    p.write_text('crop,center_zyx,voxels,human_verdict,note\n'
+                 'crop_1,"[10, 30, 30]",12,FILL,gap\n'
+                 'crop_1,"[4, 5, 6]",9,CUT,two sheets\n'
+                 'crop_2,"[1, 2, 3]",7,UNCLEAR,\n')
+    assert fix_holes._load_veto(p) == {"crop_1": [(4, 5, 6)]}
+
+
+def test_named_list_beside_unrelated_verdicts_is_accepted(tmp_path):
+    """Only review_holes.py's own veto.csv is checked against the verdicts.csv beside it;
+    a hand-made list in the same folder is the user's choice and must load as written."""
+    data, audit = _dataset(tmp_path)
+    out = tmp_path / "rev"
+    answers = iter(["c", "f"])
+    review_holes.review(data, audit, out, lambda png, p: next(answers))
+    p = out / "keep_open.csv"
+    p.write_text('crop,center_zyx\ncrop_9,"[1, 2, 3]"\n')
+    assert fix_holes._load_veto(p) == {"crop_9": [(1, 2, 3)]}
+
+
 def test_killed_session_keeps_every_verdict_with_its_staged_crop(tmp_path):
     """A session killed between the verdict and the staging copy used to leave a veto
     with no fix_in folder; the next session must restore it before asking anything."""

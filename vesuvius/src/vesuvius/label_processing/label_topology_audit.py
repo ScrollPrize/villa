@@ -401,12 +401,17 @@ def open_volume(src: str, level: str = "0"):
     node = open_node(src)
     if hasattr(node, "shape"):
         return node
-    levels = node.levels
-    if str(level) in node:                       # a path such as "0" or "s2"
-        return node[str(level)]
-    if str(level).isdigit() and int(level) < len(levels):
-        return node.level(int(level))            # a position in the pyramid, e.g. 0 for "s0"
-    raise SystemExit(f"{src}: no array {level!r} in the group (levels: {list(levels)})")
+    level = str(level)
+    if node.multiscales:                         # OME-Zarr: a number is a position in the declared order
+        levels = node.levels
+        if level.isdigit() and int(level) < len(levels):
+            return node.level(int(level))
+        if level in levels:
+            return node[level]
+        raise SystemExit(f"{src}: no level {level!r} (OME levels, finest first: {list(levels)})")
+    if level in node.array_keys():               # plain group: the array with that name, never a substitute
+        return node[level]
+    raise SystemExit(f"{src}: no array {level!r} in the group (arrays: {sorted(node.array_keys())})")
 
 
 def parse_roi(spec: str | None, shape: Sequence[int]) -> tuple[slice, ...]:
@@ -494,7 +499,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tile", type=int, metavar="N",
                     help="split the volume (or --roi) into N-voxel cubes audited as separate crops; "
                          "partial cubes at the far edge are dropped")
-    ap.add_argument("--level", default="0", help="pyramid level of an OME-Zarr group (default 0)")
+    ap.add_argument("--level", default="0", help="for an OME-Zarr group, the position in its declared multiscales order (default 0, "
+                         "the finest) or a declared path; for a plain group, the array name")
     ap.add_argument("--threshold", metavar="T[,T2,...]",
                     help="binarise the label input as value >= T (e.g. 128 for uint8 probabilities, "
                          "1 for 0/255 masks); implies --surface-value 1 and no ignore value. Several "

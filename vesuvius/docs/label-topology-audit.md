@@ -36,9 +36,12 @@ vesuvius.label_topology_audit \
 OME-Zarr group on local disk (a name ending in `.zarr`, or a directory holding
 `.zarray`, `.zattrs` or `zarr.json`), read through `vc_reader`. URLs are refused;
 download the volume first.
-For a group, `--level` picks the multiscale level (default `0`, the full
-resolution; the pyramid levels of a binary mask are max-pooled and not
-meaningful for topology). Zarr input is read lazily, so:
+For an OME-Zarr group, `--level N` picks the Nth level in the order the
+`multiscales` metadata declares (default `0`, the finest, whatever its array is
+called; a declared path such as `--level 10` also works). A plain group without
+`multiscales` has no declared order, so `--level` is the array name and a missing
+name is an error. Use the full resolution: the pyramid levels of a binary mask are
+max-pooled and not meaningful for topology. Zarr input is read lazily, so:
 
 - `--roi Z0:Z1,Y0:Y1,X0:X1` reads only that window (empty bounds mean the whole
   axis; bounds are clipped to the array). Without it the whole array is read,
@@ -126,7 +129,8 @@ python src/vesuvius/scripts/hole_viewer.py --root-dir review/fix_in --suffix1 _s
 # 3. fill the remaining holes, leaving the CUT ones open. --veto takes the CUT rows
 #    from verdicts.csv itself, so a session killed between the two CSV writes cannot
 #    leave a CUT unprotected (a veto.csv that disagrees with the verdicts.csv beside
-#    it stops the repair)
+#    it stops the repair). Any file with a verdict or human_verdict column, such as
+#    the audit's errata.csv, can be passed the same way; only its CUT rows are kept open
 python src/vesuvius/scripts/fix_holes.py --in-dir review/fix_in --veto review/verdicts.csv \
   --ignore-value 2 --method close --closing-kernel 2
 

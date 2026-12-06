@@ -310,27 +310,29 @@ def _list_subfolders(root: Path) -> List[Path]:
 def _load_veto(path: Optional[Path]) -> dict:
     """Holes to leave open -> {crop: [(z, y, x), ...]}.
 
-    ``path`` is either a ``crop,center_zyx`` list (e.g. the audit's errata list) or a file
-    with a ``verdict`` column such as review_holes.py's ``verdicts.csv``, whose CUT rows are
-    used. A two-column file with a ``verdicts.csv`` beside it must hold the same CUTs, so a
-    review session killed between its two writes stops the repair instead of filling a CUT.
+    ``path`` is either a ``crop,center_zyx`` list of holes to keep, or a file with a
+    ``verdict`` column (review_holes.py's ``verdicts.csv``) or a ``human_verdict`` column
+    (the audit's ``errata.csv``), whose CUT rows only are used. A ``veto.csv`` written by
+    review_holes.py must hold the same CUTs as the ``verdicts.csv`` beside it, so a review
+    session killed between its two writes stops the repair instead of filling a CUT.
     """
     import csv, json
 
     def read(p: Path) -> Tuple[set, bool]:
         with open(p, newline="") as f:
             rows = csv.DictReader(f)
-            has_verdict = "verdict" in (rows.fieldnames or [])
+            fields = rows.fieldnames or []
+            col = "verdict" if "verdict" in fields else ("human_verdict" if "human_verdict" in fields else None)
             cuts = {(r["crop"], tuple(json.loads(r["center_zyx"]))) for r in rows
-                    if not has_verdict or r["verdict"] == "CUT"}
-        return cuts, has_verdict
+                    if col is None or r[col].strip().upper() == "CUT"}
+        return cuts, col is not None
 
     out: dict = {}
     if path is None:
         return out
     cuts, has_verdict = read(path)
     sibling = path.parent / "verdicts.csv"
-    if not has_verdict and sibling.exists():
+    if not has_verdict and path.name == "veto.csv" and sibling.exists():
         expected, sibling_has_verdict = read(sibling)
         if sibling_has_verdict and expected != cuts:
             raise SystemExit(f"{path} does not match the CUT rows of {sibling} (a review session stopped "
@@ -509,8 +511,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--suffix", type=str, default=None,
                     help="Suffix for output file (default depends on method).")
     ap.add_argument("--veto", type=Path, default=None,
-                    help="CSV with columns crop,center_zyx: holes to leave open (e.g. the audit's errata list), "
-                         "or review_holes.py's verdicts.csv, whose CUT rows are used. The hole-mask component nearest each centre, within 8 voxels, "
+                    help="holes to leave open: a crop,center_zyx CSV listing only such holes, or a CSV with a "
+                         "verdict or human_verdict column (review_holes.py's verdicts.csv, the audit's errata.csv), "
+                         "of which only the CUT rows are used. The hole-mask component nearest each centre, within 8 voxels, "
                          "is protected: its voxels stay unchanged through --mask-dilate, every method and every "
                          "iteration. Centres with no hole within 8 voxels are reported.")
     ap.add_argument("--workers", type=int, default=0,

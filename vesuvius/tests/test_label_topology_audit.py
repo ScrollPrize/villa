@@ -340,6 +340,38 @@ def test_tile_windows_drops_partial_far_edge():
         lta.tile_windows(roi, 6)
 
 
+def _zarr_group(path, arrays, multiscales=None):
+    zarr = pytest.importorskip("zarr")
+    g = zarr.open_group(str(path), mode="w")
+    create = getattr(g, "create_array", None) or g.create_dataset
+    for name, v in arrays.items():
+        create(name, shape=v.shape, chunks=v.shape, dtype=v.dtype)
+        g[name][:] = v
+    if multiscales is not None:
+        g.attrs["multiscales"] = multiscales
+    return path
+
+
+def test_zarr_level_follows_declared_ome_order(tmp_path):
+    # OME datasets are listed finest first whatever their names: --level 0 must read the
+    # first declared path ("10"), not the array that happens to be called "0"
+    fine, coarse = np.zeros((8, 8, 8), np.uint8), np.ones((4, 4, 4), np.uint8)
+    src = _zarr_group(tmp_path / "v.zarr", {"10": fine, "3": coarse, "0": coarse},
+                      [{"version": "0.4", "datasets": [{"path": "10"}, {"path": "3"}, {"path": "0"}]}])
+    assert lta.open_volume(src, 0).shape == (8, 8, 8)
+    assert lta.open_volume(src, 1).shape == (4, 4, 4)
+    assert lta.open_volume(src, "10").shape == (8, 8, 8)       # a declared path by name
+
+
+def test_zarr_plain_group_level_is_an_array_name(tmp_path):
+    # without multiscales there is no declared order: --level 0 must not silently open "3"
+    v = np.zeros((4, 4, 4), np.uint8)
+    src = _zarr_group(tmp_path / "v.zarr", {"3": v, "10": v})
+    with pytest.raises(SystemExit, match="no array '0'"):
+        lta.open_volume(src, 0)
+    assert lta.open_volume(src, 3).shape == (4, 4, 4)
+
+
 def test_cli_zarr_roi_tile_threshold(tmp_path):
     # a 0/255 mask in an OME-Zarr group with a hole in one tile only: the tiled run must find
     # the hole in that tile and name tiles by their window so results map back to the volume
