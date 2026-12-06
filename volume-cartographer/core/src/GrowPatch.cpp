@@ -258,14 +258,37 @@ static QuadSurface* make_output_scale_surface(QuadSurface* coarse,
     const auto surface = coarse->pointSurface();
     std::vector<float> xy(std::size_t(output_size.width) * 2);
     cv::Mat_<cv::Vec3f> row(1, output_size.width);
+    std::vector<int> retry(output_size.width);
     for (int r = 0; r < output_size.height; ++r) {
         for (int c = 0; c < output_size.width; ++c) {
             xy[2*c] = std::min(float(c) / factor, float(coarse_points.cols-1));
             xy[2*c+1] = std::min(float(r) / factor, float(coarse_points.rows-1));
         }
         surface->pointsAt(xy.data(), output_size.width, row.ptr<float>(), nullptr);
-        for (int c = 0; c < output_size.width; ++c)
-            if (std::isfinite(row(0,c)[0])) output_points(r,c) = row(0,c);
+        // pointsAt takes the quad right of and below a grid line; retry a failed
+        // sample on a grid line in the quad on its other side.
+        std::size_t retries = 0;
+        for (int c = 0; c < output_size.width; ++c) {
+            if (std::isfinite(row(0,c)[0])) {
+                output_points(r,c) = row(0,c);
+                continue;
+            }
+            const float x = xy[2*c], y = xy[2*c+1];
+            const bool on_column = x > 0 && x == std::floor(x), on_row = y > 0 && y == std::floor(y);
+            if (!on_column && !on_row) continue;
+            xy[2*retries] = on_column ? std::nextafter(x, 0.f) : x;
+            xy[2*retries+1] = on_row ? std::nextafter(y, 0.f) : y;
+            retry[retries++] = c;
+        }
+        surface->pointsAt(xy.data(), retries, row.ptr<float>(), nullptr);
+        for (std::size_t i = 0; i < retries; ++i)
+            if (std::isfinite(row(0,i)[0])) output_points(r, retry[i]) = row(0,i);
+        // At a vertex the retry tries only the diagonal quad; keep the vertex itself.
+        if (r % factor != 0 || r / factor >= coarse_points.rows) continue;
+        for (int c = 0; c < output_size.width && c / factor < coarse_points.cols; c += factor) {
+            const auto& vertex = coarse_points(r / factor, c / factor);
+            if (vc::geometry::validSurfacePoint(vertex)) output_points(r, c) = vertex;
+        }
     }
 
     auto* output = new QuadSurface(output_points, output_scale);

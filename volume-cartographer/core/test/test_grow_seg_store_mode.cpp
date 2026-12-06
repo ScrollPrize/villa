@@ -721,6 +721,11 @@ TEST_CASE("A growth_scale round trip keeps the grid registration of a plane patc
             << " voxels, worst error " << worst << " voxels, grid_offset " << offset[0] << "," << offset[1]);
     REQUIRE(compared > 100);
     CHECK(worst < 0.01);
+    int lost = 0;
+    for (int r = 0; r < size.height; ++r)
+        for (int c = 0; c < size.width; ++c)
+            if (mask(r, c) && !vc::geometry::validSurfacePoint(result(r + offset[1], c + offset[0]))) ++lost;
+    CHECK(lost == 0);
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
