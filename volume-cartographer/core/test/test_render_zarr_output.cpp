@@ -219,11 +219,12 @@ TEST_CASE("vc_render_tifxyz checks --voxel-size against the volume's own size")
     const auto root = fs::temp_directory_path() /
                       ("vc-render-voxel-size-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     // A two-level volume whose own level-0 voxel is 1.129 um (meta.json), as the PHerc1667 volumes record.
-    const auto makeVolume = [&](const std::string& name, const std::string& meta) {
+    // Level 1 halves every axis, or (inPlane) only y and x.
+    const auto makeVolume = [&](const std::string& name, const std::string& meta, bool inPlane = false) {
         const auto volume = root / name;
         vcr::zarr::createGroup(volume);
         for (int level = 0; level < 2; ++level) {
-            const int z = 16 >> level, xy = 64 >> level;
+            const int z = inPlane ? 16 : 16 >> level, xy = 64 >> level;
             auto writer = vcr::zarr::Writer::create(volume / std::to_string(level),
                                                     {.shape = {z, xy, xy}, .chunks = {z, xy, xy}, .compressor = ""});
             const std::vector<std::uint8_t> voxels(std::size_t(z) * xy * xy, 100);
@@ -319,8 +320,8 @@ TEST_CASE("vc_render_tifxyz checks --voxel-size against the volume's own size")
     CHECK(unit.log.find("--voxel-unit is nanometer") != std::string::npos);
 
     // The level's declared placement decides, not 2^group-idx; a level not scaled equally on every axis only warns.
-    const auto placed = [&](const std::string& name, nlohmann::json scale) {
-        const auto volume = makeVolume(name, R"({"voxelsize": 1.129})");
+    const auto placed = [&](const std::string& name, nlohmann::json scale, bool inPlane = false) {
+        const auto volume = makeVolume(name, R"({"voxelsize": 1.129})", inPlane);
         const auto level = [](const char* path, nlohmann::json factors) {
             return nlohmann::json{{"path", path}, {"coordinateTransformations", {{{"type", "scale"}, {"scale", factors}}}}};
         };
@@ -334,7 +335,7 @@ TEST_CASE("vc_render_tifxyz checks --voxel-size against the volume's own size")
     const auto twoAtTriple = run(tripled, 1, "--voxel-size 2.258" + um);
     CHECK(twoAtTriple.status == 0);
     CHECK(warned(twoAtTriple));
-    const auto inPlane = run(placed("in-plane.zarr", {1, 2, 2}), 1, "--voxel-size 2.258" + um);
+    const auto inPlane = run(placed("in-plane.zarr", {1, 2, 2}, true), 1, "--voxel-size 2.258" + um);
     CHECK(inPlane.status == 0);
     CHECK(warned(inPlane));
     CHECK(run(placed("near.zarr", {2.019, 2, 2}), 1, "--voxel-size 2.300902" + um).status == 0);

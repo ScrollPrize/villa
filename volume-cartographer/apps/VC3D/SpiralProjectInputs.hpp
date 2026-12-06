@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vc/lasagna/Dataset.hpp"
 #include "vc/lasagna/Manifest.hpp"
 
 #include <vc_object_store/objects/ObjectStoreSession.hpp>
@@ -47,7 +48,9 @@ std::map<std::string, ProjectVolumeFacts> projectVolumeFacts(const VolumePkg& pk
 // x 2^scaledown) and that volume's shape. The fit reads the packs a Spiral
 // cache holds for the identity, not the stores. `error` says why a fit cannot
 // read it: an unreadable dataset, or channels sharing a multichannel array.
-// `remoteGroups` are the channel groups of the remote stores, by fit input.
+// `remoteGroups` are the channel groups of the remote stores, by fit input,
+// and `remoteCacheRoot` the remote cache root of the dataset's caches, under
+// which their arrays are cached (set when there are remote groups).
 struct ProjectLasagna {
     std::string location;
     std::string identity;
@@ -57,6 +60,7 @@ struct ProjectLasagna {
     std::optional<std::array<std::size_t, 3>> baseShapeZYX;
     std::string error;
     std::map<std::string, vc::lasagna::LasagnaChannelGroup> remoteGroups;
+    std::filesystem::path remoteCacheRoot;
 };
 
 // `lasagna` as a service on this host that builds missing packs from local
@@ -85,12 +89,12 @@ std::vector<vc::lasagna::LasagnaChannelGroup> lasagnaGroupsToCache(
 std::string lasagnaIdentity(const std::string& manifestBytes, const std::string& manifestName,
                             const std::string& provenance);
 
-ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDatasetManifest& manifest,
+ProjectLasagna projectLasagna(const vc::lasagna::LasagnaDataset& dataset,
                               const std::string& location, const std::string& identity);
 // The project's selected Lasagna dataset, local or remote (remote files are
-// cached under `remoteCacheRoot`); nullopt when it selects none.
-std::optional<ProjectLasagna> projectLasagna(const VolumePkg& pkg,
-                                             const std::filesystem::path& remoteCacheRoot);
+// cached under the remote cache root of the process caches); nullopt when it
+// selects none.
+std::optional<ProjectLasagna> projectLasagna(const VolumePkg& pkg);
 
 // The project's selected fiber-inference dataset: its identity, keying the
 // fiber-direction samples a Spiral cache holds for it (empty for a remote
@@ -108,8 +112,7 @@ struct ProjectDataset {
 // The HTTP(S) manifest a local copy of a remote dataset (opened beside its
 // lasagna-remote.json marker) was copied from; empty for any other manifest.
 std::string remoteManifestUrl(const vc::lasagna::LasagnaDatasetManifest& manifest);
-std::optional<ProjectDataset> projectFiberInference(const VolumePkg& pkg,
-                                                    const std::filesystem::path& remoteCacheRoot);
+std::optional<ProjectDataset> projectFiberInference(const VolumePkg& pkg);
 
 // The request's "project" block: `name`, `lasagna`, `fiber_inference`, and per
 // volume its facts, where both shapes are known the Lasagna arrays'

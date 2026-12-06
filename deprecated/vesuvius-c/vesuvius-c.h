@@ -830,9 +830,8 @@ long vs_download(const char* url, void** out_buffer) {
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "libcurl-agent/1.0");
 
-    //TODO: can we remove these? they were necessary for bearssl but unsure on openssl / gnutls / others
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
     res = curl_easy_perform(curl);
 
@@ -879,8 +878,8 @@ MultiDownloadState* vs_download_start(const char* url) {
     curl_easy_setopt(state->easy_handle, CURLOPT_WRITEDATA, (void *)&state->chunk);
     curl_easy_setopt(state->easy_handle, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(state->easy_handle, CURLOPT_USERAGENT, "libcurl-agent/1.0");
-    curl_easy_setopt(state->easy_handle, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(state->easy_handle, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(state->easy_handle, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(state->easy_handle, CURLOPT_SSL_VERIFYHOST, 2L);
 
     curl_multi_add_handle(state->multi_handle, state->easy_handle);
     return state;

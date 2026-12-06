@@ -173,10 +173,9 @@ def test_predicted_normals_with_separate_evaluation_normals(inputs, monkeypatch)
     del cfg["normal_manifest"]
     cfg["evaluation_normal_manifest"] = "norm.json"
     calls = []
-    def predicted(field, *, cache_bytes):
-        calls.append((field.trace_to_base_scale, cache_bytes))
-        return ft.open_normal_sampler(str(inputs / "norm.json"),
-                                      field.trace_to_base_scale, cache_bytes=cache_bytes)
+    def predicted(field):
+        calls.append(field.trace_to_base_scale)
+        return ft.open_normal_sampler(str(inputs / "norm.json"), field.trace_to_base_scale)
     monkeypatch.setattr(ft, "open_fiber_normal_sampler", predicted)
     actual = evaluation.evaluate(cfg, base_directory=inputs)
     assert len(calls) == 1

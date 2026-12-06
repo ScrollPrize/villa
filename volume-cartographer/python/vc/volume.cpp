@@ -8,6 +8,8 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include "vc_cache_bindings.hpp"
+
 #include <Python.h>
 
 #include <algorithm>
@@ -354,6 +356,7 @@ nb::ndarray<float, nb::numpy, nb::c_contig> fiber3DValueTransform(
 
 NB_MODULE(volume, m)
 {
+    bindCacheConfiguration(m);
     bindNormalSampler(m);
     m.doc() = "Fiber3D training kernels and the Lasagna normal sampler";
     m.def("generate_fiber3d_coords",

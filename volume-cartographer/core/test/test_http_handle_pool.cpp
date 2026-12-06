@@ -201,3 +201,44 @@ TEST_CASE("A forked child gets its own pool")
     CHECK(&vcr::CurlHandles::instance() == parentPool);
     fetchConcurrently(client, slow.url(), 2);
 }
+
+TEST_CASE("A forked child gets its own clients, also while the parent's are busy")
+{
+    // The parent's only request slot is held across the fork by a request that
+    // only the parent's thread finishes: the child must not wait for it.
+    SlowServer slow(std::chrono::milliseconds(1500));
+    auto shared = vcr::httpClient(localOptions(1));
+    REQUIRE(vcr::httpClient(localOptions(1)) == shared);
+    std::thread busy([&] {
+        std::vector<std::uint8_t> body;
+        (void)shared->get(slow.url(), body);
+    });
+    for (int i = 0; i < 200 && slow.inFlight.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(slow.inFlight.load() == 1);
+
+    const pid_t child = ::fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        int status = 0;
+        auto own = vcr::httpClient(localOptions(1));
+        if (own == shared) {
+            status = 20;
+        } else {
+            try {
+                std::vector<std::uint8_t> body;
+                if (!own->get(slow.url(), body) || std::string(body.begin(), body.end()) != "hello")
+                    status = 21;
+            } catch (...) {
+                status = 22;
+            }
+        }
+        ::_exit(status);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(child, &status, 0) == child);
+    busy.join();
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(vcr::httpClient(localOptions(1)) == shared);
+}

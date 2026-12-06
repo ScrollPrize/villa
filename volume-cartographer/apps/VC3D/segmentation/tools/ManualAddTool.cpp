@@ -1308,7 +1308,10 @@ std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         throw std::invalid_argument("Sheet growth edge and grid dimensions disagree.");
     if (walk.options.mode == SheetWalkMode::FoldBridge && !volume)
         throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
-    std::vector<bool> untraced(guess.size(), false);
+    // Use byte-granular storage so concurrent strip workers never race on bit-packed std::vector<bool>.
+    std::vector<std::uint8_t> untracedBytes(guess.size(), 0);
+    // Split the edge into coherent strips (runs of grid-adjacent vertices).
+    std::vector<std::pair<std::size_t, std::size_t>> strips;
     std::size_t begin = 0;
     while (begin < walk.origins.size()) {
         std::size_t end = begin + 1;
@@ -1319,21 +1322,46 @@ std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
                 break;
             ++end;
         }
+        strips.emplace_back(begin, end);
+        begin = end;
+    }
+    // Each strip reads only the walk and the normal/volume field and writes only its own
+    // vertices, so strips can grow at the same time without changing any result.
+    auto grow = [&](std::size_t s, unsigned stripWorkers) {
+        const auto [first, last] = strips[s];
         SheetWalk strip;
         strip.cells = walk.cells;
         strip.options = walk.options;
-        strip.origins.assign(walk.origins.begin() + begin, walk.origins.begin() + end);
-        strip.steps.assign(walk.steps.begin() + begin, walk.steps.begin() + end);
-        std::vector<cv::Vec3f> grown((end - begin) * walk.cells);
+        strip.origins.assign(walk.origins.begin() + first, walk.origins.begin() + last);
+        strip.steps.assign(walk.steps.begin() + first, walk.steps.begin() + last);
+        std::vector<cv::Vec3f> grown((last - first) * walk.cells);
         if (walk.options.mode == SheetWalkMode::FoldBridge) {
-            const auto stripUntraced = vc::sheet::walkSheetStripFoldBridge(strip, *volume, grown, workers);
-            std::copy(stripUntraced.begin(), stripUntraced.end(), untraced.begin() + begin * walk.cells);
+            const auto stripUntraced = vc::sheet::walkSheetStripFoldBridge(strip, *volume, grown, stripWorkers);
+            for (std::size_t i = 0; i < stripUntraced.size(); ++i)
+                untracedBytes[first * walk.cells + i] = stripUntraced[i] ? 1 : 0;
         } else {
-            vc::sheet::walkSheetStrip(strip, normal, grown, workers);
+            vc::sheet::walkSheetStrip(strip, normal, grown, stripWorkers);
         }
-        std::copy(grown.begin(), grown.end(), guess.begin() + begin * walk.cells);
-        begin = end;
+        std::copy(grown.begin(), grown.end(), guess.begin() + first * walk.cells);
+    };
+    const unsigned threads = std::max(1u, workers);
+    const auto stripWorkers = [&](std::size_t s) {
+        return static_cast<unsigned>(std::min<std::size_t>(threads, strips[s].second - strips[s].first));
+    };
+    // A strip cannot use more workers than it has lines, so consecutive strips
+    // grow together while their workers fit in the budget. Batches run in edge
+    // order, so the first failing strip's error is reported and later batches
+    // are not grown.
+    for (std::size_t first = 0; first < strips.size();) {
+        std::size_t last = first;
+        for (unsigned used = 0; last < strips.size() && used + stripWorkers(last) <= threads; ++last)
+            used += stripWorkers(last);
+        vc::sheet::forEachIndex(last - first, threads, [&](std::size_t k) { grow(first + k, stripWorkers(first + k)); });
+        first = last;
     }
+    std::vector<bool> untraced(guess.size(), false);
+    for (std::size_t i = 0; i < untracedBytes.size(); ++i)
+        untraced[i] = untracedBytes[i] != 0;
     return untraced;
 }
 
