@@ -56,13 +56,14 @@ _NULL_TYPES = {
 # Settings host preparation consumes irreversibly: patch materialization
 # erodes patches before they reach the resident pools, the patch-loss z
 # margin decides which attachments materialization keeps (and is recorded in
-# the input manifest), and the dense-spacing mode decides which dense stores
-# are opened. Nothing retained by a resident session can re-derive their
-# effect, so they demand a full rebuild.
+# the input manifest), and the dense-spacing mode and its normal projection
+# decide which dense stores are opened. Nothing retained by a resident
+# session can re-derive their effect, so they demand a full rebuild.
 _PREPARED_INPUT_FIELDS = {
     "patch_erode_patches",
     "patch_loss_z_margin",
     "dense_spacing_mode",
+    "dense_spacing_project_on_normal",
 }
 
 # The discretised outer-shell lookup/atlas. These are ordinary run-boundary
@@ -620,6 +621,8 @@ class Config:
         self.track_dt_loss_margin = 0.025
         self.dense_grad_mag_encode_scale = 1000.0
         self.dense_grad_mag_factor = 0.25
+        self.dense_spacing_trains_dr = False
+        self.dense_spacing_project_on_normal = False
         self.dense_spacing_integration_steps = 8
         self.dense_spacing_mode = "winding_model"
         self.winding_model_relative_pair_delta = [3, 15]
