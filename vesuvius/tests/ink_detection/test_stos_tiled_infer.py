@@ -115,6 +115,31 @@ def _stored_listing(data, chunks, sep="/"):
     return keys
 
 
+class _FakeStore:
+    """ObjectStore.list_page over a fixed key list: S3 prefix semantics, pages of ``max_keys`` with a continuation token."""
+
+    def __init__(self, keys, fail_after=None):
+        self.all, self.calls, self.fail_after = sorted(keys), [], fail_after
+
+    def list_page(self, prefix, token, max_keys):
+        self.calls.append((prefix, token))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise PermissionError("AccessDenied")
+        hit = [k for k in self.all if k.startswith(prefix)]
+        start = int(token or 0)
+        if any("/" in k[len(prefix):] for k in hit):  # S3 delimiter "/": deeper keys are children, not objects
+            raise AssertionError("list_page used above the leaf level")
+        page = hit[start:start + max_keys]
+        nxt = str(start + max_keys) if start + max_keys < len(hit) else ""
+        return {"objects": [{"key": k} for k in page], "children": [], "next_continuation_token": nxt}
+
+    def keys(self, prefix):
+        self.calls.append((prefix, "whole"))
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            raise PermissionError("AccessDenied")
+        return [k for k in self.all if k.startswith(prefix)]
+
+
 def _chunks_touched(regions, chunks, shape):
     out = set()
     for z0, y0, x0, dz, dy, dx in regions:
@@ -139,7 +164,7 @@ def test_skip_empty_requests_only_stored_chunks_and_is_exact(tmp_path: Path) -> 
     model = _model()
     data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
     keys = _stored_listing(data, ch)
-    stored = StoredChunks(lambda prefix: [k for k in keys if k.startswith(prefix)], "/", log=lambda s: None)
+    stored = StoredChunks(_FakeStore(keys), "/", n_y=4, log=lambda s: None)
     bbox = (0, 0, 0, 96, 112, 112)
     ref = _reference(model, _ArrayVolume(data), bbox, 4)
     plain_vol, skip_vol = _ArrayVolume(data, ch), _ArrayVolume(data, ch)
@@ -157,20 +182,27 @@ def test_skip_empty_requests_only_stored_chunks_and_is_exact(tmp_path: Path) -> 
 
 
 def test_stored_chunks_parses_long_listings_and_separators() -> None:
+    import math
+
     for sep in ("/", "."):
-        keys = [sep.join(map(str, (29, y, x))) for y in range(40) for x in range(40)]  # 1,600 keys: more than one S3 page
-        keys += [sep.join(map(str, (291, 0, 0))), sep.join(map(str, (2, 9, 1)))]  # neighbouring rows whose names share digits
+        keys = [sep.join(map(str, (29, y, x))) for y in range(40) for x in range(40)]  # 1,600 keys
+        keys += [sep.join(map(str, (291, 0, 0))), sep.join(map(str, (2, 9, 1))), sep.join(map(str, (29, 1, 10)))[:-1] + "x"]
         keys += [".zarray", ".zattrs"]
-        calls = []
-
-        def listing(prefix):
-            calls.append(prefix)
-            return [k for k in keys if k.startswith(prefix)]
-
-        stored = StoredChunks(listing, sep, log=lambda s: None)
-        assert stored.row(29) == {(y, x) for y in range(40) for x in range(40)}
+        store = _FakeStore(keys)
+        stored = StoredChunks(store, sep, n_y=40, log=lambda s: None, page_keys=7)  # 40 keys per (z, y) row -> 6 pages each
+        stored.limit(0, 20, zc_last=7)  # a narrow box: one prefix per (z, y) row; no background listing after row 7
+        assert stored.row(29) == {(y, x) for y in range(20) for x in range(40)}
         assert stored.row(7) == set()  # an entirely empty row
-        assert calls == [f"29{sep}", f"7{sep}"]
+        assert {p for p, _ in store.calls} == {f"{z}{sep}{y}{sep}" for z in (7, 29) for y in range(20)}
+        assert stored.stats["listing_pages"] == 20 * math.ceil(40 / 7) + 20
+        assert sum(1 for p, t in store.calls if t) == 20 * (math.ceil(40 / 7) - 1)  # continued pages
+        wide_store = _FakeStore(keys)
+        wide = StoredChunks(wide_store, sep, n_y=40, log=lambda s: None)
+        wide.limit(0, 40, zc_last=29)  # wider than ROW_LISTING_FROM: the whole z row in one (paged) listing
+        assert wide.row(29) == {(y, x) for y in range(40) for x in range(40)}
+        assert wide_store.calls == [(f"29{sep}", "whole")]
+        wide.close()
+        stored.close()
 
 
 def test_skip_empty_without_listing_reads_everything(tmp_path: Path) -> None:
@@ -181,16 +213,8 @@ def test_skip_empty_without_listing_reads_everything(tmp_path: Path) -> None:
     model = _model()
     data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
     keys = _stored_listing(data, ch)
-    n = {"calls": 0}
-
-    def flaky(prefix):  # no permission after the first row: from then on everything is read
-        n["calls"] += 1
-        if n["calls"] > 1:
-            raise PermissionError("AccessDenied")
-        return [k for k in keys if k.startswith(prefix)]
-
     msgs = []
-    stored = StoredChunks(flaky, "/", log=msgs.append)
+    stored = StoredChunks(_FakeStore(keys, fail_after=4), "/", n_y=4, log=msgs.append)  # no permission after a few requests
     bbox = (0, 0, 0, 96, 112, 112)
     ref = _reference(model, _ArrayVolume(data), bbox, 4)
     got = np.asarray(_tiled(model, _ArrayVolume(data, ch), bbox, 4, tmp_path / "flaky.zarr", stored=stored)["0"][:])
@@ -301,8 +325,7 @@ def test_parallel_reads_are_exact(tmp_path: Path, read_workers: int) -> None:
     bbox = (8, 4, 12, 88, 290, 280)
     ref = _reference(model, volume, bbox, 4)
     keys = _stored_listing(volume.data_DHW, (128, 128, 128))
-    stored = StoredChunks(lambda prefix: [k for k in keys if k.startswith(prefix)], "/", log=lambda s: None)
-    for kw in ({}, {"stored": stored}):
+    for kw in ({}, {"stored": StoredChunks(_FakeStore(keys), "/", n_y=3, log=lambda s: None)}):
         got = np.asarray(_tiled(model, volume, bbox, 4, tmp_path / "out.zarr", read_workers=read_workers, prefetch_rows=2, **kw)["0"][:])
         np.testing.assert_array_equal(got, ref)
 

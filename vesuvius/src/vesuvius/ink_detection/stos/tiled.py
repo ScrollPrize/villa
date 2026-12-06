@@ -365,24 +365,32 @@ def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: s
 
 
 class StoredChunks:
-    """Which chunks of the input level the store holds, listed one z chunk row at a time (exact ``--skip-empty``).
+    """Which chunks of the input level the store holds, listed per (z, y) chunk row of the box (exact ``--skip-empty``).
 
     Open Data CT stores no chunk that is entirely empty, so a chunk missing from the listing reads as the fill value
-    anyway: skipping it changes nothing but saves one request. The listing uses vc_reader's ``ObjectStore.keys`` (as
-    ``vesuvius.data.zarr_chunk_index`` does for whole arrays), only for the z chunk rows the run reaches. When the
-    store cannot be listed (plain HTTP, no list permission) every chunk is read and an absent one costs a request.
+    anyway: skipping it changes nothing but saves one request. A box up to ``ROW_LISTING_FROM`` y chunk rows wide lists
+    each (z, y) chunk row as one prefix (``z<sep>y<sep>``, no StartAfter: unpadded chunk numbers do not sort
+    numerically) in parallel through vc_reader's ``ObjectStore.list_page`` with paging; a wider box lists the whole z
+    row (``ObjectStore.keys``). The next z row is listed in the background while the current one is read.
+    When the store cannot be listed (plain HTTP, no list permission, a failure mid-run) every chunk is read.
     """
 
-    def __init__(self, keys, sep: str, *, log=print, label: str = ""):
+    def __init__(self, store, sep: str, *, n_y: int, log=print, label: str = "", workers: int = 16, page_keys: int = 1000):
         import threading
 
-        self.keys, self.sep, self.log, self.label = keys, sep, log, label
-        self.rows: dict[int, set | None] = {}
+        self.store, self.sep, self.log, self.label = store, sep, log, label
+        self.y_range = (0, int(n_y))
+        self.page_keys = int(page_keys)
+        self.rows: dict[int, object] = {}
         self.lock = threading.Lock()
         self.listing = True
+        self.prefix_pool = ThreadPoolExecutor(max_workers=int(workers))
+        self.row_pool = ThreadPoolExecutor(max_workers=2)
+        self.stats = {"listing_requests": 0, "listing_pages": 0, "listing_s": 0.0, "listing_wait_s": 0.0}
+        self.zc_last = None
 
     @classmethod
-    def open(cls, array_url: str, *, log=print):
+    def open(cls, array_url: str, *, log=print, **kw):
         """Listing of a local or ``s3://`` zarr v2 array; None (read every chunk) when it cannot be listed."""
         url = str(array_url).rstrip("/")
         try:
@@ -394,40 +402,94 @@ class StoredChunks:
             meta = store.read(".zarray")
             if meta is None:
                 raise ValueError("no .zarray (not a zarr v2 array)")
-            sep = json.loads(meta).get("dimension_separator", ".")
+            meta = json.loads(meta)
+            sep = meta.get("dimension_separator", ".")
             if sep not in (".", "/"):
                 raise ValueError(f"dimension_separator {sep!r}")
-            stored = cls(store.keys, sep, log=log, label=url)
-            stored.row(0)  # fails here, not mid-run, when listing is not permitted
+            stored = cls(store, sep, n_y=-(-int(meta["shape"][1]) // int(meta["chunks"][1])), log=log, label=url, **kw)
+            stored._list_prefix(f"0{sep}0{sep}")  # fails here, not mid-run, when listing is not permitted
         except Exception as e:  # noqa: BLE001 - any listing problem falls back to plain reads
             log(f"stos tiled: --skip-empty: cannot list {url} ({e}); reading every chunk (an absent chunk costs one request)")
             return None
         log(f"stos tiled: --skip-empty: chunks absent from the listing of {url} are not requested")
         return stored
 
-    def row(self, zc: int):
-        """The (y, x) chunk indices stored in z chunk row ``zc``; None when the listing failed (read everything)."""
+    def limit(self, yc0: int, yc1: int, zc_last: int | None = None) -> None:
+        """List only the y chunk rows the run reads (the box and its window margin), and no z row after ``zc_last``."""
+        self.y_range = (max(0, int(yc0)), max(int(yc0) + 1, min(int(yc1), self.y_range[1])))
+        self.zc_last = zc_last
+
+    def _list_prefix(self, prefix: str) -> list[str]:
+        keys, token = [], ""
+        while True:
+            t = time.time()
+            page = self.store.list_page(prefix, token, self.page_keys)
+            with self.lock:
+                self.stats["listing_requests"] += 1; self.stats["listing_pages"] += 1
+                self.stats["listing_s"] += time.time() - t
+            keys += [o["key"] for o in page.get("objects", [])]
+            token = page.get("next_continuation_token") or ""
+            if not token:
+                return keys
+
+    ROW_LISTING_FROM = 32  # y chunk rows; above this one paged listing of the whole z row is faster (S3, measured)
+
+    def _list_whole_row(self, zc: int) -> list[str]:
+        t = time.time()
+        keys = self.store.keys(f"{int(zc)}{self.sep}")  # recursive listing, paged inside vc_reader
         with self.lock:
-            if zc in self.rows:
-                return self.rows[zc]
-        got = None
-        if self.listing:
-            prefix = f"{int(zc)}{self.sep}"
-            try:
-                got = set()
-                for key in self.keys(prefix):
-                    parts = key.split(self.sep)[-3:]
-                    if len(parts) == 3 and all(p.isdigit() for p in parts) and int(parts[0]) == int(zc):
-                        got.add((int(parts[1]), int(parts[2])))
-            except Exception as e:  # noqa: BLE001
-                self.listing = False
-                got = None
-                self.log(f"stos tiled: --skip-empty: listing row {zc} failed ({e}); reading every chunk from now on")
-        with self.lock:
-            self.rows[zc] = got
-            for old in [k for k in self.rows if k < zc - 2]:  # rows are visited in increasing z
-                del self.rows[old]
+            n = max(1, -(-len(keys) // 1000))
+            self.stats["listing_requests"] += n; self.stats["listing_pages"] += n
+            self.stats["listing_s"] += time.time() - t
+        return keys
+
+    def _list_row(self, zc: int) -> set:
+        if self.y_range[1] - self.y_range[0] > self.ROW_LISTING_FROM:
+            lists = [self._list_whole_row(zc)]
+        else:
+            lists = [f.result() for f in [self.prefix_pool.submit(self._list_prefix, f"{int(zc)}{self.sep}{yc}{self.sep}")
+                                          for yc in range(*self.y_range)]]
+        got = set()
+        for keys in lists:
+            for key in keys:
+                parts = key.split(self.sep)[-3:]
+                if (len(parts) == 3 and all(p.isdigit() for p in parts) and int(parts[0]) == int(zc)
+                        and self.y_range[0] <= int(parts[1]) < self.y_range[1]):
+                    got.add((int(parts[1]), int(parts[2])))
         return got
+
+    def _submit(self, zc: int):
+        with self.lock:
+            if zc not in self.rows:
+                self.rows[zc] = self.row_pool.submit(self._list_row, zc)
+            return self.rows[zc]
+
+    def row(self, zc: int):
+        """The (y, x) chunk indices stored in z chunk row ``zc``; None when listing is not available (read everything)."""
+        if not self.listing:
+            return None
+        fut = self._submit(zc)
+        if self.zc_last is None or zc + 1 <= self.zc_last:
+            self._submit(zc + 1)  # next z row in the background while this one is read
+        t = time.time()
+        try:
+            got = fut.result()
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                first, self.listing = self.listing, False
+            if first:
+                self.log(f"stos tiled: --skip-empty: listing row {zc} failed ({e}); reading every chunk from now on")
+            return None
+        finally:
+            with self.lock:
+                self.stats["listing_wait_s"] += time.time() - t
+                for old in [k for k in self.rows if k < zc - 2]:  # rows are visited in increasing z
+                    del self.rows[old]
+        return got
+
+    def close(self) -> None:
+        self.prefix_pool.shutdown(wait=False, cancel_futures=True)
+        self.row_pool.shutdown(wait=False, cancel_futures=True)
 
 
 class InputBuffer:
@@ -758,6 +820,11 @@ def infer_bbox_tiled(
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if stored is not None:
         stats["skip_mode"] = "listing"
+        ylo, yhi = grid.extent()[0][1] * output_stride - MASK_TILE, (grid.extent()[1][1] - out_span) * output_stride + side + MASK_TILE
+        cy_in = int((getattr(volume, "chunks", None) or (0, ZARR_CHUNK, 0))[1])
+        cz_in = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
+        zhi = (grid.extent()[1][0] - out_span) * output_stride + side
+        stored.limit(max(0, ylo) // cy_in, -(-yhi // cy_in), (zhi - 1) // cz_in)
 
     def tile_batches(ty0, ty1, tx0, tx1, z_from):
         if batching == "reference":
@@ -904,5 +971,7 @@ def infer_bbox_tiled(
         if sn == 1:
             journal.pyramid_done()
         journal.close()
+    if stored is not None:
+        stats.update({k: (round(v, 3) if isinstance(v, float) else v) for k, v in stored.stats.items()})
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")
     return stats
