@@ -20,6 +20,7 @@ class QAction;
 class QDialog;
 class QMenu;
 class QMenuBar;
+class StoreCommands;
 class CWindow;
 class Volume;
 
@@ -135,6 +136,7 @@ private slots:
     void detachEntry();
     void openRecentVolpkg();
     void showAboutDialog();
+    void showCommandPalette();
     void showKeybindings();
     void resetSegmentationViews();
     void toggleConsoleOutput();
@@ -153,9 +155,14 @@ signals:
 private:
     // The Stores menu: the stores beside the project and the store each kind uses.
     void refreshStoresMenu();
+    // Enables the Stores commands for the open project, for the menu and the
+    // command palette alike.
+    void updateStoreCommands();
     QStringList loadRecentPaths() const;
     void saveRecentPaths(const QStringList& paths);
     void ensureRecentActions();
+    // Gives every menu action a stable id in the window's command catalog.
+    void registerCommands();
 
     QStringList loadRecentRemoteUrls() const;
     void saveRecentRemoteUrls(const QStringList& urls);
@@ -208,6 +215,7 @@ private:
     QMenu* _recentMenu{nullptr};
     QMenu* _measurementMenu{nullptr};
     QMenu* _storesMenu{nullptr};
+    StoreCommands* _storeCommands{nullptr};
 
     QAction* _newProjectAct{nullptr};
     QAction* _saveProjectAsAct{nullptr};
@@ -224,6 +232,7 @@ private:
     std::array<QAction*, kMaxRecentVolpkg> _recentActs{};
     QAction* _settingsAct{nullptr};
     QAction* _exitAct{nullptr};
+    QAction* _commandPaletteAct{nullptr};
     QAction* _keybindsAct{nullptr};
     QAction* _aboutAct{nullptr};
     QAction* _resetViewsAct{nullptr};

@@ -428,7 +428,7 @@ class RemoteTests(RemoteFixtureCase):
         # offline, and only the chunks are missing there.
         with ZarrGroup.open(self.url+'/small', cache_dir=self.cache, cache_max_bytes=1) as reader:
             np.testing.assert_array_equal(reader.level(0)[:], values)
-        self.assertTrue(any(d.endswith('small/.zgroup') for d in documents('small')), documents('small'))
+        self.assertTrue(any(d.endswith('small/.vc_reader_source/.zgroup') for d in documents('small')), documents('small'))
         self.assertEqual([p for p in self.cache.rglob('small/0/*') if p.name[0].isdigit()], [])
         with ZarrGroup.open(self.url+'/small', cache_dir=self.cache, offline=True) as reader:
             with self.assertRaises(CacheMissError):
@@ -447,6 +447,9 @@ class RemoteTests(RemoteFixtureCase):
         self.assertTrue(budget.low_space)
         self.assertEqual(documents('floor'), [])
         self.assertEqual(documents('fits'), kept)
+        # This process remembers what it read; a later one finds nothing on disk.
+        from vc_reader import _reader
+        _reader.drop_remembered_documents()
         with self.assertRaises(CacheMissError):
             ZarrGroup.open(self.url+'/floor', cache_dir=self.cache, offline=True)
         budget.set_min_free_bytes(0)

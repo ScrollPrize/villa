@@ -2,6 +2,7 @@
 
 #include "vc_object_store/Uuid.hpp"
 #include "vc_object_store/objects/TransactionJson.hpp"
+#include <vc_reader/native/reader_types.hpp>
 #include "vc_object_store/Uuid.hpp"
 #include "internal/Artifacts.hpp"
 #include "internal/JsonFields.hpp"
@@ -62,7 +63,7 @@ HostedStore::HostedStore(std::string endpoint, HostedStoreOptions options)
     : endpoint_(std::move(endpoint)), rangeBytes_(std::max<int64_t>(options.rangeBytes, 1)),
       impl_(std::make_unique<Impl>(options, vcr::sftp::isSftpUrl(endpoint_)))
 {
-    while (!endpoint_.empty() && endpoint_.back() == '/') endpoint_.pop_back();
+    endpoint_ = vcr::withoutTrailingSlashes(std::move(endpoint_));
     if (endpoint_.empty()) throw std::invalid_argument("hosted store: endpoint required");
     if (vcr::sftp::isSftpUrl(endpoint_))
         impl_->forward = std::make_unique<vcr::sftp::Forward>(endpoint_);

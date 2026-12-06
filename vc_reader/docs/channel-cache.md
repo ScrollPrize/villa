@@ -14,6 +14,12 @@ volume = ZarrReader.open(path, memory_cache=cache)
 
 C++ uses `vcr::MemoryCache::automatic(0.5, 10)` as `zarr::OpenOptions::memoryCache`. Share this cache between volumes to give them one combined budget.
 
+A fixed budget can be changed while the cache is in use: `MemoryCache::set_max_bytes` (Python `MemoryCache.set_max_bytes`) stores the new budget, and a smaller one evicts down to it. An auto-sized cache has no byte budget and rejects the call.
+
+### Process memory cache
+
+`vcr::cache::processMemoryCache()` (`vc_reader/cache.hpp`) is one `MemoryCache` for the whole process, created by the first call. Readers that pass it as `zarr::OpenOptions::memoryCache` hold their chunks under one budget, whoever opened the array. `vcr::cache::configureProcessCaches({.memoryBytes = ...})` (or `.memoryAvailableFraction`) sets that budget: before the cache exists the last call counts (default `kDefaultProcessMemoryCacheBytes`, 2 GiB; a fraction in (0, 1) selects an auto-sized cache); afterwards another byte budget resizes the cache, and a change to, from or between available-memory shares throws `std::logic_error`. The cache is not for forked workers: create it after forking. `ProcessCacheSettings::diskRoot` sets the disk cache directory of remote sources (`processCacheRoot()`); it can be set again, and arrays opened afterwards are cached under the directory set last. An application or tool sets both for its run. `_reader.process_memory_cache()` and `_reader.configure_process_caches(max_bytes, available_fraction)` bind the same functions.
+
 During active reads/writes, at most once per second, the target is `fraction * (available_memory + this_cache_resident_bytes)`. Including its own resident bytes avoids shrinking the target just because the cache fills. The initial budget uses that target immediately. Later changes use a time-based EMA with a default 10-second time constant: the update fraction is `1-exp(-elapsed/10)`, independent of the number of reads. Set `smoothing_seconds=0` to disable smoothing.
 
 The smoothed budget is capped by `resident_bytes + fraction * available_memory`: a stale high target cannot authorize growth into unavailable memory. This cap can reduce the budget faster than the EMA when headroom disappears. There are no extra hidden pressure thresholds. Independent active caches react to one another's allocations; two equally busy 50% caches tend toward one third each of the otherwise available pool. This is a budget, not an allocation reservation or an exact equilibrium guarantee.

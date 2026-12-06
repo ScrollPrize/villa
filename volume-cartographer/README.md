@@ -330,8 +330,8 @@ echo '{"mode": "seed", "cache_size": 2000000000, "generations": 8, "thread_limit
 vc_grow_seg_from_seed -v "$URL" -t out/ -p params.json --seed 1408 1408 1024
 ```
 
-The seed is given as `x y z` in level-0 voxel coordinates. `cache_size` caps
-the decoded chunk cache in bytes (default 1e9) and `thread_limit` the number
+The seed is given as `x y z` in level-0 voxel coordinates. `cache_size` is the
+budget of the process's decoded chunk cache in bytes (default 1e9) and `thread_limit` the number
 of OpenMP threads. The tracer reads the voxel size from the volume's
 `metadata.json` (`voxelsize: 45.532` in the log) and writes the segment to
 `out/auto_grown_<timestamp>/` as `x.tif`, `y.tif`, `z.tif`, `generations.tif`
@@ -365,7 +365,7 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
 - `-v` takes the URL itself, and nothing is written under a local directory.
   Since #1657 the renderer opens the remote volume the same way the
   tracer does, so the chunks it fetches persist in the shared remote cache root; `--cache-gb` (default 16, or half the memory
-  available to the process if that is less) sizes the volume's decoded-chunk
+  available to the process if that is less) sizes the process's decoded-chunk
   memory cache. The renderer fetches only the chunks its samples
   read, in parallel.
 - The renderer reads the voxel size from the remote volume's metadata, as the
@@ -489,3 +489,26 @@ _Widget for creating initial segmentations which can be used for traces or later
 - `Run Seeding` : creates segmentations from the current seed points
 - `Expand Seeds` : expands the current seed points to the given number of iterations
 - `Clear All Paths` / `Reset Points` : clears the drawn paths and the detected peaks
+
+### Encrypted downloads and remote services
+
+Build dependencies use HTTPS APT sources with certificate verification and bounded
+retries. The minimal Ubuntu builder seeds a pinned Mozilla CA bundle through
+BuildKit's verified HTTPS download, then installs the current signed
+`ca-certificates` package. The AppImage build also upgrades the sources inherited
+from older pinned builder images before its first package request.
+
+Direct remote Lasagna and Spiral service connections require HTTPS with a trusted
+certificate. Lasagna's external host field defaults to HTTPS for remote hostnames;
+use the separate port field for the HTTPS listener's port. Existing plain HTTP
+services can remain behind an encrypted SSH forward, for example:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19999:127.0.0.1:9999 USER@SERVICE-HOST
+```
+
+Keep that terminal open, select external Lasagna, and connect to `127.0.0.1`,
+port `19999`. For Spiral, select an SSH profile to manage the forward in VC3D.
+HTTP remains supported on loopback for local services and SSH forwards. Generic
+reader/store APIs also accept HTTP for such endpoints; use HTTPS or their SSH/SFTP
+support across machines. Do not disable TLS certificate verification.
