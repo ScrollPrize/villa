@@ -60,6 +60,18 @@ double metres_per(const std::string& unit) {
     return it == table.end() ? 0.0 : it->second;
 }
 
+// Seconds per stated time unit. Older GDA files leave the unit unstated.
+std::optional<double> time_unit(hid_t f, const std::string& path) {
+    const std::string unit = h5::attribute_text(f, path, "units");
+    if (unit.empty() || unit == "undefined") return std::nullopt;
+    static const std::map<std::string, double> seconds = {
+        {"s", 1}, {"second", 1}, {"seconds", 1}, {"ms", 1e-3}, {"millisecond", 1e-3}, {"milliseconds", 1e-3},
+        {"us", 1e-6}, {"µs", 1e-6}, {"μs", 1e-6}, {"microsecond", 1e-6}, {"microseconds", 1e-6}, {"ns", 1e-9}};
+    const auto it = seconds.find(unit);
+    if (it == seconds.end()) throw Error(path + ": unsupported time units '" + unit + "'");
+    return it->second;
+}
+
 // a length the NXtomo detector group states, in metres; NaN where it holds none it gives a unit for
 double stated_length_m(hid_t f, const std::string& path) {
     hsize_t n = 0;
@@ -324,6 +336,7 @@ Master read_master(const std::string& path) {
         }
     }
     std::vector<double> capture;
+    std::optional<double> capture_unit;
     for (const std::string& g : h5::children(f, e + "/instrument")) {
         const std::string group = e + "/instrument/" + g;
         if (!is_group(f, group)) continue;
@@ -334,11 +347,14 @@ Master read_master(const std::string& path) {
             std::vector<double> of_projections;
             for (const std::size_t i : proj)
                 if (i < t.size()) of_projections.push_back(t[i]);
-            m.count_time_s = of_projections.empty() ? t[0] : median(of_projections);
+            m.count_time_s = (of_projections.empty() ? t[0] : median(of_projections)) * time_unit(f, group + "/count_time").value_or(1.0);
         }
-        if (capture.empty() && is_number(f, group + "/CaptureTime", &count) && count >= n) capture = h5::read_doubles(f, group + "/CaptureTime");
+        if (capture.empty() && is_number(f, group + "/CaptureTime", &count) && count >= n) {
+            capture = h5::read_doubles(f, group + "/CaptureTime");
+            capture_unit = time_unit(f, group + "/CaptureTime");
+        }
     }
-    if (!capture.empty() && proj.size() > 1 && !m.start_time.empty() && !m.end_time.empty()) {
+    if (!capture.empty() && proj.size() > 1) {
         std::vector<double> dt;
         for (std::size_t k = 1; k < proj.size(); ++k)
             if (proj[k] == proj[k - 1] + 1) dt.push_back(capture[proj[k]] - capture[proj[k - 1]]);
@@ -350,13 +366,15 @@ Master read_master(const std::string& path) {
             if (period > 0 && !same_frame_period(median(std::move(intervals)), period))
                 throw Error(m.path + ": projection runs with different frame periods cannot share an exposure calibration");
         }
-        double lasted = kNaN;  // the entry, seconds
-        try {
-            lasted = static_cast<double>(iso_ms(m.end_time) - iso_ms(m.start_time)) * 1e-3;
-        } catch (const Error&) {
-        }
-        // the capture's unit is not stated: seconds if the projections then fit into the entry, else milliseconds
-        if (period > 0 && std::isfinite(lasted)) {
+        if (period > 0 && capture_unit) {
+            m.period_s = period * *capture_unit;
+        } else if (period > 0 && !m.start_time.empty() && !m.end_time.empty()) {
+            double lasted = kNaN;
+            try {
+                lasted = static_cast<double>(iso_ms(m.end_time) - iso_ms(m.start_time)) * 1e-3;
+            } catch (const Error&) {
+            }
+            // Older files omit the unit. Use seconds if the projections fit in the entry, else try milliseconds.
             const double span = period * static_cast<double>(proj.size());
             if (span <= lasted) m.period_s = period;
             else if (span * 1e-3 <= lasted) m.period_s = period * 1e-3;

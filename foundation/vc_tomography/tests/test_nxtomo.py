@@ -119,6 +119,24 @@ def test_a_record_shorter_than_its_frame_file_and_flats_at_both_ends(tmp_path):
     assert s.unwrapped_angles_deg[-1] > 360                                        # a turn and a frame, not wrapped
 
 
+def test_exposure_time_units(tmp_path):
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    expected = bliss.open_scan(str(master))
+    with h5py.File(master, "r+") as f:
+        inst = f["entry1/instrument"]
+        count = inst["flyScanDetector/count_time"]
+        count[:] *= 1000
+        count.attrs["units"] = "ms"
+        capture = inst["zebraContinuousMoveController/CaptureTime"]
+        capture[:] *= 1000
+        capture.attrs["units"] = "us"
+        del f["entry1/end_time"]
+    scan = bliss.open_scan(str(master))
+    assert scan.count_time_s == pytest.approx(EXPOSURE)
+    assert scan.exposure_arc == pytest.approx(expected.exposure_arc)
+    np.testing.assert_allclose(scan.angles_deg, expected.angles_deg, atol=1e-12, rtol=0)
+
+
 def test_rotation_angle_units(tmp_path):
     master, *_ = _write(tmp_path, 146079, "sample_r1c1")
     expected = bliss.open_scan(str(master))

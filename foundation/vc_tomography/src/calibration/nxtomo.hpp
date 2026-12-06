@@ -21,7 +21,7 @@
 //                 shorter than the frame file gives the frames it describes.
 //   angle         rotation_angle is the angle at the start of the exposure (the Zebra's capture at the trigger);
 //                 the arc swept during it is the median step x exposure / frame period, the period from
-//                 CaptureTime (milliseconds or seconds: whichever fits between the entry's start and end time).
+//                 CaptureTime in its stated units. Without units, seconds or milliseconds are inferred from the entry duration.
 //                 Without CaptureTime no arc is stated.
 //   height        the scan does not move along the axis: the height stage's position before the scan
 //   across beam   the command's inBeamPosition for the projections and outOfBeamPosition for the flats (the
