@@ -1,18 +1,21 @@
-"""Pure-CPU pytest suite for vesuvius.fix_airgaps (<2s, zero GPU/network required)."""
+"""Pure-CPU pytest suite for vesuvius.fix_airgaps (<3s, zero GPU/network required)."""
 from __future__ import annotations
 
+import builtins
 import json
 import math
-import urllib.error
+import sys
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import tifffile
+from vc_reader import tifxyz
+from vc_reader.reader import ZarrWriter, create_group
 
 from vesuvius.fix_airgaps import (
-    FastScrollZarr,
+    CorridorConfig,
     check_pr2686_scale_guard,
     collect_sparse_tiles,
     compute_masked_normals,
@@ -22,26 +25,29 @@ from vesuvius.fix_airgaps import (
     ensure_uint8_ct_scale,
     export_repaired_tifxyz,
     g3_hv_corridor_refine,
+    smooth_dz_slope_limited,
     upsample_tifxyz_to_native,
     valid_tifxyz_mask,
+    verify_and_repair_tifxyz,
 )
 from vesuvius.fix_airgaps.cli import main as cli_main
-from vesuvius.fix_airgaps.zarr_io import _s3_to_https
 
 
 def _make_mesh(
     tdir: Path,
     shape: tuple[int, int] = (20, 20),
-    step: float = 20.0,
+    step: float | tuple[float, float] = 20.0,
     scale: list[float] | float | None = None,
     with_normals: bool = False,
     with_bbox: bool = False,
     add_holes: bool = False,
+    mask: np.ndarray | None = None,
 ) -> Path:
     tdir.mkdir(parents=True, exist_ok=True)
+    step_x, step_y = (step, step) if isinstance(step, (int, float)) else step
     yy, xx = np.indices(shape, dtype=np.float32)
-    x = 100.0 + xx * step
-    y = 100.0 + yy * step
+    x = 100.0 + xx * float(step_x)
+    y = 100.0 + yy * float(step_y)
     z = np.full_like(xx, 500.0)
     if add_holes:
         x[0:4, 0:4] = -1.0
@@ -51,6 +57,8 @@ def _make_mesh(
     tifffile.imwrite(tdir / "x.tif", x)
     tifffile.imwrite(tdir / "y.tif", y)
     tifffile.imwrite(tdir / "z.tif", z)
+    if mask is not None:
+        tifffile.imwrite(tdir / "mask.tif", np.asarray(mask, dtype=np.uint8))
     if with_normals:
         tifffile.imwrite(tdir / "nx.tif", np.zeros_like(xx))
         tifffile.imwrite(tdir / "ny.tif", np.zeros_like(xx))
@@ -59,16 +67,29 @@ def _make_mesh(
     if scale is not None:
         meta["scale"] = scale
     if with_bbox:
-        meta["bbox"] = [[100.0, 100.0, 500.0], [100.0 + (shape[1] - 1) * step, 100.0 + (shape[0] - 1) * step, 500.0]]
+        meta["bbox"] = [
+            [100.0, 100.0, 500.0],
+            [100.0 + (shape[1] - 1) * float(step_x), 100.0 + (shape[0] - 1) * float(step_y), 500.0],
+        ]
     (tdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return tdir
 
 
-def test_pr2686_scale_guard_pass_fail_and_missing_meta(tmp_path: Path) -> None:
+def test_pr2686_scale_guard_pass_fail_anisotropic_and_missing_meta(tmp_path: Path) -> None:
     m = _make_mesh(tmp_path / "good", step=20.0, scale=[0.05, 0.05])
     rep_ok = check_pr2686_scale_guard(m)
     assert rep_ok["pr2686_pass"] is True
     assert 0.99 <= rep_ok["ratio"][0] <= 1.01
+
+    # Anisotropic scale: meta.json stores [scale_x, scale_y] = [0.1, 0.05] for (step_x=10, step_y=20)
+    aniso = _make_mesh(tmp_path / "aniso", step=(10.0, 20.0), scale=[0.1, 0.05])
+    rep_aniso = check_pr2686_scale_guard(aniso)
+    assert rep_aniso["pr2686_pass"] is True
+    assert rep_aniso["declared_step_vx"] == [10.0, 20.0]
+    assert 0.99 <= rep_aniso["ratio"][0] <= 1.01 and 0.99 <= rep_aniso["ratio"][1] <= 1.01
+    # Swapped axes must fail
+    (aniso / "meta.json").write_text(json.dumps({"scale": [0.05, 0.1]}), encoding="utf-8")
+    assert check_pr2686_scale_guard(aniso)["pr2686_pass"] is False
 
     # Corrupt meta.json scale by 2x
     (m / "meta.json").write_text(json.dumps({"scale": [0.10, 0.10]}), encoding="utf-8")
@@ -79,7 +100,7 @@ def test_pr2686_scale_guard_pass_fail_and_missing_meta(tmp_path: Path) -> None:
     rep_missing = check_pr2686_scale_guard(m)
     assert rep_missing["pr2686_pass"] is False and "error" in rep_missing
 
-    # Zero / negative / wrong-length / non-numeric / non-object meta must FAIL cleanly (no uncaught TypeError)
+    # Zero / negative / wrong-length / non-numeric / non-object meta must FAIL cleanly
     for bad_meta in (
         {"scale": [0.0, 0.05]},
         {"scale": [-0.05, 0.05]},
@@ -139,7 +160,6 @@ def test_masked_normals_and_upsampling_do_not_bleed_holes() -> None:
     x = 100.0 + xx * 10.0
     y = 100.0 + yy * 10.0
     z = np.full_like(xx, 500.0)
-    # Inject both -1.0 and NaN holes
     x[0:4, 0:4] = -1.0
     y[0:4, 0:4] = -1.0
     z[0:4, 0:4] = -1.0
@@ -156,7 +176,6 @@ def test_masked_normals_and_upsampling_do_not_bleed_holes() -> None:
         x, y, z, nx, ny, nz, ok, target_vx_per_px=1.0
     )
     assert np.isfinite(x_n).all() and np.isfinite(y_n).all() and np.isfinite(z_n).all()
-    # Every valid upsampled coordinate must stay strictly inside [100, 250] (no -1.0 bleed!)
     assert float(x_n[ok_n].min()) >= 99.9
     assert float(z_n[ok_n].min()) >= 499.9 and float(z_n[ok_n].max()) <= 500.1
 
@@ -187,38 +206,34 @@ def test_non_valley_corridor_blocks_cross_sheet_and_recovers_offsheet_drift() ->
     b_drift = np.broadcast_to(b_drift, (D, H, W)).copy()
     dz_d, _, _ = compute_non_valley_corridor(b_drift, max_off=8, vx_per_px=1.0)
     assert -4.5 <= float(np.median(dz_d)) <= -3.5
-    # Moving OUT of air onto the sheet is NOT a cross-sheet valley jump
     assert compute_valley_crossing_pct(b_drift, dz_d, np.ones((H, W), dtype=bool), max_off=8) == 0.0
 
-    # Case 3: Hole half-plane (b_stack == 0 on right half) must NEVER poison adjacent valid vertices with -max_off!
+    # Case 3: Hole half-plane (b_stack == 0 on right half) must NEVER poison adjacent valid vertices
     b_hole = np.zeros((D, 64, 128), dtype=np.float32)
     b_hole[:, :, :64] = (0.85 * np.exp(-0.5 * ((offs - 0.0) / 1.2) ** 2)).astype(np.float32)
     dz_h, _, _ = compute_non_valley_corridor(b_hole, max_off=8, vx_per_px=1.0)
-    assert float(np.max(np.abs(dz_h[:, :64]))) < 0.05, f"Hole poisoned valid border: max|dz|={float(np.max(np.abs(dz_h[:, :64]))):.3f}"
+    assert float(np.max(np.abs(dz_h[:, :64]))) < 0.05
 
-    # Case 4: Off-sheet air gap between closer Sheet A (-4 vx) and brighter Sheet B (+6 vx):
-    # Must coherently snap ALL pixels to Sheet A (-4 vx), NEVER spanning both lobes or averaging to 0!
+    # Case 4: Off-sheet air gap between closer Sheet A (-4 vx) and brighter Sheet B (+6 vx)
     b_two = (
         0.82 * np.exp(-0.5 * ((offs + 4.0) / 1.1) ** 2)
         + 0.96 * np.exp(-0.5 * ((offs - 6.0) / 1.1) ** 2)
     ).astype(np.float32)
     b_two = np.broadcast_to(b_two, (D, H, W)).copy()
-    dz_two, lo_two, hi_two = compute_non_valley_corridor(b_two, max_off=8, vx_per_px=1.0)
-    assert -4.3 <= float(np.median(dz_two)) <= -3.7, f"Expected ~-4.0, got {float(np.median(dz_two)):.3f}"
-    assert float(np.max(hi_two)) <= -1.0, f"Corridor must stay strictly inside Sheet A lobe, got max hi={float(np.max(hi_two)):.2f}"
+    dz_two, _, hi_two = compute_non_valley_corridor(b_two, max_off=8, vx_per_px=1.0)
+    assert -4.3 <= float(np.median(dz_two)) <= -3.7
+    assert float(np.max(hi_two)) <= -1.0
 
-    # Case 5: Localized off-sheet blister (radius 18 px, true sheet at -4 vx) surrounded by on-sheet rim
-    # sloping down to -2.2 vx, with a closer adjacent wrap at +3.5 vx: rim continuity must hold Sheet A!
+    # Case 5: Localized off-sheet blister surrounded by on-sheet rim holds continuous Sheet A
     yy, xx = np.indices((128, 128), dtype=np.float32)
     r = np.hypot(yy - 64.0, xx - 64.0)
-    z_sheet_a = -4.0 * np.exp(-0.5 * (r / 24.0) ** 2)  # -4.0 at center (off-sheet), ~-0.5 at outer rim (on-sheet)
+    z_sheet_a = -4.0 * np.exp(-0.5 * (r / 24.0) ** 2)
     b_blister = (
         0.85 * np.exp(-0.5 * ((offs - z_sheet_a[None]) / 1.15) ** 2)
         + 0.90 * np.exp(-0.5 * ((offs - 3.5) / 1.15) ** 2)
     ).astype(np.float32)
     dz_b, _, _ = compute_non_valley_corridor(b_blister, max_off=8, vx_per_px=1.0)
-    center_med = float(np.median(dz_b[56:72, 56:72]))
-    assert center_med <= -3.0, f"Blister jumped onto +3.5 neighbor instead of continuous Sheet A (-4.0): got {center_med:.2f}"
+    assert float(np.median(dz_b[56:72, 56:72])) <= -3.0
     assert compute_valley_crossing_pct(b_blister, dz_b, np.ones((128, 128), dtype=bool), max_off=8) == 0.0
 
 
@@ -232,7 +247,7 @@ def test_dark_uint16_tile_does_not_trip_uint8_scale_guard() -> None:
         assert ensure_uint8_ct_scale(conv) is conv
 
 
-def test_sparse_tile_seam_coverage_and_nondestructive_export(tmp_path: Path) -> None:
+def test_sparse_tile_seam_coverage_and_nondestructive_export_preserves_mask(tmp_path: Path) -> None:
     for rm in (2, 8, 16):
         tiles = collect_sparse_tiles(
             np.array([97.0]), np.array([97.0]), np.array([97.0]), (512, 512, 512), side=128, stride_tile=96, ray_margin=rm
@@ -244,24 +259,55 @@ def test_sparse_tile_seam_coverage_and_nondestructive_export(tmp_path: Path) -> 
             for z0, y0, x0 in tiles
         )
 
-    src = _make_mesh(tmp_path / "src_mesh", shape=(16, 16), step=10.0, scale=[0.1, 0.1], with_normals=True, with_bbox=True)
+    mask = np.full((16, 16), 255, dtype=np.uint8)
+    mask[:3, :3] = 0
+    src = _make_mesh(
+        tmp_path / "src_mesh",
+        shape=(16, 16),
+        step=10.0,
+        scale=[0.1, 0.1],
+        with_normals=True,
+        with_bbox=True,
+        mask=mask,
+    )
     dst = tmp_path / "repaired_mesh"
     dz = np.full((16, 16), 2.5, dtype=np.float32)
     export_repaired_tifxyz(src, dst, dz, {"verdict": "TEST_OK"})
 
     assert np.allclose(tifffile.imread(src / "z.tif"), 500.0)
-    assert np.allclose(tifffile.imread(dst / "z.tif"), 502.5, atol=1e-4)
+    surf_dst = tifxyz.read(dst)
+    assert not surf_dst.valid[:3, :3].any()
+    assert surf_dst.valid[3:, 3:].all()
+    assert np.allclose(surf_dst.xyz[surf_dst.valid, 2], 502.5, atol=1e-4)
     assert check_pr2686_scale_guard(dst)["pr2686_pass"] is True
     meta_dst = json.loads((dst / "meta.json").read_text(encoding="utf-8"))
     assert abs(meta_dst["bbox"][0][2] - 502.5) < 1e-3
-    assert np.allclose(tifffile.imread(dst / "nz.tif"), 1.0, atol=1e-4)
+    assert np.allclose(tifffile.imread(dst / "nz.tif")[surf_dst.valid], 1.0, atol=1e-4)
     with pytest.raises(ValueError, match="in-place overwrite"):
         export_repaired_tifxyz(src, src, dz, {})
 
 
-def test_cli_validation_and_check_only(tmp_path: Path) -> None:
+def test_cli_validation_and_check_only_lazy_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     m = _make_mesh(tmp_path / "mesh", step=20.0, scale=[0.05, 0.05])
-    assert cli_main([str(m), "--check-only"]) == 0
+
+    # Prove --check-only works without cv2, scipy, torch, tifffile, or safetensors
+    blocked = {"cv2", "scipy", "torch", "tifffile", "safetensors"}
+    for mod_name in list(sys.modules):
+        if mod_name in {"vesuvius.fix_airgaps", "vesuvius.fix_airgaps.cli", "vesuvius.fix_airgaps.repair", "vesuvius.fix_airgaps.corridor_refine"}:
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    real_import = builtins.__import__
+
+    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        top = name.split(".", 1)[0]
+        if level == 0 and top in blocked:
+            raise ImportError(f"blocked optional dependency: {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    import vesuvius.fix_airgaps.cli as fresh_cli
+
+    assert fresh_cli.main([str(m), "--check-only"]) == 0
+    monkeypatch.undo()
 
     with pytest.raises(SystemExit) as exc1:
         cli_main([str(m), "--fix"])
@@ -283,8 +329,6 @@ def test_cli_validation_and_check_only(tmp_path: Path) -> None:
         cli_main([str(m), "--valley-thr", "1.0"])
     assert exc5.value.code == 2
 
-    from vesuvius.fix_airgaps import CorridorConfig
-
     z = np.arange(-8, 9, dtype=np.float32)[:, None, None]
     b_st = np.broadcast_to(np.exp(-0.5 * ((z - 2.5) / 1.4) ** 2), (17, 48, 48)).astype(np.float32).copy()
     dz_c, lo_c, hi_c = compute_non_valley_corridor(b_st, config=CorridorConfig(max_off=8, voxel_um=4.0))
@@ -292,64 +336,187 @@ def test_cli_validation_and_check_only(tmp_path: Path) -> None:
     assert (lo_c <= dz_c + 1e-5).all() and (dz_c <= hi_c + 1e-5).all()
 
 
-def test_zarr_io_local_s3_and_error_handling(tmp_path: Path) -> None:
-    assert _s3_to_https("s3://my-bucket/path/vol.zarr") == "https://my-bucket.s3.amazonaws.com/path/vol.zarr"
-    assert (
-        _s3_to_https("s3://vesuvius-challenge-open-data/scroll1/vol.zarr")
-        == "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/scroll1/vol.zarr"
+def test_load_atlas_checkpoint_partial_and_full_backbone(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from torch import nn
+    from vesuvius.fix_airgaps.repair import _load_atlas_checkpoint
+
+    base_download_calls = {"count": 0}
+
+    class _FakeBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(2, 2), nn.Linear(2, 2)])
+
+    class _FakeDecoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.band = nn.Linear(2, 2)
+
+    class _FakeAtlasMiniH(nn.Module):
+        def __init__(self, grad_checkpointing: bool = False) -> None:
+            super().__init__()
+            base_download_calls["count"] += 1
+            self.backbone = _FakeBackbone()
+            self.decoder = _FakeDecoder()
+
+    fake_mod = SimpleNamespace(
+        BACKBONE={},
+        build_backbone=lambda cfg: _FakeBackbone(),
+        Decoder=_FakeDecoder,
+        AtlasMiniH=_FakeAtlasMiniH,
     )
 
-    with pytest.raises(FileNotFoundError):
-        FastScrollZarr(str(tmp_path / "does_not_exist.zarr"))
-
-    # Create a tiny local Zarr v2 array and verify exact readback
-    zdir = tmp_path / "tiny.zarr" / "0"
-    zdir.mkdir(parents=True)
-    spec = {
-        "chunks": [4, 4, 4],
-        "compressor": None,
-        "dtype": "|u1",
-        "fill_value": 0,
-        "filters": None,
-        "order": "C",
-        "shape": [8, 8, 8],
-        "zarr_format": 2,
+    # 1. Partial Qualzz/atlas-mini-h checkpoint (decoder + last block only): must load with strict=False!
+    ref = _FakeAtlasMiniH()
+    base_download_calls["count"] = 0
+    partial_sd = {
+        k: v + 1.0
+        for k, v in ref.state_dict().items()
+        if k.startswith("decoder.") or k.startswith("backbone.blocks.1.")
     }
-    (zdir / ".zarray").write_text(json.dumps(spec), encoding="utf-8")
-    blk = np.arange(64, dtype=np.uint8).reshape(4, 4, 4)
-    (zdir / "0.0.0").write_bytes(blk.tobytes())
-    r = FastScrollZarr(str(tmp_path / "tiny.zarr"), level="0")
-    out = r.read(0, 6, 0, 6, 0, 6)
-    assert out.shape == (6, 6, 6)
-    assert np.array_equal(out[:4, :4, :4], blk)
-    assert np.all(out[4:, :, :] == 0)
+    p_partial = tmp_path / "atlas_partial.pt"
+    torch.save(partial_sd, p_partial)
+    model_p, is_plus_p, has_aff_p = _load_atlas_checkpoint(fake_mod, str(p_partial), torch.device("cpu"))
+    assert not is_plus_p and not has_aff_p
+    assert base_download_calls["count"] == 1
+    assert torch.allclose(model_p.decoder.band.weight, partial_sd["decoder.band.weight"])
 
-    # HTTP 403 must raise RuntimeError and NOT write a 0-byte sentinel file
-    spec_bytes = json.dumps(spec).encode("utf-8")
+    # 2. Unexpected keys or missing non-backbone (decoder / head) keys must raise RuntimeError
+    bad_sd = dict(partial_sd, **{"unexpected.weight": torch.zeros(2)})
+    p_bad = tmp_path / "atlas_bad.pt"
+    torch.save(bad_sd, p_bad)
+    with pytest.raises(RuntimeError, match="Unexpected keys"):
+        _load_atlas_checkpoint(fake_mod, str(p_bad), torch.device("cpu"))
 
-    class _FakeResp:
-        def __init__(self, b: bytes):
-            self._b = b
+    missing_dec_sd = {k: v for k, v in partial_sd.items() if k != "decoder.band.bias"}
+    p_missing_dec = tmp_path / "atlas_missing_dec.pt"
+    torch.save(missing_dec_sd, p_missing_dec)
+    with pytest.raises(RuntimeError, match="Missing required non-backbone keys"):
+        _load_atlas_checkpoint(fake_mod, str(p_missing_dec), torch.device("cpu"))
 
-        def read(self) -> bytes:
-            return self._b
+    # 3. Full-backbone plain AtlasMiniH checkpoint skips base download and loads strict=True
+    base_download_calls["count"] = 0
+    full_sd = {k: v + 2.0 for k, v in ref.state_dict().items()}
+    p_full = tmp_path / "atlas_full.pt"
+    torch.save(full_sd, p_full)
+    model_f, is_plus_f, has_aff_f = _load_atlas_checkpoint(fake_mod, str(p_full), torch.device("cpu"))
+    assert not is_plus_f and not has_aff_f
+    assert base_download_calls["count"] == 0
+    assert torch.allclose(model_f.backbone.blocks[0].weight, full_sd["backbone.blocks.0.weight"])
 
-        def __enter__(self):
-            return self
+    # 4. Full-backbone and partial AtlasMiniHPlus checkpoints
+    base_download_calls["count"] = 0
+    from vesuvius.fix_airgaps.repair import _build_atlas_plus
 
-        def __exit__(self, *a):
-            return False
+    ref_plus = _build_atlas_plus(fake_mod, use_aff=True, use_off=False, load_base_weights=False)
+    p_plus = tmp_path / "atlas_plus.pt"
+    torch.save(ref_plus.state_dict(), p_plus)
+    _, is_plus_ok, has_aff_ok = _load_atlas_checkpoint(fake_mod, str(p_plus), torch.device("cpu"))
+    assert is_plus_ok and has_aff_ok
+    assert base_download_calls["count"] == 0
 
-    def _fake_urlopen(url: str, timeout: int = 30):
-        if url.endswith(".zarray"):
-            return _FakeResp(spec_bytes)
-        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+    # Partial Plus missing base.decoder.* must raise RuntimeError (never silently keep random decoder!)
+    partial_plus_missing = {
+        k: v
+        for k, v in ref_plus.state_dict().items()
+        if k.startswith("aff_head.") or k.startswith("base.backbone.blocks.1.")
+    }
+    p_plus_missing = tmp_path / "atlas_plus_missing.pt"
+    torch.save(partial_plus_missing, p_plus_missing)
+    with pytest.raises(RuntimeError, match="Missing required non-backbone keys"):
+        _load_atlas_checkpoint(fake_mod, str(p_plus_missing), torch.device("cpu"))
 
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-        rr = FastScrollZarr("https://example.com/v.zarr", level="0", cache_root=tmp_path / "zcache")
-        with pytest.raises(RuntimeError, match="HTTP 403"):
-            rr._get_chunk(0, 0, 0)
-        assert not (rr.cache_dir / "0_0_0.raw").exists()
+
+def test_verify_and_repair_tifxyz_end_to_end_cpu(tmp_path: Path) -> None:
+    """End-to-end CPU integration test exercising vc_reader Zarr/tifxyz/grid/resident + --fix export."""
+    pytest.importorskip("torch")
+
+    # 1. Synthetic 128^3 Zarr volume with a single papyrus sheet at z = 64
+    vol = np.full((128, 128, 128), 18, dtype=np.uint8)
+    z_ax = np.arange(128, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    fiber = 1.0 + 0.25 * np.sin(2.0 * np.pi * yy / 6.0)
+    sheet_ct = 18.0 + 185.0 * np.exp(-0.5 * ((z_ax - 64.0) / 1.4) ** 2) * fiber[None]
+    vol = np.clip(np.rint(sheet_ct), 0, 255).astype(np.uint8)
+
+    zarr_root = tmp_path / "scroll.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(64, 64, 64), dtype="u1")[:] = vol
+
+    # 2. Drifted .tifxyz mesh sitting in dark air at z = 60 (4 vx off the z=64 sheet)
+    rows, cols = 20, 20
+    gy, gx = np.indices((rows, cols), dtype=np.float32)
+    xyz = np.stack([20.0 + gx * 4.0, 20.0 + gy * 4.0, np.full_like(gx, 60.0)], axis=-1).astype(np.float32)
+    mesh_dir = tmp_path / "drifted.tifxyz"
+    tifxyz.write(mesh_dir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+
+    # 3. Lightweight pure-CPU stub atlas-mini-h/model.py
+    atlas_dir = tmp_path / "stub_atlas"
+    atlas_dir.mkdir()
+    (atlas_dir / "model.py").write_text(
+        "import torch\n"
+        "from torch import nn\n"
+        "class AtlasMiniH(nn.Module):\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls):\n"
+        "        return cls()\n"
+        "    def forward(self, ct):\n"
+        "        # High band logit where CT intensity indicates papyrus (>100)\n"
+        "        b_log = ((ct.float() - 100.0) / 15.0).unsqueeze(1)\n"
+        "        nrm = torch.zeros((ct.shape[0], 3, *ct.shape[1:]), dtype=torch.float32, device=ct.device)\n"
+        "        nrm[:, 2] = 1.0\n"
+        "        return b_log, nrm\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_verified"
+    rep = verify_and_repair_tifxyz(
+        mesh_dir,
+        str(zarr_root),
+        out_dir=out_dir,
+        atlas_dir=atlas_dir,
+        max_off=8,
+        voxel_um=9.362,
+        device="cpu",
+        fix=True,
+    )
+
+    assert rep["scale_guard"]["pr2686_pass"] is True
+    assert rep["mean_sheet_prob_repaired"] > rep["mean_sheet_prob_raw"] + 0.35
+    assert rep["repair_valley_crossing_pct"] == 0.0
+    assert (out_dir / "same_sheet_verification.png").is_file()
+    assert (out_dir / "same_sheet_report.json").is_file()
+    rep_dir = out_dir / "repaired_tifxyz"
+    assert (rep_dir / "meta.json").is_file()
+
+    # Original mesh is untouched; repaired mesh snapped from z=60 to z~64
+    src_back = tifxyz.read(mesh_dir)
+    rep_back = tifxyz.read(rep_dir)
+    assert np.allclose(src_back.xyz[..., 2], 60.0)
+    med_z = float(np.median(rep_back.xyz[rep_back.valid, 2]))
+    assert 63.0 <= med_z <= 65.0, f"Expected repaired z near 64.0, got {med_z:.2f}"
+
+    # 4. Pyramid level 1 (2x downsampled Zarr): mesh in level-0 coords (z=60 -> lvl1 z=30, sheet at lvl1 z=32 -> level-0 z=64)
+    vol_l1 = vol[::2, ::2, ::2]
+    ZarrWriter.create(zarr_root / "1", shape=vol_l1.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol_l1
+    out_l1 = tmp_path / "out_verified_l1"
+    rep_l1 = verify_and_repair_tifxyz(
+        mesh_dir,
+        str(zarr_root),
+        out_dir=out_l1,
+        atlas_dir=atlas_dir,
+        zarr_level="1",
+        max_off=6,
+        voxel_um=9.362,
+        device="cpu",
+        fix=True,
+    )
+    assert rep_l1["scale_guard"]["pr2686_pass"] is True
+    assert rep_l1["zarr_level"] == "1"
+    rep_l1_back = tifxyz.read(out_l1 / "repaired_tifxyz")
+    med_z_l1 = float(np.median(rep_l1_back.xyz[rep_l1_back.valid, 2]))
+    assert 62.5 <= med_z_l1 <= 65.5, f"Expected level-1 repaired z near 64.0, got {med_z_l1:.2f}"
 
 
 def test_adaptive_pocket_snap_and_papyrus_core_guard() -> None:
@@ -380,8 +547,6 @@ def test_adaptive_pocket_snap_and_papyrus_core_guard() -> None:
 
 def test_thin_sheet_corridor_distant_corner_and_config_parity() -> None:
     """Verify thin 20 um sheet keeps non-zero corridor, distant off-sheet corner is strictly local, and default parity."""
-    from vesuvius.fix_airgaps import CorridorConfig
-
     D, H, W = 17, 64, 64
     z = np.arange(-8, 9, dtype=np.float32)[:, None, None]
     b_thin = np.broadcast_to(np.exp(-0.5 * ((z - 0.0) / 0.75) ** 2), (D, H, W)).astype(np.float32).copy()
@@ -400,8 +565,6 @@ def test_thin_sheet_corridor_distant_corner_and_config_parity() -> None:
 
 def test_opposite_wrap_cliff_guard_and_slope_limited_smoothing() -> None:
     """Verify off-sheet cliff teleportation guard and anisotropic slope-limited smoothing."""
-    from vesuvius.fix_airgaps import smooth_dz_slope_limited
-
     D, H, W = 17, 128, 128
     max_off = 8
     z = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
@@ -432,13 +595,8 @@ def test_opposite_wrap_cliff_guard_and_slope_limited_smoothing() -> None:
     assert float(np.abs(cliff_sm[:8, :]).max()) == 0.0
 
 
-def test_benign_blister_endpoint_upsample_inward_normals_and_zarr_resilience(tmp_path: Path) -> None:
-    """Adversarial regression suite for fix_airgaps P0/P1 blind spots:
-    1. Benign single-sheet blister (-3.5 vx) with +1.0 vx on-sheet rim is NOT falsely rejected.
-    2. upsample_tifxyz_to_native is endpoint-aligned (zero flat border duplication) & NaN-hole safe.
-    3. export_repaired_tifxyz sign-aligns fallback normals on inward-facing (nz=-1) meshes & clamps >= 0.
-    4. FastScrollZarr accepts str cache_root, validates 3D shape, and _to_uint8_ct handles signed int16.
-    """
+def test_benign_blister_endpoint_upsample_inward_normals_and_ct_resilience(tmp_path: Path) -> None:
+    """Adversarial regression suite for fix_airgaps blind spots."""
     from vesuvius.fix_airgaps.repair import _to_uint8_ct
 
     # 1. Benign single-sheet blister
@@ -450,7 +608,7 @@ def test_benign_blister_endpoint_upsample_inward_normals_and_zarr_resilience(tmp
     dz_b, _, _ = compute_non_valley_corridor(b_blister, max_off=8, voxel_um=9.362)
     assert float(dz_b[64, 64]) <= -2.5
 
-    # 2. Endpoint-aligned native upsampling + NaN/Inf hole safety (zero RuntimeWarning)
+    # 2. Endpoint-aligned native upsampling + NaN/Inf hole safety
     gy, gx = np.indices((17, 17), dtype=np.float32)
     x_g, y_g, z_g = 100.0 + gx * 16.0, 200.0 + gy * 16.0, np.full_like(gx, 50.0)
     ok_g = np.ones((17, 17), dtype=bool)
@@ -482,7 +640,7 @@ def test_benign_blister_endpoint_upsample_inward_normals_and_zarr_resilience(tmp
     z_rep = tifffile.imread(dst_dir / "z.tif")
     assert abs(float(z_rep[8, 8]) - 495.0) < 0.25
 
-    # 4. Signed int16 CT scaling (no black/white clipping) & NaN-safe valley crossing
+    # 4. Signed int16 CT scaling & NaN-safe valley crossing
     s16 = np.array([-32768, 0, 32767], dtype=np.int16)
     u8 = _to_uint8_ct(s16)
     assert u8.dtype == np.uint8 and int(u8[0]) == 0 and 120 <= int(u8[1]) <= 135 and int(u8[2]) == 255
@@ -494,8 +652,6 @@ def test_benign_blister_endpoint_upsample_inward_normals_and_zarr_resilience(tmp
 
 def test_export_uv_step_narrow_pocket_crack_mask_and_pr2686_10pct(tmp_path: Path) -> None:
     """Verify endpoint-aligned export (uv_step & narrow pocket), 2-px crack isolation, and +-10% PR #2686 tolerance."""
-    from vesuvius.fix_airgaps import check_pr2686_scale_guard, smooth_dz_slope_limited
-
     # 1. uv_step=4 registration on 100-col grid
     src_uv = tmp_path / "uv_src.tifxyz"
     dst_uv = tmp_path / "uv_dst.tifxyz"

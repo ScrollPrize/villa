@@ -12,8 +12,8 @@ from typing import Any
 
 import cv2
 import numpy as np
-import tifffile
-from scipy.ndimage import map_coordinates
+from vc_reader import grid, images, resident, tifxyz
+from vc_reader.reader import open_zarr
 
 from .corridor_refine import (
     _fill_invalid_nearest,
@@ -26,7 +26,12 @@ from .corridor_refine import (
     upsample_tifxyz_to_native,
 )
 from .scale_guard import check_pr2686_scale_guard, ensure_uint8_ct_scale, valid_tifxyz_mask
-from .zarr_io import FastScrollZarr
+
+# Row-major 3x4 map from level-k XYZ points to ZYX array indices (identity up to axis reversal).
+_LEVEL_XYZ_TO_ZYX_MAP = np.array(
+    [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+    dtype=np.float64,
+)
 
 
 def collect_sparse_tiles(
@@ -66,6 +71,48 @@ def collect_sparse_tiles(
     return sorted(tiles_set)
 
 
+def _load_surface_and_normals(
+    tdir: Path,
+    *,
+    uv_step: int = 1,
+) -> tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Load a .tifxyz surface via ``vc_reader.tifxyz.read`` and return hole-safe unit normals."""
+    tdir = Path(tdir)
+    surf = tifxyz.read(tdir)
+    xyz = surf.xyz
+    x = np.asarray(xyz[..., 0][::uv_step, ::uv_step], dtype=np.float32)
+    y = np.asarray(xyz[..., 1][::uv_step, ::uv_step], dtype=np.float32)
+    z = np.asarray(xyz[..., 2][::uv_step, ::uv_step], dtype=np.float32)
+    ok = np.asarray(surf.valid[::uv_step, ::uv_step], dtype=bool) & valid_tifxyz_mask(x, y, z)
+
+    has_normals = (tdir / "nx.tif").is_file() and (tdir / "ny.tif").is_file() and (tdir / "nz.tif").is_file()
+    if has_normals:
+        nx = np.asarray(images.read(tdir / "nx.tif"), dtype=np.float32)[::uv_step, ::uv_step]
+        ny = np.asarray(images.read(tdir / "ny.tif"), dtype=np.float32)[::uv_step, ::uv_step]
+        nz = np.asarray(images.read(tdir / "nz.tif"), dtype=np.float32)[::uv_step, ::uv_step]
+        n_fin = ok & np.isfinite(nx) & np.isfinite(ny) & np.isfinite(nz)
+        nL = np.sqrt(np.where(n_fin, nx**2 + ny**2 + nz**2, 0.0))
+        good_n = n_fin & (nL > 1e-6)
+        if not good_n.all():
+            fx, fy, fz = compute_masked_normals(x, y, z, ok)
+            if good_n.any():
+                nx_u = nx[good_n] / np.maximum(nL[good_n], 1e-6)
+                ny_u = ny[good_n] / np.maximum(nL[good_n], 1e-6)
+                nz_u = nz[good_n] / np.maximum(nL[good_n], 1e-6)
+                if float(np.median(nx_u * fx[good_n] + ny_u * fy[good_n] + nz_u * fz[good_n])) < 0.0:
+                    fx, fy, fz = -fx, -fy, -fz
+            nx = np.where(good_n, nx / np.maximum(nL, 1e-6), fx)
+            ny = np.where(good_n, ny / np.maximum(nL, 1e-6), fy)
+            nz = np.where(good_n, nz / np.maximum(nL, 1e-6), fz)
+        else:
+            nx, ny, nz = nx / nL, ny / nL, nz / nL
+        nx, ny, nz = np.where(ok, nx, 0.0), np.where(ok, ny, 0.0), np.where(ok, nz, 0.0)
+    else:
+        nx, ny, nz = compute_masked_normals(x, y, z, ok)
+
+    return surf, x, y, z, nx, ny, nz, ok, has_normals
+
+
 def export_repaired_tifxyz(
     src_tdir: Path,
     dst_tdir: Path,
@@ -86,36 +133,8 @@ def export_repaired_tifxyz(
     step = int(uv_step)
     if step < 1:
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
-    dst_tdir.mkdir(parents=True, exist_ok=True)
-    x = tifffile.imread(src_tdir / "x.tif").astype(np.float32)
-    y = tifffile.imread(src_tdir / "y.tif").astype(np.float32)
-    z = tifffile.imread(src_tdir / "z.tif").astype(np.float32)
-    ok = valid_tifxyz_mask(x, y, z)
 
-    has_normals = (src_tdir / "nx.tif").exists() and (src_tdir / "ny.tif").exists() and (src_tdir / "nz.tif").exists()
-    if has_normals:
-        nx = tifffile.imread(src_tdir / "nx.tif").astype(np.float32)
-        ny = tifffile.imread(src_tdir / "ny.tif").astype(np.float32)
-        nz = tifffile.imread(src_tdir / "nz.tif").astype(np.float32)
-        n_fin = ok & np.isfinite(nx) & np.isfinite(ny) & np.isfinite(nz)
-        nL = np.sqrt(np.where(n_fin, nx**2 + ny**2 + nz**2, 0.0))
-        good_n = n_fin & (nL > 1e-6)
-        if not good_n.all():
-            fx, fy, fz = compute_masked_normals(x, y, z, ok)
-            if good_n.any():
-                nx_u = nx[good_n] / np.maximum(nL[good_n], 1e-6)
-                ny_u = ny[good_n] / np.maximum(nL[good_n], 1e-6)
-                nz_u = nz[good_n] / np.maximum(nL[good_n], 1e-6)
-                if float(np.median(nx_u * fx[good_n] + ny_u * fy[good_n] + nz_u * fz[good_n])) < 0.0:
-                    fx, fy, fz = -fx, -fy, -fz
-            nx = np.where(good_n, nx / np.maximum(nL, 1e-6), fx)
-            ny = np.where(good_n, ny / np.maximum(nL, 1e-6), fy)
-            nz = np.where(good_n, nz / np.maximum(nL, 1e-6), fz)
-        else:
-            nx, ny, nz = nx / nL, ny / nL, nz / nL
-        nx, ny, nz = np.where(ok, nx, 0.0), np.where(ok, ny, 0.0), np.where(ok, nz, 0.0)
-    else:
-        nx, ny, nz = compute_masked_normals(x, y, z, ok)
+    surf, x, y, z, nx, ny, nz, ok, has_normals = _load_surface_and_normals(src_tdir, uv_step=1)
 
     dz_f = np.asarray(dz_grid, dtype=np.float32)
     H_orig, W_orig = x.shape
@@ -138,30 +157,34 @@ def export_repaired_tifxyz(
         map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
         map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
         dz_g = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), x).astype(np.float32)
-    y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), y).astype(np.float32)
-    z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), z).astype(np.float32)
 
-    tifffile.imwrite(dst_tdir / "x.tif", x_new, compression="zlib")
-    tifffile.imwrite(dst_tdir / "y.tif", y_new, compression="zlib")
-    tifffile.imwrite(dst_tdir / "z.tif", z_new, compression="zlib")
+    x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
+    y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
+    z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
+    xyz_new = np.ascontiguousarray(np.stack([x_new, y_new, z_new], axis=-1), dtype=np.float32)
+
+    channels: dict[str, np.ndarray] | None = None
     if has_normals:
         nx_new, ny_new, nz_new = compute_masked_normals(x_new, y_new, z_new, ok)
         dot = nx_new * nx + ny_new * ny + nz_new * nz
         flip = np.where(dot < 0.0, -1.0, 1.0).astype(np.float32)
-        tifffile.imwrite(dst_tdir / "nx.tif", (nx_new * flip).astype(np.float32), compression="zlib")
-        tifffile.imwrite(dst_tdir / "ny.tif", (ny_new * flip).astype(np.float32), compression="zlib")
-        tifffile.imwrite(dst_tdir / "nz.tif", (nz_new * flip).astype(np.float32), compression="zlib")
+        channels = {
+            "nx": np.ascontiguousarray(nx_new * flip, dtype=np.float32),
+            "ny": np.ascontiguousarray(ny_new * flip, dtype=np.float32),
+            "nz": np.ascontiguousarray(nz_new * flip, dtype=np.float32),
+        }
 
-    meta_p = src_tdir / "meta.json"
-    meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
-    if "bbox" in meta and ok.any():
-        meta["bbox"] = [
-            [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
-            [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
-        ]
-    meta["fix_airgaps"] = report
-    (dst_tdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    extra = dict(surf.extra) if isinstance(surf.extra, dict) else {}
+    extra["fix_airgaps"] = report
+    repaired = tifxyz.Surface(
+        xyz_new,
+        mask=np.ascontiguousarray(ok, dtype=np.uint8),
+        scale=surf.scale,
+        uuid=surf.uuid,
+        area=surf.area,
+        extra=extra,
+    )
+    tifxyz.write(dst_tdir, repaired, mask=True, overwrite=True, channels=channels)
 
 
 def _load_atlas_module(atlas_dir: Path) -> Any:
@@ -183,7 +206,15 @@ def _load_atlas_module(atlas_dir: Path) -> Any:
     return mod
 
 
-def _build_atlas_plus(atlas_mod: Any, use_aff: bool, use_off: bool, load_base_weights: bool = True) -> Any:
+def _can_build_base_shell(atlas_mod: Any) -> bool:
+    return (
+        hasattr(atlas_mod, "build_backbone")
+        and hasattr(atlas_mod, "BACKBONE")
+        and hasattr(atlas_mod, "Decoder")
+    )
+
+
+def _build_atlas_base_shell(atlas_mod: Any) -> Any:
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -196,16 +227,35 @@ def _build_atlas_plus(atlas_mod: Any, use_aff: bool, use_off: bool, load_base_we
             self.backbone.embed_skip_grid_start = 0
             self.decoder = atlas_mod.Decoder()
 
+        def forward(self, ct: torch.Tensor):
+            x_in = atlas_mod.standardise(ct)
+            b, _, d, h, w = x_in.shape
+            features = self.backbone.forward_features(x_in)
+            tokens = features["x_norm_patchtokens"].transpose(1, 2).reshape(b, 480, d // 8, h // 8, w // 8)
+            skips = features["embed_skips"][:3]
+            dec = self.decoder
+            x = dec.bottom(dec.tokens(tokens))
+            x = dec.block2(torch.cat((dec.up2(x), dec.skip2(skips[2])), 1))
+            x = dec.block1(torch.cat((dec.up1(x), dec.skip1(skips[1])), 1))
+            x = dec.block0(torch.cat((dec.up0(x), dec.skip0(skips[0]), x_in.to(x.dtype)), 1))
+            x = dec.refine(x)
+            band = dec.band(x).float()
+            norm = F.normalize(dec.normal(x).float(), dim=1, eps=1e-6)
+            return band, norm
+
+    return _BaseShell()
+
+
+def _build_atlas_plus(atlas_mod: Any, use_aff: bool, use_off: bool, load_base_weights: bool = True) -> Any:
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+
     class _AtlasPlus(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            can_skip_base = (
-                not load_base_weights
-                and hasattr(atlas_mod, "build_backbone")
-                and hasattr(atlas_mod, "BACKBONE")
-                and hasattr(atlas_mod, "Decoder")
-            )
-            self.base = _BaseShell() if can_skip_base else atlas_mod.AtlasMiniH(grad_checkpointing=False)
+            can_skip_base = (not load_base_weights) and _can_build_base_shell(atlas_mod)
+            self.base = _build_atlas_base_shell(atlas_mod) if can_skip_base else atlas_mod.AtlasMiniH(grad_checkpointing=False)
             self.use_aff = use_aff
             self.use_off = use_off
             if use_aff:
@@ -244,6 +294,82 @@ def _build_atlas_plus(atlas_mod: Any, use_aff: bool, use_off: bool, load_base_we
     return _AtlasPlus()
 
 
+def _load_atlas_checkpoint(atlas_mod: Any, ckpt_path: str, dev: Any) -> tuple[Any, bool, bool]:
+    """Load an AtlasMiniH / AtlasMiniHPlus checkpoint (full-backbone or official partial overlay)."""
+    import torch
+
+    if not ckpt_path:
+        return atlas_mod.AtlasMiniH.from_pretrained().to(dev).eval(), False, False
+
+    ckp = Path(ckpt_path).expanduser()
+    if not ckp.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {ckp}")
+    with open(ckp, "rb") as fh:
+        hdr = fh.read(10)
+    is_st = ckp.suffix.lower() == ".safetensors" or (
+        len(hdr) >= 10 and 2 <= int.from_bytes(hdr[:8], "little") <= 100_000_000 and hdr[8:9] == b"{"
+    )
+    if is_st:
+        try:
+            from safetensors.torch import load_file
+        except ImportError as exc:
+            raise ImportError(
+                "Loading .safetensors checkpoints requires `safetensors` (`pip install safetensors`)."
+            ) from exc
+        sd = load_file(str(ckp), device="cpu")
+    else:
+        ck = torch.load(str(ckp), map_location="cpu", weights_only=True)
+        sd = ck.get("ema") or ck.get("model") or ck.get("state_dict") or ck if isinstance(ck, dict) else ck
+
+    if not isinstance(sd, dict) or not sd:
+        raise ValueError(f"Checkpoint at {ckp} does not contain a non-empty state_dict.")
+
+    if any(k.startswith("base.") for k in sd):
+        has_aff = any(k.startswith("aff_head.") for k in sd)
+        has_off = any(k.startswith("off_head.") for k in sd)
+        has_full_bb = any(k.startswith("base.backbone.blocks.0.") for k in sd)
+        model = _build_atlas_plus(
+            atlas_mod,
+            use_aff=has_aff,
+            use_off=has_off,
+            load_base_weights=not has_full_bb,
+        ).to(dev)
+        if has_full_bb:
+            model.load_state_dict(sd, strict=True)
+        else:
+            incompatible = model.load_state_dict(sd, strict=False)
+            if incompatible.unexpected_keys:
+                raise RuntimeError(
+                    f"Unexpected keys in partial AtlasMiniHPlus checkpoint: {incompatible.unexpected_keys[:8]}"
+                )
+            bad_missing = [k for k in incompatible.missing_keys if not k.startswith("base.backbone.")]
+            if bad_missing:
+                raise RuntimeError(
+                    f"Missing required non-backbone keys in partial AtlasMiniHPlus checkpoint: {bad_missing[:8]}"
+                )
+        return model.eval(), True, has_aff
+
+    has_full_bb = any(k.startswith("backbone.blocks.0.") for k in sd)
+    if has_full_bb and _can_build_base_shell(atlas_mod):
+        model = _build_atlas_base_shell(atlas_mod).to(dev)
+        model.load_state_dict(sd, strict=True)
+    else:
+        # Upstream Qualzz/atlas-mini-h checkpoints release only the decoder and last four backbone
+        # blocks and load onto the base DINOvol backbone with strict=False.
+        model = atlas_mod.AtlasMiniH(grad_checkpointing=False).to(dev)
+        incompatible = model.load_state_dict(sd, strict=False)
+        if incompatible.unexpected_keys:
+            raise RuntimeError(
+                f"Unexpected keys in AtlasMiniH checkpoint: {incompatible.unexpected_keys[:8]}"
+            )
+        bad_missing = [k for k in incompatible.missing_keys if not k.startswith("backbone.")]
+        if bad_missing:
+            raise RuntimeError(
+                f"Missing required non-backbone keys in AtlasMiniH checkpoint: {bad_missing[:8]}"
+            )
+    return model.eval(), False, False
+
+
 def _select_device_and_amp(device_str: str):
     import torch
 
@@ -271,6 +397,26 @@ def _to_uint8_ct(sub: np.ndarray) -> np.ndarray:
             return np.rint(sf).clip(0.0, 255.0).astype(np.uint8)
         return sf
     return sub.astype(np.float32)
+
+
+def _ct_stack_to_uint8(ct_raw: np.ndarray, src_dtype: np.dtype) -> np.ndarray:
+    """Convert float32 normal-stack samples from ``vc_reader.grid.sample_grid`` to uint8 [0..255]."""
+    ct_f = np.nan_to_num(np.asarray(ct_raw, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if src_dtype.kind == "u" and src_dtype.itemsize == 2:
+        ct_f = ct_f * (255.0 / 65535.0)
+    elif src_dtype.kind == "i" and src_dtype.itemsize == 2 and ct_f.size and float(ct_f.min()) < 0.0:
+        ct_f = (ct_f + 32768.0) * (255.0 / 65535.0)
+    return np.clip(np.rint(ct_f), 0.0, 255.0).astype(np.uint8)
+
+
+def _open_zarr_volume(zarr_url: str, zarr_level: str, cache_dir: Path | None):
+    """Open a Zarr v2/v3 multiscale level (or single-array store at level 0) via ``vc_reader``."""
+    try:
+        return open_zarr(zarr_url, level=zarr_level, cache_dir=cache_dir)
+    except (FileNotFoundError, OSError, ValueError, RuntimeError):
+        if zarr_level != "0":
+            raise
+        return open_zarr(zarr_url, cache_dir=cache_dir)
 
 
 def verify_and_repair_tifxyz(
@@ -313,170 +459,115 @@ def verify_and_repair_tifxyz(
     level_scale = float(2 ** lvl_int)
 
     t0 = time.time()
+    out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     scale_res = check_pr2686_scale_guard(tdir)
     atlas_mod = _load_atlas_module(atlas_dir)
 
-    x_g = tifffile.imread(tdir / "x.tif").astype(np.float32)[::uv_step, ::uv_step]
-    y_g = tifffile.imread(tdir / "y.tif").astype(np.float32)[::uv_step, ::uv_step]
-    z_g = tifffile.imread(tdir / "z.tif").astype(np.float32)[::uv_step, ::uv_step]
-    ok_g = valid_tifxyz_mask(x_g, y_g, z_g)
-    if (tdir / "nx.tif").exists() and (tdir / "ny.tif").exists() and (tdir / "nz.tif").exists():
-        nx_g = tifffile.imread(tdir / "nx.tif").astype(np.float32)[::uv_step, ::uv_step]
-        ny_g = tifffile.imread(tdir / "ny.tif").astype(np.float32)[::uv_step, ::uv_step]
-        nz_g = tifffile.imread(tdir / "nz.tif").astype(np.float32)[::uv_step, ::uv_step]
-        n_fin = ok_g & np.isfinite(nx_g) & np.isfinite(ny_g) & np.isfinite(nz_g)
-        nLg = np.sqrt(np.where(n_fin, nx_g**2 + ny_g**2 + nz_g**2, 0.0))
-        good_ng = n_fin & (nLg > 1e-6)
-        if not good_ng.all():
-            fx, fy, fz = compute_masked_normals(x_g, y_g, z_g, ok_g)
-            if good_ng.any():
-                nx_u = nx_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                ny_u = ny_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                nz_u = nz_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                if float(np.median(nx_u * fx[good_ng] + ny_u * fy[good_ng] + nz_u * fz[good_ng])) < 0.0:
-                    fx, fy, fz = -fx, -fy, -fz
-            nx_g = np.where(good_ng, nx_g / np.maximum(nLg, 1e-6), fx)
-            ny_g = np.where(good_ng, ny_g / np.maximum(nLg, 1e-6), fy)
-            nz_g = np.where(good_ng, nz_g / np.maximum(nLg, 1e-6), fz)
-        else:
-            nx_g, ny_g, nz_g = nx_g / nLg, ny_g / nLg, nz_g / nLg
-        nx_g, ny_g, nz_g = np.where(ok_g, nx_g, 0.0), np.where(ok_g, ny_g, 0.0), np.where(ok_g, nz_g, 0.0)
-    else:
-        nx_g, ny_g, nz_g = compute_masked_normals(x_g, y_g, z_g, ok_g)
-
+    _, x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g, _ = _load_surface_and_normals(tdir, uv_step=uv_step)
     x, y, z, nx, ny, nz, ok, eff_vx_per_px = upsample_tifxyz_to_native(
         x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g, target_vx_per_px=level_scale, max_native_side=max_native_side
     )
     H, W = x.shape
 
     dev, use_amp, amp_dtype = _select_device_and_amp(device)
-    is_plus, has_aff = False, False
-    if ckpt_path:
-        ckp = Path(ckpt_path).expanduser()
-        if not ckp.is_file():
-            raise FileNotFoundError(f"Checkpoint file not found: {ckp}")
-        with open(ckp, "rb") as _fh:
-            _hdr = _fh.read(10)
-        _is_st = ckp.suffix.lower() == ".safetensors" or (
-            len(_hdr) >= 10 and 2 <= int.from_bytes(_hdr[:8], "little") <= 100_000_000 and _hdr[8:9] == b"{"
+    model, is_plus, has_aff = _load_atlas_checkpoint(atlas_mod, ckpt_path, dev)
+
+    with _open_zarr_volume(zarr_url, zarr_level, cache_dir) as reader:
+        if len(reader.shape) != 3:
+            raise ValueError(f"Expected 3D ZYX Zarr array, got shape {reader.shape}.")
+        Z_vol, Y_vol, X_vol = (int(reader.shape[0]), int(reader.shape[1]), int(reader.shape[2]))
+
+        # Scale mesh coordinates into pyramid level space when zarr_level != "0"
+        x_lvl = np.where(ok, x / level_scale, -1.0)
+        y_lvl = np.where(ok, y / level_scale, -1.0)
+        z_lvl = np.where(ok, z / level_scale, -1.0)
+
+        # Sample raw CT normal stack directly via vc_reader.grid.sample_grid
+        xyz_lvl = np.ascontiguousarray(np.stack([x_lvl, y_lvl, z_lvl], axis=-1), dtype=np.float32)
+        nrm_xyz = np.ascontiguousarray(np.stack([nx, ny, nz], axis=-1), dtype=np.float32)
+        offsets = tuple(float(o) for o in range(-max_off, max_off + 1))
+        glevel = reader.grid_level(map=_LEVEL_XYZ_TO_ZYX_MAP)
+        ct_raw = grid.sample_grid(
+            [glevel],
+            xyz=xyz_lvl,
+            normals=nrm_xyz,
+            order=1,
+            offsets=offsets,
+            pixels=ok.astype(np.uint8),
+        ).values
+        ct_stack = _ct_stack_to_uint8(ct_raw, reader.dtype)
+
+        side = 128
+        stride_tile = min(96, max(16, side - 2 * max_off))
+        ray_m = min(max_off, (side - stride_tile) // 2)
+        tiles = collect_sparse_tiles(
+            z_lvl[ok], y_lvl[ok], x_lvl[ok], (Z_vol, Y_vol, X_vol), side=side, stride_tile=stride_tile, ray_margin=ray_m
         )
-        if _is_st:
-            from safetensors.torch import load_file
 
-            sd = load_file(str(ckp), device="cpu")
-        else:
-            ck = torch.load(str(ckp), map_location="cpu", weights_only=True)
-            sd = ck.get("ema") or ck.get("model") or ck.get("state_dict") or ck if isinstance(ck, dict) else ck
-        if any(k.startswith("base.") for k in sd):
-            has_aff = any(k.startswith("aff_head.") for k in sd)
-            has_off = any(k.startswith("off_head.") for k in sd)
-            has_full_bb = any(k.startswith("base.backbone.blocks.0.") for k in sd)
-            model = _build_atlas_plus(
-                atlas_mod,
-                use_aff=has_aff,
-                use_off=has_off,
-                load_base_weights=not has_full_bb,
-            ).to(dev)
-            model.load_state_dict(sd, strict=True)
-            is_plus = True
-        else:
-            model = atlas_mod.AtlasMiniH(grad_checkpointing=False).to(dev)
-            model.load_state_dict(sd, strict=True)
-            is_plus = False
-        model.eval()
-    else:
-        model = atlas_mod.AtlasMiniH.from_pretrained().to(dev).eval()
+        D_b = 2 * max_off + 1
+        b_sum = np.zeros((D_b, H, W), dtype=np.float32)
+        aff_sum = np.zeros((H, W), dtype=np.float32)
+        w_sum = np.zeros((H, W), dtype=np.float32)
 
-    reader = FastScrollZarr(zarr_url, level=zarr_level, cache_root=cache_dir)
-    Z_vol, Y_vol, X_vol = reader.shape
+        active_tiles: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+        for z0, y0, x0 in tiles:
+            z1, y1, x1 = z0 + side, y0 + side, x0 + side
+            in_tile = (
+                ok
+                & (z_lvl >= z0 + (0 if z0 == 0 else ray_m))
+                & (z_lvl < z1 - (0 if z1 >= Z_vol else ray_m))
+                & (y_lvl >= y0 + (0 if y0 == 0 else ray_m))
+                & (y_lvl < y1 - (0 if y1 >= Y_vol else ray_m))
+                & (x_lvl >= x0 + (0 if x0 == 0 else ray_m))
+                & (x_lvl < x1 - (0 if x1 >= X_vol else ray_m))
+            )
+            if not in_tile.any():
+                continue
+            vi, ui = np.where(in_tile)
+            active_tiles.append((z0, y0, x0, vi, ui))
 
-    # Scale mesh coordinates into pyramid level space when zarr_level != "0"
-    x_lvl = np.where(ok, x / level_scale, -1.0)
-    y_lvl = np.where(ok, y / level_scale, -1.0)
-    z_lvl = np.where(ok, z / level_scale, -1.0)
-
-    side = 128
-    stride_tile = min(96, max(16, side - 2 * max_off))
-    ray_m = min(max_off, (side - stride_tile) // 2)
-    tiles = collect_sparse_tiles(
-        z_lvl[ok], y_lvl[ok], x_lvl[ok], reader.shape, side=side, stride_tile=stride_tile, ray_margin=ray_m
-    )
-
-    D_b = 2 * max_off + 1
-    ct_sum = np.zeros((D_b, H, W), dtype=np.float32)
-    b_sum = np.zeros((D_b, H, W), dtype=np.float32)
-    aff_sum = np.zeros((H, W), dtype=np.float32)
-    w_sum = np.zeros((H, W), dtype=np.float32)
-
-    active_tiles: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
-    for z0, y0, x0 in tiles:
-        z1, y1, x1 = z0 + side, y0 + side, x0 + side
-        in_tile = (
-            ok
-            & (z_lvl >= z0 + (0 if z0 == 0 else ray_m))
-            & (z_lvl < z1 - (0 if z1 >= Z_vol else ray_m))
-            & (y_lvl >= y0 + (0 if y0 == 0 else ray_m))
-            & (y_lvl < y1 - (0 if y1 >= Y_vol else ray_m))
-            & (x_lvl >= x0 + (0 if x0 == 0 else ray_m))
-            & (x_lvl < x1 - (0 if x1 >= X_vol else ray_m))
-        )
-        if not in_tile.any():
-            continue
-        vi, ui = np.where(in_tile)
-        active_tiles.append((z0, y0, x0, vi, ui))
-
-    eff_bs = 4 if dev.type == "cuda" else 1
-    for bi in range(0, len(active_tiles), eff_bs):
-        batch = active_tiles[bi : bi + eff_bs]
-        subs = [_to_uint8_ct(reader.read(z0, z0 + side, y0, y0 + side, x0, x0 + side)) for z0, y0, x0, _, _ in batch]
-        t_in = ensure_uint8_ct_scale(torch.from_numpy(np.stack(subs, axis=0)).to(dev))
-        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
-        with torch.inference_mode(), amp_ctx:
-            if is_plus:
-                b_log, _, aff_log, _ = model(t_in)
-            else:
-                b_log, _ = model(t_in)
-                aff_log = None
-        b_probs = torch.sigmoid(b_log)[:, 0].float().cpu().numpy()
-        aff_maps = torch.sigmoid(aff_log)[:, :6].mean(dim=1).float().cpu().numpy() if aff_log is not None else None
-        for idx_b, (z0, y0, x0, vi, ui) in enumerate(batch):
-            sub = subs[idx_b]
-            b_prob = b_probs[idx_b]
-            aff_map = aff_maps[idx_b] if aff_maps is not None else None
-            wt = np.clip(
-                (1.0 - np.abs((z_lvl[vi, ui] - z0) / (side / 2.0) - 1.0))
-                * (1.0 - np.abs((y_lvl[vi, ui] - y0) / (side / 2.0) - 1.0))
-                * (1.0 - np.abs((x_lvl[vi, ui] - x0) / (side / 2.0) - 1.0)),
-                0.05,
-                1.0,
-            ).astype(np.float32)
-            sub_f = sub.astype(np.float32)
-            for k, off in enumerate(range(-max_off, max_off + 1)):
-                sz = np.clip(z_lvl[vi, ui] + off * nz[vi, ui] - z0, 0, side - 1)
-                sy = np.clip(y_lvl[vi, ui] + off * ny[vi, ui] - y0, 0, side - 1)
-                sx = np.clip(x_lvl[vi, ui] + off * nx[vi, ui] - x0, 0, side - 1)
-                ct_sum[k, vi, ui] += map_coordinates(sub_f, [sz, sy, sx], order=1, mode="nearest") * wt
-                b_sum[k, vi, ui] += map_coordinates(b_prob, [sz, sy, sx], order=1, mode="nearest") * wt
-            if aff_map is not None:
-                aff_sum[vi, ui] += (
-                    map_coordinates(
-                        aff_map,
-                        [
-                            np.clip(z_lvl[vi, ui] - z0, 0, side - 1),
-                            np.clip(y_lvl[vi, ui] - y0, 0, side - 1),
-                            np.clip(x_lvl[vi, ui] - x0, 0, side - 1),
-                        ],
-                        order=1,
-                        mode="nearest",
-                    )
-                    * wt
-                )
-            w_sum[vi, ui] += wt
+        offs_col = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None]
+        eff_bs = 4 if dev.type == "cuda" else 1
+        for bi in range(0, len(active_tiles), eff_bs):
+            batch = active_tiles[bi : bi + eff_bs]
+            regions = [((z0, y0, x0), (side, side, side)) for z0, y0, x0, _, _ in batch]
+            subs = [_to_uint8_ct(blk) for blk in reader.read_regions(regions)]
+            t_in = ensure_uint8_ct_scale(torch.from_numpy(np.stack(subs, axis=0)).to(dev))
+            amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
+            with torch.inference_mode(), amp_ctx:
+                if is_plus:
+                    b_log, _, aff_log, _ = model(t_in)
+                else:
+                    b_log, _ = model(t_in)
+                    aff_log = None
+            b_probs = torch.sigmoid(b_log)[:, 0].float().cpu().numpy()
+            aff_maps = torch.sigmoid(aff_log)[:, :6].mean(dim=1).float().cpu().numpy() if aff_log is not None else None
+            for idx_b, (z0, y0, x0, vi, ui) in enumerate(batch):
+                b_prob = b_probs[idx_b]
+                aff_map = aff_maps[idx_b] if aff_maps is not None else None
+                wt = np.clip(
+                    (1.0 - np.abs((z_lvl[vi, ui] - z0) / (side / 2.0) - 1.0))
+                    * (1.0 - np.abs((y_lvl[vi, ui] - y0) / (side / 2.0) - 1.0))
+                    * (1.0 - np.abs((x_lvl[vi, ui] - x0) / (side / 2.0) - 1.0)),
+                    0.05,
+                    1.0,
+                ).astype(np.float32)
+                sz = np.clip(z_lvl[vi, ui][None, :] + offs_col * nz[vi, ui][None, :] - float(z0), 0.0, float(side - 1))
+                sy = np.clip(y_lvl[vi, ui][None, :] + offs_col * ny[vi, ui][None, :] - float(y0), 0.0, float(side - 1))
+                sx = np.clip(x_lvl[vi, ui][None, :] + offs_col * nx[vi, ui][None, :] - float(x0), 0.0, float(side - 1))
+                pts = np.ascontiguousarray(np.stack([sz, sy, sx], axis=-1), dtype=np.float32)
+                b_vals = resident.sample_array(b_prob, pts, order=1, boundary="border")
+                b_sum[:, vi, ui] += b_vals * wt[None, :]
+                if aff_map is not None:
+                    aff_vals = resident.sample_array(aff_map, pts[max_off], order=1, boundary="border")
+                    aff_sum[vi, ui] += aff_vals * wt
+                w_sum[vi, ui] += wt
 
     valid = ok & (w_sum > 0)
+    if not valid.all():
+        ct_stack[:, ~valid] = 0
     denom = np.maximum(w_sum, 1e-6)
-    ct_stack = np.clip(ct_sum / denom[None], 0, 255).astype(np.uint8)
     b_stack = b_sum / denom[None]
     # eff_vx_per_px is measured on level-0 coordinates, so 2D physical spacing is always eff_vx_per_px * voxel_um
     dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(

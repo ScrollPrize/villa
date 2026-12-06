@@ -1,13 +1,12 @@
 """PR #2686 .tifxyz scale guard, valid-vertex mask, and uint8 [0..255] CT input guard (MIT License)."""
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import tifffile
+from vc_reader import tifxyz
 
 
 def valid_tifxyz_mask(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
@@ -61,43 +60,17 @@ def ensure_uint8_ct_scale(ct: Any) -> Any:
     return ct
 
 
-def _parse_meta_scale(meta: dict) -> tuple[float, float]:
-    if not isinstance(meta, dict):
-        raise ValueError(f"meta.json must contain a JSON object, got {type(meta).__name__}.")
-    if "scale" not in meta:
-        raise ValueError("meta.json is missing required 'scale' field.")
-    sc = meta["scale"]
-    if isinstance(sc, (list, tuple)):
-        if len(sc) != 2:
-            raise ValueError(f"meta.json 'scale' list must have length 2, got {len(sc)}.")
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in sc):
-            raise ValueError(f"meta.json 'scale' elements must be numeric, got {sc!r}.")
-        su, sv = float(sc[0]), float(sc[1])
-    elif isinstance(sc, (int, float)) and not isinstance(sc, bool):
-        su = sv = float(sc)
-    else:
-        raise ValueError(f"Unsupported meta.json 'scale' type: {type(sc).__name__}")
-    if not (math.isfinite(su) and math.isfinite(sv) and su > 0.0 and sv > 0.0):
-        raise ValueError(f"meta.json 'scale' values must be finite and > 0, got [{su}, {sv}].")
-    return su, sv
-
-
 def check_pr2686_scale_guard(tdir: Path, *, tol: float = 0.10) -> dict:
-    """PR #2686 Guard: compare meta.json declared scale against actual median 3D mesh edge spacing (default +-10%)."""
+    """PR #2686 Guard: compare declared scale against actual median 3D mesh edge spacing (default +-10%).
+
+    Reads the surface through ``vc_reader.tifxyz.read``. Note that ``vcr::tifxyz::checkScale`` in
+    ``vc_reader/src/cpp/tifxyz/tifxyz.cpp`` is not yet bound to Python, so the per-axis median edge
+    ratios are evaluated directly over the loaded surface grid here.
+    """
     tdir = Path(tdir)
-    meta_path = tdir / "meta.json"
-    if not meta_path.is_file():
-        return {
-            "declared_step_vx": None,
-            "actual_median_step_vx": None,
-            "ratio": None,
-            "pr2686_pass": False,
-            "error": f"meta.json not found in {tdir}",
-        }
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        su, sv = _parse_meta_scale(meta)
-    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        surf = tifxyz.read(tdir)
+    except (OSError, ValueError, RuntimeError) as exc:
         return {
             "declared_step_vx": None,
             "actual_median_step_vx": None,
@@ -106,20 +79,22 @@ def check_pr2686_scale_guard(tdir: Path, *, tol: float = 0.10) -> dict:
             "error": str(exc),
         }
 
-    for coord_name in ("x.tif", "y.tif", "z.tif"):
-        if not (tdir / coord_name).is_file():
-            return {
-                "declared_step_vx": None,
-                "actual_median_step_vx": None,
-                "ratio": None,
-                "pr2686_pass": False,
-                "error": f"{coord_name} not found in {tdir}",
-            }
+    # vc_reader.tifxyz stores scale as (scale_rows, scale_cols) — reversed from meta.json's [scale_x, scale_y].
+    sv, su = float(surf.scale[0]), float(surf.scale[1])
+    if not (math.isfinite(su) and math.isfinite(sv) and su > 0.0 and sv > 0.0):
+        return {
+            "declared_step_vx": None,
+            "actual_median_step_vx": None,
+            "ratio": None,
+            "pr2686_pass": False,
+            "error": f"tifxyz scale values must be finite and > 0, got [{su}, {sv}].",
+        }
 
-    x = tifffile.imread(tdir / "x.tif").astype(np.float32)
-    y = tifffile.imread(tdir / "y.tif").astype(np.float32)
-    z = tifffile.imread(tdir / "z.tif").astype(np.float32)
-    ok = valid_tifxyz_mask(x, y, z)
+    xyz = surf.xyz
+    x = xyz[..., 0]
+    y = xyz[..., 1]
+    z = xyz[..., 2]
+    ok = np.asarray(surf.valid, dtype=bool) & valid_tifxyz_mask(x, y, z)
     ok_u = ok[:, :-1] & ok[:, 1:]
     ok_v = ok[:-1, :] & ok[1:, :]
     xs = np.where(ok, x, 0.0)

@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 
-from .repair import verify_and_repair_tifxyz
 from .scale_guard import check_pr2686_scale_guard
 
 
@@ -29,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cache-dir", type=Path, default=None, help="Optional local Zarr chunk cache directory")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for report, audit PNG, and --fix .tifxyz")
     ap.add_argument("--fix", action="store_true", help="Export a new non-destructive repaired .tifxyz inside --out-dir")
-    ap.add_argument("--check-only", action="store_true", help="Run offline CPU PR #2686 scale guard only (<0.5s)")
+    ap.add_argument("--check-only", action="store_true", help="Run offline CPU PR #2686 scale guard only")
     ap.add_argument("--uv-step", type=int, default=1, help="Subsample coarse UV grid before native upsampling (>=1)")
     ap.add_argument("--max-native-side", type=int, default=4096, help="Max native image side in px (0=unlimited)")
     ap.add_argument(
@@ -79,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
         rep = {"tifxyz": str(args.tifxyz), "scale_guard": check_pr2686_scale_guard(args.tifxyz)}
         print(json.dumps(rep, indent=2))
         return 0 if rep["scale_guard"]["pr2686_pass"] else 2
+
+    from .repair import verify_and_repair_tifxyz
 
     out_dir = args.out_dir or (args.tifxyz.parent / f"{args.tifxyz.name}_verified")
     rep = verify_and_repair_tifxyz(
