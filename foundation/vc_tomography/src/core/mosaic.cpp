@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
@@ -477,8 +478,19 @@ std::vector<double> MosaicCanvas::Impl::solve_levels(int y) const {
     }
     calibration::LinearProblem problem;
     problem.unknowns = T;
+    std::vector<std::size_t> parent(T);
+    std::iota(parent.begin(), parent.end(), 0);
+    const auto root = [&](std::size_t i) {
+        while (i != parent[i]) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    };
     for (const Pair& P : pairs) {
         if (!(P.den > 0)) continue;
+        const auto i = root(P.i), j = root(P.j);
+        parent[std::max(i, j)] = std::min(i, j);
         const double s = std::sqrt(P.den);
         const std::int64_t e = static_cast<std::int64_t>(problem.y.size());
         problem.row.push_back(e), problem.col.push_back(static_cast<std::int64_t>(P.i)), problem.value.push_back(s);    // level_i - level_j = mean(value_j - value_i)
@@ -486,8 +498,11 @@ std::vector<double> MosaicCanvas::Impl::solve_levels(int y) const {
         problem.y.push_back(s * P.num / P.den);
     }
     if (problem.y.empty()) return levels;
-    problem.fixed.push_back(cfg.anchor);
-    problem.fixed_value.push_back(0.0);
+    // Each connected group measures relative levels and needs one reference.
+    const auto anchored = root(cfg.anchor);
+    for (std::size_t k = 0; k < T; ++k)
+        if (parent[k] == k) problem.fixed.push_back(k == anchored ? cfg.anchor : k);
+    problem.fixed_value.assign(problem.fixed.size(), 0.0);
     const calibration::LinearSolution found = calibration::solve_linear(problem);
     if (found.usable && found.x.size() == T) levels = found.x;
     return levels;

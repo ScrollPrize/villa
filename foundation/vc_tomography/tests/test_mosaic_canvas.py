@@ -101,6 +101,20 @@ def test_without_the_levels_the_tiles_disagree():
     assert np.abs(img[away]).max() > 1.5 * np.abs(_canvas("cpu").slice(0)[away]).max()
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_disconnected_overlaps_each_recover_relative_levels(device):
+    angles = ANGLES[::45]
+    xs = (0., 20., 500., 520.)
+    c = _core.MosaicCanvas(len(angles), [(47.5, x, 0., 96) for x in xs], PIXEL_M,
+                           device=device, anchor=1, level_step=1)
+    c.begin(1)
+    for k in range(len(xs)):
+        rows = np.full((len(angles), 96), .1 + .02 * k, np.float32)
+        c.add(k, 0, rows, np.ones_like(rows), angles)
+    c.slice(0, roi=(0, 8, 0, 8))
+    np.testing.assert_allclose(c.levels(0), [.02, 0., 0., -.02], atol=1e-7)
+
+
 def test_a_tile_that_shares_no_ray_keeps_its_level():
     far = TILES + [(900.0, 0.0)]
     c = _core.MosaicCanvas(NG, [(RC, ax, ay, COLS) for ax, ay in far], PIXEL_M, device="cpu", level_step=5)
