@@ -69,7 +69,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="With --bbox (voxels of --resolution, as without this option) and an OME-Zarr --out: stream the result slab by "
         "slab (stos/tiled.py) instead of holding the whole box in RAM; the run is refused before anything is written when "
-        "its planned buffers exceed this budget. The output lies on CT level --resolution + log2(--output-stride).",
+        "its planned buffers (open slabs, input rows, plus a fixed 1.5 GB for model and runtime) exceed this budget. Not a "
+        "cap on process memory: batch activations beyond the fixed share are not counted. The output lies on CT level "
+        "--resolution + log2(--output-stride).",
     )
     return parser.parse_args(argv)
 

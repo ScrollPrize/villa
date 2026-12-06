@@ -631,7 +631,7 @@ class _LeakyVolume(_ArrayVolume):
     def read_regions(self, regions, *, out=None):
         if self.failures > 0:
             self.failures -= 1
-            raise OSError("HTTP 403 Forbidden for https://user:pw@ct.example.org/ct.zarr/0/0/0/0?X-Amz-Security-Token=SECRET123")
+            raise OSError("HTTP 403 Forbidden for https://user:pw@ct.example.org/ct.zarr/0/0/0/0?X-Amz-Security-Token=SEC'RET123")
         return super().read_regions(regions, out=out)
 
 
@@ -641,20 +641,33 @@ def test_credentials_never_reach_records_logs_or_errors(tmp_path: Path, monkeypa
     monkeypatch.setattr(tiled.time, "sleep", lambda s: None)
     model, data = _model(), _volume().data_DHW
     bbox = (8, 4, 12, 88, 108, 100)
-    url = "https://user:pw@ct.example.org/ct.zarr?X-Amz-Security-Token=SECRET123"
+    url = "https://user:pw@ct.example.org/ct.zarr?X-Amz-Security-Token=SEC'RET123"
     lines = []
     _run(model, _LeakyVolume(data, failures=1), bbox, tmp_path / "out.zarr", retries=3, log=lines.append,
          input_id={"url": url, "level": 0}, buffered=False)
     stored = (tmp_path / "out.zarr" / ".zattrs").read_text() + (tmp_path / "out.zarr" / "stos_tiled_journal.jsonl").read_text()
-    assert "SECRET123" not in stored and "pw@" not in stored and "SECRET123" not in "\n".join(lines)
+    assert "RET123" not in stored and "pw@" not in stored and "RET123" not in "\n".join(lines)
     assert any("retry" in line and "<redacted>" in line for line in lines)
     assert tiled.source_record(url, 0)["url_sha256"] in stored  # sources stay distinguishable
+    assert tiled.redact("https://ct.example.org?token=a@SECRET") == "https://ct.example.org?<redacted>"
     with pytest.raises(RuntimeError) as failed:
         _run(model, _LeakyVolume(data, failures=99), bbox, tmp_path / "fail.zarr", retries=2, log=lambda s: None, buffered=False)
-    assert "SECRET123" not in str(failed.value) and "<redacted>" in str(failed.value) and failed.value.__cause__ is None
+    assert "RET123" not in str(failed.value) and "<redacted>" in str(failed.value) and failed.value.__cause__ is None
     # another query (another token, maybe another source) is another input: no resume across it
     with pytest.raises(ValueError, match="input"):
-        _run(model, _volume(), bbox, tmp_path / "out.zarr", resume=True, input_id={"url": url.replace("SECRET123", "OTHER"), "level": 0})
+        _run(model, _volume(), bbox, tmp_path / "out.zarr", resume=True, input_id={"url": url.replace("SEC'RET123", "OTHER"), "level": 0})
+
+
+def test_resume_survives_a_torn_journal_line(tmp_path: Path) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    journal = tiled.Journal(tmp_path, {"a": 1}, resume=False)
+    journal.slab_done(0, 0); journal.close()
+    with open(journal.path, "a") as fh:
+        fh.write('{"tile": 0, "sl')  # killed while recording slab 1
+    journal = tiled.Journal(tmp_path, {"a": 1}, resume=True)
+    journal.slab_done(0, 1); journal.slab_done(0, 2); journal.close()
+    assert tiled.Journal(tmp_path, {"a": 1}, resume=True).done == {0: 3}
 
 
 def test_fully_masked_slabs_are_recorded_as_finished(tmp_path: Path, monkeypatch) -> None:

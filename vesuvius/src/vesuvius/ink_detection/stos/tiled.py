@@ -41,7 +41,7 @@ from vesuvius.ink_detection.volume_io import read_bboxes_with_padding
 
 ZARR_CHUNK = 128
 
-_URL = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/@\s'\"]*@)?(?P<rest>[^\s'\"?#]*)(?P<query>\?[^\s'\"#]*)?")
+_URL = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/?#@\s]*@)?(?P<rest>[^\s?#]*)(?P<query>\?\S*)?")
 
 
 def redact(text: str) -> str:
@@ -195,7 +195,7 @@ def plan_ram_bytes(out_span: int, ty: int, tx: int, *, slab: int, input_stride: 
     """Host memory of one tile: open float32 sum/weight slabs, buffered input chunk rows, and a fixed base for the
     model, CUDA context and interpreter. ``z_span`` (``batch_z_span``) is the output z extent one batch covers: every
     slab it touches stays open and every input row it reaches stays buffered. Windows and batches are generated on
-    the fly (``WindowGrid``), not held; the journal holds one entry per finished slab."""
+    the fly (``WindowGrid``), not held; the journal keeps one count per tile."""
 
     span = out_span if z_span is None else max(out_span, int(z_span))
     open_slabs = math.ceil(span / slab) + 1
@@ -699,32 +699,36 @@ class Journal:
 
     The first line fingerprints everything that decides the output (box, grid, batching, tiles, precision, model
     weights); a resume with other settings is refused. A slab is recorded only after its level-0 write returned.
+    Slabs of a tile are recorded in order, so ``done`` keeps one count per tile however long the run.
     """
 
     NAME = "stos_tiled_journal.jsonl"
 
     def __init__(self, out_path: Path, fingerprint: dict, *, resume: bool, name: str | None = None):
         self.path = Path(out_path) / (name or self.NAME)
-        self.done: set[tuple[int, int]] = set()
+        self.done: dict[int, int] = {}
         self.pyramid = False
         if resume:
             if not self.path.exists():
                 raise FileNotFoundError(f"--resume: no journal at {self.path}; start without --resume")
-            lines = self.path.read_text().splitlines()
-            head = json.loads(lines[0]) if lines else {}
-            if head.get("fingerprint") != fingerprint:
-                diff = sorted(k for k in set(head.get("fingerprint", {})) | set(fingerprint) if head.get("fingerprint", {}).get(k) != fingerprint.get(k))
-                raise ValueError(f"--resume: settings differ from the interrupted run ({', '.join(diff)}); use the same command")
-            for line in lines[1:]:
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:  # torn last line of a killed run
-                    continue
-                if "pyramid" in rec:
-                    self.pyramid = True
-                else:
-                    self.done.add((int(rec["tile"]), int(rec["slab"])))
+            with open(self.path) as fh:
+                line = fh.readline()
+                head = json.loads(line) if line else {}
+                if head.get("fingerprint") != fingerprint:
+                    diff = sorted(k for k in set(head.get("fingerprint", {})) | set(fingerprint) if head.get("fingerprint", {}).get(k) != fingerprint.get(k))
+                    raise ValueError(f"--resume: settings differ from the interrupted run ({', '.join(diff)}); use the same command")
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:  # torn last line of a killed run
+                        continue
+                    if "pyramid" in rec:
+                        self.pyramid = True
+                    elif int(rec["slab"]) == self.done.get(int(rec["tile"]), 0):
+                        self.done[int(rec["tile"])] = int(rec["slab"]) + 1
             self._fh = open(self.path, "a")
+            if line and not line.endswith("\n"):  # end a torn last line so the next record stays readable
+                self._fh.write("\n")
         else:
             self._fh = open(self.path, "w")
             self._write({"fingerprint": fingerprint})
@@ -733,7 +737,7 @@ class Journal:
         self._fh.write(json.dumps(rec) + "\n"); self._fh.flush(); os.fsync(self._fh.fileno())
 
     def slab_done(self, tile: int, slab: int) -> None:
-        self.done.add((tile, slab)); self._write({"tile": tile, "slab": slab})
+        self.done[tile] = slab + 1; self._write({"tile": tile, "slab": slab})
 
     def pyramid_done(self) -> None:
         self.pyramid = True; self._write({"pyramid": True})
@@ -891,13 +895,13 @@ def infer_bbox_tiled(
     journal = Journal(out_path, fingerprint, resume=resume or (Path(out_path) / journal_name).exists(), name=journal_name)
     plan = []  # (tile index, tile, first z a window must reach)
     for ti, t in enumerate(tiles):
-        open_slabs = [k for k in range(n_slabs) if (ti, k) not in journal.done]
-        if not open_slabs:
+        first_open = journal.done.get(ti, 0)
+        if first_open >= n_slabs:
             continue
-        plan.append((ti, t, c0[0] + open_slabs[0] * slab))  # earlier windows end below every open slab
+        plan.append((ti, t, c0[0] + first_open * slab))  # earlier windows end below every open slab
     total_batches = sum(grid.count_batches(batch_size, *t, zs0, zs1, z_from=zf) for _, t, zf in plan)
     if resume:
-        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written")
+        log(f"stos tiled: resuming, {sum(journal.done.values())} of {len(tiles) * n_slabs} slab(s) already written")
     if ct_multiscales is None:
         log("stos tiled: warning: the CT volume has no OME multiscales metadata; the output gets scale 2^level and no translation")
     elif not any(str(d.get("path")) == str(out_level) for d in ct_multiscales.get("datasets", [])):
@@ -917,27 +921,19 @@ def infer_bbox_tiled(
                 ib = InputBuffer(volume, ry0, ry1, rx0, rx1, chunk_z=cz_, prefetch=prefetch, stored=stored, stats=stats,
                                  retries=retries, log=log, read_workers=read_workers, prefetch_rows=prefetch_rows)
             buf: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-            written: set[int] = set()
-            marked = [0]  # slabs below this index are recorded (written or entirely masked)
+            marked = [journal.done.get(ti, 0)]  # slabs below this index are recorded
 
             def flush(upto_z: int) -> None:
-                for k in sorted(buf):
-                    za = c0[0] + k * slab
-                    if za + slab <= upto_z:
+                while marked[0] < n_slabs and c0[0] + (marked[0] + 1) * slab <= upto_z:
+                    k = marked[0]
+                    # a slab no batch accumulated into (every window over it masked) is the fill value already
+                    if k in buf:
                         total, weight = buf.pop(k)
-                        if (ti, k) in journal.done:
-                            continue
+                        za = c0[0] + k * slab
                         zb = min(c1[0], za + slab)
                         arrays[0][za - c0[0] + off[0]:zb - c0[0] + off[0], ty0 - c0[1] + off[1]:ty1 - c0[1] + off[1],
                                   tx0 - c0[2] + off[2]:tx1 - c0[2] + off[2]] = _to_u8(total, weight)[: zb - za]
-                        written.add(k)
-                        journal.slab_done(ti, k)
-                # Slabs no batch accumulated into (every window over them masked) are finished too: their output is
-                # the fill value already, and the journal must say so, also after --resume.
-                while marked[0] < n_slabs and c0[0] + (marked[0] + 1) * slab <= upto_z:
-                    k = marked[0]
-                    if k not in buf and (ti, k) not in journal.done:
-                        journal.slab_done(ti, k)
+                    journal.slab_done(ti, k)
                     marked[0] += 1
 
             for batch in batches:
@@ -987,7 +983,7 @@ def infer_bbox_tiled(
                     for s_idx in range((oz0_all - c0[0]) // slab, (oz1_all - 1 - c0[0]) // slab + 1):
                         za = c0[0] + s_idx * slab
                         oz0, oz1 = max(oz0_all, za), min(oz1_all, za + slab)
-                        if (ti, s_idx) in journal.done:
+                        if s_idx < journal.done.get(ti, 0):
                             continue
                         if s_idx not in buf:
                             buf[s_idx] = (np.zeros((slab, ty1 - ty0, tx1 - tx0), np.float32), np.zeros((slab, ty1 - ty0, tx1 - tx0), np.float32))
