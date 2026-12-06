@@ -128,8 +128,9 @@ def test_volume_frame_equals_box_crop_and_metadata(tmp_path: Path) -> None:
     assert not v[outside].any()
     tb = dict(box.attrs)["multiscales"][0]["datasets"][0]["coordinateTransformations"]
     tv = dict(vol.attrs)["multiscales"][0]["datasets"][0]["coordinateTransformations"]
-    assert tb == [{"type": "scale", "scale": [4.0] * 3}, {"type": "translation", "translation": [8.0, 4.0, 12.0]}]
-    assert tv == [{"type": "scale", "scale": [4.0] * 3}]
+    # voxel centres: stride cell g starts at input voxel 4 * g, centre 4 * g + 1.5 (box origin g = (2, 1, 3))
+    assert tb == [{"type": "scale", "scale": [4.0] * 3}, {"type": "translation", "translation": [9.5, 5.5, 13.5]}]
+    assert tv == [{"type": "scale", "scale": [4.0] * 3}, {"type": "translation", "translation": [1.5] * 3}]
 
 
 class _Abort(Exception):
@@ -286,3 +287,85 @@ def test_input_buffer_covers_only_its_tile(tmp_path: Path, monkeypatch) -> None:
     np.testing.assert_array_equal(np.asarray(open_group(tmp_path / "out.zarr")["0"][:]), ref)
     assert stats.get("foreign_windows_read", 0) > 0
     assert max(w for _, w in seen) <= 24 * 4 + 64 + 2 * 8 + 16 * 4  # tile + window side + mask-tile rounding + one window step
+
+
+_POINT = (45, 57, 66)  # level-0 input voxel (z, y, x) of the synthetic bright point
+
+
+def _point_model(monkeypatch):
+    """stos model whose ink logit in stride cell i is high exactly when input voxels 4i..4i+3 contain the bright point.
+
+    Stands in for the network so the test can follow one point through tiling, frames, pyramid and metadata; the cell
+    layout (cell i = input 4i..4i+3) is the one ``shifted_field_logits`` and ``gaussian_window_3d`` define.
+    """
+
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model = _model()
+
+    def forward(ct_BDHW, valid_BDHW):
+        hot = (ct_BDHW > 0.9).float()[:, None]  # point 250/255 against background 100/255
+        cells = torch.nn.functional.max_pool3d(hot, 4)  # field sample n <-> input 4n..4n+3 here
+        return torch.nn.functional.pad(cells, (0, 1, 0, 1, 0, 1))
+
+    model.forward = forward
+    monkeypatch.setattr(tiled, "shifted_field_logits", lambda m, f: 40.0 * f[:, 0, :-1, :-1, :-1] - 20.0)
+    return model
+
+
+@pytest.mark.parametrize("frame", ("box", "volume"))
+@pytest.mark.parametrize("ct_ms", ("none", "block_mean", "micrometer"))
+def test_synthetic_point_lands_at_its_physical_position(tmp_path: Path, monkeypatch, frame: str, ct_ms: str) -> None:
+    model = _point_model(monkeypatch)
+    data = np.full((96, 112, 112), 100, np.uint8)
+    data[_POINT] = 250
+    volume = _ArrayVolume(data)
+    s0, t0 = ([2.4] * 3, [10.0, 20.0, 30.0]) if ct_ms == "micrometer" else ([1.0] * 3, [0.0] * 3)
+    ms = None if ct_ms == "none" else {
+        "axes": [{"name": n, "type": "space", "unit": "micrometer"} for n in "zyx"] if ct_ms == "micrometer" else [],
+        "datasets": [{"path": str(k), "coordinateTransformations": [{"type": "scale", "scale": [v * 2**k for v in s0]}]
+                      + ([{"type": "translation", "translation": [t + v * (2**k - 1) / 2 for t, v in zip(t0, s0)]}] if ct_ms == "micrometer" else [])}
+                     for k in range(6)]}
+    bbox = (8, 4, 12, 88, 108, 100)
+    kw = dict(frame="volume", volume_shape_out=tuple(-(-n // 4) for n in data.shape)) if frame == "volume" else {}
+    infer_bbox_tiled(model, volume, bbox, tmp_path / "p.zarr", batch_size=3, step=32, device=torch.device("cpu"), use_autocast=False,
+                     output_stride=4, overwrite=True, levels=3, log=lambda s: None, ct_multiscales=ms, **kw)
+    group = open_group(tmp_path / "p.zarr")
+    datasets = dict(group.attrs)["multiscales"][0]["datasets"]
+    point_phys = [t + v * p for t, v, p in zip(t0, s0, _POINT)]
+    for k in range(3):
+        arr = np.asarray(group[str(k)][:])
+        assert arr.max() > 0, f"level {k}: the point vanished"
+        j = np.unravel_index(int(np.argmax(arr)), arr.shape)
+        tr = {t["type"]: t[t["type"]] for t in datasets[k]["coordinateTransformations"]}
+        centre = [sc * i + t for sc, i, t in zip(tr["scale"], j, tr["translation"])]
+        half = [v * (4 * 2**k - 1) / 2 for v in s0]  # half the cell extent between outermost input voxel centres
+        # the voxel that holds the prediction covers the point, and its stated centre is the cell's true centre
+        assert all(abs(c - p) <= h + 1e-9 for c, p, h in zip(centre, point_phys, half)), (k, centre, point_phys)
+        g0 = [b // 4 for b in bbox[:3]] if frame == "box" else [0, 0, 0]  # box origin in output cells
+        first = [4 * (o + 2**k * ((p // 4 - o) // 2**k)) for p, o in zip(_POINT, g0)]  # first input voxel of the block
+        assert j == tuple((p // 4 - o) // 2**k for p, o in zip(_POINT, g0))
+        assert centre == pytest.approx([t + v * (f + (4 * 2**k - 1) / 2) for t, v, f in zip(t0, s0, first)])
+        # vc_reader reads the same placement (relative to the output's level 0): block-mean levels centred at (2^k - 1) / 2
+        scale_k, offset_k = group.placement(str(k))
+        assert scale_k == pytest.approx((2.0**k,) * 3) and offset_k == pytest.approx(((2.0**k - 1) / 2,) * 3)
+    if ct_ms == "micrometer":
+        assert [a.get("unit") for a in dict(group.attrs)["multiscales"][0]["axes"]] == ["micrometer"] * 3
+
+
+def test_ct_metadata_is_read_with_the_auth_json(monkeypatch) -> None:
+    import vesuvius.ink_detection.volume_io as volume_io
+    from vesuvius.ink_detection.stos.tiled import read_ct_multiscales
+
+    seen = {}
+
+    class _Root:
+        attrs = {"multiscales": [{"datasets": [{"path": "0"}]}]}
+
+    def fake_open_root(path, auth_json_path=None, **kw):
+        seen["auth"] = auth_json_path
+        return _Root()
+
+    monkeypatch.setattr(volume_io, "open_volume_root", fake_open_root)
+    assert read_ct_multiscales("https://example.org/ct.zarr", auth_json_path="/secrets/auth.json") == {"datasets": [{"path": "0"}]}
+    assert seen["auth"] == "/secrets/auth.json"

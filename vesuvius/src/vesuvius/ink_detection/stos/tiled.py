@@ -41,13 +41,13 @@ ZARR_CHUNK = 128
 
 
 def read_ct_multiscales(volume: str, *, auth_json_path=None) -> dict | None:
-    """First ``multiscales`` entry of the CT OME-Zarr, or None when it has none or cannot be read."""
+    """First ``multiscales`` entry of the CT OME-Zarr (opened with the same credentials as the voxel reads), or None."""
 
     try:
-        from vc_reader.reader import open_group
+        from vesuvius.ink_detection.volume_io import open_volume_root
 
-        attrs = dict(open_group(volume, auth=None).attrs) if auth_json_path is None else dict(open_group(volume).attrs)
-        ms = attrs.get("multiscales")
+        root = open_volume_root(volume, auth_json_path)
+        ms = dict(root.attrs).get("multiscales")
         return ms[0] if ms else None
     except Exception:
         return None
@@ -123,7 +123,7 @@ def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHU
 
 
 def ct_transforms(ct_multiscales: dict | None, level: int) -> tuple[list[float], list[float]]:
-    """scale/translation of CT level ``level`` (level-0 voxel units); defaults 2**level / 0."""
+    """OME scale/translation of CT level ``level`` (physical units of the CT metadata); defaults 2**level / 0."""
 
     if ct_multiscales:
         for ds in ct_multiscales.get("datasets", []):
@@ -139,16 +139,53 @@ def ct_transforms(ct_multiscales: dict | None, level: int) -> tuple[list[float],
     return [float(2**level)] * 3, [0.0, 0.0, 0.0]
 
 
-def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: bool, ct_multiscales: dict | None = None, levels: int = 4,
-                frame: str = "box"):
-    """OME-Zarr whose level k lies on CT level ``out_level + k``.
+def ct_level_placement(ct_multiscales: dict | None, level: int) -> tuple[list[float], list[float]]:
+    """Where CT level ``level`` voxels sit in CT level-0 voxels: ``level0 = a * index + b`` (ZYX), vc_reader's rule.
 
-    Output voxel ``origin_c + j`` is CT voxel ``origin_c + j`` of level ``out_level`` (stos aligns its stride-4 output to
-    the input level + 2), so each output level copies the CT level's scale and shifts the CT translation by the box
-    origin in physical (level-0 voxel) units. With ``frame="volume"`` the arrays have the shape of that CT level
-    (``shape`` is then the CT level shape), stay sparse (empty chunks are not written) and keep the CT transforms
-    unchanged, like ``infer_full3d_tifxyz`` outputs, so tools that ignore OME translations (vc_render_tifxyz) read
-    them in volume coordinates.
+    An explicit OME translation places the level; without one the level is block-reduced from level 0 (every Open
+    Data CT pyramid is a 2x mean), so its voxels are centred at ``b = (a - 1) / 2`` (vc_reader ``LevelPlacement``).
+    """
+
+    s0, t0 = ct_transforms(ct_multiscales, 0)
+    listed = bool(ct_multiscales) and any(str(d.get("path")) == str(level) for d in ct_multiscales.get("datasets", []))
+    if not listed:
+        a = [float(2**level)] * 3
+        return a, [(v - 1.0) / 2.0 for v in a]
+    sc, tr = ct_transforms(ct_multiscales, level)
+    has_tr = any(t.get("type") == "translation" for d in ct_multiscales["datasets"] if str(d.get("path")) == str(level)
+                 for t in d.get("coordinateTransformations", []))
+    a = [v / b for v, b in zip(sc, s0)]
+    b = [(t - u) / w for t, u, w in zip(tr, t0, s0)] if has_tr else [(v - 1.0) / 2.0 for v in a]
+    return a, b
+
+
+def output_level_transforms(ct_multiscales: dict | None, *, input_level: int, output_stride: int, origin_c, level: int):
+    """OME scale/translation of output pyramid level ``level`` (CT physical units), from where its voxels really are.
+
+    Output level-0 voxel ``g`` (index in the output grid of the whole input level) is the stride cell starting at input
+    voxel ``output_stride * g``; its centre is ``output_stride * g + (output_stride - 1) / 2`` input voxels
+    (``gaussian_window_3d``). Level ``k`` voxel ``j`` is the 2**k block mean of output voxels ``origin_c + 2**k * j ...``,
+    centred at ``output_stride * (origin_c + 2**k * j) + (output_stride * 2**k - 1) / 2`` input voxels. Input voxels go
+    to CT level 0 through the input level's placement and to physical units through CT level 0's transforms.
+    """
+
+    s0, t0 = ct_transforms(ct_multiscales, 0)
+    a, b = ct_level_placement(ct_multiscales, input_level)
+    f = float(output_stride * 2**level)
+    scale = [w * ai * f for w, ai in zip(s0, a)]
+    trans = [u + w * (ai * (output_stride * float(o) + (f - 1.0) / 2.0) + bi) for u, w, ai, bi, o in zip(t0, s0, a, b, origin_c)]
+    return scale, trans
+
+
+def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: bool, ct_multiscales: dict | None = None, levels: int = 4,
+                frame: str = "box", input_level: int = 0, output_stride: int | None = None):
+    """OME-Zarr whose level k lies on CT level ``out_level + k``, with transforms that place every voxel where it was computed.
+
+    The transforms come from ``output_level_transforms`` (voxel centres, including the half-cell offset of a strided
+    output and of each block-mean pyramid level), in the CT's physical units and axes. ``frame="box"``: arrays of the box
+    size, translation includes the box origin. ``frame="volume"``: arrays of the CT level's shape (``shape`` is then that
+    shape), sparse (empty chunks are not written), no box origin. Tools that ignore OME translations (e.g.
+    ``vc_render_tifxyz``) sample level-0 index ``x / stride`` instead of the voxel centres; see the README.
     """
 
     from vc_reader.reader import create_group, ome_multiscales
@@ -156,16 +193,16 @@ def open_output(out_path: Path, shape, *, out_level: int, origin_c, overwrite: b
     if out_path.exists() and not overwrite:
         raise FileExistsError(f"output already exists: {out_path}")
     ms = ome_multiscales(name=out_path.stem, levels=levels - 1)
-    base_scale, _ = ct_transforms(ct_multiscales, out_level)
+    stride = int(output_stride) if output_stride is not None else 2 ** (int(out_level) - int(input_level))
+    g0 = [int(v) for v in origin_c] if frame == "box" else [0, 0, 0]
     for k, ds in enumerate(ms["datasets"]):
-        sc, tr = ct_transforms(ct_multiscales, out_level + k)
-        ds["coordinateTransformations"] = [
-            {"type": "scale", "scale": sc},
-            {"type": "translation", "translation": [t + (o * b if frame == "box" else 0.0) for t, o, b in zip(tr, origin_c, base_scale)]},
-        ]
-        if frame == "volume" and not any(tr):
-            ds["coordinateTransformations"] = ds["coordinateTransformations"][:1]
-    ms["metadata"] = {"stos_output_level_of_ct": int(out_level), "frame": frame, "box_origin_at_output_level": [int(v) for v in origin_c]}
+        sc, tr = output_level_transforms(ct_multiscales, input_level=input_level, output_stride=stride, origin_c=g0, level=k)
+        ds["coordinateTransformations"] = [{"type": "scale", "scale": sc}, {"type": "translation", "translation": tr}]
+    if ct_multiscales and ct_multiscales.get("axes"):
+        ms["axes"] = [dict(ax) for ax in ct_multiscales["axes"]]  # same physical units as the CT (e.g. micrometer)
+    ms["metadata"] = {"stos_output_level_of_ct": int(out_level), "frame": frame, "box_origin_at_output_level": [int(v) for v in origin_c],
+                      "output_stride": stride, "input_level": int(input_level),
+                      "voxel_centres": "level k voxel j at input voxel stride*(origin+2^k*j)+(stride*2^k-1)/2"}
     group = create_group(out_path, attrs={"multiscales": [ms]}, overwrite=overwrite, auth=None)
     arrays, s = [], tuple(int(v) for v in shape)
     for level in range(levels):
@@ -486,7 +523,8 @@ def infer_bbox_tiled(
         arrays = [group[str(level)] for level in range(levels)]
     else:
         arrays = open_output(out_path, tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
-                             overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame)
+                             overwrite=overwrite, ct_multiscales=ct_multiscales, levels=levels, frame=frame,
+                             input_level=input_level, output_stride=output_stride)
     win = gaussian_window_3d(side, out_span, device, output_stride=output_stride).cpu().numpy()
     if tile_yx is None:
         cz_plan = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
