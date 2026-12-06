@@ -5,6 +5,7 @@ import io
 import json
 import math
 import multiprocessing as mp
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -561,7 +562,14 @@ class TestLabelsToZarr(unittest.TestCase):
         log = io.StringIO()
         def _thread_executor(max_workers=None, mp_context=None, initializer=None, initargs=()):
             # Avoid fork() inside a multi-threaded pytest process (deadlocks after torch/zarr threads).
-            return ThreadPoolExecutor(max_workers=max_workers, initializer=initializer, initargs=initargs)
+            def _locked_init(*args):
+                with pair_lock:
+                    initializer(*args)
+            return ThreadPoolExecutor(
+                max_workers=max_workers,
+                initializer=_locked_init if initializer is not None else None,
+                initargs=initargs,
+            )
 
         pool = ThreadPool if workers > 1 else mp.Pool
         with (_registered(script), patch.object(script, "Pool", wraps=pool) as pools,
@@ -621,6 +629,178 @@ class TestLabelsToZarr(unittest.TestCase):
                   patch.object(self.script, "collect_tile_points", return_value=tile)):
                 self.check_main(Path(tmp), multi, 1, 0, forced=tile)
 
+
+
+def _has_real_vc_reader() -> bool:
+    try:
+        import cv2  # noqa: F401
+        import fastremap  # noqa: F401
+        import tifffile  # noqa: F401
+        import tqdm  # noqa: F401
+        from vc_reader import geometry, images, reader, tifxyz, transforms  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def _real_script_path() -> Path:
+    here = Path(__file__).resolve()
+    path = here.parents[2] / "src" / "vesuvius" / "scripts" / "labels_to_zarr.py"
+    if not path.is_file():
+        path = here.parent / "labels_to_zarr_opt.py"
+    return path
+
+
+@unittest.skipUnless(_has_real_vc_reader(), "requires vc_reader and labels_to_zarr runtime dependencies")
+class TestLabelsToZarrRealVcReader(unittest.TestCase):
+    """End-to-end CLI tests exercising real vc_reader tifxyz, ZarrWriter, open_zarr, and EDT."""
+
+    @staticmethod
+    def _write_synthetic_surfaces(surfaces_dir: Path) -> list[tuple[Path, np.ndarray]]:
+        import cv2
+        import tifffile
+        from vc_reader import tifxyz
+
+        surfaces_dir.mkdir(parents=True, exist_ok=True)
+        row, col = np.meshgrid(
+            np.arange(24, dtype=np.float32),
+            np.arange(24, dtype=np.float32),
+            indexing="ij",
+        )
+        specs = [
+            (
+                "surface0",
+                "labels.png",
+                np.stack(
+                    (col + 3.25, row + 3.25, 10.5 + 3.0 * np.sin(row / 6.0) * np.cos(col / 7.0)),
+                    axis=-1,
+                ).astype(np.float32),
+                [(2, 9, 2, 10), (14, 21, 13, 21)],
+            ),
+            (
+                "surface1",
+                "labels.tif",
+                np.stack(
+                    (col + 4.5, row + 4.5, 20.5 + 2.5 * np.cos(row / 5.0)),
+                    axis=-1,
+                ).astype(np.float32),
+                [(6, 17, 7, 18)],
+            ),
+        ]
+        written = []
+        for name, label_name, xyz, boxes in specs:
+            sdir = surfaces_dir / name
+            tifxyz.write(sdir, tifxyz.Surface(xyz, scale=(1.0, 1.0)), tile=16, overwrite=True)
+            labels = np.zeros((24, 24), dtype=np.uint8)
+            for r0, r1, c0, c1 in boxes:
+                labels[r0:r1, c0:c1] = 255
+            if label_name.endswith(".png"):
+                assert cv2.imwrite(str(sdir / label_name), labels)
+            else:
+                tifffile.imwrite(sdir / label_name, labels)
+            written.append((sdir, labels))
+        return written
+
+    @staticmethod
+    def _tree_bytes(root: Path) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(root)): p.read_bytes()
+            for p in sorted(root.rglob("*"))
+            if p.is_file() and p.name != "metadata.json"
+        }
+
+    def test_real_vc_reader_cli_end_to_end_parity(self):
+        from vc_reader import tifxyz
+        from vc_reader.reader import open_zarr
+
+        shape = (32, 32, 32)
+        chunks = (16, 16, 16)
+        script_path = _real_script_path()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            surfaces_dir = base / "surfaces"
+            written = self._write_synthetic_surfaces(surfaces_dir)
+
+            # Independent plain-mode reference directly from real vc_reader.tifxyz bicubic resampling.
+            expected_plain = np.zeros(shape, dtype=np.uint8)
+            for sdir, labels in written:
+                surf = tifxyz.read(sdir)
+                xyz, valid = surf.resample_full((0, 0), surf.full_shape, interpolation="bicubic")
+                fg = valid & (labels == 255)
+                z = np.floor(xyz[..., 2][fg]).astype(np.int64)
+                y = np.floor(xyz[..., 1][fg]).astype(np.int64)
+                x = np.floor(xyz[..., 0][fg]).astype(np.int64)
+                inside = (
+                    (z >= 0) & (z < shape[0]) &
+                    (y >= 0) & (y < shape[1]) &
+                    (x >= 0) & (x < shape[2])
+                )
+                expected_plain[z[inside], y[inside], x[inside]] = 255
+
+            modes = [
+                ("plain", ["--padding", "0", "--expand", "0", "--padding-expansion", "0", "--halo", "0"]),
+                ("padding_expand_halo", [
+                    "--padding", "4", "--padding-value", "2",
+                    "--expand", "2", "--padding-expansion", "1", "--halo", "4",
+                ]),
+            ]
+            fg_counts = {}
+            for mode_name, extra_args in modes:
+                with self.subTest(mode=mode_name):
+                    out1 = base / f"{mode_name}_w1.zarr"
+                    out2 = base / f"{mode_name}_w2.zarr"
+                    for workers, out in ((1, out1), (2, out2)):
+                        cmd = [
+                            sys.executable, str(script_path), str(surfaces_dir),
+                            "--label-suffix", "labels",
+                            "--label-value", "255",
+                            "--output", str(out),
+                            "--shape", *map(str, shape),
+                            "--chunks", *map(str, chunks),
+                            "--tile-size", "16",
+                            "--batch-size", "2",
+                            "--num-levels", "2",
+                            "--num-workers", str(workers),
+                            *extra_args,
+                        ]
+                        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                        self.assertEqual(res.returncode, 0, msg=f"{mode_name} w={workers} failed:\n{res.stdout}\n{res.stderr}")
+
+                    # All Zarr metadata, chunk files, and chunks_written.json must be byte-identical across worker counts.
+                    tree1 = self._tree_bytes(out1)
+                    tree2 = self._tree_bytes(out2)
+                    self.assertGreater(len(tree1), 4)
+                    self.assertEqual(tree1, tree2)
+
+                    meta1 = json.loads((out1 / "metadata.json").read_text())
+                    meta2 = json.loads((out2 / "metadata.json").read_text())
+                    self.assertEqual(meta1["sources"], meta2["sources"])
+                    for k in ("created",):
+                        meta1.pop(k, None)
+                        meta2.pop(k, None)
+                    for m in (meta1, meta2):
+                        m["args"].pop("output", None)
+                        m["args"].pop("num_workers", None)
+                    self.assertEqual(meta1, meta2)
+
+                    lvl0 = np.asarray(open_zarr(out1 / "0")[:])
+                    lvl1 = np.asarray(open_zarr(out1 / "1")[:])
+                    self.assertEqual(lvl0.shape, shape)
+                    self.assertEqual(lvl0.dtype, np.uint8)
+                    np.testing.assert_array_equal(lvl1, lvl0[::2, ::2, ::2])
+
+                    fg_counts[mode_name] = int((lvl0 == 255).sum())
+                    self.assertGreater(fg_counts[mode_name], 0)
+                    if mode_name == "plain":
+                        np.testing.assert_array_equal(lvl0, expected_plain)
+                    else:
+                        self.assertGreater(int((lvl0 == 2).sum()), 0)
+                        manifest = json.loads((out1 / "chunks_written.json").read_text())
+                        self.assertTrue(any(c.get("has_fg") for c in manifest["chunks"]))
+                        self.assertTrue(any(c.get("has_padding") for c in manifest["chunks"]))
+
+            self.assertGreater(fg_counts["padding_expand_halo"], fg_counts["plain"])
 
 if __name__ == "__main__":
     unittest.main()
