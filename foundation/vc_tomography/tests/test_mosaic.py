@@ -11,7 +11,8 @@ def test_tile_rejects_invalid_reduction(reduce):
         M.tile_reconstructor("unused", {}, "T0", reduce=reduce, device="cpu")
 
 
-def test_standalone_tile_covers_the_far_detector_edge(tmp_path):
+@pytest.fixture
+def standalone_tile(tmp_path):
     import h5py
     from helpers import joint_calibration
     from test_reconstruct_tool import COLS, PIXEL_UM, ROWS, _write
@@ -27,10 +28,28 @@ def test_standalone_tile_covers_the_far_detector_edge(tmp_path):
         h["4.1/instrument/mrsrot_center/data"] = angles
         h["4.1/instrument/mrsz_center/data"] = -travel * PIXEL_UM * 1e-3
     cal = joint_calibration([master], [axis], travel, rows=ROWS, cols=COLS, frames_per_turn=64, pixel_um=PIXEL_UM)
+    return master, cal, axis
+
+
+def test_standalone_tile_covers_the_far_detector_edge(standalone_tile):
+    from test_reconstruct_tool import COLS
+    master, cal, axis = standalone_tile
     for params, expected in [({}, 2 * (COLS - 1 - axis) + 1), ({"grid_size": 101}, 101)]:
         r, info = M.tile_reconstructor(master, cal, "T0", params=params, device="cpu", log=None)
         assert info["rot_center"] == axis
         assert r.info["grid_size"] == expected
+
+
+@pytest.mark.parametrize("binning", [1, 2])
+def test_tile_replaces_occluded_post_scan_flat(standalone_tile, binning):
+    from pathlib import Path
+    import h5py
+    master, cal, _ = standalone_tile
+    with h5py.File(Path(master).parent / "scan0005" / "det3_0000.h5", "r+") as post:
+        post["entry_0000/instrument/det3/data"][:, :, 40:110] = 10100
+    _, info = M.tile_reconstructor(master, cal, "T0", device="cpu", bin=binning, log=None)
+    _, flats = info["reduced"]
+    np.testing.assert_array_equal(flats[1], flats[0])
 
 
 @pytest.mark.parametrize("dark_shape, flat_shape, error", [

@@ -145,6 +145,8 @@ struct DarksFlats {
     std::vector<float> flats;  // (series, rows, cols)
     std::size_t series() const { return rows && cols ? flats.size() / (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols)) : 0; }
 };
+// Replace occluded flat series with the open-beam reference and report whether any series changed.
+bool replace_occluded_flats(DarksFlats& d, const std::string& label, const std::string& scan_name, const std::function<void(const std::string&)>& log = nullptr);
 // progress(k): called as k more of the scan's dark and flat frames are done
 DarksFlats reduce_darks_flats(const Scan& scan, const std::function<void(std::size_t)>& progress = nullptr);
 // The same kept in cache_dir ("": nothing kept) as darks_flats_<scan>.bin (vc_tomography's array file: io/array_file.hpp),

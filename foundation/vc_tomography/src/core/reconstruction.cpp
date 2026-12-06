@@ -793,22 +793,24 @@ TileReconstruction tile_reconstructor(const std::string& master, const std::stri
         for (std::size_t r = 0; r < static_cast<std::size_t>(rr); ++r)
             for (std::size_t c = 0; c < static_cast<std::size_t>(rc); ++c) w[r * rc + c] = wm[r * rc + c] * mask[c];
     };
+    if (!store_flats) {
+        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
+        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
+        calibration::replace_occluded_flats(out.reduced, label, scan.name, o.log);
+    }
     if (store_flats) {
         if (o.weight) throw Error("tile " + label + ": a weight function takes the stored frames' weight map, and the darks and flats are a projection store's");
         say(o.log, "[" + label + "] darks and flats from " + o.projections);
-        const calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
-        grid_dark = held.dark, grid_flats = held.flats;
+        calibration::DarksFlats held = calibration::store_darks_flats(scan, o.projections, o.reduce);
+        calibration::replace_occluded_flats(held, label, scan.name, o.log);
+        grid_dark = std::move(held.dark), grid_flats = std::move(held.flats);
         weight_on_grid(held.rows, held.cols);
     } else if (o.bin > 1) {
-        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
-        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
         int rr = 0, rc = 0;
         grid_dark = calibration::binned_images(out.reduced.dark.data(), 1, rows_full, cols_full, o.bin, &rr, &rc);
         grid_flats = calibration::binned_images(out.reduced.flats.data(), out.reduced.series(), rows_full, cols_full, o.bin);
         weight_on_grid(rr, rc);
     } else {
-        if (!o.reduced) say(o.log, "[" + label + "] darks and flats ...");
-        out.reduced = o.reduced ? *o.reduced : calibration::reduced_darks_flats(scan, o.cache_dir, o.log);
         std::vector<const float*> stacks;
         for (std::size_t s = 0; s < out.reduced.series(); ++s) stacks.push_back(out.reduced.flats.data() + s * px_full);
         const std::vector<float> wm = calibration::weight_map(stacks, rows_full, cols_full);
