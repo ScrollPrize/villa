@@ -1,6 +1,7 @@
 #include "ManualAddTool.hpp"
 
 #include "ThinPlateSpline3d.hpp"
+#include "vc/core/util/FoldBridgeWalk.hpp"
 #include "vc/core/util/QuadSurface.hpp"
 
 #include "vc/core/util/PlaneSurface.hpp"
@@ -216,8 +217,10 @@ ManualAddTool::Config ManualAddTool::sanitize(Config config)
         config.sheetWalk.maxStep = 0;
     if (config.sheetWalk.maxStep > 0)
         config.sheetWalk.maxStep = std::clamp(config.sheetWalk.maxStep, 0.01, 10000.0);
-    config.sheetWalk.mode = static_cast<SheetWalkMode>(std::clamp(static_cast<int>(config.sheetWalk.mode), 0, 1));
+    config.sheetWalk.mode = static_cast<SheetWalkMode>(std::clamp(static_cast<int>(config.sheetWalk.mode), 0, 2));
     config.sheetWalk.integrator = static_cast<SheetIntegrator>(std::clamp(static_cast<int>(config.sheetWalk.integrator), 0, 2));
+    config.sheetWalk.foldBridgePreset =
+        static_cast<FoldBridgePreset>(std::clamp(static_cast<int>(config.sheetWalk.foldBridgePreset), 0, 2));
     config.maxPreviewSpan = std::clamp(config.maxPreviewSpan, 4, 4096);
     config.boundaryBand = std::clamp(config.boundaryBand, 1, 20);
     config.regularization = std::clamp(config.regularization, 0.0, 1.0);
@@ -1005,6 +1008,9 @@ ManualAddTool::pickPlaneConstraintVertex(PlaneSurface& plane, const cv::Vec2f& c
             continue;
         }
         const cv::Vec3f& vertex = _previewPoints(key.row, key.col);
+        if (!vc::geometry::validSurfacePoint(vertex)) {
+            continue;
+        }
         const cv::Vec3f projected = plane.project(vertex, 1.0f, 1.0f);
         const double dx = static_cast<double>(projected[0]) - clickPlane[0];
         const double dy = static_cast<double>(projected[1]) - clickPlane[1];
@@ -1024,7 +1030,9 @@ ManualAddTool::pickPlaneConstraintVertex(PlaneSurface& plane, const cv::Vec2f& c
 
 bool ManualAddTool::addOrReplacePlaneConstraint(int row, int col, const cv::Vec3f& world, std::string* status)
 {
-    if (!inBounds(row, col) || std::find_if(_fillVertices.begin(), _fillVertices.end(), [&](const GridKey& key) {
+    if (!inBounds(row, col) ||
+        !vc::geometry::validSurfacePoint(_previewPoints(row, col)) ||
+        std::find_if(_fillVertices.begin(), _fillVertices.end(), [&](const GridKey& key) {
             return key.row == row && key.col == col;
         }) == _fillVertices.end()) {
         if (status) {
@@ -1284,10 +1292,24 @@ void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
                                        std::vector<cv::Vec3f>& guess,
                                        unsigned workers)
 {
+    walkSheetExtension(walk, fill, normal, guess, workers, nullptr);
+}
+
+std::vector<bool> ManualAddTool::walkSheetExtension(const SheetWalk& walk,
+                                                    const std::vector<SegmentationEditManager::GridKey>& fill,
+                                                    const SheetNormalFn& normal,
+                                                    std::vector<cv::Vec3f>& guess,
+                                                    unsigned workers,
+                                                    vcr::Array* volume)
+{
     if (walk.cells < 1 || walk.steps.size() != walk.origins.size() ||
         fill.size() != walk.origins.size() * static_cast<std::size_t>(walk.cells) ||
         guess.size() != fill.size())
         throw std::invalid_argument("Sheet growth edge and grid dimensions disagree.");
+    if (walk.options.mode == SheetWalkMode::FoldBridge && !volume)
+        throw std::invalid_argument("FoldBridge sheet walk requires a 3D uint8 volume.");
+    // Use byte-granular storage so concurrent strip workers never race on bit-packed std::vector<bool>.
+    std::vector<std::uint8_t> untracedBytes(guess.size(), 0);
     // Split the edge into coherent strips (runs of grid-adjacent vertices).
     std::vector<std::pair<std::size_t, std::size_t>> strips;
     std::size_t begin = 0;
@@ -1303,7 +1325,7 @@ void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         strips.emplace_back(begin, end);
         begin = end;
     }
-    // Each strip reads only the walk and the normal field and writes only its own
+    // Each strip reads only the walk and the normal/volume field and writes only its own
     // vertices, so strips can grow at the same time without changing any result.
     auto grow = [&](std::size_t s, unsigned stripWorkers) {
         const auto [first, last] = strips[s];
@@ -1313,27 +1335,47 @@ void ManualAddTool::walkSheetExtension(const SheetWalk& walk,
         strip.origins.assign(walk.origins.begin() + first, walk.origins.begin() + last);
         strip.steps.assign(walk.steps.begin() + first, walk.steps.begin() + last);
         std::vector<cv::Vec3f> grown((last - first) * walk.cells);
-        vc::sheet::walkSheetStrip(strip, normal, grown, stripWorkers);
+        if (walk.options.mode == SheetWalkMode::FoldBridge) {
+            const auto stripUntraced = vc::sheet::walkSheetStripFoldBridge(strip, *volume, grown, stripWorkers);
+            for (std::size_t i = 0; i < stripUntraced.size(); ++i)
+                untracedBytes[first * walk.cells + i] = stripUntraced[i] ? 1 : 0;
+        } else {
+            vc::sheet::walkSheetStrip(strip, normal, grown, stripWorkers);
+        }
         std::copy(grown.begin(), grown.end(), guess.begin() + first * walk.cells);
     };
     const unsigned threads = std::max(1u, workers);
-    const auto stripWorkers = [&](std::size_t s) {
-        return static_cast<unsigned>(std::min<std::size_t>(threads, strips[s].second - strips[s].first));
-    };
-    // A strip cannot use more workers than it has lines, so consecutive strips
-    // grow together while their workers fit in the budget. Batches run in edge
-    // order, so the first failing strip's error is reported and later batches
-    // are not grown.
-    for (std::size_t first = 0; first < strips.size();) {
-        std::size_t last = first;
-        for (unsigned used = 0; last < strips.size() && used + stripWorkers(last) <= threads; ++last)
-            used += stripWorkers(last);
-        vc::sheet::forEachIndex(last - first, threads, [&](std::size_t k) { grow(first + k, stripWorkers(first + k)); });
-        first = last;
+    if (walk.options.mode == SheetWalkMode::FoldBridge) {
+        // Run FoldBridge strips sequentially so combined working memory stays
+        // within a single strip's bounded budget even on fragmented edges.
+        for (std::size_t s = 0; s < strips.size(); ++s)
+            grow(s, threads);
+    } else {
+        const auto stripWorkers = [&](std::size_t s) {
+            return static_cast<unsigned>(std::min<std::size_t>(threads, strips[s].second - strips[s].first));
+        };
+        // A strip cannot use more workers than it has lines, so consecutive strips
+        // grow together while their workers fit in the budget. Batches run in edge
+        // order, so the first failing strip's error is reported and later batches
+        // are not grown.
+        for (std::size_t first = 0; first < strips.size();) {
+            std::size_t last = first;
+            for (unsigned used = 0; last < strips.size() && used + stripWorkers(last) <= threads; ++last)
+                used += stripWorkers(last);
+            vc::sheet::forEachIndex(last - first, threads, [&](std::size_t k) { grow(first + k, stripWorkers(first + k)); });
+            first = last;
+        }
     }
+    std::vector<bool> untraced(guess.size(), false);
+    for (std::size_t i = 0; i < untracedBytes.size(); ++i)
+        untraced[i] = untracedBytes[i] != 0;
+    return untraced;
 }
 
-bool ManualAddTool::applySheetWalk(std::uint64_t extensionId, std::vector<cv::Vec3f> guess, std::string* status)
+bool ManualAddTool::applySheetWalk(std::uint64_t extensionId,
+                                   std::vector<cv::Vec3f> guess,
+                                   std::string* status,
+                                   const std::vector<std::uint8_t>* untraced)
 {
     if (!_extension || _extension->id != extensionId) {
         if (status) {
@@ -1341,14 +1383,22 @@ bool ManualAddTool::applySheetWalk(std::uint64_t extensionId, std::vector<cv::Ve
         }
         return false;
     }
-    return setExtensionGuess(std::move(guess), status);
+    return setExtensionGuess(std::move(guess), status, untraced);
 }
 
-bool ManualAddTool::setExtensionGuess(std::vector<cv::Vec3f> guess, std::string* status)
+bool ManualAddTool::setExtensionGuess(std::vector<cv::Vec3f> guess,
+                                      std::string* status,
+                                      const std::vector<std::uint8_t>* untraced)
 {
     if (!_extension || guess.size() != _fillVertices.size()) {
         if (status) {
             *status = "No edge extension is pending.";
+        }
+        return false;
+    }
+    if (untraced && untraced->size() != _fillVertices.size()) {
+        if (status) {
+            *status = "The extension untraced mask disagrees in size.";
         }
         return false;
     }
@@ -1359,6 +1409,32 @@ bool ManualAddTool::setExtensionGuess(std::vector<cv::Vec3f> guess, std::string*
             }
             return false;
         }
+    }
+    if (untraced) {
+        std::vector<bool> untracedBool(untraced->size(), false);
+        for (std::size_t i = 0; i < untraced->size(); ++i) {
+            untracedBool[i] = (*untraced)[i] != 0;
+        }
+        if (const auto walk = sheetWalk()) {
+            std::vector<vc::sheet::FoldBridgeGridCell> gridCells;
+            gridCells.reserve(_fillVertices.size());
+            for (const auto& key : _fillVertices) {
+                gridCells.push_back(vc::sheet::FoldBridgeGridCell{key.row, key.col});
+            }
+            const auto existing = [&](int row, int col) -> std::optional<cv::Vec3f> {
+                if (!isValid(row, col)) {
+                    return std::nullopt;
+                }
+                return _entrySnapshotPoints(row, col);
+            };
+            vc::sheet::guardFoldBridgeGridJoins(*walk, gridCells, existing, guess, untracedBool);
+        }
+        _extension->untraced.resize(untracedBool.size());
+        for (std::size_t i = 0; i < untracedBool.size(); ++i) {
+            _extension->untraced[i] = untracedBool[i] ? 1U : 0U;
+        }
+    } else {
+        _extension->untraced.clear();
     }
     _extension->guess = std::move(guess);
     _extension->guided = true;
@@ -1377,12 +1453,18 @@ bool ManualAddTool::recomputeExtension(std::string* status)
     // An extension is always previewed and applied by the spline, whatever
     // the fill method: tracer growth would replace the grid under it.
     _previewPoints = _entrySnapshotPoints.clone();
-    _changedVertices = _fillVertices;
+    _changedVertices.clear();
+    _changedVertices.reserve(_fillVertices.size());
     std::unordered_map<int, std::size_t> guessIndex;
     guessIndex.reserve(_fillVertices.size());
+    const bool hasUntraced = _extension->untraced.size() == _fillVertices.size();
     for (std::size_t i = 0; i < _fillVertices.size(); ++i) {
+        if (hasUntraced && _extension->untraced[i] != 0) {
+            continue;
+        }
         const auto& key = _fillVertices[i];
         _previewPoints(key.row, key.col) = _extension->guess[i];
+        _changedVertices.push_back(key);
         guessIndex[flatIndex(key.row, key.col)] = i;
     }
 
@@ -1423,6 +1505,9 @@ bool ManualAddTool::recomputeExtension(std::string* status)
         // so there each click only corrects its own neighborhood.
         const double reach = _extension->guided ? _config.guidedClickReach : 0.0;
         for (std::size_t i = 0; i < _fillVertices.size(); ++i) {
+            if (hasUntraced && _extension->untraced[i] != 0) {
+                continue;
+            }
             const auto& key = _fillVertices[i];
             auto delta = tps.evaluate(cv::Point2d(key.col, key.row));
             if (!delta) {
