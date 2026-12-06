@@ -1,6 +1,7 @@
 // A NeXus scan file with an NXtomo subentry (GDA, Diamond I12) as a Record and as a Scan: calibration/nxtomo.hpp
 // states the layout read and what is derived.
 #include "calibration/nxtomo.hpp"
+#include "vc_tomography/calibration/intensity.hpp"
 
 #include <sys/stat.h>
 
@@ -109,6 +110,7 @@ struct Master {
     std::vector<int> image_key;      // per frame the record describes
     std::vector<double> angle_deg;   // per frame, as stored
     std::vector<double> current_A;   // per frame (the scan's one value repeated)
+    bool has_monitor = false;
     std::vector<Run> runs;           // of equal image_key, in order
     double count_time_s = kNaN, period_s = kNaN;  // of the projections (medians); NaN: not recorded
     double step_deg = kNaN;                       // median angular step of the projections
@@ -285,17 +287,21 @@ Master read_master(const std::string& path) {
     {
         double per_A = 1e-3;  // GDA states mA
         const std::string p = tomo + "/control/data";
-        std::vector<double> c;
-        if (is_number(f, p)) {
-            c = h5::read_doubles(f, p);
+        m.current_A.assign(n, kNominalCurrentA);  // unit normalization when the optional monitor is absent
+        if (h5::is_dataset(f, p)) {
+            if (!is_number(f, p)) throw Error(m.path + ": nonnumeric beam monitor at " + p);
+            const auto c = h5::read_doubles(f, p);
+            if (c.size() != 1 && c.size() < n) throw Error(m.path + ": beam monitor needs one value or a value per frame");
             const std::string unit = h5::attribute_text(f, p, "units");
             if (unit == "A") per_A = 1.0;
             else if (unit == "uA") per_A = 1e-6;
+            m.has_monitor = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                m.current_A[i] = c[c.size() == 1 ? 0 : i] * per_A;
+                if ((m.image_key[i] == 0 || m.image_key[i] == 1) && !(std::isfinite(m.current_A[i]) && m.current_A[i] > 0))
+                    throw Error(m.path + ": invalid beam monitor for projection or flat frame " + std::to_string(i));
+            }
         }
-        m.current_A.assign(n, kNaN);
-        for (std::size_t i = 0; i < n; ++i)
-            if (c.size() >= n) m.current_A[i] = c[i] * per_A;
-            else if (!c.empty()) m.current_A[i] = c[0] * per_A;
     }
 
     // exposure and frame period of the projections
@@ -459,7 +465,7 @@ Record read_record(const std::string& path, bool frame_files) {
         s.n_frames = run.count, s.rows = m.rows, s.cols = m.cols;
         s.pieces.push_back({m.frame_file, m.frame_dataset, 0, run.count, run.first, m.frames_present});
         s.positioners_start = s.positioners_end = m.positions_of(role);
-        if (std::isfinite(m.current_A[static_cast<std::size_t>(run.first)])) s.machine.items["current"] = numbers({m.current_A[static_cast<std::size_t>(run.first)] * 1e3});
+        if (m.has_monitor && std::isfinite(m.current_A[static_cast<std::size_t>(run.first)])) s.machine.items["current"] = numbers({m.current_A[static_cast<std::size_t>(run.first)] * 1e3});
         if (role == Role::Projection) {
             const std::size_t a = static_cast<std::size_t>(run.first), c = static_cast<std::size_t>(run.count);
             s.rot_trig.assign(m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a), m.angle_deg.begin() + static_cast<std::ptrdiff_t>(a + c));

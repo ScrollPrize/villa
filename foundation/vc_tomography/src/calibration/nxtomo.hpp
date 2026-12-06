@@ -27,7 +27,7 @@
 //   across beam   the command's inBeamPosition for the projections and outOfBeamPosition for the flats (the
 //                 position before the scan is a snapshot that may be taken while the stage moves); the snapshot
 //                 where the command states none
-//   ring current  the one value of the scan stands for each of its frames
+//   ring current  a scalar or one value per frame; an absent monitor gives unit intensity normalization
 //
 // What the file does not hold is read from a supplement file beside the master, vc_tomography_acquisition.json:
 //

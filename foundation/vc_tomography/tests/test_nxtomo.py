@@ -134,6 +134,27 @@ def test_rotation_angle_units(tmp_path):
         bliss.open_scan(str(master))
 
 
+def test_optional_beam_monitor(tmp_path):
+    from vc_tomography.calibration import reduce_darks_flats
+
+    master, *_ = _write(tmp_path, 146079, "sample_r1c1")
+    monitor = "entry1/tomo_entry/control/data"
+    with h5py.File(master, "r+") as f:
+        del f[monitor]
+    scan = bliss.open_scan(str(master))
+    dark, flats = reduce_darks_flats(scan)
+    np.testing.assert_array_equal(dark, 100.)
+    np.testing.assert_array_equal(flats, 4000.)
+    np.testing.assert_array_equal(scan.control_A, .2)
+    for bad in (0., -1., np.nan, np.inf, [200., 201.]):
+        with h5py.File(master, "r+") as f:
+            if monitor in f:
+                del f[monitor]
+            f[monitor] = bad
+        with pytest.raises(ValueError, match="beam monitor"):
+            bliss.open_scan(str(master))
+
+
 def test_the_pixel_size_must_be_given(tmp_path):
     master, *_ = _write(tmp_path, 146079, "sample_r1c1", supplement=None)
     with pytest.raises(ValueError, match="states no pixel size.*vc_tomography_acquisition.json"):
