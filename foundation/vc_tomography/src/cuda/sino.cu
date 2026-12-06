@@ -61,11 +61,10 @@ __global__ void nonempty_kernel(const float* W, size_t plane, size_t row_off, in
     if (threadIdx.x == 0) out[i] = static_cast<char>(any);
 }
 
-// the largest weight of each row's mid-row (weights are not negative: their bit patterns order as they do)
-__global__ void peak_kernel(const float* W, size_t plane, size_t row_off, int n_cols, int n_proj, float* out) {
-    const int i = blockIdx.x;
-    if (i >= n_proj) return;
-    const float* w = W + i * plane + row_off;
+// One block reduces the detector columns of one (view, height).
+__global__ void peak_kernel(const float* W, int n_rows, int n_cols, int n_proj, float* out) {
+    const size_t strip = blockIdx.x;
+    const float* w = W + strip * n_cols;
     __shared__ int peak;
     if (threadIdx.x == 0) peak = 0;
     __syncthreads();
@@ -74,7 +73,15 @@ __global__ void peak_kernel(const float* W, size_t plane, size_t row_off, int n_
         if (w[c] > v) v = w[c];
     atomicMax(&peak, __float_as_int(v));
     __syncthreads();
-    if (threadIdx.x == 0) out[i] = __int_as_float(peak);
+    if (threadIdx.x == 0) out[(strip % n_rows) * n_proj + strip / n_rows] = __int_as_float(peak);
+}
+
+__global__ void fill_rows_kernel(float* X, const int4* holes, size_t count, size_t plane, int n_cols) {
+    VC_TOMOGRAPHY_GRID_STRIDE(k, count) {
+        const int4 h = holes[k / n_cols];  // destination, left, right, height
+        const size_t offset = static_cast<size_t>(h.w) * n_cols + k % n_cols;
+        X[h.x * plane + offset] = 0.5f * (X[h.y * plane + offset] + X[h.z * plane + offset]);
+    }
 }
 
 __global__ void average_planes_kernel(const float* a, const float* b, float* out, size_t n) {
@@ -214,20 +221,37 @@ void balance_with_table(float* W, int n_proj, int n_rows, int n_cols, const std:
 
 // ---- rebalance, one row per view
 TurnHoles turn_holes(const float* W, int n_proj, int n_rows, int n_cols, int turn, void* stream) {
-    check_turns(n_proj, turn);
+    // A single gridded turn can also have an interpolated opposite at a half slot.
+    if (turn != n_proj || turn < 1) check_turns(n_proj, turn);
+    if (!n_rows || !n_cols) {
+        TurnHoles empty;
+        empty.all_empty = true;
+        return empty;
+    }
     cudaStream_t s = as_stream(stream);
-    const size_t plane = static_cast<size_t>(n_rows) * n_cols;
-    DeviceBuffer<float> d_peak(n_proj);
-    peak_kernel<<<n_proj, 256, 0, s>>>(W, plane, static_cast<size_t>(n_rows / 2) * n_cols, n_cols, n_proj, d_peak.data());
+    const size_t count = static_cast<size_t>(n_rows) * n_proj;
+    DeviceBuffer<float> d_peak(count);
+    peak_kernel<<<count, 256, 0, s>>>(W, n_rows, n_cols, n_proj, d_peak.data());
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
-    std::vector<float> peak(n_proj);
+    std::vector<float> peak(count);
     d_peak.download(peak.data(), s);
-    return rebalance_core::turn_holes_from(peak, turn);
+    return rebalance_core::turn_holes_from(peak, n_proj, n_rows, turn);
 }
 
 void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols, void* stream) {
     cudaStream_t s = as_stream(stream);
     const size_t plane = static_cast<size_t>(n_rows) * n_cols;
+    if (!holes.height.empty()) {
+        std::vector<int4> rows(holes.height.size());
+        for (size_t h = 0; h < rows.size(); ++h)
+            rows[h] = make_int4(holes.dst[h], holes.left[h], holes.right[h], holes.height[h]);
+        DeviceBuffer<int4> d_rows;
+        d_rows.upload(rows.data(), rows.size(), s);
+        const size_t count = rows.size() * n_cols;
+        fill_rows_kernel<<<grid_for(count), 256, 0, s>>>(X, d_rows.data(), count, plane, n_cols);
+        VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     for (size_t h = 0; h < holes.dst.size(); ++h) {
         average_planes_kernel<<<grid_for(plane), 256, 0, s>>>(X + holes.left[h] * plane, X + holes.right[h] * plane,
                                                               X + holes.dst[h] * plane, plane);
@@ -249,16 +273,31 @@ void balance_weights_turns(float* W, int n_proj, int n_rows, int n_cols, int tur
 }
 
 int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, void* stream) {
-    const TurnHoles holes = turn_holes(W, n_proj, n_rows, n_cols, turn, stream);
+    TurnHoles holes;
+    return rebalance_turns(R, W, n_proj, n_rows, n_cols, turn, rot_center, holes, stream);
+}
+
+int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, TurnHoles& holes, void* stream) {
+    check_turns(n_proj, turn);
+    holes = turn_holes(W, n_proj, n_rows, n_cols, turn, stream);
     if (holes.all_empty) return 0;
     fill_turn_holes(R, holes, n_rows, n_cols, stream);
     fill_turn_holes(W, holes, n_rows, n_cols, stream);
     fill_from_turns(R, W, n_proj, n_rows, n_cols, turn, stream);
     balance_weights_turns(W, n_proj, n_rows, n_cols, turn, rot_center, stream);
-    return static_cast<int>(holes.dst.size());
+    return holes.filled_angles;
 }
 
 int rebalance(float* R, float* W, int n_proj, int n_rows, int n_cols, float rot_center, bool legacy, void* stream) {
+    if (!legacy) {
+        const TurnHoles holes = turn_holes(W, n_proj, n_rows, n_cols, n_proj, stream);
+        if (!holes.all_empty) {
+            fill_turn_holes(R, holes, n_rows, n_cols, stream);
+            fill_turn_holes(W, holes, n_rows, n_cols, stream);
+            balance_weights(W, n_proj, n_rows, n_cols, rot_center, false, stream);
+        }
+        return holes.filled_runs;
+    }
     const auto holes = rebalance_holes(W, n_proj, n_rows, n_cols, stream);
     if (!holes.empty() && holes.front().first < 0) return 0;  // all angles empty
     fill_holes(R, holes, n_proj, n_rows, n_cols, stream);

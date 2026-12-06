@@ -219,6 +219,7 @@ struct SliceReconstructor::Impl {
     }
     ChunkScan chunk_geometry(std::size_t s, int lo, int hi, int margin);
     std::pair<int, int> layout_views(std::vector<ScanChunk>& chunks, std::vector<int>& offsets);
+    void set_filled_angles(const TurnHoles& holes);
     void set_slice_angles(const std::vector<ChunkScan*>& cs, int DY, int m, const std::vector<int>& offsets = {}, int group_rows = 0);
     // exposure arc: taps of its inverse along the angle (empty: none), and the arc in grid angles
     std::vector<float> arc_taps;
@@ -1154,6 +1155,23 @@ void SliceReconstructor::Impl::set_slice_angles(const std::vector<ChunkScan*>& c
     }
 }
 
+// A synthetic view belongs to the gap between its measured neighbours, even if its storage
+// slot is in another turn. Interpolate the neighbours' angular residuals across the gap.
+void SliceReconstructor::Impl::set_filled_angles(const TurnHoles& holes) {
+    const double step = 2 * M_PI / n_grid;
+    for (std::size_t i = 0; i < holes.dst.size(); ++i) {
+        float* angles = slice_fbp_angles.data() + static_cast<std::size_t>(holes.height[i]) * chunk_rows;
+        const int dst = holes.dst[i], left = holes.left[i], right = holes.right[i];
+        const int from_left = (dst - left % n_grid + n_grid) % n_grid;
+        const int to_right = (right % n_grid - dst + n_grid) % n_grid;
+        const double a = -angles[left] + from_left * step;
+        const double b = -angles[right] - to_right * step;
+        const double f = static_cast<double>(from_left) / (from_left + to_right);
+        const double interpolated = a + f * std::remainder(b - a, 2 * M_PI);
+        angles[dst] = -static_cast<float>(std::fmod(interpolated + 2 * M_PI, 2 * M_PI));
+    }
+}
+
 void SliceReconstructor::Impl::setup_invariants() {
     if (!angles.empty()) return;
     const int NG = n_grid;
@@ -1410,7 +1428,7 @@ namespace {
     static decltype(auto) name(A&&... a) { return ns::name(std::forward<A>(a)...); }
 #define VC_TOMOGRAPHY_BACKEND_OPS(ns)                                                                              \
     VC_TOMOGRAPHY_FORWARD(ns, add_into) VC_TOMOGRAPHY_FORWARD(ns, luminosity_sums)                                 \
-    VC_TOMOGRAPHY_FORWARD(ns, divide)                                  \
+    VC_TOMOGRAPHY_FORWARD(ns, divide) VC_TOMOGRAPHY_FORWARD(ns, extend_filter_context)     \
     VC_TOMOGRAPHY_FORWARD(ns, fill_unweighted) VC_TOMOGRAPHY_FORWARD(ns, prepare_measured) VC_TOMOGRAPHY_FORWARD(ns, mend_null_weights)                       \
     VC_TOMOGRAPHY_FORWARD(ns, add_scaled) VC_TOMOGRAPHY_FORWARD(ns, minus_log) VC_TOMOGRAPHY_FORWARD(ns, multiply) \
     VC_TOMOGRAPHY_FORWARD(ns, multiply_add) VC_TOMOGRAPHY_FORWARD(ns, weight_difference)                           \
@@ -1557,8 +1575,11 @@ void SliceReconstructor::Impl::grid_block(int L, int H, const std::vector<ScanCh
         Ops::divide(r, w, n_el);
         if (ap.measured_only)
             Ops::prepare_measured(r, w, L, H, NX, cfg.mend_threshold, filter_context, ap.log_values ? 0.f : 1.f);
-        else if (cfg.mend_threshold > 0)
-            Ops::mend_null_weights(r, w, L, H, NX, cfg.mend_threshold, mend_x0, mend_x1);
+        else {
+            if (cfg.mend_threshold > 0) Ops::mend_null_weights(r, w, L, H, NX, cfg.mend_threshold, mend_x0, mend_x1);
+            // Extend intensities for vertical filtering while keeping the missing samples at zero weight.
+            if (!cfg.legacy_reference && (filter_context || sharp)) Ops::extend_filter_context(r, w, L, H, NX, 1.f, false);
+        }
     };
     const auto finish = [&](int group, float* r, float* w, float* r2, float* w2) {
         if (sharp) {
@@ -1595,15 +1616,19 @@ void SliceReconstructor::Impl::filter_block(const FilterPipeline& P, float* R, i
 
 template <class Ops>
 void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only) {
-    if (views) Ops::rebalance_turns(S, W, NR, DY, NX, n_grid, cfg.rot_center);
-    else if (!measured_only) Ops::rebalance(S, W, NR, DY, NX, cfg.rot_center, cfg.legacy_reference);
+    if (views) {
+        TurnHoles holes;
+        Ops::rebalance_turns(S, W, NR, DY, NX, n_grid, cfg.rot_center, holes);
+        set_filled_angles(holes);
+    } else if (!measured_only) Ops::rebalance(S, W, NR, DY, NX, cfg.rot_center, cfg.legacy_reference);
     if (!sharp) return;
     // the balanced weights of the second set (the sinogram's holes are filled already)
-    if (views) {
+    if (!cfg.legacy_reference) {
         const TurnHoles holes = Ops::turn_holes(W2, NR, DY, NX, n_grid);
         if (!holes.all_empty) {
             Ops::fill_turn_holes(W2, holes, DY, NX);
-            Ops::balance_weights_turns(W2, NR, DY, NX, n_grid, cfg.rot_center);
+            if (views) Ops::balance_weights_turns(W2, NR, DY, NX, n_grid, cfg.rot_center);
+            else Ops::balance_weights(W2, NR, DY, NX, cfg.rot_center, false);
         }
     } else {
         const auto holes = Ops::rebalance_holes(W2, NR, DY, NX);
@@ -1619,6 +1644,11 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
                                       const RampGeometry& rg, const SliceBuffers& b, ChunkDebug* keep_filtered, bool measured_only,
                                       const std::function<void(int, int, float*, float*)>& sink, Tick&& tick) {
     const std::size_t rown = static_cast<std::size_t>(NR) * NX;
+    if (keep_filtered) {
+        keep_filtered->angles.resize(static_cast<std::size_t>(DY) * NR);
+        for (int y = 0; y < DY; ++y)
+            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y)[i];
+    }
     for (int y = 0; y < DY; ++y) {
         Ops::gather(b.row, S, y, NR, DY, NX);
         Ops::gather(b.wrow, W, y, NR, DY, NX);
@@ -1790,11 +1820,6 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         dbg->n_rows = NR;
         dbg->first_bin = views ? I.row_base : 0;
     }
-    if (dbg && dbg->keep) {
-        dbg->angles.resize(static_cast<std::size_t>(DY) * NR);
-        for (int y = 0; y < DY; ++y)
-            for (int i = 0; i < NR; ++i) dbg->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y)[i];
-    }
     if (timing) dbg->stats["sino_gb"] = 2.0 * NR * DY * NX * 4 / 1e9;
     tick("prepare");
     std::vector<ChunkGlare> cg(I.scans.size());
@@ -1826,7 +1851,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         if (step.stage == FilterStage::Intensity) ap.log_values = false;
     ap.log_clip_min = cfg.log_clip_min;
     ap.log_clip_max = cfg.log_clip_max;
-    const bool filter_context = !sets[0]->steps().empty();
+    const bool filter_context = std::any_of(sets.begin(), sets.end(), [](const FilterPipeline* f) { return !f->steps().empty(); });
     // Grid angles per block: cfg.block_angles at most, and fewer for a taller stack, so that a block's sums (a dozen
     // arrays of block angles x H rows x NX, with the raw windows and the rows' cache) stay about kBlockRows rows of
     // the merged frame whatever the chunk. (Measured on an RTX 5090, 102 rows of 3372 columns: 250 angles a block
@@ -1871,6 +1896,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                       c.row0.data(), c.fract_v.data(), c.alpha.data(), c.current_div.data(),
                                       c.weight_factor.data(), c.flat_frac.data(), c.flat_i0.data(), c.flat_i1.data(),
                                       I.x_kernel, I.x_exact);
+                view.weight_vertical_padding = cfg.legacy_reference;
                 set_noise_split(view, cfg, cfg.noise_split_scale != 0.f ? I.split_salt[s] : 0U, c.p0);
                 set_z_kernel(view, I.z_pad, I.z_ctx, ch.z_w.data());
                 set_roll(view, sd, c.row_slope.data(), I.z_lut.data(), Impl::z_lut_n);
@@ -2127,6 +2153,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                   dc[s].alpha.data(), dc[s].cdiv.data(), dc[s].wfac.data(), dc[s].ffrac.data(),
                                   dc[s].fi0.data(), dc[s].fi1.data(), I.x_kernel, I.x_exact);
             view.raw_slot = d_slot[r][s].data();
+            view.weight_vertical_padding = cfg.legacy_reference;
             set_noise_split(view, cfg, cfg.noise_split_scale != 0.f ? I.split_salt[s] : 0U, chunks[s].cs.p0);
             set_z_kernel(view, I.z_pad, I.z_ctx, dc[s].z_w.data());
             set_roll(view, sd, dc[s].slope.data(), I.d_z_lut.data(), Impl::z_lut_n);
@@ -2209,16 +2236,18 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<std::pair<int, int>> holes;
     TurnHoles tholes;
     bool all_empty = false;
-    if (views) {
+    if (!cfg.legacy_reference) {
+        const auto balance_set = [&](float* weight) {
+            cuda::fill_turn_holes(weight, tholes, DY, NX);
+            if (views) cuda::balance_weights_turns(weight, NR, DY, NX, NG, cfg.rot_center);
+            else cuda::balance_weights(weight, NR, DY, NX, cfg.rot_center, false);
+        };
         tholes = cuda::turn_holes(W.data(), NR, DY, NX, NG);
+        if (views) set_filled_angles(tholes);
         all_empty = tholes.all_empty;
         if (!all_empty) {   // (balanced weights are 0 where the weights are: fill_from_turns below reads either)
-            cuda::fill_turn_holes(W.data(), tholes, DY, NX);
-            cuda::balance_weights_turns(W.data(), NR, DY, NX, NG, cfg.rot_center);
-            if (sharp) {
-                cuda::fill_turn_holes(W2.data(), tholes, DY, NX);
-                cuda::balance_weights_turns(W2.data(), NR, DY, NX, NG, cfg.rot_center);
-            }
+            balance_set(W.data());
+            if (sharp) balance_set(W2.data());
         }
     } else {
         holes = cuda::rebalance_holes(W.data(), NR, DY, NX);
@@ -2253,9 +2282,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                                  static_cast<std::size_t>(DY) * NX * sizeof(float), L, cudaMemcpyDeviceToDevice));
             tick("log");
         }
-        if (!all_empty && views) {
+        if (!all_empty && !cfg.legacy_reference) {
             cuda::fill_turn_holes(S.data(), tholes, DY, NX);
-            cuda::fill_from_turns(S.data(), W.data(), NR, DY, NX, NG);
+            if (views) cuda::fill_from_turns(S.data(), W.data(), NR, DY, NX, NG);
         } else if (!all_empty) {
             cuda::fill_holes(S.data(), holes, NR, DY, NX);
         }

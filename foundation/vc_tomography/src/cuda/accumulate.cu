@@ -115,11 +115,26 @@ __global__ void support_kernel(float* R, float* RW, int LH, int NX, float thr) {
     const int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q < LH) measured_support(R + static_cast<size_t>(q) * NX, RW + static_cast<size_t>(q) * NX, NX, thr);
 }
-__global__ void fill_measured_kernel(float* R, const float* RW, int L, int H, int NX, float empty) {
-    const int q = blockIdx.x * blockDim.x + threadIdx.x;
-    if (q >= L * H) return;
-    const size_t o = static_cast<size_t>(q / H) * H * NX;
-    fill_measured_row(R + o, RW + o, H, NX, q % H, empty);
+__global__ void supported_rows_kernel(const float* W, int H, int NX, int* source) {
+    const unsigned row = blockIdx.x;
+    const float* w = W + static_cast<size_t>(row) * NX;
+    bool ok = false;
+    for (int x = threadIdx.x; x < NX && !ok; x += blockDim.x) ok = w[x] > 0.f;
+    const bool any = __syncthreads_or(ok);
+    if (!threadIdx.x) source[row] = any ? static_cast<int>(row % H) : -1;
+}
+
+__global__ void nearest_rows_kernel(int* source, int L, int H) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < L) nearest_filter_rows(source + static_cast<size_t>(j) * H, H);
+}
+
+__global__ void extend_rows_kernel(float* R, const float* W, const int* source, int H, int NX, float empty, bool fill_columns) {
+    const int row = blockIdx.x, y = row % H, src = source[row];
+    if (!fill_columns && y == src) return;
+    const size_t base = static_cast<size_t>(row - y) * NX;
+    for (int x = threadIdx.x; x < NX; x += blockDim.x)
+        fill_filter_pixel(R + base, W + base, NX, y, x, src, empty, fill_columns);
 }
 
 template <class T>
@@ -264,13 +279,25 @@ void mend_null_weights(float* R, const float* RW, int L, int H, int NX, float th
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
 }
 
+void extend_filter_context(float* R, const float* RW, int L, int H, int NX, float empty, bool fill_columns, void* stream) {
+    thread_local DeviceBuffer<int> cached;
+    thread_local ThreadScratch scratch(cached);
+    DeviceBuffer<int> temporary;
+    auto& source = stream ? temporary : cached;
+    source.ensure(static_cast<size_t>(L) * H);
+    const auto st = as_stream(stream);
+    supported_rows_kernel<<<L * H, 128, 0, st>>>(RW, H, NX, source.data());
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+    nearest_rows_kernel<<<grid_1d(L, 128), 128, 0, st>>>(source.data(), L, H);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+    extend_rows_kernel<<<L * H, 128, 0, st>>>(R, RW, source.data(), H, NX, empty, fill_columns);
+    VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
+}
+
 void prepare_measured(float* R, float* RW, int L, int H, int NX, float thr, bool fill, float empty, void* stream) {
     support_kernel<<<grid_1d(L * H, 128), 128, 0, as_stream(stream)>>>(R, RW, L * H, NX, thr);
     VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
-    if (fill) {
-        fill_measured_kernel<<<grid_1d(L * H, 128), 128, 0, as_stream(stream)>>>(R, RW, L, H, NX, empty);
-        VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
-    }
+    if (fill) extend_filter_context(R, RW, L, H, NX, empty, true, stream);
 }
 
 }  // namespace vc_tomography::cuda

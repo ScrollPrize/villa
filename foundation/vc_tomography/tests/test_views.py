@@ -35,13 +35,14 @@ def test_rebalance_turns(device):
     W[12] = 0                                    # a row without anything, whose angle rows 4 and 20 record
     W[[5, 13]] = 0                               # an angle nothing records (row 21 would be the third)
     r, w = _core.rebalance_turns(R, W, turn, rot, device=device)
-    # the empty angle: its first row takes the mean of the rows of the angles either side, of each angle the row with
-    # the largest weight in its mid-row
-    peak = W[:, rows // 2].max(1)
-    best = lambda angle: max((i for i in range(angle, n_proj, turn) if peak[i] > 0), key=lambda i: (peak[i], -i))
-    assert best(4) in (4, 20) and best(6) in (6, 14)
+    # At each height the empty angle takes the mean of its strongest left and right neighbours.
     Rf, Wf = R.copy(), W.copy()
-    Rf[5], Wf[5] = 0.5 * (R[best(4)] + R[best(6)]), 0.5 * (W[best(4)] + W[best(6)])
+    for y in range(rows):
+        peaks = W[:, y].max(axis=1)
+        left = 4 + turn * np.argmax(peaks[4::turn])
+        right = 6 + turn * np.argmax(peaks[6::turn])
+        Rf[5, y] = 0.5 * (R[left, y] + R[right, y])
+        Wf[5, y] = 0.5 * (W[left, y] + W[right, y])
     np.testing.assert_allclose(r[5], Rf[5], rtol=1e-6)
     # samples without weight take the value of the row whole turns away whose weight there is largest
     ref = Rf.copy()
@@ -167,6 +168,15 @@ def test_auto_fbp_grid_pairs_opposite_angles(tmp_path, device, per_turn, binning
     # The coarser, binned phantom has a larger angular sampling error.
     max_error = .002 if binning == 1 else .01
     assert error(r.reconstruct(h, h + 1)[0], truth) < max_error
+
+
+@pytest.mark.parametrize("interp, per_turn, shutter", [("views", NG, 0), ("views", NG + .3, .7), ("nearest", NG, 0), ("linear", NG, 0)])
+def test_missing_helical_views_are_filled_at_each_slice_height(tmp_path, device, interp, per_turn, shutter):
+    scan, _ = blob_scan(tmp_path, per_turn, shutter=shutter, travel=18, skip=range(220, 227))
+    r = recon(scan, device, angle_interp=interp, rolling_shutter=shutter)
+    chunk = r.reconstruct(19, 45)
+    for h in (19, 29, 38, 44):
+        np.testing.assert_allclose(chunk[h - 19], r.reconstruct(h, h + 1)[0], atol=2e-6, rtol=2e-5)
 
 
 def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):

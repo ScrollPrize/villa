@@ -2,6 +2,7 @@
 // Host-side tables of the half-acquisition rebalance, shared by the CPU and CUDA implementations: the contributions
 // of the opposite rays (theta_i + pi; legacy: the nabuxx table of theta_i + k pi), the mirror map of odd k about the
 // rotation axis, and the empty-angle holes.
+#include <algorithm>
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -141,34 +142,47 @@ inline std::vector<std::vector<Contribution>> contribution_table_turns(int n_pro
     return table;
 }
 
-// The angles nothing was recorded at, for such a sinogram (sino.hpp, TurnHoles). peak: the largest weight in the
-// mid-row of each row (n_proj >= turn of them; 0: an empty row, the emptiness test of rebalance). An angle (row modulo
-// `turn`) is empty when every row at it is. Each is filled in its first row, from the rows of the angles either side
-// of its run (as fill_holes fills a run of one turn): of an angle's rows, the one whose peak is largest (the first of
-// equal ones), i.e. the view that records the slice rather than a row that holds only what pads it.
-inline TurnHoles turn_holes_from(const std::vector<float>& peak, int turn) {
-    const int n_proj = static_cast<int>(peak.size());
+// peak[y * n_proj + p] is the largest detector weight for view p at slice height y.
+inline TurnHoles turn_holes_from(const std::vector<float>& peak, int n_proj, int n_rows, int turn) {
     TurnHoles out;
-    std::vector<char> angle(turn, 0);
-    std::vector<int> best(turn, -1);
-    for (int r = 0; r < n_proj; ++r)
-        if (peak[r] > 0.f && (best[r % turn] < 0 || peak[r] > peak[best[r % turn]])) {
-            best[r % turn] = r;
-            angle[r % turn] = 1;
+    out.all_empty = true;
+    std::vector<char> filled(turn, 0), present(turn);
+    std::vector<int> best(turn);
+    for (int y = 0; y < n_rows; ++y) {
+        const float* w = peak.data() + static_cast<std::size_t>(y) * n_proj;
+        std::fill(present.begin(), present.end(), 0);
+        std::fill(best.begin(), best.end(), -1);
+        int occupied = 0;
+        for (int p = 0; p < n_proj; ++p) {
+            if (w[p] <= 0.f) continue;
+            const int a = p % turn;
+            if (!present[a]) {
+                present[a] = 1;
+                best[a] = p;
+                ++occupied;
+            } else if (w[p] > w[best[a]]) {
+                best[a] = p;
+            }
         }
-    bool any = false;
-    for (char v : angle) any |= v;
-    if (!any) {
-        out.all_empty = true;
-        return out;
+        if (!occupied) continue;
+        out.all_empty = false;
+        if (occupied == turn) continue;
+        for (auto [start, end] : holes_from(present)) {
+            const int left = best[(start + turn - 1) % turn], right = best[end % turn];
+            for (int i = start; i < end; ++i) {
+                const int angle = i % turn;
+                out.dst.push_back(angle);
+                out.left.push_back(left);
+                out.right.push_back(right);
+                out.height.push_back(y);
+                filled[angle] = 1;
+            }
+        }
     }
-    for (auto [s, e] : holes_from(angle)) {
-        const int left = best[(s + turn - 1) % turn], right = best[e % turn];
-        for (int idx = s; idx < e; ++idx) {
-            out.dst.push_back(idx % turn);
-            out.left.push_back(left);
-            out.right.push_back(right);
-        }
+    out.filled_angles = static_cast<int>(std::count(filled.begin(), filled.end(), 1));
+    if (out.filled_angles) {
+        for (char& v : filled) v = !v;
+        out.filled_runs = static_cast<int>(holes_from(filled).size());
     }
     return out;
 }

@@ -50,14 +50,14 @@ std::vector<float> blur_response(const std::vector<double>& blur, double f, int 
 
 // ------------------------------------------------------------- rebalance
 // R, W: (n_proj, n_rows, n_cols), grid angles theta_i = 2 pi i / n_proj over one full turn.
-// Fills empty-angle holes in R and W (mid-row test), then replaces W with the balanced weights
+// Fills empty-angle holes in R and W at each slice height (legacy uses the middle height), then replaces W with the balanced weights
 //   W_i / (W_i + M(W at theta_i + pi))       M: mirror about rot_center (interpolated for fractional reflection)
 // Every measured line is counted once: itself plus its opposite view, the partner angle taken periodically, so the
 // two balanced weights of an exact opposite pair sum to 1 (partition of unity).
 // legacy (the reference mode): the exact nabuxx rebalance, including its endpoint quirks (theta + k pi for
 // k = +-1..+-3 located without wrapping: angle 0 has no partner at pi - pi, the n_proj endpoint maps to the last
 // angle, and angle 0 gets an extra full-turn contribution).
-// Returns the number of filled hole runs.
+// Returns the number of connected runs in the union of filled angle slots across the slices.
 namespace cpu {
 int rebalance(float* R, float* W, int n_proj, int n_rows, int n_cols, float rot_center, bool legacy = false);
 // the three steps of rebalance, as cuda:: has them
@@ -88,15 +88,17 @@ void balance_weights(float* W, int n_proj, int n_rows, int n_cols, float rot_cen
 // (mirrored about rot_center for odd k), and the balanced weights are
 //   W_i / (W_i + sum over k != 0 of M^k (W at row i + k turn / 2)):
 // a partition of unity over all of them, as rebalance's over a view and its opposite.
-// Holes: an angle is empty when every row at it is (mid-row test); it is filled in its first row from the angles
-// either side (R and W, as rebalance fills), of whose rows the one with the largest weight in its mid-row is taken:
-// the view that records the slice, not a row that only pads it. A sample without weight is never backprojected, but
+// At each slice height, fill angles missing from every turn using the strongest view on each side of the gap.
+// The first row at the missing angle holds their mean. A sample without weight is never backprojected, but
 // the filter along the row reads it: fill_from_turns gives every sample of R whose weight is 0 the value of the row
 // a whole number of turns away whose weight there is largest (the nearest of equal ones), if one has a weight.
 // rebalance_turns: holes, fill_from_turns, balanced weights; returns the number of filled angles.
 struct TurnHoles {
     bool all_empty = false;
-    std::vector<int> dst, left, right;   // row `dst` takes the mean of rows `left` and `right`
+    std::vector<int> dst, left, right;   // destination view and its two donor views
+    std::vector<int> height;             // one slice per entry (empty for a caller-supplied whole-plane plan)
+    int filled_angles = 0;               // distinct angle slots filled over all heights
+    int filled_runs = 0;                 // connected runs of those slots around the turn
 };
 namespace cpu {
 TurnHoles turn_holes(const float* W, int n_proj, int n_rows, int n_cols, int turn);
@@ -104,6 +106,7 @@ void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols);
 void fill_from_turns(float* R, const float* W, int n_proj, int n_rows, int n_cols, int turn);
 void balance_weights_turns(float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center);
 int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center);
+int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, TurnHoles& holes);
 }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 namespace cuda {
@@ -113,6 +116,7 @@ void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols, v
 void fill_from_turns(float* R, const float* W, int n_proj, int n_rows, int n_cols, int turn, void* stream = nullptr);
 void balance_weights_turns(float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, void* stream = nullptr);
 int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, void* stream = nullptr);
+int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, TurnHoles& holes, void* stream = nullptr);
 }
 #endif
 

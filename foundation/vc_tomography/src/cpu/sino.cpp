@@ -278,6 +278,15 @@ void balance_weights(float* W, int n_proj, int n_rows, int n_cols, float rot_cen
 }
 
 int rebalance(float* R, float* W, int n_proj, int n_rows, int n_cols, float rot_center, bool legacy) {
+    if (!legacy) {
+        const TurnHoles holes = turn_holes(W, n_proj, n_rows, n_cols, n_proj);
+        if (!holes.all_empty) {
+            fill_turn_holes(R, holes, n_rows, n_cols);
+            fill_turn_holes(W, holes, n_rows, n_cols);
+            balance_weights(W, n_proj, n_rows, n_cols, rot_center, false);
+        }
+        return holes.filled_runs;
+    }
     const auto holes = rebalance_holes(W, n_proj, n_rows, n_cols);
     if (!holes.empty() && holes.front().first < 0) return 0;   // (every angle empty: nothing to do)
     fill_holes(R, holes, n_proj, n_rows, n_cols);
@@ -324,26 +333,36 @@ using rebalance_core::check_turns;
 
 // ------------------------------------------------------------------ rebalance, one row per view
 TurnHoles turn_holes(const float* W, int n_proj, int n_rows, int n_cols, int turn) {
-    check_turns(n_proj, turn);
-    const std::size_t plane = static_cast<std::size_t>(n_rows) * n_cols;
-    std::vector<float> peak(n_proj, 0.f);   // the largest weight of each row's mid-row
-#pragma omp parallel for schedule(static)
-    for (int i = 0; i < n_proj; ++i) {
-        const float* w = W + i * plane + static_cast<std::size_t>(n_rows / 2) * n_cols;
-        for (int c = 0; c < n_cols; ++c)
-            if (w[c] > peak[i]) peak[i] = w[c];
+    // A single gridded turn can also have an interpolated opposite at a half slot.
+    if (turn != n_proj || turn < 1) check_turns(n_proj, turn);
+    if (!n_rows || !n_cols) {
+        TurnHoles empty;
+        empty.all_empty = true;
+        return empty;
     }
-    return rebalance_core::turn_holes_from(peak, turn);
+    std::vector<float> peak(static_cast<std::size_t>(n_proj) * n_rows);
+#pragma omp parallel for schedule(static)
+    for (int p = 0; p < n_proj; ++p) {
+        for (int y = 0; y < n_rows; ++y) {
+            const float* w = W + (static_cast<std::size_t>(p) * n_rows + y) * n_cols;
+            float max_weight = 0.f;
+            for (int c = 0; c < n_cols; ++c) max_weight = std::max(max_weight, w[c]);
+            peak[static_cast<std::size_t>(y) * n_proj + p] = max_weight;
+        }
+    }
+    return rebalance_core::turn_holes_from(peak, n_proj, n_rows, turn);
 }
 
 void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols) {
     const std::size_t plane = static_cast<std::size_t>(n_rows) * n_cols;
-    for (std::size_t h = 0; h < holes.dst.size(); ++h) {
-        float* dst = X + holes.dst[h] * plane;
-        const float* a = X + holes.left[h] * plane;
-        const float* b = X + holes.right[h] * plane;
 #pragma omp parallel for schedule(static)
-        for (std::ptrdiff_t k = 0; k < static_cast<std::ptrdiff_t>(plane); ++k) dst[k] = 0.5f * (a[k] + b[k]);
+    for (std::size_t h = 0; h < holes.dst.size(); ++h) {
+        const std::size_t offset = holes.height.empty() ? 0 : static_cast<std::size_t>(holes.height[h]) * n_cols;
+        const std::size_t count = holes.height.empty() ? plane : n_cols;
+        float* dst = X + holes.dst[h] * plane + offset;
+        const float* a = X + holes.left[h] * plane + offset;
+        const float* b = X + holes.right[h] * plane + offset;
+        for (std::size_t k = 0; k < count; ++k) dst[k] = 0.5f * (a[k] + b[k]);
     }
 }
 
@@ -367,13 +386,19 @@ void balance_weights_turns(float* W, int n_proj, int n_rows, int n_cols, int tur
 }
 
 int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center) {
-    const TurnHoles holes = turn_holes(W, n_proj, n_rows, n_cols, turn);
+    TurnHoles holes;
+    return rebalance_turns(R, W, n_proj, n_rows, n_cols, turn, rot_center, holes);
+}
+
+int rebalance_turns(float* R, float* W, int n_proj, int n_rows, int n_cols, int turn, float rot_center, TurnHoles& holes) {
+    check_turns(n_proj, turn);
+    holes = turn_holes(W, n_proj, n_rows, n_cols, turn);
     if (holes.all_empty) return 0;
     fill_turn_holes(R, holes, n_rows, n_cols);
     fill_turn_holes(W, holes, n_rows, n_cols);
     fill_from_turns(R, W, n_proj, n_rows, n_cols, turn);
     balance_weights_turns(W, n_proj, n_rows, n_cols, turn, rot_center);
-    return static_cast<int>(holes.dst.size());
+    return holes.filled_angles;
 }
 
 }  // namespace cpu
