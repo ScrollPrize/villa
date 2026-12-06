@@ -198,6 +198,18 @@ def test_rays_are_the_points_lines():
     assert np.allclose(back[:, 0] - got[:, 0], -(fanned[:, 0] - got[:, 0]), atol=1e-12) and np.array_equal(back[:, 1:], got[:, 1:])
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_column_fan_is_constant_across_an_encoder_gap(direction):
+    scan = Scan([("rest1", 101)])
+    angles = direction * np.delete(np.arange(102), 51)
+    scan.stretches[0]["angle_deg"] = angles
+    acq = dict(rows=ROWS, cols=COLS, fan=.01, per_turn=360, scans=[scan.layout()])
+    frames = np.array([20, 50, 51])
+    sightings = [[0, 0, t, (ROWS - 1) / 2, (COLS - 1) / 2 + 10] for t in frames]
+    rays = G.rays(acq, scan.parameters(), sightings)
+    np.testing.assert_allclose(rays[:, 0] - angles[frames], .1, atol=1e-12)
+
+
 def _helix_comparisons(rng, scan, stretch, n, noise):
     out = []
     for p, t in _points(rng, scan, stretch, 4 * n):

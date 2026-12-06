@@ -43,12 +43,10 @@ model::At at_of(const Acquisition& acq, double row_time, const Sighting& g) {
 
 // the angle [deg] by which the ray recorded at the sighting's column is further on than the stage: the beam
 // diverges, and the ray of a column further on is that of a parallel beam further on in angle
-double fan_angle(const Acquisition& acq, double row_time, const Sighting& g) {
+double fan_angle(const Acquisition& acq, const Sighting& g) {
     if (acq.fan == 0.0) return 0.0;
-    const StretchLayout& st = stretch_of(acq, g);
-    const double t = time_of(acq, row_time, g);
-    const double step = at_frame(st.course.angle_deg, t + 0.5) - at_frame(st.course.angle_deg, t - 0.5);
-    return acq.fan * std::fabs(step) * (g.col - (acq.cols - 1) / 2.0);
+    if (acq.per_turn <= 0) throw Error("geometry: the fan angle requires a positive number of frames per turn");
+    return acq.fan * (360.0 / acq.per_turn) * (g.col - (acq.cols - 1) / 2.0);
 }
 
 // the terms of a map, or an error if its lists differ in length
@@ -391,7 +389,7 @@ Ray ray_of(const Acquisition& acq, const Parameters& p, const Sighting& g) {
     double X, Y;
     model::ideal_position<double>(map.data(), phi.data(), nt, nullptr, 0.0, 0.0, g.col, g.row, X, Y);
     Ray r;
-    r.angle_deg = at.th * (180.0 / kPi) + fan_angle(acq, row_time, g);
+    r.angle_deg = at.th * (180.0 / kPi) + fan_angle(acq, g);
     model::ray_of(detector, stage, own, place, stretch, at, model::now(at, 0.0), X, Y, r.s, r.z);
     return r;
 }

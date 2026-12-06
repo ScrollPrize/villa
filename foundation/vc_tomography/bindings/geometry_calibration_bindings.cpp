@@ -12,6 +12,7 @@
 
 #include "../src/io/json.hpp"
 #include "vc_tomography/calibration/geometry_calibration.hpp"
+#include "vc_tomography/helical.hpp"
 #include "ndarray_utils.hpp"
 
 namespace nb = nanobind;
@@ -84,6 +85,8 @@ gc::Acquisition acquisition_of(const std::string& text) {
             st.end = static_cast<std::int64_t>(number(tj, "end", static_cast<double>(st.course.rows.size())));
             st.offset = sc.stretches.empty() ? 0 : sc.stretches.back().offset + static_cast<std::int64_t>(sc.stretches.back().course.rows.size());
             if (st.first < 0 || st.end > static_cast<std::int64_t>(st.course.rows.size()) || st.end < st.first) throw Error("geometry: a stretch's frames on disk are not among its frames");
+            if (acq.fan != 0 && !acq.per_turn && st.course.angle_deg.size() >= 2)
+                acq.per_turn = grid_angle_count(st.course.angle_deg);
             sc.stretches.push_back(std::move(st));
         }
         acq.scans.push_back(std::move(sc));
