@@ -237,7 +237,7 @@ def test_a_height_from_stacked_stages(tmp_path):
     # one name still names one motor; a motor the master does not hold, or a list of other things, is an error
     master, *_ = _write(tmp_path / "one", 130052, "s_one", height=23.9927, motors=dict(ss1_y3=13.0008), supplement=dict(pixel_size_um=7.91, height_stage="ss1_y3"))
     np.testing.assert_array_equal(bliss.open_scan(str(master)).z_translation_m, np.full(N_PROJ, 13.0008e-3))
-    for bad, match in ((["ss1_y1", "ss1_y4"], "names ss1_y4, which .* does not record"), (["ss1_y1", 3], "names motors"), ([], "names no motor"), (3, "a motor's name or a list")):
+    for bad, match in (("ss1_y4", "names ss1_y4, which .* does not record"), (["ss1_y1", "ss1_y4"], "names ss1_y4, which .* does not record"), (["ss1_y1", 3], "names motors"), ([], "names no motor"), (3, "a motor's name or a list")):
         (tmp_path / "one" / "vc_tomography_acquisition.json").write_text(json.dumps(dict(pixel_size_um=7.91, height_stage=bad)))
         with pytest.raises(ValueError, match=match):
             bliss.open_scan(str(master))

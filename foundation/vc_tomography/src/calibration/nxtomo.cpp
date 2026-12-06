@@ -208,8 +208,10 @@ void read_supplement(Master& m) {
         number("source_sample_distance_m", m.source_m);
         number("fan_sense", m.fan_sense);
         if (std::isfinite(m.fan_sense) && m.fan_sense != 1.0 && m.fan_sense != -1.0) throw Error(path + ": 'fan_sense' is 1 or -1");
-        if (const Json* v = doc.find("height_stage"); v && v->is(Json::String)) m.height_stage = v->string;
-        else if (v && v->is(Json::Array)) {
+        if (const Json* v = doc.find("height_stage"); v && v->is(Json::String)) {
+            if (!m.positions.count(v->string)) throw Error(path + ": 'height_stage' names " + v->string + ", which " + m.path + " does not record");
+            m.height_stage = v->string;
+        } else if (v && v->is(Json::Array)) {
             // stacked stages: the height is the sum of their positions, held as one motor named "a+b"
             std::string name;
             double sum = 0.0;
