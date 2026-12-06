@@ -705,9 +705,12 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
         I.sharp = true;
     }
     const int full_grid = grid_angle_count(m.angles_deg);
-    I.n_grid = I.cfg.n_grid > 0
-        ? I.cfg.n_grid
-        : (I.cfg.angle_bin > 1 ? std::max(2, static_cast<int>(std::lround(static_cast<double>(full_grid) / I.cfg.angle_bin))) : full_grid);
+    const bool paired_angles = !(I.measured && !I.cfg.external->filtered() && !I.fbp_start);
+    const int quantum = paired_angles ? 2 : 1;
+    const double requested = static_cast<double>(full_grid) / I.cfg.angle_bin;
+    I.n_grid = I.cfg.n_grid > 0 ? I.cfg.n_grid : std::max(2, quantum * static_cast<int>(std::lround(requested / quantum)));
+    if (paired_angles && I.n_grid % 2)
+        throw Error("odd number of grid angles: opposite-view filtering requires an even n_grid");
     if (I.cfg.angle_interp != "linear" && I.cfg.angle_interp != "nearest" && I.cfg.angle_interp != "views")
         throw Error("angle_interp must be linear, nearest or views");
     // (the ghbp plan fixes its angles: it cannot take those of each slice, and keeps the splat)

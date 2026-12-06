@@ -158,6 +158,17 @@ def test_missing_frame_preserves_inferred_grid(tmp_path, device, direction):
     assert np.count_nonzero(dbg["weights"][:, 0, ND // 2]) == NG - 1
 
 
+@pytest.mark.parametrize("per_turn, binning, expected", [(129, 1, 130), (130, 2, 66)])
+def test_auto_fbp_grid_pairs_opposite_angles(tmp_path, device, per_turn, binning, expected):
+    scan, truth = blob_scan(tmp_path, per_turn)
+    r = recon(scan, device, angle_bin=binning, n_grid=0)
+    assert r.info["n_grid"] == expected
+    h = middle(r)
+    # The coarser, binned phantom has a larger angular sampling error.
+    max_error = .002 if binning == 1 else .01
+    assert error(r.reconstruct(h, h + 1)[0], truth) < max_error
+
+
 def test_rolling_shutter_uses_contributing_scan_speed(tmp_path, device):
     step = 360 / NG
     raw = np.full((NG, NR, ND), 35000, np.uint16)
