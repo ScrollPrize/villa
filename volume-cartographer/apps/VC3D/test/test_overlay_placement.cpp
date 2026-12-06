@@ -130,6 +130,14 @@ private slots:
                 QCOMPARE(placed.levels[level].array, before.levels[level].array);
             }
         }
+        auto coarse = vc3d::test::createVolume(root / "coarse.zarr", spec);
+        writeMultiscales(root / "coarse.zarr", 2, 4.0, 1.5);
+        auto attributes = nlohmann::json::parse(std::ifstream(root / "coarse.zarr" / ".zattrs"));
+        attributes["multiscales"][0]["axes"] = {"z", "y", "x"};
+        std::ofstream(root / "coarse.zarr" / ".zattrs") << attributes.dump();
+        const auto placed = vc3d::openOverlayLevels(opened, *plain, *coarse);
+        QCOMPARE(placed.levels[0].working.scale, vc3d::openViewerLevels(opened, *plain).levels[0].working.scale);
+        QCOMPARE(placed.levels[0].working.offset, vc3d::openViewerLevels(opened, *plain).levels[0].working.offset);
     }
 };
 
