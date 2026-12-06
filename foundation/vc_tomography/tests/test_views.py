@@ -25,6 +25,18 @@ def mirror(w, rot):
     return out
 
 
+@pytest.mark.parametrize("start", [3, 15])
+def test_consecutive_missing_views_interpolate_across_turn_boundary(device, start):
+    n = 16
+    values = np.broadcast_to(np.arange(n, dtype=np.float32)[:, None, None], (n, 1, 5)).copy()
+    weights = np.ones_like(values)
+    gap = (start + np.arange(3)) % n
+    weights[gap] = 0
+    signal, _ = _core.rebalance_turns(values, weights, n, 2., device=device)
+    donors = [(start - 1) % n, (start + 3) % n]
+    np.testing.assert_array_equal(signal[gap, 0, 2], np.linspace(*donors, 5)[1:-1])
+
+
 def test_rebalance_turns(device):
     rng = np.random.default_rng(1)
     turn, n_proj, rows, cols, rot = 8, 21, 3, 11, 6.0

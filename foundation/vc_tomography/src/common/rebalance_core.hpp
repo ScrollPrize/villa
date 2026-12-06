@@ -175,6 +175,7 @@ inline TurnHoles turn_holes_from(const std::vector<float>& peak, int n_proj, int
                 out.left.push_back(left);
                 out.right.push_back(right);
                 out.height.push_back(y);
+                out.fraction.push_back(static_cast<float>(i - start + 1) / (end - start + 1));
                 filled[angle] = 1;
             }
         }

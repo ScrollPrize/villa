@@ -76,17 +76,20 @@ __global__ void peak_kernel(const float* W, int n_rows, int n_cols, int n_proj, 
     if (threadIdx.x == 0) out[(strip % n_rows) * n_proj + strip / n_rows] = __int_as_float(peak);
 }
 
-__global__ void fill_rows_kernel(float* X, const int4* holes, size_t count, size_t plane, int n_cols) {
+struct HoleRow { int dst, left, right, height; float fraction; };
+
+__global__ void fill_rows_kernel(float* X, const HoleRow* holes, size_t count, size_t plane, int n_cols) {
     VC_TOMOGRAPHY_GRID_STRIDE(k, count) {
-        const int4 h = holes[k / n_cols];  // destination, left, right, height
-        const size_t offset = static_cast<size_t>(h.w) * n_cols + k % n_cols;
-        X[h.x * plane + offset] = 0.5f * (X[h.y * plane + offset] + X[h.z * plane + offset]);
+        const HoleRow h = holes[k / n_cols];
+        const size_t offset = static_cast<size_t>(h.height) * n_cols + k % n_cols;
+        X[h.dst * plane + offset] = hd::add(hd::mul(1.f - h.fraction, X[h.left * plane + offset]),
+                                            hd::mul(h.fraction, X[h.right * plane + offset]));
     }
 }
 
-__global__ void average_planes_kernel(const float* a, const float* b, float* out, size_t n) {
+__global__ void average_planes_kernel(const float* a, const float* b, float* out, size_t n, float t = .5f) {
     VC_TOMOGRAPHY_GRID_STRIDE(k, n)
-        out[k] = 0.5f * (a[k] + b[k]);
+        out[k] = t == .5f ? .5f * (a[k] + b[k]) : hd::add(hd::mul(1.f - t, a[k]), hd::mul(t, b[k]));
 }
 
 // fill_from_turns: samples without weight take the value of the nearest row a whole number of turns away that has one
@@ -242,10 +245,10 @@ void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols, v
     cudaStream_t s = as_stream(stream);
     const size_t plane = static_cast<size_t>(n_rows) * n_cols;
     if (!holes.height.empty()) {
-        std::vector<int4> rows(holes.height.size());
+        std::vector<HoleRow> rows(holes.height.size());
         for (size_t h = 0; h < rows.size(); ++h)
-            rows[h] = make_int4(holes.dst[h], holes.left[h], holes.right[h], holes.height[h]);
-        DeviceBuffer<int4> d_rows;
+            rows[h] = {holes.dst[h], holes.left[h], holes.right[h], holes.height[h], holes.right_fraction(h)};
+        DeviceBuffer<HoleRow> d_rows;
         d_rows.upload(rows.data(), rows.size(), s);
         const size_t count = rows.size() * n_cols;
         fill_rows_kernel<<<grid_for(count), 256, 0, s>>>(X, d_rows.data(), count, plane, n_cols);
@@ -254,7 +257,7 @@ void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols, v
     }
     for (size_t h = 0; h < holes.dst.size(); ++h) {
         average_planes_kernel<<<grid_for(plane), 256, 0, s>>>(X + holes.left[h] * plane, X + holes.right[h] * plane,
-                                                              X + holes.dst[h] * plane, plane);
+                                                              X + holes.dst[h] * plane, plane, holes.right_fraction(h));
         VC_TOMOGRAPHY_CUDA_CHECK(cudaGetLastError());
     }
 }

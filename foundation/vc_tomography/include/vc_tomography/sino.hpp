@@ -89,7 +89,7 @@ void balance_weights(float* W, int n_proj, int n_rows, int n_cols, float rot_cen
 //   W_i / (W_i + sum over k != 0 of M^k (W at row i + k turn / 2)):
 // a partition of unity over all of them, as rebalance's over a view and its opposite.
 // At each slice height, fill angles missing from every turn using the strongest view on each side of the gap.
-// The first row at the missing angle holds their mean. A sample without weight is never backprojected, but
+// The first row at the missing angle holds their linear interpolation in angle. A sample without weight is never backprojected, but
 // the filter along the row reads it: fill_from_turns gives every sample of R whose weight is 0 the value of the row
 // a whole number of turns away whose weight there is largest (the nearest of equal ones), if one has a weight.
 // rebalance_turns: holes, fill_from_turns, balanced weights; returns the number of filled angles.
@@ -99,6 +99,8 @@ struct TurnHoles {
     std::vector<int> height;             // one slice per entry (empty for a caller-supplied whole-plane plan)
     int filled_angles = 0;               // distinct angle slots filled over all heights
     int filled_runs = 0;                 // connected runs of those slots around the turn
+    std::vector<float> fraction;         // angular distance from left donor / gap width (empty: midpoint)
+    float right_fraction(std::size_t i) const { return fraction.empty() ? 0.5f : fraction[i]; }
 };
 namespace cpu {
 TurnHoles turn_holes(const float* W, int n_proj, int n_rows, int n_cols, int turn);

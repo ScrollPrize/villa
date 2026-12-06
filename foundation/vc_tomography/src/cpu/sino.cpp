@@ -362,7 +362,8 @@ void fill_turn_holes(float* X, const TurnHoles& holes, int n_rows, int n_cols) {
         float* dst = X + holes.dst[h] * plane + offset;
         const float* a = X + holes.left[h] * plane + offset;
         const float* b = X + holes.right[h] * plane + offset;
-        for (std::size_t k = 0; k < count; ++k) dst[k] = 0.5f * (a[k] + b[k]);
+        const float t = holes.right_fraction(h);
+        for (std::size_t k = 0; k < count; ++k) dst[k] = (1.f - t) * a[k] + t * b[k];
     }
 }
 
