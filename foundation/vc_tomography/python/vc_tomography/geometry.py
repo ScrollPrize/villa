@@ -71,7 +71,7 @@ def map_displacement(m, c, v):
     return eu.reshape(c.shape)[()], ev.reshape(c.shape)[()]
 
 
-def fit_refill_shots(x, n_rows, T, E, pre):
+def fit_refill_shots(x, n_rows, T, E, pre, rows_from_middle=False):
     """Fit exposure-integrated beam dips in C++; return parameters and Ceres diagnostics.
     Insufficient shots, invalid noise and unusable fits return None. Unavailable
     row-time uncertainty is reported as NaN with uncertainty_available=False."""
@@ -79,7 +79,7 @@ def fit_refill_shots(x, n_rows, T, E, pre):
     x = np.ascontiguousarray(x, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != n_rows:
         raise ValueError("refill levels must have shape (frames, n_rows)")
-    fit = _core.calibration_fit_refill_shots(x, T, E, pre)
+    fit = _core.calibration_fit_refill_shots(x, T, E, pre, rows_from_middle)
     return fit if fit["usable"] else None
 
 

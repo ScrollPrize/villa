@@ -1432,6 +1432,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     say(log, "layout");
     Acquisition acq = read_acquisition(session, options.device, log, options.fast, options.check_blocked);
     if (!(acq.period_s > 0)) throw Error("geometry calibration: the record does not hold the frames' period");
+    acq.rows_from_middle = options.rows_from_middle;
     double row_time = options.row_time;
     Json timing;
     bool from_the_scans = false;  // the rows' timing is measured from the frames between scans, once they are compared
@@ -1446,7 +1447,6 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         row_time *= reduced_by;  // given per stored row: a row of the frames read holds that many
     }
     acq.row_time = row_time / acq.period_s;
-    acq.rows_from_middle = options.rows_from_middle;
     say(log, "comparisons");
     auto t = std::chrono::steady_clock::now();
     PlanCounts how_many = options.fast ? PlanCounts::fast() : PlanCounts{};

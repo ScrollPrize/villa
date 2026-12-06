@@ -5,17 +5,18 @@ from vc_tomography import _core
 from vc_tomography.geometry import fit_refill_shots
 
 
-def refill(sign=1, missing=False, noise=2e-5, shots=18):
+def refill(sign=1, missing=False, noise=2e-5, shots=18, from_middle=False):
     rows, frames, T, E, pre = 200, 420, .033, .027, 100
     tau, theta, raster = sign*.6*T/rows, .003, 11.37*T
     vc = np.repeat((np.arange(rows//20)+.5)*20-.5, 20)
+    timing_row = np.abs(vc - (rows - 1) / 2) if from_middle else vc
     u = (vc-(rows-1)/2)/(rows/2)
     x = np.zeros((frames,rows))
     primitive = lambda s: -np.expm1(-np.maximum(s,0)/theta)
     for j in range(shots):
         if missing and j in (3,8,12): continue
         start = pre*T + .009 + j*raster
-        s = np.arange(frames)[:,None]*T + tau*vc[None,:] - start
+        s = np.arange(frames)[:,None]*T + tau*timing_row[None,:] - start
         x -= .012*(1+.05*u-.03*u*u)*(primitive(s+E)-primitive(s))
     x += np.random.default_rng(79).normal(0,noise,x.shape)
     return x, rows, T, E, pre, tau
@@ -33,6 +34,13 @@ def test_refill_recovery_and_covariance(sign, missing):
     assert result["uncertainty_available"] and 0 < result["row_time_se"] < abs(tau)*.01
     assert result["cost"] == pytest.approx(.5*np.sum(result["residual"]**2), rel=1e-10)
     assert len(result["shots"]) >= 12
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_refill_from_middle(sign):
+    x, n, T, E, pre, tau = refill(sign, from_middle=True)
+    fit = fit_refill_shots(x, n, T, E, pre, rows_from_middle=True)
+    assert fit["x"][0] == pytest.approx(tau, rel=.01)
 
 
 def test_insufficient_shots_invalid_noise_and_invalid_inputs():

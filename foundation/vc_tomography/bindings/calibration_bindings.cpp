@@ -483,14 +483,14 @@ void bind_calibration(nb::module_& m) {
        "Ceres scalar Huber fit of y = A x; duplicate entries add. Fixed indices have explicit values; unused columns are frozen. "
        "Returns parameters, y - prediction, final sqrt robust weights, rank and Ceres diagnostics; check usable before using a fit.");
     m.def("calibration_fit_refill_shots", [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> x,
-                                             double T, double E, int pre) {
+                                             double T, double E, int pre, bool rows_from_middle) {
         RefillSolution s;
-        { nb::gil_scoped_release nogil; s = fit_refill_shots(x.data(), x.shape(0), static_cast<int>(x.shape(1)), T, E, pre); }
+        { nb::gil_scoped_release nogil; s = fit_refill_shots(x.data(), x.shape(0), static_cast<int>(x.shape(1)), T, E, pre, {}, rows_from_middle); }
         auto d = fit_summary_dict(s);
         d["x"] = vc_tomography::py::to_numpy(s.x); d["residual"] = vc_tomography::py::to_numpy(s.residual); d["shots"] = nb::cast(s.shots);
         d["noise"] = s.noise; d["row_time_se"] = s.row_time_se; d["uncertainty_available"] = s.uncertainty_available;
         return d;
-    }, "x"_a, "period"_a, "exposure"_a, "pre"_a, "Ceres exposure-integrated refill fit of (frames, rows) logarithmic levels, with covariance diagnostics.");
+    }, "x"_a, "period"_a, "exposure"_a, "pre"_a, "rows_from_middle"_a = false, "Ceres exposure-integrated refill fit of (frames, rows) logarithmic levels, with covariance diagnostics.");
     m.def("calibration_fit_line", [](const std::vector<double>& x, const std::vector<double>& y) {
         LineFit s;
         { nb::gil_scoped_release nogil; s = fit_line(x, y); }

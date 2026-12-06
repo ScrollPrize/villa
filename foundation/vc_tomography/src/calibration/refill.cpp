@@ -21,7 +21,7 @@ struct Dip {
     }
 };
 }
-RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows, double T, double E, int pre, const SolveOptions& options) {
+RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows, double T, double E, int pre, const SolveOptions& options, bool rows_from_middle) {
     fitting::validate(options);
     if (!x || n_rows < 20 || !std::isfinite(T) || !std::isfinite(E) || T <= 0 || E <= 0 || pre < 0 || static_cast<std::size_t>(pre) > frames)
         throw Error("fit_refill_shots: invalid dimensions, timing or pre-refill interval");
@@ -87,7 +87,9 @@ RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows,
         for (int o = -1; o <= 1; ++o)
             for (int b = 0; b < bands; ++b) {
                 const double vc = (b+.5)*20-.5;
-                data.push_back({time[j]+o*T,vc,(vc-(n_rows-1)*.5)/(n_rows*.5),index[j],raster,E,dip(out.shots[j]+o,b),out.noise});
+                const double centered = vc - (n_rows - 1) * .5;
+                const double timing_row = rows_from_middle ? std::fabs(centered) : vc;
+                data.push_back({time[j]+o*T,timing_row,centered/(n_rows*.5),index[j],raster,E,dip(out.shots[j]+o,b),out.noise});
             }
     double best = std::numeric_limits<double>::infinity();
     for (double sign : {-1.,1.}) {

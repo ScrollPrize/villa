@@ -16,5 +16,5 @@ struct RefillSolution : FitSummary {
 // leading frames before the refill. Period T and exposure gate E are seconds.
 // Shot selection, both sign initialisations, fitting and covariance run in C++.
 RefillSolution fit_refill_shots(const double* x, std::size_t frames, int n_rows, double T, double E, int pre,
-                              const SolveOptions& options = {});
+                              const SolveOptions& options = {}, bool rows_from_middle = false);
 }
