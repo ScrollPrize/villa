@@ -7,6 +7,7 @@ Small, mostly standalone projects that support the rest of the repository.
 - [comparison-website](comparison-website/) — Collects pairwise image preferences through a small FastAPI and Nginx app.
 - [datasets](datasets/) **(OLD)** — Scripts for generating and registering fiber, mesh, and volumetric-label datasets.
 - [kaggle-visualizer](kaggle-visualizer/) — Napari helper for browsing paired 3D TIFF volumes and binary labels.
+- [multisheet-unroll](multisheet-unroll/) — Reconstructs papyrus surfaces from a CT crop and exports flattened coordinate maps and inspection images for VC3D.
 - [obj2nml](obj2nml/) **(OLD)** — Converts OBJ meshes into WebKnossos NML skeleton annotations.
 - [photogrammetry-docs](photogrammetry-docs/INSTRUCTIONS.md) — End-to-end photogrammetry and scroll-case instructions with a pinned PGS-Recon workflow.
 - [photogrammetry-tools](photogrammetry-tools/) — Scripts for each stage of the photogrammetry instructions: acquisition blocks, then review of masks, SfM, scale, meshes and case kits.
