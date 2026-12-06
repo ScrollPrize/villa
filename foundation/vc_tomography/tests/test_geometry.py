@@ -14,11 +14,14 @@ def test_reconstruction_terms_hold_the_poses():
     H = 0.5 + 150.0 * np.arange(n) / 100
     layout = dict(rows=200, row_sign=-1.0)
     for s in (0, 1):
-        p = dict(row=rng.normal(0, 2, n), axis=140.0 + rng.normal(0, 0.3, n), row_per_col=np.full(n, -1.5e-5), col_per_row=np.full(n, 1.5e-5),
+        p = dict(row=rng.normal(0, 2, n), axis=140.0 + rng.normal(0, 8, n), row_per_col=np.full(n, -0.005), col_per_row=np.full(n, 1.5e-5),
                  col_scale=np.zeros(n), row_scale=np.full(n, 1e-3), angle_deg=3.6 * np.arange(n), scale_col=0.0)
         t = G.reconstruction_terms(p, H, layout, rot_center=210.25, column_offset=70.5 * (1 - s), z_readjustment=0.5 * s, row_origin=0.25)
         z_pix = -(H - H[0])
-        assert np.allclose(-(z_pix * t["z_translation_scale"] + 0.5 * s + t["row_offset"]), p["row"] + 0.25, atol=2e-4)
+        at_pivot = -(z_pix * t["z_translation_scale"] + 0.5 * s + t["row_offset"])
+        for dx in (-20, 0, 40):
+            sampled = at_pivot + t["row_slope"] * (p["axis"] + dx - t["slope_col"])
+            np.testing.assert_allclose(sampled, p["row"] + 0.25 + dx * p["row_per_col"], atol=2e-4)
         assert np.allclose(210.25 - 70.5 * (1 - s) + t["col_offset"], p["axis"], atol=2e-4)
         assert np.allclose(t["angles_deg"], p["angle_deg"])
 

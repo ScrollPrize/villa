@@ -516,17 +516,21 @@ Terms reconstruction_terms(const Poses& pose, const std::vector<double>& H, doub
                            double z_readjustment, double row_origin) {
     const std::size_t n = pose.row.size();
     if (H.size() != n) throw Error("geometry: the heights and the poses differ in length");
+    if (pose.axis.size() != n || (!pose.row_per_col.empty() && pose.row_per_col.size() != n))
+        throw Error("geometry: the axes or row slopes and the poses differ in length");
     Terms t;
+    t.slope_col = rot_center - column_offset;
     t.angles_deg = pose.angle_deg;
     t.row_offset.resize(n), t.col_offset.resize(n);
     for (std::size_t k = 0; k < n; ++k) {
         const double z_pix = row_sign * (H[k] - H[0]);
-        t.row_offset[k] = static_cast<float>(-(pose.row[k] + row_origin) - z_readjustment - z_pix);
+        // pose.row is measured at this frame's axis. The sampler evaluates the slope about slope_col.
+        const double roll_at_pivot = pose.row_per_col.empty() ? 0.0 : pose.row_per_col[k] * (t.slope_col - pose.axis[k]);
+        t.row_offset[k] = static_cast<float>(-(pose.row[k] + row_origin + roll_at_pivot) - z_readjustment - z_pix);
         t.col_offset[k] = static_cast<float>(pose.axis[k] + column_offset - rot_center);
     }
     t.row_slope = to_float(pose.row_per_col), t.col_slope = to_float(pose.col_per_row);
     t.col_scale = to_float(pose.col_scale), t.row_scale = to_float(pose.row_scale);
-    t.slope_col = rot_center - column_offset;
     t.slope_row = (rows - 1) / 2.0;
     t.scale_col = pose.scale_col;
     return t;
