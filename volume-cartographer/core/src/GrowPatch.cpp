@@ -13,6 +13,7 @@
 #include "vc/core/util/GrowthMask.hpp"
 #include "vc/core/util/Surface.hpp"
 #include "vc/core/util/QuadSurface.hpp"
+#include "vc/core/util/SurfaceQuerySet.hpp"
 #include "vc/tracer/SurfaceModeling.hpp"
 #include "vc/core/util/SurfaceArea.hpp"
 #include "vc/core/util/OMPThreadPointCollection.hpp"
@@ -795,6 +796,11 @@ struct LossSettings {
 
     struct ReferenceRaycastSettings {
         QuadSurface* surface = nullptr;
+        // Exact nearest-point index over `surface`, built once per grow.
+        std::shared_ptr<QuadSurface> indexed_surface;
+        std::shared_ptr<const SurfaceQuerySet> index;
+        // Largest lookup radius when max_distance <= 0 (the reference's bounding-box diagonal).
+        float search_limit = 0.0f;
         double voxel_threshold = 1.0;
         double sample_step = 1.0;
         double max_distance = 250.0;
@@ -1157,6 +1163,39 @@ static int gen_dist_loss(ceres::Problem &problem, const cv::Vec2i &p, const cv::
     return 1;
 }
 
+// Nearest point of the reference surface to `tgt`, within max_distance.
+// QuadSurface::pointTo() from the reference's centre returns the first local
+// minimum it reaches, which on a folded or multi-wrap reference can be a
+// different part of the sheet (#1914). The index gives the exact nearest
+// point. The radius starts small and doubles: a hit within a radius is the
+// global nearest point, so near candidates (the common case) stay cheap.
+// Returns the distance and sets `ptr`, or -1 if nothing is within the limit.
+static float reference_nearest(const LossSettings::ReferenceRaycastSettings& ref, const cv::Vec3f& tgt, cv::Vec3f& ptr)
+{
+    if (!ref.index)
+        return -1.0f;
+    const float limit = ref.max_distance > 0.0 ? static_cast<float>(ref.max_distance) : ref.search_limit;
+    SurfaceQuerySet::PointQuery query;
+    query.worldPoint = tgt;
+    query.surfaces.only = ref.indexed_surface;
+    for (float tolerance = std::min(8.0f, limit);; tolerance = std::min(2.0f * tolerance, limit)) {
+        query.tolerance = tolerance;
+        if (const auto hit = ref.index->locate(query)) {
+            // A hit on the far edge of its quad can read the neighbouring,
+            // invalid quad when sampled; step back into the hit quad.
+            for (const cv::Vec3f nudge : {cv::Vec3f(0, 0, 0), cv::Vec3f(1e-3f, 0, 0),
+                                          cv::Vec3f(0, 1e-3f, 0), cv::Vec3f(1e-3f, 1e-3f, 0)}) {
+                ptr = hit->ptr - nudge;
+                if (ref.surface->coord(ptr)[0] != -1.0f)
+                    return hit->distance;
+            }
+            return -1.0f;
+        }
+        if (!(tolerance < limit))
+            return -1.0f;
+    }
+}
+
 static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
                                   TraceParameters &params, const TraceData &trace_data, const LossSettings &settings)
 {
@@ -1180,11 +1219,7 @@ static int gen_reference_ray_loss(ceres::Problem &problem, const cv::Vec2i &p,
                                 static_cast<float>(candidate[1]),
                                 static_cast<float>(candidate[2]));
 
-    float dist = settings.reference_raycast.surface->pointTo(
-        ptr,
-        candidate_f,
-        std::numeric_limits<float>::max(),
-        1000);
+    float dist = reference_nearest(settings.reference_raycast, candidate_f, ptr);
     if (dist < 0.0f)
         return 0;
     if (settings.reference_raycast.max_distance > 0.0 && dist > settings.reference_raycast.max_distance)
@@ -2200,6 +2235,13 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
 
         if (loss_settings.reference_raycast_enabled()) {
+            auto& ref = loss_settings.reference_raycast;
+            ref.indexed_surface = std::shared_ptr<QuadSurface>(ref.surface, [](QuadSurface*) {});
+            auto index = std::make_shared<SurfaceQuerySet>();
+            index->rebuild({ref.indexed_surface});
+            ref.index = index;
+            const Rect3D box = ref.surface->bbox();
+            ref.search_limit = static_cast<float>(cv::norm(box.high - box.low)) + 1.0f;
             std::cout << "Reference raycast penalty enabled (threshold="
                       << loss_settings.reference_raycast.voxel_threshold
                       << ", weight=" << loss_settings.w[LossType::REFERENCE_RAY]
