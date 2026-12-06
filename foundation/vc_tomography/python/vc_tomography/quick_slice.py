@@ -70,7 +70,7 @@ def main(argv=None):
 
     import numpy as np
     import tifffile
-    from PIL import Image
+    from vc_reader import write_image
 
     import vc_tomography
     from . import _core, bliss, geometry, mosaic
@@ -151,7 +151,7 @@ def main(argv=None):
         name = os.path.join(a.out, f"slice_{h:06d}")
         tifffile.imwrite(name + ".tiff", sl)
         v0, v1 = np.percentile(sl[::4, ::4], [0.5, 99.5])
-        Image.fromarray(np.clip((sl - v0) / max(v1 - v0, 1e-12) * 255.0, 0, 255).astype(np.uint8)).save(name + ".png")
+        write_image(name + ".png", np.clip((sl - v0) / max(v1 - v0, 1e-12) * 255.0, 0, 255).astype(np.uint8))
         fetched = f", {(after['bytes'] - before['bytes']) / 1e9:.2f} GB in {after['requests'] - before['requests']} requests" if after["requests"] > before["requests"] else ""
         _say(f"3. slice {k + 1} of {len(a.slices)}: number {h} ({sl.shape[0]} x {sl.shape[1]}) in {time.time() - t:.0f} s{fetched} -> {name}.tiff")
     _say(f"done in {time.time() - t_all:.0f} s")

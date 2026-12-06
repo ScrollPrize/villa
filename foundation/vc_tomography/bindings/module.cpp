@@ -1075,6 +1075,7 @@ NB_MODULE(_core, m) {
     m.def("release_device_scratch", &release_device_scratch,
           "free the device scratch the CUDA kernels keep between calls on this thread (done by a reconstructor's end)");
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
+    m.def("_median_scratch_bytes", &cuda::median_scratch_bytes);
     m.attr("built_with_cuda") = true;
 #else
     m.attr("built_with_cuda") = false;

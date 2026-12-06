@@ -139,9 +139,9 @@ def test_range_outputs(tmp_path, acquisition, fmt, flags, kinds):
                 N = m["provenance"]["reconstructor"]["grid_size"]
                 np.testing.assert_array_equal(u, _core.to_uint8(f, 0, 0.1, (N, 100, 90)))   # 0 outside the reconstruction disk
     else:
-        import zarr
+        from vc_reader.reader import open_zarr
         for k in kinds:
-            assert zarr.open(str(out / names[k]), mode="r")["0"].shape == (3, 60, 64)
+            assert open_zarr(str(out / names[k] / "0")).shape == (3, 60, 64)
 
 
 def test_binned_frames(tmp_path, acquisition):

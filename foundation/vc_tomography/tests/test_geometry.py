@@ -31,3 +31,26 @@ def test_files_without_the_joint_model_are_refused():
         G.scan_poses(old, [np.zeros(40)] * 2, [np.zeros(40)] * 2)
     with pytest.raises((ValueError, RuntimeError), match="joint"):
         G.rolling_shutter_of(old)
+
+
+def test_failed_geometry_save_preserves_previous_file(tmp_path):
+    import subprocess
+    import sys
+
+    path = tmp_path / "geometry.json"
+    path.write_text("{}")
+    # Limit only the writing subprocess. A short JSON document stays buffered until close.
+    script = """
+import resource, signal, sys
+from vc_tomography import geometry
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+try:
+    geometry.save({"geometry": "updated"}, sys.argv[1])
+except RuntimeError:
+    sys.exit(0)
+sys.exit(1)
+"""
+    subprocess.run([sys.executable, "-c", script, str(path)], check=True)
+    assert path.read_text() == "{}"
+    assert list(tmp_path.iterdir()) == [path]

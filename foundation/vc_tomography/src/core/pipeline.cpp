@@ -275,6 +275,12 @@ struct SliceReconstructor::Impl {
         std::vector<float> frac;
     };
     ChunkGlare chunk_glare(std::size_t s, const ScanChunk& chunk);
+    // remote frames (SliceReconstructor::plan): the planned chunks, the files each scan's reader lets go of when a
+    // chunk is done, and the first chunk not done yet
+    std::vector<std::pair<int, int>> plan_chunks;
+    std::vector<std::vector<std::vector<int>>> plan_release;
+    std::size_t plan_at = 0;
+    void chunk_done(int lo, int hi) noexcept;
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
     struct DevScan {
         cuda::DeviceBuffer<float> dark, flats, weight, weight2, map_ev_f;
@@ -312,12 +318,6 @@ struct SliceReconstructor::Impl {
     std::thread pf_thread;
     int pf_lo = 0, pf_hi = 0, pf_m = -1;
     std::exception_ptr pf_err;
-    // remote frames (SliceReconstructor::plan): the planned chunks, the files each scan's reader lets go of when a
-    // chunk is done, and the first chunk not done yet
-    std::vector<std::pair<int, int>> plan_chunks;
-    std::vector<std::vector<std::vector<int>>> plan_release;
-    std::size_t plan_at = 0;
-    void chunk_done(int lo, int hi) noexcept;
     void start_prefetch(int lo, int hi, int m);
     bool take_prefetch(int lo, int hi, int m);  // true: pinned now holds that chunk's raw windows
     ~Impl() {

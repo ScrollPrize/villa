@@ -452,8 +452,7 @@ struct Run {
                     if (u8_to) o.u8_sink = u8_to;
                     else vol8.resize(px), o.u8 = vol8.data();
                     o.u8_lo = window[0], o.u8_hi = window[1];
-                    const Json* clip = Json::parse(r->parameters()).find("clip_outer_circle");
-                    o.u8_zero_outside = clip && clip->is(Json::Bool) && clip->boolean;
+                    o.u8_zero_outside = rec->config().clip_outer_circle;
                 }
                 o.sink_z = c0 - h0;
                 o.region = bbox;
