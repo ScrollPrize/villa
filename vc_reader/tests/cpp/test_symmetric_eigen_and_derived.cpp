@@ -118,10 +118,37 @@ void test_symmetric_eigen() {
         vcr::math::symmetric_eigen(mf, 3, vf, qf);
         require(std::fabs(vf[0] - 1.f) < 1e-6f && std::fabs(vf[1] - 3.f) < 1e-6f && std::fabs(vf[2] - 5.f) < 1e-6f,
                 "3x3 float eigenvalues");
-        double nan_m[9] = {std::numeric_limits<double>::quiet_NaN(), 0, 0, 0, 1, 0, 0, 0, 2};
-        double nv[3], nq[9];
-        vcr::math::symmetric_eigen(nan_m, 3, nv, nq);
-        require(std::isnan(nv[0]) || std::isnan(nv[1]) || std::isnan(nv[2]), "NaN matrix propagates NaN safely");
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        // Verify NaN in every symmetric entry (finite diagonal + all-zero background) propagates NaN
+        const int pairs3[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+        for (int bg = 0; bg < 2; ++bg) {
+            for (const auto& ij : pairs3) {
+                double m3[9] = {bg ? 1.0 : 0.0, 0.0, 0.0, 0.0, bg ? 2.0 : 0.0, 0.0, 0.0, 0.0, bg ? 3.0 : 0.0};
+                m3[ij[0] * 3 + ij[1]] = qnan;
+                m3[ij[1] * 3 + ij[0]] = qnan;
+                double m3_copy[9];
+                for (int k = 0; k < 9; ++k) m3_copy[k] = m3[k];
+                double nv[3], nq[9], ev_only[3];
+                vcr::math::symmetric_eigen(m3, 3, nv, nq);
+                vcr::math::symmetric_eigenvalues(m3_copy, 3, ev_only);
+                require(std::isnan(nv[0]) || std::isnan(nv[1]) || std::isnan(nv[2]), "3x3 NaN propagates in symmetric_eigen");
+                require(std::isnan(ev_only[0]) || std::isnan(ev_only[1]) || std::isnan(ev_only[2]), "3x3 NaN propagates in symmetric_eigenvalues");
+            }
+        }
+        const int pairs2[3][2] = {{0, 0}, {0, 1}, {1, 1}};
+        for (int bg = 0; bg < 2; ++bg) {
+            for (const auto& ij : pairs2) {
+                double m2n[4] = {bg ? 1.0 : 0.0, 0.0, 0.0, bg ? 2.0 : 0.0};
+                m2n[ij[0] * 2 + ij[1]] = qnan;
+                m2n[ij[1] * 2 + ij[0]] = qnan;
+                double m2n_copy[4] = {m2n[0], m2n[1], m2n[2], m2n[3]};
+                double nv2[2], nq2[4], ev2[2];
+                vcr::math::symmetric_eigen(m2n, 2, nv2, nq2);
+                vcr::math::symmetric_eigenvalues(m2n_copy, 2, ev2);
+                require(std::isnan(nv2[0]) || std::isnan(nv2[1]), "2x2 NaN propagates in symmetric_eigen");
+                require(std::isnan(ev2[0]) || std::isnan(ev2[1]), "2x2 NaN propagates in symmetric_eigenvalues");
+            }
+        }
     }
 }
 

@@ -211,6 +211,7 @@ VCR_EIGEN_HD inline bool symmetric_eigen_3x3_double(double a00, double a01, doub
     if (f22 > scale) scale = f22;
     if (!std::isfinite(scale)) return false;
     if (scale == 0.0) {
+        if (std::isnan(a01 + a02 + a11 + a12 + a22)) return false;
         values[0] = values[1] = values[2] = 0.0;
         if (vectors) {
             vectors[0] = 1.0; vectors[1] = 0.0; vectors[2] = 0.0;
@@ -225,6 +226,7 @@ VCR_EIGEN_HD inline bool symmetric_eigen_3x3_double(double a00, double a01, doub
     const double s11 = a11 * inv_s, s12 = a12 * inv_s, s22 = a22 * inv_s;
     const double off = s01 * s01 + s02 * s02 + s12 * s12;
     if (off <= 1e-30) {
+        if (std::isnan(a00 + a11 + a22)) return false;
         sort_diagonal_3x3(a00, a11, a22, values, vectors);
         return true;
     }
@@ -234,6 +236,7 @@ VCR_EIGEN_HD inline bool symmetric_eigen_3x3_double(double a00, double a01, doub
     const double p2 = b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * off;
     const double p = std::sqrt(p2 * (1.0 / 6.0));
     if (!(p > 1e-15)) {
+        if (std::isnan(p)) return false;
         sort_diagonal_3x3(a00, a11, a22, values, vectors);
         return true;
     }
@@ -346,7 +349,7 @@ VCR_EIGEN_HD inline bool symmetric_eigen_2x2_double(double a00, double a01, doub
     const double f01 = std::fabs(a01), f11 = std::fabs(a11);
     if (f01 > scale) scale = f01;
     if (f11 > scale) scale = f11;
-    if (!std::isfinite(scale)) return false;
+    if (!std::isfinite(scale) || std::isnan(a01 + a11)) return false;
     if (scale == 0.0) {
         values[0] = values[1] = 0.0;
         if (vectors) { vectors[0] = 1.0; vectors[1] = 0.0; vectors[2] = 0.0; vectors[3] = 1.0; }
@@ -862,6 +865,7 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
         values[0] = a[0];
         return;
     }
+#ifndef __CUDA_ARCH__
     if (d == 2) {
         double vals[2];
         if (detail::symmetric_eigen_2x2_double(double(a[0]), double(a[1]), double(a[3]), vals, nullptr)) {
@@ -876,6 +880,7 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
             return;
         }
     }
+#endif
     T copy[9], vectors[9];
     for (int i = 0; i < d * d; ++i) copy[i] = a[i];
     detail::symmetric_eigen_jacobi(copy, d, values, vectors);
@@ -890,6 +895,7 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigen(T* a, int d, T* value
         vectors[0] = T(1);
         return;
     }
+#ifndef __CUDA_ARCH__
     if (d == 2) {
         double vals[2], vecs[4];
         if (detail::symmetric_eigen_2x2_double(double(a[0]), double(a[1]), double(a[3]), vals, vecs)) {
@@ -908,6 +914,7 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigen(T* a, int d, T* value
             return;
         }
     }
+#endif
     detail::symmetric_eigen_jacobi(a, d, values, vectors);
 }
 
