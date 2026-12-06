@@ -360,12 +360,6 @@ def check_store(out_path: Path, store_fp: dict, *, what: str) -> dict:
     return have
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
-    tmp.write_text(text)
-    os.replace(tmp, path)
-
-
 def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: str, journal_fp: dict, log, **open_kw) -> None:
     """Create group, arrays and the journal in a sibling directory of its own, then rename it into place.
 
