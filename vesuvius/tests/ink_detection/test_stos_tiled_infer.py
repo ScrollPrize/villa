@@ -223,18 +223,18 @@ def test_skip_empty_without_listing_reads_everything(tmp_path: Path) -> None:
     assert sum("reading every chunk from now on" in m for m in msgs) == 1
 
 
-def test_skip_empty_lists_a_local_store(tmp_path: Path) -> None:
+def test_skip_empty_reads_local_stores_in_full(tmp_path: Path) -> None:
+    # A local listing can come back incomplete on a filesystem error without saying so (review): local stores are
+    # never listed, every chunk is read.
     from vc_reader.reader import create_group
 
     data, ch = _air_volume_with_one_bright_voxel(), (32, 32, 32)
     g = create_group(tmp_path / "ct.zarr", auth=None)
     arr = g.create_array("0", shape=data.shape, chunks=ch, dtype=np.uint8, separator="/", fill_value=0, skip_empty=True)
     arr[...] = data
-    stored = StoredChunks.open(str(tmp_path / "ct.zarr" / "0"), log=lambda s: None)
-    held = {tuple(int(v) for v in k.split("/")) for k in _stored_listing(data, ch)}
-    for zc in range(3):
-        assert stored.row(zc) == {(y, x) for z, y, x in held if z == zc}
-    assert stored.row(0) == set()
+    lines = []
+    assert StoredChunks.open(str(tmp_path / "ct.zarr" / "0"), log=lines.append) is None
+    assert any("s3:// stores only" in line for line in lines)
 
 
 def test_volume_frame_equals_box_crop_and_metadata(tmp_path: Path) -> None:
@@ -345,34 +345,6 @@ def test_missing_ct_metadata_is_reported(tmp_path: Path) -> None:
     infer_bbox_tiled(model, volume, (8, 4, 12, 88, 108, 100), tmp_path / "out.zarr", batch_size=3, step=32, device=torch.device("cpu"),
                      use_autocast=False, output_stride=4, levels=2, log=lines.append)
     assert any("no OME multiscales" in line for line in lines)
-
-
-@pytest.mark.parametrize("frame", ("box", "volume"))
-def test_two_shards_equal_one_run(tmp_path: Path, frame: str) -> None:
-    model, volume = _model(), _volume()
-    bbox = (0, 4, 12, 96, 108, 100)  # z start 0: shard boundaries fall on chunk boundaries in both frames
-    kw = {"slab": 8, "tile_yx": 12}
-    if frame == "volume":
-        kw.update(frame="volume", volume_shape_out=tuple(-(-n // 4) for n in volume.shape))
-    one = _tiled(model, volume, bbox, 4, tmp_path / "one.zarr", **kw)
-    run = lambda **extra: infer_bbox_tiled(model, volume, bbox, tmp_path / "sharded.zarr", batch_size=3, step=32, device=torch.device("cpu"),
-                                           use_autocast=False, output_stride=4, levels=2, log=lambda s: None, **kw, **extra)
-    run(shard=(1, 2))  # the order of the shards does not matter
-    run(shard=(0, 2))
-    run(pyramid_only=True)
-    two = open_group(tmp_path / "sharded.zarr")
-    for level in ("0", "1"):
-        np.testing.assert_array_equal(np.asarray(two[level][:]), np.asarray(one[level][:]))
-def test_ram_plan_counts_buffered_input_rows() -> None:
-    from vesuvius.ink_detection.stos.tiled import plan_tiles
-
-    box = ((0, 0, 0), (192, 4928, 5696))  # stride-4 output of a 768 x 19712 x 22784 input box
-    sums_only = plan_tiles(*box, 32, max_ram_gb=12.0, input_stride=4, side=128, buffered=False)
-    with_rows = plan_tiles(*box, 32, max_ram_gb=12.0, input_stride=4, side=128)
-    assert len(with_rows) > len(sums_only)
-    ty, tx = with_rows[0][1] - with_rows[0][0], with_rows[0][3] - with_rows[0][2]
-    rows = 4 * 128 * (ty * 4 + 128 + 2 * 16) * (tx * 4 + 128 + 2 * 16)
-    assert rows + 2 * 128 * ty * tx * 8 + 1.5 * 2**30 <= 12.0 * 2**30
 
 
 @pytest.mark.parametrize("shape_out", ((192, 4928, 5696), (64, 4928, 5696), (512, 1024, 1024), (96, 8192, 256), (1024, 300, 9000)))
@@ -531,15 +503,14 @@ class _ConfigOnlyModel:
         view_side, field_stride = 128, 4  # the published stos checkpoint; CLI default step = view_side // 2
 
 
-@pytest.mark.parametrize("shard", ((0, 1), (2, 4)))
-def test_whole_paris4_plan_stays_small(tmp_path: Path, shard) -> None:
+def test_whole_paris4_plan_stays_small(tmp_path: Path) -> None:
     import tracemalloc
 
     shape = (75784, 32693, 32693)  # PHercParis4 2.4 um, level 0
     tracemalloc.start()
     stats = infer_bbox_tiled(_ConfigOnlyModel(), _ShapeOnlyVolume(shape), (0, 0, 0, *shape), tmp_path / "never.zarr", batch_size=8, step=64,
                              device=torch.device("cpu"), use_autocast=False, output_stride=4, max_ram_gb=12, frame="volume",
-                             volume_shape_out=tuple(-(-n // 4) for n in shape), shard=shard, plan_only=True, log=lambda s: None)
+                             volume_shape_out=tuple(-(-n // 4) for n in shape), plan_only=True, log=lambda s: None)
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
     assert stats["windows"] == 307_958_400  # the count from the review: no longer materialised
@@ -596,42 +567,13 @@ def test_interrupted_creation_leaves_no_output(tmp_path: Path, monkeypatch) -> N
 
     monkeypatch.setattr(tiled, "open_output", half)
     with pytest.raises(_Abort):
-        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, shard=(0, 2))
-    assert not (tmp_path / "out.zarr").exists()  # a concurrent shard never sees a half-created store
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8)
+    assert not (tmp_path / "out.zarr").exists()  # nobody ever sees a half-created store
     monkeypatch.setattr(tiled, "open_output", real)
     lines = []
-    _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, shard=(1, 2), log=lines.append)
+    _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, log=lines.append)
     assert any("interrupted while creating" in line for line in lines)
-    assert (tmp_path / "out.zarr" / "stos_tiled_journal.shard1of2.jsonl").exists()
-
-
-def test_shards_refuse_another_input_box_or_shard_count(tmp_path: Path) -> None:
-    model, volume = _model(), _volume()
-    bbox = (0, 4, 12, 96, 108, 100)
-    out = tmp_path / "out.zarr"
-    _run(model, volume, bbox, out, slab=8, shard=(0, 2), input_id={"url": "/data/ct_a.zarr", "level": 0})
-    before = np.asarray(open_group(out)["0"][:]).copy()
-    with pytest.raises(ValueError, match="input"):  # the wrong input never writes
-        _run(model, volume, bbox, out, slab=8, shard=(1, 2), input_id={"url": "/data/ct_b.zarr", "level": 0})
-    with pytest.raises(ValueError, match="bbox"):  # a shifted crop never writes or finalizes into it
-        _run(model, volume, (0, 8, 12, 96, 108, 100), out, slab=8, shard=(1, 2), input_id={"url": "/data/ct_a.zarr", "level": 0})
-    with pytest.raises(ValueError, match="shards"):
-        _run(model, volume, bbox, out, slab=8, shard=(1, 3), input_id={"url": "/data/ct_a.zarr", "level": 0})
-    np.testing.assert_array_equal(np.asarray(open_group(out)["0"][:]), before)
-
-
-def test_pyramid_only_needs_every_shard(tmp_path: Path) -> None:
-    model, volume = _model(), _volume()
-    bbox = (0, 4, 12, 96, 108, 100)
-    out = tmp_path / "out.zarr"
-    _run(model, volume, bbox, out, slab=8, shard=(0, 2))
-    with pytest.raises(RuntimeError, match="1/2 not finished"):
-        _run(model, volume, bbox, out, slab=8, pyramid_only=True)
-    _run(model, volume, bbox, out, slab=8, shard=(1, 2))
-    _run(model, volume, bbox, out, slab=8, pyramid_only=True)
-    assert (out / "stos_tiled_shard0of2.done").exists() and (out / "stos_tiled_shard1of2.done").exists()
-    with pytest.raises(ValueError, match="bbox"):  # finalizing with another box is refused
-        _run(model, volume, (0, 8, 12, 96, 108, 100), out, slab=8, pyramid_only=True)
+    assert (tmp_path / "out.zarr" / "stos_tiled_journal.jsonl").exists()
 
 
 def test_output_without_a_record_is_not_resumed(tmp_path: Path) -> None:
@@ -664,3 +606,123 @@ def test_listing_learns_the_stored_chunks_per_plane() -> None:
     assert len(stored.row(5)) == 8 * 20
     assert stored.chunks_per_plane == 64 * 20  # scaled from the 8 listed y rows
     stored.close()
+
+
+def test_ram_plan_covers_a_batch_spanning_many_z_rows(tmp_path: Path) -> None:
+    # Review: a narrow box at stride 1 puts many window z rows into one batch (4096 x 125 x 125, step 64, batch 32 held
+    # 17 slabs and 17 input rows). Scaled to the test model: every slab and input row a batch touches must be planned.
+    model = _model()
+    data = np.random.default_rng(3).integers(1, 255, size=(512, 96, 96), dtype=np.uint8)
+    volume = _ArrayVolume(data, chunks=(32, 32, 32))
+    stats = infer_bbox_tiled(model, volume, (0, 0, 0, 512, 96, 96), tmp_path / "narrow.zarr", batch_size=32, step=32,
+                             device=torch.device("cpu"), use_autocast=False, output_stride=1, overwrite=True, levels=1,
+                             slab=16, max_ram_gb=4, log=lambda s: None)
+    planned_buffers = stats["ram_plan_gb"] * 2**30 - 1.5 * 2**30  # without the fixed base for model and interpreter
+    assert stats["peak_buffer_bytes"] <= planned_buffers, (stats["peak_buffer_bytes"], planned_buffers)
+
+
+class _LeakyVolume(_ArrayVolume):
+    """Fails its first reads with a message that carries a token, like an HTTP 403 for a presigned chunk URL."""
+
+    def __init__(self, data, failures):
+        super().__init__(data)
+        self.failures = failures
+
+    def read_regions(self, regions, *, out=None):
+        if self.failures > 0:
+            self.failures -= 1
+            raise OSError("HTTP 403 Forbidden for https://user:pw@ct.example.org/ct.zarr/0/0/0/0?X-Amz-Security-Token=SECRET123")
+        return super().read_regions(regions, out=out)
+
+
+def test_credentials_never_reach_records_logs_or_errors(tmp_path: Path, monkeypatch) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    monkeypatch.setattr(tiled.time, "sleep", lambda s: None)
+    model, data = _model(), _volume().data_DHW
+    bbox = (8, 4, 12, 88, 108, 100)
+    url = "https://user:pw@ct.example.org/ct.zarr?X-Amz-Security-Token=SECRET123"
+    lines = []
+    _run(model, _LeakyVolume(data, failures=1), bbox, tmp_path / "out.zarr", retries=3, log=lines.append,
+         input_id={"url": url, "level": 0}, buffered=False)
+    stored = (tmp_path / "out.zarr" / ".zattrs").read_text() + (tmp_path / "out.zarr" / "stos_tiled_journal.jsonl").read_text()
+    assert "SECRET123" not in stored and "pw@" not in stored and "SECRET123" not in "\n".join(lines)
+    assert any("retry" in line and "<redacted>" in line for line in lines)
+    assert tiled.source_record(url, 0)["url_sha256"] in stored  # sources stay distinguishable
+    with pytest.raises(RuntimeError) as failed:
+        _run(model, _LeakyVolume(data, failures=99), bbox, tmp_path / "fail.zarr", retries=2, log=lambda s: None, buffered=False)
+    assert "SECRET123" not in str(failed.value) and "<redacted>" in str(failed.value) and failed.value.__cause__ is None
+    # another query (another token, maybe another source) is another input: no resume across it
+    with pytest.raises(ValueError, match="input"):
+        _run(model, _volume(), bbox, tmp_path / "out.zarr", resume=True, input_id={"url": url.replace("SECRET123", "OTHER"), "level": 0})
+
+
+def test_fully_masked_slabs_are_recorded_as_finished(tmp_path: Path, monkeypatch) -> None:
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model = _model()
+    volume = _ArrayVolume(np.zeros((96, 112, 112), np.uint8))  # all air: every batch is skipped
+    bbox = (0, 0, 0, 96, 112, 112)
+    _run(model, volume, bbox, tmp_path / "air.zarr", slab=8)
+    lines = (tmp_path / "air.zarr" / "stos_tiled_journal.jsonl").read_text().splitlines()
+    slabs = {(json.loads(l)["tile"], json.loads(l)["slab"]) for l in lines[1:] if "slab" in json.loads(l)}
+    assert slabs == {(0, k) for k in range(-(-24 // 8))}
+    # and after an interrupted run that is resumed
+    real = tiled.Journal.slab_done
+
+    def dying(self, tile, slab):
+        real(self, tile, slab)
+        raise _Abort
+
+    monkeypatch.setattr(tiled.Journal, "slab_done", dying)
+    with pytest.raises(_Abort):
+        _run(model, volume, bbox, tmp_path / "air2.zarr", slab=8)
+    monkeypatch.setattr(tiled.Journal, "slab_done", real)
+    _run(model, volume, bbox, tmp_path / "air2.zarr", slab=8, resume=True)
+    lines = (tmp_path / "air2.zarr" / "stos_tiled_journal.jsonl").read_text().splitlines()
+    slabs = {(json.loads(l)["tile"], json.loads(l)["slab"]) for l in lines[1:] if "slab" in json.loads(l)}
+    assert slabs == {(0, k) for k in range(3)} and any("pyramid" in l for l in lines)
+
+
+def test_resume_refuses_another_physical_frame(tmp_path: Path, monkeypatch) -> None:
+    # Review: created while the CT metadata was absent, resumed once it declares micrometre scale and translation.
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    model, volume = _model(), _volume()
+    bbox = (8, 4, 12, 88, 108, 100)
+    real = tiled.Journal.slab_done
+
+    def dying(self, tile, slab):
+        real(self, tile, slab)
+        raise _Abort
+
+    monkeypatch.setattr(tiled.Journal, "slab_done", dying)
+    with pytest.raises(_Abort):
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, ct_multiscales=None)
+    monkeypatch.setattr(tiled.Journal, "slab_done", real)
+    um = {"axes": [{"name": n, "type": "space", "unit": "micrometer"} for n in "zyx"],
+          "datasets": [{"path": str(k), "coordinateTransformations": [{"type": "scale", "scale": [2.4 * 2**k] * 3},
+                                                                      {"type": "translation", "translation": [5.0] * 3}]} for k in range(6)]}
+    with pytest.raises(ValueError, match="physical_frame"):
+        _run(model, volume, bbox, tmp_path / "out.zarr", slab=8, ct_multiscales=um, resume=True)
+
+
+def test_cli_bbox_is_in_voxels_of_resolution_with_and_without_tiling(tmp_path: Path, monkeypatch) -> None:
+    # Review: tiled bounds were level-0 coordinates, untiled ones coordinates of --resolution. Now both are the latter.
+    import vesuvius.ink_detection.stos.infer as infer
+    import vesuvius.ink_detection.stos.tiled as tiled
+
+    seen = {}
+    monkeypatch.setattr(infer, "load_checkpoint", lambda *a, **k: (_model(), None))
+    monkeypatch.setattr(infer, "try_open_raw_zarr", lambda path, res: _volume())
+    monkeypatch.setattr(tiled, "read_ct_multiscales", lambda *a, **k: None)
+    monkeypatch.setattr(tiled, "infer_bbox_tiled", lambda model, volume, bbox, out, **kw: seen.setdefault("tiled", tuple(bbox)))
+    monkeypatch.setattr(infer, "infer_bbox", lambda model, volume, bbox, **kw: seen.setdefault("untiled", tuple(bbox)) and np.zeros((1, 1, 1)))
+    args = ["--checkpoint", "x.pt", "--volume", str(tmp_path / "ct.zarr"), "--resolution", "1", "--bbox", "8", "4", "12", "88", "108", "100",
+            "--output-stride", "4", "--device", "cpu"]
+    infer.main(args + ["--max-ram-gb", "4", "--out", str(tmp_path / "t.zarr")])
+    try:
+        infer.main(args + ["--out", str(tmp_path / "u.npz")])
+    except Exception:  # noqa: BLE001 - only the bounds passed to infer_bbox matter here
+        pass
+    assert seen["tiled"] == seen["untiled"] == (8, 4, 12, 88, 108, 100)

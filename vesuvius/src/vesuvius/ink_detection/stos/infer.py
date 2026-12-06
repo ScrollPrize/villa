@@ -37,15 +37,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="With --max-ram-gb: continue an interrupted run into the same --out (same command otherwise); slabs already "
         "written are kept, the rest is computed exactly as in an uninterrupted run.",
     )
-    parser.add_argument(
-        "--shard",
-        type=str,
-        default="0/1",
-        metavar="I/N",
-        help="With --max-ram-gb: compute only the I-th of N z ranges of the box (run I = 0..N-1, e.g. one per GPU, into the "
-        "same --out, without --overwrite); then run once with --pyramid-only. Values equal a single run.",
-    )
-    parser.add_argument("--pyramid-only", action="store_true", help="With --max-ram-gb: only write levels 1.. from level 0 (after --shard runs).")
     parser.add_argument("--retries", type=int, default=5, help="With --max-ram-gb: attempts per read after network errors.")
     parser.add_argument(
         "--read-workers",
@@ -69,17 +60,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-empty",
         action="store_true",
-        help="With --max-ram-gb: list which input chunks the store holds (local or s3://, one listing per z chunk row) and "
-        "do not request the absent ones; they read as the fill value either way, so the output is unchanged. Without a "
-        "listing (plain HTTP, no list permission) every chunk is read.",
+        help="With --max-ram-gb and an s3:// --volume: list which input chunks the bucket holds and do not request the "
+        "absent ones; they read as the fill value either way, so the output is unchanged. Other stores are read in full.",
     )
     parser.add_argument(
         "--max-ram-gb",
         type=float,
         default=None,
-        help="With --bbox (then in level-0 voxels) and an OME-Zarr --out: stream the result slab by slab (stos/tiled.py) "
-        "instead of holding the whole box in RAM; bounds the float32 sums to roughly this budget. The output lies on CT "
-        "level --resolution + log2(--output-stride) and copies that level's scale.",
+        help="With --bbox (voxels of --resolution, as without this option) and an OME-Zarr --out: stream the result slab by "
+        "slab (stos/tiled.py) instead of holding the whole box in RAM; the run is refused before anything is written when "
+        "its planned buffers exceed this budget. The output lies on CT level --resolution + log2(--output-stride).",
     )
     return parser.parse_args(argv)
 
@@ -474,9 +464,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"{float(um.group(1)) * 2 ** int(args.resolution):.2f} um per voxel (use the level closest to 2.4 um)",
                 file=sys.stderr,
             )
-        f = 2 ** int(args.resolution)  # --bbox is in level-0 voxels here; the volume is read at --resolution
-        z0, y0, x0, z1, y1, x1 = args.bbox
-        bbox_in = (z0 // f, y0 // f, x0 // f, -(-z1 // f), -(-y1 // f), -(-x1 // f))
+        bbox_in = tuple(int(v) for v in args.bbox)  # voxels of --resolution, as without --max-ram-gb
         infer_bbox_tiled(
             model,
             volume,
@@ -494,8 +482,6 @@ def main(argv: list[str] | None = None) -> None:
             stored=StoredChunks.open(f"{str(args.volume).rstrip('/')}/{int(args.resolution)}") if args.skip_empty else None,
             frame=args.frame,
             resume=args.resume,
-            shard=tuple(int(v) for v in args.shard.split("/")),
-            pyramid_only=args.pyramid_only,
             input_id={"url": normalized_source_path(args.volume), "level": int(args.resolution)},
             retries=args.retries,
             read_workers=args.read_workers,

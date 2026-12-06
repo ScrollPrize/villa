@@ -20,7 +20,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -38,6 +40,25 @@ from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_v
 from vesuvius.ink_detection.volume_io import read_bboxes_with_padding
 
 ZARR_CHUNK = 128
+
+_URL = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?P<user>[^/@\s'\"]*@)?(?P<rest>[^\s'\"?#]*)(?P<query>\?[^\s'\"#]*)?")
+
+
+def redact(text: str) -> str:
+    """``text`` with credentials removed from every URL in it (user info and query string, e.g. a token)."""
+
+    def one(m):
+        return m.group("scheme") + ("<redacted>@" if m.group("user") else "") + m.group("rest") + ("?<redacted>" if m.group("query") else "")
+
+    return _URL.sub(one, str(text))
+
+
+def source_record(url: str, level: int) -> dict:
+    """How the output records its input: the URL without credentials, plus a hash of the full URL, so two sources
+    that differ only in their query still differ while no token is stored."""
+
+    full = str(url)
+    return {"url": redact(full), "url_sha256": hashlib.sha256(full.encode()).hexdigest(), "level": int(level)}
 
 
 def read_ct_multiscales(volume: str, *, auth_json_path=None) -> dict | None:
@@ -159,13 +180,26 @@ class WindowGrid:
                     yield int(self.sz[iz]), int(self.sy[iy]), int(self.sx[ix])
 
 
-def plan_ram_bytes(out_span: int, ty: int, tx: int, *, slab: int, input_stride: int, side: int, chunk_z: int, rows_ahead: int,
-                   buffered: bool, base_gb: float = 1.5) -> float:
-    """Host memory of one tile: open float32 sum/weight slabs, buffered input chunk rows, and a fixed base for the
-    model, CUDA context and interpreter. Windows and batches are generated on the fly (``WindowGrid``), not held."""
+def batch_z_span(out_span: int, *, batch_size: int = 1, windows_per_zrow: int = 0, out_step: int = 0) -> int:
+    """Output z extent one batch can cover: a batch of B windows spans up to ceil(B / windows per z row) + 1 window
+    z rows (a narrow box puts many z rows into one batch), each ``out_step`` apart."""
 
-    open_slabs = math.ceil(out_span / slab) + 1
-    n_rows = (math.ceil(side / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
+    if windows_per_zrow <= 0 or out_step <= 0:
+        return out_span
+    zrows = min(-(-int(batch_size) // int(windows_per_zrow)) + 1, int(batch_size))
+    return (zrows - 1) * int(out_step) + out_span
+
+
+def plan_ram_bytes(out_span: int, ty: int, tx: int, *, slab: int, input_stride: int, side: int, chunk_z: int, rows_ahead: int,
+                   buffered: bool, base_gb: float = 1.5, z_span: int | None = None) -> float:
+    """Host memory of one tile: open float32 sum/weight slabs, buffered input chunk rows, and a fixed base for the
+    model, CUDA context and interpreter. ``z_span`` (``batch_z_span``) is the output z extent one batch covers: every
+    slab it touches stays open and every input row it reaches stays buffered. Windows and batches are generated on
+    the fly (``WindowGrid``), not held; the journal holds one entry per finished slab."""
+
+    span = out_span if z_span is None else max(out_span, int(z_span))
+    open_slabs = math.ceil(span / slab) + 1
+    n_rows = (math.ceil((span * input_stride + side) / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
     halo = side + 2 * MASK_TILE
     sums = open_slabs * slab * ty * tx * 8
     rows = n_rows * chunk_z * (ty * input_stride + halo) * (tx * input_stride + halo)
@@ -173,7 +207,7 @@ def plan_ram_bytes(out_span: int, ty: int, tx: int, *, slab: int, input_stride: 
 
 
 def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHUNK, input_stride: int = 1, side: int = 0,
-               chunk_z: int = ZARR_CHUNK, rows_ahead: int = 1, buffered: bool = True, base_gb: float = 1.5):
+               chunk_z: int = ZARR_CHUNK, rows_ahead: int = 1, buffered: bool = True, base_gb: float = 1.5, z_span: int | None = None):
     """y/x tiles (multiples of the zarr chunk) whose host memory fits in ``max_ram_gb``.
 
     Counted per tile: the open float32 sum/weight slabs, the buffered input chunk rows (rows a window can still
@@ -181,12 +215,13 @@ def plan_tiles(c0, c1, out_span: int, *, max_ram_gb: float, slab: int = ZARR_CHU
     interpreter.
     """
 
-    open_slabs = math.ceil(out_span / slab) + 1
-    n_rows = (math.ceil(side / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
+    span = out_span if z_span is None else max(out_span, int(z_span))
+    open_slabs = math.ceil(span / slab) + 1
+    n_rows = (math.ceil((span * input_stride + side) / chunk_z) + 1 + max(1, rows_ahead) + 1) if buffered else 0
 
     def need(ty, tx):
         return plan_ram_bytes(out_span, ty, tx, slab=slab, input_stride=input_stride, side=side, chunk_z=chunk_z,
-                              rows_ahead=rows_ahead, buffered=buffered, base_gb=base_gb)
+                              rows_ahead=rows_ahead, buffered=buffered, base_gb=base_gb, z_span=z_span)
 
     budget = max_ram_gb * 2**30
     ny, nx = c1[1] - c0[1], c1[2] - c0[2]
@@ -310,7 +345,7 @@ def _store_attrs(out_path: Path) -> dict:
 
 
 def check_store(out_path: Path, store_fp: dict, *, what: str) -> dict:
-    """Refuse to write into an output created for another input, grid, model or shard count; returns its record."""
+    """Refuse to write into an output created for another input, grid, model or physical frame; returns its record."""
 
     if not Path(out_path).exists():
         raise FileNotFoundError(f"{what}: output {out_path} does not exist")
@@ -325,10 +360,6 @@ def check_store(out_path: Path, store_fp: dict, *, what: str) -> dict:
     return have
 
 
-def _shard_marker(out_path: Path, si: int, sn: int) -> Path:
-    return Path(out_path) / f"stos_tiled_shard{si}of{sn}.done"
-
-
 def _write_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
     tmp.write_text(text)
@@ -336,10 +367,10 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: str, journal_fp: dict, log, **open_kw) -> None:
-    """Create group, arrays and the creating shard's journal in a sibling directory, then rename it into place.
+    """Create group, arrays and the journal in a sibling directory of its own, then rename it into place.
 
     Another process sees either no output or a complete one. A start interrupted while creating leaves only the
-    sibling ``.<name>.creating.<pid>`` directory (reported, never used). If another shard created the output first,
+    sibling ``.<name>.creating.<id>`` directory (reported, never used). If another process created the output first,
     this one's copy is removed again and the existing output is checked instead (by the caller).
     """
 
@@ -348,9 +379,7 @@ def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: s
     out_path = Path(out_path)
     for stale in out_path.parent.glob(f".{out_path.name}.creating.*"):
         log(f"stos tiled: note: {stale} is left from a start interrupted while creating the output; it is not used")
-    tmp = out_path.parent / f".{out_path.name}.creating.{os.getpid()}"
-    if tmp.exists():
-        shutil.rmtree(tmp)  # our own pid: a previous attempt of this very process
+    tmp = out_path.parent / f".{out_path.name}.creating.{uuid.uuid4().hex}"  # unique even across machines
     open_output(tmp, overwrite=False, **open_kw)
     with open(tmp / journal_name, "w") as fh:
         fh.write(json.dumps({"fingerprint": journal_fp}) + "\n"); fh.flush(); os.fsync(fh.fileno())
@@ -361,7 +390,7 @@ def create_output_atomically(out_path: Path, *, overwrite: bool, journal_name: s
     except OSError:
         if not out_path.exists():
             raise
-        shutil.rmtree(tmp)  # another shard was faster; the caller checks its output
+        shutil.rmtree(tmp)  # another process was faster; the caller checks its output
 
 
 class StoredChunks:
@@ -396,8 +425,9 @@ class StoredChunks:
         """Listing of a local or ``s3://`` zarr v2 array; None (read every chunk) when it cannot be listed."""
         url = str(array_url).rstrip("/")
         try:
-            if "://" in url and not url.startswith("s3://"):
-                raise ValueError("only local and s3:// stores can be listed")
+            if not url.startswith("s3://"):
+                # a local listing can be incomplete on a filesystem error without saying so: local chunks are always read
+                raise ValueError("listing is used for s3:// stores only")
             from vc_reader.reader import ObjectStore
 
             store = ObjectStore(url, auth=None if "vesuvius-challenge-open-data" in url else "aws")
@@ -412,9 +442,9 @@ class StoredChunks:
                          n_x=-(-int(meta["shape"][2]) // int(meta["chunks"][2])), log=log, label=url, **kw)
             stored._list_prefix(f"0{sep}0{sep}")  # fails here, not mid-run, when listing is not permitted
         except Exception as e:  # noqa: BLE001 - any listing problem falls back to plain reads
-            log(f"stos tiled: --skip-empty: cannot list {url} ({e}); reading every chunk (an absent chunk costs one request)")
+            log(f"stos tiled: --skip-empty: not listing {redact(url)} ({redact(e)}); reading every chunk")
             return None
-        log(f"stos tiled: --skip-empty: chunks absent from the listing of {url} are not requested")
+        log(f"stos tiled: --skip-empty: chunks absent from the S3 listing of {redact(url)} are not requested")
         return stored
 
     def limit(self, yc0: int, yc1: int, zc_last: int | None = None) -> None:
@@ -495,7 +525,7 @@ class StoredChunks:
             with self.lock:
                 first, self.listing = self.listing, False
             if first:
-                self.log(f"stos tiled: --skip-empty: listing row {zc} failed ({e}); reading every chunk from now on")
+                self.log(f"stos tiled: --skip-empty: listing row {zc} failed ({redact(e)}); reading every chunk from now on")
             return None
         finally:
             with self.lock:
@@ -596,6 +626,10 @@ class InputBuffer:
                 out[i + j * self.nw] = item
         return out
 
+    def held_bytes(self) -> int:
+        """Bytes of the input rows held right now (the RAM plan's input-row share)."""
+        return sum(int(r.nbytes) for r in list(self.rows.values()))
+
     def _get_row(self, k: int) -> np.ndarray:
         if k not in self.rows:
             fut = self.pending.pop(k, None)
@@ -653,9 +687,10 @@ def _with_retry(fn, *, tries: int, log, what: str):
             return fn()
         except (OSError, RuntimeError, TimeoutError) as exc:
             if attempt == tries:
-                raise RuntimeError(f"{what} failed after {tries} attempts: {exc}") from exc
+                # not chained: the original message may carry a URL with a token
+                raise RuntimeError(redact(f"{what} failed after {tries} attempts: {type(exc).__name__}: {exc}")) from None
             wait = min(60.0, 2.0 ** attempt)
-            log(f"stos tiled: {what} failed ({exc!r}); retry {attempt}/{tries - 1} in {wait:.0f} s")
+            log(redact(f"stos tiled: {what} failed ({type(exc).__name__}: {exc}); retry {attempt}/{tries - 1} in {wait:.0f} s"))
             time.sleep(wait)
 
 
@@ -746,8 +781,6 @@ def infer_bbox_tiled(
     volume_shape_out: tuple[int, int, int] | None = None,
     batching: str = "reference",
     resume: bool = False,
-    shard: tuple[int, int] = (0, 1),
-    pyramid_only: bool = False,
     retries: int = 5,
     read_workers: int = 1,
     prefetch_rows: int = 1,
@@ -779,57 +812,50 @@ def infer_bbox_tiled(
     off = c0 if frame == "volume" else (0, 0, 0)
     if resume and overwrite:
         raise ValueError("--resume continues an existing output; do not combine it with --overwrite")
-    si, sn = (int(v) for v in shard)
-    if not (sn >= 1 and 0 <= si < sn):
-        raise ValueError(f"--shard {si}/{sn}: expected 0 <= i < N")
-    if sn > 1 and overwrite:
-        raise ValueError("--shard writes into one shared output; create it once (shard 0 without --overwrite on a new path)")
-    # this shard's z slabs first: everything below is planned for them only
     n_slabs = -(-shape[0] // slab)
-    k0, k1 = n_slabs * si // sn, n_slabs * (si + 1) // sn
-    zs0, zs1 = c0[0] + k0 * slab, min(c1[0], c0[0] + k1 * slab)
-    if sn > 1 and frame == "volume" and (c0[0] % slab):
-        raise ValueError(f"--shard with --frame volume needs the box start z/{output_stride} ({c0[0]}) to be a multiple of {slab} (shards must not share chunks)")
+    zs0, zs1 = c0[0], c1[0]
     # the whole plan is checked against the budget before anything is created, replaced or read
     cz_plan = int((getattr(volume, "chunks", None) or (ZARR_CHUNK,))[0])
+    out_step = int(grid.sz[1] - grid.sz[0]) if grid.nz > 1 else out_span
+    z_span = batch_z_span(out_span, batch_size=batch_size, windows_per_zrow=grid.ny * grid.nx, out_step=out_step)
     if tile_yx is None:
         tiles = plan_tiles(c0, c1, out_span, max_ram_gb=max_ram_gb, slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
-                           rows_ahead=prefetch_rows, buffered=buffered)
+                           rows_ahead=prefetch_rows, buffered=buffered, z_span=z_span)
     else:  # explicit y/x tile size (tests: force tile seams)
         tiles = [(a, min(c1[1], a + tile_yx), b, min(c1[2], b + tile_yx)) for a in range(c0[1], c1[1], tile_yx) for b in range(c0[2], c1[2], tile_yx)]
     ram_need = max(plan_ram_bytes(out_span, t[1] - t[0], t[3] - t[2], slab=slab, input_stride=output_stride, side=side, chunk_z=cz_plan,
-                                  rows_ahead=prefetch_rows, buffered=buffered) for t in tiles)
+                                  rows_ahead=prefetch_rows, buffered=buffered, z_span=z_span) for t in tiles)
     stats = {"tiles": len(tiles), "windows": len(grid), "evaluated": 0, "shape": shape, "ram_plan_gb": round(ram_need / 2**30, 3)}
     if plan_only:
         stats["batches"] = sum(grid.count_batches(batch_size, *t, zs0, zs1) for t in tiles)
         return stats
     from vc_reader.reader import create_group
 
-    store_fp = {"input": {**(dict(input_id) if input_id else {}), "shape": [int(v) for v in volume.shape],
+    source = dict(input_id) if input_id else {}
+    if "url" in source and "url_sha256" not in source:
+        source.update(source_record(source["url"], source.get("level", input_level)))
+    # the physical frame the output's metadata states (transforms per level, axes and units): resume must match it
+    physical = {"levels": [list(map(list, output_level_transforms(ct_multiscales, input_level=input_level, output_stride=output_stride,
+                                                                  origin_c=c0 if frame == "box" else (0, 0, 0), level=k)))
+                           for k in range(levels)],
+                "axes": [dict(a) for a in (ct_multiscales or {}).get("axes", [])]}
+    store_fp = {"input": {**source, "shape": [int(v) for v in volume.shape],
                           "dtype": str(np.dtype(volume.dtype)), "chunks": [int(v) for v in (getattr(volume, "chunks", None) or ())]},
                 "bbox": [int(v) for v in bbox_6], "output_stride": int(output_stride), "step": int(step), "batch_size": int(batch_size),
                 "bf16": bool(use_autocast), "slab": int(slab), "frame": frame, "batching": batching, "levels": int(levels),
-                "input_level": int(input_level), "model": _model_digest(model), "shards": sn,
+                "input_level": int(input_level), "model": _model_digest(model), "physical_frame": physical,
                 "out_shape": [int(v) for v in (volume_shape_out if frame == "volume" else shape)], "box_origin_out": [int(v) for v in c0]}
-    fingerprint = {**{k: v for k, v in store_fp.items() if k not in ("input", "shards", "out_shape", "box_origin_out")},
-                   "tiles": [list(map(int, t)) for t in tiles], "shard": [si, sn]}
-    journal_name = Journal.NAME if sn == 1 else f"stos_tiled_journal.shard{si}of{sn}.jsonl"
-    if pyramid_only:
-        have = _store_attrs(out_path).get(STORE_ATTR) if Path(out_path).exists() else None
-        n_all = int(have.get("shards", sn)) if have else sn
-        check_store(out_path, {**store_fp, "shards": n_all}, what="--pyramid-only")
-        missing = [i for i in range(n_all) if not _shard_marker(out_path, i, n_all).exists()]
-        if missing:
-            raise RuntimeError(f"--pyramid-only: shard(s) {', '.join(f'{i}/{n_all}' for i in missing)} not finished in {out_path}; run them first")
-    elif resume:
+    fingerprint = {**{k: v for k, v in store_fp.items() if k not in ("input", "out_shape", "box_origin_out", "physical_frame")},
+                   "tiles": [list(map(int, t)) for t in tiles]}
+    journal_name = Journal.NAME
+    if resume:
         check_store(out_path, store_fp, what="--resume")
-    elif sn > 1 or not Path(out_path).exists() or overwrite:
-        if not (sn > 1 and Path(out_path).exists()):
-            create_output_atomically(out_path, overwrite=overwrite, journal_name=journal_name, journal_fp=fingerprint, log=log,
-                                     shape=tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
-                                     ct_multiscales=ct_multiscales, levels=levels, frame=frame, input_level=input_level,
-                                     output_stride=output_stride, extra_attrs={STORE_ATTR: store_fp})
-        check_store(out_path, store_fp, what="--shard" if sn > 1 else "output")
+    elif not Path(out_path).exists() or overwrite:
+        create_output_atomically(out_path, overwrite=overwrite, journal_name=journal_name, journal_fp=fingerprint, log=log,
+                                 shape=tuple(volume_shape_out) if frame == "volume" else shape, out_level=out_level, origin_c=c0,
+                                 ct_multiscales=ct_multiscales, levels=levels, frame=frame, input_level=input_level,
+                                 output_stride=output_stride, extra_attrs={STORE_ATTR: store_fp})
+        check_store(out_path, store_fp, what="output")
     else:
         raise FileExistsError(f"output already exists: {out_path}")
     group = create_group(out_path, overwrite=False, auth=None)  # opened as it is, after the checks
@@ -862,21 +888,16 @@ def infer_bbox_tiled(
             if cur and (started or any(w[0] + out_span > z_from for w in cur)):
                 yield cur
 
-    journal = None
-    if not pyramid_only:
-        jpath = Path(out_path) / journal_name
-        journal = Journal(out_path, fingerprint, resume=resume or jpath.exists(), name=journal_name)
-    if journal is not None:  # slabs of other shards count as done here
-        journal.done |= {(t, k) for t in range(len(tiles)) for k in range(n_slabs) if not k0 <= k < k1}
+    journal = Journal(out_path, fingerprint, resume=resume or (Path(out_path) / journal_name).exists(), name=journal_name)
     plan = []  # (tile index, tile, first z a window must reach)
-    for ti, t in enumerate(tiles if journal is not None else []):
+    for ti, t in enumerate(tiles):
         open_slabs = [k for k in range(n_slabs) if (ti, k) not in journal.done]
         if not open_slabs:
             continue
         plan.append((ti, t, c0[0] + open_slabs[0] * slab))  # earlier windows end below every open slab
     total_batches = sum(grid.count_batches(batch_size, *t, zs0, zs1, z_from=zf) for _, t, zf in plan)
-    if resume and journal is not None:
-        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written or outside this shard")
+    if resume:
+        log(f"stos tiled: resuming, {len(journal.done)} of {len(tiles) * n_slabs} slab(s) already written")
     if ct_multiscales is None:
         log("stos tiled: warning: the CT volume has no OME multiscales metadata; the output gets scale 2^level and no translation")
     elif not any(str(d.get("path")) == str(out_level) for d in ct_multiscales.get("datasets", [])):
@@ -897,6 +918,7 @@ def infer_bbox_tiled(
                                  retries=retries, log=log, read_workers=read_workers, prefetch_rows=prefetch_rows)
             buf: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             written: set[int] = set()
+            marked = [0]  # slabs below this index are recorded (written or entirely masked)
 
             def flush(upto_z: int) -> None:
                 for k in sorted(buf):
@@ -910,6 +932,13 @@ def infer_bbox_tiled(
                                   tx0 - c0[2] + off[2]:tx1 - c0[2] + off[2]] = _to_u8(total, weight)[: zb - za]
                         written.add(k)
                         journal.slab_done(ti, k)
+                # Slabs no batch accumulated into (every window over them masked) are finished too: their output is
+                # the fill value already, and the journal must say so, also after --resume.
+                while marked[0] < n_slabs and c0[0] + (marked[0] + 1) * slab <= upto_z:
+                    k = marked[0]
+                    if k not in buf and (ti, k) not in journal.done:
+                        journal.slab_done(ti, k)
+                    marked[0] += 1
 
             for batch in batches:
                 n_real = len(batch)
@@ -969,25 +998,20 @@ def infer_bbox_tiled(
                         dst = (slice(oz0 - za, oz1 - za), slice(oy0 - ty0, oy1 - ty0), slice(ox0 - tx0, ox1 - tx0))
                         total[dst] += w * logit[k, lz, ly, lx]
                         weight[dst] += w
+                held = sum(a.nbytes + b.nbytes for a, b in buf.values()) + (ib.held_bytes() if ib is not None else 0)
+                stats["peak_buffer_bytes"] = max(stats.get("peak_buffer_bytes", 0), held)
             flush(c1[0] + slab)
             if ib is not None:
                 ib.close()
-    if journal is not None and all((t, k) in journal.done for t in range(len(tiles)) for k in range(n_slabs)):
-        _write_atomic(_shard_marker(out_path, si, sn), json.dumps({STORE_ATTR: store_fp, "shard": [si, sn]}))
     lo, hi = list(off), [o + n for o, n in zip(off, shape)]
-    build = pyramid_only or (sn == 1 and not journal.pyramid)
-    if sn > 1:
-        log(f"stos tiled: shard {si}/{sn} done; after all shards run once with --pyramid-only to write levels 1..{levels - 1}")
-    for level in range(1, levels if build else 1):
+    for level in range(1, levels if not journal.pyramid else 1):
         if frame == "volume":  # only the chunks under the box (the rest of the volume stays empty)
             lo, hi = [v // 2 for v in lo], [(v + 1) // 2 for v in hi]; ch = arrays[level].chunks
             write_pyramid_level(out_path, level, threads=4, chunk_range=([a // c for a, c in zip(lo, ch)], [-(-b // c) for b, c in zip(hi, ch)]))
         else:
             write_pyramid_level(out_path, level, threads=4)
-    if journal is not None:
-        if sn == 1:
-            journal.pyramid_done()
-        journal.close()
+    journal.pyramid_done()
+    journal.close()
     if stored is not None:
         stats.update({k: (round(v, 3) if isinstance(v, float) else v) for k, v in stored.stats.items()})
     log(f"stos tiled: done, {stats['evaluated']} window evaluations")
