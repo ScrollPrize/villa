@@ -232,9 +232,11 @@ def select_layer_indices(
     A requested window that is empty after clamping falls back to the full
     source depth, which is logged as a warning so the run is not silently
     equivalent to an unwindowed one. A window that is only partly outside the
-    source depth is clamped, which is logged as a warning too: the model then
-    reads different layers than requested, and fewer layers than its input
-    depth are zero-padded around the center (see `FlatPatchReader.read`).
+    source depth is clamped, which is logged as a warning too (saying whether it
+    starts before layer 0 or extends past the depth): the model then reads
+    different layers than requested. A requested window with fewer layers than
+    the model's input depth is zero-padded around the center (see
+    `FlatPatchReader.read`), which is logged as well, clamped or not.
     """
 
     depth = int(depth)
@@ -264,24 +266,39 @@ def select_layer_indices(
         np.arange(start, stop, dtype=np.int64),
         output_depth=output_depth,
     )
+    padding = int(output_depth) - indices.size
+    padding_note = (
+        f" Only {indices.size} real layers fill the model's "
+        f"{int(output_depth)}-layer input; the other {padding} are "
+        f"zeros, {padding // 2} before and {padding - padding // 2} "
+        "after the real layers."
+        if padding > 0
+        else ""
+    )
     if clamped:
-        padding = int(output_depth) - indices.size
+        reasons = []
+        if requested[0] < 0:
+            reasons.append("starts before layer 0")
+        if requested[1] > depth:
+            reasons.append(f"extends past depth={depth}")
         LOGGER.warning(
-            "Requested source-Z window [%s, %s) extends past depth=%d and was "
-            "clamped to [%d, %d).%s",
+            "Requested source-Z window [%s, %s) %s and was clamped to [%d, %d).%s",
             layer_start,
             layer_end,
-            depth,
+            " and ".join(reasons),
             start,
             stop,
-            (
-                f" Only {indices.size} real layers fill the model's "
-                f"{int(output_depth)}-layer input; the other {padding} are "
-                f"zeros, {padding // 2} before and {padding - padding // 2} "
-                "after the real layers."
-                if padding > 0
-                else ""
-            ),
+            padding_note,
+        )
+    elif padding_note and (layer_start is not None or layer_end is not None):
+        # A short window inside the source depth is not clamped, but the model
+        # still gets zeros in place of the missing layers.
+        LOGGER.warning(
+            "Requested source-Z window [%s, %s) holds %d layers.%s",
+            layer_start,
+            layer_end,
+            indices.size,
+            padding_note,
         )
     if direction == "reverse":
         indices = indices[::-1]

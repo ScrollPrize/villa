@@ -260,6 +260,32 @@ def test_partly_outside_layer_window_warns_and_is_clamped(caplog):
     assert "was clamped" not in caplog.text
 
 
+def test_short_unclamped_layer_window_warns_about_zero_padding(caplog):
+    with caplog.at_level("WARNING"):
+        layers = select_layer_indices(28, layer_start=2, layer_end=5, output_depth=17, direction="forward")
+    assert layers.tolist() == [2, 3, 4]
+    assert "[2, 5) holds 3 layers" in caplog.text
+    assert "the other 14 are zeros, 7 before and 7 after" in caplog.text
+    assert "clamped" not in caplog.text
+
+
+def test_clamp_warning_names_the_side_that_is_outside(caplog):
+    def warn(layer_start, layer_end):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            select_layer_indices(28, layer_start=layer_start, layer_end=layer_end, output_depth=17, direction="forward")
+        return caplog.text
+
+    below = warn(-40, 10)
+    assert "[-40, 10) starts before layer 0 and was clamped to [0, 10)" in below
+    assert "extends past depth" not in below
+    past = warn(13, 30)
+    assert "[13, 30) extends past depth=28 and was clamped" in past
+    assert "starts before layer 0" not in past
+    both = warn(-40, 40)
+    assert "starts before layer 0 and extends past depth=28 and was clamped to [0, 28)" in both
+
+
 def test_blocks_occupancy_blend_accumulation_and_truncating_tiles():
     occupancy = np.array([[False, True], [False, False]])
     blocks = iter_blocks((5, 7), 4, 3, occupancy, (3, 4))
@@ -576,7 +602,7 @@ def test_robust_normalization_ignores_short_depth_and_spatial_padding(tmp_path):
         preprocessing="tifxyz_robust",
     )
     dataset = FlatBlockDataset(reader=reader, blocks=[Block(2, 2, 4, 4)], patch_size=8, preprocessing="tifxyz_robust")
-    image_CZYX, _ = dataset[0]
+    image_CZYX = dataset[0][0]  # also when the item gains more fields (#2604)
     image = image_CZYX[0].numpy()
 
     z, y, x = slice(2, 6), slice(0, 4), slice(0, 4)
