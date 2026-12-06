@@ -85,47 +85,55 @@ void apply_cuda(const StructureTensor& t, Sample& s, const Parameters&, Session&
     const auto run = [&](auto tag) {
         using T = decltype(tag);
         const std::size_t n = grid.size; const int count = component_count(d);
-        structure_detail::Gradients<T> workspace(t,grid);
+        const bool need_table = !t.gradient.empty() || !t.at.empty();
+        structure_detail::Gradients<T> workspace(t,grid,need_table);
         a.typed([&](auto in) { workspace.compute(in.ptr+t.channel*n,t,grid); });
-        const auto& table = *workspace.table;
         if (!t.gradient.empty()) {
+            const auto& table = *workspace.table;
             const auto& cotangent = session.arrays.at(t.gradient);
             require(cotangent.shape[0] == std::size_t(count) && cotangent.spatial() == grid.shape &&
                     cotangent.kind == 'f' && cotangent.bytes == sizeof(T), "structure tensor cotangent shape or dtype mismatch");
             std::vector<Buffer<T>> dg; std::vector<T*> dg_ptrs;
             for (int axis_ = 0; axis_ < d; ++axis_) {
-                dg.emplace_back(n); check(cudaMemsetAsync(dg.back().ptr,0,n*sizeof(T),vcr::device::stream()));
+                dg.emplace_back(n); check(memset_async(dg.back().ptr,0,n*sizeof(T),vcr::device::stream()));
                 dg_ptrs.push_back(dg.back().ptr);
             }
             Buffer<T*> dg_table(dg_ptrs);
-            Buffer<T> value(n), work(n);
+            const auto trans_integration = transpose_taps(integration_taps(t,d));
+            T* value_ptr = workspace.local.ptr;
+            T* work_ptr = workspace.scratch.ptr;
             for (int c = 0; c < count; ++c) {
-                check(copy_async(value.ptr,cotangent.view<T>().ptr+c*n,n*sizeof(T),cudaMemcpyDeviceToDevice,vcr::device::stream()));
-                T* v = value.ptr; T* w = work.ptr;
-                separable_cuda(v,w,grid,transpose_taps(integration_taps(t,d)),Boundary::Zero);
+                separable_into(cotangent.view<T>().ptr+c*n,value_ptr,work_ptr,grid,trans_integration,Boundary::Zero);
                 int x,y; component_axes(c,d,x,y);
-                launch(blocks(n),256,0,vcr::device::stream(),product_backward_launch{},v,table.ptr,dg_table.ptr,n,x,y);
+                launch(blocks(n),256,0,vcr::device::stream(),product_backward_launch{},value_ptr,table.ptr,dg_table.ptr,n,x,y);
             }
-            Buffer<T> total(n); check(cudaMemsetAsync(total.ptr,0,n*sizeof(T),vcr::device::stream()));
+            T* total_ptr = workspace.base.ptr;
+            check(memset_async(total_ptr,0,n*sizeof(T),vcr::device::stream()));
             for (int axis_ = 0; axis_ < d; ++axis_) {
-                T* v = dg[axis_].ptr; T* w = work.ptr;
-                separable_cuda(v,w,grid,transpose_taps(workspace.taps[axis_]),Boundary::Zero);
-                launch(blocks(n),256,0,vcr::device::stream(),add_gradient_launch{},v,total.ptr,n);
+                separable_into(dg[axis_].ptr,value_ptr,work_ptr,grid,transpose_taps(workspace.taps[axis_]),Boundary::Zero);
+                launch(blocks(n),256,0,vcr::device::stream(),add_gradient_launch{},value_ptr,total_ptr,n);
             }
-            T* v = total.ptr; T* w = work.ptr;
-            if (t.derivative == Derivative::Pavel && t.sigma > 0)
-                separable_cuda(v,w,grid,std::vector<Taps>(d,torch_gaussian(t.sigma)),Boundary::Zero);
             Shape shape{1}; shape.insert(shape.end(),grid.shape.begin(),grid.shape.end());
             DeviceArray out(shape,'f',sizeof(T));
-            launch(blocks(n),256,0,vcr::device::stream(),scale_copy_launch{},v,out.view<T>().ptr,n,t.scale);
+            if (t.derivative == Derivative::Pavel && t.sigma > 0) {
+                if (t.scale == 1.0) {
+                    separable_into(total_ptr,out.view<T>().ptr,work_ptr,grid,std::vector<Taps>(d,torch_gaussian(t.sigma)),Boundary::Zero);
+                } else {
+                    separable_into(total_ptr,value_ptr,work_ptr,grid,std::vector<Taps>(d,torch_gaussian(t.sigma)),Boundary::Zero);
+                    launch(blocks(n),256,0,vcr::device::stream(),scale_copy_launch{},value_ptr,out.view<T>().ptr,n,t.scale);
+                }
+            } else {
+                launch(blocks(n),256,0,vcr::device::stream(),scale_copy_launch{},total_ptr,out.view<T>().ptr,n,t.scale);
+            }
             check(cudaGetLastError());
             outputs.emplace_back(name,Field{metadata(shape,sizeof(T)),derived(Role::Scalar),t.on});
             session.arrays.emplace(name,std::move(out));
             return;
         }
-        Buffer<T> components(count*n);
-        launch(blocks(n),256,0,vcr::device::stream(), products_launch{}, table.ptr,components.ptr,n,d); check(cudaGetLastError());
         if (!t.at.empty()) {
+            const auto& table = *workspace.table;
+            Buffer<T> components(count*n);
+            launch(blocks(n),256,0,vcr::device::stream(), products_launch{}, table.ptr,components.ptr,n,d); check(cudaGetLastError());
             const unsigned parts = std::min(blocks(n),1024u); Buffer<double> partial(parts*7);
             const double cz = d == 3 ? t.at[0] : 0, cy = t.at[d-2], cx = t.at[d-1];
             if (d == 3) launch(parts,256,0,vcr::device::stream(), point_sums_launch{}, components.ptr,Layout(grid),count,cz,cy,cx,t.rho,partial.ptr);
@@ -137,17 +145,20 @@ void apply_cuda(const StructureTensor& t, Sample& s, const Parameters&, Session&
             return;
         }
         const auto integration = integration_taps(t,d);
-        Buffer<T> component_scratch(n);
-        for (int c = 0; c < count; ++c) {
-            T* cd = components.ptr+c*n; T* cs = component_scratch.ptr;
-            separable_cuda(cd,cs,grid,integration,t.boundary);
-            if (cd != components.ptr+c*n) check(copy_async(components.ptr+c*n,cd,n*sizeof(T),cudaMemcpyDeviceToDevice,vcr::device::stream()));
-        }
         Shape shape{std::size_t(t.field == StructureField::Components ? count : d)}; shape.insert(shape.end(),grid.shape.begin(),grid.shape.end());
         DeviceArray out(shape,'f',sizeof(T));
         if (t.field == StructureField::Components) {
-            check(copy_async(out.buffer->ptr,components.ptr,count*n*sizeof(T),cudaMemcpyDeviceToDevice,vcr::device::stream()));
+            T* out_ptr = out.view<T>().ptr;
+            for (int c = 0; c < count; ++c) {
+                int x, y; component_axes(c,d,x,y);
+                separable_product_into(workspace.pointers[x],workspace.pointers[y],out_ptr+c*n,workspace.local.ptr,grid,integration,t.boundary);
+            }
         } else {
+            Buffer<T> components(count*n);
+            for (int c = 0; c < count; ++c) {
+                int x, y; component_axes(c,d,x,y);
+                separable_product_into(workspace.pointers[x],workspace.pointers[y],components.ptr+c*n,workspace.local.ptr,grid,integration,t.boundary);
+            }
             int order[3]{}; for (int j = 0; j < d; ++j) order[j] = axis(t.components[j],d);
             std::unique_ptr<DeviceArray> gap;
             Shape gshape{1}; gshape.insert(gshape.end(),grid.shape.begin(),grid.shape.end());
