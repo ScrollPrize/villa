@@ -65,3 +65,36 @@ def test_blend_then_finalize(tmp_path, parts):
     expected = np.round(255 * np.exp(2.0) / (1 + np.exp(2.0)))
     assert abs(int(output[...].max()) - expected) <= 1
     assert not os.path.exists(blended)
+
+
+@pytest.mark.parametrize("machine_cpus, usable_cpus, expected", [
+    (192, 4, 4),   # 4-CPU Slurm job on a 192-CPU node: no more workers than the job's CPUs
+    (16, 16, 8),   # whole machine available: half the CPU count, as before
+])
+def test_default_workers_capped_at_usable_cpus(parts, monkeypatch, machine_cpus, usable_cpus, expected):
+    """Without num_workers, blending and finalization start half the CPU count, but no more
+    processes than the CPUs this process may run on.
+
+    In a Slurm job on a large node cpu_count() is every CPU of the node; half of it can be far
+    more worker processes than the job's CPUs and memory allow.
+    """
+    import vesuvius.models.run.blending as blending
+    import vesuvius.models.run.finalize_outputs as finalize_outputs
+
+    requested = []
+    real_pool = blending.ProcessPoolExecutor
+
+    def recording_pool(*args, **kwargs):
+        requested.append(kwargs["max_workers"])
+        return real_pool(*args, **kwargs)
+
+    monkeypatch.setattr(os, "cpu_count", lambda: machine_cpus)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: usable_cpus, raising=False)
+    monkeypatch.setattr(blending, "ProcessPoolExecutor", recording_pool)
+    monkeypatch.setattr(finalize_outputs, "ProcessPoolExecutor", recording_pool)
+
+    parent, _ = parts
+    blended = f"{parent}/blended.zarr"
+    merge_inference_outputs(parent, blended, verbose=False)
+    finalize_logits(blended, f"{parent}/final.zarr", mode="binary", verbose=False)
+    assert requested == [expected, expected]
