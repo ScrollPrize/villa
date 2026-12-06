@@ -9,7 +9,10 @@
 #include <cmath>
 #include <limits>
 #include <exception>
+#include <format>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -113,6 +116,15 @@ std::vector<std::string> spatialUnits(const nlohmann::json& attributes)
     return units;
 }
 
+// True the first time `key` is seen in this process (thread-safe).
+bool logOnce(const std::string& key)
+{
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    std::lock_guard lock(mutex);
+    return seen.insert(key).second;
+}
+
 }  // namespace
 
 ViewerLevels openOverlayLevels(OpenedVolumes& opened, const Volume& overlay, const Volume& base)
@@ -131,7 +143,8 @@ ViewerLevels openOverlayLevels(OpenedVolumes& opened, const Volume& overlay, con
         const auto baseDeclared = vcr::zarr::declaredPlacement(baseAttrs, first(baseGroup));
         const auto overlayDeclared = vcr::zarr::declaredPlacement(overlayAttrs, first(overlayGroup));
         if (spatialUnits(baseAttrs) != spatialUnits(overlayAttrs)) {
-            if (baseDeclared.scale != overlayDeclared.scale || baseDeclared.offset != overlayDeclared.offset)
+            if ((baseDeclared.scale != overlayDeclared.scale || baseDeclared.offset != overlayDeclared.offset) &&
+                logOnce("units\n" + overlay.id() + "\n" + base.id()))
                 Logger()->warn("overlay {}: OME units differ from {}; placed on the base's voxel grid", overlay.id(), base.id());
             return result;
         }
@@ -141,9 +154,12 @@ ViewerLevels openOverlayLevels(OpenedVolumes& opened, const Volume& overlay, con
         for (auto& level : result.levels)
             if (level.array)
                 level.working = *frame;
-        Logger()->info("overlay {} placed by its OME transforms: overlay level-0 index = ({}, {}, {}) * point + ({}, {}, {}) (ZYX)",
-                       overlay.id(), frame->scale[0], frame->scale[1], frame->scale[2], frame->offset[0], frame->offset[1],
-                       frame->offset[2]);
+        // Every viewer opens the overlay: say it once per overlay, base and placement.
+        const auto message = std::format("overlay {} placed by its OME transforms: overlay level-0 index = ({}, {}, {}) * point + ({}, {}, {}) (ZYX)",
+                                         overlay.id(), frame->scale[0], frame->scale[1], frame->scale[2], frame->offset[0],
+                                         frame->offset[1], frame->offset[2]);
+        if (logOnce(base.id() + "\n" + message))
+            Logger()->info("{}", message);
     } catch (const std::exception& error) {
         Logger()->warn("overlay {}: OME transforms not usable ({}); placed on the base's voxel grid", overlay.id(), error.what());
     }

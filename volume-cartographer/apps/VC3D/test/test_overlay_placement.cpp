@@ -89,6 +89,10 @@ private slots:
         OpenedVolumes opened;
         const auto levels = vc3d::openOverlayLevels(opened, *overlay, *base);
         QVERIFY(levels.has(0) && levels.has(1));
+        // every viewer opens the overlay again: same placement, logged once (see the test log)
+        const auto again = vc3d::openOverlayLevels(opened, *overlay, *base);
+        QCOMPARE(again.levels[0].working.scale, levels.levels[0].working.scale);
+        QCOMPARE(again.levels[0].working.offset, levels.levels[0].working.offset);
         // The centre of overlay voxel (5, 6, 7) in base voxels lands exactly on it, on level 0 ...
         const auto at0 = overlayIndex(levels.levels[0], {4 * 5 + 1.5, 4 * 6 + 1.5, 4 * 7 + 1.5});
         QCOMPARE(at0[0], 5.0);
