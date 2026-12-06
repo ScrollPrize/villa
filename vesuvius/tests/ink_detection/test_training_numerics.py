@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -460,9 +461,8 @@ def test_real_training_entry_preserves_prepare_sync_and_ema_numerics(
     assert checkpoint["ema_model"]["counter"].item() == 2
 
 
-def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
-    tmp_path: Path, monkeypatch
-):
+def _train_then_resume(tmp_path: Path, monkeypatch, damage, metric="val_loss"):
+    """Run two launches on CPU; damage(output) edits the files between them."""
     import vesuvius.ink_detection.data.dataset as dataset_module
     import vesuvius.ink_detection.models.model as model_module
     import vesuvius.ink_detection.training.losses as losses_module
@@ -523,7 +523,7 @@ def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
             "val_steps": 1,
             "save_every": 1,
             "log_every": 99,
-            "best_checkpoint_metric": "val_loss",
+            "best_checkpoint_metric": metric,
         }
     )
     authored["model_config"]["pretrained_backbone"] = "synthetic"
@@ -531,14 +531,7 @@ def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
     first_path.write_text(json.dumps(authored), encoding="utf-8")
     assert train_module._run_training(stage_training_request(first_path)) == 0
 
-    record_path = output / "best_checkpoint.json"
-    best_path = output / "best_val_loss.pth"
-    record = json.loads(record_path.read_text(encoding="utf-8"))
-    assert record["metric"] == "val_loss"
-    # An earlier launch reached a loss that no later validation here can beat.
-    record["value"] = -1.0
-    record_path.write_text(json.dumps(record), encoding="utf-8")
-    best_bytes = best_path.read_bytes()
+    damage(output)
 
     authored.update(
         {"num_iterations": 3, "checkpoint": str(output / "ckpt_000001.pth")}
@@ -546,6 +539,83 @@ def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
     second_path = tmp_path / "second.json"
     second_path.write_text(json.dumps(authored), encoding="utf-8")
     assert train_module._run_training(stage_training_request(second_path)) == 0
+    return output
 
-    assert json.loads(record_path.read_text(encoding="utf-8"))["value"] == -1.0
-    assert best_path.read_bytes() == best_bytes
+
+def _write_record(output: Path, **changes):
+    record_path = output / "best_checkpoint.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.update(changes)
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_resume_keeps_the_best_checkpoint_value_of_the_earlier_launch(
+    tmp_path: Path, monkeypatch
+):
+    seen = {}
+
+    def damage(output):
+        # An earlier launch reached a loss that no later validation here can beat.
+        _write_record(output, value=-1.0)
+        seen["bytes"] = (output / "best_val_loss.pth").read_bytes()
+
+    output = _train_then_resume(tmp_path, monkeypatch, damage)
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert record["value"] == -1.0
+    assert (output / "best_val_loss.pth").read_bytes() == seen["bytes"]
+
+
+@pytest.mark.parametrize("metric", ["val_loss", None])
+@pytest.mark.parametrize("content", ["", '{"checkpoint": "best_val_lo'])
+def test_resume_survives_an_interrupted_best_record(
+    tmp_path: Path, monkeypatch, metric, content
+):
+    # An interrupted write leaves the record empty or truncated.
+    output = _train_then_resume(
+        tmp_path,
+        monkeypatch,
+        lambda out: (out / "best_checkpoint.json").write_text(content, "utf-8"),
+        metric=metric,
+    )
+    if metric is not None:
+        record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+        assert math.isfinite(record["value"])
+
+
+@pytest.mark.parametrize(
+    "metric, value, bad_metric",
+    [
+        ("val_loss", float("nan"), "val_loss"),
+        ("val_balanced_accuracy", float("inf"), "val_balanced_accuracy"),
+        ("val_loss", "0.1", "val_loss"),
+        ("val_loss", None, "val_loss"),
+        ("val_loss", -1.0, "val_balanced_accuracy"),
+    ],
+)
+def test_resume_ignores_an_unusable_best_record_value(
+    tmp_path: Path, monkeypatch, metric, value, bad_metric
+):
+    output = _train_then_resume(
+        tmp_path,
+        monkeypatch,
+        lambda out: _write_record(out, metric=bad_metric, value=value),
+        metric=metric,
+    )
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert isinstance(record["value"], float) and math.isfinite(record["value"])
+    assert record["value"] != value
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty"])
+def test_resume_replaces_a_best_model_that_is_gone_or_empty(
+    tmp_path: Path, monkeypatch, damage
+):
+    def break_model(output):
+        _write_record(output, value=-1.0)
+        model = output / "best_val_loss.pth"
+        model.unlink() if damage == "missing" else model.write_bytes(b"")
+
+    output = _train_then_resume(tmp_path, monkeypatch, break_model)
+    record = json.loads((output / "best_checkpoint.json").read_text("utf-8"))
+    assert record["value"] != -1.0
+    assert (output / "best_val_loss.pth").stat().st_size > 0
