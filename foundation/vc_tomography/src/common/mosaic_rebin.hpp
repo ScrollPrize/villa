@@ -62,7 +62,7 @@ struct RebinTileRows {
 
     HR_HD void operator()(std::size_t i) const {
         const int r = static_cast<int>(i / n), c = static_cast<int>(i % n);
-        double target = grid.measured[r] + grid.fan[c];
+        double target = (grid.measured ? grid.measured[r] : static_cast<double>(r)) + grid.fan[c];
         if (target >= rows) target -= rows;
         int k = grid.lower[static_cast<int>(target)];
         while (grid.views[k + 1].bin <= target) ++k;
@@ -72,10 +72,15 @@ struct RebinTileRows {
         const std::size_t b = static_cast<std::size_t>(hi.row) * n + c;
         const float wa = hd::mul(1.f - t, w[a]), wb = hd::mul(t, w[b]);
         const std::size_t out = static_cast<std::size_t>(r) * stride + c;
-        out_w[out] = hd::mul(gain[c], hd::add(wa, wb));
+        const float support = hd::add(wa, wb);
+        out_w[out] = gain ? hd::mul(gain[c], support) : support;
+        if (!out_s) return;
         const float sa = wa > 0.f ? hd::mul(wa, s[a]) : 0.f;
         const float sb = wb > 0.f ? hd::mul(wb, s[b]) : 0.f;
-        out_s[out] = hd::mul(gain[c], hd::add(sa, sb));
+        const float sum = hd::add(sa, sb);
+        // Native FBP also needs the mended signal as filter context outside measured support.
+        out_s[out] = gain ? hd::mul(gain[c], sum) : support > 0 ? sum / support :
+            hd::add(hd::mul(1.f - t, s[a]), hd::mul(t, s[b]));
     }
 };
 // Both source rows have already been delayed onto integer canvas columns at

@@ -99,12 +99,9 @@ struct ReconConfig {
     bool rolling_shutter_from_middle = false;
     // The beam's divergence (a source at a finite distance) [rad per detector column, signed]: the ray a scan records
     // at its column c is the parallel beam's at the projection's angle + fan_per_column x (c - the middle column).
-    // Two things follow, both taken by the exact backprojector (fbp, bands) through tables of the merged columns
-    // (BackprojectParams::fan): a scan that stands elsewhere across the beam sees the sample turned by the fan of
-    // the columns between, and within a frame a point nearer the source is recorded further from the axis. Where
-    // scans share a merged column, independent view rows retain their own detector fan. Angularly merged
-    // rows use the column-weighted mean fan. The filter stays the parallel beam's; the divergence along the axis (rows) is not
-    // taken. 0: a parallel beam. Not with ghbp (its own: axis_source_meters), the whole-slice methods or the legacy
+    // Native FBP, including bands and divergence-aware iterative starts, gathers each column onto uniform
+    // parallel directions before redundancy weighting and ramp filtering. Independent view groups retain
+    // their own detector fan. Angularly merged rows use the column-weighted mean fan. This models in-plane divergence. 0: a parallel beam. Not with ghbp (its own: axis_source_meters), the whole-slice methods or the legacy
     // reference mode: SliceReconstructor::fan_per_column() tells what is in use.
     double fan_per_column = 0;
     // Split reconstructions: with angle_subsets > 1 only subset number angle_subset of that many interleaved subsets
@@ -177,7 +174,7 @@ struct ReconConfig {
 struct ChunkDebug {
     bool keep = false;
     // n_rows: the rows of the chunk's sinogram: n_grid, or with a row per view (angle_interp "views") the bins its
-    // projections require, at least n_grid (row r belongs to grid bin (first_bin + r) modulo n_grid; angles gives its measured angle)
+    // projections require, at least n_grid (row r belongs to grid bin (first_bin + r) modulo n_grid; angles gives the direction used for backprojection)
     int n_rows = 0;
     long first_bin = 0;
     std::vector<float> sino;      // (n_rows, DY, NX) -log sinogram before rebalance

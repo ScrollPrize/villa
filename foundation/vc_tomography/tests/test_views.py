@@ -261,15 +261,42 @@ def test_separated_views_use_their_own_detector_fan(tmp_path, device):
         scans.append(raw_scan(tmp_path / f"fan{shift}.h5", raw, theta, shift_x=shift))
     k = 1e-3
     dbg = recon(scans, device, fan_per_column=k, bp_interp="linear", bp_oversample=1, clip_outer_circle=False).reconstruct(10, 11, debug=True)
-    groups = np.split(dbg["filtered"][0], 2)
-    angles = np.split(-dbg["angles"][0], 2)
-    assert len(groups[0]) == NG
-    expected = np.zeros((ND, ND), np.float32)
-    for shift, rows, a in zip(shifts, groups, angles):
-        fan = k * (np.arange(rows.shape[1]) - shift - (ND - 1) / 2)
-        expected += vc_tomography.backproject(rows, a, ny=ND, nx=ND, rot_center=(ND - 1) / 2,
-                                              scale=1., clip_outer_circle=False, interp=0, device=device, fan=fan.tolist())
-    np.testing.assert_allclose(dbg["slices"][0], expected, atol=1e-6)
+    # Each camera records a different direction at the same merged column.
+    signal, weights = dbg["sino"].copy(), dbg["weights"].copy()
+    for i, shift in enumerate(shifts):
+        group = slice(i * NG, (i + 1) * NG)
+        for c in range(signal.shape[-1]):
+            offset = k * (c - shift - (ND - 1) / 2) * NG / (2 * np.pi)
+            for data in (signal, weights):
+                data[group, 0, c] = np.interp(np.arange(NG) - offset, np.arange(NG), data[group, 0, c], period=NG)
+    rot = (ND - 1) / 2
+    signal, weights = _core.rebalance_turns(signal, weights, NG, rot, device=device)
+    opposite = np.tile((np.arange(NG) + NG // 2) % NG, 2) + np.repeat([0, NG], NG)
+    expected = _core.ramp_filter(signal[:, 0], rot, opposite=opposite.tolist(), turn=NG, device=device) * weights[:, 0]
+    np.testing.assert_allclose(dbg["filtered"][0], expected, atol=2e-7)
+    image = vc_tomography.backproject(expected, -dbg["angles"][0], ny=ND, nx=ND, rot_center=rot,
+                                      scale=1., clip_outer_circle=False, interp=0, device=device)
+    np.testing.assert_allclose(dbg["slices"][0], image, atol=2e-6)
+
+
+@pytest.mark.parametrize("sense", [-1, 1])
+def test_offset_fan_matches_parallel_ramp_and_image(tmp_path, device, sense):
+    # Every column differs by an integer number of exposure periods, giving an exact parallel reference.
+    p, c = np.arange(NG)[:, None], np.arange(ND)
+    rot = 45.25
+    phase = 2 * np.pi * p / NG
+    line = .3 * np.exp(-.5 * ((c - rot - 18 * np.cos(phase) - 7 * np.sin(phase)) / 3) ** 2)
+    parallel = np.rint(50000 * np.exp(-line)).astype(np.uint16)
+    shifts = sense * (2 * c - (ND - 1))
+    measured = parallel[(p + shifts) % NG, c]
+    def run(name, data, fan):
+        raw = np.broadcast_to(data[:, None, :], (NG, NR, ND))
+        sc = raw_scan(tmp_path / name, raw, np.arange(NG) * 360 / NG)
+        return recon(sc, device, rot_center=rot, fan_per_column=fan).reconstruct(10, 11, debug=True)
+    ref = run("parallel.h5", parallel, 0.)
+    got = run("fan.h5", measured, sense * 4 * np.pi / NG)
+    np.testing.assert_allclose(got["filtered"], ref["filtered"], atol=1e-7)
+    np.testing.assert_allclose(got["slices"], ref["slices"], atol=1e-6)
 
 
 def test_two_frames_of_one_scan_in_same_bin(tmp_path, device):
@@ -410,12 +437,14 @@ def test_views_with_the_other_corrections(tmp_path, device):
     assert np.isfinite(recon(many, device, angle_interp="nearest").reconstruct(middle(r), middle(r) + 1)).all()
 
 
-def test_views_in_a_band(tmp_path, device):
+@pytest.mark.parametrize("fan", [0., -3e-4])
+def test_views_in_a_band(tmp_path, device, fan):
     """the band reconstruction samples the slices of a row per view"""
     scan, _ = blob_scan(tmp_path, NG + 0.4)
-    r = recon(scan, device)
+    r = recon(scan, device, fan_per_column=fan)
     h = middle(r)
     vol = r.reconstruct(h, h + 2)
+    np.testing.assert_allclose(vol, np.concatenate([r.reconstruct(z, z + 1) for z in (h, h + 1)]), atol=2e-6)
     yy, xx = np.mgrid[10:54:3, 10:54:3]
     y, x = yy.ravel().astype(np.float32), xx.ravel().astype(np.float32)
     zlo = np.full(len(y), h, np.int32)
@@ -426,7 +455,7 @@ def test_views_in_a_band(tmp_path, device):
         return
     # a sweep of filter chains shares the gridding and the weights
     chains = [[{"type": "paganin", "delta_beta": 50.}], [{"type": "paganin", "delta_beta": 200.}]]
-    kw = dict(pixel_size_m=1e-5)
+    kw = dict(pixel_size_m=1e-5, fan_per_column=fan)
     sweep = _core.BandSampler(zlo, np.zeros(len(y), np.float32), y, x, ND, device=device, n_sets=2)
     recon(scan, device, filters=chains[0], **kw).reconstruct_band(h, h + 2, sweep, sweep=chains)
     for k, chain in enumerate(chains):

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "common/interp_core.hpp"
+#include "core/parallel_rebin.hpp"
 #include "io/json.hpp"
 #include "io/source.hpp"
 #include "vc_tomography/accumulate.hpp"
@@ -104,6 +105,76 @@ const Json& member(const Json& j, const char* key) {
 }
 
 }  // namespace
+
+// Periodic bracketing shared by native FBP and mosaic angular rebinning.
+static std::vector<int> angular_lookup(std::vector<CanvasView>& views, int turn) {
+    std::sort(views.begin() + 1, views.end() - 1, [](CanvasView a, CanvasView b) {
+        return a.bin < b.bin || (a.bin == b.bin && a.row < b.row);
+    });
+    views.front() = {views[turn].bin - turn, views[turn].row};
+    views.back() = {views[1].bin + turn, views[1].row};
+    std::vector<int> lower(turn);
+    int k = 0;
+    for (int r = 0; r < turn; ++r) {
+        while (views[k + 1].bin <= r) ++k;
+        lower[r] = k;
+    }
+    return lower;
+}
+
+struct ParallelRebin::Impl {
+    explicit Impl(Device d) : device(d), views(d), lower(d), fan(d) {}
+    Device device;
+    Array<CanvasView> views;
+    Array<int> lower;
+    Array<double> fan;
+};
+
+ParallelRebin::ParallelRebin(Device d) : impl_(std::make_unique<Impl>(d)) {}
+ParallelRebin::~ParallelRebin() = default;
+
+void ParallelRebin::apply(float* signal, float* weight, float* second_weight, float* scratch, int turn, int rows,
+                          int cols, const float* angles, double phase, const BackprojectParams& camera) {
+    const double step = -2 * M_PI / turn;
+    const auto wrap = [turn](double n) {
+        n = std::fmod(n, static_cast<double>(turn));
+        if (n < 0) n += turn;
+        return n < turn ? n : 0.;
+    };
+    const std::size_t count = static_cast<std::size_t>(turn) * cols;
+    auto& p = *impl_;
+    std::vector<CanvasView> views(turn + 2);
+    std::vector<double> fan(cols);
+    for (int first = 0; first < rows; first += turn) {
+        if (first == 0 || (camera.fan_group_rows && first % camera.fan_group_rows == 0)) {
+            const float* local = camera.fan + (camera.fan_group_rows ? std::size_t(first / camera.fan_group_rows) * cols : 0);
+            for (int c = 0; c < cols; ++c) fan[c] = wrap(local[c] / step);
+            p.fan.put(fan.data(), cols);
+        }
+        for (int r = 0; r < turn; ++r) views[r + 1] = {wrap((angles[first + r] - phase) / step), r};
+        const auto lower = angular_lookup(views, turn);
+        p.views.put(views.data(), views.size());
+        p.lower.put(lower.data(), turn);
+        const CanvasRebin grid{p.views.data(), p.lower.data(), p.fan.data(), nullptr};
+        const auto gather = [&](float* s, float* w) {
+            float* dst = s ? scratch : nullptr;
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+            if (p.device == Device::CUDA) {
+                cuda::rebin_tile_rows(grid, s, w, nullptr, turn, cols, cols, dst, scratch + count);
+                if (s) VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(s, dst, count * sizeof(float), cudaMemcpyDeviceToDevice));
+                VC_TOMOGRAPHY_CUDA_CHECK(cudaMemcpyAsync(w, scratch + count, count * sizeof(float), cudaMemcpyDeviceToDevice));
+                return;
+            }
+#endif
+            cpu::rebin_tile_rows(grid, s, w, nullptr, turn, cols, cols, dst, scratch + count);
+            if (s) std::copy_n(dst, count, s);
+            std::copy_n(scratch + count, count, w);
+        };
+        const std::size_t base = static_cast<std::size_t>(first) * cols;
+        gather(signal + base, weight + base);
+        if (second_weight) gather(nullptr, second_weight + base);
+    }
+}
 
 // ---------------------------------------------------------------- the canvas
 
@@ -294,17 +365,7 @@ CanvasRebin MosaicCanvas::Impl::plan_rebin(const CanvasTile& t, const float* ang
         views[r + 1] = {bin, r};
         slice.spread = std::max(slice.spread, std::fabs(std::remainder(bin - (native ? bin_of(slice.mean_angles[r], r) : r), static_cast<double>(NG))));
     }
-    std::sort(views.begin() + 1, views.end() - 1, [](CanvasView a, CanvasView b) {
-        return a.bin < b.bin || (a.bin == b.bin && a.row < b.row);
-    });
-    views.front() = {views[NG].bin - NG, views[NG].row};
-    views.back() = {views[1].bin + NG, views[1].row};
-    std::vector<int> lower(NG);
-    int k = 0;
-    for (int r = 0; r < NG; ++r) {
-        while (views[k + 1].bin <= r) ++k;
-        lower[r] = k;
-    }
+    const auto lower = angular_lookup(views, NG);
     CanvasRebin grid{};
     const bool gather = cfg.rebin_kernel != "two_pass";
     if (gather || !t.fan.empty()) {

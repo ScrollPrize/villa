@@ -2,6 +2,7 @@
 
 #include "common/interp_core.hpp"
 #include "common/output_core.hpp"
+#include "core/parallel_rebin.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -205,6 +206,15 @@ struct SliceReconstructor::Impl {
     // The beam's divergence as the exact backprojector takes it (ReconConfig::fan_per_column): the fan [rad] of
     // every merged column; empty: a parallel beam.
     std::vector<float> fan, view_fans;
+    std::unique_ptr<ParallelRebin> parallel_rebin;
+    std::vector<float> parallel_angles;
+    double parallel_phase = 0;
+    const float* projected_angles(int y) const { return parallel_rebin ? parallel_angles.data() : fbp_angles_of(y); }
+    BackprojectParams projected_params() const {
+        auto p = bp;
+        if (parallel_rebin) p.fan = nullptr;
+        return p;
+    }
     // One row per view (angle_interp "views": nearest-bin gridding without the wrap to one turn). The chunk's sinogram
     // has chunk_rows >= n_grid rows, with row r at grid bin (row_base + r) modulo n_grid, so that views
     // a turn apart, which share a grid angle but were not recorded at the same angle, stay apart and are each
@@ -364,7 +374,7 @@ struct SliceReconstructor::Impl {
     void filter_block(const FilterPipeline& P, float* R, int L, int H, int fm, const AccumParams& ap, Tick&& tick);
     // the chunk's sinogram (NR, DY, NX) and weights balanced: holes filled, opposite views weighted
     template <class Ops>
-    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only);
+    void balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, bool parallel_grid = false);
     struct SliceBuffers {   // (NR, NX) rows of one slice, the padded rows, scratch
         float *row, *wrow, *w2row, *brow, *pad, *arc, *start, *start_w;
         const int32_t* opposite;   // slice_opposite in the backend's memory (views)
@@ -820,6 +830,7 @@ SliceReconstructor::SliceReconstructor(std::vector<ScanData> scans, ReconConfig 
             for (const auto& scan : I.scans)
                 if (optical_axis(scan) != optical_axis(I.scans.front())) I.separate_scan_views = true;
         }
+        if (I.cfg.backprojector == "fbp" || I.fbp_start == 2) I.parallel_rebin = std::make_unique<ParallelRebin>(I.cfg.device);
         I.fan.resize(I.NX);
         for (int x = 0; x < I.NX; ++x) {
             double from_middle = 0;
@@ -1619,11 +1630,12 @@ void SliceReconstructor::Impl::filter_block(const FilterPipeline& P, float* R, i
 }
 
 template <class Ops>
-void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only) {
+void SliceReconstructor::Impl::balance(float* S, float* W, float* W2, int NR, int DY, int NX, bool sharp, bool measured_only, bool parallel_grid) {
+    if (parallel_rebin && !raw_rows && !parallel_grid) return;  // Balance each slice after angular rebinning.
     if (views) {
         TurnHoles holes;
         Ops::rebalance_turns(S, W, NR, DY, NX, n_grid, cfg.rot_center, holes);
-        set_filled_angles(holes);
+        if (!parallel_grid) set_filled_angles(holes);
     } else if (!measured_only) Ops::rebalance(S, W, NR, DY, NX, cfg.rot_center, cfg.legacy_reference);
     if (!sharp) return;
     // the balanced weights of the second set (the sinogram's holes are filled already)
@@ -1651,7 +1663,7 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
     if (keep_filtered) {
         keep_filtered->angles.resize(static_cast<std::size_t>(DY) * NR);
         for (int y = 0; y < DY; ++y)
-            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -fbp_angles_of(y)[i];
+            for (int i = 0; i < NR; ++i) keep_filtered->angles[static_cast<std::size_t>(y) * NR + i] = -(raw_rows ? fbp_angles_of(y) : projected_angles(y))[i];
     }
     for (int y = 0; y < DY; ++y) {
         Ops::gather(b.row, S, y, NR, DY, NX);
@@ -1664,6 +1676,16 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             tick("arc");
         }
         if (!raw_rows) {
+            if (parallel_rebin) {
+                parallel_rebin->apply(b.row, b.wrow, sharp ? b.w2row : nullptr, b.pad, n_grid, NR, NX, fbp_angles_of(y), parallel_phase, bp);
+                balance<Ops>(b.row, b.wrow, b.w2row, NR, 1, NX, sharp, false, true);
+                if (keep_filtered) {
+                    std::vector<float> weights(rown);
+                    Ops::to_host(weights.data(), b.wrow, rown);
+                    for (int r = 0; r < NR; ++r)
+                        std::copy_n(weights.data() + std::size_t(r) * NX, NX, keep_filtered->wbal.data() + (std::size_t(r) * DY + y) * NX);
+                }
+            }
             Ops::ramp_pad(b.row, b.pad, rg, views ? b.opposite + static_cast<std::size_t>(y) * NR : nullptr);
             ramp_filter->apply(b.pad, b.pad, NR);
             Ops::ramp_crop(b.pad, b.row, rg);
@@ -1680,6 +1702,7 @@ void SliceReconstructor::Impl::slices(int k, const float* S, const float* W, con
             Ops::copy(b.start, b.row, rown);
             Ops::copy(b.start_w, b.wrow, rown);
             if (cfg.mend_threshold > 0) Ops::mend_null_weights(b.start, b.start_w, NR, 1, NX, cfg.mend_threshold, mend_x0, mend_x1);
+            if (parallel_rebin) parallel_rebin->apply(b.start, b.start_w, nullptr, b.pad, n_grid, NR, NX, fbp_angles_of(y), parallel_phase, bp);
             Ops::rebalance(b.start, b.start_w, NR, 1, NX, cfg.rot_center, false);
             Ops::ramp_pad(b.start, b.pad, rg, nullptr);
             ramp_filter->apply(b.pad, b.pad, NR);
@@ -1717,6 +1740,7 @@ std::pair<int, int> SliceReconstructor::Impl::layout_views(std::vector<ScanChunk
         hi = active.empty() ? top : std::max(hi, top);
         active.push_back(s);
     }
+    if (parallel_rebin) lo -= ((lo % NG) + NG) % NG;
     long span = std::max<long>(hi - lo + 1, NG);
     if (span > static_cast<long>(kMaxViewTurns) * NG)
         throw Error("angle_interp views: the projections that see these slices span more than " + std::to_string(kMaxViewTurns) +
@@ -1745,6 +1769,8 @@ std::pair<int, int> SliceReconstructor::Impl::layout_views(std::vector<ScanChunk
             c.alpha[k] = 0.f;
         }
     }
+    if (parallel_rebin) span = ((span + NG - 1) / NG) * NG;
+    if (span > std::numeric_limits<int>::max()) throw Error("too many measured views");
     int grid_rows = static_cast<int>(span), groups = 1;
     if (separate_scan_views && active.size() > 1) {
         groups = static_cast<int>(active.size());
@@ -1819,6 +1845,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         std::vector<ChunkScan*> cs;
         for (auto& ch : chunks) cs.push_back(&ch.cs);
         set_slice_angles(cs, DY, m, offsets, grid_rows);
+    }
+    if (parallel_rebin) {
+        parallel_phase = -2 * M_PI * ((views ? row_base % NG : 0) + (nearest ? grid_phase : 0.)) / NG;
+        parallel_angles.resize(NR);
+        for (int r = 0; r < NR; ++r) parallel_angles[r] = static_cast<float>(parallel_phase - (2 * M_PI / NG) * (r % NG));
     }
     if (dbg) {
         dbg->n_rows = NR;
@@ -2240,7 +2271,8 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<std::pair<int, int>> holes;
     TurnHoles tholes;
     bool all_empty = false;
-    if (!cfg.legacy_reference) {
+    // Fan-corrected slices need the original weights for each chain.
+    if (!parallel_rebin && !cfg.legacy_reference) {
         const auto balance_set = [&](float* weight) {
             cuda::fill_turn_holes(weight, tholes, DY, NX);
             if (views) cuda::balance_weights_turns(weight, NR, DY, NX, NG, cfg.rot_center);
@@ -2253,7 +2285,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             balance_set(W.data());
             if (sharp) balance_set(W2.data());
         }
-    } else {
+    } else if (cfg.legacy_reference) {
         holes = cuda::rebalance_holes(W.data(), NR, DY, NX);
         all_empty = !holes.empty() && holes.front().first < 0;
         if (!all_empty) {
@@ -2286,10 +2318,10 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                                                  static_cast<std::size_t>(DY) * NX * sizeof(float), L, cudaMemcpyDeviceToDevice));
             tick("log");
         }
-        if (!all_empty && !cfg.legacy_reference) {
+        if (!parallel_rebin && !all_empty && !cfg.legacy_reference) {
             cuda::fill_turn_holes(S.data(), tholes, DY, NX);
             if (views) cuda::fill_from_turns(S.data(), W.data(), NR, DY, NX, NG);
-        } else if (!all_empty) {
+        } else if (!all_empty && cfg.legacy_reference) {
             cuda::fill_holes(S.data(), holes, NR, DY, NX);
         }
         tick("rebalance");
@@ -2451,7 +2483,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
     }
     BackprojectParams bp = I.bp;
     const auto use_chunk_fan = [&] {
-        bp.fan = I.bp.fan;
+        bp.fan = I.projected_params().fan;
         bp.fan_group_rows = I.bp.fan_group_rows;
     };
     bp.x0 = computed.x0;
@@ -2515,18 +2547,18 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
     };
     auto give_start = [&](int y, Start& held) {
         if (!I.start_rows) return;
-        BackprojectParams sp = I.bp;   // (the whole grid; its fan table is there where the start carries the divergence)
+        BackprojectParams sp = I.projected_params();
         sp.scale = 1.f;
         const float* image = nullptr;
         if (I.cfg.device == Device::CPU) {
             I.start_img_h.resize(N2);
-            cpu::backproject(I.fbp_rows(I.start_rows), I.fbp_angles_of(y), I.start_img_h.data(), I.chunk_rows, nd, N, N, sp);
+            cpu::backproject(I.fbp_rows(I.start_rows), I.projected_angles(y), I.start_img_h.data(), I.chunk_rows, nd, N, N, sp);
             image = I.start_img_h.data();
         }
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
         else {
             I.start_img_d.ensure(N2);
-            cuda::backproject(I.fbp_rows(I.start_rows), I.fbp_angles_of(y), I.start_img_d.data(), I.chunk_rows, nd, N, N, sp);
+            cuda::backproject(I.fbp_rows(I.start_rows), I.projected_angles(y), I.start_img_d.data(), I.chunk_rows, nd, N, N, sp);
             image = I.start_img_d.data();
         }
 #endif
@@ -2549,7 +2581,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
                         std::memcpy(dst + static_cast<std::size_t>(r) * bw,
                                     full.data() + static_cast<std::size_t>(computed.y0 + r) * N + computed.x0, bw * sizeof(float));
                 } else if (set_tiles(y)) {
-                    cpu::backproject(I.fbp_rows(row), I.fbp_angles_of(y), dst, I.chunk_rows, nd, bh, bw, bp);
+                    cpu::backproject(I.fbp_rows(row), I.projected_angles(y), dst, I.chunk_rows, nd, bh, bw, bp);
                 } else {
                     std::fill(dst, dst + block_plane, 0.f);
                 }
@@ -2583,7 +2615,7 @@ void SliceReconstructor::reconstruct(int h_lo, int h_hi, const SliceOutput& out,
             dev += static_cast<std::size_t>(computed.y0) * N + computed.x0;
             pitch = static_cast<std::size_t>(N);
         } else if (set_tiles(y)) {
-            cuda::backproject(I.fbp_rows(row), I.fbp_angles_of(y), I.slice.data(), I.chunk_rows, nd, bh, bw, bp);
+            cuda::backproject(I.fbp_rows(row), I.projected_angles(y), I.slice.data(), I.chunk_rows, nd, bh, bw, bp);
         } else {   // nothing kept: an empty slice
             if (out.u8) clear_outside(u8_of(y), ry, rx, Block{});
             to_sinks(y, nullptr, nullptr);
@@ -2654,7 +2686,7 @@ void SliceReconstructor::reconstruct_band(int h_lo, int h_hi, BandSampler& band,
         for (const auto& h : held) fm = std::max(fm, h->margin_rows());
     }
     I.run(h_lo, h_hi, dbg, sets, sw ? sweep_margin(*sweep) : I.margin, fm, [&](int k, int y, float* row, float*) {
-        band.slice(h_lo + y, I.fbp_rows(row), I.chunk_rows, nd, I.fbp_angles_of(y), I.bp, k);
+        band.slice(h_lo + y, I.fbp_rows(row), I.chunk_rows, nd, I.projected_angles(y), I.projected_params(), k);
     }, next_lo, next_hi);
 }
 

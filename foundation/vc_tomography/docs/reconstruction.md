@@ -227,7 +227,7 @@ changed with `--set paganin.delta_beta=500`.
 | `geometry` | `geometry.json` in the cache | the geometry calibration file to use |
 | `row_time_us` | measured | the camera's row time, used only when the geometry calibration is made |
 | `sld` | none | correction for the scintillator's long-range glare, e.g. `fraction=0.43,length=170,outside=lit`, or `json=FILE` for a BM18 calibration file. The values must be measured for the detector (`evaluation/calibrate_sld.py`). |
-| `beam_divergence` | `true` | FBP follows the beam's divergence within the slice, when the calibration knows the source distance |
+| `beam_divergence` | `true` | With a calibrated source distance, native FBP interpolates each column onto parallel-ray angles before opposite-view weighting and ramp filtering |
 | `sharpness_weighting` | `auto` | weight the recordings of a ray by the detector's local sharpness at high frequencies. Uses about 5.6 GB more GPU memory per 32-slice chunk; `off` disables it. |
 | `angle_interp` | `views` | `views`: each scan contributes at its own measured angles. Overlapping scans share the reconstruction weight per detector column. `nearest`: projections binned to one turn. |
 | `z_interp` | `lanczos8` | interpolation between detector rows (`lanczos8`, `lanczos3`, `cubic`, `linear`) |

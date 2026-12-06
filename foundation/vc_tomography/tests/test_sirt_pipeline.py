@@ -216,7 +216,7 @@ def test_whole_slice_method_starts_from_the_pipelines_fbp(tmp_path, device, meth
     moved = slices(**start(5))
     assert 1e-4 < np.abs(moved - slices(**start())).max() < 0.05           # the iterations run from it
     # the beam's divergence: in the start only where asked
-    k = 0.02
+    k = 0.08
     fan = slices(backprojector="fbp", tomo_params={}, fan_per_column=k)
     effect = np.abs(fan - fbp).max()
     assert effect > 2e-3
