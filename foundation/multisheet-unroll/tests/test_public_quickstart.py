@@ -1,4 +1,4 @@
-"""Check the documented CPU replay against the pinned standalone public example."""
+"""Check the documented CPU replay of the public example."""
 import hashlib
 import json
 import os
@@ -14,13 +14,14 @@ from vc_reader import tifxyz
 class TestPublicQuickstart(unittest.TestCase):
     def test_pherc0139_native_coordinates_and_masks(self):
         # Rows, columns, valid count, row-major uint8 mask hash, and one native
-        # XYZ landmark per mesh from standalone release 54627f4 on the README crop.
+        # XYZ landmark per mesh on the README crop. Standalone release 54627f4
+        # differs by 2, 9 and 2 vertices because it fills ambiguous columns.
         reference = [
-            ("00_N+0", (245, 130), 10383, "8711027e59d9cf85614daa7bc421e740fe3c748088a396a31457e4f5966570dc",
+            ("00_N+0", (245, 130), 10381, "9007191f729d60183cc9c43a17c92f248ba5052247ff9d29d6e7ac83ad5dfa5f",
              (141, 79), (3796.2761, 3761.1362, 6415.2842)),
-            ("01_N+3", (215, 113), 9924, "630bfe401767c1d982c03123217f84af16a6e6ae529e3100d233b38ac69547f8",
-             (112, 38), (3765.1287, 3775.2207, 6433.5059)),
-            ("02_N-3", (150, 147), 8597, "5a47dbe53f59c81392620cbdce463163fc3c677d3a8cb1cc1b23c89f1a8e22a5",
+            ("01_N+3", (215, 113), 9915, "719d1772194d50a7ffdcbd2cdeafce8d37275081d8c863081cfdd4f1a4c95958",
+             (112, 38), (3765.1282, 3775.2209, 6433.5068)),
+            ("02_N-3", (150, 147), 8595, "ccb37c65818ba1caef0f790fb960cef5072d506183c017eef9be6f856d66474c",
              (89, 80), (3755.6792, 3657.3042, 6390.7368)),
         ]
         root = Path(os.environ["PHERC0139_QUICKSTART_OUTPUT"])

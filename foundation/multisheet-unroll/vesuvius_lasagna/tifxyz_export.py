@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -122,7 +121,7 @@ def sanitize_sheet_before_export(
             c_lf = lis[1:-1, :-2]
             c_rt = lis[1:-1, 2:]
             cnt = c_up.astype(np.int32) + c_dn.astype(np.int32) + c_lf.astype(np.int32) + c_rt.astype(np.int32)
-            cand = (~lis[1:-1, 1:-1]) & (cnt >= 3)
+            cand = (~lis[1:-1, 1:-1]) & (cls[1:-1, 1:-1] != MF.CLS_CRUSHED_AMBIGUOUS_MASKED) & (cnt >= 3)
             if not cand.any():
                 break
             cy, cx = np.nonzero(cand)
@@ -625,6 +624,11 @@ def export_sheet_to_vc3d_tifxyz(
 
     s = max(1, int(tifxyz_subsample))
     xyz = np.stack((X_tif[::s, ::s], Y_tif[::s, ::s], Z_tif[::s, ::s]), axis=-1)
+    # VC3D requires channel dimensions to be whole multiples of the stored grid.
+    pad = ((0, -valide.shape[0] % s), (0, -valide.shape[1] % s))
+    if pad != ((0, 0), (0, 0)):
+        img_recto, img_verso = (np.pad(img, pad, constant_values=np.nan) for img in (img_recto, img_verso))
+        val_r, val_v = np.pad(val_r, pad), np.pad(val_v, pad)
 
     def _to_u8_robust(img: np.ndarray, vmask: np.ndarray) -> np.ndarray:
         out_u8 = np.zeros(img.shape, dtype=np.uint8)
@@ -675,11 +679,7 @@ def export_sheet_to_vc3d_tifxyz(
     }
     if base_shape_zyx is not None:
         extra["base_shape_zyx"] = [int(x) for x in base_shape_zyx]
-    surface = tifxyz.Surface(
-        xyz, scale=(eff_scale, eff_scale),
-        uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, f"vesuvius-lasagna://sheet/{sheet_name}")),
-        extra=extra,
-    )
+    surface = tifxyz.Surface(xyz, scale=(eff_scale, eff_scale), extra=extra)
     if not surface.valid.any():
         raise ValueError(f"{sheet_name} has no valid vertices on the stored grid")
 
@@ -758,7 +758,7 @@ def verify_tifxyz_dir(tif_dir: Path) -> dict:
         if has_render_grid:
             rows, cols = meta["render_grid"]["shape_yx"]
             stride = meta["render_grid"]["stored_vertex_stride"]
-            if stride < 1 or ((rows + stride - 1) // stride, (cols + stride - 1) // stride) != surface.shape:
+            if stride < 1 or rows % stride or cols % stride or (rows // stride, cols // stride) != surface.shape:
                 raise ValueError("Render grid and stored coordinate grid do not correspond")
             for name in _FACE_TIFFS:
                 channel = images.open(tif_dir / name)

@@ -86,6 +86,24 @@ class TestSurfaceExport(unittest.TestCase):
             result = tifxyz_export.export_sheet_to_vc3d_tifxyz(**args)
             self.assertTrue(result["vc3d_verify"]["ok"])
 
+    def test_odd_render_is_padded_to_a_multiple_of_the_stored_grid(self) -> None:
+        with TemporaryDirectory() as work:
+            # The 41 x 39 render is padded to twice the 21 x 20 stored grid.
+            result = tifxyz_export.export_sheet_to_vc3d_tifxyz(**planar_sheet(Path(work), 42))
+            self.assertTrue(result["vc3d_verify"]["ok"])
+            stored = tifxyz.read(Path(result["tifxyz_dir"])).shape
+            self.assertEqual(tuple(result["meta"]["render_grid"]["shape_yx"]), (2 * stored[0], 2 * stored[1]))
+
+    def test_pinhole_fill_keeps_ambiguous_columns_masked(self) -> None:
+        readable = np.ones((20, 20), dtype=bool)
+        cls = np.ones((20, 20), dtype=np.uint8)
+        readable[[5, 10], [5, 10]] = False
+        cls[10, 10] = tifxyz_export.MF.CLS_CRUSHED_AMBIGUOUS_MASKED
+        H_lo = np.zeros((20, 20), dtype=np.float32)
+        _, _, kept, _, _, _ = tifxyz_export.sanitize_sheet_before_export(H_lo, H_lo + 5, readable, cls, H_lo)
+        self.assertTrue(kept[5, 5])
+        self.assertFalse(kept[10, 10])
+
     def test_failed_mesh_audit_is_not_published(self) -> None:
         with TemporaryDirectory() as work:
             out = Path(work)

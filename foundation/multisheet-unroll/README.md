@@ -19,7 +19,7 @@ Open a `*.tifxyz` directory in VC3D. A pixel of the coordinate map identifies a 
 
 ![First PHerc0139 export, with flattened CT on both estimated faces and their positions on an oblique CT section](pherc0139-quickstart.png)
 
-The green and blue curves in the lower-left panel mark the two fitted boundaries. The white cross is a sample at native XYZ (3792.2, 3786.9, 6443.4). On this crop the solver stitched 19 local surfaces and exported three (0.912, 0.873 and 0.751 mm²). Reopening the three coordinate maps yields 28,904 valid vertices in total.
+The green and blue curves in the lower-left panel mark the two fitted boundaries. The white cross is a sample at native XYZ (3792.2, 3786.9, 6443.4). On this crop the solver stitched 19 local surfaces and exported three (0.912, 0.872 and 0.751 mm²). Reopening the three coordinate maps yields 28,891 valid vertices in total.
 
 The run summary and surface metadata record the generator version (`0.2.0+villa.1` for this integration). The summary reports the area summed over stitched surfaces and the areas of the exported meshes individually. Each mesh also records the 95th-percentile length distortion, the number of flipped triangles and the number of overlapping raster pixels. A crop can include a contact where two windings are indistinguishable. Inspect the native CT on both sides of the contact to decide whether the same physical sheet continues. The numbers assigned by the stitcher are local to the run.
 
@@ -29,7 +29,7 @@ The run summary and surface metadata record the generator version (`0.2.0+villa.
 python -m unittest discover -s foundation/multisheet-unroll/tests -v
 ```
 
-To check a completed example against the released masks and native landmarks, run from the same directory:
+To check a completed example against its reference masks and native landmarks, run from the same directory:
 
 ```sh
 PHERC0139_QUICKSTART_OUTPUT=./pherc0139-example python -m unittest discover -s foundation/multisheet-unroll/tests -p test_public_quickstart.py -v
