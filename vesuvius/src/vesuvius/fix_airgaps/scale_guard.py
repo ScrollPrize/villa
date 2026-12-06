@@ -50,13 +50,15 @@ def ensure_uint8_ct_scale(ct: Any) -> Any:
         return ct
     if hasattr(ct, "is_floating_point") and ct.is_floating_point():
         if int(ct.numel()) > 0:
-            mx = float(ct.max().item())
-            mn = float(ct.min().item())
-            if 0.0 <= mn and mx <= 1.0001 and mx > 0.0:
-                raise ValueError(
-                    f"Detected [0..1] float CT input (max={mx:.4f})! Pass raw uint8 [0..255] or float in [0..255] "
-                    "because atlas-mini-h standardise() clamps std >= 1.0."
-                )
+            fin = ct[ct.isfinite()] if hasattr(ct, "isfinite") else ct
+            if int(fin.numel()) > 0:
+                mx = float(fin.max().item())
+                mn = float(fin.min().item())
+                if 0.0 <= mn and mx <= 1.0001 and mx > 0.0:
+                    raise ValueError(
+                        f"Detected [0..1] float CT input (max={mx:.4f})! Pass raw uint8 [0..255] or float in [0..255] "
+                        "because atlas-mini-h standardise() clamps std >= 1.0."
+                    )
     return ct
 
 
@@ -106,16 +108,18 @@ def check_pr2686_scale_guard(tdir: Path, *, tol: float = 0.10) -> dict:
     dx_v = np.sqrt(
         np.where(ok_v, np.diff(xs, axis=0) ** 2 + np.diff(ys, axis=0) ** 2 + np.diff(zs, axis=0) ** 2, 0.0)
     )
-    med_u = float(np.median(dx_u[ok_u])) if ok_u.any() else 0.0
-    med_v = float(np.median(dx_v[ok_v])) if ok_v.any() else 0.0
+    pos_u = ok_u & (dx_u > 0.0)
+    pos_v = ok_v & (dx_v > 0.0)
+    med_u = float(np.median(dx_u[pos_u])) if pos_u.any() else 0.0
+    med_v = float(np.median(dx_v[pos_v])) if pos_v.any() else 0.0
     decl_u = 1.0 / su
     decl_v = 1.0 / sv
     ratio_u = med_u / max(decl_u, 1e-6)
     ratio_v = med_v / max(decl_v, 1e-6)
     tol_f = float(tol)
     ok_scale = (
-        ok_u.any()
-        and ok_v.any()
+        pos_u.any()
+        and pos_v.any()
         and ((1.0 - tol_f) <= ratio_u <= (1.0 + tol_f))
         and ((1.0 - tol_f) <= ratio_v <= (1.0 + tol_f))
     )

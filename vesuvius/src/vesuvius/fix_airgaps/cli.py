@@ -29,7 +29,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory for report, audit PNG, and --fix .tifxyz")
     ap.add_argument("--fix", action="store_true", help="Export a new non-destructive repaired .tifxyz inside --out-dir")
     ap.add_argument("--check-only", action="store_true", help="Run offline CPU PR #2686 scale guard only")
-    ap.add_argument("--uv-step", type=int, default=1, help="Subsample coarse UV grid before native upsampling (>=1)")
+    ap.add_argument(
+        "--uv-step",
+        type=int,
+        default=1,
+        help="Coarsen native evaluation grid spacing by this factor (>=1; full surface extent is still audited)",
+    )
     ap.add_argument("--max-native-side", type=int, default=4096, help="Max native image side in px (0=unlimited)")
     ap.add_argument(
         "--max-off",
@@ -54,8 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--check-only cannot be combined with --fix or --zarr.")
     if args.fix and not args.zarr:
         ap.error("--fix requires --zarr <path-or-url>.")
-    if args.max_off < 1:
-        ap.error(f"--max-off must be >= 1, got {args.max_off}")
+    if not (1 <= args.max_off <= 56):
+        ap.error(f"--max-off must be in [1, 56], got {args.max_off}")
     if not (math.isfinite(args.voxel_um) and args.voxel_um > 0.0):
         ap.error(f"--voxel-um must be finite > 0, got {args.voxel_um}")
     if not (math.isfinite(args.valley_thr) and 0.0 < args.valley_thr < 1.0):

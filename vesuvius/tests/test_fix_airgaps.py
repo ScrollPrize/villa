@@ -809,16 +809,14 @@ def test_small_zarr_oob_zero_overlap_no_export_and_uv_step_scan_bounds(tmp_path:
         mix_dir, str(zarr_root), out_dir=out_mix, atlas_dir=atlas_dir, uv_step=2, max_off=8, device="cpu", fix=True
     )
     rep_mix = tifxyz.read(out_mix / "repaired_tifxyz")
-    # Omitted OOB vertex must NOT move from z=90.0; unsampled trailing edge stays frozen at 30.0;
-    # in-scan vertices stay strictly within [0, 63] and clean sampled interior snaps to z=34
+    # Omitted OOB vertex must NOT move from z=90.0; all in-scan vertices stay within [0, 63]
+    # and the full [0..9]x[0..9] surface (including trailing row/col 9) is audited and snaps to z=34
     assert float(rep_mix.xyz[1, 1, 2]) == pytest.approx(90.0, abs=1e-4)
-    assert np.allclose(rep_mix.xyz[9, :, 2], 30.0, atol=1e-4)
-    assert np.allclose(rep_mix.xyz[:, 9, 2], 30.0, atol=1e-4)
     in_scan_mask = np.ones((10, 10), dtype=bool)
     in_scan_mask[1, 1] = False
     z_in = rep_mix.xyz[in_scan_mask, 2]
     assert float(z_in.min()) >= 0.0 and float(z_in.max()) <= 63.0
-    assert float(np.median(rep_mix.xyz[5:9, 5:9, 2])) >= 33.0
+    assert float(np.median(rep_mix.xyz[5:10, 5:10, 2])) >= 33.0
 
 
 def test_exported_reopened_surface_stays_inside_scan_bounds(tmp_path: Path) -> None:
@@ -899,12 +897,12 @@ def test_curved_aligned_bicubic_surface_is_not_degraded(tmp_path: Path) -> None:
     assert mae_z < 0.20, f"Curved aligned bicubic surface degraded: mean |dz|={mae_z:.3f} vx"
 
 
-def test_uv_step_freezes_unsampled_trailing_edge(tmp_path: Path) -> None:
-    """With --uv-step 2 on an 8-col mesh, unsampled col 7 must stay frozen (never receive col 6's offset)."""
+def test_uv_step_audits_and_protects_trailing_bicubic_patch(tmp_path: Path) -> None:
+    """With --uv-step 2 on an 8-col mesh, trailing bicubic patch [6, 7] (e.g. col 6.5) must stay audited and on-sheet."""
     pytest.importorskip("torch")
     atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
 
-    # 64^3 Zarr: sheet at z=38 for x <= 38 (cols 0..6), z=32 at col 7 (x=42)
+    # 64^3 Zarr: sheet at z=38 for x <= 39 (cols 0..6), z=32 at x > 39 (col 6.5 at x=40 and col 7 at x=42)
     z_ax = np.arange(64, dtype=np.float32)[:, None, None]
     yy, xx = np.indices((64, 64), dtype=np.float32)
     z_sh = np.where(xx <= 39.0, 38.0, 32.0).astype(np.float32)
@@ -919,13 +917,58 @@ def test_uv_step_freezes_unsampled_trailing_edge(tmp_path: Path) -> None:
     tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
 
     odir = tmp_path / "out_trail"
-    verify_and_repair_tifxyz(
+    rep = verify_and_repair_tifxyz(
         mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, uv_step=2, max_off=8, device="cpu", fix=True
     )
+    assert rep["repair_valley_crossing_pct"] == 0.0
     reopened = tifxyz.read(odir / "repaired_tifxyz")
-    # Unsampled trailing row 7 and col 7 must stay strictly at z=32.0
-    assert np.allclose(reopened.xyz[:, 7, 2], 32.0, atol=1e-4)
-    assert np.allclose(reopened.xyz[7, :, 2], 32.0, atol=1e-4)
+    # Reopened bicubic sample at col 6.5 (aligned at z=32) and col 7 must stay on the z=32 sheet (never jump into air!)
+    pts_trail, ok_trail = reopened.points_at(
+        np.full((6, 2), 3.0, dtype=np.float32),
+        np.broadcast_to(np.array([[6.5, 7.0]], dtype=np.float32), (6, 2)).copy(),
+        interpolation="bicubic",
+    )
+    assert ok_trail.all()
+    assert float(pts_trail[:, 0, 2].max()) < 33.5, f"col 6.5 moved off z=32 sheet: {pts_trail[:, 0, 2]}"
+    assert float(pts_trail[:, 1, 2].max()) < 33.5, f"col 7.0 moved off z=32 sheet: {pts_trail[:, 1, 2]}"
+    # Meanwhile drifted left cols 0..4 snap cleanly to z=38
+    assert float(np.median(reopened.xyz[:, :5, 2])) >= 36.5
+
+    # Exact dense 8x/cell check when native == stored (--uv-step 4 -> native [8, 8]):
+    # ZERO initially on-sheet sub-cell points (including 0.375..0.75) may drop below valley_thr!
+    odir4 = tmp_path / "out_trail_uv4"
+    rep4 = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir4, atlas_dir=atlas_dir, uv_step=4, max_off=8, device="cpu", fix=True
+    )
+    assert rep4["native_shape"] == [8, 8]
+    orig_s = tifxyz.read(mdir)
+    reopened4 = tifxyz.read(odir4 / "repaired_tifxyz")
+    r8, c8 = np.meshgrid(
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        indexing="ij",
+    )
+    p_in8, ok_in8 = orig_s.points_at(r8, c8, interpolation="bicubic")
+    p_out8, ok_out8 = reopened4.points_at(r8, c8, interpolation="bicubic")
+    both8 = np.asarray(ok_in8, dtype=bool) & np.asarray(ok_out8, dtype=bool)
+    from vc_reader import resident as _res
+
+    b_vol = 1.0 / (1.0 + np.exp(-((vol.astype(np.float32) - 100.0) / 15.0)))
+    b_in8 = _res.sample_array(
+        b_vol.astype(np.float32),
+        np.ascontiguousarray(np.stack([p_in8[..., 2], p_in8[..., 1], p_in8[..., 0]], axis=-1), dtype=np.float32),
+        order=1,
+        boundary="border",
+    )
+    b_out8 = _res.sample_array(
+        b_vol.astype(np.float32),
+        np.ascontiguousarray(np.stack([p_out8[..., 2], p_out8[..., 1], p_out8[..., 0]], axis=-1), dtype=np.float32),
+        order=1,
+        boundary="border",
+    )
+    dropped8 = int((both8 & (b_in8 >= 0.20) & (b_out8 < 0.20)).sum())
+    assert dropped8 == 0, f"Sub-cell points dropped off-sheet on uv_step=4 (native==stored): {dropped8}"
+    assert rep4["mean_sheet_prob_repaired"] == pytest.approx(float(b_out8[both8].mean()), abs=0.02)
 
 
 def test_export_preserves_hidden_mask_xyz_and_active_bbox(tmp_path: Path) -> None:
@@ -959,3 +1002,210 @@ def test_export_preserves_hidden_mask_xyz_and_active_bbox(tmp_path: Path) -> Non
     assert np.allclose(surf_masked.xyz[1:, 1:, 2], 52.0, atol=1e-4)
     meta = json.loads((dst / "meta.json").read_text(encoding="utf-8"))
     assert meta["bbox"][0][0] >= 39.9 and meta["bbox"][0][2] >= 51.9
+    # Export assigns a fresh UUID (distinct from source) and clears stale area
+    assert meta.get("uuid") and meta["uuid"] != tifxyz.read(src, mask=False).uuid
+
+
+def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk-spilled tile cache matches RAM direct scoring, and interrupting overwrite preserves prior export."""
+    pytest.importorskip("torch")
+    from vesuvius.fix_airgaps import repair as repair_mod
+
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 1. Multi-tile 64x160x160 Zarr verifying RAM vs disk-spilled _TileProbCache parity
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - 35.0) / 1.4) ** 2)), 0, 255).astype(np.uint8)
+    vol = np.broadcast_to(vol, (64, 160, 160)).copy()
+    zarr_root = tmp_path / "multi.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 64, 64), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((12, 12), dtype=np.float32)
+    xyz = np.stack([14.0 + gx * 12.0, 14.0 + gy * 12.0, np.full_like(gx, 31.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "multi.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(1.0 / 12.0, 1.0 / 12.0)))
+
+    rep_ram = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=tmp_path / "out_ram", atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True,
+        tile_cache_ram_limit=64,
+    )
+    rep_disk = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=tmp_path / "out_disk", atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True,
+        tile_cache_ram_limit=0,
+    )
+    assert rep_disk["sparse_tiles"] >= 4
+    assert rep_disk["mean_sheet_prob_raw"] == pytest.approx(rep_ram["mean_sheet_prob_raw"], abs=2e-3)
+    assert rep_disk["mean_sheet_prob_repaired"] == pytest.approx(rep_ram["mean_sheet_prob_repaired"], abs=2e-3)
+    assert rep_disk["mean_sheet_prob_repaired"] > 0.90
+
+    # 2. Overwriting an existing export: Linux atomic exchange AND BaseException fallback rollback on KeyboardInterrupt
+    dst = tmp_path / "out_ram" / "repaired_tifxyz"
+    prev_xyz = tifxyz.read(dst).xyz.copy()
+    export_repaired_tifxyz(mdir, dst, np.full((12, 12), 2.0, dtype=np.float32), {"verdict": "OK"})
+    mid_xyz = tifxyz.read(dst).xyz.copy()
+    assert float(np.median(mid_xyz[..., 2])) == pytest.approx(33.0, abs=0.1)
+
+    real_replace = repair_mod.os.replace
+    call_n = {"n": 0}
+
+    def _interrupt_second_replace(src_p, dst_p):
+        call_n["n"] += 1
+        if call_n["n"] == 2:
+            raise KeyboardInterrupt("simulated interrupt mid-publish")
+        return real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(repair_mod, "_try_linux_atomic_exchange", lambda a, b: False)
+    monkeypatch.setattr(repair_mod.os, "replace", _interrupt_second_replace)
+    with pytest.raises(KeyboardInterrupt):
+        export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
+    monkeypatch.undo()
+    recovered = tifxyz.read(dst)
+    assert np.allclose(recovered.xyz, mid_xyz, atol=1e-5)
+    assert not np.allclose(recovered.xyz, prev_xyz, atol=0.5)
+
+    # If BOTH publish and restore fail in fallback mode, backup_parent must NOT be deleted!
+    def _fail_publish_and_restore(src_p, dst_p):
+        if Path(dst_p) == dst:
+            raise OSError("simulated publish and restore failure")
+        return real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(repair_mod, "_try_linux_atomic_exchange", lambda a, b: False)
+    monkeypatch.setattr(repair_mod.os, "replace", _fail_publish_and_restore)
+    with pytest.raises(OSError):
+        export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
+    monkeypatch.undo()
+    assert not dst.exists()
+    baks = list(dst.parent.glob(f".{dst.name}_bak_*"))
+    assert len(baks) == 1 and (baks[0] / "prev" / "z.tif").is_file()
+    # Restore cleanly so temp dir looks normal
+    real_replace(baks[0] / "prev", dst)
+
+
+def test_origin_zero_parity_normalized_hole_blur_ome_level1_and_scale_mismatch_no_export(tmp_path: Path) -> None:
+    """Verify (0,0,0) mask parity, hole-safe corridor blur, OME level-1 offset placement, and no export on scale fail."""
+    pytest.importorskip("torch")
+    from vc_reader.reader import write_pyramid
+
+    # 1. Normalized hole blur: weak on-sheet rim (b=0.28) next to ~valid hole must NOT flip off-sheet & jump wraps
+    max_off = 8
+    D, H, W = 2 * max_off + 1, 32, 32
+    z_i = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
+    b_stack = np.zeros((D, H, W), dtype=np.float32)
+    valid = np.ones((H, W), dtype=bool)
+    valid[:, :16] = False
+    b_valid = 0.28 * np.exp(-0.5 * (z_i / 1.1) ** 2) + 0.90 * np.exp(-0.5 * ((z_i - 5.0) / 1.1) ** 2)
+    b_stack[:, valid] = np.broadcast_to(b_valid, (D, H, W))[:, valid]
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(
+        b_stack, max_off=max_off, valley_thr=0.20, vx_per_px=1.0, valid=valid
+    )
+    assert float(np.abs(dz_a[16, 16])) < 1.0
+    assert float(dz_hi[16, 16]) < 2.5
+
+    # 2. OME-Zarr level-1 placement ((scale=2, offset=0.5)) + (0,0,0) unpopulated cell parity
+    # Sheet sits at exact level-1 voxel center z=60.5 (= 30*2 + 0.5) so a 0.5-vx offset error fails abs=0.25!
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+    z_ax = np.arange(128, dtype=np.float32)[:, None, None]
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - 60.5) / 1.8) ** 2)), 0, 255).astype(np.uint8)
+    vol = np.broadcast_to(vol, (128, 128, 128)).copy()
+    zarr_root = tmp_path / "ome.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(64, 64, 64), dtype="u1")[:] = vol
+    write_pyramid(zarr_root, levels=2)
+
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    x = 20.0 + gx * 8.0
+    y = 20.0 + gy * 8.0
+    z = np.full_like(gx, 56.5)
+    x[0, 0], y[0, 0], z[0, 0] = 0.0, 0.0, 0.0
+    mdir = tmp_path / "origin0.tifxyz"
+    mdir.mkdir()
+    tifffile.imwrite(mdir / "x.tif", x)
+    tifffile.imwrite(mdir / "y.tif", y)
+    tifffile.imwrite(mdir / "z.tif", z)
+    (mdir / "meta.json").write_text('{"scale": [0.125, 0.125]}', encoding="utf-8")
+
+    odir = tmp_path / "out_ome1"
+    rep = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, zarr_level="1", max_off=8, device="cpu", fix=True
+    )
+    assert rep["verdict"] != "FAIL_NO_VOLUME_OVERLAP"
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    assert not reopened.valid[0, 0]
+    assert float(np.median(reopened.xyz[2:, 2:, 2])) == pytest.approx(60.5, abs=0.25)
+
+    # 3. Scale mismatch with fix=True must NOT export repaired_tifxyz
+    bad_scale = tmp_path / "bad_scale.tifxyz"
+    tifxyz.write(
+        bad_scale,
+        tifxyz.Surface(np.stack([20.0 + gx * 8.0, 20.0 + gy * 8.0, np.full_like(gx, 54.0)], axis=-1), scale=(0.25, 0.25)),
+    )
+    odir_bad = tmp_path / "out_bad_scale"
+    rep_bad = verify_and_repair_tifxyz(
+        bad_scale, str(zarr_root), out_dir=odir_bad, atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True
+    )
+    assert rep_bad["verdict"] == "FAIL_PR2686_SCALE_MISMATCH"
+    assert not (odir_bad / "repaired_tifxyz").exists()
+
+
+def test_coarse_integer_grid_catches_interior_bicubic_overshoot_and_rejects_anisotropic_zarr(tmp_path: Path) -> None:
+    """When uv_step makes H==H_orig, midpoint check still prevents bicubic OOB overshoot; anisotropic Zarr raises ValueError."""
+    pytest.importorskip("torch")
+
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 1. 64^3 Zarr with a sharp step at x=28 (sheet at z=62.8 left, z=55.0 right); uv_step=4 on 4-vx grid gives H==H_orig
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((64, 64), dtype=np.float32)
+    z_sh = np.where(xx <= 28.0, 62.8, 55.0).astype(np.float32)
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - z_sh[None]) / 1.4) ** 2)), 0, 255).astype(np.uint8)
+    zarr_root = tmp_path / "step64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    z0 = np.where(gx <= 3, 58.0, 55.0).astype(np.float32)
+    xyz = np.stack([16.0 + gx * 4.0, 16.0 + gy * 4.0, z0], axis=-1).astype(np.float32)
+    mdir = tmp_path / "step4.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+
+    odir = tmp_path / "out_step4"
+    rep = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, uv_step=4, max_off=8, max_slope=0.0, device="cpu", fix=True
+    )
+    assert rep["native_shape"] == [8, 8]
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    rows_f, cols_f = np.meshgrid(
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        indexing="ij",
+    )
+    pts, ok_p = reopened.points_at(rows_f, cols_f, interpolation="bicubic")
+    assert ok_p.all()
+    assert float(pts[ok_p, 2].max()) <= 63.01, f"Interior bicubic overshoot escaped uv_step=4: {pts[ok_p, 2].max()}"
+
+    # 2. Anisotropic OME-Zarr level-1 scale_zyx=(1, 2, 2) relative to level-0 (1, 1, 1) must raise ValueError
+    aniso_root = tmp_path / "aniso.zarr"
+    create_group(
+        aniso_root,
+        attrs={
+            "multiscales": [
+                {
+                    "version": "0.4",
+                    "axes": [{"name": "z", "type": "space"}, {"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
+                    "datasets": [
+                        {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]},
+                        {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 2.0, 2.0]}]},
+                    ],
+                }
+            ]
+        },
+    )
+    ZarrWriter.create(aniso_root / "0", shape=(32, 32, 32), chunks=(32, 32, 32), dtype="u1")[:] = 0
+    ZarrWriter.create(aniso_root / "1", shape=(32, 16, 16), chunks=(32, 16, 16), dtype="u1")[:] = 0
+    with pytest.raises(ValueError, match="isotropic"):
+        verify_and_repair_tifxyz(
+            mdir, str(aniso_root), out_dir=tmp_path / "out_aniso", atlas_dir=atlas_dir, zarr_level="1", max_off=8, device="cpu", fix=False
+        )

@@ -141,8 +141,8 @@ def upsample_tifxyz_to_native(
     )
     med_u = float(np.median(du[oku])) if oku.any() else 1.0
     med_v = float(np.median(dv[okv])) if okv.any() else 1.0
-    step_u = float(np.clip(med_u, 1.0, 64.0))
-    step_v = float(np.clip(med_v, 1.0, 64.0))
+    step_u = float(np.clip(med_u, 1.0, 256.0))
+    step_v = float(np.clip(med_v, 1.0, 256.0))
 
     raw_h = max(Hg, int(round((Hg - 1) * step_v / max(target_vx_per_px, 0.5))) + 1)
     raw_w = max(Wg, int(round((Wg - 1) * step_u / max(target_vx_per_px, 0.5))) + 1)
@@ -224,6 +224,7 @@ def compute_non_valley_corridor(
     voxel_um: float | None = None,
     rel_rebound_ratio: float | None = None,
     corridor_half_width_vx: float | None = None,
+    valid: np.ndarray | None = None,
     config: CorridorConfig | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute single-sheet peak `dz_atlas` and non-valley-crossing corridor [dz_lo, dz_hi].
@@ -272,9 +273,29 @@ def compute_non_valley_corridor(
     um_per_px = max(float(voxel_um), 1e-3) * max(float(vx_per_px), 1e-3)
     sig_band = max(0.5, 28.0 / um_per_px)
     sig_dz = max(1.0, 112.0 / um_per_px)
-    bs = np.stack([cv2.GaussianBlur(b_stack[k].astype(np.float32), (0, 0), sig_band) for k in range(D)], axis=0)
+    if valid is not None:
+        v_mask = np.asarray(valid, dtype=bool)
+        if v_mask.shape != (H, W):
+            raise ValueError(f"Expected valid mask shape {(H, W)}, got {v_mask.shape}")
+        v_f = v_mask.astype(np.float32)
+        v_blur = cv2.GaussianBlur(v_f, (0, 0), sig_band)
+        bs = np.stack(
+            [
+                np.where(
+                    v_mask,
+                    cv2.GaussianBlur(np.where(v_mask, b_stack[k].astype(np.float32), 0.0), (0, 0), sig_band)
+                    / np.maximum(v_blur, 1e-4),
+                    0.0,
+                )
+                for k in range(D)
+            ],
+            axis=0,
+        ).astype(np.float32)
+    else:
+        v_mask = None
+        bs = np.stack([cv2.GaussianBlur(b_stack[k].astype(np.float32), (0, 0), sig_band) for k in range(D)], axis=0)
     b_bar = np.minimum(b_stack, bs)
-    on_sheet = b_bar[mid] >= valley_thr
+    on_sheet = (b_bar[mid] >= valley_thr) if v_mask is None else (v_mask & (b_bar[mid] >= valley_thr))
 
     def _walk_side(step_sign: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(entered_any, enter_step, far_step)` along `step_sign` in {+1, -1} (positive magnitudes)."""
@@ -396,7 +417,13 @@ def compute_non_valley_corridor(
         num_off = cv2.GaussianBlur(raw_dz * w_sig, (0, 0), sig_dz_off)
         den_off = cv2.GaussianBlur(w_sig, (0, 0), sig_dz_off)
         dz_fine = np.where(den_off > 1e-5, num_off / np.maximum(den_off, 1e-5), dz_coarse).astype(np.float32)
-        off_w = cv2.GaussianBlur(off_mask.astype(np.float32), (0, 0), max(0.8, 28.0 / um_per_px))
+        sig_ow = max(0.8, 28.0 / um_per_px)
+        if v_mask is not None:
+            off_valid = (off_mask & v_mask).astype(np.float32)
+            ow_den = cv2.GaussianBlur(v_mask.astype(np.float32), (0, 0), sig_ow)
+            off_w = np.where(v_mask, cv2.GaussianBlur(off_valid, (0, 0), sig_ow) / np.maximum(ow_den, 1e-4), 0.0)
+        else:
+            off_w = cv2.GaussianBlur(off_mask.astype(np.float32), (0, 0), sig_ow)
         dz_atlas = ((1.0 - off_w) * dz_coarse + off_w * dz_fine).astype(np.float32)
     else:
         dz_atlas = dz_coarse
