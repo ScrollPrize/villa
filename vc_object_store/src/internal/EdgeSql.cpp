@@ -141,7 +141,7 @@ EdgeRecord readEdgeRow(sqlite3* db, const Statement& s, bool details, const Obje
         rec.bAnchor = readAnchor(s, 22);
         dependenciesFromJson(rec.bAnchor, parseObjectJson(s.text(30)));
     }
-    rec.meta = canonicalObjectJson(s.text(28));
+    rec.meta = storedObjectJson(s.text(28));
     rec.version = s.i64(31);
     if (!s.isNull(32)) rec.versionGeneration = s.uuid(32);
     else if(initialGeneration) rec.versionGeneration=*initialGeneration;

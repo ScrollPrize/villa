@@ -4,6 +4,7 @@
 #include "geometry/SharedGeometry.hpp"
 #include "internal/ReferenceResolver.hpp"
 #include "internal/ObjectScan.hpp"
+#include "internal/JsonFields.hpp"
 #include "internal/VisibleRows.hpp"
 #include "vc_object_store/geometry/ArrayBytes.hpp"
 #include "vc_object_store/geometry/Geometry.hpp"
@@ -739,7 +740,7 @@ PackedGeometryArray ObjectStore::readSelectedGeometryArraysImpl(const Txn& txn,
         throw std::invalid_argument("mapped packed geometry currently supports float64 fiber line_points only");
     std::optional<VolumeTransforms> transforms;
     for(size_t item=0;item<selected.size();++item){
-        const auto meta=nlohmann::json::parse(selected[item].record.meta);
+        const auto meta=detail::parseObjectCoordinates(selected[item].record.meta);
         const auto scale=geometryScaleToVolume(meta,*volume);
         std::optional<VolumeAffine> mapping;
         if(!scale){
@@ -747,6 +748,7 @@ PackedGeometryArray ObjectStore::readSelectedGeometryArraysImpl(const Txn& txn,
             mapping=transforms->toVolume(meta,*volume);
             if(!mapping)throw std::invalid_argument("selected geometry has no unambiguous mapping to target volume");
         }
+        packed.toVolume.push_back(scale?VolumeAffine::scale(*scale):*mapping);
         for(uint64_t point=packed.offsets[item];point<packed.offsets[item+1];++point){
             const auto offset=size_t(point)*3*sizeof(double);
             std::array<double,3> value;

@@ -1,7 +1,9 @@
 #pragma once
 #include "vc_object_store/objects/FiberImportExtension.hpp"
 #include <map>
+#include <array>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace vc::objects {
@@ -23,7 +25,7 @@ enum class FiberGraphTable {
     RunConstraints,
     // Strip samples of a run, their fiber ordinals and spatial cell index
     // (FiberStripSamples.hpp).
-    Strips, StripFibers, StripCells
+    Strips, StripFibers
 };
 enum class FiberGraphLayer : int64_t { Shared = 0, Intermediate = 1, Final = 2, Refined = 3 };
 
@@ -43,6 +45,11 @@ struct FiberGraphResultColumns {
 };
 FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection&,const CollectionTxn&,
                                                    const std::string& runUuid);
+// The same projection for `fibers` only (a batched key lookup, for sparse readers);
+// fibers the run has no row for are absent.
+FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection&,const CollectionTxn&,
+                                                   const std::string& runUuid,
+                                                   std::span<const std::array<unsigned char,16>> fibers);
 // The one run of `stage` in the store, or `selected` after checking it is a run
 // of that stage. Never picks the latest of several: throws std::invalid_argument
 // when the choice is missing or ambiguous.

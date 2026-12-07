@@ -11,6 +11,12 @@ namespace vc::objects::detail {
 nlohmann::json objectJson(const nlohmann::json& value);
 nlohmann::json parseObjectJson(const std::string& text);
 std::string canonicalObjectJson(const std::string& text);
+// Stored metadata as read: canonical by construction (every write canonicalizes),
+// with an omitted default (NULL or empty) read as "{}". Never re-parsed.
+std::string storedObjectJson(std::string text);
+// The metadata's top-level "coordinates" only (as {"coordinates": ...}; {} without
+// one): a frame lookup does not build the rest of a large metadata object.
+nlohmann::json parseObjectCoordinates(const std::string& text);
 // Admit serialized containers once at the owning decoder. JSON range iteration
 // alone also accepts object values and null; it does not enforce an array schema.
 const nlohmann::json& jsonArray(const nlohmann::json& value, const char* context);

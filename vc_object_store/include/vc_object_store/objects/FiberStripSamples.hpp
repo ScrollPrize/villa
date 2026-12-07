@@ -10,16 +10,19 @@
 
 // Strip samples of a fiber graph run: a fiber's solved strip normal (or, for a
 // neighbours run, its inferred signed normal) at a regular arc spacing, with the
-// point and the prediction axis there. Stored compactly in three run-keyed tables
-// of the fiber-graph-solve extension, with a spatial cell index so a consumer
-// reads only the fibers near the region it works on:
+// point and the prediction axis there. Stored by space in two run-keyed tables of
+// the fiber-graph-solve extension:
 //
-//   _strips       (fiber_uuid, run_uuid): spacing, count, arcs float32, points
-//                 3 x float32, normals and predictions 2 x int16 octahedral,
-//                 optional weights float32 (base voxels)
-//   _strip_fibers (run_uuid, ordinal): fiber_uuid, ordinals in UUID order
-//   _strip_cells  (run_uuid, cell): cell_size, entries = runs of consecutive
-//                 samples of one fiber inside the cell (ordinal, first, count; uint32)
+//   _strips       (run_uuid, cell, ordinal, first): one row per stretch of a fiber
+//                 inside one cell (Morton code at the run's cell size): count, arcs
+//                 float32, points 3 x float32, normals and predictions 2 x int16
+//                 octahedral, optional weights float32 (base voxels)
+//   _strip_fibers (run_uuid, ordinal): fiber_uuid (ordinals in UUID order), spacing,
+//                 count, cell_size, stretches = (cell int64, first uint32) per
+//                 stretch in arc order
+//
+// A region is a few key-range scans over its cells and returns only the samples
+// in them; a whole fiber is read through its stretches; a whole run in one scan.
 namespace vc::objects {
 
 using StripFiberUuid = std::array<unsigned char, 16>;
@@ -38,57 +41,66 @@ struct StripFiberSamples {
     std::vector<float> weights;        // empty, or one per sample
 };
 
+// Consecutive samples of one fiber inside a region: samples `first` .. of the fiber.
+// A fiber leaving the region and coming back is two pieces.
+struct StripPiece {
+    uint32_t ordinal = 0;
+    uint32_t first = 0;
+    StripFiberSamples samples;
+};
+
 // Unit vector <-> two int16 (octahedral map); the zero vector is the reserved
 // pair (-32768, -32768). Round-trip error below 1e-4 rad.
 std::array<int16_t, 2> encodeStripDirection(const std::array<double, 3>&);
 std::array<double, 3> decodeStripDirection(std::array<int16_t, 2>);
 
-// Rows of one run, in the declared column order of each table.
-ExtensionRow stripSampleRow(const std::string& runUuid, const StripFiberSamples&);
-StripFiberSamples decodeStripSampleRow(const ExtensionRow&);
-
-// The fiber ordinals and the cell index of one run. `fibers` in any order; the
-// builder orders them by UUID (the ordinal order).
-struct StripIndexRows {
-    std::vector<ExtensionRow> fibers, cells;
+// The rows of one run: `fibers` in any order (ordinals are assigned in UUID
+// order); `strips` sorted by key.
+struct StripRows {
+    std::vector<ExtensionRow> fibers, strips;
 };
-StripIndexRows stripIndexRows(const std::string& runUuid, double cellSize,
-                              std::span<const StripFiberSamples> fibers);
+StripRows stripRows(const std::string& runUuid, double cellSize, std::span<const StripFiberSamples> fibers);
 
-// Cell key of a point (21 bits per axis, offset so that negative cells work),
-// and the cell indices a key stands for.
+// Cell key of a point (Morton code of the cell indices, 21 bits per axis, offset so
+// that negative cells work), and the cell indices a key stands for.
 int64_t stripCellKey(const std::array<double, 3>& point, double cellSize);
 std::array<int64_t, 3> stripCellIndices(int64_t key);
 
-// Reads one run's strip samples. The fiber ordinals and the cell index are loaded
-// once (small: about 12 bytes per run of samples in a cell). Samples are read per
-// fiber on demand, or, after preload(), decoded from the run's rows held in their
-// compact stored form (24 bytes per sample) read in one scan.
 class StripSampleReader {
 public:
     StripSampleReader(const ObjectCollection&, const CollectionTxn&, const std::string& runUuid);
     [[nodiscard]] const std::string& run() const { return run_; }
     [[nodiscard]] double cellSize() const { return cellSize_; }
-    [[nodiscard]] const std::vector<StripFiberUuid>& fibers() const { return fibers_; }  // ordinal order
+    // Every fiber of the run, in ordinal order (read once, on first use).
+    [[nodiscard]] const std::vector<StripFiberUuid>& fibers() const;
     [[nodiscard]] std::optional<uint32_t> ordinal(const StripFiberUuid&) const;
-    // The fiber's samples, or nullopt when the run has none for it.
+    // The UUIDs of `ordinals`, in that order; looked up by key unless fibers() was read.
+    [[nodiscard]] std::vector<StripFiberUuid> fiberUuids(std::span<const uint32_t> ordinals) const;
+    // Whole fibers: the samples of one or many (batched), nullopt where the run has none.
     [[nodiscard]] std::optional<StripFiberSamples> samples(const StripFiberUuid&) const;
     [[nodiscard]] std::optional<StripFiberSamples> samples(uint32_t ordinal) const;
+    [[nodiscard]] std::vector<std::optional<StripFiberSamples>> samples(std::span<const StripFiberUuid> fibers) const;
+    // The whole run in one scan, held in its stored form; samples() then decodes from memory.
     void preload();
-    // Ordinals (ascending) of every fiber with a sample in a cell that lies within
-    // `radius` of one of `points` (a cell-level superset; callers apply the exact distance).
+    // The samples in every cell within `radius` of one of `points` (a cell-level
+    // superset of the region), as pieces in (ordinal, first) order.
+    [[nodiscard]] std::vector<StripPiece> region(std::span<const std::array<double, 3>> points, double radius) const;
+    // Ordinals (ascending) of every fiber with a sample in those cells.
     [[nodiscard]] std::vector<uint32_t> fibersNear(std::span<const std::array<double, 3>> points, double radius) const;
-    // Every occupied cell with the ordinals of the fibers that have samples in it.
-    [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const { return cells_; }
+    // After preload(): every occupied cell with the ordinals of the fibers in it.
+    [[nodiscard]] const std::unordered_map<int64_t, std::vector<uint32_t>>& cells() const;
 
 private:
+    std::vector<std::pair<int64_t, int64_t>> cellRanges(std::span<const std::array<double, 3>> points, double radius) const;
     const ObjectCollection& store_;
     const CollectionTxn& txn_;
     std::string run_;
     double cellSize_ = 0.;
-    std::vector<StripFiberUuid> fibers_;
-    std::unordered_map<int64_t, std::vector<uint32_t>> cells_;  // cell -> ordinals present (unique)
-    std::vector<ExtensionRow> rows_;                             // by ordinal after preload(); empty row: none
+    mutable std::vector<StripFiberUuid> fibers_;  // empty until fibers()
+    // preload(): per ordinal its stretch rows in `first` order, and the cells.
+    std::vector<std::vector<ExtensionRow>> rows_;
+    std::vector<double> spacing_;
+    std::unordered_map<int64_t, std::vector<uint32_t>> cells_;
 };
 
 }  // namespace vc::objects

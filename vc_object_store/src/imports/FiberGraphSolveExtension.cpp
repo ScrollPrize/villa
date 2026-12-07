@@ -141,24 +141,25 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
         table.indexes = {{{"run_uuid", "fiber_a"}, false}, {{"run_uuid", "fiber_b"}, false}};
         break;
     case FiberGraphTable::Strips:
-        fiberTable("_strips");
-        table.columns.push_back(required("spacing", Type::Real));
-        table.columns.push_back(required("count", Type::Integer));
+        // One row per stretch of a fiber inside one cell, keyed by space: a
+        // region is a few key-range scans (FiberStripSamples.hpp).
+        table.name = std::string(kFiberGraphSolveExtension) + "_strips";
+        table.columns = {required("run_uuid", Type::Blob), required("cell", Type::Integer),
+                         required("ordinal", Type::Integer), required("first", Type::Integer),
+                         required("count", Type::Integer)};
         for (auto name : {"arcs", "points", "normals", "predictions"})
             table.columns.push_back(required(name, Type::Blob));
         table.columns.push_back(optional("weights", Type::Blob));
+        table.primaryKey = {"run_uuid", "cell", "ordinal", "first"};
         break;
     case FiberGraphTable::StripFibers:
         table.name = std::string(kFiberGraphSolveExtension) + "_strip_fibers";
         table.columns = {required("run_uuid", Type::Blob), required("ordinal", Type::Integer),
-                         required("fiber_uuid", Type::Blob)};
+                         required("fiber_uuid", Type::Blob), required("spacing", Type::Real),
+                         required("count", Type::Integer), required("cell_size", Type::Real),
+                         required("stretches", Type::Blob)};
         table.primaryKey = {"run_uuid", "ordinal"};
-        break;
-    case FiberGraphTable::StripCells:
-        table.name = std::string(kFiberGraphSolveExtension) + "_strip_cells";
-        table.columns = {required("run_uuid", Type::Blob), required("cell", Type::Integer),
-                         required("cell_size", Type::Real), required("entries", Type::Blob)};
-        table.primaryKey = {"run_uuid", "cell"};
+        table.indexes = {{{"fiber_uuid", "run_uuid"}, false}};
         break;
     case FiberGraphTable::Metrics:
         table.name = std::string(kFiberGraphSolveExtension) + "_metrics";
@@ -195,8 +196,8 @@ std::string selectFiberGraphRun(const ObjectCollection& store,const CollectionTx
     return candidates.front();
 }
 
-FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
-                                                   const std::string& runUuid)
+namespace {
+void requireFiberResultTable(const ObjectCollection& store,const CollectionTxn& txn)
 {
     const auto expected=fiberGraphSolveTable(FiberGraphTable::FiberResults);
     bool found=false;
@@ -207,22 +208,51 @@ FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& stor
         found=true;
     }
     if(!found)throw std::invalid_argument("fiber graph: no fiber result table");
-    struct Row {std::array<unsigned char,16> uuid;std::array<int64_t,5> values{};std::array<uint8_t,5> valid{};};
-    std::vector<Row> rows;
-    store.scanExtensionRows(txn,expected.name,[&](const ExtensionRow& source){
-        Row row;const auto& key=std::get<std::vector<uint8_t>>(source[0]);
-        if(key.size()!=16)throw std::invalid_argument("fiber graph: invalid fiber UUID");
-        std::copy(key.begin(),key.end(),row.uuid.begin());
-        for(size_t i=0;i<5;++i)if(!std::holds_alternative<std::monostate>(source[i+2])){
-            row.values[i]=std::get<int64_t>(source[i+2]);row.valid[i]=1;
-        }
-        rows.push_back(row);return true;
-    },{},{{"run_uuid",extensionUuid(runUuid)}});
+}
+struct ResultRow {std::array<unsigned char,16> uuid;std::array<int64_t,5> values{};std::array<uint8_t,5> valid{};};
+ResultRow resultRow(const ExtensionRow& source)
+{
+    ResultRow row;const auto& key=std::get<std::vector<uint8_t>>(source[0]);
+    if(key.size()!=16)throw std::invalid_argument("fiber graph: invalid fiber UUID");
+    std::copy(key.begin(),key.end(),row.uuid.begin());
+    for(size_t i=0;i<5;++i)if(!std::holds_alternative<std::monostate>(source[i+2])){
+        row.values[i]=std::get<int64_t>(source[i+2]);row.valid[i]=1;
+    }
+    return row;
+}
+FiberGraphResultColumns resultColumns(std::vector<ResultRow>& rows)
+{
     std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.uuid<b.uuid;});
     FiberGraphResultColumns result;
     result.fiberUuids.reserve(rows.size());result.integers.reserve(rows.size());result.valid.reserve(rows.size());
     for(auto& row:rows){result.fiberUuids.push_back(row.uuid);result.integers.push_back(row.values);result.valid.push_back(row.valid);}
     return result;
+}
+} // namespace
+
+FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
+                                                   const std::string& runUuid)
+{
+    requireFiberResultTable(store,txn);
+    std::vector<ResultRow> rows;
+    store.scanExtensionRows(txn,fiberGraphSolveTable(FiberGraphTable::FiberResults).name,[&](const ExtensionRow& source){
+        rows.push_back(resultRow(source));return true;
+    },{},{{"run_uuid",extensionUuid(runUuid)}});
+    return resultColumns(rows);
+}
+
+FiberGraphResultColumns readFiberGraphResultColumns(const ObjectCollection& store,const CollectionTxn& txn,
+                                                   const std::string& runUuid,
+                                                   std::span<const std::array<unsigned char,16>> fibers)
+{
+    requireFiberResultTable(store,txn);
+    std::vector<std::vector<ExtensionValue>> prefixes;prefixes.reserve(fibers.size());
+    const auto run=extensionUuid(runUuid);
+    for(const auto& fiber:fibers)prefixes.push_back({std::vector<uint8_t>(fiber.begin(),fiber.end()),run});
+    std::vector<ResultRow> rows;
+    store.lookupExtensionRows(txn,fiberGraphSolveTable(FiberGraphTable::FiberResults).name,prefixes,
+        [&](size_t,const ExtensionRow& source){rows.push_back(resultRow(source));return true;});
+    return resultColumns(rows);
 }
 
 void validateFiberGraphField(const ExtensionColumn& column,const ExtensionValue& value)

@@ -5,6 +5,7 @@
 #include "internal/RecordSql.hpp"
 #include "internal/Versions.hpp"
 #include "vc_object_store/objects/PackedStore.hpp"
+#include "vc_object_store/SqliteRuntime.hpp"
 #include "internal/ImmutableImport.hpp"
 
 namespace vc::objects {
@@ -43,6 +44,7 @@ std::unique_ptr<ObjectStore::Impl> ObjectStore::openImpl(const std::filesystem::
         throw std::invalid_argument("object store: invalid initial generation");
     if (create) for (const auto& range : {options.objectIdRange})
         if(range[0]<1 || range[1]<range[0]) throw std::invalid_argument("object store: invalid reserved ID range");
+    applySqliteRuntimeDefaults();
     if (sqlite3_threadsafe() == 0)
         throw std::runtime_error("object store: SQLite build is not thread-safe");
     if (!create && !options.readOnly && options.author.empty())

@@ -65,17 +65,15 @@ void tables()
 {
     TemporaryDirectory dir;
     const auto source = fibers();
+    const double cellSize = 128.;
     {
         auto store = ObjectStore::create(dir.path / "strips.vcobj", OpenOptions{.author = "strip-test"});
         auto txn = store.write();
-        for (auto kind : {FiberGraphTable::Strips, FiberGraphTable::StripFibers, FiberGraphTable::StripCells})
+        for (auto kind : {FiberGraphTable::Strips, FiberGraphTable::StripFibers})
             store.createExtensionTable(txn, fiberGraphSolveTable(kind));
-        std::vector<ExtensionRow> strips;
-        for (const auto& fiber : source) strips.push_back(stripSampleRow(runUuid, fiber));
-        store.appendExtensionRows(txn, fiberGraphSolveTable(FiberGraphTable::Strips).name, strips);
-        const auto index = stripIndexRows(runUuid, 384., source);
-        store.appendExtensionRows(txn, fiberGraphSolveTable(FiberGraphTable::StripFibers).name, index.fibers);
-        store.appendExtensionRows(txn, fiberGraphSolveTable(FiberGraphTable::StripCells).name, index.cells);
+        const auto rows = stripRows(runUuid, cellSize, source);
+        store.appendExtensionRows(txn, fiberGraphSolveTable(FiberGraphTable::Strips).name, rows.strips);
+        store.appendExtensionRows(txn, fiberGraphSolveTable(FiberGraphTable::StripFibers).name, rows.fibers);
         txn.commit();
     }
     OpenOptions readOnly;
@@ -83,47 +81,71 @@ void tables()
     auto collection = ObjectCollection::open(dir.path / "strips.vcobj", readOnly);
     auto txn = collection.read();
     StripSampleReader reader(collection, txn, runUuid);
-    require(reader.fibers().size() == source.size() && reader.cellSize() == 384., "reader lists every fiber and the cell size");
+    require(reader.fibers().size() == source.size() && reader.cellSize() == cellSize, "reader lists every fiber and the cell size");
     require(std::is_sorted(reader.fibers().begin(), reader.fibers().end()), "ordinals are in UUID order");
-    for (const auto& fiber : source) {
-        const auto read = reader.samples(fiber.fiber);
-        require(read && read->samples.size() == fiber.samples.size() && read->spacing == 16., "a fiber's samples round trip");
-        require(read->weights.size() == fiber.weights.size(), "weights round trip, absent stays absent");
-        for (size_t i = 0; i < fiber.samples.size(); ++i) {
-            const auto &a = fiber.samples[i], &b = read->samples[i];
-            require(std::abs(a.arc - b.arc) < 1e-3, "arcs within float32");
-            for (int k = 0; k < 3; ++k) require(std::abs(a.point[k] - b.point[k]) < 1e-3, "points within float32");
-            require(angle(a.normal, b.normal) < 1e-4, "normals within the encoding error");
-            const bool none = a.prediction == std::array<double, 3>{0, 0, 0};
-            require(none ? b.prediction == std::array<double, 3>{0, 0, 0} : angle(a.prediction, b.prediction) < 1e-4,
+    const auto same = [](const StripFiberSamples& a, const StripFiberSamples& b) {
+        require(a.samples.size() == b.samples.size() && a.weights.size() == b.weights.size(), "same sample and weight counts");
+        for (size_t i = 0; i < a.samples.size(); ++i) {
+            require(std::abs(a.samples[i].arc - b.samples[i].arc) < 1e-3, "arcs within float32");
+            for (int k = 0; k < 3; ++k) require(std::abs(a.samples[i].point[k] - b.samples[i].point[k]) < 1e-3, "points within float32");
+            require(angle(a.samples[i].normal, b.samples[i].normal) < 1e-4, "normals within the encoding error");
+            const bool none = a.samples[i].prediction == std::array<double, 3>{0, 0, 0};
+            require(none ? b.samples[i].prediction == std::array<double, 3>{0, 0, 0}
+                         : angle(a.samples[i].prediction, b.samples[i].prediction) < 1e-4,
                     "a missing prediction axis stays missing");
         }
-    }
-    require(!reader.samples(fiberGraphUuid(util::newUuid())), "an unknown fiber has no samples");
+    };
+    // Whole fibers: by key, batched, and from a preloaded run.
     StripSampleReader preloaded(collection, txn, runUuid);
     preloaded.preload();
-    for (const auto& fiber : source) {
-        const auto a = reader.samples(fiber.fiber), b = preloaded.samples(*preloaded.ordinal(fiber.fiber));
-        require(a && b && a->samples.size() == b->samples.size() && a->weights == b->weights, "preloaded rows decode the same");
-        for (size_t i = 0; i < a->samples.size(); ++i)
-            require(a->samples[i].normal == b->samples[i].normal && a->samples[i].point == b->samples[i].point,
-                    "preloaded samples are the same values");
+    std::vector<StripFiberUuid> asked;
+    for (const auto& fiber : source) asked.push_back(fiber.fiber);
+    asked.push_back(fiberGraphUuid(util::newUuid()));
+    const auto batch = StripSampleReader(collection, txn, runUuid).samples(asked);
+    require(batch.size() == asked.size() && !batch.back(), "a batch answers every fiber in order, unknown ones empty");
+    for (size_t f = 0; f < source.size(); ++f) {
+        const auto one = reader.samples(source[f].fiber);
+        require(one && one->spacing == 16., "a fiber's samples round trip");
+        same(source[f], *one);
+        same(source[f], *batch[f]);
+        same(source[f], *preloaded.samples(*preloaded.ordinal(source[f].fiber)));
     }
-    // Region query: a cell-level superset of the brute-force answer.
+    require(!reader.samples(fiberGraphUuid(util::newUuid())), "an unknown fiber has no samples");
+    std::vector<uint32_t> ordinals{0, 5, 17};
+    const auto uuids = StripSampleReader(collection, txn, runUuid).fiberUuids(ordinals);
+    for (size_t i = 0; i < ordinals.size(); ++i) require(uuids[i] == reader.fibers()[ordinals[i]], "ordinals map to UUIDs by key");
+    // Regions: every sample within the radius is in a piece; pieces are consecutive
+    // samples of their fiber; fibersNear agrees, read sparsely and from memory.
     std::mt19937 rng(3);
     std::uniform_real_distribution<double> u(0., 3000.);
     for (int q = 0; q < 50; ++q) {
         const std::array<double, 3> p{u(rng), u(rng), u(rng)};
         const double radius = 200.;
-        const auto near = reader.fibersNear(std::span(&p, 1), radius);
+        StripSampleReader lazy(collection, txn, runUuid);
+        const auto pieces = lazy.region(std::span(&p, 1), radius);
+        const auto near = lazy.fibersNear(std::span(&p, 1), radius);
+        require(near == preloaded.fibersNear(std::span(&p, 1), radius), "a sparse and a preloaded reader find the same fibers");
         for (const auto& fiber : source) {
-            bool inside = false;
-            for (const auto& s : fiber.samples)
-                inside |= std::hypot(s.point[0] - p[0], s.point[1] - p[1], s.point[2] - p[2]) <= radius;
-            if (inside)
-                require(std::binary_search(near.begin(), near.end(), *reader.ordinal(fiber.fiber)),
-                        "every fiber with a sample within the radius is found");
+            const auto o = *reader.ordinal(fiber.fiber);
+            for (size_t i = 0; i < fiber.samples.size(); ++i) {
+                const auto& s = fiber.samples[i];
+                if (std::hypot(s.point[0] - p[0], s.point[1] - p[1], s.point[2] - p[2]) > radius) continue;
+                require(std::binary_search(near.begin(), near.end(), o), "every fiber with a sample within the radius is found");
+                bool found = false;
+                for (const auto& piece : pieces)
+                    if (piece.ordinal == o && i >= piece.first && i < piece.first + piece.samples.samples.size()) {
+                        require(piece.samples.fiber == fiber.fiber, "a piece names its fiber");
+                        require(std::abs(piece.samples.samples[i - piece.first].arc - s.arc) < 1e-3, "a piece holds the fiber's samples in order");
+                        found = true;
+                    }
+                require(found, "every sample within the radius is in a piece");
+            }
         }
+    }
+    // Morton keys round trip.
+    for (const auto& c : {std::array<int64_t, 3>{0, 0, 0}, {-5, 7, 1000}, {1048575, -1048576, 3}}) {
+        const std::array<double, 3> point{(double(c[0]) + .5) * cellSize, (double(c[1]) + .5) * cellSize, (double(c[2]) + .5) * cellSize};
+        require(stripCellIndices(stripCellKey(point, cellSize)) == c, "cell keys round trip");
     }
 }
 }  // namespace

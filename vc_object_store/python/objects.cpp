@@ -1205,7 +1205,7 @@ NB_MODULE(_native, m)
 
     m.def("configure_sqlite_runtime",&vo::configureSqliteRuntime,
         nb::arg("memory_statistics")=nb::none(),nb::arg("pagecache_bulk_bytes")=0,
-        "Explicit process-startup allocator configuration before any SQLite initialization. Never closes or reconfigures active connections.");
+        "Explicit process-startup allocator configuration before any SQLite initialization. Memory statistics are off unless asked for here or by VC_SQLITE_MEMORY_STATISTICS=1. Never closes or reconfigures active connections.");
 
     m.def("enable_history", [](const std::filesystem::path& path) {
         nb::gil_scoped_release release; vo::changeHistoryMode(path, vo::HistoryMode::On);

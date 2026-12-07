@@ -4,6 +4,7 @@
 #include "internal/RecordResolver.hpp"
 #include <cctype>
 #include <cmath>
+#include <memory>
 #include <set>
 
 namespace vc::objects {
@@ -425,6 +426,76 @@ void ObjectStore::scanExtensionRows(const Txn& t,const std::string& name,const s
             if(seen.insert(std::move(key)).second)more=visitor(row);return more;
         },prefix,filter);
         if(!more)return;
+    }
+}
+void ObjectStore::lookupExtensionRows(const Txn& t,const std::string& name,std::span<const std::vector<ExtensionValue>> prefixes,
+                                    const std::function<bool(size_t,const ExtensionRow&)>& visitor) const {
+    auto* db=static_cast<sqlite3*>(connection(t));
+    const auto table=resolvedExtensionTable(db,name);
+    if(!table)throw std::invalid_argument("extension: unregistered table "+name);
+    if(!visitor)throw std::invalid_argument("extension: invalid lookup");
+    if(prefixes.empty())return;
+    const auto width=prefixes.front().size();
+    if(!width||width>table->primaryKey.size())throw std::invalid_argument("extension: invalid lookup prefix");
+    for(const auto& prefix:prefixes)if(prefix.size()!=width)throw std::invalid_argument("extension: lookup prefixes differ in length");
+    if(table->versioned){
+        for(size_t p=0;p<prefixes.size();++p){bool more=true;
+            scanExtensionRows(t,name,[&](const ExtensionRow& row){return more=visitor(p,row);},prefixes[p]);
+            if(!more)return;}
+        return;
+    }
+    // One statement per source, rebound per prefix: the table and its sources
+    // are resolved once for the whole batch, not per key.
+    std::vector<size_t> keys;
+    for(const auto& key:table->primaryKey)keys.push_back(std::find_if(table->columns.begin(),table->columns.end(),
+        [&](const auto& c){return c.name==key;})-table->columns.begin());
+    std::string where;
+    for(size_t i=0;i<width;++i){where+=i?" AND ":" WHERE ";where+=identifier(table->primaryKey[i])+"=?";}
+    const auto sql="SELECT * FROM "+identifier(name)+where+" ORDER BY "+joined(table->primaryKey);
+    std::vector<std::unique_ptr<Statement>> statements;
+    for(auto* source:querySources(db))if(extensionTable(source,name))statements.push_back(std::make_unique<Statement>(source,sql));
+    for(size_t p=0;p<prefixes.size();++p){
+        std::set<ExtensionRow> seen;
+        for(auto& rows:statements){
+            rows->reset();
+            for(size_t i=0;i<width;++i)bindValue(*rows,int(i+1),prefixes[p][i]);
+            while(rows->row()){
+                auto row=readRow(*rows);
+                ExtensionRow key;for(auto k:keys)key.push_back(row.at(k));
+                if(seen.insert(std::move(key)).second&&!visitor(p,row))return;
+            }
+        }
+    }
+}
+void ObjectStore::scanExtensionRanges(const Txn& t,const std::string& name,std::span<const ExtensionValue> prefix,
+                                    std::span<const std::pair<int64_t,int64_t>> ranges,
+                                    const std::function<bool(const ExtensionRow&)>& visitor) const {
+    auto* db=static_cast<sqlite3*>(connection(t));
+    const auto table=resolvedExtensionTable(db,name);
+    if(!table)throw std::invalid_argument("extension: unregistered table "+name);
+    if(!visitor||table->versioned||prefix.size()>=table->primaryKey.size())throw std::invalid_argument("extension: invalid range scan");
+    std::vector<size_t> keys;
+    for(const auto& key:table->primaryKey)keys.push_back(std::find_if(table->columns.begin(),table->columns.end(),
+        [&](const auto& c){return c.name==key;})-table->columns.begin());
+    std::string where;
+    for(size_t i=0;i<prefix.size();++i){where+=i?" AND ":" WHERE ";where+=identifier(table->primaryKey[i])+"=?";}
+    where+=prefix.empty()?" WHERE ":" AND ";where+=identifier(table->primaryKey[prefix.size()])+" BETWEEN ? AND ?";
+    const auto sql="SELECT * FROM "+identifier(name)+where+" ORDER BY "+joined(table->primaryKey);
+    std::vector<std::unique_ptr<Statement>> statements;
+    for(auto* source:querySources(db))if(extensionTable(source,name))statements.push_back(std::make_unique<Statement>(source,sql));
+    for(const auto& [lo,hi]:ranges){
+        if(lo>hi)throw std::invalid_argument("extension: empty key range");
+        std::set<ExtensionRow> seen;
+        for(auto& rows:statements){
+            rows->reset();
+            for(size_t i=0;i<prefix.size();++i)bindValue(*rows,int(i+1),prefix[i]);
+            rows->bind(int(prefix.size()+1),lo);rows->bind(int(prefix.size()+2),hi);
+            while(rows->row()){
+                auto row=readRow(*rows);
+                ExtensionRow key;for(auto k:keys)key.push_back(row.at(k));
+                if(seen.insert(std::move(key)).second&&!visitor(row))return;
+            }
+        }
     }
 }
 } // namespace vc::objects
