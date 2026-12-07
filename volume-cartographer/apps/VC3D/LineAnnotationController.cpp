@@ -21,6 +21,7 @@
 #include "CState.hpp"
 #include "FiberNameDisplay.hpp"
 #include "FiberSaveBatchTracker.hpp"
+#include "OpenDataCatalogGate.hpp"
 #include "OpenDataLasagna.hpp"
 #include "FiberLineGeometry.hpp"
 #include "FiberMapAutoLink.hpp"
@@ -8902,11 +8903,17 @@ bool LineAnnotationController::ensureFiberInferenceDatasetForSession(
                 resolved, options);
             (void)vc::fiber_tracer::resolveFiberPredictionTraceScales(
                 openedDataset.manifest());
+            // Open Data volumes are named by the catalog the project keeps.
+            const auto catalog = vc3d::opendata::projectOrCachedCatalog(vpkg.get());
             std::vector<VolumePkg::PreparedVolumeAttachment> volumes;
             for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(
-                     openedDataset, selected)) {
+                     openedDataset, selected, catalog.get())) {
                 volumes.push_back(std::move(prepared));
             }
+            if (std::any_of(volumes.begin(), volumes.end(), [](const auto& volume) {
+                    return vc::project::isOpenDataBucketLocation(volume.location);
+                }))
+                vpkg->adoptCatalog(catalog);
             const auto result = vpkg->attachPreparedLasagnaDataset(
                 selected, {}, true, volumes);
             if (result == VolumePkg::AttachLasagnaResult::VolumeIdConflict) {

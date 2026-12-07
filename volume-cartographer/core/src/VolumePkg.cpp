@@ -109,6 +109,7 @@ std::shared_ptr<Volume> openRemoteVolumeEntry(
     const vc::project::Entry& entry,
     const vcr::catalog::OpenDataManifest* catalog)
 {
+    vc::project::requireCatalogEntry(catalog, entry.location);
     return Volume::NewFromUrl(
         entry.location,
         vc::project::catalogVolumeMetadata(catalog, entry.location),
@@ -348,6 +349,70 @@ nlohmann::json catalogVolumeMetadata(const vcr::catalog::OpenDataManifest* catal
     // dataset is a volume of its own on its grid.
     if (view->source) metadata["uuid"] = view->volumeId;
     return metadata;
+}
+
+namespace {
+
+constexpr std::string_view kOpenDataBucketRoot = "s3://vesuvius-challenge-open-data";
+
+// A remote location's store, as the catalog spells it (https:// at the bucket's
+// published endpoint, without a working-level selector or trailing slashes).
+std::string catalogSpelling(const std::string& location)
+{
+    std::string url = location;
+    try {
+        url = vc::parseRemoteVolumeSpec(location).sourceUrl;
+    } catch (const std::invalid_argument&) {
+    }
+    url = vcr::catalog::resolveOpenDataUrl(vcr::catalog::openDataS3Url(url).value_or(url));
+    return vcr::withoutTrailingSlashes(std::move(url));
+}
+
+// Whether the catalog lists `location`: a catalog volume's zarr or a dataset
+// derived from it (OpenDataManifest::volumeAt), or a store inside a listed
+// dataset's directory (the groups of a Lasagna dataset).
+bool catalogListsLocation(const vcr::catalog::OpenDataManifest& catalog, const std::string& location)
+{
+    if (catalogVolumeView(&catalog, location)) return true;
+    const auto url = catalogSpelling(location);
+    for (const auto& sample : catalog.samples)
+        for (const auto& volume : sample.volumes)
+            for (const auto& artifact : volume.artifacts) {
+                const auto root = artifact.url();
+                if (!root.empty() && url.starts_with(root) && (url.size() == root.size() || url[root.size()] == '/'))
+                    return true;
+            }
+    return false;
+}
+
+std::string catalogLookupMessage(CatalogLookupFailure failure, const std::string& location)
+{
+    if (failure == CatalogLookupFailure::CatalogUnavailable)
+        return "The Open Data catalog is not loaded, so " + location +
+               " was not opened: volumes in the Open Data bucket open only once the catalog names them.";
+    return "The Open Data catalog has no entry for " + location + ", so it was not opened.";
+}
+
+}  // namespace
+
+bool isOpenDataBucketLocation(const std::string& location)
+{
+    if (!vcr::zarr::isRemote(location)) return false;
+    const auto s3 = vcr::catalog::openDataS3Url(catalogSpelling(location));
+    return s3 && s3->starts_with(kOpenDataBucketRoot) &&
+           (s3->size() == kOpenDataBucketRoot.size() || (*s3)[kOpenDataBucketRoot.size()] == '/');
+}
+
+CatalogLookupError::CatalogLookupError(CatalogLookupFailure failure, std::string location)
+    : std::runtime_error(catalogLookupMessage(failure, location)), failure_(failure), location_(std::move(location))
+{
+}
+
+void requireCatalogEntry(const vcr::catalog::OpenDataManifest* catalog, const std::string& location)
+{
+    if (!isOpenDataBucketLocation(location)) return;
+    if (!catalog) throw CatalogLookupError(CatalogLookupFailure::CatalogUnavailable, location);
+    if (!catalogListsLocation(*catalog, location)) throw CatalogLookupError(CatalogLookupFailure::NotInCatalog, location);
 }
 
 std::string validateLocation(Category category, const std::string& location)
@@ -630,6 +695,9 @@ VolumePkg::matchingVolumeEntry(const std::string& location) const
 bool VolumePkg::addVolumeEntry(const std::string& location, std::vector<std::string> tags)
 {
     if (location.empty()) return false;
+    // Checked before the entry is written: an Open Data volume the catalog
+    // does not name is not added. A deferred package checks on resolution.
+    if (!opts_.deferResolution) vc::project::requireCatalogEntry(opts_.catalog.get(), location);
     std::string persistedLocation = portableResource(location, directory());
     if (vcr::zarr::isRemote(location)) {
         const auto spec = vc::parseRemoteVolumeSpec(location);
@@ -659,6 +727,7 @@ VolumePkg::AttachVolumeResult VolumePkg::attachPreparedVolume(
 {
     if (location.empty() || !volume)
         throw std::invalid_argument("volume location and prepared volume are required");
+    requireCatalogNaming(location, *volume);
 
     std::string persistedLocation = portableResource(location, directory());
     if (vcr::zarr::isRemote(location)) {
@@ -798,6 +867,7 @@ VolumePkg::AttachLasagnaResult VolumePkg::attachPreparedLasagnaDataset(
             throw std::invalid_argument(
                 "prepared Lasagna volume does not match its attachment location");
         }
+        requireCatalogNaming(prepared.location, *prepared.volume);
         for (const auto& view : volumeViews(prepared.volume, prepared.channels)) {
             auto loaded = loadedVolumes_.find(view->id());
             if (loaded != loadedVolumes_.end() &&
@@ -1084,6 +1154,45 @@ std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogView(const std
     return opts_.catalog->volumeAt(loaded->second->remoteUrl(), loaded->second->baseScaleLevel());
 }
 
+const std::shared_ptr<const vcr::catalog::OpenDataManifest>& VolumePkg::adoptCatalog(
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog)
+{
+    if (opts_.catalog || !catalog) return opts_.catalog;
+    // An open volume keeps the frame it was opened in (annotationVolume).
+    for (const auto& [id, volume] : loadedVolumes_)
+        if (volume->isRemote() && catalog->volumeAt(volume->remoteUrl(), volume->baseScaleLevel()))
+            throw std::runtime_error("The Open Data catalog lists volume " + id +
+                                     ", which this project opened without it. Reopen the project to attach "
+                                     "Open Data volumes.");
+    opts_.catalog = std::move(catalog);
+    return opts_.catalog;
+}
+
+std::vector<std::string> VolumePkg::openDataVolumeLocations() const
+{
+    std::vector<std::string> locations;
+    for (const auto& entry : volumes_)
+        if (vc::project::isOpenDataBucketLocation(entry.location)) locations.push_back(entry.location);
+    return locations;
+}
+
+void VolumePkg::recordUnopened(const vc::project::CatalogLookupError& error)
+{
+    Logger()->warn("{}", error.what());
+    if (std::none_of(unopenedOpenDataVolumes_.begin(), unopenedOpenDataVolumes_.end(),
+                     [&](const auto& unopened) { return unopened.location == error.location(); }))
+        unopenedOpenDataVolumes_.push_back({error.location(), error.failure(), error.what()});
+}
+
+void VolumePkg::requireCatalogNaming(const std::string& location, const Volume& volume) const
+{
+    vc::project::requireCatalogEntry(opts_.catalog.get(), location);
+    const auto uuid = vc::project::catalogVolumeMetadata(opts_.catalog.get(), location).value("uuid", std::string{});
+    if (!uuid.empty() && volume.sourceVolumeId() != uuid)
+        throw std::invalid_argument("volume " + volume.id() + " at " + location +
+                                    " was not named by the project's Open Data catalog, which names it " + uuid);
+}
+
 bool VolumePkg::overlayCompatible(const std::string& baseId, const std::string& overlayId) const
 {
     const auto base = catalogView(baseId);
@@ -1105,9 +1214,11 @@ void VolumePkg::resolveAll()
     loadedVolumes_.clear();
     volumeTagsByID_.clear();
     resolvedNormalGridPaths_.clear();
+    unopenedOpenDataVolumes_.clear();
     struct RemoteVolumeResult {
         std::shared_ptr<Volume> volume;
         std::string error;
+        std::optional<vc::project::CatalogLookupError> catalogError;
     };
 
     std::vector<std::size_t> remoteIndices;
@@ -1130,7 +1241,9 @@ void VolumePkg::resolveAll()
                     return;
                 }
                 remoteResults[i] = {
-                    openRemoteVolumeEntry(entry, opts_.catalog.get()), {}};
+                    openRemoteVolumeEntry(entry, opts_.catalog.get()), {}, {}};
+            } catch (const vc::project::CatalogLookupError& ex) {
+                remoteResults[i] = {nullptr, ex.what(), ex};
             } catch (const std::exception& ex) {
                 remoteResults[i] = {nullptr, ex.what()};
             } catch (...) {
@@ -1176,6 +1289,12 @@ void VolumePkg::resolveAll()
             continue;
         }
         auto resolved = std::move(remoteResults[i]);
+        if (resolved.catalogError) {
+            // Left unopened, its entry as it is.
+            if (opts_.failOnRemoteError) throw *resolved.catalogError;
+            recordUnopened(*resolved.catalogError);
+            continue;
+        }
         if (!resolved.volume) {
             if (opts_.failOnRemoteError) {
                 throw std::runtime_error(
@@ -1247,6 +1366,9 @@ void VolumePkg::resolveVolumeEntry(const vc::project::Entry& e)
             auto v = openRemoteVolumeEntry(e, opts_.catalog.get());
             registerVolumeViews(v, e);
             return;
+        } catch (const vc::project::CatalogLookupError& ex) {
+            if (opts_.failOnRemoteError) throw;
+            recordUnopened(ex);
         } catch (const std::exception& ex) {
             if (opts_.failOnRemoteError) {
                 throw;

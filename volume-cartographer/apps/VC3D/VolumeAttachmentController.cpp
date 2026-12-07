@@ -1,6 +1,7 @@
 #include "VolumeAttachmentController.hpp"
 #include <vc_reader/zarr.hpp>
 #include "OpenDataResourceSelection.hpp"
+#include "OpenDataCatalogGate.hpp"
 
 #include <QFutureWatcher>
 #include <QtConcurrent>
@@ -21,6 +22,8 @@
 struct VolumeAttachmentController::TaskResult {
     std::shared_ptr<Volume> volume;
     QString error;
+    // The catalog that named an Open Data volume.
+    std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
 };
 
 VolumeAttachmentController::VolumeAttachmentController(CWindow* window)
@@ -85,6 +88,7 @@ bool VolumeAttachmentController::prepare(
             localPath.lexically_normal().string());
     }
 
+    prepared.catalog = vc3d::opendata::projectOrCachedCatalog(_window->_state->vpkg().get());
     prepared.tags = std::move(tags);
     if (auto existing = _window->_state->vpkg()->matchingVolumeEntry(
             prepared.location.toStdString())) {
@@ -114,6 +118,8 @@ bool VolumeAttachmentController::start(
     }
 
     const auto targetPackage = _window->_state->vpkg();
+    // An Open Data volume is named by the catalog the project keeps.
+    if (targetPackage->catalog()) request.catalog = targetPackage->catalog();
     const VolumeAttachmentRequest loadRequest = request;
     auto* watcher = new QFutureWatcher<TaskResult>(this);
     connect(
@@ -146,6 +152,9 @@ bool VolumeAttachmentController::start(
                 outcome.projectPath =
                     QString::fromStdString(targetPackage->path().string());
                 try {
+                    // The project keeps the catalog that named the volume.
+                    if (vc::project::isOpenDataBucketLocation(request.location.toStdString()))
+                        targetPackage->adoptCatalog(task.catalog);
                     const QString preferredVolumeId =
                         request.selection == VolumeAttachmentSelection::SelectAttached
                             ? outcome.volumeId
@@ -187,10 +196,22 @@ bool VolumeAttachmentController::start(
                         request.tags.begin(), request.tags.end(),
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
+                    // An Open Data volume opens only once the catalog names it:
+                    // the cached one, else a download.
+                    result.catalog = request.catalog;
+                    QString loadError;
+                    if (!result.catalog && vc::project::isOpenDataBucketLocation(location))
+                        result.catalog = vc3d::opendata::loadOpenDataCatalog(&loadError);
+                    try {
+                        vc::project::requireCatalogEntry(result.catalog.get(), location);
+                    } catch (const vc::project::CatalogLookupError& error) {
+                        throw std::runtime_error(loadError.isEmpty()
+                            ? std::string(error.what())
+                            : std::string(error.what()) + " The catalog could not be loaded: " + loadError.toStdString());
+                    }
                     result.volume = Volume::NewFromUrl(
                         location,
-                        vc::project::catalogVolumeMetadata(
-                            vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl))).get(), location),
+                        vc::project::catalogVolumeMetadata(result.catalog.get(), location),
                         !anonymous);
                 } else {
                     result.volume = Volume::New(std::filesystem::path(location), nlohmann::json::object());

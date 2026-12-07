@@ -75,7 +75,8 @@ std::string lasagnaSourceManifestLocation(const VolumePkg& pkg, const vc::projec
 
 OpenDataLasagnaPreparation prepareOpenDataLasagna(const vcr::catalog::OpenDataSample& sample,
                                                   const std::filesystem::path& remoteCacheRoot,
-                                                  const OpenDataResourceSelection* selection)
+                                                  const OpenDataResourceSelection* selection,
+                                                  const vcr::catalog::OpenDataManifest* catalog)
 {
     OpenDataLasagnaPreparation preparation;
     preparation.sampleId = sample.id;
@@ -102,10 +103,14 @@ OpenDataLasagnaPreparation prepareOpenDataLasagna(const vcr::catalog::OpenDataSa
                 const auto cached = vc::lasagna::cacheCatalogDataset(sample.id, volume, artifact, remoteCacheRoot);
                 OpenDataLasagnaPreparation::Dataset dataset{
                     cached.manifest.string(), cached.kind == vc::lasagna::CatalogDatasetKind::FiberInference, {}};
-                for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(cached.dataset, dataset.manifest)) {
+                for (auto& prepared : vc::lasagna::prepareLasagnaProjectVolumes(cached.dataset, dataset.manifest, catalog)) {
                     dataset.volumes.push_back(std::move(prepared));
                 }
                 preparation.datasets.push_back(std::move(dataset));
+            } catch (const vc::project::CatalogLookupError& error) {
+                // Not named by the catalog: left as it is, an attached copy included.
+                preparation.artifactUrls.pop_back();
+                preparation.messages.push_back("Did not attach Lasagna for " + volume.id + ": " + error.what());
             } catch (const std::exception& error) {
                 preparation.messages.push_back("Failed to prepare Lasagna for " + volume.id +
                                                " at coordinate level L" +

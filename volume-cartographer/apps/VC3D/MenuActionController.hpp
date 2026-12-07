@@ -97,14 +97,20 @@ public:
         QString location;
         bool fiberInference{false};
         QStringList volumeIds;
+        // Set when an Open Data volume of the dataset found no catalog to name
+        // it: that location. Nothing was attached.
+        QString catalogUnavailableLocation;
     };
     // Loads and validates a local or remote .lasagna.json manifest in the
     // background, as regular Lasagna data or as fiber inference (never inferred
     // from the location), then attaches it to the project open at the start if
     // it still is. False when an attachment is already loading or no project is open.
+    // Open Data volumes of the dataset are named by `catalog`, by default the
+    // project's or the cached one.
     bool startLasagnaManifestAttachment(const QString& location, bool fiberInference,
                                         std::function<void(const LasagnaManifestOutcome&)> onFinished,
-                                        QString* errorMessage = nullptr);
+                                        QString* errorMessage = nullptr,
+                                        std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog = {});
     bool lasagnaManifestAttachmentInFlight() const { return _lasagnaAttachmentInFlight; }
 
     // Remove a project entry (volume, normal grid or Lasagna dataset) by
@@ -170,6 +176,10 @@ private:
     void showAttachRemoteZarrDialog(const QString& initialUrl);
     void attachRemoteZarrUrl(const QString& url);
     void beginLasagnaManifestAttachment(bool remote);
+    // Attaches interactively; when no catalog names its Open Data volumes, loads
+    // one (with Retry) and attaches again.
+    void runLasagnaManifestAttachment(const QString& location, bool fiberInference,
+                                      std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog = {});
     void attachCatalogRepresentation(const vcr::catalog::OpenDataSample& sample,
                                      const vcr::catalog::OpenDataRepresentationRef& ref);
     struct LasagnaAttachTaskResult;
