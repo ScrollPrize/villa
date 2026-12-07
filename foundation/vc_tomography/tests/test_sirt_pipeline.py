@@ -5,7 +5,7 @@ import pytest
 import vc_tomography
 from vc_tomography import _core
 
-from helpers import raw_scan
+from helpers import raw_scan, s3_server
 
 
 @pytest.mark.parametrize("projector", ["sf", "chord"])
@@ -59,10 +59,11 @@ def test_invalid_sirt_parameters(params):
         _core.tomo_reconstruct(np.ones((4, 8), np.float32), None, np.zeros(4, np.float32), 7, 3.5, "sirt", params)
 
 
-def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gain=1.):
+def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gain=1., url=None):
     """Analytic 3D Gaussian with linearly varying z amplitude, fractional z/x/angle positions.
 
-    Raw HDF5 is written in the detector format consumed by the existing RawReader.
+    Raw HDF5 is written in the detector format consumed by the existing RawReader (url: tmp_path's remote location,
+    which the reader then reads the file from).
     """
     nr, nd, ngrid = 12, 24, 64
     p = np.arange(193)
@@ -85,8 +86,9 @@ def helical_scan(tmp_path, *, corrupt=False, holes=False, row_pattern=False, gai
         weight[:, 5] = 0
         if corrupt:
             raw[:, :, 5] = 0
-    scan = raw_scan(tmp_path / f"scan_{corrupt}_{holes}_{row_pattern}_{gain}.h5", raw, angles, z * .01, x_readjustment=-horizontal,
-                    weight=weight)
+    name = f"scan_{corrupt}_{holes}_{row_pattern}_{gain}.h5"
+    scan = raw_scan(tmp_path / name, raw, angles, z * .01, x_readjustment=-horizontal, weight=weight,
+                    location=url and f"{url}/{name}")
     return scan, angles, z, raw
 
 
@@ -151,6 +153,45 @@ def test_next_chunk_read_ahead_over_budget(tmp_path, device):
         assert [sorted(k for k in g["seconds"] if k.startswith("stat_read_ahead")) for g in got] == [[taken], [taken], []], budget
         np.testing.assert_array_equal(np.concatenate([g["slices"] for g in got]), plain)
         del r
+    vc_tomography.release_pinned_memory()
+
+
+def test_overlap_reused_without_read_ahead(tmp_path, device):
+    """a chunk read when its turn comes, right after the chunk whose raw windows are held, takes the rows both share
+    from those (moved in place) and reads only its new rows; the slices are those of the read-ahead and of chunks
+    read whole (chunks of the same height, a shorter one and a taller one after it)."""
+    if device != "cuda":
+        pytest.skip("only the CUDA path holds the raw windows")
+    vc_tomography.set_stream_directory("")
+    with s3_server(tmp_path) as url:
+        for where, kw in ((None, dict(filters=[{"type": "paganin", "delta_beta": 1000.}], pixel_size_m=1e-5)),
+                          (url, dict(filters=[]))):
+            scan, *_ = helical_scan(tmp_path, url=where)
+            kw["backprojector"] = "fbp"
+            chunks = [(5, 7), (7, 9), (9, 10), (10, 12)]
+            following = lambda i: chunks[i + 1] if i + 1 < len(chunks) else None
+            r = recon(scan, device, **kw)
+            before = vc_tomography.remote_counts()["bytes"]
+            whole = {c: r.reconstruct(*c, timing=True) for c in reversed(chunks)}   # (none follows the one held)
+            whole_bytes = vc_tomography.remote_counts()["bytes"] - before
+            assert all(g["seconds"].get("stat_overlap_reused", 0) == 0 for g in whole.values())
+            whole = np.concatenate([whole[c]["slices"] for c in chunks])
+            assert np.abs(whole).max() > 0
+            r = recon(scan, device, **kw)
+            ahead = [r.reconstruct(*c, next=following(i)) for i, c in enumerate(chunks)]
+            np.testing.assert_array_equal(np.concatenate(ahead), whole)
+            for budget in (None, 0.0):   # (the default: no read-ahead asked for)
+                r = recon(scan, device, **kw) if budget is None else recon(scan, device, read_ahead_gb=budget, **kw)
+                before = vc_tomography.remote_counts()["bytes"]
+                got = [r.reconstruct(*c, next=following(i) if budget is not None else None, timing=True) for i, c in enumerate(chunks)]
+                reused_bytes = vc_tomography.remote_counts()["bytes"] - before
+                np.testing.assert_array_equal(np.concatenate([g["slices"] for g in got]), whole)
+                reused = [g["seconds"].get("stat_overlap_reused", 0) for g in got]
+                assert reused[0] == 0 and reused[1] > 0 and reused[2] > 0, (where, budget, reused)
+                if where:
+                    assert 0 < reused_bytes < whole_bytes, (reused_bytes, whole_bytes)
+            del r
+    vc_tomography.set_stream_directory("")
     vc_tomography.release_pinned_memory()
 
 
