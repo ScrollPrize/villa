@@ -99,12 +99,12 @@ class _CrossAttnBlock(nn.Module):
 
 
 class _Res2dBlock(nn.Module):
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, dilation: int = 1):
         super().__init__()
         self.net = nn.Sequential(
             nn.GroupNorm(8, channels),
             nn.SiLU(),
-            nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+            nn.Conv2d(channels, channels, 3, padding=dilation, dilation=dilation, bias=False),
             nn.GroupNorm(8, channels),
             nn.SiLU(),
             nn.Conv2d(channels, channels, 3, padding=1, bias=False),
@@ -144,6 +144,8 @@ class AtlasSurfaceModel(nn.Module):
             (-4.0, -2.0, 0.0, 2.0, 4.0),
         ),
         refine_caps: tuple[float, float] = (12.0, 12.0),
+        refine_channels: int = 128,
+        refine_dilations: tuple[int, ...] = (1, 1, 1),
         freeze_encoder: bool = True,
         trainable_blocks: int = 0,
         grad_checkpointing: bool = False,
@@ -201,19 +203,19 @@ class AtlasSurfaceModel(nn.Module):
         nn.init.zeros_(self.coarse_delta.bias)
 
         self.q_to_fine = nn.Conv2d(dim, 64, 1)
+        rc = int(refine_channels)
+        dils = tuple(int(d) for d in refine_dilations)
         self.refiners = nn.ModuleList([
             nn.Sequential(
-                nn.Conv2d(121, 128, 3, padding=1, bias=False),
-                _Res2dBlock(128),
-                _Res2dBlock(128),
-                _Res2dBlock(128),
-                nn.GroupNorm(8, 128),
+                nn.Conv2d(101 + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
+                *[_Res2dBlock(rc, dilation=d) for d in dils],
+                nn.GroupNorm(8, rc),
                 nn.SiLU(),
             )
-            for _ in range(2)
+            for r_idx in range(2)
         ])
-        self.refine_delta = nn.ModuleList([nn.Conv2d(128, 3, 1) for _ in range(2)])
-        self.refine_valid = nn.ModuleList([nn.Conv2d(128, 1, 1) for _ in range(2)])
+        self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(2)])
+        self.refine_valid = nn.ModuleList([nn.Conv2d(rc, 1, 1) for _ in range(2)])
         for hd in self.refine_delta:
             nn.init.zeros_(hd.weight)
             nn.init.zeros_(hd.bias)
