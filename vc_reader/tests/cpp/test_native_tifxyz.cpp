@@ -346,6 +346,17 @@ int main()
         const auto mapping = src::tiffMapping(blank);
         CHECK(mapping.shape == (std::vector<std::int64_t>{3000, 200}) && mapping.dtype == "|u1" && mapping.offset > 0);
     }
+    // Without a uuid a surface is named after its folder, however its path is spelled.
+    {
+        auto surface = plane(4, 5, 1, "unused");
+        const auto path = root / "unnamed";
+        tifxyz::write(path, surface);
+        auto document = nlohmann::json::parse(std::ifstream(path / "meta.json"));
+        document.erase("uuid");
+        std::ofstream(path / "meta.json") << document;
+        for (const auto& location : {path.string(), path.generic_string(), (path / "").string()})
+            CHECK(tifxyz::readMetadata(location).uuid == "unnamed");
+    }
     fs::remove_all(root);
     scaleCheck();
     return 0;
