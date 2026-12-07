@@ -71,15 +71,16 @@ class S3ObjectStore:
     def put_files(self, prefix: str, bundle: Path, files: Iterable[str]) -> None:
         """Upload a fixed bundle inventory concurrently with rclone."""
         paths = tuple(files)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as file_list:
-            file_list.write("\n".join(paths))
-            file_list.write("\n")
-            file_list.flush()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            file_list = Path(tmp_dir) / "files.txt"
+            with file_list.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(paths))
+                handle.write("\n")
             destination = f":s3:{self.bucket}/{prefix.strip('/')}/"
             command = [
                 "rclone", "copy", str(bundle), destination,
                 *self.rclone_params,
-                "--files-from-raw", file_list.name,
+                "--files-from-raw", str(file_list),
             ]
             subprocess.run(command, check=True)
 
