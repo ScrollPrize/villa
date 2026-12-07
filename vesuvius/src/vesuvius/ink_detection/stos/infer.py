@@ -21,7 +21,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--weights", choices=("teacher", "student"), default="teacher")
     parser.add_argument("--bbox", type=int, nargs=6, default=None, metavar=("Z0", "Y0", "X0", "Z1", "Y1", "X1"))
     parser.add_argument("--output-stride", type=int, default=1)
-    parser.add_argument("--mark-unseen", action="store_true", help="--bbox: NaN in the float output (.npz) and a second OME-Zarr <out>_unseen with 1 where no valid window covered the cell; default writes 0 there")
+    parser.add_argument("--mark-unseen", action="store_true", help="--bbox: NaN in the float output (.npz) and an OME-Zarr <out>/unseen with 1 where no valid window covered the cell; default writes 0 there")
     parser.add_argument("--tifxyz", type=Path, default=None)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -435,7 +435,11 @@ def main(argv: list[str] | None = None) -> None:
         else:
             write_ome_zarr(args.out, out_u8_DHW, overwrite=args.overwrite)
             if args.mark_unseen:
-                write_ome_zarr(args.out.with_name(args.out.name + "_unseen"), np.isnan(prob_DHW).astype(np.uint8), overwrite=args.overwrite)
+                # level 0 only: a mean pyramid would round partly unseen blocks to 0;
+                # renamed into place only once complete, as unwritten chunks read as seen
+                partial = args.out / "unseen.partial"
+                write_ome_zarr(partial, np.isnan(prob_DHW).astype(np.uint8), overwrite=True, levels=1)
+                partial.rename(args.out / "unseen")
         return
 
     if args.output_stride != 1:
