@@ -1597,11 +1597,7 @@ class FitContext:
 
         if self.config['dt_target_mode'] not in ('strip_median', 'whole_object_quantile'):
             raise ValueError(f"dt_target_mode must be 'strip_median' or 'whole_object_quantile', got {self.config['dt_target_mode']!r}")
-        self.dt_target_whole_object = (
-            self.config['dt_target_mode'] == 'whole_object_quantile'
-            or (self.config.get('dt_warmup_start_step') is not None
-                and self.config.get('dt_component_snap_enabled', True))
-        )
+        self.dt_target_whole_object = self.config['dt_target_mode'] == 'whole_object_quantile'
         self._prepare_dt_target_samples(self.verified_patches_list)
 
     def _prepare_patch_inputs(self, verified_patches, unattached_pcl_strips, *, using_tracks):
@@ -3515,13 +3511,10 @@ class FitContext:
             dt_preparation_changed = bool(changed & {
                 'dt_target_mode', 'dt_target_max_stride',
                 'sample_count_patch_dt_target_points',
-                'dt_warmup_start_step', 'dt_component_snap_enabled',
             })
             if dt_preparation_changed:
                 self.dt_target_whole_object = (
-                    self.config['dt_target_mode'] == 'whole_object_quantile'
-                    or (self.config.get('dt_warmup_start_step') is not None
-                        and self.config.get('dt_component_snap_enabled', True)))
+                    self.config['dt_target_mode'] == 'whole_object_quantile')
                 if self.dt_target_whole_object:
                     prepare_patch_dt_target_samples(
                         self.verified_patches_list,
