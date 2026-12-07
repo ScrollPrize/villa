@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from model import standardise  # type: ignore  # from atlas-mini-h
+from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
 from vesuvius.neural_tracing.winding_models.atlas_winding.model import AtlasWindingModel
 from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
     discover_windings_in_cube,

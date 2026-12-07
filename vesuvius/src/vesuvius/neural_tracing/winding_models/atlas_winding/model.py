@@ -17,8 +17,13 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-# Ensure atlas-mini-h reference module is importable
-from model import AtlasMiniH, Block, UNFROZEN, WIDTHS, standardise  # type: ignore
+from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
+    AtlasMiniH,
+    Block,
+    UNFROZEN,
+    WIDTHS,
+    standardise,
+)
 
 
 class AtlasWindingModel(nn.Module):
