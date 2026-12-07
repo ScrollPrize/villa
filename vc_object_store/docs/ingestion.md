@@ -97,6 +97,12 @@ version 4:
   version-3 one, taking `target_uuid` from the peer file, and reads a level-0
   `vc_open_data_coordinate_space` in such a file as in version 3, keeping
   its open-data fields. There is no other filename-based endpoint repair.
+- A `branch_file` is looked up beside its fiber file exactly as written, so
+  case follows the file system: on a case-insensitive volume (the macOS
+  default) a name that differs only in case still finds its peer, and two
+  fiber files whose names differ only in case cannot both exist there. VC3D
+  names fibers by user, start time and sequence, but a renamed fiber takes
+  the name the user typed.
 - A link declared from both ends imports once. Reciprocal declarations that
   disagree roll back the whole batch.
 - A level-0 open-data coordinate space becomes the volume binding

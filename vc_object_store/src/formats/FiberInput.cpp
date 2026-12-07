@@ -95,6 +95,8 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
             for (auto branch : metadata.value(key, Json::array())) {
                 const bool byFile = legacy || (i >= embedded && !branch.contains("target_uuid") && branch.contains("branch_file"));
                 rewrite = rewrite || byFile;
+                // Looked up as written: case follows the file system, so a name differing only in
+                // case finds its peer on a case-insensitive volume (macOS default) and not on Linux.
                 const auto peerPath = [&] {
                     return source.parent_path() / fs::path(branch.at("branch_file").get<std::string>()).filename();
                 };
