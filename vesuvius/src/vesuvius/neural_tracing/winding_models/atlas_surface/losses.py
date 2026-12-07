@@ -221,3 +221,280 @@ def surface_decoder_loss(
         "dphi_on_pred": m_dphi,
         "ignored_cont_frac": ignored_frac.detach(),
     }
+
+
+def inter_sheet_repulsion_loss(
+    pts_grid: torch.Tensor,
+    valid_mask: torch.Tensor,
+    cube_idx: torch.Tensor,
+    phi_m: torch.Tensor,
+    emb_m: torch.Tensor,
+    *,
+    min_sep: float = 2.0,
+    overlap_thresh: float = 1.5,
+    max_pts_per_sheet: int = 512,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Penalize distinct decoded wraps in the same cube coming closer than `min_sep` voxels."""
+    device = pts_grid.device
+    zero = pts_grid.new_zeros((), dtype=torch.float32)
+    m = pts_grid.shape[0]
+    if m < 2:
+        return zero, {"repulsion_loss": zero, "sheet_overlap_rate": zero}
+
+    pts_f = pts_grid.float().reshape(m, -1, 3)
+    val_f = valid_mask.bool().reshape(m, -1)
+    emb_u = F.normalize(emb_m.detach().float(), dim=-1, eps=1e-6)
+    phi_d = phi_m.detach().float()
+
+    pair_losses = []
+    overlap_hits = 0.0
+    overlap_total = 0.0
+
+    for c in torch.unique(cube_idx):
+        idxs = torch.nonzero(cube_idx == c, as_tuple=False)[:, 0]
+        if idxs.numel() < 2:
+            continue
+        # Pre-extract valid subsampled vertices per sheet in this cube
+        sheet_pts: list[torch.Tensor] = []
+        for idx in idxs.tolist():
+            p = pts_f[idx, val_f[idx]]
+            if p.shape[0] > max_pts_per_sheet:
+                sel = torch.linspace(0, p.shape[0] - 1, max_pts_per_sheet, device=device).long()
+                p = p[sel]
+            sheet_pts.append(p)
+
+        k_n = len(sheet_pts)
+        for i in range(k_n):
+            if sheet_pts[i].shape[0] < 4:
+                continue
+            ii = int(idxs[i].item())
+            for j in range(i + 1, k_n):
+                if sheet_pts[j].shape[0] < 4:
+                    continue
+                jj = int(idxs[j].item())
+                # Only repel genuinely distinct wraps
+                if abs(float((phi_d[ii] - phi_d[jj]).item())) < 0.50:
+                    continue
+                if float((emb_u[ii] * emb_u[jj]).sum().item()) > 0.55:
+                    continue
+                d_ij = torch.cdist(sheet_pts[i], sheet_pts[j])
+                min_i = d_ij.min(dim=1).values
+                min_j = d_ij.min(dim=0).values
+                pen_i = F.relu(min_sep - min_i).square().mean()
+                pen_j = F.relu(min_sep - min_j).square().mean()
+                pair_losses.append(0.5 * (pen_i + pen_j))
+                overlap_hits += float((min_i < overlap_thresh).sum().item() + (min_j < overlap_thresh).sum().item())
+                overlap_total += float(min_i.numel() + min_j.numel())
+
+    if not pair_losses:
+        return zero, {"repulsion_loss": zero, "sheet_overlap_rate": zero}
+
+    loss = torch.stack(pair_losses).mean()
+    ov_rate = pts_grid.new_tensor(overlap_hits / max(overlap_total, 1.0), dtype=torch.float32)
+    return loss, {"repulsion_loss": loss.detach(), "sheet_overlap_rate": ov_rate}
+
+
+def discovered_surface_consistency_loss(
+    pred: dict[str, torch.Tensor],
+    enc: dict[str, torch.Tensor],
+    cube_idx: torch.Tensor,
+    *,
+    spacing: float = 4.0,
+    reg_weight: float = 0.15,
+    valid_weight: float = 0.40,
+    border: float = 3.0,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Self-supervised surface loss on windings discovered via `discover_windings_in_cube`.
+
+    Applies across unlabeled wraps in labeled cubes AND unlabeled 224^3 scrolls:
+      1. Pulls active vertices onto detached band_p -> 1, emb_cos >= 0.92, |dphi| -> 0.
+      2. Regularizes isometric grid spacing + 2nd-order Laplacian smoothness.
+      3. Calibrates validity logits using high-confidence positive/negative 3-zone targets
+         (ignoring the uncertain boundary zone so validity never collapses).
+    """
+    side = float(enc["band_p"].shape[2])
+    band_d = enc["band_p"].detach()
+    phase_d = enc["phase"].detach()
+    emb_d = enc["embedding"].detach()
+    phi_m = pred["phi_m"].detach()
+    emb_m = pred["emb_m"].detach()
+
+    stage_specs = (
+        ("pts_17", "valid_17", 0.25, spacing * 2.0),
+        ("pts_33_mid", "valid_33_mid", 0.35, spacing),
+        ("pts_33", "valid_33", 1.00, spacing),
+    )
+
+    total = pred["pts_33"].new_zeros((), dtype=torch.float32)
+    m_band = pred["pts_33"].new_zeros((), dtype=torch.float32)
+    m_cos = pred["pts_33"].new_zeros((), dtype=torch.float32)
+    m_dphi = pred["pts_33"].new_zeros((), dtype=torch.float32)
+
+    for p_key, v_key, w_stage, sp in stage_specs:
+        pts_g = pred[p_key]
+        val_l = pred[v_key]
+        m, g, _, _ = pts_g.shape
+        pts_flat = pts_g.reshape(m, g * g, 3)
+
+        b_p = _sample_grouped_3d(band_d, cube_idx, pts_flat)[..., 0]
+        ph_p = _sample_grouped_3d(phase_d, cube_idx, pts_flat)[..., 0]
+        em_p = F.normalize(_sample_grouped_3d(emb_d, cube_idx, pts_flat), dim=-1, eps=1e-6)
+        cos_p = (em_p * emb_m[:, None, :]).sum(dim=-1)
+        dphi_p = (ph_p - phi_m[:, None]).abs()
+
+        with torch.no_grad():
+            pts_det = pts_flat.detach()
+            in_cube = (
+                (pts_det[..., 0] >= border) & (pts_det[..., 0] <= side - 1.0 - border)
+                & (pts_det[..., 1] >= border) & (pts_det[..., 1] <= side - 1.0 - border)
+                & (pts_det[..., 2] >= border) & (pts_det[..., 2] <= side - 1.0 - border)
+            )
+            pos = in_cube & (b_p.detach() > 0.60) & (cos_p.detach() > 0.70) & (dphi_p.detach() < 0.25)
+            neg = (~in_cube) | (b_p.detach() < 0.15) | ((dphi_p.detach() > 0.55) & (cos_p.detach() < 0.35))
+            sup_m = (pos | neg).reshape(m, g, g)
+            pos_g = pos.reshape(m, g, g)
+            active = in_cube & ((val_l.detach().sigmoid().reshape(m, g * g) > 0.40) | pos)
+
+        l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) if sup_m.any() else pts_g.new_zeros(())
+        if active.any():
+            l_w = (
+                (1.0 - b_p[active]).mean()
+                + F.relu(0.92 - cos_p[active]).mean()
+                + F.smooth_l1_loss(dphi_p[active], torch.zeros_like(dphi_p[active]), beta=0.15)
+            )
+            l_reg = _grid_regularization(pts_g, active.reshape(m, g, g), spacing=sp)
+            if p_key == "pts_33":
+                m_band = b_p[active].detach().mean()
+                m_cos = cos_p[active].detach().mean()
+                m_dphi = dphi_p[active].detach().mean()
+        else:
+            l_w = pts_g.new_zeros(())
+            l_reg = pts_g.new_zeros(())
+
+        total = total + w_stage * (l_w + reg_weight * l_reg + valid_weight * l_val)
+
+    return total, {
+        "disc_surf_loss": total.detach(),
+        "disc_band": m_band,
+        "disc_cos": m_cos,
+        "disc_dphi": m_dphi,
+    }
+
+
+@torch.no_grad()
+def evaluate_cube_extraction(
+    inf: dict[str, object],
+    gt_pts_list: list[torch.Tensor],
+    gt_valid_list: list[torch.Tensor],
+    *,
+    border: int = 8,
+    band_thresh: float = 0.50,
+    hit_thresh: float = 1.5,
+    hit_thresh_loose: float = 2.5,
+    overlap_thresh: float = 1.5,
+    upsample_factor: int = 4,
+    max_band_vox: int = 4096,
+) -> dict[str, float]:
+    """End-to-end full-cube extraction audit on `infer_cube_all_windings` output.
+
+    Measures:
+      - cube_windings: number of discovered windings
+      - phase_gap_med: median consecutive phase gap across sorted windings (ideal=1.0)
+      - band_coverage: fraction of interior band>0.5 voxels within `hit_thresh` vx of a decoded mesh
+      - band_cov_25:   fraction within `hit_thresh_loose` vx (2.5 vx)
+      - gt_recall:     fraction of valid GT sheet vertices within `hit_thresh` vx of a decoded mesh
+      - cube_overlap:  fraction of decoded valid vertices within `overlap_thresh` vx of another wrap
+    """
+    windings = inf["windings"]
+    pred = inf["pred"]
+    enc = inf["enc"]
+    band_p = enc["band_p"][0, 0].float()
+    device = band_p.device
+    n_w = len(windings)
+
+    out = {
+        "cube_windings": float(n_w),
+        "phase_gap_med": float("nan"),
+        "band_coverage": 0.0,
+        "band_cov_25": 0.0,
+        "gt_recall": float("nan"),
+        "cube_overlap": 0.0,
+    }
+    if n_w >= 2:
+        phis = sorted(float(w["phi_m"].item()) for w in windings)
+        gaps = [phis[i + 1] - phis[i] for i in range(len(phis) - 1)]
+        out["phase_gap_med"] = float(torch.tensor(gaps, dtype=torch.float32).median().item()) if gaps else float("nan")
+
+    if pred is None or n_w == 0:
+        return out
+
+    pts_g = pred["pts_33"].float()  # (M, G, G, 3)
+    val_g = pred["valid_33"].float().sigmoid() > 0.5  # (M, G, G)
+    m, g, _, _ = pts_g.shape
+
+    # Densify each valid mesh (49x49 -> ~193x193 @ 1 vx) so 4-vx grid spacing doesn't undercount coverage
+    dense_list = []
+    if upsample_factor > 1:
+        g_hi = (g - 1) * upsample_factor + 1
+        pts_hi = F.interpolate(
+            pts_g.permute(0, 3, 1, 2), size=(g_hi, g_hi), mode="bilinear", align_corners=True
+        ).permute(0, 2, 3, 1)
+        val_hi = (
+            F.interpolate(val_g[:, None].float(), size=(g_hi, g_hi), mode="bilinear", align_corners=True)[:, 0]
+            > 0.95
+        )
+        for wi in range(m):
+            if val_hi[wi].any():
+                dense_list.append(pts_hi[wi, val_hi[wi]])
+    else:
+        for wi in range(m):
+            if val_g[wi].any():
+                dense_list.append(pts_g[wi, val_g[wi]])
+
+    if dense_list:
+        all_mesh_pts = torch.cat(dense_list, dim=0)
+        # Subsample union cloud only if huge (e.g. > 32k points) using deterministic stride
+        if all_mesh_pts.shape[0] > 32768:
+            stride = max(1, all_mesh_pts.shape[0] // 32768)
+            all_mesh_pts = all_mesh_pts[::stride]
+
+        # 1. Band coverage on interior predicted band voxels
+        d, h, w = band_p.shape
+        inner = torch.zeros_like(band_p, dtype=torch.bool)
+        inner[border : d - border, border : h - border, border : w - border] = True
+        b_vox = torch.nonzero(inner & (band_p > band_thresh), as_tuple=False).float()
+        if b_vox.shape[0] > 0:
+            if b_vox.shape[0] > max_band_vox:
+                stride = max(1, b_vox.shape[0] // max_band_vox)
+                b_vox = b_vox[::stride][:max_band_vox]
+            # Chunked cdist to keep peak memory tiny
+            min_d = torch.full((b_vox.shape[0],), 1e6, device=device)
+            chunk = 4096
+            for s0 in range(0, all_mesh_pts.shape[0], chunk):
+                d_c = torch.cdist(b_vox, all_mesh_pts[s0 : s0 + chunk]).min(dim=1).values
+                min_d = torch.minimum(min_d, d_c)
+            out["band_coverage"] = float((min_d <= hit_thresh).float().mean().item())
+            out["band_cov_25"] = float((min_d <= hit_thresh_loose).float().mean().item())
+
+        # 2. GT sheet recall
+        gt_chunks = []
+        for gp, gv in zip(gt_pts_list, gt_valid_list):
+            if gv.any():
+                gt_chunks.append(gp[gv].to(device=device, dtype=torch.float32))
+        if gt_chunks:
+            gt_all = torch.cat(gt_chunks, dim=0)
+            min_dg = torch.full((gt_all.shape[0],), 1e6, device=device)
+            chunk = 4096
+            for s0 in range(0, all_mesh_pts.shape[0], chunk):
+                d_c = torch.cdist(gt_all, all_mesh_pts[s0 : s0 + chunk]).min(dim=1).values
+                min_dg = torch.minimum(min_dg, d_c)
+            out["gt_recall"] = float((min_dg <= hit_thresh).float().mean().item())
+
+    # 3. Inter-sheet overlap rate across discovered wraps
+    cube_idx = torch.zeros(m, dtype=torch.long, device=device)
+    _, rep_m = inter_sheet_repulsion_loss(
+        pts_g, val_g, cube_idx, pred["phi_m"], pred["emb_m"],
+        overlap_thresh=overlap_thresh, max_pts_per_sheet=512,
+    )
+    out["cube_overlap"] = float(rep_m["sheet_overlap_rate"].item())
+    return out

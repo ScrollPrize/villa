@@ -39,9 +39,87 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     JointAtlasDataset,
     collate_joint_batch,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import discover_windings_in_cube
+from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+    discovered_surface_consistency_loss,
+    evaluate_cube_extraction,
+    inter_sheet_repulsion_loss,
+    surface_decoder_loss,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
 from vesuvius.neural_tracing.winding_models.atlas_surface.train import _EMA, _save_all_windings_figure
+
+
+@torch.no_grad()
+def _sample_discovered_windings(
+    enc: dict[str, torch.Tensor],
+    gt_cube_idx: torch.Tensor | None,
+    gt_phi_m: torch.Tensor | None,
+    gt_emb_m: torch.Tensor | None,
+    *,
+    max_per_cube: int = 3,
+    band_thresh: float = 0.55,
+    min_vox: int = 120,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Discover up to `max_per_cube` non-GT windings per cube for end-to-end self-supervised decoding."""
+    b = enc["band_p"].shape[0]
+    device = enc["band_p"].device
+    c_list, a_list, f_list, p_list, e_list = [], [], [], [], []
+    gt_emb_u = (
+        torch.nn.functional.normalize(gt_emb_m.detach().float(), dim=-1, eps=1e-6)
+        if (gt_emb_m is not None and gt_emb_m.numel() > 0)
+        else None
+    )
+
+    for ci in range(b):
+        windings = discover_windings_in_cube(
+            enc["band_p"][ci, 0],
+            enc["normal_zyx"][ci],
+            enc["embedding"][ci],
+            enc["phase"][ci, 0],
+            band_thresh=band_thresh,
+            min_vox=min_vox,
+            max_windings=16,
+        )
+        if not windings:
+            continue
+        # Exclude windings already represented in the cube's GT prompt set
+        if gt_cube_idx is not None and gt_phi_m is not None and gt_emb_u is not None and gt_cube_idx.numel() > 0:
+            gt_sel = torch.nonzero(gt_cube_idx == ci, as_tuple=False)[:, 0]
+        else:
+            gt_sel = None
+
+        cands = []
+        for w in windings:
+            dup_gt = False
+            if gt_sel is not None and gt_sel.numel() > 0:
+                ec = float((gt_emb_u[gt_sel] @ w["emb_m"].float()).max().item())
+                dp = float((gt_phi_m[gt_sel].float() - w["phi_m"].float()).abs().min().item())
+                if ec > 0.55 or (dp < 0.55 and ec > 0.30):
+                    dup_gt = True
+            if not dup_gt:
+                cands.append(w)
+        if not cands:
+            continue
+        if len(cands) > max_per_cube:
+            perm = torch.randperm(len(cands)).tolist()[:max_per_cube]
+            cands = [cands[k] for k in perm]
+        for w in cands:
+            c_list.append(ci)
+            a_list.append(w["anchor_zyx"])
+            f_list.append(w["frame_zyx"])
+            p_list.append(w["phi_m"])
+            e_list.append(w["emb_m"])
+
+    if not c_list:
+        return None
+    return (
+        torch.tensor(c_list, dtype=torch.long, device=device),
+        torch.stack(a_list, dim=0).to(device),
+        torch.stack(f_list, dim=0).to(device),
+        torch.stack(p_list, dim=0).to(device),
+        torch.stack(e_list, dim=0).to(device),
+    )
 
 
 @torch.no_grad()
@@ -122,8 +200,18 @@ def run_joint_validation(
                 inf = model.infer_cube_all_windings(ct[ci])
             total_discovered += len(inf["windings"])
             sel = (batch["cube_idx"] == ci).numpy()
-            gt_p = [batch["gt_pts_33"][k].numpy() for k in np.where(sel)[0]]
-            gt_v = [batch["gt_valid_33"][k].numpy() for k in np.where(sel)[0]]
+            sel_idx = np.where(sel)[0]
+            gt_p = [batch["gt_pts_33"][k].numpy() for k in sel_idx]
+            gt_v = [batch["gt_valid_33"][k].numpy() for k in sel_idx]
+            ext_m = evaluate_cube_extraction(
+                inf,
+                [batch["gt_pts_33"][k] for k in sel_idx],
+                [batch["gt_valid_33"][k] for k in sel_idx],
+            )
+            for ek, ev in ext_m.items():
+                if math.isfinite(ev):
+                    sums[ek] = sums.get(ek, 0.0) + ev
+                    counts[ek] = counts.get(ek, 0) + 1
             lx, ly, lz = batch["low_xyz"][ci].tolist()
             _save_all_windings_figure(
                 out_dir / f"val_{step:06d}_cube{vis_done}.png",
@@ -131,7 +219,8 @@ def run_joint_validation(
                 inf,
                 gt_p,
                 gt_v,
-                f"Joint 192^3 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | {len(inf['windings'])} windings",
+                f"Joint 192^3 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
+                f"{len(inf['windings'])}w cov={ext_m['band_coverage']:.2f} ov={ext_m['cube_overlap']:.3f}",
             )
             if vis_done == 0 and inf["pred"] is not None:
                 tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
@@ -186,11 +275,15 @@ def _load_config(cfg_path: Path | None) -> dict:
         "val_workers": 8,
         "val_batches": 16,
         "max_surface_sheets": 5,
+        "max_discovered_sheets": 3,
         "multiview_fraction": 0.15,
         "mv_stop_grad": True,
         "unlabeled_fraction": 0.20,
         "winding_loss_weight": 1.0,
         "surface_loss_weight": 0.5,
+        "discovered_loss_weight": 0.15,
+        "repulsion_loss_weight": 0.25,
+        "repulsion_min_sep": 2.0,
         "surface_lr": 1.5e-4,
         "winding_head_lr": 3.0e-5,
         "decoder_lr": 3.0e-5,
@@ -359,7 +452,9 @@ def main() -> None:
             f"[VAL 000000 start] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
             f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
             f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} f1={vm.get('valid_f1',0):.3f} "
-            f"ign={vm.get('ignored_cont_frac',0):.2f} w/cube={vm.get('avg_windings_cube',0):.1f}",
+            f"ign={vm.get('ignored_cont_frac',0):.2f} | "
+            f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
+            f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
             flush=True,
         )
 
@@ -454,6 +549,7 @@ def main() -> None:
                     for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
                         m_all.update(md)
 
+                pred = None
                 if cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
@@ -464,6 +560,53 @@ def main() -> None:
                     )
                     loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                     m_all.update(m_surf)
+
+                # End-to-end self-supervised decoding on discovered (unlabeled) windings + pairwise repulsion
+                pred_disc = None
+                disc_cidx = None
+                if int(cfg["max_discovered_sheets"]) > 0 and float(cfg["discovered_loss_weight"]) > 0.0:
+                    disc_pack = _sample_discovered_windings(
+                        enc,
+                        cube_idx if pred is not None else None,
+                        pred["phi_m"] if pred is not None else None,
+                        pred["emb_m"] if pred is not None else None,
+                        max_per_cube=int(cfg["max_discovered_sheets"]),
+                    )
+                    if disc_pack is not None:
+                        disc_cidx, d_anc, d_frm, d_phi, d_emb = disc_pack
+                        with torch.autocast("cuda", dtype=torch.bfloat16):
+                            pred_disc = model.decode_windings(enc, disc_cidx, d_anc, d_frm, d_phi, d_emb)
+                        l_disc, m_disc = discovered_surface_consistency_loss(
+                            pred_disc, enc, disc_cidx, spacing=float(cfg["spacing"]),
+                        )
+                        loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
+                        m_all.update(m_disc)
+
+                if float(cfg["repulsion_loss_weight"]) > 0.0:
+                    all_pts, all_val, all_cidx, all_phi, all_emb = [], [], [], [], []
+                    if pred is not None:
+                        all_pts.append(pred["pts_33"])
+                        all_val.append(pred["valid_33"].detach().sigmoid() > 0.35)
+                        all_cidx.append(cube_idx)
+                        all_phi.append(pred["phi_m"])
+                        all_emb.append(pred["emb_m"])
+                    if pred_disc is not None and disc_cidx is not None:
+                        all_pts.append(pred_disc["pts_33"])
+                        all_val.append(pred_disc["valid_33"].detach().sigmoid() > 0.35)
+                        all_cidx.append(disc_cidx)
+                        all_phi.append(pred_disc["phi_m"])
+                        all_emb.append(pred_disc["emb_m"])
+                    if all_pts:
+                        l_rep, m_rep = inter_sheet_repulsion_loss(
+                            torch.cat(all_pts, dim=0),
+                            torch.cat(all_val, dim=0),
+                            torch.cat(all_cidx, dim=0),
+                            torch.cat(all_phi, dim=0),
+                            torch.cat(all_emb, dim=0),
+                            min_sep=float(cfg["repulsion_min_sep"]),
+                        )
+                        loss = loss + float(cfg["repulsion_loss_weight"]) * l_rep
+                        m_all.update(m_rep)
 
                 if loss.requires_grad:
                     (loss / accum).backward()
@@ -486,7 +629,7 @@ def main() -> None:
                     f"[IT {step:6d}] loss={acc_loss/acc_n:.3f} gap={avg.get('sep_gap',0):.3f} "
                     f"iso={avg.get('isophase_mae',0):.3f} u1={avg.get('unlab_step_med',0):.2f} | "
                     f"err_n={avg.get('err_n',0):.2f} p50={avg.get('err_n_p50',0):.2f} "
-                    f"f1={avg.get('valid_f1',0):.3f} ign={avg.get('ignored_cont_frac',0):.2f} | "
+                    f"f1={avg.get('valid_f1',0):.3f} db={avg.get('disc_band',0):.2f} ov={avg.get('sheet_overlap_rate',0):.3f} | "
                     f"{crops_s:.2f} crops/s data={data_t/dt:.2f} vram={vram_g:.1f}G",
                     flush=True,
                 )
@@ -509,10 +652,13 @@ def main() -> None:
                     f"[VAL {step:6d}] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
                     f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
                     f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
-                    f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} "
-                    f"w/cube={vm.get('avg_windings_cube',0):.1f}",
+                    f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
+                    f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
+                    f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
                     flush=True,
                 )
+                with open(out_dir / "log.jsonl", "a") as lf:
+                    lf.write(json.dumps({"kind": "val", "step": step, **vm}) + "\n")
                 payload = {
                     "step": step,
                     "model": model.state_dict(),

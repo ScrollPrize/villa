@@ -244,3 +244,100 @@ def test_joint_config_and_dataset_smoke():
     assert sample["ct"].shape == (192, 192, 192)
     assert sample["gt_pts_33"].shape[1:] == (49, 49, 3)
     assert sample["gt_pts_33"].shape[0] >= 1
+
+
+def test_inter_sheet_repulsion_and_discovered_consistency():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import canonical_frame_torch, make_plane_grid_torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        discovered_surface_consistency_loss,
+        inter_sheet_repulsion_loss,
+    )
+
+    # 1. Repulsion: two colliding distinct wraps must have >0 loss and push-apart gradients
+    frame = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]))
+    anc_close = torch.tensor([[32.0, 32.0, 20.0], [32.0, 32.0, 20.5]])
+    pts_close = make_plane_grid_torch(anc_close, frame, 9, 4.0).clone().requires_grad_(True)
+    valid = torch.ones((2, 9, 9), dtype=torch.bool)
+    cidx = torch.tensor([0, 0], dtype=torch.long)
+    phi_m = torch.tensor([1.0, 2.0])
+    emb_m = torch.zeros((2, 8))
+    emb_m[0, 0] = 1.0
+    emb_m[1, 1] = 1.0
+
+    l_rep, m_rep = inter_sheet_repulsion_loss(pts_close, valid, cidx, phi_m, emb_m, min_sep=2.0)
+    l_rep.backward()
+    assert float(l_rep.item()) > 1.5
+    assert float(m_rep["sheet_overlap_rate"].item()) == 1.0
+    # Sheet 0 (at x=20.0) should get pushed toward -x (grad > 0), Sheet 1 (at x=20.5) toward +x (grad < 0)
+    assert float(pts_close.grad[0, :, :, 2].mean().item()) > 0.0
+    assert float(pts_close.grad[1, :, :, 2].mean().item()) < 0.0
+
+    # Separated wraps (>= 8 vx apart) must get zero repulsion & zero overlap
+    anc_far = torch.tensor([[32.0, 32.0, 20.0], [32.0, 32.0, 28.0]])
+    pts_far = make_plane_grid_torch(anc_far, frame, 9, 4.0)
+    l_far, m_far = inter_sheet_repulsion_loss(pts_far, valid, cidx, phi_m, emb_m, min_sep=2.0)
+    assert float(l_far.item()) == 0.0
+    assert float(m_far["sheet_overlap_rate"].item()) == 0.0
+
+    # 2. Discovered self-supervised consistency loss produces finite gradients
+    side = 48
+    x = torch.arange(side, dtype=torch.float32)
+    band_p = torch.full((1, 1, side, side, side), 0.05)
+    band_p[:, :, :, :, 20] = 0.90
+    phase = (x[None, None, None, None, :] / 10.0).expand(1, 1, side, side, side).clone()
+    emb = torch.zeros((1, 8, side, side, side))
+    emb[:, 0] = 1.0
+    enc = {"band_p": band_p, "phase": phase, "embedding": emb}
+
+    f1 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    a1 = torch.tensor([[24.0, 24.0, 20.8]])  # slightly off x=20
+    p_c = make_plane_grid_torch(a1, f1, 5, 8.0).clone().requires_grad_(True)
+    p_m = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
+    p_f = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
+    v_c = torch.zeros((1, 5, 5), requires_grad=True)
+    v_m = torch.zeros((1, 9, 9), requires_grad=True)
+    v_f = torch.zeros((1, 9, 9), requires_grad=True)
+    pred = {
+        "pts_17": p_c, "valid_17": v_c,
+        "pts_33_mid": p_m, "valid_33_mid": v_m,
+        "pts_33": p_f, "valid_33": v_f,
+        "phi_m": torch.tensor([2.0]),
+        "emb_m": emb_m[:1],
+    }
+    l_disc, m_disc = discovered_surface_consistency_loss(pred, enc, torch.tensor([0], dtype=torch.long))
+    l_disc.backward()
+    assert torch.isfinite(l_disc) and float(l_disc.item()) > 0.0
+    assert p_f.grad is not None and torch.isfinite(p_f.grad).all()
+    assert v_f.grad is not None and torch.isfinite(v_f.grad).all()
+
+
+def test_evaluate_cube_extraction_audit():
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import canonical_frame_torch, make_plane_grid_torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
+
+    side = 64
+    band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
+    xs = [18.0, 32.0, 46.0]
+    for cx in xs:
+        band_p[:, :, 12:52, 12:52, int(cx)] = 0.9
+
+    frames = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 3))
+    ancs = torch.tensor([[32.0, 32.0, cx] for cx in xs])
+    pts_g = make_plane_grid_torch(ancs, frames, 13, 4.0)
+    val_logits = torch.full((3, 13, 13), 4.0)
+    emb_m = torch.eye(3, 8)
+    phi_m = torch.tensor([1.0, 2.0, 3.0])
+
+    inf = {
+        "enc": {"band_p": band_p},
+        "windings": [{"phi_m": phi_m[i]} for i in range(3)],
+        "pred": {"pts_33": pts_g, "valid_33": val_logits, "phi_m": phi_m, "emb_m": emb_m},
+    }
+    gt_p = [pts_g[0], pts_g[1]]
+    gt_v = [torch.ones((13, 13), dtype=torch.bool)] * 2
+    res = evaluate_cube_extraction(inf, gt_p, gt_v)
+    assert res["cube_windings"] == 3.0
+    assert abs(res["phase_gap_med"] - 1.0) < 1e-4
+    assert res["band_coverage"] > 0.99
+    assert res["gt_recall"] > 0.99
+    assert res["cube_overlap"] == 0.0
