@@ -84,6 +84,9 @@ class ZarrStorage {
 public:
     static constexpr std::size_t max_merged_bytes = 512 << 10;
     static constexpr std::size_t max_batch_chunks = 16;
+    // A batch is one group of max_batch_chunks chunks plus at most one chunk per shard that
+    // earlier groups of the same read left to it (see Array::run_batched).
+    static constexpr std::size_t max_batch_keys = 2 * max_batch_chunks;
 
     // Non-owning per-shard revision pin inside a single read request.
     struct ShardPin {
@@ -181,7 +184,7 @@ public:
     void read_batch(const std::vector<std::string>& keys, ThreadPool& pool,
                     const ChunkCallback& deliver, ReadSession* session = nullptr)
     {
-        if (keys.size() > max_batch_chunks)
+        if (keys.size() > max_batch_keys)
             throw std::invalid_argument("shard batch exceeds chunk limit");
         struct ShardGroup { std::string path; std::vector<Position> positions; };
         std::map<std::string, std::vector<Position>> by_shard;

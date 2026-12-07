@@ -514,6 +514,36 @@ class V3RemoteTests(RemoteFixtureCase):
             self.assertEqual(reader.stats()['remote_fetches'], 3)
         self.assertCountEqual(ranges, ['bytes=-52', 'bytes=0-524287', 'bytes=524288-786431'])
 
+    def test_batched_read_splits_requests_only_at_shard_boundaries(self):
+        """32 chunks across three 16-chunk shards: chunks 8-15 of shard 0, all of shard 1 and 0-7
+        of shard 2, in two groups of 16 that share shard 1. Whichever group looks shard 1 up last
+        reads the chunk the other group left to it, so it requests 17 chunks; it still sends one
+        range per shard, and the read sends four payload ranges, as with one range per shard and
+        group."""
+        name = 'straddle'
+        data = np.arange(48 * 4, dtype=np.uint8).reshape(48, 1, 4)
+        write_custom_shard_array(self.root / name, data, (1, 1, 4), (16, 1, 4))
+        chunks = range(8, 40)
+        for threads in (1, 4):
+            with self.subTest(threads=threads):
+                payloads = []
+
+                def capture(handler):
+                    if handler.path.startswith(f'/{name}/c/') and self._range_start(handler) is not None:
+                        payloads.append(handler.path)
+                    return False
+
+                self.server.request_hook = capture
+                try:
+                    with ZarrReader.open(self.url + '/' + name, threads=threads, memory_cache=None) as reader:
+                        out = reader.read_many([np.s_[z:z + 1, 0:1, 0:4] for z in chunks])
+                finally:
+                    self.server.request_hook = None
+                for z, values in zip(chunks, out):
+                    np.testing.assert_array_equal(values, data[z:z + 1])
+                self.assertEqual(sorted(payloads), [f'/{name}/c/0/0/0', f'/{name}/c/1/0/0', f'/{name}/c/1/0/0',
+                                                    f'/{name}/c/2/0/0'])
+
     def test_batch_retry_rejection_and_invalid_range(self):
         expected, _ = write_v3(self.root/'reject', missing=None)
         shard = (self.root/'reject/c/0/0').read_bytes()
@@ -1073,6 +1103,10 @@ class V3RemoteTests(RemoteFixtureCase):
 
     def test_full_read_revision_consistency_across_windows_and_ranges(self):
         # 1. Cross-plan (2 windows) two-shard interleaved replacement fails fast instead of mixing revisions.
+        #    Each window holds two chunks of shard 0. The window that looks shard 0 up first reads one
+        #    of its two at once and leaves the other to the later window, so shard 0 is read in both
+        #    windows whichever window settles first. Its first range is answered from revision 1, the
+        #    shard is then replaced, and its later ranges are held until the replacement.
         with self.subTest(case='cross_plan_two_shard_interleaved'):
             name = 'rev-cross-plan-interleaved'
             v1_data = np.arange(20 * 2 * 4, dtype=np.uint8).reshape(20, 2, 4)
@@ -1080,38 +1114,33 @@ class V3RemoteTests(RemoteFixtureCase):
             write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
             write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
             v1_s0 = (self.root / name / 'c/0/0/0').read_bytes()
-            v1_s0_etag = '"' + hashlib.sha256(v1_s0).hexdigest() + '"'
             replaced = False
-            c0_done, changed = threading.Event(), threading.Event()
+            changed, first_range = threading.Event(), self._first_range()
 
             def hook(handler):
                 nonlocal replaced
-                if handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=0-3':
-                    handler.send_response(206)
-                    handler.send_header('Content-Range', f'bytes 0-3/{len(v1_s0)}')
-                    handler.send_header('Content-Length', '4')
-                    handler.send_header('ETag', v1_s0_etag)
-                    handler.end_headers()
-                    handler.wfile.write(v1_s0[:4])
-                    c0_done.set()
-                    return True
-                if not replaced and handler.path == f'/{name}/c/0/1/0' and handler.headers.get('Range') == 'bytes=0-59':
-                    c0_done.wait(5)
-                    replaced = True
-                    (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
-                    changed.set()
-                if handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=64-67':
-                    self._after(changed)  # the second group's chunk
-                return False
+                if handler.path != f'/{name}/c/0/0/0' or self._range_start(handler) is None:
+                    return False
+                if not first_range():
+                    self._after(changed)  # a later range of shard 0
+                    return False
+                self._send_range(handler, v1_s0)
+                replaced = True
+                (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
+                changed.set()
+                return True
 
             self.server.request_hook = hook
-            sels = [np.s_[0:1, 0:1, 0:4]] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(15)] + [np.s_[16:17, 0:1, 0:4]]
+            sels = ([np.s_[y:y + 1, 0:1, 0:4] for y in (0, 1)] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(14)]
+                    + [np.s_[y:y + 1, 0:1, 0:4] for y in (17, 16)])
             with ZarrReader.open(self.url + '/' + name, threads=1, memory_cache=None) as reader:
                 with self.assertRaisesRegex(RuntimeError, '412|changed'):
                     reader.read_many(sels)
             self.assertTrue(replaced)
 
-        # 2. Cross-plan single-shard retained replacement must fail the second group after the first commits.
+        # 2. Cross-plan single-shard retained replacement must fail the later range after the first commits.
+        #    Chunks 1-17 are read in two ranges, split between the windows according to which settles
+        #    first: chunks 1-15 and 16-17, or chunks 1-16 and 17.
         with self.subTest(case='cross_plan_single_shard_retained'):
             name = 'rev-cross-plan-retained'
             v1_data = np.arange(20 * 4, dtype=np.uint8).reshape(20, 4)
@@ -1126,22 +1155,17 @@ class V3RemoteTests(RemoteFixtureCase):
                 nonlocal replaced, suffix_gets
                 if handler.path == f'/{name}/c/0/0':
                     rng = handler.headers.get('Range')
+                    start = self._range_start(handler)
                     if rng == 'bytes=-324':
                         suffix_gets += 1
-                    elif rng == 'bytes=68-71':
-                        self._after(changed)  # the second group's chunk
-                    elif not replaced and rng == 'bytes=4-67':
+                    elif start is not None and start > 4:
+                        self._after(changed)  # the later range
+                    elif not replaced and start == 4:
                         replaced = True
-                        # Replace on disk right after the first group's merged range starts; serve v1 for it.
+                        # Replace on disk right after the range from chunk 1 starts; serve v1 for it.
                         v1_bytes = (self.root / name / 'c/0/0').read_bytes()
                         (self.root / name / 'c/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0').read_bytes())
-                        etag = '"' + hashlib.sha256(v1_bytes).hexdigest() + '"'
-                        handler.send_response(206)
-                        handler.send_header('Content-Range', f'bytes 4-67/{len(v1_bytes)}')
-                        handler.send_header('Content-Length', '64')
-                        handler.send_header('ETag', etag)
-                        handler.end_headers()
-                        handler.wfile.write(v1_bytes[4:68])
+                        self._send_range(handler, v1_bytes)
                         changed.set()
                         return True
                 return False
@@ -1259,6 +1283,7 @@ class V3RemoteTests(RemoteFixtureCase):
         # 4. Cross-plan offline missing-to-present contradiction prevented. The 16-chunk groups share
         #    one index fetch, so the read either uses revision 1 throughout (chunk 16 missing) or
         #    fails; it never caches chunk 0 from revision 1 together with chunk 16 from revision 2.
+        #    As in case 1, each window holds two chunks of shard 0, so shard 0 is read in both.
         with self.subTest(case='cross_plan_offline_missing_contradiction'):
             name = 'rev-cross-plan-missing'
             v1_data = np.full((20, 2, 4), 33, dtype=np.uint8)
@@ -1267,38 +1292,33 @@ class V3RemoteTests(RemoteFixtureCase):
                                      missing_chunks=[(16, 0, 0)])
             write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
             v1_s0 = (self.root / name / 'c/0/0/0').read_bytes()
-            v1_s0_etag = '"' + hashlib.sha256(v1_s0).hexdigest() + '"'
             cache_dir = self.cache / 'rev-cross-plan-missing-cache'
             replaced = False
-            c0_done, changed = threading.Event(), threading.Event()
+            changed, first_range = threading.Event(), self._first_range()
             index_gets = 0
 
             def hook(handler):
                 nonlocal replaced, index_gets
-                if handler.path == f'/{name}/c/0/0/0' and (handler.headers.get('Range') or '').startswith('bytes=-'):
+                if handler.path != f'/{name}/c/0/0/0':
+                    return False
+                if (handler.headers.get('Range') or '').startswith('bytes=-'):
                     index_gets += 1
                     if index_gets > 1:
-                        self._after(changed)  # the second group revalidates the missing entry
+                        self._after(changed)  # the later window revalidates the missing entry
                     return False
-                if handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=0-3':
-                    handler.send_response(206)
-                    handler.send_header('Content-Range', f'bytes 0-3/{len(v1_s0)}')
-                    handler.send_header('Content-Length', '4')
-                    handler.send_header('ETag', v1_s0_etag)
-                    handler.end_headers()
-                    handler.wfile.write(v1_s0[:4])
-                    c0_done.set()
-                    return True
-                if not replaced and handler.path == f'/{name}/c/0/1/0' and handler.headers.get('Range') == 'bytes=0-59':
-                    c0_done.wait(5)
-                    replaced = True
-                    (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
-                    changed.set()
-                return False
+                if not first_range():
+                    self._after(changed)  # a later range of shard 0
+                    return False
+                self._send_range(handler, v1_s0)
+                replaced = True
+                (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
+                changed.set()
+                return True
 
             self.server.request_hook = hook
             uri = self.url + '/' + name
-            sels = [np.s_[0:1, 0:1, 0:4]] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(15)] + [np.s_[16:17, 0:1, 0:4]]
+            sels = ([np.s_[y:y + 1, 0:1, 0:4] for y in (0, 1)] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(14)]
+                    + [np.s_[y:y + 1, 0:1, 0:4] for y in (17, 16)])
             with ZarrReader.open(uri, cache_dir=cache_dir, threads=1, memory_cache=None) as reader:
                 try:
                     out = reader.read_many(sels)
@@ -1380,7 +1400,7 @@ class V3RemoteTests(RemoteFixtureCase):
                                          missing_chunks=[(19, 0, 0)])
                 mutate = False
                 mutated = False
-                c0_served_in_mutate, changed = threading.Event(), threading.Event()
+                changed, first_range = threading.Event(), self._first_range()
 
                 def serve_etag(handler):
                     nonlocal mutated
@@ -1389,13 +1409,11 @@ class V3RemoteTests(RemoteFixtureCase):
                     rel = handler.path[len(f'/{name}/'):]
                     fpath = self.root / name / rel
                     rng = handler.headers.get('Range')
-                    if mutate and rel == 'c/0/0/0' and rng == 'bytes=64-67':
-                        self._after(changed)  # the second group's chunk
-                    if mutate and rel == 'c/0/1/0' and rng == 'bytes=56-59' and not mutated:
-                        c0_served_in_mutate.wait(5)
-                        mutated = True
-                        (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
-                        changed.set()
+                    first = False
+                    if mutate and rel == 'c/0/0/0' and self._range_start(handler) is not None:
+                        first = first_range()
+                        if not first:
+                            self._after(changed)  # a later range of shard 0
                     raw = fpath.read_bytes()
                     if rng and rng.startswith('bytes='):
                         spec = rng[6:]
@@ -1413,13 +1431,17 @@ class V3RemoteTests(RemoteFixtureCase):
                             handler.send_header('ETag', 'W/"' + hashlib.sha256(raw).hexdigest()[:16] + '"')
                         handler.end_headers()
                         handler.wfile.write(chunk)
-                        if mutate and rel == 'c/0/0/0' and rng == 'bytes=0-3':
-                            c0_served_in_mutate.set()
+                        if first:  # the shard changes once its first range has been served
+                            mutated = True
+                            (self.root / name / 'c/0/0/0').write_bytes(
+                                (self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
+                            changed.set()
                         return True
                     return False
 
                 self.server.request_hook = serve_etag
-                sels = [np.s_[0:1, 0:1, 0:4]] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(15)] + [np.s_[16:17, 0:1, 0:4]]
+                sels = ([np.s_[y:y + 1, 0:1, 0:4] for y in (0, 1)] + [np.s_[y:y + 1, 1:2, 0:4] for y in range(14)]
+                        + [np.s_[y:y + 1, 0:1, 0:4] for y in (17, 16)])
                 with ZarrReader.open(self.url + '/' + name, threads=1, memory_cache=None) as reader:
                     out = reader.read_many(sels)
                     np.testing.assert_array_equal(out[0], v1_data[0:1, 0:1, 0:4])
@@ -1808,6 +1830,7 @@ class V3RemoteTests(RemoteFixtureCase):
 
                 state = {'ver': 1}
                 seen_if_match = []
+                changed, first_range = threading.Event(), self._first_range()
 
                 def serve_lm(handler):
                     if handler.path not in (f'/{name}/c/0/0/0', f'/{name}/c/0/1/0'):
@@ -1815,8 +1838,14 @@ class V3RemoteTests(RemoteFixtureCase):
                     if handler.headers.get('If-Match'):
                         seen_if_match.append(handler.headers.get('If-Match'))
                     rng = handler.headers.get('Range') or ''
-                    if scope == 'across_windows' and handler.path == f'/{name}/c/0/1/0' and rng == 'bytes=56-59':
-                        state['ver'] = 2
+                    first = False
+                    if scope == 'across_windows' and handler.path == f'/{name}/c/0/0/0' and \
+                            self._range_start(handler) is not None:
+                        # Shard 0 is read in both windows (see case 1 of the revision consistency
+                        # test); it changes once its first range has been served.
+                        first = first_range()
+                        if not first:
+                            self._after(changed)
                     elif scope == 'within_single_window' and handler.path == f'/{name}/c/0/0/0' and rng == 'bytes=4-7':
                         state['ver'] = 2
                     blob = s1_v1 if handler.path.endswith('c/0/1/0') else (s0_v1 if state['ver'] == 1 else s0_v2)
@@ -1837,13 +1866,16 @@ class V3RemoteTests(RemoteFixtureCase):
                     )
                     handler.end_headers()
                     handler.wfile.write(chunk)
+                    if first:
+                        state['ver'] = 2
+                        changed.set()
                     return True
 
                 self.server.request_hook = serve_lm
                 sels = (
-                    [np.s_[0:1, 0:1, 0:4]]
-                    + [np.s_[y:y + 1, 1:2, 0:4] for y in range(15)]
-                    + [np.s_[16:17, 0:1, 0:4]]
+                    [np.s_[y:y + 1, 0:1, 0:4] for y in (0, 1)]
+                    + [np.s_[y:y + 1, 1:2, 0:4] for y in range(14)]
+                    + [np.s_[y:y + 1, 0:1, 0:4] for y in (17, 16)]
                     if scope == 'across_windows'
                     else [np.s_[0:1, 0:1, 0:4], np.s_[1:2, 0:1, 0:4]]
                 )
@@ -1921,26 +1953,28 @@ class V3RemoteTests(RemoteFixtureCase):
             )
             v2_bytes = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
             cache_dir = self.cache / 'wb-commit-once-cache'
-            c0_done, changed = threading.Event(), threading.Event()
+            changed, first_range = threading.Event(), self._first_range()
             swapped = False
 
             def hook_wb(handler):
                 nonlocal swapped
-                if handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=0-3':
-                    c0_done.set()
-                elif handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=64-67':
-                    self._after(changed)  # the second group's chunk
-                elif handler.path == f'/{name}/c/0/1/0' and not swapped:
-                    c0_done.wait(5)
-                    swapped = True
-                    (self.root / name / 'c/0/0/0').write_bytes(v2_bytes)
-                    changed.set()
-                return False
+                if handler.path != f'/{name}/c/0/0/0' or self._range_start(handler) is None:
+                    return False
+                if not first_range():
+                    self._after(changed)  # a later range of shard 0
+                    return False
+                # Shard 0 is read in both windows (see case 1 of the revision consistency test);
+                # it changes once its first range has been served.
+                self._send_range(handler, (self.root / name / 'c/0/0/0').read_bytes())
+                swapped = True
+                (self.root / name / 'c/0/0/0').write_bytes(v2_bytes)
+                changed.set()
+                return True
 
             sels = (
-                [np.s_[0:1, 0:1, 0:4]]
-                + [np.s_[y:y + 1, 1:2, 0:4] for y in range(15)]
-                + [np.s_[16:17, 0:1, 0:4]]
+                [np.s_[y:y + 1, 0:1, 0:4] for y in (0, 1)]
+                + [np.s_[y:y + 1, 1:2, 0:4] for y in range(14)]
+                + [np.s_[y:y + 1, 0:1, 0:4] for y in (17, 16)]
             )
             self.server.request_hook = hook_wb
             with ZarrReader.open(self.url + '/' + name, cache_dir=cache_dir, threads=1, memory_cache=None) as reader:
@@ -3016,15 +3050,18 @@ class V3RemoteTests(RemoteFixtureCase):
                     self.server.request_hook = None
 
         # 4) Index eviction mid-read on a no-ETag server: interleave 139 shards (each with 65,536-byte
-        #    index = >8.75 MiB total > 8 MiB LRU) strictly between chunk (0,0,0) and chunk (1,0,0) of shard (0,0,0)!
+        #    index = >8.75 MiB total > 8 MiB LRU) strictly between chunks (0,0,0), (0,0,1) and chunk (1,0,0)
+        #    of shard (0,0,0)! The first group leaves one of its two shard-0 chunks to the last group, the
+        #    last to look shard 0 up, and reads the other one, so shard 0's index is read before the eviction.
         with self.subTest(case='no_etag_index_eviction_reacquire'):
             n_ev_shards = 140
             idx_entries = 4096  # shard (2, 16, 128) -> 4096 * 16 = 65,536 B index per shard
             ev_meta = make_v3_meta((2, 16, 128 * n_ev_shards), (1, 1, 1), (2, 16, 128))
-            # Inner chunk (0,0,0) -> pos 0 (val 33); inner chunk (1,0,0) -> pos 16*128 = 2048 (val 34)
-            ev_payload = bytes([33, 34])
+            # Inner chunk (0,0,0) -> pos 0 (val 33); (0,0,1) -> pos 1 (val 35); (1,0,0) -> pos 16*128 = 2048 (val 34)
+            ev_payload = bytes([33, 34, 35])
             ev_index = bytearray(b'\xff' * (idx_entries * 16))
             _struct.pack_into('<QQ', ev_index, 0 * 16, 0, 1)
+            _struct.pack_into('<QQ', ev_index, 1 * 16, 2, 1)
             _struct.pack_into('<QQ', ev_index, 2048 * 16, 1, 1)
             ev_blob = ev_payload + bytes(ev_index)
             ev_counts = {'shard0_idx': 0}
@@ -3057,14 +3094,16 @@ class V3RemoteTests(RemoteFixtureCase):
 
             self.server.request_hook = serve_ev
             try:
-                # In (z, y, x) chunk order: (0,0,0) -> (0,0,128)..(0,0,139*128) [evicts shard 0] -> (1,0,0) [back to shard 0!]
-                sels_ev = [np.s_[0:1, 0:1, 0:1]] + [
+                # In (z, y, x) chunk order: (0,0,0), (0,0,1) -> (0,0,128)..(0,0,139*128) [evicts shard 0]
+                # -> (1,0,0) [back to shard 0!]
+                sels_ev = [np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 1:2]] + [
                     np.s_[0:1, 0:1, i * 128:i * 128 + 1] for i in range(1, n_ev_shards)
                 ] + [np.s_[1:2, 0:1, 0:1]]
                 with ZarrReader.open(self.url + '/b17-ev', memory_cache=None, threads=1, connections=1) as r:
                     out = [int(a.item()) for a in r.read_many(sels_ev)]
                     st = r.stats()
                 self.assertEqual(out[0], 33)
+                self.assertEqual(out[1], 35)
                 self.assertEqual(out[-1], 34)
                 self.assertEqual(ev_counts['shard0_idx'], 2)  # initial + reacquired after eviction
                 self.assertLessEqual(st['shard_index_bytes'], 8 << 20)
@@ -3150,6 +3189,29 @@ class V3RemoteTests(RemoteFixtureCase):
             return None
         return int(rng.removeprefix('bytes=').split('-')[0])
 
+    @staticmethod
+    def _send_range(handler, data):
+        """Answers the request's byte range from `data`, with `data`'s strong ETag."""
+        first, last = handler.headers['Range'].removeprefix('bytes=').split('-')
+        body = data[int(first):int(last) + 1]
+        handler.send_response(206)
+        handler.send_header('Content-Range', f'bytes {first}-{last}/{len(data)}')
+        handler.send_header('Content-Length', str(len(body)))
+        handler.send_header('ETag', '"' + hashlib.sha256(data).hexdigest() + '"')
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    @staticmethod
+    def _first_range():
+        """Returns a function that is true for exactly one call, the first, across threads."""
+        lock, state = threading.Lock(), {'first': True}
+
+        def first():
+            with lock:
+                result, state['first'] = state['first'], False
+            return result
+        return first
+
     def test_batched_read_uses_cache_fill_instead_of_joining_a_fetch(self):
         """A chunk filled into the reader's cache before the read looks it up is served from there.
         The read neither joins another reader's fetch of that chunk nor waits for it. With one
@@ -3205,17 +3267,24 @@ class V3RemoteTests(RemoteFixtureCase):
                     fetch_release.set()
                     self.server.request_hook = None
 
-    def test_batched_read_uses_cache_fill_made_while_joined_fetch_ran(self):
-        """A joined fetch that is denied is replaced by a fill that reached the reader's cache
-        meanwhile. A joined fetch that fails because the shard changed still fails the read."""
-        for kind, failure in (('memory', 403), ('slab', 403), ('mmap', 403), ('slab', 412), ('memory', 412)):
-            with self.subTest(kind=kind, failure=failure):
-                name = f'fill-during-join-{kind}-{failure}'
+    def test_batched_read_fails_a_joined_fetch_despite_a_fill_made_meanwhile(self):
+        """A joined fetch that fails fails the read, as a per-chunk read's join does, although a
+        fill of the chunk reached the reader's cache while it ran: nothing ties that fill to the
+        revision of the read's other chunk. This holds when the read fetched its other chunk
+        and when it served that chunk from its cache with no request of its own. The rejected
+        fill is neither read from disk nor put in the memory cache."""
+        cases = [(kind, failure, False) for kind, failure in
+                 (('memory', 403), ('slab', 403), ('mmap', 403), ('slab', 412), ('memory', 412))]
+        cases += [(kind, 403, True) for kind in ('memory', 'slab', 'mmap')]
+        for kind, failure, cached_first in cases:
+            with self.subTest(kind=kind, failure=failure, cached_first=cached_first):
+                name = f'fill-during-join-{kind}-{failure}-{int(cached_first)}'
                 data = self._one_shard(name, 17)
                 url = self.url + '/' + name
                 seed = self.cache / (name + '-seed')
-                if kind == 'memory':  # the memory fill below is read from here, with no request
+                if kind == 'memory':  # the memory fills below are read from here, with no request
                     fill_disk_cache(url, seed, 'slab', 16)
+                    fill_disk_cache(url, seed, 'slab', 15)
                 fetch_entered, fetch_release = threading.Event(), threading.Event()
                 read_entered, read_release = threading.Event(), threading.Event()
                 state = {'fetch': True}
@@ -3235,34 +3304,53 @@ class V3RemoteTests(RemoteFixtureCase):
                         read_release.wait(timeout=20)
                     return False
 
-                self.server.request_hook = hook
                 memory = MemoryCache(64 << 20) if kind == 'memory' else None
+
+                def load_into_memory(chunk):
+                    with ZarrReader.open(url, cache_dir=seed, memory_cache=memory, offline=True,
+                                         threads=1) as loader:
+                        loader[:, :, 4 * chunk:4 * chunk + 4]
+
+                if cached_first:
+                    if kind == 'memory':
+                        load_into_memory(15)
+                    else:
+                        fill_disk_cache(url, self.cache / name, kind, 15)
+                self.server.request_hook = hook
                 try:
-                    with ZarrReader.open(url, cache_dir=None, memory_cache=None, threads=1) as fetcher, \
-                         self._open_cached(url, kind, self.cache / name, memory, 4) as reader, \
-                         ThreadPoolExecutor(max_workers=2) as pool:
+                    with ZarrReader.open(url, cache_dir=None, memory_cache=None, threads=1) as fetcher,                          self._open_cached(url, kind, self.cache / name, memory, 4) as reader,                          ThreadPoolExecutor(max_workers=2) as pool:
                         fetch = pool.submit(lambda: fetcher[:, :, 64:68])
                         self.assertTrue(fetch_entered.wait(timeout=10))
                         read = pool.submit(reader.read_many, [np.s_[:, :, 60:64], np.s_[:, :, 64:68]])
-                        # The read has looked both chunks up: it requests chunk 15 and joins chunk 16.
-                        self.assertTrue(read_entered.wait(timeout=10))
+                        if cached_first:
+                            # The read serves chunk 15 from its cache, then joins chunk 16 in the
+                            # same lookup pass; it sends no request of its own.
+                            deadline = time.monotonic() + 10
+                            while not (reader.stats()['memory_hits'] or reader.stats()['disk_hits']):
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.01)
+                            time.sleep(0.3)
+                        else:
+                            # The read has looked both chunks up: it requests chunk 15 and joins chunk 16.
+                            self.assertTrue(read_entered.wait(timeout=10))
                         if kind == 'memory':
-                            with ZarrReader.open(url, cache_dir=seed, memory_cache=memory, offline=True,
-                                                 threads=1) as loader:
-                                loader[:, :, 64:68]
+                            load_into_memory(16)
                         else:
                             self._fill_from_other_process(url, self.cache / name, kind, 16)
+                        before = reader.stats()
                         fetch_release.set()
                         with self.assertRaises(PermissionError if failure == 403 else RuntimeError):
                             fetch.result(timeout=10)
                         read_release.set()
                         if failure == 403:
-                            out = read.result(timeout=10)
-                            np.testing.assert_array_equal(out[0], data[:, :, 60:64])
-                            np.testing.assert_array_equal(out[1], data[:, :, 64:68])
+                            with self.assertRaises(PermissionError):
+                                read.result(timeout=10)
                         else:
                             with self.assertRaisesRegex(RuntimeError, '412'):
                                 read.result(timeout=10)
+                        after = reader.stats()
+                        self.assertEqual(after['disk_hits'], before['disk_hits'])
+                        self.assertEqual(after['memory_hits'], before['memory_hits'])
                 finally:
                     fetch_release.set()
                     read_release.set()
@@ -3459,11 +3547,14 @@ class V3RemoteTests(RemoteFixtureCase):
                 self.server.request_hook = None
 
         # 2. Cross-plan missing-to-present contradiction, strong ETag. Groups (chunk order): 1 = shard 0
-        #    chunk 0 and 15 chunks of shard 1; 2 = 16 chunks of shard 1; 3 = 16 chunks of shard 2;
-        #    4 = shard 0 chunk 47, missing in revision 1. Shard 0 is replaced once group 1 has fetched chunk 0.
-        #    Group 2 is held until group 3 has started its own index fetch, so group 4 starts after
-        #    a later index visit and must revalidate shard 0's missing entry. It sees revision 2, and
-        #    the read fails instead of returning chunk 0 of revision 1 with chunk 33 of revision 2.
+        #    chunks 0 and 1 and 14 chunks of shard 1; 2 = 16 chunks of shard 1; 3 = 16 chunks of shard 2;
+        #    4 = shard 0 chunk 47, missing in revision 1. Group 1 fetches chunk 0 and leaves chunk 1 to
+        #    group 4, the last to look shard 0 up. Shard 0 is replaced once group 1 has fetched chunk 0.
+        #    Group 2's first range of shard 1 (groups 1 and 2 share that shard's chunks, in an order set
+        #    by which settles first) is held until group 3 has started its own index fetch, so group 4
+        #    starts after a later index visit and must revalidate shard 0's missing entry. It sees
+        #    revision 2, and the read fails instead of returning chunk 0 of revision 1 with chunk 33 of
+        #    revision 2.
         with self.subTest(case='cross_plan_missing_entry_revalidated'):
             name = 'later-group-missing'
             v1 = np.full((48, 3, 4), 33, dtype=np.uint8)
@@ -3473,11 +3564,12 @@ class V3RemoteTests(RemoteFixtureCase):
             v1_s0 = (self.root / name / 'c/0/0/0').read_bytes()
             v1_s0_etag = '"' + hashlib.sha256(v1_s0).hexdigest() + '"'
             cache_dir = self.cache / name
-            state = {'index_gets': 0, 'replaced': False}
+            state = {'index_gets': 0, 'replaced': False, 'group2_held': False}
             c0_done, changed, shard2_visited = threading.Event(), threading.Event(), threading.Event()
 
             def hook(handler):
                 rng = handler.headers.get('Range') or ''
+                start = self._range_start(handler)
                 if handler.path == f'/{name}/c/0/0/0' and rng.startswith('bytes=-'):
                     state['index_gets'] += 1
                     if state['index_gets'] > 1:
@@ -3492,12 +3584,13 @@ class V3RemoteTests(RemoteFixtureCase):
                     handler.wfile.write(v1_s0[:4])
                     c0_done.set()
                     return True
-                if handler.path == f'/{name}/c/0/1/0' and rng == 'bytes=0-59' and not state['replaced']:
-                    c0_done.wait(5)
+                if handler.path == f'/{name}/c/0/1/0' and start == 0 and not state['replaced']:
+                    c0_done.wait(5)  # group 1's range of shard 1
                     state['replaced'] = True
                     (self.root / name / 'c/0/0/0').write_bytes((self.root / (name + '-v2') / 'c/0/0/0').read_bytes())
                     changed.set()
-                if handler.path == f'/{name}/c/0/1/0' and rng == 'bytes=60-123':
+                if handler.path == f'/{name}/c/0/1/0' and start and not state['group2_held']:
+                    state['group2_held'] = True
                     shard2_visited.wait(10)
                 if handler.path == f'/{name}/c/0/2/0' and rng.startswith('bytes=-'):
                     shard2_visited.set()
@@ -3505,8 +3598,8 @@ class V3RemoteTests(RemoteFixtureCase):
 
             self.server.request_hook = hook
             uri = self.url + '/' + name
-            sels = ([np.s_[0:1, 0:1, 0:4]] + [np.s_[z:z + 1, 1:2, 0:4] for z in range(31)]
-                    + [np.s_[z:z + 1, 2:3, 0:4] for z in range(31, 47)] + [np.s_[47:48, 0:1, 0:4]])
+            sels = ([np.s_[z:z + 1, 0:1, 0:4] for z in (0, 1)] + [np.s_[z:z + 1, 1:2, 0:4] for z in range(30)]
+                    + [np.s_[z:z + 1, 2:3, 0:4] for z in range(30, 46)] + [np.s_[47:48, 0:1, 0:4]])
             try:
                 with ZarrReader.open(uri, cache_dir=cache_dir, threads=1, memory_cache=None) as reader:
                     with self.assertRaisesRegex(RuntimeError, '412|changed'):
@@ -3524,6 +3617,174 @@ class V3RemoteTests(RemoteFixtureCase):
                         return None
                 self.assertIn(offline_value(np.s_[0:1, 0:1, 0:4]), (33, None))
                 self.assertIsNone(offline_value(np.s_[47:48, 0:1, 0:4]))
+
+    def _hold_accepted_bodies(self, name, count, held, release):
+        """A hook for shard c/0/0/0 of `name`. The first `count` conditional payload ranges are
+        accepted against the current shard (If-Match) and answered with their headers and first
+        body byte; their bodies finish with the same revision's bytes once `release` is set.
+        `held` is set when all of them are paused."""
+        state = {'started': 0, 'paused': 0}
+        lock = threading.Lock()
+
+        def hook(handler):
+            if handler.path != f'/{name}/c/0/0/0' or not handler.headers.get('If-Match') or \
+                    self._range_start(handler) is None:
+                return False
+            with lock:
+                if state['started'] >= count:
+                    return False
+                state['started'] += 1
+            data = (self.root / name / 'c/0/0/0').read_bytes()
+            tag = '"' + hashlib.sha256(data).hexdigest() + '"'
+            if handler.headers['If-Match'] != tag:
+                handler.send_error(412)
+                return True
+            first, last = handler.headers['Range'].removeprefix('bytes=').split('-')
+            body = data[int(first):int(last) + 1]
+            handler.send_response(206)
+            handler.send_header('ETag', tag)
+            handler.send_header('Content-Range', f'bytes {first}-{last}/{len(data)}')
+            handler.send_header('Content-Length', str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body[:1])
+            handler.wfile.flush()
+            with lock:
+                state['paused'] += 1
+                if state['paused'] == count:
+                    held.set()
+            release.wait(timeout=20)
+            handler.wfile.write(body[1:])
+            return True
+        return hook
+
+    def test_batched_read_never_serves_a_later_replacement_fill_online_or_offline(self):
+        """33 chunks of one shard on one worker: two groups of 16 run on the reader's two lanes
+        and the third starts after one of them. Both payload ranges are accepted and their bodies
+        paused; the shard is then replaced, and another reader sharing the cache caches only the
+        33rd chunk, of the new revision. The paused bodies finish with the old bytes. A per-chunk
+        read fails here with HTTP 412 on its later requests and caches 3 chunks, so the whole
+        crop then misses offline. The batched read sends its last request to the shard after the
+        third group's lookup, so it fails with HTTP 412 too. The chunks it fetched before stay
+        cached, but the crop it leaves is not complete offline. Repeating the crop on the same
+        reader then has to request: it reads the shard's new index, as a new reader would."""
+        target = 32
+        for kind in ('memory', 'slab', 'mmap'):
+            with self.subTest(kind=kind):
+                name = f'replaced-late-fill-{kind}'
+                self._one_shard(name, target + 1)
+                url = self.url + '/' + name
+                held, release = threading.Event(), threading.Event()
+                hold = self._hold_accepted_bodies(name, 2, held, release)
+                requests = []
+
+                def hook(handler):
+                    if handler.path == f'/{name}/c/0/0/0':
+                        requests.append(handler.headers.get('Range'))
+                    return hold(handler)
+
+                self.server.request_hook = hook
+                memory = MemoryCache(64 << 20) if kind == 'memory' else None
+                selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                try:
+                    with self._open_cached(url, kind, self.cache / name, memory, 1) as reader, \
+                         ThreadPoolExecutor(max_workers=1) as pool:
+                        read = pool.submit(reader.read_many, selections)
+                        self.assertTrue(held.wait(timeout=10))
+                        self._one_shard(name, target + 1, offset=100)
+                        with self._open_cached(url, kind, self.cache / name, memory, 1) as other:
+                            self.assertEqual(int(other[:, :, 4 * target:4 * target + 4].flat[0]), target + 101)
+                            other.flush()
+                        release.set()
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            read.result(timeout=10)
+                        if kind != 'memory':  # the cache the failed read leaves, reopened offline
+                            reader.flush()
+                            with ZarrReader.open(url, cache_dir=self.cache / name, memory_cache=None,
+                                                 read_mode=kind, offline=True, threads=1) as offline:
+                                with self.assertRaises(CacheMissError):
+                                    offline.read_many(selections)
+                                old = 0
+                                for i in range(target):
+                                    try:
+                                        value = int(offline[:, :, 4 * i:4 * i + 4].flat[0])
+                                    except CacheMissError:
+                                        continue
+                                    self.assertEqual(value, i + 1)  # old revision, never a mix within a chunk
+                                    old += 1
+                                self.assertGreaterEqual(old, 2)  # chunks fetched before the failure stay cached
+                        del requests[:]
+                        try:
+                            out = reader.read_many(selections)
+                        except RuntimeError:
+                            pass
+                        else:  # the same reader repeats the crop only with a request
+                            self.assertNotEqual(requests, [])
+                            del out
+                finally:
+                    release.set()
+                    self.server.request_hook = None
+
+    def test_batched_read_serves_compatible_late_fills_while_the_shard_is_denied(self):
+        """The unchanged shard: the 33rd chunk is cached by another reader while the first two
+        payload ranges are paused, or before the read starts. The source then serves exactly the
+        chunks a per-chunk read requests (all but the cached one) and denies every later request
+        to the shard; the paused ranges count as served once the other reader has cached its
+        chunk. The batched read returns the crop with no request for the cached chunk."""
+        target = 32
+        for kind in ('memory', 'slab', 'mmap'):
+            for before in (False, True):
+                with self.subTest(kind=kind, cached_before_read=before):
+                    name = f'compatible-late-fill-{kind}-{int(before)}'
+                    data = self._one_shard(name, target + 1)
+                    url = self.url + '/' + name
+                    memory = MemoryCache(64 << 20) if kind == 'memory' else None
+                    chunk = np.s_[:, :, 4 * target:4 * target + 4]
+                    if before:
+                        with self._open_cached(url, kind, self.cache / name, memory, 1) as other:
+                            np.testing.assert_array_equal(other[chunk], data[chunk])
+                            other.flush()
+                    held, release = threading.Event(), threading.Event()
+                    hold = self._hold_accepted_bodies(name, 0 if before else 2, held, release)
+                    state = {'served': 0, 'denied': [], 'target': 0}
+                    lock = threading.Lock()
+
+                    def hook(handler):
+                        if handler.path != f'/{name}/c/0/0/0':
+                            return False
+                        start = self._range_start(handler)
+                        with lock:
+                            if (before or release.is_set()) and state['served'] >= target:
+                                state['denied'].append(handler.headers.get('Range'))
+                                handler.send_error(403)
+                                return True
+                            if start is not None and handler.headers.get('If-Match'):
+                                last = int(handler.headers['Range'].split('-')[1])
+                                if start <= 64 * target <= last:
+                                    state['target'] += 1  # the other reader's request
+                                else:
+                                    state['served'] += (last - start + 1) // 64
+                        return hold(handler)
+
+                    self.server.request_hook = hook
+                    selections = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(target + 1)]
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, memory, 1) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            read = pool.submit(reader.read_many, selections)
+                            if not before:
+                                self.assertTrue(held.wait(timeout=10))
+                                with self._open_cached(url, kind, self.cache / name, memory, 1) as other:
+                                    np.testing.assert_array_equal(other[chunk], data[chunk])
+                                    other.flush()
+                                release.set()
+                            out = read.result(timeout=10)
+                            for i, values in enumerate(out):
+                                np.testing.assert_array_equal(values, data[:, :, 4 * i:4 * i + 4])
+                        self.assertEqual(state['denied'], [])
+                        self.assertEqual(state['target'], 0 if before else 1)  # only the other reader's
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
 
     def test_batched_read_reports_activity_meter(self):
         """A batched read reports its network requests and disk hits to an ActivityMeter (#2849):

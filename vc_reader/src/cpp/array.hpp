@@ -896,7 +896,7 @@ private:
     // further chunk is started and Cancelled is thrown; `resolved` (when given) then
     // marks the chunks resolved before it. A read of several chunks of a remote sharded
     // store reads each shard's payloads from one shard revision. Without `cancel`, its
-    // chunks run in groups of ZarrStorage::max_batch_chunks (see run_group).
+    // chunks run in groups of ZarrStorage::max_batch_chunks (see run_batched).
     void run(std::vector<Work>& work, const std::vector<Index>& out_strides, const PointOp* op,
              const BoxOutput* output = nullptr, bool stream = false, const std::atomic<bool>* cancel = nullptr,
              std::vector<std::uint8_t>* resolved = nullptr)
@@ -916,15 +916,7 @@ private:
         if (session && !cancel && !stream && (!op || !op->miss) && work.size() > 1 && source_->can_batch() &&
             chunk_bytes_ <= ZarrStorage::max_merged_bytes && !spec_.caller_thread_only &&
             !channel_policy_->enabled.load(std::memory_order_acquire)) {
-            for (const auto& item : work) {
-                auto [path, inner] = source_->locate_chunk(item.idx);
-                session->plan_position(std::move(path), inner);
-            }
-            constexpr auto group = ZarrStorage::max_batch_chunks;
-            pool_->parallel_for((work.size() + group - 1) / group, [&](std::size_t g) {
-                run_group(std::span<const Work>(work).subspan(g * group, std::min(group, work.size() - g * group)),
-                          out_strides, op, output, *session);
-            });
+            run_batched(work, out_strides, op, output, *session);
             return;
         }
         ZarrStorage::ReadSession* const read_session = session ? &*session : nullptr;
@@ -2159,110 +2151,211 @@ private:
         return false;
     }
 
-    // One group of a batched read: at most ZarrStorage::max_batch_chunks chunks, in read
-    // order. Groups run concurrently on the pool, as single chunks do in `resolve`, so a
-    // chunk is never looked up later than it would be there. Each chunk is looked up
-    // exactly as `resolve` does, up to the source request. The misses this group owns are
-    // then read with coalesced ranges under the read's session. Only after that does the
-    // group wait for chunks another reader is loading, so waits between groups and
-    // readers never form a cycle.
-    void run_group(std::span<const Work> items, const std::vector<Index>& out_strides, const PointOp* op,
-                   const BoxOutput* output, ZarrStorage::ReadSession& session)
+    // A chunk of a batched read, from its lookup to its result.
+    struct BatchSlot {
+        std::string key;
+        std::optional<FlightClaim> claim;  // owned: this read loads it; otherwise joined
+        std::exception_ptr error;
+    };
+
+    static void fail_slot(BatchSlot& slot, std::exception_ptr error)
     {
-        struct Slot {
-            std::string key;
-            std::optional<FlightClaim> claim;
-            std::exception_ptr error;
-        };
-        std::array<Slot, ZarrStorage::max_batch_chunks> chunks;
-        const auto fail = [](Slot& slot, std::exception_ptr error) {
-            slot.error = error;
-            if (slot.claim && slot.claim->owner()) {
-                try {
-                    slot.claim->resolve([&]() -> std::shared_ptr<const ChunkLoad> { std::rethrow_exception(error); });
-                } catch (...) {}
-            }
-            slot.claim.reset();
-        };
-        pool_->parallel_for(items.size(), [&](std::size_t i) {
-            auto& slot = chunks[i];
-            const auto& w = items[i];
+        slot.error = error;
+        if (slot.claim && slot.claim->owner()) {
             try {
-                slot.key = key(w.idx);
-                const auto ck = spec_.identity + "|" + slot.key;
-                if (serve_local(w, slot.key, ck, false, false, out_strides, op, output))
-                    return;
-                if (auto value = cached_chunk(w.idx, slot.key, ck)) {
-                    apply(*value, w, out_strides, op, output);
-                    return;
+                slot.claim->resolve([&]() -> std::shared_ptr<const ChunkLoad> { std::rethrow_exception(error); });
+            } catch (...) {}
+        }
+        slot.claim.reset();
+    }
+
+    // Orders each shard's payload requests after its cache lookups. A later group can find a
+    // chunk that another reader cached after this read's earlier ranges were accepted, and
+    // the cached bytes carry no revision. So the read sends its last payload request for a
+    // shard only once every group has looked up that shard's chunks: the request's If-Match
+    // then checks the read's shard revision after every cache hit it serves from that shard,
+    // as a per-chunk read's later requests do. A group that is not the last to look up a
+    // shard defers one of its misses of that shard (its tail) to the group that is. The tail
+    // kept is the miss nearest, by inner position, to the groups still looking up, so that it
+    // usually joins their ranges.
+    struct BatchTails {
+        struct Span { std::size_t group, lo, hi; bool looked_up = false; };
+        struct Shard { std::vector<Span> spans; std::size_t pending = 0; std::optional<std::size_t> tail; };
+        std::mutex mutex;
+        std::unordered_map<std::string, std::size_t> ids;
+        std::vector<Shard> shards;
+        std::vector<std::size_t> shard_of, inner_of;  // by item
+
+        // Items are added in read order, so a shard's spans are in group order.
+        void add(std::size_t group, std::string path, std::size_t inner)
+        {
+            const auto [it, added] = ids.try_emplace(std::move(path), shards.size());
+            if (added) shards.emplace_back();
+            auto& shard = shards[it->second];
+            if (shard.spans.empty() || shard.spans.back().group != group) {
+                shard.spans.push_back({group, inner, inner});
+                ++shard.pending;
+            } else {
+                shard.spans.back().lo = std::min(shard.spans.back().lo, inner);
+                shard.spans.back().hi = std::max(shard.spans.back().hi, inner);
+            }
+            shard_of.push_back(it->second);
+            inner_of.push_back(inner);
+        }
+
+        // Called once by each group after its lookups, with the items it owns. Returns the
+        // items the group requests now: its own misses, less a tail it keeps, plus at most one
+        // tail per shard that earlier groups left to it, so at most twice the group size.
+        std::vector<std::size_t> settle(std::size_t group, std::size_t first, std::size_t last,
+                                        const std::vector<std::size_t>& owned)
+        {
+            std::vector<std::size_t> touched, fetch;
+            for (auto i = first; i < last; ++i)
+                if (std::find(touched.begin(), touched.end(), shard_of[i]) == touched.end())
+                    touched.push_back(shard_of[i]);
+            std::lock_guard lock(mutex);
+            for (const auto s : touched) {
+                auto& shard = shards[s];
+                std::find_if(shard.spans.begin(), shard.spans.end(),
+                             [&](const Span& span) { return span.group == group; })->looked_up = true;
+                --shard.pending;
+                std::vector<std::size_t> misses;
+                for (const auto i : owned)
+                    if (shard_of[i] == s) misses.push_back(i);
+                if (!shard.pending) {
+                    if (shard.tail) fetch.push_back(*std::exchange(shard.tail, std::nullopt));
+                    fetch.insert(fetch.end(), misses.begin(), misses.end());
+                    continue;
                 }
-                auto& claim = slot.claim.emplace(channel_policy_->reads.acquire(flight_key(ck)));
-                if (!claim.owner())
-                    return;  // another reader is loading it
-                bool skipped_store = false;
-                auto value = cached_chunk(w.idx, slot.key, ck);
-                if (!value)
-                    value = disk_chunk(slot.key, ck, false, skipped_store);
-                if (!value)
-                    return;  // read below
-                const auto loaded = claim.resolve([&] { return chunk_result(true, *value); });
-                slot.claim.reset();
-                apply(loaded->whole, w, out_strides, op, output);
-            } catch (...) {
-                fail(slot, std::current_exception());
+                if (misses.empty())
+                    continue;
+                const auto distance = [&](std::size_t item) {
+                    auto best = std::numeric_limits<std::size_t>::max();
+                    for (const auto& span : shard.spans)
+                        if (!span.looked_up) {
+                            const auto x = inner_of[item];
+                            best = std::min(best, x < span.lo ? span.lo - x : x > span.hi ? x - span.hi : 0);
+                        }
+                    return best;
+                };
+                const auto [low, high] = std::minmax_element(misses.begin(), misses.end(),
+                    [&](std::size_t a, std::size_t b) { return inner_of[a] < inner_of[b]; });
+                const auto candidate = distance(*low) < distance(*high) ? *low : *high;
+                if (shard.tail && distance(candidate) >= distance(*shard.tail)) {
+                    fetch.insert(fetch.end(), misses.begin(), misses.end());
+                    continue;
+                }
+                if (shard.tail) fetch.push_back(*shard.tail);
+                shard.tail = candidate;
+                for (const auto i : misses)
+                    if (i != candidate) fetch.push_back(i);
             }
-        });
-        std::vector<std::string> keys;
-        std::vector<std::size_t> owned;
-        for (std::size_t i = 0; i < items.size(); ++i)
-            if (chunks[i].claim && chunks[i].claim->owner()) {
-                keys.push_back(chunks[i].key);
-                owned.push_back(i);
-            }
-        if (!keys.empty()) {
-            try {
-                source_->read_batch(keys, *pool_, [&](std::size_t j, ZarrStorage::BatchChunkResult result) {
-                    auto& slot = chunks[owned[j]];
-                    if (result.error) {
-                        fail(slot, result.error);
+            return fetch;
+        }
+    };
+
+    // A batched read: chunks in groups of at most ZarrStorage::max_batch_chunks, in read
+    // order. Groups run concurrently on the pool, as single chunks do in `resolve`, so a
+    // chunk is never looked up later than it would be there. Each chunk is looked up exactly
+    // as `resolve` does, up to the source request. Each group then reads the misses it owns
+    // with coalesced ranges under the read's session, in the order BatchTails sets. Only
+    // after every group has done so does the read wait for chunks another reader is loading,
+    // so waits between groups and readers never form a cycle.
+    void run_batched(std::vector<Work>& work, const std::vector<Index>& out_strides, const PointOp* op,
+                     const BoxOutput* output, ZarrStorage::ReadSession& session)
+    {
+        constexpr auto group = ZarrStorage::max_batch_chunks;
+        BatchTails tails;
+        for (std::size_t i = 0; i < work.size(); ++i) {
+            auto [path, inner] = source_->locate_chunk(work[i].idx);
+            session.plan_position(path, inner);
+            tails.add(i / group, std::move(path), inner);
+        }
+        std::vector<BatchSlot> slots(work.size());
+        pool_->parallel_for((work.size() + group - 1) / group, [&](std::size_t g) {
+            const auto first = g * group, last = std::min(work.size(), first + group);
+            pool_->parallel_for(last - first, [&](std::size_t j) {
+                auto& slot = slots[first + j];
+                const auto& w = work[first + j];
+                try {
+                    slot.key = key(w.idx);
+                    const auto ck = spec_.identity + "|" + slot.key;
+                    if (serve_local(w, slot.key, ck, false, false, out_strides, op, output))
+                        return;
+                    if (auto value = cached_chunk(w.idx, slot.key, ck)) {
+                        apply(*value, w, out_strides, op, output);
                         return;
                     }
-                    try {
-                        const auto loaded = slot.claim->resolve([&] {
-                            auto chunk = fetched(slot.key, std::move(result.body), result.found);
-                            if (cache_) cache_->put(spec_.identity + "|" + slot.key, chunk);
-                            return chunk_result(true, std::move(chunk), std::move(result.revision));
-                        });
-                        slot.claim.reset();
-                        apply(loaded->whole, items[owned[j]], out_strides, op, output);
-                    } catch (...) {
-                        fail(slot, std::current_exception());
-                    }
-                }, &session);
-            } catch (...) {
-                const auto error = std::current_exception();
-                for (auto i : owned)
-                    if (chunks[i].claim) fail(chunks[i], error);
+                    auto& claim = slot.claim.emplace(channel_policy_->reads.acquire(flight_key(ck)));
+                    if (!claim.owner())
+                        return;  // another reader is loading it
+                    bool skipped_store = false;
+                    auto value = cached_chunk(w.idx, slot.key, ck);
+                    if (!value)
+                        value = disk_chunk(slot.key, ck, false, skipped_store);
+                    if (!value)
+                        return;  // read below
+                    const auto loaded = claim.resolve([&] { return chunk_result(true, *value); });
+                    slot.claim.reset();
+                    apply(loaded->whole, w, out_strides, op, output);
+                } catch (...) {
+                    fail_slot(slot, std::current_exception());
+                }
+            });
+            std::vector<std::size_t> owned;
+            for (auto i = first; i < last; ++i)
+                if (slots[i].claim && slots[i].claim->owner())
+                    owned.push_back(i);
+            // One request batch per group, as without tails: a tail joins the ranges of the
+            // group that requests it, however many chunks that group has of the shard.
+            const auto part = tails.settle(g, first, last, owned);
+            if (!part.empty()) {
+                std::vector<std::string> keys;
+                for (const auto i : part)
+                    keys.push_back(slots[i].key);
+                try {
+                    source_->read_batch(keys, *pool_, [&](std::size_t j, ZarrStorage::BatchChunkResult result) {
+                        auto& slot = slots[part[j]];
+                        if (result.error) {
+                            fail_slot(slot, result.error);
+                            return;
+                        }
+                        try {
+                            const auto loaded = slot.claim->resolve([&] {
+                                auto chunk = fetched(slot.key, std::move(result.body), result.found);
+                                if (cache_) cache_->put(spec_.identity + "|" + slot.key, chunk);
+                                return chunk_result(true, std::move(chunk), std::move(result.revision));
+                            });
+                            slot.claim.reset();
+                            apply(loaded->whole, work[part[j]], out_strides, op, output);
+                        } catch (...) {
+                            fail_slot(slot, std::current_exception());
+                        }
+                    }, &session);
+                } catch (...) {
+                    const auto error = std::current_exception();
+                    for (const auto i : part)
+                        if (slots[i].claim) fail_slot(slots[i], error);
+                }
             }
-        }
-        const auto joined = [](const Slot& slot) { return bool(slot.claim); };
-        if (std::any_of(chunks.begin(), chunks.begin() + items.size(), joined)) {
-            pool_->parallel_for(items.size(), [&](std::size_t i) {
-                auto& slot = chunks[i];
+        });
+        if (std::any_of(slots.begin(), slots.end(), [](const BatchSlot& slot) { return bool(slot.claim); })) {
+            pool_->parallel_for(work.size(), [&](std::size_t i) {
+                auto& slot = slots[i];
                 if (!slot.claim)
                     return;
                 try {
-                    const auto [found, chunk] = full_span(items[i].idx, false, &session, std::move(slot.claim));
+                    const auto [found, chunk] = full_span(work[i].idx, false, &session, std::move(slot.claim));
                     slot.claim.reset();
                     if (found)
-                        apply(chunk, items[i], out_strides, op, output);
+                        apply(chunk, work[i], out_strides, op, output);
                 } catch (...) {
                     slot.claim.reset();
                     slot.error = std::current_exception();
                 }
             });
         }
-        for (const auto& slot : chunks)
+        for (const auto& slot : slots)
             if (slot.error) std::rethrow_exception(slot.error);
     }
 
@@ -2308,7 +2401,7 @@ private:
 
     // All whole-chunk loads, including local decoded layers, share the same
     // per-key producer as selected-plane loads. Hot hits bypass coordination.
-    // `joined` is a claim on another reader's load of this chunk, taken by run_group.
+    // `joined` is a claim on another reader's load of this chunk, taken by run_batched.
     std::pair<bool,ChunkPtr> full_span(const Index& idx,bool cached_only,ZarrStorage::ReadSession* session=nullptr,
                                        std::optional<FlightClaim> joined={})
     {
@@ -2337,20 +2430,9 @@ private:
                 auto claim=joined?std::move(*joined):channel_policy_->reads.acquire(flight_key(ck));
                 joined.reset();
                 if(cached_only&&!claim.owner())return {false,nullptr};
-                if(claim.owner())loaded=claim.resolve(produce);
-                else try {
-                    loaded=claim.resolve(produce);
-                } catch(const HttpRangeChanged&) {
-                    throw;  // the shard changed: a fill made meanwhile may hold either revision
-                } catch(...) {
-                    // A fill that reached this reader's caches while the other load ran is
-                    // used instead of that load's error.
-                    bool skipped_store=false;
-                    auto value=cached_chunk(idx,k,ck);
-                    if(!value)value=disk_chunk(k,ck,cached_only,skipped_store);
-                    if(!value)throw;
-                    return {true,*value};
-                }
+                // A joined load's error is this read's error. A fill that reached the caches
+                // while that load ran has no known revision, so it is not used instead.
+                loaded=claim.resolve(produce);
             }
             if(!loaded->available) {
                 if(cached_only)return {false,nullptr};
