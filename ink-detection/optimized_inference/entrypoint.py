@@ -405,6 +405,12 @@ def load_layers_to_numpy(layer_paths: List[str]) -> np.ndarray:
     return stacked_layers
 
 
+def _epoch_key(path: str):
+    import re
+    m = re.search(r"epoch=(\d+)", os.path.basename(path))
+    return (int(m.group(1)) if m else -1, os.path.basename(path))
+
+
 def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[WorkflowProfiler] = None) -> str:
     """
     Resolve model weights by checking S3 registry first, then fall back to Hugging Face.
@@ -423,8 +429,8 @@ def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[Wo
         for ext in order:
             matches = [w for w in weights if w.lower().endswith(ext)]
             if matches:
-                return sorted(matches)[0]
-        return sorted(weights)[0]
+                return max(matches, key=_epoch_key)
+        return max(weights, key=_epoch_key)
 
     # 1) Try S3 registry first
     logger.info(
@@ -453,7 +459,8 @@ def download_model_weights(model_name: str, dest_dir: str, profiler: Optional[Wo
     # 2) Fall back to Hugging Face
     logger.info(f"Downloading model from Hugging Face: {model_name}")
     with scoped_timer(profiler, "download_seconds", flag=FLAG_ESTIMATED):
-        local_dir = snapshot_download(repo_id=model_name, local_dir=dest_dir, local_dir_use_symlinks=False)
+        # The cache's per-revision snapshot holds only that revision's files; a shared local_dir keeps stale ones.
+        local_dir = snapshot_download(repo_id=model_name, cache_dir=dest_dir)
     candidates = []
     for root, _, files in os.walk(local_dir):
         for f in files:
