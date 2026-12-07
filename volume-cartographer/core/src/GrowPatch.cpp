@@ -802,11 +802,36 @@ struct LossSettings {
         double clearance_weight = 1.0;
     } reference_raycast;
 
+    struct MergerLockSettings {
+        bool enable = false;
+        double max_snap_dist = 4.0;
+        double max_seg_turn_deg = 22.0;
+        double max_bend_deg = 12.0;
+        double max_normal_jump_vx = 4.2;
+        double extrap_deadzone_vx = 1.5;
+        double extrap_weight = 0.5;
+        bool ct_gap_enable = false;
+        double ct_sheet_min = 65.0;
+        double ct_gap_drop = 35.0;
+        int warmup_gens = 4;
+
+        double straight_cos_th() const {
+            return enable ? std::cos(max_bend_deg * 3.14159265358979323846 / 180.0)
+                          : StraightLoss::kStraightAngleCosThreshold;
+        }
+        double snap_seg_turn_cos() const {
+            return enable ? std::cos(max_seg_turn_deg * 3.14159265358979323846 / 180.0) : -1.0;
+        }
+        double effective_snap_range() const {
+            return enable ? max_snap_dist : 16.0;
+        }
+    } merger_lock;
+
     bool reference_raycast_enabled() const {
         return reference_raycast.surface && w[LossType::REFERENCE_RAY] > 0.0f;
     }
 
-    void applyJsonWeights(const nlohmann::json& params) {
+    void applyJsonWeights(const nlohmann::json& params, bool is_resume = false) {
         const auto set_weight = [&](const char* key, LossType type) {
             if (!params.contains(key) || params[key].is_null()) {
                 return;
@@ -825,6 +850,27 @@ struct LossSettings {
         set_weight("sdir_weight", LossType::SDIR);
         set_weight("correction_weight", LossType::CORRECTION);
         set_weight("reference_ray_weight", LossType::REFERENCE_RAY);
+
+        merger_lock.enable = params.value("merger_lock_enable", false);
+        merger_lock.max_snap_dist = std::max(0.5, params.value("merger_max_snap_dist", 4.0));
+        merger_lock.max_seg_turn_deg = std::clamp(params.value("merger_max_seg_turn_deg", 22.0), 5.0, 89.0);
+        merger_lock.max_bend_deg = std::clamp(params.value("merger_max_bend_deg", 12.0), 3.0, 45.0);
+        merger_lock.max_normal_jump_vx = std::max(0.5, params.value("merger_max_normal_jump_vx", 4.2));
+        merger_lock.extrap_deadzone_vx = std::max(0.0, params.value("merger_extrap_deadzone_vx", 1.5));
+        merger_lock.extrap_weight = std::max(0.0, params.value("merger_extrap_weight", 0.5));
+        merger_lock.ct_gap_enable = params.value("merger_ct_gap_enable", false);
+        merger_lock.ct_sheet_min = params.value("merger_ct_sheet_min", 65.0);
+        merger_lock.ct_gap_drop = params.value("merger_ct_gap_drop", 35.0);
+
+        const int default_warmup = is_resume ? 0 : 4;
+        merger_lock.warmup_gens = default_warmup;
+        if (params.contains("merger_warmup_gens") && !params["merger_warmup_gens"].is_null()) {
+            if (params["merger_warmup_gens"].is_number_integer()) {
+                merger_lock.warmup_gens = std::max(0, params["merger_warmup_gens"].get<int>());
+            } else {
+                std::cerr << "merger_warmup_gens must be an integer; using default " << default_warmup << std::endl;
+            }
+        }
     }
 
     float operator()(LossType type, const cv::Vec2i& p) const {
@@ -1132,7 +1178,7 @@ static int gen_straight_loss(ceres::Problem &problem, const cv::Vec2i &p, const 
         return 0;
     }
 
-    problem.AddResidualBlock(StraightLoss::Create(settings(LossType::STRAIGHT, p)), nullptr, &params.dpoints(p+o1)[0], &params.dpoints(p+o2)[0], &params.dpoints(p+o3)[0]);
+    problem.AddResidualBlock(StraightLoss::Create(settings(LossType::STRAIGHT, p), settings.merger_lock.straight_cos_th()), nullptr, &params.dpoints(p+o1)[0], &params.dpoints(p+o2)[0], &params.dpoints(p+o3)[0]);
 
     return 1;
 }
@@ -1387,14 +1433,17 @@ static int gen_normal_loss(ceres::Problem &problem, const cv::Vec2i &p, TracePar
             // bool direction_aware = (i == 0); // XY plane
 
             bool direction_aware = false; // this is not that simple ...
+            const double ml_snap_range = settings.merger_lock.effective_snap_range();
+            const double ml_turn_cos = settings.merger_lock.snap_seg_turn_cos();
+            const bool ml_coast = settings.merger_lock.enable;
             // Loss with p as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max), nullptr, pA, pB1, pB2, pC);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pA, pB1, pB2, pC);
             // Loss with p_br as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max), nullptr, pC, pB2, pB1, pA);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pC, pB2, pB1, pA);
             // Loss with p_tr as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max), nullptr, pB1, pC, pA, pB2);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pB1, pC, pA, pB2);
             // Loss with p_bl as base point A
-            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max), nullptr, pB2, pA, pC, pB1);
+            problem.AddResidualBlock(NormalConstraintPlane::Create(*trace_data.ngv, i, settings(LossType::NORMAL, p), settings(LossType::SNAP, p), direction_aware, settings.z_min, settings.z_max, false, ml_snap_range, ml_turn_cos, ml_coast), nullptr, pB2, pA, pC, pB1);
             count += 4;
         }
     }
@@ -1613,19 +1662,31 @@ static cv::Vec3d compute_surface_normal_at(
     cv::Vec3d tangent_h(0,0,0), tangent_v(0,0,0);
     bool has_h = false, has_v = false;
 
-    // Horizontal tangent
+    // Horizontal tangent (central diff preferred; 1-sided fallback for frontier vertices)
     cv::Vec2i left = {p[0], p[1] - 1};
     cv::Vec2i right = {p[0], p[1] + 1};
     if (is_valid(left) && is_valid(right)) {
         tangent_h = dpoints(right) - dpoints(left);
         has_h = true;
+    } else if (is_valid(p) && is_valid(left)) {
+        tangent_h = dpoints(p) - dpoints(left);
+        has_h = true;
+    } else if (is_valid(p) && is_valid(right)) {
+        tangent_h = dpoints(right) - dpoints(p);
+        has_h = true;
     }
 
-    // Vertical tangent
+    // Vertical tangent (central diff preferred; 1-sided fallback for frontier vertices)
     cv::Vec2i up = {p[0] - 1, p[1]};
     cv::Vec2i down = {p[0] + 1, p[1]};
     if (is_valid(up) && is_valid(down)) {
         tangent_v = dpoints(down) - dpoints(up);
+        has_v = true;
+    } else if (is_valid(p) && is_valid(up)) {
+        tangent_v = dpoints(p) - dpoints(up);
+        has_v = true;
+    } else if (is_valid(p) && is_valid(down)) {
+        tangent_v = dpoints(down) - dpoints(p);
         has_v = true;
     }
 
@@ -1783,7 +1844,7 @@ void masked_blur(cv::Mat_<T>& img, const cv::Mat_<uchar>& mask) {
 static void local_optimization(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, LossSettings &settings, int flags);
 
 //optimize within a radius, setting edge points to constant
-static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data)
+static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParameters &params, const TraceData &trace_data, const LossSettings::MergerLockSettings &ml)
 {
     // check that a two pixel border is 1
     for (int y = 0; y < roi.height; ++y) {
@@ -1813,6 +1874,7 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
     }
 
     LossSettings base;
+    base.merger_lock = ml;
     base[NORMAL] = 10.0;
     LossSettings nosnap = base;
     nosnap[SNAP] = 0;
@@ -1827,6 +1889,7 @@ static bool inpaint(const cv::Rect &roi, const cv::Mat_<uchar> &mask, TraceParam
     lowsnap[SNAP] = base[SNAP];
     local_optimization(roi, mask, params, trace_data, lowsnap, LOSS_DIST | LOSS_STRAIGHT | LOSS_NORMALSNAP);
     LossSettings default_settings;
+    default_settings.merger_lock = ml;
     local_optimization(roi, mask, params, trace_data, default_settings, LOSS_DIST | LOSS_STRAIGHT | LOSS_NORMALSNAP);
 
     return true;
@@ -2139,7 +2202,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
     }
     LossSettings loss_settings;
-    loss_settings.applyJsonWeights(params);
+    loss_settings.applyJsonWeights(params, resume_surf != nullptr);
 
     std::unique_ptr<QuadSurface> reference_surface;
     if (params.contains("reference_surface")) {
@@ -2301,12 +2364,34 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
               << " REFERENCE_RAY: " << loss_settings.w[LossType::REFERENCE_RAY]
               << " SDIR: " << loss_settings.w[LossType::SDIR]
               << std::endl;
+    if (loss_settings.merger_lock.enable) {
+        std::cout << "Merger-Safe Sheet Lock ENABLED (max_snap=" << loss_settings.merger_lock.max_snap_dist
+                  << ", max_turn_deg=" << loss_settings.merger_lock.max_seg_turn_deg
+                  << ", max_bend_deg=" << loss_settings.merger_lock.max_bend_deg
+                  << ", max_normal_jump=" << loss_settings.merger_lock.max_normal_jump_vx
+                  << ", warmup_gens=" << loss_settings.merger_lock.warmup_gens
+                  << ", ct_gap=" << (loss_settings.merger_lock.ct_gap_enable ? "on" : "off")
+                  << " [min=" << loss_settings.merger_lock.ct_sheet_min
+                  << ", drop=" << loss_settings.merger_lock.ct_gap_drop << "])" << std::endl;
+    }
+    std::atomic<uint64_t> ml_extrap_inits{0};
+    std::atomic<uint64_t> ml_rejected_normal_jump{0};
+    std::atomic<uint64_t> ml_rejected_ct_gap{0};
     loss_settings.z_min = params.value("z_min", -1);
     loss_settings.z_max = params.value("z_max", std::numeric_limits<int>::max());
     loss_settings.y_min = params.value("y_min", -1);
     loss_settings.y_max = params.value("y_max", std::numeric_limits<int>::max());
     loss_settings.x_min = params.value("x_min", -1);
     loss_settings.x_max = params.value("x_max", std::numeric_limits<int>::max());
+    const int warmup_until_gen = start_gen + loss_settings.merger_lock.warmup_gens;
+    LossSettings warmup_loss_settings = loss_settings;
+    warmup_loss_settings.merger_lock.enable = false;
+    auto active_loss_for_gen = [&](int gen) -> LossSettings& {
+        const bool in_warmup = loss_settings.merger_lock.enable &&
+                               (loss_settings.merger_lock.warmup_gens > 0) &&
+                               (gen <= warmup_until_gen);
+        return in_warmup ? warmup_loss_settings : loss_settings;
+    };
     ALifeTime f_timer("empty space tracing\n");
 
 
@@ -2516,7 +2601,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 did_inpaint = inpaint(cv::Rect(0, 0, roi.width, roi.height),
                                       inpaint_mask,
                                       local_params,
-                                      trace_data);
+                                      trace_data,
+                                      loss_settings.merger_lock);
                 if (!did_inpaint) {
                     msg << "skip ROI inpaint: mask border check failed for roi " << roi;
                 }
@@ -2587,6 +2673,19 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         // ROI-only inpainting runs no growth generations, so time_limit_s does not apply.
         surf->meta["stop_reason"] = "roi_inpaint";
         surf->meta["elapsed_time_s"] = f_timer.seconds();
+        if (loss_settings.merger_lock.enable) {
+            surf->meta["merger_lock_stats"] = {
+                {"extrap_inits", ml_extrap_inits.load()},
+                {"rejected_normal_jump", ml_rejected_normal_jump.load()},
+                {"rejected_ct_gap", ml_rejected_ct_gap.load()},
+                {"max_snap_dist", loss_settings.merger_lock.max_snap_dist},
+                {"max_seg_turn_deg", loss_settings.merger_lock.max_seg_turn_deg},
+                {"max_bend_deg", loss_settings.merger_lock.max_bend_deg},
+                {"max_normal_jump_vx", loss_settings.merger_lock.max_normal_jump_vx},
+                {"ct_gap_enable", loss_settings.merger_lock.ct_gap_enable},
+                {"warmup_gens", loss_settings.merger_lock.warmup_gens}
+            };
+        }
 
         delete timer;
         const cv::Size exact_output_size = exact_growth_output_size(
@@ -2731,6 +2830,19 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             surf->meta["seed"] = std::move(seed_arr);
         }
         surf->meta["elapsed_time_s"] = f_timer.seconds();
+        if (loss_settings.merger_lock.enable) {
+            surf->meta["merger_lock_stats"] = {
+                {"extrap_inits", ml_extrap_inits.load()},
+                {"rejected_normal_jump", ml_rejected_normal_jump.load()},
+                {"rejected_ct_gap", ml_rejected_ct_gap.load()},
+                {"max_snap_dist", loss_settings.merger_lock.max_snap_dist},
+                {"max_seg_turn_deg", loss_settings.merger_lock.max_seg_turn_deg},
+                {"max_bend_deg", loss_settings.merger_lock.max_bend_deg},
+                {"max_normal_jump_vx", loss_settings.merger_lock.max_normal_jump_vx},
+                {"ct_gap_enable", loss_settings.merger_lock.ct_gap_enable},
+                {"warmup_gens", loss_settings.merger_lock.warmup_gens}
+            };
+        }
         if (resume_surf && !resume_surf->id.empty()) {
             surf->meta["seed_surface_id"] = resume_surf->objectUuid().empty()
                 ? resume_surf->id : resume_surf->objectUuid();
@@ -3017,10 +3129,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             }
         }
 
-        // Rebuild fringe from valid points
+        // Populate surface_normals for imported resume points and rebuild fringe
         for (int j = used_area.y; j < used_area.br().y; ++j) {
             for (int i = used_area.x; i < used_area.br().x; ++i) {
                 if (trace_params.state(j, i) & STATE_LOC_VALID) {
+                    update_surface_normal({j, i}, trace_params.dpoints, trace_params.state, surface_normals);
                     fringe.push_back({j, i});
                 }
             }
@@ -3123,14 +3236,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     //just continue on resume no additional global opt
     if (!resume_surf) {
         if (!neural_tracer) {
-            local_optimization(8, {y0,x0}, trace_params, trace_data, loss_settings, true);
+            local_optimization(8, {y0,x0}, trace_params, trace_data, active_loss_for_gen(generation), true);
         }
     }
     else
     {
         if (params.value("resume_opt", std::string("skip")) == "global") {
             std::cout << "global opt" << std::endl;
-            local_optimization(100, {y0,x0}, trace_params, trace_data, loss_settings, false, true);
+            local_optimization(100, {y0,x0}, trace_params, trace_data, active_loss_for_gen(generation), false, true);
         }
         else if (params.value("resume_opt", std::string("skip")) == "local") {
             int opt_step = params.value("resume_local_opt_step", 16);
@@ -3182,7 +3295,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     if (p[0] == -1)
                         break;
 
-                    local_optimization(opt_radius, p, trace_params, trace_data, loss_settings, true, false, &resume_local_config, &timing_accum);
+                    local_optimization(opt_radius, p, trace_params, trace_data, active_loss_for_gen(generation), true, false, &resume_local_config, &timing_accum);
                     done++;
 #pragma omp critical
                     {
@@ -3285,7 +3398,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     // std::cout << "Inpainting hole at " << roi << " - " << inpaint_count << "+" << inpaint_skip << "/" << contours.size() << std::endl;
                     bool did_inpaint = false;
                     try {
-                        did_inpaint = inpaint(roi, inpaint_mask, trace_params, trace_data);
+                        did_inpaint = inpaint(roi, inpaint_mask, trace_params, trace_data, loss_settings.merger_lock);
                     } catch (const cv::Exception& ex) {
     #pragma omp atomic
                         inpaint_skip++;
@@ -3462,7 +3575,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         const cv::Vec2i candidate = p + n;
                         if (is_inside_used_area(candidate)) {
                             append_candidate(candidate);
-                        } else if (resume_surf) {
+                        } else if (resume_surf || loss_settings.merger_lock.enable) {
                             outward_candidates.push_back(candidate);
                         }
                     }
@@ -3491,6 +3604,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
         int succ_gen = 0;
         std::vector<cv::Vec2i> succ_gen_ps;
+        LossSettings& gen_loss = active_loss_for_gen(generation);
 
         if (neural_tracer && generation > pre_neural_gens) {
             std::unordered_set<cv::Vec2i> cands_processed;  // subset of cands we've already passed to the neural tracer in this gen
@@ -3597,7 +3711,72 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
 
 
-                    cv::Vec3d init = trace_params.dpoints(best_l) + random_perturbation();
+                    const bool use_ml = gen_loss.merger_lock.enable;
+                    // Snapshot local patch around p so a rejected candidate leaves neighbors untouched
+                    const int snap_r = use_ml ? std::max(local_opt_r, 2) : 0;
+                    const int snap_y0 = std::max(0, p[0] - snap_r);
+                    const int snap_y1 = std::min(trace_params.dpoints.rows - 1, p[0] + snap_r);
+                    const int snap_x0 = std::max(0, p[1] - snap_r);
+                    const int snap_x1 = std::min(trace_params.dpoints.cols - 1, p[1] + snap_r);
+                    cv::Rect snap_rect(snap_x0, snap_y0, snap_x1 - snap_x0 + 1, snap_y1 - snap_y0 + 1);
+                    cv::Mat_<cv::Vec3d> saved_dpoints;
+                    cv::Mat_<uint8_t> saved_state;
+                    if (use_ml) {
+                        saved_dpoints.create(snap_rect.height, snap_rect.width);
+                        saved_state.create(snap_rect.height, snap_rect.width);
+                        for (int sy = snap_y0; sy <= snap_y1; ++sy) {
+                            const int dy = sy - p[0];
+                            for (int sx = snap_x0; sx <= snap_x1; ++sx) {
+                                const int dx = sx - p[1];
+                                if (dy * dy + dx * dx <= snap_r * snap_r) {
+                                    saved_dpoints(sy - snap_y0, sx - snap_x0) = trace_params.dpoints(sy, sx);
+                                    saved_state(sy - snap_y0, sx - snap_x0) = trace_params.state(sy, sx);
+                                }
+                            }
+                        }
+                    }
+
+                    bool has_extrap = false;
+                    cv::Vec3d p_extrap(0.0, 0.0, 0.0);
+                    cv::Vec3d n_ref(0.0, 0.0, 0.0);
+                    if (use_ml) {
+                        static const cv::Vec2i extrap_dirs[8] = {
+                            {1,0}, {-1,0}, {0,1}, {0,-1}, {1,1}, {1,-1}, {-1,1}, {-1,-1}
+                        };
+                        int n_ext = 0;
+                        for (const auto& d : extrap_dirs) {
+                            cv::Vec2i q1 = p - d;
+                            cv::Vec2i q2 = p - 2 * d;
+                            if (point_in_bounds(trace_params.state, q1) && point_in_bounds(trace_params.state, q2) &&
+                                (trace_params.state(q1) & STATE_LOC_VALID) && (trace_params.state(q2) & STATE_LOC_VALID)) {
+                                p_extrap += (2.0 * trace_params.dpoints(q1) - trace_params.dpoints(q2));
+                                ++n_ext;
+                            }
+                        }
+                        if (n_ext > 0) {
+                            p_extrap *= (1.0 / static_cast<double>(n_ext));
+                            has_extrap = true;
+                            ml_extrap_inits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        // Gather consistent local reference normal from adjacent valid vertices
+                        cv::Vec3d n_acc(0.0, 0.0, 0.0);
+                        for (const auto& q : srcs) {
+                            cv::Vec3d nq = surface_normals(q);
+                            if (cv::norm(nq) < 0.5) {
+                                nq = compute_surface_normal_at(q, trace_params.dpoints, trace_params.state, &surface_normals);
+                            }
+                            if (cv::norm(nq) > 0.5) {
+                                if (cv::norm(n_acc) > 1e-6 && nq.dot(n_acc) < 0.0) nq = -nq;
+                                n_acc += nq;
+                            }
+                        }
+                        double nlen = cv::norm(n_acc);
+                        if (nlen > 0.5) n_ref = n_acc / nlen;
+                    }
+
+                    cv::Vec3d init = has_extrap
+                        ? (p_extrap + random_perturbation(0.02))
+                        : (trace_params.dpoints(best_l) + random_perturbation());
                     trace_params.dpoints(p) = init;
 
                     ceres::Problem problem;
@@ -3605,7 +3784,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
                     int flags = LOSS_DIST | LOSS_STRAIGHT;
 
-                    add_losses(problem, p, trace_params, trace_data, loss_settings, flags);
+                    add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
+                    if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
+                        problem.AddResidualBlock(
+                            NormalOffsetPriorLoss::Create(p_extrap, n_ref,
+                                                          gen_loss.merger_lock.extrap_deadzone_vx,
+                                                          gen_loss.merger_lock.extrap_weight),
+                            nullptr, &trace_params.dpoints(p)[0]);
+                    }
 
                     std::vector<double*> parameter_blocks;
                     problem.GetParameterBlocks(&parameter_blocks);
@@ -3618,9 +3804,83 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     trace_data.seed_anchor.apply(problem);
                     ceres::Solve(options, &problem, &summary);
 
-                    local_optimization(1, p, trace_params, trace_data, loss_settings, true, false);
+                    local_optimization(1, p, trace_params, trace_data, gen_loss, true, false);
                     if (local_opt_r > 1)
-                        local_optimization(local_opt_r, p, trace_params, trace_data, loss_settings, true, false);
+                        local_optimization(local_opt_r, p, trace_params, trace_data, gen_loss, true, false);
+
+                    if (use_ml) {
+                        bool reject = false;
+                        bool reject_ct = false;
+                        const cv::Vec3d p_final = trace_params.dpoints(p);
+                        // Gate 1: curvature-safe normal-axis sheet-jump check
+                        // When 2-step extrapolation is available, (p_final - p_extrap).n_ref accounts for local slope.
+                        // Fall back to pre-solve neighbor positions (scaled 1.35x for diagonal steps) only when !has_extrap.
+                        if (cv::norm(n_ref) > 0.5) {
+                            if (has_extrap) {
+                                double nj_ext = std::abs((p_final - p_extrap).dot(n_ref));
+                                if (nj_ext > gen_loss.merger_lock.max_normal_jump_vx) {
+                                    reject = true;
+                                }
+                            } else {
+                                double min_ratio = std::numeric_limits<double>::max();
+                                for (const auto& q : srcs) {
+                                    cv::Vec3d q_pre = saved_dpoints(q[0] - snap_y0, q[1] - snap_x0);
+                                    double step_scale = (std::abs(p[0] - q[0]) + std::abs(p[1] - q[1]) >= 2) ? 1.35 : 1.0;
+                                    double nj = std::abs((p_final - q_pre).dot(n_ref));
+                                    min_ratio = std::min(min_ratio, nj / (gen_loss.merger_lock.max_normal_jump_vx * step_scale));
+                                }
+                                if (min_ratio > 1.0) {
+                                    reject = true;
+                                }
+                            }
+                        }
+                        // Gate 2: CT inter-lamina dark-gap barrier (skip when smooth extrapolation agrees within 1.0 vx)
+                        const bool nj_within_smooth = (cv::norm(n_ref) > 0.5 && has_extrap &&
+                                                       std::abs((p_final - p_extrap).dot(n_ref)) <= 1.0);
+                        if (!reject && !nj_within_smooth && gen_loss.merger_lock.ct_gap_enable && trace_data.raw_volume) {
+                            const cv::Vec3d p0 = trace_params.dpoints(best_l);
+                            constexpr int kSamples = 9;
+                            double zyx[kSamples * 3];
+                            float vals[kSamples];
+                            for (int si = 0; si < kSamples; ++si) {
+                                double t = static_cast<double>(si) / static_cast<double>(kSamples - 1);
+                                cv::Vec3d pt = p0 + t * (p_final - p0);
+                                zyx[si * 3 + 0] = pt[2];
+                                zyx[si * 3 + 1] = pt[1];
+                                zyx[si * 3 + 2] = pt[0];
+                            }
+                            vc::cuda::sampleLinear(*trace_data.raw_volume, kVolumeType,
+                                                   vc::cuda::toolReaderOf(*trace_data.raw_volume),
+                                                   zyx, kSamples, vals);
+                            double i_end = std::min(static_cast<double>(vals[0]), static_cast<double>(vals[kSamples - 1]));
+                            double i_mid_min = std::numeric_limits<double>::max();
+                            for (int si = 2; si <= kSamples - 3; ++si) {
+                                i_mid_min = std::min(i_mid_min, static_cast<double>(vals[si]));
+                            }
+                            if (i_end >= gen_loss.merger_lock.ct_sheet_min &&
+                                (i_end - i_mid_min) >= gen_loss.merger_lock.ct_gap_drop) {
+                                reject = true;
+                                reject_ct = true;
+                            }
+                        }
+                        if (reject) {
+                            for (int sy = snap_y0; sy <= snap_y1; ++sy) {
+                                const int dy = sy - p[0];
+                                for (int sx = snap_x0; sx <= snap_x1; ++sx) {
+                                    const int dx = sx - p[1];
+                                    if (dy * dy + dx * dx <= snap_r * snap_r) {
+                                        trace_params.dpoints(sy, sx) = saved_dpoints(sy - snap_y0, sx - snap_x0);
+                                        trace_params.state(sy, sx) = saved_state(sy - snap_y0, sx - snap_x0);
+                                    }
+                                }
+                            }
+                            trace_params.state(p) = 0;
+                            trace_params.dpoints(p) = cv::Vec3d(-1.0, -1.0, -1.0);
+                            if (reject_ct) ml_rejected_ct_gap.fetch_add(1, std::memory_order_relaxed);
+                            else ml_rejected_normal_jump.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                    }
 
                     generations(p) = generation;
 
@@ -3677,7 +3937,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     if (p[0] == -1)
                         break;
 
-                    local_optimization(8, p, trace_params, trace_data, loss_settings, true, false);
+                    local_optimization(8, p, trace_params, trace_data, gen_loss, true, false);
 
 #pragma omp atomic
                     done++;
@@ -3687,7 +3947,7 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         else {
             //we do the global opt only every 8 gens, as every add does a small local solve anyweays
             if (generation % 8 == 0) {
-                local_optimization(stop_gen+10, {y0,x0}, trace_params, trace_data, loss_settings, false, true);
+                local_optimization(stop_gen+10, {y0,x0}, trace_params, trace_data, gen_loss, false, true);
             }
         }
 
@@ -3750,6 +4010,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     } else {
         printf("generated surface %f vx^2 (cm^2 unknown: volume has no voxel size)\n",
                area_est_vx2);
+    }
+
+    if (loss_settings.merger_lock.enable) {
+        std::cout << "Merger-Safe Sheet Lock stats: extrap_inits=" << ml_extrap_inits.load()
+                  << " rejected_normal_jump=" << ml_rejected_normal_jump.load()
+                  << " rejected_ct_gap=" << ml_rejected_ct_gap.load() << std::endl;
     }
 
     return surf;
