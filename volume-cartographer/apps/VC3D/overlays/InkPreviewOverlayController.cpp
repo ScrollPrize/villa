@@ -2,6 +2,7 @@
 
 #include "../CState.hpp"
 #include "../OpenedVolumes.hpp"
+#include "../volume_viewers/CVolumeViewerView.hpp"
 #include "../volume_viewers/VolumeViewerBase.hpp"
 #include "ScalarOverlayImage.hpp"
 
@@ -14,6 +15,7 @@
 #include <vc_reader/zarr.hpp>
 
 #include <QCryptographicHash>
+#include <QEvent>
 #include <QFutureWatcher>
 #include <QRandomGenerator>
 #include <QTimer>
@@ -92,6 +94,14 @@ namespace {
 // The layers of canvas rectangle `pixels` at `offsets`, as a request body. Runs on a
 // worker: it reads the volume blocking, at one level, with linear interpolation, and
 // stops when `cancel` is set.
+// A view on screen: its own widget and every parent shown. A hidden view (a closed
+// dock, another tab) gets no preview work.
+bool viewShown(VolumeViewerBase* viewer)
+{
+    const QWidget* view = viewer ? viewer->graphicsView() : nullptr;
+    return view && view->isVisible();
+}
+
 Sampled sampleLayers(const std::shared_ptr<OpenedVolumes>& opened,
                      const std::shared_ptr<Volume>& volume,
                      int level,
@@ -356,6 +366,7 @@ void InkPreviewOverlayController::collectPrimitives(VolumeViewerBase* viewer, Ov
     }
     auto* surface = dynamic_cast<QuadSurface*>(viewer->currentSurface());
     _target = viewer;
+    watchView(viewer);
     if (volumetricView(viewer)) {
         const QString volumetric = QStringLiteral("volumetric");
         if (_seenKey != volumetric) {
@@ -401,6 +412,7 @@ void InkPreviewOverlayController::collectPrimitives(VolumeViewerBase* viewer, Ov
 void InkPreviewOverlayController::detachViewer(VolumeViewerBase* viewer)
 {
     if (viewer && viewer == _target) {
+        watchView(nullptr);
         _target = nullptr;
         cancelFlight();
     }
@@ -608,6 +620,10 @@ void InkPreviewOverlayController::startRequest()
     if (!isSegmentationView(viewer)) {
         return;
     }
+    if (!viewShown(viewer)) {
+        pauseHidden();
+        return;
+    }
     auto* surface = dynamic_cast<QuadSurface*>(viewer->currentSurface());
     if (volumetricView(viewer)) {
         cancelFlight();
@@ -760,6 +776,11 @@ void InkPreviewOverlayController::onReply(quint64 id, const InkPreviewClient::Re
 void InkPreviewOverlayController::sampleNeed(const QRect& need)
 {
     VolumeViewerBase* viewer = _target;
+    if (!viewShown(viewer)) {
+        // Hidden while the server answered: no mesh copy, no CT read, no upload.
+        pauseHidden();
+        return;
+    }
     auto* surface = isSegmentationView(viewer) ? dynamic_cast<QuadSurface*>(viewer->currentSurface()) : nullptr;
     const auto volume = surface ? viewer->currentVolume() : nullptr;
     const auto opened = _state ? _state->openedVolumes() : nullptr;
@@ -890,6 +911,44 @@ void InkPreviewOverlayController::cancelFlight()
     _client->cancel();
     // The client dropped a health check too, if one was waiting.
     _healthPending = false;
+}
+
+void InkPreviewOverlayController::watchView(VolumeViewerBase* viewer)
+{
+    QWidget* view = viewer ? viewer->graphicsView() : nullptr;
+    if (view == _watchedView) {
+        return;
+    }
+    if (_watchedView) {
+        _watchedView->removeEventFilter(this);
+    }
+    _watchedView = view;
+    if (view) {
+        view->installEventFilter(this);
+    }
+}
+
+void InkPreviewOverlayController::pauseHidden()
+{
+    _settle->stop();
+    cancelFlight();
+    // Shown again, the next rebuild or the show event asks for the view as it is then.
+    _seenKey.clear();
+    setStatus(tr("Paused while the view is hidden."));
+}
+
+bool InkPreviewOverlayController::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == _watchedView && _enabled) {
+        if (event->type() == QEvent::Hide) {
+            pauseHidden();
+        } else if (event->type() == QEvent::Show && _target) {
+            _seenKey.clear();
+            _settle->start();
+            refreshViewer(_target);
+        }
+    }
+    return ViewerOverlayControllerBase::eventFilter(watched, event);
 }
 
 void InkPreviewOverlayController::dropShown()

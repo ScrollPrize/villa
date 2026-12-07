@@ -76,6 +76,13 @@ public:
         QApplication::processEvents();
     }
 
+    // Hides or shows the view, as a closed dock or another tab does.
+    void setShown(bool shown)
+    {
+        view_.setVisible(shown);
+        QApplication::processEvents();
+    }
+
     void setCamera(qreal scale, QPointF offset)
     {
         scale_ = scale;
@@ -803,6 +810,54 @@ TEST_CASE("after a switch to a volume whose levels are placed differently, the l
     CHECK(onB.body == directLayers(state, b.volume, *surface, 1, onB.rect));
     // The control: vol-a's placement on vol-b's data reads other voxels.
     CHECK(onB.body != directLayers(state, a.volume, *surface, 1, onB.rect));
+}
+
+TEST_CASE("a view hidden before the settle timer fires starts no request, and asks again when shown")
+{
+    Scene scene;
+    RecordingServer server;
+
+    ProbePreviewController preview(&scene.state);
+    preview.clientForTesting()->setServerUrl(server.url());
+    preview.setEnabled(true);
+    REQUIRE(waitFor([&] { return preview.health().has_value(); }));
+    preview.setLevelsForTesting("preview-volume", {{0, 1.0f, 9.0}});
+
+    // The view is seen, then hidden before the timer fires.
+    preview.images(&scene.viewer);
+    scene.viewer.setShown(false);
+    preview.settleForTesting();
+    waitFor([] { return false; }, 300);
+    CHECK(preview.requestsStartedForTesting() == 0);
+    CHECK(server.count() == 0);
+    CHECK(preview.statusText() == QStringLiteral("Paused while the view is hidden."));
+
+    // Shown again: the current view is asked for without another overlay rebuild.
+    scene.viewer.setShown(true);
+    REQUIRE_MESSAGE(waitFor([&] { return server.count() == 1 && preview.statusText().startsWith("Model output"); }),
+                    preview.statusText().toStdString());
+    CHECK(preview.requestsStartedForTesting() == 1);
+}
+
+TEST_CASE("a view hidden while the server answers samples and uploads nothing")
+{
+    Scene scene;
+    RecordingServer server;
+
+    ProbePreviewController preview(&scene.state);
+    preview.clientForTesting()->setServerUrl(server.url());
+    preview.setEnabled(true);
+    REQUIRE(waitFor([&] { return preview.health().has_value(); }));
+    preview.setLevelsForTesting("preview-volume", {{0, 1.0f, 9.0}});
+
+    // The request goes out; the view is hidden before the server's 409 asks for voxels.
+    preview.images(&scene.viewer);
+    preview.settleForTesting();
+    CHECK(preview.requestsStartedForTesting() == 1);
+    scene.viewer.setShown(false);
+    waitFor([] { return false; }, 500);
+    CHECK(server.count() == 0);
+    CHECK(preview.statusText() == QStringLiteral("Paused while the view is hidden."));
 }
 
 TEST_CASE("a server whose 409 depth disagrees with its health is asked once more, then left alone")

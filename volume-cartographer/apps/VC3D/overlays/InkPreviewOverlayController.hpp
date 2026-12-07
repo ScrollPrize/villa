@@ -5,6 +5,8 @@
 
 #include "vc/core/util/RenderCanvas.hpp"
 
+#include <QPointer>
+#include <QWidget>
 #include <QImage>
 #include <QPixmap>
 #include <QRect>
@@ -110,6 +112,8 @@ protected:
     bool isOverlayEnabledFor(VolumeViewerBase* viewer) const override;
     void collectPrimitives(VolumeViewerBase* viewer, OverlayBuilder& builder) override;
     void detachViewer(VolumeViewerBase* viewer) override;
+    // A hidden view pauses the preview; shown again, it asks for the current view.
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     // What decides the voxels under the canvas, and the canvas.
@@ -157,6 +161,8 @@ private:
     void finishFlight(bool rerun);
     void cancelFlight();
     void dropShown();
+    void watchView(VolumeViewerBase* viewer);
+    void pauseHidden();
     void install(const InkPreviewClient::Reply& reply);
     void setStatus(const QString& text, bool error = false);
     QString connectedText() const;
@@ -165,6 +171,7 @@ private:
     InkPreviewClient* _client{nullptr};
     QTimer* _settle{nullptr};
     VolumeViewerBase* _target{nullptr};
+    QPointer<QWidget> _watchedView;  // the target's view, whose hide and show events pause and resume
 
     bool _enabled{false};
     bool _reversed{false};
