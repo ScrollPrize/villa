@@ -104,6 +104,18 @@ QString qpath(const fs::path& p)
     return QString::fromStdString(p.string());
 }
 
+// A checkpoint belongs to one version of a store: a checkpoint of version 2
+// written this run says nothing about version 1's autosave.
+QString checkpointKey(const QString& storeKey, int version)
+{
+    return storeKey + QStringLiteral("#v") + QString::number(version);
+}
+
+QString checkpointKey(const fs::path& dir, int version)
+{
+    return checkpointKey(qpath(dir), version);
+}
+
 QString className(PaintClass cls)
 {
     switch (cls) {
@@ -192,6 +204,7 @@ struct InkLabelController::Session {
     QDateTime lastAutosave;
 
     QString storeKey() const { return qpath(info.paths.dir); }
+    QString checkpointKey() const { return ::checkpointKey(info.paths.dir, info.paths.version); }
     bool writable() const { return !info.readOnly && !info.locked; }
 };
 
@@ -912,9 +925,9 @@ std::optional<Target> InkLabelController::chooseTarget(Session& session, const O
         sidecars.autosave.reset();
         return Target::Trainer;
     }
-    const QString storeKey = qpath(paths.dir);
+    const QString versionKey = checkpointKey(paths.dir, paths.version);
     RecoverPolicy policy = options.recover;
-    if (_checkpointedThisRun.contains(storeKey))
+    if (_checkpointedThisRun.contains(versionKey))
         policy = RecoverPolicy::Restore;
     if (policy == RecoverPolicy::Ask) {
         QMessageBox box(QMessageBox::Question, tr("Unsaved ink labels"),
@@ -941,7 +954,7 @@ std::optional<Target> InkLabelController::chooseTarget(Session& session, const O
             return Target::Autosave;
         case RecoverPolicy::Discard:
             removeTarget(paths, Target::Autosave);
-            _checkpointedThisRun.remove(storeKey);
+            _checkpointedThisRun.remove(versionKey);
             sidecars.autosave.reset();
             return Target::Trainer;
         case RecoverPolicy::Fail:
@@ -1088,6 +1101,8 @@ InkLabelController::OpenOutcome InkLabelController::openStore(const OpenRequest&
                     // Undo entries hold tiles of the old order, so the history starts over.
                     held->history.reset(held->history.nextSerial());
                     held->history.markClean(std::numeric_limits<uint64_t>::max());
+                    // The Shift-click anchor is in the old order too.
+                    held->lastPoint.reset();
                     held->anchors = gridAnchors(*points);
                     out.warnings.append(movedLabelsMessage(reorder->reorder, moved.droppedLabeled));
                     reorder.reset();
@@ -1287,7 +1302,7 @@ InkLabelController::CloseResult InkLabelController::closeSession()
         startWrite(std::move(request));
         settleWrite(key);
         const QString segment = QString::fromStdString(_session->info.segment);
-        if (_checkpointedThisRun.contains(key)) {
+        if (_checkpointedThisRun.contains(_session->checkpointKey())) {
             statusMessage(tr("Unsaved ink labels for %1 kept as autosave").arg(segment), 6000);
             result = CloseResult::Checkpointed;
         } else {
@@ -1306,7 +1321,7 @@ InkLabelController::CloseResult InkLabelController::closeSession()
         // Clean: the labels equal the trainer files (an undo can get back
         // there after a checkpoint), so any checkpoint is stale.
         removeTarget(_session->info.paths, Target::Autosave);
-        _checkpointedThisRun.remove(key);
+        _checkpointedThisRun.remove(_session->checkpointKey());
     }
     _session.reset();
     ++_sessionGeneration;
@@ -1338,7 +1353,7 @@ bool InkLabelController::checkpointKept(std::unique_ptr<Session>& kept)
     _session->lastWriteMs = nowMs();
     startWrite(makeSaveRequest(Target::Autosave, false));
     settleWrite(key);
-    const bool landed = _checkpointedThisRun.contains(key);
+    const bool landed = _checkpointedThisRun.contains(_session->checkpointKey());
     std::swap(_lastSave, _session->lastSave);
     std::swap(_lastAutosave, _session->lastAutosave);
     std::swap(_session, kept);
@@ -1666,6 +1681,9 @@ void InkLabelController::moveLabelsWithGrid(const GridReorder& reorder, const cv
     // Undo entries hold tiles of the old order, so the history starts over.
     const uint64_t serial = _session->history.nextSerial();
     _session->history.reset(serial);
+    // A Shift-click joins the last point to the new one; that point is in the
+    // old order, so the next stroke starts fresh.
+    _session->lastPoint.reset();
     if (_session->writable() && !_session->lockPending)
         _session->history.markClean(std::numeric_limits<uint64_t>::max());
     _session->anchors = gridAnchors(points);
@@ -1749,7 +1767,8 @@ QFuture<SaveOutcome> InkLabelController::startWrite(SaveRequest request)
     if (lock)
         _writeLocks.insert(storeKey, lock);
     if (target == Target::Autosave)
-        _checkpointedThisRun.insert(storeKey);
+        // request was moved into the worker above; storeKey and version were read before.
+        _checkpointedThisRun.insert(checkpointKey(storeKey, version));
 
     // The watcher holds the store's lock until it runs, then lets it go.
     auto heldLock = std::make_shared<std::shared_ptr<QLockFile>>(lock);
@@ -1779,7 +1798,7 @@ void InkLabelController::applyWriteOutcome(Target target, int version, const Sav
         return;
     if (!outcome.ok) {
         if (target == Target::Autosave)
-            _checkpointedThisRun.remove(_session->storeKey());
+            _checkpointedThisRun.remove(checkpointKey(_session->info.paths.dir, version));
         if (outcome.externallyEdited.isEmpty())
             statusMessage(tr("Ink labels were not saved: %1").arg(outcome.error), 8000);
         return;
@@ -1787,7 +1806,8 @@ void InkLabelController::applyWriteOutcome(Target target, int version, const Sav
     if (target == Target::Trainer) {
         // The save deleted the checkpoint: a later open of this store
         // must not restore it without asking.
-        _checkpointedThisRun.remove(_session->storeKey());
+        _checkpointedThisRun.remove(_session->checkpointKey());
+        _checkpointedThisRun.remove(checkpointKey(_session->info.paths.dir, version));
         if (_session->info.paths.version != version) {
             // Saved as a new version: the session moves to it, and
             // the old version's checkpoint is superseded.
@@ -2181,7 +2201,7 @@ bool InkLabelController::readyToClose(std::function<void()> retryClose)
         } else if (result == QMessageBox::Discard) {
             if (_session) {
                 removeTarget(_session->info.paths, Target::Autosave);
-                _checkpointedThisRun.remove(_session->storeKey());
+                _checkpointedThisRun.remove(_session->checkpointKey());
                 _session->history.markClean(_session->history.stateSerial());
             }
             _closeBypass = true;

@@ -615,6 +615,10 @@ private:
     // Writes settleWrite already applied; their watchers only report.
     QSet<uint64_t> _settledWrites;
     std::function<void()> _writeGateForTesting;
+    // Store versions (folder plus "#v" and the version) checkpointed this
+    // run: opening one restores its autosave without asking. Kept per
+    // version, so a retry of one version's checkpoint does not override a
+    // choice to discard another's.
     QSet<QString> _checkpointedThisRun;
     std::optional<LastSave> _lastSave;
     QDateTime _lastAutosave;

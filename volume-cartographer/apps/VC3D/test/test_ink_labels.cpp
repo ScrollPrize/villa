@@ -303,6 +303,9 @@ private slots:
     void failedCheckpointOnSwitchKeepsStrokes();
     void discardKeepsAnotherVersionsUnwrittenStrokes();
     void keptLabelsFollowAFlipBeforeReopening();
+    void retryOfAnotherVersionKeepsDiscard();
+    void shiftClickAfterLiveFlipStartsFresh();
+    void shiftClickAfterKeptFlipStartsFresh();
     void switchDuringNewVersionSaveKeepsLaterStrokes();
     void draftOnlyVersionReopens();
     void missingVersionKeepsSession();
@@ -1937,6 +1940,138 @@ void TestInkLabels::keptLabelsFollowAFlipBeforeReopening()
     QVERIFY2(restored.ok, qPrintable(restored.message));
     QVERIFY(l.labels->raster()->at(479, 80) == 0);
     QVERIFY(l.labels->raster()->at(100, 80) != 0);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+    settleWrites(*l.labels, storePathsFor(toPath(dir), "seg"));
+}
+
+// A retried checkpoint of version 2 restores version 2 on its own; it is no
+// reason to restore version 1's draft when the caller asked to discard it.
+void TestInkLabels::retryOfAnotherVersionKeepsDiscard()
+{
+    QTemporaryDir dir;
+    const auto canvas = testCanvas({1200, 900});
+    const StorePaths v1Paths = storePathsFor(toPath(dir), "a");
+    decltype(InkLabelController::SessionInfo::counts) saved{};
+    {
+        // An earlier run saved version 1 and left a newer draft of it.
+        Labeler earlier;
+        QVERIFY(earlier.labels->openForTesting(canvas, toPath(dir), "a").ok);
+        QVERIFY(earlier.labels->applyShape(disc(200, 200, 40), Actor::User) > 0);
+        QVERIFY(earlier.labels->save().result().ok);
+        QTRY_VERIFY(!earlier.labels->session()->dirty);
+        saved = earlier.labels->session()->counts;
+        QVERIFY(earlier.labels->applyShape(disc(500, 200, 40), Actor::User) > 0);
+        QCOMPARE(earlier.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+        settleWrites(*earlier.labels, v1Paths);
+    }
+    QVERIFY(fs::exists(v1Paths.file(LabelKind::Ink, Target::Autosave)));
+
+    Labeler l;
+    InkLabelController::OpenOptions v2;
+    v2.version = 2;
+    v2.createVersion = true;
+    v2.recover = RecoverPolicy::Discard;
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a", v2).ok);
+    QVERIFY(l.labels->applyShape(disc(900, 700, 40), Actor::User) > 0);
+    const auto drafted = l.labels->session()->counts;
+
+    // Version 2's checkpoint fails on the switch, and its strokes are kept.
+    auto failing = std::make_shared<std::atomic<bool>>(true);
+    l.labels->setWriteGateForTesting([failing] {
+        if (failing->load())
+            throw std::runtime_error("injected checkpoint failure");
+    });
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "b").ok);
+
+    // Writes work again. Opening version 1 with discard writes version 2's
+    // strokes, but version 1 opens from its trainer save.
+    failing->store(false);
+    InkLabelController::OpenOptions discardV1;
+    discardV1.version = 1;
+    discardV1.recover = RecoverPolicy::Discard;
+    const auto opened = l.labels->openForTesting(canvas, toPath(dir), "a", discardV1);
+    QVERIFY2(opened.ok, qPrintable(opened.message));
+    QVERIFY(!opened.restoredAutosave);
+    QCOMPARE(l.labels->session()->counts, saved);
+    QVERIFY(!l.labels->session()->dirty);
+    QVERIFY(!fs::exists(v1Paths.file(LabelKind::Ink, Target::Autosave)));
+
+    // Version 2's strokes were written and come back.
+    InkLabelController::OpenOptions back;
+    back.version = 2;
+    const auto reopened = l.labels->openForTesting(canvas, toPath(dir), "a", back);
+    QVERIFY2(reopened.ok, qPrintable(reopened.message));
+    QVERIFY(reopened.restoredAutosave);
+    QCOMPARE(l.labels->session()->counts, drafted);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+    settleWrites(*l.labels, v1Paths);
+}
+
+// Shift-click joins the last brush point to the new one. After the grid
+// flips, the last point is in the old order: the click must not draw a line
+// from where the mark used to be across the blank pixels between.
+void TestInkLabels::shiftClickAfterLiveFlipStartsFresh()
+{
+    QTemporaryDir dir;
+    auto surface = distinctGrid({30, 20}, 0.05f);  // a 600 x 400 canvas
+    CState state;
+    state.setSurface("segmentation", surface);
+    Labeler l(&state);
+    QVERIFY(l.labels->openForTesting(surface, toPath(dir), "seg").ok);
+    l.labels->setRadius(3);
+    QVERIFY(l.labels->beginStroke({35.5, 80.5}, false, Actor::User));
+    l.labels->endStroke();
+
+    // Columns mirror: x becomes 600 - 1 - x - 20, so the mark moves to 544.
+    surface->flipV();
+    state.setSurface("segmentation", surface, false, true);
+    QVERIFY(l.labels->raster()->at(35, 80) == 0);
+    QVERIFY(l.labels->raster()->at(544, 80) != 0);
+
+    QVERIFY(l.labels->beginStroke({549.5, 80.5}, true, Actor::User));
+    l.labels->endStroke();
+    QVERIFY(l.labels->raster()->at(549, 80) != 0);
+    QVERIFY(l.labels->raster()->at(109, 80) == 0);
+    QVERIFY(l.labels->raster()->at(300, 80) == 0);
+
+    // With no flip between, Shift-click still joins the two points.
+    QVERIFY(l.labels->beginStroke({580.5, 80.5}, true, Actor::User));
+    l.labels->endStroke();
+    QVERIFY(l.labels->raster()->at(565, 80) != 0);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+    settleWrites(*l.labels, storePathsFor(toPath(dir), "seg"));
+}
+
+void TestInkLabels::shiftClickAfterKeptFlipStartsFresh()
+{
+    QTemporaryDir dir;
+    auto surface = distinctGrid({30, 20}, 0.05f);
+    Labeler l;
+    QVERIFY(l.labels->openForTesting(surface, toPath(dir), "seg").ok);
+    l.labels->setRadius(3);
+    QVERIFY(l.labels->beginStroke({35.5, 80.5}, false, Actor::User));
+    l.labels->endStroke();
+
+    auto failing = std::make_shared<std::atomic<bool>>(true);
+    l.labels->setWriteGateForTesting([failing] {
+        if (failing->load())
+            throw std::runtime_error("injected checkpoint failure");
+    });
+    QVERIFY(l.labels->openForTesting(testCanvas({600, 400}), toPath(dir), "other").ok);
+
+    // Flipped while kept in memory: the draft reopens moved.
+    surface->flipV();
+    const auto moved = l.labels->openForTesting(surface, toPath(dir), "seg");
+    QVERIFY2(moved.ok, qPrintable(moved.message));
+    QVERIFY(l.labels->raster()->at(544, 80) != 0);
+
+    QVERIFY(l.labels->beginStroke({549.5, 80.5}, true, Actor::User));
+    l.labels->endStroke();
+    QVERIFY(l.labels->raster()->at(549, 80) != 0);
+    QVERIFY(l.labels->raster()->at(109, 80) == 0);
+    QVERIFY(l.labels->raster()->at(300, 80) == 0);
+
+    failing->store(false);
     QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
     settleWrites(*l.labels, storePathsFor(toPath(dir), "seg"));
 }

@@ -1050,7 +1050,9 @@ history.
   than the last save (`fail` by default, with `data.kind:"autosave_pending"`
   and `data.autosaveAtUtc`; `discard` drops only the requested version's
   unsaved edits, so edits of another version still held in memory after a
-  failed write refuse the open until they are written); `readOnlyIfLocked`
+  failed write refuse the open until they are written, and writing another
+  version's held edits during the open does not turn `discard` into a
+  restore); `readOnlyIfLocked`
   decides whether a store held by another VC3D opens read-only. A store
   saved for a different grid, scale or segment uuid is locked (-32009 `label_layer_locked`, with
   `data.expected` and `data.got`) and is never painted over. `version`
