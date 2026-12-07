@@ -3653,6 +3653,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
             // Two solves run together only when neither reads a vertex the other moves (a loss reads up to two cells away).
             const LocalSolveConflicts solve_conflicts(local_opt_r);
             OmpThreadPointCol cands_threadcol([&solve_conflicts](const cv::Vec2i &a, const cv::Vec2i &b) { return solve_conflicts(a, b); }, cands);
+            std::exception_ptr ct_read_error;
+            std::atomic<bool> ct_read_failed{false};
 
             // ...then start iterating over candidates in parallel using the above to yield points
             #pragma omp parallel
@@ -3661,6 +3663,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                 while (true) {
                     int r = 1;
                     double phys_fail_th = 0.1;
+                    if (ct_read_failed.load(std::memory_order_relaxed))
+                        break;
                     cv::Vec2i p = cands_threadcol.next();
                     if (p[0] == -1)
                         break;
@@ -3849,9 +3853,20 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                 zyx[si * 3 + 1] = pt[1];
                                 zyx[si * 3 + 2] = pt[0];
                             }
-                            vc::cuda::sampleLinear(*trace_data.raw_volume, kVolumeType,
-                                                   vc::cuda::toolReaderOf(*trace_data.raw_volume),
-                                                   zyx, kSamples, vals);
+                            // An exception must not escape the OpenMP region; it is rethrown after it.
+                            try {
+                                vc::cuda::sampleLinear(*trace_data.raw_volume, kVolumeType,
+                                                       vc::cuda::toolReaderOf(*trace_data.raw_volume),
+                                                       zyx, kSamples, vals);
+                            } catch (...) {
+                                #pragma omp critical
+                                {
+                                    if (!ct_read_error)
+                                        ct_read_error = std::current_exception();
+                                }
+                                ct_read_failed = true;
+                                break;
+                            }
                             double i_end = std::min(static_cast<double>(vals[0]), static_cast<double>(vals[kSamples - 1]));
                             double i_mid_min = std::numeric_limits<double>::max();
                             for (int si = 2; si <= kSamples - 3; ++si) {
@@ -3897,6 +3912,8 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     }
                 }  // end parallel iteration over cands
             }
+            if (ct_read_error)
+                std::rethrow_exception(ct_read_error);
         }
 
         // Update surface normals for all newly added points and their neighbors
