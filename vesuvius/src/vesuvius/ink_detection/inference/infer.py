@@ -42,6 +42,7 @@ from vesuvius.ink_detection.inference.inference_runtime import (
     prepare_model_for_inference,
     resolve_amp_dtype,
 )
+from vesuvius.ink_detection.models.hybrid_3d2d import LocalDepthFusionStem
 from vesuvius.ink_detection.models.model import make_model
 from vesuvius.ink_detection.volume_io import (
     open_volume,
@@ -1717,6 +1718,10 @@ def parse_args(argv: Sequence[str] | None = None):
         help="Device for the model. auto picks CUDA, then MPS, then CPU; --gpus implies CUDA.",
     )
     parser.add_argument("--gpus")
+    parser.add_argument(
+        "--low-memory-cpu", action="store_true",
+        help="Use eager CPU inference and tile hybrid 3D stem convolutions (e.g. Reader V3).",
+    )
     parser.add_argument("--compile-mode", default="reduce-overhead")
     parser.add_argument("--no-compile", dest="compile_model", action="store_false")
     parser.set_defaults(compile_model=True)
@@ -1737,6 +1742,11 @@ def parse_args(argv: Sequence[str] | None = None):
         args.gpu_ids = parse_gpu_ids(args.gpus)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.low_memory_cpu:
+        if args.gpu_ids or args.device not in ("auto", "cpu"):
+            parser.error("--low-memory-cpu is incompatible with a GPU device")
+        args.device = "cpu"
+        args.compile_model = False
     return args
 
 
@@ -1751,6 +1761,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hasattr(torch, "set_float32_matmul_precision"):
         torch.set_float32_matmul_precision("high")
     configured = configure_model(args)
+    if args.low_memory_cpu:
+        stems = [m for m in configured.model.modules() if isinstance(m, LocalDepthFusionStem)]
+        if not stems:
+            raise ValueError("--low-memory-cpu requires a checkpoint with a hybrid 3D depth stem")
+        for stem in stems:
+            stem.tile_convolutions = True
     prepared_model, device = prepare_model_for_inference(
         configured.model,
         gpu_ids=args.gpu_ids,
