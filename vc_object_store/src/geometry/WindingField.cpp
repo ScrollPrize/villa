@@ -1,14 +1,17 @@
 #include "vc_object_store/geometry/WindingField.hpp"
 #include "vc_object_store/ParallelFor.hpp"
-#include "geometry/WindingFieldStencil.hpp"
+#include "geometry/WindingFieldKernels.hpp"
 #ifdef VC_OBJECT_STORE_HAS_CUDA
 #include "geometry/WindingFieldCuda.hpp"
 #endif
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <numbers>
 #include <queue>
 #include <stdexcept>
+#include <string>
 
 namespace vc::geometry {
 namespace {
@@ -45,7 +48,7 @@ struct Grid {
         return true;
     }
 };
-constexpr int corners = 8;
+constexpr int corners = winding_field::corners;
 std::array<int64_t,corners> cornerOffsets(const Grid& g) {
     const auto s = g.stride();
     std::array<int64_t,corners> out{};
@@ -62,79 +65,45 @@ void trilinear(const std::array<double,3>& f, std::array<double,corners>& w, std
     }
 }
 
-// One least-squares row on the 8 corners of a cell: weight * (sum c[k] * x[base+offset[k]] - target)^2.
-struct Row { int64_t base; std::array<double,corners> c; double weight, target; };
-
-// A run of active nodes inside one grid line along X.
-struct Span { int64_t first, count; };
-
-struct Level {
-    Grid grid;
-    std::vector<uint8_t> active;
-    std::vector<Span> spans;
-    std::vector<Row> rows;
-    std::array<int64_t,corners> offsets{};
-    double smooth = 0;  // weight of one squared second difference
-    size_t workers = 1, chunk = 1;
-
-    size_t chunks() const { return (spans.size() + chunk - 1) / chunk; }
-    template<class F> void forNodes(const F& work) const {
-        objects::parallelFor(chunks(), workers, [&](size_t block) {
-            for (size_t s = block*chunk; s < std::min(spans.size(), (block+1)*chunk); ++s)
-                for (int64_t n = spans[s].first; n < spans[s].first + spans[s].count; ++n) work(n, block);
-        });
+// The level solve (geometry/WindingFieldKernels.hpp) on CPU threads.
+struct HostBackend {
+    template<class T> using Array = std::vector<T>;
+    size_t workers;
+    template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
+    template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
+    void download(const Array<double>& from, std::vector<double>& to) const { to = from; }
+    void select(int64_t count, const Array<winding_field::Index>& mark, int64_t listed, Array<winding_field::Index>& list) const {
+        list.clear(); list.reserve(size_t(listed));
+        for (int64_t n = 0; n < count; ++n) if (mark[size_t(n)]) list.push_back(winding_field::Index(n));
     }
-    void buildSpans() {
-        spans.clear();
-        const auto shape = grid.shape;
-        for (int64_t k = 0; k < shape[2]; ++k) for (int64_t j = 0; j < shape[1]; ++j) {
-            const int64_t line = (k*shape[1] + j) * shape[0];
-            for (int64_t i = 0; i < shape[0];) {
-                if (!active[line + i]) { ++i; continue; }
-                int64_t e = i;
-                while (e < shape[0] && active[line + e]) ++e;
-                spans.push_back({line + i, e - i}); i = e;
-            }
-        }
-        chunk = std::max<size_t>(1, spans.size() / (workers * 8));
-    }
-
-    // out = (Hessian energy + rows) * x on the active nodes; returns x . out.
-    double apply(const std::vector<double>& x, std::vector<double>& out) const {
-        const auto s = grid.stride();
-        std::vector<double> partial(chunks(), 0.);
-        forNodes([&](int64_t n, size_t block) {
-            out[n] = smooth * winding_field::hessianApply(x.data(), active.data(), n, s[0], s[1], s[2]);
-            partial[block] += x[n] * out[n];
-        });
-        double total = 0;
-        for (const double v : partial) total += v;
-        for (const auto& row : rows) {
-            double v = 0;
-            for (int c = 0; c < corners; ++c) v += row.c[c] * x[row.base + offsets[c]];
-            const double scaled = row.weight * v;
-            for (int c = 0; c < corners; ++c) out[row.base + offsets[c]] += scaled * row.c[c];
-            total += scaled * v;
-        }
+    // `work(first, end, block)` over the blocks of [0, count).
+    template<class F> size_t blocks(int64_t count, const F& work) const {
+        const int64_t grain = std::max<int64_t>(1024, count / int64_t(workers * 8));
+        const size_t total = size_t((count + grain - 1) / grain);
+        objects::parallelFor(total, workers, [&](size_t block) { work(int64_t(block) * grain, std::min(count, int64_t(block + 1) * grain), block); });
         return total;
     }
-    std::vector<double> diagonal() const {
-        const auto s = grid.stride();
-        std::vector<double> out(active.size(), 0.);
-        forNodes([&](int64_t n, size_t) { out[n] = smooth * winding_field::hessianDiagonal(active.data(), n, s[0], s[1], s[2]); });
-        for (const auto& row : rows)
-            for (int c = 0; c < corners; ++c) out[row.base + offsets[c]] += row.weight * row.c[c] * row.c[c];
-        return out;
+    template<class F> void each(int64_t count, const F& f) const {
+        blocks(count, [&](int64_t first, int64_t end, size_t) { for (int64_t n = first; n < end; ++n) f(n); });
     }
-    std::vector<double> rightHandSide() const {
-        std::vector<double> out(active.size(), 0.);
-        for (const auto& row : rows) if (row.target != 0)
-            for (int c = 0; c < corners; ++c) out[row.base + offsets[c]] += row.weight * row.target * row.c[c];
-        return out;
+    template<class F> std::vector<double> reduce(int64_t count, const F& f, bool least) const {
+        std::vector<double> partial(size_t(std::max<int64_t>(count, 1)));
+        partial.resize(blocks(count, [&](int64_t first, int64_t end, size_t block) {
+            double v = f(first);
+            for (int64_t n = first + 1; n < end; ++n) { const double next = f(n); v = least ? std::min(v, next) : v + next; }
+            partial[block] = v;
+        }));
+        return partial;
     }
-    bool cellActive(int64_t base) const {
-        for (int c = 0; c < corners; ++c) if (!active[base + offsets[c]]) return false;
-        return true;
+    template<class F> double sum(int64_t count, const F& f) const {
+        double total = 0;
+        for (const double v : reduce(count, f, false)) total += v;
+        return total;
+    }
+    template<class F> double least(int64_t count, const F& f) const {
+        if (count <= 0) throw std::invalid_argument("the least of no winding field nodes");
+        const auto parts = reduce(count, f, true);
+        return *std::min_element(parts.begin(), parts.end());
     }
 };
 
@@ -169,84 +138,6 @@ void dilate(std::vector<uint8_t>& mask, const Grid& grid, int64_t reach, size_t 
 }
 
 Point pointAt(std::span<const double> xyz, size_t i) { return {xyz[3*i], xyz[3*i+1], xyz[3*i+2]}; }
-
-// Trilinear values of `coarse` at the active nodes of `fine`, over the coarse nodes that are active.
-void prolong(const Level& coarse, const std::vector<double>& x, const Level& fine, std::vector<double>& out) {
-    const auto shape = fine.grid.shape;
-    fine.forNodes([&](int64_t n, size_t) {
-        const int64_t i = n % shape[0], j = (n / shape[0]) % shape[1], k = n / (shape[0]*shape[1]);
-        const Point p{fine.grid.origin[0] + fine.grid.cell*i, fine.grid.origin[1] + fine.grid.cell*j,
-                      fine.grid.origin[2] + fine.grid.cell*k};
-        int64_t base; std::array<double,3> f;
-        if (!coarse.grid.locate(p, base, f)) { out[n] = 0; return; }
-        std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
-        trilinear(f, w, d);
-        double value = 0, total = 0;
-        for (int c = 0; c < corners; ++c) if (coarse.active[base + coarse.offsets[c]]) {
-            value += w[c] * x[base + coarse.offsets[c]]; total += w[c];
-        }
-        out[n] = total > 0 ? value / total : 0.;
-    });
-}
-
-// Jacobi-preconditioned conjugate gradients on the active nodes, from the start in x.
-void solveOnHost(const Level& level, const std::vector<double>& diagonal, const std::vector<double>& b,
-                 std::vector<double>& x, const WindingFieldOptions& options, WindingFieldLevelReport& report)
-{
-    const size_t n = level.active.size();
-    std::vector<double> r = b, p(n, 0.), ap(n, 0.);
-    level.apply(x, ap);
-    level.forNodes([&](int64_t m, size_t) { r[m] -= ap[m]; });
-    std::vector<double> partial(level.chunks());
-    const auto reduce = [&] { double total = 0; for (auto& v : partial) { total += v; v = 0; } return total; };
-    level.forNodes([&](int64_t m, size_t block) { p[m] = r[m] / diagonal[m]; partial[block] += r[m] * p[m]; });
-    double rz = reduce();
-    // The scale of the problem: the preconditioned norm of the right-hand side.
-    level.forNodes([&](int64_t m, size_t block) { partial[block] += b[m] * b[m] / diagonal[m]; });
-    const double scale = reduce();
-    if (!(scale > 0)) throw std::runtime_error("the winding field has no nonzero sample");
-    for (; report.iterations < options.iterations && rz > options.tolerance*options.tolerance*scale; ++report.iterations) {
-        const double pap = level.apply(p, ap);
-        if (!(pap > 0)) throw std::runtime_error("the winding field system is not positive definite");
-        const double alpha = rz / pap;
-        level.forNodes([&](int64_t m, size_t block) {
-            x[m] += alpha * p[m]; r[m] -= alpha * ap[m];
-            partial[block] += r[m] * r[m] / diagonal[m];
-        });
-        const double next = reduce(), beta = next / rz;
-        rz = next;
-        level.forNodes([&](int64_t m, size_t) { p[m] = r[m] / diagonal[m] + beta * p[m]; });
-    }
-    report.residual = std::sqrt(rz / scale);
-}
-
-void solveOnDevice(const Level& level, const std::vector<double>& diagonal, const std::vector<double>& b,
-                   std::vector<double>& x, const WindingFieldOptions& options, WindingFieldLevelReport& report)
-{
-#ifdef VC_OBJECT_STORE_HAS_CUDA
-    static_assert(winding_field::rowCorners == corners);
-    std::vector<int64_t> base(level.rows.size());
-    std::vector<double> coefficient(level.rows.size() * corners), weight(level.rows.size());
-    for (size_t r = 0; r < level.rows.size(); ++r) {
-        base[r] = level.rows[r].base; weight[r] = level.rows[r].weight;
-        std::copy(level.rows[r].c.begin(), level.rows[r].c.end(), coefficient.begin() + r*corners);
-    }
-    winding_field::System system;
-    system.nodes = level.grid.nodes();
-    const auto stride = level.grid.stride();
-    std::copy(stride.begin(), stride.end(), system.stride);
-    system.active = level.active.data(); system.smooth = level.smooth;
-    system.rows = int64_t(base.size()); system.rowBase = base.data();
-    system.rowCoefficient = coefficient.data(); system.rowWeight = weight.data();
-    std::copy(level.offsets.begin(), level.offsets.end(), system.cornerOffset);
-    system.diagonal = diagonal.data(); system.rightHandSide = b.data();
-    const auto result = winding_field::solveCuda(system, x.data(), options.iterations, options.tolerance, options.device);
-    report.iterations = result.iterations; report.residual = result.residual;
-#else
-    (void)level; (void)diagonal; (void)b; (void)x; (void)options; (void)report;
-    throw std::runtime_error("this build has no CUDA winding field solve (VC_OBJECT_STORE_WITH_CUDA)");
-#endif
-}
 
 }
 
@@ -326,89 +217,145 @@ bool WindingField::sample(const Point& p, double& value, Point& gradient) const
 }
 
 WindingField solveWindingField(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                               std::span<const double> boundXyz, std::span<const double> boundLow,
+                               std::span<const double> boundHigh, std::span<const double> boundWeight,
                                std::span<const double> normalXyz, std::span<const double> normal,
                                std::span<const double> normalWeight, const Point& low, const Point& high,
                                const WindingFieldOptions& options)
 {
-    const size_t samples = value.size(), normals = normalWeight.size();
-    if (xyz.size() != samples*3 || weight.size() != samples || normalXyz.size() != normals*3 || normal.size() != normals*3)
+    const size_t samples = value.size(), normals = normalWeight.size(), bounds = boundWeight.size();
+    if (xyz.size() != samples*3 || weight.size() != samples || normalXyz.size() != normals*3 || normal.size() != normals*3 ||
+        boundXyz.size() != bounds*3 || boundLow.size() != bounds || boundHigh.size() != bounds)
         throw std::invalid_argument("winding field sample column sizes differ");
     if (!samples) throw std::invalid_argument("a winding field needs samples");
-    if (!(options.cell > 0) || !(options.spacing > 0) || !(options.smooth > 0) || !(options.normalWeight >= 0) ||
-        !(options.maskRadius >= 0) || options.levels < 1 || options.iterations < 1 || !(options.tolerance > 0) || !options.workers || options.device < -1)
+    if (!(options.cell > 0) || !(options.spacing > 0) || !(options.smooth > 0) || !(options.couple > 0) || !(options.minGradient > 0) ||
+        !(options.maxTurn > 0 && options.maxTurn < 22.5) || !(options.focus >= 0) || !(options.normalWeight > 0) || !(options.maskRadius >= 0) ||
+        options.levels < 1 || options.iterations < 1 || options.rounds < 1 || options.sweeps < 1 || !(options.tolerance > 0) || !options.workers ||
+        options.device < -1)
         throw std::invalid_argument("invalid winding field options");
     for (size_t a = 0; a < 3; ++a) if (!(high[a] > low[a])) throw std::invalid_argument("empty winding field box");
 
     WindingField field;
-    Level previous; std::vector<double> previousX;
-    for (int depth = options.levels - 1; depth >= 0; --depth) {
-        Level level;
-        level.workers = options.workers;
-        const double cell = options.cell * double(int64_t(1) << depth);
-        level.grid.cell = cell;
-        for (size_t a = 0; a < 3; ++a) {
-            // Two inactive shell nodes on each side, outside the box.
-            level.grid.origin[a] = low[a] - 2*cell;
-            level.grid.shape[a] = int64_t(std::ceil((high[a] - low[a]) / cell)) + 6;
-        }
-        level.offsets = cornerOffsets(level.grid);
-        level.active.assign(size_t(level.grid.nodes()), 0);
-        for (size_t i = 0; i < samples; ++i) {
-            int64_t base; std::array<double,3> f;
-            if (!level.grid.locate(pointAt(xyz, i), base, f)) throw std::invalid_argument("a winding field sample lies outside the box");
-            for (int c = 0; c < corners; ++c) level.active[base + level.offsets[c]] = 1;
-        }
-        dilate(level.active, level.grid, std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell))), options.workers);
-        level.buildSpans();
-        // Lengths in units of `spacing`, so the weights do not depend on the cell:
-        // cell volume (cell/spacing)^3 times the squared Hessian (spacing/cell)^4 of unit differences.
-        level.smooth = options.smooth * options.spacing / cell;
-        WindingFieldLevelReport report;
-        report.cell = cell; report.nodes = level.grid.nodes();
-        for (const auto& span : level.spans) report.activeNodes += span.count;
-        std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
-        for (size_t i = 0; i < samples; ++i) {
-            int64_t base; std::array<double,3> f;
-            level.grid.locate(pointAt(xyz, i), base, f);
-            if (!level.cellActive(base)) throw std::invalid_argument("a winding field sample touches the box boundary");
-            trilinear(f, w, d);
-            level.rows.push_back({base, w, weight[i] / options.spacing, value[i]});
-            ++report.valueRows;
-        }
-        for (size_t i = 0; options.normalWeight > 0 && i < normals; ++i) {
-            int64_t base; std::array<double,3> f;
-            if (!level.grid.locate(pointAt(normalXyz, i), base, f) || !level.cellActive(base)) continue;
-            Point n = pointAt(normal, i);
-            if (!normalize(n)) throw std::invalid_argument("a winding field normal is zero or not finite");
-            // Two tangents of the sheet: the gradient has no component along either.
-            Point t1 = cross(n, std::abs(n[0]) < .7 ? Point{1, 0, 0} : Point{0, 1, 0});
-            normalize(t1);
-            const Point t2 = cross(n, t1);
-            trilinear(f, w, d);
-            for (const auto& t : {t1, t2}) {
-                Row row{base, {}, options.normalWeight * normalWeight[i] / options.spacing, 0.};
-                for (int c = 0; c < corners; ++c)
-                    row.c[c] = (t[0]*d[0][c] + t[1]*d[1][c] + t[2]*d[2][c]) * options.spacing / cell;
-                level.rows.push_back(row);
+    const auto reports = [&] {
+        std::vector<winding_field::LevelInput> inputs;
+        std::vector<WindingFieldLevelReport> out;
+        for (int depth = options.levels - 1; depth >= 0; --depth) {
+            Grid grid;
+            const double cell = options.cell * double(int64_t(1) << depth);
+            grid.cell = cell;
+            for (size_t a = 0; a < 3; ++a) {
+                // Two shell nodes without a field on each side, outside the box.
+                grid.origin[a] = low[a] - 2*cell;
+                grid.shape[a] = int64_t(std::ceil((high[a] - low[a]) / cell)) + 6;
             }
-            ++report.normalRows;
+            if (grid.nodes() > std::numeric_limits<winding_field::Index>::max()) throw std::invalid_argument("the winding field box has too many nodes");
+            const auto offsets = cornerOffsets(grid);
+            const auto stride = grid.stride();
+            // The nodes of the level: those near a sample.
+            std::vector<uint8_t> active(size_t(grid.nodes()), 0);
+            const auto mark = [&](const Point& p, const char* outside) {
+                int64_t base; std::array<double,3> f;
+                if (!grid.locate(p, base, f)) throw std::invalid_argument(outside);
+                for (int c = 0; c < corners; ++c) active[base + offsets[c]] = 1;
+            };
+            for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
+            for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
+            dilate(active, grid, std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell))), options.workers);
+
+            winding_field::LevelInput in;
+            std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
+            std::copy(grid.shape.begin(), grid.shape.end(), in.lattice.shape);
+            in.lattice.cell = cell;
+            in.map.assign(active.size(), -1);
+            for (size_t m = 0; m < active.size(); ++m) if (active[m]) {
+                in.map[m] = winding_field::Index(in.dense.size());
+                in.dense.push_back(winding_field::Index(m));
+            }
+            in.nodes = int64_t(in.dense.size());
+            in.neighbour.resize(size_t(in.nodes) * winding_field::sides);
+            objects::parallelFor(options.workers, options.workers, [&](size_t worker) {
+                for (int64_t n = in.nodes * int64_t(worker) / int64_t(options.workers); n < in.nodes * int64_t(worker + 1) / int64_t(options.workers); ++n)
+                    for (int k = 0; k < winding_field::sides; ++k)
+                        in.neighbour[size_t(n) * winding_field::sides + k] = in.map[in.dense[n] + (k & 1 ? stride[k/2] : -stride[k/2])];
+            });
+            WindingFieldLevelReport report;
+            report.cell = cell; report.nodes = grid.nodes(); report.activeNodes = in.nodes;
+
+            // A row on the cell of p whose value is pulled into [rowLow, rowHigh].
+            std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
+            const auto cellOf = [&](const Point& p, int64_t& base) {
+                std::array<double,3> f;
+                if (!grid.locate(p, base, f)) return false;
+                for (int c = 0; c < corners; ++c) if (!active[base + offsets[c]]) return false;
+                trilinear(f, w, d);
+                return true;
+            };
+            const auto row = [&](const Point& p, double rowWeight, double rowLow, double rowHigh, const char* boundary) {
+                int64_t base;
+                if (!cellOf(p, base)) throw std::invalid_argument(boundary);
+                for (int c = 0; c < corners; ++c) { in.rowNode.push_back(in.map[base + offsets[c]]); in.rowCoefficient.push_back(w[c]); }
+                in.rowWeight.push_back(rowWeight / options.spacing); in.rowLow.push_back(rowLow); in.rowHigh.push_back(rowHigh);
+            };
+            report.valueRows = int64_t(samples);
+            for (size_t i = 0; i < samples; ++i)
+                row(pointAt(xyz, i), weight[i], value[i], value[i], "a winding field sample touches the box boundary");
+            for (size_t i = 0; i < bounds; ++i)
+                row(pointAt(boundXyz, i), boundWeight[i], boundLow[i], boundHigh[i], "a winding field bound touches the box boundary");
+            // The rows transposed, grouped by node so that every node is written by one thread.
+            std::vector<int64_t> order(in.rowNode.size());
+            std::iota(order.begin(), order.end(), int64_t(0));
+            std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return in.rowNode[a] != in.rowNode[b] ? in.rowNode[a] < in.rowNode[b] : a < b; });
+            for (const int64_t e : order) {
+                if (in.touchedNode.empty() || in.touchedNode.back() != in.rowNode[e]) {
+                    in.touchedNode.push_back(in.rowNode[e]); in.touchedStart.push_back(winding_field::Index(in.entryRow.size()));
+                }
+                in.entryRow.push_back(winding_field::Index(e / corners)); in.entryCoefficient.push_back(in.rowCoefficient[e]);
+            }
+            in.touchedStart.push_back(winding_field::Index(in.entryRow.size()));
+            // The normals, spread to the nodes of their cells: the direction wanted there, times its weight.
+            for (auto& column : in.wanted) column.assign(size_t(in.nodes), 0.);
+            for (size_t i = 0; i < normals; ++i) {
+                int64_t base;
+                if (!cellOf(pointAt(normalXyz, i), base)) continue;
+                Point direction = pointAt(normal, i);
+                if (!normalize(direction)) throw std::invalid_argument("a winding field normal is zero or not finite");
+                const double scale = options.normalWeight * normalWeight[i] / options.spacing;
+                for (size_t a = 0; a < 3; ++a) in.direction[a] += scale * direction[a];
+                for (int c = 0; c < corners; ++c) for (size_t a = 0; a < 3; ++a) in.wanted[a][in.map[base + offsets[c]]] += scale * w[c] * direction[a];
+                ++report.normalRows;
+            }
+            Point mean{in.direction[0], in.direction[1], in.direction[2]};
+            if (!normalize(mean)) throw std::invalid_argument("the winding field normals have no common direction");
+            in.direction = mean;
+            if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = std::move(active); }
+            inputs.push_back(std::move(in)); out.push_back(report);
         }
-        const size_t n = level.active.size();
-        std::vector<double> x(n, 0.);
-        const auto b = level.rightHandSide(), diagonal = level.diagonal();
-        for (const auto& span : level.spans) for (int64_t m = span.first; m < span.first + span.count; ++m)
-            if (!(diagonal[m] > 0)) throw std::runtime_error("an active winding field node has no equation");
-        if (!previousX.empty()) prolong(previous, previousX, level, x);
-        if (options.device >= 0) solveOnDevice(level, diagonal, b, x, options, report);
-        else solveOnHost(level, diagonal, b, x, options, report);
-        field.levels.push_back(report);
-        if (!depth) {
-            field.origin = level.grid.origin; field.cell = cell; field.shape = level.grid.shape;
-            field.values = std::move(x); field.active = std::move(level.active);
+        winding_field::SolveOptions solve;
+        solve.spacing = options.spacing; solve.smooth = options.smooth; solve.couple = options.couple;
+        solve.least = options.minGradient / options.spacing; solve.turn = options.maxTurn * std::numbers::pi / 180; solve.focus = options.focus;
+        solve.iterations = options.iterations; solve.rounds = options.rounds; solve.sweeps = options.sweeps; solve.tolerance = options.tolerance;
+        std::vector<winding_field::LevelOutcome> outcomes;
+        std::vector<double> values;
+        if (options.device >= 0) {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+            values = winding_field::solveLevelsCuda(inputs, solve, outcomes, options.device);
+#else
+            throw std::runtime_error("this build has no CUDA winding field solve (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
         } else {
-            previousX = std::move(x); previous = std::move(level);
+            HostBackend backend{options.workers};
+            values = winding_field::solveLevels(backend, inputs, solve, outcomes);
         }
-    }
+        for (size_t l = 0; l < out.size(); ++l) {
+            out[l].solvedNodes = outcomes[l].solved; out[l].boundRows = outcomes[l].heldBounds; out[l].rounds = outcomes[l].rounds; out[l].iterations = outcomes[l].iterations;
+            out[l].residual = outcomes[l].residual; out[l].maxAngle = outcomes[l].maxAngle; out[l].minAlong = outcomes[l].minAlong;
+        }
+        field.values.assign(field.active.size(), 0.);
+        const auto& dense = inputs.back().dense;
+        for (size_t n = 0; n < dense.size(); ++n) field.values[dense[n]] = values[n];
+        return out;
+    };
+    field.levels = reports();
     return field;
 }
 

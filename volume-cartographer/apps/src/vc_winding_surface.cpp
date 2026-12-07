@@ -20,7 +20,9 @@
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
 //                  left out of the solve; their distance to the solved sheet is reported (default 0)
 //   field          optional {cell, spacing, smooth, normal_weight, mask_radius, levels, iterations,
-//                  tolerance, device}; device is a CUDA device index, -1 solves on CPU threads
+//                  tolerance, device, v_margin, rounds, sweeps, couple, min_gradient, max_turn, focus}; device is a CUDA device index, -1
+//                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
+//                  bound it between their winding + v_margin and the next - v_margin (default 0)
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
@@ -28,13 +30,18 @@
 //                  fibers of the seed's sheet drawn as lines over transparency: "h fibers" (the
 //                  seed's own winding), "v fibers +0.5" and "v fibers -0.5" (the V fibers half a
 //                  winding outside and inside)
-//                  and profile.tif, the side view: the plane through the seed along the scroll
+//                  and profile_unrolled_column_NNN.tif for `unrolled_profiles` (default 5) evenly
+//                  spaced surface columns: the column straightened out, x along it as in render.tif,
+//                  y the distance from the surface along its normal, so the fit is the middle line.
+//                  And profile.tif, the flat side view: the plane through the seed along the scroll
 //                  axis and the sheet normal (it cuts across the H fibers), one pixel per level-0
 //                  voxel, `profile_half_height` voxels to either side of the seed (default 400):
-//                  "ct", the field's level sets, the seed's sheet, the H fibers as dots where they
+//                  "ct", the field's distance from the seed winding, its level sets, the seed's sheet, the H fibers as dots where they
 //                  cross the plane and the V fibers within `profile_slab` voxels of it (default 40)
 //   workers        CPU threads (default 32)
-//   output         directory: surface/ (tifxyz), report.json, render.tif, profile.tif
+//   output         directory: surface/ (tifxyz), report.json, render.tif, profile*.tif, and obj/:
+//                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
+//                  (line segments), level-0 voxels
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 
 #include <vc_object_store/geometry/WindingField.hpp>
@@ -56,6 +63,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -232,19 +240,36 @@ int run(const std::string& configPath)
         for (int a = 0; a < 3; ++a) squared += (region.xyz[3*i + a] - region.center[a]) * (region.xyz[3*i + a] - region.center[a]);
         return std::sqrt(squared);
     };
+    const Json fieldCfg = cfg.value("field", Json::object());
+    // The stored normals are signed inward; the windings rise outward, against them.
+    const double rising = -1;
     // The samples solved with: all of the region but the held-out ones; each also gives its strip normal.
     std::vector<std::uint8_t> held(samples, 0);
-    std::vector<double> solveXyz, solveValue, solveWeight, solveNormal;
+    std::vector<double> solveXyz, solveValue, solveWeight, solveNormal, normalXyz, normalWeight;
+    std::vector<double> boundXyz, boundLow, boundHigh, boundWeight;
+    // V fibers stay this many windings clear of the two H layers they lie between.
+    const double vMargin = fieldCfg.value("v_margin", .1);
+    if (!(vMargin >= 0 && vMargin < .5)) throw std::runtime_error("field.v_margin must be in [0, 0.5)");
+    if (family[seedFiber] != 0) throw std::runtime_error("the seed fiber is a V fiber: only H windings have a field value to trace");
     for (std::size_t i = 0; i < samples; ++i) {
         held[i] = holdout > 0 && region.value[i] == 0 && distanceToSeed(i) <= holdout;
         if (held[i]) continue;
-        solveXyz.insert(solveXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
-        solveValue.push_back(region.value[i]); solveWeight.push_back(region.weight[i]);
-        solveNormal.insert(solveNormal.end(), normals.begin() + 3*region.point[i], normals.begin() + 3*region.point[i] + 3);
+        normalXyz.insert(normalXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
+        normalWeight.push_back(region.weight[i]);
+        if (family[region.fiber[i]] == 0) {
+            solveXyz.insert(solveXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
+            solveValue.push_back(region.value[i]); solveWeight.push_back(region.weight[i]);
+        } else {
+            // A V fiber has no value of its own: it lies between its winding and the next one.
+            boundXyz.insert(boundXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
+            boundLow.push_back(region.value[i] - regionOptions.perpendicularOffset + vMargin);
+            boundHigh.push_back(region.value[i] - regionOptions.perpendicularOffset + 1 - vMargin);
+            boundWeight.push_back(region.weight[i]);
+        }
+        for (int a = 0; a < 3; ++a) solveNormal.push_back(rising * normals[3*region.point[i] + a]);
     }
 
     vc::geometry::WindingFieldOptions fieldOptions;
-    const Json fieldCfg = cfg.value("field", Json::object());
     fieldOptions.cell = fieldCfg.value("cell", fieldOptions.cell);
     fieldOptions.spacing = fieldCfg.value("spacing", fieldOptions.spacing);
     fieldOptions.smooth = fieldCfg.value("smooth", fieldOptions.smooth);
@@ -254,11 +279,18 @@ int run(const std::string& configPath)
     fieldOptions.iterations = fieldCfg.value("iterations", fieldOptions.iterations);
     fieldOptions.tolerance = fieldCfg.value("tolerance", fieldOptions.tolerance);
     fieldOptions.device = fieldCfg.value("device", fieldOptions.device);
+    fieldOptions.rounds = fieldCfg.value("rounds", fieldOptions.rounds);
+    fieldOptions.sweeps = fieldCfg.value("sweeps", fieldOptions.sweeps);
+    fieldOptions.couple = fieldCfg.value("couple", fieldOptions.couple);
+    fieldOptions.minGradient = fieldCfg.value("min_gradient", fieldOptions.minGradient);
+    fieldOptions.maxTurn = fieldCfg.value("max_turn", fieldOptions.maxTurn);
+    fieldOptions.focus = fieldCfg.value("focus", fieldOptions.focus);
     fieldOptions.workers = workers;
     Point low, high;
     for (int a = 0; a < 3; ++a) { low[a] = region.center[a] - regionOptions.halfSize; high[a] = region.center[a] + regionOptions.halfSize; }
     started = Clock::now();
-    const auto field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, solveXyz, solveNormal, solveWeight,
+    const auto field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
+                                                       normalXyz, solveNormal, normalWeight,
                                                        low, high, fieldOptions);
     timings["field"] = seconds(started);
 
@@ -279,6 +311,7 @@ int run(const std::string& configPath)
     // Samples of the other sheets within the surface's extent, by label: how many there are and how many
     // the solved seed sheet passes on the wrong side of (the field's sign there is not the label's).
     std::map<double, std::array<std::int64_t, 2>> sides;
+    std::int64_t reversed = 0, measured = 0;
     std::int64_t holdoutMissed = 0, heldCount = 0;
     for (std::size_t i = 0; i < samples; ++i) {
         double value; Point gradient;
@@ -290,6 +323,12 @@ int run(const std::string& configPath)
             continue;
         }
         if (!inside) continue;
+        {
+            // Samples at which the field falls along the oriented normal.
+            const double along = normals[3*region.point[i]] * gradient[0] + normals[3*region.point[i]+1] * gradient[1] +
+                                 normals[3*region.point[i]+2] * gradient[2];
+            ++measured; reversed += along * rising <= 0;
+        }
         // The seed sheet's own samples within the surface's extent: how far the solved sheet is from them.
         if (region.value[i] == 0 && slope > 0 && distanceToSeed(i) <= halfSize) sheetDistance.push_back(std::abs(value) / slope);
         if (region.value[i] != 0 && distanceToSeed(i) <= halfSize) {
@@ -319,8 +358,10 @@ int run(const std::string& configPath)
                                  {"percent", 100. * double(side[1]) / double(side[0])}});
     Json levels = Json::array();
     for (const auto& level : field.levels)
-        levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes},
+        levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes}, {"solved_nodes", level.solvedNodes},
                               {"value_rows", level.valueRows}, {"normal_rows", level.normalRows},
+                              {"bound_rows", level.boundRows}, {"rounds", level.rounds},
+                              {"max_neighbour_angle_degrees", level.maxAngle}, {"min_rise_along_direction", level.minAlong},
                               {"iterations", level.iterations}, {"residual", level.residual}});
     Json report{
         {"fiber", cfg.at("fiber")}, {"sample", seedSample}, {"winding_run", windingRun},
@@ -330,6 +371,7 @@ int run(const std::string& configPath)
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},
         {"wrong_side", wrongSide},
+        {"reversed_gradient", {{"samples", measured}, {"reversed", reversed}}},
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns}, {"step", surfaceOptions.step},
@@ -341,6 +383,49 @@ int run(const std::string& configPath)
 
     const std::filesystem::path output = cfg.at("output").get<std::string>();
     std::filesystem::create_directories(output);
+    // The fiber groups shown apart: 0 H of the seed winding, 1 other H, 2 V half a winding above the
+    // seed's (+0.5), 3 V half a winding below (-0.5), 4 other V.
+    const auto group = [&](std::size_t i) {
+        const double value = region.value[i];
+        if (family[region.fiber[i]] == 0) return value == 0 ? 0 : 1;
+        return value == .5 ? 2 : value == -.5 ? 3 : 4;
+    };
+    // Sample i + 1 is the next sample of the same fiber.
+    const auto follows = [&](std::size_t i) {
+        return i + 1 < samples && region.fiber[i + 1] == region.fiber[i] && region.point[i + 1] == region.point[i] + 1;
+    };
+    // The surface as quads and each fiber group as line segments, in level-0 voxels, for a mesh viewer.
+    {
+        std::filesystem::create_directories(output / "obj");
+        std::ofstream quads(output / "obj" / "surface.obj");
+        quads.precision(9);
+        std::vector<std::int64_t> number(surface.valid.size(), 0);
+        std::int64_t vertices = 0;
+        for (std::size_t i = 0; i < surface.valid.size(); ++i) {
+            if (!surface.valid[i]) continue;
+            number[i] = ++vertices;
+            quads << "v " << surface.xyz[3*i] << ' ' << surface.xyz[3*i+1] << ' ' << surface.xyz[3*i+2] << '\n';
+        }
+        for (std::int64_t r = 0; r + 1 < surface.rows; ++r) for (std::int64_t c = 0; c + 1 < surface.columns; ++c) {
+            const std::int64_t a = number[r*surface.columns + c], b = number[r*surface.columns + c + 1],
+                               d = number[(r+1)*surface.columns + c], e = number[(r+1)*surface.columns + c + 1];
+            if (a && b && d && e) quads << "f " << a << ' ' << b << ' ' << e << ' ' << d << '\n';
+        }
+        if (!quads.flush()) throw std::runtime_error("cannot write obj/surface.obj");
+        const char* names[] = {"fibers_h_seed", "fibers_h_other", "fibers_v_plus", "fibers_v_minus", "fibers_v_other"};
+        for (int g = 0; g < 5; ++g) {
+            std::ofstream lines(output / "obj" / (std::string(names[g]) + ".obj"));
+            lines.precision(9);
+            std::int64_t count = 0;
+            for (std::size_t i = 0; i < samples; ++i) {
+                if (group(i) != g) continue;
+                lines << "v " << region.xyz[3*i] << ' ' << region.xyz[3*i+1] << ' ' << region.xyz[3*i+2] << '\n';
+                ++count;
+                if (i > 0 && follows(i - 1) && group(i - 1) == g) lines << "l " << count - 1 << ' ' << count << '\n';
+            }
+            if (!lines.flush()) throw std::runtime_error(std::string("cannot write obj/") + names[g] + ".obj");
+        }
+    }
     if (cfg.contains("render")) {
         started = Clock::now();
         const Json render = cfg.at("render");
@@ -367,12 +452,11 @@ int run(const std::string& configPath)
         vcr::sources::TiffWriter writer(output / "render.tif", "|u1", raster.height, raster.width, 4, tiffOptions);
         writer.writePage(page.data, "ct");
 
-        // Every sample of the seed's sheet and of the V fibers half a winding to either side, in pixels.
+        // Every sample's place on the surface, in pixels, and its distance from it.
         struct Drawn { double x = 0, y = 0, off = 0; bool on = false; };
         std::vector<Drawn> drawn(samples);
         vc::objects::parallelFor((samples + 255) / 256, workers, [&](std::size_t block) {
             for (std::size_t i = block * 256; i < std::min(samples, (block + 1) * 256); ++i) {
-                if (std::abs(region.value[i]) > .5) continue;
                 double column, row;
                 drawn[i].on = gridPosition(surface, {region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, column, row, drawn[i].off);
                 drawn[i].x = column / perPixel; drawn[i].y = row / perPixel;
@@ -402,62 +486,49 @@ int run(const std::string& configPath)
         // The side profile: the plane through the seed spanned by the scroll-axis direction of the
         // sheet (image x) and the sheet normal (image y, toward higher windings), so it cuts across
         // the H fibers. One pixel per level-0 voxel.
-        {
-            const std::int64_t middle = surfaceOptions.radius, side = surface.columns;
-            const auto vertex = [&](std::int64_t r, std::int64_t c) {
-                const auto i = 3 * (r * side + c);
-                return Point{surface.xyz[i], surface.xyz[i + 1], surface.xyz[i + 2]};
-            };
-            if (!surface.valid[middle * side + middle + 1] || !surface.valid[middle * side + middle - 1])
-                throw std::runtime_error("the surface has no column step at the seed");
-            const Point origin = vertex(middle, middle), next = vertex(middle, middle + 1), previous = vertex(middle, middle - 1);
-            const auto dot = [](const Point& a, const Point& b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
-            const auto unit = [&](Point a) { const double n = std::sqrt(dot(a, a)); for (auto& v : a) v /= n; return a; };
-            double seedValue; Point normal;
-            if (!field.sample(origin, seedValue, normal)) throw std::runtime_error("the seed is outside the field");
-            normal = unit(normal);
-            Point across{next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]};  // along the H fibers
-            const double tilt = dot(across, normal);
-            for (int k = 0; k < 3; ++k) across[k] -= tilt * normal[k];
-            across = unit(across);
-            const Point along = {normal[1]*across[2] - normal[2]*across[1], normal[2]*across[0] - normal[0]*across[2],
-                                 normal[0]*across[1] - normal[1]*across[0]};
-            const int width = 2 * int(halfSize) + 1, height = 2 * render.value("profile_half_height", 400) + 1;
-            const auto pixelOf = [&](const Point& p, double& x, double& y, double& out) {
-                const Point d{p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]};
-                x = dot(d, along) + width / 2; y = dot(d, normal) + height / 2; out = dot(d, across);
-            };
-            const auto pointOf = [&](int x, int y) {
-                Point p;
-                for (int k = 0; k < 3; ++k) p[k] = origin[k] + (x - width / 2) * along[k] + (y - height / 2) * normal[k];
-                return p;
-            };
-            auto full = vcr::zarr::openPyramidLevel(render.at("volume").get<std::string>(), 0, openOptions);
-            const Point corner = pointOf(0, 0);
-            vcr::grid::Request planeRequest;
-            planeRequest.levels = {vcr::zarr::gridLevel(full)};
-            const auto slice = vcr::grid::sample(vcr::grid::Plane{{float(corner[0]), float(corner[1]), float(corner[2])},
-                {float(along[0]), float(along[1]), float(along[2])}, {float(normal[0]), float(normal[1]), float(normal[2])},
-                {float(across[0]), float(across[1]), float(across[2])}, width, height}, planeRequest);
+        auto full = vcr::zarr::openPyramidLevel(render.at("volume").get<std::string>(), 0, openOptions);
+        vcr::grid::Request fullRequest;
+        fullRequest.levels = {vcr::zarr::gridLevel(full)};
+        const std::int64_t middle = surfaceOptions.radius, side = surface.columns;
+        const auto vertex = [&](std::int64_t r, std::int64_t c) {
+            const auto i = 3 * (r * side + c);
+            return Point{surface.xyz[i], surface.xyz[i + 1], surface.xyz[i + 2]};
+        };
+        const auto dot = [](const Point& a, const Point& b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+        const auto unit = [&](Point a) { const double n = std::sqrt(dot(a, a)); for (auto& v : a) v /= n; return a; };
+        const int halfHeight = render.value("profile_half_height", 400);
+        const double slab = render.value("profile_slab", 40.);
+        // Where a sample is in a profile: pixel x, y and its distance from the cut in voxels.
+        struct Placed { double x = 0, y = 0, out = 0; bool on = false; };
+        // One profile: `ct` is the CT at its pixels, `pointOf` a pixel's point in space, `place` a sample's place.
+        const auto writeProfile = [&](const std::string& name, int width, int height, const float* ct,
+                                      const auto& pointOf, const auto& place) {
             const std::size_t count = std::size_t(width) * height;
             std::vector<std::uint8_t> sliceGray(count), sliceCovered(count);
-            vcr::display::toUint8(slice.values.data(), count, sliceGray.data(), sliceCovered.data());
+            vcr::display::toUint8(ct, count, sliceGray.data(), sliceCovered.data());
             cv::Mat_<cv::Vec4b> image(height, width);
             for (std::size_t i = 0; i < count; ++i)
                 image(int(i / width), int(i % width)) = {sliceGray[i], sliceGray[i], sliceGray[i], std::uint8_t(sliceCovered[i] ? 255 : 0)};
             vcr::sources::TiffOptions profileOptions;
-            profileOptions.compression = "lzw"; profileOptions.pages = 8; profileOptions.alpha = true;
-            vcr::sources::TiffWriter profile(output / "profile.tif", "|u1", height, width, 4, profileOptions);
+            profileOptions.compression = "lzw"; profileOptions.pages = 9; profileOptions.alpha = true;
+            vcr::sources::TiffWriter profile(output / name, "|u1", height, width, 4, profileOptions);
             profile.writePage(image.data, "ct");
 
             // The field in the plane, in half windings: its level sets are where the whole part changes.
             std::vector<float> halves(count, std::numeric_limits<float>::quiet_NaN());
             vc::objects::parallelFor(std::size_t(height), workers, [&](std::size_t y) {
                 for (int x = 0; x < width; ++x) {
-                    double value; Point gradient;
-                    if (field.sample(pointOf(x, int(y)), value, gradient)) halves[y * width + x] = float(2 * value);
+                    double value; Point gradient, at;
+                    if (pointOf(x, int(y), at) && field.sample(at, value, gradient)) halves[y * width + x] = float(2 * value);
                 }
             });
+            // How far the field is from the seed's winding: 0 on it, 255 one winding away or more.
+            for (std::size_t i = 0; i < count; ++i) {
+                const bool known = std::isfinite(halves[i]);
+                const auto gray = std::uint8_t(known ? std::lround(255 * std::min(1.f, std::abs(halves[i]) / 2)) : 0);
+                image(int(i / width), int(i % width)) = {gray, gray, gray, std::uint8_t(known ? 255 : 0)};
+            }
+            profile.writePage(image.data, "windings from the seed winding: 0 black, 1 or more white");
             // Level sets between this pixel and its right and lower neighbour; `seed` picks the seed's sheet or all others.
             const auto levels = [&](bool seed, cv::Vec4b whole, cv::Vec4b half) {
                 image.setTo(cv::Vec4b{0, 0, 0, 0});
@@ -478,35 +549,119 @@ int run(const std::string& configPath)
             levels(true, {255, 255, 0, 255}, {255, 255, 0, 255});
             profile.writePage(image.data, "fit: the seed's sheet");
 
-            // The fibers: H fibers cross the plane (a dot where a segment passes through it), V fibers
-            // run along it (their segments within `slab` voxels of the plane).
-            const double slab = render.value("profile_slab", 40.);
-            struct Kind { const char* name; int family; int which; cv::Scalar color; };  // which: 0 seed value, 1 other
-            const double seedV[2] = {.5, -.5};
-            for (const Kind& kind : {Kind{"h fibers of the seed winding", 0, 0, {255, 40, 40, 255}}, Kind{"h fibers of other windings", 0, 1, {255, 150, 0, 255}},
-                                     Kind{"v fibers +0.5", 1, 0, {60, 255, 60, 255}}, Kind{"v fibers -0.5", 1, 1, {80, 140, 255, 255}},
-                                     Kind{"v fibers of other windings", 1, 2, {200, 80, 255, 255}}}) {
+            // The fibers: H fibers cross the cut (a dot where a segment passes through it), V fibers
+            // run along it (their segments within `slab` voxels of the cut).
+            std::vector<Placed> placed(samples);
+            vc::objects::parallelFor((samples + 255) / 256, workers, [&](std::size_t block) {
+                for (std::size_t i = block * 256; i < std::min(samples, (block + 1) * 256); ++i) placed[i] = place(i);
+            });
+            struct Kind { const char* name; int group; cv::Scalar color; };
+            for (const Kind& kind : {Kind{"h fibers of the seed winding", 0, {255, 40, 40, 255}}, Kind{"h fibers of other windings", 1, {255, 150, 0, 255}},
+                                     Kind{"v fibers +0.5", 2, {60, 255, 60, 255}}, Kind{"v fibers -0.5", 3, {80, 140, 255, 255}},
+                                     Kind{"v fibers of other windings", 4, {200, 80, 255, 255}}}) {
                 image.setTo(cv::Vec4b{0, 0, 0, 0});
                 for (std::size_t i = 0; i + 1 < samples; ++i) {
-                    if (region.fiber[i + 1] != region.fiber[i] || region.point[i + 1] != region.point[i] + 1) continue;
-                    if (family[region.fiber[i]] != kind.family) continue;
-                    const double value = region.value[i];
-                    const int which = kind.family == 0 ? (value == 0 ? 0 : 1) : value == seedV[0] ? 0 : value == seedV[1] ? 1 : 2;
-                    if (which != kind.which) continue;
-                    double x0, y0, o0, x1, y1, o1;
-                    pixelOf({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, x0, y0, o0);
-                    pixelOf({region.xyz[3*i+3], region.xyz[3*i+4], region.xyz[3*i+5]}, x1, y1, o1);
-                    if (kind.family == 0) {
-                        if ((o0 < 0) == (o1 < 0)) continue;
-                        const double t = o0 / (o0 - o1);
-                        cv::circle(image, cv::Point2d(x0 + t * (x1 - x0), y0 + t * (y1 - y0)), 4, kind.color, cv::FILLED, cv::LINE_AA);
-                    } else if (std::abs(o0) <= slab && std::abs(o1) <= slab) {
-                        cv::line(image, cv::Point2d(x0, y0), cv::Point2d(x1, y1), kind.color, 2, cv::LINE_AA);
+                    if (!follows(i) || group(i) != kind.group || !placed[i].on || !placed[i + 1].on) continue;
+                    const auto& p0 = placed[i]; const auto& p1 = placed[i + 1];
+                    if (kind.group < 2) {
+                        if ((p0.out < 0) == (p1.out < 0)) continue;
+                        const double t = p0.out / (p0.out - p1.out);
+                        cv::circle(image, cv::Point2d(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y)), 4, kind.color, cv::FILLED, cv::LINE_AA);
+                    } else if (std::abs(p0.out) <= slab && std::abs(p1.out) <= slab) {
+                        cv::line(image, cv::Point2d(p0.x, p0.y), cv::Point2d(p1.x, p1.y), kind.color, 2, cv::LINE_AA);
                     }
                 }
                 profile.writePage(image.data, kind.name);
             }
             profile.finish();
+        };
+
+        // The flat profile: the plane through the middle of column `column`, spanned by the scroll-axis
+        // direction of the sheet there (image x) and the sheet normal (image y, toward higher windings).
+        const auto flatProfile = [&](std::int64_t column, const std::string& name) {
+            const std::int64_t after = std::min(column + 1, side - 1), before = std::max<std::int64_t>(column - 1, 0);
+            if (!surface.valid[middle * side + column] || !surface.valid[middle * side + after] || !surface.valid[middle * side + before])
+                throw std::runtime_error("the surface has no column step in its middle row at column " + std::to_string(column));
+            const Point origin = vertex(middle, column), next = vertex(middle, after), previous = vertex(middle, before);
+            double seedValue; Point normal;
+            if (!field.sample(origin, seedValue, normal)) throw std::runtime_error("the seed is outside the field");
+            normal = unit(normal);
+            Point across{next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]};  // along the H fibers
+            const double tilt = dot(across, normal);
+            for (int k = 0; k < 3; ++k) across[k] -= tilt * normal[k];
+            across = unit(across);
+            const Point along = {normal[1]*across[2] - normal[2]*across[1], normal[2]*across[0] - normal[0]*across[2],
+                                 normal[0]*across[1] - normal[1]*across[0]};
+            const int width = 2 * int(halfSize) + 1, height = 2 * halfHeight + 1;
+            const auto pointOf = [&](int x, int y, Point& p) {
+                for (int k = 0; k < 3; ++k) p[k] = origin[k] + (x - width / 2) * along[k] + (y - height / 2) * normal[k];
+                return true;
+            };
+            Point corner;
+            pointOf(0, 0, corner);
+            const auto slice = vcr::grid::sample(vcr::grid::Plane{{float(corner[0]), float(corner[1]), float(corner[2])},
+                {float(along[0]), float(along[1]), float(along[2])}, {float(normal[0]), float(normal[1]), float(normal[2])},
+                {float(across[0]), float(across[1]), float(across[2])}, width, height}, fullRequest);
+            writeProfile(name, width, height, slice.values.data(), pointOf, [&](std::size_t i) {
+                const Point d{region.xyz[3*i] - origin[0], region.xyz[3*i+1] - origin[1], region.xyz[3*i+2] - origin[2]};
+                return Placed{dot(d, along) + width / 2, dot(d, normal) + height / 2, dot(d, across), true};
+            });
+        };
+        flatProfile(middle, "profile.tif");
+
+        // The unrolled profile: column `column` of the surface straightened out. Image x is the position
+        // along the column (the render's y, in level-0 voxels), image y the distance from the surface
+        // along its normal there (toward higher windings), so the fit is the middle line and every
+        // fiber under that render column is in it. Not a planar cut of the CT.
+        const auto unrolledProfile = [&](std::int64_t column, const std::string& name) {
+            const int width = int(std::lround(double(surface.rows - 1) * surfaceOptions.step)) + 1, height = 2 * halfHeight + 1;
+            // The column's vertices and the unit field gradient at each.
+            std::vector<Point> base(surface.rows), normal(surface.rows);
+            std::vector<std::uint8_t> known(surface.rows, 0);
+            for (std::int64_t r = 0; r < surface.rows; ++r) {
+                if (!surface.valid[r * side + column]) continue;
+                base[r] = vertex(r, column);
+                double value;
+                if (!field.sample(base[r], value, normal[r])) continue;
+                normal[r] = unit(normal[r]);
+                known[r] = 1;
+            }
+            std::vector<float> xyz(std::size_t(width) * height * 3, std::numeric_limits<float>::quiet_NaN());
+            const auto pointOf = [&](int x, int y, Point& p) {
+                const double at = x / surfaceOptions.step;
+                const auto r = std::min<std::int64_t>(std::int64_t(at), surface.rows - 2);
+                if (!known[r] || !known[r + 1]) return false;
+                const double f = at - double(r);
+                Point n;
+                for (int k = 0; k < 3; ++k) n[k] = (1 - f) * normal[r][k] + f * normal[r + 1][k];
+                n = unit(n);
+                for (int k = 0; k < 3; ++k) p[k] = (1 - f) * base[r][k] + f * base[r + 1][k] + (y - height / 2) * n[k];
+                return true;
+            };
+            vc::objects::parallelFor(std::size_t(height), workers, [&](std::size_t y) {
+                for (int x = 0; x < width; ++x) {
+                    Point p;
+                    if (!pointOf(x, int(y), p)) continue;
+                    for (int k = 0; k < 3; ++k) xyz[(y * width + x) * 3 + k] = float(p[k]);
+                }
+            });
+            const auto slice = vcr::grid::sample(vcr::grid::Points{xyz.data(), nullptr, width, height}, fullRequest);
+            writeProfile(name, width, height, slice.values.data(), pointOf, [&](std::size_t i) {
+                Placed out;
+                double value; Point gradient;
+                if (!drawn[i].on || !field.sample({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient)) return out;
+                // The side of the surface a sample is on is the sign of the field there.
+                out = {drawn[i].y * perPixel * surfaceOptions.step, height / 2 + (value < 0 ? -drawn[i].off : drawn[i].off),
+                       (drawn[i].x * perPixel - double(column)) * surfaceOptions.step, true};
+                return out;
+            });
+        };
+        const int unrolled = render.value("unrolled_profiles", 5);
+        for (int k = 0; k < unrolled; ++k) {
+            const auto column = unrolled > 1 ? std::int64_t(std::llround(double(k) * double(side - 1) / (unrolled - 1))) : middle;
+            char name[64];
+            std::snprintf(name, sizeof name, "profile_unrolled_column_%03d.tif", int(column));
+            unrolledProfile(column, name);
         }
         timings["render"] = seconds(started);
         report["seconds"] = timings;

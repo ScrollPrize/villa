@@ -4,16 +4,31 @@
 // A winding solve gives every fiber one integer winding. Around a target fiber
 // point, the fiber points of the neighbouring windings are samples of a scalar
 // field W whose level sets are the sheets: W = L on an H fiber of local winding
-// L, W = L + offset on a V fiber. The field is the 3D thin-plate spline through
-// those samples on a regular grid: it minimizes the squared Frobenius norm of
-// its Hessian, which penalizes the bending of every level set and the change
-// of the sheet spacing along and across the sheets. Sheet normals enter as
-// "the gradient has no component along the two tangents", so they need no
-// orientation; any additional normals (between fibers) are the same rows.
+// L. A V fiber of that winding lies between L and L + 1 with no known value: it
+// only bounds the field.
 //
-// Everything is quadratic in the grid values: one sparse least-squares problem
-// per region, solved coarse to fine with preconditioned conjugate gradients on
-// the active nodes (the nodes near a sample). All operators are stencils.
+// The field must not have a pocket (a local maximum or minimum): its level sets
+// would close on themselves there. So its gradient is stated as a direction
+// (unit vector, toward rising windings) times a density (windings per length),
+// and these two carry the limits that exclude pockets: the density is never
+// below a minimum, and neighbouring directions are well under a right angle
+// apart. The second holds by construction of the grid levels: the coarsest has
+// one direction for all nodes, and on every finer level a node turns by at most
+// a fixed angle from the coarser level's direction there. Direction and density
+// are smooth (bending of the sheets, change of their spacing); the direction is
+// pulled to the oriented sheet normals at the samples.
+//
+// One region is solved coarse to fine. On each level, in turns: the winding
+// number for the current direction and density (its difference along every grid
+// edge is pulled to density times direction, its values to the samples; a
+// sparse least-squares problem solved with preconditioned conjugate gradients),
+// then direction and density for the current winding number (relaxation sweeps
+// with the two limits applied to every update). A level has nodes near the
+// samples only, and solves only those within a few of its cells of the target
+// winding as the coarser level places it; the others keep the coarser level's
+// field, so only the target sheet is resolved at the finest cell. The whole
+// solve runs on CPU threads or on one CUDA device. A pocket left on any level
+// is an error.
 //
 // The target sheet is then the level set W = 0 (the samples are stated
 // relative to the target), traced as a quad grid: starting at the seed, each
@@ -61,21 +76,36 @@ WindingRegion windingRegion(const PackedFiberGeometry& geometry, std::span<const
 struct WindingFieldOptions {
     double cell = 16;          // finest node spacing, level-0 voxels
     double spacing = 100;      // length unit of the weights: about one sheet spacing, level-0 voxels
-    double smooth = .1;        // weight of the Hessian energy
-    double normalWeight = 1;   // weight of the normal rows
+    double smooth = .1;        // weight of the differences of direction and density between neighbouring nodes
+    double couple = 1;         // weight of the difference between the field's gradient and density times direction
+    double minGradient = .1;   // the least density, windings per `spacing`
+    double maxTurn = 20;       // degrees a node's direction may turn from the next coarser level's; neighbouring
+                               // directions then stay within four times this
+    double normalWeight = 1;   // weight of the normals on the direction
+    double focus = 4;          // > 0: a level solves only the nodes within this many of its cells of the target
+                               // winding, as the next coarser level places it; the other nodes keep the coarser
+                               // level's field. 0: every level solves all its nodes
     double maskRadius = 150;   // nodes within this distance (per axis) of a sample are solved, level-0 voxels
-    int levels = 4;            // grid levels, each twice as coarse as the next
-    int iterations = 400;      // conjugate gradient iterations per level at most
-    double tolerance = 1e-5;   // relative preconditioned residual at which a level stops
+    int levels = 4;            // grid levels, each twice as coarse as the next; the coarsest has one direction
+    int iterations = 400;      // conjugate gradient iterations per solve at most
+    int rounds = 8;            // per level: solves of the winding number, each followed by `sweeps`
+    int sweeps = 20;           // relaxation sweeps of direction and density per round
+    double tolerance = 1e-5;   // relative preconditioned residual at which a solve stops
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads
 };
 
 struct WindingFieldLevelReport {
     double cell = 0;
-    int64_t nodes = 0, activeNodes = 0, valueRows = 0, normalRows = 0;
-    int iterations = 0;
+    int64_t nodes = 0, activeNodes = 0;  // of the box; with a field
+    int64_t solvedNodes = 0;   // those of them solved on this level
+    int64_t valueRows = 0, normalRows = 0;
+    int64_t boundRows = 0;     // bounds held in the last solve
+    int rounds = 0;
+    int iterations = 0;        // over all solves
     double residual = 0;       // relative, at the last iteration
+    double maxAngle = 0;       // degrees, the widest angle between the directions of two neighbouring nodes
+    double minAlong = 0;       // windings per `spacing`, the lowest rise of the field along the direction at a node
 };
 
 struct WindingField {
@@ -89,9 +119,14 @@ struct WindingField {
     bool sample(const Point& p, double& value, Point& gradient) const;
 };
 
-// The field through `value` at `xyz` (weights `weight`) with normals `normal`
-// at `normalXyz` (weights `normalWeight`), on the box [low, high].
+// The field through `value` at `xyz` (weights `weight`) whose direction follows the
+// normals `normal` at `normalXyz` (weights `normalWeight`), which point toward
+// rising values, on the box [low, high]. At `boundXyz` the field has no wanted
+// value, only a range [boundLow, boundHigh]: a sample the field leaves is pulled
+// to the bound it crossed (weights `boundWeight`), one that is inside costs nothing.
 WindingField solveWindingField(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
+                               std::span<const double> boundXyz, std::span<const double> boundLow,
+                               std::span<const double> boundHigh, std::span<const double> boundWeight,
                                std::span<const double> normalXyz, std::span<const double> normal,
                                std::span<const double> normalWeight, const Point& low, const Point& high,
                                const WindingFieldOptions& options = {});

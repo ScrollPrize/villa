@@ -44,9 +44,9 @@ void fieldAndSurface(int device)
     const auto data = cylinders(0, 6000, inner, outer);
     const std::vector<double> weight(data.label.size(), 1.);
     WindingFieldOptions options;
-    options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4;
+    options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4; options.focus = 0;
     options.iterations = 2000; options.device = device;
-    const auto field = solveWindingField(data.xyz, data.label, weight, data.xyz, data.normal, weight, low, high, options);
+    const auto field = solveWindingField(data.xyz, data.label, weight, {}, {}, {}, {}, data.xyz, data.normal, weight, low, high, options);
     for (const auto& level : field.levels) require(level.residual <= 1e-5, "a level did not converge");
 
     // Between the samples the field is the sheet index, its gradient the sheet normal over the pitch.
