@@ -88,7 +88,8 @@ bool VolumeAttachmentController::prepare(
             localPath.lexically_normal().string());
     }
 
-    prepared.catalog = vc3d::opendata::projectOrCachedCatalog(_window->_state->vpkg().get());
+    prepared.catalog = vc3d::opendata::knownCatalogFor(_window->_state->vpkg().get(),
+                                                       {prepared.location.toStdString()});
     prepared.tags = std::move(tags);
     if (auto existing = _window->_state->vpkg()->matchingVolumeEntry(
             prepared.location.toStdString())) {
@@ -118,8 +119,6 @@ bool VolumeAttachmentController::start(
     }
 
     const auto targetPackage = _window->_state->vpkg();
-    // An Open Data volume is named by the catalog the project keeps.
-    if (targetPackage->catalog()) request.catalog = targetPackage->catalog();
     const VolumeAttachmentRequest loadRequest = request;
     auto* watcher = new QFutureWatcher<TaskResult>(this);
     connect(
@@ -196,12 +195,14 @@ bool VolumeAttachmentController::start(
                         request.tags.begin(), request.tags.end(),
                         vc::project::kAnonymousRemoteAuthTag) !=
                         request.tags.end();
-                    // An Open Data volume opens only once the catalog names it:
-                    // the cached one, else a download.
+                    // An Open Data volume opens only once the catalog names it: the
+                    // request's (the project's, else the cached one), else a refreshed
+                    // cache, else a download when there is no catalog.
                     result.catalog = request.catalog;
                     QString loadError;
-                    if (!result.catalog && vc::project::isOpenDataBucketLocation(location))
-                        result.catalog = vc3d::opendata::loadOpenDataCatalog(&loadError);
+                    if (!vc::project::catalogNames(result.catalog.get(), location))
+                        if (auto newer = vc3d::opendata::newerCatalog(result.catalog, &loadError))
+                            result.catalog = std::move(newer);
                     try {
                         vc::project::requireCatalogEntry(result.catalog.get(), location);
                     } catch (const vc::project::CatalogLookupError& error) {

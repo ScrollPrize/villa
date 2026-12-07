@@ -124,6 +124,8 @@ struct MenuActionController::LasagnaAttachTaskResult {
     std::vector<VolumePkg::PreparedVolumeAttachment> volumes;
     QString error;
     QString catalogUnavailableLocation;
+    // Why the catalog could not be loaded, when that was tried.
+    QString catalogLoadError;
     // The catalog that named the dataset's Open Data volumes.
     std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog;
 };
@@ -654,7 +656,7 @@ void MenuActionController::resetOpenDataProject()
     progress->show();
     auto* watcher = new QFutureWatcher<ResetResult>(this);
     _openDataSampleOpenInFlight = true;
-    connect(watcher, &QFutureWatcher<ResetResult>::finished, this, [this, watcher, progress, original, staging]() {
+    connect(watcher, &QFutureWatcher<ResetResult>::finished, this, [this, watcher, progress, original, staging, catalog]() {
         auto result = watcher->result();
         watcher->deleteLater();
         progress->close();
@@ -668,10 +670,14 @@ void MenuActionController::resetOpenDataProject()
             auto data = result.package->document().data();
             for (const auto& store : original->document().data().at("stores")) data["stores"].push_back(store);
             original->document().replace(std::move(data));
-            auto package = VolumePkg::open(original->path(), {.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)))});
+            // The catalog that lists the sample names its volumes.
+            auto package = VolumePkg::open(original->path(), {.catalog = catalog});
             if (!_window->CloseVolume()) throw std::runtime_error("Pending edits prevented reset");
+            const QString unopened = vc3d::opendata::unopenedOpenDataVolumesMessage(*package);
             _window->_state->setVpkg(std::move(package));
             _window->refreshCurrentVolumePackageUi();
+            if (!unopened.isEmpty())
+                QMessageBox::warning(_window, tr("Open Data volumes not opened"), unopened);
         } catch (const std::exception& error) {
             QMessageBox::warning(_window, tr("Reset failed"), QString::fromUtf8(error.what()));
         }
@@ -965,7 +971,9 @@ void MenuActionController::beginOpenDataSampleOpenTask(
                         session, projectPath, attachment, sampleCopy, cacheDir.toStdString(),
                         &taskResult.result, progressCallback, hasSelection ? &selectionCopy : nullptr);
                 } else {
-                    taskResult.pkg = VolumePkg::open(projectPath, {.catalog = vcr::catalog::cachedManifest(vcr::catalog::catalogCacheFile(std::string(vcr::catalog::kDefaultManifestUrl)))});
+                    // Open Data volumes open once the catalog names them: the cached one,
+                    // else a download; the ones it cannot name stay unopened and are reported.
+                    taskResult.pkg = VolumePkg::open(projectPath, {.catalog = vc3d::opendata::loadOpenDataCatalog()});
                 }
             } catch (const std::exception& e) {
                 taskResult.error = QString::fromUtf8(e.what());
@@ -1061,13 +1069,22 @@ void MenuActionController::finishOpenDataSampleOpen(OpenDataOpenTaskResult task,
                           .arg(result.attachedVolumeEntries)
                           .arg(result.supportedVolumes);
     if (task.reopened) message = tr("Opened sample %1.").arg(sampleId);
+    // Open Data volumes the catalog could not name stay unopened: each is named.
+    int unopened = 0;
+    for (const auto& item : pkg->unopenedOpenDataVolumes()) {
+        ++unopened;
+        if (std::find(result.messages.begin(), result.messages.end(), item.message) == result.messages.end())
+            result.messages.push_back(item.message);
+    }
+    if (unopened > 0)
+        message += tr(" %1 Open Data volume(s) not opened.").arg(unopened);
     if (_window && _window->statusBar()) {
         _window->showStatusBarMessage(message, 7000);
     }
 
     if (interactive &&
         ((!task.freshProject && !task.reopened && result.supportedVolumes == 0) ||
-         result.failedVolumes > 0)) {
+         result.failedVolumes > 0 || unopened > 0)) {
         QString details;
         for (const auto& item : result.messages) {
             if (!details.isEmpty()) {
@@ -1268,13 +1285,49 @@ void MenuActionController::attachRemoteZarrUrl(const QString& url)
         return;
     }
     request.selection = VolumeAttachmentSelection::SelectAttached;
-    // An Open Data volume needs the catalog: loaded here when it is not cached,
-    // with Retry when that fails. Cancel leaves it unopened.
-    const auto catalog = vc3d::opendata::catalogForOpenDataLocations(
-        _window, QObject::tr("Attach Remote Zarr"), {request.location.toStdString()}, request.catalog, true);
-    if (!catalog)
+    // An Open Data volume needs the catalog: loaded in the background when it is
+    // not cached, with Retry when that fails. Cancel leaves it unopened.
+    if (_attachRemoteZarrAct)
+        _attachRemoteZarrAct->setEnabled(false);
+    const auto targetPackage = _window->_state->vpkg();
+    const std::vector<std::string> locations{request.location.toStdString()};
+    auto projectCatalog = request.catalog;
+    QPointer<MenuActionController> self(this);
+    vc3d::opendata::requestOpenDataCatalog(
+        this, _window, QObject::tr("Attach Remote Zarr"), locations, std::move(projectCatalog), {},
+        [self, targetPackage, request = std::move(request)](std::optional<vc3d::opendata::CatalogPtr> catalog) mutable {
+            if (!self)
+                return;
+            if (!catalog) {
+                if (self->_attachRemoteZarrAct)
+                    self->_attachRemoteZarrAct->setEnabled(true);
+                return;
+            }
+            if (!self->_window || !self->_window->_state || self->_window->_state->vpkg() != targetPackage) {
+                if (self->_attachRemoteZarrAct)
+                    self->_attachRemoteZarrAct->setEnabled(true);
+                QMessageBox::warning(
+                    self->_window, QObject::tr("Attach Remote Zarr"),
+                    QObject::tr("The open project changed while the Open Data catalog was loading; %1 was not attached.")
+                        .arg(request.location));
+                return;
+            }
+            request.catalog = std::move(*catalog);
+            self->startRemoteZarrAttachment(std::move(request));
+        });
+}
+
+void MenuActionController::startRemoteZarrAttachment(VolumeAttachmentRequest request)
+{
+    auto* attachment = _window
+        ? _window->_volumeAttachmentController.get()
+        : nullptr;
+    if (!attachment) {
+        if (_attachRemoteZarrAct)
+            _attachRemoteZarrAct->setEnabled(true);
         return;
-    request.catalog = *catalog;
+    }
+    QString error;
     const QString persistedLocator = request.location;
     if (_attachRemoteZarrAct) {
         _attachRemoteZarrAct->setEnabled(false);
@@ -1778,17 +1831,48 @@ void MenuActionController::attachVolume()
         const auto trimmed = t.trimmed().toStdString();
         if (!trimmed.empty()) tags.push_back(trimmed);
     }
-    bool changed = false;
-    try { changed = _window->_state->vpkg()->addVolumeEntry(loc.toStdString(), tags); }
-    catch (const std::exception& error) {
-        QMessageBox::warning(_window, tr("Project save failed"), QString::fromUtf8(error.what()));
-        return;
-    }
-    if (!changed) {
-        QMessageBox::warning(_window, QObject::tr("Attach failed"), QObject::tr("Could not add volume (already attached?)"));
-        return;
-    }
-    _window->refreshCurrentVolumePackageUi();
+    // An Open Data volume is added only once the catalog names it: loaded in the
+    // background when needed, with Retry on failure. Cancel adds nothing.
+    const auto targetPackage = _window->_state->vpkg();
+    const std::string location = loc.toStdString();
+    QPointer<MenuActionController> self(this);
+    vc3d::opendata::requestOpenDataCatalog(
+        this, _window, QObject::tr("Attach Volume"), {location},
+        targetPackage->catalog(), {},
+        [self, targetPackage, location, loc, tags = std::move(tags)](std::optional<vc3d::opendata::CatalogPtr> catalog) mutable {
+            if (!self || !catalog) return;
+            auto* window = self->_window;
+            if (!window || !window->_state || window->_state->vpkg() != targetPackage) {
+                QMessageBox::warning(window, QObject::tr("Attach failed"),
+                    QObject::tr("The open project changed while the Open Data catalog was loading; %1 was not attached.").arg(loc));
+                return;
+            }
+            if (vc::project::isOpenDataBucketLocation(location)) {
+                // A catalog without the entry names the URL; the project keeps its own.
+                try {
+                    vc::project::requireCatalogEntry(catalog->get(), location);
+                    targetPackage->adoptCatalog(*catalog);
+                } catch (const std::exception& error) {
+                    QMessageBox::warning(window, QObject::tr("Attach failed"), QString::fromUtf8(error.what()));
+                    return;
+                }
+            }
+            bool changed = false;
+            try { changed = targetPackage->addVolumeEntry(location, std::move(tags)); }
+            catch (const vc::project::CatalogLookupError& error) {
+                QMessageBox::warning(window, QObject::tr("Attach failed"), QString::fromUtf8(error.what()));
+                return;
+            }
+            catch (const std::exception& error) {
+                QMessageBox::warning(window, QObject::tr("Project save failed"), QString::fromUtf8(error.what()));
+                return;
+            }
+            if (!changed) {
+                QMessageBox::warning(window, QObject::tr("Attach failed"), QObject::tr("Could not add volume (already attached?)"));
+                return;
+            }
+            window->refreshCurrentVolumePackageUi();
+        });
 }
 
 void MenuActionController::attachNormalGrid()
@@ -1920,19 +2004,37 @@ void MenuActionController::attachCatalogRepresentation(const vcr::catalog::OpenD
     }
     const auto targetPackage = _window->_state->vpkg();
     // The representation is in the Open Data bucket: the project is given the
-    // catalog that names it first (loaded when needed, with Retry on failure).
-    const auto& artifact = sample.volumes.at(ref.volumeIndex).artifacts.at(ref.artifactIndex);
-    if (vc::project::isOpenDataBucketLocation(artifact.url())) {
-        const auto catalog = vc3d::opendata::catalogForOpenDataLocations(
-            _window, tr("Attach"), {artifact.url()}, vc3d::opendata::projectOrCachedCatalog(targetPackage.get()), true);
-        if (!catalog) return;
-        try {
-            targetPackage->adoptCatalog(*catalog);
-        } catch (const std::exception& e) {
-            QMessageBox::warning(_window, tr("Attach failed"), QString::fromUtf8(e.what()));
-            return;
-        }
-    }
+    // catalog that names it first (loaded in the background when needed, with
+    // Retry on failure). Cancel attaches nothing.
+    const std::string location = sample.volumes.at(ref.volumeIndex).artifacts.at(ref.artifactIndex).url();
+    QPointer<MenuActionController> self(this);
+    vc3d::opendata::requestOpenDataCatalog(
+        this, _window, tr("Attach"), {location}, targetPackage->catalog(), {},
+        [self, targetPackage, location, sample, ref](std::optional<vc3d::opendata::CatalogPtr> catalog) {
+            if (!self || !catalog) return;
+            auto* window = self->_window;
+            if (!window || !window->_state || window->_state->vpkg() != targetPackage) {
+                QMessageBox::warning(window, tr("Attach failed"),
+                    tr("The open project changed while the Open Data catalog was loading; %1 was not attached.")
+                        .arg(QString::fromStdString(location)));
+                return;
+            }
+            if (vc::project::isOpenDataBucketLocation(location)) {
+                try {
+                    targetPackage->adoptCatalog(*catalog);
+                } catch (const std::exception& e) {
+                    QMessageBox::warning(window, tr("Attach failed"), QString::fromUtf8(e.what()));
+                    return;
+                }
+            }
+            self->attachCatalogRepresentationTo(targetPackage, sample, ref);
+        });
+}
+
+void MenuActionController::attachCatalogRepresentationTo(const std::shared_ptr<VolumePkg>& targetPackage,
+                                                         const vcr::catalog::OpenDataSample& sample,
+                                                         const vcr::catalog::OpenDataRepresentationRef& ref)
+{
     const auto reportMessages = [this](const QString& title, const std::vector<std::string>& messages) {
         QStringList lines;
         for (const auto& message : messages)
@@ -2036,16 +2138,28 @@ void MenuActionController::beginLasagnaManifestAttachment(bool remote)
 }
 
 void MenuActionController::runLasagnaManifestAttachment(const QString& location, bool fiberInference,
-                                                        std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog)
+                                                        std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog,
+                                                        std::shared_ptr<VolumePkg> expected)
 {
+    // A retry attaches only to the project the first attempt started in.
+    if (expected && (!_window || !_window->_state || _window->_state->vpkg() != expected)) {
+        QMessageBox::warning(_window, QObject::tr("Attach Lasagna failed"),
+            QObject::tr("The open project changed while the Open Data catalog was loading; %1 was not attached.").arg(location));
+        return;
+    }
+    const auto targetPackage = _window && _window->_state ? _window->_state->vpkg() : nullptr;
     QString error;
-    const bool started = startLasagnaManifestAttachment(location, fiberInference, [this, location, fiberInference](const LasagnaManifestOutcome& outcome) {
+    const bool started = startLasagnaManifestAttachment(location, fiberInference, [this, location, fiberInference, targetPackage](const LasagnaManifestOutcome& outcome) {
         if (!outcome.catalogUnavailableLocation.isEmpty()) {
-            // Load the catalog (Retry when that fails) and attach again; Cancel leaves the dataset unattached.
-            const auto loaded = vc3d::opendata::catalogForOpenDataLocations(
-                _window, QObject::tr("Attach Lasagna"), {outcome.catalogUnavailableLocation.toStdString()}, nullptr, true);
-            if (loaded && *loaded)
-                runLasagnaManifestAttachment(location, fiberInference, *loaded);
+            // Load the catalog in the background (Retry when that fails) and attach
+            // again; Cancel leaves the dataset unattached.
+            vc3d::opendata::requestOpenDataCatalog(
+                this, _window, QObject::tr("Attach Lasagna"), {outcome.catalogUnavailableLocation.toStdString()},
+                nullptr, outcome.catalogLoadError.isEmpty() ? outcome.error : outcome.catalogLoadError,
+                [this, location, fiberInference, targetPackage](std::optional<vc3d::opendata::CatalogPtr> loaded) {
+                    if (loaded && *loaded)
+                        runLasagnaManifestAttachment(location, fiberInference, *loaded, targetPackage);
+                });
             return;
         }
         if (!outcome.success)
@@ -2073,8 +2187,8 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
     vc::lasagna::LasagnaDatasetOpenOptions openOptions;
 
     const auto targetPackage = _window->_state->vpkg();
-    if (!catalog) catalog = vc3d::opendata::projectOrCachedCatalog(targetPackage.get());
     const std::string persistedLocation = location.toStdString();
+    if (!catalog) catalog = vc3d::opendata::knownCatalogFor(targetPackage.get(), {persistedLocation});
     auto* watcher = new QFutureWatcher<LasagnaAttachTaskResult>(this);
     connect(watcher, &QFutureWatcher<LasagnaAttachTaskResult>::finished, this,
             [this, watcher, targetPackage, persistedLocation, fiberInference, onFinished = std::move(onFinished)]() {
@@ -2090,6 +2204,7 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
         outcome.fiberInference = fiberInference;
         outcome.error = task.error;
         outcome.catalogUnavailableLocation = task.catalogUnavailableLocation;
+        outcome.catalogLoadError = task.catalogLoadError;
         if (outcome.error.isEmpty() && (!_window || !_window->_state || _window->_state->vpkg() != targetPackage)) {
             outcome.projectReplaced = true;
             outcome.error = QObject::tr("The open project changed while the manifest was loading.");
@@ -2126,6 +2241,7 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
         _attachRemoteLasagnaManifestAct->setEnabled(false);
     watcher->setFuture(QtConcurrent::run([persistedLocation, openOptions, fiberInference, catalog]() {
         LasagnaAttachTaskResult result;
+        QString loadError;
         try {
             const auto dataset = vc::lasagna::LasagnaDataset::openLocation(persistedLocation, openOptions);
             if (dataset.manifest().groups.empty())
@@ -2134,21 +2250,27 @@ bool MenuActionController::startLasagnaManifestAttachment(const QString& locatio
                 (void)vc::fiber_tracer::resolveFiberPredictionTraceScales(dataset.manifest());
             else if (!dataset.hasNormalSource())
                 throw std::runtime_error("regular Lasagna data requires grad_mag, nx, and ny normal channels");
-            // Open Data groups open only once the catalog names them: the
-            // project's or the cached one, else a download.
+            // Open Data groups open only once the catalog names them: the given
+            // one (the project's, else the cached one), else a refreshed cache,
+            // else a download when there is no catalog.
             result.catalog = catalog;
             try {
                 result.volumes = vc::lasagna::prepareLasagnaProjectVolumes(dataset, persistedLocation, result.catalog.get());
-            } catch (const vc::project::CatalogLookupError& error) {
-                if (result.catalog || error.failure() != vc::project::CatalogLookupFailure::CatalogUnavailable) throw;
-                if (!(result.catalog = vc3d::opendata::loadOpenDataCatalog())) throw;
+            } catch (const vc::project::CatalogLookupError&) {
+                auto newer = vc3d::opendata::newerCatalog(result.catalog, &loadError);
+                if (!newer) throw;
+                result.catalog = std::move(newer);
                 result.volumes = vc::lasagna::prepareLasagnaProjectVolumes(dataset, persistedLocation, result.catalog.get());
             }
         } catch (const vc::project::CatalogLookupError& error) {
             result.volumes.clear();
             result.error = QString::fromUtf8(error.what());
-            if (error.failure() == vc::project::CatalogLookupFailure::CatalogUnavailable)
+            if (error.failure() == vc::project::CatalogLookupFailure::CatalogUnavailable) {
                 result.catalogUnavailableLocation = QString::fromStdString(error.location());
+                result.catalogLoadError = loadError;
+                if (!loadError.isEmpty())
+                    result.error += QObject::tr(" The catalog could not be loaded: %1").arg(loadError);
+            }
         } catch (const std::exception& error) {
             result.error = QString::fromUtf8(error.what());
         } catch (...) {

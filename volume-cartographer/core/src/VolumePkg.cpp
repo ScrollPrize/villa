@@ -378,7 +378,8 @@ bool catalogListsLocation(const vcr::catalog::OpenDataManifest& catalog, const s
     for (const auto& sample : catalog.samples)
         for (const auto& volume : sample.volumes)
             for (const auto& artifact : volume.artifacts) {
-                const auto root = artifact.url();
+                // Both spelled alike: a public store in any of its spellings is one store.
+                const auto root = artifact.url().empty() ? std::string{} : catalogSpelling(artifact.url());
                 if (!root.empty() && url.starts_with(root) && (url.size() == root.size() || url[root.size()] == '/'))
                     return true;
             }
@@ -413,6 +414,11 @@ void requireCatalogEntry(const vcr::catalog::OpenDataManifest* catalog, const st
     if (!isOpenDataBucketLocation(location)) return;
     if (!catalog) throw CatalogLookupError(CatalogLookupFailure::CatalogUnavailable, location);
     if (!catalogListsLocation(*catalog, location)) throw CatalogLookupError(CatalogLookupFailure::NotInCatalog, location);
+}
+
+bool catalogNames(const vcr::catalog::OpenDataManifest* catalog, const std::string& location)
+{
+    return !isOpenDataBucketLocation(location) || (catalog && catalogListsLocation(*catalog, location));
 }
 
 std::string validateLocation(Category category, const std::string& location)
@@ -1157,13 +1163,26 @@ std::optional<vcr::catalog::OpenDataVolumeView> VolumePkg::catalogView(const std
 const std::shared_ptr<const vcr::catalog::OpenDataManifest>& VolumePkg::adoptCatalog(
     std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog)
 {
-    if (opts_.catalog || !catalog) return opts_.catalog;
-    // An open volume keeps the frame it was opened in (annotationVolume).
-    for (const auto& [id, volume] : loadedVolumes_)
-        if (volume->isRemote() && catalog->volumeAt(volume->remoteUrl(), volume->baseScaleLevel()))
-            throw std::runtime_error("The Open Data catalog lists volume " + id +
-                                     ", which this project opened without it. Reopen the project to attach "
-                                     "Open Data volumes.");
+    if (!catalog || catalog == opts_.catalog) return opts_.catalog;
+    // An open volume keeps the frame it was opened in (annotationVolume): the
+    // catalog that names it must not change.
+    const auto sameView = [](const std::optional<vcr::catalog::OpenDataVolumeView>& a,
+                             const std::optional<vcr::catalog::OpenDataVolumeView>& b) {
+        if (!a || !b) return !a && !b;
+        return a->sampleId == b->sampleId && a->volumeId == b->volumeId && a->level == b->level &&
+               a->source == b->source;
+    };
+    for (const auto& [id, volume] : loadedVolumes_) {
+        if (!volume->isRemote()) continue;
+        const auto now = catalogView(id);
+        if (sameView(now, catalog->volumeAt(volume->remoteUrl(), volume->baseScaleLevel()))) continue;
+        throw std::runtime_error(
+            now ? "The refreshed Open Data catalog names volume " + id +
+                      " differently from the catalog this project opened with. Reopen the project to attach "
+                      "the volumes it newly lists."
+                : "The Open Data catalog lists volume " + id +
+                      ", which this project opened without it. Reopen the project to attach Open Data volumes.");
+    }
     opts_.catalog = std::move(catalog);
     return opts_.catalog;
 }

@@ -50,8 +50,10 @@ constexpr const char* kPHerc0332LasagnaManifest = "PHerc0332-20251211183505-lasa
 const std::vector<std::string> kAnonymous{"vc-remote-auth:anonymous"};
 
 // PHerc 0332's catalog entry for that scan, as metadata.json publishes it
-// (trimmed), with or without its two derived datasets.
-std::shared_ptr<const vcr::catalog::OpenDataManifest> pherc0332Catalog(bool prediction = true, bool lasagna = true)
+// (trimmed), with or without its two derived datasets; `predictionLevel` is the
+// level the prediction is listed as run at (2, as published).
+std::shared_ptr<const vcr::catalog::OpenDataManifest> pherc0332Catalog(bool prediction = true, bool lasagna = true,
+                                                                       int predictionLevel = 2)
 {
     const auto artifact = [](const char* type, const std::string& path, const std::string& parameters) {
         return std::string(R"({"type": ")") + type + R"(", "origins": [{"path": ")" + path +
@@ -63,7 +65,8 @@ std::shared_ptr<const vcr::catalog::OpenDataManifest> pherc0332Catalog(bool pred
         data += ", " + artifact("surface-prediction-zarr",
                                 "PHerc0332/representations/predictions/surfaces/"
                                 "20251211183505-surface-20260413222639-surface-m7-L2-th0.2.zarr/",
-                                R"({"model_id": "20260413222639", "level": 2, "threshold_value": 0.2})");
+                                R"({"model_id": "20260413222639", "level": )" + std::to_string(predictionLevel) +
+                                    R"(, "threshold_value": 0.2})");
     if (lasagna)
         data += ", " + artifact("lasagna",
                                 "PHerc0332/representations/predictions/lasagna/20251211183505-lasagna-20260419180421-L2/",
@@ -246,6 +249,32 @@ TEST_CASE("Open Data bucket locations in every spelling need a catalog entry")
     }
 }
 
+TEST_CASE("Every spelling of an Open Data location names one catalog volume")
+{
+    const auto catalog = pherc0332Catalog();
+    const std::string path =
+        "PHerc0332/representations/predictions/surfaces/20251211183505-surface-20260413222639-surface-m7-L2-th0.2.zarr";
+    for (const auto& url : {"s3://vesuvius-challenge-open-data/" + path,
+                            "s3+us-east-1://vesuvius-challenge-open-data/" + path,
+                            "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/" + path,
+                            "https://vesuvius-challenge-open-data.s3.amazonaws.com/" + path,
+                            "https://vesuvius-challenge-open-data.s3.amazonaws.com/" + path + "/"}) {
+        CAPTURE(url);
+        const auto view = vc::project::catalogVolumeView(catalog.get(), url);
+        REQUIRE(view);
+        CHECK(view->volumeId == "20251211183505");
+        CHECK(view->level == 2);
+        CHECK(vc::project::catalogVolumeMetadata(catalog.get(), url) ==
+              vc::project::catalogVolumeMetadata(catalog.get(), kPHerc0332Prediction));
+        CHECK(vc::project::catalogNames(catalog.get(), url));
+    }
+    // A Lasagna group through the region-less endpoint is inside the listed dataset too.
+    CHECK(vc::project::catalogNames(
+        catalog.get(),
+        "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0332/representations/predictions/lasagna/"
+        "20251211183505-lasagna-20260419180421-L2/PHerc0332-20251211183505-lasagna-20260724_nx.ome.zarr"));
+}
+
 TEST_CASE("An Open Data volume stays unopened without the catalog, its project entry unchanged")
 {
     const auto store = vc::test::createTestProject();
@@ -336,6 +365,73 @@ TEST_CASE("A cataloged PHerc0332 level-2 prediction keeps one frame on attach an
     const auto again = vc::project::annotationVolume(reopened.get(), *reopened->volume(prediction->id()));
     CHECK(again.volume == attached.volume);
     CHECK(again.scale == attached.scale);
+}
+
+TEST_CASE("The PHerc0332 prediction through the region-less https endpoint keeps the scan's frame on attach and reopen")
+{
+    const auto catalog = pherc0332Catalog();
+    const std::string alias =
+        "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0332/representations/predictions/surfaces/"
+        "20251211183505-surface-20260413222639-surface-m7-L2-th0.2.zarr";
+    std::shared_ptr<Volume> prediction;
+    try {
+        prediction = Volume::NewFromUrl(alias, vc::project::catalogVolumeMetadata(catalog.get(), alias), false);
+    } catch (const std::exception& e) {
+        if (requireNetwork()) FAIL("PHerc0332 prediction open through the alias failed: " << e.what());
+        MESSAGE("Skipping (network unavailable?): " << e.what());
+        return;
+    }
+    const auto store = vc::test::createTestProject();
+    const auto project = store.open({.catalog = catalog});
+    REQUIRE(project->attachPreparedVolume(alias, kAnonymous, prediction) == VolumePkg::AttachVolumeResult::Attached);
+    const auto attached = vc::project::annotationVolume(project.get(), *project->volume(prediction->id()));
+    CHECK(attached.volume == "20251211183505");
+    CHECK(attached.scale == 0.25);
+
+    const auto reopened = store.open({.failOnRemoteError = true, .catalog = catalog});
+    REQUIRE(reopened->volumeIDs().size() == 1);
+    const auto again = vc::project::annotationVolume(reopened.get(), *reopened->volume(reopened->volumeIDs().front()));
+    CHECK(again.volume == "20251211183505");
+    CHECK(again.scale == 0.25);
+}
+
+TEST_CASE("An open project adopts a refreshed catalog that names its open volumes alike, else refuses it")
+{
+    const auto full = pherc0332Catalog();
+    const auto prediction = openPredictionOrSkip(full.get());
+    if (!prediction) return;
+
+    // Opened with a catalog that did not yet list the prediction, the project
+    // takes the refresh that does, and the prediction attaches in the scan's frame.
+    const auto store = vc::test::createTestProject();
+    const auto project = store.open({.catalog = pherc0332Catalog(false, true)});
+    CHECK_THROWS_AS(project->attachPreparedVolume(kPHerc0332Prediction, kAnonymous, prediction),
+                    vc::project::CatalogLookupError);
+    REQUIRE(project->adoptCatalog(full) == full);
+    REQUIRE(project->attachPreparedVolume(kPHerc0332Prediction, kAnonymous, prediction) ==
+            VolumePkg::AttachVolumeResult::Attached);
+    const auto frame = vc::project::annotationVolume(project.get(), *project->volume(prediction->id()));
+    CHECK(frame.volume == "20251211183505");
+    CHECK(frame.scale == 0.25);
+
+    // A later refresh that names the open prediction alike is adopted.
+    const auto refreshed = pherc0332Catalog();
+    CHECK(project->adoptCatalog(refreshed) == refreshed);
+
+    // One that would move its frame is refused, naming the reopen; the catalog is kept.
+    for (const auto& moved : {pherc0332Catalog(true, true, 1), pherc0332Catalog(false, true)}) {
+        try {
+            (void)project->adoptCatalog(moved);
+            FAIL("a catalog moving an open volume's frame was adopted");
+        } catch (const std::runtime_error& e) {
+            CHECK(std::string(e.what()).find(prediction->id()) != std::string::npos);
+            CHECK(std::string(e.what()).find("Reopen the project") != std::string::npos);
+        }
+        CHECK(project->catalog() == refreshed);
+        const auto still = vc::project::annotationVolume(project.get(), *project->volume(prediction->id()));
+        CHECK(still.volume == frame.volume);
+        CHECK(still.scale == frame.scale);
+    }
 }
 
 TEST_CASE("A cataloged PHerc0332 Lasagna dataset attaches only with the catalog, one frame on attach and reopen")

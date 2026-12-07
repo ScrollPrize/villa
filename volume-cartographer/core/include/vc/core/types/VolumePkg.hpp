@@ -96,6 +96,8 @@ private:
 // Throws CatalogLookupError when `location` is in the Open Data bucket and
 // `catalog` is missing or has no entry for it; other locations pass.
 void requireCatalogEntry(const vcr::catalog::OpenDataManifest* catalog, const std::string& location);
+// Whether requireCatalogEntry passes, without throwing.
+[[nodiscard]] bool catalogNames(const vcr::catalog::OpenDataManifest* catalog, const std::string& location);
 
 // The open volume's voxels in the store: those of the volume objects made on it
 // are kept in (the catalog volume it shows, so every working level and derived
@@ -220,10 +222,12 @@ public:
 
     // The catalog the package was loaded with (LoadOptions::catalog).
     [[nodiscard]] const std::shared_ptr<const vcr::catalog::OpenDataManifest>& catalog() const { return opts_.catalog; }
-    // Gives a package loaded without a catalog the one that names the Open
-    // Data volumes about to be attached; a package keeps the catalog it has.
-    // Throws when the catalog would name a volume that is already open, which
-    // keeps its frame until the project is reopened. Returns catalog().
+    // Gives the package `catalog` to name the Open Data volumes about to be
+    // attached: its first catalog, or a newer one (a refresh) that lists them.
+    // Every open volume keeps its frame (annotationVolume): throws, keeping the
+    // current catalog, when `catalog` would name an open remote volume
+    // otherwise than the current one does; reopening the project resolves it.
+    // Returns catalog().
     const std::shared_ptr<const vcr::catalog::OpenDataManifest>& adoptCatalog(
         std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog);
     // Volume entries in the Open Data bucket: those that open only with the catalog.

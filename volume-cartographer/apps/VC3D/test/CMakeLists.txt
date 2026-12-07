@@ -54,7 +54,7 @@ add_executable(test_open_data_catalog_gate
     ../OpenDataCatalogGate.cpp)
 set_target_properties(test_open_data_catalog_gate PROPERTIES AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
 target_include_directories(test_open_data_catalog_gate PRIVATE ${PROJECT_SOURCE_DIR}/apps/VC3D)
-target_link_libraries(test_open_data_catalog_gate PRIVATE Qt6::Core Qt6::Widgets Qt6::Test vc_core)
+target_link_libraries(test_open_data_catalog_gate PRIVATE Qt6::Core Qt6::Concurrent Qt6::Widgets Qt6::Test vc_core)
 add_test(NAME open_data_catalog_gate COMMAND test_open_data_catalog_gate)
 vc_register_test_target(test_open_data_catalog_gate)
 vc_register_ctest(open_data_catalog_gate test_open_data_catalog_gate)

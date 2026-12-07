@@ -23,6 +23,8 @@ class QMenuBar;
 class StoreCommands;
 class CWindow;
 class Volume;
+class VolumePkg;
+struct VolumeAttachmentRequest;
 
 namespace vc3d::opendata {
 
@@ -100,13 +102,15 @@ public:
         // Set when an Open Data volume of the dataset found no catalog to name
         // it: that location. Nothing was attached.
         QString catalogUnavailableLocation;
+        // Why loading the catalog failed, when that was tried.
+        QString catalogLoadError;
     };
     // Loads and validates a local or remote .lasagna.json manifest in the
     // background, as regular Lasagna data or as fiber inference (never inferred
     // from the location), then attaches it to the project open at the start if
     // it still is. False when an attachment is already loading or no project is open.
     // Open Data volumes of the dataset are named by `catalog`, by default the
-    // project's or the cached one.
+    // project's or the cached one, else a refreshed cache, else a download.
     bool startLasagnaManifestAttachment(const QString& location, bool fiberInference,
                                         std::function<void(const LasagnaManifestOutcome&)> onFinished,
                                         QString* errorMessage = nullptr,
@@ -176,12 +180,20 @@ private:
     void showAttachRemoteZarrDialog(const QString& initialUrl);
     void attachRemoteZarrUrl(const QString& url);
     void beginLasagnaManifestAttachment(bool remote);
+    // Attaches the loaded-catalog request; the GUI never waits on the network.
+    void startRemoteZarrAttachment(VolumeAttachmentRequest request);
     // Attaches interactively; when no catalog names its Open Data volumes, loads
-    // one (with Retry) and attaches again.
+    // one in the background (with Retry) and attaches again, only if `expected`
+    // (the project the first attempt started in) is still open.
     void runLasagnaManifestAttachment(const QString& location, bool fiberInference,
-                                      std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog = {});
+                                      std::shared_ptr<const vcr::catalog::OpenDataManifest> catalog = {},
+                                      std::shared_ptr<VolumePkg> expected = {});
     void attachCatalogRepresentation(const vcr::catalog::OpenDataSample& sample,
                                      const vcr::catalog::OpenDataRepresentationRef& ref);
+    // The rest of attachCatalogRepresentation, once the project has the catalog.
+    void attachCatalogRepresentationTo(const std::shared_ptr<VolumePkg>& targetPackage,
+                                       const vcr::catalog::OpenDataSample& sample,
+                                       const vcr::catalog::OpenDataRepresentationRef& ref);
     struct LasagnaAttachTaskResult;
     // Interactive: prompts before replacing the open project and shows progress.
     bool openOpenDataSample(const vcr::catalog::OpenDataSample& sample,
