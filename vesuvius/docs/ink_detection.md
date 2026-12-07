@@ -24,6 +24,93 @@ OpenCV and TIFF/Zarr codecs. Positive native-3D label dilation uses
 vc_reader's exact distance transform on the batch's device. The volume-only installation does not include the training
 stack.
 
+### AMD GPUs (ROCm)
+
+On an AMD GPU, you need to install differently. The `uv sync` command above installs
+PyTorch from PyPI, which is made for NVIDIA. It cannot use an AMD GPU.
+
+This recipe is enough for ink detection. Training is not covered here.
+
+You need a ROCm installation that works with your GPU, `uv`, and the native libraries
+that vc_reader needs (see [Installation](../README.md#installation) in the vesuvius README).
+
+From `villa/vesuvius`, first install the packages of the lock, without PyTorch, without
+the packages for NVIDIA and without the packages of the repository that are not used
+here (vc_reader is installed separately, later).
+
+```sh
+uv sync --frozen --extra models \
+  --no-install-package torch \
+  --no-install-package torchvision \
+  --no-install-package triton \
+  --no-install-package vc-reader \
+  --no-install-package vc-object-store \
+  --no-install-package volume-cartographer \
+  --no-install-package villa-gpu-manager \
+  --no-install-package cuda-bindings \
+  --no-install-package cuda-pathfinder \
+  --no-install-package cuda-toolkit \
+  --no-install-package nvidia-cublas \
+  --no-install-package nvidia-cuda-cupti \
+  --no-install-package nvidia-cuda-nvrtc \
+  --no-install-package nvidia-cuda-runtime \
+  --no-install-package nvidia-cudnn-cu13 \
+  --no-install-package nvidia-cufft \
+  --no-install-package nvidia-cufile \
+  --no-install-package nvidia-curand \
+  --no-install-package nvidia-cusolver \
+  --no-install-package nvidia-cusparse \
+  --no-install-package nvidia-cusparselt-cu13 \
+  --no-install-package nvidia-nccl-cu13 \
+  --no-install-package nvidia-nvjitlink \
+  --no-install-package nvidia-nvshmem-cu13 \
+  --no-install-package nvidia-nvtx
+```
+
+Then install PyTorch and torchvision for ROCm, together. The versions below are the
+tested ones, with the `rocm7.2` index.
+
+```sh
+uv pip install --python .venv/bin/python torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/rocm7.2
+```
+
+Then install vc_reader without its GPU part. For ink detection, vc_reader only works on
+the CPU (it reads the volume, normalizes the data and writes the result), and the model
+runs in PyTorch, on the GPU. It takes about 6 minutes. `CMAKE_BUILD_PARALLEL_LEVEL=2`
+compiles 2 files at a time, so you do not run out of memory.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 uv pip install --python .venv/bin/python ../vc_reader -C cmake.define.VC_READER_ENABLE_CUDA=OFF
+```
+
+Check that vc_reader is installed and that PyTorch sees the GPU. The command must print
+`True` and the name of your GPU.
+
+```sh
+.venv/bin/python -c "import torch, vc_reader; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+After that, do not use `uv sync` or `uv run` any more. They would put back the PyTorch
+for NVIDIA. Run everything with `.venv/bin/python`. In the commands of this page,
+replace `uv run --extra models python` with `.venv/bin/python`. For a single run,
+`--no-compile` is faster.
+
+Before you run ink detection, set these 3 settings. They are recommended for AMD GPUs by
+the guide of Sebastien Chicoineau and Chris Thomas
+(https://github.com/slchicoineau-creator/vesuvius-amd-rocm).
+
+```sh
+export PYTORCH_ALLOC_CONF=expandable_segments:False ROCBLAS_USE_HIPBLASLT=1 HIP_VISIBLE_DEVICES=0
+```
+
+With several AMD GPUs, replace `0` with the number of the GPU to use.
+
+The first time a model runs, the GPU can take several minutes to prepare its
+computations (MIOpen). Wait a bit before you think it is stuck. The next times are faster.
+
+Tested on an AMD Radeon RX 9060 XT (gfx1200), with ROCm 7.2.4 and Python 3.14, on WSL2
+(Ubuntu 24.04).
+
 ## Data layout
 
 The published `ink_9um` label tree holds one folder per source family, with
