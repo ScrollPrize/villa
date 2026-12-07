@@ -304,6 +304,7 @@ private slots:
     void discardKeepsAnotherVersionsUnwrittenStrokes();
     void keptLabelsFollowAFlipBeforeReopening();
     void retryOfAnotherVersionKeepsDiscard();
+    void discardBeatsThisRunsCheckpoint();
     void shiftClickAfterLiveFlipStartsFresh();
     void shiftClickAfterKeptFlipStartsFresh();
     void switchDuringNewVersionSaveKeepsLaterStrokes();
@@ -2005,6 +2006,67 @@ void TestInkLabels::retryOfAnotherVersionKeepsDiscard()
     QCOMPARE(l.labels->session()->counts, drafted);
     QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
     settleWrites(*l.labels, v1Paths);
+}
+
+// This run checkpointed version 1's draft, then saved version 2. An explicit
+// discard of version 1 must still drop that draft and open its trainer save;
+// version 2's save stays.
+void TestInkLabels::discardBeatsThisRunsCheckpoint()
+{
+    QTemporaryDir dir;
+    const auto canvas = testCanvas({1200, 900});
+    const StorePaths v1Paths = storePathsFor(toPath(dir), "a");
+    Labeler l;
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a").ok);
+    QVERIFY(l.labels->applyShape(disc(200, 200, 40), Actor::User) > 0);
+    QVERIFY(l.labels->save().result().ok);
+    QTRY_VERIFY(!l.labels->session()->dirty);
+    const auto saved = l.labels->session()->counts;
+
+    // A rejected stroke on version 1, checkpointed by the switch to another segment.
+    QVERIFY(l.labels->applyShape(disc(500, 200, 40), Actor::User) > 0);
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "b").ok);
+    settleWrites(*l.labels, v1Paths);
+    QVERIFY(fs::exists(v1Paths.file(LabelKind::Ink, Target::Autosave)));
+
+    // Version 2 is drawn and saved.
+    InkLabelController::OpenOptions v2;
+    v2.version = 2;
+    v2.createVersion = true;
+    v2.recover = RecoverPolicy::Discard;
+    const auto made = l.labels->openForTesting(canvas, toPath(dir), "a", v2);
+    QVERIFY2(made.ok, qPrintable(made.message));
+    QVERIFY(l.labels->applyShape(disc(900, 700, 40), Actor::User) > 0);
+    QVERIFY(l.labels->save().result().ok);
+    QTRY_VERIFY(!l.labels->session()->dirty);
+    const auto savedV2 = l.labels->session()->counts;
+
+    InkLabelController::OpenOptions discardV1;
+    discardV1.version = 1;
+    discardV1.recover = RecoverPolicy::Discard;
+    const auto opened = l.labels->openForTesting(canvas, toPath(dir), "a", discardV1);
+    QVERIFY2(opened.ok, qPrintable(opened.message));
+    QVERIFY(!opened.restoredAutosave);
+    QCOMPARE(l.labels->session()->counts, saved);
+    QVERIFY(!l.labels->session()->dirty);
+    QVERIFY(!fs::exists(v1Paths.file(LabelKind::Ink, Target::Autosave)));
+
+    // A plain reopen of version 1 finds no draft to bring back.
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "b").ok);
+    InkLabelController::OpenOptions againV1;
+    againV1.version = 1;
+    againV1.recover = RecoverPolicy::Fail;
+    const auto again = l.labels->openForTesting(canvas, toPath(dir), "a", againV1);
+    QVERIFY2(again.ok, qPrintable(again.message));
+    QVERIFY(!again.restoredAutosave);
+    QCOMPARE(l.labels->session()->counts, saved);
+
+    // Version 2's save is untouched.
+    InkLabelController::OpenOptions backV2;
+    backV2.version = 2;
+    const auto back = l.labels->openForTesting(canvas, toPath(dir), "a", backV2);
+    QVERIFY2(back.ok, qPrintable(back.message));
+    QCOMPARE(l.labels->session()->counts, savedV2);
 }
 
 // Shift-click joins the last brush point to the new one. After the grid

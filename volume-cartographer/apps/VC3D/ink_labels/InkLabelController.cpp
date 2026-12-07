@@ -927,7 +927,9 @@ std::optional<Target> InkLabelController::chooseTarget(Session& session, const O
     }
     const QString versionKey = checkpointKey(paths.dir, paths.version);
     RecoverPolicy policy = options.recover;
-    if (_checkpointedThisRun.contains(versionKey))
+    // A draft this run checkpointed comes back without asking, but an explicit
+    // discard still drops it: the caller rejected those strokes.
+    if (policy != RecoverPolicy::Discard && _checkpointedThisRun.contains(versionKey))
         policy = RecoverPolicy::Restore;
     if (policy == RecoverPolicy::Ask) {
         QMessageBox box(QMessageBox::Question, tr("Unsaved ink labels"),
