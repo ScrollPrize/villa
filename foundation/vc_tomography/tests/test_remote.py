@@ -557,6 +557,26 @@ def test_a_remote_mosaic_gives_one_slice_after_another(tmp_path, no_stream_direc
             assert np.isfinite(got).all() and np.array_equal(got, want)
 
 
+
+@pytest.mark.parametrize("option", [["--part_of_z", "0", "8"], ["--scans", "tile_A"]])
+def test_a_mosaic_is_not_written_in_parts(tmp_path, option):
+    """A mosaic's store is written whole by one run: --part_of_z (and --scans) are refused, not ignored."""
+    import subprocess
+    from tests.helpers import find_tool
+
+    tool = find_tool("vc_tomography_reconstruct")
+    if tool is None:
+        pytest.skip("vc_tomography_reconstruct not built")
+    bucket = tmp_path / "bucket" / "mosaic"
+    m0 = _mosaic_tile(bucket, "tile_A", 62)
+    m1 = _mosaic_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
+    cal = tmp_path / "geometry.json"
+    cal.write_text(_mosaic_cal([str(m0), str(m1)]))
+    res = subprocess.run([str(tool), str(bucket), "--device", "cpu", "--set", f"geometry={cal}", "--z", "0", "4",
+                          "--out_root", str(tmp_path / "out"), "--tag", "t"] + option, capture_output=True, text=True)
+    assert res.returncode != 0 and "a mosaic takes no --part_of_z or --scans" in res.stderr + res.stdout
+
+
 def _role_environment(monkeypatch, tmp_path, url):
     """the environment of a pod whose service account has a role (IRSA), with STS and S3 at the local server"""
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
