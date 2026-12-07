@@ -520,8 +520,10 @@ def evaluate_cube_extraction(
         "gt_recall": float("nan"),
         "cube_overlap": 0.0,
     }
-    if n_w >= 2:
-        phis = sorted(float(w["phi_m"].item()) for w in windings)
+    primary_windings = [w for w in windings if not w.get("is_residual", False)]
+    phi_src = primary_windings if len(primary_windings) >= 2 else windings
+    if len(phi_src) >= 2:
+        phis = sorted(float(w["phi_m"].item()) for w in phi_src)
         gaps = [phis[i + 1] - phis[i] for i in range(len(phis) - 1)]
         out["phase_gap_med"] = float(torch.tensor(gaps, dtype=torch.float32).median().item()) if gaps else float("nan")
 
