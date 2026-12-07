@@ -222,6 +222,14 @@ public:
             throw std::invalid_argument("unknown auth kind '" + auth_->kind + "'");
     }
 
+    // other keys for the requests from now on (http::Session::sign: a role's keys renewed before they expire)
+    void set_auth(Auth auth)
+    {
+        auto next = std::make_shared<const Auth>(std::move(auth));
+        std::lock_guard lock(mutex_);
+        auth_ = std::move(next);
+    }
+
     ~HttpClient() = default;
 
     HttpClient(const HttpClient&) = delete;
