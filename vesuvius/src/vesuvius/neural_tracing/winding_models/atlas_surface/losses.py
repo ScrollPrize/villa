@@ -1,6 +1,8 @@
 """Losses and metrics for winding-conditioned direct full-surface decoding."""
 from __future__ import annotations
 
+import math
+
 import torch
 from torch.nn import functional as F
 
@@ -453,28 +455,33 @@ def evaluate_cube_extraction(
 
     if dense_list:
         all_mesh_pts = torch.cat(dense_list, dim=0)
-        # Subsample union cloud only if huge (e.g. > 32k points) using deterministic stride
-        if all_mesh_pts.shape[0] > 32768:
-            stride = max(1, all_mesh_pts.shape[0] // 32768)
-            all_mesh_pts = all_mesh_pts[::stride]
+        d, h, w = band_p.shape
+        # Exact 3D rasterization + spherical dilation (no subsampling holes even with 20+ windings!)
+        iz = all_mesh_pts[:, 0].round().long()
+        iy = all_mesh_pts[:, 1].round().long()
+        ix = all_mesh_pts[:, 2].round().long()
+        in_b = (iz >= 0) & (iz < d) & (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+        occ = torch.zeros((1, 1, d, h, w), dtype=torch.float32, device=device)
+        if in_b.any():
+            occ[0, 0, iz[in_b], iy[in_b], ix[in_b]] = 1.0
+
+        def _dilate_sphere(vol_5d: torch.Tensor, radius: float) -> torch.Tensor:
+            rad_i = int(math.ceil(radius))
+            g1 = torch.arange(-rad_i, rad_i + 1, device=device, dtype=torch.float32)
+            gz, gy, gx = torch.meshgrid(g1, g1, g1, indexing="ij")
+            ker = ((gz * gz + gy * gy + gx * gx) <= (radius * radius + 1e-6)).float()[None, None]
+            return (F.conv3d(vol_5d, ker, padding=rad_i)[0, 0] > 0.5)
+
+        cov_15 = _dilate_sphere(occ, max(hit_thresh, 1.5))
+        cov_25 = _dilate_sphere(occ, max(hit_thresh_loose, 2.5))
 
         # 1. Band coverage on interior predicted band voxels
-        d, h, w = band_p.shape
         inner = torch.zeros_like(band_p, dtype=torch.bool)
         inner[border : d - border, border : h - border, border : w - border] = True
-        b_vox = torch.nonzero(inner & (band_p > band_thresh), as_tuple=False).float()
-        if b_vox.shape[0] > 0:
-            if b_vox.shape[0] > max_band_vox:
-                stride = max(1, b_vox.shape[0] // max_band_vox)
-                b_vox = b_vox[::stride][:max_band_vox]
-            # Chunked cdist to keep peak memory tiny
-            min_d = torch.full((b_vox.shape[0],), 1e6, device=device)
-            chunk = 4096
-            for s0 in range(0, all_mesh_pts.shape[0], chunk):
-                d_c = torch.cdist(b_vox, all_mesh_pts[s0 : s0 + chunk]).min(dim=1).values
-                min_d = torch.minimum(min_d, d_c)
-            out["band_coverage"] = float((min_d <= hit_thresh).float().mean().item())
-            out["band_cov_25"] = float((min_d <= hit_thresh_loose).float().mean().item())
+        b_mask = inner & (band_p > band_thresh)
+        if b_mask.any():
+            out["band_coverage"] = float(cov_15[b_mask].float().mean().item())
+            out["band_cov_25"] = float(cov_25[b_mask].float().mean().item())
 
         # 2. GT sheet recall
         gt_chunks = []
@@ -483,12 +490,10 @@ def evaluate_cube_extraction(
                 gt_chunks.append(gp[gv].to(device=device, dtype=torch.float32))
         if gt_chunks:
             gt_all = torch.cat(gt_chunks, dim=0)
-            min_dg = torch.full((gt_all.shape[0],), 1e6, device=device)
-            chunk = 4096
-            for s0 in range(0, all_mesh_pts.shape[0], chunk):
-                d_c = torch.cdist(gt_all, all_mesh_pts[s0 : s0 + chunk]).min(dim=1).values
-                min_dg = torch.minimum(min_dg, d_c)
-            out["gt_recall"] = float((min_dg <= hit_thresh).float().mean().item())
+            gz = gt_all[:, 0].round().long().clamp(0, d - 1)
+            gy = gt_all[:, 1].round().long().clamp(0, h - 1)
+            gx = gt_all[:, 2].round().long().clamp(0, w - 1)
+            out["gt_recall"] = float(cov_15[gz, gy, gx].float().mean().item())
 
     # 3. Inter-sheet overlap rate across discovered wraps
     cube_idx = torch.zeros(m, dtype=torch.long, device=device)
