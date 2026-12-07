@@ -387,8 +387,7 @@ class AtlasSurfaceModel(nn.Module):
         phase_half = F.avg_pool3d(phase, 2)
 
         return {
-            "tokens": tokens,
-            "tok_proj": self.tok_proj(tokens.float()),
+            "tok_proj": self.tok_proj(tokens),
             "feat": feat,
             "band": band_logits,
             "band_p": band_p,
@@ -427,9 +426,9 @@ class AtlasSurfaceModel(nn.Module):
         zz, yy, xx = torch.meshgrid(cz, cy, cx, indexing="ij")
         c_tok = torch.stack((zz, yy, xx), dim=-1)
 
-        out = torch.empty((m, 12, gd, gh, gw), device=device, dtype=torch.float32)
-        work_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-        chunk = 8
+        work_dtype = torch.bfloat16 if (device.type == "cuda" and torch.is_autocast_enabled()) else torch.float32
+        chunk = 16
+        chunks: list[torch.Tensor] = []
         for s0 in range(0, m, chunk):
             s1 = min(m, s0 + chunk)
             ci = cube_idx[s0:s1]
@@ -449,23 +448,25 @@ class AtlasSurfaceModel(nn.Module):
             w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / 0.35).square())
             w_adj = bh * torch.exp(-0.5 * ((dphi_h.abs() - 1.0) / 0.35).square())
 
-            f_self_max = F.max_pool3d(w_self, 4).float()
-            f_self_avg = F.avg_pool3d(w_self, 4).float()
-            f_adj_max = F.max_pool3d(w_adj, 4).float()
-            f_cos_max = F.max_pool3d(cos_h, 4).float()
-            f_dphi_avg = F.avg_pool3d(dphi_h, 4).float() / 4.0
-            f_band_max = F.max_pool3d(bh, 4).float()
+            f_self_max = F.max_pool3d(w_self, 4)
+            f_self_avg = F.avg_pool3d(w_self, 4)
+            f_adj_max = F.max_pool3d(w_adj, 4)
+            f_cos_max = F.max_pool3d(cos_h, 4)
+            f_dphi_avg = F.avg_pool3d(dphi_h, 4) / 4.0
+            f_band_max = F.max_pool3d(bh, 4)
 
             n_t = F.avg_pool3d(nh, 4).float()
-            n_loc = torch.einsum("kij,kjzyx->kizyx", fr, n_t)
+            n_loc = torch.einsum("kij,kjzyx->kizyx", fr, n_t).to(dtype=work_dtype)
             rel = (c_tok[None] - anc[:, None, None, None, :]) / side_half
-            rel_loc = torch.einsum("kij,kzyxj->kizyx", fr, rel)
+            rel_loc = torch.einsum("kij,kzyxj->kizyx", fr, rel).to(dtype=work_dtype)
 
-            out[s0:s1] = torch.cat(
-                (f_self_max, f_self_avg, f_adj_max, f_cos_max, f_dphi_avg, f_band_max, n_loc, rel_loc),
-                dim=1,
+            chunks.append(
+                torch.cat(
+                    (f_self_max, f_self_avg, f_adj_max, f_cos_max, f_dphi_avg, f_band_max, n_loc, rel_loc),
+                    dim=1,
+                )
             )
-        return out
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
 
     def _sample_normal_profile(
         self,
@@ -534,8 +535,13 @@ class AtlasSurfaceModel(nn.Module):
 
         aff_tok = self._build_winding_affinity_tok(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
         aff_f = self.aff_proj(aff_tok)
-        tok_f = enc["tok_proj"][cube_idx]
-        scene = self.scene_fuse(torch.cat((tok_f, aff_f), dim=1))
+        # Factor the 1x1x1 scene_fuse conv so tok_proj is projected once per cube instead of
+        # duplicating (M, dim-64, D/8, H/8, W/8) and concatenating across all M sheets.
+        fuse_w = self.scene_fuse[0].weight
+        c_tok_ch = enc["tok_proj"].shape[1]
+        tok_fused = F.conv3d(enc["tok_proj"], fuse_w[:, :c_tok_ch], None)
+        aff_fused = F.conv3d(aff_f, fuse_w[:, c_tok_ch:], self.scene_fuse[0].bias)
+        scene = self.scene_fuse[2](self.scene_fuse[1](tok_fused[cube_idx] + aff_fused))
         kv = scene.flatten(2).transpose(1, 2)
 
         pos_2d = _sincos_2d(self.coarse_grid, self.dim, device)

@@ -926,3 +926,27 @@ def test_border_zero_full_edge_gt_and_direct_overhang_supervision():
     assert pts_pred.grad is not None and torch.isfinite(pts_pred.grad).all()
     # Positive grad_z pushes trapped z=2 vertices outward toward negative z!
     assert float(pts_pred.grad[neg_z, 0].min().item()) > 1e-4
+
+
+def test_factored_scene_fuse_matches_dense_concat_exactly():
+    """Factored 1x1x1 scene_fuse must match dense cat(tok_proj[cube_idx], aff_f) to fp32 precision."""
+    model = AtlasSurfaceModel(
+        winding_ckpt=None, dim=96, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True,
+    )
+    tok_proj = torch.randn(2, 32, 4, 4, 4)
+    aff_f = torch.randn(5, 64, 4, 4, 4)
+    cube_idx = torch.tensor([0, 0, 1, 1, 0], dtype=torch.long)
+
+    ref = model.scene_fuse(torch.cat((tok_proj[cube_idx], aff_f), dim=1))
+    w = model.scene_fuse[0].weight
+    c_tok = tok_proj.shape[1]
+    factored = model.scene_fuse[2](
+        model.scene_fuse[1](
+            torch.nn.functional.conv3d(tok_proj, w[:, :c_tok], None)[cube_idx]
+            + torch.nn.functional.conv3d(aff_f, w[:, c_tok:], model.scene_fuse[0].bias)
+        )
+    )
+    assert float((ref - factored).abs().max().item()) < 1e-5
