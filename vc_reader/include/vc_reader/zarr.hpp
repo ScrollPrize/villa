@@ -114,8 +114,12 @@ struct Listing {
 };
 Listing listPage(const Access& access, const std::string& location, const std::string& keyPrefix = {},
                  const std::string& continuationToken = {}, int maxKeys = 1000);
-// AWS keys from AWS_ACCESS_KEY_ID/..., then the AWS_PROFILE (or default) profile of
-// the shared credentials and config files. kind is "s3"; region is the profile's.
+// AWS keys from AWS_ACCESS_KEY_ID/..., then a role's web identity (AWS_ROLE_ARN and
+// AWS_WEB_IDENTITY_TOKEN_FILE, as IRSA sets them), then the AWS_PROFILE (or default) profile
+// of the shared credentials and config files, then the container credentials endpoint
+// (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or _FULL_URI: EKS Pod Identity, ECS). kind is "s3";
+// region is the profile's. A role's keys come with `renewing`, which replaces them before they
+// expire. A named profile reads only that profile.
 std::optional<Auth> awsCredentials(const std::string& profile = {});
 // A bucket's region from S3's x-amz-bucket-region header (cached); nullopt if unknown.
 std::optional<std::string> bucketRegion(const std::string& bucket);

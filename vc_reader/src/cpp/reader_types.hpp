@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -82,12 +83,26 @@ inline std::string parentLocation(const std::string& location)
     return path.substr(0, slash) + suffix;
 }
 
+// Temporary S3 keys that are replaced before they expire (a role's keys, as a pod gets
+// them): requests are signed with the current keys instead of the ones Auth was made with.
+struct RenewingKeys {
+    struct Keys {
+        std::string user, secret, token;
+    };
+    virtual ~RenewingKeys() = default;
+    // Keys valid for a while yet; may ask for new ones. HttpDenied when there are none.
+    virtual Keys current() = 0;
+};
+
 struct Auth {
     std::string kind;  // "" (anonymous), "basic" or "s3"
     std::string user;  // basic: user name; s3: access key id
     std::string secret;  // basic: password; s3: secret access key
     std::string token;   // s3: session token (may be empty)
     std::string region;  // s3: the bucket's region
+    // s3: where the current keys come from when they expire; user, secret and token
+    // are then only the first keys.
+    std::shared_ptr<RenewingKeys> renewing = {};
 };
 
 // 401/403: the request was not allowed (missing, wrong or expired credentials).

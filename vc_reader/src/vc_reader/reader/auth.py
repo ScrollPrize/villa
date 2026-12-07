@@ -11,9 +11,15 @@ keys the environment holds.
 * ``None``: anonymous.
 * ``"aws"``: AWS credentials from the environment:
   ``AWS_ACCESS_KEY_ID``/``AWS_SECRET_ACCESS_KEY``/``AWS_SESSION_TOKEN``, then
-  the ``AWS_PROFILE`` (or default) profile of the shared credentials and config
-  files. They are read once per open: long runs on temporary keys need reopening.
-  SSO, assumed roles and instance metadata are not supported.
+  a role's web identity (``AWS_ROLE_ARN`` and ``AWS_WEB_IDENTITY_TOKEN_FILE``,
+  as EKS IRSA sets them: exchanged at STS, ``AWS_ENDPOINT_URL_STS`` or the
+  regional endpoint), then the ``AWS_PROFILE`` (or default) profile of the shared
+  credentials and config files, then the container credentials endpoint
+  (``AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`` or ``_FULL_URI``: EKS Pod Identity,
+  ECS). A role's keys are fetched again shortly before they expire, so a run can
+  outlive them; keys from the environment or a profile are read once per open,
+  and long runs on such temporary keys need reopening. SSO, ``role_arn`` in a
+  profile and instance metadata are not supported.
 * an :class:`S3Credentials`: exactly those keys.
 * ``(username, password)``: HTTP basic auth, for ``http(s)://`` URLs.
 

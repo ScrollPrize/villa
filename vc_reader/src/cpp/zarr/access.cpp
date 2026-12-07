@@ -10,10 +10,15 @@
 
 #include <curl/curl.h>
 
+#include <nlohmann/json.hpp>
+
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -188,6 +193,238 @@ std::string Access::cacheUrl(const std::string& location) const
     return location.starts_with("s3://") || kind == Kind::S3 ? location : httpUrl(location);
 }
 
+// ---- role credentials ------------------------------------------------------------------
+// The temporary keys of a role, as a pod gets them: IRSA's web identity token exchanged at
+// STS, or the container credentials endpoint (EKS Pod Identity, ECS). They are asked for
+// again shortly before they expire, so a run can outlive them.
+namespace {
+using Clock = std::chrono::system_clock;
+
+// Keys are renewed this long before they expire: requests already signed stay valid, and a
+// failed renewal leaves time to try again with the old keys still working.
+constexpr auto kRenewBefore = std::chrono::minutes(5);
+
+struct RoleKeys {
+    RenewingKeys::Keys keys;
+    Clock::time_point expires = Clock::time_point::max();
+};
+
+// An ISO 8601 UTC time as STS and the container endpoint write it ("2026-12-07T10:53:27Z").
+std::optional<Clock::time_point> parseUtc(const std::string& text)
+{
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (std::sscanf(text.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &s) != 6)
+        return std::nullopt;
+    const std::chrono::year_month_day day{std::chrono::year(y), std::chrono::month(unsigned(mo)), std::chrono::day(unsigned(d))};
+    if (!day.ok())
+        return std::nullopt;
+    return Clock::time_point(std::chrono::sys_days(day)) + std::chrono::hours(h) + std::chrono::minutes(mi) + std::chrono::seconds(s);
+}
+
+std::string readTrimmed(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw HttpDenied("cannot read " + path);
+    std::ostringstream text;
+    text << in.rdbuf();
+    return trim(text.str());
+}
+
+// The text of the first <name> element of an STS answer.
+std::string xmlElement(const std::string& xml, const std::string& name)
+{
+    const auto open = xml.find("<" + name + ">");
+    if (open == std::string::npos)
+        return {};
+    const auto start = open + name.size() + 2;
+    const auto end = xml.find("</" + name + ">", start);
+    return end == std::string::npos ? std::string() : trim(xml.substr(start, end - start));
+}
+
+RoleKeys finished(RoleKeys keys, const std::string& what, const std::string& expiration)
+{
+    if (keys.keys.user.empty() || keys.keys.secret.empty())
+        throw HttpDenied(what + ": the answer has no keys");
+    if (!expiration.empty()) {
+        const auto expires = parseUtc(expiration);
+        if (!expires)
+            throw HttpDenied(what + ": cannot read the expiration '" + expiration + "'");
+        keys.expires = *expires;
+    }
+    return keys;
+}
+
+// IRSA: AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE. The token file is read on every
+// renewal: the kubelet replaces the token before it expires.
+std::string stsEndpoint()
+{
+    for (const char* variable : {"AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL"}) {
+        auto endpoint = withoutTrailingSlashes(env(variable));
+        if (!endpoint.empty())
+            return endpoint;
+    }
+    auto region = env("AWS_REGION");
+    if (region.empty())
+        region = env("AWS_DEFAULT_REGION");
+    return region.empty() ? std::string("https://sts.amazonaws.com") : "https://sts." + region + ".amazonaws.com";
+}
+
+RoleKeys assumeRoleWithWebIdentity(const std::string& endpoint, const std::string& roleArn, const std::string& tokenFile,
+                                   const std::string& sessionName)
+{
+    const auto what = "AssumeRoleWithWebIdentity for " + roleArn;
+    const auto token = readTrimmed(tokenFile);
+    if (token.empty())
+        throw HttpDenied(what + ": the web identity token file " + tokenFile + " is empty");
+    const auto body = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=" + percentEncode(roleArn) +
+                      "&RoleSessionName=" + percentEncode(sessionName) + "&WebIdentityToken=" + percentEncode(token);
+    HttpOptions options;
+    options.connections = 1;
+    options.retries = 3;
+    HttpClient http(options);
+    std::string answer;
+    const auto response = http.exchange("POST", endpoint + "/", body.data(), body.size(),
+                                        {{"Content-Type", "application/x-www-form-urlencoded"}}, answer);
+    if (response.status != 200)
+        throw HttpDenied(what + " at " + endpoint + ": HTTP " + std::to_string(response.status) + ": " +
+                         xmlElement(answer, "Code") + " " + xmlElement(answer, "Message"));
+    return finished({{xmlElement(answer, "AccessKeyId"), xmlElement(answer, "SecretAccessKey"), xmlElement(answer, "SessionToken")}},
+                    what, xmlElement(answer, "Expiration"));
+}
+
+// Whether a plain-HTTP container credentials URI may be sent the authorization token:
+// only the link-local endpoints EKS and ECS serve, and this machine (as the SDKs allow).
+bool trustedContainerHost(const std::string& uri)
+{
+    if (!uri.starts_with("http://"))
+        return uri.starts_with("https://");
+    const auto rest = uri.substr(7);
+    const auto host = rest.starts_with("[") ? rest.substr(0, rest.find(']') + 1) : rest.substr(0, rest.find_first_of(":/"));
+    return host == "169.254.170.2" || host == "169.254.170.23" || host == "[fd00:ec2::23]" || host == "localhost" ||
+           host == "[::1]" || host.starts_with("127.");
+}
+
+std::string containerCredentialsUri()
+{
+    const auto relative = env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+    if (!relative.empty())
+        return "http://169.254.170.2" + relative;
+    auto full = env("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    if (!full.empty() && !trustedContainerHost(full))
+        throw HttpDenied("AWS_CONTAINER_CREDENTIALS_FULL_URI " + full +
+                         ": plain HTTP is only used for the container endpoints and this machine");
+    return full;
+}
+
+RoleKeys containerCredentials(const std::string& uri)
+{
+    const auto what = "container credentials from " + uri;
+    const auto tokenFile = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+    const auto token = tokenFile.empty() ? env("AWS_CONTAINER_AUTHORIZATION_TOKEN") : readTrimmed(tokenFile);
+    std::vector<std::pair<std::string, std::string>> headers;
+    if (!token.empty())
+        headers.emplace_back("Authorization", token);
+    HttpOptions options;
+    options.connections = 1;
+    options.retries = 3;
+    options.bypass_proxy = true;  // a link-local address, never behind a proxy
+    HttpClient http(options);
+    std::string answer;
+    const auto response = http.exchange("GET", uri, nullptr, 0, headers, answer);
+    if (response.status != 200)
+        throw HttpDenied(what + ": HTTP " + std::to_string(response.status) + ": " + answer.substr(0, 200));
+    const auto data = nlohmann::json::parse(answer, nullptr, false);
+    if (!data.is_object())
+        throw HttpDenied(what + ": the answer is not a JSON object");
+    const auto field = [&](const char* name) {
+        const auto it = data.find(name);
+        return it != data.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    return finished({{field("AccessKeyId"), field("SecretAccessKey"), field("Token")}}, what, field("Expiration"));
+}
+
+// The keys of one source (a role and its token, or a container endpoint), shared by every
+// Access of the process that uses it, and asked for again before they expire.
+class RoleSource final : public RenewingKeys {
+public:
+    RoleSource(std::string name, std::function<RoleKeys()> fetch)
+        : name_(std::move(name)), fetch_(std::move(fetch)), owner_(processId())
+    {}
+
+    Keys current() override
+    {
+        // A forked child asks its own source: this one's lock may be held by a parent thread.
+        if (owner_ != processId())
+            return forProcess(name_, fetch_)->current();
+        std::lock_guard lock(mutex_);
+        const auto now = Clock::now();
+        if (!keys_ || now + kRenewBefore >= keys_->expires) {
+            try {
+                keys_ = fetch_();
+            } catch (...) {
+                if (!keys_ || now >= keys_->expires)
+                    throw;  // keys that still work are used until they expire
+            }
+        }
+        return keys_->keys;
+    }
+
+    static std::shared_ptr<RoleSource> forProcess(const std::string& name, const std::function<RoleKeys()>& fetch)
+    {
+        auto& sources = perProcess<Sources>();
+        std::lock_guard lock(sources.mutex);
+        auto& source = sources.byName[name];
+        if (!source)
+            source = std::make_shared<RoleSource>(name, fetch);
+        return source;
+    }
+
+private:
+    struct Sources {
+        std::mutex mutex;
+        std::map<std::string, std::shared_ptr<RoleSource>> byName;
+    };
+
+    const std::string name_;
+    const std::function<RoleKeys()> fetch_;
+    const long owner_;
+    std::mutex mutex_;
+    std::optional<RoleKeys> keys_;
+};
+
+// The role keys the environment names, if any: IRSA's web identity, then the container
+// credentials endpoint. Their first keys are fetched here, so a refusal shows when opening.
+std::shared_ptr<RoleSource> webIdentitySource()
+{
+    const auto roleArn = env("AWS_ROLE_ARN"), tokenFile = env("AWS_WEB_IDENTITY_TOKEN_FILE");
+    if (roleArn.empty() || tokenFile.empty())
+        return nullptr;
+    auto sessionName = env("AWS_ROLE_SESSION_NAME");
+    if (sessionName.empty())
+        sessionName = "vc_reader-" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
+                                                        Clock::now().time_since_epoch()).count());
+    const auto endpoint = stsEndpoint();
+    return RoleSource::forProcess("web-identity\n" + roleArn + "\n" + tokenFile + "\n" + endpoint, [=] {
+        return assumeRoleWithWebIdentity(endpoint, roleArn, tokenFile, sessionName);
+    });
+}
+
+std::shared_ptr<RoleSource> containerSource()
+{
+    const auto uri = containerCredentialsUri();
+    if (uri.empty())
+        return nullptr;
+    return RoleSource::forProcess("container\n" + uri, [uri] { return containerCredentials(uri); });
+}
+
+Auth roleAuth(const std::shared_ptr<RoleSource>& source)
+{
+    auto keys = source->current();
+    return Auth{"s3", std::move(keys.user), std::move(keys.secret), std::move(keys.token), env("AWS_REGION"), source};
+}
+}  // namespace
+
 std::optional<Auth> awsCredentials(const std::string& profileName)
 {
     const auto key = env("AWS_ACCESS_KEY_ID"), secret = env("AWS_SECRET_ACCESS_KEY");
@@ -195,6 +432,8 @@ std::optional<Auth> awsCredentials(const std::string& profileName)
     if (profile.empty()) {
         if (!key.empty() && !secret.empty())
             return Auth{"s3", key, secret, env("AWS_SESSION_TOKEN"), env("AWS_REGION")};
+        if (const auto source = webIdentitySource())
+            return roleAuth(source);
         profile = env("AWS_PROFILE");
         if (profile.empty())
             profile = env("AWS_DEFAULT_PROFILE");
@@ -213,6 +452,9 @@ std::optional<Auth> awsCredentials(const std::string& profileName)
     secretKey = lookup(config, configSection, "aws_secret_access_key");
     if (!id.empty() && !secretKey.empty())
         return Auth{"s3", id, secretKey, lookup(config, configSection, "aws_session_token"), region};
+    if (profileName.empty())
+        if (const auto source = containerSource())
+            return roleAuth(source);
     return std::nullopt;
 }
 
@@ -298,10 +540,11 @@ void reloadEnvironmentKeys(Access& access)
         return;
     const auto keys = awsCredentials();
     if (!keys)
-        throw HttpDenied("no AWS credentials found (environment, AWS_PROFILE or ~/.aws)");
+        throw HttpDenied("no AWS credentials found (environment, web identity, AWS_PROFILE or ~/.aws, container endpoint)");
     access.auth.user = keys->user;
     access.auth.secret = keys->secret;
     access.auth.token = keys->token;
+    access.auth.renewing = keys->renewing;
 }
 
 std::pair<std::string, std::string> loadBasicAuth(const std::filesystem::path& path)
@@ -444,7 +687,7 @@ Access resolveAccess(const std::string& location, AuthMode mode, bool offline)
     if (!keys) {
         if (mode == AuthMode::Auto)  // no credentials: anonymous, as for a public bucket
             return {};
-        throw HttpDenied("no AWS credentials found (environment, AWS_PROFILE or ~/.aws)");
+        throw HttpDenied("no AWS credentials found (environment, web identity, AWS_PROFILE or ~/.aws, container endpoint)");
     }
     // The bucket's own region, then AWS_REGION, then the profile's.
     const auto profileRegion = std::move(keys->region);

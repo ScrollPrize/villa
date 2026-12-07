@@ -386,7 +386,13 @@ private:
                 curl_easy_setopt(h, CURLOPT_PASSWORD, auth->secret.c_str());
             }
             if (auth->kind == "s3") {
-                const S3Key key{auth->user, auth->secret, auth->token, auth->region};
+                S3Key key{auth->user, auth->secret, auth->token, auth->region};
+                if (auth->renewing) {  // every attempt: a retry may outlive the keys
+                    auto current = auth->renewing->current();
+                    key.access_key = std::move(current.user);
+                    key.secret_key = std::move(current.secret);
+                    key.session_token = std::move(current.token);
+                }
                 for (const auto& [name, value] : sigv4_headers(method, url, key, amz_date(std::time(nullptr)), extra, payload))
                     headers.append(name + ": " + value);
             } else {
@@ -653,6 +659,7 @@ inline std::shared_ptr<HttpClient> httpClient(const HttpOptions& options = {})
     std::string key;
     for (const auto* text : {&a.kind, &a.user, &a.secret, &a.token, &a.region})
         key += *text + '\0';
+    key += std::to_string(reinterpret_cast<std::uintptr_t>(a.renewing.get())) + '\0';  // where later keys come from
     for (const long number : {long(options.connections), options.connect_timeout_ms, options.stall_timeout_s,
                               long(options.retries), options.request_timeout_ms, long(options.path_as_is),
                               long(options.bypass_proxy)})
