@@ -317,40 +317,61 @@ int runFiberConstraintExtraction(int argc, char** argv)
         const auto columns=readAll?
             store.readAllGeometryArrayColumns(txn,"fiber","line_points",volume,pinned,size_t(loadThreads),false,trusted):
             store.readGeometryArrayColumns(txn,keys,"line_points","fiber",volume,pinned,size_t(loadThreads),false,trusted);
+        const auto count=columns.objectUuids.size();
         if(readAll){
-            ids.clear();keyIndex.clear();
-            for(size_t k=0;k<columns.objectUuids.size();++k){
-                ids.push_back(vc::objects::fiberGraphUuid(columns.objectUuids[k]));keyIndex[columns.objectUuids[k]]=k;
-            }
-            lines.assign(ids.size(),{});mappings.assign(ids.size(),{});
+            ids.assign(count,{});lines.assign(count,{});mappings.assign(count,{});
+            cv::parallel_for_(cv::Range(0,int(count)),[&](const cv::Range& range){
+                for(int k=range.start;k<range.end;++k)ids[size_t(k)]=vc::objects::fiberGraphUuid(columns.objectUuids[size_t(k)]);
+            });
         }
         if(columns.geometry.dtype!="<f8"||columns.geometry.shape.size()!=2||columns.geometry.shape[1]!=3)
             throw std::runtime_error("Fiber line points must be float64 xyz");
-        if(columns.objectUuids.size()!=ids.size()||columns.geometry.toVolume.size()!=ids.size())
+        if(count!=ids.size()||columns.geometry.toVolume.size()!=ids.size())
             throw std::runtime_error("Bulk geometry read did not return every requested fiber with its mapping");
         const auto* values=reinterpret_cast<const double*>(columns.geometry.data.data());
-        for(size_t k=0;k<columns.objectUuids.size();++k){
-            const auto found=keyIndex.find(columns.objectUuids[k]);
-            if(found==keyIndex.end())throw std::runtime_error("Bulk geometry read returned an unrequested fiber");
-            const auto i=found->second;
-            mappings[i]=columns.geometry.toVolume[k];
-            if(selectionBounds&&mappings[i].values!=vc::objects::VolumeAffine::identity().values)
-                throw std::invalid_argument("A selection box needs fibers stored in the target volume's voxels");
-            const auto begin=columns.geometry.offsets.at(k),end=columns.geometry.offsets.at(k+1);
-            if(end<begin+2)continue;
-            auto& line=lines[i];line.pointsBaseXYZ.reserve(end-begin);
-            for(auto row=begin;row<end;++row)line.pointsBaseXYZ.emplace_back(values[row*3],values[row*3+1],values[row*3+2]);
-            if(selectionBounds){
-                bool intersects=false;
-                for(size_t j=1;j<line.pointsBaseXYZ.size()&&!intersects;++j){
-                    const auto& a=line.pointsBaseXYZ[j-1];const auto& b=line.pointsBaseXYZ[j];double first,last;
-                    intersects=vc::geometry::clipSegment({a[0],a[1],a[2]},{b[0],b[1],b[2]},*selectionBounds,first,last);
+        // Per fiber, in parallel: its points, its mapping and the selection test.
+        std::atomic<bool> unrequested{false},offFrame{false};
+        cv::parallel_for_(cv::Range(0,int(count)),[&](const cv::Range& range){
+            for(int kk=range.start;kk<range.end;++kk){
+                const auto k=size_t(kk);
+                size_t i=k;
+                if(!readAll){
+                    const auto found=keyIndex.find(columns.objectUuids[k]);
+                    if(found==keyIndex.end()){unrequested=true;continue;}
+                    i=found->second;
                 }
-                if(!intersects)line.pointsBaseXYZ.clear();
+                mappings[i]=columns.geometry.toVolume[k];
+                if(selectionBounds&&mappings[i].values!=vc::objects::VolumeAffine::identity().values){offFrame=true;continue;}
+                const auto begin=columns.geometry.offsets[k],end=columns.geometry.offsets[k+1];
+                if(end<begin+2)continue;
+                auto& line=lines[i];line.pointsBaseXYZ.resize(end-begin);
+                std::memcpy(line.pointsBaseXYZ.data(),values+3*begin,(end-begin)*3*sizeof(double));
+                if(selectionBounds){
+                    bool intersects=false;
+                    for(size_t j=1;j<line.pointsBaseXYZ.size()&&!intersects;++j){
+                        const auto& a=line.pointsBaseXYZ[j-1];const auto& b=line.pointsBaseXYZ[j];double first,last;
+                        intersects=vc::geometry::clipSegment({a[0],a[1],a[2]},{b[0],b[1],b[2]},*selectionBounds,first,last);
+                    }
+                    if(!intersects)std::vector<cv::Vec3d>().swap(line.pointsBaseXYZ);
+                }
             }
-        }
+        });
+        if(unrequested)throw std::runtime_error("Bulk geometry read returned an unrequested fiber");
+        if(offFrame)throw std::invalid_argument("A selection box needs fibers stored in the target volume's voxels");
         progress({"load",ids.size(),ids.size()});
     }
+    // Bounds and arc lengths per fiber in parallel; the compaction and the sums after.
+    std::vector<double> arcs(ids.size(),0.);
+    std::vector<std::array<double,6>> bounds(ids.size());
+    cv::parallel_for_(cv::Range(0,int(ids.size())),[&](const cv::Range& range){
+        for(int ii=range.start;ii<range.end;++ii){
+            const auto i=size_t(ii);const auto& points=lines[i].pointsBaseXYZ;
+            if(points.size()<2)continue;
+            std::array<double,6> box{INFINITY,INFINITY,INFINITY,-INFINITY,-INFINITY,-INFINITY};
+            for(const auto& p:points)for(int d=0;d<3;++d){box[d]=std::min(box[d],p[d]);box[d+3]=std::max(box[d+3],p[d]);}
+            bounds[i]=box;arcs[i]=makePolylineArcGeometry(points).length();
+        }
+    });
     size_t kept=0;cv::Vec3d lo{INFINITY,INFINITY,INFINITY},hi{-INFINITY,-INFINITY,-INFINITY};
     double totalArc=0.;size_t totalPoints=0;
     for(size_t i=0;i<ids.size();++i){
@@ -358,8 +379,8 @@ int runFiberConstraintExtraction(int argc, char** argv)
             if(crossQueryPrefix)throw std::invalid_argument("Cross-query graph contains a fiber without a polyline");
             continue;
         }
-        for(const auto& p:lines[i].pointsBaseXYZ)for(int d=0;d<3;++d){lo[d]=std::min(lo[d],p[d]);hi[d]=std::max(hi[d],p[d]);}
-        totalArc+=makePolylineArcGeometry(lines[i].pointsBaseXYZ).length();totalPoints+=lines[i].pointsBaseXYZ.size();
+        for(int d=0;d<3;++d){lo[d]=std::min(lo[d],bounds[i][d]);hi[d]=std::max(hi[d],bounds[i][d+3]);}
+        totalArc+=arcs[i];totalPoints+=lines[i].pointsBaseXYZ.size();
         if(i!=kept){ids[kept]=std::move(ids[i]);lines[kept]=std::move(lines[i]);mappings[kept]=mappings[i];}
         ++kept;
     }
