@@ -101,7 +101,11 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
         }
         return found->second;
     };
-    const auto peerExists = [&](const fs::path& peer) { return listed(peer.parent_path()).contains(peer.filename().string()); };
+    // The entry must also lead to a file: a broken link is an absent peer.
+    const auto peerExists = [&](const fs::path& peer) {
+        std::error_code ec;
+        return listed(peer.parent_path()).contains(peer.filename().string()) && fs::exists(peer, ec);
+    };
     const auto absentMessage = [&](const fs::path& peer) {
         std::string message = "branch target file is absent: " + peer.string();
         auto lower = [](std::string text) {
