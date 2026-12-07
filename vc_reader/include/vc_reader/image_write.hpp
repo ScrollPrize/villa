@@ -27,6 +27,9 @@ struct TiffOptions {
     // None: strips of about 256 KiB.
     std::optional<std::array<int, 2>> tile;
     std::int64_t pages = 1;
+    // The last of 2 or 4 channels is unassociated alpha (transparency in image editors);
+    // otherwise it is an unspecified extra sample.
+    bool alpha = false;
     std::optional<double> pixelUm;  // written as the resolution tags
 };
 
