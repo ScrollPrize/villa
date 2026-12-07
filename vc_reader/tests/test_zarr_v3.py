@@ -1511,6 +1511,56 @@ class V3RemoteTests(RemoteFixtureCase):
                 for idx_s, sel in enumerate(sels):
                     np.testing.assert_array_equal(out[idx_s], v2_data[sel])
 
+        # 9. Case 8 with shard 0's ranges held in one order: both windows send a range with the replaced index,
+        #    the first is answered (412) and its window refreshes the index, reads and commits revision 2, and
+        #    only then is the second answered (412). That 412 is against the index the refresh replaced, not a
+        #    change after the commit, so the second window must read with the refreshed index. Rows 1-8 are
+        #    read so that the second window holds two chunks of shard 0 and sends a range of its own in
+        #    either settle order.
+        with self.subTest(case='multi_shard_stale_range_after_refresh_commit'):
+            name = 'rev-multi-shard-stale-after-commit'
+            v1_data = np.arange(10 * 3 * 4, dtype=np.uint8).reshape(10, 3, 4)
+            v2_data = (v1_data.astype(np.uint16) + 123).astype(np.uint8)
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (10, 1, 4))
+            write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (10, 1, 4))
+            tag = lambda path: '"' + hashlib.sha256(path.read_bytes()).hexdigest() + '"'
+            v1_tag, v2_tag = tag(self.root / name / 'c/0/0/0'), tag(self.root / (name + '-v2') / 'c/0/0/0')
+            lock = threading.Lock()
+            stale = 0
+            both_sent, v2_read = threading.Event(), threading.Event()
+
+            def hook(handler):
+                nonlocal stale
+                if handler.path != f'/{name}/c/0/0/0' or self._range_start(handler) is None:
+                    return False
+                if handler.headers.get('If-Match') == v2_tag:
+                    v2_read.set()
+                elif handler.headers.get('If-Match') == v1_tag:
+                    with lock:
+                        stale += 1
+                        n = stale
+                    if n == 1:
+                        both_sent.wait(5)  # until the other window has sent its range too
+                    elif n == 2:
+                        both_sent.set()
+                        self._after(v2_read)  # until the first window has read revision 2
+                return False
+
+            self.server.request_hook = None
+            with ZarrReader.open(self.url + '/' + name, threads=1, memory_cache=None) as reader:
+                for sx in range(3):
+                    np.testing.assert_array_equal(reader[0:1, sx:sx + 1, 0:4], v1_data[0:1, sx:sx + 1, 0:4])
+                for sx in range(3):
+                    (self.root / name / f'c/0/{sx}/0').write_bytes(
+                        (self.root / (name + '-v2') / f'c/0/{sx}/0').read_bytes())
+                self.server.request_hook = hook
+                sels = [np.s_[y:y + 1, sx:sx + 1, 0:4] for y in range(1, 9) for sx in range(3)]
+                out = reader.read_many(sels)
+                for idx_s, sel in enumerate(sels):
+                    np.testing.assert_array_equal(out[idx_s], v2_data[sel])
+            self.assertEqual(stale, 2)
+            self.assertTrue(v2_read.is_set())
+
         self.server.request_hook = None
 
     def test_concurrent_non_batched_pre_read_refresh_and_termination(self):

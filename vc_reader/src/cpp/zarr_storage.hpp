@@ -477,12 +477,17 @@ private:
         if (const auto* cached = indexes_.peek(path); cached && cached->get() == index.get()) indexes_.get(path);
     }
 
-    bool is_session_committed(const std::string& path, ReadSession* session) const
+    // True when a range that failed against `failed` cannot be retried because the session has committed the
+    // shard. A failure against an index that the session's one refresh already replaced is not such a change:
+    // consume_session_refresh reacquires the session's current index for it.
+    bool is_session_committed(const std::string& path, const std::shared_ptr<const IndexData>& failed,
+                              ReadSession* session) const
     {
         if (!session) return false;
         std::lock_guard lock(session->mutex);
         const auto it = session->shards.find(path);
-        return it != session->shards.end() && it->second.committed;
+        if (it == session->shards.end() || !it->second.committed) return false;
+        return !(failed && it->second.superseded_index_id != 0 && it->second.superseded_index_id == failed->id);
     }
 
     bool can_retry_session(const std::string& path, const std::shared_ptr<const IndexData>& failed, ReadSession* session) const
@@ -839,7 +844,7 @@ private:
                 deliver(slot, BatchChunkResult{true, std::move(chunk_body), nullptr, rev});
             };
             auto handle_retry = [&](std::size_t inner, std::size_t slot, std::exception_ptr err) {
-                if (is_session_committed(path, session)) { deliver(slot, BatchChunkResult{false, {}, std::move(err), {}}); return; }
+                if (is_session_committed(path, lookup.index, session)) { deliver(slot, BatchChunkResult{false, {}, std::move(err), {}}); return; }
                 std::lock_guard lock(retry_mutex);
                 retry_items.push_back({inner, slot, std::move(err)});
             };

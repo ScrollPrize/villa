@@ -254,7 +254,8 @@ another revision fails the read instead of being mixed into it. A joined load th
 the other reader served from a cache carries no revision and is used as before.
 A retained index may be refreshed once per shard and read, and only before the
 read has used a chunk of that shard; a shard that changes after that fails the
-read. Cache entries are trusted as before: these checks cover the payloads a read
+read. Ranges already sent with the index that the refresh replaced are read
+again with the refreshed index. Cache entries are trusted as before: these checks cover the payloads a read
 fetches or joins, not chunks that other processes or readers cache while it runs,
 so a read is not a consistent snapshot of a shared cache that is being filled
 meanwhile.
