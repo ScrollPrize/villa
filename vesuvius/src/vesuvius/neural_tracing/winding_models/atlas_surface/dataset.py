@@ -118,7 +118,7 @@ def _extract_canonical_sheets(
 
         pts_in = zyx_loc[rc_in[:, 0], rc_in[:, 1]]
         centroid = pts_in.mean(axis=0)
-        if any(float(np.linalg.norm(centroid - uc)) < 3.5 for uc in used_centroids):
+        if any(float(np.linalg.norm(centroid - uc)) < 1.8 for uc in used_centroids):
             continue
 
         dists = np.linalg.norm(pts_in - centroid[None, :], axis=-1)
@@ -152,11 +152,10 @@ def _extract_canonical_sheets(
 
         anc_in = anc_zyx.copy()
         if anchor_jitter_vx > 0.0:
-            anc_in = np.clip(
-                anc_in + rng.normal(0.0, anchor_jitter_vx, size=3).astype(np.float32),
-                4.0,
-                side - 5.0,
-            )
+            jt = rng.normal(0.0, anchor_jitter_vx, size=2).astype(np.float32)
+            jn = float(np.clip(rng.normal(0.0, 0.4 * anchor_jitter_vx), -1.0, 1.0))
+            delta = jt[0] * frame_zyx[0] + jt[1] * frame_zyx[1] + jn * frame_zyx[2]
+            anc_in = np.clip(anc_in + delta.astype(np.float32), 4.0, side - 5.0)
 
         anchors.append(anc_in)
         frames.append(frame_zyx)

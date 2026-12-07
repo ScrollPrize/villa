@@ -278,7 +278,9 @@ def surface_decoder_loss(
             en_f, e3_f = en_s, e3_s
 
     reg_mask = gt_valid_33 if sup_f is None else (gt_valid_33 | (~sup_f))
-    l_reg = _grid_regularization(pts_final, reg_mask, spacing=spacing)
+    l_reg = _grid_regularization(pts_final, reg_mask, spacing=spacing) + 0.15 * _grid_regularization(
+        pts_final, torch.ones_like(reg_mask), spacing=spacing
+    )
 
     v_flat = reg_mask.reshape(reg_mask.shape[0], -1)
     if v_flat.any():
@@ -464,6 +466,7 @@ def discovered_surface_consistency_loss(
             )
             l_reg = _grid_regularization(pts_g, active.reshape(m, g, g), spacing=sp)
             if is_final:
+                l_reg = l_reg + 0.15 * _grid_regularization(pts_g, torch.ones((m, g, g), dtype=torch.bool, device=pts_g.device), spacing=sp)
                 m_band = b_p[active].detach().mean()
                 m_cos = cos_p[active].detach().mean()
                 m_dphi = dphi_p[active].detach().mean()

@@ -666,3 +666,29 @@ def test_grid_normals_masked_and_completeness_border_guard():
     l_comp, _ = winding_completeness_loss(pred, enc, torch.tensor([0]), spacing=5.0)
     l_comp.backward()
     assert val_out.grad is not None and float(val_out.grad.abs().max().item()) == 0.0
+
+
+def test_sheet_wide_winding_identity_immune_to_jittered_anchor():
+    """Sheet-wide GT (phi_m, emb_m) must match the true sheet even when anchor_zyx is jittered onto an adjacent wrap."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.joint_train import _sample_sheet_winding_identity
+
+    side = 48
+    enc = {
+        "phase": torch.full((1, 1, side, side, side), 5.0),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+    }
+    # True sheet at x=20 has phi=2.0, emb=e0; adjacent wrap at x=23 has phi=3.0, emb=e1
+    enc["phase"][:, :, :, :, 18:22] = 2.0
+    enc["embedding"][:, 0, :, :, 18:22] = 1.0
+    enc["phase"][:, :, :, :, 22:] = 3.0
+    enc["embedding"][:, 1, :, :, 22:] = 1.0
+
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    gt_anc = torch.tensor([[24.0, 24.0, 20.0]])
+    gt_pts = make_plane_grid_torch(gt_anc, frm, 9, 4.0)
+    gt_val = torch.ones((1, 9, 9), dtype=torch.bool)
+    # Jittered anchor sits at x=23 (on the WRONG adjacent wrap!)
+    bad_anc = torch.tensor([[24.0, 24.0, 23.0]])
+    phi_m, emb_m = _sample_sheet_winding_identity(enc, torch.tensor([0]), gt_pts, gt_val, bad_anc, stride=2)
+    assert abs(float(phi_m[0].item()) - 2.0) < 1e-4
+    assert float(emb_m[0, 0].item()) > 0.99 and float(emb_m[0, 1].item()) < 0.01

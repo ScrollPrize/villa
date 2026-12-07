@@ -162,6 +162,41 @@ def _sample_discovered_windings(
     )
 
 
+@torch.no_grad()
+def _sample_sheet_winding_identity(
+    enc: dict[str, torch.Tensor],
+    cube_idx: torch.Tensor,
+    gt_pts: torch.Tensor,
+    gt_valid: torch.Tensor,
+    anchor_zyx: torch.Tensor,
+    *,
+    stride: int = 4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute sheet-wide median phase + normalized mean embedding over valid GT vertices (matching inference)."""
+    m = cube_idx.shape[0]
+    p_sub = gt_pts[:, ::stride, ::stride].reshape(m, -1, 3)
+    v_sub = gt_valid[:, ::stride, ::stride].reshape(m, -1).bool()
+    ph_all = _sample_grouped_3d(enc["phase"].detach(), cube_idx, p_sub)[..., 0]
+    em_all = torch.nn.functional.normalize(
+        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, p_sub), dim=-1, eps=1e-6
+    )
+
+    fb_phi = _sample_grouped_3d(enc["phase"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, 0]
+    fb_emb = torch.nn.functional.normalize(
+        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, :],
+        dim=-1,
+        eps=1e-6,
+    )
+    out_phi = fb_phi.clone()
+    out_emb = fb_emb.clone()
+    for mi in range(m):
+        vm = v_sub[mi]
+        if bool(vm.any()):
+            out_phi[mi] = ph_all[mi, vm].median()
+            out_emb[mi] = torch.nn.functional.normalize(em_all[mi, vm].mean(dim=0), dim=0, eps=1e-6)
+    return out_phi, out_emb
+
+
 def _slice_pred(pred: dict[str, object], sl: slice) -> dict[str, object]:
     return {
         k: ([t[sl] for t in v] if isinstance(v, list) else v[sl])
@@ -225,8 +260,9 @@ def run_joint_validation(
 
         metric_dicts = [m_bn, m_emb, m_iso, m_wc]
         if cube_idx.numel() > 0:
+            val_phi_m, val_emb_m = _sample_sheet_winding_identity(enc, cube_idx, gt_pts, gt_valid, anchor_zyx)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
+                pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx, val_phi_m, val_emb_m)
             l_s, m_s = surface_decoder_loss(
                 pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
                 spacing=spacing, mask_partial_gt_valid=mask_partial_gt_valid,
@@ -469,12 +505,7 @@ class _JointDDPModule(nn.Module):
         gt_phi_m = None
         gt_emb_m = None
         if want_gt:
-            gt_phi_m = _sample_grouped_3d(enc["phase"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, 0]
-            gt_emb_m = torch.nn.functional.normalize(
-                _sample_grouped_3d(enc["embedding"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, :],
-                dim=-1,
-                eps=1e-6,
-            )
+            gt_phi_m, gt_emb_m = _sample_sheet_winding_identity(enc, cube_idx, gt_pts, gt_valid, anchor_zyx)
 
         disc_pack = None
         if int(cfg["max_discovered_sheets"]) > 0 and float(cfg["discovered_loss_weight"]) > 0.0:
