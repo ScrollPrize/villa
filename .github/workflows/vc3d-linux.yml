@@ -142,6 +142,7 @@ jobs:
           # display required). Installing exactly this set both makes the test
           # meaningful and validates that the documented prerequisite list is
           # sufficient. xvfb supplies the virtual display for the GUI check only.
+          sudo bash ../scripts/install_build_deps.sh https-apt
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb \

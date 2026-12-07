@@ -210,9 +210,9 @@ This is a big prize, and it breaks into two stages: first **segmentation** (unro
 
 **<span className="vc-money">\$150,000</span> for the best model that detects ink directly in the 3D CT volume, without relying on a segmentation.**
 
-Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for one model that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
+Ink detection is often run on 2D renders of segmented surfaces, but detecting ink directly in the 3D volume has real advantages. It only has to run once per scroll, not again for every new segment. It sidesteps the many choices that go into making a render. And a 3D ink prediction can in turn help guide segmentation. Your model is given a small cube of the scan, up to 2.5 mm across, and predicts where the ink is inside it, using only the voxels in that cube. We're looking for a method that works across many scrolls, not one tuned to each, and we'll reward readable lines, sentences and columns over scattered letters.
 
-We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The model that recovers the most readable text there wins.
+We evaluate submissions on the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), so these regions may not be used for training in any form. The method that recovers the most readable text there wins.
 
 <details>
 <summary>Submission criteria and requirements</summary>
@@ -224,15 +224,15 @@ We evaluate submissions on the highest-z third of each 8–9 µm scroll volume l
 * You may predict intermediate quantities (e.g. surfaces or fibres) from the same crop.
 * Similarly, any post-processing may only use information from within the current crop.
 * The one exception is simple blending of overlapping predictions from adjacent crops during inference (e.g. averaging or weighted tiling), which is allowed.
-* You must submit a single model, with one set of weights and settings, applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
+* Your method, including any model weights and settings, must be applied unchanged to every evaluation scroll. Per-scroll fine-tuning or per-scroll parameter choices are not allowed.
 
 **Judging**
 
-The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. You may run your model on them during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
+The reserved evaluation regions are the highest-z third of each 8–9 µm scroll volume listed under the [2027 Grand Prize](#2027-grand-prize) (the highest 1/3 of that listed volume's z-voxel range), plus any other scan, at any resolution, covering the same physical region. No data from them may be used for training in any form: supervised training or fine-tuning, self-supervised pretraining, distillation, pseudo-labels or manual labels. Nor may you use any model trained on them, whether as a teacher, an initialisation or a component. The one exception is the [DINOVOL](https://github.com/ScrollPrize/villa/tree/main/dinovol) checkpoints released by the Vesuvius Challenge team on [Hugging Face](https://huggingface.co/scrollprize): you may use them in any of these ways even if they were trained on reserved regions. You may run your model on the reserved regions during development, e.g. to inspect predictions or choose hyperparameters, but your final model must be trained only on other data, reproducibly from what you submit. All other data, at any resolution, is yours to use however you like. We may also evaluate on additional unreleased data.
 
-We expect a winning model to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
+We expect a winning method to detect legible text in at least 5 of the reserved scroll regions, in each revealing at least ten consecutive letters on a single line or across two consecutive lines. If no submission reaches this bar, we may still award all or part of the prize to the strongest submissions, at our discretion.
 
-Among submissions that meet this bar, the prize goes to the model that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
+Among submissions that meet this bar, the prize goes to the method that recovers the most total readable text on our evaluation data, as judged by our papyrology experts. Complete words, sentences and columns carry more weight than isolated characters.
 
 We evaluate predictions within a thin slab around the recto, and strongly favour ink that is well localised to a single sheet, without bleeding onto neighbouring sheets.
 
@@ -365,14 +365,14 @@ The prizes above feel too ambitious? There are plenty of other ways to contribut
 <div className="vc-deadline">
 
 {/* progress-prizes:deadline:start */}
-Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, November 30th, 2026!
+Submissions are evaluated monthly, and multiple submissions/awards per month are permitted. The next deadline is 11:59pm Pacific, December 31st, 2026!
 {/* progress-prizes:deadline:end */}
 
 </div>
 <div className="vc-submit">
 
 {/* progress-prizes:form:start */}
-[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSeB6MC_--4UCCEGc3zalX57-uE4puRcE_vJoYJCrEt4uYaaaw/viewform)
+[Submission Form](https://docs.google.com/forms/d/e/1FAIpQLSf79zOCx905RYLP0LnlKZpOrlQfCu1oI7hApFwiQAPDJSwiew/viewform)
 {/* progress-prizes:form:end */}
 
 </div>

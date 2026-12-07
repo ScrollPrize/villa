@@ -445,7 +445,7 @@ int main()
             spec.chunks = {8, 8, 8};
             spec.fill = {0};
             spec.identity = root.string();
-            spec.layers.push_back({"array", root.string(), "", "", false});
+            spec.layers.push_back({"array", root.string(), "", false});
             return std::make_unique<vcr::Array>(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
         };
         auto a0 = open(fine, 16), a1 = open(coarse, 8);
@@ -469,7 +469,7 @@ int main()
             vcr::ArraySpec spec;
             spec.shape = {4, 8, 8, 8}; spec.chunks = {2, 8, 8, 8};
             spec.fill = {0}; spec.identity = packed.string();
-            spec.layers.push_back({"array", packed.string(), "", "", false});
+            spec.layers.push_back({"array", packed.string(), "", false});
             vcr::Array array(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
             vcr::grid::Level level{&array, u8}; level.channel = 3;
             vcr::grid::Frame frame;
@@ -896,7 +896,7 @@ int main()
             spec.chunks = {8, 8, 8};
             spec.fill = {7};
             spec.identity = noisy.string();
-            spec.layers.push_back({"array", noisy.string(), "", "", false});
+            spec.layers.push_back({"array", noisy.string(), "", false});
             vcr::Array volume(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
             const float special[]{NAN, INFINITY, -INFINITY, 1e9f, -1e9f, 2147483648.0f};
             const auto coordinate = [&](float extent) {
@@ -1088,7 +1088,7 @@ int main()
             spec.chunks = {4, 4, 4};
             spec.fill = {0};
             spec.identity = small.string();
-            spec.layers.push_back({"array", small.string(), "", "", false});
+            spec.layers.push_back({"array", small.string(), "", false});
             vcr::Array fineLevel(spec, std::make_shared<vcr::MemoryCache>(1 << 20));
             std::atomic<bool> armed{false};
             vcr::MemoryCache::AutoOptions options;
@@ -1104,7 +1104,7 @@ int main()
             spec.shape = {8, 8, 8};
             spec.chunks = {8, 8, 8};
             spec.identity = coarse.string() + "#clock";
-            spec.layers = {{"array", coarse.string(), "", "", false}};
+            spec.layers = {{"array", coarse.string(), "", false}};
             vcr::Array coarseLevel(spec, std::make_shared<vcr::MemoryCache>(options, 1, false));
             coarseLevel.chunk({0, 0, 0});  // the coarse level is in memory, the fine level is not
             const float at[9][3]{{1.5f, 1.5f, 1.5f},  {1.25f, 1.5f, 1.5f}, {7.5f, 7.5f, 7.5f},

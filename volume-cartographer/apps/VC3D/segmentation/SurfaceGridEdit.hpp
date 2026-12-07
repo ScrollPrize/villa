@@ -39,6 +39,17 @@ bool restoreRepairedVertices(QuadSurface& surface, const std::vector<VertexDelta
 // Install the channels that describe a tracer's replacement grid, including
 // explicit exclusions and their retained coordinates, before it is saved.
 // The destination's vertices must already have been replaced by the result's.
+// Tracer inpaint's support flags (channel and meta summary) are taken from the
+// result when it carries them for this grid (an Inpaint run, or an Undo
+// snapshot that held them); otherwise flags the surface had no longer describe
+// its geometry and are replaced by an empty raster, so the next save stores
+// that rather than inheriting the old one.
 void applyGrowthChannels(QuadSurface& surface, QuadSurface& result);
+
+// Clears tracer inpaint's support flag on edited vertices, whose geometry no
+// longer is the scored fill, keeping each previous flag in its undo delta.
+// Returns true if a flag changed (the surface's channels then need saving).
+bool clearInpaintSupport(QuadSurface& surface, std::vector<VertexDelta>& deltas);
+bool restoreInpaintSupport(QuadSurface& surface, const std::vector<VertexDelta>& deltas);
 
 } // namespace segmentation

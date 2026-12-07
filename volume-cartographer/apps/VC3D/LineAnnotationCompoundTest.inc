@@ -23,7 +23,7 @@ if (const char* source = std::getenv("VC3D_COMPOUND_TEST_VOLUME")) {
     // Exercise the same attachment + progressive scalar display as VC3D. There
     // is no physical level zero in this compound, and presence is packed CZYX.
     const bool testCuda = std::getenv("VC3D_COMPOUND_TEST_CUDA") != nullptr;
-    OpenedVolumes openedVolumes(64 * 1024 * 1024, testCuda ? 64 * 1024 * 1024 : 0);
+    OpenedVolumes openedVolumes(testCuda ? 64 * 1024 * 1024 : 0);
     const auto viewer = vc3d::openViewerLevels(openedVolumes, *volumes.front().volume);
     // This OME pyramid's display coordinate frame is its finest stored grid.
     const double displayScale = double(dataset.manifest().baseShapeZYX.value()[0]) / volumes.front().volume->shape()[0];
@@ -66,9 +66,9 @@ if (const char* source = std::getenv("VC3D_COMPOUND_TEST_VOLUME")) {
         require(std::abs(cpu.values[0]-rendered.values[0])<1.e-3f,"real compound viewer CPU/CUDA parity");
         std::cout << "compound_gui PASS: CUDA packed presence display" << std::endl;
         vc::cuda::enableForTool(64 * 1024 * 1024);
-        vc::lasagna::LasagnaGroupArrays arrays(64 * 1024 * 1024);
+        vc::lasagna::LasagnaGroupArrays arrays(dataset);
         for (const auto& channel : dataset.manifest().groups.front().channels) {
-            auto binding=vc::lasagna::bindLasagnaChannel(dataset.manifest(),channel,arrays);
+            auto binding=vc::lasagna::bindLasagnaChannel(arrays,channel);
             require(binding.cuda != nullptr,"packed tool channel creates CUDA reader");
             const auto gpuValue=vc::lasagna::sampleLasagnaChannel(binding,seed);
             binding.cuda=nullptr;

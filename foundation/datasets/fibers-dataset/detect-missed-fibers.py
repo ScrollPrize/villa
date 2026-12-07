@@ -5,6 +5,7 @@ os.environ["CUPY_NVRTC_FLAGS"] = "--std=c++17"
 os.environ["CCCL_IGNORE_DEPRECATED_CPP_DIALECT"] = "1"
 
 import argparse
+from webknossos_connection import secure_wk_url
 from pathlib import Path
 import numpy as np
 import tifffile
@@ -60,7 +61,7 @@ def download_volume_from_webknossos(dataset_name: str,
                                     x_start: int, y_start: int, z_start: int,
                                     size: int,
                                     token: str,
-                                    wk_url: str = "http://dl.ash2txt.org:8080",
+                                    wk_url: str,
                                     organization_id: str = "Scroll_Prize") -> np.ndarray:
     """
     Download a volume chunk from a remote WebKnossos dataset.
@@ -73,7 +74,7 @@ def download_volume_from_webknossos(dataset_name: str,
         index=(0, 1, 2),
         axes=('x', 'y', 'z')
     )
-    with webknossos_context(token=token, url=wk_url):
+    with webknossos_context(token=token, url=secure_wk_url(wk_url)):
         ds = wk.Dataset.open_remote(dataset_name, organization_id)
         volume_layer = ds.get_layer("Fibers")
         view = volume_layer.get_mag("1").get_view(absolute_bounding_box=bb)
@@ -310,7 +311,7 @@ def main():
     parser.add_argument("--num_classes", type=int, default=None,
                         help="Number of classes (if not provided, computed from max value + 1)")
     parser.add_argument("--token_path", default="token.txt", help="Path to file containing WebKnossos token")
-    parser.add_argument("--wk_url", default="http://dl.ash2txt.org:8080", help="WebKnossos URL")
+    parser.add_argument("--wk_url", required=True, type=secure_wk_url, help="WebKnossos URL")
     parser.add_argument("--organization_id", default="Scroll_Prize", help="WebKnossos organization ID")
     parser.add_argument("--output_nml", required=True, help="Path to save output .nml annotation file")
     
