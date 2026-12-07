@@ -292,7 +292,8 @@ def _load_config(cfg_path: Path | None) -> dict:
         "steps": 12000,
         "freeze_encoder_steps": 500,
         "trainable_blocks": 4,
-        "grad_checkpointing": True,
+        "grad_checkpointing": False,
+        "compile_encoder": True,
         "batch": 1,
         "accum": 4,
         "workers": 20,
@@ -584,6 +585,9 @@ def main() -> None:
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
         if "ema" in ck:
             ema.shadow = {k: v.to(device).float() for k, v in ck["ema"].items()}
+
+    if bool(cfg.get("compile_encoder", False)):
+        model.enable_encoder_compile()
 
     def configure_phase(frozen_enc: bool, phase_steps: int):
         model.freeze_encoder = frozen_enc

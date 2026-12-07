@@ -214,6 +214,11 @@ class AtlasSurfaceModel(nn.Module):
         uv_lin = torch.linspace(-1.0, 1.0, fine_grid, dtype=torch.float32)
         uu, vv = torch.meshgrid(uv_lin, uv_lin, indexing="ij")
         self.register_buffer("uv_fine", torch.stack((uu, vv), dim=0)[None], persistent=False)
+        self._compiled_encode = None
+
+    def enable_encoder_compile(self) -> None:
+        """Compile the fixed-shape 3D winding encoder path without altering state_dict keys."""
+        self._compiled_encode = torch.compile(self._encode_cube_impl)
 
     def load_winding_checkpoint(self, ckpt_path: str | Path) -> int:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -285,6 +290,15 @@ class AtlasSurfaceModel(nn.Module):
 
     def encode_cube(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
         """Run AtlasWindingModel once on ct (B, D, H, W) and return multi-scale winding & decoder outputs."""
+        if (
+            self._compiled_encode is not None
+            and (not self.freeze_encoder)
+            and torch.is_grad_enabled()
+        ):
+            return self._compiled_encode(ct)
+        return self._encode_cube_impl(ct)
+
+    def _encode_cube_impl(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
         x = standardise(ct)
         b, _, d, h, w = x.shape
         enc_grad = (not self.freeze_encoder) and torch.is_grad_enabled()
