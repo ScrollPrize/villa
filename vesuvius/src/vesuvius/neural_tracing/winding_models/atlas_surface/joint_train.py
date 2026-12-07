@@ -356,6 +356,7 @@ def _load_config(cfg_path: Path | None) -> dict:
         "multiview_fraction": 0.15,
         "mv_stop_grad": True,
         "unlabeled_fraction": 0.20,
+        "unlabeled_loss_weight": 1.0,
         "winding_loss_weight": 1.0,
         "surface_loss_weight": 0.5,
         "discovered_loss_weight": 0.15,
@@ -435,7 +436,14 @@ class _JointDDPModule(nn.Module):
             l_unlab, m_unlab = unlabeled_self_supervision_loss(
                 enc["phase"], enc["embedding"], enc["band"], enc["normal"], code
             )
-            l_wind = 0.5 * l_bn + 1.0 * l_emb + 1.5 * l_iso + 1.0 * l_wc + 0.3 * l_mv + 1.0 * l_unlab
+            l_wind = (
+                0.5 * l_bn
+                + 1.0 * l_emb
+                + 1.5 * l_iso
+                + 1.0 * l_wc
+                + 0.3 * l_mv
+                + float(cfg.get("unlabeled_loss_weight", 1.0)) * l_unlab
+            )
             loss = loss + float(cfg["winding_loss_weight"]) * l_wind
             for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
                 m_all.update(md)
