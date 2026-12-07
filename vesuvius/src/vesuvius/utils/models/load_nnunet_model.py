@@ -533,7 +533,11 @@ def load_model_from_checkpoint(checkpoint_path, device='cuda'):
     
     # Import required modules
     from vesuvius.models.configuration.config_manager import ConfigManager
-    from vesuvius.models.build.build_network_from_config import NetworkFromConfig
+    from vesuvius.models.build.build_network_from_config import (
+        NetworkFromConfig,
+        checkpoint_has_pretrained_encoders,
+        skip_pretrained_backbone_loading,
+    )
     
     # Create a ConfigManager instance
     mgr = ConfigManager(verbose=True)
@@ -660,7 +664,17 @@ def load_model_from_checkpoint(checkpoint_path, device='cuda'):
         pass
 
     # Build the model using the (possibly adjusted) config
-    model = NetworkFromConfig(mgr)
+    cand_state = None
+    if isinstance(checkpoint, dict):
+        for cand_key in ('model', 'model_state_dict', 'state_dict', 'network', 'network_weights', 'net', 'student'):
+            if isinstance(checkpoint.get(cand_key), dict):
+                cand_state = checkpoint[cand_key]
+                break
+    has_saved_encoder = checkpoint_has_pretrained_encoders(
+        cand_state, getattr(mgr, 'model_config', None)
+    )
+    with skip_pretrained_backbone_loading(enabled=has_saved_encoder):
+        model = NetworkFromConfig(mgr)
     
     # For inference, we'll load the model weights directly instead of using load_checkpoint
     # to avoid optimizer state issues
