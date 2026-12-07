@@ -796,3 +796,77 @@ def test_affinity_fp32_phase_and_ckpt_loader_guards(tmp_path):
     torch.save({"model": bad_sd}, ckpt_file)
     loaded = model.load_surface_head_checkpoint(ckpt_file)
     assert loaded == 0
+
+
+def test_discover_windings_preserves_adjacent_wraps_with_similar_embedding():
+    """Distinct wraps (|dphi| >= 1.0) sharing smooth 8D embeddings (cos ~ 0.75 > 0.55) must ALL be discovered."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import discover_windings_in_cube
+
+    side = 48
+    band_p = torch.zeros((side, side, side), dtype=torch.float32)
+    phase = torch.zeros((side, side, side), dtype=torch.float32)
+    normal = torch.zeros((3, side, side, side), dtype=torch.float32)
+    normal[2] = 1.0
+    emb = torch.zeros((8, side, side, side), dtype=torch.float32)
+
+    # 3 planar sheets at x=12, 24, 36 with phi=1, 2, 3 and pairwise emb cosine ~0.78 (> 0.55!)
+    e_vecs = [
+        torch.tensor([0.90, 0.4359, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        torch.tensor([1.00, 0.0000, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        torch.tensor([0.90, -0.4359, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ]
+    for cx, phi_v, ev in zip((12, 24, 36), (1.0, 2.0, 3.0), e_vecs):
+        band_p[:, :, cx - 1 : cx + 2] = 0.92
+        phase[:, :, cx - 4 : cx + 5] = phi_v
+        emb[:, :, :, cx - 4 : cx + 5] = ev[:, None, None, None]
+
+    windings = discover_windings_in_cube(band_p, normal, emb, phase, border=2, min_vox=80)
+    phis = sorted(float(w["phi_m"].item()) for w in windings)
+    assert len(windings) == 3, f"Expected all 3 wraps, got {len(windings)} ({phis})"
+    assert abs(phis[0] - 1.0) < 0.1 and abs(phis[1] - 2.0) < 0.1 and abs(phis[2] - 3.0) < 0.1
+
+
+def test_wall_skirt_collapsed_overhang_rejected_and_pushed_outward():
+    """Collapsed overhang rings piled on a cube wall must be rejected as valid continuations and pushed outward."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        _grid_regularization,
+        _partial_gt_valid_sup_mask,
+        _uncollapsed_grid_mask,
+    )
+
+    # 9x9 sheet at spacing=5.0 moving along +Z with u and +Y with v, centered at (24, 24, 24)
+    g = 9
+    u = torch.arange(g, dtype=torch.float32) * 5.0 + 4.0  # z = 4, 9, 14, ..., 44
+    v = torch.arange(g, dtype=torch.float32) * 5.0 + 4.0
+    uu, vv = torch.meshgrid(u, v, indexing="ij")
+    pts = torch.stack([uu, vv, torch.full_like(uu, 24.0)], dim=-1)[None]
+    # Simulate a wall-pulling skirt: pile outer rows u=0,1 right onto u=2 (z=14.0 -> 0.0 vx edge!)
+    pts[:, 0, :, 0] = 14.0
+    pts[:, 1, :, 0] = 14.0
+    pts = pts.clone().requires_grad_(True)
+
+    healthy = _uncollapsed_grid_mask(pts, spacing=5.0)
+    assert not bool(healthy[0, 0].any()) and not bool(healthy[0, 1].any())
+    assert bool(healthy[0, 4:8, 2:7].all())
+
+    # High band_p everywhere inside the cube: collapsed rows u=0,1 must STILL have sup_mask=True (supervised to valid=0!)
+    side = 48
+    enc = {
+        "band_p": torch.full((1, 1, side, side, side), 0.95),
+        "phase": torch.full((1, 1, side, side, side), 1.0),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+    }
+    enc["embedding"][:, 0] = 1.0
+    gt_val = torch.ones((1, g, g), dtype=torch.bool)
+    gt_val[:, :2, :] = False
+    sup = _partial_gt_valid_sup_mask(
+        pts, gt_val, enc, torch.tensor([0]), torch.tensor([1.0]), enc["embedding"][0, :, 0, 0, 0][None], spacing=5.0
+    )
+    assert bool(sup[0, 0].all()) and bool(sup[0, 1].all())
+
+    # Full-grid regularization must push collapsed row u=1 OUTWARD (negative Z direction -> positive dL/dz!)
+    l_reg = _grid_regularization(pts, torch.ones((1, g, g), dtype=torch.bool), spacing=5.0)
+    l_reg.backward()
+    assert pts.grad is not None and torch.isfinite(pts.grad).all()
+    # Gradient descent does z <- z - lr * grad_z, so grad_z > 0 on every vertex pushes z=14 outward toward z=9!
+    assert float(pts.grad[0, 1, :, 0].min().item()) > 0.01

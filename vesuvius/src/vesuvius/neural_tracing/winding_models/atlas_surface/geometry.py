@@ -353,10 +353,10 @@ def discover_windings_in_cube(
     device = band_p.device
     large_cube = min(d, h, w) >= 160
     b_thr = 0.50 if band_thresh is None else float(band_thresh)
-    brd = 4 if border is None else int(border)
+    brd = 2 if border is None else int(border)
     m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
     m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
-    m_cand = (24000 if large_cube else 12000) if max_candidates is None else int(max_candidates)
+    m_cand = (48000 if large_cube else 16000) if max_candidates is None else int(max_candidates)
 
     inner = torch.zeros_like(band_p, dtype=torch.bool)
     if brd > 0 and brd * 2 < min(d, h, w):
@@ -384,7 +384,7 @@ def discover_windings_in_cube(
     c_pts = cand_zyx.float()
 
     alive = torch.ones(c_pts.shape[0], dtype=torch.bool, device=device)
-    min_sub = max(12, int(round(m_vox / scale_factor)))
+    min_sub = max(6, int(round(m_vox / scale_factor)))
     windings = []
 
     for _ in range(m_wind):
@@ -418,9 +418,12 @@ def discover_windings_in_cube(
         sim2 = c_emb[rem] @ e_mean
         dphi2 = (c_phi[rem] - p_med).abs()
         members = rem[(sim2 > emb_cos_thresh) & (dphi2 < phase_tol)]
-        # Absorb all voxels that belong to this winding by strong embedding match OR relaxed phase+emb
-        # so edge phase drift never leaves fragments behind to spawn duplicate surfaces on the same winding.
-        absorb = rem[(sim2 > max(emb_cos_thresh + 0.05, 0.55)) | ((sim2 > 0.35) & (dphi2 < 0.58))]
+        # Absorb same-winding voxels (always bounded by dphi < 0.72 so smooth 8D embeddings
+        # never delete distinct adjacent wraps at |dphi| >= 1.0).
+        absorb = rem[
+            ((sim2 > max(emb_cos_thresh + 0.05, 0.55)) & (dphi2 < 0.72))
+            | ((sim2 > 0.35) & (dphi2 < 0.58))
+        ]
         alive[absorb] = False
         alive[members] = False
         alive[seed_idx] = False
@@ -457,7 +460,7 @@ def discover_windings_in_cube(
         for prev in kept:
             ec = float((cand["emb_m"] @ prev["emb_m"]).item())
             dp = abs(float(cand["phi_m"].item()) - float(prev["phi_m"].item()))
-            if ec > 0.55 or (dp < 0.58 and ec > 0.30):
+            if (dp < 0.72 and ec > 0.55) or (dp < 0.58 and ec > 0.30):
                 dup = True
                 break
         if not dup:

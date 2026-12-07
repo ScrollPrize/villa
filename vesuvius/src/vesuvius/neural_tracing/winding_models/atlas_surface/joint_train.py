@@ -112,7 +112,7 @@ def _sample_discovered_windings(
             if gt_sel.numel() > 0:
                 sim_mat = c_emb @ gt_emb_u[gt_sel].t()
                 dp_mat = (c_phi[:, None] - gt_phi_m[gt_sel].float()[None, :]).abs()
-                matched_gt = ((sim_mat > 0.52) | ((dp_mat < 0.55) & (sim_mat > 0.28))).any(dim=1)
+                matched_gt = (((sim_mat > 0.55) & (dp_mat < 0.72)) | ((dp_mat < 0.58) & (sim_mat > 0.30))).any(dim=1)
                 alive = ~matched_gt
 
         found = 0
@@ -128,9 +128,10 @@ def _sample_discovered_windings(
             sim = c_emb[rem] @ e0
             dphi = (c_phi[rem] - p0).abs()
             mem = rem[(sim > 0.52) & (dphi < 0.42)]
-            absorb = rem[(sim > 0.50) | ((sim > 0.30) & (dphi < 0.58))]
+            absorb = rem[((sim > 0.55) & (dphi < 0.72)) | ((sim > 0.30) & (dphi < 0.58))]
             alive[absorb] = False
             alive[mem] = False
+            alive[seed] = False
             if mem.numel() < min_members:
                 continue
 
@@ -785,10 +786,10 @@ def main() -> None:
             )
         return ddp_runner, opt, trainable, [g["lr"] for g in groups]
 
-    if is_main and cfg.get("val_on_start") and start_step == 0:
+    if is_main and cfg.get("val_on_start"):
         backup = ema.apply_to(model)
         vm = run_joint_validation(
-            model, val_loader, device, out_dir, 0,
+            model, val_loader, device, out_dir, start_step,
             max_batches=int(cfg["val_batches"]),
             spacing=float(cfg["spacing"]),
             mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
@@ -796,7 +797,7 @@ def main() -> None:
         )
         ema.restore(model, backup)
         print(
-            f"[VAL 000000 start] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
+            f"[VAL {start_step:06d} start] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
             f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
             f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} p90={vm.get('err_n_p90',0):.2f} "
             f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
@@ -806,7 +807,7 @@ def main() -> None:
             flush=True,
         )
         with open(out_dir / "log.jsonl", "a") as lf:
-            lf.write(json.dumps({"kind": "val", "step": 0, **vm}) + "\n")
+            lf.write(json.dumps({"kind": "val", "step": start_step, **vm}) + "\n")
     if is_ddp:
         dist.barrier()
 
