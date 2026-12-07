@@ -544,6 +544,19 @@ float PointCollections::computeAutoFillValue(uint64_t collectionId) const
     return NAN;
 }
 
+PointCollections PointCollections::subset(const std::function<bool(const Collection&)>& keep) const
+{
+    PointCollections copy;
+    copy._next_point_id = _next_point_id;
+    copy._next_collection_id = _next_collection_id;
+    for (const auto& [id, collection] : _collections) {
+        if (keep(collection)) {
+            copy._collections.emplace(id, collection);
+        }
+    }
+    return copy;
+}
+
 bool PointCollections::saveToJSON(const std::string& filename) const
 {
     Json j = Json::object();

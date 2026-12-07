@@ -328,7 +328,7 @@ void InkLabelOverlayController::collectPrimitives(VolumeViewerBase* viewer, Over
     const cv::Size size = raster->size();
     const QTransform toDevice = view->viewportTransform();
 
-    if (_labels.showLabels() && size.area() > 0) {
+    if (_labels.showLabels() && !size.empty()) {
         // Visible label rectangle from the four viewport corners.
         const QRectF sceneRect = visibleSceneRect(viewer);
         double minX = 0, minY = 0, maxX = size.width, maxY = size.height;

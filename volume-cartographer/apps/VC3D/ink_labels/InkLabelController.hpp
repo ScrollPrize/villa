@@ -184,10 +184,20 @@ public:
     // are not usable in default arguments inside its own class.)
     OpenOutcome openForActiveSegment();
     OpenOutcome openForActiveSegment(const OpenOptions& options);
+    // What closeSession did with the open session.
+    enum class CloseResult : uint8_t {
+        NoSession,     // nothing was open
+        Released,      // clean or read-only: nothing to keep
+        Checkpointed,  // unsaved edits were written as an autosave
+        KeptInMemory,  // the checkpoint failed: the session, its history and lock stay in memory
+    };
     // Commits any open stroke, checkpoints unsaved edits as an autosave, and
     // releases the store. The undo history ends with the session; reopening
-    // restores the labels from the checkpoint with a fresh history.
-    void closeSession();
+    // restores the labels from the checkpoint with a fresh history. If the
+    // checkpoint fails, the session is kept in memory: reopening the segment
+    // writes it again and gives it back as it was, and closing VC3D writes it
+    // again or asks before discarding it.
+    CloseResult closeSession();
     QFuture<vc3d::ink_labels::SaveOutcome> save();
     QFuture<vc3d::ink_labels::SaveOutcome> save(const SaveOptions& options);
     // Writes all three kinds as version max+1 (validation all zero if
@@ -566,6 +576,10 @@ private:
 #endif
 
     std::unique_ptr<Session> _session;
+    // Sessions whose checkpoint failed when they were closed, by store key.
+    std::map<QString, std::unique_ptr<Session>> _kept;
+    // Writes a kept session's checkpoint again; true when it landed.
+    bool checkpointKept(std::unique_ptr<Session>& kept);
     uint64_t _sessionGeneration = 0;
     std::unique_ptr<InkLabelOverlayController> _overlay;
     QList<QShortcut*> _shortcuts;

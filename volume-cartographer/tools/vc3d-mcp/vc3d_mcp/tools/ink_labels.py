@@ -347,7 +347,9 @@ async def vc3d_ink_labels_set_tool_state(
 async def vc3d_ink_labels_close() -> dict[str, Any]:
     """Close the ink label session. Unsaved labels are kept as an autosave
     checkpoint (restored by vc3d_ink_labels_open(recover="restore")); the
-    undo history ends. Returns {"closed", "keptAsAutosave"}.
+    undo history ends. If that checkpoint cannot be written, the session is
+    kept in memory and comes back when its segment is opened again. Returns
+    {"closed", "keptAsAutosave", "keptInMemory"}.
     """
     return await _call("ink_labels.close", {})
 

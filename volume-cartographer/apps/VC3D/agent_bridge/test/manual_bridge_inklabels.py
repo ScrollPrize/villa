@@ -324,7 +324,7 @@ def run(binary: str) -> Results:
             results.record("restore_autosave", restored["restoredAutosave"] is True and restored["counts"] == unsaved
                            and restored["dirty"] is True, f"counts={restored['counts']}")
             closed = call(client, "ink_labels.close")
-            results.record("close_keeps_autosave", closed == {"closed": True, "keptAsAutosave": True}
+            results.record("close_keeps_autosave", closed == {"closed": True, "keptAsAutosave": True, "keptInMemory": False}
                            and call(client, "ink_labels.state")["open"] is False, json.dumps(closed))
         finally:
             client.close()

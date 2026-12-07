@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <vector>
 
 class QLockFile;
@@ -162,6 +163,9 @@ private:
     QString _volumeId;
     QString _annotationVolume;
     double _annotationScale{1.0};
+    // Ids of the collections in the last copy, so a collection leaving the
+    // copied set (anchored, or renamed to a preview) still schedules a save.
+    std::set<uint64_t> _copiedIds;
     int _collectionCount{0};
     int _pointCount{0};
 };

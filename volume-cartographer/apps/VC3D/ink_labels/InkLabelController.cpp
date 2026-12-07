@@ -186,6 +186,10 @@ struct InkLabelController::Session {
     qint64 lastCommitMs = 0;
     qint64 lastWriteMs = 0;
     uint64_t generation = 0;
+    // The last save and checkpoint shown for this session while it is kept
+    // in memory after a failed checkpoint.
+    std::optional<LastSave> lastSave;
+    QDateTime lastAutosave;
 
     QString storeKey() const { return qpath(info.paths.dir); }
     bool writable() const { return !info.readOnly && !info.locked; }
@@ -249,7 +253,11 @@ InkLabelController::~InkLabelController()
     _deps.workspaceActive = nullptr;
     _deps.modeLine = nullptr;
     // Commit and checkpoint unsaved edits; the write keeps its own copies.
+    // Edits whose checkpoint failed get one more try; nothing can ask now.
     closeSession();
+    for (auto& [key, kept] : _kept)
+        checkpointKept(kept);
+    _kept.clear();
     for (auto& bound : _bound) {
         if (bound.viewport)
             bound.viewport->removeEventFilter(this);
@@ -748,6 +756,12 @@ bool InkLabelController::resolveVersion(StorePaths& paths, const OpenRequest& re
         existing.push_back(_session->info.paths.version);
         std::sort(existing.begin(), existing.end());
     }
+    // So does a kept session's version: its checkpoint failed when it closed.
+    if (const auto kept = _kept.find(qpath(paths.dir)); kept != _kept.end()
+        && std::find(existing.begin(), existing.end(), kept->second->info.paths.version) == existing.end()) {
+        existing.push_back(kept->second->info.paths.version);
+        std::sort(existing.begin(), existing.end());
+    }
     const int newest = existing.empty() ? 1 : existing.back();
     if (options.version <= 0) {
         paths.version = newest;
@@ -1034,6 +1048,43 @@ InkLabelController::OpenOutcome InkLabelController::openStore(const OpenRequest&
 
     if (_session)
         closeSession();
+    // Edits whose checkpoint failed when this store was closed: write them
+    // again, and give the session back as it was if it is the same version
+    // on the same grid. It kept the store's lock and its undo history.
+    if (auto kept = _kept.find(storeKey); kept != _kept.end()) {
+        std::unique_ptr<Session> held = std::move(kept->second);
+        _kept.erase(kept);
+        const QString segment = QString::fromStdString(held->info.segment);
+        // Asked to discard unsaved edits: they go, and the store opens as usual.
+        const bool discard = options.recover == RecoverPolicy::Discard;
+        const bool written = !discard && checkpointKept(held);
+        if (discard) {
+            out.warnings.append(tr("Unsaved ink labels for %1 that could not be written were discarded").arg(segment));
+            held.reset();
+        } else if (held->info.paths.version == paths.version && held->info.canvas == request.canvas) {
+            held->surface = request.surface;
+            held->surfaceRaw = request.surface.lock().get();
+            held->geometryStale = true;
+            out.ok = true;
+            out.readOnly = held->info.readOnly;
+            _lastSave = held->lastSave;
+            _lastAutosave = held->lastAutosave;
+            installSession(std::move(held));
+            statusMessage(written ? tr("Unsaved ink labels for %1 restored and kept as autosave").arg(segment)
+                                  : tr("Unsaved ink labels for %1 restored; they still could not be written").arg(segment),
+                          written ? 6000 : 15000);
+            return out;
+        }
+        if (!discard && !written) {
+            _kept.emplace(storeKey, std::move(held));
+            out.error = OpenError::SaveInFlight;
+            out.message = tr("Unsaved ink labels of version %1 of %2 could not be written. Open that version to keep "
+                             "working on them, or close VC3D to discard them.")
+                              .arg(QString::number(_kept.at(storeKey)->info.paths.version), segment);
+            return out;
+        }
+        // Written: the session lets its lock go and the store opens as usual.
+    }
     // A write of this store from an earlier session finishes first, and its
     // lock (this process's) carries over to the new session.
     std::shared_ptr<QLockFile> heldLock;
@@ -1164,10 +1215,11 @@ void InkLabelController::installSession(std::unique_ptr<Session> session)
     _overlay->refreshAll();
 }
 
-void InkLabelController::closeSession()
+InkLabelController::CloseResult InkLabelController::closeSession()
 {
     if (!_session)
-        return;
+        return CloseResult::NoSession;
+    CloseResult result = CloseResult::Released;
     commitOpenStroke();
     cancelPolygon();
     cancelAssist();
@@ -1189,8 +1241,18 @@ void InkLabelController::closeSession()
         const QString segment = QString::fromStdString(_session->info.segment);
         if (_checkpointedThisRun.contains(key)) {
             statusMessage(tr("Unsaved ink labels for %1 kept as autosave").arg(segment), 6000);
+            result = CloseResult::Checkpointed;
         } else {
-            statusMessage(tr("Unsaved ink labels for %1 could not be kept; they are lost").arg(segment), 15000);
+            // The raster, its history and the store's lock stay in memory, so
+            // the edits can be written again or discarded on purpose.
+            statusMessage(tr("Unsaved ink labels for %1 could not be written; they are kept in memory until %1 is "
+                             "opened again or VC3D closes")
+                              .arg(segment),
+                          15000);
+            _session->lastSave = _lastSave;
+            _session->lastAutosave = _lastAutosave;
+            _kept[key] = std::move(_session);
+            result = CloseResult::KeptInMemory;
         }
     } else if (_session->writable() && !_session->lockPending) {
         // Clean: the labels equal the trainer files (an undo can get back
@@ -1213,6 +1275,29 @@ void InkLabelController::closeSession()
     emit historyChanged();
     emit dirtyChanged(false);
     _overlay->refreshAll();
+    return result;
+}
+
+bool InkLabelController::checkpointKept(std::unique_ptr<Session>& kept)
+{
+    // The request and the write's outcome work on _session: run them on the
+    // kept session, then put the open one (if any) back.
+    std::swap(_session, kept);
+    std::swap(_lastSave, _session->lastSave);
+    std::swap(_lastAutosave, _session->lastAutosave);
+    const QString key = _session->storeKey();
+    settleWrite(key);
+    _session->lastWriteMs = nowMs();
+    startWrite(makeSaveRequest(Target::Autosave, false));
+    settleWrite(key);
+    const bool landed = _checkpointedThisRun.contains(key);
+    std::swap(_lastSave, _session->lastSave);
+    std::swap(_lastAutosave, _session->lastAutosave);
+    std::swap(_session, kept);
+    emit sessionChanged();
+    emit historyChanged();
+    emit dirtyChanged(_session && _session->history.dirty());
+    return landed;
 }
 
 void InkLabelController::onStateSurfaceChanged()
@@ -1991,6 +2076,30 @@ bool InkLabelController::readyToClose(std::function<void()> retryClose)
         return true;
     }
     finishTransaction();
+    // Edits whose checkpoint failed: try once more, then ask before they go.
+    for (auto it = _kept.begin(); it != _kept.end();)
+        it = checkpointKept(it->second) ? _kept.erase(it) : std::next(it);
+    if (!_kept.empty()) {
+        QStringList segments;
+        for (const auto& [key, kept] : _kept)
+            segments.append(QString::fromStdString(kept->info.segment));
+        auto* box = new QMessageBox(QMessageBox::Warning,
+                                    tr("Unsaved ink labels"),
+                                    tr("The unsaved ink labels for %1 could not be written. Discard them and close?")
+                                        .arg(segments.join(QStringLiteral(", "))),
+                                    QMessageBox::Discard | QMessageBox::Cancel,
+                                    _deps.shortcutHost);
+        box->setObjectName(QStringLiteral("inkLabelKeptGuard"));
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        connect(box, &QMessageBox::finished, this, [this, retryClose](int result) {
+            if (result == QMessageBox::Discard) {
+                _kept.clear();
+                retryClose();
+            }
+        });
+        box->open();
+        return false;
+    }
     const bool dirty = _session && _session->writable() && _session->history.dirty();
     if (!dirty) {
         if (_inFlight.isEmpty())

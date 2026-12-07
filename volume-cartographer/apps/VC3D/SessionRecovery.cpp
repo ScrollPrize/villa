@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <memory>
 #include <system_error>
@@ -89,24 +90,29 @@ bool isTemporaryCollection(const std::string& name)
     return SessionRecovery::temporaryCollections().contains(QString::fromStdString(name));
 }
 
+// Whether a recovery copy keeps a collection. Segment correction points
+// (anchored collections) are left out, since the object store keeps them with
+// their surface, and so are the seeding panel's temporary previews.
+bool isRecoverable(const PointCollections::Collection& collection)
+{
+    return !collection.anchor2d && !isTemporaryCollection(collection.name);
+}
+
 // The part of the collections a recovery copy keeps, or null when that has
-// no points. Segment correction points (anchored collections) are left out,
-// since the object store keeps them with their surface, and so are the
-// seeding panel's temporary previews.
+// no points. Only the kept collections are copied; `ids` gets their ids.
 std::shared_ptr<const PointCollections> recoverablePoints(const PointCollections& live,
                                                           int* collections,
-                                                          int* points)
+                                                          int* points,
+                                                          std::set<uint64_t>* ids)
 {
-    auto copy = std::make_shared<PointCollections>(live);
+    auto copy = std::make_shared<PointCollections>(live.subset(isRecoverable));
     *collections = 0;
     *points = 0;
-    for (const auto& [id, collection] : live.getAllCollections()) {
-        if (collection.anchor2d || isTemporaryCollection(collection.name)) {
-            copy->clearCollection(id);
-        } else {
-            ++*collections;
-            *points += static_cast<int>(collection.points.size());
-        }
+    ids->clear();
+    for (const auto& [id, collection] : copy->getAllCollections()) {
+        ++*collections;
+        *points += static_cast<int>(collection.points.size());
+        ids->insert(id);
     }
     return *points > 0 ? copy : nullptr;
 }
@@ -322,8 +328,8 @@ bool SessionRecovery::begin(VCCollection* collection)
 
     _collection = collection;
     if (collection) {
-        // Changes to the temporary previews alone leave the copy as it is.
-        const auto changed = [this] { scheduleSave(); };
+        // Changes to segment correction points and the temporary previews
+        // alone leave the copy as it is, and are not copied.
         const auto changedIn = [this](uint64_t id) {
             if (isCopied(id)) {
                 scheduleSave();
@@ -335,7 +341,7 @@ bool SessionRecovery::begin(VCCollection* collection)
                 scheduleSave();
             }
         });
-        connect(collection, &VCCollection::collectionRemoved, this, changed);
+        connect(collection, &VCCollection::collectionRemoved, this, changedIn);
         connect(collection, &VCCollection::pointAdded, this,
                 [changedIn](const ColPoint& point) { changedIn(point.collectionId); });
         connect(collection, &VCCollection::pointsAdded, this, [this](const std::vector<ColPoint>& points) {
@@ -401,9 +407,11 @@ bool SessionRecovery::isCopied(uint64_t collectionId) const
     if (!_collection) {
         return false;
     }
+    // Recoverable now, or in the last copy: a collection moving out of the
+    // copied set (or removed) changes the copy too.
     const auto& collections = _collection->getAllCollections();
     const auto found = collections.find(collectionId);
-    return found == collections.end() || !isTemporaryCollection(found->second.name);
+    return (found != collections.end() && isRecoverable(found->second)) || _copiedIds.contains(collectionId);
 }
 
 void SessionRecovery::scheduleSave()
@@ -429,13 +437,14 @@ void SessionRecovery::flush()
     }
     _flushPending = false;
 
-    // Copying the collections is cheap; serializing them is not, so that
-    // happens on a worker thread.
+    // Copying the kept collections is cheap; serializing them is not, so
+    // that happens on a worker thread.
     std::shared_ptr<const PointCollections> points;
     _collectionCount = 0;
     _pointCount = 0;
+    _copiedIds.clear();
     if (_collection) {
-        points = recoverablePoints(*_collection, &_collectionCount, &_pointCount);
+        points = recoverablePoints(*_collection, &_collectionCount, &_pointCount, &_copiedIds);
     }
 
     QJsonObject record;

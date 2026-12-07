@@ -110,6 +110,10 @@ public:
     WindingFillMode getAutoFillMode(uint64_t collectionId) const;
     float computeAutoFillValue(uint64_t collectionId) const;
 
+   // A copy with only the collections `keep` accepts (same ids, same next-id
+   // floors); the others are never copied.
+   [[nodiscard]] PointCollections subset(const std::function<bool(const Collection&)>& keep) const;
+
    bool saveToJSON(const std::string& filename) const;
    bool loadFromJSON(const std::string& filename);
 

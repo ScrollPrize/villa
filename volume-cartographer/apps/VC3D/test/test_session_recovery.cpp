@@ -19,6 +19,7 @@
 #include <QSettings>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest/QtTest>
 
 #include "VCSettings.hpp"
@@ -646,6 +647,47 @@ private slots:
         QVERIFY(SessionRecovery::restorePoints(leftover, &restored));
         QCOMPARE(restored.getPoints("corrections").size(), std::size_t{2});
         next.markCleanExit();
+    }
+
+    void correctionPointEditsScheduleNoCopy()
+    {
+        QTemporaryDir root;
+        VCCollection points;
+        SessionRecovery session(root.path());
+        QVERIFY(session.begin(&points));
+        auto* timer = session.findChild<QTimer*>();
+        QVERIFY(timer);
+        addCorrection(points, "corrections");
+        session.flush();
+        QVERIFY(session.waitForWrite());
+        const QString file = QDir(session.sessionDirectory()).filePath("points.json");
+        const auto copied = [&file](const std::string& name) {
+            VCCollection read;
+            return QFileInfo::exists(file) && read.loadFromJSON(file.toStdString()) && read.getCollectionId(name);
+        };
+        QVERIFY(!copied("corrections"));
+
+        // Edits to segment correction points are not copied, so they schedule
+        // nothing.
+        const uint64_t id = *points.getCollectionId("corrections");
+        points.addPoint("corrections", {1.0f, 1.0f, 1.0f});
+        QVERIFY(!timer->isActive());
+
+        // A collection moving into the copied set schedules a copy, and so
+        // does one moving out of it.
+        points.setCollectionAnchor2d(id, std::nullopt);
+        QVERIFY(timer->isActive());
+        session.flush();
+        QVERIFY(session.waitForWrite());
+        QVERIFY(copied("corrections"));
+        points.setCollectionAnchor2d(id, cv::Vec2f(5.0f, 6.0f));
+        QVERIFY(timer->isActive());
+        session.flush();
+        QVERIFY(session.waitForWrite());
+        QVERIFY(!copied("corrections"));
+        points.addPoint("corrections", {2.0f, 2.0f, 2.0f});
+        QVERIFY(!timer->isActive());
+        session.markCleanExit();
     }
 
     void prunesEmptyAndOldLeftovers()

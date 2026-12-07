@@ -48,6 +48,7 @@
 #include <tiffio.h>
 
 #include <atomic>
+#include <stdexcept>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -299,6 +300,7 @@ private slots:
     void labelRootLeavesTheRemoteCache();
     void segmentSwitchKeepsAutosave();
     void switchDuringSaveKeepsLaterStrokes();
+    void failedCheckpointOnSwitchKeepsStrokes();
     void switchDuringNewVersionSaveKeepsLaterStrokes();
     void draftOnlyVersionReopens();
     void missingVersionKeepsSession();
@@ -1814,6 +1816,47 @@ void TestInkLabels::switchDuringSaveKeepsLaterStrokes()
     QVERIFY(back.restoredAutosave);
     QCOMPARE(fresh.labels->session()->counts, both);
     QVERIFY(fresh.labels->session()->dirty);
+}
+
+void TestInkLabels::failedCheckpointOnSwitchKeepsStrokes()
+{
+    QTemporaryDir dir;
+    Labeler l;
+    const auto canvas = testCanvas({1200, 900});
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a").ok);
+    const StorePaths pathsA = l.labels->session()->paths;
+    QVERIFY(l.labels->applyShape(disc(200, 200, 40), Actor::User) > 0);
+    QVERIFY(l.labels->save().result().ok);
+    QTRY_VERIFY(!l.labels->session()->dirty);
+    QVERIFY(l.labels->applyShape(disc(900, 700, 40), Actor::User) > 0);
+    const auto both = l.labels->session()->counts;
+
+    // The checkpoint written by the switch fails.
+    auto failing = std::make_shared<std::atomic<bool>>(true);
+    l.labels->setWriteGateForTesting([failing] {
+        if (failing->load())
+            throw std::runtime_error("injected checkpoint failure");
+    });
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "b").ok);
+    QVERIFY(l.messages.join('\n').contains(QStringLiteral("kept in memory")));
+    QVERIFY(!fs::exists(pathsA.file(LabelKind::Ink, Target::Autosave)));
+
+    // Reopening while writes still fail gives the session back as it was,
+    // undo history included.
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a").ok);
+    QCOMPARE(l.labels->session()->counts, both);
+    QVERIFY(l.labels->session()->dirty);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::KeptInMemory);
+
+    // Once writes work, the next open writes the checkpoint and restores it.
+    failing->store(false);
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a").ok);
+    QCOMPARE(l.labels->session()->counts, both);
+    QVERIFY(fs::exists(pathsA.file(LabelKind::Ink, Target::Autosave)));
+    QVERIFY(l.labels->undo(Actor::User));
+    QVERIFY(l.labels->session()->counts != both);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Released);
+    settleWrites(*l.labels, pathsA);
 }
 
 void TestInkLabels::switchDuringNewVersionSaveKeepsLaterStrokes()

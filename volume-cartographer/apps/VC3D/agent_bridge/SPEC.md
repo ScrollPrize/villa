@@ -1108,7 +1108,7 @@ history.
 
 | `vc3d_ink_labels_accept_suggestions` | `ink_labels.accept_suggestions` | Paint ink suggestions (given ids, all, or the user's picks) as one undo entry, never over labeled pixels. |
 | `vc3d_ink_labels_cleanup` | `ink_labels.cleanup` | Remove specks, fill holes, grow, shrink or ring ink labels with background in a region. |
-| `vc3d_ink_labels_close` | `ink_labels.close` | Close the ink label session, keeping unsaved edits as an autosave. |
+| `vc3d_ink_labels_close` | `ink_labels.close` | Close the ink label session, keeping unsaved edits as an autosave; if that write fails they stay in memory (`keptInMemory`) until the segment is opened again. |
 | `vc3d_ink_labels_dataset_entry` | `ink_labels.dataset_entry` | The ink detection trainer's dataset entry for the open labels. |
 | `vc3d_ink_labels_discard_suggestions` | `ink_labels.discard_suggestions` | Drop the shown ink suggestions and any running assist. |
 | `vc3d_ink_labels_fill` | `ink_labels.fill` | Flood-fill a region from a point, guided by the ink prediction or by equal labels, as one undo entry. |

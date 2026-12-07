@@ -1019,11 +1019,12 @@ QJsonObject AgentBridgeServer::handleInkLabelsClose(const QJsonValue&)
 {
     requireInkLabelProject();
     InkLabelController* labels = inkLabelController();
-    const InkLabelController::SessionInfo* session = labels->session();
+    // Reported from what the close did: the checkpoint is written during it.
+    const InkLabelController::CloseResult closed = labels->closeSession();
     QJsonObject result;
-    result["closed"] = session != nullptr;
-    result["keptAsAutosave"] = session && session->dirty && !session->readOnly && !session->locked;
-    labels->closeSession();
+    result["closed"] = closed != InkLabelController::CloseResult::NoSession;
+    result["keptAsAutosave"] = closed == InkLabelController::CloseResult::Checkpointed;
+    result["keptInMemory"] = closed == InkLabelController::CloseResult::KeptInMemory;
     return result;
 }
 
