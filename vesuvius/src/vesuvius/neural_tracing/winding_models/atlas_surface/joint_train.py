@@ -11,8 +11,11 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime
 import json
 import math
+import os
 import signal
 import sys
 import time
@@ -20,6 +23,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from vc_reader import tifxyz
@@ -35,6 +41,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
     unlabeled_self_supervision_loss,
     winding_count_and_teacher_loss,
 )
+from vesuvius.neural_tracing.winding_models.atlas_winding.train import save_val_figure as save_winding_val_figure
 from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
     JointAtlasDataset,
     collate_joint_batch,
@@ -222,23 +229,40 @@ def run_joint_validation(
                 f"Joint 192^3 Step {step} | {batch['scroll'][ci]} ({lx},{ly},{lz}) | "
                 f"{len(inf['windings'])}w cov={ext_m['band_coverage']:.2f} ov={ext_m['cube_overlap']:.3f}",
             )
-            if vis_done == 0 and inf["pred"] is not None:
-                tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
-                tdir.mkdir(parents=True, exist_ok=True)
-                p_f = inf["pred"]["pts_33"].detach().float().cpu().numpy()
-                v_f = inf["pred"]["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5
-                lo_xyz = np.array([lx, ly, lz], dtype=np.float32)
-                for wi in range(p_f.shape[0]):
-                    if int(v_f[wi].sum()) < 36:
-                        continue
-                    xyz_glob = p_f[wi][..., ::-1] + lo_xyz[None, None, :]
-                    xyz_glob[~v_f[wi]] = -1.0
-                    surf_obj = tifxyz.Surface(
-                        xyz_glob.astype(np.float32),
-                        uuid=f"joint192_s{step:06d}_w{wi:02d}",
-                        scale=(1.0 / spacing, 1.0 / spacing),
+            if vis_done == 0:
+                if int(batch["pts_valid"][ci].sum().item()) >= 4:
+                    save_winding_val_figure(
+                        out_dir / f"val_{step:06d}_winding.png",
+                        batch["ct"][ci].numpy(),
+                        {
+                            "band": enc["band"][ci : ci + 1].detach().cpu(),
+                            "normal": enc["normal"][ci : ci + 1].detach().cpu(),
+                            "phase": enc["phase"][ci : ci + 1].detach().cpu(),
+                            "embedding": enc["embedding"][ci : ci + 1].detach().cpu(),
+                        },
+                        batch["pts_zyx"][ci].numpy(),
+                        batch["pts_sid"][ci].numpy(),
+                        batch["pts_valid"][ci].numpy(),
+                        step,
+                        target_normal=batch["target_normal"][ci].numpy(),
                     )
-                    tifxyz.write(tdir / f"w{wi:02d}", surf_obj, overwrite=True)
+                if inf["pred"] is not None:
+                    tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
+                    tdir.mkdir(parents=True, exist_ok=True)
+                    p_f = inf["pred"]["pts_33"].detach().float().cpu().numpy()
+                    v_f = inf["pred"]["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5
+                    lo_xyz = np.array([lx, ly, lz], dtype=np.float32)
+                    for wi in range(p_f.shape[0]):
+                        if int(v_f[wi].sum()) < 36:
+                            continue
+                        xyz_glob = p_f[wi][..., ::-1] + lo_xyz[None, None, :]
+                        xyz_glob[~v_f[wi]] = -1.0
+                        surf_obj = tifxyz.Surface(
+                            xyz_glob.astype(np.float32),
+                            uuid=f"joint192_s{step:06d}_w{wi:02d}",
+                            scale=(1.0 / spacing, 1.0 / spacing),
+                        )
+                        tifxyz.write(tdir / f"w{wi:02d}", surf_obj, overwrite=True)
             vis_done += 1
 
     model.train()
@@ -301,6 +325,136 @@ def _load_config(cfg_path: Path | None) -> dict:
     return defaults
 
 
+class _JointDDPModule(nn.Module):
+    """Unified single-forward DDP wrapper for joint winding + surface + discovered-wrap training."""
+
+    def __init__(self, model: AtlasSurfaceModel):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        batch: dict,
+        device: torch.device,
+        cfg: dict,
+        frozen_enc: bool,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        ct = batch["ct"].to(device, non_blocking=True)
+        t_band = batch["target_band"].to(device, non_blocking=True)
+        code = batch["code"].to(device, non_blocking=True)
+        t_norm = batch["target_normal"].to(device, non_blocking=True)
+        pts_zyx = batch["pts_zyx"].to(device, non_blocking=True)
+        pts_sid = batch["pts_sid"].to(device, non_blocking=True)
+        pts_valid = batch["pts_valid"].to(device, non_blocking=True)
+        has_pair = batch["has_pair"].to(device, non_blocking=True)
+
+        cube_idx = batch["cube_idx"].to(device, non_blocking=True)
+        anchor_zyx = batch["anchor_zyx"].to(device, non_blocking=True)
+        frame_zyx = batch["frame_zyx"].to(device, non_blocking=True)
+        gt_pts = batch["gt_pts_33"].to(device, non_blocking=True)
+        gt_valid = batch["gt_valid_33"].to(device, non_blocking=True)
+
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            enc = self.model.encode_cube(ct)
+
+        m_all: dict[str, torch.Tensor] = {}
+        loss = ct.new_zeros((), dtype=torch.float32)
+
+        if not frozen_enc and float(cfg["winding_loss_weight"]) > 0.0:
+            l_bn, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
+            l_emb, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid)
+            l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid, t_norm)
+            l_wc, m_wc = winding_count_and_teacher_loss(
+                enc["phase"], None, enc["band_p"][:, 0].detach(), ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
+            )
+            l_mv = ct.new_zeros((), dtype=torch.float32)
+            if bool(has_pair.any()):
+                ct_pair = batch["ct_pair"].to(device, non_blocking=True)
+                shift_zyx = batch["shift_zyx"].to(device, non_blocking=True)
+                sel = torch.nonzero(has_pair, as_tuple=False)[:1, 0]
+                with torch.set_grad_enabled(not bool(cfg["mv_stop_grad"])), torch.autocast("cuda", dtype=torch.bfloat16):
+                    enc_b = self.model.encode_cube(ct_pair[sel])
+                l_mv, _ = shifted_crop_consistency_loss(
+                    enc["phase"][sel], enc["embedding"][sel],
+                    enc_b["phase"], enc_b["embedding"],
+                    shift_zyx[sel], torch.ones(len(sel), dtype=torch.bool, device=device),
+                )
+            l_unlab, m_unlab = unlabeled_self_supervision_loss(
+                enc["phase"], enc["embedding"], enc["band"], enc["normal"], code
+            )
+            l_wind = 0.5 * l_bn + 1.0 * l_emb + 1.5 * l_iso + 1.0 * l_wc + 0.3 * l_mv + 1.0 * l_unlab
+            loss = loss + float(cfg["winding_loss_weight"]) * l_wind
+            for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
+                m_all.update(md)
+
+        pred = None
+        if cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                pred = self.model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
+            l_surf, m_surf = surface_decoder_loss(
+                pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
+                spacing=float(cfg["spacing"]),
+                mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+            )
+            loss = loss + float(cfg["surface_loss_weight"]) * l_surf
+            m_all.update(m_surf)
+
+        # End-to-end self-supervised decoding on discovered (unlabeled) windings + pairwise repulsion
+        pred_disc = None
+        disc_cidx = None
+        if int(cfg["max_discovered_sheets"]) > 0 and float(cfg["discovered_loss_weight"]) > 0.0:
+            disc_pack = _sample_discovered_windings(
+                enc,
+                cube_idx if pred is not None else None,
+                pred["phi_m"] if pred is not None else None,
+                pred["emb_m"] if pred is not None else None,
+                max_per_cube=int(cfg["max_discovered_sheets"]),
+            )
+            if disc_pack is not None:
+                disc_cidx, d_anc, d_frm, d_phi, d_emb = disc_pack
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    pred_disc = self.model.decode_windings(enc, disc_cidx, d_anc, d_frm, d_phi, d_emb)
+                l_disc, m_disc = discovered_surface_consistency_loss(
+                    pred_disc, enc, disc_cidx, spacing=float(cfg["spacing"]),
+                )
+                loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
+                m_all.update(m_disc)
+
+        if float(cfg["repulsion_loss_weight"]) > 0.0:
+            all_pts, all_val, all_cidx, all_phi, all_emb = [], [], [], [], []
+            if pred is not None:
+                all_pts.append(pred["pts_33"])
+                all_val.append(pred["valid_33"].detach().sigmoid() > 0.35)
+                all_cidx.append(cube_idx)
+                all_phi.append(pred["phi_m"])
+                all_emb.append(pred["emb_m"])
+            if pred_disc is not None and disc_cidx is not None:
+                all_pts.append(pred_disc["pts_33"])
+                all_val.append(pred_disc["valid_33"].detach().sigmoid() > 0.35)
+                all_cidx.append(disc_cidx)
+                all_phi.append(pred_disc["phi_m"])
+                all_emb.append(pred_disc["emb_m"])
+            if all_pts:
+                l_rep, m_rep = inter_sheet_repulsion_loss(
+                    torch.cat(all_pts, dim=0),
+                    torch.cat(all_val, dim=0),
+                    torch.cat(all_cidx, dim=0),
+                    torch.cat(all_phi, dim=0),
+                    torch.cat(all_emb, dim=0),
+                    min_sep=float(cfg["repulsion_min_sep"]),
+                )
+                loss = loss + float(cfg["repulsion_loss_weight"]) * l_rep
+                m_all.update(m_rep)
+
+        # Keep every trainable parameter in the autograd graph even on unlabeled / 0-sheet micro-batches
+        zero_guard = ct.new_zeros((), dtype=torch.float32)
+        for p in self.model.parameters():
+            if p.requires_grad:
+                zero_guard = zero_guard + 0.0 * p.sum()
+        loss = loss + zero_guard
+        return loss, m_all
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, required=True)
@@ -313,22 +467,34 @@ def main() -> None:
 
     sys.stdout.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    is_main = rank == 0
+    if is_ddp:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=30))
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
 
     out_dir = Path(cfg["out"])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "resolved_config.json").write_text(json.dumps(cfg, indent=2))
-    device = torch.device("cuda")
+    if is_main:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "resolved_config.json").write_text(json.dumps(cfg, indent=2))
+    if is_ddp:
+        dist.barrier()
+    device = torch.device(f"cuda:{local_rank}" if is_ddp else "cuda")
 
     sources = load_scroll_sources(cfg["sheets_config"])
     index_data = build_or_load_window_index(sources, cfg["index_path"], max_val_windows=300, side=int(cfg["side"]))
-    print(
-        f"Joint index ready (side={cfg['side']}, grid={cfg['coarse_grid']}->{cfg['fine_grid']} @ {cfg['spacing']}vx): "
-        f"train={len(index_data['train_windows'])}, val={len(index_data['val_windows'])}",
-        flush=True,
-    )
+    if is_main:
+        print(
+            f"Joint index ready (world={world_size}, side={cfg['side']}, grid={cfg['coarse_grid']}->{cfg['fine_grid']} @ {cfg['spacing']}vx): "
+            f"train={len(index_data['train_windows'])}, val={len(index_data['val_windows'])}",
+            flush=True,
+        )
 
     train_ds = JointAtlasDataset(
         index_data,
@@ -343,17 +509,6 @@ def main() -> None:
         unlabeled_fraction=float(cfg["unlabeled_fraction"]),
         epoch_length=max(int(cfg["steps"]) * int(cfg["batch"]) * int(cfg["accum"]) * 2, 100_000),
     )
-    val_ds = JointAtlasDataset(
-        index_data,
-        "val",
-        cache_dir=cfg["cache_dir"],
-        side=int(cfg["side"]),
-        grid_size=int(cfg["fine_grid"]),
-        spacing=float(cfg["spacing"]),
-        max_surface_sheets=int(cfg["max_surface_sheets"]),
-        multiview_fraction=0.0,
-        unlabeled_fraction=0.0,
-    )
     train_loader = DataLoader(
         train_ds,
         batch_size=int(cfg["batch"]),
@@ -365,15 +520,28 @@ def main() -> None:
         persistent_workers=int(cfg["workers"]) > 0,
         prefetch_factor=2 if int(cfg["workers"]) > 0 else None,
     )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=int(cfg["batch"]),
-        shuffle=False,
-        num_workers=int(cfg["val_workers"]),
-        pin_memory=True,
-        collate_fn=collate_joint_batch,
-        persistent_workers=int(cfg["val_workers"]) > 0,
-    )
+    val_loader = None
+    if is_main:
+        val_ds = JointAtlasDataset(
+            index_data,
+            "val",
+            cache_dir=cfg["cache_dir"],
+            side=int(cfg["side"]),
+            grid_size=int(cfg["fine_grid"]),
+            spacing=float(cfg["spacing"]),
+            max_surface_sheets=int(cfg["max_surface_sheets"]),
+            multiview_fraction=0.0,
+            unlabeled_fraction=0.0,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=int(cfg["batch"]),
+            shuffle=False,
+            num_workers=int(cfg["val_workers"]),
+            pin_memory=True,
+            collate_fn=collate_joint_batch,
+            persistent_workers=int(cfg["val_workers"]) > 0,
+        )
 
     freeze_init = int(cfg["freeze_encoder_steps"]) > 0
     model = AtlasSurfaceModel(
@@ -390,11 +558,12 @@ def main() -> None:
 
     if cfg.get("surface_head_ckpt") and Path(cfg["surface_head_ckpt"]).is_file() and not cfg.get("resume"):
         n_loaded = model.load_surface_head_checkpoint(cfg["surface_head_ckpt"])
-        print(
-            f"Warm-started {n_loaded} surface-head tensors from {cfg['surface_head_ckpt']} "
-            f"(uv_query auto-resized -> {cfg['coarse_grid']}x{cfg['coarse_grid']})",
-            flush=True,
-        )
+        if is_main:
+            print(
+                f"Warm-started {n_loaded} surface-head tensors from {cfg['surface_head_ckpt']} "
+                f"(uv_query auto-resized -> {cfg['coarse_grid']}x{cfg['coarse_grid']})",
+                flush=True,
+            )
 
     start_step = 0
     best_err_n = 999.0
@@ -403,7 +572,8 @@ def main() -> None:
         model.load_state_dict(ck["model"], strict=True)
         start_step = int(ck.get("step", 0))
         best_err_n = float(ck.get("best_err_n", 999.0))
-        print(f"Resumed joint model from {cfg['resume']} at step {start_step}", flush=True)
+        if is_main:
+            print(f"Resumed joint model from {cfg['resume']} at step {start_step}", flush=True)
 
     # Track EMA over all params that will ever be trained (surface head + winding heads + decoder + last 4 ViT)
     model.freeze_encoder = False
@@ -424,6 +594,12 @@ def main() -> None:
             model.winding.requires_grad_(True)
             model.winding.set_trainable_blocks(int(cfg["trainable_blocks"]))
             model.train()
+        wrapper = _JointDDPModule(model)
+        ddp_runner = (
+            DDP(wrapper, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
+            if is_ddp
+            else wrapper
+        )
         groups = model.joint_parameter_groups(
             surface_lr=float(cfg["surface_lr"]),
             winding_head_lr=float(cfg["winding_head_lr"]),
@@ -432,14 +608,15 @@ def main() -> None:
         )
         opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]))
         trainable = [p for g in groups for p in g["params"]]
-        print(
-            f"=== Joint phase freeze_encoder={frozen_enc}: trainable={sum(p.numel() for p in trainable)/1e6:.2f}M, "
-            f"steps={phase_steps} ===",
-            flush=True,
-        )
-        return opt, trainable, [g["lr"] for g in groups]
+        if is_main:
+            print(
+                f"=== Joint phase freeze_encoder={frozen_enc} (world={world_size}): "
+                f"trainable={sum(p.numel() for p in trainable)/1e6:.2f}M, steps={phase_steps} ===",
+                flush=True,
+            )
+        return ddp_runner, opt, trainable, [g["lr"] for g in groups]
 
-    if cfg.get("val_on_start") and start_step == 0:
+    if is_main and cfg.get("val_on_start") and start_step == 0:
         backup = ema.apply_to(model)
         vm = run_joint_validation(
             model, val_loader, device, out_dir, 0,
@@ -457,6 +634,10 @@ def main() -> None:
             f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
             flush=True,
         )
+        with open(out_dir / "log.jsonl", "a") as lf:
+            lf.write(json.dumps({"kind": "val", "step": 0, **vm}) + "\n")
+    if is_ddp:
+        dist.barrier()
 
     freeze_until = int(cfg["freeze_encoder_steps"])
     total_steps = int(cfg["steps"])
@@ -475,7 +656,7 @@ def main() -> None:
 
     for frozen_enc, p_start, p_end in phases:
         phase_len = p_end - p_start
-        opt, trainable, base_lrs = configure_phase(frozen_enc, phase_len)
+        ddp_runner, opt, trainable, base_lrs = configure_phase(frozen_enc, phase_len)
         warmup = min(int(cfg["warmup"]), max(phase_len // 4, 1))
 
         for step in range(p_start + 1, p_end + 1):
@@ -492,7 +673,12 @@ def main() -> None:
             step_loss = 0.0
             accum = int(cfg["accum"])
 
-            for _ in range(accum):
+            for micro_i in range(accum):
+                sync_ctx = (
+                    ddp_runner.no_sync()
+                    if (is_ddp and micro_i < accum - 1)
+                    else contextlib.nullcontext()
+                )
                 t0 = time.time()
                 try:
                     batch = next(stream)
@@ -501,114 +687,8 @@ def main() -> None:
                     batch = next(stream)
                 data_t += time.time() - t0
 
-                ct = batch["ct"].to(device, non_blocking=True)
-                t_band = batch["target_band"].to(device, non_blocking=True)
-                code = batch["code"].to(device, non_blocking=True)
-                t_norm = batch["target_normal"].to(device, non_blocking=True)
-                pts_zyx = batch["pts_zyx"].to(device, non_blocking=True)
-                pts_sid = batch["pts_sid"].to(device, non_blocking=True)
-                pts_valid = batch["pts_valid"].to(device, non_blocking=True)
-                has_pair = batch["has_pair"].to(device, non_blocking=True)
-
-                cube_idx = batch["cube_idx"].to(device, non_blocking=True)
-                anchor_zyx = batch["anchor_zyx"].to(device, non_blocking=True)
-                frame_zyx = batch["frame_zyx"].to(device, non_blocking=True)
-                gt_pts = batch["gt_pts_33"].to(device, non_blocking=True)
-                gt_valid = batch["gt_valid_33"].to(device, non_blocking=True)
-
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    enc = model.encode_cube(ct)
-
-                m_all: dict[str, torch.Tensor] = {}
-                loss = ct.new_zeros((), dtype=torch.float32)
-
-                if not frozen_enc and float(cfg["winding_loss_weight"]) > 0.0:
-                    l_bn, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
-                    l_emb, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid)
-                    l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid, t_norm)
-                    l_wc, m_wc = winding_count_and_teacher_loss(
-                        enc["phase"], None, enc["band_p"][:, 0].detach(), ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
-                    )
-                    l_mv = ct.new_zeros((), dtype=torch.float32)
-                    if bool(has_pair.any()):
-                        ct_pair = batch["ct_pair"].to(device, non_blocking=True)
-                        shift_zyx = batch["shift_zyx"].to(device, non_blocking=True)
-                        sel = torch.nonzero(has_pair, as_tuple=False)[:1, 0]
-                        with torch.set_grad_enabled(not bool(cfg["mv_stop_grad"])), torch.autocast("cuda", dtype=torch.bfloat16):
-                            enc_b = model.encode_cube(ct_pair[sel])
-                        l_mv, _ = shifted_crop_consistency_loss(
-                            enc["phase"][sel], enc["embedding"][sel],
-                            enc_b["phase"], enc_b["embedding"],
-                            shift_zyx[sel], torch.ones(len(sel), dtype=torch.bool, device=device),
-                        )
-                    l_unlab, m_unlab = unlabeled_self_supervision_loss(
-                        enc["phase"], enc["embedding"], enc["band"], enc["normal"], code
-                    )
-                    l_wind = 0.5 * l_bn + 1.0 * l_emb + 1.5 * l_iso + 1.0 * l_wc + 0.3 * l_mv + 1.0 * l_unlab
-                    loss = loss + float(cfg["winding_loss_weight"]) * l_wind
-                    for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
-                        m_all.update(md)
-
-                pred = None
-                if cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
-                    with torch.autocast("cuda", dtype=torch.bfloat16):
-                        pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
-                    l_surf, m_surf = surface_decoder_loss(
-                        pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
-                        spacing=float(cfg["spacing"]),
-                        mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
-                    )
-                    loss = loss + float(cfg["surface_loss_weight"]) * l_surf
-                    m_all.update(m_surf)
-
-                # End-to-end self-supervised decoding on discovered (unlabeled) windings + pairwise repulsion
-                pred_disc = None
-                disc_cidx = None
-                if int(cfg["max_discovered_sheets"]) > 0 and float(cfg["discovered_loss_weight"]) > 0.0:
-                    disc_pack = _sample_discovered_windings(
-                        enc,
-                        cube_idx if pred is not None else None,
-                        pred["phi_m"] if pred is not None else None,
-                        pred["emb_m"] if pred is not None else None,
-                        max_per_cube=int(cfg["max_discovered_sheets"]),
-                    )
-                    if disc_pack is not None:
-                        disc_cidx, d_anc, d_frm, d_phi, d_emb = disc_pack
-                        with torch.autocast("cuda", dtype=torch.bfloat16):
-                            pred_disc = model.decode_windings(enc, disc_cidx, d_anc, d_frm, d_phi, d_emb)
-                        l_disc, m_disc = discovered_surface_consistency_loss(
-                            pred_disc, enc, disc_cidx, spacing=float(cfg["spacing"]),
-                        )
-                        loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
-                        m_all.update(m_disc)
-
-                if float(cfg["repulsion_loss_weight"]) > 0.0:
-                    all_pts, all_val, all_cidx, all_phi, all_emb = [], [], [], [], []
-                    if pred is not None:
-                        all_pts.append(pred["pts_33"])
-                        all_val.append(pred["valid_33"].detach().sigmoid() > 0.35)
-                        all_cidx.append(cube_idx)
-                        all_phi.append(pred["phi_m"])
-                        all_emb.append(pred["emb_m"])
-                    if pred_disc is not None and disc_cidx is not None:
-                        all_pts.append(pred_disc["pts_33"])
-                        all_val.append(pred_disc["valid_33"].detach().sigmoid() > 0.35)
-                        all_cidx.append(disc_cidx)
-                        all_phi.append(pred_disc["phi_m"])
-                        all_emb.append(pred_disc["emb_m"])
-                    if all_pts:
-                        l_rep, m_rep = inter_sheet_repulsion_loss(
-                            torch.cat(all_pts, dim=0),
-                            torch.cat(all_val, dim=0),
-                            torch.cat(all_cidx, dim=0),
-                            torch.cat(all_phi, dim=0),
-                            torch.cat(all_emb, dim=0),
-                            min_sep=float(cfg["repulsion_min_sep"]),
-                        )
-                        loss = loss + float(cfg["repulsion_loss_weight"]) * l_rep
-                        m_all.update(m_rep)
-
-                if loss.requires_grad:
+                with sync_ctx:
+                    loss, m_all = ddp_runner(batch, device, cfg, frozen_enc)
                     (loss / accum).backward()
                 step_loss += float(loss.item()) / accum
                 for k, v in m_all.items():
@@ -621,18 +701,19 @@ def main() -> None:
             acc_n += 1
 
             if step % int(cfg["log_every"]) == 0:
-                dt = max(time.time() - t_log, 1e-3)
-                crops_s = (acc_n * int(cfg["batch"]) * accum) / dt
-                vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
-                avg = {k: v / max(acc_n, 1) for k, v in acc_m.items()}
-                print(
-                    f"[IT {step:6d}] loss={acc_loss/acc_n:.3f} gap={avg.get('sep_gap',0):.3f} "
-                    f"iso={avg.get('isophase_mae',0):.3f} u1={avg.get('unlab_step_med',0):.2f} | "
-                    f"err_n={avg.get('err_n',0):.2f} p50={avg.get('err_n_p50',0):.2f} "
-                    f"f1={avg.get('valid_f1',0):.3f} db={avg.get('disc_band',0):.2f} ov={avg.get('sheet_overlap_rate',0):.3f} | "
-                    f"{crops_s:.2f} crops/s data={data_t/dt:.2f} vram={vram_g:.1f}G",
-                    flush=True,
-                )
+                if is_main:
+                    dt = max(time.time() - t_log, 1e-3)
+                    crops_s = (acc_n * int(cfg["batch"]) * accum * world_size) / dt
+                    vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+                    avg = {k: v / max(acc_n, 1) for k, v in acc_m.items()}
+                    print(
+                        f"[IT {step:6d}] loss={acc_loss/acc_n:.3f} gap={avg.get('sep_gap',0):.3f} "
+                        f"iso={avg.get('isophase_mae',0):.3f} u1={avg.get('unlab_step_med',0):.2f} | "
+                        f"err_n={avg.get('err_n',0):.2f} p50={avg.get('err_n_p50',0):.2f} "
+                        f"f1={avg.get('valid_f1',0):.3f} db={avg.get('disc_band',0):.2f} ov={avg.get('sheet_overlap_rate',0):.3f} | "
+                        f"{crops_s:.2f} crops/s data={data_t/dt:.2f} vram={vram_g:.1f}G",
+                        flush=True,
+                    )
                 t_log = time.time()
                 data_t = 0.0
                 acc_m.clear()
@@ -640,41 +721,47 @@ def main() -> None:
                 acc_n = 0
 
             if step % int(cfg["val_every"]) == 0:
-                backup = ema.apply_to(model)
-                vm = run_joint_validation(
-                    model, val_loader, device, out_dir, step,
-                    max_batches=int(cfg["val_batches"]),
-                    spacing=float(cfg["spacing"]),
-                    mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
-                )
-                ema.restore(model, backup)
-                print(
-                    f"[VAL {step:6d}] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
-                    f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
-                    f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
-                    f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
-                    f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
-                    f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
-                    flush=True,
-                )
-                with open(out_dir / "log.jsonl", "a") as lf:
-                    lf.write(json.dumps({"kind": "val", "step": step, **vm}) + "\n")
-                payload = {
-                    "step": step,
-                    "model": model.state_dict(),
-                    "ema": {k: v.cpu() for k, v in ema.shadow.items()},
-                    "best_err_n": min(best_err_n, vm.get("err_n", 999.0)),
-                    "val": vm,
-                    "cfg": cfg,
-                }
-                tmp = out_dir / "last.tmp.pt"
-                torch.save(payload, tmp)
-                tmp.rename(out_dir / "last.pt")
-                if vm.get("err_n", 999.0) < best_err_n:
-                    best_err_n = vm["err_n"]
-                    torch.save(payload, out_dir / "best.pt")
-                if step % int(cfg["ckpt_every"]) == 0:
-                    torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")
+                if is_main:
+                    backup = ema.apply_to(model)
+                    vm = run_joint_validation(
+                        model, val_loader, device, out_dir, step,
+                        max_batches=int(cfg["val_batches"]),
+                        spacing=float(cfg["spacing"]),
+                        mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+                    )
+                    ema.restore(model, backup)
+                    print(
+                        f"[VAL {step:6d}] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
+                        f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
+                        f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
+                        f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
+                        f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
+                        f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
+                        flush=True,
+                    )
+                    with open(out_dir / "log.jsonl", "a") as lf:
+                        lf.write(json.dumps({"kind": "val", "step": step, **vm}) + "\n")
+                    payload = {
+                        "step": step,
+                        "model": model.state_dict(),
+                        "ema": {k: v.cpu() for k, v in ema.shadow.items()},
+                        "best_err_n": min(best_err_n, vm.get("err_n", 999.0)),
+                        "val": vm,
+                        "cfg": cfg,
+                    }
+                    tmp = out_dir / "last.tmp.pt"
+                    torch.save(payload, tmp)
+                    tmp.rename(out_dir / "last.pt")
+                    if vm.get("err_n", 999.0) < best_err_n:
+                        best_err_n = vm["err_n"]
+                        torch.save(payload, out_dir / "best.pt")
+                    if step % int(cfg["ckpt_every"]) == 0:
+                        torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")
+                if is_ddp:
+                    dist.barrier()
+
+    if is_ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

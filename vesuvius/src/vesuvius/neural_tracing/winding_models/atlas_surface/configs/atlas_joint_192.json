@@ -1,6 +1,6 @@
 {
   "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192",
-  "winding_ckpt": "/scratch/sean/winding_atlas/runs/atlas_winding_192/last.pt",
+  "winding_ckpt": "/scratch/sean/winding_atlas/runs/atlas_winding_192/ckpt_005000.pt",
   "surface_head_ckpt": "/scratch/sean/winding_atlas/runs/atlas_surface_v1/last.pt",
   "resume": "",
   "sheets_config": "/scratch/sean/sheets_output/atlas15k_l0_prior/config.json",
@@ -22,8 +22,8 @@
   "trainable_blocks": 4,
   "grad_checkpointing": true,
   "batch": 1,
-  "accum": 4,
-  "workers": 20,
+  "accum": 2,
+  "workers": 12,
   "val_workers": 8,
   "val_batches": 16,
   "max_surface_sheets": 5,

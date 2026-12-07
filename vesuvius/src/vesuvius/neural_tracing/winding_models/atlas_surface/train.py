@@ -61,7 +61,7 @@ def _save_all_windings_figure(
     windings = infer_res["windings"]
     pred = infer_res["pred"]
 
-    fig, axes = plt.subplots(2, 4, figsize=(18.5, 9.2))
+    fig, axes = plt.subplots(3, 4, figsize=(20.0, 14.2))
     mid = ct_np.shape[0] // 2
     vmin, vmax = float(np.percentile(ct_np, 1)), float(np.percentile(ct_np, 99.5))
     cmap = plt.get_cmap("tab20")
@@ -71,14 +71,15 @@ def _save_all_windings_figure(
     if pred is not None:
         p33 = pred["pts_33"].detach().float().cpu().numpy()
         v33 = (pred["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5)
+        hi_sz = max(129, (p33.shape[1] - 1) * 4 + 1)
         for wi in range(p33.shape[0]):
             pt_t = torch.from_numpy(p33[wi]).permute(2, 0, 1)[None]
             vl_t = torch.from_numpy(v33[wi].astype(np.float32))[None, None]
-            pt_hi = F.interpolate(pt_t, size=(129, 129), mode="bilinear", align_corners=True)[0].permute(1, 2, 0).numpy()
-            vl_hi = F.interpolate(vl_t, size=(129, 129), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.7
+            pt_hi = F.interpolate(pt_t, size=(hi_sz, hi_sz), mode="bilinear", align_corners=True)[0].permute(1, 2, 0).numpy()
+            vl_hi = F.interpolate(vl_t, size=(hi_sz, hi_sz), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.7
             surf_pts_all.append((pt_hi[vl_hi], p33[wi], v33[wi]))
 
-    # Top row: XY (Z=mid), XZ (Y=mid), YZ (X=mid) + phase(Z=mid)
+    # Row 0: XY (Z=mid), XZ (Y=mid), YZ (X=mid) + Band coverage overlay (Z=mid)
     slice_specs = [
         (0, ct_np[mid], 2, 1, f"XY slice (Z={mid}) — {len(windings)} windings"),
         (1, ct_np[:, mid, :], 2, 0, f"XZ slice (Y={mid}) — all surfaces"),
@@ -93,7 +94,7 @@ def _save_all_windings_figure(
             m = np.abs(pts_flat[:, sax] - mid) <= 1.25
             if m.any():
                 ax.scatter(pts_flat[m, h_ax], pts_flat[m, v_ax], s=2.2, color=cmap(wi % 20), alpha=0.85, linewidths=0)
-        # Overlay GT sheet slices as thin white dots for reference
+        # Overlay GT sheet slices as thin white circles for reference
         for g_pts, g_val in zip(gt_pts_list, gt_val_list):
             gv = g_pts[g_val]
             mg = np.abs(gv[:, sax] - mid) <= 1.5
@@ -102,16 +103,63 @@ def _save_all_windings_figure(
         ax.set_title(stitle, fontsize=9)
         ax.axis("off")
 
-    # Top-right: AtlasWindingModel sin(2pi phase) at Z=mid
-    phase_sl = enc["phase"][0, 0, mid].detach().float().cpu().numpy()
-    axes[0, 3].imshow(np.sin(2.0 * np.pi * phase_sl), cmap="RdBu_r", vmin=-1, vmax=1)
-    axes[0, 3].set_title("Encoder sin(2 pi phase) @ Z=64", fontsize=9)
+    band_sl = enc["band_p"][0, 0, mid].detach().float().cpu().numpy()
+    axes[0, 3].imshow(band_sl, cmap="inferno", vmin=0.0, vmax=1.0)
+    for wi, (pts_flat, _, _) in enumerate(surf_pts_all):
+        if len(pts_flat) == 0:
+            continue
+        m = np.abs(pts_flat[:, 0] - mid) <= 1.25
+        if m.any():
+            axes[0, 3].scatter(pts_flat[m, 2], pts_flat[m, 1], s=1.8, color="cyan", alpha=0.65, linewidths=0)
+    axes[0, 3].set_title(f"Recto band + decoded meshes (Z={mid})", fontsize=9)
     axes[0, 3].axis("off")
 
-    # Bottom row: 4 flattened 2D surface renders of the largest predicted windings
+    # Row 1: Winding encoder diagnostics @ Z=mid (sin(2pi*phi), normals+quiver, phase, embedding PCA)
+    phase_sl = enc["phase"][0, 0, mid].detach().float().cpu().numpy()
+    axes[1, 0].imshow(np.sin(2.0 * np.pi * phase_sl), cmap="RdBu_r", vmin=-1, vmax=1)
+    axes[1, 0].set_title(f"Encoder sin(2 pi phi) @ Z={mid}", fontsize=9)
+    axes[1, 0].axis("off")
+
+    nrm_key = "normal" if "normal" in enc else "normal_zyx"
+    norm_sl = enc[nrm_key][0, :, mid].detach().float().cpu().numpy()
+    if nrm_key == "normal_zyx":
+        norm_sl = norm_sl[::-1]  # convert (nz, ny, nx) -> (nx, ny, nz)
+    norm_sl = norm_sl / np.maximum(np.linalg.norm(norm_sl, axis=0, keepdims=True), 1e-6)
+    norm_rgb = np.clip(0.5 * (np.transpose(norm_sl, (1, 2, 0)) + 1.0), 0.0, 1.0)
+    axes[1, 1].imshow(norm_rgb)
+    h_sl, w_sl = band_sl.shape
+    qs = max(6, min(h_sl, w_sl) // 20)
+    ys, xs = np.mgrid[qs // 2 : h_sl : qs, qs // 2 : w_sl : qs]
+    qm = band_sl[ys, xs] > 0.45
+    if qm.any():
+        axes[1, 1].quiver(
+            xs[qm], ys[qm], norm_sl[0, ys[qm], xs[qm]], norm_sl[1, ys[qm], xs[qm]],
+            angles="xy", scale_units="xy", scale=1.0 / (qs * 0.75),
+            color="black", width=0.004, headwidth=3.5, headlength=4.0, alpha=0.85,
+        )
+    axes[1, 1].set_title(f"Pred normal RGB (XYZ) + quiver @ Z={mid}", fontsize=9)
+    axes[1, 1].axis("off")
+
+    im_ph = axes[1, 2].imshow(phase_sl, cmap="turbo")
+    fig.colorbar(im_ph, ax=axes[1, 2], fraction=0.046)
+    axes[1, 2].set_title(f"Encoder winding phase phi @ Z={mid}", fontsize=9)
+    axes[1, 2].axis("off")
+
+    emb_sl = enc["embedding"][0, :, mid].detach().float().cpu().numpy()
+    flat_e = emb_sl.reshape(emb_sl.shape[0], -1).T
+    flat_c = flat_e - flat_e.mean(axis=0, keepdims=True)
+    _, _, vt = np.linalg.svd(flat_c[::4], full_matrices=False)
+    pca_rgb = (flat_c @ vt[:3].T).reshape(h_sl, w_sl, 3)
+    p_lo, p_hi = np.percentile(pca_rgb, 2), np.percentile(pca_rgb, 98)
+    pca_rgb = np.clip((pca_rgb - p_lo) / max(p_hi - p_lo, 1e-5), 0.0, 1.0)
+    axes[1, 3].imshow(pca_rgb)
+    axes[1, 3].set_title(f"Encoder embedding PCA @ Z={mid}", fontsize=9)
+    axes[1, 3].axis("off")
+
+    # Row 2: 4 flattened 2D surface renders of the largest predicted windings
     order = sorted(range(len(surf_pts_all)), key=lambda i: int(surf_pts_all[i][2].sum()), reverse=True)
     for k in range(4):
-        ax = axes[1, k]
+        ax = axes[2, k]
         if k < len(order):
             wi = order[k]
             _, p_wi, v_wi = surf_pts_all[wi]
