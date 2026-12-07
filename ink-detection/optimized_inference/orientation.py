@@ -21,10 +21,13 @@ def end_texture(source, n_end: int = 13, patch: int = 64, n_patches: int = 256, 
     ``source`` has ``shape`` (H, W, C) and ``read_roi(y1, y2, x1, x2) -> (h, w, C)`` (an
     ``inference.LayersSource``). Texture of a layer = median over ``n_patches`` patches of the
     standard deviation of that layer in the patch. Patches are drawn from a fixed seed and kept only
-    where every pixel has data in some layer. Returns None if too few patches have data.
+    where every pixel has data in some layer. A window with fewer than ``2 * n_end`` layers is split
+    in half instead (``n_end = C // 2``), so the two ends never overlap. Returns None if the surface is
+    smaller than one patch, the window has a single layer, or too few patches have data.
     """
     H, W, C = source.shape
-    if C < 2 * n_end or H < patch or W < patch:
+    n_end = min(n_end, C // 2)
+    if n_end < 1 or H < patch or W < patch:
         return None
     rng = np.random.default_rng(seed)
     stds = []
@@ -47,7 +50,8 @@ def air_end(source, ratio: float = 2.0, **kw) -> Optional[str]:
     """``"low"`` or ``"high"``: the end of the window that looks like air; None when unclear."""
     t = end_texture(source, **kw)
     if t is None:
-        logger.warning("Orientation check: not enough patches with data; keeping the stored layer order")
+        logger.warning("Orientation check: the window is too small or too few patches have data; "
+                       "keeping the stored layer order")
         return None
     low, high = t
     logger.info(f"Orientation check: texture first layers {low:.2f}, last layers {high:.2f}")

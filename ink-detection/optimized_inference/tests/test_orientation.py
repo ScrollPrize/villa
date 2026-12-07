@@ -51,8 +51,24 @@ def test_no_data_is_undecided():
     assert air_end(_Source(empty)) is None
 
 
-def test_too_few_layers_is_undecided():
-    assert end_texture(_Source(_stack(True, c=20))) is None
+@pytest.mark.parametrize("c", [25, 24, 20, 8, 2])
+def test_short_window_compares_its_two_halves(c):
+    # fewer than 2 * n_end layers: n_end is clamped to c // 2 (reported on #2748 with 24 layers)
+    assert air_end(_Source(_stack(air_first=True, c=c))) == "low"
+    assert air_end(_Source(_stack(air_first=False, c=c))) == "high"
+
+
+def test_short_window_halves_do_not_overlap():
+    a = _stack(air_first=True, c=24)
+    low, high = end_texture(_Source(a))
+    assert (low, high) == end_texture(_Source(a), n_end=12)
+    assert low < high
+
+
+def test_single_layer_is_undecided():
+    one = _stack(air_first=True)[:, :, -1:]
+    assert end_texture(_Source(one)) is None
+    assert air_end(_Source(one)) is None
 
 
 def _env(monkeypatch, value, **extra):
