@@ -744,22 +744,29 @@ InkLabelController::OpenOutcome InkLabelController::openForActiveSegment(const O
     return openStore(*request, options);
 }
 
+std::vector<int> InkLabelController::versionsIncludingKept(const StorePaths& paths) const
+{
+    std::vector<int> existing = listVersions(paths.dir, paths.prefix, VersionFiles::TrainerAndDrafts);
+    // A kept session's version exists too: its checkpoint failed when it
+    // closed, so it may have no file yet.
+    if (const auto kept = _kept.find(qpath(paths.dir)); kept != _kept.end()
+        && std::find(existing.begin(), existing.end(), kept->second->info.paths.version) == existing.end()) {
+        existing.push_back(kept->second->info.paths.version);
+        std::sort(existing.begin(), existing.end());
+    }
+    return existing;
+}
+
 bool InkLabelController::resolveVersion(StorePaths& paths, const OpenRequest& request, const OpenOptions& options,
                                         OpenOutcome& out) const
 {
     // A version that was started and painted but never saved exists as its
     // checkpoint; so does the open session's version while it has unsaved
     // edits, since closing it writes that checkpoint.
-    std::vector<int> existing = listVersions(paths.dir, paths.prefix, VersionFiles::TrainerAndDrafts);
+    std::vector<int> existing = versionsIncludingKept(paths);
     if (_session && _session->storeKey() == qpath(paths.dir) && _session->writable() && _session->history.dirty()
         && std::find(existing.begin(), existing.end(), _session->info.paths.version) == existing.end()) {
         existing.push_back(_session->info.paths.version);
-        std::sort(existing.begin(), existing.end());
-    }
-    // So does a kept session's version: its checkpoint failed when it closed.
-    if (const auto kept = _kept.find(qpath(paths.dir)); kept != _kept.end()
-        && std::find(existing.begin(), existing.end(), kept->second->info.paths.version) == existing.end()) {
-        existing.push_back(kept->second->info.paths.version);
         std::sort(existing.begin(), existing.end());
     }
     const int newest = existing.empty() ? 1 : existing.back();
@@ -1055,13 +1062,52 @@ InkLabelController::OpenOutcome InkLabelController::openStore(const OpenRequest&
         std::unique_ptr<Session> held = std::move(kept->second);
         _kept.erase(kept);
         const QString segment = QString::fromStdString(held->info.segment);
-        // Asked to discard unsaved edits: they go, and the store opens as usual.
-        const bool discard = options.recover == RecoverPolicy::Discard;
+        const bool sameVersion = held->info.paths.version == paths.version;
+        // Asked to discard unsaved edits of the version being opened: they go,
+        // and the store opens as usual. Another version's edits are not the
+        // ones the caller chose to discard; they are written again.
+        const bool discard = sameVersion && options.recover == RecoverPolicy::Discard;
         const bool written = !discard && checkpointKept(held);
+        // A grid flipped or turned in place keeps its size, so the kept labels
+        // may be in the old order. Written ones reopen from the checkpoint,
+        // which carries the old order's anchors, so the usual open moves or
+        // locks them; unwritten ones move here, or stay kept.
+        std::optional<ReorderResult> reorder;
+        if (!discard && sameVersion && held->info.canvas == request.canvas) {
+            const auto surface = request.surface.lock();
+            const cv::Mat_<cv::Vec3f>* points = surface ? surface->rawPointsPtr() : nullptr;
+            if (points && !points->empty() && !held->info.locked) {
+                ReorderResult found = detectReorder(held->anchors, *points);
+                if (found.match == ReorderMatch::Reordered)
+                    reorder = found;
+            }
+            if (reorder && !written) {
+                RemapOutcome moved = remapLabels(held->raster, held->info.canvas, reorder->reorder);
+                if (moved.ok) {
+                    held->raster = std::move(moved.raster);
+                    // Undo entries hold tiles of the old order, so the history starts over.
+                    held->history.reset(held->history.nextSerial());
+                    held->history.markClean(std::numeric_limits<uint64_t>::max());
+                    held->anchors = gridAnchors(*points);
+                    out.warnings.append(movedLabelsMessage(reorder->reorder, moved.droppedLabeled));
+                    reorder.reset();
+                } else {
+                    _kept.emplace(storeKey, std::move(held));
+                    out.error = OpenError::LayerLocked;
+                    out.message = tr("The segment's grid was flipped or turned, and %1. Unsaved ink labels of version %2 of %3 "
+                                     "could not be written; restore the grid's order to keep working on them, or close VC3D "
+                                     "to discard them.")
+                                      .arg(moved.error, QString::number(paths.version), segment);
+                    out.expected = tr("the grid order the labels were painted on");
+                    out.got = describeReorder(reorder->reorder);
+                    return out;
+                }
+            }
+        }
         if (discard) {
             out.warnings.append(tr("Unsaved ink labels for %1 that could not be written were discarded").arg(segment));
             held.reset();
-        } else if (held->info.paths.version == paths.version && held->info.canvas == request.canvas) {
+        } else if (sameVersion && held->info.canvas == request.canvas && !reorder) {
             held->surface = request.surface;
             held->surfaceRaw = request.surface.lock().get();
             held->geometryStale = true;
@@ -1070,6 +1116,8 @@ InkLabelController::OpenOutcome InkLabelController::openStore(const OpenRequest&
             _lastSave = held->lastSave;
             _lastAutosave = held->lastAutosave;
             installSession(std::move(held));
+            for (const QString& warning : std::as_const(out.warnings))
+                statusMessage(warning, 8000);
             statusMessage(written ? tr("Unsaved ink labels for %1 restored and kept as autosave").arg(segment)
                                   : tr("Unsaved ink labels for %1 restored; they still could not be written").arg(segment),
                           written ? 6000 : 15000);
@@ -1852,9 +1900,10 @@ InkLabelController::OpenOutcome InkLabelController::startNewVersion()
     if (!request)
         return failure;
     const StorePaths paths = storePathsFor(request->projectDir, request->segment);
-    // Close first: its checkpoint can create a draft version to number past.
+    // Close first: its checkpoint can create a draft version to number past,
+    // or, failing, keep one in memory that has no file.
     closeSession();
-    const std::vector<int> existing = listVersions(paths.dir, paths.prefix, VersionFiles::TrainerAndDrafts);
+    const std::vector<int> existing = versionsIncludingKept(paths);
     OpenOptions options;
     options.version = (existing.empty() ? 1 : existing.back()) + 1;
     options.createVersion = true;

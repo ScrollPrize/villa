@@ -579,6 +579,7 @@ private:
     // Sessions whose checkpoint failed when they were closed, by store key.
     std::map<QString, std::unique_ptr<Session>> _kept;
     // Writes a kept session's checkpoint again; true when it landed.
+    [[nodiscard]] std::vector<int> versionsIncludingKept(const vc3d::ink_labels::StorePaths& paths) const;
     bool checkpointKept(std::unique_ptr<Session>& kept);
     uint64_t _sessionGeneration = 0;
     std::unique_ptr<InkLabelOverlayController> _overlay;

@@ -81,6 +81,12 @@ public:
 
     PointCollections() = default;
     virtual ~PointCollections() = default;
+    // The virtual destructor would otherwise leave copies only: a subset or
+    // recovery copy returned by value moves.
+    PointCollections(const PointCollections&) = default;
+    PointCollections(PointCollections&&) noexcept = default;
+    PointCollections& operator=(const PointCollections&) = default;
+    PointCollections& operator=(PointCollections&&) noexcept = default;
 
     uint64_t addCollection(const std::string& name);
     ColPoint addPoint(const std::string& collectionName, const cv::Vec3f& point);

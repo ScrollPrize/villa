@@ -1048,9 +1048,11 @@ history.
   grid to label pixels; a point off the labeled segment is -32003.
 - `open` never prompts. `recover` decides what happens to an autosave newer
   than the last save (`fail` by default, with `data.kind:"autosave_pending"`
-  and `data.autosaveAtUtc`); `readOnlyIfLocked` decides whether a store held
-  by another VC3D opens read-only. A store saved for a different grid,
-  scale or segment uuid is locked (-32009 `label_layer_locked`, with
+  and `data.autosaveAtUtc`; `discard` drops only the requested version's
+  unsaved edits, so edits of another version still held in memory after a
+  failed write refuse the open until they are written); `readOnlyIfLocked`
+  decides whether a store held by another VC3D opens read-only. A store
+  saved for a different grid, scale or segment uuid is locked (-32009 `label_layer_locked`, with
   `data.expected` and `data.got`) and is never painted over. `version`
   opens `<seg>_inklabels_vN.tif`; omitted, the newest version opens.
   `startNewVersion` starts empty labels as the next version instead, which is

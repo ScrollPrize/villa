@@ -301,6 +301,8 @@ private slots:
     void segmentSwitchKeepsAutosave();
     void switchDuringSaveKeepsLaterStrokes();
     void failedCheckpointOnSwitchKeepsStrokes();
+    void discardKeepsAnotherVersionsUnwrittenStrokes();
+    void keptLabelsFollowAFlipBeforeReopening();
     void switchDuringNewVersionSaveKeepsLaterStrokes();
     void draftOnlyVersionReopens();
     void missingVersionKeepsSession();
@@ -1857,6 +1859,86 @@ void TestInkLabels::failedCheckpointOnSwitchKeepsStrokes()
     QVERIFY(l.labels->session()->counts != both);
     QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Released);
     settleWrites(*l.labels, pathsA);
+}
+
+void TestInkLabels::discardKeepsAnotherVersionsUnwrittenStrokes()
+{
+    QTemporaryDir dir;
+    Labeler l;
+    const auto canvas = testCanvas({1200, 900});
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a").ok);
+    QVERIFY(l.labels->applyShape(disc(200, 200, 40), Actor::User) > 0);
+    QVERIFY(l.labels->save().result().ok);
+    QTRY_VERIFY(!l.labels->session()->dirty);
+    InkLabelController::OpenOptions v2;
+    v2.version = 2;
+    v2.createVersion = true;
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "a", v2).ok);
+    QVERIFY(l.labels->applyShape(disc(900, 700, 40), Actor::User) > 0);
+    const auto drafted = l.labels->session()->counts;
+
+    auto failing = std::make_shared<std::atomic<bool>>(true);
+    l.labels->setWriteGateForTesting([failing] {
+        if (failing->load())
+            throw std::runtime_error("injected checkpoint failure");
+    });
+    QVERIFY(l.labels->openForTesting(canvas, toPath(dir), "b").ok);
+
+    // Discarding while opening version 1 is not a choice about version 2's
+    // strokes: they stay kept and the open is refused.
+    InkLabelController::OpenOptions discardV1;
+    discardV1.version = 1;
+    discardV1.recover = RecoverPolicy::Discard;
+    const auto refused = l.labels->openForTesting(canvas, toPath(dir), "a", discardV1);
+    QVERIFY(!refused.ok);
+    QCOMPARE(refused.error, InkLabelController::OpenError::SaveInFlight);
+
+    failing->store(false);
+    InkLabelController::OpenOptions back;
+    back.version = 2;
+    const auto reopened = l.labels->openForTesting(canvas, toPath(dir), "a", back);
+    QVERIFY2(reopened.ok, qPrintable(reopened.message));
+    QCOMPARE(l.labels->session()->counts, drafted);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+    settleWrites(*l.labels, storePathsFor(toPath(dir), "a"));
+}
+
+void TestInkLabels::keptLabelsFollowAFlipBeforeReopening()
+{
+    QTemporaryDir dir;
+    auto surface = distinctGrid({30, 20}, 0.05f);
+    Labeler l;
+    QVERIFY(l.labels->openForTesting(surface, toPath(dir), "seg").ok);
+    QVERIFY(l.labels->applyShape(disc(100.5, 80.5, 6), Actor::User) > 0);
+
+    auto failing = std::make_shared<std::atomic<bool>>(true);
+    l.labels->setWriteGateForTesting([failing] {
+        if (failing->load())
+            throw std::runtime_error("injected checkpoint failure");
+    });
+    QVERIFY(l.labels->openForTesting(testCanvas({600, 400}), toPath(dir), "other").ok);
+
+    // Flipped while kept, same size: the strokes move with the grid, and
+    // undo, which holds tiles of the old order, starts over.
+    surface->flipV();
+    const auto moved = l.labels->openForTesting(surface, toPath(dir), "seg");
+    QVERIFY2(moved.ok, qPrintable(moved.message));
+    QVERIFY(l.labels->raster()->at(100, 80) == 0);
+    QVERIFY(l.labels->raster()->at(479, 80) != 0);
+    QCOMPARE(int(l.labels->history()->undoDepth()), 0);
+    QVERIFY(l.labels->session()->dirty);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::KeptInMemory);
+
+    // Flipped back once writes work: the checkpoint carries the order the
+    // strokes were kept in, and the usual open moves them back.
+    surface->flipV();
+    failing->store(false);
+    const auto restored = l.labels->openForTesting(surface, toPath(dir), "seg");
+    QVERIFY2(restored.ok, qPrintable(restored.message));
+    QVERIFY(l.labels->raster()->at(479, 80) == 0);
+    QVERIFY(l.labels->raster()->at(100, 80) != 0);
+    QCOMPARE(l.labels->closeSession(), InkLabelController::CloseResult::Checkpointed);
+    settleWrites(*l.labels, storePathsFor(toPath(dir), "seg"));
 }
 
 void TestInkLabels::switchDuringNewVersionSaveKeepsLaterStrokes()
