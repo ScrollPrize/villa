@@ -290,7 +290,11 @@ def _estimate_intervening_band_peaks(
         band_prob_3d[None, None], pts.reshape(1, r * s_len, 3)
     ).reshape(r, s_len)
     above = vals > peak_thresh
-    padded = F.pad(above.int(), (1, 0), value=0)
+    # Strip sheet A's leading band at t=0 and sheet B's trailing band at t=1 so oblique rays never self-count endpoints
+    left_out = torch.cummin(above.int(), dim=1).values == 0
+    right_out = torch.cummin(above.flip(1).int(), dim=1).values.flip(1) == 0
+    interior_above = above & left_out & right_out
+    padded = F.pad(interior_above.int(), (1, 0), value=0)
     peaks = ((padded[:, 1:] - padded[:, :-1]) == 1).sum(dim=1).float()
     peak_std = float(peaks.std(unbiased=False).item())
     return float(1.0 + peaks.median().item()), median_dist, peak_std

@@ -334,19 +334,40 @@ def inter_sheet_repulsion_loss(
     phi_m: torch.Tensor,
     emb_m: torch.Tensor,
     *,
-    min_sep: float = 2.0,
+    min_sep: float = 2.2,
     overlap_thresh: float = 1.5,
-    max_pts_per_sheet: int = 512,
+    max_pts_per_sheet: int = 1024,
+    upsample_factor: int = 2,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Penalize distinct decoded wraps in the same cube coming closer than `min_sep` voxels."""
+    """Penalize distinct decoded wraps in the same cube coming closer than `min_sep` voxels.
+
+    Bilinearly upsamples valid quads by `upsample_factor` (default 2x) so half-cell shifted
+    coincident sheets on 4-5 vx grids cannot slip through vertex-to-vertex gaps.
+    """
     device = pts_grid.device
     zero = pts_grid.new_zeros((), dtype=torch.float32)
     m = pts_grid.shape[0]
     if m < 2:
         return zero, {"repulsion_loss": zero, "sheet_overlap_rate": zero}
 
-    pts_f = pts_grid.float().reshape(m, -1, 3)
-    val_f = valid_mask.bool().reshape(m, -1)
+    pts_g = pts_grid.float()
+    val_g = valid_mask.bool()
+    g = pts_g.shape[1]
+    if upsample_factor > 1 and g >= 3:
+        g_up = (g - 1) * upsample_factor + 1
+        pts_u = F.interpolate(
+            pts_g.permute(0, 3, 1, 2), size=(g_up, g_up), mode="bilinear", align_corners=True
+        ).permute(0, 2, 3, 1)
+        val_u = (
+            F.interpolate(val_g[:, None].float(), size=(g_up, g_up), mode="bilinear", align_corners=True)[:, 0]
+            > 0.95
+        )
+        pts_f = pts_u.reshape(m, -1, 3)
+        val_f = val_u.reshape(m, -1)
+    else:
+        pts_f = pts_g.reshape(m, -1, 3)
+        val_f = val_g.reshape(m, -1)
+
     emb_u = F.normalize(emb_m.detach().float(), dim=-1, eps=1e-6)
     phi_d = phi_m.detach().float()
     # One single GPU->CPU sync for pairwise distinct-wrap mask + cube ids
@@ -528,7 +549,7 @@ def winding_completeness_loss(
     side_d, side_h, side_w = float(dh * 2), float(hh * 2), float(wh * 2)
     val_border = 3.0
     tol = 0.65 * float(spacing)
-    val_hit_r = max(1.5 * float(spacing), 6.0)
+    val_hit_r = max(0.85 * float(spacing), 4.0)
     cov_hit_r = max(0.85 * float(spacing), 3.5)
 
     geom_terms = []
@@ -551,6 +572,7 @@ def winding_completeness_loss(
         hy = cand[:, 1] + brd
         hx = cand[:, 2] + brd
         c_pts = torch.stack((hz, hy, hx), dim=-1).float() * 2.0 + 0.5  # full-res ZYX
+        c_band = band_h[bi, 0, hz, hy, hx]
         c_phi = phase_h[bi, 0, hz, hy, hx]
         c_emb = F.normalize(emb_h[bi, :, hz, hy, hx].t(), dim=-1, eps=1e-6)
 
@@ -580,7 +602,10 @@ def winding_completeness_loss(
                 & (pts_m_det[:, 1] >= val_border) & (pts_m_det[:, 1] <= side_h - 1.0 - val_border)
                 & (pts_m_det[:, 2] >= val_border) & (pts_m_det[:, 2] <= side_w - 1.0 - val_border)
             )
-            near_mask = (min_d.detach() <= val_hit_r) & vert_in_cube[nearest_j]
+            # Align validity pull strictly with _partial_gt_valid_sup_mask thresholds (0.60, 0.70, 0.25)
+            # and tight distance <= val_hit_r so off-edge vertices never conflict with GT/discovered valid=0.
+            hi_conf_v = (c_band[own_idx] > 0.60) & (sim[own_idx] > 0.70) & (dphi[own_idx] < 0.25)
+            near_mask = hi_conf_v & (min_d.detach() <= val_hit_r) & vert_in_cube[nearest_j]
             if bool(near_mask.any()):
                 matched_j = torch.unique(nearest_j[near_mask])
                 val_terms.append(
@@ -635,19 +660,20 @@ def evaluate_cube_extraction(
     device = band_p.device
     n_w = len(windings)
 
+    has_gt = any(bool(gv.any()) for gv in gt_valid_list)
     out = {
         "cube_windings": float(n_w),
         "phase_gap_med": float("nan"),
         "band_coverage": 0.0,
         "band_cov_25": 0.0,
-        "gt_recall": float("nan"),
+        "gt_recall": 0.0 if has_gt else float("nan"),
         "cube_overlap": 0.0,
         "same_wrap_dups": 0.0,
         "per_winding_cov": float("nan"),
         "per_winding_cov_min": float("nan"),
     }
-    primary_windings = [w for w in windings if not w.get("is_residual", False)]
-    phi_src = primary_windings if len(primary_windings) >= 2 else windings
+    primary_idx = [i for i, w in enumerate(windings) if not w.get("is_residual", False)]
+    phi_src = [windings[i] for i in primary_idx] if len(primary_idx) >= 2 else windings
     if len(phi_src) >= 2:
         phis = sorted(float(w["phi_m"].item()) for w in phi_src)
         gaps = [phis[i + 1] - phis[i] for i in range(len(phis) - 1)]
@@ -658,10 +684,10 @@ def evaluate_cube_extraction(
 
     pts_g = pred["pts_33"].float()  # (M, G, G, 3)
     val_g = pred["valid_33"].float().sigmoid() > 0.5  # (M, G, G)
-    m = pts_g.shape[0]
+    m, g = pts_g.shape[0], pts_g.shape[1]
+    d, h, w = band_p.shape
 
     if bool(val_g.any()):
-        d, h, w = band_p.shape
         cov_15 = rasterize_surfaces_occupancy(
             pts_g, val_g, (d, h, w), upsample_factor=upsample_factor, dilate_radius=max(hit_thresh, 1.5)
         )
@@ -689,26 +715,57 @@ def evaluate_cube_extraction(
             gx = gt_all[:, 2].round().long().clamp(0, w - 1)
             out["gt_recall"] = float(cov_15[gz, gy, gx].float().mean().item())
 
-    # 3. Inter-sheet overlap rate across discovered wraps
-    cube_idx = torch.zeros(m, dtype=torch.long, device=device)
-    _, rep_m = inter_sheet_repulsion_loss(
-        pts_g, val_g, cube_idx, pred["phi_m"], pred["emb_m"],
-        overlap_thresh=overlap_thresh, max_pts_per_sheet=512,
-    )
-    out["cube_overlap"] = float(rep_m["sheet_overlap_rate"].item())
+    # 3. Exact 4x-upsampled inter-sheet overlap rate across distinct wraps (no grid-cell blind spots!)
+    emb_u = F.normalize(pred["emb_m"].float(), dim=-1, eps=1e-6)
+    phi_d = pred["phi_m"].float()
+    if m >= 2 and bool(val_g.any()):
+        distinct_mat = ((phi_d[:, None] - phi_d[None, :]).abs() >= 0.50) & ((emb_u @ emb_u.t()) <= 0.55)
+        if upsample_factor > 1 and g > 1:
+            g_hi = (g - 1) * upsample_factor + 1
+            pts_hi = F.interpolate(
+                pts_g.permute(0, 3, 1, 2), size=(g_hi, g_hi), mode="bilinear", align_corners=True
+            ).permute(0, 2, 3, 1)
+            val_hi = (
+                F.interpolate(val_g[:, None].float(), size=(g_hi, g_hi), mode="bilinear", align_corners=True)[:, 0]
+                > 0.95
+            )
+        else:
+            pts_hi, val_hi = pts_g, val_g
 
-    # 4. Same-winding duplicate/fragmentation count (ideal = 0.0)
-    if m >= 2:
-        emb_u = F.normalize(pred["emb_m"].float(), dim=-1, eps=1e-6)
-        phi_d = pred["phi_m"].float()
-        sim_m = emb_u @ emb_u.t()
-        dphi_m = (phi_d[:, None] - phi_d[None, :]).abs()
+        ov_hits = 0.0
+        ov_tot = 0
+        for wi in range(m):
+            if not bool(val_hi[wi].any()):
+                continue
+            others = torch.nonzero(distinct_mat[wi], as_tuple=False)[:, 0]
+            if others.numel() == 0 or not bool(val_g[others].any()):
+                continue
+            occ_other = rasterize_surfaces_occupancy(
+                pts_g[others], val_g[others], (d, h, w),
+                upsample_factor=upsample_factor, dilate_radius=overlap_thresh,
+            )
+            p_w = pts_hi[wi, val_hi[wi]]
+            iz = p_w[:, 0].round().long()
+            iy = p_w[:, 1].round().long()
+            ix = p_w[:, 2].round().long()
+            in_b = (iz >= 0) & (iz < d) & (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+            if bool(in_b.any()):
+                ov_hits += float(occ_other[iz[in_b], iy[in_b], ix[in_b]].float().sum().item())
+                ov_tot += int(in_b.sum().item())
+        out["cube_overlap"] = ov_hits / max(float(ov_tot), 1.0)
+
+    # 4. Same-winding duplicate/fragmentation count across primary windings (ideal = 0.0)
+    eval_ids = primary_idx if primary_idx else list(range(m))
+    if len(eval_ids) >= 2:
+        e_sub = emb_u[eval_ids]
+        p_sub = phi_d[eval_ids]
+        sim_m = e_sub @ e_sub.t()
+        dphi_m = (p_sub[:, None] - p_sub[None, :]).abs()
         same_dup = ((sim_m > 0.55) | ((dphi_m < 0.45) & (sim_m > 0.35))).triu(diagonal=1)
         out["same_wrap_dups"] = float(same_dup.sum().item())
 
-    # 5. Per-winding single-mesh completeness (how much of EACH winding is covered by its OWN single mesh)
+    # 5. Per-winding single-mesh completeness (how much of EACH primary winding is covered by its OWN single mesh)
     if "embedding" in enc and "phase" in enc and bool(val_g.any()):
-        d, h, w = band_p.shape
         inner = torch.zeros_like(band_p, dtype=torch.bool)
         inner[border : d - border, border : h - border, border : w - border] = True
         b_zyx = torch.nonzero(inner & (band_p > band_thresh), as_tuple=False)
@@ -718,10 +775,8 @@ def evaluate_cube_extraction(
             bz, by, bx = b_zyx[:, 0], b_zyx[:, 1], b_zyx[:, 2]
             b_phi = enc["phase"][0, 0, bz, by, bx].float()
             b_emb = F.normalize(enc["embedding"][0, :, bz, by, bx].float().t(), dim=-1, eps=1e-6)
-            emb_u = F.normalize(pred["emb_m"].float(), dim=-1, eps=1e-6)
-            phi_d = pred["phi_m"].float()
             pw_covs = []
-            for wi in range(m):
+            for wi in eval_ids:
                 own = ((b_emb @ emb_u[wi]) > 0.65) & ((b_phi - phi_d[wi]).abs() < 0.35)
                 if int(own.sum().item()) < 16:
                     continue

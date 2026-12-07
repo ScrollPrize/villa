@@ -110,9 +110,10 @@ def _sample_discovered_windings(
         if gt_cube_idx is not None and gt_phi_m is not None and gt_emb_u is not None and gt_cube_idx.numel() > 0:
             gt_sel = torch.nonzero(gt_cube_idx == ci, as_tuple=False)[:, 0]
             if gt_sel.numel() > 0:
-                sim_gt = (c_emb @ gt_emb_u[gt_sel].t()).max(dim=1).values
-                dp_gt = (c_phi[:, None] - gt_phi_m[gt_sel].float()[None, :]).abs().min(dim=1).values
-                alive = ~((sim_gt > 0.52) | ((dp_gt < 0.55) & (sim_gt > 0.28)))
+                sim_mat = c_emb @ gt_emb_u[gt_sel].t()
+                dp_mat = (c_phi[:, None] - gt_phi_m[gt_sel].float()[None, :]).abs()
+                matched_gt = ((sim_mat > 0.52) | ((dp_mat < 0.55) & (sim_mat > 0.28))).any(dim=1)
+                alive = ~matched_gt
 
         found = 0
         for _ in range(max_per_cube * 2):
@@ -637,7 +638,12 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}" if is_ddp else "cuda")
 
     sources = load_scroll_sources(cfg["sheets_config"])
-    index_data = build_or_load_window_index(sources, cfg["index_path"], max_val_windows=300, side=int(cfg["side"]))
+    if is_main:
+        index_data = build_or_load_window_index(sources, cfg["index_path"], max_val_windows=300, side=int(cfg["side"]))
+    if is_ddp:
+        dist.barrier()
+    if not is_main:
+        index_data = build_or_load_window_index(sources, cfg["index_path"], max_val_windows=300, side=int(cfg["side"]))
     if is_main:
         print(
             f"Joint index ready (world={world_size}, side={cfg['side']}, grid={cfg['coarse_grid']}->{cfg['fine_grid']} @ {cfg['spacing']}vx): "
@@ -741,7 +747,9 @@ def main() -> None:
     if cfg.get("resume") and Path(cfg["resume"]).is_file():
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
         if "ema" in ck:
-            ema.shadow = {k: v.to(device).float() for k, v in ck["ema"].items()}
+            for k, v in ck["ema"].items():
+                if k in ema.shadow and ema.shadow[k].shape == v.shape:
+                    ema.shadow[k] = v.to(device).float()
 
     if bool(cfg.get("compile_encoder", False)):
         model.enable_encoder_compile()

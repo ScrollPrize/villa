@@ -692,3 +692,107 @@ def test_sheet_wide_winding_identity_immune_to_jittered_anchor():
     phi_m, emb_m = _sample_sheet_winding_identity(enc, torch.tensor([0]), gt_pts, gt_val, bad_anc, stride=2)
     assert abs(float(phi_m[0].item()) - 2.0) < 1e-4
     assert float(emb_m[0, 0].item()) > 0.99 and float(emb_m[0, 1].item()) < 0.01
+
+
+def test_half_cell_shifted_coincident_sheets_repulsion_and_overlap():
+    """Half-cell shifted coincident 5-vx sheets (3.54-vx vertex gap) must trigger repulsion and high voxel overlap."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        evaluate_cube_extraction,
+        inter_sheet_repulsion_loss,
+    )
+
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    p0 = make_plane_grid_torch(torch.tensor([[32.0, 32.0, 32.0]]), frm, 7, 5.0)[0]
+    # Shift by half a 5-vx cell along u & v and 0.5 vx along normal -> nearest raw vertex distance is 3.57 vx (> 2.2)!
+    p1 = make_plane_grid_torch(torch.tensor([[34.5, 34.5, 32.5]]), frm, 7, 5.0)[0]
+    pts = torch.stack([p0, p1], dim=0).clone().requires_grad_(True)
+    val = torch.full((2, 7, 7), 4.0)
+    phi_m = torch.tensor([1.0, 2.0])
+    emb_m = torch.zeros((2, 8))
+    emb_m[0, 0] = 1.0
+    emb_m[1, 1] = 1.0
+
+    # 1. Upsampled repulsion loss must catch the coincident plane and produce finite gradients
+    l_rep, _ = inter_sheet_repulsion_loss(pts, val, torch.tensor([0, 0]), phi_m=phi_m, emb_m=emb_m)
+    l_rep.backward()
+    assert float(l_rep.item()) > 0.1
+    assert pts.grad is not None and torch.isfinite(pts.grad).all() and float(pts.grad.abs().max().item()) > 0.0
+
+    # 2. 4x-upsampled voxel-occupancy overlap must flag coincident distinct wraps (> 0.7)
+    side = 64
+    enc = {
+        "band_p": torch.full((1, 1, side, side, side), 0.1),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+        "phase": torch.full((1, 1, side, side, side), 1.0),
+    }
+    enc["embedding"][:, 0] = 1.0
+    inf = {
+        "enc": enc,
+        "windings": [{"phi_m": torch.tensor(1.0)}, {"phi_m": torch.tensor(2.0)}],
+        "pred": {"pts_33": pts.detach(), "valid_33": val, "phi_m": phi_m, "emb_m": emb_m},
+    }
+    audit = evaluate_cube_extraction(inf, [], [])
+    assert audit["cube_overlap"] > 0.70
+
+    # 3. Empty predictions with non-empty GT must report gt_recall == 0.0 (never NaN)
+    inf_empty = {"enc": enc, "windings": [], "pred": None}
+    audit_empty = evaluate_cube_extraction(inf_empty, [p0], [torch.ones((7, 7), dtype=torch.bool)])
+    assert audit_empty["gt_recall"] == 0.0
+
+
+def test_grid_normals_curved_fold_no_sign_flip():
+    """A curved cylindrical fold spanning >130 deg must have smooth normals with no 180-deg sign discontinuity."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import grid_normals_torch
+
+    # Quarter-plus cylinder spanning 0..140 deg around Z axis (normal swings from +X to beyond -Y)
+    g = 15
+    u = torch.linspace(0.0, 28.0, g)
+    theta = torch.linspace(0.0, math.radians(140.0), g)
+    r = 12.0
+    uu, tt = torch.meshgrid(u, theta, indexing="ij")
+    pts = torch.stack([uu + 16.0, 32.0 + r * torch.sin(tt), 32.0 + r * torch.cos(tt)], dim=-1)[None]
+    # Fallback normal points along +X (theta=0), which has NEGATIVE dot product at theta > 90 deg!
+    fb = torch.tensor([[0.0, 0.0, 1.0]])
+
+    for mask in (None, torch.ones((1, g, g), dtype=torch.bool)):
+        n = grid_normals_torch(pts, fb, valid=mask)[0]
+        # Adjacent normals along the bend must stay continuously oriented (dot > 0.9, never flip to -1)
+        adj_dot = (n[:, :-1] * n[:, 1:]).sum(dim=-1)
+        assert float(adj_dot.min().item()) > 0.90
+
+
+def test_affinity_fp32_phase_and_ckpt_loader_guards(tmp_path):
+    """Large |phase| preserves sub-0.1 precision in affinity tokens; loader safely skips incompatible shapes."""
+    model = AtlasSurfaceModel(
+        winding_ckpt=None, dim=64, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True, use_local_normal_input=False,
+    )
+    dh = 8
+    enc = {
+        "band_p": torch.full((1, 1, dh * 2, dh * 2, dh * 2), 0.9),
+        "band_64": torch.full((1, 1, dh, dh, dh), 0.9),
+        "emb_64": torch.zeros((1, 8, dh, dh, dh)),
+        "phase_64": torch.full((1, 1, dh, dh, dh), 32.0),
+        "normal_64": torch.zeros((1, 3, dh, dh, dh)),
+    }
+    enc["emb_64"][:, 0] = 1.0
+    enc["normal_64"][:, 2] = 1.0
+    emb_m = torch.zeros((2, 8))
+    emb_m[:, 0] = 1.0
+    anc = torch.full((2, 3), float(dh))
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]))
+    tok = model._build_winding_affinity_tok(enc, torch.tensor([0, 0]), anc, frm, torch.tensor([32.0, 32.1]), emb_m)
+    # Channel 0 is w_self: dphi=0.0 vs dphi=0.1 must remain clearly distinct even at |phase|=32
+    assert float(tok[0, 0].mean().item()) > float(tok[1, 0].mean().item()) + 0.02
+
+    # Loader guard: incompatible uv_query dim and non-+3 conv width must be safely skipped, not crash
+    bad_sd = {
+        "uv_query": torch.randn(1, 25, 128),  # wrong dim (128 != 64)
+        "refiners.0.net.0.weight": torch.randn(16, 10, 3, 3),  # wrong in_ch & use_local_normal_input=False
+    }
+    ckpt_file = tmp_path / "bad_surface.pt"
+    torch.save({"model": bad_sd}, ckpt_file)
+    loaded = model.load_surface_head_checkpoint(ckpt_file)
+    assert loaded == 0

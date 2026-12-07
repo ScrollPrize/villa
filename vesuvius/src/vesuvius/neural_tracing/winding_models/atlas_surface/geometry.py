@@ -94,9 +94,14 @@ def grid_normals_torch(
         n = torch.cross(du, dv, dim=-1)
         n_len = n.norm(dim=-1, keepdim=True)
         fb = F.normalize(fallback_n[:, None, None, :].expand_as(pts_zyx), dim=-1, eps=1e-6)
-        n_unit = torch.where(n_len > 1e-4, n / n_len.clamp_min(1e-6), fb)
-        sign = torch.where((n_unit * fb).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
-        return n_unit * sign
+        ok = n_len > 1e-4
+        n_unit = torch.where(ok, n / n_len.clamp_min(1e-6), fb)
+        # Align orientation once per sheet (never flip 180 deg mid-fold on >90 deg bends)
+        dots = (n_unit * fb).sum(dim=-1)
+        cg, ch = pts_zyx.shape[1] // 2, pts_zyx.shape[2] // 2
+        ref_dot = torch.where(ok[:, cg, ch, 0], dots[:, cg, ch], (dots * ok[..., 0].float()).sum(dim=(1, 2)))
+        sheet_sign = torch.where(ref_dot >= 0.0, 1.0, -1.0)[:, None, None, None]
+        return torch.where(ok, n_unit * sheet_sign, fb)
 
     v = valid.bool()
     du = torch.zeros_like(pts_zyx)
@@ -132,8 +137,12 @@ def grid_normals_torch(
     fb = F.normalize(fallback_n[:, None, None, :].expand_as(pts_zyx), dim=-1, eps=1e-6)
     ok = (has_du & has_dv)[..., None] & (n_len > 1e-4)
     n_unit = torch.where(ok, n / n_len.clamp_min(1e-6), fb)
-    sign = torch.where((n_unit * fb).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
-    return n_unit * sign
+    dots = (n_unit * fb).sum(dim=-1)
+    cg, ch = pts_zyx.shape[1] // 2, pts_zyx.shape[2] // 2
+    w_ok = ok[..., 0] & v
+    ref_dot = torch.where(w_ok[:, cg, ch], dots[:, cg, ch], (dots * w_ok.float()).sum(dim=(1, 2)))
+    sheet_sign = torch.where(ref_dot >= 0.0, 1.0, -1.0)[:, None, None, None]
+    return torch.where(ok, n_unit * sheet_sign, fb)
 
 
 def resample_tifxyz_to_canonical_grid(
@@ -414,6 +423,7 @@ def discover_windings_in_cube(
         absorb = rem[(sim2 > max(emb_cos_thresh + 0.05, 0.55)) | ((sim2 > 0.35) & (dphi2 < 0.58))]
         alive[absorb] = False
         alive[members] = False
+        alive[seed_idx] = False
         if members.numel() < min_sub:
             continue
 

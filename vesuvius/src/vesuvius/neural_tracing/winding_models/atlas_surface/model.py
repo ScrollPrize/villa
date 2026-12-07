@@ -272,7 +272,7 @@ class AtlasSurfaceModel(nn.Module):
         for k, v in raw_sd.items():
             if k.startswith("winding.") or k not in own:
                 continue
-            if k == "uv_query" and v.shape != own[k].shape:
+            if k == "uv_query" and v.shape != own[k].shape and v.shape[-1] == self.dim:
                 old_g = int(round(math.sqrt(v.shape[1])))
                 new_g = self.coarse_grid
                 v2d = v.reshape(1, old_g, old_g, self.dim).permute(0, 3, 1, 2)
@@ -287,9 +287,10 @@ class AtlasSurfaceModel(nn.Module):
                 and own[k].ndim == 4
                 and v.shape[0] == own[k].shape[0]
                 and v.shape[2:] == own[k].shape[2:]
-                and v.shape[1] < own[k].shape[1]
+                and (own[k].shape[1] - v.shape[1]) == 3
+                and self.use_local_normal_input
             ):
-                # Warm-start wider input conv (e.g., adding 3 local-normal channels) with zero-init extras
+                # Warm-start wider input conv only for the +3 appended local-normal channels
                 own[k].zero_()
                 own[k][:, : v.shape[1]].copy_(v)
                 loaded += 1
@@ -433,17 +434,18 @@ class AtlasSurfaceModel(nn.Module):
             s1 = min(m, s0 + chunk)
             ci = cube_idx[s0:s1]
             em = emb_m[s0:s1].to(dtype=work_dtype)
-            pm = phi_m[s0:s1].to(dtype=work_dtype)
             anc = anchor_zyx[s0:s1]
             fr = frame_zyx[s0:s1]
 
             bh = band_h[ci].to(dtype=work_dtype)
             eh = emb_h[ci].to(dtype=work_dtype)
-            ph = phase_h[ci].to(dtype=work_dtype)
             nh = normal_h[ci].to(dtype=work_dtype)
 
             cos_h = torch.einsum("kczyx,kc->kzyx", eh, em).unsqueeze(1)
-            dphi_h = (ph - pm[:, None, None, None, None]).clamp(-4.0, 4.0)
+            # Subtract phase in fp32 before casting to bf16 to avoid ULP cancellation when |phase| is large
+            dphi_h = (
+                phase_h[ci].float() - phi_m[s0:s1].float()[:, None, None, None, None]
+            ).clamp(-4.0, 4.0).to(dtype=work_dtype)
             w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / 0.35).square())
             w_adj = bh * torch.exp(-0.5 * ((dphi_h.abs() - 1.0) / 0.35).square())
 

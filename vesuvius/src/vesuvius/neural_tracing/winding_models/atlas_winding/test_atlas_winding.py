@@ -358,3 +358,28 @@ def test_phase_ramp_regularization_3vx_touching_vs_staircase():
     torch.manual_seed(0)
     l_pw_sheet, _ = phase_ramp_regularization_loss(phi_pw, normal, band_sheet, ct, min_wrap_vx=2.5, n_samples=20000)
     assert float(l_pw_sheet.item()) < float(l_pw_air.item())
+
+
+def test_intervening_band_peaks_strips_oblique_endpoints():
+    """Oblique rays that remain inside sheet A/B's band beyond the 2.5-vx margin must not self-count endpoints."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import _estimate_intervening_band_peaks
+
+    side = 48
+    band = torch.zeros((side, side, side), dtype=torch.float32)
+    # Thick sheets at x=10 and x=30 (width +-2 vx) so an oblique ray exits sheet A well past 2.5 vx
+    band[:, :, 8:13] = 0.9
+    band[:, :, 28:33] = 0.9
+
+    # Oblique endpoints: sheet A around y=8..12, x=10; sheet B around y=32..36, x=30
+    z = torch.linspace(12.0, 36.0, 16)
+    xa = torch.stack([z, torch.full_like(z, 10.0), torch.full_like(z, 10.0)], dim=-1)
+    xb = torch.stack([z, torch.full_like(z, 34.0), torch.full_like(z, 30.0)], dim=-1)
+
+    k1, _, std1 = _estimate_intervening_band_peaks(band, xa, xb)
+    assert k1 == 1.0 and std1 == 0.0
+
+    # Add a single true intervening sheet at x=20 -> must count exactly k=2.0
+    band_mid = band.clone()
+    band_mid[:, :, 19:22] = 0.9
+    k2, _, std2 = _estimate_intervening_band_peaks(band_mid, xa, xb)
+    assert k2 == 2.0 and std2 == 0.0

@@ -95,10 +95,8 @@ def _extract_job(
         z0 = int(rng.integers(z_lo, z_hi))
         y0 = int(rng.integers(y_lo, y_hi))
         x0 = int(rng.integers(x_lo, x_hi))
-        # Strict spatial holdout check for both opposite 192^3 subcrops inside the 224^3 block
-        if _split_window(scroll_id, (x0, y0, z0), side=SIDE) != "train":
-            continue
-        if _split_window(scroll_id, (x0 + BLOCK - SIDE, y0 + BLOCK - SIDE, z0 + BLOCK - SIDE), side=SIDE) != "train":
+        # Strict spatial holdout check covering the entire 224^3 block + 256-vx guard band
+        if _split_window(scroll_id, (x0, y0, z0), side=BLOCK) != "train":
             continue
 
         if min_sep_sq > 0:
