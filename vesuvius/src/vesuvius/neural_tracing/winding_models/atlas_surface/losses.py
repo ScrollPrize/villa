@@ -355,7 +355,7 @@ def discovered_surface_consistency_loss(
             pos_g = pos.reshape(m, g, g)
             active = in_cube & ((val_l.detach().sigmoid().reshape(m, g * g) > 0.40) | pos)
 
-        l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) if sup_m.any() else pts_g.new_zeros(())
+        l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) if sup_m.any() else (0.0 * val_l.sum())
         if active.any():
             l_w = (
                 (1.0 - b_p[active]).mean()

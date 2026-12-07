@@ -283,14 +283,15 @@ def test_inter_sheet_repulsion_and_discovered_consistency():
     side = 48
     x = torch.arange(side, dtype=torch.float32)
     band_p = torch.full((1, 1, side, side, side), 0.05)
-    band_p[:, :, :, :, 20] = 0.90
+    band_p[:, :, 12:36, 12:36, 19:22] = 0.85
+    band_p[:, :, 12:36, 12:36, 20] = 0.95
     phase = (x[None, None, None, None, :] / 10.0).expand(1, 1, side, side, side).clone()
     emb = torch.zeros((1, 8, side, side, side))
     emb[:, 0] = 1.0
     enc = {"band_p": band_p, "phase": phase, "embedding": emb}
 
     f1 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    a1 = torch.tensor([[24.0, 24.0, 20.8]])  # slightly off x=20
+    a1 = torch.tensor([[24.0, 24.0, 20.4]])  # slightly off x=20, spans both on-sheet and air
     p_c = make_plane_grid_torch(a1, f1, 5, 8.0).clone().requires_grad_(True)
     p_m = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
     p_f = make_plane_grid_torch(a1, f1, 9, 4.0).clone().requires_grad_(True)
@@ -308,7 +309,7 @@ def test_inter_sheet_repulsion_and_discovered_consistency():
     l_disc.backward()
     assert torch.isfinite(l_disc) and float(l_disc.item()) > 0.0
     assert p_f.grad is not None and torch.isfinite(p_f.grad).all()
-    assert v_f.grad is not None and torch.isfinite(v_f.grad).all()
+    assert v_f.grad is not None and torch.isfinite(v_f.grad).all() and float(v_f.grad.abs().sum().item()) > 0.0
 
 
 def test_evaluate_cube_extraction_audit():
