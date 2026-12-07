@@ -180,9 +180,14 @@ def _profile_peaks(profiles, prominence, height):
 	return row, col - 1
 
 
+def grid_subdivision(step_src: float, step: float) -> int:
+	"""Number of intervals each source grid interval is divided into by dense_grid."""
+	return max(1, int(round(step_src / step)))
+
+
 def dense_grid(xyz: np.ndarray, step_src: float, step: float) -> np.ndarray:
 	"""Bilinear refinement of an (H, W, 3) grid from spacing step_src to about step."""
-	f = max(1, int(round(step_src / step)))
+	f = grid_subdivision(step_src, step)
 	H, W, _ = xyz.shape
 	gi = np.linspace(0, H - 1, (H - 1) * f + 1)
 	gj = np.linspace(0, W - 1, (W - 1) * f + 1)
@@ -1115,6 +1120,7 @@ def _snap_offset_surface_impl(
 		"accepted": verdict == ACCEPTED,
 		"domain": domain,
 		"grid_step": step,
+		"grid_subdivision": grid_subdivision(step, p["dense_step_vox"]),
 		"recovered": 0,
 		"median_fit_normal_move_vox": round(raw_move, 2),
 		"auto_oriented": auto_oriented,

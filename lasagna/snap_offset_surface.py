@@ -252,6 +252,20 @@ def write_surface(out_dir: Path, xyz: np.ndarray, state: np.ndarray, meta: dict,
 		raise InputError(f"output publication failed ({type(err).__name__}); inspect the destination before retrying") from None
 
 
+def output_scale(fit_meta: dict, subdivision: int, grid_step_out: float) -> list[float]:
+	"""Nominal scale of the refined grid: the fit's declared scale times the subdivision of each fit interval.
+
+	The fit exporter records the grid's nominal spacing; the mean 3D edge length of the start mesh can differ
+	from it, so it is used only when the fit declares no scale."""
+	if "scale" not in fit_meta:
+		return [1.0 / grid_step_out, 1.0 / grid_step_out]
+	scale = fit_meta["scale"]
+	if (not isinstance(scale, (list, tuple)) or len(scale) != 2
+			or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) and v > 0 for v in scale)):
+		raise InputError("--fit meta.json scale must be two finite positive numbers")
+	return [float(v) * int(subdivision) for v in scale]
+
+
 def mesh_metrics(xyz, valid, threshold=8.0):
 	"""4-connected edge lengths on the serialized grid, never across holes."""
 	lengths = []
@@ -275,6 +289,7 @@ def run(args) -> int:
 		_engine().oriented_winding_flow.require_normal_sampler()
 	start, start_meta = read_surface(args.start)
 	fit, meta = read_surface(args.fit)
+	output_scale(meta, 1, 1.0)  # refuse a malformed fit scale before reading the CT
 	if getattr(args, "winding_field", None) and any(float(m.get("export_coordinate_scale", 1.0)) != 1.0 for m in (start_meta, meta)):
 		raise InputError("--winding-field is sampled in Lasagna base voxels: export --start and --fit with export_coordinate_scale 1")
 	pts = np.concatenate([start.reshape(-1, 3), fit.reshape(-1, 3)])
@@ -318,7 +333,7 @@ def run(args) -> int:
 		"vertices_in_domain": int(dom.sum()), "delivered": int((state > 0).sum()),
 		"anchored": int((state == 1).sum()), "lifted": int((state == 2).sum()), "recovered": int((state == 3).sum()),
 		"not_delivered": int((dom & (state == 0)).sum()),
-		"grid_step_in": res["grid_step"], "grid_step_out": res["grid_step"] / max(1, int(round(res["grid_step"] / ocs.PARAMS["dense_step_vox"]))),
+		"grid_step_in": res["grid_step"], "grid_subdivision": res["grid_subdivision"], "grid_step_out": res["grid_step"] / res["grid_subdivision"],
 		"ct": safe_ct_location(args.ct), "ct_identity": identity, "ct_crop_origin_xyz": [int(v) for v in org], "ct_crop_shape_zyx": list(vol.shape),
 		"requested_roi_xyz": [lo.tolist(), hi.tolist()] if args.roi else None,
 		"winding_verified": False, "registration_verified": False, "paper_threshold": res.get("paper_threshold"),
@@ -351,7 +366,7 @@ def run(args) -> int:
 	keep = {k: v for k, v in meta.items() if k in ("type", "format", "base_shape_zyx", "lasagna_base_shape_zyx", "export_coordinate_scale")}
 	new_meta = {
 		"uuid": str(uuid.uuid4()), "name": out_dir.name, "type": "seg", "format": "tifxyz", **keep,
-		"scale": [1.0 / report["grid_step_out"], 1.0 / report["grid_step_out"]],
+		"scale": output_scale(meta, report["grid_subdivision"], report["grid_step_out"]),
 		"offset_ct_snap": {k: v for k, v in report.items() if k != "params"},
 	}
 	write_surface(out_dir, res["xyz"], state, new_meta, report)

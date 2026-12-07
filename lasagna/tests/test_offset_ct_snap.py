@@ -367,11 +367,11 @@ def test_report_states_the_basis_the_evidence_and_the_reason():
     assert far["delivery_basis"] == "ct_march" and far["evidence"]["double_share"] > ocs.PARAMS["fit_sheet_max_double_share"]
 
 
-def write_grid(folder: Path, xyz: np.ndarray) -> Path:
+def write_grid(folder: Path, xyz: np.ndarray, scale=(1 / 24.0, 1 / 24.0)) -> Path:
     folder.mkdir(parents=True)
     for k, c in enumerate("xyz"):
         images.write_tiff(str(folder / f"{c}.tif"), np.ascontiguousarray(xyz[..., k].astype(np.float32)), compression=None)
-    (folder / "meta.json").write_text(json.dumps({"uuid": folder.name, "name": folder.name, "format": "tifxyz", "type": "seg", "scale": [1 / 24.0, 1 / 24.0]}))
+    (folder / "meta.json").write_text(json.dumps({"uuid": folder.name, "name": folder.name, "format": "tifxyz", "type": "seg", "scale": list(scale)}))
     return folder
 
 
@@ -400,6 +400,23 @@ def test_command_writes_a_readable_tifxyz(world):
     assert np.abs(np.asarray(surf.xyz)[..., 2][state > 0] - WINDINGS_Z[1]).max() <= 4.5
     assert meta["extra_channels"] == [{"name": "snap_state", "file": "snap_state.tif", "dtype": "uint8", "range": [0, 3]}]
     assert meta["scale"][0] == pytest.approx(1 / 4.0) and meta["format"] == "tifxyz"
+
+
+def test_command_keeps_the_fit_nominal_scale(world):
+    # The fit declares a nominal spacing that differs from the start mesh's mean edge length (24 vox):
+    # each fit interval is divided into 24 / dense_step_vox = 6, and each declared component is multiplied by 6.
+    world["nominal"] = write_grid(world["tmp"] / "nominal.tifxyz", gap_fit(), scale=(1 / 20.0, 1 / 30.0))
+    assert cli.main(args(world, fit="nominal", out="nominal_out.tifxyz")) == 0
+    out = world["tmp"] / "nominal_out.tifxyz"
+    meta = json.loads((out / "meta.json").read_text()); rep = json.loads((out / "snap_report.json").read_text())
+    assert rep["grid_subdivision"] == 6 and rep["grid_step_out"] == pytest.approx(rep["grid_step_in"] / 6)
+    assert meta["scale"] == pytest.approx([6 / 20.0, 6 / 30.0])
+
+
+def test_command_refuses_a_malformed_fit_scale(world):
+    world["bad"] = write_grid(world["tmp"] / "bad.tifxyz", gap_fit(), scale=(1 / 20.0, 0.0))
+    assert cli.main(args(world, fit="bad", out="bad_out.tifxyz")) == 3
+    assert not (world["tmp"] / "bad_out.tifxyz").exists()
 
 
 def test_command_refusal_and_errors(world, capsys):
@@ -506,6 +523,10 @@ def test_real_window_of_pherc0139(tmp_path, monkeypatch):
     assert cli.main(["--start", str(DATA / "start.tifxyz"), "--fit", str(DATA / "fit.tifxyz"), "--offset", "1", "--ct", ct_src, "--roi", *REAL_ROI, "--out", str(out)]) == 0
     report = json.loads((out / "snap_report.json").read_text())
     assert {k: report[k] for k in REAL_REPORT} == REAL_REPORT
+    # The fit declares 1/79 on both axes and each fit interval is divided into 20: the output keeps that nominal scale.
+    fit_scale = json.loads((DATA / "fit.tifxyz" / "meta.json").read_text())["scale"]
+    assert fit_scale == pytest.approx([1 / 79, 1 / 79]) and report["grid_subdivision"] == 20
+    assert json.loads((out / "meta.json").read_text())["scale"] == pytest.approx([20 / 79, 20 / 79], rel=1e-12)
     assert report["winding_verified"] is False and report["registration_verified"] is False
     assert report["ct_identity"]["checked_against"] == ["--start", "--fit"]
     surface = tifxyz.read(out, mask=True)
