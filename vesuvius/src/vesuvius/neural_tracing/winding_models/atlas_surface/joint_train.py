@@ -53,7 +53,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     inter_sheet_repulsion_loss,
     surface_decoder_loss,
 )
-from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel, _sample_grouped_3d
 from vesuvius.neural_tracing.winding_models.atlas_surface.train import _EMA, _save_all_windings_figure
 
 
@@ -65,12 +65,16 @@ def _sample_discovered_windings(
     gt_emb_m: torch.Tensor | None,
     *,
     max_per_cube: int = 3,
-    band_thresh: float = 0.55,
-    min_vox: int = 120,
+    band_thresh: float = 0.50,
+    min_vox: int = 24,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Discover up to `max_per_cube` non-GT windings per cube for end-to-end self-supervised decoding."""
-    b = enc["band_p"].shape[0]
-    device = enc["band_p"].device
+    """Discover up to `max_per_cube` non-GT windings per cube on half-res maps (8x faster than full-res)."""
+    band_h = enc["band_64"]
+    norm_h = enc["normal_64"]
+    emb_h = enc["emb_64"]
+    phase_h = enc["phase_64"]
+    b = band_h.shape[0]
+    device = band_h.device
     c_list, a_list, f_list, p_list, e_list = [], [], [], [], []
     gt_emb_u = (
         torch.nn.functional.normalize(gt_emb_m.detach().float(), dim=-1, eps=1e-6)
@@ -80,17 +84,18 @@ def _sample_discovered_windings(
 
     for ci in range(b):
         windings = discover_windings_in_cube(
-            enc["band_p"][ci, 0],
-            enc["normal_zyx"][ci],
-            enc["embedding"][ci],
-            enc["phase"][ci, 0],
+            band_h[ci, 0],
+            norm_h[ci],
+            emb_h[ci],
+            phase_h[ci, 0],
             band_thresh=band_thresh,
+            border=4,
             min_vox=min_vox,
-            max_windings=16,
+            max_windings=max_per_cube + 6,
+            max_candidates=4096,
         )
         if not windings:
             continue
-        # Exclude windings already represented in the cube's GT prompt set
         if gt_cube_idx is not None and gt_phi_m is not None and gt_emb_u is not None and gt_cube_idx.numel() > 0:
             gt_sel = torch.nonzero(gt_cube_idx == ci, as_tuple=False)[:, 0]
         else:
@@ -113,7 +118,8 @@ def _sample_discovered_windings(
             cands = [cands[k] for k in perm]
         for w in cands:
             c_list.append(ci)
-            a_list.append(w["anchor_zyx"])
+            # Map half-res (96^3) coordinates back to full-res (192^3) voxel centers
+            a_list.append(w["anchor_zyx"] * 2.0 + 0.5)
             f_list.append(w["frame_zyx"])
             p_list.append(w["phi_m"])
             e_list.append(w["emb_m"])
@@ -388,71 +394,104 @@ class _JointDDPModule(nn.Module):
             for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
                 m_all.update(md)
 
-        pred = None
-        if cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0:
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                pred = self.model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
-            l_surf, m_surf = surface_decoder_loss(
-                pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
-                spacing=float(cfg["spacing"]),
-                mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+        # Batch GT + discovered prompts into ONE decode_windings pass
+        want_gt = cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0
+        gt_phi_m = None
+        gt_emb_m = None
+        if want_gt:
+            gt_phi_m = _sample_grouped_3d(enc["phase"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, 0]
+            gt_emb_m = torch.nn.functional.normalize(
+                _sample_grouped_3d(enc["embedding"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, :],
+                dim=-1,
+                eps=1e-6,
             )
-            loss = loss + float(cfg["surface_loss_weight"]) * l_surf
-            m_all.update(m_surf)
 
-        # End-to-end self-supervised decoding on discovered (unlabeled) windings + pairwise repulsion
-        pred_disc = None
-        disc_cidx = None
+        disc_pack = None
         if int(cfg["max_discovered_sheets"]) > 0 and float(cfg["discovered_loss_weight"]) > 0.0:
             disc_pack = _sample_discovered_windings(
                 enc,
-                cube_idx if pred is not None else None,
-                pred["phi_m"] if pred is not None else None,
-                pred["emb_m"] if pred is not None else None,
+                cube_idx if want_gt else None,
+                gt_phi_m,
+                gt_emb_m,
                 max_per_cube=int(cfg["max_discovered_sheets"]),
             )
-            if disc_pack is not None:
-                disc_cidx, d_anc, d_frm, d_phi, d_emb = disc_pack
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    pred_disc = self.model.decode_windings(enc, disc_cidx, d_anc, d_frm, d_phi, d_emb)
-                l_disc, m_disc = discovered_surface_consistency_loss(
-                    pred_disc, enc, disc_cidx, spacing=float(cfg["spacing"]),
+
+        m_gt = int(cube_idx.shape[0]) if want_gt else 0
+        m_disc = int(disc_pack[0].shape[0]) if disc_pack is not None else 0
+        pred_all = None
+        all_cidx = None
+
+        if m_gt > 0 and m_disc > 0 and disc_pack is not None:
+            d_cidx, d_anc, d_frm, d_phi, d_emb = disc_pack
+            all_cidx = torch.cat((cube_idx, d_cidx), dim=0)
+            all_anc = torch.cat((anchor_zyx, d_anc), dim=0)
+            all_frm = torch.cat((frame_zyx, d_frm), dim=0)
+            all_phi = torch.cat((gt_phi_m, d_phi), dim=0)
+            all_emb = torch.cat((gt_emb_m, d_emb), dim=0)
+        elif m_gt > 0:
+            all_cidx, all_anc, all_frm, all_phi, all_emb = cube_idx, anchor_zyx, frame_zyx, gt_phi_m, gt_emb_m
+        elif m_disc > 0 and disc_pack is not None:
+            all_cidx, all_anc, all_frm, all_phi, all_emb = disc_pack
+        else:
+            all_anc = all_frm = all_phi = all_emb = None
+
+        if all_cidx is not None:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                pred_all = self.model.decode_windings(enc, all_cidx, all_anc, all_frm, all_phi, all_emb)
+
+            if m_gt > 0:
+                pred_gt = {k: v[:m_gt] for k, v in pred_all.items()}
+                l_surf, m_surf = surface_decoder_loss(
+                    pred_gt, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
+                    spacing=float(cfg["spacing"]),
+                    mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+                )
+                loss = loss + float(cfg["surface_loss_weight"]) * l_surf
+                m_all.update(m_surf)
+
+            if m_disc > 0 and disc_pack is not None:
+                pred_disc = {k: v[m_gt:] for k, v in pred_all.items()}
+                l_disc, m_disc_m = discovered_surface_consistency_loss(
+                    pred_disc, enc, disc_pack[0], spacing=float(cfg["spacing"]),
                 )
                 loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
-                m_all.update(m_disc)
+                m_all.update(m_disc_m)
 
-        if float(cfg["repulsion_loss_weight"]) > 0.0:
-            all_pts, all_val, all_cidx, all_phi, all_emb = [], [], [], [], []
-            if pred is not None:
-                all_pts.append(pred["pts_33"])
-                all_val.append(pred["valid_33"].detach().sigmoid() > 0.35)
-                all_cidx.append(cube_idx)
-                all_phi.append(pred["phi_m"])
-                all_emb.append(pred["emb_m"])
-            if pred_disc is not None and disc_cidx is not None:
-                all_pts.append(pred_disc["pts_33"])
-                all_val.append(pred_disc["valid_33"].detach().sigmoid() > 0.35)
-                all_cidx.append(disc_cidx)
-                all_phi.append(pred_disc["phi_m"])
-                all_emb.append(pred_disc["emb_m"])
-            if all_pts:
+            if float(cfg["repulsion_loss_weight"]) > 0.0 and pred_all["pts_33"].shape[0] >= 2:
                 l_rep, m_rep = inter_sheet_repulsion_loss(
-                    torch.cat(all_pts, dim=0),
-                    torch.cat(all_val, dim=0),
-                    torch.cat(all_cidx, dim=0),
-                    torch.cat(all_phi, dim=0),
-                    torch.cat(all_emb, dim=0),
+                    pred_all["pts_33"],
+                    pred_all["valid_33"].detach().sigmoid() > 0.35,
+                    all_cidx,
+                    pred_all["phi_m"],
+                    pred_all["emb_m"],
                     min_sep=float(cfg["repulsion_min_sep"]),
                 )
                 loss = loss + float(cfg["repulsion_loss_weight"]) * l_rep
                 m_all.update(m_rep)
 
-        # Keep every trainable parameter in the autograd graph even on unlabeled / 0-sheet micro-batches
-        zero_guard = ct.new_zeros((), dtype=torch.float32)
-        for p in self.model.parameters():
-            if p.requires_grad:
+        # Lightweight zero-cost DDP guard touching output heads (avoids 300+ per-param reductions)
+        if not frozen_enc:
+            loss = loss + 0.0 * (
+                enc["band"].sum()
+                + enc["normal"].sum()
+                + enc["embedding"].sum()
+                + enc["phase"].sum()
+                + enc["tok_proj"].sum()
+            )
+        if pred_all is not None:
+            loss = loss + 0.0 * (
+                pred_all["pts_17"].sum()
+                + pred_all["valid_17"].sum()
+                + pred_all["pts_33_mid"].sum()
+                + pred_all["valid_33_mid"].sum()
+                + pred_all["pts_33"].sum()
+                + pred_all["valid_33"].sum()
+            )
+        else:
+            zero_guard = ct.new_zeros((), dtype=torch.float32)
+            for p in self.model.surface_head_parameters():
                 zero_guard = zero_guard + 0.0 * p.sum()
-        loss = loss + zero_guard
+            loss = loss + zero_guard
         return loss, m_all
 
 
@@ -610,7 +649,7 @@ def main() -> None:
             decoder_lr=float(cfg["decoder_lr"]),
             backbone_lr=float(cfg["backbone_lr"]),
         )
-        opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]))
+        opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]), fused=torch.cuda.is_available())
         trainable = [p for g in groups for p in g["params"]]
         if is_main:
             print(

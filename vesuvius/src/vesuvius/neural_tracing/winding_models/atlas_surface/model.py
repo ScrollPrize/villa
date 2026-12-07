@@ -30,12 +30,19 @@ def _sample_grouped_3d(
     """Trilinearly sample vol_b (B, C, Z, Y, X) at pts_zyx (M, N, 3) without duplicating 3D volumes."""
     b, c, d, h, w = vol_b.shape
     m, n, _ = pts_zyx.shape
-    out = vol_b.new_empty((m, n, c), dtype=torch.float32)
     z = pts_zyx[..., 0] / max(d - 1, 1) * 2.0 - 1.0
     y = pts_zyx[..., 1] / max(h - 1, 1) * 2.0 - 1.0
     x = pts_zyx[..., 2] / max(w - 1, 1) * 2.0 - 1.0
     grid_all = torch.stack((x, y, z), dim=-1)
 
+    if b == 1:
+        g = grid_all.reshape(1, m * n, 1, 1, 3)
+        samp = F.grid_sample(
+            vol_b.float(), g, mode="bilinear", padding_mode="border", align_corners=True
+        )
+        return samp[0, :, :, 0, 0].transpose(0, 1).reshape(m, n, c)
+
+    out = vol_b.new_empty((m, n, c), dtype=torch.float32)
     for bi in range(b):
         sel = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
         if sel.numel() == 0:

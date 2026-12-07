@@ -273,9 +273,20 @@ class _EMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         d = self.decay
+        sh_fp32: list[torch.Tensor] = []
+        pr_fp32: list[torch.Tensor] = []
         for k, v in model.named_parameters():
-            if k in self.shadow:
-                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1.0 - d)
+            sh = self.shadow.get(k)
+            if sh is None:
+                continue
+            vd = v.detach()
+            if vd.dtype == sh.dtype:
+                sh_fp32.append(sh)
+                pr_fp32.append(vd)
+            else:
+                sh.mul_(d).add_(vd.float(), alpha=1.0 - d)
+        if sh_fp32:
+            torch._foreach_lerp_(sh_fp32, pr_fp32, 1.0 - d)
 
     def apply_to(self, model: nn.Module) -> dict[str, torch.Tensor]:
         backup = {}
