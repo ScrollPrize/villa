@@ -1,0 +1,131 @@
+// The local winding field and its traced sheet on synthetic sheets with a known field.
+// An optional argument is the CUDA device to solve on; without it the solve runs on CPU threads.
+#include "vc_object_store/geometry/WindingField.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <numbers>
+#include <random>
+#include <stdexcept>
+
+using namespace vc::geometry;
+
+namespace {
+
+constexpr double pitch = 80, radius = 2000;
+
+void require(bool value, const char* message)
+{
+    if (!value) throw std::runtime_error(message);
+}
+
+struct Sheets { std::vector<double> xyz, label, normal; };
+// Points on the cylinders r = radius + pitch * label around the z axis inside a box, with their normals.
+Sheets cylinders(unsigned seed, int count, const Point& low, const Point& high)
+{
+    std::mt19937_64 random(seed);
+    std::uniform_int_distribution<int> half(-4, 4);
+    std::uniform_real_distribution<double> y(low[1], high[1]), z(low[2], high[2]);
+    Sheets out;
+    while (int(out.label.size()) < count) {
+        const double label = .5 * half(random), r = radius + pitch * label, py = y(random), px = std::sqrt(r*r - py*py);
+        if (px <= low[0] || px >= high[0]) continue;
+        out.xyz.insert(out.xyz.end(), {px, py, z(random)});
+        out.label.push_back(label);
+        out.normal.insert(out.normal.end(), {px / r, py / r, 0.});
+    }
+    return out;
+}
+
+void fieldAndSurface(int device)
+{
+    const Point low{radius - 400, -400, -400}, high{radius + 400, 400, 400};
+    const Point inner{low[0] + 40, low[1] + 40, low[2] + 40}, outer{high[0] - 40, high[1] - 40, high[2] - 40};
+    const auto data = cylinders(0, 6000, inner, outer);
+    const std::vector<double> weight(data.label.size(), 1.);
+    WindingFieldOptions options;
+    options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4;
+    options.iterations = 2000; options.device = device;
+    const auto field = solveWindingField(data.xyz, data.label, weight, data.xyz, data.normal, weight, low, high, options);
+    for (const auto& level : field.levels) require(level.residual <= 1e-5, "a level did not converge");
+
+    // Between the samples the field is the sheet index, its gradient the sheet normal over the pitch.
+    const Point probeLow{low[0] + 120, low[1] + 120, low[2] + 120}, probeHigh{high[0] - 120, high[1] - 120, high[2] - 120};
+    const auto probe = cylinders(1, 2000, probeLow, probeHigh);
+    int inside = 0, close = 0, aligned = 0;
+    double slope = 0;
+    for (size_t i = 0; i < probe.label.size(); ++i) {
+        double value; Point gradient;
+        if (!field.sample({probe.xyz[3*i], probe.xyz[3*i+1], probe.xyz[3*i+2]}, value, gradient)) continue;
+        ++inside;
+        close += std::abs(value - probe.label[i]) < .05;
+        const double length = std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] + gradient[2]*gradient[2]);
+        aligned += (gradient[0]*probe.normal[3*i] + gradient[1]*probe.normal[3*i+1]) / length > .99;
+        slope += length;
+    }
+    require(inside > 1900, "the field does not cover the probes");
+    require(close > .95 * inside, "the field misses the sheets between samples");
+    require(aligned > .95 * inside, "the field gradient is not the sheet normal");
+    require(std::abs(slope / inside * pitch - 1) < .05, "the field slope is not one winding per pitch");
+
+    WindingSurfaceOptions trace;
+    trace.step = 20; trace.radius = 12;
+    const auto surface = traceWindingSurface(field, {radius + 9, 0, 0}, {0, 0, 1}, trace);
+    const int64_t side = 25;
+    require(surface.rows == side && surface.columns == side, "surface shape");
+    const auto at = [&](int64_t r, int64_t c) { return Point{surface.xyz[3*(r*side+c)], surface.xyz[3*(r*side+c)+1], surface.xyz[3*(r*side+c)+2]}; };
+    const auto distance = [](const Point& a, const Point& b) { return std::sqrt((a[0]-b[0])*(a[0]-b[0]) + (a[1]-b[1])*(a[1]-b[1]) + (a[2]-b[2])*(a[2]-b[2])); };
+    for (int64_t r = 0; r < side; ++r) for (int64_t c = 0; c < side; ++c) {
+        require(surface.valid[r*side + c], "a surface point was not placed");
+        const auto p = at(r, c);
+        require(std::abs(std::hypot(p[0], p[1]) - radius) < .05 * pitch, "a surface point is off the sheet");
+        if (c + 1 < side) require(std::abs(distance(p, at(r, c + 1)) - 20) < 2, "uneven column spacing");
+        if (r + 1 < side) require(std::abs(distance(p, at(r + 1, c)) - 20) < 2, "uneven row spacing");
+    }
+    require(std::abs(at(12, 13)[2] - at(12, 12)[2]) > 19, "columns do not run along z at the seed");
+}
+
+// A spiral in the winding direction (handedness +1): the radius grows by `pitch` per turn; fibers are
+// short arcs of it. The seam is at angle 0, so arcs around a whole turn cross it.
+void regionAcrossTheSeam()
+{
+    std::vector<double> xyz;
+    std::vector<int64_t> offsets{0}, winding;
+    for (const double strand : {3., 4., 5.})
+        for (const double start : {-.20, -.08, .04}) {
+            for (int k = 0; k < 30; ++k) {
+                const double total = strand + start + .1 * k / 29., r = radius + pitch * total, angle = 2 * std::numbers::pi * total;
+                xyz.insert(xyz.end(), {r * std::cos(angle), r * std::sin(angle), 10. * double(offsets.size())});
+            }
+            // The solved winding of a fiber is its first point's whole turns.
+            winding.push_back(int64_t(std::floor(strand + start + 1e-9)));
+            offsets.push_back(int64_t(xyz.size() / 3));
+        }
+    const std::vector<Point> axis{{0, 0, -1000}, {0, 0, 1000}};
+    const WindingSeam seam(axis, 0., 1);
+    const auto packed = packWindingGeometry(offsets, xyz, seam, 0, 2);
+    const PackedFiberGeometry geometry(offsets, packed.arc.data(), packed.arc.size(), 1, xyz, packed.turns, seam);
+    const std::vector<int64_t> family(winding.size(), 0);
+    const std::vector<uint8_t> use(winding.size(), 1);
+    WindingRegionOptions options;
+    options.halfSize = 2 * radius; options.windings = 1.5; options.workers = 2;
+    const int64_t seed = 4;  // the middle strand's arc that crosses the seam
+    const auto region = windingRegion(geometry, winding, family, use, seed, offsets[seed] + 2, options);
+    require(region.value.size() == xyz.size() / 3, "the region dropped samples");
+    for (size_t i = 0; i < region.value.size(); ++i)
+        require(region.value[i] == double(region.fiber[i] / 3 - 1), "a strand is not one sheet across the seam");
+}
+
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        regionAcrossTheSeam();
+        fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
+    } catch (const std::exception& error) {
+        std::cerr << "test_winding_field: " << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

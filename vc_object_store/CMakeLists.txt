@@ -17,6 +17,7 @@ option(VC_OBJECT_STORE_BUILD_BENCHMARKS "Build prepared-input storage diagnostic
 option(VC_OBJECT_STORE_SHARED "Build the runtime libraries as shared libraries" OFF)
 option(VC_OBJECT_STORE_BUILD_SERVER "Build vc_object_server (Boost.Beast/Asio)" ON)
 option(VC_OBJECT_STORE_WITH_LEMON "Build the LEMON min-cost-flow winding solver (needs liblemon-dev)" ON)
+option(VC_OBJECT_STORE_WITH_CUDA "Build the CUDA solve of the local winding field (needs a CUDA toolkit)" OFF)
 if(APPLE AND NOT DEFINED SQLite3_LIBRARY AND NOT DEFINED SQLite3_ROOT)
     # The system SQLite (/usr/lib/libsqlite3.dylib) cannot open a store
     # read-only once its -wal and -shm files are gone: a sealed store (the
@@ -169,6 +170,9 @@ if(VC_OBJECT_STORE_BUILD_SERVER)
 endif()
 if(VC_OBJECT_STORE_WITH_LEMON)
     list(APPEND _vc_store_targets vc_winding_lemon)
+endif()
+if(VC_OBJECT_STORE_WITH_CUDA)
+    list(APPEND _vc_store_targets vc_winding_field_cuda)
 endif()
 install(TARGETS ${_vc_store_targets} EXPORT vc_object_storeTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
