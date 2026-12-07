@@ -160,6 +160,13 @@ def _sample_discovered_windings(
     )
 
 
+def _slice_pred(pred: dict[str, object], sl: slice) -> dict[str, object]:
+    return {
+        k: ([t[sl] for t in v] if isinstance(v, list) else v[sl])
+        for k, v in pred.items()
+    }
+
+
 @torch.no_grad()
 def run_joint_validation(
     model: AtlasSurfaceModel,
@@ -172,6 +179,7 @@ def run_joint_validation(
     n_vis_cubes: int = 4,
     spacing: float = 4.0,
     mask_partial_gt_valid: bool = True,
+    residual_val_pass: bool = True,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -235,7 +243,7 @@ def run_joint_validation(
             if vis_done >= n_vis_cubes:
                 break
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                inf = model.infer_cube_all_windings(ct[ci])
+                inf = model.infer_cube_all_windings(ct[ci], residual_pass=residual_val_pass)
             total_discovered += len(inf["windings"])
             sel = (batch["cube_idx"] == ci).numpy()
             sel_idx = np.where(sel)[0]
@@ -324,7 +332,12 @@ def _load_config(cfg_path: Path | None) -> dict:
         "refine_dilations": [1, 1, 1],
         "refine_radii": [[-12.0, -6.0, 0.0, 6.0, 12.0], [-4.0, -2.0, 0.0, 2.0, 4.0]],
         "refine_caps": [20.0, 8.0],
+        "use_local_normal_input": False,
         "mask_partial_gt_valid": True,
+        "curvature_weight_alpha": 0.0,
+        "tail_weight": 0.0,
+        "tail_frac": 0.15,
+        "residual_val_pass": True,
         "steps": 12000,
         "freeze_encoder_steps": 500,
         "trainable_blocks": 4,
@@ -470,17 +483,20 @@ class _JointDDPModule(nn.Module):
                 pred_all = self.model.decode_windings(enc, all_cidx, all_anc, all_frm, all_phi, all_emb)
 
             if m_gt > 0:
-                pred_gt = {k: v[:m_gt] for k, v in pred_all.items()}
+                pred_gt = _slice_pred(pred_all, slice(0, m_gt))
                 l_surf, m_surf = surface_decoder_loss(
                     pred_gt, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
                     spacing=float(cfg["spacing"]),
                     mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+                    curvature_weight_alpha=float(cfg.get("curvature_weight_alpha", 0.0)),
+                    tail_weight=float(cfg.get("tail_weight", 0.0)),
+                    tail_frac=float(cfg.get("tail_frac", 0.15)),
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
 
             if m_disc > 0 and disc_pack is not None:
-                pred_disc = {k: v[m_gt:] for k, v in pred_all.items()}
+                pred_disc = _slice_pred(pred_all, slice(m_gt, None))
                 l_disc, m_disc_m = discovered_surface_consistency_loss(
                     pred_disc, enc, disc_pack[0], spacing=float(cfg["spacing"]),
                 )
@@ -509,14 +525,12 @@ class _JointDDPModule(nn.Module):
                 + enc["tok_proj"].sum()
             )
         if pred_all is not None:
-            loss = loss + 0.0 * (
-                pred_all["pts_17"].sum()
-                + pred_all["valid_17"].sum()
-                + pred_all["pts_33_mid"].sum()
-                + pred_all["valid_33_mid"].sum()
-                + pred_all["pts_33"].sum()
-                + pred_all["valid_33"].sum()
-            )
+            head_guard = pred_all["pts_17"].sum() + pred_all["valid_17"].sum()
+            for t_p in pred_all.get("pts_refine_steps", [pred_all["pts_33_mid"], pred_all["pts_33"]]):
+                head_guard = head_guard + t_p.sum()
+            for t_v in pred_all.get("valid_refine_steps", [pred_all["valid_33_mid"], pred_all["valid_33"]]):
+                head_guard = head_guard + t_v.sum()
+            loss = loss + 0.0 * head_guard
         else:
             zero_guard = ct.new_zeros((), dtype=torch.float32)
             for p in self.model.surface_head_parameters():
@@ -623,9 +637,10 @@ def main() -> None:
         fine_grid=int(cfg["fine_grid"]),
         spacing=float(cfg["spacing"]),
         refine_radii=tuple(tuple(r) for r in cfg["refine_radii"]),
-        refine_caps=(float(cfg["refine_caps"][0]), float(cfg["refine_caps"][1])),
+        refine_caps=tuple(float(c) for c in cfg["refine_caps"]),
         refine_channels=int(cfg["refine_channels"]),
         refine_dilations=tuple(int(d) for d in cfg["refine_dilations"]),
+        use_local_normal_input=bool(cfg.get("use_local_normal_input", False)),
         freeze_encoder=freeze_init,
         trainable_blocks=int(cfg["trainable_blocks"]),
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
@@ -701,13 +716,14 @@ def main() -> None:
             max_batches=int(cfg["val_batches"]),
             spacing=float(cfg["spacing"]),
             mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+            residual_val_pass=bool(cfg.get("residual_val_pass", True)),
         )
         ema.restore(model, backup)
         print(
             f"[VAL 000000 start] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
             f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
-            f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} f1={vm.get('valid_f1',0):.3f} "
-            f"ign={vm.get('ignored_cont_frac',0):.2f} | "
+            f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} p90={vm.get('err_n_p90',0):.2f} "
+            f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
             f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
             f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
             flush=True,
@@ -806,12 +822,13 @@ def main() -> None:
                         max_batches=int(cfg["val_batches"]),
                         spacing=float(cfg["spacing"]),
                         mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
+                        residual_val_pass=bool(cfg.get("residual_val_pass", True)),
                     )
                     ema.restore(model, backup)
                     print(
                         f"[VAL {step:6d}] dice={vm.get('band_dice',0):.3f} gap={vm.get('sep_gap',0):.3f} "
                         f"iso={vm.get('isophase_mae',0):.3f} cert_mae={vm.get('pair_mae_cert',0):.3f} | "
-                        f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} "
+                        f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} p90={vm.get('err_n_p90',0):.2f} "
                         f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
                         f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
                         f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",

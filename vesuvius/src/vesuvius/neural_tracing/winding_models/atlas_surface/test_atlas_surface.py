@@ -342,3 +342,184 @@ def test_evaluate_cube_extraction_audit():
     assert res["band_coverage"] > 0.99
     assert res["gt_recall"] > 0.99
     assert res["cube_overlap"] == 0.0
+
+
+def test_3pass_local_normal_warmstart_from_2pass_ckpt(tmp_path: Path):
+    """3-pass + local-normal model warm-starts cleanly from 2-pass joint ckpt with zero step-0 shift."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import discovered_surface_consistency_loss
+
+    m2 = AtlasSurfaceModel(
+        winding_ckpt=None,
+        dim=128,
+        heads=4,
+        num_layers=1,
+        coarse_grid=9,
+        fine_grid=17,
+        spacing=4.0,
+        refine_channels=32,
+        refine_dilations=(1, 2),
+        refine_radii=((-8.0, 0.0, 8.0), (-3.0, 0.0, 3.0)),
+        refine_caps=(12.0, 6.0),
+        use_local_normal_input=False,
+        pretrained_atlas=False,
+        freeze_encoder=True,
+    )
+    m2.eval()
+    ckpt_p = tmp_path / "joint_2pass.pt"
+    torch.save({"step": 10000, "model": m2.state_dict()}, ckpt_p)
+
+    m3 = AtlasSurfaceModel(
+        winding_ckpt=ckpt_p,
+        dim=128,
+        heads=4,
+        num_layers=1,
+        coarse_grid=9,
+        fine_grid=17,
+        spacing=4.0,
+        refine_channels=32,
+        refine_dilations=(1, 2),
+        refine_radii=((-8.0, 0.0, 8.0), (-3.0, 0.0, 3.0), (-1.5, 0.0, 1.5)),
+        refine_caps=(12.0, 6.0, 2.5),
+        use_local_normal_input=True,
+        pretrained_atlas=False,
+        freeze_encoder=True,
+    )
+    n_loaded = m3.load_surface_head_checkpoint(ckpt_p)
+    assert n_loaded > 20
+    assert m3.num_refine == 3
+    m3.eval()
+
+    side = 64
+    b = 1
+    torch.manual_seed(0)
+    tok = torch.randn(b, 480, 8, 8, 8)
+    enc2 = {
+        "tokens": tok,
+        "tok_proj": m2.tok_proj(tok),
+        "feat": torch.randn(b, 32, side, side, side),
+        "band_p": torch.full((b, 1, side, side, side), 0.8),
+        "normal_zyx": torch.tensor([0.0, 0.0, 1.0])[None, :, None, None, None].expand(b, 3, side, side, side).contiguous(),
+        "embedding": torch.nn.functional.normalize(torch.randn(b, 32, side, side, side), dim=1),
+        "phase": torch.linspace(0.0, 6.0, side)[None, None, None, None, :].expand(b, 1, side, side, side).contiguous(),
+        "band_64": torch.full((b, 1, 32, 32, 32), 0.8),
+        "normal_64": torch.tensor([0.0, 0.0, 1.0])[None, :, None, None, None].expand(b, 3, 32, 32, 32).contiguous(),
+        "emb_64": torch.nn.functional.normalize(torch.randn(b, 32, 32, 32, 32), dim=1),
+        "phase_64": torch.linspace(0.0, 6.0, 32)[None, None, None, None, :].expand(b, 1, 32, 32, 32).contiguous(),
+    }
+    enc3 = dict(enc2)
+    enc3["tok_proj"] = m3.tok_proj(tok)
+
+    cidx = torch.tensor([0, 0], dtype=torch.long)
+    anc = torch.tensor([[32.0, 32.0, 20.0], [32.0, 32.0, 44.0]])
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 2))
+    with torch.no_grad():
+        p2 = m2.decode_windings(enc2, cidx, anc, frm)
+        p3 = m3.decode_windings(enc3, cidx, anc, frm)
+    # Zero-padded local-normal conv channels + zero-init refine_delta[2] => identical step-0 geometry!
+    assert torch.allclose(p2["pts_33"], p3["pts_33"], atol=1e-4)
+    assert len(p3["pts_refine_steps"]) == 3
+
+    # Backward with curvature + tail weighting + 3-stage discovered consistency
+    m3.train()
+    enc3_t = dict(enc2)
+    enc3_t["tok_proj"] = m3.tok_proj(tok)
+    pred = m3.decode_windings(enc3_t, cidx, anc, frm)
+    gt_pts = make_plane_grid_torch(anc, frm, 17, 4.0).clamp(2.0, side - 3.0)
+    # Add synthetic curvature bump to exercise curvature weights
+    gt_pts = gt_pts.clone()
+    gt_pts[:, 8, 8, 2] += 3.0
+    gt_val = torch.ones((2, 17, 17), dtype=torch.bool)
+    l_s, m_s = surface_decoder_loss(
+        pred, enc3_t, cidx, frm, gt_pts, gt_val,
+        curvature_weight_alpha=1.5, tail_weight=0.35, tail_frac=0.15,
+    )
+    l_d, _ = discovered_surface_consistency_loss(pred, enc3_t, cidx)
+    (l_s + 0.15 * l_d).backward()
+    assert torch.isfinite(l_s) and torch.isfinite(l_d)
+    assert "err_n_p90" in m_s and "err_n_p95" in m_s
+    assert m3.refine_delta[2].weight.grad is not None and torch.isfinite(m3.refine_delta[2].weight.grad).all()
+
+
+def test_residual_discovery_and_tiled_inference():
+    """Residual pass catches uncovered wraps with zero overlap, and tiled inference merges global coords."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import rasterize_surfaces_occupancy
+
+    side = 64
+    xs = [16, 32, 48]
+    band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
+    normal_zyx = torch.zeros((1, 3, side, side, side), dtype=torch.float32)
+    normal_zyx[:, 2] = 1.0
+    emb = torch.zeros((1, 32, side, side, side), dtype=torch.float32)
+    x_coord = torch.arange(side, dtype=torch.float32)
+    phase = ((x_coord - 16.0) / 16.0)[None, None, None, None, :].expand(1, 1, side, side, side).clone()
+    for wi, cx in enumerate(xs):
+        band_p[:, :, 10:54, 10:54, cx - 1 : cx + 2] = 0.92
+        x0 = 0 if wi == 0 else (xs[wi - 1] + cx) // 2
+        x1 = side if wi == len(xs) - 1 else (cx + xs[wi + 1]) // 2
+        emb[:, wi, :, :, x0:x1] = 1.0
+
+    # Dummy lightweight model overriding encode_cube + decode_windings to test residual + tiling deterministically
+    model = AtlasSurfaceModel(
+        winding_ckpt=None, dim=128, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=4.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0), (-1.0, 0.0, 1.0)),
+        refine_caps=(4.0, 2.0), pretrained_atlas=False, freeze_encoder=True,
+    )
+    model.encode_cube = lambda ct_b: {
+        "band_p": band_p.to(ct_b.device),
+        "normal_zyx": normal_zyx.to(ct_b.device),
+        "embedding": emb.to(ct_b.device),
+        "phase": phase.to(ct_b.device),
+    }
+
+    def _mock_decode(enc, cube_idx, anchor_zyx, frame_zyx, phi_m=None, emb_m=None):
+        pts = make_plane_grid_torch(anchor_zyx, frame_zyx, 9, 4.0)
+        val = torch.full((anchor_zyx.shape[0], 9, 9), 4.0, device=anchor_zyx.device)
+        return {
+            "pts_17": pts[:, ::2, ::2], "valid_17": val[:, ::2, ::2],
+            "pts_33_mid": pts, "valid_33_mid": val,
+            "pts_33": pts, "valid_33": val,
+            "pts_refine_steps": [pts, pts], "valid_refine_steps": [val, val],
+            "phi_m": phi_m, "emb_m": emb_m,
+        }
+
+    model.decode_windings = _mock_decode
+
+    # Force Pass 1 to find only 1 winding (max_windings=1); residual pass must pick up the remaining 2 wraps
+    # AND can also extend the oversized 44x44 sheet beyond the 32x32 mock grid with zero overlap!
+    inf_no_res = model.infer_cube_all_windings(
+        torch.zeros((side, side, side), dtype=torch.uint8),
+        border=4, min_vox=50, max_windings=1, residual_pass=False,
+    )
+    inf = model.infer_cube_all_windings(
+        torch.zeros((side, side, side), dtype=torch.uint8),
+        border=4, min_vox=50, max_windings=1, residual_pass=True, max_residual=4, residual_min_vox=40,
+    )
+    assert len(inf["windings"]) >= 3
+    assert sum(1 for w in inf["windings"] if not w["is_residual"]) == 1
+    assert sum(1 for w in inf["windings"] if w["is_residual"]) >= 2
+    found_phis = {round(float(w["phi_m"].item())) for w in inf["windings"]}
+    assert found_phis == {0, 1, 2}
+    occ0 = rasterize_surfaces_occupancy(
+        inf_no_res["pred"]["pts_33"], inf_no_res["pred"]["valid_33"].sigmoid() > 0.5, (side, side, side), dilate_radius=1.5
+    )
+    occ = rasterize_surfaces_occupancy(
+        inf["pred"]["pts_33"], inf["pred"]["valid_33"].sigmoid() > 0.5, (side, side, side), dilate_radius=1.5
+    )
+    cov0 = float(occ0[band_p[0, 0] > 0.5].float().mean().item())
+    cov1 = float(occ[band_p[0, 0] > 0.5].float().mean().item())
+    assert cov1 > cov0 + 0.40
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
+    audit = evaluate_cube_extraction(inf, [], [])
+    assert audit["cube_overlap"] == 0.0
+
+    # Tiled inference across a 96x64x64 volume with tile_side=64, stride=32 -> 2 tiles
+    tiled = model.infer_volume_tiled(
+        torch.zeros((96, 64, 64), dtype=torch.uint8),
+        tile_side=64, stride=32, cube_border_vx=4.0,
+        border=4, min_vox=50, max_windings=3, residual_pass=False,
+    )
+    assert tiled["n_tiles"] == 2
+    assert len(tiled["patches"]) == 6
+    max_z = max(float(p["pts_zyx"][p["valid"], 0].max().item()) for p in tiled["patches"])
+    assert max_z > 64.0  # second tile shifted into global Z coordinates!

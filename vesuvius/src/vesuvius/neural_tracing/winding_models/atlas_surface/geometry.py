@@ -1,6 +1,8 @@
 """Canonical surface frames, tifxyz grid resampling, and automatic all-winding discovery."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 from torch.nn import functional as F
@@ -199,32 +201,122 @@ def resample_tifxyz_to_canonical_grid(
 
 
 @torch.no_grad()
+def rasterize_surfaces_occupancy(
+    pts_g: torch.Tensor,
+    val_g: torch.Tensor,
+    shape_dhw: tuple[int, int, int],
+    *,
+    upsample_factor: int = 4,
+    dilate_radius: float = 1.5,
+) -> torch.Tensor:
+    """Rasterize valid decoded surface meshes into a 3D boolean occupancy grid, spherically dilated.
+
+    Args:
+        pts_g: (M, G, G, 3) surface grid coordinates in ZYX.
+        val_g: (M, G, G) boolean validity mask.
+        shape_dhw: (D, H, W) volume dimensions.
+        upsample_factor: Bilinear densification factor (4 turns 4-vx grid into 1-vx dense surface).
+        dilate_radius: Spherical dilation radius in voxels (<= 0 disables dilation).
+
+    Returns:
+        (D, H, W) bool tensor on pts_g.device.
+    """
+    d, h, w = (int(v) for v in shape_dhw)
+    device = pts_g.device
+    if pts_g.numel() == 0 or not bool(val_g.any()):
+        return torch.zeros((d, h, w), dtype=torch.bool, device=device)
+
+    pts_f = pts_g.float()
+    val_b = val_g.bool()
+    m, g, _, _ = pts_f.shape
+
+    dense_list = []
+    if upsample_factor > 1 and g > 1:
+        g_hi = (g - 1) * upsample_factor + 1
+        pts_hi = F.interpolate(
+            pts_f.permute(0, 3, 1, 2), size=(g_hi, g_hi), mode="bilinear", align_corners=True
+        ).permute(0, 2, 3, 1)
+        val_hi = (
+            F.interpolate(val_b[:, None].float(), size=(g_hi, g_hi), mode="bilinear", align_corners=True)[:, 0]
+            > 0.95
+        )
+        for wi in range(m):
+            if val_hi[wi].any():
+                dense_list.append(pts_hi[wi, val_hi[wi]])
+    else:
+        for wi in range(m):
+            if val_b[wi].any():
+                dense_list.append(pts_f[wi, val_b[wi]])
+
+    if not dense_list:
+        return torch.zeros((d, h, w), dtype=torch.bool, device=device)
+
+    all_mesh_pts = torch.cat(dense_list, dim=0)
+    iz = all_mesh_pts[:, 0].round().long()
+    iy = all_mesh_pts[:, 1].round().long()
+    ix = all_mesh_pts[:, 2].round().long()
+    in_b = (iz >= 0) & (iz < d) & (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+    if not bool(in_b.any()):
+        return torch.zeros((d, h, w), dtype=torch.bool, device=device)
+
+    occ = torch.zeros((1, 1, d, h, w), dtype=torch.float32, device=device)
+    occ[0, 0, iz[in_b], iy[in_b], ix[in_b]] = 1.0
+    if dilate_radius <= 0.0:
+        return occ[0, 0] > 0.5
+
+    rad_i = int(math.ceil(dilate_radius))
+    g1 = torch.arange(-rad_i, rad_i + 1, device=device, dtype=torch.float32)
+    gz, gy, gx = torch.meshgrid(g1, g1, g1, indexing="ij")
+    ker = ((gz * gz + gy * gy + gx * gx) <= (dilate_radius * dilate_radius + 1e-6)).float()[None, None]
+    return F.conv3d(occ, ker, padding=rad_i)[0, 0] > 0.5
+
+
+@torch.no_grad()
 def discover_windings_in_cube(
     band_p: torch.Tensor,
     normal_zyx: torch.Tensor,
     embedding: torch.Tensor,
     phase: torch.Tensor,
     *,
-    band_thresh: float = 0.55,
-    border: int = 8,
+    band_thresh: float | None = None,
+    border: int | None = None,
     phase_tol: float = 0.42,
     emb_cos_thresh: float = 0.50,
-    min_vox: int = 120,
-    max_windings: int = 24,
-    max_candidates: int = 12000,
+    min_vox: int | None = None,
+    max_windings: int | None = None,
+    max_candidates: int | None = None,
+    exclude_mask: torch.Tensor | None = None,
 ) -> list[dict[str, torch.Tensor]]:
-    """Automatically extract all distinct windings in a single 128^3 cube from AtlasWindingModel outputs."""
+    """Automatically extract distinct windings in a 128^3 or 192^3 cube from AtlasWindingModel outputs.
+
+    Defaults automatically adapt to cube size (>= 160^3 uses higher winding cap, denser candidate
+    budget, and tighter border margin so corner & dense-pack wraps are preserved). Optional
+    `exclude_mask` (D, H, W) bool skips already-covered voxels for residual re-seeding passes.
+    """
     d, h, w = band_p.shape
     device = band_p.device
+    large_cube = min(d, h, w) >= 160
+    b_thr = 0.50 if band_thresh is None else float(band_thresh)
+    brd = 4 if border is None else int(border)
+    m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
+    m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
+    m_cand = (24000 if large_cube else 12000) if max_candidates is None else int(max_candidates)
+
     inner = torch.zeros_like(band_p, dtype=torch.bool)
-    inner[border : d - border, border : h - border, border : w - border] = True
-    cand_zyx = torch.nonzero(inner & (band_p > band_thresh), as_tuple=False)
-    if cand_zyx.shape[0] < min_vox:
+    if brd > 0 and brd * 2 < min(d, h, w):
+        inner[brd : d - brd, brd : h - brd, brd : w - brd] = True
+    else:
+        inner[:] = True
+    cand_mask = inner & (band_p > b_thr)
+    if exclude_mask is not None:
+        cand_mask = cand_mask & (~exclude_mask.to(device=device, dtype=torch.bool))
+    cand_zyx = torch.nonzero(cand_mask, as_tuple=False)
+    if cand_zyx.shape[0] < m_vox:
         return []
 
     scale_factor = 1.0
-    if cand_zyx.shape[0] > max_candidates:
-        stride = max(1, cand_zyx.shape[0] // max_candidates)
+    if cand_zyx.shape[0] > m_cand:
+        stride = max(1, cand_zyx.shape[0] // m_cand)
         cand_zyx = cand_zyx[::stride]
         scale_factor = float(stride)
 
@@ -236,10 +328,10 @@ def discover_windings_in_cube(
     c_pts = cand_zyx.float()
 
     alive = torch.ones(c_pts.shape[0], dtype=torch.bool, device=device)
-    min_sub = max(16, int(round(min_vox / scale_factor)))
+    min_sub = max(12, int(round(m_vox / scale_factor)))
     windings = []
 
-    for _ in range(max_windings):
+    for _ in range(m_wind):
         rem = torch.nonzero(alive, as_tuple=False)[:, 0]
         if rem.numel() < min_sub:
             break

@@ -19,6 +19,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
     discover_windings_in_cube,
     grid_normals_torch,
     make_plane_grid_torch,
+    rasterize_surfaces_occupancy,
 )
 
 
@@ -139,13 +140,14 @@ class AtlasSurfaceModel(nn.Module):
         coarse_grid: int = 17,
         fine_grid: int = 33,
         spacing: float = 4.0,
-        refine_radii: tuple[tuple[float, ...], tuple[float, ...]] = (
+        refine_radii: tuple[tuple[float, ...], ...] = (
             (-4.0, -2.0, 0.0, 2.0, 4.0),
             (-4.0, -2.0, 0.0, 2.0, 4.0),
         ),
-        refine_caps: tuple[float, float] = (12.0, 12.0),
+        refine_caps: tuple[float, ...] = (12.0, 12.0),
         refine_channels: int = 128,
         refine_dilations: tuple[int, ...] = (1, 1, 1),
+        use_local_normal_input: bool = False,
         freeze_encoder: bool = True,
         trainable_blocks: int = 0,
         grad_checkpointing: bool = False,
@@ -159,7 +161,13 @@ class AtlasSurfaceModel(nn.Module):
         self.coarse_spacing = float(spacing * (fine_grid - 1) / (coarse_grid - 1))
         self.span_half = 0.5 * (fine_grid - 1) * spacing
         self.refine_radii = tuple(tuple(float(v) for v in r) for r in refine_radii)
-        self.refine_caps = (float(refine_caps[0]), float(refine_caps[1]))
+        self.refine_caps = tuple(float(v) for v in refine_caps)
+        if len(self.refine_radii) != len(self.refine_caps):
+            raise ValueError(
+                f"refine_radii ({len(self.refine_radii)}) and refine_caps ({len(self.refine_caps)}) must have same length"
+            )
+        self.num_refine = len(self.refine_radii)
+        self.use_local_normal_input = bool(use_local_normal_input)
         self.freeze_encoder = bool(freeze_encoder)
         self.grad_checkpointing = bool(grad_checkpointing)
 
@@ -205,17 +213,18 @@ class AtlasSurfaceModel(nn.Module):
         self.q_to_fine = nn.Conv2d(dim, 64, 1)
         rc = int(refine_channels)
         dils = tuple(int(d) for d in refine_dilations)
+        base_in_ch = 104 if self.use_local_normal_input else 101
         self.refiners = nn.ModuleList([
             nn.Sequential(
-                nn.Conv2d(101 + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
+                nn.Conv2d(base_in_ch + 4 * len(self.refine_radii[r_idx]), rc, 3, padding=1, bias=False),
                 *[_Res2dBlock(rc, dilation=d) for d in dils],
                 nn.GroupNorm(8, rc),
                 nn.SiLU(),
             )
-            for r_idx in range(2)
+            for r_idx in range(self.num_refine)
         ])
-        self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(2)])
-        self.refine_valid = nn.ModuleList([nn.Conv2d(rc, 1, 1) for _ in range(2)])
+        self.refine_delta = nn.ModuleList([nn.Conv2d(rc, 3, 1) for _ in range(self.num_refine)])
+        self.refine_valid = nn.ModuleList([nn.Conv2d(rc, 1, 1) for _ in range(self.num_refine)])
         for hd in self.refine_delta:
             nn.init.zeros_(hd.weight)
             nn.init.zeros_(hd.bias)
@@ -231,12 +240,18 @@ class AtlasSurfaceModel(nn.Module):
 
     def load_winding_checkpoint(self, ckpt_path: str | Path) -> int:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
+        raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
+        has_pref = any(k.startswith("winding.") for k in raw_sd)
+        sd = {k[len("winding."):]: v for k, v in raw_sd.items() if k.startswith("winding.")} if has_pref else raw_sd
         self.winding.load_state_dict(sd, strict=True)
         if "ema" in ckpt:
             pmap = dict(self.winding.named_parameters())
             for k, v in ckpt["ema"].items():
                 kc = k.replace("_orig_mod.", "")
+                if has_pref:
+                    if not kc.startswith("winding."):
+                        continue
+                    kc = kc[len("winding."):]
                 if kc in pmap:
                     pmap[kc].data.copy_(v)
         return int(ckpt.get("step", -1))
@@ -264,6 +279,17 @@ class AtlasSurfaceModel(nn.Module):
                 loaded += 1
             elif v.shape == own[k].shape:
                 own[k].copy_(v)
+                loaded += 1
+            elif (
+                v.ndim == 4
+                and own[k].ndim == 4
+                and v.shape[0] == own[k].shape[0]
+                and v.shape[2:] == own[k].shape[2:]
+                and v.shape[1] < own[k].shape[1]
+            ):
+                # Warm-start wider input conv (e.g., adding 3 local-normal channels) with zero-init extras
+                own[k].zero_()
+                own[k][:, : v.shape[1]].copy_(v)
                 loaded += 1
         return loaded
 
@@ -399,19 +425,20 @@ class AtlasSurfaceModel(nn.Module):
         c_tok = torch.stack((zz, yy, xx), dim=-1)
 
         out = torch.empty((m, 12, gd, gh, gw), device=device, dtype=torch.float32)
+        work_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         chunk = 8
         for s0 in range(0, m, chunk):
             s1 = min(m, s0 + chunk)
             ci = cube_idx[s0:s1]
-            em = emb_m[s0:s1].to(dtype=torch.bfloat16)
-            pm = phi_m[s0:s1].to(dtype=torch.bfloat16)
+            em = emb_m[s0:s1].to(dtype=work_dtype)
+            pm = phi_m[s0:s1].to(dtype=work_dtype)
             anc = anchor_zyx[s0:s1]
             fr = frame_zyx[s0:s1]
 
-            bh = band_h[ci].to(dtype=torch.bfloat16)
-            eh = emb_h[ci].to(dtype=torch.bfloat16)
-            ph = phase_h[ci].to(dtype=torch.bfloat16)
-            nh = normal_h[ci].to(dtype=torch.bfloat16)
+            bh = band_h[ci].to(dtype=work_dtype)
+            eh = emb_h[ci].to(dtype=work_dtype)
+            ph = phase_h[ci].to(dtype=work_dtype)
+            nh = normal_h[ci].to(dtype=work_dtype)
 
             cos_h = torch.einsum("kczyx,kc->kzyx", eh, em).unsqueeze(1)
             dphi_h = (ph - pm[:, None, None, None, None]).clamp(-4.0, 4.0)
@@ -528,13 +555,17 @@ class AtlasSurfaceModel(nn.Module):
 
         pts_steps = []
         valid_steps = []
-        for r_idx in range(2):
+        for r_idx in range(self.num_refine):
             n_loc = grid_normals_torch(pts_f.detach(), nn_m)
             prof = self._sample_normal_profile(
                 enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx]
             )
             disp_loc = torch.einsum("mij,muvj->miuv", frame_zyx, (pts_f.detach() - p_init_f) / self.span_half)
-            inp = torch.cat((q_fine, prof, uv_f, disp_loc), dim=1)
+            if self.use_local_normal_input:
+                n_loc_frame = torch.einsum("mij,muvj->miuv", frame_zyx, n_loc)
+                inp = torch.cat((q_fine, prof, uv_f, disp_loc, n_loc_frame), dim=1)
+            else:
+                inp = torch.cat((q_fine, prof, uv_f, disp_loc), dim=1)
             h_f = self.refiners[r_idx](inp)
             dd = self.refine_caps[r_idx] * torch.tanh(self.refine_delta[r_idx](h_f)).permute(0, 2, 3, 1)
             pts_f = (
@@ -552,41 +583,221 @@ class AtlasSurfaceModel(nn.Module):
             "valid_17": valid_c,
             "pts_33_mid": pts_steps[0],
             "valid_33_mid": valid_steps[0],
-            "pts_33": pts_steps[1],
-            "valid_33": valid_steps[1],
+            "pts_33": pts_steps[-1],
+            "valid_33": valid_steps[-1],
+            "pts_refine_steps": pts_steps,
+            "valid_refine_steps": valid_steps,
             "phi_m": phi_m,
             "emb_m": emb_m,
         }
+
+    def _decode_winding_list(
+        self, enc: dict[str, torch.Tensor], windings: list[dict[str, torch.Tensor]], device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        m = len(windings)
+        cube_idx = torch.zeros(m, dtype=torch.long, device=device)
+        anchor_zyx = torch.stack([w["anchor_zyx"] for w in windings], dim=0)
+        frame_zyx = torch.stack([w["frame_zyx"] for w in windings], dim=0)
+        phi_m = torch.stack([w["phi_m"] for w in windings], dim=0)
+        emb_m = torch.stack([w["emb_m"] for w in windings], dim=0)
+        return self.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
 
     @torch.no_grad()
     def infer_cube_all_windings(
         self,
         ct_single: torch.Tensor,
         *,
-        band_thresh: float = 0.55,
-        min_vox: int = 120,
-        max_windings: int = 24,
+        band_thresh: float | None = None,
+        border: int | None = None,
+        min_vox: int | None = None,
+        max_windings: int | None = None,
+        max_candidates: int | None = None,
+        residual_pass: bool = True,
+        max_residual: int = 16,
+        residual_dilate_vx: float = 2.2,
+        residual_trim_vx: float = 1.6,
+        residual_min_vox: int = 60,
+        residual_min_new_verts: int = 24,
     ) -> dict[str, object]:
-        """Single-cube unprompted inference: discover ALL windings in a cube and decode all surfaces."""
+        """Single-cube unprompted inference: discover ALL windings in a cube and decode all surfaces.
+
+        When `residual_pass=True`, performs a second discovery pass over band voxels left uncovered
+        by Pass 1 (e.g. diagonal corners outside a 192x192 plane span, strongly curved >60 deg folds,
+        or small corner wraps), trims residual vertices within `residual_trim_vx` of already-decoded
+        surfaces to keep inter-sheet overlap near zero, and appends patches adding >= `residual_min_new_verts`.
+        """
         ct_b = ct_single[None] if ct_single.ndim == 3 else ct_single
         enc = self.encode_cube(ct_b)
+        band_3d = enc["band_p"][0, 0]
+        norm_3d = enc["normal_zyx"][0]
+        emb_3d = enc["embedding"][0]
+        phase_3d = enc["phase"][0, 0]
+        d, h, w = band_3d.shape
+        device = ct_b.device
+
         windings = discover_windings_in_cube(
-            enc["band_p"][0, 0],
-            enc["normal_zyx"][0],
-            enc["embedding"][0],
-            enc["phase"][0, 0],
+            band_3d,
+            norm_3d,
+            emb_3d,
+            phase_3d,
             band_thresh=band_thresh,
+            border=border,
             min_vox=min_vox,
             max_windings=max_windings,
+            max_candidates=max_candidates,
         )
         if not windings:
             return {"enc": enc, "windings": [], "pred": None}
-        m = len(windings)
-        device = ct_b.device
-        cube_idx = torch.zeros(m, dtype=torch.long, device=device)
-        anchor_zyx = torch.stack([w["anchor_zyx"] for w in windings], dim=0)
-        frame_zyx = torch.stack([w["frame_zyx"] for w in windings], dim=0)
-        phi_m = torch.stack([w["phi_m"] for w in windings], dim=0)
-        emb_m = torch.stack([w["emb_m"] for w in windings], dim=0)
-        pred = self.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
+        for w_item in windings:
+            w_item["is_residual"] = False
+        pred = self._decode_winding_list(enc, windings, device)
+
+        if residual_pass and max_residual > 0:
+            val_p1 = pred["valid_33"].float().sigmoid() > 0.5
+            cov_seed = rasterize_surfaces_occupancy(
+                pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_dilate_vx
+            )
+            res_windings = discover_windings_in_cube(
+                band_3d,
+                norm_3d,
+                emb_3d,
+                phase_3d,
+                band_thresh=band_thresh,
+                border=border,
+                min_vox=residual_min_vox,
+                max_windings=max_residual,
+                max_candidates=max_candidates,
+                exclude_mask=cov_seed,
+            )
+            if res_windings:
+                pred_r = self._decode_winding_list(enc, res_windings, device)
+                cov_trim = rasterize_surfaces_occupancy(
+                    pred["pts_33"], val_p1, (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
+                )
+                pts_r = pred_r["pts_33"].float()
+                val_r_logits = pred_r["valid_33"].clone()
+                val_r_bool = val_r_logits.float().sigmoid() > 0.5
+
+                keep_idx: list[int] = []
+                # Process larger residual patches first
+                order = sorted(range(len(res_windings)), key=lambda i: int(val_r_bool[i].sum().item()), reverse=True)
+                for ri in order:
+                    vr = val_r_bool[ri]
+                    if int(vr.sum().item()) < residual_min_new_verts:
+                        continue
+                    pr = pts_r[ri]
+                    iz = pr[..., 0].round().long()
+                    iy = pr[..., 1].round().long()
+                    ix = pr[..., 2].round().long()
+                    in_b = (iz >= 0) & (iz < d) & (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+                    hit = torch.zeros_like(vr)
+                    if bool(in_b.any()):
+                        hit[in_b] = cov_trim[iz[in_b], iy[in_b], ix[in_b]]
+                    new_mask = vr & (~hit)
+                    if int(new_mask.sum().item()) < residual_min_new_verts:
+                        continue
+                    # Trim overlapping vertices cleanly so residual meshes never double-layer Pass 1
+                    val_r_logits[ri] = torch.where(hit, torch.full_like(val_r_logits[ri], -10.0), val_r_logits[ri])
+                    cov_trim = cov_trim | rasterize_surfaces_occupancy(
+                        pts_r[ri : ri + 1], new_mask[None], (d, h, w), upsample_factor=4, dilate_radius=residual_trim_vx
+                    )
+                    keep_idx.append(ri)
+
+                if keep_idx:
+                    pred_r["valid_33"] = val_r_logits
+                    if "valid_refine_steps" in pred_r and pred_r["valid_refine_steps"]:
+                        pred_r["valid_refine_steps"][-1] = val_r_logits
+                    sel_t = torch.tensor(keep_idx, dtype=torch.long, device=device)
+                    for ri in keep_idx:
+                        res_windings[ri]["is_residual"] = True
+                        windings.append(res_windings[ri])
+                    merged: dict[str, object] = {}
+                    for k, v in pred.items():
+                        if isinstance(v, list):
+                            merged[k] = [torch.cat((a, b[sel_t]), dim=0) for a, b in zip(v, pred_r[k])]
+                        elif torch.is_tensor(v):
+                            merged[k] = torch.cat((v, pred_r[k][sel_t]), dim=0)
+                        else:
+                            merged[k] = v
+                    pred = merged
+
         return {"enc": enc, "windings": windings, "pred": pred}
+
+    @torch.no_grad()
+    def infer_volume_tiled(
+        self,
+        ct_vol: torch.Tensor,
+        *,
+        tile_side: int | None = None,
+        stride: int | None = None,
+        cube_border_vx: float = 8.0,
+        min_valid_verts: int = 24,
+        residual_pass: bool = True,
+        **infer_kwargs,
+    ) -> dict[str, object]:
+        """Run overlapping-cube tiled inference across a (D, H, W) CT subvolume.
+
+        Eliminates single-cube boundary dropoff and diagonal truncation by tiling with overlap
+        (default 50% stride) and trimming vertices within `cube_border_vx` of interior tile faces.
+        Returns global-coordinate surface patches plus tile metadata.
+        """
+        if ct_vol.ndim != 3:
+            raise ValueError(f"Expected 3D (D, H, W) CT volume, got shape {tuple(ct_vol.shape)}")
+        d_tot, h_tot, w_tot = (int(v) for v in ct_vol.shape)
+        ts = int(tile_side if tile_side is not None else round((self.fine_grid - 1) * self.spacing))
+        st = int(stride if stride is not None else ts // 2)
+        if min(d_tot, h_tot, w_tot) < ts:
+            raise ValueError(f"Volume shape {(d_tot, h_tot, w_tot)} smaller than tile_side={ts}")
+
+        def _tile_starts(length: int) -> list[int]:
+            if length <= ts:
+                return [0]
+            starts = list(range(0, length - ts + 1, st))
+            if starts[-1] != length - ts:
+                starts.append(length - ts)
+            return starts
+
+        zs = _tile_starts(d_tot)
+        ys = _tile_starts(h_tot)
+        xs = _tile_starts(w_tot)
+
+        device = next(self.parameters()).device
+        patches: list[dict[str, object]] = []
+        n_tiles = 0
+        for z0 in zs:
+            for y0 in ys:
+                for x0 in xs:
+                    n_tiles += 1
+                    tile = ct_vol[z0 : z0 + ts, y0 : y0 + ts, x0 : x0 + ts].to(device=device, non_blocking=True)
+                    inf = self.infer_cube_all_windings(tile, residual_pass=residual_pass, **infer_kwargs)
+                    pred = inf["pred"]
+                    if pred is None:
+                        continue
+                    pts = pred["pts_33"].float()
+                    val = pred["valid_33"].float().sigmoid() > 0.5
+                    # Trim only faces that are interior to the full volume (keep outer volume faces)
+                    z_lo = cube_border_vx if z0 > 0 else 0.0
+                    z_hi = (ts - 1.0 - cube_border_vx) if (z0 + ts) < d_tot else (ts - 1.0)
+                    y_lo = cube_border_vx if y0 > 0 else 0.0
+                    y_hi = (ts - 1.0 - cube_border_vx) if (y0 + ts) < h_tot else (ts - 1.0)
+                    x_lo = cube_border_vx if x0 > 0 else 0.0
+                    x_hi = (ts - 1.0 - cube_border_vx) if (x0 + ts) < w_tot else (ts - 1.0)
+                    in_keep = (
+                        (pts[..., 0] >= z_lo) & (pts[..., 0] <= z_hi)
+                        & (pts[..., 1] >= y_lo) & (pts[..., 1] <= y_hi)
+                        & (pts[..., 2] >= x_lo) & (pts[..., 2] <= x_hi)
+                    )
+                    val_kept = val & in_keep
+                    offset = torch.tensor([z0, y0, x0], dtype=torch.float32, device=device)
+                    for wi, w_meta in enumerate(inf["windings"]):
+                        if int(val_kept[wi].sum().item()) < min_valid_verts:
+                            continue
+                        patches.append({
+                            "pts_zyx": (pts[wi] + offset[None, None, :]).cpu(),
+                            "valid": val_kept[wi].cpu(),
+                            "phi_m": float(pred["phi_m"][wi].item()),
+                            "emb_m": pred["emb_m"][wi].detach().float().cpu(),
+                            "tile_origin_zyx": (z0, y0, x0),
+                            "is_residual": bool(w_meta.get("is_residual", False)),
+                        })
+        return {"patches": patches, "n_tiles": n_tiles, "tile_side": ts, "stride": st}
