@@ -15,7 +15,9 @@
 #include <process.h>
 
 #include <algorithm>
+#include <cstring>
 #include <random>
+#include <vector>
 
 #ifndef O_ACCMODE  // not in the Microsoft <fcntl.h>
 #define O_ACCMODE (O_RDONLY | O_WRONLY | O_RDWR)
@@ -122,13 +124,43 @@ int fsync(int fd) { return ::_commit(fd); }
 
 void sync_directory(const std::filesystem::path&, const std::string&) {}
 
+namespace {
+// SetFileInformationByHandle, for a rename or a removal.
+bool set_file_information(const std::filesystem::path& path, FILE_INFO_BY_HANDLE_CLASS kind, void* info, std::size_t size)
+{
+    const HANDLE file = ::CreateFileW(path.c_str(), DELETE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool done = ::SetFileInformationByHandle(file, kind, info, static_cast<DWORD>(size));
+    ::CloseHandle(file);
+    return done;
+}
+
+// rename(2), on NTFS: `to` may be open through open_file, which keeps reading the old file.
+bool posix_rename(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    const DWORD bytes = static_cast<DWORD>(to.native().size() * sizeof(wchar_t));
+    std::vector<FILE_RENAME_INFO> buffer(1 + bytes / sizeof(FILE_RENAME_INFO) + 1);
+    buffer[0].Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    buffer[0].FileNameLength = bytes;
+    std::memcpy(buffer[0].FileName, to.c_str(), bytes);
+    return set_file_information(from, FileRenameInfoEx, buffer.data(), buffer.size() * sizeof(FILE_RENAME_INFO));
+}
+}  // namespace
+
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable)
 {
     const DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0);
-    if (!::MoveFileExW(from.c_str(), to.c_str(), flags)) {
-        const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
+    if (::MoveFileExW(from.c_str(), to.c_str(), flags)) return;
+    const std::error_code error(static_cast<int>(::GetLastError()), std::system_category());
+    // MoveFileEx does not replace a file that is open.
+    if (durable || !posix_rename(from, to))
         throw std::filesystem::filesystem_error("cannot replace file", from, to, error);
-    }
+}
+
+bool unlink_file(const std::filesystem::path& path)
+{
+    FILE_DISPOSITION_INFO_EX info{FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+    return set_file_information(path, FileDispositionInfoEx, &info, sizeof info);
 }
 
 int fstat(int fd, FileStat& out)

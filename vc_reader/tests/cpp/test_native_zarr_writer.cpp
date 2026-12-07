@@ -9,6 +9,7 @@
 #include "vc_reader/native/reader_types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <future>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -443,6 +445,45 @@ void concurrentShards(const fs::path& root)
                 chunk == std::vector<uint8_t>(8, uint8_t(1 + t + 8 * 19)), "concurrent distinct chunks retain every update");
     }
 }
+
+// A shard is rewritten and removed while readers have it open. They keep what they opened.
+void shardsWhileRead(const fs::path& root)
+{
+    vcr::zarr::CreateOptions o;
+    o.version = 3; o.shape = {4, 4, 4}; o.chunks = {2, 2, 2}; o.shardShape = o.shape;
+    o.compressor = "none";
+    auto w = vcr::zarr::Writer::create(root / "while-read", o);
+    const auto& v3 = *w.meta().v3;
+    const vcr::ShardLayout layout(v3.shards, v3.indexEnd, v3.indexCrc, w.meta().chunkBytes());
+    const vcr::Index key{0, 0, 0}, neighbor{1, 1, 1};
+    const auto file = w.chunkPath(key);
+    const std::vector<uint8_t> ones(8, 1), twos(8, 2);
+    std::vector<uint8_t> body;
+
+    w.writeChunk(key, ones.data(), ones.size());
+    vcr::LocalShard before(file, layout);
+    w.writeChunk(key, twos.data(), twos.size());
+    require(before.readEntry(0, body) && body == ones, "an open shard keeps its chunk when the shard is rewritten");
+    vcr::LocalShard after(file, layout);
+    require(w.removeChunk(key) && !fs::exists(file), "an open shard can be removed");
+    require(after.readEntry(0, body) && body == twos, "an open shard keeps its chunk when the shard is removed");
+    w.writeChunk(key, ones.data(), ones.size());
+    require(w.chunkExists(key), "a removed shard's name is free at once");
+
+    std::atomic<int> failedReads = 0;
+    {
+        std::jthread reader([&, opened = w.openReader()](std::stop_token stop) {
+            while (!stop.stop_requested()) try {
+                failedReads += read(*opened.array, key, {2, 2, 2}, 1) != ones;
+            } catch (const std::exception&) {
+                ++failedReads;
+            }
+        });
+        for (int i = 0; i < 400; ++i)
+            w.writeChunk(neighbor, (i % 2 ? ones : twos).data(), 8);
+    }
+    require(failedReads == 0, "reads during 400 rewrites of a shard");
+}
 void pyramids(const fs::path& root)
 {
     // A 2x2x1-style pyramid (Z kept) of an odd-shaped volume spanning output chunks.
@@ -645,7 +686,7 @@ static void packbitsFilter(const fs::path& root)
                 writer.writeRegion({0, 0, 0}, {2, 5, 3}, data.data());
                 require(read(writer.reader(), {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits round trip");
                 vcr::zarr::OpenOptions open;
-                auto opened = vcr::zarr::openArray(path, open);
+                auto opened = vcr::zarr::openArray(path.string(), open);
                 require(read(*opened.array, {0, 0, 0}, {2, 5, 3}, 1) == data, "packbits read through a new array");
                 auto like = vcr::zarr::createOptionsLike(writer.meta());
                 require(like.packbits, "createOptionsLike keeps packbits");
@@ -859,6 +900,7 @@ int main()
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
         concurrentShards(root);
+        shardsWhileRead(root);
         pyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {

@@ -2,7 +2,6 @@
 #pragma once
 #include "chunk_io.hpp"
 #include <array>
-#include <fstream>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -95,25 +94,20 @@ public:
     }
 };
 
-// Keep index and payload on the same opened file across atomic replacements.
+// Keep index and payload on the same opened file across atomic replacements
+// (platform::open_file allows those on Windows too).
 class LocalShard {
 public:
     LocalShard(const std::filesystem::path& path, const ShardLayout& layout)
-        : layout_(layout)
+        : layout_(layout), file_(File::open_read(utf8String(path)))
     {
-        errno = 0;
-        file_.open(path, std::ios::binary);
-        if (!file_) {
-            // Use the failed open's result: checking existence afterward races
-            // a writer publishing the first version of this shard.
-            if (errno == ENOENT) return;
-            throw std::runtime_error("cannot open shard " + utf8String(path));
-        }
-        file_.seekg(0, std::ios::end);
-        const auto size = file_.tellg();
-        if (size < 0 || std::uint64_t(size) < layout_.indexBytes)
+        if (!file_) return;
+        platform::FileStat stat;
+        if (platform::fstat(file_.fd(), stat) != 0)
+            throw std::system_error(errno, std::generic_category(), "stat " + utf8String(path));
+        total = std::uint64_t(stat.size);
+        if (total < layout_.indexBytes)
             throw std::runtime_error("truncated shard index");
-        total = std::uint64_t(size);
         read(layout_.indexEnd ? total - layout_.indexBytes : 0, layout_.indexBytes, index);
         layout_.validate(index, total);
     }
@@ -131,10 +125,10 @@ public:
     {
         if (offset > total || length > total-offset)
             throw std::runtime_error("shard range exceeds opened file");
-        file_.seekg(std::streamoff(offset));
-        file_.read(reinterpret_cast<char*>(destination), std::streamsize(length));
-        if (!file_) throw std::runtime_error("truncated shard payload");
+        pread_exact(file_.fd(), destination, length, std::int64_t(offset), "shard");
     }
+
+    void close() { file_ = File(); }
 
     std::vector<std::uint8_t> index;
     std::uint64_t total = 0;
@@ -146,6 +140,6 @@ private:
         readRange(offset, length, body.data());
     }
     const ShardLayout& layout_;
-    std::ifstream file_;
+    File file_;
 };
 }  // namespace vcr
