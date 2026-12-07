@@ -2271,11 +2271,11 @@ private:
             session.plan_position(path, inner);
             tails.add(i / group, std::move(path), inner);
         }
-        std::vector<BatchSlot> slots(work.size());
+        std::vector<BatchSlot> chunks(work.size());
         pool_->parallel_for((work.size() + group - 1) / group, [&](std::size_t g) {
             const auto first = g * group, last = std::min(work.size(), first + group);
             pool_->parallel_for(last - first, [&](std::size_t j) {
-                auto& slot = slots[first + j];
+                auto& slot = chunks[first + j];
                 const auto& w = work[first + j];
                 try {
                     slot.key = key(w.idx);
@@ -2304,7 +2304,7 @@ private:
             });
             std::vector<std::size_t> owned;
             for (auto i = first; i < last; ++i)
-                if (slots[i].claim && slots[i].claim->owner())
+                if (chunks[i].claim && chunks[i].claim->owner())
                     owned.push_back(i);
             // One request batch per group, as without tails: a tail joins the ranges of the
             // group that requests it, however many chunks that group has of the shard.
@@ -2312,10 +2312,10 @@ private:
             if (!part.empty()) {
                 std::vector<std::string> keys;
                 for (const auto i : part)
-                    keys.push_back(slots[i].key);
+                    keys.push_back(chunks[i].key);
                 try {
                     source_->read_batch(keys, *pool_, [&](std::size_t j, ZarrStorage::BatchChunkResult result) {
-                        auto& slot = slots[part[j]];
+                        auto& slot = chunks[part[j]];
                         if (result.error) {
                             fail_slot(slot, result.error);
                             return;
@@ -2335,13 +2335,13 @@ private:
                 } catch (...) {
                     const auto error = std::current_exception();
                     for (const auto i : part)
-                        if (slots[i].claim) fail_slot(slots[i], error);
+                        if (chunks[i].claim) fail_slot(chunks[i], error);
                 }
             }
         });
-        if (std::any_of(slots.begin(), slots.end(), [](const BatchSlot& slot) { return bool(slot.claim); })) {
+        if (std::any_of(chunks.begin(), chunks.end(), [](const BatchSlot& slot) { return bool(slot.claim); })) {
             pool_->parallel_for(work.size(), [&](std::size_t i) {
-                auto& slot = slots[i];
+                auto& slot = chunks[i];
                 if (!slot.claim)
                     return;
                 try {
@@ -2355,7 +2355,7 @@ private:
                 }
             });
         }
-        for (const auto& slot : slots)
+        for (const auto& slot : chunks)
             if (slot.error) std::rethrow_exception(slot.error);
     }
 
