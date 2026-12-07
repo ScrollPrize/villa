@@ -138,7 +138,10 @@ TEST_CASE("Many clients keep at most kMaxIdle handles open")
 
 TEST_CASE("A burst beyond kMaxIdle is cut back to kMaxIdle when it ends")
 {
-    SlowServer slow(std::chrono::milliseconds(400));
+    // Each request is held long enough that the whole burst is in flight at
+    // once even on a small CI runner, where starting kBurst threads and
+    // connections takes most of a second.
+    SlowServer slow(std::chrono::milliseconds(2000));
     const auto before = openDescriptors();
     constexpr int kBurst = static_cast<int>(kMaxIdle) + 36;
     vcr::HttpClient wide(localOptions(kBurst));

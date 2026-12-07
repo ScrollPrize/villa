@@ -101,3 +101,4 @@ dinovol/cufile.log
 /dinovol/outputs
 /dinovol/perf_results
 /volume-cartographer/benchmarks/saved
+*.log
