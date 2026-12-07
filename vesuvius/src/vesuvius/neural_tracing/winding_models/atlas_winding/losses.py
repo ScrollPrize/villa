@@ -307,7 +307,7 @@ def winding_count_and_teacher_loss(
     *,
     dense_weight: float = 0.25,
     pair_weight: float = 1.0,
-    min_wrap_thickness_vx: float = 5.0,
+    min_wrap_thickness_vx: float = 2.8,
     snap_gate: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Anchor winding counts using teacher (or detached student after handoff) + band peaks + bounds."""

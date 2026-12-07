@@ -491,7 +491,7 @@ def winding_completeness_loss(
     *,
     spacing: float = 5.0,
     band_thresh: float = 0.52,
-    emb_cos_thresh: float = 0.72,
+    emb_cos_thresh: float = 0.62,
     dphi_thresh: float = 0.28,
     max_vox_per_sheet: int = 256,
     max_pull_dist: float = 48.0,

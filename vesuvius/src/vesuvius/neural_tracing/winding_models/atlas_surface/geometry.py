@@ -144,7 +144,7 @@ def resample_tifxyz_to_canonical_grid(
     grid_size: int = 33,
     spacing: float = 4.0,
     side: int = 128,
-    border: float = 2.0,
+    border: float = 3.0,
     max_quad_edge: float = 35.0,
     normal_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
