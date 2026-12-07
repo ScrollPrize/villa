@@ -1837,10 +1837,35 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<DevChunk> dc(nsc);
     std::vector<std::size_t> per(nsc);
     for (std::size_t s = 0; s < nsc; ++s) per[s] = static_cast<std::size_t>(chunks[s].win_rows) * I.scans[s].traj.det_cols;
+    // Not prefetched, after the held chunk: its bottom 2m + 1 rows of the projections both share are moved to the top
+    // of their slots in `pinned` itself, and only the new rows are read (shared[s]: the first that many projections).
+    // Moved in ascending order, each to end before the next one's source (so no move overwrites rows still to move);
+    // skipped where that does not hold, the rows differ or `pinned` would grow (and lose them).
+    const int ov = 2 * m + 1 + 2 * I.z_pad;
+    const bool chained = !prefetched && reuse_overlap && held.m == m && held.hi == h_lo && held.p0.size() == nsc;
+    std::vector<int> shared(nsc, 0);
+    if (!prefetched) held.m = -1;   // (held again once `pinned` is complete)
     for (std::size_t s = 0; s < nsc; ++s) {
         const auto& c = chunks[s].cs;
         if (!prefetched) {
-            pinned[s].ensure(std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, DY, m) : 0) * per[s]);
+            const std::size_t need = std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, DY, m) : 0) * per[s];
+            const int a = c.p0, b = chained ? std::min(c.p1, held.p1[s]) : a;
+            if (b > a && c.p0 >= held.p0[s] && need <= pinned[s].size()) {
+                const std::size_t cols = I.scans[s].traj.det_cols, dy_old = held.hi - held.lo, per_old = (dy_old + ov) * cols;
+                const auto src = [&](int k) { return static_cast<std::size_t>(k - held.p0[s]) * per_old + dy_old * cols; };
+                const auto dst = [&](int k) { return static_cast<std::size_t>(k - c.p0) * per[s]; };
+                bool ok = true;
+                for (int k = a; ok && k < b; ++k)
+                    ok = c.row0[k - c.p0] == held.row0[s][k - held.p0[s]] + static_cast<int>(dy_old) &&
+                         (k + 1 == b || dst(k) + ov * cols <= src(k + 1));
+                if (ok) {
+                    uint16_t* p = pinned[s].data();
+                    for (int k = a; k < b; ++k) std::memmove(p + dst(k), p + src(k), ov * cols * sizeof(uint16_t));
+                    shared[s] = b - a;
+                }
+            }
+            if (timing) dbg->stats["overlap_reused"] += shared[s];
+            pinned[s].ensure(need);
             tick("alloc");
         }
         dc[s].row0.upload(c.row0.data(), c.row0.size());
@@ -1908,12 +1933,15 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             d_raw[r][s].ensure(std::max<std::size_t>(1, max_count[s]) * per[s]);
             d_slot[r][s].ensure(static_cast<std::size_t>(chunks[s].cs.p1 - chunks[s].cs.p0));
         }
-    held.lo = h_lo; held.hi = h_hi; held.m = m;
-    held.p0.resize(nsc); held.p1.resize(nsc); held.row0.resize(nsc);
-    for (std::size_t s = 0; s < nsc; ++s) {
-        held.p0[s] = chunks[s].cs.p0; held.p1[s] = chunks[s].cs.p1;
-        held.row0[s] = chunks[s].cs.row0;
-    }
+    const auto hold = [&] {
+        held.lo = h_lo; held.hi = h_hi; held.m = m;
+        held.p0.resize(nsc); held.p1.resize(nsc); held.row0.resize(nsc);
+        for (std::size_t s = 0; s < nsc; ++s) {
+            held.p0[s] = chunks[s].cs.p0; held.p1[s] = chunks[s].cs.p1;
+            held.row0[s] = chunks[s].cs.row0;
+        }
+    };
+    if (prefetched) hold();
     // Not prefetched: a background thread reads the raw windows in the order the blocks need them, so the uploads and
     // the gridding start with the first block's projections (wait(b): block b's are in `pinned`).
     struct RawRead {
@@ -1938,16 +1966,24 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
                 for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
                 // Stream each block's projections directly into pinned[s] on this background thread (no duplicate
                 // prefetch_rows buffer or extra host-to-host memcpy).
+                // (shared projections: only the rows below the moved ones)
+                std::vector<std::vector<int32_t>> from(nsc);
+                for (std::size_t s = 0; s < nsc; ++s) {
+                    from[s] = chunks[s].win0;
+                    for (int k = 0; k < shared[s]; ++k) from[s][k] += ov;
+                }
                 auto read = [&](std::size_t s, int a0, int e0) {   // the unread projections of [a0, e0)
                     const auto& sd = I.scans[s];
                     const auto& c = chunks[s].cs;
                     for (int k = a0; k < e0;) {
                         if (got[s][k]) { ++k; continue; }
-                        const int k0 = k;
-                        while (k < e0 && !got[s][k]) got[s][k++] = 1;
+                        const int k0 = k, end = k < shared[s] ? std::min(e0, shared[s]) : e0, skip = k < shared[s] ? ov : 0;
+                        while (k < end && !got[s][k]) got[s][k++] = 1;
                         sd.reader->read_rows(sd.file_index.data() + c.p0 + k0, sd.frame_index.data() + c.p0 + k0,
-                                             chunks[s].win0.data() + k0, k - k0, chunks[s].win_rows,
-                                             pinned[s].data() + static_cast<std::size_t>(k0) * per[s]);
+                                             from[s].data() + k0, k - k0, chunks[s].win_rows - skip,
+                                             pinned[s].data() + static_cast<std::size_t>(k0) * per[s] +
+                                                 static_cast<std::size_t>(skip) * sd.traj.det_cols,
+                                             0, per[s]);
                     }
                 };
                 for (std::size_t b = 0; b <= plans.size(); ++b) {
@@ -2075,6 +2111,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     if (!prefetched) {
         raw_read.wait(plans.size());
         raw_read.t.join();
+        hold();
         if (want_next) start_prefetch(next_lo, next_hi, m);
     }
     if (progress) {
