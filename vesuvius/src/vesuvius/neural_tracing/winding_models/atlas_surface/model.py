@@ -27,6 +27,8 @@ def _sample_grouped_3d(
     vol_b: torch.Tensor,
     cube_idx: torch.Tensor,
     pts_zyx: torch.Tensor,
+    *,
+    padding_mode: str = "border",
 ) -> torch.Tensor:
     """Trilinearly sample vol_b (B, C, Z, Y, X) at pts_zyx (M, N, 3) without duplicating 3D volumes."""
     b, c, d, h, w = vol_b.shape
@@ -39,7 +41,7 @@ def _sample_grouped_3d(
     if b == 1:
         g = grid_all.reshape(1, m * n, 1, 1, 3)
         samp = F.grid_sample(
-            vol_b.float(), g, mode="bilinear", padding_mode="border", align_corners=True
+            vol_b.float(), g, mode="bilinear", padding_mode=padding_mode, align_corners=True
         )
         return samp[0, :, :, 0, 0].transpose(0, 1).reshape(m, n, c)
 
@@ -51,7 +53,7 @@ def _sample_grouped_3d(
         k = sel.numel()
         g = grid_all[sel].reshape(1, k * n, 1, 1, 3)
         samp = F.grid_sample(
-            vol_b[bi : bi + 1].float(), g, mode="bilinear", padding_mode="border", align_corners=True
+            vol_b[bi : bi + 1].float(), g, mode="bilinear", padding_mode=padding_mode, align_corners=True
         )
         out[sel] = samp[0, :, :, 0, 0].transpose(0, 1).reshape(k, n, c)
     return out
@@ -480,20 +482,30 @@ class AtlasSurfaceModel(nn.Module):
         n_flat = n_loc.reshape(m, n_pts, 3)
 
         all_pts = torch.cat([pts_flat + o * n_flat for o in offs], dim=1)
-        b_s = _sample_grouped_3d(enc["band_p"], cube_idx, all_pts)
-        p_s = _sample_grouped_3d(enc["phase"], cube_idx, all_pts)
-        e_s = _sample_grouped_3d(enc["embedding"], cube_idx, all_pts)
-        n_s = _sample_grouped_3d(enc["normal_zyx"], cube_idx, all_pts)
+        d_vol, h_vol, w_vol = enc["band_p"].shape[2:]
+        in_all = (
+            (all_pts[..., 0] >= 0.0) & (all_pts[..., 0] <= d_vol - 1.0)
+            & (all_pts[..., 1] >= 0.0) & (all_pts[..., 1] <= h_vol - 1.0)
+            & (all_pts[..., 2] >= 0.0) & (all_pts[..., 2] <= w_vol - 1.0)
+        ).unsqueeze(-1)
 
-        cos_s = (F.normalize(e_s, dim=-1, eps=1e-6) * emb_m[:, None, :]).sum(dim=-1, keepdim=True)
-        dphi_s = (p_s - phi_m[:, None, None]).clamp(-3.0, 3.0) / 3.0
+        b_s = _sample_grouped_3d(enc["band_p"], cube_idx, all_pts, padding_mode="zeros")
+        p_s = _sample_grouped_3d(enc["phase"], cube_idx, all_pts, padding_mode="border")
+        e_s = _sample_grouped_3d(enc["embedding"], cube_idx, all_pts, padding_mode="zeros")
+        n_s = _sample_grouped_3d(enc["normal_zyx"], cube_idx, all_pts, padding_mode="zeros")
+
+        cos_raw = (F.normalize(e_s, dim=-1, eps=1e-6) * emb_m[:, None, :]).sum(dim=-1, keepdim=True)
+        cos_s = torch.where(in_all, cos_raw, torch.zeros_like(cos_raw))
+        dphi_raw = (p_s - phi_m[:, None, None]).clamp(-3.0, 3.0) / 3.0
+        dphi_s = torch.where(in_all, dphi_raw, torch.ones_like(dphi_raw))
         n_rep = n_flat.repeat(1, len(offs), 1)
-        ncos_s = (F.normalize(n_s, dim=-1, eps=1e-6) * n_rep).sum(dim=-1, keepdim=True).abs()
+        ncos_raw = (F.normalize(n_s, dim=-1, eps=1e-6) * n_rep).sum(dim=-1, keepdim=True).abs()
+        ncos_s = torch.where(in_all, ncos_raw, torch.zeros_like(ncos_raw))
 
         prof = torch.cat((b_s, cos_s, dphi_s, ncos_s), dim=-1)
         prof = prof.reshape(m, len(offs), g, g, 4).permute(0, 1, 4, 2, 3).reshape(m, len(offs) * 4, g, g)
 
-        f0 = _sample_grouped_3d(enc["feat"], cube_idx, pts_flat)
+        f0 = _sample_grouped_3d(enc["feat"], cube_idx, pts_flat, padding_mode="zeros")
         f0 = f0.reshape(m, g, g, 32).permute(0, 3, 1, 2)
         return torch.cat((prof, f0), dim=1)
 

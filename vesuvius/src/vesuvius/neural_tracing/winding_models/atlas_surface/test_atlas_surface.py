@@ -590,3 +590,39 @@ def test_winding_completeness_loss_and_same_wrap_dups_metric():
     audit = evaluate_cube_extraction(inf_dup, [], [])
     assert audit["same_wrap_dups"] == 1.0
     assert audit["per_winding_cov"] < 0.65
+
+
+def test_normal_profile_zero_pads_outside_cube():
+    """Out-of-cube overhang vertices must see (band=0, cos=0, dphi=1, ncos=0, feat=0), never border-clamped papyrus."""
+    model = AtlasSurfaceModel(
+        winding_ckpt=None, dim=128, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True,
+    )
+    side = 32
+    enc = {
+        "band_p": torch.full((1, 1, side, side, side), 0.95),
+        "phase": torch.full((1, 1, side, side, side), 2.0),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+        "normal_zyx": torch.zeros((1, 3, side, side, side)),
+        "feat": torch.full((1, 32, side, side, side), 1.5),
+    }
+    enc["embedding"][:, 0] = 1.0
+    enc["normal_zyx"][:, 2] = 1.0
+    pts = torch.tensor([[[[16.0, 16.0, 16.0], [-10.0, 16.0, 16.0]], [[16.0, 16.0, 40.0], [16.0, 16.0, 16.0]]]])
+    n_loc = torch.tensor([[[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]]])
+    emb_m = torch.zeros((1, 8))
+    emb_m[0, 0] = 1.0
+    out = model._sample_normal_profile(enc, torch.tensor([0]), pts, n_loc, torch.tensor([2.0]), emb_m, (0.0,))
+    # Inside point: band=0.95, cos=1.0, dphi=0.0, ncos=1.0, feat=1.5
+    assert abs(float(out[0, 0, 0, 0].item()) - 0.95) < 1e-4
+    assert abs(float(out[0, 1, 0, 0].item()) - 1.0) < 1e-4
+    assert abs(float(out[0, 2, 0, 0].item()) - 0.0) < 1e-4
+    assert abs(float(out[0, 4, 0, 0].item()) - 1.5) < 1e-4
+    # Outside point: band=0, cos=0, dphi=1.0, ncos=0, feat=0
+    assert float(out[0, 0, 0, 1].item()) == 0.0
+    assert float(out[0, 1, 0, 1].item()) == 0.0
+    assert float(out[0, 2, 0, 1].item()) == 1.0
+    assert float(out[0, 3, 0, 1].item()) == 0.0
+    assert float(out[0, 4:, 0, 1].abs().max().item()) == 0.0
