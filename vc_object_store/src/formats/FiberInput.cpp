@@ -1,6 +1,8 @@
 #include "formats/GeometryInput.hpp"
 #include "vc_object_store/objects/FiberJson.hpp"
 #include "vc_object_store/Uuid.hpp"
+#include <algorithm>
+#include <cctype>
 #include <map>
 #include <set>
 namespace vc::objects::formats {
@@ -83,6 +85,34 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
     // as in the published fiber annotations; a collection's branch_file names no file beside it.
     // Reciprocal declarations are reconciled by the relationship importer.
     std::map<fs::path, std::string> fileUuids;
+    // A branch_file names its peer exactly: on a case-insensitive volume a
+    // spelling that differs only in case would open the same file under a
+    // second name and so a second identity. Only a directory entry with
+    // exactly that name counts, as on a case-sensitive volume.
+    std::map<fs::path, std::set<std::string>> entries;
+    const auto listed = [&](const fs::path& dir) -> const std::set<std::string>& {
+        auto found = entries.find(dir);
+        if (found == entries.end()) {
+            std::set<std::string> names;
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(dir, ec))
+                names.insert(entry.path().filename().string());
+            found = entries.emplace(dir, std::move(names)).first;
+        }
+        return found->second;
+    };
+    const auto peerExists = [&](const fs::path& peer) { return listed(peer.parent_path()).contains(peer.filename().string()); };
+    const auto absentMessage = [&](const fs::path& peer) {
+        std::string message = "branch target file is absent: " + peer.string();
+        auto lower = [](std::string text) {
+            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return text;
+        };
+        for (const auto& name : listed(peer.parent_path()))
+            if (lower(name) == lower(peer.filename().string()))
+                return message + " (a file named " + name + " differs only in case; branch_file names its peer exactly)";
+        return message;
+    };
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto source = fs::path(batch[i].object.storageRef);
         // Copy before appending peers, which can reallocate the batch.
@@ -95,8 +125,7 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
             for (auto branch : metadata.value(key, Json::array())) {
                 const bool byFile = legacy || (i >= embedded && !branch.contains("target_uuid") && branch.contains("branch_file"));
                 rewrite = rewrite || byFile;
-                // Looked up as written: case follows the file system, so a name differing only in
-                // case finds its peer on a case-insensitive volume (macOS default) and not on Linux.
+                // Looked up exactly as written, on every volume (see peerExists).
                 const auto peerPath = [&] {
                     return source.parent_path() / fs::path(branch.at("branch_file").get<std::string>()).filename();
                 };
@@ -104,9 +133,9 @@ std::vector<Prepared> fibers(const std::filesystem::path& path, const std::vecto
                 const bool known = !byFile && branch.contains("target_uuid") &&
                     (existing.contains(util::canonicalUuid(branch.at("target_uuid").get<std::string>())) ||
                      incoming.contains(util::canonicalUuid(branch.at("target_uuid").get<std::string>())));
-                if (!known && branch.contains("branch_file") && !fs::exists(peerPath())) {
+                if (!known && branch.contains("branch_file") && !peerExists(peerPath())) {
                     if (!options.dropDanglingBranches)
-                        throw std::runtime_error("branch target file is absent: " + peerPath().string());
+                        throw std::runtime_error(absentMessage(peerPath()));
                     auto record = branch;
                     record["declaration"] = key;
                     dropped.push_back(std::move(record));
