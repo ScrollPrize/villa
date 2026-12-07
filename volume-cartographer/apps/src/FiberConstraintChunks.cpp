@@ -215,6 +215,11 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
     const bool benchmark=cfg.value("saturated_chunk_benchmark",false);
     if(benchmark)databaseOptions.packedOptions.memoryStats=std::make_shared<vc::objects::PackedStoreMemoryStats>();
     const size_t workers=std::max<size_t>(1,extraction.parallelThreads);
+    // The loops below hand out stripes of a few fibers (or one slice): an equal share of the
+    // range per worker would leave the workers with short fibers or empty regions idle until
+    // the slowest share ends. The pool's size bounds the workers.
+    cv::setNumThreads(int(workers));
+    const double fiberStripes=std::max(1.,double(lines.size())/64.);
     if(!(size>0.)||!std::isfinite(size)||!(spacing>0.)||!std::isfinite(spacing))
         throw std::invalid_argument("Invalid spatial chunk dimensions or normal spacing");
     if(ids.size()!=lines.size() || extraction.crossQueryPrefix || extraction.extraPieceCutsBaseVoxels.size())
@@ -266,7 +271,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
             std::vector<vc::fiber_tracer::FiberStripChain> chains(lines.size());
             cv::parallel_for_(cv::Range(0,int(lines.size())),[&](const cv::Range& range){
                 for(int i=range.start;i<range.end;++i)chains[size_t(i)]=vc::fiber_tracer::fiberStripChain(polylines[size_t(i)],options);
-            },int(workers));
+            },fiberStripes);
             const double chainSeconds=elapsed(chainStarted);
             std::vector<cv::Vec3d> vertices;std::vector<std::pair<size_t,size_t>> owner;
             size_t vertexTotal=0;for(const auto& line:polylines)vertexTotal+=line.size();
@@ -336,7 +341,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                         }
                         sampled("axes_presence",done,slices,axesStarted);
                     }
-                },int(workers));
+                },double(slices));
             }
             // Wall time of the pass, split by the workers' time in each sampler.
             const double passSeconds=elapsed(axesStarted),workerSeconds=double(axesNanos+presenceNanos)*1e-9;
@@ -385,7 +390,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                     withAxisCount.fetch_add(nodesWithAxis);
                     double expected=weightSumTotal.load();while(!weightSumTotal.compare_exchange_weak(expected,expected+fiberWeight)){}
                 }
-            },int(workers));
+            },fiberStripes);
             size_t nodes=0;for(const auto& chain:chains)nodes+=chain.points.size();
             const size_t verticesWithAxis=verticesWithAxisCount.load(),withAxis=withAxisCount.load();const double weightSum=weightSumTotal.load();
             const double gatherSeconds=elapsed(gatherStarted);
@@ -450,7 +455,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                         const size_t i=size_t(fi);
                         nodesTotal+=vc::fiber_tracer::setFiberNeighbourTargets(chains[i],inferred[i],neighbourWeight,sigma,(*targets)[i]);
                     }
-                },int(workers));
+                },fiberStripes);
                 fusion["neighbours"]=Json{{"weight",neighbourWeight},{"sigma",sigma},{"nodes",nodesTotal.load()},{"for_unknown_fibers",unknown}};
             }
         }
@@ -503,7 +508,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                         samples[i].push_back({arc,samplePolylineArc(g,arc).point,n.normal,prediction});
                     }
                 }
-            },int(workers));
+            },fiberStripes);
         }
         if(cfg.contains("strip_targets_output")){
             // Diagnostic: every chain node's targets next to the solved normal. Doubles per
@@ -528,7 +533,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                             t.signedAxis[0],t.signedAxis[1],t.signedAxis[2],t.signedWeight,t.fixed?1.:0.});
                     }
                 }
-            },int(workers));
+            },fiberStripes);
             std::ofstream file(output,std::ios::binary);
             if(!file)throw std::runtime_error("cannot write "+output);
             for(const auto& r:rows)file.write(reinterpret_cast<const char*>(r.data()),std::streamsize(r.size()*sizeof(double)));

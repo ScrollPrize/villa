@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
@@ -89,6 +90,8 @@ Json run(const Json& cfg)
     const size_t workers = cfg.value("workers", size_t{32});
     const size_t batchFibers = cfg.value("batch_fibers", size_t{20000});
     if (!workers || !batchFibers) throw std::invalid_argument("workers and batch_fibers must be positive");
+    // The loops hand out fine stripes; the pool's size bounds the workers.
+    cv::setNumThreads(int(workers));
     const auto variant = parseVariant(cfg.value("variant", Json::object()));
     const std::filesystem::path input = cfg.at("database").get<std::string>(), output = cfg.at("result_store").get<std::string>();
     if (std::filesystem::exists(output)) throw std::invalid_argument("result_store exists: " + output.string());
@@ -154,33 +157,63 @@ Json run(const Json& cfg)
     for (size_t begin = 0; begin < queries.size(); begin += batchFibers, ++batches) {
         const auto batch = std::span(queries).subspan(begin, std::min(batchFibers, queries.size() - begin));
         auto t = Clock::now();
-        // The batch's query samples, then every fiber within the radius of them.
-        std::unordered_map<uint32_t, vo::StripFiberSamples> loaded;
+        // The batch's query samples, then every fiber within the radius of them. The
+        // run is preloaded, so the fibers decode from memory on all workers; stripes
+        // are a few fibers each, because a fiber's cost varies with its length.
+        const auto each = [&](size_t n, const auto& fn) {
+            cv::parallel_for_(cv::Range(0, int(n)), [&](const cv::Range& r) {
+                for (int i = r.start; i < r.end; ++i) fn(size_t(i));
+            }, std::max(1., double(n) / 8.));
+        };
+        std::vector<vo::StripFiberSamples> batchSamples(batch.size());
+        std::atomic<bool> missing{false};
+        each(batch.size(), [&](size_t i) {
+            auto s = reader.samples(batch[i]);
+            if (!s) { missing = true; return; }
+            batchSamples[i] = std::move(*s);
+        });
+        if (missing) throw std::runtime_error("neighbours: fiber listed without samples");
         std::vector<std::array<double, 3>> points;
-        for (const auto o : batch) {
-            auto s = reader.samples(o);
-            if (!s) throw std::runtime_error("neighbours: fiber listed without samples");
-            for (const auto& x : s->samples) points.push_back(x.point);
-            loaded.emplace(o, std::move(*s));
-        }
-        const auto near = reader.fibersNear(points, variant.radius);
-        for (const auto o : near)
-            if (!loaded.contains(o) && sign[o]) {
-                auto s = reader.samples(o);
-                if (s) loaded.emplace(o, std::move(*s));
+        for (const auto& s : batchSamples)
+            for (const auto& x : s.samples) points.push_back(x.point);
+        // Candidates in ordinal order: the batch itself and the signed fibers near it.
+        std::vector<uint32_t> candidates(batch.begin(), batch.end());
+        for (const auto o : reader.fibersNear(points, variant.radius))
+            if (sign[o]) candidates.push_back(o);
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        std::vector<std::pair<uint32_t, uint32_t>> batchIndex(batch.size());  // ordinal, position in the batch
+        for (size_t i = 0; i < batch.size(); ++i) batchIndex[i] = {batch[i], uint32_t(i)};
+        std::sort(batchIndex.begin(), batchIndex.end());
+        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> candidateSamples(candidates.size());
+        std::vector<uint8_t> present(candidates.size(), 0);
+        each(candidates.size(), [&](size_t m) {
+            const auto o = candidates[m];
+            std::optional<vo::StripFiberSamples> decoded;
+            const vo::StripFiberSamples* s = nullptr;
+            const auto mine = std::lower_bound(batchIndex.begin(), batchIndex.end(), std::pair<uint32_t, uint32_t>{o, 0});
+            if (mine != batchIndex.end() && mine->first == o) {
+                s = &batchSamples[mine->second];
+            } else {
+                decoded = reader.samples(o);
+                if (!decoded) return;
+                s = &*decoded;
             }
-        loadedFibers += loaded.size();
+            candidateSamples[m].reserve(s->samples.size());
+            for (const auto& x : s->samples) candidateSamples[m].push_back(vc::fiber_tracer::toFiberStripSample(x));
+            present[m] = 1;
+        });
         std::vector<uint32_t> members;
-        for (const auto& [o, s] : loaded) members.push_back(o);
-        std::sort(members.begin(), members.end());
-        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> fieldSamples(members.size());
-        std::vector<int> fieldSigns(members.size());
-        for (size_t m = 0; m < members.size(); ++m) {
-            const auto& s = loaded.at(members[m]).samples;
-            fieldSamples[m].reserve(s.size());
-            for (const auto& x : s) fieldSamples[m].push_back(vc::fiber_tracer::toFiberStripSample(x));
-            fieldSigns[m] = sign[members[m]];
-        }
+        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> fieldSamples;
+        std::vector<int> fieldSigns;
+        for (size_t m = 0; m < candidates.size(); ++m)
+            if (present[m]) {
+                members.push_back(candidates[m]);
+                fieldSamples.push_back(std::move(candidateSamples[m]));
+                fieldSigns.push_back(sign[candidates[m]]);
+            }
+        const size_t loadedCount = members.size();
+        loadedFibers += loadedCount;
         const auto position = [&](uint32_t o) { return uint32_t(std::lower_bound(members.begin(), members.end(), o) - members.begin()); };
         loadSeconds += std::chrono::duration<double>(Clock::now() - t).count();
         t = Clock::now();
@@ -199,7 +232,7 @@ Json run(const Json& cfg)
                 const auto estimates = field.infer(own, variants, int64_t(self), &skip, &counts);
                 auto& result = out[size_t(qi)];
                 result.fiber = fibers[o];
-                result.spacing = loaded.at(o).spacing;
+                result.spacing = batchSamples[size_t(qi)].spacing;
                 for (size_t s = 0; s < own.size(); ++s) {
                     const auto& e = estimates[s];
                     if (!(e.count > 0.)) continue;
@@ -212,12 +245,12 @@ Json run(const Json& cfg)
                 inferredSamples += result.samples.size();
                 frameFallbacks += counts.frameFallbacks;
             }
-        }, int(workers));
+        }, std::max(1., double(batch.size()) / 8.));
         for (auto& r : out)
             if (!r.samples.empty()) inferred.push_back(std::move(r));
         inferSeconds += std::chrono::duration<double>(Clock::now() - t).count();
         std::cout << Json{{"event", "neighbours_progress"}, {"queries", begin + batch.size()}, {"total", queries.size()},
-                          {"batch_fibers_loaded", loaded.size()},
+                          {"batch_fibers_loaded", loadedCount},
                           {"elapsed_seconds", std::chrono::duration<double>(Clock::now() - started).count()}}.dump()
                   << std::endl;
     }
