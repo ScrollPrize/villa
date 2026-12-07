@@ -304,10 +304,14 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                     std::cout<<Json{{"event","fused_sampling_progress"},{"phase",phase},{"slices",now},{"total",slices},
                         {"elapsed_seconds",elapsed(started)}}.dump()<<std::endl;
             };
-            // Axes, sampled per slice on worker threads: chunk decoding happens on the
-            // calling thread, so one big batch would decode the whole prediction serially.
+            // Axes and presence, sampled per slice on worker threads, both from the same
+            // slice: the prediction stores every channel in one chunk, so one pass decodes
+            // each chunk once (two passes decoded the whole prediction twice). Chunk
+            // decoding happens on the calling thread, so one big batch would be serial.
             const auto axesStarted=Clock::now();
             std::vector<vc::lasagna::NormalSampleWithDerivative> axes(vertices.size());
+            std::vector<std::vector<float>> presenceValues(vertices.size());
+            std::atomic<int64_t> axesNanos{0},presenceNanos{0};
             {
                 const size_t slices=std::max<size_t>(1,std::min(workers*64,vertices.size()));
                 std::atomic<size_t> done{0};
@@ -317,36 +321,27 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                         if(begin<end){
                             std::vector<cv::Vec3d> slice;slice.reserve(end-begin);
                             for(size_t k=begin;k<end;++k)slice.push_back(vertices[order[k]]);
+                            auto t=Clock::now();
                             std::vector<vc::lasagna::NormalSampleWithDerivative> values;
                             (void)normals.sampleNormalBatch(slice,false,1,values);
                             for(size_t j=0;j<values.size();++j)axes[order[begin+j]]=std::move(values[j]);
+                            axesNanos+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();
+                            t=Clock::now();
+                            std::vector<cv::Vec3f> sliceF;sliceF.reserve(slice.size());
+                            for(const auto& p:slice)sliceF.push_back(cv::Vec3f(p));
+                            std::vector<std::vector<float>> presences;
+                            vc::lasagna::sampleLasagnaVectorBatch({*presence},sliceF,presences,false);
+                            for(size_t j=0;j<presences.size();++j)presenceValues[order[begin+j]]=std::move(presences[j]);
+                            presenceNanos+=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count();
                         }
-                        sampled("axes",done,slices,axesStarted);
+                        sampled("axes_presence",done,slices,axesStarted);
                     }
                 },int(workers));
             }
-            const double axesSeconds=elapsed(axesStarted);
-            // Presence, sampled on slices in parallel (the vector batch itself is serial), in the same order.
-            const auto presenceStarted=Clock::now();
-            std::vector<std::vector<float>> presenceValues(vertices.size());
-            {
-                const size_t slices=std::max<size_t>(1,std::min(workers*64,vertices.size()));
-                std::atomic<size_t> done{0};
-                cv::parallel_for_(cv::Range(0,int(slices)),[&](const cv::Range& range){
-                    for(int sIdx=range.start;sIdx<range.end;++sIdx){
-                        const size_t begin=size_t(sIdx)*vertices.size()/slices,end=(size_t(sIdx)+1)*vertices.size()/slices;
-                        if(begin<end){
-                            std::vector<cv::Vec3f> slice;slice.reserve(end-begin);
-                            for(size_t k=begin;k<end;++k)slice.push_back(cv::Vec3f(vertices[order[k]]));
-                            std::vector<std::vector<float>> values;
-                            vc::lasagna::sampleLasagnaVectorBatch({*presence},slice,values,false);
-                            for(size_t j=0;j<values.size();++j)presenceValues[order[begin+j]]=std::move(values[j]);
-                        }
-                        sampled("presence",done,slices,presenceStarted);
-                    }
-                },int(workers));
-            }
-            const double presenceSeconds=elapsed(presenceStarted);
+            // Wall time of the pass, split by the workers' time in each sampler.
+            const double passSeconds=elapsed(axesStarted),workerSeconds=double(axesNanos+presenceNanos)*1e-9;
+            const double axesSeconds=workerSeconds>0?passSeconds*double(axesNanos)*1e-9/workerSeconds:passSeconds;
+            const double presenceSeconds=passSeconds-axesSeconds;
             std::cout<<"fused sampling chain_seconds="<<chainSeconds<<" axes_seconds="<<axesSeconds<<" presence_seconds="<<presenceSeconds<<" vertices="<<vertices.size()<<std::endl;
             // Per fiber in parallel: gather the vertex axes into each chain node's
             // presence-weighted scatter matrix and take its principal axis.
