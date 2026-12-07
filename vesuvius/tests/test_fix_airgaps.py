@@ -1066,9 +1066,10 @@ def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
     assert np.allclose(recovered.xyz, mid_xyz, atol=1e-5)
     assert not np.allclose(recovered.xyz, prev_xyz, atol=0.5)
 
-    # If BOTH publish and restore fail in fallback mode, backup_parent must NOT be deleted!
+    # If BOTH publish and in-process restore fail in fallback mode, `.vc-save-rollback/.ready` stays intact
+    # so the very next `tifxyz.read(dst)` automatically recovers the complete previous export in C++!
     def _fail_publish_and_restore(src_p, dst_p):
-        if Path(dst_p) == dst:
+        if Path(dst_p).parent == dst:
             raise OSError("simulated publish and restore failure")
         return real_replace(src_p, dst_p)
 
@@ -1077,11 +1078,10 @@ def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
     with pytest.raises(OSError):
         export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
     monkeypatch.undo()
-    assert not dst.exists()
-    baks = list(dst.parent.glob(f".{dst.name}_bak_*"))
-    assert len(baks) == 1 and (baks[0] / "prev" / "z.tif").is_file()
-    # Restore cleanly so temp dir looks normal
-    real_replace(baks[0] / "prev", dst)
+    assert dst.exists() and (dst / ".vc-save-rollback" / ".ready").is_file()
+    auto_recovered = tifxyz.read(dst)
+    assert np.allclose(auto_recovered.xyz, mid_xyz, atol=1e-5)
+    assert not (dst / ".vc-save-rollback").exists()
 
 
 def test_origin_zero_parity_normalized_hole_blur_ome_level1_and_scale_mismatch_no_export(tmp_path: Path) -> None:
@@ -1209,3 +1209,105 @@ def test_coarse_integer_grid_catches_interior_bicubic_overshoot_and_rejects_anis
         verify_and_repair_tifxyz(
             mdir, str(aniso_root), out_dir=tmp_path / "out_aniso", atlas_dir=atlas_dir, zarr_level="1", max_off=8, device="cpu", fix=False
         )
+
+
+def test_scan_edge_subcell_patch_and_sigkill_fallback_recovery(tmp_path: Path) -> None:
+    """In-scan sub-cell points near a scan edge must stay on-sheet under uv_step 2/4, and SIGKILL mid-fallback must auto-recover."""
+    pytest.importorskip("torch")
+    import os
+    import signal
+    import subprocess
+    import sys
+    from vc_reader import resident as _res
+
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 1. Exact 40-voxel-wide scan-edge fixture: col 6 at x=38 (sheet z=38), col 6.25 at x=39 (sheet z=32),
+    # col 7 at x=42 (outside 40-vx scan!). Under uv_step=2 and uv_step=4, col 6.25 must stay on-sheet!
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((64, 40), dtype=np.float32)
+    z_sh = np.where(xx <= 38.0, 38.0, 32.0).astype(np.float32)
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - z_sh[None]) / 1.3) ** 2)), 0, 255).astype(np.uint8)
+    zarr_root = tmp_path / "edge40.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 40), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    xyz = np.stack([14.0 + gx * 4.0, 14.0 + gy * 4.0, np.full_like(gx, 32.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "edge40.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+    orig_s = tifxyz.read(mdir)
+    b_vol = (1.0 / (1.0 + np.exp(-((vol.astype(np.float32) - 100.0) / 15.0)))).astype(np.float32)
+    r8, c8 = np.meshgrid(
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        np.linspace(0.0, 7.0, 57, dtype=np.float32),
+        indexing="ij",
+    )
+    p_in8, ok_in8 = orig_s.points_at(r8, c8, interpolation="bicubic")
+    in_scan8 = (
+        np.asarray(ok_in8, dtype=bool)
+        & (p_in8[..., 0] >= 0.0) & (p_in8[..., 0] <= 39.0)
+        & (p_in8[..., 1] >= 0.0) & (p_in8[..., 1] <= 63.0)
+        & (p_in8[..., 2] >= 0.0) & (p_in8[..., 2] <= 63.0)
+    )
+    b_in8 = _res.sample_array(
+        b_vol,
+        np.ascontiguousarray(np.stack([p_in8[..., 2], p_in8[..., 1], p_in8[..., 0]], axis=-1), dtype=np.float32),
+        order=1,
+        boundary="border",
+    )
+
+    for step in (2, 4):
+        odir = tmp_path / f"out_edge_uv{step}"
+        verify_and_repair_tifxyz(
+            mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, uv_step=step, max_off=8, device="cpu", fix=True
+        )
+        reopened = tifxyz.read(odir / "repaired_tifxyz")
+        p_out8, ok_out8 = reopened.points_at(r8, c8, interpolation="bicubic")
+        both8 = in_scan8 & np.asarray(ok_out8, dtype=bool)
+        b_out8 = _res.sample_array(
+            b_vol,
+            np.ascontiguousarray(np.stack([p_out8[..., 2], p_out8[..., 1], p_out8[..., 0]], axis=-1), dtype=np.float32),
+            order=1,
+            boundary="border",
+        )
+        dropped = int((both8 & (b_in8 >= 0.20) & (b_out8 < 0.20)).sum())
+        assert dropped == 0, f"Scan-edge sub-cell points dropped off-sheet under uv_step={step}: {dropped}"
+        # Specifically verify col 6.25 (x=39) stayed on the z=32 sheet
+        pts_625, _ = reopened.points_at(
+            np.full((4, 1), 3.0, dtype=np.float32),
+            np.full((4, 1), 6.25, dtype=np.float32),
+            interpolation="bicubic",
+        )
+        assert float(pts_625[..., 2].max()) < 33.5
+
+    # 2. Real child-process SIGKILL mid-fallback-overwrite: tifxyz.read(dst) must auto-recover the complete previous export
+    if hasattr(signal, "SIGKILL"):
+        dst_kill = tmp_path / "sigkill_dst"
+        export_repaired_tifxyz(mdir, dst_kill, np.full((8, 8), 1.5, dtype=np.float32), {"verdict": "PREV"})
+        prev_xyz = tifxyz.read(dst_kill).xyz.copy()
+        script = (
+            "import os, signal, numpy as np\n"
+            "from pathlib import Path\n"
+            "from vesuvius.fix_airgaps import repair as R\n"
+            "R._try_linux_atomic_exchange = lambda a, b: False\n"
+            "real_rep = R.os.replace\n"
+            "cnt = {'n': 0}\n"
+            "def _kill_after_first(a, b):\n"
+            "    res = real_rep(a, b)\n"
+            "    if Path(b).parent == Path(os.environ['TEST_DST']):\n"
+            "        cnt['n'] += 1\n"
+            "        if cnt['n'] == 2:\n"
+            "            os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return res\n"
+            "R.os.replace = _kill_after_first\n"
+            "R.export_repaired_tifxyz(Path(os.environ['TEST_SRC']), Path(os.environ['TEST_DST']), "
+            "np.full((8, 8), 5.0, dtype=np.float32), {'verdict': 'NEW'})\n"
+        )
+        env = dict(os.environ, TEST_SRC=str(mdir), TEST_DST=str(dst_kill))
+        proc = subprocess.run([sys.executable, "-c", script], env=env, check=False)
+        assert proc.returncode == -signal.SIGKILL
+        # Destination path is immediately readable and auto-recovers prev_xyz via vc_reader recoverDirectory!
+        recovered = tifxyz.read(dst_kill)
+        assert np.allclose(recovered.xyz, prev_xyz, atol=1e-5)
+        assert not (dst_kill / ".vc-save-rollback").exists()

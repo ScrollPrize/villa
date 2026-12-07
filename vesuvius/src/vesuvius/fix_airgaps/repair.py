@@ -403,45 +403,104 @@ def _sample_b_at_world_xyz(
     return out, covered
 
 
+_VC_ROLLBACK_DIR = ".vc-save-rollback"
+_VC_ROLLBACK_READY = ".ready"
+_MACOS_RENAME_SWAP = 0x00000002
+
+
 def _try_linux_atomic_exchange(stage_dir: Path, dst_tdir: Path) -> bool:
-    """Atomically swap two existing directories on Linux via renameat2(RENAME_EXCHANGE) in one syscall."""
-    if not sys.platform.startswith("linux"):
-        return False
+    """Atomically swap two existing directories in one syscall (Linux renameat2 / macOS renamex_np)."""
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        fn = getattr(libc, "renameat2", None)
-        if fn is None:
-            return False
-        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        fn.restype = ctypes.c_int
-        rc = fn(_AT_FDCWD, os.fsencode(stage_dir), _AT_FDCWD, os.fsencode(dst_tdir), _RENAME_EXCHANGE)
-        return rc == 0
+        if sys.platform.startswith("linux"):
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, "renameat2", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            return fn(_AT_FDCWD, os.fsencode(stage_dir), _AT_FDCWD, os.fsencode(dst_tdir), _RENAME_EXCHANGE) == 0
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, "renamex_np", None)
+            if fn is None:
+                return False
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            fn.restype = ctypes.c_int
+            return fn(os.fsencode(stage_dir), os.fsencode(dst_tdir), _MACOS_RENAME_SWAP) == 0
+        return False
     except OSError:
         return False
 
 
+def _recover_vc_rollback(dst_tdir: Path) -> None:
+    """Mirror `vcr::files::recoverDirectory` so an interrupted journaled overwrite restores cleanly."""
+    rollback = dst_tdir / _VC_ROLLBACK_DIR
+    if not rollback.exists():
+        return
+    ready = rollback / _VC_ROLLBACK_READY
+    if not ready.exists():
+        shutil.rmtree(rollback, ignore_errors=True)
+        return
+    backups = [p for p in rollback.iterdir() if p.is_file() and p.name != _VC_ROLLBACK_READY]
+    orig_names = {p.name for p in backups}
+    for entry in list(dst_tdir.iterdir()):
+        if entry.is_file() and entry.name not in orig_names:
+            entry.unlink(missing_ok=True)
+    restore_dir = rollback / ".restore"
+    restore_dir.mkdir(parents=True, exist_ok=True)
+    for bak in backups:
+        staged = restore_dir / bak.name
+        shutil.copy2(bak, staged)
+        os.replace(staged, dst_tdir / bak.name)
+    shutil.rmtree(rollback, ignore_errors=True)
+
+
 def _publish_staged_directory(stage_dir: Path, dst_tdir: Path) -> None:
-    """Atomically publish `stage_dir` to `dst_tdir`, keeping any existing export readable even on interrupt."""
+    """Atomically publish `stage_dir` to `dst_tdir`, keeping a complete export recoverable even after SIGKILL.
+
+    Uses a single-syscall atomic exchange on Linux/macOS when supported, and falls back to `vc_reader`'s
+    in-place `.vc-save-rollback` journal protocol (`publication.cpp:132-205`) so `dst_tdir` is never moved
+    aside and `vc_reader.tifxyz.read(dst_tdir)` automatically recovers the prior generation if killed mid-write.
+    """
     if not dst_tdir.exists():
         os.replace(stage_dir, dst_tdir)
         return
     if _try_linux_atomic_exchange(stage_dir, dst_tdir):
         # dst_tdir now holds the complete new export and stage_dir holds the old one (cleaned by caller).
         return
-    # Fallback (Windows or filesystems lacking RENAME_EXCHANGE): BaseException-safe swap covering BOTH renames.
-    backup_parent = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_bak_", dir=str(dst_tdir.parent)))
-    backup_dir = backup_parent / "prev"
-    try:
+
+    _recover_vc_rollback(dst_tdir)
+    rollback = dst_tdir / _VC_ROLLBACK_DIR
+    rollback.mkdir(parents=True, exist_ok=True)
+    existing_files = [p for p in dst_tdir.iterdir() if p.is_file()]
+    for orig in existing_files:
+        bak = rollback / orig.name
         try:
-            os.replace(dst_tdir, backup_dir)
-            os.replace(stage_dir, dst_tdir)
+            os.link(orig, bak)
+        except OSError:
+            shutil.copy2(orig, bak)
+    ready = rollback / _VC_ROLLBACK_READY
+    atomic_write(ready, b"ready\n")
+
+    staged_files = [p for p in stage_dir.iterdir() if p.is_file()]
+    staged_files.sort(key=lambda p: (p.name == "meta.json", p.name))
+    staged_names = {p.name for p in staged_files}
+    try:
+        for f in staged_files:
+            os.replace(f, dst_tdir / f.name)
+        for orig in existing_files:
+            if orig.name not in staged_names:
+                orig.unlink(missing_ok=True)
+        # Single atomic unlink commits the complete new generation; before this point, vc_reader auto-recovers old.
+        ready.unlink()
+    except BaseException:
+        try:
+            _recover_vc_rollback(dst_tdir)
         except BaseException:
-            if backup_dir.exists() and not dst_tdir.exists():
-                os.replace(backup_dir, dst_tdir)
-            raise
-    finally:
-        if backup_parent.exists() and dst_tdir.exists():
-            shutil.rmtree(backup_parent, ignore_errors=True)
+            # Leave `.vc-save-rollback/.ready` intact so the next `tifxyz.read(dst_tdir)` auto-recovers.
+            pass
+        raise
+    shutil.rmtree(rollback, ignore_errors=True)
 
 
 def export_repaired_tifxyz(
@@ -1113,6 +1172,7 @@ def verify_and_repair_tifxyz(
         b_raw_mid = np.zeros((0, 0), dtype=np.float32)
         b_rep_mid = np.zeros((0, 0), dtype=np.float32)
         mid_valid = np.zeros((0, 0), dtype=bool)
+        mid_audit_mask = np.zeros((0, 0), dtype=bool)
         mid_is_denser_audit = False
         if valid.any():
             dz_stored_lvl = _sample_native_to_stored(
@@ -1190,16 +1250,20 @@ def verify_and_repair_tifxyz(
                 mx_lvl = (orig_mid_xyz[..., 0].astype(np.float64) - off_x) / sc_x
                 my_lvl = (orig_mid_xyz[..., 1].astype(np.float64) - off_y) / sc_y
                 mz_lvl = (orig_mid_xyz[..., 2].astype(np.float64) - off_z) / sc_z
+                # Never drop in-scan sub-cell points near a scan/coverage boundary via coarse-mask interpolation:
+                # evaluate every in-scan bicubic point, and freeze [0, 0] corridor where coarse coverage is incomplete.
                 mid_valid = (
                     np.asarray(orig_mid_ok, dtype=bool)
                     & valid_tifxyz_mask(orig_mid_xyz[..., 0], orig_mid_xyz[..., 1], orig_mid_xyz[..., 2])
                     & (mx_lvl >= 0.0) & (mx_lvl <= x_max_lvl)
                     & (my_lvl >= 0.0) & (my_lvl <= y_max_lvl)
                     & (mz_lvl >= 0.0) & (mz_lvl <= z_max_lvl)
-                    & (cv2.remap(valid.astype(np.float32), map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) > 0.99)
                 )
-                safe_lo_m = cv2.remap(safe_lo, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                safe_hi_m = cv2.remap(safe_hi, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                mid_has_corridor = mid_valid & (
+                    cv2.remap(valid.astype(np.float32), map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) > 0.99
+                )
+                safe_lo_m_raw = cv2.remap(safe_lo, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                safe_hi_m_raw = cv2.remap(safe_hi, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 nx_m_ref = cv2.remap(nx, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 ny_m_ref = cv2.remap(ny, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 nz_m_ref = cv2.remap(nz, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -1215,8 +1279,11 @@ def verify_and_repair_tifxyz(
                 b_raw_mid_dir, cov_raw_mid = _sample_b_at_world_xyz(
                     orig_mid_xyz, mid_valid, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
                 )
-                mid_valid = mid_valid & cov_raw_mid
-                b_raw_mid = np.where(mid_valid, b_raw_mid_dir, 0.0).astype(np.float32)
+                mid_corridor_ok = mid_has_corridor & cov_raw_mid
+                safe_lo_m = np.where(mid_corridor_ok, safe_lo_m_raw, 0.0).astype(np.float32)
+                safe_hi_m = np.where(mid_corridor_ok, safe_hi_m_raw, 0.0).astype(np.float32)
+                mid_audit_mask = mid_valid & cov_raw_mid
+                b_raw_mid = np.where(mid_audit_mask, b_raw_mid_dir, 0.0).astype(np.float32)
                 b_rep_mid = b_raw_mid.copy()
 
             prev_rep_bic_xyz: np.ndarray | None = None
@@ -1341,7 +1408,9 @@ def verify_and_repair_tifxyz(
                         | ((rep_mid_xyz[..., 2] < z_min_l0) & (rep_mid_xyz[..., 2] < orig_mid_xyz[..., 2]))
                         | ((rep_mid_xyz[..., 2] > z_max_l0) & (rep_mid_xyz[..., 2] > orig_mid_xyz[..., 2]))
                     )
-                    bad_mid_band = use_mid & (b_raw_mid >= valley_thr) & (b_rep_mid < valley_thr) & (b_rep_mid < b_raw_mid - 1e-4)
+                    bad_mid_band = (
+                        use_mid & cov_raw_mid & (b_raw_mid >= valley_thr) & (b_rep_mid < valley_thr) & (b_rep_mid < b_raw_mid - 1e-4)
+                    )
                     bad_mid_uncovered = moved_mid_3d & (~cov_rep_mid)
                     bad_mid = bad_mid_corr | bad_mid_oob | bad_mid_band | bad_mid_uncovered
                     if bad_mid.any():
@@ -1427,9 +1496,9 @@ def verify_and_repair_tifxyz(
     valid_vertex_pct = float(valid.sum() / max(int(ok.sum()), 1) * 100.0)
     pct_on_sheet_2vx = float((has_band_sig & (abs_drift_all <= 2.0)).sum() / valid.sum() * 100.0) if valid.any() else 0.0
     pct_drifted_45vx = float((has_band_sig & (abs_drift_all > 4.5)).sum() / valid.sum() * 100.0) if valid.any() else 0.0
-    if valid.any() and mid_is_denser_audit and mid_valid.any():
-        mean_band_raw = float(b_raw_mid[mid_valid].mean())
-        mean_band_rep = float(b_rep_mid[mid_valid].mean())
+    if valid.any() and mid_is_denser_audit and mid_audit_mask.any():
+        mean_band_raw = float(b_raw_mid[mid_audit_mask].mean())
+        mean_band_rep = float(b_rep_mid[mid_audit_mask].mean())
     else:
         mean_band_raw = float(b_raw_map[valid].mean()) if valid.any() else 0.0
         mean_band_rep = float(b_rep_map[valid].mean()) if valid.any() else 0.0
