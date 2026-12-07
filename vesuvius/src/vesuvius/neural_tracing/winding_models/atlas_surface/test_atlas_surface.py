@@ -523,3 +523,70 @@ def test_residual_discovery_and_tiled_inference():
     assert len(tiled["patches"]) == 6
     max_z = max(float(p["pts_zyx"][p["valid"], 0].max().item()) for p in tiled["patches"])
     assert max_z > 64.0  # second tile shifted into global Z coordinates!
+
+
+def test_winding_completeness_loss_and_same_wrap_dups_metric():
+    """Completeness loss pulls truncated single meshes to cover their full winding; audit catches same-wrap dups."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        evaluate_cube_extraction,
+        winding_completeness_loss,
+    )
+
+    side = 64
+    dh = side // 2
+    band_64 = torch.zeros((1, 1, dh, dh, dh), dtype=torch.float32)
+    band_64[:, :, 4:28, 4:28, 16] = 0.92  # full sheet at x=32.5, z,y in [8.5, 56.5]
+    emb_64 = torch.zeros((1, 8, dh, dh, dh), dtype=torch.float32)
+    emb_64[:, 0] = 1.0
+    phase_64 = torch.full((1, 1, dh, dh, dh), 2.0, dtype=torch.float32)
+    enc = {"band_64": band_64, "emb_64": emb_64, "phase_64": phase_64}
+
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    anc = torch.tensor([[32.5, 32.5, 32.5]])
+    # Complete 13x13 @ 5vx mesh (spans 60x60) -> covers entire sheet
+    pts_full = make_plane_grid_torch(anc, frm, 13, 5.0)
+    val_full = torch.full((1, 13, 13), 4.0)
+    pred_full = {
+        "pts_33": pts_full, "valid_33": val_full,
+        "phi_m": torch.tensor([2.0]), "emb_m": emb_64[0, :, 16, 16, 16][None],
+    }
+    l_full, m_full = winding_completeness_loss(pred_full, enc, torch.tensor([0]), spacing=5.0)
+    assert float(l_full.item()) < 0.05
+    assert float(m_full["comp_recall"].item()) > 0.95
+
+    # Truncated small 5x5 @ 5vx mesh (spans only 20x20) with low valid logits -> strong recall loss + grads
+    pts_small = make_plane_grid_torch(anc, frm, 5, 5.0).clone().requires_grad_(True)
+    val_small = torch.full((1, 5, 5), -2.0, requires_grad=True)
+    pred_small = {
+        "pts_33": pts_small, "valid_33": val_small,
+        "phi_m": torch.tensor([2.0]), "emb_m": emb_64[0, :, 16, 16, 16][None],
+    }
+    l_sm, m_sm = winding_completeness_loss(pred_small, enc, torch.tensor([0]), spacing=5.0)
+    l_sm.backward()
+    assert float(l_sm.item()) > 1.0
+    assert float(m_sm["comp_recall"].item()) < 0.30
+    assert pts_small.grad is not None and float(pts_small.grad.abs().sum().item()) > 0.0
+    assert val_small.grad is not None and float(val_small.grad.abs().sum().item()) > 0.0
+
+    # Audit: two fragmented half-meshes on the SAME winding must trigger same_wrap_dups == 1 and low per_winding_cov
+    band_p = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
+    band_p[:, :, 10:54, 10:54, 32] = 0.92
+    emb_full = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    emb_full[:, 0] = 1.0
+    phase_full = torch.full((1, 1, side, side, side), 2.0, dtype=torch.float32)
+    anc2 = torch.tensor([[20.0, 32.0, 32.0], [44.0, 32.0, 32.0]])
+    frm2 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 2))
+    pts2 = make_plane_grid_torch(anc2, frm2, 5, 5.0)  # each 20x20, covering only ~half of 44x44 sheet
+    val2 = torch.full((2, 5, 5), 4.0)
+    inf_dup = {
+        "enc": {"band_p": band_p, "embedding": emb_full, "phase": phase_full},
+        "windings": [{"phi_m": torch.tensor(2.0)}, {"phi_m": torch.tensor(2.0)}],
+        "pred": {
+            "pts_33": pts2, "valid_33": val2,
+            "phi_m": torch.tensor([2.0, 2.0]),
+            "emb_m": emb_full[0, :, 32, 32, 32][None].repeat(2, 1),
+        },
+    }
+    audit = evaluate_cube_extraction(inf_dup, [], [])
+    assert audit["same_wrap_dups"] == 1.0
+    assert audit["per_winding_cov"] < 0.65

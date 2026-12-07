@@ -481,6 +481,118 @@ def discovered_surface_consistency_loss(
     }
 
 
+def winding_completeness_loss(
+    pred: dict[str, torch.Tensor],
+    enc: dict[str, torch.Tensor],
+    cube_idx: torch.Tensor,
+    *,
+    spacing: float = 5.0,
+    band_thresh: float = 0.52,
+    emb_cos_thresh: float = 0.72,
+    dphi_thresh: float = 0.28,
+    max_vox_per_sheet: int = 256,
+    max_pull_dist: float = 48.0,
+    valid_weight: float = 0.40,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Single-mesh winding-to-mesh completeness (recall) loss.
+
+    For every decoded winding (both GT and discovered), gathers voxels across the FULL extent
+    of that winding inside the cube (using half-res maps for speed) and:
+      1. Pulls the nearest predicted mesh vertex onto every uncovered winding voxel beyond a
+         grid-cell deadzone (`0.65 * spacing`) so one mesh expands all the way to cube borders
+         and curved wings (reverse Chamfer recall).
+      2. Supervises `valid_33 -> 1` on matched vertices covering the winding, directly closing
+         the partial-GT cutoff gap where GT validity was masked out.
+    """
+    pts_g = pred["pts_33"].float()  # (M, G, G, 3)
+    val_l = pred["valid_33"].float()  # (M, G, G)
+    phi_m = pred["phi_m"].detach().float()
+    emb_m = F.normalize(pred["emb_m"].detach().float(), dim=-1, eps=1e-6)
+    m, g, _, _ = pts_g.shape
+    device = pts_g.device
+    zero = pts_g.new_zeros((), dtype=torch.float32)
+    if m == 0:
+        return zero, {"comp_loss": zero, "comp_recall": zero}
+
+    band_h = enc["band_64"].detach().float()  # (B, 1, Dh, Hh, Wh)
+    emb_h = enc["emb_64"].detach().float()
+    phase_h = enc["phase_64"].detach().float()
+    b, _, dh, hh, wh = band_h.shape
+    brd = 2 if min(dh, hh, wh) >= 32 else 1
+
+    pts_flat = pts_g.reshape(m, g * g, 3)
+    val_flat = val_l.reshape(m, g * g)
+    tol = 0.65 * float(spacing)
+    val_hit_r = max(1.5 * float(spacing), 6.0)
+    cov_hit_r = max(0.85 * float(spacing), 3.5)
+
+    geom_terms = []
+    val_terms = []
+    rec_terms = []
+
+    for bi in range(b):
+        sheet_ids = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
+        if sheet_ids.numel() == 0:
+            continue
+        sub_b = band_h[bi, 0, brd : dh - brd, brd : hh - brd, brd : wh - brd]
+        cand = torch.nonzero(sub_b > band_thresh, as_tuple=False)
+        if cand.shape[0] < 16:
+            continue
+        if cand.shape[0] > 8192:
+            step = max(1, cand.shape[0] // 8192)
+            cand = cand[::step]
+
+        hz = cand[:, 0] + brd
+        hy = cand[:, 1] + brd
+        hx = cand[:, 2] + brd
+        c_pts = torch.stack((hz, hy, hx), dim=-1).float() * 2.0 + 0.5  # full-res ZYX
+        c_phi = phase_h[bi, 0, hz, hy, hx]
+        c_emb = F.normalize(emb_h[bi, :, hz, hy, hx].t(), dim=-1, eps=1e-6)
+
+        for mi_t in sheet_ids:
+            mi = int(mi_t.item())
+            sim = c_emb @ emb_m[mi]
+            dphi = (c_phi - phi_m[mi]).abs()
+            own_idx = torch.nonzero((sim > emb_cos_thresh) & (dphi < dphi_thresh), as_tuple=False)[:, 0]
+            if own_idx.numel() < 16:
+                continue
+            if own_idx.numel() > max_vox_per_sheet:
+                sel = torch.linspace(0, own_idx.numel() - 1, max_vox_per_sheet, device=device).long()
+                own_idx = own_idx[sel]
+            v_pts = c_pts[own_idx]  # (K, 3)
+
+            d_mat = torch.cdist(v_pts, pts_flat[mi])  # (K, G*G)
+            min_d, nearest_j = d_mat.min(dim=1)
+
+            in_reach = min_d.detach() <= max_pull_dist
+            if bool(in_reach.any()):
+                excess = F.relu(min_d[in_reach] - tol)
+                geom_terms.append(F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=2.0))
+
+            near_mask = min_d.detach() <= val_hit_r
+            if bool(near_mask.any()):
+                matched_j = torch.unique(nearest_j[near_mask])
+                val_terms.append(
+                    F.binary_cross_entropy_with_logits(
+                        val_flat[mi, matched_j], torch.ones_like(val_flat[mi, matched_j])
+                    )
+                )
+
+            with torch.no_grad():
+                v_ok = val_flat[mi].sigmoid() > 0.5
+                if bool(v_ok.any()):
+                    d_val = d_mat[:, v_ok].min(dim=1).values
+                    rec_terms.append((d_val <= cov_hit_r).float().mean())
+                else:
+                    rec_terms.append(zero)
+
+    l_geom = torch.stack(geom_terms).mean() if geom_terms else (0.0 * pts_g.sum())
+    l_val = torch.stack(val_terms).mean() if val_terms else (0.0 * val_l.sum())
+    total = l_geom + float(valid_weight) * l_val
+    rec_mean = torch.stack(rec_terms).mean().detach() if rec_terms else zero
+    return total, {"comp_loss": total.detach(), "comp_recall": rec_mean}
+
+
 @torch.no_grad()
 def evaluate_cube_extraction(
     inf: dict[str, object],
@@ -519,6 +631,9 @@ def evaluate_cube_extraction(
         "band_cov_25": 0.0,
         "gt_recall": float("nan"),
         "cube_overlap": 0.0,
+        "same_wrap_dups": 0.0,
+        "per_winding_cov": float("nan"),
+        "per_winding_cov_min": float("nan"),
     }
     primary_windings = [w for w in windings if not w.get("is_residual", False)]
     phi_src = primary_windings if len(primary_windings) >= 2 else windings
@@ -570,4 +685,44 @@ def evaluate_cube_extraction(
         overlap_thresh=overlap_thresh, max_pts_per_sheet=512,
     )
     out["cube_overlap"] = float(rep_m["sheet_overlap_rate"].item())
+
+    # 4. Same-winding duplicate/fragmentation count (ideal = 0.0)
+    if m >= 2:
+        emb_u = F.normalize(pred["emb_m"].float(), dim=-1, eps=1e-6)
+        phi_d = pred["phi_m"].float()
+        sim_m = emb_u @ emb_u.t()
+        dphi_m = (phi_d[:, None] - phi_d[None, :]).abs()
+        same_dup = ((sim_m > 0.55) | ((dphi_m < 0.45) & (sim_m > 0.35))).triu(diagonal=1)
+        out["same_wrap_dups"] = float(same_dup.sum().item())
+
+    # 5. Per-winding single-mesh completeness (how much of EACH winding is covered by its OWN single mesh)
+    if "embedding" in enc and "phase" in enc and bool(val_g.any()):
+        d, h, w = band_p.shape
+        inner = torch.zeros_like(band_p, dtype=torch.bool)
+        inner[border : d - border, border : h - border, border : w - border] = True
+        b_zyx = torch.nonzero(inner & (band_p > band_thresh), as_tuple=False)
+        if b_zyx.shape[0] >= 16:
+            if b_zyx.shape[0] > 16384:
+                b_zyx = b_zyx[:: max(1, b_zyx.shape[0] // 16384)]
+            bz, by, bx = b_zyx[:, 0], b_zyx[:, 1], b_zyx[:, 2]
+            b_phi = enc["phase"][0, 0, bz, by, bx].float()
+            b_emb = F.normalize(enc["embedding"][0, :, bz, by, bx].float().t(), dim=-1, eps=1e-6)
+            emb_u = F.normalize(pred["emb_m"].float(), dim=-1, eps=1e-6)
+            phi_d = pred["phi_m"].float()
+            pw_covs = []
+            for wi in range(m):
+                own = ((b_emb @ emb_u[wi]) > 0.65) & ((b_phi - phi_d[wi]).abs() < 0.35)
+                if int(own.sum().item()) < 16:
+                    continue
+                if not bool(val_g[wi].any()):
+                    pw_covs.append(0.0)
+                    continue
+                occ_i = rasterize_surfaces_occupancy(
+                    pts_g[wi : wi + 1], val_g[wi : wi + 1], (d, h, w),
+                    upsample_factor=upsample_factor, dilate_radius=max(hit_thresh, 1.5),
+                )
+                pw_covs.append(float(occ_i[bz[own], by[own], bx[own]].float().mean().item()))
+            if pw_covs:
+                out["per_winding_cov"] = float(sum(pw_covs) / len(pw_covs))
+                out["per_winding_cov_min"] = float(min(pw_covs))
     return out

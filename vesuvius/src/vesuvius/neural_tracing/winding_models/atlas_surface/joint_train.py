@@ -53,6 +53,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
     evaluate_cube_extraction,
     inter_sheet_repulsion_loss,
     surface_decoder_loss,
+    winding_completeness_loss,
 )
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel, _sample_grouped_3d
 from vesuvius.neural_tracing.winding_models.atlas_surface.train import _EMA, _save_all_windings_figure
@@ -180,7 +181,7 @@ def run_joint_validation(
     n_vis_cubes: int = 4,
     spacing: float = 4.0,
     mask_partial_gt_valid: bool = True,
-    residual_val_pass: bool = True,
+    residual_val_pass: bool = False,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -338,7 +339,7 @@ def _load_config(cfg_path: Path | None) -> dict:
         "curvature_weight_alpha": 0.0,
         "tail_weight": 0.0,
         "tail_frac": 0.15,
-        "residual_val_pass": True,
+        "residual_val_pass": False,
         "anchor_jitter_vx": 1.2,
         "normal_jitter_deg": 4.0,
         "anchor_center_frac": 0.5,
@@ -363,6 +364,7 @@ def _load_config(cfg_path: Path | None) -> dict:
         "winding_loss_weight": 1.0,
         "surface_loss_weight": 0.5,
         "discovered_loss_weight": 0.15,
+        "completeness_loss_weight": 0.0,
         "repulsion_loss_weight": 0.25,
         "repulsion_min_sep": 2.0,
         "surface_lr": 1.5e-4,
@@ -527,6 +529,13 @@ class _JointDDPModule(nn.Module):
                 )
                 loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
                 m_all.update(m_disc_m)
+
+            if float(cfg.get("completeness_loss_weight", 0.0)) > 0.0 and pred_all["pts_33"].shape[0] >= 1:
+                l_comp, m_comp = winding_completeness_loss(
+                    pred_all, enc, all_cidx, spacing=float(cfg["spacing"]),
+                )
+                loss = loss + float(cfg["completeness_loss_weight"]) * l_comp
+                m_all.update(m_comp)
 
             if float(cfg["repulsion_loss_weight"]) > 0.0 and pred_all["pts_33"].shape[0] >= 2:
                 l_rep, m_rep = inter_sheet_repulsion_loss(
@@ -744,7 +753,7 @@ def main() -> None:
             max_batches=int(cfg["val_batches"]),
             spacing=float(cfg["spacing"]),
             mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
-            residual_val_pass=bool(cfg.get("residual_val_pass", True)),
+            residual_val_pass=bool(cfg.get("residual_val_pass", False)),
         )
         ema.restore(model, backup)
         print(
@@ -753,6 +762,7 @@ def main() -> None:
             f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} p90={vm.get('err_n_p90',0):.2f} "
             f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
             f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
+            f"pwc={vm.get('per_winding_cov',0):.3f} dups={vm.get('same_wrap_dups',0):.1f} "
             f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
             flush=True,
         )
@@ -850,7 +860,7 @@ def main() -> None:
                         max_batches=int(cfg["val_batches"]),
                         spacing=float(cfg["spacing"]),
                         mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
-                        residual_val_pass=bool(cfg.get("residual_val_pass", True)),
+                        residual_val_pass=bool(cfg.get("residual_val_pass", False)),
                     )
                     ema.restore(model, backup)
                     print(
@@ -859,6 +869,7 @@ def main() -> None:
                         f"err_n={vm.get('err_n',0):.2f} p50={vm.get('err_n_p50',0):.2f} p90={vm.get('err_n_p90',0):.2f} "
                         f"f1={vm.get('valid_f1',0):.3f} ign={vm.get('ignored_cont_frac',0):.2f} | "
                         f"w/cube={vm.get('avg_windings_cube',0):.1f} cov15={vm.get('band_coverage',0):.3f} "
+                        f"pwc={vm.get('per_winding_cov',0):.3f} dups={vm.get('same_wrap_dups',0):.1f} "
                         f"gt_rec={vm.get('gt_recall',0):.3f} ov={vm.get('cube_overlap',0):.3f} pgap={vm.get('phase_gap_med',0):.2f}",
                         flush=True,
                     )

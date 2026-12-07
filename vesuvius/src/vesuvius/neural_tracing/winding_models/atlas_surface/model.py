@@ -612,7 +612,7 @@ class AtlasSurfaceModel(nn.Module):
         min_vox: int | None = None,
         max_windings: int | None = None,
         max_candidates: int | None = None,
-        residual_pass: bool = True,
+        residual_pass: bool = False,
         max_residual: int = 16,
         residual_dilate_vx: float = 2.2,
         residual_trim_vx: float = 1.6,
@@ -744,7 +744,7 @@ class AtlasSurfaceModel(nn.Module):
         if ct_vol.ndim != 3:
             raise ValueError(f"Expected 3D (D, H, W) CT volume, got shape {tuple(ct_vol.shape)}")
         d_tot, h_tot, w_tot = (int(v) for v in ct_vol.shape)
-        ts = int(tile_side if tile_side is not None else round((self.fine_grid - 1) * self.spacing))
+        ts = int(tile_side if tile_side is not None else (192 if self.fine_grid > 33 else 128))
         st = int(stride if stride is not None else ts // 2)
         if min(d_tot, h_tot, w_tot) < ts:
             raise ValueError(f"Volume shape {(d_tot, h_tot, w_tot)} smaller than tile_side={ts}")
