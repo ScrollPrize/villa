@@ -187,9 +187,9 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         boundXyz.size() != bounds*3 || boundLow.size() != bounds || boundHigh.size() != bounds)
         throw std::invalid_argument("winding field sample column sizes differ");
     if (!samples) throw std::invalid_argument("a winding field needs samples");
-    if (!(options.cell > 0) || !(options.spacing > 0) || !(options.smooth > 0) || !(options.couple > 0) || !(options.minGradient > 0) ||
-        !(options.maxTurn > 0 && options.maxTurn < 22.5) || !(options.focus >= 0) || !(options.normalWeight > 0) || !(options.maskRadius >= 0) ||
-        options.levels < 1 || options.iterations < 1 || options.rounds < 1 || options.sweeps < 1 || !(options.tolerance > 0) || !options.workers ||
+    if (!(options.cell > 0) || !(options.spacing > 0) || !(options.bend >= 0) || !(options.stiff[0] > 0 && options.stiff[1] > 0 && options.stiff[2] > 0) || !(options.minGradient > 0) ||
+        !(options.focus >= 0) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
+        options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
         options.device < -1)
         throw std::invalid_argument("invalid winding field options");
     for (size_t a = 0; a < 3; ++a) if (!(high[a] > low[a])) throw std::invalid_argument("empty winding field box");
@@ -252,18 +252,42 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 return true;
             };
             std::vector<int64_t> rowBase;
-            const auto row = [&](const Point& p, double rowWeight, double rowLow, double rowHigh, const char* boundary) {
-                int64_t base;
-                if (!cellOf(p, base)) throw std::invalid_argument(boundary);
+            const auto row = [&](int64_t base, const std::array<double,corners>& coefficient, double rowWeight, double rowLow, double rowHigh) {
                 rowBase.push_back(base);
-                in.rowCoefficient.insert(in.rowCoefficient.end(), w.begin(), w.end());
+                in.rowCoefficient.insert(in.rowCoefficient.end(), coefficient.begin(), coefficient.end());
                 in.rowWeight.push_back(rowWeight / options.spacing); in.rowLow.push_back(rowLow); in.rowHigh.push_back(rowHigh);
             };
+            // The value at p, pulled into [rowLow, rowHigh].
+            const auto valueRow = [&](const Point& p, double rowWeight, double rowLow, double rowHigh, const char* boundary) {
+                int64_t base;
+                if (!cellOf(p, base)) throw std::invalid_argument(boundary);
+                row(base, w, rowWeight, rowLow, rowHigh);
+            };
             report.valueRows = int64_t(samples);
-            for (size_t i = 0; i < samples; ++i)
-                row(pointAt(xyz, i), weight[i], value[i], value[i], "a winding field sample touches the box boundary");
+            for (size_t i = 0; i < samples; ++i) valueRow(pointAt(xyz, i), weight[i], value[i], value[i], "a winding field sample touches the box boundary");
             for (size_t i = 0; i < bounds; ++i)
-                row(pointAt(boundXyz, i), boundWeight[i], boundLow[i], boundHigh[i], "a winding field bound touches the box boundary");
+                valueRow(pointAt(boundXyz, i), boundWeight[i], boundLow[i], boundHigh[i], "a winding field bound touches the box boundary");
+            // The normals: the gradient has no component along the two tangents of the sheet there.
+            // Their mean is the one direction of the coarsest level.
+            for (size_t i = 0; i < normals; ++i) {
+                int64_t base;
+                if (!cellOf(pointAt(normalXyz, i), base)) continue;
+                Point direction = pointAt(normal, i);
+                if (!normalize(direction)) throw std::invalid_argument("a winding field normal is zero or not finite");
+                for (size_t a = 0; a < 3; ++a) in.direction[a] += normalWeight[i] * direction[a];
+                ++report.normalRows;
+                if (!(options.normalWeight > 0)) continue;
+                Point t1 = cross(direction, std::abs(direction[0]) < .7 ? Point{1, 0, 0} : Point{0, 1, 0});
+                normalize(t1);
+                for (const auto& t : {t1, cross(direction, t1)}) {
+                    std::array<double,corners> coefficient;
+                    for (int c = 0; c < corners; ++c) coefficient[c] = (t[0]*d[0][c] + t[1]*d[1][c] + t[2]*d[2][c]) * options.spacing / cell;
+                    row(base, coefficient, options.normalWeight * normalWeight[i], 0., 0.);
+                }
+            }
+            Point mean{in.direction[0], in.direction[1], in.direction[2]};
+            if (!normalize(mean)) throw std::invalid_argument("the winding field normals have no common direction");
+            in.direction = mean;
             // The rows by cell, and the cells transposed: grouped by node so that every node is written by one thread.
             std::vector<winding_field::Index> order(rowBase.size());
             std::iota(order.begin(), order.end(), winding_field::Index(0));
@@ -288,29 +312,15 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 in.entrySlot.push_back(slot);
             }
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
-            // The normals, spread to the nodes of their cells: the direction wanted there, times its weight.
-            for (auto& column : in.wanted) column.assign(size_t(in.nodes), 0.);
-            for (size_t i = 0; i < normals; ++i) {
-                int64_t base;
-                if (!cellOf(pointAt(normalXyz, i), base)) continue;
-                Point direction = pointAt(normal, i);
-                if (!normalize(direction)) throw std::invalid_argument("a winding field normal is zero or not finite");
-                const double scale = options.normalWeight * normalWeight[i] / options.spacing;
-                for (size_t a = 0; a < 3; ++a) in.direction[a] += scale * direction[a];
-                for (int c = 0; c < corners; ++c) for (size_t a = 0; a < 3; ++a) in.wanted[a][in.map[base + offsets[c]]] += scale * w[c] * direction[a];
-                ++report.normalRows;
-            }
-            Point mean{in.direction[0], in.direction[1], in.direction[2]};
-            if (!normalize(mean)) throw std::invalid_argument("the winding field normals have no common direction");
-            in.direction = mean;
             if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = std::move(active); }
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
             inputs.push_back(std::move(in)); out.push_back(report);
         }
         winding_field::SolveOptions solve;
-        solve.spacing = options.spacing; solve.smooth = options.smooth; solve.couple = options.couple;
-        solve.least = options.minGradient / options.spacing; solve.turn = options.maxTurn * std::numbers::pi / 180; solve.focus = options.focus;
-        solve.iterations = options.iterations; solve.rounds = options.rounds; solve.sweeps = options.sweeps; solve.tolerance = options.tolerance;
+        solve.spacing = options.spacing; solve.bend = options.bend;
+        std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
+        solve.least = options.minGradient / options.spacing; solve.focus = options.focus;
+        solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;
         std::vector<winding_field::LevelOutcome> outcomes;
         std::vector<double> values;
         if (options.device >= 0) {
@@ -321,13 +331,14 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
 #endif
         } else {
             winding_field::HostBackend backend{options.workers};
-            std::unique_ptr<winding_field::LevelState<winding_field::HostBackend>> state;
-            values = winding_field::solveLevels(backend, inputs, 0, inputs.size(), solve, outcomes, state);
+            std::vector<std::unique_ptr<winding_field::Rung<winding_field::HostBackend>>> ladder;
+            values = winding_field::solveLevels(backend, inputs, 0, inputs.size(), solve, outcomes, ladder);
         }
         for (size_t l = 0; l < out.size(); ++l) {
             out[l].solvedNodes = outcomes[l].solved; out[l].boundRows = outcomes[l].heldBounds; out[l].rounds = outcomes[l].rounds; out[l].iterations = outcomes[l].iterations;
             out[l].startSeconds = outcomes[l].startSeconds; out[l].solveSeconds = outcomes[l].solveSeconds;
-            out[l].residual = outcomes[l].residual; out[l].maxAngle = outcomes[l].maxAngle; out[l].minAlong = outcomes[l].minAlong;
+            out[l].narrowNodes = outcomes[l].narrow; out[l].tightNodes = outcomes[l].tight;
+            out[l].residual = outcomes[l].residual; out[l].minRise = outcomes[l].minRise * options.spacing; out[l].converged = outcomes[l].converged; out[l].left = outcomes[l].left;
         }
         field.values.assign(field.active.size(), 0.);
         const auto& dense = inputs.back().dense;
@@ -352,17 +363,23 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
     std::vector<Point> columnAxis(size_t(side*side));
     const auto position = [&](int64_t at) { return Point{out.xyz[3*at], out.xyz[3*at+1], out.xyz[3*at+2]}; };
     // Onto the level set along the gradient; false when it leaves the solved nodes.
+    // Why the last projection failed: 0 it left the field's nodes, 1 it did not reach the level set.
+    int why = 0;
     const auto project = [&](Point& p, Point& normal) {
         for (int iteration = 0; iteration < 20; ++iteration) {
             double value; Point gradient;
+            why = 0;
             if (!field.sample(p, value, gradient)) return false;
+            why = 1;
             const double squared = dot(gradient, gradient);
             if (!(squared > 1e-18)) return false;
             const double move = (value - options.level) / squared;
             p = axpy(p, -move, gradient);
             if (std::abs(move) * std::sqrt(squared) < 1e-3) {
                 normal = gradient;
-                return normalize(normal) && field.sample(p, value, gradient);
+                if (!normalize(normal)) return false;
+                why = 0;
+                return field.sample(p, value, gradient);
             }
         }
         return false;
@@ -456,7 +473,8 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
         for (auto& v : guess) v /= count;
         Point pointNormal;
         placedNeighbours(row, column, found);
-        if (!project(guess, pointNormal) || !fit(guess, pointNormal, found, 10) || !acceptable(guess, found)) continue;
+        if (!project(guess, pointNormal) || !fit(guess, pointNormal, found, 10)) { ++out.rejected[why]; continue; }
+        if (!acceptable(guess, found)) { ++out.rejected[2]; continue; }
         guessAxis = axpy(guessAxis, -dot(guessAxis, pointNormal), pointNormal);
         if (!normalize(guessAxis)) continue;
         std::copy(guess.begin(), guess.end(), out.xyz.begin() + 3*at);

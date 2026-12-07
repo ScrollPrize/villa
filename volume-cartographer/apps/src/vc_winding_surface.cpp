@@ -19,14 +19,16 @@
 //   windings       windings used on each side of the seed's (default 2.5)
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
 //                  left out of the solve; their distance to the solved sheet is reported (default 0)
-//   field          optional {cell, spacing, smooth, normal_weight, mask_radius, levels, iterations,
-//                  tolerance, device, v_margin, rounds, sweeps, couple, min_gradient, max_turn, focus}; device is a CUDA device index, -1
+//   field          optional {cell, spacing, normal_weight, mask_radius, levels, iterations,
+//                  tolerance, device, v_margin, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
-//                  `level` (default 1) of the CT `volume`: "ct" sampled on the surface, then the
+//                  `level` (default 1) of the CT `volume`: "ct" sampled on the surface, "ct +N" / "ct -N" on
+//                  the surface moved N level-0 voxels along its normal toward higher / lower windings (`offsets`,
+//                  default -40 .. 40 in steps of 10), then the
 //                  fibers of the seed's sheet drawn as lines over transparency: "h fibers" (the
 //                  seed's own winding), "v fibers +0.5" and "v fibers -0.5" (the V fibers half a
 //                  winding outside and inside)
@@ -41,7 +43,8 @@
 //   workers        CPU threads (default 32)
 //   output         directory: surface/ (tifxyz), report.json, render.tif, profile*.tif, and obj/:
 //                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
-//                  (line segments), level-0 voxels
+//                  (line segments), level-0 voxels; with `render` also surface_ct_+NNN.obj / .mtl / .jpg: the
+//                  surface moved NNN voxels along its normal, textured with the CT sampled there
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 #include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 
@@ -252,6 +255,10 @@ int run(const std::string& configPath)
     // V fibers stay this many windings clear of the two H layers they lie between.
     const double vMargin = fieldCfg.value("v_margin", 0.);
     if (!(vMargin >= 0 && vMargin < .5)) throw std::runtime_error("field.v_margin must be in [0, 0.5)");
+    // The H layer under a V sample: with v_clearance 0 its value at the measured distance (weight factor
+    // v_offset_weight); with v_clearance > 0 only kept that fraction of the measured distance away from the sample.
+    const double vOffsetWeight = fieldCfg.value("v_offset_weight", 1.), vClearance = fieldCfg.value("v_clearance", 0.);
+    if (!(vOffsetWeight >= 0) || !(vClearance >= 0 && vClearance <= 1)) throw std::runtime_error("field.v_offset_weight must be >= 0 and field.v_clearance in [0, 1]");
     if (family[seedFiber] != 0) throw std::runtime_error("the seed fiber is a V fiber: only H windings have a field value to trace");
 
     // Where the H layer of its own winding lies under each V sample: `lift` is the signed distance to it
@@ -371,13 +378,18 @@ int run(const std::string& configPath)
             if (std::isfinite(lift[i])) {
                 double at[3]; bool inside = true;
                 for (int a = 0; a < 3; ++a) {
-                    at[a] = region.xyz[3*i + a] + lift[i] * normals[3*region.point[i] + a];
+                    at[a] = region.xyz[3*i + a] + (vClearance > 0 ? vClearance : 1.) * lift[i] * normals[3*region.point[i] + a];
                     inside &= std::abs(at[a] - region.center[a]) < regionOptions.halfSize;
                 }
-                if (inside) {
+                if (!inside) ++liftedOutside;
+                else if (vClearance > 0) {
+                    boundXyz.insert(boundXyz.end(), at, at + 3);
+                    boundLow.push_back(boundLow.back()); boundHigh.push_back(boundHigh.back());
+                    boundWeight.push_back(region.weight[i]);
+                } else if (vOffsetWeight > 0) {
                     solveXyz.insert(solveXyz.end(), at, at + 3);
-                    solveValue.push_back(region.value[i] - regionOptions.perpendicularOffset); solveWeight.push_back(region.weight[i]);
-                } else ++liftedOutside;
+                    solveValue.push_back(region.value[i] - regionOptions.perpendicularOffset); solveWeight.push_back(vOffsetWeight * region.weight[i]);
+                }
             }
         }
         for (int a = 0; a < 3; ++a) solveNormal.push_back(rising * normals[3*region.point[i] + a]);
@@ -386,18 +398,18 @@ int run(const std::string& configPath)
     vc::geometry::WindingFieldOptions fieldOptions;
     fieldOptions.cell = fieldCfg.value("cell", fieldOptions.cell);
     fieldOptions.spacing = fieldCfg.value("spacing", fieldOptions.spacing);
-    fieldOptions.smooth = fieldCfg.value("smooth", fieldOptions.smooth);
     fieldOptions.normalWeight = fieldCfg.value("normal_weight", fieldOptions.normalWeight);
     fieldOptions.maskRadius = fieldCfg.value("mask_radius", fieldOptions.maskRadius);
     fieldOptions.levels = fieldCfg.value("levels", fieldOptions.levels);
     fieldOptions.iterations = fieldCfg.value("iterations", fieldOptions.iterations);
     fieldOptions.tolerance = fieldCfg.value("tolerance", fieldOptions.tolerance);
     fieldOptions.device = fieldCfg.value("device", fieldOptions.device);
+    fieldOptions.coarse = fieldCfg.value("coarse", fieldOptions.coarse);
+    fieldOptions.progress = [](const std::string& where) { std::cerr << where << std::endl; };
     fieldOptions.rounds = fieldCfg.value("rounds", fieldOptions.rounds);
-    fieldOptions.sweeps = fieldCfg.value("sweeps", fieldOptions.sweeps);
-    fieldOptions.couple = fieldCfg.value("couple", fieldOptions.couple);
+    fieldOptions.bend = fieldCfg.value("bend", fieldOptions.bend);
+    fieldOptions.stiff = fieldCfg.value("stiff", fieldOptions.stiff);
     fieldOptions.minGradient = fieldCfg.value("min_gradient", fieldOptions.minGradient);
-    fieldOptions.maxTurn = fieldCfg.value("max_turn", fieldOptions.maxTurn);
     fieldOptions.focus = fieldCfg.value("focus", fieldOptions.focus);
     fieldOptions.workers = workers;
     Point low, high;
@@ -474,9 +486,10 @@ int run(const std::string& configPath)
     for (const auto& level : field.levels)
         levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes}, {"solved_nodes", level.solvedNodes},
                               {"value_rows", level.valueRows}, {"normal_rows", level.normalRows},
-                              {"bound_rows", level.boundRows}, {"rounds", level.rounds},
+                              {"bound_rows", level.boundRows}, {"rounds", level.rounds}, {"converged", level.converged}, {"left_of_first_step", level.left},
                               {"setup_seconds", level.setupSeconds}, {"start_seconds", level.startSeconds}, {"solve_seconds", level.solveSeconds},
-                              {"max_neighbour_angle_degrees", level.maxAngle}, {"min_rise_along_direction", level.minAlong},
+                              {"nodes_with_reduced_least_rise", level.narrowNodes}, {"nodes_at_a_limit", level.tightNodes},
+                              {"min_rise_along_guide", level.minRise},
                               {"iterations", level.iterations}, {"residual", level.residual}});
     Json report{
         {"fiber", cfg.at("fiber")}, {"sample", seedSample}, {"winding_run", windingRun},
@@ -490,7 +503,8 @@ int run(const std::string& configPath)
         {"reversed_gradient", {{"samples", measured}, {"reversed", reversed}}},
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
-        {"surface", {{"points", placed}, {"of", surface.rows * surface.columns}, {"step", surfaceOptions.step},
+        {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
+                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}}}, {"step", surfaceOptions.step},
                      {"edge_length_voxels", percentiles(edges)}}}};
     if (holdout > 0) {
         report["holdout_distance_voxels"] = percentiles(holdoutDistance);
@@ -555,18 +569,66 @@ int run(const std::string& configPath)
                                        nullptr, surface.valid.data()});
         const vcr::grid::Raster raster{0, 0, perPixel, perPixel, int(std::floor(double(surface.columns - 1) / perPixel)) + 1,
                                        int(std::floor(double(surface.rows - 1) / perPixel)) + 1};
+        const std::size_t pixels = std::size_t(raster.width) * raster.height;
+        // The CT on the surface and on copies of it moved along its normal; + is toward higher windings.
+        const auto shifts = render.value("offsets", std::vector<double>{-40, -30, -20, -10, 10, 20, 30, 40});
+        double outward = 0;
+        // The surface's vertices and normals as the sampling has them.
+        const std::size_t corners = std::size_t(surface.rows) * surface.columns;
+        std::vector<float> at(corners * 3), along(corners * 3);
+        grid.resample(vcr::grid::Raster{0, 0, 1, 1, int(surface.columns), int(surface.rows)}, at.data(), along.data());
+        for (std::size_t i = 0; i < corners && !outward; i += 97) {
+            if (!std::isfinite(at[3*i]) || !std::isfinite(along[3*i])) continue;
+            double value; vc::geometry::Point rise;
+            if (!field.sample({at[3*i], at[3*i+1], at[3*i+2]}, value, rise)) continue;
+            const double along_ = rise[0] * along[3*i] + rise[1] * along[3*i+1] + rise[2] * along[3*i+2];
+            if (along_ != 0) outward = along_ > 0 ? 1 : -1;
+        }
+        if (!outward) throw std::runtime_error("the render found no side of the surface with higher windings");
+        // The surface moved `shift` along its normals as quads with the CT sampled on it as texture.
+        const auto textured = [&](const std::string& name, double shift, const std::vector<std::uint8_t>& texture) {
+            const auto folder = output / "obj";
+            vcr::sources::writeImage(folder / (name + ".jpg"), {texture.data(), "|u1", raster.height, raster.width, 1});
+            std::ofstream material(folder / (name + ".mtl"));
+            material << "newmtl ct\nKa 1 1 1\nKd 1 1 1\nmap_Kd " << name << ".jpg\n";
+            std::ofstream quads(folder / (name + ".obj"));
+            quads.precision(9);
+            quads << "mtllib " << name << ".mtl\nusemtl ct\n";
+            std::vector<std::int64_t> number(corners, 0);
+            std::int64_t count = 0;
+            for (std::size_t i = 0; i < corners; ++i) {
+                if (!surface.valid[i] || !std::isfinite(along[3*i])) continue;
+                number[i] = ++count;
+                quads << "v " << at[3*i] + outward * shift * along[3*i] << ' ' << at[3*i+1] + outward * shift * along[3*i+1] << ' '
+                      << at[3*i+2] + outward * shift * along[3*i+2] << '\n';
+                quads << "vt " << (double(i % surface.columns) / perPixel + .5) / raster.width << ' '
+                      << 1 - (double(i / surface.columns) / perPixel + .5) / raster.height << '\n';
+            }
+            for (std::int64_t r = 0; r + 1 < surface.rows; ++r) for (std::int64_t c = 0; c + 1 < surface.columns; ++c) {
+                const std::int64_t a = number[r*surface.columns + c], b = number[r*surface.columns + c + 1],
+                                   d = number[(r+1)*surface.columns + c], e = number[(r+1)*surface.columns + c + 1];
+                if (a && b && d && e) quads << "f " << a << '/' << a << ' ' << b << '/' << b << ' ' << e << '/' << e << ' ' << d << '/' << d << '\n';
+            }
+            if (!quads.flush() || !material.flush()) throw std::runtime_error("cannot write obj/" + name + ".obj");
+        };
         vcr::grid::Request request;
         request.levels = {vcr::zarr::gridLevel(ct)};
+        for (const double shift : shifts) request.offsets.push_back(float(outward * shift));
         const auto sampled = vcr::grid::sample(grid, raster, request);
-        const std::size_t pixels = std::size_t(raster.width) * raster.height;
         std::vector<std::uint8_t> gray(pixels), covered(pixels);
-        vcr::display::toUint8(sampled.values.data(), pixels, gray.data(), covered.data());
         cv::Mat_<cv::Vec4b> page(raster.height, raster.width);
-        for (std::size_t i = 0; i < pixels; ++i) page(int(i / raster.width), int(i % raster.width)) = {gray[i], gray[i], gray[i], std::uint8_t(covered[i] ? 255 : 0)};
         vcr::sources::TiffOptions tiffOptions;
-        tiffOptions.compression = "lzw"; tiffOptions.pages = 4; tiffOptions.alpha = true;
+        tiffOptions.compression = "lzw"; tiffOptions.pages = 4 + shifts.size(); tiffOptions.alpha = true;
         vcr::sources::TiffWriter writer(output / "render.tif", "|u1", raster.height, raster.width, 4, tiffOptions);
-        writer.writePage(page.data, "ct");
+        for (std::size_t layer = 0; layer <= shifts.size(); ++layer) {
+            vcr::display::toUint8(sampled.values.data() + layer * pixels, pixels, gray.data(), covered.data());
+            for (std::size_t i = 0; i < pixels; ++i) page(int(i / raster.width), int(i % raster.width)) = {gray[i], gray[i], gray[i], std::uint8_t(covered[i] ? 255 : 0)};
+            char name[32];
+            std::snprintf(name, sizeof name, "ct %+g", layer ? shifts[layer - 1] : 0.);
+            writer.writePage(page.data, layer ? name : "ct");
+            std::snprintf(name, sizeof name, "surface_ct_%+04d", int(std::lround(layer ? shifts[layer - 1] : 0.)));
+            textured(name, layer ? shifts[layer - 1] : 0., gray);
+        }
 
         // Every sample's place on the surface, in pixels, and its distance from it.
         struct Drawn { double x = 0, y = 0, off = 0; bool on = false; };

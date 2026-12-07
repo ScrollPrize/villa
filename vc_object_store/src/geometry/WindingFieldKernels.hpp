@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -43,8 +44,7 @@ struct LevelInput {
     std::vector<Index> dense;                  // nodes: each node's dense index
     std::vector<Index> map;                    // dense nodes: the node there, -1 none
     std::vector<Index> neighbour;              // nodes x sides: the node before and after along X, Y, Z; -1 none
-    std::array<std::vector<double>,3> wanted;  // nodes: the weighted normals spread to the node
-    std::array<double,3> direction{};          // the one direction of all nodes, on the level without a coarser one
+    std::array<double,3> direction{};          // toward rising values: what the level without a coarser one starts along
     // Least-squares rows, each on the 8 corners of a cell: the row's value is pulled into [low, high].
     // The rows of one cell act together, as one matrix on its corners.
     std::vector<Index> rowCell;                // rows: the row's cell in the lists below
@@ -57,12 +57,15 @@ struct LevelInput {
 };
 
 struct SolveOptions {
-    double spacing = 0, smooth = 0, couple = 0;
-    double least = 0;   // the least density, windings per voxel
-    double turn = 0;    // radians a direction may turn from the coarser level's
+    double spacing = 0;
+    double bend = 0;        // weight of the curvature of the winding number
+    double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
+    double least = 0;   // the least rise along a node's guide, windings per voxel
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
-    int iterations = 0, rounds = 0, sweeps = 0;
+    int iterations = 0, rounds = 0;
     double tolerance = 0;
+    std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
+    bool coarse = true;  // the conjugate gradients are corrected on the coarser levels
 };
 
 struct LevelOutcome {
@@ -70,7 +73,12 @@ struct LevelOutcome {
     int rounds = 0, iterations = 0;
     double residual = 0;
     int64_t heldBounds = 0;
-    double maxAngle = 0, minAlong = 0;
+    int64_t narrow = 0;       // nodes whose start rises less than twice the least along its guide: their least is half that rise
+    int64_t tight = 0;        // nodes that end within their least of the limit (rise below twice the least)
+    double minRise = 0;       // the lowest rise along a guide, windings per voxel
+    double barrier = 0;       // the barrier weight of the last round
+    bool converged = false;   // the last step lowered rows, curvature and barrier by less than a millionth of the first
+    double left = 0;          // what the last step could still lower, over what the first could
     double startSeconds = 0;  // arrays to the backend, the start from the coarser level, the choice of the solved nodes
     double solveSeconds = 0;  // the rounds and the checks
 };
@@ -92,6 +100,37 @@ struct Multiply {
     const double* a; const double* b; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = a[n] * b[n]; }
 };
+struct Value {
+    const double* a;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { return a[n]; }
+};
+// out = scale * a * b
+struct Scaled {
+    const double* a; const double* b; double scale; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = scale * a[n] * b[n]; }
+};
+struct ScaledSquare {
+    const double* a; const double* b;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { return a[n] * b[n] * a[n] * b[n]; }
+};
+// One Chebyshev sweep: dir = keep * dir + gain * (rhs - applied) / diagonal, sol += dir. Without
+// `applied` sol starts at zero.
+struct Chebyshev {
+    const double* rhs; const double* applied; const double* inverse; double keep, gain; double* dir; double* sol;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const double d = (keep != 0 ? keep * dir[n] : 0.) + gain * inverse[n] * (rhs[n] - (applied ? applied[n] : 0.));
+        dir[n] = d;
+        sol[n] = applied ? sol[n] + d : d;
+    }
+};
+// Values in [-1, 1) that differ from node to node.
+struct Noise {
+    double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        uint64_t h = uint64_t(n) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+        out[n] = double(h >> 11) / 4503599627370496. - 1.;
+    }
+};
 struct Dot {
     const double* a; const double* b;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const { return a[n] * b[n]; }
@@ -101,15 +140,6 @@ struct Dot {
 template<class F> struct Listed {
     const Index* list; F f;
     VC_WINDING_FIELD_FN auto operator()(int64_t i) const { return f(list[i]); }
-};
-// Marks the nodes a level solves: those within `reach` voxels of the target winding (value 0), by
-// the winding number and the density they start with. Returns 1 for a marked node.
-struct Near {
-    const double* x; const double* density; double reach; Index* solved;
-    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        solved[n] = !(reach > 0) || fabs(x[n]) <= reach * density[n];
-        return double(solved[n]);
-    }
 };
 
 // The gradient at a node from its neighbours along each axis.
@@ -124,41 +154,284 @@ VC_WINDING_FIELD_FN void nodeGradient(const double* x, const Index* neighbour, i
     }
 }
 
-// A node's start from the coarser level: winding number, density and direction by trilinear
-// interpolation over the coarse nodes there are. Returns 1 for a node without a direction.
-struct Prolong {
-    Lattice fine, coarse;
-    const Index* dense; const Index* coarseMap;
-    const double* fromX; const double* fromDensity; const double* fromDirection[3];
-    double* x; double* density; double* direction[3];
-    double least;
+// Marks the nodes a level solves: those within `reach` voxels of the target winding (value 0), by
+// the winding number and the gradient they start with. Returns 1 for a marked node.
+struct Near {
+    const double* x; const Index* neighbour; double cell, least, reach; Index* solved;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        const int64_t at = dense[n];
-        const int64_t ijk[3] = {at % fine.shape[0], at / fine.shape[0] % fine.shape[1], at / (fine.shape[0] * fine.shape[1])};
-        const int64_t stride[3] = {1, coarse.shape[0], coarse.shape[0] * coarse.shape[1]};
-        double f[3], value = 0, dense_ = 0, to[3] = {0, 0, 0}, total = 0;
-        int64_t base = 0;
-        bool inside = true;
-        for (int a = 0; a < 3; ++a) {
-            const double g = (fine.origin[a] + fine.cell * double(ijk[a]) - coarse.origin[a]) / coarse.cell, i = floor(g);
-            if (!(i >= 0) || !(i < double(coarse.shape[a] - 1))) inside = false;
-            f[a] = g - i; base += int64_t(i) * stride[a];
-        }
-        for (int c = 0; inside && c < corners; ++c) {
-            const Index m = coarseMap[base + (c & 1) * stride[0] + ((c >> 1) & 1) * stride[1] + ((c >> 2) & 1) * stride[2]];
-            if (m < 0) continue;
-            const double w = (c & 1 ? f[0] : 1 - f[0]) * ((c >> 1) & 1 ? f[1] : 1 - f[1]) * ((c >> 2) & 1 ? f[2] : 1 - f[2]);
-            value += w * fromX[m]; dense_ += w * fromDensity[m]; total += w;
-            for (int a = 0; a < 3; ++a) to[a] += w * fromDirection[a][m];
-        }
-        x[n] = total > 0 ? value / total : 0.;
-        density[n] = fmax(least, total > 0 ? dense_ / total : 0.);
-        const double length = sqrt(to[0]*to[0] + to[1]*to[1] + to[2]*to[2]);
-        for (int a = 0; a < 3; ++a) direction[a][n] = length > 1e-12 ? to[a] / length : 0.;
-        return length > 1e-12 ? 0. : 1.;
+        double g[3];
+        nodeGradient(x, neighbour, n, cell, g);
+        solved[n] = !(reach > 0) || fabs(x[n]) <= reach * fmax(least, sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]));
+        return double(solved[n]);
     }
 };
 
+// The curvature energy of the winding number: the squared second differences along the axes
+// plus twice the squared mixed ones, each weighted by the factors of its two axes. A second
+// difference exists where its three nodes do, a mixed one where the four nodes of its face do.
+struct Bending { double weight; double axis[3]; };
+VC_WINDING_FIELD_FN Index hop(const Index* neighbour, Index n, int side) { return n < 0 ? -1 : neighbour[sides*int64_t(n) + side]; }
+// Row n of the curvature operator applied to x.
+VC_WINDING_FIELD_FN double bendApply(const double* x, const Index* neighbour, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int a = 0; a < 3; ++a) {
+        const Index below = neighbour[sides*n + 2*a], above = neighbour[sides*n + 2*a + 1];
+        const Index further = hop(neighbour, below, 2*a), beyond = hop(neighbour, above, 2*a + 1);
+        const double here = below >= 0 && above >= 0 ? x[below] - 2*x[n] + x[above] : 0.;
+        const double before = further >= 0 ? x[further] - 2*x[below] + x[n] : 0.;
+        const double after = beyond >= 0 ? x[n] - 2*x[above] + x[beyond] : 0.;
+        total += bend.axis[a] * bend.axis[a] * (before - 2*here + after);
+    }
+    for (int a = 0; a < 3; ++a) for (int b = a + 1; b < 3; ++b)
+        // The four faces around n in the plane of the two axes.
+        for (int corner = 0; corner < 4; ++corner) {
+            const int sideA = 2*a + (corner & 1 ? 0 : 1), sideB = 2*b + (corner & 2 ? 0 : 1);
+            const Index alongA = neighbour[sides*n + sideA], alongB = neighbour[sides*n + sideB], across = hop(neighbour, alongA, sideB);
+            if (alongA < 0 || alongB < 0 || across < 0) continue;
+            total += 2 * bend.axis[a] * bend.axis[b] * (x[n] - x[alongA] - x[alongB] + x[across]);
+        }
+    return bend.weight * total;
+}
+// The diagonal entry of the curvature operator at n.
+VC_WINDING_FIELD_FN double bendDiagonal(const Index* neighbour, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int a = 0; a < 3; ++a) {
+        const Index below = neighbour[sides*n + 2*a], above = neighbour[sides*n + 2*a + 1];
+        total += bend.axis[a] * bend.axis[a] * double(4 * (below >= 0 && above >= 0) + (hop(neighbour, below, 2*a) >= 0) + (hop(neighbour, above, 2*a + 1) >= 0));
+    }
+    for (int a = 0; a < 3; ++a) for (int b = a + 1; b < 3; ++b)
+        for (int corner = 0; corner < 4; ++corner) {
+            const int sideA = 2*a + (corner & 1 ? 0 : 1), sideB = 2*b + (corner & 2 ? 0 : 1);
+            const Index alongA = neighbour[sides*n + sideA];
+            if (alongA >= 0 && neighbour[sides*n + sideB] >= 0 && hop(neighbour, alongA, sideB) >= 0) total += 2 * bend.axis[a] * bend.axis[b];
+        }
+    return bend.weight * total;
+}
+
+// The coarser level around a node of the finer one: the trilinear sum of `from` over the coarse
+// nodes there are; `total` is the sum of their weights.
+VC_WINDING_FIELD_FN double coarseSum(const Lattice& fine, const Lattice& coarse, const Index* dense, const Index* coarseMap,
+                                     const double* from, int64_t n, double& total)
+{
+    const int64_t at = dense[n];
+    const int64_t ijk[3] = {at % fine.shape[0], at / fine.shape[0] % fine.shape[1], at / (fine.shape[0] * fine.shape[1])};
+    const int64_t stride[3] = {1, coarse.shape[0], coarse.shape[0] * coarse.shape[1]};
+    double f[3], value = 0;
+    int64_t base = 0;
+    total = 0;
+    for (int a = 0; a < 3; ++a) {
+        const double g = (fine.origin[a] + fine.cell * double(ijk[a]) - coarse.origin[a]) / coarse.cell, i = floor(g);
+        if (!(i >= 0) || !(i < double(coarse.shape[a] - 1))) return 0.;
+        f[a] = g - i; base += int64_t(i) * stride[a];
+    }
+    for (int c = 0; c < corners; ++c) {
+        const double w = (c & 1 ? f[0] : 1 - f[0]) * ((c >> 1) & 1 ? f[1] : 1 - f[1]) * ((c >> 2) & 1 ? f[2] : 1 - f[2]);
+        if (!(w > 0)) continue;
+        const Index m = coarseMap[base + (c & 1) * stride[0] + ((c >> 1) & 1) * stride[1] + ((c >> 2) & 1) * stride[2]];
+        if (m < 0) continue;
+        value += w * from[m]; total += w;
+    }
+    return value;
+}
+// A node's start from the coarser level; share = 1 / the weights of the coarse nodes it has.
+// Returns 1 for a node without any.
+struct Prolong {
+    Lattice fine, coarse;
+    const Index* dense; const Index* coarseMap; const double* from; double* x; double* share;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        double total;
+        const double value = coarseSum(fine, coarse, dense, coarseMap, from, n, total);
+        share[n] = total > 0 ? 1 / total : 0.;
+        x[n] = value * share[n];
+        return total > 0 ? 0. : 1.;
+    }
+};
+// The coarser level's correction added to the finer one's.
+struct ProlongAdd {
+    Lattice fine, coarse;
+    const Index* dense; const Index* coarseMap; const double* from; const double* share; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        double total;
+        out[n] += share[n] * coarseSum(fine, coarse, dense, coarseMap, from, n, total);
+    }
+};
+// The transpose of that: what is left of the finer level's system (rhs - applied, on its solved
+// nodes) gathered to a coarse node from the 27 fine nodes around it.
+struct Restrict {
+    Lattice coarse, fine;
+    const Index* coarseDense; const Index* fineMap; const Index* fineSolved; const double* share;
+    const double* rhs; const double* applied; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t m) const {
+        const int64_t at = coarseDense[m];
+        const int64_t ijk[3] = {at % coarse.shape[0], at / coarse.shape[0] % coarse.shape[1], at / (coarse.shape[0] * coarse.shape[1])};
+        int64_t centre[3];
+        for (int a = 0; a < 3; ++a) centre[a] = int64_t(floor((coarse.origin[a] + coarse.cell * double(ijk[a]) - fine.origin[a]) / fine.cell + .5));
+        double total = 0;
+        for (int dk = -1; dk <= 1; ++dk) for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
+            const int64_t i = centre[0] + di, j = centre[1] + dj, k = centre[2] + dk;
+            if (i < 0 || j < 0 || k < 0 || i >= fine.shape[0] || j >= fine.shape[1] || k >= fine.shape[2]) continue;
+            const Index f = fineMap[(k * fine.shape[1] + j) * fine.shape[0] + i];
+            if (f < 0 || !fineSolved[f]) continue;
+            total += (di ? .5 : 1.) * (dj ? .5 : 1.) * (dk ? .5 : 1.) * share[f] * (rhs[f] - applied[f]);
+        }
+        out[m] = total;
+    }
+};
+// The start of the level without a coarser one: rising along one direction.
+struct Ramp {
+    Lattice lattice; const Index* dense; double direction[3]; double density; double* x;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t at = dense[n];
+        const int64_t ijk[3] = {at % lattice.shape[0], at / lattice.shape[0] % lattice.shape[1], at / (lattice.shape[0] * lattice.shape[1])};
+        double along = 0;
+        for (int a = 0; a < 3; ++a) along += direction[a] * lattice.cell * double(ijk[a]);
+        x[n] = density * along;
+    }
+};
+struct Shift {
+    double* x; double by;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { x[n] += by; }
+};
+
+// The guard against pockets. Every node has a guide: the grid axis and sense along which the
+// field it starts with (the coarser level's) rises most on both sides. The field must keep
+// rising along it, from the neighbour before to the node to the neighbour after, by at least
+// the node's margin; a node between a lower and a higher neighbour is no pocket.
+struct Guard { const Index* neighbour; const Index* up; const double* margin; };
+VC_WINDING_FIELD_FN Index higher(const Guard& g, int64_t n) { return g.up[n] < 0 ? -1 : g.neighbour[sides*n + g.up[n]]; }
+VC_WINDING_FIELD_FN Index lower(const Guard& g, int64_t n) { return g.up[n] < 0 ? -1 : g.neighbour[sides*n + (g.up[n] ^ 1)]; }
+// Chooses the guide (up: the side of the higher neighbour, -1 for a node without neighbours) and
+// the margin: `least`, or half the rise the start has when that is less. Returns 1 for a node
+// whose start rises along no axis.
+struct Guide {
+    const Index* neighbour; const double* x; double least; Index* up; double* margin;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        int best = -1; double rise = -1;
+        for (int a = 0; a < 3; ++a) {
+            const Index below = neighbour[sides*n + 2*a], above = neighbour[sides*n + 2*a + 1];
+            if (below < 0 && above < 0) continue;
+            const double after = above >= 0 ? x[above] - x[n] : 0., before = below >= 0 ? x[n] - x[below] : 0.;
+            const bool both = below >= 0 && above >= 0;
+            const double score = !both ? fabs(after + before) : after * before > 0 ? fmin(fabs(after), fabs(before)) : 0.;
+            if (score > rise) { rise = score; best = 2*a + (after + before > 0 ? 1 : 0); }
+        }
+        up[n] = best; margin[n] = best < 0 ? 0. : fmin(least, .5 * rise);
+        return best >= 0 && !(rise > 0) ? 1. : 0.;
+    }
+};
+struct Narrow {
+    const Index* up; const double* margin; double least;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { return up[n] >= 0 && margin[n] < least ? 1. : 0.; }
+};
+// The lowest rise of x along a node's guide, per cell.
+struct Rise {
+    Guard guard; const double* x;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const Index above = higher(guard, n), below = lower(guard, n);
+        double rise = 1e300;
+        if (above >= 0) rise = fmin(rise, x[above] - x[n]);
+        if (below >= 0) rise = fmin(rise, x[n] - x[below]);
+        return rise;
+    }
+};
+struct Tight {
+    Guard guard; const double* x;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { return Rise{guard, x}(n) < 2 * guard.margin[n] ? 1. : 0.; }
+};
+// The barrier that keeps the rises above their margins: -weight * log(rise - margin) per limit.
+// Its first and second derivative by the rise, at x: toward[n] and wall[n] for the higher
+// neighbour of n, from[n] and floor[n] for the lower one. Returns 1 for a node beyond a limit.
+struct Barrier {
+    Guard guard; const double* x; double weight;
+    double* toward; double* wall; double* from; double* floor;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const Index above = higher(guard, n), below = lower(guard, n);
+        const double over = above >= 0 ? x[above] - x[n] - guard.margin[n] : 1., under = below >= 0 ? x[n] - x[below] - guard.margin[n] : 1.;
+        toward[n] = above >= 0 ? weight / over : 0.; wall[n] = above >= 0 ? weight / (over * over) : 0.;
+        from[n] = below >= 0 ? weight / under : 0.; floor[n] = below >= 0 ? weight / (under * under) : 0.;
+        return over > 0 && under > 0 ? 0. : 1.;
+    }
+};
+// `scale` is a factor on the second derivative.
+struct Walls { const Index* neighbour; const Index* up; const double* toward; const double* wall; const double* from; const double* floor; double scale; };
+// Row n of the barrier's second derivative applied to v; with v null its diagonal entry.
+VC_WINDING_FIELD_FN double wallApply(const Walls& w, const double* v, int64_t n)
+{
+    double total = 0;
+    const double here = v ? v[n] : 1.;
+    const auto add = [&](double weight, Index other) { total += w.scale * weight * (here - (v ? v[other] : 0.)); };
+    if (w.up[n] >= 0) {
+        if (const Index above = w.neighbour[sides*n + w.up[n]]; above >= 0) add(w.wall[n], above);
+        if (const Index below = w.neighbour[sides*n + (w.up[n] ^ 1)]; below >= 0) add(w.floor[n], below);
+    }
+    // The limits of the neighbours that n is the higher or the lower neighbour of.
+    for (int side = 0; side < sides; ++side) if (const Index k = w.neighbour[sides*n + side]; k >= 0) {
+        if (w.up[k] == (side ^ 1)) add(w.wall[k], k);
+        if (w.up[k] == side) add(w.floor[k], k);
+    }
+    return total;
+}
+// Minus the barrier's derivative by x[n].
+VC_WINDING_FIELD_FN double wallPush(const Walls& w, int64_t n)
+{
+    double total = w.from[n] - w.toward[n];
+    for (int side = 0; side < sides; ++side) if (const Index k = w.neighbour[sides*n + side]; k >= 0) {
+        if (w.up[k] == (side ^ 1)) total += w.toward[k];
+        if (w.up[k] == side) total -= w.from[k];
+    }
+    return total;
+}
+// How far along `step` the nearest limit of a node is, in steps.
+struct StepLimit {
+    Guard guard; const double* x; const double* step;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const Index above = higher(guard, n), below = lower(guard, n);
+        double limit = 1e300;
+        if (above >= 0) if (const double change = step[above] - step[n]; change < 0) limit = fmin(limit, (x[above] - x[n] - guard.margin[n]) / -change);
+        if (below >= 0) if (const double change = step[n] - step[below]; change < 0) limit = fmin(limit, (x[n] - x[below] - guard.margin[n]) / -change);
+        return limit;
+    }
+};
+// The change of a node's barrier terms (without the weight) after `length` steps.
+struct BarrierChange {
+    Guard guard; const double* x; const double* step; double length;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const Index above = higher(guard, n), below = lower(guard, n);
+        double total = 0;
+        if (above >= 0) total -= log1p(length * (step[above] - step[n]) / (x[above] - x[n] - guard.margin[n]));
+        if (below >= 0) total -= log1p(length * (step[n] - step[below]) / (x[n] - x[below] - guard.margin[n]));
+        return total;
+    }
+};
+// Minus the barrier's derivative along `step`, at x.
+struct BarrierSlope {
+    Guard guard; const double* toward; const double* from; const double* step;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const Index above = higher(guard, n), below = lower(guard, n);
+        return (above >= 0 ? toward[n] * (step[above] - step[n]) : 0.) + (below >= 0 ? from[n] * (step[n] - step[below]) : 0.);
+    }
+};
+
+VC_WINDING_FIELD_FN double rowValue(const double* x, const Index* rowCell, const Index* cellNode, const double* coefficient, int64_t r)
+{
+    double v = 0;
+    for (int c = 0; c < corners; ++c) v += coefficient[r*corners + c] * x[cellNode[rowCell[r]*corners + c]];
+    return v;
+}
+// What a row asks the whole field to rise by, times the row's weight: the level without a
+// coarser one starts at the mean of that.
+struct RowLift {
+    const double* x; const Index* rowCell; const Index* cellNode; const double* coefficient;
+    const double* weight; const double* low; const double* high;
+    VC_WINDING_FIELD_FN double operator()(int64_t r) const {
+        double share = 0;
+        for (int c = 0; c < corners; ++c) share += coefficient[r*corners + c];
+        const double v = rowValue(x, rowCell, cellNode, coefficient, r);
+        return weight[r] * share * (fmin(fmax(v, low[r]), high[r]) - v);
+    }
+};
 // Where each row pulls now: to the end of its range the value is beyond (a row with one wanted
 // value always pulls). Returns 1 for a held row that has a range.
 struct RowState {
@@ -166,29 +439,20 @@ struct RowState {
     const double* weight; const double* low; const double* high;
     double* nowWeight; double* target;
     VC_WINDING_FIELD_FN double operator()(int64_t r) const {
-        double v = 0;
-        for (int c = 0; c < corners; ++c) v += coefficient[r*corners + c] * x[cellNode[rowCell[r]*corners + c]];
+        const double v = rowValue(x, rowCell, cellNode, coefficient, r);
         const bool ranged = low[r] != high[r], pulls = !ranged || v < low[r] || v > high[r];
         nowWeight[r] = pulls ? weight[r] : 0.;
         target[r] = fmin(fmax(v, low[r]), high[r]);
         return ranged && pulls ? 1. : 0.;
     }
 };
-// The edges of a node: every difference of the winding number along an edge is pulled to
-// the mean of density times direction at its two ends. Starts the right-hand side and the diagonal.
-struct EdgeSetup {
-    const Index* neighbour; const double* density; const double* direction[3];
-    double tension, cell;
+// Starts the right-hand side and the diagonal of a node: the curvature and the barrier.
+struct NodeSetup {
+    const Index* neighbour; Bending bend; Walls walls;
     double* b; double* diagonal;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        double total = 0; int count = 0;
-        for (int a = 0; a < 3; ++a) {
-            const Index below = neighbour[sides*n + 2*a], above = neighbour[sides*n + 2*a + 1];
-            const double here = density[n] * direction[a][n];
-            if (below >= 0) { total += .5 * (density[below] * direction[a][below] + here); ++count; }
-            if (above >= 0) { total -= .5 * (here + density[above] * direction[a][above]); ++count; }
-        }
-        b[n] = tension * cell * total; diagonal[n] = tension * double(count);
+        b[n] = 0;
+        diagonal[n] = (bend.weight > 0 ? bendDiagonal(neighbour, n, bend) : 0.) + wallApply(walls, nullptr, n);
     }
 };
 // The rows of one cell as they pull now: their matrix on the cell's corners and their right-hand side.
@@ -236,13 +500,17 @@ struct Invert {
         return 0.;
     }
 };
-struct ApplyEdges {
-    const Index* neighbour; const double* in; double tension; double* out;
+// The curvature operator, with `barrier` plus the barrier's second derivative.
+struct ApplyNodes {
+    const Index* neighbour; const double* in; Bending bend; Walls walls; bool barrier; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        double total = 0;
-        for (int k = 0; k < sides; ++k) if (const Index m = neighbour[sides*n + k]; m >= 0) total += in[n] - in[m];
-        out[n] = tension * total;
+        out[n] = (bend.weight > 0 ? bendApply(in, neighbour, n, bend) : 0.) + (barrier ? wallApply(walls, in, n) : 0.);
     }
+};
+// What a step has to solve: r = b - applied + the barrier's push.
+struct Residual {
+    const double* b; const double* applied; Walls walls; double* r;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { r[n] = b[n] - applied[n] + wallPush(walls, n); }
 };
 // value[cell x corners] = the cell's matrix times `in` at its corners.
 struct CellsForward {
@@ -268,64 +536,6 @@ struct CellsBack {
     }
 };
 
-// One sweep of direction and density at a node: toward its normals, its neighbours and the
-// gradient of the winding number; the direction within its turn from the coarser level's, the
-// density at least `least`.
-struct Relax {
-    const Index* neighbour; const double* x;
-    const double* direction[3]; const double* density;
-    const double* reference[3]; const double* wanted[3];
-    double* nextDirection[3]; double* nextDensity;
-    double cell, spacing, smoothEdge, coupleVolume, least, cosTurn, sinTurn;
-    bool turns;
-    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        double g[3], to[3] = {0, 0, 0}, densities = 0;
-        nodeGradient(x, neighbour, n, cell, g);
-        int count = 0;
-        for (int k = 0; k < sides; ++k) if (const Index m = neighbour[sides*n + k]; m >= 0) {
-            for (int a = 0; a < 3; ++a) to[a] += direction[a][m];
-            densities += density[m]; ++count;
-        }
-        for (int a = 0; a < 3; ++a) to[a] = wanted[a][n] + smoothEdge * to[a] + coupleVolume * spacing * g[a];
-        const double length = sqrt(to[0]*to[0] + to[1]*to[1] + to[2]*to[2]);
-        if (!turns || !(length > 1e-12)) {
-            for (int a = 0; a < 3; ++a) to[a] = direction[a][n];
-        } else {
-            double along = 0;
-            for (int a = 0; a < 3; ++a) { to[a] /= length; along += to[a] * reference[a][n]; }
-            if (along < cosTurn) {
-                double side[3], sideLength = 0;
-                for (int a = 0; a < 3; ++a) { side[a] = to[a] - along * reference[a][n]; sideLength += side[a] * side[a]; }
-                sideLength = sqrt(sideLength);
-                for (int a = 0; a < 3; ++a)
-                    to[a] = sideLength > 1e-12 ? cosTurn * reference[a][n] + sinTurn * side[a] / sideLength : reference[a][n];
-            }
-        }
-        double rise = 0;
-        for (int a = 0; a < 3; ++a) { nextDirection[a][n] = to[a]; rise += g[a] * to[a]; }
-        nextDensity[n] = fmax(least, (coupleVolume * rise + smoothEdge * densities) / (coupleVolume + smoothEdge * double(count)));
-    }
-};
-
-// The cosine of the widest angle between a node's direction and its neighbours'.
-struct Agreement {
-    const Index* neighbour; const double* direction[3];
-    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        double lowest = 1;
-        for (int k = 0; k < sides; ++k) if (const Index m = neighbour[sides*n + k]; m >= 0)
-            lowest = fmin(lowest, direction[0][n]*direction[0][m] + direction[1][n]*direction[1][m] + direction[2][n]*direction[2][m]);
-        return lowest;
-    }
-};
-// The rise of the winding number along the direction at a node, windings per voxel.
-struct Along {
-    const Index* neighbour; const double* x; const double* direction[3]; double cell;
-    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        double g[3];
-        nodeGradient(x, neighbour, n, cell, g);
-        return g[0]*direction[0][n] + g[1]*direction[1][n] + g[2]*direction[2][n];
-    }
-};
 // 1 for a pocket: a node strictly above or below all its 26 neighbours, all of them nodes.
 struct Pocket {
     Lattice lattice; const Index* dense; const Index* map; const double* x;
@@ -346,8 +556,7 @@ struct Pocket {
 template<class B> struct LevelState {
     Lattice lattice{};
     typename B::template Array<Index> map;
-    typename B::template Array<double> x, density;
-    std::array<typename B::template Array<double>,3> direction;
+    typename B::template Array<double> x;
 };
 
 // The backend on CPU threads.
@@ -392,138 +601,291 @@ struct HostBackend {
     }
 };
 
-// The levels [first, end) of `inputs` (coarsest first), from the state `previous` of the level before
-// them, which then holds the state of the last one solved. Returns the winding number at the nodes
-// of the last level of `inputs` when that is among them.
+// A level as the levels after it use it: its system (curvature, rows and barrier as its last step
+// left them) corrects what their conjugate gradients have left, on its coarser grid.
+template<class B> struct Rung {
+    template<class T> using Array = typename B::template Array<T>;
+    Lattice lattice{};
+    int64_t free = 0, cells = 0, touched = 0;
+    Bending bend{};
+    double weight = 0;   // the barrier weight its barrier arrays are for
+    double scale = 1;    // the factor on them now
+    double largest = 0;  // bound on the eigenvalues of its system over its diagonal
+    std::unique_ptr<LevelState<B>> state;
+    Array<Index> dense, neighbour, mark, list, up, cellNode, touchedNode, touchedStart, entrySlot;
+    Array<double> share, toward, wall, from, floor, cellMatrix, cellRight, cellValue, inverse, rhs, sol, applied, dir;
+    Walls walls() const { return {neighbour.data(), up.data(), toward.data(), wall.data(), from.data(), floor.data(), scale}; }
+    template<class F> Listed<F> on(F f) const { return {list.data(), f}; }
+};
+// to = the rung's system times in, on its solved nodes.
+template<class B> void applyRung(B& backend, Rung<B>& rung, const double* in, double* to, bool barrier)
+{
+    backend.each(rung.free, rung.on(ApplyNodes{rung.neighbour.data(), in, rung.bend, rung.walls(), barrier, to}));
+    backend.each(rung.cells, CellsForward{in, rung.cellNode.data(), rung.cellMatrix.data(), rung.cellValue.data()});
+    backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(), rung.cellValue.data(), to});
+}
+// The rung's right-hand side without the barrier into b, the inverse of its diagonal, and the
+// bound on its eigenvalues over the diagonal.
+template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b)
+{
+    backend.each(rung.free, rung.on(NodeSetup{rung.neighbour.data(), rung.bend, rung.walls(), b, rung.inverse.data()}));
+    backend.each(rung.touched, TouchedSetup{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
+                                            rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
+    if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
+    backend.each(rung.free, rung.on(Noise{rung.sol.data()}));
+    double largest = 0, norm = std::sqrt(backend.sum(rung.free, rung.on(Dot{rung.sol.data(), rung.sol.data()})));
+    for (int iteration = 0; iteration < 20 && norm > 0; ++iteration) {
+        applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
+        const double next = std::sqrt(backend.sum(rung.free, rung.on(ScaledSquare{rung.applied.data(), rung.inverse.data()})));
+        largest = next / norm;
+        if (!(next > 0)) break;
+        backend.each(rung.free, rung.on(Scaled{rung.applied.data(), rung.inverse.data(), 1 / next, rung.sol.data()}));
+        norm = 1;
+    }
+    if (!(largest > 0)) throw std::runtime_error("a winding field level has no system");
+    rung.largest = 1.2 * largest;
+}
+// Chebyshev sweeps on the rung's system for its rhs, over the eigenvalues from `fraction` of the
+// largest up: a fixed polynomial of the system, so conjugate gradients can use it.
+template<class B> void sweepRung(B& backend, Rung<B>& rung, int sweeps, double fraction, bool fromZero)
+{
+    const double high = rung.largest, low = fraction * high, theta = .5 * (high + low), delta = .5 * (high - low), sigma = theta / delta;
+    double rho = 1 / sigma;
+    for (int k = 0; k < sweeps; ++k) {
+        const bool zero = fromZero && !k;
+        if (!zero) applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
+        double keep = 0, gain = 1 / theta;
+        if (k) { const double next = 1 / (2 * sigma - rho); keep = next * rho; gain = 2 * next / delta; rho = next; }
+        backend.each(rung.free, rung.on(Chebyshev{rung.rhs.data(), zero ? nullptr : rung.applied.data(), rung.inverse.data(), keep, gain,
+                                                  rung.dir.data(), rung.sol.data()}));
+    }
+}
+// sol of rung `at` = about its system's inverse times its rhs: sweeps, the coarser rung's correction
+// of what they leave, sweeps again; the coarsest rung sweeps over all its eigenvalues. Symmetric.
+template<class B> void correct(B& backend, std::vector<std::unique_ptr<Rung<B>>>& ladder, size_t at, bool descend)
+{
+    auto& rung = *ladder[at];
+    if (!at || !descend) { sweepRung(backend, rung, at ? 8 : 40, at ? 1 / 30. : 1 / 2000., true); return; }
+    sweepRung(backend, rung, 3, 1 / 8., true);
+    auto& coarse = *ladder[at - 1];
+    applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
+    backend.each(coarse.free, coarse.on(Restrict{coarse.lattice, rung.lattice, coarse.dense.data(), rung.state->map.data(), rung.mark.data(),
+                                                 rung.share.data(), rung.rhs.data(), rung.applied.data(), coarse.rhs.data()}));
+    correct(backend, ladder, at - 1, descend);
+    backend.each(rung.free, rung.on(ProlongAdd{rung.lattice, coarse.lattice, rung.dense.data(), coarse.state->map.data(), coarse.sol.data(),
+                                               rung.share.data(), rung.sol.data()}));
+    sweepRung(backend, rung, 3, 1 / 8., false);
+}
+
+// A rung solved on the host, for another backend.
+template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<HostBackend>& from)
+{
+    auto to = std::make_unique<Rung<B>>();
+    to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
+    to->bend = from.bend; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest;
+    to->state = std::make_unique<LevelState<B>>();
+    to->state->lattice = from.state->lattice; to->state->map = backend.upload(from.state->map); to->state->x = backend.upload(from.state->x);
+    to->dense = backend.upload(from.dense); to->neighbour = backend.upload(from.neighbour); to->mark = backend.upload(from.mark);
+    to->list = backend.upload(from.list); to->up = backend.upload(from.up); to->cellNode = backend.upload(from.cellNode);
+    to->touchedNode = backend.upload(from.touchedNode); to->touchedStart = backend.upload(from.touchedStart); to->entrySlot = backend.upload(from.entrySlot);
+    to->share = backend.upload(from.share); to->toward = backend.upload(from.toward); to->wall = backend.upload(from.wall);
+    to->from = backend.upload(from.from); to->floor = backend.upload(from.floor); to->cellMatrix = backend.upload(from.cellMatrix);
+    to->cellRight = backend.upload(from.cellRight); to->cellValue = backend.upload(from.cellValue); to->inverse = backend.upload(from.inverse);
+    to->rhs = backend.upload(from.rhs); to->sol = backend.upload(from.sol); to->applied = backend.upload(from.applied); to->dir = backend.upload(from.dir);
+    return to;
+}
+
+// The levels [first, end) of `inputs` (coarsest first), on top of the `ladder` of the levels before
+// them, which they are added to. Returns the winding number at the nodes of the last level of
+// `inputs` when that is among them.
 template<class B>
 std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& inputs, size_t first, size_t end, const SolveOptions& options,
-                                std::vector<LevelOutcome>& outcomes, std::unique_ptr<LevelState<B>>& previous)
+                                std::vector<LevelOutcome>& outcomes, std::vector<std::unique_ptr<Rung<B>>>& ladder)
 {
     std::vector<double> values;
     using Clock = std::chrono::steady_clock;
     const auto since = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    const auto began = Clock::now();
+    auto told = began;
     for (size_t level = first; level < end; ++level) {
         const auto& in = inputs[level];
         const auto started = Clock::now();
-        const int64_t nodes = in.nodes, rows = int64_t(in.rowWeight.size()), touched = int64_t(in.touchedNode.size()),
-                      cells = int64_t(in.cellNode.size()) / corners;
-        const double cell = in.lattice.cell, edge = cell / options.spacing, volume = edge * edge * edge;
-        // One edge between two nodes: cell volume (cell/spacing)^3 times the squared gradient (spacing/cell)^2 of a unit difference.
-        const double tension = options.couple * edge;
-        auto state = std::make_unique<LevelState<B>>();
-        state->lattice = in.lattice;
-        state->map = backend.upload(in.map);
-        state->x = backend.template array<double>(nodes);
-        state->density = backend.template array<double>(nodes);
-        for (auto& column : state->direction) column = backend.template array<double>(nodes);
-        const auto dense = backend.upload(in.dense), neighbour = backend.upload(in.neighbour);
-        const std::array wanted{backend.upload(in.wanted[0]), backend.upload(in.wanted[1]), backend.upload(in.wanted[2])};
-        auto& x = state->x;
-        auto& density = state->density;
-        auto& direction = state->direction;
-        if (previous) {
-            const double lost = backend.sum(nodes, Prolong{in.lattice, previous->lattice, dense.data(), previous->map.data(),
-                previous->x.data(), previous->density.data(),
-                {previous->direction[0].data(), previous->direction[1].data(), previous->direction[2].data()},
-                x.data(), density.data(), {direction[0].data(), direction[1].data(), direction[2].data()}, options.least});
-            if (lost > 0) throw std::runtime_error("a winding field node has no direction on the coarser level");
-        } else {
-            backend.each(nodes, Fill{density.data(), 1 / options.spacing});
-            for (size_t a = 0; a < 3; ++a) backend.each(nodes, Fill{direction[a].data(), in.direction[a]});
-        }
-        const bool turns = bool(previous);
-        previous.reset();
-        // The solved nodes, in order.
-        auto mark = backend.template array<Index>(nodes);
-        typename B::template Array<Index> list;
-        LevelOutcome outcome;
-        outcome.solved = int64_t(backend.sum(nodes, Near{x.data(), density.data(), options.focus * cell, mark.data()}));
-        backend.select(nodes, mark, outcome.solved, list);
-        const int64_t free = outcome.solved;
-        const auto on = [&](auto f) { return Listed<decltype(f)>{list.data(), f}; };
-        // Every node turns at most `turn` from the direction it starts with.
-        std::array reference{backend.template array<double>(nodes), backend.template array<double>(nodes), backend.template array<double>(nodes)};
-        std::array nextDirection{backend.template array<double>(nodes), backend.template array<double>(nodes), backend.template array<double>(nodes)};
-        auto nextDensity = backend.template array<double>(nodes);
-        for (size_t a = 0; a < 3; ++a) {
-            backend.each(nodes, Copy{direction[a].data(), reference[a].data()});
-            backend.each(nodes, Copy{direction[a].data(), nextDirection[a].data()});
-        }
-        backend.each(nodes, Copy{density.data(), nextDensity.data()});
-        const auto rowCell = backend.upload(in.rowCell), cellNode = backend.upload(in.cellNode), cellStart = backend.upload(in.cellStart),
-                   cellRow = backend.upload(in.cellRow), touchedNode = backend.upload(in.touchedNode),
-                   touchedStart = backend.upload(in.touchedStart), entrySlot = backend.upload(in.entrySlot);
+        const int64_t nodes = in.nodes, rows = int64_t(in.rowWeight.size());
+        const double cell = in.lattice.cell, edge = cell / options.spacing;
+        const LevelState<B>* coarse = ladder.empty() ? nullptr : ladder.back()->state.get();
+        ladder.push_back(std::make_unique<Rung<B>>());
+        auto& rung = *ladder.back();
+        rung.lattice = in.lattice;
+        rung.cells = int64_t(in.cellNode.size()) / corners; rung.touched = int64_t(in.touchedNode.size());
+        // One second difference: cell volume (cell/spacing)^3 times the squared curvature (spacing/cell)^4 of a unit one.
+        rung.bend = Bending{options.bend / edge, {options.stiff[0], options.stiff[1], options.stiff[2]}};
+        rung.state = std::make_unique<LevelState<B>>();
+        rung.state->lattice = in.lattice;
+        rung.state->map = backend.upload(in.map);
+        rung.state->x = backend.template array<double>(nodes);
+        rung.dense = backend.upload(in.dense); rung.neighbour = backend.upload(in.neighbour);
+        rung.cellNode = backend.upload(in.cellNode); rung.touchedNode = backend.upload(in.touchedNode);
+        rung.touchedStart = backend.upload(in.touchedStart); rung.entrySlot = backend.upload(in.entrySlot);
+        rung.share = backend.template array<double>(nodes);
+        const auto& dense = rung.dense;
+        const auto& neighbour = rung.neighbour;
+        const auto& cellNode = rung.cellNode;
+        auto& x = rung.state->x;
+        const auto rowCell = backend.upload(in.rowCell), cellStart = backend.upload(in.cellStart), cellRow = backend.upload(in.cellRow);
         const auto rowCoefficient = backend.upload(in.rowCoefficient), rowWeight = backend.upload(in.rowWeight),
                    rowLow = backend.upload(in.rowLow), rowHigh = backend.upload(in.rowHigh);
-        auto nowWeight = backend.template array<double>(rows), target = backend.template array<double>(rows),
-             cellMatrix = backend.template array<double>(cells * corners * corners), cellRight = backend.template array<double>(cells * corners),
-             cellValue = backend.template array<double>(cells * corners);
-        // The search direction p is zero on the nodes not solved.
-        auto b = backend.template array<double>(nodes), inverse = backend.template array<double>(nodes), r = backend.template array<double>(nodes),
-             z = backend.template array<double>(nodes), ap = backend.template array<double>(nodes), p = backend.template array<double>(nodes);
-        const auto apply = [&](const double* from, double* to) {
-            backend.each(free, on(ApplyEdges{neighbour.data(), from, tension, to}));
-            backend.each(cells, CellsForward{from, cellNode.data(), cellMatrix.data(), cellValue.data()});
-            backend.each(touched, CellsBack{mark.data(), touchedNode.data(), touchedStart.data(), entrySlot.data(), cellValue.data(), to});
+        if (coarse) {
+            if (backend.sum(nodes, Prolong{in.lattice, coarse->lattice, dense.data(), coarse->map.data(), coarse->x.data(), x.data(), rung.share.data()}) > 0)
+                throw std::runtime_error("a winding field node has no node of the coarser level around it");
+        } else {
+            // One winding per spacing along the one direction, at the height the rows ask for.
+            backend.each(nodes, Ramp{in.lattice, dense.data(), {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()});
+            double share = 0;
+            for (int64_t r = 0; r < rows; ++r) {
+                double sum = 0;
+                for (int c = 0; c < corners; ++c) sum += in.rowCoefficient[size_t(r*corners + c)];
+                share += in.rowWeight[size_t(r)] * sum * sum;
+            }
+            if (!(share > 0)) throw std::runtime_error("the winding field has no sample");
+            backend.each(nodes, Shift{x.data(), backend.sum(rows, RowLift{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(),
+                                                                         rowWeight.data(), rowLow.data(), rowHigh.data()}) / share});
+        }
+        // The guide and margin of every node, from the start.
+        LevelOutcome outcome;
+        rung.up = backend.template array<Index>(nodes);
+        auto margin = backend.template array<double>(nodes);
+        const double flat = backend.sum(nodes, Guide{neighbour.data(), x.data(), options.least * cell, rung.up.data(), margin.data()});
+        if (flat > 0) throw std::runtime_error("the winding field starts the " + std::to_string(cell) + "-voxel level with " +
+            std::to_string(int64_t(flat)) + " nodes that rise along no grid axis");
+        outcome.narrow = int64_t(backend.sum(nodes, Narrow{rung.up.data(), margin.data(), options.least * cell}));
+        const Guard guard{neighbour.data(), rung.up.data(), margin.data()};
+        // The solved nodes, in order.
+        rung.mark = backend.template array<Index>(nodes);
+        outcome.solved = int64_t(backend.sum(nodes, Near{x.data(), neighbour.data(), cell, options.least, options.focus * cell, rung.mark.data()}));
+        backend.select(nodes, rung.mark, outcome.solved, rung.list);
+        const int64_t free = rung.free = outcome.solved;
+        const auto on = [&](auto f) { return rung.on(f); };
+        auto nowWeight = backend.template array<double>(rows), target = backend.template array<double>(rows);
+        rung.cellRight = backend.template array<double>(rung.cells * corners);
+        rung.cellMatrix = backend.template array<double>(rung.cells * corners * corners);
+        rung.cellValue = backend.template array<double>(rung.cells * corners);
+        for (auto* column : {&rung.toward, &rung.wall, &rung.from, &rung.floor, &rung.inverse, &rung.rhs, &rung.sol, &rung.applied, &rung.dir})
+            *column = backend.template array<double>(nodes);
+        auto& inverse = rung.inverse;
+        // The step and the search direction p are zero on the nodes not solved.
+        auto b = backend.template array<double>(nodes), r = backend.template array<double>(nodes),
+             ap = backend.template array<double>(nodes), p = backend.template array<double>(nodes), step = backend.template array<double>(nodes);
+        const double* z = rung.sol.data();
+        const auto apply = [&](const double* from, double* to, bool barrier) { applyRung(backend, rung, from, to, barrier); };
+        // z = about the system's inverse times r, through all the levels so far.
+        const auto precondition = [&] {
+            backend.each(free, on(Copy{r.data(), rung.rhs.data()}));
+            correct(backend, ladder, ladder.size() - 1, options.coarse);
         };
         // The selection above waited for the device, so the start ends here.
         outcome.startSeconds = since(started);
         const auto solving = Clock::now();
+        // Newton steps on the rows, the curvature and the barrier, each cut short of the nearest
+        // limit, so every limit holds after every step. The barrier's weight falls from step to
+        // step: at the end it only acts where a limit is reached.
+        double weight = 0, last = 0, reference = 0;
+        const auto tell = [&](int iteration, double residual) {
+            if (!options.progress || since(told) < 10) return;
+            told = Clock::now();
+            options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(int64_t(cell)) + "-voxel level (" +
+                std::to_string(level + 1) + " of " + std::to_string(inputs.size()) + "), " + std::to_string(free) + " nodes, Newton step " +
+                std::to_string(outcome.rounds + 1) + " of at most " + std::to_string(options.rounds) + ", iteration " + std::to_string(iteration) +
+                " (" + std::to_string(outcome.iterations) + " on this level), relative residual " + std::to_string(residual) +
+                ", last step could lower " + std::to_string(outcome.left) + " of the first");
+        };
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
-            // The winding number for the current direction and density: Jacobi-preconditioned conjugate gradients.
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
-            backend.each(free, on(EdgeSetup{neighbour.data(), density.data(), {direction[0].data(), direction[1].data(), direction[2].data()},
-                                         tension, cell, b.data(), inverse.data()}));
-            backend.each(cells, CellSetup{cellStart.data(), cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
-                                          cellMatrix.data(), cellRight.data()});
-            backend.each(touched, TouchedSetup{mark.data(), touchedNode.data(), touchedStart.data(), entrySlot.data(),
-                                               cellMatrix.data(), cellRight.data(), b.data(), inverse.data()});
-            if (backend.sum(free, on(Invert{inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
-            backend.each(free, on(Multiply{b.data(), inverse.data(), z.data()}));
-            const double scale = backend.sum(free, on(Dot{b.data(), z.data()}));
-            if (!(scale > 0)) throw std::runtime_error("the winding field has no nonzero sample");
-            apply(x.data(), ap.data());
-            backend.each(free, on(Combine{b.data(), -1., ap.data(), r.data()}));
-            backend.each(free, on(Multiply{r.data(), inverse.data(), z.data()}));
-            backend.each(free, on(Copy{z.data(), p.data()}));
-            double rz = backend.sum(free, on(Dot{r.data(), z.data()}));
+            backend.each(rung.cells, CellSetup{cellStart.data(), cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
+                                               rung.cellMatrix.data(), rung.cellRight.data()});
+            if (!outcome.rounds) {
+                // The weight a level starts at: a limit at a rise of one cell at one winding per spacing
+                // is as stiff as a tenth of the mean diagonal.
+                prepareRung(backend, rung, b.data());
+                const double whole = .1 * edge * edge * double(free) / backend.sum(free, on(Value{inverse.data()}));
+                // It falls to a ten-thousandth of that. A level that starts from a coarser one starts settled at
+                // the coarser level's limits, a hundred times above the last weight.
+                last = 1e-4 * whole;
+                weight = coarse ? 100 * last : whole;
+            }
+            outcome.barrier = weight;
+            if (backend.sum(nodes, Barrier{guard, x.data(), weight, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()}) > 0)
+                throw std::runtime_error("the winding field left its limits");
+            rung.weight = weight; rung.scale = 1;
+            prepareRung(backend, rung, b.data());
+            // The coarser levels with this level's barrier weight: a limit there stands for 8 here per level between.
+            double finer = 8;
+            for (size_t below = ladder.size() - 1; options.coarse && below-- > 0; finer *= 8) {
+                auto& other = *ladder[below];
+                other.scale = finer * weight / other.weight;
+                prepareRung(backend, other, other.rhs.data());
+            }
+            apply(x.data(), ap.data(), false);
+            backend.each(free, on(Residual{b.data(), ap.data(), rung.walls(), r.data()}));
+            backend.each(free, on(Copy{r.data(), b.data()}));
+            backend.each(free, on(Fill{step.data(), 0.}));
+            precondition();
+            backend.each(free, on(Copy{z, p.data()}));
+            double rz = backend.sum(free, on(Dot{r.data(), z}));
+            const double scale = rz;
+            if (!(scale > 0)) { outcome.converged = true; break; }
+            const int before = outcome.iterations;
             for (int iteration = 0; iteration < options.iterations && rz > options.tolerance * options.tolerance * scale; ++iteration, ++outcome.iterations) {
-                apply(p.data(), ap.data());
+                apply(p.data(), ap.data(), true);
                 const double pap = backend.sum(free, on(Dot{p.data(), ap.data()}));
                 if (!(pap > 0)) throw std::runtime_error("the winding field system is not positive definite");
                 const double alpha = rz / pap;
-                backend.each(free, on(Combine{x.data(), alpha, p.data(), x.data()}));
+                backend.each(free, on(Combine{step.data(), alpha, p.data(), step.data()}));
                 backend.each(free, on(Combine{r.data(), -alpha, ap.data(), r.data()}));
-                backend.each(free, on(Multiply{r.data(), inverse.data(), z.data()}));
-                const double next = backend.sum(free, on(Dot{r.data(), z.data()}));
-                backend.each(free, on(Combine{z.data(), next / rz, p.data(), p.data()}));
+                precondition();
+                const double next = backend.sum(free, on(Dot{r.data(), z}));
+                backend.each(free, on(Combine{z, next / rz, p.data(), p.data()}));
                 rz = next;
+                tell(iteration + 1, std::sqrt(std::fabs(rz) / scale));
             }
-            outcome.residual = std::sqrt(rz / scale);
-            for (int sweep = 0; sweep < options.sweeps; ++sweep) {
-                backend.each(free, on(Relax{neighbour.data(), x.data(), {direction[0].data(), direction[1].data(), direction[2].data()}, density.data(),
-                    {reference[0].data(), reference[1].data(), reference[2].data()}, {wanted[0].data(), wanted[1].data(), wanted[2].data()},
-                    {nextDirection[0].data(), nextDirection[1].data(), nextDirection[2].data()}, nextDensity.data(),
-                    cell, options.spacing, options.smooth * edge, options.couple * volume, options.least,
-                    std::cos(options.turn), std::sin(options.turn), turns}));
-                std::swap(direction, nextDirection); std::swap(density, nextDensity);
+            outcome.residual = std::sqrt(std::fabs(rz) / scale);
+            const int stepIterations = outcome.iterations - before;
+            // How far along the step: short of the nearest limit, and where rows, curvature and barrier together have fallen.
+            const double descent = backend.sum(free, on(Dot{b.data(), step.data()}));
+            if (!(descent > 0)) { outcome.converged = true; break; }
+            if (!outcome.rounds) reference = descent;
+            outcome.left = descent / reference;
+            const double push = backend.sum(nodes, BarrierSlope{guard, rung.toward.data(), rung.from.data(), step.data()});
+            apply(step.data(), ap.data(), false);
+            const double curvature = backend.sum(free, on(Dot{step.data(), ap.data()}));
+            double length = std::min(1., .95 * backend.least(nodes, StepLimit{guard, x.data(), step.data()}));
+            int halvings = 0;
+            for (; halvings < 40; ++halvings, length *= .5) {
+                const double change = -length * (descent - push) + .5 * length * length * curvature +
+                                      weight * backend.sum(nodes, BarrierChange{guard, x.data(), step.data(), length});
+                if (change <= -1e-4 * length * descent) break;
             }
+            if (halvings == 40) break;
+            backend.each(free, on(Combine{x.data(), length, step.data(), x.data()}));
+            const bool settled = length * descent <= 1e-6 * reference;
+            if (options.progress) options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(int64_t(cell)) +
+                "-voxel level, Newton step " + std::to_string(outcome.rounds + 1) + ": " + std::to_string(stepIterations) + " iterations, residual " +
+                std::to_string(outcome.residual) + ", step length " + std::to_string(length) + ", barrier weight " + std::to_string(weight / last) +
+                " of the last, could lower " + std::to_string(outcome.left) + " of the first");
+            if (weight == last && settled) { ++outcome.rounds; outcome.converged = true; break; }
+            // The weight falls once a step is taken whole or nothing is left to gain at this weight.
+            if (length > .5 || settled) weight = .1 * weight < 1.5 * last ? last : .1 * weight;
         }
-        // What the construction is for: neighbouring directions well under a right angle apart, the
-        // winding number rising along the direction, and no pocket.
-        const double agreement = backend.least(free, on(Agreement{neighbour.data(), {direction[0].data(), direction[1].data(), direction[2].data()}}));
-        outcome.maxAngle = std::acos(std::fmin(1., std::fmax(-1., agreement))) * 180 / 3.14159265358979323846;
-        outcome.minAlong = options.spacing * backend.least(free, on(Along{neighbour.data(), x.data(),
-            {direction[0].data(), direction[1].data(), direction[2].data()}, cell}));
-        const double pockets = backend.sum(free, on(Pocket{in.lattice, dense.data(), state->map.data(), x.data()}));
+        // What the construction is for: every node rising along its guide, and no pocket.
+        outcome.minRise = backend.least(nodes, Rise{guard, x.data()}) / cell;
+        outcome.tight = int64_t(backend.sum(nodes, Tight{guard, x.data()}));
+        const double pockets = backend.sum(free, on(Pocket{in.lattice, dense.data(), rung.state->map.data(), x.data()}));
         outcome.solveSeconds = since(solving);
         if (pockets > 0 || &in == &inputs.back()) backend.download(x, values);
         if (pockets > 0) {
             std::string message = "the winding field has " + std::to_string(int64_t(pockets)) +
-                " pockets (nodes above or below all 26 neighbours) on the " + std::to_string(cell) + "-voxel level; neighbouring directions up to " +
-                std::to_string(outcome.maxAngle) + " degrees apart, lowest rise along the direction " + std::to_string(outcome.minAlong) +
-                " windings per spacing; pockets at (x y z value):";
+                " pockets (nodes above or below all 26 neighbours) on the " + std::to_string(cell) + "-voxel level; lowest rise along a guide " +
+                std::to_string(outcome.minRise * options.spacing) + " windings per spacing; pockets at (x y z value):";
             const Pocket pocket{in.lattice, in.dense.data(), in.map.data(), values.data()};
             for (int64_t n = 0, listed = 0; n < nodes && listed < 10; ++n) {
                 if (!(pocket(n) > 0)) continue;
@@ -537,7 +899,6 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             throw std::runtime_error(message);
         }
         outcomes.push_back(outcome);
-        previous = std::move(state);
     }
     return values;
 }

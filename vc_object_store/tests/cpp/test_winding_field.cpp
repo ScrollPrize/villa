@@ -47,7 +47,7 @@ void fieldAndSurface(int device)
     options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4; options.focus = 0;
     options.iterations = 2000; options.device = device;
     const auto field = solveWindingField(data.xyz, data.label, weight, {}, {}, {}, {}, data.xyz, data.normal, weight, low, high, options);
-    for (const auto& level : field.levels) require(level.residual <= 1e-5, "a level did not converge");
+    for (const auto& level : field.levels) require(level.residual <= options.tolerance, "a level did not converge");
 
     // Between the samples the field is the sheet index, its gradient the sheet normal over the pitch.
     const Point probeLow{low[0] + 120, low[1] + 120, low[2] + 120}, probeHigh{high[0] - 120, high[1] - 120, high[2] - 120};

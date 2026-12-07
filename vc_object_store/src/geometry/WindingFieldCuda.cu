@@ -1,9 +1,6 @@
 #include "geometry/WindingFieldCuda.hpp"
+#include "geometry/WindingFieldSelect.hpp"
 #include <cuda_runtime.h>
-#include <thrust/copy.h>
-#include <thrust/device_ptr.h>
-#include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
 #include <algorithm>
 
 namespace vc::geometry::winding_field {
@@ -53,8 +50,6 @@ template<class F> __global__ void reduceKernel(F f, int64_t count, double* parti
     partial[t] = v;
 }
 
-struct NonZero { __host__ __device__ bool operator()(Index v) const { return v != 0; } };
-
 struct CudaBackend {
     template<class T> using Array = Buffer<T>;
     Buffer<double> partial;
@@ -73,9 +68,7 @@ struct CudaBackend {
     // list = the `listed` indices in [0, count) whose mark is set, in order.
     void select(int64_t count, const Array<Index>& mark, int64_t listed, Array<Index>& list) const {
         list = Array<Index>(size_t(listed));
-        const auto end = thrust::copy_if(thrust::device, thrust::counting_iterator<Index>(0), thrust::counting_iterator<Index>(Index(count)),
-                                         thrust::device_pointer_cast(mark.data()), thrust::device_pointer_cast(list.data()), NonZero());
-        if (end - thrust::device_pointer_cast(list.data()) != listed) throw std::runtime_error("winding field node selection");
+        if (selectMarked(mark.data(), count, list.data()) != listed) throw std::runtime_error("winding field node selection");
     }
     template<class F> void each(int64_t count, const F& f) const {
         if (count > 0) eachKernel<<<blocks(count), threads>>>(f, count);
@@ -105,26 +98,19 @@ struct CudaBackend {
 std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const SolveOptions& options,
                                     std::vector<LevelOutcome>& outcomes, int device)
 {
-    // The levels with few nodes cost more to start on the device than to solve on one thread.
+    // The levels with few nodes cost more to run on the device than to solve on one thread.
     constexpr int64_t hostNodes = 2000;
     size_t small = 0;
     while (small < inputs.size() && inputs[small].nodes <= hostNodes) ++small;
     HostBackend host{1};
-    std::unique_ptr<LevelState<HostBackend>> coarse;
+    std::vector<std::unique_ptr<Rung<HostBackend>>> coarse;
     auto values = solveLevels(host, inputs, 0, small, options, outcomes, coarse);
     if (small == inputs.size()) return values;
     check(cudaSetDevice(device), "cudaSetDevice");
     CudaBackend backend;
-    std::unique_ptr<LevelState<CudaBackend>> state;
-    if (coarse) {
-        state = std::make_unique<LevelState<CudaBackend>>();
-        state->lattice = coarse->lattice;
-        state->map = backend.upload(coarse->map);
-        state->x = backend.upload(coarse->x);
-        state->density = backend.upload(coarse->density);
-        for (size_t a = 0; a < 3; ++a) state->direction[a] = backend.upload(coarse->direction[a]);
-    }
-    values = solveLevels(backend, inputs, small, inputs.size(), options, outcomes, state);
+    std::vector<std::unique_ptr<Rung<CudaBackend>>> ladder;
+    for (const auto& rung : coarse) ladder.push_back(uploadRung(backend, *rung));
+    values = solveLevels(backend, inputs, small, inputs.size(), options, outcomes, ladder);
     check(cudaGetLastError(), "winding field kernels");
     return values;
 }
