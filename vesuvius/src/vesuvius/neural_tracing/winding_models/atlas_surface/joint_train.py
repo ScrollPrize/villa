@@ -37,6 +37,7 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
     band_normal_loss,
     contrastive_embedding_loss,
     isophase_and_stability_loss,
+    phase_ramp_regularization_loss,
     shifted_crop_consistency_loss,
     unlabeled_self_supervision_loss,
     winding_count_and_teacher_loss,
@@ -357,6 +358,8 @@ def _load_config(cfg_path: Path | None) -> dict:
         "mv_stop_grad": True,
         "unlabeled_fraction": 0.20,
         "unlabeled_loss_weight": 1.0,
+        "phase_ramp_weight": 0.0,
+        "phase_ramp_min_wrap_vx": 2.5,
         "winding_loss_weight": 1.0,
         "surface_loss_weight": 0.5,
         "discovered_loss_weight": 0.15,
@@ -436,6 +439,16 @@ class _JointDDPModule(nn.Module):
             l_unlab, m_unlab = unlabeled_self_supervision_loss(
                 enc["phase"], enc["embedding"], enc["band"], enc["normal"], code
             )
+            l_ramp = ct.new_zeros((), dtype=torch.float32)
+            m_ramp: dict[str, torch.Tensor] = {}
+            if float(cfg.get("phase_ramp_weight", 0.0)) > 0.0:
+                l_ramp, m_ramp = phase_ramp_regularization_loss(
+                    enc["phase"],
+                    enc["normal"],
+                    enc["band_p"][:, 0].detach(),
+                    ct,
+                    min_wrap_vx=float(cfg.get("phase_ramp_min_wrap_vx", 2.5)),
+                )
             l_wind = (
                 0.5 * l_bn
                 + 1.0 * l_emb
@@ -443,9 +456,10 @@ class _JointDDPModule(nn.Module):
                 + 1.0 * l_wc
                 + 0.3 * l_mv
                 + float(cfg.get("unlabeled_loss_weight", 1.0)) * l_unlab
+                + float(cfg.get("phase_ramp_weight", 0.0)) * l_ramp
             )
             loss = loss + float(cfg["winding_loss_weight"]) * l_wind
-            for md in (m_bn, m_emb, m_iso, m_wc, m_unlab):
+            for md in (m_bn, m_emb, m_iso, m_wc, m_unlab, m_ramp):
                 m_all.update(md)
 
         # Batch GT + discovered prompts into ONE decode_windings pass

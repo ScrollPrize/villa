@@ -312,3 +312,49 @@ def test_save_val_figure(tmp_path):
     p2 = tmp_path / "val_no_gt.png"
     save_val_figure(p2, ct, out, pts_zyx, pts_sid, pts_valid, step=1500, target_normal=None)
     assert p2.is_file() and p2.stat().st_size > 10_000
+
+
+def test_phase_ramp_regularization_3vx_touching_vs_staircase():
+    """Linear ramps down to 3-vx touching wraps get ~0 penalty; 1-vx staircase cliffs get strong penalty + smoothing grads."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import phase_ramp_regularization_loss
+
+    side = 32
+    x = torch.arange(side, dtype=torch.float32)
+    ct = torch.full((1, side, side, side), 120, dtype=torch.uint8)
+    normal = torch.zeros((1, 3, side, side, side), dtype=torch.float32)
+    normal[:, 0] = 1.0  # +X normal
+    band_p = torch.full((1, side, side, side), 0.1, dtype=torch.float32)
+
+    # 1. Tight 3-vx touching linear ramp (slope = 1/3 = 0.333 < 1/2.5 = 0.40) -> ZERO slope & linearity penalty
+    phi_3vx = (x[None, None, None, None, :] / 3.0).expand(1, 1, side, side, side).clone()
+    l_3, m_3 = phase_ramp_regularization_loss(phi_3vx, normal, band_p, ct, min_wrap_vx=2.5)
+    assert float(l_3.item()) < 1e-5
+    assert float(m_3["ramp_slope_loss"].item()) == 0.0
+    assert float(m_3["ramp_steep_frac"].item()) == 0.0
+
+    # 2. Wide 16-vx linear ramp -> ZERO penalty
+    phi_16vx = (x[None, None, None, None, :] / 16.0).expand(1, 1, side, side, side).clone()
+    l_16, m_16 = phase_ramp_regularization_loss(phi_16vx, normal, band_p, ct, min_wrap_vx=2.5)
+    assert float(l_16.item()) < 1e-5
+
+    # 3. Staircase cliff (flat plateau + 1-vx jump of 1.0 wrap every 10 vx) -> strong penalty + finite grads
+    stair = torch.floor(x / 10.0)
+    phi_stair = stair[None, None, None, None, :].expand(1, 1, side, side, side).clone().requires_grad_(True)
+    l_st, m_st = phase_ramp_regularization_loss(phi_stair, normal, band_p, ct, min_wrap_vx=2.5)
+    l_st.backward()
+    assert float(l_st.item()) > 0.05
+    assert float(m_st["ramp_slope_loss"].item()) > 0.01
+    assert float(m_st["ramp_lin_loss"].item()) > 0.01
+    assert float(m_st["ramp_steep_frac"].item()) > 0.05
+    assert phi_stair.grad is not None and torch.isfinite(phi_stair.grad).all()
+
+    # 4. Piecewise-linear bend right on a sheet centerline (band_p=0.95) gets lower penalty than same bend in air
+    pw = torch.where(x <= 16.0, x / 3.0, 16.0 / 3.0 + (x - 16.0) / 15.0)
+    phi_pw = pw[None, None, None, None, :].expand(1, 1, side, side, side).clone()
+    band_sheet = torch.full((1, side, side, side), 0.05, dtype=torch.float32)
+    band_sheet[:, :, :, 15:18] = 0.95
+    torch.manual_seed(0)
+    l_pw_air, _ = phase_ramp_regularization_loss(phi_pw, normal, band_p, ct, min_wrap_vx=2.5, n_samples=20000)
+    torch.manual_seed(0)
+    l_pw_sheet, _ = phase_ramp_regularization_loss(phi_pw, normal, band_sheet, ct, min_wrap_vx=2.5, n_samples=20000)
+    assert float(l_pw_sheet.item()) < float(l_pw_air.item())

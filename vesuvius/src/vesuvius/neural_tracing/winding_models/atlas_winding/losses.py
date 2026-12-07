@@ -679,3 +679,94 @@ def unlabeled_self_supervision_loss(
         "unlab_step_med": torch.stack(step_meds).mean() if step_meds else zero,
         "unlab_pairs": phase.new_tensor(float(total_pairs)),
     }
+
+
+def phase_ramp_regularization_loss(
+    phase: torch.Tensor,
+    pred_normal: torch.Tensor,
+    band_prob_detached: torch.Tensor,
+    ct: torch.Tensor,
+    *,
+    min_wrap_vx: float = 2.5,
+    lin_weight: float = 1.0,
+    slope_weight: float = 2.0,
+    sheet_downweight: float = 0.7,
+    step_vx: float = 1.0,
+    n_samples: int = 4096,
+    fg_thresh: float = 10.0,
+    huber_beta: float = 0.05,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Encourage smooth piecewise-linear phase ramps across gaps without fighting 3-vx touching wraps.
+
+    Combines two scale-adaptive terms over scroll foreground (`ct > fg_thresh`):
+      1. Normal-direction piecewise linearity: Huber(phi(x+h*n) - 2*phi(x) + phi(x-h*n)) along the
+         detached predicted normal `n`, downweighted on sheet centerlines (`1 - 0.7 * band_p`) so
+         slope can change cleanly across sheet boundaries (e.g. 3-vx stack next to 15-vx air gap)
+         while staying linear across every gap (zero penalty on linear ramps of ANY spacing).
+      2. Physical slope safety cap: soft ReLU(|grad_fwd(phi)| - 1 / min_wrap_vx)^2 with default
+         `min_wrap_vx=2.5` (max slope 0.40 wraps/vx), giving ZERO penalty on touching 3-vx wraps
+         (slope 0.333) while blocking pathological 1-voxel staircase cliffs.
+    """
+    phi = phase[:, 0].float()  # (B, D, H, W)
+    b, d, h, w = phi.shape
+    device = phi.device
+    max_slope = 1.0 / max(float(min_wrap_vx), 1e-3)
+
+    # 1. Forward-difference 1-voxel slope cap (catches 1-vx cliffs directly)
+    dz = phi[:, 1:, :-1, :-1] - phi[:, :-1, :-1, :-1]
+    dy = phi[:, :-1, 1:, :-1] - phi[:, :-1, :-1, :-1]
+    dx = phi[:, :-1, :-1, 1:] - phi[:, :-1, :-1, :-1]
+    g_mag = (dz.square() + dy.square() + dx.square() + 1e-8).sqrt()
+    fg_sub = ct[:, :-1, :-1, :-1] > fg_thresh
+    if fg_sub.any():
+        g_fg = g_mag[fg_sub]
+        excess = F.relu(g_fg - max_slope)
+        loss_slope = excess.square().mean()
+        steep_frac = (g_fg > max_slope).float().mean().detach()
+    else:
+        loss_slope = phase.new_zeros(())
+        steep_frac = phase.new_zeros(())
+
+    # 2. Sampled normal-direction 2nd derivative (piecewise-linear ramp along n)
+    n_det = F.normalize(pred_normal.detach().float(), dim=1, eps=1e-6)  # (B, 3, D, H, W) xyz
+    band_d = band_prob_detached.detach().float()
+    if band_d.ndim == 5:
+        band_d = band_d[:, 0]
+    margin = max(2, int(round(step_vx)) + 1)
+    lin_losses = []
+    if d > 2 * margin and h > 2 * margin and w > 2 * margin:
+        inner = torch.zeros((d, h, w), dtype=torch.bool, device=device)
+        inner[margin : d - margin, margin : h - margin, margin : w - margin] = True
+        for i in range(b):
+            cand = torch.nonzero(inner & (ct[i] > fg_thresh), as_tuple=False)
+            if cand.shape[0] < 16:
+                continue
+            k = min(int(n_samples), int(cand.shape[0]))
+            sel = cand[torch.randperm(cand.shape[0], device=device)[:k]]
+            pts0 = sel.float()  # (K, 3) zyx
+            n_xyz = n_det[i, :, sel[:, 0], sel[:, 1], sel[:, 2]].t()  # (K, 3)
+            n_zyx = n_xyz[:, [2, 1, 0]]
+            pts_p = pts0 + float(step_vx) * n_zyx
+            pts_m = pts0 - float(step_vx) * n_zyx
+            for p_t in (pts_p, pts_m):
+                p_t[..., 0].clamp_(0.0, d - 1.0)
+                p_t[..., 1].clamp_(0.0, h - 1.0)
+                p_t[..., 2].clamp_(0.0, w - 1.0)
+
+            all_pts = torch.cat((pts0, pts_p, pts_m), dim=0)[None]  # (1, 3K, 3)
+            phi_s = sample_volume_points(phase[i : i + 1], all_pts)[0, :, 0]
+            phi0, phip, phim = phi_s[:k], phi_s[k : 2 * k], phi_s[2 * k :]
+            d2 = (phip - 2.0 * phi0 + phim) / max(float(step_vx) * float(step_vx), 1e-4)
+
+            bp0 = band_d[i, sel[:, 0], sel[:, 1], sel[:, 2]]
+            wt = (1.0 - float(sheet_downweight) * bp0).clamp_min(0.1)
+            elem = F.smooth_l1_loss(d2, torch.zeros_like(d2), beta=huber_beta, reduction="none")
+            lin_losses.append((elem * wt).sum() / wt.sum().clamp_min(1.0))
+
+    loss_lin = torch.stack(lin_losses).mean() if lin_losses else phase.new_zeros(())
+    total = float(lin_weight) * loss_lin + float(slope_weight) * loss_slope
+    return total, {
+        "ramp_lin_loss": loss_lin.detach(),
+        "ramp_slope_loss": loss_slope.detach(),
+        "ramp_steep_frac": steep_frac,
+    }
