@@ -1,0 +1,282 @@
+"""Unit tests for atlas_winding losses, 3D augmentation equivariance, and query_pair."""
+from __future__ import annotations
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import _apply_3d_aug
+from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
+    contrastive_embedding_loss,
+    isophase_and_stability_loss,
+    shifted_crop_consistency_loss,
+    winding_count_and_teacher_loss,
+)
+from vesuvius.neural_tracing.winding_models.atlas_winding.model import query_pair
+
+
+def _make_planar_sheets(side: int = 32):
+    """Two exact parallel planar sheets at x=8 (sid=0) and x=24 (sid=1) with normal=(1,0,0)."""
+    z = torch.arange(side, dtype=torch.float32)
+    y = torch.arange(side, dtype=torch.float32)
+    x = torch.arange(side, dtype=torch.float32)
+    # Exact phase: 1 winding every 8 voxels along x -> sheet 0 at phi=1.0, sheet 1 at phi=3.0 (delta=2)
+    phase = (x[None, None, None, None, :] / 8.0).expand(1, 1, side, side, side).clone()
+
+    # Sample 32 points per sheet spread across full y, z extent
+    yy, zz = torch.meshgrid(torch.linspace(4, side - 5, 6), torch.linspace(4, side - 5, 6), indexing="ij")
+    pts0 = torch.stack((zz.reshape(-1), yy.reshape(-1), torch.full((36,), 8.0)), dim=-1)
+    pts1 = torch.stack((zz.reshape(-1), yy.reshape(-1), torch.full((36,), 24.0)), dim=-1)
+    pts_zyx = torch.cat((pts0, pts1), dim=0)[None]  # (1, 72, 3)
+    pts_sid = torch.cat((torch.zeros(36, dtype=torch.long), torch.ones(36, dtype=torch.long)))[None]
+    pts_valid = torch.ones((1, 72), dtype=torch.bool)
+
+    normal = torch.zeros((1, 3, side, side, side), dtype=torch.int8)
+    normal[:, 0, :, :, 7:10] = 127   # nx = +1 on sheet 0
+    normal[:, 0, :, :, 23:26] = 127  # nx = +1 on sheet 1
+    return phase, pts_zyx, pts_sid, pts_valid, normal
+
+
+def test_isophase_and_drift_zero_on_planar_and_nonzero_on_drift():
+    phase, pts_zyx, pts_sid, pts_valid, normal = _make_planar_sheets(32)
+    loss0, m0 = isophase_and_stability_loss(phase, pts_zyx, pts_sid, pts_valid, normal)
+    assert float(loss0.item()) < 1e-4, f"Expected ~0 loss on exact planar field, got {loss0.item()}"
+    assert float(m0["wrap_dist_drift"].item()) < 1e-4
+
+    # Introduce spatial drift across y on sheet 1 -> wrap distance changes from one end of crop to the other!
+    yy = torch.linspace(0.0, 1.5, 32)[None, None, None, :, None]
+    drifted = phase + yy * (torch.arange(32)[None, None, None, None, :] > 16).float()
+    drifted.requires_grad_(True)
+    loss1, m1 = isophase_and_stability_loss(drifted, pts_zyx, pts_sid, pts_valid, normal)
+    loss1.backward()
+    assert float(m1["wrap_dist_drift"].item()) > 0.5
+    assert float(loss1.item()) > 0.1
+    assert drifted.grad is not None and torch.isfinite(drifted.grad).all()
+
+
+def test_contrastive_embedding_separates_sheets():
+    _, pts_zyx, pts_sid, pts_valid, _ = _make_planar_sheets(32)
+    # Perfect orthogonal sheet embeddings -> same_cos = 1, adj_cos = 0
+    emb = torch.zeros((1, 8, 32, 32, 32), dtype=torch.float32)
+    emb[:, 0, :, :, :16] = 1.0
+    emb[:, 1, :, :, 16:] = 1.0
+    loss_good, m_good = contrastive_embedding_loss(emb, pts_zyx, pts_sid, pts_valid)
+    assert float(m_good["same_cos"].item()) > 0.99
+    assert float(m_good["adj_cos"].item()) < 0.01
+
+    # Collapsed constant embedding -> high loss & finite gradients
+    emb_bad = torch.randn((1, 8, 32, 32, 32), requires_grad=True)
+    loss_bad, _ = contrastive_embedding_loss(emb_bad, pts_zyx, pts_sid, pts_valid)
+    loss_bad.backward()
+    assert float(loss_bad.item()) > float(loss_good.item())
+    assert emb_bad.grad is not None and torch.isfinite(emb_bad.grad).all()
+
+
+def test_winding_count_sign_and_shift_invariant():
+    phase, pts_zyx, pts_sid, pts_valid, _ = _make_planar_sheets(32)
+    ct = torch.full((1, 32, 32, 32), 120, dtype=torch.uint8)
+    # Put one intervening recto band peak at x=16 so k_band = 1 + 1 = 2 matches delta_t = 2!
+    band_prob = torch.zeros((1, 32, 32, 32), dtype=torch.float32)
+    band_prob[:, :, :, 15:18] = 0.9
+
+    # Flipped sign and shifted offset: -phase + 17.3 should have ~0 loss against +phase teacher!
+    pred_flipped = (-phase + 17.3).requires_grad_(True)
+    loss, m = winding_count_and_teacher_loss(
+        pred_flipped, phase[:, 0], band_prob, ct, pts_zyx, pts_sid, pts_valid
+    )
+    loss.backward()
+    assert float(m["certified_frac"].item()) == 1.0
+    assert float(m["pair_mae_cert"].item()) < 1e-4
+    assert float(loss.item()) < 1e-4
+    assert pred_flipped.grad is not None and torch.isfinite(pred_flipped.grad).all()
+
+
+def test_shifted_crop_consistency_exact():
+    side = 32
+    x = torch.arange(side, dtype=torch.float32)
+    y = torch.arange(side, dtype=torch.float32)
+    z = torch.arange(side, dtype=torch.float32)
+    zz, yy, xx = torch.meshgrid(z, y, x, indexing="ij")
+    phase_a = (0.12 * xx + 0.03 * yy - 0.02 * zz)[None, None]
+    shift = (4, -6, 8)
+    # Crop B origin is origin_A + shift, so voxel (zb, yb, xb) in B equals (zb+sz, yb+sy, xb+sx) in A
+    phase_b = -(0.12 * (xx + shift[2]) + 0.03 * (yy + shift[1]) - 0.02 * (zz + shift[0]))[None, None] + 5.5
+
+    # Orthogonal rotation of embeddings between A and B preserves pairwise cosine similarity!
+    torch.manual_seed(0)
+    raw = torch.randn(1, 8, side + 16, side + 16, side + 16)
+    emb_a = F.normalize(raw[:, :, 8 : 8 + side, 8 : 8 + side, 8 : 8 + side], dim=1)
+    emb_b = F.normalize(
+        raw[:, :, 8 + shift[0] : 8 + shift[0] + side, 8 + shift[1] : 8 + shift[1] + side, 8 + shift[2] : 8 + shift[2] + side],
+        dim=1,
+    )
+    loss, m = shifted_crop_consistency_loss(
+        phase_a, emb_a, phase_b, emb_b,
+        torch.tensor([shift]), torch.tensor([True]),
+    )
+    assert float(loss.item()) < 1e-4, f"Expected ~0 shifted loss, got {loss.item()} ({m})"
+
+
+def test_3d_aug_normal_and_point_consistency():
+    # Place a single marker voxel and normal vector, verify flip+permute moves both identically
+    side = 128
+    ct = np.zeros((side, side, side), dtype=np.uint8)
+    band = np.zeros_like(ct)
+    code = np.zeros_like(ct)
+    norm = np.zeros((3, side, side, side), dtype=np.int8)
+    z0, y0, x0 = 10, 25, 40
+    ct[z0, y0, x0] = 200
+    # Normal along +X in (x, y, z) channel order
+    norm[0, z0, y0, x0] = 127
+    pts = np.zeros((4, 3), dtype=np.float32)
+    pts[0] = [z0, y0, x0]
+    valid = np.array([True, False, False, False])
+
+    ct2, _, _, norm2, pts2, dom2, _, _ = _apply_3d_aug(
+        ct, band, code, norm, pts, valid, dominant_axis=2,
+        flips=(False, True, True), perm=(2, 0, 1),
+    )
+    # Check marker voxel matches transformed point
+    tz, ty, tx = (int(v) for v in pts2[0])
+    assert ct2[tz, ty, tx] == 200
+    # Original axis 2 (X) was flipped -> -127, and moved to new axis 0 (Z -> channel 2 in xyz order)
+    assert dom2 == 0
+    assert norm2[2, tz, ty, tx] == -127
+
+
+def test_query_pair():
+    phase, _, _, _, _ = _make_planar_sheets(32)
+    emb = torch.zeros((1, 4, 32, 32, 32))
+    emb[:, 0, :, :, :16] = 1.0
+    emb[:, 1, :, :, 16:] = 1.0
+    out = {"phase": phase, "embedding": emb, "band": torch.zeros_like(phase)}
+    q_same = query_pair(out, (10, 10, 8), (20, 20, 8))
+    q_diff = query_pair(out, (10, 10, 8), (20, 20, 24))
+    assert abs(q_same["same_winding_cos"] - 1.0) < 1e-5
+    assert abs(q_same["winding_distance"] - 0.0) < 1e-5
+    assert abs(q_diff["same_winding_cos"] - 0.0) < 1e-5
+    assert abs(q_diff["winding_distance"] - 2.0) < 1e-5
+
+
+def test_winding_count_post_handoff_no_external_teacher():
+    phase, pts_zyx, pts_sid, pts_valid, _ = _make_planar_sheets(32)
+    ct = torch.full((1, 32, 32, 32), 120, dtype=torch.uint8)
+    band_prob = torch.zeros((1, 32, 32, 32), dtype=torch.float32)
+    band_prob[:, :, :, 15:18] = 0.9  # 1 intervening band -> k_band = 2
+    pred = (phase * 1.05).requires_grad_(True)  # delta = 2.10, within 0.22 of 2 and agrees with k_band=2
+    loss, m = winding_count_and_teacher_loss(
+        pred, None, band_prob, ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
+    )
+    loss.backward()
+    assert float(m["certified_frac"].item()) == 1.0
+    assert float(m["dense_teacher_loss"].item()) == 0.0
+    assert float(loss.item()) > 0.0
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()
+
+
+def test_unlabeled_self_supervision_losses_and_delamination_veto():
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import unlabeled_self_supervision_loss
+    side = 48
+    x = torch.arange(side, dtype=torch.float32)
+    # 3 planar sheets at x = 12, 22, 32 (spacing 10 vx -> 1 wrap per 10 vx)
+    band_prob = torch.zeros((1, 1, side, side, side), dtype=torch.float32)
+    for cx in (12, 22, 32):
+        band_prob[:, :, :, :, cx - 1 : cx + 2] = 0.92
+    band_logits = torch.logit(band_prob.clamp(1e-3, 1 - 1e-3))
+    normal = torch.zeros((1, 3, side, side, side), dtype=torch.float32)
+    normal[:, 0] = 1.0  # +X normal
+    code = torch.zeros((1, side, side, side), dtype=torch.uint8)  # all unlabeled
+
+    # Case A: distinct orthogonal wrap embeddings -> #1 fires and penalizes 0.8 under-scaled phase!
+    emb_diff = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    emb_diff[:, 0, :, :, :17] = 1.0
+    emb_diff[:, 1, :, :, 17:27] = 1.0
+    emb_diff[:, 2, :, :, 27:] = 1.0
+    phase_exact = (x[None, None, None, None, :] / 10.0).expand(1, 1, side, side, side).clone()
+    l_exact, m_exact = unlabeled_self_supervision_loss(phase_exact, emb_diff, band_logits, normal, code, n_rays=64)
+    assert float(m_exact["unlab_pairs"].item()) > 0
+    assert float(m_exact["unlab_step_loss"].item()) < 1e-3
+    assert float(m_exact["unlab_tang_loss"].item()) < 1e-3
+
+    phase_under = (x[None, None, None, None, :] * 0.08).expand(1, 1, side, side, side).clone().requires_grad_(True)
+    emb_live = emb_diff.clone().requires_grad_(True)
+    l_under, m_under = unlabeled_self_supervision_loss(phase_under, emb_live, band_logits, normal, code, n_rays=64)
+    l_under.backward()
+    assert float(m_under["unlab_step_loss"].item()) > 0.05
+    assert phase_under.grad is not None and torch.isfinite(phase_under.grad).all()
+
+    # Case B: DELAMINATION VETO — identical embeddings across sheets -> #1 MUST reject all pairs!
+    emb_same = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    emb_same[:, 0] = 1.0
+    _, m_delam = unlabeled_self_supervision_loss(phase_under.detach(), emb_same, band_logits, normal, code, n_rays=64)
+    assert float(m_delam["unlab_pairs"].item()) == 0.0
+
+
+def test_post_handoff_targets_k_band_not_rounded_delta():
+    """Post-handoff winding loss must pull a compressed 3-wrap gap (2.40) UP to 3.0, not down to 2.0."""
+    side = 48
+    x = torch.arange(side, dtype=torch.float32)
+    # Sheet 0 at x=6, Sheet 1 at x=36; two crisp intervening bands at x=16 and x=26 -> k_band = 3.0
+    band_prob = torch.zeros((1, side, side, side), dtype=torch.float32)
+    band_prob[:, :, :, 15:18] = 0.92
+    band_prob[:, :, :, 25:28] = 0.92
+    ct = torch.full((1, side, side, side), 120, dtype=torch.uint8)
+
+    pts = []
+    sids = []
+    for y_i in range(8, 40, 4):
+        for z_i in range(8, 40, 4):
+            pts.append([float(z_i), float(y_i), 6.0])
+            sids.append(0)
+            pts.append([float(z_i), float(y_i), 36.0])
+            sids.append(1)
+    pts_zyx = torch.tensor(pts, dtype=torch.float32)[None]
+    pts_sid = torch.tensor(sids, dtype=torch.long)[None]
+    pts_valid = torch.ones((1, len(pts)), dtype=torch.bool)
+
+    # Compressed phase: 2.40 wraps across 30 vx (rounds to 2, but k_band=3!)
+    pred = ((x[None, None, None, None, :] - 6.0) * (2.40 / 30.0)).expand(1, 1, side, side, side).clone().requires_grad_(True)
+    loss, m = winding_count_and_teacher_loss(
+        pred, None, band_prob, ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
+    )
+    loss.backward()
+    assert float(m["certified_frac"].item()) == 1.0
+    assert abs(float(m["pair_mae_cert"].item()) - 0.60) < 0.05
+    # Verify gradient increases delta = phi(x=36) - phi(x=6): grad at x=36 < 0, grad at x=6 > 0
+    assert float(pred.grad[:, :, :, :, 36].mean().item()) < 0.0
+    assert float(pred.grad[:, :, :, :, 6].mean().item()) > 0.0
+
+
+def test_unlabeled_tight_4vx_wraps():
+    """Unlabeled Delta=1 loss must catch tight 4-vx-spaced wraps cleanly without centroid bleed."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import unlabeled_self_supervision_loss
+
+    side = 48
+    x = torch.arange(side, dtype=torch.float32)
+    # 5 tight planar sheets at x = 12, 16, 20, 24, 28 (4-vx spacing, moderate peak 0.68, valley 0.15)
+    band_prob = torch.full((1, 1, side, side, side), 0.15, dtype=torch.float32)
+    for cx in (12, 16, 20, 24, 28):
+        band_prob[:, :, :, :, cx] = 0.70
+        band_prob[:, :, :, :, cx - 1] = 0.42
+        band_prob[:, :, :, :, cx + 1] = 0.42
+    band_logits = torch.logit(band_prob.clamp(1e-3, 1 - 1e-3))
+    normal = torch.zeros((1, 3, side, side, side), dtype=torch.float32)
+    normal[:, 0] = 1.0
+    code = torch.zeros((1, side, side, side), dtype=torch.uint8)
+
+    emb = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    bounds = [(0, 14), (14, 18), (18, 22), (22, 26), (26, side)]
+    for wi, (x0, x1) in enumerate(bounds):
+        emb[:, wi, :, :, x0:x1] = 1.0
+
+    phase_exact = (x[None, None, None, None, :] / 4.0).expand(1, 1, side, side, side).clone()
+    _, m_ex = unlabeled_self_supervision_loss(phase_exact, emb, band_logits, normal, code, n_rays=64)
+    assert float(m_ex["unlab_pairs"].item()) > 10
+    assert float(m_ex["unlab_step_loss"].item()) < 1e-3
+    assert abs(float(m_ex["unlab_step_med"].item()) - 1.0) < 0.02
+
+    phase_comp = (x[None, None, None, None, :] * (0.80 / 4.0)).expand(1, 1, side, side, side).clone().requires_grad_(True)
+    l_comp, m_comp = unlabeled_self_supervision_loss(phase_comp, emb, band_logits, normal, code, n_rays=64)
+    l_comp.backward()
+    assert float(m_comp["unlab_step_loss"].item()) > 0.08
+    assert phase_comp.grad is not None and torch.isfinite(phase_comp.grad).all()

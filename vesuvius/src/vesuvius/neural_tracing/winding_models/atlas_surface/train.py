@@ -1,0 +1,465 @@
+"""Train AtlasSurfaceModel (winding-conditioned direct full-surface decoder on AtlasWindingModel)."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+
+from vc_reader import tifxyz
+from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import (
+    build_or_load_window_index,
+    load_scroll_sources,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+    AtlasSurfaceDataset,
+    collate_surface_batch,
+)
+from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+
+
+def _render_flat_grid_from_cube(ct_np: np.ndarray, pts_33: np.ndarray, valid_33: np.ndarray, sub: int = 4) -> np.ndarray:
+    """Bilinearly upsample (33, 33, 3) ZYX grid by `sub` and trilinearly sample CT -> flat 2D surface image."""
+    pts_t = torch.from_numpy(pts_33.astype(np.float32)).permute(2, 0, 1)[None]  # (1, 3, 33, 33)
+    val_t = torch.from_numpy(valid_33.astype(np.float32))[None, None]
+    out_g = (pts_33.shape[0] - 1) * sub + 1
+    pts_hi = F.interpolate(pts_t, size=(out_g, out_g), mode="bilinear", align_corners=True)[0].permute(1, 2, 0)
+    val_hi = F.interpolate(val_t, size=(out_g, out_g), mode="bilinear", align_corners=True)[0, 0] > 0.7
+
+    d, h, w = ct_np.shape
+    ct_t = torch.from_numpy(ct_np.astype(np.float32))[None, None]
+    z = pts_hi[..., 0] / max(d - 1, 1) * 2.0 - 1.0
+    y = pts_hi[..., 1] / max(h - 1, 1) * 2.0 - 1.0
+    x = pts_hi[..., 2] / max(w - 1, 1) * 2.0 - 1.0
+    grid = torch.stack((x, y, z), dim=-1)[None, :, :, None, :]  # (1, G, G, 1, 3)
+    samp = F.grid_sample(ct_t, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0, 0, :, :, 0]
+    img = samp.numpy()
+    img[~val_hi.numpy()] = 0.0
+    return img
+
+
+def _save_all_windings_figure(
+    out_path: Path,
+    ct_np: np.ndarray,
+    infer_res: dict,
+    gt_pts_list: list[np.ndarray],
+    gt_val_list: list[np.ndarray],
+    title: str,
+) -> None:
+    """Save 2x4 figure: 3 orthogonal CT slices with ALL discovered surfaces + phase slice + 4 flat surface renders."""
+    enc = infer_res["enc"]
+    windings = infer_res["windings"]
+    pred = infer_res["pred"]
+
+    fig, axes = plt.subplots(2, 4, figsize=(18.5, 9.2))
+    mid = ct_np.shape[0] // 2
+    vmin, vmax = float(np.percentile(ct_np, 1)), float(np.percentile(ct_np, 99.5))
+    cmap = plt.get_cmap("tab20")
+
+    # Gather upsampled surface points for crisp slice intersections
+    surf_pts_all = []
+    if pred is not None:
+        p33 = pred["pts_33"].detach().float().cpu().numpy()
+        v33 = (pred["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5)
+        for wi in range(p33.shape[0]):
+            pt_t = torch.from_numpy(p33[wi]).permute(2, 0, 1)[None]
+            vl_t = torch.from_numpy(v33[wi].astype(np.float32))[None, None]
+            pt_hi = F.interpolate(pt_t, size=(129, 129), mode="bilinear", align_corners=True)[0].permute(1, 2, 0).numpy()
+            vl_hi = F.interpolate(vl_t, size=(129, 129), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.7
+            surf_pts_all.append((pt_hi[vl_hi], p33[wi], v33[wi]))
+
+    # Top row: XY (Z=mid), XZ (Y=mid), YZ (X=mid) + phase(Z=mid)
+    slice_specs = [
+        (0, ct_np[mid], 2, 1, f"XY slice (Z={mid}) — {len(windings)} windings"),
+        (1, ct_np[:, mid, :], 2, 0, f"XZ slice (Y={mid}) — all surfaces"),
+        (2, ct_np[:, :, mid], 1, 0, f"YZ slice (X={mid}) — all surfaces"),
+    ]
+    for col_i, (sax, img, h_ax, v_ax, stitle) in enumerate(slice_specs):
+        ax = axes[0, col_i]
+        ax.imshow(img, cmap="gray", vmin=vmin, vmax=vmax)
+        for wi, (pts_flat, _, _) in enumerate(surf_pts_all):
+            if len(pts_flat) == 0:
+                continue
+            m = np.abs(pts_flat[:, sax] - mid) <= 1.25
+            if m.any():
+                ax.scatter(pts_flat[m, h_ax], pts_flat[m, v_ax], s=2.2, color=cmap(wi % 20), alpha=0.85, linewidths=0)
+        # Overlay GT sheet slices as thin white dots for reference
+        for g_pts, g_val in zip(gt_pts_list, gt_val_list):
+            gv = g_pts[g_val]
+            mg = np.abs(gv[:, sax] - mid) <= 1.5
+            if mg.any():
+                ax.scatter(gv[mg, h_ax], gv[mg, v_ax], s=6.0, facecolors="none", edgecolors="white", linewidths=0.6, alpha=0.8)
+        ax.set_title(stitle, fontsize=9)
+        ax.axis("off")
+
+    # Top-right: AtlasWindingModel sin(2pi phase) at Z=mid
+    phase_sl = enc["phase"][0, 0, mid].detach().float().cpu().numpy()
+    axes[0, 3].imshow(np.sin(2.0 * np.pi * phase_sl), cmap="RdBu_r", vmin=-1, vmax=1)
+    axes[0, 3].set_title("Encoder sin(2 pi phase) @ Z=64", fontsize=9)
+    axes[0, 3].axis("off")
+
+    # Bottom row: 4 flattened 2D surface renders of the largest predicted windings
+    order = sorted(range(len(surf_pts_all)), key=lambda i: int(surf_pts_all[i][2].sum()), reverse=True)
+    for k in range(4):
+        ax = axes[1, k]
+        if k < len(order):
+            wi = order[k]
+            _, p_wi, v_wi = surf_pts_all[wi]
+            flat_img = _render_flat_grid_from_cube(ct_np, p_wi, v_wi, sub=4)
+            ax.imshow(flat_img, cmap="gray", vmin=vmin, vmax=vmax)
+            phi_v = float(windings[wi]["phi_m"].item())
+            ax.set_title(f"Flat render w#{wi} (phi={phi_v:.2f}, {int(v_wi.sum())}/{v_wi.size} valid)", fontsize=9)
+        else:
+            ax.set_visible(False)
+        ax.axis("off")
+
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=125)
+    plt.close(fig)
+
+
+@torch.no_grad()
+def run_validation(
+    model: AtlasSurfaceModel,
+    val_loader: DataLoader,
+    device: torch.device,
+    out_dir: Path,
+    step: int,
+    max_batches: int = 8,
+    n_vis_cubes: int = 4,
+) -> dict[str, float]:
+    model.eval()
+    sums: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    vis_done = 0
+    total_discovered = 0
+
+    for b_idx, batch in enumerate(val_loader):
+        if b_idx >= max_batches:
+            break
+        ct = batch["ct"].to(device, non_blocking=True)
+        cube_idx = batch["cube_idx"].to(device, non_blocking=True)
+        anchor_zyx = batch["anchor_zyx"].to(device, non_blocking=True)
+        frame_zyx = batch["frame_zyx"].to(device, non_blocking=True)
+        gt_pts_33 = batch["gt_pts_33"].to(device, non_blocking=True)
+        gt_valid_33 = batch["gt_valid_33"].to(device, non_blocking=True)
+
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            enc = model.encode_cube(ct)
+            pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
+        loss, metrics = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts_33, gt_valid_33)
+        metrics["loss"] = loss.detach()
+
+        for k, v in metrics.items():
+            val = float(v.item())
+            if math.isfinite(val):
+                sums[k] = sums.get(k, 0.0) + val
+                counts[k] = counts.get(k, 0) + 1
+
+        # Unprompted all-windings-in-a-cube inference & visualization on first n_vis_cubes cubes
+        for ci in range(ct.shape[0]):
+            if vis_done >= n_vis_cubes:
+                break
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                inf = model.infer_cube_all_windings(ct[ci])
+            total_discovered += len(inf["windings"])
+            sel = (batch["cube_idx"] == ci).numpy()
+            gt_p = [batch["gt_pts_33"][k].numpy() for k in np.where(sel)[0]]
+            gt_v = [batch["gt_valid_33"][k].numpy() for k in np.where(sel)[0]]
+            scroll_name = batch["scroll"][ci]
+            lx, ly, lz = batch["low_xyz"][ci].tolist()
+            _save_all_windings_figure(
+                out_dir / f"val_{step:06d}_cube{vis_done}.png",
+                batch["ct"][ci].numpy(),
+                inf,
+                gt_p,
+                gt_v,
+                f"Step {step} | {scroll_name} ({lx},{ly},{lz}) | {len(inf['windings'])} windings decoded (unprompted)",
+            )
+            # Export tifxyz patches for cube 0 so they can be inspected in VC3D
+            if vis_done == 0 and inf["pred"] is not None:
+                tdir = out_dir / "val_tifxyz" / f"step_{step:06d}"
+                tdir.mkdir(parents=True, exist_ok=True)
+                p33 = inf["pred"]["pts_33"].detach().float().cpu().numpy()
+                v33 = inf["pred"]["valid_33"].detach().float().cpu().sigmoid().numpy() > 0.5
+                lo_xyz = np.array([lx, ly, lz], dtype=np.float32)
+                for wi in range(p33.shape[0]):
+                    if int(v33[wi].sum()) < 25:
+                        continue
+                    xyz_glob = p33[wi][..., ::-1] + lo_xyz[None, None, :]
+                    xyz_glob[~v33[wi]] = -1.0
+                    surf_obj = tifxyz.Surface(
+                        xyz_glob.astype(np.float32),
+                        uuid=f"step{step:06d}_w{wi:02d}",
+                        scale=(0.25, 0.25),
+                    )
+                    tifxyz.write(tdir / f"w{wi:02d}", surf_obj, overwrite=True)
+            vis_done += 1
+
+    model.train()
+    out = {k: sums[k] / max(counts[k], 1) for k in sums}
+    out["avg_windings_cube"] = total_discovered / max(vis_done, 1)
+    return out
+
+
+class _EMA:
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        self.decay = decay
+        self.shadow = {
+            k: v.detach().clone().float()
+            for k, v in model.named_parameters()
+            if v.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        d = self.decay
+        for k, v in model.named_parameters():
+            if k in self.shadow:
+                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1.0 - d)
+
+    def apply_to(self, model: nn.Module) -> dict[str, torch.Tensor]:
+        backup = {}
+        for k, v in model.named_parameters():
+            if k in self.shadow:
+                backup[k] = v.detach().clone()
+                v.data.copy_(self.shadow[k].to(v.dtype))
+        return backup
+
+    def restore(self, model: nn.Module, backup: dict[str, torch.Tensor]) -> None:
+        for k, v in model.named_parameters():
+            if k in backup:
+                v.data.copy_(backup[k])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--winding-ckpt", default="/scratch/sean/winding_atlas/runs/atlas_winding_v1/last.pt")
+    ap.add_argument("--out", default="/scratch/sean/winding_atlas/runs/atlas_surface_v1")
+    ap.add_argument("--sheets-config", default="/scratch/sean/sheets_output/atlas15k_l0_prior/config.json")
+    ap.add_argument("--cache-dir", default="/scratch/sean/volume_cache")
+    ap.add_argument("--index-path", default="/scratch/sean/winding_atlas/window_index.json")
+    ap.add_argument("--resume", default="")
+    ap.add_argument("--steps", type=int, default=30000)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--accum", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=24)
+    ap.add_argument("--val-workers", type=int, default=8)
+    ap.add_argument("--val-batches", type=int, default=8)
+    ap.add_argument("--max-sheets", type=int, default=6)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--warmup", type=int, default=300)
+    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--log-every", type=int, default=25)
+    ap.add_argument("--val-every", type=int, default=500)
+    ap.add_argument("--ckpt-every", type=int, default=2500)
+    ap.add_argument("--val-on-start", action="store_true")
+    args = ap.parse_args()
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda")
+
+    sources = load_scroll_sources(args.sheets_config)
+    index_data = build_or_load_window_index(sources, args.index_path)
+    print(
+        f"Index loaded: {len(index_data['scrolls'])} scrolls, "
+        f"train={len(index_data['train_windows'])}, val={len(index_data['val_windows'])}",
+        flush=True,
+    )
+
+    train_ds = AtlasSurfaceDataset(
+        index_data, "train", cache_dir=args.cache_dir, max_sheets=args.max_sheets
+    )
+    val_ds = AtlasSurfaceDataset(
+        index_data, "val", cache_dir=args.cache_dir, max_sheets=args.max_sheets, augment=False
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch,
+        shuffle=True,
+        num_workers=args.workers,
+        pin_memory=True,
+        drop_last=True,
+        collate_fn=collate_surface_batch,
+        persistent_workers=args.workers > 0,
+        prefetch_factor=2 if args.workers > 0 else None,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch,
+        shuffle=False,
+        num_workers=args.val_workers,
+        pin_memory=True,
+        collate_fn=collate_surface_batch,
+        persistent_workers=args.val_workers > 0,
+    )
+
+    model = AtlasSurfaceModel(
+        winding_ckpt=args.winding_ckpt,
+        freeze_encoder=True,
+        grad_checkpointing=False,
+    ).to(device)
+
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    n_train = sum(p.numel() for p in trainable)
+    n_total = sum(p.numel() for p in model.parameters())
+    print(
+        f"AtlasSurfaceModel ready: trainable={n_train/1e6:.2f}M / total={n_total/1e6:.2f}M "
+        f"(frozen AtlasWindingModel from {args.winding_ckpt})",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
+    ema = _EMA(model, decay=args.ema)
+    start_step = 0
+    best_err_n = 999.0
+
+    if args.resume and Path(args.resume).is_file():
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=True)
+        if "opt" in ckpt:
+            opt.load_state_dict(ckpt["opt"])
+        if "ema" in ckpt:
+            ema.shadow = {k: v.to(device).float() for k, v in ckpt["ema"].items()}
+        start_step = int(ckpt.get("step", 0))
+        best_err_n = float(ckpt.get("best_err_n", 999.0))
+        print(f"Resumed from {args.resume} at step {start_step} (best_err_n={best_err_n:.3f})", flush=True)
+
+    def lr_for_step(st: int) -> float:
+        if st < args.warmup:
+            return args.lr * float(st + 1) / max(args.warmup, 1)
+        prog = (st - args.warmup) / max(args.steps - args.warmup, 1)
+        return args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
+
+    if args.val_on_start:
+        backup = ema.apply_to(model)
+        vm = run_validation(model, val_loader, device, out_dir, start_step, max_batches=args.val_batches)
+        ema.restore(model, backup)
+        print(
+            f"[VAL {start_step:6d} start] loss={vm.get('loss',0):.3f} err_n={vm.get('err_n',0):.2f} "
+            f"p50={vm.get('err_n_p50',0):.2f} err_3d={vm.get('err_3d',0):.2f} f1={vm.get('valid_f1',0):.3f} "
+            f"band={vm.get('band_on_pred',0):.3f} cos={vm.get('cos_on_pred',0):.3f} "
+            f"windings/cube={vm.get('avg_windings_cube',0):.1f}",
+            flush=True,
+        )
+
+    model.train()
+    it = iter(train_loader)
+    t_log = time.time()
+    data_t = 0.0
+    acc_m: dict[str, float] = {}
+    acc_loss = 0.0
+    acc_sheets = 0
+    acc_n = 0
+
+    for step in range(start_step + 1, args.steps + 1):
+        cur_lr = lr_for_step(step - 1)
+        for pg in opt.param_groups:
+            pg["lr"] = cur_lr
+        opt.zero_grad(set_to_none=True)
+
+        step_loss = 0.0
+        for _ in range(args.accum):
+            t0 = time.time()
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(train_loader)
+                batch = next(it)
+            data_t += time.time() - t0
+
+            ct = batch["ct"].to(device, non_blocking=True)
+            cube_idx = batch["cube_idx"].to(device, non_blocking=True)
+            anchor_zyx = batch["anchor_zyx"].to(device, non_blocking=True)
+            frame_zyx = batch["frame_zyx"].to(device, non_blocking=True)
+            gt_pts_33 = batch["gt_pts_33"].to(device, non_blocking=True)
+            gt_valid_33 = batch["gt_valid_33"].to(device, non_blocking=True)
+
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                enc = model.encode_cube(ct)
+                pred = model.decode_windings(enc, cube_idx, anchor_zyx, frame_zyx)
+            loss, m = surface_decoder_loss(pred, enc, cube_idx, frame_zyx, gt_pts_33, gt_valid_33)
+            (loss / args.accum).backward()
+            step_loss += float(loss.item()) / args.accum
+            acc_sheets += int(cube_idx.shape[0])
+            for k, v in m.items():
+                acc_m[k] = acc_m.get(k, 0.0) + float(v.item()) / args.accum
+
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        opt.step()
+        ema.update(model)
+        acc_loss += step_loss
+        acc_n += 1
+
+        if step % args.log_every == 0:
+            dt = max(time.time() - t_log, 1e-3)
+            cubes_s = (acc_n * args.batch * args.accum) / dt
+            sheets_s = acc_sheets / dt
+            vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+            avg = {k: v / max(acc_n, 1) for k, v in acc_m.items()}
+            print(
+                f"[IT {step:6d}] loss={acc_loss/acc_n:.3f} err_n={avg.get('err_n',0):.2f} "
+                f"p50={avg.get('err_n_p50',0):.2f} err_3d={avg.get('err_3d',0):.2f} "
+                f"e17={avg.get('err_17',0):.2f} f1={avg.get('valid_f1',0):.3f} "
+                f"band={avg.get('band_on_pred',0):.2f} cos={avg.get('cos_on_pred',0):.2f} "
+                f"dphi={avg.get('dphi_on_pred',0):.2f} | {cubes_s:.1f} cubes/s ({sheets_s:.1f} surf/s) "
+                f"data={data_t/dt:.2f} vram={vram_g:.1f}G",
+                flush=True,
+            )
+            t_log = time.time()
+            data_t = 0.0
+            acc_m.clear()
+            acc_loss = 0.0
+            acc_sheets = 0
+            acc_n = 0
+
+        if step % args.val_every == 0:
+            backup = ema.apply_to(model)
+            vm = run_validation(model, val_loader, device, out_dir, step, max_batches=args.val_batches)
+            ema.restore(model, backup)
+            print(
+                f"[VAL {step:6d}] loss={vm.get('loss',0):.3f} err_n={vm.get('err_n',0):.2f} "
+                f"p50={vm.get('err_n_p50',0):.2f} err_3d={vm.get('err_3d',0):.2f} "
+                f"f1={vm.get('valid_f1',0):.3f} band={vm.get('band_on_pred',0):.3f} "
+                f"cos={vm.get('cos_on_pred',0):.3f} dphi={vm.get('dphi_on_pred',0):.3f} "
+                f"windings/cube={vm.get('avg_windings_cube',0):.1f}",
+                flush=True,
+            )
+            payload = {
+                "step": step,
+                "model": model.state_dict(),
+                "opt": opt.state_dict(),
+                "ema": {k: v.cpu() for k, v in ema.shadow.items()},
+                "best_err_n": min(best_err_n, vm.get("err_n", 999.0)),
+                "val": vm,
+                "args": vars(args),
+            }
+            tmp = out_dir / "last.tmp.pt"
+            torch.save(payload, tmp)
+            tmp.rename(out_dir / "last.pt")
+            if vm.get("err_n", 999.0) < best_err_n:
+                best_err_n = vm["err_n"]
+                torch.save(payload, out_dir / "best.pt")
+            if step % args.ckpt_every == 0:
+                torch.save(payload, out_dir / f"ckpt_{step:06d}.pt")
+
+
+if __name__ == "__main__":
+    main()

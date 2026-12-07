@@ -1,0 +1,226 @@
+"""AtlasWindingModel: warm-started from Qualzz20/atlas-mini-h (DINOvol + 3D U-Net).
+
+Outputs at full 128^3 voxel resolution:
+  band       (B, 1, Z, Y, X) recto surface band logits (touching sheets kept apart)
+  normal     (B, 3, Z, Y, X) unit surface normal (x, y, z, up to sign)
+  embedding  (B, D, Z, Y, X) L2-normalized same-winding embedding (cos -> 1 same wrap, <= 0 different wrap)
+  phase      (B, 1, Z, Y, X) continuous winding coordinate (|phi(a) - phi(b)| = integer wraps apart)
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+
+# Ensure atlas-mini-h reference module is importable
+from model import AtlasMiniH, Block, UNFROZEN, WIDTHS, standardise  # type: ignore
+
+
+class AtlasWindingModel(nn.Module):
+    """Warm-started AtlasMiniH extended with sharpened same-winding embedding & winding phase heads."""
+
+    def __init__(
+        self,
+        embed_dim: int = 32,
+        trainable_blocks: int = 0,
+        grad_checkpointing: bool = True,
+        pretrained: bool = True,
+    ):
+        super().__init__()
+        self.embed_dim = int(embed_dim)
+        self.grad_checkpointing = bool(grad_checkpointing)
+        if pretrained:
+            self.atlas = AtlasMiniH.from_pretrained()
+            # Enable gradient checkpointing on backbone blocks if requested
+            self.atlas.backbone.grad_checkpointing = bool(grad_checkpointing)
+            if hasattr(self.atlas.backbone, "set_grad_checkpointing"):
+                self.atlas.backbone.set_grad_checkpointing(bool(grad_checkpointing))
+        else:
+            self.atlas = AtlasMiniH(trainable_blocks=0, grad_checkpointing=grad_checkpointing)
+
+        c3, _, _, c0 = WIDTHS  # (120, 88, 56, 32)
+        # Global /8 token context branch shared by embedding & phase heads so wrap counts
+        # and sheet identity stay globally coherent across the entire 128^3 crop.
+        self.token_ctx = nn.Sequential(
+            nn.Conv3d(480, 32, 1, bias=False),
+            nn.GroupNorm(8, 32),
+            nn.SiLU(),
+        )
+        # Same-winding cosine-similarity embedding head (full voxel resolution)
+        self.embed_head = nn.Sequential(
+            Block(c0 + 32, 48),
+            nn.Conv3d(48, self.embed_dim, 1),
+        )
+        # Winding phase head (multi-scale: fine decoder + global /8 DINOvol tokens)
+        self.phase_head = nn.Sequential(
+            Block(c0 + 32, 48),
+            Block(48, 32),
+            nn.Conv3d(32, 1, 1),
+        )
+        # Small initial phase output scale so training starts smoothly without extreme gradients
+        nn.init.normal_(self.phase_head[-1].weight, std=0.01)
+        nn.init.zeros_(self.phase_head[-1].bias)
+
+        self.set_trainable_blocks(trainable_blocks)
+
+    def set_trainable_blocks(self, count: int) -> None:
+        self.atlas.set_trainable_blocks(count)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        # Keep DINOvol backbone in eval mode (no drop_path, no RoPE jitter), matching atlas-mini-h
+        self.atlas.backbone.eval()
+        return self
+
+    def forward(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
+        """ct: (B, Z, Y, X) or (B, 1, Z, Y, X) uint8 or float, side multiple of 8."""
+        x = standardise(ct)
+        b, _, d, h, w = x.shape
+        tuned = any(p.requires_grad for p in self.atlas.backbone.parameters())
+        with torch.set_grad_enabled(tuned and torch.is_grad_enabled()):
+            features = self.atlas.backbone.forward_features(x)
+        tokens = (
+            features["x_norm_patchtokens"]
+            .transpose(1, 2)
+            .reshape(b, 480, d // 8, h // 8, w // 8)
+        )
+        skips = features["embed_skips"][:3]
+
+        dec = self.atlas.decoder
+        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
+        y = dec.bottom(dec.tokens(tokens))
+        y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), 1))
+        if use_ckpt:
+            y = checkpoint(lambda a, s: dec.block1(torch.cat((dec.up1(a), dec.skip1(s)), 1)), y, skips[1], use_reentrant=False)
+            y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x, use_reentrant=False)
+            feat = checkpoint(dec.refine, y, use_reentrant=False)
+            band = dec.band(feat).float()
+            normal = F.normalize(checkpoint(dec.normal, feat, use_reentrant=False).float(), dim=1, eps=1e-6)
+        else:
+            y = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), 1))
+            y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x.to(y.dtype)), 1))
+            feat = dec.refine(y)  # (B, 32, Z, Y, X)
+            band = dec.band(feat).float()
+            normal = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
+
+        ctx = F.interpolate(
+            self.token_ctx(tokens),
+            size=(d, h, w),
+            mode="trilinear",
+            align_corners=False,
+        )
+        fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
+        if use_ckpt:
+            embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
+            phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
+        else:
+            embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
+            phase = self.phase_head(fused).float()
+        return {
+            "band": band,
+            "normal": normal,
+            "embedding": embedding,
+            "phase": phase,
+        }
+
+    def trainable_parameter_groups(self, head_lr: float, decoder_lr: float, backbone_lr: float):
+        head_params = (
+            list(self.token_ctx.parameters())
+            + list(self.embed_head.parameters())
+            + list(self.phase_head.parameters())
+        )
+        dec_params = list(self.atlas.decoder.parameters())
+        bb_params = [p for p in self.atlas.backbone.parameters() if p.requires_grad]
+        groups = [
+            {"params": head_params, "lr": head_lr, "name": "heads"},
+            {"params": dec_params, "lr": decoder_lr, "name": "decoder"},
+        ]
+        if bb_params:
+            groups.append({"params": bb_params, "lr": backbone_lr, "name": "backbone"})
+        return groups
+
+
+def load_winding_teacher(device: torch.device | str = "cuda"):
+    """Load frozen scrollprize/winding_model_9um EMA teacher."""
+    from huggingface_hub import hf_hub_download
+    from vesuvius.neural_tracing.winding_models.winding_model import WindingModel
+
+    cfg_path = hf_hub_download("scrollprize/winding_model_9um", "config.json")
+    ckpt_path = hf_hub_download("scrollprize/winding_model_9um", "ckpt_final.pth")
+    wcfg = json.load(open(cfg_path))
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    sd = ckpt.get("model_ema") or ckpt.get("ema_model") or ckpt.get("model") or ckpt
+    sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in sd.items()}
+    teacher = WindingModel(wcfg["model"]).to(device).eval()
+    missing, unexpected = teacher.load_state_dict(sd, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f"WindingModel state mismatch: missing={missing}, unexpected={unexpected}")
+    teacher.requires_grad_(False)
+    return teacher
+
+
+@torch.no_grad()
+def infer_teacher_phase(
+    teacher: nn.Module,
+    ct: torch.Tensor,
+    dominant_axis: torch.Tensor,
+) -> torch.Tensor:
+    """Run frozen WindingModel on each 128^3 sample oriented so dominant_axis is the ray axis L.
+
+    ct: (B, Z, Y, X) uint8/float on CUDA
+    dominant_axis: (B,) int in {0=Z, 1=Y, 2=X}
+    Returns teacher_phase: (B, Z, Y, X) float32 aligned back to (Z, Y, X).
+    """
+    b = ct.shape[0]
+    device = ct.device
+    # Permute each sample so its dominant normal axis sits at dim -1 (ray axis L)
+    # axis 0 (Z): (Z,Y,X) -> (Y,X,Z) perm (1,2,0), inv (2,0,1)
+    # axis 1 (Y): (Z,Y,X) -> (Z,X,Y) perm (0,2,1), inv (0,2,1)
+    # axis 2 (X): (Z,Y,X) -> (Z,Y,X) perm (0,1,2), inv (0,1,2)
+    perms = ((1, 2, 0), (0, 2, 1), (0, 1, 2))
+    inv_perms = ((2, 0, 1), (0, 2, 1), (0, 1, 2))
+
+    axes_cpu = [int(a) for a in dominant_axis.detach().cpu().tolist()]
+    oriented = torch.stack(
+        [ct[i].permute(*perms[axes_cpu[i]]) for i in range(b)],
+        dim=0,
+    ).float()
+    valid = oriented > 0
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = teacher(oriented, valid)
+    phase_oriented = out["phase"].float()
+    return torch.stack(
+        [phase_oriented[i].permute(*inv_perms[axes_cpu[i]]) for i in range(b)],
+        dim=0,
+    )
+
+
+@torch.inference_mode()
+def query_pair(
+    out: dict[str, torch.Tensor],
+    p1_zyx: tuple[float, float, float],
+    p2_zyx: tuple[float, float, float],
+    batch_idx: int = 0,
+) -> dict[str, float]:
+    """Query whether two 3D points (z, y, x) in a 128^3 block share a winding & how many wraps apart."""
+    phase = out["phase"][batch_idx, 0]  # (Z, Y, X)
+    emb = out["embedding"][batch_idx]   # (D, Z, Y, X)
+    band = out["band"][batch_idx, 0].sigmoid()
+    z1, y1, x1 = (int(round(v)) for v in p1_zyx)
+    z2, y2, x2 = (int(round(v)) for v in p2_zyx)
+    e1 = emb[:, z1, y1, x1]
+    e2 = emb[:, z2, y2, x2]
+    cos_sim = float(torch.dot(e1, e2).item())
+    delta = abs(float(phase[z2, y2, x2].item() - phase[z1, y1, x1].item()))
+    return {
+        "same_winding_cos": cos_sim,
+        "winding_distance": delta,
+        "winding_distance_int": float(round(delta)),
+        "band_p1": float(band[z1, y1, x1].item()),
+        "band_p2": float(band[z2, y2, x2].item()),
+    }
