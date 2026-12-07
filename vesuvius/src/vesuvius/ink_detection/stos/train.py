@@ -160,7 +160,7 @@ def preload_shared_volumes(
                         cache_dir=spec.cache_dir,
                         cache_max_gb=spec.cache_max_gb,
                     )
-                label_set = load_labels(spec.labels, scroll=spec.scroll, tube_radius=args.tube_radius)
+                label_set = load_labels(spec.labels, scroll=spec.scroll, tube_radius=args.tube_radius, resolution=spec.resolution)
                 store = preload_volume_chunks(
                     volume,
                     label_set.points_zyx_N3,
