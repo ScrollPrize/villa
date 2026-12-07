@@ -49,14 +49,10 @@ def _partial_gt_valid_sup_mask(
     band_thresh: float = 0.60,
     cos_thresh: float = 0.70,
     dphi_thresh: float = 0.25,
+    fused_bpe: torch.Tensor | None = None,
+    pre_sampled: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Return bool supervision mask for validity loss that ignores partial-GT mid-sheet cutoffs.
-
-    Vertices where gt_valid=True are always supervised (=1).
-    Vertices where gt_valid=False are supervised (=0) UNLESS the predicted 3D point lies strictly
-    inside the cube on strong detached same-winding evidence (meaning the real sheet continues past
-    where the GT tifxyz patch happened to stop).
-    """
+    """Return bool supervision mask for validity loss that ignores partial-GT mid-sheet cutoffs."""
     m, g, _, _ = pts_grid.shape
     side = float(enc["band_p"].shape[2])
     pts_flat = pts_grid.detach().reshape(m, g * g, 3)
@@ -66,11 +62,22 @@ def _partial_gt_valid_sup_mask(
         & (pts_flat[..., 1] >= border) & (pts_flat[..., 1] <= side - 1.0 - border)
         & (pts_flat[..., 2] >= border) & (pts_flat[..., 2] <= side - 1.0 - border)
     )
-    b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat)[..., 0]
-    ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
-    em_p = F.normalize(_sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat), dim=-1, eps=1e-6)
-    cos_p = (em_p * emb_m.detach()[:, None, :]).sum(dim=-1)
-    dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
+    if pre_sampled is not None:
+        b_p, cos_p, dphi_p = pre_sampled
+        b_p = b_p.detach()
+        cos_p = cos_p.detach()
+        dphi_p = dphi_p.detach()
+    else:
+        if fused_bpe is None:
+            fused_bpe = torch.cat(
+                (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
+            )
+        samp = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
+        b_p = samp[..., 0]
+        ph_p = samp[..., 1]
+        em_p = F.normalize(samp[..., 2:], dim=-1, eps=1e-6)
+        cos_p = (em_p * emb_m.detach()[:, None, :]).sum(dim=-1)
+        dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
 
     continuation = (in_cube & (b_p > band_thresh) & (cos_p > cos_thresh) & (dphi_p < dphi_thresh)).reshape(m, g, g)
     return gt_valid | (~continuation)
@@ -154,10 +161,28 @@ def surface_decoder_loss(
     l_pmid, en_mid, e3_mid = _decomposed_vertex_loss(pred["pts_33_mid"], gt_pts_33, gt_valid_33, gt_n_f, beta=1.0)
     l_pf, en_f, e3_f = _decomposed_vertex_loss(pred["pts_33"], gt_pts_33, gt_valid_33, gt_n_f, beta=0.75)
 
+    fused_bpe = torch.cat(
+        (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
+    )
+    pts_flat = pred["pts_33"].reshape(pred["pts_33"].shape[0], -1, 3)
+    samp_f = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
+    b_p = samp_f[..., 0]
+    ph_p = samp_f[..., 1]
+    em_p = F.normalize(samp_f[..., 2:], dim=-1, eps=1e-6)
+    cos_p = (em_p * pred["emb_m"].detach()[:, None, :]).sum(dim=-1)
+    dphi_p = (ph_p - pred["phi_m"].detach()[:, None]).abs()
+
     if mask_partial_gt_valid:
-        sup_c = _partial_gt_valid_sup_mask(pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"])
-        sup_mid = _partial_gt_valid_sup_mask(pred["pts_33_mid"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"])
-        sup_f = _partial_gt_valid_sup_mask(pred["pts_33"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"])
+        sup_c = _partial_gt_valid_sup_mask(
+            pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"], fused_bpe=fused_bpe
+        )
+        sup_mid = _partial_gt_valid_sup_mask(
+            pred["pts_33_mid"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"], fused_bpe=fused_bpe
+        )
+        sup_f = _partial_gt_valid_sup_mask(
+            pred["pts_33"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
+            pre_sampled=(b_p, cos_p, dphi_p),
+        )
     else:
         sup_c = sup_mid = sup_f = None
 
@@ -168,15 +193,8 @@ def surface_decoder_loss(
     reg_mask = gt_valid_33 if sup_f is None else (gt_valid_33 | (~sup_f))
     l_reg = _grid_regularization(pred["pts_33"], reg_mask, spacing=spacing)
 
-    pts_flat = pred["pts_33"].reshape(pred["pts_33"].shape[0], -1, 3)
     v_flat = reg_mask.reshape(reg_mask.shape[0], -1)
     if v_flat.any():
-        b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat)[..., 0]
-        ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
-        em_p = F.normalize(_sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat), dim=-1, eps=1e-6)
-        cos_p = (em_p * pred["emb_m"].detach()[:, None, :]).sum(dim=-1)
-        dphi_p = (ph_p - pred["phi_m"].detach()[:, None]).abs()
-
         l_band = (1.0 - b_p[v_flat]).mean()
         l_emb = F.relu(0.92 - cos_p[v_flat]).mean()
         l_phi = F.smooth_l1_loss(dphi_p[v_flat], torch.zeros_like(dphi_p[v_flat]), beta=0.15)
@@ -247,52 +265,48 @@ def inter_sheet_repulsion_loss(
     val_f = valid_mask.bool().reshape(m, -1)
     emb_u = F.normalize(emb_m.detach().float(), dim=-1, eps=1e-6)
     phi_d = phi_m.detach().float()
+    # One single GPU->CPU sync for pairwise distinct-wrap mask + cube ids
+    same_cube = (cube_idx[:, None] == cube_idx[None, :])
+    distinct_mat = (
+        same_cube
+        & ((phi_d[:, None] - phi_d[None, :]).abs() >= 0.50)
+        & ((emb_u @ emb_u.t()) <= 0.55)
+    ).triu(diagonal=1)
+    pairs = torch.nonzero(distinct_mat, as_tuple=False).cpu().tolist()
+    if not pairs:
+        return zero, {"repulsion_loss": zero, "sheet_overlap_rate": zero}
+
+    sheet_pts: dict[int, torch.Tensor] = {}
+    used_ids = {idx for pair in pairs for idx in pair}
+    for idx in used_ids:
+        p = pts_f[idx, val_f[idx]]
+        if p.shape[0] > max_pts_per_sheet:
+            sel = torch.linspace(0, p.shape[0] - 1, max_pts_per_sheet, device=device).long()
+            p = p[sel]
+        sheet_pts[idx] = p
 
     pair_losses = []
-    overlap_hits = 0.0
-    overlap_total = 0.0
+    ov_hits = pts_grid.new_zeros((), dtype=torch.float32)
+    ov_tot = 0
 
-    for c in torch.unique(cube_idx):
-        idxs = torch.nonzero(cube_idx == c, as_tuple=False)[:, 0]
-        if idxs.numel() < 2:
+    for ii, jj in pairs:
+        pi, pj = sheet_pts[ii], sheet_pts[jj]
+        if pi.shape[0] < 4 or pj.shape[0] < 4:
             continue
-        # Pre-extract valid subsampled vertices per sheet in this cube
-        sheet_pts: list[torch.Tensor] = []
-        for idx in idxs.tolist():
-            p = pts_f[idx, val_f[idx]]
-            if p.shape[0] > max_pts_per_sheet:
-                sel = torch.linspace(0, p.shape[0] - 1, max_pts_per_sheet, device=device).long()
-                p = p[sel]
-            sheet_pts.append(p)
-
-        k_n = len(sheet_pts)
-        for i in range(k_n):
-            if sheet_pts[i].shape[0] < 4:
-                continue
-            ii = int(idxs[i].item())
-            for j in range(i + 1, k_n):
-                if sheet_pts[j].shape[0] < 4:
-                    continue
-                jj = int(idxs[j].item())
-                # Only repel genuinely distinct wraps
-                if abs(float((phi_d[ii] - phi_d[jj]).item())) < 0.50:
-                    continue
-                if float((emb_u[ii] * emb_u[jj]).sum().item()) > 0.55:
-                    continue
-                d_ij = torch.cdist(sheet_pts[i], sheet_pts[j])
-                min_i = d_ij.min(dim=1).values
-                min_j = d_ij.min(dim=0).values
-                pen_i = F.relu(min_sep - min_i).square().mean()
-                pen_j = F.relu(min_sep - min_j).square().mean()
-                pair_losses.append(0.5 * (pen_i + pen_j))
-                overlap_hits += float((min_i < overlap_thresh).sum().item() + (min_j < overlap_thresh).sum().item())
-                overlap_total += float(min_i.numel() + min_j.numel())
+        d_ij = torch.cdist(pi, pj)
+        min_i = d_ij.min(dim=1).values
+        min_j = d_ij.min(dim=0).values
+        pen_i = F.relu(min_sep - min_i).square().mean()
+        pen_j = F.relu(min_sep - min_j).square().mean()
+        pair_losses.append(0.5 * (pen_i + pen_j))
+        ov_hits = ov_hits + (min_i < overlap_thresh).float().sum() + (min_j < overlap_thresh).float().sum()
+        ov_tot += int(min_i.numel() + min_j.numel())
 
     if not pair_losses:
         return zero, {"repulsion_loss": zero, "sheet_overlap_rate": zero}
 
     loss = torch.stack(pair_losses).mean()
-    ov_rate = pts_grid.new_tensor(overlap_hits / max(overlap_total, 1.0), dtype=torch.float32)
+    ov_rate = (ov_hits / max(float(ov_tot), 1.0)).detach()
     return loss, {"repulsion_loss": loss.detach(), "sheet_overlap_rate": ov_rate}
 
 
@@ -315,9 +329,9 @@ def discovered_surface_consistency_loss(
          (ignoring the uncertain boundary zone so validity never collapses).
     """
     side = float(enc["band_p"].shape[2])
-    band_d = enc["band_p"].detach()
-    phase_d = enc["phase"].detach()
-    emb_d = enc["embedding"].detach()
+    fused_bpe = torch.cat(
+        (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
+    )
     phi_m = pred["phi_m"].detach()
     emb_m = pred["emb_m"].detach()
 
@@ -338,9 +352,10 @@ def discovered_surface_consistency_loss(
         m, g, _, _ = pts_g.shape
         pts_flat = pts_g.reshape(m, g * g, 3)
 
-        b_p = _sample_grouped_3d(band_d, cube_idx, pts_flat)[..., 0]
-        ph_p = _sample_grouped_3d(phase_d, cube_idx, pts_flat)[..., 0]
-        em_p = F.normalize(_sample_grouped_3d(emb_d, cube_idx, pts_flat), dim=-1, eps=1e-6)
+        samp = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
+        b_p = samp[..., 0]
+        ph_p = samp[..., 1]
+        em_p = F.normalize(samp[..., 2:], dim=-1, eps=1e-6)
         cos_p = (em_p * emb_m[:, None, :]).sum(dim=-1)
         dphi_p = (ph_p - phi_m[:, None]).abs()
 

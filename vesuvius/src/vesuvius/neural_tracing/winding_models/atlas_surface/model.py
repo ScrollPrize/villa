@@ -401,29 +401,29 @@ class AtlasSurfaceModel(nn.Module):
         for s0 in range(0, m, chunk):
             s1 = min(m, s0 + chunk)
             ci = cube_idx[s0:s1]
-            em = emb_m[s0:s1]
-            pm = phi_m[s0:s1]
+            em = emb_m[s0:s1].to(dtype=torch.bfloat16)
+            pm = phi_m[s0:s1].to(dtype=torch.bfloat16)
             anc = anchor_zyx[s0:s1]
             fr = frame_zyx[s0:s1]
 
-            bh = band_h[ci]
-            eh = emb_h[ci]
-            ph = phase_h[ci]
-            nh = normal_h[ci]
+            bh = band_h[ci].to(dtype=torch.bfloat16)
+            eh = emb_h[ci].to(dtype=torch.bfloat16)
+            ph = phase_h[ci].to(dtype=torch.bfloat16)
+            nh = normal_h[ci].to(dtype=torch.bfloat16)
 
-            cos_h = (eh * em[:, :, None, None, None]).sum(dim=1, keepdim=True)
+            cos_h = torch.einsum("kczyx,kc->kzyx", eh, em).unsqueeze(1)
             dphi_h = (ph - pm[:, None, None, None, None]).clamp(-4.0, 4.0)
             w_self = bh * torch.sigmoid((cos_h - 0.5) * 8.0) * torch.exp(-0.5 * (dphi_h / 0.35).square())
             w_adj = bh * torch.exp(-0.5 * ((dphi_h.abs() - 1.0) / 0.35).square())
 
-            f_self_max = F.max_pool3d(w_self, 4)
-            f_self_avg = F.avg_pool3d(w_self, 4)
-            f_adj_max = F.max_pool3d(w_adj, 4)
-            f_cos_max = F.max_pool3d(cos_h, 4)
-            f_dphi_avg = F.avg_pool3d(dphi_h, 4) / 4.0
-            f_band_max = F.max_pool3d(bh, 4)
+            f_self_max = F.max_pool3d(w_self, 4).float()
+            f_self_avg = F.avg_pool3d(w_self, 4).float()
+            f_adj_max = F.max_pool3d(w_adj, 4).float()
+            f_cos_max = F.max_pool3d(cos_h, 4).float()
+            f_dphi_avg = F.avg_pool3d(dphi_h, 4).float() / 4.0
+            f_band_max = F.max_pool3d(bh, 4).float()
 
-            n_t = F.avg_pool3d(nh, 4)
+            n_t = F.avg_pool3d(nh, 4).float()
             n_loc = torch.einsum("kij,kjzyx->kizyx", fr, n_t)
             rel = (c_tok[None] - anc[:, None, None, None, :]) / side_half
             rel_loc = torch.einsum("kij,kzyxj->kizyx", fr, rel)
@@ -443,6 +443,7 @@ class AtlasSurfaceModel(nn.Module):
         phi_m: torch.Tensor,
         emb_m: torch.Tensor,
         offs: tuple[float, ...],
+        fused_vol: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Sample full-res winding features along a 5-point normal profile + center feat -> (M, 52, G, G)."""
         m, g, _, _ = pts_fine.shape
@@ -451,10 +452,16 @@ class AtlasSurfaceModel(nn.Module):
         n_flat = n_loc.reshape(m, n_pts, 3)
 
         all_pts = torch.cat([pts_flat + o * n_flat for o in offs], dim=1)
-        b_s = _sample_grouped_3d(enc["band_p"], cube_idx, all_pts)
-        p_s = _sample_grouped_3d(enc["phase"], cube_idx, all_pts)
-        e_s = _sample_grouped_3d(enc["embedding"], cube_idx, all_pts)
-        n_s = _sample_grouped_3d(enc["normal_zyx"], cube_idx, all_pts)
+        if fused_vol is None:
+            fused_vol = torch.cat(
+                (enc["band_p"], enc["phase"], enc["embedding"], enc["normal_zyx"]), dim=1
+            )
+        c_emb = enc["embedding"].shape[1]
+        all_s = _sample_grouped_3d(fused_vol, cube_idx, all_pts)
+        b_s = all_s[..., 0:1]
+        p_s = all_s[..., 1:2]
+        e_s = all_s[..., 2 : 2 + c_emb]
+        n_s = all_s[..., 2 + c_emb : 5 + c_emb]
 
         cos_s = (F.normalize(e_s, dim=-1, eps=1e-6) * emb_m[:, None, :]).sum(dim=-1, keepdim=True)
         dphi_s = (p_s - phi_m[:, None, None]).clamp(-3.0, 3.0) / 3.0
@@ -526,10 +533,14 @@ class AtlasSurfaceModel(nn.Module):
 
         pts_steps = []
         valid_steps = []
+        fused_vol = torch.cat(
+            (enc["band_p"], enc["phase"], enc["embedding"], enc["normal_zyx"]), dim=1
+        )
         for r_idx in range(2):
             n_loc = grid_normals_torch(pts_f.detach(), nn_m)
             prof = self._sample_normal_profile(
-                enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx]
+                enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx],
+                fused_vol=fused_vol,
             )
             disp_loc = torch.einsum("mij,muvj->miuv", frame_zyx, (pts_f.detach() - p_init_f) / self.span_half)
             inp = torch.cat((q_fine, prof, uv_f, disp_loc), dim=1)
