@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import importlib.util
 import json
 import math
@@ -37,8 +36,6 @@ _LEVEL_XYZ_TO_ZYX_MAP = np.array(
     dtype=np.float64,
 )
 _MAX_OFF_LIMIT = 56
-_AT_FDCWD = -100
-_RENAME_EXCHANGE = 2
 
 
 def collect_sparse_tiles(
@@ -403,104 +400,29 @@ def _sample_b_at_world_xyz(
     return out, covered
 
 
-_VC_ROLLBACK_DIR = ".vc-save-rollback"
-_VC_ROLLBACK_READY = ".ready"
-_MACOS_RENAME_SWAP = 0x00000002
+def _publish_new_directory(stage_dir: Path, dst_tdir: Path) -> None:
+    """Atomically publish `stage_dir` to a previously absent `dst_tdir`, refusing any existing path.
 
-
-def _try_linux_atomic_exchange(stage_dir: Path, dst_tdir: Path) -> bool:
-    """Atomically swap two existing directories in one syscall (Linux renameat2 / macOS renamex_np)."""
-    try:
-        if sys.platform.startswith("linux"):
-            libc = ctypes.CDLL(None, use_errno=True)
-            fn = getattr(libc, "renameat2", None)
-            if fn is None:
-                return False
-            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-            fn.restype = ctypes.c_int
-            return fn(_AT_FDCWD, os.fsencode(stage_dir), _AT_FDCWD, os.fsencode(dst_tdir), _RENAME_EXCHANGE) == 0
-        if sys.platform == "darwin":
-            libc = ctypes.CDLL(None, use_errno=True)
-            fn = getattr(libc, "renamex_np", None)
-            if fn is None:
-                return False
-            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-            fn.restype = ctypes.c_int
-            return fn(os.fsencode(stage_dir), os.fsencode(dst_tdir), _MACOS_RENAME_SWAP) == 0
-        return False
-    except OSError:
-        return False
-
-
-def _recover_vc_rollback(dst_tdir: Path) -> None:
-    """Mirror `vcr::files::recoverDirectory` so an interrupted journaled overwrite restores cleanly."""
-    rollback = dst_tdir / _VC_ROLLBACK_DIR
-    if not rollback.exists():
-        return
-    ready = rollback / _VC_ROLLBACK_READY
-    if not ready.exists():
-        shutil.rmtree(rollback, ignore_errors=True)
-        return
-    backups = [p for p in rollback.iterdir() if p.is_file() and p.name != _VC_ROLLBACK_READY]
-    orig_names = {p.name for p in backups}
-    for entry in list(dst_tdir.iterdir()):
-        if entry.is_file() and entry.name not in orig_names:
-            entry.unlink(missing_ok=True)
-    restore_dir = rollback / ".restore"
-    restore_dir.mkdir(parents=True, exist_ok=True)
-    for bak in backups:
-        staged = restore_dir / bak.name
-        shutil.copy2(bak, staged)
-        os.replace(staged, dst_tdir / bak.name)
-    shutil.rmtree(rollback, ignore_errors=True)
-
-
-def _publish_staged_directory(stage_dir: Path, dst_tdir: Path) -> None:
-    """Atomically publish `stage_dir` to `dst_tdir`, keeping a complete export recoverable even after SIGKILL.
-
-    Uses a single-syscall atomic exchange on Linux/macOS when supported, and falls back to `vc_reader`'s
-    in-place `.vc-save-rollback` journal protocol (`publication.cpp:132-205`) so `dst_tdir` is never moved
-    aside and `vc_reader.tifxyz.read(dst_tdir)` automatically recovers the prior generation if killed mid-write.
+    Never overwrites an existing destination on any filesystem: `vc_reader.tifxyz.read` reads
+    `meta.json` before opening `x.tif`/`y.tif`/`z.tif`, so replacing an existing directory (even
+    via atomic directory exchange) can pair metadata from one export with coordinates from another.
+    Publishing only to a new path via `os.rename` guarantees `dst_tdir` either does not exist yet
+    or contains one complete export.
     """
-    if not dst_tdir.exists():
-        os.replace(stage_dir, dst_tdir)
-        return
-    if _try_linux_atomic_exchange(stage_dir, dst_tdir):
-        # dst_tdir now holds the complete new export and stage_dir holds the old one (cleaned by caller).
-        return
-
-    _recover_vc_rollback(dst_tdir)
-    rollback = dst_tdir / _VC_ROLLBACK_DIR
-    rollback.mkdir(parents=True, exist_ok=True)
-    existing_files = [p for p in dst_tdir.iterdir() if p.is_file()]
-    for orig in existing_files:
-        bak = rollback / orig.name
-        try:
-            os.link(orig, bak)
-        except OSError:
-            shutil.copy2(orig, bak)
-    ready = rollback / _VC_ROLLBACK_READY
-    atomic_write(ready, b"ready\n")
-
-    staged_files = [p for p in stage_dir.iterdir() if p.is_file()]
-    staged_files.sort(key=lambda p: (p.name == "meta.json", p.name))
-    staged_names = {p.name for p in staged_files}
+    if dst_tdir.exists() or dst_tdir.is_symlink():
+        raise FileExistsError(
+            f"Refusing to overwrite existing export destination {dst_tdir}. "
+            "Pass a fresh --out-dir or remove the existing directory first."
+        )
     try:
-        for f in staged_files:
-            os.replace(f, dst_tdir / f.name)
-        for orig in existing_files:
-            if orig.name not in staged_names:
-                orig.unlink(missing_ok=True)
-        # Single atomic unlink commits the complete new generation; before this point, vc_reader auto-recovers old.
-        ready.unlink()
-    except BaseException:
-        try:
-            _recover_vc_rollback(dst_tdir)
-        except BaseException:
-            # Leave `.vc-save-rollback/.ready` intact so the next `tifxyz.read(dst_tdir)` auto-recovers.
-            pass
+        os.rename(stage_dir, dst_tdir)
+    except OSError as exc:
+        if dst_tdir.exists() or dst_tdir.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite existing export destination {dst_tdir}. "
+                "Pass a fresh --out-dir or remove the existing directory first."
+            ) from exc
         raise
-    shutil.rmtree(rollback, ignore_errors=True)
 
 
 def export_repaired_tifxyz(
@@ -513,17 +435,22 @@ def export_repaired_tifxyz(
     vol_bounds_l0: tuple[float, float, float] | None = None,
     vol_min_l0: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> None:
-    """Apply smooth normal offset `dz_grid` and atomically write a VC3D-compatible .tifxyz (never overwrites source).
+    """Apply smooth normal offset `dz_grid` and write a VC3D-compatible .tifxyz to a new directory.
 
     Preserves coordinates hidden by `mask.tif` (matching VC3D recoverability) while excluding them from
-    sampling, displacement, and active `meta.json["bbox"]`. All files and metadata are staged in a sibling
-    temporary directory and swapped atomically (single `renameat2(RENAME_EXCHANGE)` syscall on Linux) so
-    an interrupted rerun never leaves an existing export missing or unreadable.
+    sampling, displacement, and active `meta.json["bbox"]`. Refuses any existing `dst_tdir` with
+    `FileExistsError`; stages all files and metadata in a sibling temporary directory and publishes via
+    a single `os.rename` so `dst_tdir` either does not exist yet or contains one complete export.
     """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
     if src_tdir.resolve() == dst_tdir.resolve():
         raise ValueError("Refusing in-place overwrite: dst_tdir must be distinct from src_tdir.")
+    if dst_tdir.exists() or dst_tdir.is_symlink():
+        raise FileExistsError(
+            f"Refusing to overwrite existing export destination {dst_tdir}. "
+            "Pass a fresh --out-dir or remove the existing directory first."
+        )
     step = int(uv_step)
     if step < 1:
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
@@ -602,7 +529,7 @@ def export_repaired_tifxyz(
             else:
                 doc["bbox"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
             atomic_write(meta_path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
-        _publish_staged_directory(stage_dir, dst_tdir)
+        _publish_new_directory(stage_dir, dst_tdir)
     finally:
         if stage_parent.exists():
             shutil.rmtree(stage_parent, ignore_errors=True)
@@ -905,6 +832,12 @@ def verify_and_repair_tifxyz(
 
     t0 = time.time()
     out_dir = Path(out_dir)
+    dst_tdir = out_dir / "repaired_tifxyz"
+    if fix and (dst_tdir.exists() or dst_tdir.is_symlink()):
+        raise FileExistsError(
+            f"Refusing to overwrite existing export destination {dst_tdir}. "
+            "Pass a fresh --out-dir or remove the existing directory first."
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     scale_res = check_pr2686_scale_guard(tdir)
     atlas_mod = _load_atlas_module(atlas_dir)
@@ -1569,18 +1502,17 @@ def verify_and_repair_tifxyz(
             ),
         ]
     )
-    cv2.imwrite(str(out_dir / "same_sheet_verification.png"), diag)
-
     if fix and valid.any() and scale_res["pr2686_pass"]:
         export_repaired_tifxyz(
             tdir,
-            out_dir / "repaired_tifxyz",
+            dst_tdir,
             dz_stored_lvl * level_scale,
             report,
             uv_step=1,
             vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
             vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
         )
-        report["repaired_tifxyz"] = str(out_dir / "repaired_tifxyz")
-    (out_dir / "same_sheet_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report["repaired_tifxyz"] = str(dst_tdir)
+    cv2.imwrite(str(out_dir / "same_sheet_verification.png"), diag)
+    atomic_write(out_dir / "same_sheet_report.json", (json.dumps(report, indent=2) + "\n").encode("utf-8"))
     return report

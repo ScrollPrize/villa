@@ -1006,12 +1006,12 @@ def test_export_preserves_hidden_mask_xyz_and_active_bbox(tmp_path: Path) -> Non
     assert meta.get("uuid") and meta["uuid"] != tifxyz.read(src, mask=False).uuid
 
 
-def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_disk_tile_cache_matches_ram_and_publish_refuses_existing_destination(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Disk-spilled tile cache matches RAM direct scoring, and interrupting overwrite preserves prior export."""
+    """Disk-spilled tile cache matches RAM scoring, and publishing refuses any existing destination untouched."""
     pytest.importorskip("torch")
-    from vesuvius.fix_airgaps import repair as repair_mod
+    from vesuvius.fix_airgaps.cli import main as cli_main
 
     atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
 
@@ -1028,8 +1028,9 @@ def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
     mdir = tmp_path / "multi.tifxyz"
     tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(1.0 / 12.0, 1.0 / 12.0)))
 
+    out_ram = tmp_path / "out_ram"
     rep_ram = verify_and_repair_tifxyz(
-        mdir, str(zarr_root), out_dir=tmp_path / "out_ram", atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True,
+        mdir, str(zarr_root), out_dir=out_ram, atlas_dir=atlas_dir, max_off=8, device="cpu", fix=True,
         tile_cache_ram_limit=64,
     )
     rep_disk = verify_and_repair_tifxyz(
@@ -1041,47 +1042,65 @@ def test_disk_tile_cache_matches_ram_and_atomic_overwrite_survives_interrupt(
     assert rep_disk["mean_sheet_prob_repaired"] == pytest.approx(rep_ram["mean_sheet_prob_repaired"], abs=2e-3)
     assert rep_disk["mean_sheet_prob_repaired"] > 0.90
 
-    # 2. Overwriting an existing export: Linux atomic exchange AND BaseException fallback rollback on KeyboardInterrupt
-    dst = tmp_path / "out_ram" / "repaired_tifxyz"
+    # 2. Refusing any existing destination: direct export, rerun verify_and_repair_tifxyz, and CLI (exit code 2)
+    # must leave every file in out_ram (repaired_tifxyz, PNG, JSON) byte-for-byte untouched with zero staging leftovers.
+    dst = out_ram / "repaired_tifxyz"
     prev_xyz = tifxyz.read(dst).xyz.copy()
-    export_repaired_tifxyz(mdir, dst, np.full((12, 12), 2.0, dtype=np.float32), {"verdict": "OK"})
-    mid_xyz = tifxyz.read(dst).xyz.copy()
-    assert float(np.median(mid_xyz[..., 2])) == pytest.approx(33.0, abs=0.1)
+    snap_before = {
+        str(p.relative_to(out_ram)): p.read_bytes()
+        for p in sorted(out_ram.rglob("*"))
+        if p.is_file()
+    }
+    with pytest.raises(FileExistsError, match="existing export destination"):
+        export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "NEW"})
+    with pytest.raises(FileExistsError, match="existing export destination"):
+        verify_and_repair_tifxyz(
+            mdir, str(zarr_root), out_dir=out_ram, atlas_dir=atlas_dir, max_off=4, device="cpu", fix=True
+        )
+    rc = cli_main(
+        [str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_ram), "--fix", "--device", "cpu"]
+    )
+    err_out = capsys.readouterr().err
+    assert rc == 2
+    assert "existing export destination" in err_out
 
-    real_replace = repair_mod.os.replace
-    call_n = {"n": 0}
+    snap_after = {
+        str(p.relative_to(out_ram)): p.read_bytes()
+        for p in sorted(out_ram.rglob("*"))
+        if p.is_file()
+    }
+    assert snap_after == snap_before
+    assert not list(out_ram.glob(f".{dst.name}_stage_*"))
+    assert np.allclose(tifxyz.read(dst).xyz, prev_xyz, atol=1e-5)
 
-    def _interrupt_second_replace(src_p, dst_p):
-        call_n["n"] += 1
-        if call_n["n"] == 2:
-            raise KeyboardInterrupt("simulated interrupt mid-publish")
-        return real_replace(src_p, dst_p)
+    # Empty directory, regular file, and symlink targets are also refused untouched
+    dst_empty = tmp_path / "empty_dir"
+    dst_empty.mkdir()
+    with pytest.raises(FileExistsError):
+        export_repaired_tifxyz(mdir, dst_empty, np.full((12, 12), 1.0, dtype=np.float32), {"verdict": "OK"})
+    assert list(dst_empty.iterdir()) == []
 
-    monkeypatch.setattr(repair_mod, "_try_linux_atomic_exchange", lambda a, b: False)
-    monkeypatch.setattr(repair_mod.os, "replace", _interrupt_second_replace)
-    with pytest.raises(KeyboardInterrupt):
-        export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
-    monkeypatch.undo()
-    recovered = tifxyz.read(dst)
-    assert np.allclose(recovered.xyz, mid_xyz, atol=1e-5)
-    assert not np.allclose(recovered.xyz, prev_xyz, atol=0.5)
+    dst_file = tmp_path / "not_a_dir"
+    dst_file.write_bytes(b"keep-me")
+    with pytest.raises(FileExistsError):
+        export_repaired_tifxyz(mdir, dst_file, np.full((12, 12), 1.0, dtype=np.float32), {"verdict": "OK"})
+    assert dst_file.read_bytes() == b"keep-me"
 
-    # If BOTH publish and in-process restore fail in fallback mode, `.vc-save-rollback/.ready` stays intact
-    # so the very next `tifxyz.read(dst)` automatically recovers the complete previous export in C++!
-    def _fail_publish_and_restore(src_p, dst_p):
-        if Path(dst_p).parent == dst:
-            raise OSError("simulated publish and restore failure")
-        return real_replace(src_p, dst_p)
+    dst_link = tmp_path / "dangling_link"
+    try:
+        dst_link.symlink_to(tmp_path / "nonexistent_target")
+    except OSError:
+        dst_link = None
+    if dst_link is not None:
+        with pytest.raises(FileExistsError):
+            export_repaired_tifxyz(mdir, dst_link, np.full((12, 12), 1.0, dtype=np.float32), {"verdict": "OK"})
+        assert dst_link.is_symlink()
 
-    monkeypatch.setattr(repair_mod, "_try_linux_atomic_exchange", lambda a, b: False)
-    monkeypatch.setattr(repair_mod.os, "replace", _fail_publish_and_restore)
-    with pytest.raises(OSError):
-        export_repaired_tifxyz(mdir, dst, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
-    monkeypatch.undo()
-    assert dst.exists() and (dst / ".vc-save-rollback" / ".ready").is_file()
-    auto_recovered = tifxyz.read(dst)
-    assert np.allclose(auto_recovered.xyz, mid_xyz, atol=1e-5)
-    assert not (dst / ".vc-save-rollback").exists()
+    # Fresh non-existing destination succeeds cleanly with zero staging leftovers
+    dst_fresh = out_ram / "repaired_fresh"
+    export_repaired_tifxyz(mdir, dst_fresh, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "FRESH"})
+    assert float(np.median(tifxyz.read(dst_fresh).xyz[..., 2])) == pytest.approx(36.0, abs=0.1)
+    assert not list(out_ram.glob(f".{dst_fresh.name}_stage_*"))
 
 
 def test_origin_zero_parity_normalized_hole_blur_ome_level1_and_scale_mismatch_no_export(tmp_path: Path) -> None:
@@ -1211,8 +1230,8 @@ def test_coarse_integer_grid_catches_interior_bicubic_overshoot_and_rejects_anis
         )
 
 
-def test_scan_edge_subcell_patch_and_sigkill_fallback_recovery(tmp_path: Path) -> None:
-    """In-scan sub-cell points near a scan edge must stay on-sheet under uv_step 2/4, and SIGKILL mid-fallback must auto-recover."""
+def test_scan_edge_subcell_patch_and_sigkill_atomic_publish(tmp_path: Path) -> None:
+    """In-scan sub-cell points near a scan edge stay on-sheet under uv_step 2/4, and SIGKILL around os.rename never leaves a partial export."""
     pytest.importorskip("torch")
     import os
     import signal
@@ -1281,33 +1300,31 @@ def test_scan_edge_subcell_patch_and_sigkill_fallback_recovery(tmp_path: Path) -
         )
         assert float(pts_625[..., 2].max()) < 33.5
 
-    # 2. Real child-process SIGKILL mid-fallback-overwrite: tifxyz.read(dst) must auto-recover the complete previous export
+    # 2. Real child-process SIGKILL immediately before and after os.rename:
+    # destination either does not exist yet (before) or reopens as one complete export (after), never partial.
     if hasattr(signal, "SIGKILL"):
-        dst_kill = tmp_path / "sigkill_dst"
-        export_repaired_tifxyz(mdir, dst_kill, np.full((8, 8), 1.5, dtype=np.float32), {"verdict": "PREV"})
-        prev_xyz = tifxyz.read(dst_kill).xyz.copy()
-        script = (
-            "import os, signal, numpy as np\n"
-            "from pathlib import Path\n"
-            "from vesuvius.fix_airgaps import repair as R\n"
-            "R._try_linux_atomic_exchange = lambda a, b: False\n"
-            "real_rep = R.os.replace\n"
-            "cnt = {'n': 0}\n"
-            "def _kill_after_first(a, b):\n"
-            "    res = real_rep(a, b)\n"
-            "    if Path(b).parent == Path(os.environ['TEST_DST']):\n"
-            "        cnt['n'] += 1\n"
-            "        if cnt['n'] == 2:\n"
-            "            os.kill(os.getpid(), signal.SIGKILL)\n"
-            "    return res\n"
-            "R.os.replace = _kill_after_first\n"
-            "R.export_repaired_tifxyz(Path(os.environ['TEST_SRC']), Path(os.environ['TEST_DST']), "
-            "np.full((8, 8), 5.0, dtype=np.float32), {'verdict': 'NEW'})\n"
-        )
-        env = dict(os.environ, TEST_SRC=str(mdir), TEST_DST=str(dst_kill))
-        proc = subprocess.run([sys.executable, "-c", script], env=env, check=False)
-        assert proc.returncode == -signal.SIGKILL
-        # Destination path is immediately readable and auto-recovers prev_xyz via vc_reader recoverDirectory!
-        recovered = tifxyz.read(dst_kill)
-        assert np.allclose(recovered.xyz, prev_xyz, atol=1e-5)
-        assert not (dst_kill / ".vc-save-rollback").exists()
+        for phase in ("before", "after"):
+            dst_kill = tmp_path / f"sigkill_dst_{phase}"
+            script = (
+                "import os, signal, numpy as np\n"
+                "from pathlib import Path\n"
+                "from vesuvius.fix_airgaps import repair as R\n"
+                "real_ren = R.os.rename\n"
+                "def _wrapped(a, b):\n"
+                "    if os.environ['KILL_PHASE'] == 'before':\n"
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    real_ren(a, b)\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+                "R.os.rename = _wrapped\n"
+                "R.export_repaired_tifxyz(Path(os.environ['TEST_SRC']), Path(os.environ['TEST_DST']), "
+                "np.full((8, 8), 5.0, dtype=np.float32), {'verdict': 'NEW'})\n"
+            )
+            env = dict(os.environ, TEST_SRC=str(mdir), TEST_DST=str(dst_kill), KILL_PHASE=phase)
+            proc = subprocess.run([sys.executable, "-c", script], env=env, check=False)
+            assert proc.returncode == -signal.SIGKILL
+            if phase == "before":
+                assert not dst_kill.exists()
+            else:
+                reopened_kill = tifxyz.read(dst_kill)
+                assert np.allclose(reopened_kill.xyz[..., 2], 37.0, atol=1e-4)
+                assert json.loads((dst_kill / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]["verdict"] == "NEW"

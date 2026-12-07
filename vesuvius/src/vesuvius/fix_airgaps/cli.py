@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
 
 from .scale_guard import check_pr2686_scale_guard
@@ -87,23 +88,27 @@ def main(argv: list[str] | None = None) -> int:
     from .repair import verify_and_repair_tifxyz
 
     out_dir = args.out_dir or (args.tifxyz.parent / f"{args.tifxyz.name}_verified")
-    rep = verify_and_repair_tifxyz(
-        args.tifxyz,
-        args.zarr,
-        out_dir=out_dir,
-        atlas_dir=args.atlas_dir,
-        ckpt_path=args.ckpt,
-        zarr_level=args.zarr_level,
-        cache_dir=args.cache_dir,
-        max_off=args.max_off,
-        voxel_um=args.voxel_um,
-        valley_thr=args.valley_thr,
-        max_slope=args.max_slope,
-        uv_step=args.uv_step,
-        max_native_side=args.max_native_side,
-        device=args.device,
-        fix=args.fix,
-    )
+    try:
+        rep = verify_and_repair_tifxyz(
+            args.tifxyz,
+            args.zarr,
+            out_dir=out_dir,
+            atlas_dir=args.atlas_dir,
+            ckpt_path=args.ckpt,
+            zarr_level=args.zarr_level,
+            cache_dir=args.cache_dir,
+            max_off=args.max_off,
+            voxel_um=args.voxel_um,
+            valley_thr=args.valley_thr,
+            max_slope=args.max_slope,
+            uv_step=args.uv_step,
+            max_native_side=args.max_native_side,
+            device=args.device,
+            fix=args.fix,
+        )
+    except FileExistsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(rep, indent=2))
     ok_exit = bool(rep["scale_guard"]["pr2686_pass"]) and rep.get("verdict") != "FAIL_NO_VOLUME_OVERLAP"
     return 0 if ok_exit else 2
