@@ -42,7 +42,7 @@
   "discovered_loss_weight": 0.15,
   "repulsion_loss_weight": 0.25,
   "repulsion_min_sep": 2.0,
-  "surface_lr": 2.5e-4,
+  "surface_lr": 1.0e-4,
   "winding_head_lr": 3.0e-5,
   "decoder_lr": 3.0e-5,
   "backbone_lr": 1.0e-5,
