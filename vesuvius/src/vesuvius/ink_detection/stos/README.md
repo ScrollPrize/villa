@@ -103,7 +103,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
 	--out /path/to/pred.ome.zarr
 ```
 
-Cells within 3 output cells of a box face are blended from fewer windows than interior cells (mean probability difference 0.031 at the face cell on a real block); read boxes that are stitched or thresholded with `--margin 4` (at `--output-stride 4`).
+Cells within 3 output cells of a box face are blended from fewer windows than interior cells. `--margin N` reads N output cells beyond each face and crops them. It also moves the window starts, so whether it brings face cells closer to a larger box's prediction depends on the box and the data, and it does not make overlapping boxes agree.
 
 Predict onto a `.tifxyz` surface:
 

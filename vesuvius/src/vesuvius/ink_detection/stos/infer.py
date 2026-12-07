@@ -132,6 +132,8 @@ def infer_bbox(
     margin: int = 0,
 ) -> np.ndarray:
     z0, y0, x0, z1, y1, x1 = bbox_6
+    if z1 <= z0 or y1 <= y0 or x1 <= x0:
+        raise ValueError(f"bbox {bbox_6} must be positive along all axes")
     if margin < 0:
         raise ValueError("margin must be a non negative number of output cells")
     if margin:
@@ -143,8 +145,6 @@ def infer_bbox(
     field_stride = model.config.field_stride
     if output_stride not in (1, field_stride):
         raise ValueError(f"output_stride {output_stride}: expected 1 or model field_stride ({field_stride})")
-    if z1 <= z0 or y1 <= y0 or x1 <= x0:
-        raise ValueError(f"bbox {bbox_6} must be positive along all axes")
 
     if output_stride == 1:
         reach_side = side - field_stride + 1
