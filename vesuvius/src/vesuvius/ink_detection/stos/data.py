@@ -1599,6 +1599,7 @@ def prepare_batch_on_device(
         "ink_VQ": ink_VQ,
         "weight_VQ": weight_VQ,
         "queries": batch["queries"],
+        "scroll_idxs": batch.get("scroll_idxs") or [0] * V,
     }
 
 
@@ -1821,6 +1822,10 @@ class ScribbleCropDataset(IterableDataset):
         finally:
             for handle in shared_handles:
                 handle.close()
+
+
+def crop_spacing_V(specs: list[ScrollSpec], scroll_idxs: list[int], device: torch.device) -> torch.Tensor:
+    return torch.tensor([2.0 ** int(specs[i].resolution) for i in scroll_idxs], dtype=torch.float32, device=device)
 
 
 def collate_crops(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
