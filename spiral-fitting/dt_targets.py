@@ -26,6 +26,9 @@ carry whichever endpoint they started from through the forward transform, withou
 including that anchor in the loss samples.
 """
 
+import math
+from collections import Counter
+
 import numpy as np
 import torch
 
@@ -467,10 +470,395 @@ def _unwrap_block_samples(theta, block_rc, block_shape):
     return adjustments, component == main
 
 
+def _weighted_median_1d(values, weights):
+    """Deterministic weighted median over a non-empty 1D array."""
+    values_np = np.asarray(values, dtype=np.float64).reshape(-1)
+    weights_np = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if values_np.size == 0:
+        raise ValueError('expected at least one value for weighted median')
+    if values_np.size == 1:
+        return float(values_np[0])
+    weights_np = np.where(np.isfinite(weights_np) & (weights_np > 0.0), weights_np, 1.0)
+    order = np.argsort(values_np, kind='mergesort')
+    v_sorted = values_np[order]
+    w_sorted = weights_np[order]
+    cum_w = np.cumsum(w_sorted)
+    half_w = 0.5 * cum_w[-1]
+    idx = int(np.searchsorted(cum_w, half_w, side='left'))
+    idx = min(max(idx, 0), v_sorted.size - 1)
+    if idx + 1 < v_sorted.size and abs(cum_w[idx] - half_w) <= 1.e-12 * max(1.0, cum_w[-1]):
+        return float(0.5 * (v_sorted[idx] + v_sorted[idx + 1]))
+    return float(v_sorted[idx])
+
+
+def _deterministic_indices(length, cap):
+    """Deterministically pick up to ``cap`` evenly spaced indices without touching RNG."""
+    if length <= cap:
+        return range(length)
+    return [int(round(pos)) for pos in np.linspace(0, length - 1, cap)]
+
+
+def _resolve_patch_quad_node(patches_dict, patch_atlas, id_to_idx, pid, ij):
+    """Resolve an attached point's patch ID and (i, j) coordinates to (patch_idx, node_id)."""
+    if pid not in id_to_idx:
+        return None
+    patch_idx = id_to_idx[pid]
+    patch = patches_dict[pid] if patches_dict is not None and pid in patches_dict else None
+    mask = getattr(patch, '_sampling_valid_quad_mask_np', None) if patch is not None else None
+    if mask is not None:
+        i_q = min(max(int(ij[0]), 0), mask.shape[0] - 1)
+        j_q = min(max(int(ij[1]), 0), mask.shape[1] - 1)
+        if not mask[i_q, j_q]:
+            return None
+    else:
+        i_q, j_q = max(int(ij[0]), 0), max(int(ij[1]), 0)
+    node_id = int(patch_atlas.theta_node_ids(
+        np.asarray([patch_idx], dtype=np.int64),
+        np.asarray([[i_q, j_q]], dtype=np.float32),
+    )[0])
+    return patch_idx, node_id
+
+
+def extract_patch_winding_constraints(
+    patches, patch_atlas, crossing_map, cross_patch_pcls,
+    patches_dict=None, max_samples_per_patch_attachment=4,
+):
+    """Extract integer winding constraints in the ``theta_potential`` frame.
+
+    Returns ``(relative_edges, absolute_anchors)`` where:
+      - ``relative_edges`` is a list of ``(patch_a, patch_b, delta_ab)`` tuples
+        meaning ``u_b - u_a == delta_ab`` in the root-relative ``theta_potential``
+        frame of ``compute_patch_dt_target_cache``;
+      - ``absolute_anchors`` is a list of ``(patch_a, target_a)`` tuples from
+        explicit ``winding_is_absolute`` point collections.
+    """
+    if not cross_patch_pcls or not patches:
+        return [], []
+
+    id_to_idx = {}
+    if hasattr(patch_atlas, 'id_to_idx') and isinstance(patch_atlas.id_to_idx, dict):
+        id_to_idx = dict(patch_atlas.id_to_idx)
+    elif patches_dict is not None:
+        for idx, pid in enumerate(patches_dict.keys()):
+            if idx < len(patches):
+                id_to_idx[pid] = idx
+
+    node_theta_np = None
+    node_pot_np = None
+    if hasattr(crossing_map, 'node_theta') and hasattr(crossing_map, 'node_winding_potential'):
+        node_theta_np = crossing_map.node_theta.detach().cpu().numpy()
+        node_pot_np = crossing_map.node_winding_potential.detach().cpu().numpy()
+
+    relative_edges = []
+    absolute_anchors = []
+    pending_chain_rows = []
+
+    for item in cross_patch_pcls:
+        if not isinstance(item, dict):
+            continue
+        points_by_patch = item.get('points_by_patch') or {}
+        if not points_by_patch or node_theta_np is None or node_pot_np is None:
+            continue
+
+        is_abs = bool(item.get('metadata', {}).get('winding_is_absolute', False))
+        if is_abs:
+            for pid, entries in points_by_patch.items():
+                for pos in _deterministic_indices(len(entries), max_samples_per_patch_attachment):
+                    entry = entries[pos]
+                    ij = entry['on_patch']['ij']
+                    phys = entry.get('physical', entry)
+                    w_val = float(phys.get('winding_annotation', float('nan')))
+                    if not math.isfinite(w_val) or abs(w_val - round(w_val)) > 1.e-3:
+                        continue
+                    ref_node = phys.get('_theta_node_id')
+                    if ref_node is None:
+                        continue
+                    resolved = _resolve_patch_quad_node(
+                        patches_dict, patch_atlas, id_to_idx, pid, ij)
+                    if resolved is None:
+                        continue
+                    patch_idx, q_node = resolved
+                    d_theta = float(node_theta_np[q_node] - node_theta_np[int(ref_node)])
+                    ref_step = int(d_theta > np.pi) - int(d_theta < -np.pi)
+                    pot_q = int(node_pot_np[q_node])
+                    # S / dr = u_a - pot_q + ref_step == w_val  =>  u_a == w_val + pot_q - ref_step
+                    absolute_anchors.append((patch_idx, int(round(w_val)) + pot_q - ref_step))
+            continue
+
+        patch_ids = [pid for pid in points_by_patch if pid in id_to_idx]
+        if len(patch_ids) < 2:
+            continue
+        chain_obj = item.get('chain')
+        if chain_obj is None:
+            continue
+
+        # Pair consecutive patches along the chain, plus all pairs on small multi-patch
+        # chains so branch junctions and skipped invalid boundary quads remain connected.
+        candidate_pairs = list(zip(patch_ids[:-1], patch_ids[1:]))
+        if 2 < len(patch_ids) <= 8:
+            seen_pairs = { (min(a, b), max(a, b)) for a, b in candidate_pairs }
+            for idx_a in range(len(patch_ids)):
+                for idx_b in range(idx_a + 1, len(patch_ids)):
+                    key = (min(patch_ids[idx_a], patch_ids[idx_b]), max(patch_ids[idx_a], patch_ids[idx_b]))
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        candidate_pairs.append((patch_ids[idx_a], patch_ids[idx_b]))
+
+        for pid1, pid2 in candidate_pairs:
+            if pid1 == pid2:
+                continue
+            entries1 = points_by_patch[pid1]
+            entries2 = points_by_patch[pid2]
+            picks1 = list(_deterministic_indices(len(entries1), max_samples_per_patch_attachment))
+            picks2 = list(_deterministic_indices(len(entries2), max_samples_per_patch_attachment))
+            num_pair_samples = min(max(len(picks1), len(picks2)), max_samples_per_patch_attachment)
+            for s_idx in range(num_pair_samples):
+                e1 = entries1[picks1[s_idx % len(picks1)]]
+                e2 = entries2[picks2[s_idx % len(picks2)]]
+                p1 = e1.get('physical', e1)
+                p2 = e2.get('physical', e2)
+                ref1 = p1.get('_theta_node_id')
+                ref2 = p2.get('_theta_node_id')
+                if ref1 is None or ref2 is None:
+                    continue
+                w1 = float(p1.get('winding_annotation', 0.0))
+                w2 = float(p2.get('winding_annotation', 0.0))
+                if not math.isfinite(w1):
+                    w1 = 0.0
+                if not math.isfinite(w2):
+                    w2 = 0.0
+                w_diff_f = w2 - w1
+                if abs(w_diff_f - round(w_diff_f)) > 1.e-3:
+                    continue
+                res1 = _resolve_patch_quad_node(
+                    patches_dict, patch_atlas, id_to_idx, pid1, e1['on_patch']['ij'])
+                res2 = _resolve_patch_quad_node(
+                    patches_dict, patch_atlas, id_to_idx, pid2, e2['on_patch']['ij'])
+                if res1 is None or res2 is None:
+                    continue
+                chain_nodes = np.fromiter(
+                    (pt['_theta_node_id'] for pt in chain_obj.points_between(p1, p2)),
+                    dtype=np.int64,
+                )
+                d1 = float(node_theta_np[res1[1]] - node_theta_np[int(ref1)])
+                d2 = float(node_theta_np[res2[1]] - node_theta_np[int(ref2)])
+                ref_step1 = int(d1 > np.pi) - int(d1 < -np.pi)
+                ref_step2 = int(d2 > np.pi) - int(d2 < -np.pi)
+                frame_term = (int(node_pot_np[res2[1]]) - ref_step2) - (int(node_pot_np[res1[1]]) - ref_step1)
+                pending_chain_rows.append((
+                    res1[0], res2[0], int(round(w_diff_f)) + frame_term, chain_nodes,
+                ))
+
+    if pending_chain_rows:
+        edge_counts = np.fromiter(
+            (max(len(row[3]) - 1, 0) for row in pending_chain_rows),
+            dtype=np.int64, count=len(pending_chain_rows),
+        )
+        seam_sums = np.zeros(len(pending_chain_rows), dtype=np.int64)
+        if edge_counts.sum() > 0:
+            pairs = np.concatenate([
+                np.stack([row[3][:-1], row[3][1:]], axis=-1)
+                for row in pending_chain_rows if len(row[3]) > 1
+            ])
+            if hasattr(crossing_map, 'resolve_edges') and hasattr(crossing_map, 'crossings'):
+                edge_ids, directions = crossing_map.resolve_edges(pairs)
+                crossings_cpu = crossing_map.crossings.detach().cpu().numpy().astype(np.int64)
+                edge_ids_np = edge_ids.detach().cpu().numpy()
+                dirs_np = directions.detach().cpu().numpy().astype(np.int64)
+                steps = crossings_cpu[edge_ids_np] * dirs_np
+            else:
+                d_theta = node_theta_np[pairs[:, 1]] - node_theta_np[pairs[:, 0]]
+                steps = (d_theta > np.pi).astype(np.int64) - (d_theta < -np.pi).astype(np.int64)
+            row_ids = np.repeat(np.arange(len(pending_chain_rows), dtype=np.int64), edge_counts)
+            np.add.at(seam_sums, row_ids, steps)
+        for row_idx, (idx_a, idx_b, base_delta, _) in enumerate(pending_chain_rows):
+            if idx_a != idx_b:
+                relative_edges.append((idx_a, idx_b, int(base_delta - seam_sums[row_idx])))
+
+    return relative_edges, absolute_anchors
+
+
+def snap_component_patch_targets(
+    patch_medians, patch_sheet_dists, patch_weights, patch_valid,
+    relative_edges, *, floating_threshold, absolute_anchors=(),
+    edge_max_residual=0.45, min_edge_agreement=0.67,
+):
+    """Snap whole-patch DT targets once per connected component of linked patches.
+
+    Independent per-patch rounding splits connected components whenever the
+    component's continuous winding estimate sits near a rounding or floating
+    threshold. Ambiguous, high-residual, and cycle-inconsistent links are gated
+    out before solving component tree offsets so a bad link cannot shift a
+    component.
+    """
+    num_patches = len(patch_medians)
+    targets = np.zeros(num_patches, dtype=np.int64)
+    component_ids = np.arange(num_patches, dtype=np.int64)
+    component_offsets = np.zeros(num_patches, dtype=np.int64)
+
+    grouped_obs = {}
+    for raw_a, raw_b, raw_delta in relative_edges:
+        a, b, delta = int(raw_a), int(raw_b), int(raw_delta)
+        if a == b or not (0 <= a < num_patches and 0 <= b < num_patches):
+            continue
+        if not (patch_valid[a] and patch_valid[b]):
+            continue
+        if a < b:
+            u, v, d_uv = a, b, delta
+        else:
+            u, v, d_uv = b, a, -delta
+        grouped_obs.setdefault((u, v), []).append(d_uv)
+
+    gated_ambiguous = 0
+    gated_residual = 0
+    gated_cycle = 0
+    candidate_edges = []
+
+    for (u, v), deltas in sorted(grouped_obs.items()):
+        counts = Counter(deltas)
+        # Deterministic tie-break: highest count, then smallest continuous residual.
+        best_delta, best_count = min(
+            counts.items(),
+            key=lambda kv: (-kv[1], abs((patch_medians[v] - patch_medians[u]) - kv[0]), abs(kv[0])),
+        )
+        agreement = best_count / float(len(deltas))
+        if agreement < float(min_edge_agreement):
+            gated_ambiguous += 1
+            continue
+        residual = abs((patch_medians[v] - patch_medians[u]) - best_delta)
+        if residual > float(edge_max_residual):
+            gated_residual += 1
+            continue
+        candidate_edges.append((residual, -best_count, u, v, int(best_delta)))
+
+    # Maximum-confidence spanning forest: add lowest-residual, highest-support edges first.
+    candidate_edges.sort()
+
+    parent = list(range(num_patches))
+    # potential[x] stores integer offset relative to parent[x]: O_x = O_{parent[x]} + potential[x]
+    potential = [0] * num_patches
+    rank = [0] * num_patches
+
+    def find(x):
+        if parent[x] == x:
+            return x, 0
+        root, parent_off = find(parent[x])
+        total_off = parent_off + potential[x]
+        parent[x] = root
+        potential[x] = total_off
+        return root, total_off
+
+    accepted_edges = []
+    for _residual, _neg_count, u, v, d_uv in candidate_edges:
+        ru, ou = find(u)
+        rv, ov = find(v)
+        if ru == rv:
+            if ov - ou == d_uv:
+                accepted_edges.append((u, v, d_uv))
+            else:
+                gated_cycle += 1
+            continue
+        if rank[ru] < rank[rv]:
+            # Attach ru under rv: we need O_v - O_u == d_uv => (ov) - (potential[ru] + ou) == d_uv
+            parent[ru] = rv
+            potential[ru] = ov - ou - d_uv
+        else:
+            # Attach rv under ru: we need (potential[rv] + ov) - ou == d_uv
+            parent[rv] = ru
+            potential[rv] = ou + d_uv - ov
+            if rank[ru] == rank[rv]:
+                rank[ru] += 1
+        accepted_edges.append((u, v, d_uv))
+
+    # Group valid patches by connected component root.
+    members_by_root = {}
+    for i in range(num_patches):
+        if not patch_valid[i]:
+            continue
+        r_i, o_i = find(i)
+        component_ids[i] = r_i
+        component_offsets[i] = o_i
+        members_by_root.setdefault(r_i, []).append(i)
+
+    # Index gated absolute anchors per component root when consistent with continuous estimate.
+    abs_by_root = {}
+    for patch_idx, abs_target in absolute_anchors:
+        p_idx = int(patch_idx)
+        if not (0 <= p_idx < num_patches and patch_valid[p_idx]):
+            continue
+        if abs(patch_medians[p_idx] - float(abs_target)) > float(edge_max_residual):
+            continue
+        r_p, o_p = find(p_idx)
+        abs_by_root.setdefault(r_p, []).append(int(abs_target) - o_p)
+
+    num_linked_patches = 0
+    for root, members in members_by_root.items():
+        if len(members) == 1 and root not in abs_by_root:
+            idx = members[0]
+            selected = _select_target_from_medians(
+                torch.tensor(patch_medians[idx], dtype=torch.float64),
+                torch.tensor(patch_sheet_dists[idx], dtype=torch.float64),
+                floating_threshold,
+            )
+            targets[idx] = int(torch.round(selected).item())
+            continue
+
+        if len(members) > 1:
+            num_linked_patches += len(members)
+
+        if root in abs_by_root:
+            anchor_counts = Counter(abs_by_root[root])
+            root_target = min(
+                anchor_counts.items(),
+                key=lambda kv: (-kv[1], abs((patch_medians[root] - component_offsets[root]) - kv[0])),
+            )[0]
+        else:
+            aligned_medians = np.array(
+                [patch_medians[m] - component_offsets[m] for m in members],
+                dtype=np.float64,
+            )
+            weights = np.array([patch_weights[m] for m in members], dtype=np.float64)
+            comp_median = _weighted_median_1d(aligned_medians, weights)
+            # Distance of the component's aligned sheet locus from its nearest integer sheet.
+            aligned_dists = np.abs(aligned_medians - np.round(aligned_medians))
+            comp_dist = _weighted_median_1d(aligned_dists, weights)
+            selected = _select_target_from_medians(
+                torch.tensor(comp_median, dtype=torch.float64),
+                torch.tensor(comp_dist, dtype=torch.float64),
+                floating_threshold,
+            )
+            root_target = int(torch.round(selected).item())
+
+        for m in members:
+            targets[m] = int(root_target + component_offsets[m])
+
+    tears = sum(
+        1 for u, v, d_uv in accepted_edges
+        if (targets[v] - targets[u]) != d_uv
+    )
+    stats = {
+        'num_components': len(members_by_root),
+        'num_multi_patch_components': sum(1 for m in members_by_root.values() if len(m) > 1),
+        'num_linked_patches': num_linked_patches,
+        'num_accepted_edges': len(accepted_edges),
+        'num_gated_edges': gated_ambiguous + gated_residual + gated_cycle,
+        'num_gated_ambiguous': gated_ambiguous,
+        'num_gated_residual': gated_residual,
+        'num_gated_cycle': gated_cycle,
+        'intra_component_tears': tears,
+        'component_ids': component_ids,
+        'component_offsets': component_offsets,
+    }
+    return targets, stats
+
+
 @torch.no_grad()
 def compute_patch_dt_target_cache(
     slice_to_spiral_transform, dr_per_winding, patches, patch_atlas,
-    crossing_map, floating_threshold, chunk_size=65536,
+    crossing_map, floating_threshold, chunk_size=65536, *,
+    cross_patch_pcls=None, patches_dict=None,
+    component_snap_enabled=False, edge_max_residual=0.45,
+    min_edge_agreement=0.67,
 ):
     """Choose one target per patch in the shared theta-potential frame.
 
@@ -478,6 +866,11 @@ def compute_patch_dt_target_cache(
     ``ThetaCrossingMap.adjustments_from_potentials``. Reusing that frame here
     avoids retaining a second UV/theta/adjustment atlas. The caller invalidates
     this cache whenever the theta map refreshes.
+
+    When ``component_snap_enabled`` is True and ``cross_patch_pcls`` provides
+    cross-patch constraints, connected components snap jointly through
+    ``snap_component_patch_targets`` so linked patches keep consistent integer
+    winding offsets.
     """
     device = dr_per_winding.device
     num_patches = len(patches)
@@ -486,6 +879,7 @@ def compute_patch_dt_target_cache(
     target_relative = torch.zeros(
         num_patches, dtype=torch.int64, device=device)
     valid = torch.from_numpy(counts > 0).to(device=device)
+    component_stats = None
     if total > 0:
         ijs_np = np.concatenate([p._dt_target_ijs for p in patches], axis=0)
         patch_idx_np = np.repeat(np.arange(num_patches, dtype=np.int64), counts)
@@ -506,6 +900,11 @@ def compute_patch_dt_target_cache(
         values_cpu = values.float().cpu()
         dr = float(dr_per_winding.detach().cpu())
         offsets = np.concatenate([[0], np.cumsum(counts)])
+        use_component_snap = bool(component_snap_enabled and cross_patch_pcls)
+        if use_component_snap:
+            patch_medians = np.zeros(num_patches, dtype=np.float64)
+            patch_sheet_dists = np.zeros(num_patches, dtype=np.float64)
+            patch_weights = np.ones(num_patches, dtype=np.float64)
         for n, patch in enumerate(patches):
             lo, hi = int(offsets[n]), int(offsets[n + 1])
             if hi == lo:
@@ -522,13 +921,43 @@ def compute_patch_dt_target_cache(
             selected = select_whole_object_target(
                 values_cpu[lo:hi][main], dr, floating_threshold)
             target_relative[n] = torch.round(selected).to(torch.int64)
-    return {
+            if use_component_snap:
+                normalised = (values_cpu[lo:hi][main] / dr).to(torch.float64)
+                patch_medians[n] = float(normalised.median().item())
+                patch_sheet_dists[n] = float(
+                    (normalised - torch.round(normalised)).abs().median().item())
+                main_count = float(max(1, int(main.sum())))
+                raw_area = float(getattr(
+                    patch, '_sampling_area', getattr(patch, 'area', 0.0)) or 0.0)
+                if math.isfinite(raw_area) and raw_area > 0.0:
+                    patch_weights[n] = raw_area * (main_count / max(1, hi - lo))
+                else:
+                    patch_weights[n] = main_count
+        if use_component_snap:
+            rel_edges, abs_anchors = extract_patch_winding_constraints(
+                patches, patch_atlas, crossing_map, cross_patch_pcls,
+                patches_dict=patches_dict,
+            )
+            snapped_np, component_stats = snap_component_patch_targets(
+                patch_medians, patch_sheet_dists, patch_weights, counts > 0,
+                rel_edges,
+                floating_threshold=floating_threshold,
+                absolute_anchors=abs_anchors,
+                edge_max_residual=edge_max_residual,
+                min_edge_agreement=min_edge_agreement,
+            )
+            target_relative = torch.from_numpy(snapped_np).to(
+                dtype=torch.int64, device=device)
+    result = {
         'frame': 'theta_potential',
         'target_relative': _compact_integer_tensor(
             target_relative, 'patch target winding'),
         'valid': valid,
         'num_points': total,
     }
+    if component_stats is not None:
+        result['component_stats'] = component_stats
+    return result
 
 
 def _strip_endpoint_cache(cache, starts):

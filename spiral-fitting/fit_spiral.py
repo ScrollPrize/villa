@@ -826,6 +826,29 @@ def get_run_dt_resume_iteration(run_start, requested_iterations,
     return int(run_start) + suppressed
 
 
+def get_dt_warmup_scale(cfg, iteration, full_start):
+    """Smooth half-cosine DT warmup multiplier from ``dt_warmup_start_step`` to ``full_start``.
+
+    Returns 0.0 at or before the effective start, ramps smoothly as
+    ``0.5 * (1 - cos(pi * progress))`` across ``(warmup_start, full_start)``,
+    and reaches 1.0 at ``iteration >= full_start`` (or immediately above
+    ``full_start`` when ``dt_warmup_start_step`` is unset).
+    """
+    warmup = cfg.get('dt_warmup_start_step')
+    full_start = int(full_start)
+    if warmup is None:
+        return 1.0 if iteration > full_start else 0.0
+    warmup = int(warmup)
+    if warmup >= full_start:
+        return 1.0 if iteration > full_start else 0.0
+    if iteration <= warmup:
+        return 0.0
+    if iteration >= full_start:
+        return 1.0
+    progress = (iteration - warmup) / float(full_start - warmup)
+    return 0.5 * (1.0 - math.cos(math.pi * progress))
+
+
 def get_dt_loss_eligibility(cfg, iteration, run_dt_resume_iteration=None):
     """Return DT eligibility for every directional DT loss family."""
     run_eligible = (run_dt_resume_iteration is None
@@ -834,6 +857,12 @@ def get_dt_loss_eligibility(cfg, iteration, run_dt_resume_iteration=None):
     track_start = (patch_start if cfg['loss_start_track_dt'] is None
                    else cfg['loss_start_track_dt'])
     unattached_start = get_unattached_pcl_dt_start(cfg)
+    warmup = cfg.get('dt_warmup_start_step')
+    if warmup is not None:
+        warmup = int(warmup)
+        patch_start = min(patch_start, warmup)
+        track_start = min(track_start, warmup)
+        unattached_start = min(unattached_start, warmup)
     return {
         'verified_patch': run_eligible and iteration > patch_start,
         'track': run_eligible and iteration > track_start,
@@ -1568,7 +1597,11 @@ class FitContext:
 
         if self.config['dt_target_mode'] not in ('strip_median', 'whole_object_quantile'):
             raise ValueError(f"dt_target_mode must be 'strip_median' or 'whole_object_quantile', got {self.config['dt_target_mode']!r}")
-        self.dt_target_whole_object = self.config['dt_target_mode'] == 'whole_object_quantile'
+        self.dt_target_whole_object = (
+            self.config['dt_target_mode'] == 'whole_object_quantile'
+            or (self.config.get('dt_warmup_start_step') is not None
+                and self.config.get('dt_component_snap_enabled', True))
+        )
         self._prepare_dt_target_samples(self.verified_patches_list)
 
     def _prepare_patch_inputs(self, verified_patches, unattached_pcl_strips, *, using_tracks):
@@ -3482,10 +3515,13 @@ class FitContext:
             dt_preparation_changed = bool(changed & {
                 'dt_target_mode', 'dt_target_max_stride',
                 'sample_count_patch_dt_target_points',
+                'dt_warmup_start_step', 'dt_component_snap_enabled',
             })
             if dt_preparation_changed:
                 self.dt_target_whole_object = (
-                    self.config['dt_target_mode'] == 'whole_object_quantile')
+                    self.config['dt_target_mode'] == 'whole_object_quantile'
+                    or (self.config.get('dt_warmup_start_step') is not None
+                        and self.config.get('dt_component_snap_enabled', True)))
                 if self.dt_target_whole_object:
                     prepare_patch_dt_target_samples(
                         self.verified_patches_list,
@@ -3623,6 +3659,26 @@ class FitContext:
         compute_patch_dt = dt_eligibility['verified_patch']
         compute_track_dt = dt_eligibility['track']
         compute_unattached_pcl_dt = dt_eligibility['unattached_pcl']
+        patch_dt_scale = (
+            get_dt_warmup_scale(
+                self.config, iteration, self.config['loss_start_patch_dt'])
+            if compute_patch_dt else 0.0
+        )
+        unattached_pcl_dt_scale = (
+            get_dt_warmup_scale(
+                self.config, iteration, get_unattached_pcl_dt_start(self.config))
+            if compute_unattached_pcl_dt else 0.0
+        )
+        track_full_start = (
+            self.config['loss_start_patch_dt']
+            if self.config['loss_start_track_dt'] is None
+            else self.config['loss_start_track_dt']
+        )
+        track_dt_scale = (
+            get_dt_warmup_scale(self.config, iteration, track_full_start)
+            if compute_track_dt else 0.0
+        )
+        log_metrics['dt_warmup_scale'] = float(patch_dt_scale)
 
         patch_dt_target_cache = None
         unattached_pcl_dt_target_cache = None
@@ -3634,6 +3690,11 @@ class FitContext:
                     self.verified_patches_list, self.patch_atlas,
                     self.theta_crossing_map,
                     self.config['dt_target_floating_threshold'],
+                    cross_patch_pcls=self.cross_patch_pcls,
+                    patches_dict=self.verified_patches,
+                    component_snap_enabled=self.config.get('dt_component_snap_enabled', True),
+                    edge_max_residual=self.config.get('dt_component_edge_max_residual', 0.45),
+                    min_edge_agreement=self.config.get('dt_component_min_edge_agreement', 0.67),
                 ))
             if compute_unattached_pcl_dt and self.config['loss_weight_unattached_pcl_dt'] > 0 and self.unattached_pcl_strips:
                 pcl_flat = get_or_build_unattached_pcl_flat(self.unattached_pcl_strips, self.device)
@@ -3683,7 +3744,7 @@ class FitContext:
                     * self.config['loss_weight_patch_radius']),
                 'patch_dt': (
                     patch_loss_values[2]
-                    * self.config['loss_weight_patch_dt']),
+                    * (self.config['loss_weight_patch_dt'] * patch_dt_scale)),
             })
         backward_family(patch_family)
         del patch_family, patch_loss_values
@@ -3841,7 +3902,8 @@ class FitContext:
             )
             backward_family({
                 'unattached_pcl_radius': unattached_loss_values[0] * self.config['loss_weight_unattached_pcl_radius'],
-                'unattached_pcl_dt': unattached_loss_values[1] * self.config['loss_weight_unattached_pcl_dt'],
+                'unattached_pcl_dt': unattached_loss_values[1] * (
+                    self.config['loss_weight_unattached_pcl_dt'] * unattached_pcl_dt_scale),
             })
             del unattached_loss_values
 
@@ -3857,7 +3919,7 @@ class FitContext:
                 weight = (
                     self.config['loss_weight_track_radius']
                     if track_loss_name == 'track_radius'
-                    else self.config['loss_weight_track_dt']
+                    else self.config['loss_weight_track_dt'] * track_dt_scale
                 )
                 backward_family({track_loss_name: track_loss_value * weight})
                 # Release before the generator builds the next loss's graph,
