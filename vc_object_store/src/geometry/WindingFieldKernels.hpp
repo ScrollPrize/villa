@@ -10,7 +10,10 @@
 // few cells of the target winding as the next coarser level places it; the
 // others stay fixed at the coarser level's values, and are what a solved node
 // at the edge of the solved part sees as its neighbours.
+#include "vc_object_store/ParallelFor.hpp"
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -42,13 +45,15 @@ struct LevelInput {
     std::vector<Index> neighbour;              // nodes x sides: the node before and after along X, Y, Z; -1 none
     std::array<std::vector<double>,3> wanted;  // nodes: the weighted normals spread to the node
     std::array<double,3> direction{};          // the one direction of all nodes, on the level without a coarser one
-    // Least-squares rows on the 8 corners of a cell: the row's value is pulled into [low, high].
-    std::vector<Index> rowNode;                // rows x corners
+    // Least-squares rows, each on the 8 corners of a cell: the row's value is pulled into [low, high].
+    // The rows of one cell act together, as one matrix on its corners.
+    std::vector<Index> rowCell;                // rows: the row's cell in the lists below
     std::vector<double> rowCoefficient;        // rows x corners
     std::vector<double> rowWeight, rowLow, rowHigh;
-    // The rows transposed: per node touched by a row, its entries.
-    std::vector<Index> touchedNode, touchedStart, entryRow;
-    std::vector<double> entryCoefficient;
+    std::vector<Index> cellNode;               // cells with rows x corners
+    std::vector<Index> cellStart, cellRow;     // per cell, its rows: cellRow[cellStart[c] .. cellStart[c+1])
+    // The cells transposed: per node that is a corner of such a cell, the slots (cell * corners + corner).
+    std::vector<Index> touchedNode, touchedStart, entrySlot;
 };
 
 struct SolveOptions {
@@ -66,6 +71,8 @@ struct LevelOutcome {
     double residual = 0;
     int64_t heldBounds = 0;
     double maxAngle = 0, minAlong = 0;
+    double startSeconds = 0;  // arrays to the backend, the start from the coarser level, the choice of the solved nodes
+    double solveSeconds = 0;  // the rounds and the checks
 };
 
 struct Fill {
@@ -155,12 +162,12 @@ struct Prolong {
 // Where each row pulls now: to the end of its range the value is beyond (a row with one wanted
 // value always pulls). Returns 1 for a held row that has a range.
 struct RowState {
-    const double* x; const Index* node; const double* coefficient;
+    const double* x; const Index* rowCell; const Index* cellNode; const double* coefficient;
     const double* weight; const double* low; const double* high;
     double* nowWeight; double* target;
     VC_WINDING_FIELD_FN double operator()(int64_t r) const {
         double v = 0;
-        for (int c = 0; c < corners; ++c) v += coefficient[r*corners + c] * x[node[r*corners + c]];
+        for (int c = 0; c < corners; ++c) v += coefficient[r*corners + c] * x[cellNode[rowCell[r]*corners + c]];
         const bool ranged = low[r] != high[r], pulls = !ranged || v < low[r] || v > high[r];
         nowWeight[r] = pulls ? weight[r] : 0.;
         target[r] = fmin(fmax(v, low[r]), high[r]);
@@ -184,19 +191,40 @@ struct EdgeSetup {
         b[n] = tension * cell * total; diagonal[n] = tension * double(count);
     }
 };
-// Adds the rows to the right-hand side and the diagonal, one touched solved node at a time.
-struct RowSetup {
-    const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entryRow; const double* entryCoefficient;
-    const double* nowWeight; const double* target;
+// The rows of one cell as they pull now: their matrix on the cell's corners and their right-hand side.
+struct CellSetup {
+    const Index* cellStart; const Index* cellRow; const double* coefficient; const double* nowWeight; const double* target;
+    double* matrix; double* right;
+    VC_WINDING_FIELD_FN void operator()(int64_t cell) const {
+        double* m = matrix + cell * corners * corners;
+        double* b = right + cell * corners;
+        for (int k = 0; k < corners * corners; ++k) m[k] = 0;
+        for (int k = 0; k < corners; ++k) b[k] = 0;
+        for (Index e = cellStart[cell]; e < cellStart[cell+1]; ++e) {
+            const Index r = cellRow[e];
+            if (!(nowWeight[r] > 0)) continue;
+            const double* c = coefficient + int64_t(r) * corners;
+            for (int i = 0; i < corners; ++i) {
+                const double scaled = nowWeight[r] * c[i];
+                b[i] += scaled * target[r];
+                for (int j = 0; j < corners; ++j) m[i*corners + j] += scaled * c[j];
+            }
+        }
+    }
+};
+// Adds the cells to the right-hand side and the diagonal, one touched solved node at a time.
+struct TouchedSetup {
+    const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entrySlot;
+    const double* matrix; const double* right;
     double* b; double* diagonal;
     VC_WINDING_FIELD_FN void operator()(int64_t t) const {
         if (!solved[touchedNode[t]]) return;
-        double right = 0, square = 0;
+        double total = 0, square = 0;
         for (Index e = touchedStart[t]; e < touchedStart[t+1]; ++e) {
-            const double c = entryCoefficient[e], w = nowWeight[entryRow[e]];
-            right += c * w * target[entryRow[e]]; square += c * c * w;
+            const int64_t slot = entrySlot[e], corner = slot % corners;
+            total += right[slot]; square += matrix[(slot - corner) * corners + corner * (corners + 1)];
         }
-        b[touchedNode[t]] += right; diagonal[touchedNode[t]] += square;
+        b[touchedNode[t]] += total; diagonal[touchedNode[t]] += square;
     }
 };
 // diagonal -> 1 / diagonal; returns 1 for a node without an equation.
@@ -216,21 +244,26 @@ struct ApplyEdges {
         out[n] = tension * total;
     }
 };
-struct RowsForward {
-    const double* in; const Index* node; const double* coefficient; const double* nowWeight; double* value;
-    VC_WINDING_FIELD_FN void operator()(int64_t r) const {
-        double v = 0;
-        for (int c = 0; c < corners; ++c) v += coefficient[r*corners + c] * in[node[r*corners + c]];
-        value[r] = nowWeight[r] * v;
+// value[cell x corners] = the cell's matrix times `in` at its corners.
+struct CellsForward {
+    const double* in; const Index* cellNode; const double* matrix; double* value;
+    VC_WINDING_FIELD_FN void operator()(int64_t cell) const {
+        double at[corners];
+        for (int c = 0; c < corners; ++c) at[c] = in[cellNode[cell*corners + c]];
+        for (int i = 0; i < corners; ++i) {
+            double v = 0;
+            for (int j = 0; j < corners; ++j) v += matrix[(cell*corners + i)*corners + j] * at[j];
+            value[cell*corners + i] = v;
+        }
     }
 };
-struct RowsBack {
-    const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entryRow; const double* entryCoefficient;
+struct CellsBack {
+    const Index* solved; const Index* touchedNode; const Index* touchedStart; const Index* entrySlot;
     const double* value; double* out;
     VC_WINDING_FIELD_FN void operator()(int64_t t) const {
         if (!solved[touchedNode[t]]) return;
         double v = 0;
-        for (Index e = touchedStart[t]; e < touchedStart[t+1]; ++e) v += entryCoefficient[e] * value[entryRow[e]];
+        for (Index e = touchedStart[t]; e < touchedStart[t+1]; ++e) v += value[entrySlot[e]];
         out[touchedNode[t]] += v;
     }
 };
@@ -317,15 +350,63 @@ template<class B> struct LevelState {
     std::array<typename B::template Array<double>,3> direction;
 };
 
-// All levels, coarsest first; returns the winding number at the nodes of the last one.
+// The backend on CPU threads.
+struct HostBackend {
+    template<class T> using Array = std::vector<T>;
+    size_t workers;
+    template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
+    template<class T> Array<T> upload(const std::vector<T>& host) const { return host; }
+    void download(const Array<double>& from, std::vector<double>& to) const { to = from; }
+    void select(int64_t count, const Array<Index>& mark, int64_t listed, Array<Index>& list) const {
+        list.clear(); list.reserve(size_t(listed));
+        for (int64_t n = 0; n < count; ++n) if (mark[size_t(n)]) list.push_back(Index(n));
+    }
+    // `work(first, end, block)` over the blocks of [0, count).
+    template<class F> size_t blocks(int64_t count, const F& work) const {
+        const int64_t grain = std::max<int64_t>(1024, count / int64_t(workers * 8));
+        const size_t total = size_t((count + grain - 1) / grain);
+        objects::parallelFor(total, workers, [&](size_t block) { work(int64_t(block) * grain, std::min(count, int64_t(block + 1) * grain), block); });
+        return total;
+    }
+    template<class F> void each(int64_t count, const F& f) const {
+        blocks(count, [&](int64_t first, int64_t end, size_t) { for (int64_t n = first; n < end; ++n) f(n); });
+    }
+    template<class F> std::vector<double> reduce(int64_t count, const F& f, bool least) const {
+        std::vector<double> partial(size_t(std::max<int64_t>(count, 1)));
+        partial.resize(blocks(count, [&](int64_t first, int64_t end, size_t block) {
+            double v = f(first);
+            for (int64_t n = first + 1; n < end; ++n) { const double next = f(n); v = least ? std::min(v, next) : v + next; }
+            partial[block] = v;
+        }));
+        return partial;
+    }
+    template<class F> double sum(int64_t count, const F& f) const {
+        double total = 0;
+        for (const double v : reduce(count, f, false)) total += v;
+        return total;
+    }
+    template<class F> double least(int64_t count, const F& f) const {
+        if (count <= 0) throw std::invalid_argument("the least of no winding field nodes");
+        const auto parts = reduce(count, f, true);
+        return *std::min_element(parts.begin(), parts.end());
+    }
+};
+
+// The levels [first, end) of `inputs` (coarsest first), from the state `previous` of the level before
+// them, which then holds the state of the last one solved. Returns the winding number at the nodes
+// of the last level of `inputs` when that is among them.
 template<class B>
-std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& inputs, const SolveOptions& options,
-                                std::vector<LevelOutcome>& outcomes)
+std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& inputs, size_t first, size_t end, const SolveOptions& options,
+                                std::vector<LevelOutcome>& outcomes, std::unique_ptr<LevelState<B>>& previous)
 {
-    std::unique_ptr<LevelState<B>> previous;
     std::vector<double> values;
-    for (const auto& in : inputs) {
-        const int64_t nodes = in.nodes, rows = int64_t(in.rowWeight.size()), touched = int64_t(in.touchedNode.size());
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    for (size_t level = first; level < end; ++level) {
+        const auto& in = inputs[level];
+        const auto started = Clock::now();
+        const int64_t nodes = in.nodes, rows = int64_t(in.rowWeight.size()), touched = int64_t(in.touchedNode.size()),
+                      cells = int64_t(in.cellNode.size()) / corners;
         const double cell = in.lattice.cell, edge = cell / options.spacing, volume = edge * edge * edge;
         // One edge between two nodes: cell volume (cell/spacing)^3 times the squared gradient (spacing/cell)^2 of a unit difference.
         const double tension = options.couple * edge;
@@ -369,29 +450,35 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             backend.each(nodes, Copy{direction[a].data(), nextDirection[a].data()});
         }
         backend.each(nodes, Copy{density.data(), nextDensity.data()});
-        const auto rowNode = backend.upload(in.rowNode), touchedNode = backend.upload(in.touchedNode),
-                   touchedStart = backend.upload(in.touchedStart), entryRow = backend.upload(in.entryRow);
+        const auto rowCell = backend.upload(in.rowCell), cellNode = backend.upload(in.cellNode), cellStart = backend.upload(in.cellStart),
+                   cellRow = backend.upload(in.cellRow), touchedNode = backend.upload(in.touchedNode),
+                   touchedStart = backend.upload(in.touchedStart), entrySlot = backend.upload(in.entrySlot);
         const auto rowCoefficient = backend.upload(in.rowCoefficient), rowWeight = backend.upload(in.rowWeight),
-                   rowLow = backend.upload(in.rowLow), rowHigh = backend.upload(in.rowHigh),
-                   entryCoefficient = backend.upload(in.entryCoefficient);
+                   rowLow = backend.upload(in.rowLow), rowHigh = backend.upload(in.rowHigh);
         auto nowWeight = backend.template array<double>(rows), target = backend.template array<double>(rows),
-             rowValue = backend.template array<double>(rows);
+             cellMatrix = backend.template array<double>(cells * corners * corners), cellRight = backend.template array<double>(cells * corners),
+             cellValue = backend.template array<double>(cells * corners);
         // The search direction p is zero on the nodes not solved.
         auto b = backend.template array<double>(nodes), inverse = backend.template array<double>(nodes), r = backend.template array<double>(nodes),
              z = backend.template array<double>(nodes), ap = backend.template array<double>(nodes), p = backend.template array<double>(nodes);
         const auto apply = [&](const double* from, double* to) {
             backend.each(free, on(ApplyEdges{neighbour.data(), from, tension, to}));
-            backend.each(rows, RowsForward{from, rowNode.data(), rowCoefficient.data(), nowWeight.data(), rowValue.data()});
-            backend.each(touched, RowsBack{mark.data(), touchedNode.data(), touchedStart.data(), entryRow.data(), entryCoefficient.data(), rowValue.data(), to});
+            backend.each(cells, CellsForward{from, cellNode.data(), cellMatrix.data(), cellValue.data()});
+            backend.each(touched, CellsBack{mark.data(), touchedNode.data(), touchedStart.data(), entrySlot.data(), cellValue.data(), to});
         };
+        // The selection above waited for the device, so the start ends here.
+        outcome.startSeconds = since(started);
+        const auto solving = Clock::now();
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
             // The winding number for the current direction and density: Jacobi-preconditioned conjugate gradients.
-            outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowNode.data(), rowCoefficient.data(), rowWeight.data(),
+            outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(free, on(EdgeSetup{neighbour.data(), density.data(), {direction[0].data(), direction[1].data(), direction[2].data()},
                                          tension, cell, b.data(), inverse.data()}));
-            backend.each(touched, RowSetup{mark.data(), touchedNode.data(), touchedStart.data(), entryRow.data(), entryCoefficient.data(),
-                                           nowWeight.data(), target.data(), b.data(), inverse.data()});
+            backend.each(cells, CellSetup{cellStart.data(), cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
+                                          cellMatrix.data(), cellRight.data()});
+            backend.each(touched, TouchedSetup{mark.data(), touchedNode.data(), touchedStart.data(), entrySlot.data(),
+                                               cellMatrix.data(), cellRight.data(), b.data(), inverse.data()});
             if (backend.sum(free, on(Invert{inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
             backend.each(free, on(Multiply{b.data(), inverse.data(), z.data()}));
             const double scale = backend.sum(free, on(Dot{b.data(), z.data()}));
@@ -430,6 +517,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         outcome.minAlong = options.spacing * backend.least(free, on(Along{neighbour.data(), x.data(),
             {direction[0].data(), direction[1].data(), direction[2].data()}, cell}));
         const double pockets = backend.sum(free, on(Pocket{in.lattice, dense.data(), state->map.data(), x.data()}));
+        outcome.solveSeconds = since(solving);
         if (pockets > 0 || &in == &inputs.back()) backend.download(x, values);
         if (pockets > 0) {
             std::string message = "the winding field has " + std::to_string(int64_t(pockets)) +

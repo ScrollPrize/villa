@@ -104,6 +104,9 @@ struct WindingFieldLevelReport {
     int rounds = 0;
     int iterations = 0;        // over all solves
     double residual = 0;       // relative, at the last iteration
+    double setupSeconds = 0;   // on the host: the level's nodes, rows and tables
+    double startSeconds = 0;   // on the solving backend: its arrays, the start from the coarser level, the solved nodes
+    double solveSeconds = 0;   // on the solving backend: the rounds and the checks
     double maxAngle = 0;       // degrees, the widest angle between the directions of two neighbouring nodes
     double minAlong = 0;       // windings per `spacing`, the lowest rise of the field along the direction at a node
 };

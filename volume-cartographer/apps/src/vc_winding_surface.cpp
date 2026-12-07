@@ -2,7 +2,7 @@
 //
 // Around a seed fiber sample, the solved fibers of the neighbouring windings
 // are samples of a scalar field whose level sets are the sheets; the field is
-// the 3D thin-plate spline through them and their strip normals, and the
+// solved through them and their oriented strip normals, and the
 // seed's sheet is traced as its level set 0
 // (vc_object_store/geometry/WindingField.hpp has the method).
 //
@@ -43,6 +43,7 @@
 //                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
 //                  (line segments), level-0 voxels
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
+#include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 
 #include <vc_object_store/geometry/WindingField.hpp>
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
@@ -164,10 +165,11 @@ int run(const std::string& configPath)
     const auto file = vc::fiber_tracer::readFiberStripSampleFile(cfg.at("samples").get<std::string>());
     std::vector<vc::objects::FiberGraphUuid> ids;
     std::vector<std::int64_t> offsets{0};
+    std::vector<std::size_t> fileIndex;
     std::vector<double> xyz, normals;
     for (std::size_t f = 0; f < file.ids.size(); ++f) {
         if (file.samples[f].size() < 2) continue;
-        ids.push_back(file.ids[f]);
+        ids.push_back(file.ids[f]); fileIndex.push_back(f);
         for (const auto& sample : file.samples[f])
             for (int a = 0; a < 3; ++a) { xyz.push_back(sample.point[a]); normals.push_back(sample.normal[a]); }
         offsets.push_back(std::int64_t(xyz.size() / 3));
@@ -248,9 +250,109 @@ int run(const std::string& configPath)
     std::vector<double> solveXyz, solveValue, solveWeight, solveNormal, normalXyz, normalWeight;
     std::vector<double> boundXyz, boundLow, boundHigh, boundWeight;
     // V fibers stay this many windings clear of the two H layers they lie between.
-    const double vMargin = fieldCfg.value("v_margin", .1);
+    const double vMargin = fieldCfg.value("v_margin", 0.);
     if (!(vMargin >= 0 && vMargin < .5)) throw std::runtime_error("field.v_margin must be in [0, 0.5)");
     if (family[seedFiber] != 0) throw std::runtime_error("the seed fiber is a V fiber: only H windings have a field value to trace");
+
+    // Where the H layer of its own winding lies under each V sample: `lift` is the signed distance to it
+    // along the sample's stored normal. Measured where H fibers of that winding cross the V fiber's ribbon
+    // (the surface through the fiber along its normals), and between the crossings interpolated along
+    // the fiber; beyond the last crossing its value. A V fiber without a crossing takes, at each sample,
+    // the mean of the nearest V sample of its winding with a measured lift on either side of it in the sheet.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> lift(samples, nan);
+    Json liftReport;
+    {
+        started = Clock::now();
+        std::vector<std::int64_t> local(fibers, -1), regionFibers;
+        for (const auto f : region.fiber) if (local[f] < 0) { local[f] = std::int64_t(regionFibers.size()); regionFibers.push_back(f); }
+        std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> strips;
+        for (const auto f : regionFibers) strips.push_back(file.samples[fileIndex[f]]);
+        std::vector<double> label(xyz.size() / 3, nan);
+        for (std::size_t i = 0; i < samples; ++i) label[region.point[i]] = region.value[i];
+        vc::fiber_tracer::FiberRibbonOptions ribbon;
+        ribbon.halfHeight = fieldCfg.value("spacing", vc::geometry::WindingFieldOptions{}.spacing);
+        ribbon.threads = unsigned(workers);
+        const auto crossings = vc::fiber_tracer::fiberRibbonCrossings(strips, ribbon);
+        // The packed point of a region fiber nearest to an arc on it.
+        const auto nearest = [&](std::int64_t fiber, double arc) {
+            const auto& strip = strips[fiber];
+            std::size_t at = std::size_t(std::lower_bound(strip.begin(), strip.end(), arc, [](const auto& s, double v) { return s.arc < v; }) - strip.begin());
+            if (at == strip.size() || (at > 0 && arc - strip[at-1].arc < strip[at].arc - arc)) --at;
+            return offsets[regionFibers[fiber]] + std::int64_t(at);
+        };
+        std::vector<std::vector<std::pair<double,double>>> knots(regionFibers.size());
+        std::vector<double> above, below;
+        for (const auto& crossing : crossings) {
+            if (family[regionFibers[crossing.ribbon]] != 1 || family[regionFibers[crossing.fiber]] != 0) continue;
+            // Only the H fibers of the V fiber's own winding: the layer it lies on. Those of the next winding are only measured.
+            const double own = label[nearest(crossing.ribbon, crossing.ribbonArc)] - regionOptions.perpendicularOffset, other = label[nearest(crossing.fiber, crossing.fiberArc)];
+            if (own + 1 == other) below.push_back(rising * crossing.height);
+            if (!(own == other)) continue;
+            knots[crossing.ribbon].push_back({crossing.ribbonArc, crossing.height});
+            above.push_back(-rising * crossing.height);
+        }
+        std::size_t with = 0, without = 0, interpolated = 0, borrowed = 0;
+        for (std::size_t l = 0; l < knots.size(); ++l) {
+            std::sort(knots[l].begin(), knots[l].end());
+            if (family[regionFibers[l]] == 1) ++(knots[l].empty() ? without : with);
+        }
+        std::vector<std::size_t> open, measured;
+        for (std::size_t i = 0; i < samples; ++i) {
+            const auto f = region.fiber[i];
+            if (family[f] != 1) continue;
+            const auto& knot = knots[local[f]];
+            if (knot.empty()) { open.push_back(i); continue; }
+            const double arc = strips[local[f]][region.point[i] - offsets[f]].arc;
+            const auto after = std::lower_bound(knot.begin(), knot.end(), arc, [](const auto& k, double v) { return k.first < v; });
+            if (after == knot.begin()) lift[i] = knot.front().second;
+            else if (after == knot.end()) lift[i] = knot.back().second;
+            else {
+                const auto before = after - 1;
+                lift[i] = before->second + (after->second - before->second) * (arc - before->first) / (after->first - before->first);
+            }
+            measured.push_back(i); ++interpolated;
+        }
+        vc::objects::parallelFor(open.size(), workers, [&](std::size_t k) {
+            const std::size_t i = open[k];
+            const auto f = region.fiber[i];
+            const std::int64_t point = region.point[i], before = std::max(offsets[f], point - 1), after = std::min(offsets[f+1] - 1, point + 1);
+            // Across the fiber within the sheet: normal x tangent.
+            const double n[3] = {normals[3*point], normals[3*point+1], normals[3*point+2]};
+            const double t[3] = {xyz[3*after] - xyz[3*before], xyz[3*after+1] - xyz[3*before+1], xyz[3*after+2] - xyz[3*before+2]};
+            const double across[3] = {n[1]*t[2] - n[2]*t[1], n[2]*t[0] - n[0]*t[2], n[0]*t[1] - n[1]*t[0]};
+            double best[2] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, value[2] = {nan, nan};
+            for (const std::size_t j : measured) {
+                if (region.value[j] != region.value[i]) continue;
+                double squared = 0, side = 0;
+                for (int a = 0; a < 3; ++a) {
+                    const double d = region.xyz[3*j + a] - region.xyz[3*i + a];
+                    squared += d * d; side += d * across[a];
+                }
+                const int s = side > 0;
+                if (squared < best[s]) { best[s] = squared; value[s] = lift[j]; }
+            }
+            const int found = std::isfinite(value[0]) + std::isfinite(value[1]);
+            if (found) lift[i] = ((std::isfinite(value[0]) ? value[0] : 0.) + (std::isfinite(value[1]) ? value[1] : 0.)) / found;
+        });
+        for (const std::size_t i : open) borrowed += std::isfinite(lift[i]);
+        liftReport = Json{{"crossings", above.size()}, {"v_fibers_with_crossing", with}, {"v_fibers_without_crossing", without},
+                          {"v_samples_interpolated", interpolated}, {"v_samples_from_neighbour_fibers", borrowed},
+                          {"v_samples_without", open.size() - borrowed}, {"v_above_h_voxels", percentiles(above)},
+                          {"v_below_next_h_voxels", percentiles(below)}};
+        // Counts per 10 voxels from -80 to 80.
+        const auto histogram = [](const std::vector<double>& values) {
+            std::vector<std::size_t> bins(16, 0);
+            for (const double v : values) ++bins[std::size_t(std::clamp(std::floor(v / 10) + 8, 0., 15.))];
+            return bins;
+        };
+        liftReport["v_above_h_voxels"]["per_10_voxels_from_minus_80"] = histogram(above);
+        liftReport["v_below_next_h_voxels"]["per_10_voxels_from_minus_80"] = histogram(below);
+        std::sort(above.begin(), above.end());
+        if (!above.empty()) { liftReport["v_above_h_voxels"]["p10"] = above[above.size() / 10]; liftReport["v_above_h_voxels"]["min"] = above.front(); }
+        timings["v_offsets"] = seconds(started);
+    }
+    std::size_t liftedOutside = 0;
     for (std::size_t i = 0; i < samples; ++i) {
         held[i] = holdout > 0 && region.value[i] == 0 && distanceToSeed(i) <= holdout;
         if (held[i]) continue;
@@ -265,6 +367,18 @@ int run(const std::string& configPath)
             boundLow.push_back(region.value[i] - regionOptions.perpendicularOffset + vMargin);
             boundHigh.push_back(region.value[i] - regionOptions.perpendicularOffset + 1 - vMargin);
             boundWeight.push_back(region.weight[i]);
+            // And where its H layer lies under it, that layer's value.
+            if (std::isfinite(lift[i])) {
+                double at[3]; bool inside = true;
+                for (int a = 0; a < 3; ++a) {
+                    at[a] = region.xyz[3*i + a] + lift[i] * normals[3*region.point[i] + a];
+                    inside &= std::abs(at[a] - region.center[a]) < regionOptions.halfSize;
+                }
+                if (inside) {
+                    solveXyz.insert(solveXyz.end(), at, at + 3);
+                    solveValue.push_back(region.value[i] - regionOptions.perpendicularOffset); solveWeight.push_back(region.weight[i]);
+                } else ++liftedOutside;
+            }
         }
         for (int a = 0; a < 3; ++a) solveNormal.push_back(rising * normals[3*region.point[i] + a]);
     }
@@ -361,12 +475,14 @@ int run(const std::string& configPath)
         levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes}, {"solved_nodes", level.solvedNodes},
                               {"value_rows", level.valueRows}, {"normal_rows", level.normalRows},
                               {"bound_rows", level.boundRows}, {"rounds", level.rounds},
+                              {"setup_seconds", level.setupSeconds}, {"start_seconds", level.startSeconds}, {"solve_seconds", level.solveSeconds},
                               {"max_neighbour_angle_degrees", level.maxAngle}, {"min_rise_along_direction", level.minAlong},
                               {"iterations", level.iterations}, {"residual", level.residual}});
     Json report{
         {"fiber", cfg.at("fiber")}, {"sample", seedSample}, {"winding_run", windingRun},
         {"center", region.center}, {"target", region.target},
-        {"fibers", fibers}, {"samples", samples}, {"held_out", heldCount},
+        {"fibers", fibers}, {"samples", samples}, {"held_out", heldCount}, {"v_offsets", liftReport},
+        {"v_samples_lifted_outside_box", liftedOutside},
         {"levels", levels}, {"seconds", timings},
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},

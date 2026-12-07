@@ -105,9 +105,26 @@ struct CudaBackend {
 std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const SolveOptions& options,
                                     std::vector<LevelOutcome>& outcomes, int device)
 {
+    // The levels with few nodes cost more to start on the device than to solve on one thread.
+    constexpr int64_t hostNodes = 2000;
+    size_t small = 0;
+    while (small < inputs.size() && inputs[small].nodes <= hostNodes) ++small;
+    HostBackend host{1};
+    std::unique_ptr<LevelState<HostBackend>> coarse;
+    auto values = solveLevels(host, inputs, 0, small, options, outcomes, coarse);
+    if (small == inputs.size()) return values;
     check(cudaSetDevice(device), "cudaSetDevice");
     CudaBackend backend;
-    auto values = solveLevels(backend, inputs, options, outcomes);
+    std::unique_ptr<LevelState<CudaBackend>> state;
+    if (coarse) {
+        state = std::make_unique<LevelState<CudaBackend>>();
+        state->lattice = coarse->lattice;
+        state->map = backend.upload(coarse->map);
+        state->x = backend.upload(coarse->x);
+        state->density = backend.upload(coarse->density);
+        for (size_t a = 0; a < 3; ++a) state->direction[a] = backend.upload(coarse->direction[a]);
+    }
+    values = solveLevels(backend, inputs, small, inputs.size(), options, outcomes, state);
     check(cudaGetLastError(), "winding field kernels");
     return values;
 }
