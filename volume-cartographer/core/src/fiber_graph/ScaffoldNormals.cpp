@@ -74,7 +74,7 @@ ScaffoldNeighbourSource makeScaffoldNeighbourSource(std::vector<std::vector<fibe
     ScaffoldNeighbourSource source;
     std::vector<int> signs(signedSamples.size(), 1);
     auto field = std::make_shared<fiber_tracer::FiberNeighbourField>(std::move(signedSamples), std::move(signs), radius);
-    source.identity = std::move(identity) + " samples " + std::to_string(field->sampleCount());
+    source.identity = std::move(identity);
     source.volume = std::move(volume);
     source.coordinateSpace = std::move(coordinateSpace);
     source.field = std::move(field);
@@ -327,7 +327,7 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
     std::vector<char> cacheable(fibers, 1);
     for (std::size_t i = 0; i < fibers; ++i)
         if (!graph.fibers[i].version || (fused && options.predictionIdentity.empty()) ||
-            (options.neighbours.field && options.neighbours.identity.empty()))
+            (options.neighbours.enabled() && options.neighbours.identity.empty()))
             cacheable[i] = 0;
     for (const auto& anchor : anchors_) {
         const auto fiber = std::size_t(anchor.fiber);
@@ -373,7 +373,11 @@ ScaffoldNormals::ScaffoldNormals(const ScaffoldGraph& graph, const ScaffoldGeome
     // this gauge does (the side an ordinary link's V fiber lies on), so they
     // are taken as given.
     std::vector<char> neighbourCovered(fibers, 0);
-    if (const auto* field = options.neighbours.field) {
+    // Opened only when a fiber misses the cache.
+    const auto* field = options.neighbours.enabled() && std::count(cachedAhead.begin(), cachedAhead.end(), char(0)) > 0
+                            ? options.neighbours.resolve()
+                            : nullptr;
+    if (field) {
         const auto neighbourStarted = std::chrono::steady_clock::now();
         const auto& neighbour = options.neighbours;
         if (neighbour.volume != graph.volume || graph.scale != 1.)

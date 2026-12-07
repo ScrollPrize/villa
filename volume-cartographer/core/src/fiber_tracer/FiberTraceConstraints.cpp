@@ -170,6 +170,20 @@ FiberTraceConstraint* storeConstraint(std::pmr::memory_resource& storage,T&& val
     return std::construct_at(p,std::forward<T>(value));
 }
 
+// A copy of an accepted score whose constraint and connectors live in `storage`,
+// so that the arena it was scored into can be released.
+ScoredCandidate retainScore(const ScoredCandidate& s,std::pmr::memory_resource& storage) {
+    ScoredCandidate out(&storage);
+    out.constraint=storeConstraint(storage,*s.constraint);
+    out.parallelConnectors.assign(s.parallelConnectors.begin(),s.parallelConnectors.end());
+    out.rejection=s.rejection;out.candidate=s.candidate;out.legacyConnectorCount=s.legacyConnectorCount;
+    out.failureCheck=s.failureCheck;out.perpendicularReciprocalEvaluated=s.perpendicularReciprocalEvaluated;
+    out.perpendicularReciprocalWindowFailure=s.perpendicularReciprocalWindowFailure;
+    out.perpendicularReciprocalEndpointFailure=s.perpendicularReciprocalEndpointFailure;
+    out.initialLocalRelation=s.initialLocalRelation;
+    return out;
+}
+
 // Dense canonical storage with parallel first-touch and teardown. Ordinary
 // vector growth constructs these large records serially before workers start.
 class ScoredCandidates {
@@ -2339,7 +2353,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
     if(progress)progress({"score_batches",0,initialCandidateCount,0});
     // Pure geometry touches no volume data. Keep its cache-friendly source
     // order; all winding and normal reads below are independently ROI-batched.
-    const auto geometryScore=[&](const std::vector<PairCandidate>& input,bool refined) {
+    const auto geometryScore=[&](std::span<const PairCandidate> input,bool refined) {
         if(progress)progress({"geometry_cpu",0,input.size(),0});
         try {
         auto scored=scoreGeometry(input,report,poolWorkers,{},refined);
@@ -2348,7 +2362,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         }catch(...){if(stream.failed)stream.failed(std::current_exception());throw;}
     };
     using Range=std::pair<std::size_t,std::size_t>;
-    std::vector<Range> ranges;
+    std::vector<Range> pairRanges;
     const auto reductionSize=std::max<std::size_t>(4096,std::min(config.candidateBatchSize,
         (candidates.size()+poolWorkers-1)/poolWorkers));
     // Large CPU reduction blocks, not a container/job for each fiber pair.
@@ -2358,15 +2372,9 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         auto end=std::min(candidates.size(),begin+reductionSize);
         if(config.localEvents)while(end<candidates.size()&&candidates[end-1].pieces.a==candidates[end].pieces.a&&
               candidates[end-1].pieces.b==candidates[end].pieces.b)++end;
-        ranges.emplace_back(begin,end);begin=end;
+        pairRanges.emplace_back(begin,end);begin=end;
     }
-    auto scored=geometryScore(candidates,false);
-    // Score objects own the source keys needed by later reductions/refinement;
-    // the large discovery candidate array is no longer needed during I/O.
-    std::vector<PairCandidate>().swap(candidates);
-    // Pair grouping below is CPU-only reduction after spatial scoring. It never
-    // initiates reads; original candidate order keeps deduplication identical.
-    const auto deduplicate=[&] {
+    const auto deduplicate=[&](ScoredCandidates& scored,std::vector<Range>& ranges) {
         if(!config.localEvents)return;
         if(progress)progress({"cpu_deduplicate",0,scored.size(),0});
         std::vector<std::size_t> counts(ranges.size());
@@ -2416,44 +2424,94 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
             if(progress)progress({"winding_roi",completed,accepted.size(),completed});
         });}catch(...){if(stream.failed)stream.failed(std::current_exception());throw;}
     };
-    deduplicate();
-    if(config.localEvents)for(std::size_t round=0;round<config.localRefinementRounds;++round) {
-        std::vector<std::vector<PairCandidate>> byPair(ranges.size());
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            const auto [begin,end]=ranges[p];
-            byPair[p]=refinementCandidates(std::span<const ScoredCandidate>(scored).subspan(begin,end-begin),round);
-        });
-        std::vector<Range> extraRanges(ranges.size());std::size_t total=0;
-        for(std::size_t p=0;p<ranges.size();++p){extraRanges[p]={total,total+byPair[p].size()};total+=byPair[p].size();}
-        // A later round lowers the minimum gap. No candidates at this scale
-        // does not imply that the finer scales are empty; stopping here would
-        // make refinement depend on unrelated candidates in the same batch.
-        if(!total)continue;
-        std::vector<PairCandidate> extra(total);
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            std::move(byPair[p].begin(),byPair[p].end(),extra.begin()+extraRanges[p].first);
-            std::vector<PairCandidate>().swap(byPair[p]);
-        });
-        byPair.clear();byPair.shrink_to_fit();
-        auto refined=geometryScore(extra,true);report.localRefinedCandidates+=refined.size();
-        std::vector<Range> next(ranges.size());std::size_t combined=0;
-        for(std::size_t p=0;p<ranges.size();++p){
-            const auto count=ranges[p].second-ranges[p].first+extraRanges[p].second-extraRanges[p].first;
-            next[p]={combined,combined+count};combined+=count;
+    // Waves of consecutive pair ranges: dedup and refinement read only their own
+    // range, so scoring the ranges a wave at a time gives the same survivors in
+    // the same order. Only the accepted scores outlive their wave (copied into
+    // retained arenas); the wave's scores and scoring arenas are released, so
+    // memory follows one wave, not every candidate of the volume.
+    std::vector<std::unique_ptr<std::pmr::monotonic_buffer_resource>> retainedStorage;
+    retainedStorage.reserve(poolWorkers);
+    for(int worker=0;worker<poolWorkers;++worker)
+        retainedStorage.push_back(std::make_unique<std::pmr::monotonic_buffer_resource>());
+    std::vector<ScoredCandidates> kept;std::size_t retainedTotal=0;
+    const std::size_t rangesPerWave=std::size_t(poolWorkers)*8;
+    for(std::size_t first=0;first<pairRanges.size();first+=rangesPerWave) {
+        const auto last=std::min(pairRanges.size(),first+rangesPerWave);
+        const auto base=pairRanges[first].first;
+        std::vector<Range> ranges;ranges.reserve(last-first);
+        for(auto k=first;k<last;++k)ranges.emplace_back(pairRanges[k].first-base,pairRanges[k].second-base);
+        {
+        auto scored=geometryScore(std::span<const PairCandidate>(candidates).subspan(base,pairRanges[last-1].second-base),false);
+        deduplicate(scored,ranges);
+        if(config.localEvents)for(std::size_t round=0;round<config.localRefinementRounds;++round) {
+            std::vector<std::vector<PairCandidate>> byPair(ranges.size());
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                const auto [begin,end]=ranges[p];
+                byPair[p]=refinementCandidates(std::span<const ScoredCandidate>(scored).subspan(begin,end-begin),round);
+            });
+            std::vector<Range> extraRanges(ranges.size());std::size_t total=0;
+            for(std::size_t p=0;p<ranges.size();++p){extraRanges[p]={total,total+byPair[p].size()};total+=byPair[p].size();}
+            // A later round lowers the minimum gap. No candidates at this scale
+            // does not imply that the finer scales are empty; stopping here would
+            // make refinement depend on unrelated candidates in the same batch.
+            if(!total)continue;
+            std::vector<PairCandidate> extra(total);
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                std::move(byPair[p].begin(),byPair[p].end(),extra.begin()+extraRanges[p].first);
+                std::vector<PairCandidate>().swap(byPair[p]);
+            });
+            byPair.clear();byPair.shrink_to_fit();
+            auto refined=geometryScore(extra,true);report.localRefinedCandidates+=refined.size();
+            std::vector<Range> next(ranges.size());std::size_t combined=0;
+            for(std::size_t p=0;p<ranges.size();++p){
+                const auto count=ranges[p].second-ranges[p].first+extraRanges[p].second-extraRanges[p].first;
+                next[p]={combined,combined+count};combined+=count;
+            }
+            ScoredCandidates merged(combined,poolWorkers);
+            parallel(ranges.size(),[&](std::size_t p,std::size_t){
+                const auto [begin,end]=ranges[p];const auto at=next[p].first;
+                for(auto i=begin;i<end;++i)merged[at+i-begin]=std::move(scored[i]);
+                const auto [first,last]=extraRanges[p];
+                for(auto i=first;i<last;++i)merged[at+end-begin+i-first]=std::move(refined[i]);
+            });
+            scored=std::move(merged);ranges=std::move(next);deduplicate(scored,ranges);
         }
-        ScoredCandidates merged(combined,poolWorkers);
-        parallel(ranges.size(),[&](std::size_t p,std::size_t){
-            const auto [begin,end]=ranges[p];const auto at=next[p].first;
-            for(auto i=begin;i<end;++i)merged[at+i-begin]=std::move(scored[i]);
-            const auto [first,last]=extraRanges[p];
-            for(auto i=first;i<last;++i)merged[at+end-begin+i-first]=std::move(refined[i]);
+        retainedTotal+=scored.size();
+        // Rejected scores are counted now; accepted ones move to the retained arenas.
+        std::vector<std::size_t> offsets(ranges.size()+1,0);
+        parallel(ranges.size(),[&](std::size_t p,std::size_t worker){
+            for(auto i=ranges[p].first;i<ranges[p].second;++i) {
+                if(scored[i].constraint)++offsets[p+1];
+                else appendOutcomes(std::span<ScoredCandidate>(&scored[i],1),workerReports[worker]);
+            }
         });
-        scored=std::move(merged);ranges=std::move(next);deduplicate();
+        for(std::size_t p=0;p<ranges.size();++p)offsets[p+1]+=offsets[p];
+        ScoredCandidates block(offsets.back(),poolWorkers);
+        parallel(ranges.size(),[&](std::size_t p,std::size_t worker){
+            auto at=offsets[p];
+            for(auto i=ranges[p].first;i<ranges[p].second;++i)
+                if(scored[i].constraint)block[at++]=retainScore(scored[i],*retainedStorage[worker]);
+        });
+        kept.push_back(std::move(block));
+        }
+        for(auto& storage:constraintStorage)storage=std::make_unique<std::pmr::monotonic_buffer_resource>();
+        if(progress)progress({"geometry_waves",last,pairRanges.size(),retainedTotal});
     }
-    if(stream.geometryReady)parallel(scored.size(),[&](std::size_t i,std::size_t worker) {
-        if(!scored[i].constraint)appendOutcomes(std::span<ScoredCandidate>(&scored[i],1),workerReports[worker]);
-    });
-    if(progress&&!stream.geometryReady)progress({"geometry_complete",scored.size(),scored.size(),scored.size()});
+    std::vector<PairCandidate>().swap(candidates);
+    ScoredCandidates scored;
+    {
+        std::vector<std::size_t> offsets(kept.size()+1,0);
+        for(std::size_t b=0;b<kept.size();++b)offsets[b+1]=offsets[b]+kept[b].size();
+        if(kept.size()==1)scored=std::move(kept.front());
+        else {
+            scored=ScoredCandidates(offsets.back(),poolWorkers);
+            parallel(kept.size(),[&](std::size_t b,std::size_t){
+                for(std::size_t i=0;i<kept[b].size();++i)scored[offsets[b]+i]=std::move(kept[b][i]);
+            });
+        }
+        kept.clear();
+    }
+    if(progress&&!stream.geometryReady)progress({"geometry_complete",retainedTotal,retainedTotal,retainedTotal});
     if(stream.geometryReady) {
         // Geometry has completed globally, exactly once. Keep connector storage
         // alive while the application drives independent sampling/import jobs.
@@ -2464,7 +2522,7 @@ FiberTraceConstraintReport extractFiberTraceConstraints(
         }
         GeometryPointers geometry{accepted};
         if(config.localNormalizeEvidence)normalizeLocalParallelEvidence(geometry,pieces,geometries,config);
-        handoff(accepted,positions,scored.size());
+        handoff(accepted,positions,retainedTotal);
         return report;
     }
     // Stage 2: measure every retained geometrically valid encounter once.

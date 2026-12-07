@@ -117,7 +117,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         // Which normals the run used: the prediction states a sheet axis only
         // on a fused run, so its own count is the honest answer.
         settings.emplace("normals_fused", stages.normals && stages.normals->predictedVertices > 0);
-        settings.emplace("normals_neighbours", stages.normalOptions->neighbours.field != nullptr);
+        settings.emplace("normals_neighbours", stages.normalOptions->neighbours.enabled());
         settings.emplace("normals_twist_weight", stages.normalOptions->strip.twistWeight);
         settings.emplace("normals_lateral_weight", stages.normalOptions->strip.lateralWeight);
         settings.emplace("normals_smoothing_sigma", stages.normalOptions->strip.smoothingSigma);
@@ -321,7 +321,7 @@ ScaffoldRunRows scaffoldSolveRunRows(const ScaffoldGraph& graph, const ScaffoldS
         count("normal_points_approved", stages.normals->approvedNormalPoints, "points");
         count("normal_approvals_stale", stages.normals->staleNormalApprovals, "approvals");
         count("normal_anchors_adjacent_link", stages.normals->adjacentLinkAnchors, "anchors");
-        if (stages.normalOptions && stages.normalOptions->neighbours.field) {
+        if (stages.normalOptions && stages.normalOptions->neighbours.enabled()) {
             count("neighbour_samples", stages.normals->neighbourSamples, "samples");
             count("neighbour_samples_answered", stages.normals->neighbourSamplesAnswered, "samples");
             count("neighbour_nodes", stages.normals->neighbourNodes, "nodes");

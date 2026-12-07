@@ -248,10 +248,7 @@ int runFiberConstraintExtraction(int argc, char** argv)
             throw std::invalid_argument("Fiber sheet validity is not winding density");
     }
     const auto queryStart=Clock::now();
-    // Fiber UUID -> stored-to-volume mapping (bound or registered), in UUID
-    // order: that order is the trace order and the database's source_index.
-    std::map<std::string,vc::objects::VolumeAffine> members;
-    const auto transforms=store.volumeTransforms(txn);
+    // Fibers in UUID order: that order is the trace order and the database's source_index.
     std::set<std::string> requested;
     if(cfg.contains("fiber_ids"))for(const auto& id:cfg.at("fiber_ids"))requested.insert(id.get<std::string>());
     std::optional<std::array<double,6>> selectionBounds;
@@ -264,17 +261,22 @@ int runFiberConstraintExtraction(int argc, char** argv)
         }
         selectionBounds=box;
     }
-    store.scanObjects(txn,[&](const auto& object){
-        if(cfg.contains("fiber_ids")&&!requested.contains(object.record.uuid))return true;
-        const auto mapping=transforms.toVolume(Json::parse(object.record.meta),volume);
-        if(mapping)members.emplace(object.record.uuid,*mapping);
-        else if(requested.contains(object.record.uuid))throw std::runtime_error("Requested fiber has no mapping to target volume");
-        return true;
-    },"fiber");
-    if(cfg.contains("fiber_ids")&&members.size()!=requested.size())throw std::invalid_argument("Unknown requested fiber UUID");
+    // The fibers to read, as a listing of references (no records, no metadata): the
+    // requested UUIDs as given, or the store's fibers, in a selection box through
+    // its spatial index. Each fiber's mapping to the volume comes with its points.
+    // A full-volume run lists nothing: the load reads every fiber by key ranges.
+    const bool readAll=!cfg.contains("fiber_ids")&&!selectionBounds&&!cfg.contains("cross_query_fiber_ids");
     std::vector<std::string> ids;
-    std::vector<vc::objects::VolumeAffine> mappings;
-    for(const auto& [id,mapping]:members){ids.push_back(id);mappings.push_back(mapping);}
+    if(cfg.contains("fiber_ids"))ids.assign(requested.begin(),requested.end());
+    else if(!readAll){
+        vc::objects::ObjectSelection selection;selection.kind="fiber";
+        // The box is in the volume's voxels; the index holds stored coordinates.
+        // They agree for fibers stored in the volume's voxels, which the load
+        // checks for every selected fiber.
+        if(selectionBounds)selection.bbox=*selectionBounds;
+        for(auto& reference:store.selectObjectReferences(txn,selection))ids.push_back(std::move(reference.objectUuid));
+    }
+    std::vector<vc::objects::VolumeAffine> mappings(ids.size());  // stored -> volume voxels, from the load
     std::size_t crossQueryPrefix=cfg.value("cross_query_prefix",std::size_t{0});
     if(cfg.contains("cross_query_fiber_ids")){
         if(crossQueryPrefix)throw std::invalid_argument("Use cross_query_fiber_ids, not both cross selection modes");
@@ -282,11 +284,11 @@ int runFiberConstraintExtraction(int argc, char** argv)
         const std::set<std::string> queries(requestedCross.begin(),requestedCross.end());
         if(queries.empty())throw std::invalid_argument("Cross-query fiber selection must not be empty");
         if(queries.size()!=requestedCross.size())throw std::invalid_argument("Duplicate cross-query UUID");
-        for(const auto& id:queries)if(!members.contains(id))throw std::invalid_argument("Unknown cross-query fiber UUID");
-        ids.clear();mappings.clear();
-        for(bool query:{true,false})for(const auto& [id,mapping]:members)if(queries.contains(id)==query){
-            ids.push_back(id);mappings.push_back(mapping);
-        }
+        const std::set<std::string> listed(ids.begin(),ids.end());
+        for(const auto& id:queries)if(!listed.contains(id))throw std::invalid_argument("Unknown cross-query fiber UUID");
+        std::vector<std::string> ordered;
+        for(bool query:{true,false})for(const auto& id:listed)if(queries.contains(id)==query)ordered.push_back(id);
+        ids=std::move(ordered);
         crossQueryPrefix=queries.size();
         if(selectionBounds)throw std::invalid_argument("Cross-query UUID selection requires full_volume or explicit fiber_ids");
     }
@@ -311,15 +313,29 @@ int runFiberConstraintExtraction(int argc, char** argv)
             keyIndex[keys[i]]=i;
         }
         const vc::objects::StoreStatus pinned{store.uuid(txn),sourceStatus.generation,sourceStatus.commitSequence};
-        const auto columns=store.readGeometryArrayColumns(txn,keys,"line_points","fiber",volume,pinned,
-            size_t(loadThreads),false,store.supportsTrustedGeometryReads(txn));
+        const bool trusted=store.supportsTrustedGeometryReads(txn);
+        const auto columns=readAll?
+            store.readAllGeometryArrayColumns(txn,"fiber","line_points",volume,pinned,size_t(loadThreads),false,trusted):
+            store.readGeometryArrayColumns(txn,keys,"line_points","fiber",volume,pinned,size_t(loadThreads),false,trusted);
+        if(readAll){
+            ids.clear();keyIndex.clear();
+            for(size_t k=0;k<columns.objectUuids.size();++k){
+                ids.push_back(vc::objects::fiberGraphUuid(columns.objectUuids[k]));keyIndex[columns.objectUuids[k]]=k;
+            }
+            lines.assign(ids.size(),{});mappings.assign(ids.size(),{});
+        }
         if(columns.geometry.dtype!="<f8"||columns.geometry.shape.size()!=2||columns.geometry.shape[1]!=3)
             throw std::runtime_error("Fiber line points must be float64 xyz");
+        if(columns.objectUuids.size()!=ids.size()||columns.geometry.toVolume.size()!=ids.size())
+            throw std::runtime_error("Bulk geometry read did not return every requested fiber with its mapping");
         const auto* values=reinterpret_cast<const double*>(columns.geometry.data.data());
         for(size_t k=0;k<columns.objectUuids.size();++k){
             const auto found=keyIndex.find(columns.objectUuids[k]);
             if(found==keyIndex.end())throw std::runtime_error("Bulk geometry read returned an unrequested fiber");
             const auto i=found->second;
+            mappings[i]=columns.geometry.toVolume[k];
+            if(selectionBounds&&mappings[i].values!=vc::objects::VolumeAffine::identity().values)
+                throw std::invalid_argument("A selection box needs fibers stored in the target volume's voxels");
             const auto begin=columns.geometry.offsets.at(k),end=columns.geometry.offsets.at(k+1);
             if(end<begin+2)continue;
             auto& line=lines[i];line.pointsBaseXYZ.reserve(end-begin);

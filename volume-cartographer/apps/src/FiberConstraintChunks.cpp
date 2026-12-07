@@ -7,6 +7,7 @@ using vc::fiber_tracer::FiberStripSample;
 #include "ChunkSaturationWindow.hpp"
 #include "vc/fiber_tracer/PolylineGeometry.hpp"
 #include "vc/fiber_tracer/FiberNormalOrientation.hpp"
+#include <vc_reader/cache.hpp>
 #include <vc_reader/zarr.hpp>
 #include <vc_reader/zarr_write.hpp>
 #include <vc_object_store/objects/InitialImport.hpp>
@@ -18,6 +19,10 @@ using vc::fiber_tracer::FiberStripSample;
 #include <bit>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <future>
 #include <iostream>
 #include <map>
@@ -31,6 +36,13 @@ using Json=nlohmann::json;
 using Clock=std::chrono::steady_clock;
 using Cell=std::array<int64_t,3>;
 double elapsed(Clock::time_point a){return std::chrono::duration<double>(Clock::now()-a).count();}
+// The process's current resident set (Linux /proc; 0 elsewhere).
+uint64_t residentBytes(){
+    long pages=0,resident=0;
+    std::ifstream statm("/proc/self/statm");
+    if(!(statm>>pages>>resident))return 0;
+    return uint64_t(resident)*uint64_t(sysconf(_SC_PAGESIZE));
+}
 std::optional<double> threadCpu() {
 #ifdef CLOCK_THREAD_CPUTIME_ID
     timespec t{};
@@ -264,46 +276,73 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
                 (*targets)[i].resize(chains[i].points.size());
                 for(size_t j=0;j<polylines[i].size();++j){vertices.push_back(polylines[i][j]);owner.push_back({i,j});}
             }
-            // Axes, sampled per slice of whole fibers on worker threads: chunk
-            // decoding happens on the calling thread, so one big batch would decode
-            // the whole prediction serially.
+            // Vertices in spatial order (Morton order of 256-voxel cells): slices of
+            // neighbouring vertices let the workers share decoded prediction chunks
+            // instead of each reading its own region of the volume. Every sample
+            // depends on its own point only, so the order changes no value.
+            std::vector<size_t> order(vertices.size());
+            {
+                std::vector<std::pair<uint64_t,size_t>> keyed(vertices.size());
+                cv::parallel_for_(cv::Range(0,int(workers)),[&](const cv::Range& range){
+                    for(int w=range.start;w<range.end;++w)
+                        for(size_t v=size_t(w)*vertices.size()/workers;v<(size_t(w)+1)*vertices.size()/workers;++v){
+                            uint64_t code=0;
+                            for(int bit=0;bit<21;++bit)for(int k=0;k<3;++k){
+                                const auto c=uint64_t(std::max(0.,std::floor(vertices[v][k]/256.)));
+                                code|=((c>>bit)&1u)<<(3*bit+k);
+                            }
+                            keyed[v]={code,v};
+                        }
+                },int(workers));
+                std::sort(keyed.begin(),keyed.end());
+                for(size_t v=0;v<keyed.size();++v)order[v]=keyed[v].second;
+            }
+            // Progress of one sampling pass: a line whenever another 2 % of its slices is done.
+            const auto sampled=[&](const char* phase,std::atomic<size_t>& done,size_t slices,Clock::time_point started){
+                const auto now=done.fetch_add(1)+1;
+                if(now*50/slices!=(now-1)*50/slices||now==slices)
+                    std::cout<<Json{{"event","fused_sampling_progress"},{"phase",phase},{"slices",now},{"total",slices},
+                        {"elapsed_seconds",elapsed(started)}}.dump()<<std::endl;
+            };
+            // Axes, sampled per slice on worker threads: chunk decoding happens on the
+            // calling thread, so one big batch would decode the whole prediction serially.
             const auto axesStarted=Clock::now();
             std::vector<vc::lasagna::NormalSampleWithDerivative> axes(vertices.size());
             {
-                const size_t slices=std::max<size_t>(1,std::min(workers*8,lines.size()));
-                std::vector<size_t> sliceFirstVertex(slices+1,0);
-                for(size_t sIdx=0;sIdx<slices;++sIdx){
-                    const size_t fiberEnd=(sIdx+1)*lines.size()/slices;
-                    size_t v=0;for(size_t i=0;i<fiberEnd;++i)v+=polylines[i].size();
-                    sliceFirstVertex[sIdx+1]=v;
-                }
+                const size_t slices=std::max<size_t>(1,std::min(workers*64,vertices.size()));
+                std::atomic<size_t> done{0};
                 cv::parallel_for_(cv::Range(0,int(slices)),[&](const cv::Range& range){
                     for(int sIdx=range.start;sIdx<range.end;++sIdx){
-                        const size_t begin=sliceFirstVertex[size_t(sIdx)],end=sliceFirstVertex[size_t(sIdx)+1];
-                        if(begin>=end)continue;
-                        std::vector<cv::Vec3d> slice(vertices.begin()+begin,vertices.begin()+end);
-                        std::vector<vc::lasagna::NormalSampleWithDerivative> values;
-                        (void)normals.sampleNormalBatch(slice,false,1,values);
-                        for(size_t j=0;j<values.size();++j)axes[begin+j]=std::move(values[j]);
+                        const size_t begin=size_t(sIdx)*vertices.size()/slices,end=(size_t(sIdx)+1)*vertices.size()/slices;
+                        if(begin<end){
+                            std::vector<cv::Vec3d> slice;slice.reserve(end-begin);
+                            for(size_t k=begin;k<end;++k)slice.push_back(vertices[order[k]]);
+                            std::vector<vc::lasagna::NormalSampleWithDerivative> values;
+                            (void)normals.sampleNormalBatch(slice,false,1,values);
+                            for(size_t j=0;j<values.size();++j)axes[order[begin+j]]=std::move(values[j]);
+                        }
+                        sampled("axes",done,slices,axesStarted);
                     }
                 },int(workers));
             }
             const double axesSeconds=elapsed(axesStarted);
-            // Presence, sampled on `workers` slices in parallel (the vector batch itself is serial).
+            // Presence, sampled on slices in parallel (the vector batch itself is serial), in the same order.
             const auto presenceStarted=Clock::now();
-            std::vector<cv::Vec3f> verticesF(vertices.begin(),vertices.end());
-            std::vector<std::vector<float>> presenceValues(verticesF.size());
+            std::vector<std::vector<float>> presenceValues(vertices.size());
             {
-                const size_t slices=std::max<size_t>(1,std::min(workers*4,verticesF.size()));
-                const size_t per=(verticesF.size()+slices-1)/slices;
+                const size_t slices=std::max<size_t>(1,std::min(workers*64,vertices.size()));
+                std::atomic<size_t> done{0};
                 cv::parallel_for_(cv::Range(0,int(slices)),[&](const cv::Range& range){
                     for(int sIdx=range.start;sIdx<range.end;++sIdx){
-                        const size_t begin=size_t(sIdx)*per,end=std::min(verticesF.size(),begin+per);
-                        if(begin>=end)continue;
-                        std::vector<cv::Vec3f> slice(verticesF.begin()+begin,verticesF.begin()+end);
-                        std::vector<std::vector<float>> values;
-                        vc::lasagna::sampleLasagnaVectorBatch({*presence},slice,values,false);
-                        for(size_t j=0;j<values.size();++j)presenceValues[begin+j]=std::move(values[j]);
+                        const size_t begin=size_t(sIdx)*vertices.size()/slices,end=(size_t(sIdx)+1)*vertices.size()/slices;
+                        if(begin<end){
+                            std::vector<cv::Vec3f> slice;slice.reserve(end-begin);
+                            for(size_t k=begin;k<end;++k)slice.push_back(cv::Vec3f(vertices[order[k]]));
+                            std::vector<std::vector<float>> values;
+                            vc::lasagna::sampleLasagnaVectorBatch({*presence},slice,values,false);
+                            for(size_t j=0;j<values.size();++j)presenceValues[order[begin+j]]=std::move(values[j]);
+                        }
+                        sampled("presence",done,slices,presenceStarted);
                     }
                 },int(workers));
             }
@@ -429,6 +468,18 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
             {"max_iterations",options.maxIterations},{"fibers",lines.size()},{"degenerate_fibers",degenerate},
             {"unconverged_fibers",unconverged},{"final_cost",cost},{"seconds",elapsed(stripStarted)}};
         if(!fusion.is_null())metadata["strip_normals"]["fusion"]=fusion;
+        if(normalSource=="fused"){
+            // The decoded prediction chunks served only the fused sampling: the
+            // whole-volume geometry search that follows reads no volume data, so
+            // they and the freed sampling buffers go back to the system first.
+            const auto cache=vcr::cache::processMemoryCache();
+            const auto cached=cache->nbytes();
+            cache->clear();
+#if defined(__GLIBC__)
+            malloc_trim(0);
+#endif
+            std::cout<<Json{{"event","normal_cache_released"},{"released_bytes",cached},{"rss_bytes",residentBytes()}}.dump()<<std::endl;
+        }
         if(cfg.value("strip_samples",false)||cfg.value("crossing_findings",false)){
             // The solved normals at a regular arc spacing: stored as the run's strip
             // samples (strip_samples, for the neighbours stage) and for the crossings'
@@ -520,7 +571,7 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
         if(!stripSamples)throw std::invalid_argument("strip_samples needs solved strip normals (a strip normal source)");
         databaseOptions.stripSamples=stripSamples.get();
         databaseOptions.stripSpacing=cfg.value("strip_samples_spacing",16.);
-        databaseOptions.stripCellSize=cfg.value("strip_cell_size",384.);
+        databaseOptions.stripCellSize=cfg.value("strip_cell_size",128.);
         if(!(databaseOptions.stripCellSize>0.))throw std::invalid_argument("strip_cell_size must be positive");
     }
     if(cfg.value("crossing_findings",false)){
@@ -740,10 +791,24 @@ Json extractFiberConstraintChunks(const Json& cfg,Json& metadata,
         if(cpuStart!=std::clock_t(-1)&&cpuEnd!=std::clock_t(-1))poolCpu=double(cpuEnd-cpuStart)/CLOCKS_PER_SEC;
         };
         const auto geometryStart=Clock::now();
+        // Geometry-stage progress: a line per phase start and end, and at the
+        // progress interval in between.
+        const double progressInterval=cfg.value("progress_interval_seconds",10.);
+        std::string lastPhase;auto lastLine=geometryStart;
         geometryReport=extractFiberTraceConstraints(lines,extraction,
             [&](const auto& a,const auto& b,double step){return windings.normalAlignedWindingDistance(a,b,step);},
             [&](const auto& pairs,double step,int inner){return windings.normalAlignedWindingDistancesBatch(pairs,step,inner);},
             {},nullptr,[&](const auto& progress) {
+                if(progressInterval>0){
+                    std::lock_guard lock(logMutex);
+                    const bool edge=progress.phase!=lastPhase||progress.completed==0||progress.completed==progress.total;
+                    if(edge||elapsed(lastLine)>=progressInterval){
+                        std::cout<<Json{{"event","geometry_progress"},{"phase",progress.phase},{"completed",progress.completed},
+                            {"total",progress.total},{"candidates",progress.candidates},{"seconds",elapsed(geometryStart)},
+                            {"rss_bytes",residentBytes()}}.dump()<<std::endl;
+                        lastPhase=progress.phase;lastLine=Clock::now();
+                    }
+                }
                 if(profile && (progress.completed==0 || progress.completed==progress.total)) {
                     std::lock_guard lock(logMutex);
                     std::cout<<"GEOMETRY_PROFILE "<<Json{{"phase",progress.phase},

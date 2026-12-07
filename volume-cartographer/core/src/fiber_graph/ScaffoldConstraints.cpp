@@ -522,7 +522,7 @@ std::vector<ScaffoldApprovedFacing> scaffoldApprovedFacing(const ScaffoldGraph& 
     // The sign of each object: against the signed normals around it.
     struct Score { double agree = 0, against = 0; bool neighbours = false; };
     std::map<std::size_t, Score> scores;
-    const auto* field = normalOptions.neighbours.field;
+    const auto* field = stretches.empty() ? nullptr : normalOptions.neighbours.resolve();
     const double spacing = normalOptions.neighbours.sampleSpacing > 0 ? normalOptions.neighbours.sampleSpacing : 16.;
     for (const bool radial : {false, true}) {
         for (std::size_t at = 0; at < stretches.size(); ++at) {

@@ -26,6 +26,7 @@
 // samples, which is exactly what the field would gather.
 #include "vc/fiber_tracer/FiberGapFalloff.hpp"
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
+#include "vc/fiber_tracer/FiberStripStore.hpp"
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
 #include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
 #include <vc_object_store/objects/FiberStripSamples.hpp>
@@ -80,19 +81,7 @@ FiberNeighbourVariant parseVariant(const Json& v)
     return variant;
 }
 
-vc::fiber_tracer::FiberStripSample toTracer(const vo::StripSample& s)
-{
-    return {s.arc, {s.point[0], s.point[1], s.point[2]}, {s.normal[0], s.normal[1], s.normal[2]},
-            {s.prediction[0], s.prediction[1], s.prediction[2]}};
-}
 
-uint64_t morton(const std::array<int64_t, 3>& c)
-{
-    uint64_t out = 0;
-    for (int bit = 0; bit < 21; ++bit)
-        for (int k = 0; k < 3; ++k) out |= ((uint64_t(c[k] + (int64_t(1) << 20)) >> bit) & 1u) << (3 * bit + k);
-    return out;
-}
 
 Json run(const Json& cfg)
 {
@@ -146,14 +135,14 @@ Json run(const Json& cfg)
             e.erase(std::unique(e.begin(), e.end()), e.end());
         }
     }
-    // Query order: Morton order of each signed fiber's first cell (in cell-key Morton order).
+    // Query order: each signed fiber at its first cell in cell-key (Morton) order.
     std::vector<uint32_t> queries;
     {
-        std::vector<std::pair<uint64_t, int64_t>> cells;
-        for (const auto& [key, ordinals] : reader.cells()) cells.emplace_back(morton(vo::stripCellIndices(key)), key);
-        std::sort(cells.begin(), cells.end());
+        std::vector<int64_t> keys;
+        for (const auto& [key, ordinals] : reader.cells()) keys.push_back(key);
+        std::sort(keys.begin(), keys.end());
         std::vector<char> placed(n, 0);
-        for (const auto& [code, key] : cells)
+        for (const auto key : keys)
             for (const auto o : reader.cells().at(key))
                 if (!placed[o] && sign[o]) { placed[o] = 1; queries.push_back(o); }
     }
@@ -189,7 +178,7 @@ Json run(const Json& cfg)
         for (size_t m = 0; m < members.size(); ++m) {
             const auto& s = loaded.at(members[m]).samples;
             fieldSamples[m].reserve(s.size());
-            for (const auto& x : s) fieldSamples[m].push_back(toTracer(x));
+            for (const auto& x : s) fieldSamples[m].push_back(vc::fiber_tracer::toFiberStripSample(x));
             fieldSigns[m] = sign[members[m]];
         }
         const auto position = [&](uint32_t o) { return uint32_t(std::lower_bound(members.begin(), members.end(), o) - members.begin()); };
@@ -250,7 +239,7 @@ Json run(const Json& cfg)
         auto result = vo::ObjectStore::create(output, create);
         auto write = result.write();
         for (auto kind : {vo::FiberGraphTable::Runs, vo::FiberGraphTable::Inputs, vo::FiberGraphTable::Strips,
-                          vo::FiberGraphTable::StripFibers, vo::FiberGraphTable::StripCells}) {
+                          vo::FiberGraphTable::StripFibers}) {
             auto table = vo::fiberGraphSolveTable(kind);
             table.basedOn = {source};
             result.createExtensionTable(write, table);
@@ -261,14 +250,9 @@ Json run(const Json& cfg)
         append(vo::fiberGraphRunRow(runUuid, "neighbours", "native", settings));
         append(vo::fiberGraphInputRow(runUuid, "signs", source, signRun));
         append(vo::fiberGraphInputRow(runUuid, "strip_samples", source, stripRun));
-        std::vector<vo::ExtensionRow> rows;
-        rows.reserve(inferred.size());
-        for (const auto& f : inferred) rows.push_back(vo::stripSampleRow(runUuid, f));
-        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::Strips).name, rows);
-        std::vector<vo::ExtensionRow>().swap(rows);
-        const auto index = vo::stripIndexRows(runUuid, cellSize, inferred);
-        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripFibers).name, index.fibers);
-        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripCells).name, index.cells);
+        const auto rows = vo::stripRows(runUuid, cellSize, inferred);
+        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::Strips).name, rows.strips);
+        result.appendExtensionRows(write, vo::fiberGraphSolveTable(vo::FiberGraphTable::StripFibers).name, rows.fibers);
         write.commit();
     }
     return {{"run_uuid", runUuid}, {"sign_run", signRun}, {"extraction_run", stripRun}, {"fibers", n},

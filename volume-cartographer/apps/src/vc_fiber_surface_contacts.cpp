@@ -89,12 +89,10 @@ int run(const std::string& configPath)
     if (!configFile) throw std::invalid_argument("cannot read " + configPath);
     const Json cfg = Json::parse(configFile);
     const std::string signStore = cfg.at("sign_store").get<std::string>();
-    const auto file = vc::fiber_tracer::readSignedStripField(signStore,
-        cfg.contains("sign_run") ? std::optional<std::string>(cfg.at("sign_run").get<std::string>()) : std::nullopt);
-    const Json statement{{"sign_run", file.signRun}, {"strip_run", file.stripRun},
-                         {"sign_store", file.source.storeUuid}, {"coordinate_space", file.coordinateSpace},
-                         {"volume_uuid", file.volume}, {"fibers", file.fibers.size()}, {"samples", file.sampleCount}};
-    const std::string volume = cfg.value("volume", file.volume);
+    const auto signRun =
+        cfg.contains("sign_run") ? std::optional<std::string>(cfg.at("sign_run").get<std::string>()) : std::nullopt;
+    const auto runs = vc::fiber_tracer::signedStripRuns(signStore, signRun);
+    const std::string volume = cfg.value("volume", runs.volume);
     const double sampleStep = cfg.value("sample_step", 64.);
     const double radius = cfg.value("radius", 128.);
     const double minCosine = cfg.value("min_cosine", .1);
@@ -141,6 +139,25 @@ int run(const std::string& configPath)
     index.rebuild(grids);
     const double surfaceSeconds = seconds(phase);
     std::cerr << "surfaces " << grids.size() << " read and indexed in " << surfaceSeconds << " s\n";
+
+    // The volume's signed strips near the surfaces only: a contact lies within `radius`
+    // of a surface point.
+    phase = Clock::now();
+    std::vector<double> surfacePoints;
+    for (const auto& grid : grids) {
+        const auto& p = grid->rawPoints();
+        for (int r = 0; r < p.rows; ++r)
+            for (int c = 0; c < p.cols; ++c)
+                if (grid->valid(r, c)) surfacePoints.insert(surfacePoints.end(), {double(p(r, c)[0]), double(p(r, c)[1]), double(p(r, c)[2])});
+    }
+    const auto region = vc::fiber_tracer::stripRegion(surfacePoints, radius);
+    surfacePoints.clear();
+    const auto file = vc::fiber_tracer::readSignedStripField(signStore, runs.signRun, runs.stripRun, &region);
+    const Json statement{{"sign_run", file.signRun}, {"strip_run", file.stripRun},
+                         {"sign_store", file.source.storeUuid}, {"coordinate_space", file.coordinateSpace},
+                         {"volume_uuid", file.volume}, {"fibers", file.fibers.size()}, {"samples", file.sampleCount}};
+    std::cerr << "signed strips of " << file.fibers.size() << " fibers near the surfaces read in " << seconds(phase)
+              << " s\n";
 
     // Contacts.
     phase = Clock::now();

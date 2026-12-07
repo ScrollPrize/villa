@@ -42,6 +42,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <tuple>
 #include <memory>
 #include <optional>
 #include <string>
@@ -113,12 +114,16 @@ std::string normalSourceFrom(const Json& cfg)
 // The volume's sign store a `neighbours` run reads its signed strip normals
 // from: `neighbours.sign_store` (`sign_run` selects one of several), or the
 // store beside the scaffold store under the name the dock looks for.
-vc::fiber_tracer::SignedStripField signedStripsFrom(const Json& section, const std::string& fallbackStore)
+// Only the fibers within `radius` of the scaffold's lines are read.
+vc::fiber_tracer::SignedStripField signedStripsFrom(const Json& section, const std::string& fallbackStore,
+                                                    const ScaffoldGraph& graph, double radius)
 {
     const auto store = section.contains("sign_store") ? section.at("sign_store").get<std::string>() : fallbackStore;
     if (store.empty()) throw std::invalid_argument("signed strips: name sign_store");
+    const auto region = vc::fiber_tracer::stripRegion(graph.linePoints, radius);
     return vc::fiber_tracer::readSignedStripField(store,
-        section.contains("sign_run") ? std::optional<std::string>(section.at("sign_run").get<std::string>()) : std::nullopt);
+        section.contains("sign_run") ? std::optional<std::string>(section.at("sign_run").get<std::string>()) : std::nullopt,
+        std::nullopt, &region);
 }
 
 ScaffoldNormalOptions normalOptionsFrom(const Json& cfg)
@@ -361,11 +366,10 @@ int run(const std::string& configPath)
     const Json cfg = readJson(configPath);
     const auto readStarted = Clock::now();
 
-    // Persisting a run appends extension rows to the solved store itself, so
-    // it is opened writable only when asked for.
+    // The store is written by every run: the derived rows (normals, crossings) are
+    // cached in it for the next run. Persisting the run's own record is the choice.
     const bool persist = cfg.value("persist_run", false);
     vc::objects::OpenOptions storeOptions;
-    storeOptions.readOnly = !persist;
     storeOptions.author = "vc_scaffold_solve";
     auto store = vc::objects::ObjectStore::open(cfg.at("store").get<std::string>(), storeOptions);
     ScaffoldGraph graph;
@@ -381,9 +385,9 @@ int run(const std::string& configPath)
     std::int64_t annotationCommit = 0;
     double datasetSeconds = 0, openSeconds = 0, graphSeconds = 0, approvalSeconds = 0, cacheSeconds = 0, neighbourSeconds = 0,
            windingSeconds = 0, persistSeconds = 0;
-    // The three reads that need nothing of each other run side by side: the
-    // fibers (below), the derived rows through a reader of their own, and the
-    // full volume's normals.
+    // The two reads that need nothing of each other run side by side: the
+    // fibers (below) and the derived rows through a reader of their own. The
+    // volume's normals are read only for the fibers the cache does not answer.
     auto cacheReading = std::async(std::launch::async, [&] {
         const auto started = Clock::now();
         vc::objects::OpenOptions readOnly;
@@ -394,18 +398,6 @@ int run(const std::string& configPath)
         cacheSeconds = seconds(started);
         return cache;
     });
-    std::future<vc::fiber_graph::ScaffoldNeighbourSource> neighbourOpening;
-    if (measureFrom(cfg) && normalSourceFrom(cfg) == "neighbours")
-        neighbourOpening = std::async(std::launch::async, [&] {
-            const auto started = Clock::now();
-            auto strips = signedStripsFrom(cfg.value("neighbours", Json::object()),
-                vc::fiber_graph::scaffoldNeighbourSignStorePath(cfg.at("store").get<std::string>()).string());
-            auto source = vc::fiber_graph::makeScaffoldNeighbourSource(std::move(strips.samples),
-                "sign_run " + strips.signRun + " strip_run " + strips.stripRun, strips.volume, strips.coordinateSpace,
-                kProfile.normals.neighbours.variant.radius);
-            neighbourSeconds = seconds(started);
-            return source;
-        });
     {
         openSeconds = seconds(readStarted);
         const auto txn = store.read();
@@ -442,6 +434,9 @@ int run(const std::string& configPath)
     std::vector<ScaffoldConstraint> measured;
     double normalSeconds = 0, eventSeconds = 0, signSeconds = 0, measuredSeconds = 0;
     std::unique_ptr<vc::lasagna::LasagnaNormalSampler> sampler;
+    vc::fiber_graph::ScaffoldNeighbourSource neighbourSource;
+    std::once_flag neighbourOnce;
+    std::int64_t neighbourPieces = 0;
     std::mutex samplerMutex;
     ScaffoldWindingDistances distances;
     if (measure) {
@@ -449,10 +444,8 @@ int run(const std::string& configPath)
         eventOptions = eventOptionsFrom(cfg);
         normalOptions->cache = &derivedCache;
         eventOptions->cache = &derivedCache;
-        if (persist) {
-            normalOptions->sink = &cacheSink;
-            eventOptions->sink = &cacheSink;
-        }
+        normalOptions->sink = &cacheSink;
+        eventOptions->sink = &cacheSink;
         measuredOptions = measuredOptionsFrom(cfg);
         signOptions = signOptionsFrom(cfg);
         measuredOptions->confidence = signOptions->sign;
@@ -511,7 +504,6 @@ int run(const std::string& configPath)
         // every vertex, weighted by its presence, pulls the strip normals.
         // The annotation's anchors still win at the nodes they fix.
         ScaffoldAxisSampler axisSampler;
-        vc::fiber_graph::ScaffoldNeighbourSource neighbourSource;
         const auto normalSource = normalSourceFrom(cfg);
         std::shared_ptr<vc::lasagna::LasagnaDataset> predictionDataset, sheetDataset;
         std::shared_ptr<vc::lasagna::LasagnaNormalSampler> sheetSampler;
@@ -565,10 +557,27 @@ int run(const std::string& configPath)
             neighbour.fieldCrossings = section.value("field_crossings", neighbour.fieldCrossings);
             neighbour.scaffoldCrossings = section.value("scaffold_crossings", neighbour.scaffoldCrossings);
             neighbour.crossing.weight = section.value("crossing_weight", neighbour.crossing.weight);
-            neighbourSource = neighbourOpening.get();
-            neighbour.field = neighbourSource.field.get();
-            neighbour.identity = neighbourSource.identity;
-            neighbour.volume = neighbourSource.volume;
+            // The identity is the runs': known without reading a sample. The field is
+            // opened on the first cache miss, over the scaffold's region only.
+            const auto store = section.contains("sign_store") ? section.at("sign_store").get<std::string>()
+                : vc::fiber_graph::scaffoldNeighbourSignStorePath(cfg.at("store").get<std::string>()).string();
+            const auto runs = vc::fiber_tracer::signedStripRuns(store,
+                section.contains("sign_run") ? std::optional<std::string>(section.at("sign_run").get<std::string>())
+                                             : std::nullopt);
+            neighbour.identity = vc::fiber_graph::scaffoldNeighbourIdentity(runs.signRun, runs.stripRun);
+            neighbour.volume = runs.volume;
+            neighbour.open = [&, section, store, radius = neighbour.variant.radius]() -> const vc::fiber_tracer::FiberNeighbourField* {
+                std::call_once(neighbourOnce, [&] {
+                    const auto started = Clock::now();
+                    auto strips = signedStripsFrom(section, store, graph, radius);
+                    neighbourSource = vc::fiber_graph::makeScaffoldNeighbourSource(std::move(strips.samples),
+                        vc::fiber_graph::scaffoldNeighbourIdentity(strips.signRun, strips.stripRun), strips.volume,
+                        strips.coordinateSpace, radius);
+                    neighbourPieces = std::int64_t(strips.fibers.size());
+                    neighbourSeconds = seconds(started);
+                });
+                return neighbourSource.field.get();
+            };
         } else if (normalSource != "geometry") {
             throw std::invalid_argument("normals.source must be geometry, fused or neighbours");
         }
@@ -608,7 +617,9 @@ int run(const std::string& configPath)
             throw std::invalid_argument("field_comparison needs constraints.enabled: it uses the run's normals and signs");
         const auto section = cfg.at("field_comparison");
         const auto started = Clock::now();
-        auto file = signedStripsFrom(section, {});
+        // Only the volume's samples that can cross a scaffold fiber: a crossing lies within
+        // the event distance of both lines.
+        auto file = signedStripsFrom(section, {}, graph, eventOptions->maximumDistance);
         vc::objects::OpenOptions storeOptions;
         storeOptions.readOnly = true;
         auto store = vc::objects::ObjectCollection::open(section.at("winding_store").get<std::string>(), storeOptions);
@@ -616,7 +627,7 @@ int run(const std::string& configPath)
         const std::string run = vc::objects::selectFiberGraphRun(store, txn, "winding",
             section.contains("winding_run") ? std::optional<std::string>(section.at("winding_run").get<std::string>())
                                             : std::nullopt);
-        const auto solved = vc::objects::readFiberGraphResultColumns(store, txn, run);
+        const auto solved = vc::objects::readFiberGraphResultColumns(store, txn, run, file.fibers);
         // Columns: family, enabled, normal_sign, selected_winding, component.
         std::map<vc::objects::FiberGraphUuid, std::size_t> rowOf;
         for (std::size_t r = 0; r < solved.fiberUuids.size(); ++r) rowOf[solved.fiberUuids[r]] = r;
@@ -762,6 +773,32 @@ int run(const std::string& configPath)
                        {"violated_constraints", result.violatedConstraints},
                        {"violated_arcs", result.violatedArcs},
                        {"solve_seconds", result.seconds}}},
+        // violations: the constraints per source (map link or measured), kind and asserted
+        // whole-fiber step (the bound of a sign constraint), with what the solve left of them:
+        // met, off by 1, 2, or 3 and more windings.
+        {"violations", [&] {
+             struct Group { std::int64_t constraints = 0, met = 0, off1 = 0, off2 = 0, off3 = 0; double weight = 0, metWeight = 0; };
+             std::map<std::tuple<bool, int, std::int64_t>, Group> groups;
+             for (std::size_t i = 0; i < result.constraints.size(); ++i) {
+                 const auto& c = result.constraints[i];
+                 auto& g = groups[{c.link >= 0, int(c.kind), c.target}];
+                 const double r = result.constraintResidual[i];
+                 ++g.constraints;
+                 g.weight += c.weight;
+                 if (r == 0) { ++g.met; g.metWeight += c.weight; }
+                 else if (r <= 1) ++g.off1;
+                 else if (r <= 2) ++g.off2;
+                 else ++g.off3;
+             }
+             Json rows = Json::array();
+             for (const auto& [key, g] : groups)
+                 rows.push_back({{"source", std::get<0>(key) ? "map_link" : "measured"},
+                                 {"kind", vc::fiber_graph::scaffoldConstraintKindName(ScaffoldConstraintKind(std::get<1>(key)))},
+                                 {"target", std::get<2>(key)}, {"constraints", g.constraints}, {"met", g.met},
+                                 {"off_by_1", g.off1}, {"off_by_2", g.off2}, {"off_by_3_or_more", g.off3},
+                                 {"weight", g.weight}, {"met_weight", g.metWeight}});
+             return rows;
+         }()},
         {"quantization", Json{{"scale", result.quantization.scale},
                               {"original_arcs", std::int64_t(result.quantization.originalArcs)},
                               {"retained_arcs", std::int64_t(result.quantization.retainedArcs)},
@@ -785,6 +822,7 @@ int run(const std::string& configPath)
                          {"approvals_read_seconds", approvalSeconds},
                          {"cache_read_seconds", cacheSeconds},
                          {"neighbour_open_seconds", neighbourSeconds},
+                         {"neighbour_pieces_read", neighbourPieces},
                          {"winding_dataset_open_seconds", datasetSeconds},
                          {"winding_seconds", windingSeconds},
                          {"geometry_seconds", geometrySeconds},
@@ -912,6 +950,28 @@ int run(const std::string& configPath)
                                             measuredReport.signOnApprovedNormals}};
     }
 
+    // The derived rows this run computed, cached for the next one: every run writes them.
+    double cacheWriteSeconds = 0;
+    if (!cacheSink.normals.empty() || !cacheSink.crossings.empty()) {
+        const auto cacheStarted = Clock::now();
+        auto txn = store.write();
+        if (!cacheSink.normals.empty()) {
+            std::vector<vc::objects::ExtensionRow> values;
+            for (const auto& row : cacheSink.normals) values.push_back(vc::objects::fiberScaffoldNormalsRow(row));
+            store.createExtensionTable(txn, vc::objects::fiberScaffoldNormalsTable());
+            store.appendExtensionRows(txn, vc::objects::kFiberScaffoldNormalsTable, values);
+        }
+        if (!cacheSink.crossings.empty()) {
+            std::vector<vc::objects::ExtensionRow> values;
+            for (const auto& row : cacheSink.crossings) values.push_back(vc::objects::fiberScaffoldCrossingsRow(row));
+            store.createExtensionTable(txn, vc::objects::fiberScaffoldCrossingsTable());
+            store.appendExtensionRows(txn, vc::objects::kFiberScaffoldCrossingsTable, values);
+        }
+        txn.commit();
+        cacheWriteSeconds = seconds(cacheStarted);
+    }
+    summary["timings"]["cache_write_seconds"] = cacheWriteSeconds;
+
     if (persist) {
         const auto persistStarted = Clock::now();
         ScaffoldRunRecord record;
@@ -954,18 +1014,6 @@ int run(const std::string& configPath)
         auto txn = store.write();
         for (const auto& table : rows.tables) store.createExtensionTable(txn, table);
         for (const auto& [table, values] : rows.rows) store.appendExtensionRows(txn, table, values);
-        if (!cacheSink.normals.empty()) {
-            std::vector<vc::objects::ExtensionRow> values;
-            for (const auto& row : cacheSink.normals) values.push_back(vc::objects::fiberScaffoldNormalsRow(row));
-            store.createExtensionTable(txn, vc::objects::fiberScaffoldNormalsTable());
-            store.appendExtensionRows(txn, vc::objects::kFiberScaffoldNormalsTable, values);
-        }
-        if (!cacheSink.crossings.empty()) {
-            std::vector<vc::objects::ExtensionRow> values;
-            for (const auto& row : cacheSink.crossings) values.push_back(vc::objects::fiberScaffoldCrossingsRow(row));
-            store.createExtensionTable(txn, vc::objects::fiberScaffoldCrossingsTable());
-            store.appendExtensionRows(txn, vc::objects::kFiberScaffoldCrossingsTable, values);
-        }
         txn.commit();
         summary["run_uuid"] = record.runUuid;
         persistSeconds = seconds(persistStarted);

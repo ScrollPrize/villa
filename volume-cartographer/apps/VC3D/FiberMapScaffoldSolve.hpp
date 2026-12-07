@@ -179,18 +179,6 @@ public:
     using AxisSamplerResolver = std::function<AxisSamplerOpener()>;
     void setAxisSampler(AxisSamplerResolver);
 
-    // The signed strip normals a neighbours run reads: the volume's sign store
-    // (or a link to it) next to the fiber store under the name
-    // scaffoldNeighbourSignStorePath gives. Fixed for now; the run is refused
-    // when it is missing. The opened field, kept between runs and re-read when
-    // the store changed.
-    struct NeighbourNormals {
-        std::mutex mutex;
-        std::filesystem::path path;
-        std::filesystem::file_time_type written{};
-        vc::fiber_graph::ScaffoldNeighbourSource source;
-    };
-
     // What earlier runs read from the fiber store, kept for the next one: the
     // fibers (a version is read once) and the derived rows (read once, then
     // added to by what each run computes and saves). For one store; another
@@ -264,7 +252,6 @@ private:
     QFutureWatcher<void>* _watcher = nullptr;
     WindingSamplerResolver _windingSampler;
     AxisSamplerResolver _axisSampler;
-    std::shared_ptr<NeighbourNormals> _neighbours;
     std::shared_ptr<KeptReads> _kept;
 };
 

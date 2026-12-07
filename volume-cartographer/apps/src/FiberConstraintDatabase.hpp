@@ -75,7 +75,7 @@ struct FiberConstraintDatabaseOptions {
     // (vc_object_store objects/FiberStripSamples.hpp) with a spatial cell index of
     // stripCellSize; null writes none. Samples without a valid normal are absent.
     const std::vector<std::vector<vc::fiber_tracer::FiberStripSample>>* stripSamples=nullptr;
-    double stripSpacing=16.,stripCellSize=384.;
+    double stripSpacing=16.,stripCellSize=128.;
     // The neighbours run (and its store) whose inferred normals the strip solve
     // used, recorded as the extraction run's `neighbour_normals` input.
     std::optional<std::pair<std::string,vc::objects::ExtensionSource>> neighbourInput;

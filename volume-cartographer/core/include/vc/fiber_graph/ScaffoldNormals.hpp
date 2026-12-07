@@ -114,12 +114,18 @@ using ScaffoldAxisSampler =
 // anchored fiber.
 struct ScaffoldNeighbourSource {
     std::shared_ptr<const fiber_tracer::FiberNeighbourField> field;
-    // What the field is, for the cache: the sign run and the sample count.
+    // What the field is, for the cache: its sign and strip runs (a region read
+    // of the same runs is the same field around the fibers it covers).
     std::string identity;
     // The frame its points are in: the volume's UUID, at scale 1.
     std::string volume;
     std::string coordinateSpace;
 };
+// The cache identity of a sign store's signed strips: its two runs.
+[[nodiscard]] inline std::string scaffoldNeighbourIdentity(const std::string& signRun, const std::string& stripRun)
+{
+    return "sign_run " + signRun + " strip_run " + stripRun;
+}
 [[nodiscard]] ScaffoldNeighbourSource makeScaffoldNeighbourSource(std::vector<std::vector<fiber_tracer::FiberStripSample>> signedSamples,
                                                                   std::string identity, std::string volume,
                                                                   std::string coordinateSpace, double radius = 384.0);
@@ -130,8 +136,13 @@ struct ScaffoldNeighbourSource {
 // contact measured in the frame of the isotropic first estimate where the
 // fiber carries no prediction axis.
 struct ScaffoldNeighbourOptions {
-    // Null: no neighbour normals.
+    // The field, or `open`, which opens it the first time a fiber needs it: a run
+    // whose normals the cache answers never reads it. Neither: no neighbour normals.
     const fiber_tracer::FiberNeighbourField* field = nullptr;
+    std::function<const fiber_tracer::FiberNeighbourField*()> open;
+    [[nodiscard]] bool enabled() const { return field != nullptr || bool(open); }
+    [[nodiscard]] const fiber_tracer::FiberNeighbourField* resolve() const { return field ? field : open ? open() : nullptr; }
+    // What the field is, for the cache key: the same for any region read of it.
     std::string identity;
     // The volume the field's points are voxels of. A run in another frame is
     // refused: nothing maps the field there.

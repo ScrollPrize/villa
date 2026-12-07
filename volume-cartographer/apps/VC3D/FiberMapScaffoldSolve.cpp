@@ -163,11 +163,14 @@ struct ScaffoldSolveController::SolveJob {
     vc::fiber_graph::ScaffoldCacheSink cacheSink;
     // What the fused run's prediction is called; empty when it reads none.
     std::string predictionIdentity;
-    // A neighbours run: the signed strip samples next to the fiber store,
-    // and the controller's opened copy of them (kept between runs).
+    // A neighbours run: the volume's sign store (or a link to it) next to the
+    // fiber store under the name scaffoldNeighbourSignStorePath gives; the run is
+    // refused when it is missing. Its runs key the normals cache; its samples are
+    // read only when a fiber misses the cache, and only around the scaffold.
     std::filesystem::path neighbourPath;
-    std::shared_ptr<ScaffoldSolveController::NeighbourNormals> neighbours;
+    std::optional<vc::fiber_tracer::SignedStripRuns> neighbourRuns;
     vc::fiber_graph::ScaffoldNeighbourSource neighbourSource;
+    std::once_flag neighbourOnce;
     // The controller's reads of this store (only one job runs at a time).
     std::shared_ptr<ScaffoldSolveController::KeptReads> kept;
     // Seconds per part of the run, for the log.
@@ -191,7 +194,6 @@ struct ScaffoldSolveController::KeptReads {
 ScaffoldSolveController::ScaffoldSolveController(CState* state, QObject* parent)
     : QObject(parent)
     , _state(state)
-    , _neighbours(std::make_shared<NeighbourNormals>())
 {
 }
 
@@ -611,7 +613,6 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
     _job->openAxes = std::move(openAxes);
     if (request.profile.measureCrossings && request.profile.normalSource == "neighbours") {
         _job->neighbourPath = vc::fiber_graph::scaffoldNeighbourSignStorePath(session->path(*store));
-        _job->neighbours = _neighbours;
     }
     if (const auto path = session->path(*store); !_kept || _kept->store != path) {
         _kept = std::make_shared<KeptReads>();
@@ -634,7 +635,6 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
     auto job = _job;
     _watcher->setFuture(QtConcurrent::run(&job->pool, [job]() {
         try {
-            std::future<vc::fiber_graph::ScaffoldNeighbourSource> neighbourOpening;
             auto lapStarted = std::chrono::steady_clock::now();
             const auto lap = [&](const char* name) {
                 const auto now = std::chrono::steady_clock::now();
@@ -680,28 +680,10 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                 }
                 job->monitor.checkpoint();
                 if (job->request.profile.normalSource == "neighbours") {
-                    // Read once and kept: the file is the whole volume's
-                    // normals, and a second run reads the same one.
-                    std::error_code missing;
-                    const auto written = std::filesystem::last_write_time(job->neighbourPath, missing);
-                    if (missing)
+                    if (!std::filesystem::exists(job->neighbourPath))
                         throw std::runtime_error("No full-volume normals next to the fiber store: " +
                                                  job->neighbourPath.string() + " is missing.");
-                    // Beside the read of the fibers: neither needs the other.
-                    neighbourOpening = std::async(std::launch::async, [job, written] {
-                        const std::lock_guard<std::mutex> guard(job->neighbours->mutex);
-                        if (!job->neighbours->source.field || job->neighbours->path != job->neighbourPath ||
-                            job->neighbours->written != written) {
-                            job->neighbours->source = {};
-                            auto strips = vc::fiber_tracer::readSignedStripField(job->neighbourPath);
-                            job->neighbours->source = vc::fiber_graph::makeScaffoldNeighbourSource(
-                                std::move(strips.samples), "sign_run " + strips.signRun + " strip_run " + strips.stripRun,
-                                strips.volume, strips.coordinateSpace);
-                            job->neighbours->path = job->neighbourPath;
-                            job->neighbours->written = written;
-                        }
-                        return job->neighbours->source;
-                    });
+                    job->neighbourRuns = vc::fiber_tracer::signedStripRuns(job->neighbourPath);
                 }
                 job->monitor.checkpoint();
             }
@@ -748,14 +730,27 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                 std::vector<ScaffoldCrossing> crossings;
                 ScaffoldRunStages stages;
                 if (job->request.profile.measureCrossings) {
-                    if (neighbourOpening.valid()) job->neighbourSource = neighbourOpening.get();
-                    lap("full-volume normals");
                     normalOptions.cache = &cache;
                     normalOptions.sink = &job->cacheSink;
                     normalOptions.predictionIdentity = job->predictionIdentity;
-                    normalOptions.neighbours.field = job->neighbourSource.field.get();
-                    normalOptions.neighbours.identity = job->neighbourSource.identity;
-                    normalOptions.neighbours.volume = job->neighbourSource.volume;
+                    if (job->neighbourRuns) {
+                        normalOptions.neighbours.identity = vc::fiber_graph::scaffoldNeighbourIdentity(
+                            job->neighbourRuns->signRun, job->neighbourRuns->stripRun);
+                        normalOptions.neighbours.volume = job->neighbourRuns->volume;
+                        normalOptions.neighbours.open = [job, &graph, radius = normalOptions.neighbours.variant.radius]()
+                            -> const vc::fiber_tracer::FiberNeighbourField* {
+                            std::call_once(job->neighbourOnce, [&] {
+                                const auto region = vc::fiber_tracer::stripRegion(graph.linePoints, radius);
+                                auto strips = vc::fiber_tracer::readSignedStripField(job->neighbourPath,
+                                    job->neighbourRuns->signRun, job->neighbourRuns->stripRun, &region);
+                                job->neighbourSource = vc::fiber_graph::makeScaffoldNeighbourSource(
+                                    std::move(strips.samples),
+                                    vc::fiber_graph::scaffoldNeighbourIdentity(strips.signRun, strips.stripRun),
+                                    strips.volume, strips.coordinateSpace, radius);
+                            });
+                            return job->neighbourSource.field.get();
+                        };
+                    }
                     eventOptions.cache = &cache;
                     eventOptions.sink = &job->cacheSink;
                     normalOptions.workers = options.workers;
@@ -863,7 +858,7 @@ void ScaffoldSolveController::startSolve(const ScaffoldSolveRequest& request)
                                         .arg(measuredReport.used)
                                         .arg(measuredReport.enclosureArcs)
                                         .arg(signs.decided);
-                if (normals && normalOptions.neighbours.field)
+                if (normals && normalOptions.neighbours.enabled())
                     job->summary += QObject::tr("; full-volume neighbours faced %1 fibers and answered %2 of %3 \n"
                                                 "samples")
                                         .arg(normals->report().neighbourFacedFibers)
