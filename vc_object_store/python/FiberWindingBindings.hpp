@@ -3,8 +3,13 @@
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
+#include "vc_object_store/geometry/FiberTokenPooling.hpp"
+#include "vc_object_store/geometry/FiberCrossingSampler.hpp"
 #include "FiberUvEventBindings.hpp"
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+#include <nanobind/stl/string.h>
 #include <memory>
 #include <optional>
 
@@ -66,6 +71,88 @@ template<class Label>nb::dict windingTargets(const PyPackedWindingGeometry& self
 
 void bindFiberWinding(nb::module_& module){
     using namespace nb::literals;
+    {
+        using Sampler=vc::geometry::FiberCrossingSampler;
+        const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
+            using T=typename std::decay_t<decltype(values)>::value_type;
+            auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
+            nb::capsule owner(held.release(),[](void* p)noexcept{delete static_cast<std::vector<T>*>(p);});
+            return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
+        };
+        nb::class_<Sampler>(module,"FiberCrossingSampler",
+            "Training samples of fiber crossings streamed from a dinovol embedding "
+            "(vc_object_store/geometry/FiberCrossingSampler.hpp).")
+            .def("__init__",[](Sampler* self,const std::string& embedding,WindingI64 fiberOffset,
+                               nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
+                               WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
+                               double levelScale,double levelOffset,size_t workers,size_t readerThreads,double memoryFraction){
+                if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
+                    throw std::invalid_argument("expected XYZ triples");
+                vc::geometry::FiberCrossingSet set;
+                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
+                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
+                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
+                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
+                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
+                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                nb::gil_scoped_release release;
+                new(self) Sampler(embedding,std::move(set),levelScale,levelOffset,workers,readerThreads,memoryFraction);
+            },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
+              "level_scale"_a,"level_offset"_a,"workers"_a=32,"reader_threads"_a=16,"memory_fraction"_a=.5)
+            .def("token_crops",[owned](const Sampler& self,WindingI64 crossings,int64_t crop,double sigmaTokens){
+                vc::geometry::TokenCropBatch batch;
+                {nb::gil_scoped_release release;batch=self.tokenCrops({crossings.data(),crossings.shape(0)},crop,sigmaTokens);}
+                const size_t n=crossings.shape(0),cells=size_t(crop*crop*crop),channels=size_t(batch.channels);
+                nb::dict out;
+                out["tokens"]=owned(std::move(batch.tokens),{n,cells,channels});
+                out["scale"]=owned(std::move(batch.scale),{n,cells});
+                out["geometry"]=owned(std::move(batch.geometry),{n,cells,6});
+                return out;
+            },"crossings"_a,"crop"_a=12,"sigma_tokens"_a=1.)
+            .def("dense_rays",[owned](const Sampler& self,WindingI64 crossings,int64_t samples,double from,double to){
+                vc::geometry::DenseRayBatch batch;
+                {nb::gil_scoped_release release;batch=self.denseRays({crossings.data(),crossings.shape(0)},samples,from,to);}
+                return owned(std::move(batch.values),{size_t(crossings.shape(0)),size_t(samples),size_t(batch.channels)});
+            },"crossings"_a,"samples"_a=48,"from"_a=-.5,"to"_a=1.5)
+            .def("__len__",&Sampler::size);
+    }
+    module.def("pool_fiber_tokens",[](const std::string& embedding,WindingI64 fiberOffset,
+                                      nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
+                                      WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
+                                      double levelScale,double levelOffset,int64_t window,
+                                      const std::vector<std::tuple<std::string,double,double>>& masks,double reach,
+                                      size_t workers,size_t readerThreads,size_t slabChunkRows){
+        if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
+            throw std::invalid_argument("expected XYZ triples");
+        vc::geometry::FiberTokenPoolingInput input{
+            {fiberOffset.data(),fiberOffset.shape(0)},{fiberXyz.data(),fiberXyz.shape(0)*3},
+            {inner.data(),inner.shape(0)},{outer.data(),outer.shape(0)},
+            {anchorInner.data(),anchorInner.shape(0)*3},{anchorOuter.data(),anchorOuter.shape(0)*3}};
+        vc::geometry::FiberTokenPoolingOptions options;
+        options.levelScale=levelScale;options.levelOffset=levelOffset;options.window=window;
+        using Kind=vc::geometry::FiberTokenMask::Kind;
+        options.masks.clear();
+        for(const auto& [kind,sigma,t]:masks){
+            const Kind k=kind=="inner"?Kind::Inner:kind=="outer"?Kind::Outer:kind=="connector"?Kind::Connector:
+                         kind=="connector_point"?Kind::ConnectorPoint:
+                         throw std::invalid_argument("mask kind must be inner, outer, connector or connector_point");
+            options.masks.push_back({k,sigma,t});
+        }
+        options.reach=reach;options.workers=workers;
+        options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;
+        vc::geometry::FiberTokenPoolingResult result;
+        {nb::gil_scoped_release release;result=vc::geometry::poolFiberTokens(embedding,input,options);}
+        const size_t n=inner.shape(0),channels=size_t(result.channels),pools=options.masks.size();
+        auto owned=std::make_unique<std::vector<float>>(std::move(result.features));
+        float* data=owned->data();
+        nb::capsule owner(owned.release(),[](void* p)noexcept{delete static_cast<std::vector<float>*>(p);});
+        return nb::ndarray<nb::numpy,float,nb::ndim<3>>(data,{n,pools,channels},owner);
+    },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
+      "level_scale"_a,"level_offset"_a,"window"_a,"masks"_a,"reach"_a=4.,"workers"_a=32,
+      "reader_threads"_a=32,"slab_chunk_rows"_a=8,
+      "Pooled token features of fiber crossings from a dinovol embedding (vc_object_store/geometry/FiberTokenPooling.hpp): "
+      "crossings x masks x channels, float32. masks: (kind, sigma in tokens, t) with kind inner, outer, "
+      "connector or connector_point (at fraction t from the inner to the outer anchor).");
     using Seam=vc::geometry::WindingSeam;
     module.def("pack_winding_geometry",[](WindingI64 offsets,WindingXYZ xyz,WindingXYZ axis,
                                          double angle,int handedness,int64_t firstOwner,size_t workers){
@@ -181,6 +268,10 @@ void bindFiberWinding(nb::module_& module){
                 result["event_measured"]=uvOwnedColumn(std::move(output.eventMeasured),output.events);
                 result["event_distance"]=uvOwnedColumn(std::move(output.eventDistance),output.events);
                 result["event_weight"]=uvOwnedColumn(std::move(output.eventWeight),output.events);
+                result["event_row"]=uvOwnedColumn(std::move(output.eventRow),output.events);
+                result["event_transport"]=uvOwnedColumn(std::move(output.eventTransport),output.events);
+                // Flat: xyz on input a, then on input b, per event.
+                result["event_anchors"]=uvOwnedColumn(std::move(output.eventAnchors),output.events*6);
             }
             if(enclosures){
                 result["enclosure_a"]=uvOwnedColumn(std::move(output.enclosureA),output.enclosureArcs);

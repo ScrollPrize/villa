@@ -414,9 +414,21 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign):
 
     Every constraint is (a, b, target, weight, side) in node order: side 0 states the step b - a
     equals the target, +1 that it is at least the target, -1 at most (the one-sided sign
-    constraints)."""
+    constraints).
+
+    ``distance_override`` (optional): an .npz with ``row`` (rows of the constraint graph) and
+    ``distance`` (turns) that replace those rows' measured winding distances, e.g. a classifier's."""
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
+    distance=graph.distance
+    if config.get('distance_override'):
+        override=np.load(config['distance_override'])
+        rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
+        if len(rows)!=len(values) or (len(rows) and (rows.min()<0 or rows.max()>=len(distance))):
+            raise ValueError('distance_override rows must index the constraint graph')
+        if not np.isfinite(values).all() or (values<0).any():raise ValueError('distance_override distances must be finite and >= 0')
+        distance=np.array(distance,np.float64,copy=True);distance[rows]=values
+        counts['distance_override']=int(len(rows))
     def part(a,b,target,weight,side=None):
         a=np.asarray(a,np.int64)
         parts.append(dict(a=a,b=np.asarray(b,np.int64),target=np.asarray(target,np.int64),weight=np.asarray(weight,np.float64),
@@ -432,7 +444,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign):
             alternative=np.ascontiguousarray(graph.crossing_alternative,dtype=np.float64)
         g=_geometry(paths).prepare_winding_graph(
             graph.i,graph.j,np.ascontiguousarray(paths.graph_index,dtype=np.int64),family,normal_sign,
-            graph.arc_a,graph.arc_b,graph.distance,graph.parallel,
+            graph.arc_a,graph.arc_b,distance,graph.parallel,
             graph.normal_a,graph.normal_b,graph.connector,graph.valid_a,graph.valid_b,graph.valid_connector,
             crossing_findings=findings,crossing_alternative=alternative,
             lasagna_winding_scale=float(config.get('lasagna_winding_scale',1.)),

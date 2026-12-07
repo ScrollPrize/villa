@@ -192,7 +192,7 @@ endif()
 # The detectors. Only TrackCrossings.cpp uses OpenMP, so the rest is compiled
 # once, and each copy of vc_object_links below is built from these objects.
 add_library(vc_object_links_objects OBJECT
-    CtSheetNormal.cpp
+    CtSheetNormal.cpp geometry/FiberTokenPooling.cpp geometry/FiberCrossingSampler.cpp
     linking/LinkCandidates.cpp linking/SurfaceOverlap.cpp linking/FiberSurface.cpp
     linking/TrackTrack.cpp linking/StoredGeometry.cpp linking/LineSurface.cpp
     linking/TrackSurface.cpp linking/PointCollectionSurface.cpp linking/LinkObjects.cpp)
