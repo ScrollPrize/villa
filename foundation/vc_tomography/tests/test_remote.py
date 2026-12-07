@@ -483,7 +483,6 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     # Also test vc_tomography_reconstruct CLI on the local mosaic with OME-Zarr (float32 + vc-delta3d uint8),
     # --bin 2, --set angle_bin=2, --levels 2, and --previews
     import subprocess
-    from PIL import Image
     from tests.helpers import find_tool
 
     tool = find_tool("vc_tomography_reconstruct")
@@ -524,6 +523,7 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         assert (run_dir / "preview_mid.png").is_file()
         # preview_mid.png is read back from volume_uint8.zarr (decoding vc-delta3d!):
         # corner pixel (0, 0) lies outside both tile discs -> exact 0 even though u8_window[0] = -50 < 0!
+        Image = pytest.importorskip("PIL.Image")                          # (Pillow: the previews extra, not the test one)
         mid_png = np.asarray(Image.open(run_dir / "preview_mid.png"))
         assert mid_png.shape == tuple(manifest["shape_zyx"][1:])
         assert int(mid_png[0, 0]) == 0
