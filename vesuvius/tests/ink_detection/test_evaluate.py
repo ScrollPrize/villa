@@ -67,6 +67,59 @@ def test_float_maps_score_like_their_uint8_version():
     )
 
 
+def test_float_maps_cut_balanced_accuracy_at_one_half():
+    labels, prediction = _scene()
+    ink, blank = build_truth(labels)
+    as_float = prediction.astype(np.float32) / 255.0
+    expected = score_map(prediction, ink, blank).balanced_accuracy_mid
+    assert score_map(as_float, ink, blank).balanced_accuracy_mid == expected
+    # A map that only spans 0.2..0.6 is still cut at 0.5, not at 0.4.
+    narrow = 0.2 + 0.4 * as_float
+    truth = (labels > 0)
+    predicted = narrow >= 0.5
+    by_hand = 0.5 * (predicted[truth].mean() + (~predicted[~truth]).mean())
+    assert score_map(narrow, ink, blank).balanced_accuracy_mid == pytest.approx(
+        by_hand, abs=1e-12
+    )
+    assert by_hand != pytest.approx(
+        0.5 * ((narrow >= 0.4)[truth].mean() + (narrow < 0.4)[~truth].mean())
+    )
+
+
+def test_non_finite_pixels_are_left_out_with_a_warning():
+    labels, prediction = _scene()
+    ink, blank = build_truth(labels)
+    as_float = prediction.astype(np.float32) / 255.0
+    holed = as_float.copy()
+    holed[20:40:2, 10:110] = np.nan  # half of one stroke
+    holed[0, 0] = np.inf
+    bad = ~np.isfinite(holed)
+    with pytest.warns(UserWarning, match=f"{int(bad.sum())} scored pixels"):
+        scores = score_map(holed, ink, blank)
+    expected = score_map(as_float, ink & ~bad, blank & ~bad)
+    assert scores.roc_auc == pytest.approx(expected.roc_auc, abs=1e-12)
+    assert scores.ink_pixels == int((ink & ~bad).sum())
+    assert scores.blank_pixels == int((blank & ~bad).sum())
+    difference = tile_bootstrap_auc_difference(
+        holed, as_float, ink, blank, tile=32, samples=20
+    )
+    assert np.isfinite(difference["auc_difference"])
+
+
+def test_tile_histograms_sum_to_the_whole_map_histograms():
+    from vesuvius.ink_detection.evaluate import _tile_histograms, histograms
+
+    labels, prediction = _scene()
+    ink, blank = build_truth(labels)
+    for candidate in (prediction, prediction.astype(np.uint16) * 257,
+                      prediction.astype(np.float32) / 255.0):
+        ink_tiles, blank_tiles = _tile_histograms(candidate, ink, blank, 48)
+        ink_hist, blank_hist, _, _ = histograms(candidate, ink, blank)
+        assert ink_tiles.shape[0] == 9
+        assert np.array_equal(ink_tiles.sum(axis=0), ink_hist)
+        assert np.array_equal(blank_tiles.sum(axis=0), blank_hist)
+
+
 def test_centreline_truth_rewards_thin_maps():
     pytest.importorskip("skimage")
     labels, _ = _scene()

@@ -22,7 +22,10 @@ ink mask, dilated by ``--centreline-radius``) versus pixels farther than
 labels, whose thin maps a full-width mask under-rates.
 
 Scores are computed from per-threshold histograms: exact for uint8 and uint16
-maps; float maps are binned to 65,536 levels over their own range.
+maps; float maps are binned to 65,536 levels over their own range. Balanced
+accuracy is cut at half the dtype range for integer maps (128 for uint8) and at
+0.5 for float maps that lie in 0..1. Pixels where a float map is NaN or
+infinite are left out of every score, with a warning that counts them.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import json
 from pathlib import Path
 import sys
 from typing import Sequence
+import warnings
 
 import numpy as np
 
@@ -100,23 +104,66 @@ def load_image(path: str | Path) -> np.ndarray:
     return data
 
 
-def _levels(prediction: np.ndarray) -> tuple[np.ndarray, int, float, float]:
-    """Map scores to integer levels; returns (levels, n_levels, lo, hi)."""
+_BLOCK_ROWS = 1024
+
+
+def _levels(
+    prediction: np.ndarray,
+) -> tuple[np.ndarray, int, float, float, np.ndarray | None]:
+    """Map scores to integer levels.
+
+    Returns ``(levels, n_levels, lo, hi, finite)``. ``levels`` keeps the map's
+    own dtype for uint8 and uint16 and is uint16 for everything else, so a
+    whole-segment map is never widened to int64. ``finite`` is None unless
+    the map has NaN or infinite pixels; those must not be scored.
+    """
 
     if prediction.dtype == np.uint8:
-        return prediction.astype(np.int64), 256, 0.0, 255.0
+        return prediction, 256, 0.0, 255.0, None
     if prediction.dtype == np.uint16:
-        return prediction.astype(np.int64), 65536, 0.0, 65535.0
-    values = prediction.astype(np.float64)
-    finite = np.isfinite(values)
-    if not finite.any():
+        return prediction, 65536, 0.0, 65535.0, None
+    finite = np.isfinite(prediction)
+    all_finite = bool(finite.all())
+    if not all_finite and not finite.any():
         raise ValueError("prediction contains no finite values")
-    lo = float(values[finite].min())
-    hi = float(values[finite].max())
+    kept = prediction if all_finite else prediction[finite]
+    lo = float(kept.min())
+    hi = float(kept.max())
+    del kept
     scale = (hi - lo) or 1.0
-    values = np.where(finite, values, lo)
-    levels = np.rint((values - lo) / scale * 65535.0).astype(np.int64)
-    return levels, 65536, lo, hi
+    levels = np.empty(prediction.shape, dtype=np.uint16)
+    for start in range(0, prediction.shape[0], _BLOCK_ROWS):
+        stop = start + _BLOCK_ROWS
+        values = prediction[start:stop].astype(np.float64)
+        if not all_finite:
+            values = np.where(finite[start:stop], values, lo)
+        levels[start:stop] = np.rint((values - lo) / scale * 65535.0)
+    return levels, 65536, lo, hi, (None if all_finite else finite)
+
+
+def _drop_non_finite(
+    ink: np.ndarray, blank: np.ndarray, finite: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray]:
+    if finite is None:
+        return ink, blank
+    dropped = int(np.count_nonzero((ink | blank) & ~finite))
+    if dropped:
+        warnings.warn(
+            f"{dropped} scored pixels are NaN or infinite in the prediction "
+            "and are left out of the scores",
+            stacklevel=3,
+        )
+    return ink & finite, blank & finite
+
+
+def _mid_level(dtype: np.dtype, n_levels: int, lo: float, hi: float) -> int:
+    """First level counted as ink for the balanced-accuracy cut."""
+
+    if np.issubdtype(dtype, np.floating) and lo >= 0.0 and hi <= 1.0:
+        scale = (hi - lo) or 1.0
+        level = int(np.ceil((0.5 - lo) / scale * (n_levels - 1) - 1e-9))
+        return min(max(level, 0), n_levels)
+    return n_levels // 2
 
 
 def build_truth(
@@ -166,7 +213,8 @@ def histograms(
         raise ValueError(
             f"prediction shape {prediction.shape} != labels shape {ink.shape}"
         )
-    levels, n_levels, lo, hi = _levels(np.asarray(prediction))
+    levels, n_levels, lo, hi, finite = _levels(np.asarray(prediction))
+    ink, blank = _drop_non_finite(ink, blank, finite)
     ink_hist = np.bincount(levels[ink], minlength=n_levels).astype(np.float64)
     blank_hist = np.bincount(levels[blank], minlength=n_levels).astype(np.float64)
     return ink_hist, blank_hist, lo, hi
@@ -177,7 +225,15 @@ def scores_from_histograms(
     blank_hist: np.ndarray,
     lo: float = 0.0,
     hi: float | None = None,
+    *,
+    mid_level: int | None = None,
 ) -> InkScores:
+    """Scores from per-level counts.
+
+    ``mid_level`` is the first level counted as ink for balanced accuracy;
+    the default is half the level range.
+    """
+
     n_levels = ink_hist.size
     if hi is None:
         hi = float(n_levels - 1)
@@ -214,7 +270,8 @@ def scores_from_histograms(
     best = int(np.nanargmax(f05))
     level = n_levels - 1 - best
     threshold = lo + (hi - lo) * level / (n_levels - 1)
-    mid = n_levels // 2  # predicted ink = level >= mid
+    # predicted ink = level >= mid
+    mid = n_levels // 2 if mid_level is None else int(mid_level)
     tpr_mid = ink_hist[mid:].sum() / positives
     tnr_mid = blank_hist[:mid].sum() / negatives
     return InkScores(
@@ -231,26 +288,38 @@ def scores_from_histograms(
 def score_map(
     prediction: np.ndarray, ink: np.ndarray, blank: np.ndarray
 ) -> InkScores:
+    prediction = np.asarray(prediction)
     ink_hist, blank_hist, lo, hi = histograms(prediction, ink, blank)
-    return scores_from_histograms(ink_hist, blank_hist, lo, hi)
+    mid = _mid_level(prediction.dtype, ink_hist.size, lo, hi)
+    return scores_from_histograms(ink_hist, blank_hist, lo, hi, mid_level=mid)
 
 
 def _tile_histograms(
     prediction: np.ndarray, ink: np.ndarray, blank: np.ndarray, tile: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    levels, n_levels, _, _ = _levels(np.asarray(prediction))
+    levels, n_levels, _, _, finite = _levels(np.asarray(prediction))
+    if finite is not None:
+        ink, blank = ink & finite, blank & finite
     height, width = levels.shape
     tiles_y = -(-height // tile)
     tiles_x = -(-width // tile)
-    tile_id = (np.arange(height)[:, None] // tile) * tiles_x + (
-        np.arange(width)[None, :] // tile
-    )
-    n_tiles = tiles_y * tiles_x
-    flat = tile_id * n_levels + levels
-    size = n_tiles * n_levels
-    ink_h = np.bincount(flat[ink], minlength=size).reshape(n_tiles, n_levels)
-    blank_h = np.bincount(flat[blank], minlength=size).reshape(n_tiles, n_levels)
-    return ink_h.astype(np.float64), blank_h.astype(np.float64)
+    size = tiles_y * tiles_x * n_levels
+
+    def counts(mask: np.ndarray) -> np.ndarray:
+        # Row blocks, and only the scored pixels of each: memory follows the
+        # labelled area, not the size of the segment.
+        total = np.zeros(size, dtype=np.int64)
+        for start in range(0, height, _BLOCK_ROWS):
+            block = mask[start : start + _BLOCK_ROWS]
+            rows, cols = np.nonzero(block)
+            if rows.size == 0:
+                continue
+            tile_id = ((rows + start) // tile) * tiles_x + cols // tile
+            flat = tile_id * n_levels + levels[start : start + _BLOCK_ROWS][block]
+            total += np.bincount(flat, minlength=size)
+        return total.reshape(tiles_y * tiles_x, n_levels).astype(np.float64)
+
+    return counts(ink), counts(blank)
 
 
 def _auc(ink_hist: np.ndarray, blank_hist: np.ndarray) -> float:
