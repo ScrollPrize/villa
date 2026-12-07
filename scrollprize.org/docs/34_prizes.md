@@ -248,7 +248,7 @@ We evaluate predictions within a thin slab around the recto, and strongly favour
 
 * Submit via the [submission form](https://docs.google.com/forms/d/e/1FAIpQLSfrtktdthBIsrDoNmh5yY64Fu0MLX1EgkDoOph2WaaYP9v2hA/viewform) before the deadline.
 * Include: code, model weights, a script that runs inference on a whole volume or on a z-range of one (z-ROI), instructions for running it, and a short write-up of your method. List every volume and region used in training, with coordinates, so we can verify none overlaps a reserved region.
-* You don't need to find or point us to the letters yourself: we run your inference script on the evaluation data and look for text there. You don't need to submit segments or regions of interest.
+* You don't need to find or point us to the letters yourself: we run your inference script on the evaluation data and look for text there. You don't need to submit segments or regions of interest to evaluate on (but do list your training data, as above).
 * You may state a preferred slab thickness around the recto for rendering your predictions. We'll use it, but may also try others.
 * Your submission does not need to be open source when you submit it, but to be eligible, your code, model weights and training data must be publicly released under an open license by the deadline. Non-commercial licenses such as CC BY-NC 4.0 are fine.
 * The general [Terms and Conditions](#terms-and-conditions) at the bottom of this page also apply.
