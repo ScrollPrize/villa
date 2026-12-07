@@ -5,9 +5,14 @@
 
 #include "vc/core/util/InpaintSecondOpinion.hpp"
 
-#include <vc_reader/array.hpp>
 #include <vc_reader/transforms.hpp>
+#include <vc_reader/array.hpp>
 #include <vc_reader/zarr.hpp>
+
+#if defined(_WIN32)  // windows.h (pulled in on MinGW) defines near/far as empty macros
+#undef near
+#undef far
+#endif
 
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
@@ -311,9 +316,9 @@ std::vector<int> netCut(const std::vector<double>& D, int H, int W, int L, int s
         int best = 0;
         for (int l = 1; l < L; ++l) if (sv[l] < sv[best]) best = l;
         lab[i] = best;
-        double far = std::numeric_limits<double>::infinity();
-        for (int k = 0; k < L; ++k) if (std::abs(k - best) >= 6) far = std::min(far, sv[k]);
-        margin[i] = (far - sv[best]) / 8.0;
+        double farCost = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < L; ++k) if (std::abs(k - best) >= 6) farCost = std::min(farCost, sv[k]);
+        margin[i] = (farCost - sv[best]) / 8.0;
     }
     return lab;
 }
@@ -940,21 +945,21 @@ DriftResult runDrift(const Mask& v, const Field& T, const Mask& tv, VolumeSample
         for (int i : cells) mm(i / W - sy0, i % W - sx0) = 1;
         const Mask known = v.crop(sy0, sy1, sx0, sx1);
         // rim: traced cells within 2 steps (4-connected) of the hole
-        Mask near = mm;
+        Mask nearRim = mm;
         for (int step = 0; step < 2; ++step) {
-            Mask grown = near;
+            Mask grown = nearRim;
             for (int y = 0; y < h; ++y)
                 for (int x = 0; x < w; ++x)
-                    if (near(y, x)) {
+                    if (nearRim(y, x)) {
                         if (y > 0) grown(y - 1, x) = 1;
                         if (y + 1 < h) grown(y + 1, x) = 1;
                         if (x > 0) grown(y, x - 1) = 1;
                         if (x + 1 < w) grown(y, x + 1) = 1;
                     }
-            near = grown;
+            nearRim = grown;
         }
         Mask rim(h, w);
-        for (size_t i = 0; i < rim.m.size(); ++i) rim.m[i] = known.m[i] && !mm.m[i] && near.m[i];
+        for (size_t i = 0; i < rim.m.size(); ++i) rim.m[i] = known.m[i] && !mm.m[i] && nearRim.m[i];
         const Mask use = mm | rim;
         const Field Ts = T.crop(sy0, sy1, sx0, sx1);
         const Field nf = completedNormals(Ts, use);
