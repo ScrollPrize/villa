@@ -478,6 +478,11 @@ TEST_CASE("A cataloged PHerc0332 Lasagna dataset attaches only with the catalog,
     for (const auto& id : project->volumeIDs())
         frames.emplace_back(id, vc::project::annotationVolume(project.get(), *project->volume(id)));
     REQUIRE(frames.size() == 4);
+    CHECK_THROWS_AS((void)project->adoptCatalog(pherc0332Catalog(true, false)), std::runtime_error);
+    CHECK(project->catalog() == catalog);
+    const auto deferred = store.open({.deferResolution = true, .catalog = catalog});
+    REQUIRE(deferred->volumeIDs().empty());
+    CHECK_NOTHROW((void)deferred->adoptCatalog(pherc0332Catalog(true, false)));
 
     const auto reopened = store.open({.failOnRemoteError = true, .catalog = catalog});
     REQUIRE(reopened->volumeIDs().size() == frames.size());

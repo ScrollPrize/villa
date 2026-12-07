@@ -2698,8 +2698,17 @@ void LineAnnotationController::connectSessionEditing(LineAnnotationDialog* dialo
                 session.optimizedLineBeforeModeChange = session.optimizedLine;
                 session.branchesBeforeModeChange = session.branches;
                 session.fiberOptimizationMode = mode;
-                if (ensureDatasetForSession(session))
+                // The dataset prompts yield; a store update may discard the pane.
+                const auto owned = pane->session;
+                const auto paneOwnsSession = [&] {
+                    pane = paneForSurface(surfaceName);
+                    return pane && pane->session == owned;
+                };
+                if (ensureDatasetForSession(session) && paneOwnsSession())
                     startFiberModeOptimization(session, true, std::nullopt, true);
+                if (!paneOwnsSession()) {
+                    return;
+                }
                 if (session.taskState != LineAnnotationSession::TaskState::Running) {
                     session.fiberOptimizationMode =
                         session.fiberOptimizationModeBeforeTask;

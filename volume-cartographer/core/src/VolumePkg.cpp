@@ -1183,6 +1183,14 @@ const std::shared_ptr<const vcr::catalog::OpenDataManifest>& VolumePkg::adoptCat
                 : "The Open Data catalog lists volume " + id +
                       ", which this project opened without it. Reopen the project to attach Open Data volumes.");
     }
+    // An open volume listed only through its dataset (a Lasagna group) has no
+    // view, and a reopen skips it unless the catalog still lists it.
+    for (const auto& [id, volume] : loadedVolumes_) {
+        if (volume->isRemote() && vc::project::catalogNames(opts_.catalog.get(), volume->remoteUrl()) &&
+            !vc::project::catalogNames(catalog.get(), volume->remoteUrl()))
+            throw std::runtime_error("The refreshed Open Data catalog no longer lists volume " + id +
+                                     ". Reopen the project to attach the volumes it newly lists.");
+    }
     opts_.catalog = std::move(catalog);
     return opts_.catalog;
 }
