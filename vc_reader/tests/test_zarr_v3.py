@@ -1139,8 +1139,9 @@ class V3RemoteTests(RemoteFixtureCase):
             self.assertTrue(replaced)
 
         # 2. Cross-plan single-shard retained replacement must fail the later range after the first commits.
-        #    Chunks 1-17 are read in two ranges, split between the windows according to which settles
-        #    first: chunks 1-15 and 16-17, or chunks 1-16 and 17.
+        #    Chunks 1-18 are read in two ranges, split between the windows according to which settles
+        #    first: chunks 1-15 and 16-18, or chunks 1-17 and 18. The second window holds two chunks so
+        #    that it keeps a range of its own when it settles first.
         with self.subTest(case='cross_plan_single_shard_retained'):
             name = 'rev-cross-plan-retained'
             v1_data = np.arange(20 * 4, dtype=np.uint8).reshape(20, 4)
@@ -1173,7 +1174,7 @@ class V3RemoteTests(RemoteFixtureCase):
             self.server.request_hook = hook
             with ZarrReader.open(self.url + '/' + name, threads=1, memory_cache=None) as reader:
                 np.testing.assert_array_equal(reader[0:1, 0:4], v1_data[0:1, 0:4])
-                sels = [np.s_[y:y + 1, 0:4] for y in range(1, 18)]
+                sels = [np.s_[y:y + 1, 0:4] for y in range(1, 19)]
                 with self.assertRaisesRegex(RuntimeError, '412|changed'):
                     reader.read_many(sels)
             self.assertTrue(replaced)
