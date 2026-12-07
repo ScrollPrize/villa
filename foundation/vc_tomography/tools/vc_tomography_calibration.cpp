@@ -24,7 +24,8 @@
 // the time of a stored row within the frame, signed, if known for this camera configuration (0: not known, done
 // without); measured from a refill otherwise. --rows-from-middle: the camera's two halves are read at once, the row
 // time counted from the middle row to both ends; a row time not given is then measured from the frames between
-// scans at different heights where no refill gives it. --order N: of the detector map's polynomial (default 3; 0: no map). --radial-map: the map's
+// scans at different heights where no refill gives it. --order N: of the detector map's polynomial (default 3, and 0 for a scan alone, whose own
+// views do not determine a map; 0: no map). --radial-map: the map's
 // four terms of a lens' radial distortion solved as one unknown (a map of the third order): for scans compared
 // along the frames' edges alone.
 // --reduce N: measured on the frames at 1/2^N, from their JPEG 2000 codestreams or a store's level (--projections).

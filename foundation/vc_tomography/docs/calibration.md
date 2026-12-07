@@ -37,6 +37,9 @@ its field of view comes first; the other scans follow in the order they lie acro
 All parameters are solved together in one least-squares problem (Ceres, with a robust Huber loss):
 
 - **Detector map**: a third-order polynomial displacement of every pixel (lens distortion). `--order 0` disables it.
+  A scan alone gets no map unless `--order N` asks for one: its own views do not determine one, and a map fitted
+  to them can be too steep for the reconstruction to invert (on a tile of BM18's 1.7 µm mosaic it moved the axis by
+  350 columns). A reconstruction that makes its own calibration of one scan does the same.
 - **Per scan**: the rotation axis column, its slope along the vertical travel, the axial scale (the actual helical
   pitch relative to the recorded one), and the scan's position and height relative to the first scan (the anchor).
 - **Per scan, after the main solve**: the small tilt of the sample between scans (tens to hundreds of
@@ -190,7 +193,7 @@ From Python the parts are `geometry.places_from_motors`, `geometry.neighbours`, 
 | `--out FILE` | output file (required) |
 | `--row-time-us US` | row time in microseconds per stored row, signed. `0` means unknown: solve without it. If omitted, it is measured from a ring refill. |
 | `--rows-from-middle` | the camera reads both halves at once from the middle row |
-| `--order N` | polynomial order of the detector map (default 3; 0 for none) |
+| `--order N` | polynomial order of the detector map (default 3, or 0 for a scan alone; 0 for none) |
 | `--radial-map` | fit the map as one radial distortion |
 | `--patch N` | patch size in stored pixels (default 128) |
 | `--reduce 1\|2` | measure on frames at 1/2 or 1/4 resolution |

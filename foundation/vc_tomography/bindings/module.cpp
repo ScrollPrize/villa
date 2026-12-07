@@ -1568,19 +1568,19 @@ NB_MODULE(_core, m) {
         "geometry_calibration_file",
         [](const std::string& given, const std::string& cache_dir, const std::vector<std::string>& masters, const std::string& row_time_us, const std::string& device,
            std::optional<std::function<void(const std::string&)>> log,
-           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string)>> make, int reduce, int bin) {
+           std::optional<std::function<std::string(std::vector<std::string>, std::optional<double>, std::string, int)>> make, int reduce, int bin) {
             std::function<void(const std::string&)> say;
             if (log) say = [log](const std::string& line) { (*log)(line); };
             GeometryMaker maker;
             if (make)
                 maker = [make](const std::vector<std::string>& m, const calibration::geometry_calibration::Options& o) {
-                    return (*make)(m, std::isnan(o.row_time) ? std::nullopt : std::optional<double>(o.row_time), o.device == Device::CUDA ? "cuda" : "cpu");
+                    return (*make)(m, std::isnan(o.row_time) ? std::nullopt : std::optional<double>(o.row_time), o.device == Device::CUDA ? "cuda" : "cpu", o.order);
                 };
             const auto r = geometry_calibration_file(given, cache_dir, masters, row_time_us, parse_device(device), say, maker, "", reduce, bin);
             return nb::make_tuple(r.first, r.second);
         },
         "given"_a, "cache_dir"_a, "masters"_a, "row_time_us"_a = "", "device"_a = "cpu", "log"_a = nb::none(), "make"_a = nb::none(), "reduce"_a = 0, "bin"_a = 1,
-        "(path, text) of the geometry calibration: given, or geometry.json of cache_dir made by make(masters, row_time_s, device) (default: the "
+        "(path, text) of the geometry calibration: given, or geometry.json of cache_dir made by make(masters, row_time_s, device, map_order) (default: the "
         "geometry calibration step, on the frames read at reduce or in bins of bin) when absent, of other scans or made on frames read otherwise "
         "(its frames' reduce and bin; vc_tomography::geometry_calibration_file)");
 
