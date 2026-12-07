@@ -426,7 +426,15 @@ def rolling_shutter_of(cal):
 
 # ---------------------------------------------------------------- the step
 
-def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1,
+def map_order(order, scans):
+    """The order of the map the geometry calibration solves for `scans` scans: `order` if given; else 0 for a scan
+    alone (its own views do not determine a map: one fitted to them can be too steep to invert), 3 for more.
+    (vc_tomography::calibration::geometry_calibration::map_order)"""
+    from . import _core
+    return _core.geometry_map_order(None if order is None else int(order), int(scans))
+
+
+def calibrate_geometry(scans, row_time=None, device="auto", order=None, threads=8, log=print, patch=128, reduce=0, projections="", rows_from_middle=False, radial_map=False, bin=1,
                        cache_dir="", preset="default", check_blocked=True):
     """The geometry calibration of the scans of one sample. scans: their master files, a scan with the rotation
     axis inside the detector's field first (a pair: the main scan, then the one moved sideways). row_time: seconds
@@ -435,7 +443,7 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     time counts the rows from the middle row to both ends (a camera whose two halves are read at once; above nothing
     the middle row is exposed first, below it the first and last). radial_map: the detector's map with its
     four terms of a lens' radial distortion solved as one unknown (solve_geometry), of the third order whatever `order` is. order: of the detector map's
-    polynomial (0: no map). patch: the plan's blocks are cut into patches of patch x patch, each registered once.
+    polynomial (0: no map; None: map_order's, 0 for a scan alone and 3 for more). patch: the plan's blocks are cut into patches of patch x patch, each registered once.
     reduce: 1, 2, 3 to measure on the frames read at a half, a quarter, an eighth (the result is in stored pixels
     all the same; the C++ Options say by how much it then differs from the stored frames'). projections: a projection
     store (STORE.zarr of vc_tomography_projections_zarr) to read the frames, darks and flats from, at the level `reduce`.
@@ -452,7 +460,7 @@ def calibrate_geometry(scans, row_time=None, device="auto", order=3, threads=8, 
     Returns a dict (see `save`): layout, row_time, map, parameters, solution (what is left per kind), report, comparisons.
     (vc_tomography::calibration::geometry_calibration::calibrate_geometry; the same as `vc_tomography_calibration geometry`)"""
     from . import _core
-    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin),
+    text = _core.calibrate_geometry([str(x) for x in scans], None if row_time is None else float(row_time), device, None if order is None else int(order), int(threads), int(patch), log, int(reduce), str(projections), bool(rows_from_middle), bool(radial_map), int(bin),
                               str(cache_dir or ""), str(preset or "default"), bool(check_blocked))
     return json.loads(text)
 

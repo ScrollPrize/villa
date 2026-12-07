@@ -451,9 +451,12 @@ void bind_geometry_calibration(nb::module_& m) {
         "acquisition"_a, "parameters"_a, "sightings"_a,
         "The ray each sighting records under the parameters: (n, 3) angle [deg], s [px], z [rows].\n"
         "(vc_tomography::calibration::geometry_calibration::ray_of)");
+    m.def("geometry_map_order", [](std::optional<int> order, std::size_t scans) { return gc::map_order(order ? *order : -1, scans); }, "order"_a, "scans"_a,
+          "The order of the map the geometry calibration solves for `scans` scans: `order` if given; else 0 for a scan alone, 3 for more "
+          "(vc_tomography::calibration::geometry_calibration::map_order)");
     m.def(
         "calibrate_geometry",
-        [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, int order, int threads, int patch,
+        [](const std::vector<std::string>& scans, std::optional<double> row_time, const std::string& device, std::optional<int> order, int threads, int patch,
            std::optional<std::function<void(const std::string&)>> log, int reduce, const std::string& projections, bool rows_from_middle, bool radial_map, int bin,
            const std::string& cache_dir, const std::string& preset, bool check_blocked) {
             if (!preset.empty() && preset != "default" && preset != "fast")
@@ -462,14 +465,14 @@ void bind_geometry_calibration(nb::module_& m) {
             opt.row_time = row_time ? *row_time : std::nan("");
             opt.rows_from_middle = rows_from_middle, opt.radial_map = radial_map;
             opt.device = parse_device(device, true);
-            opt.order = order, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections, opt.cache_dir = cache_dir;
+            opt.order = order ? *order : -1, opt.threads = threads, opt.patch = patch, opt.reduce = reduce, opt.bin = bin, opt.projections = projections, opt.cache_dir = cache_dir;
             opt.fast = (preset == "fast");
             opt.check_blocked = check_blocked;
             opt.log = vc_tomography::py::python_log(log);
             nb::gil_scoped_release nogil;
             return gc::calibrate_geometry(scans, opt);
         },
-        "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = 3, "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
+        "scans"_a, "row_time"_a = nb::none(), "device"_a = "auto", "order"_a = nb::none(), "threads"_a = 8, "patch"_a = 128, "log"_a = nb::none(), "reduce"_a = 0, "projections"_a = "",
         "rows_from_middle"_a = false, "radial_map"_a = false, "bin"_a = 1, "cache_dir"_a = "", "preset"_a = "default", "check_blocked"_a = true,
         "The geometry calibration of the scans of one sample (a scan with the rotation axis inside its field first), as JSON text\n"
         "(vc_tomography::calibration::geometry_calibration::calibrate_geometry; vc_tomography_calibration geometry).");

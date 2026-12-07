@@ -238,6 +238,7 @@ std::pair<std::string, std::string> geometry_calibration_file(const std::string&
     calibration::geometry_calibration::Options opt;
     if (!row_time_us.empty()) opt.row_time = number_of(Json::of(row_time_us), "row_time_us") * 1e-6;
     opt.device = device;
+    opt.order = calibration::geometry_calibration::map_order(opt.order, masters.size());  // (a scan alone: no map)
     opt.log = log;
     opt.projections = projection_store, opt.reduce = reduce, opt.bin = bin;
     opt.cache_dir = cache_dir;  // (the darks and flats reduced once, for this step and the intensity calibration)

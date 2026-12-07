@@ -214,7 +214,8 @@ class Reconstruction {
 
 // (path, text) of the geometry calibration a reconstruction uses: `given` (a path) as it is; else geometry.json of
 // cache_dir, made there by the geometry calibration step (`make`, by default calibration::geometry_calibration::
-// calibrate_geometry, with row_time_us if not "") when it is not there or names other scans than `masters`.
+// calibrate_geometry, with row_time_us if not "", and the map's order by the number of scans: calibration::
+// geometry_calibration::map_order) when it is not there or names other scans than `masters`.
 // projection_store, reduce, bin: where and how the step reads the frames when it makes the file (its Options::projections,
 // reduce, bin).
 using GeometryMaker = std::function<std::string(const std::vector<std::string>& masters, const calibration::geometry_calibration::Options&)>;

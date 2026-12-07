@@ -14,7 +14,8 @@ Steps, each with its time:
      calibration places the frames it saw. The rows' timing (the camera's rolling shutter) is taken as none
      unless --row-time-us gives it or --measure-row-time asks for it to be measured, which needs a ring refill
      among the frames and fails without one; without it the outer part of a slice is smeared by up to about the
-     angle of one frame. No detector map is solved (--map-order 0): the views of one scan alone do not determine
+     angle of one frame. No detector map is solved (the calibration's choice for a scan alone, geometry.map_order;
+     --map-order N solves one): the views of one scan alone do not determine
      one (on a tile of BM18's 1.7 um mosaic of 2026-12-01 a third-order map moved the axis by 350 columns).
   2. the scan's darks and flats, reduced once (DIR/cal).
   3. each slice: DIR/slice_<number>.tiff (float32, 1 / cm) and a .png beside it (0.5 to 99.5 percentile).
@@ -54,7 +55,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--slice", type=float, nargs="+", default=[0.5], dest="slices")
     ap.add_argument("--row-time-us", type=float, default=0.0, help="microseconds per stored row (signed); default 0: none")
-    ap.add_argument("--map-order", type=int, default=0, help="order of the detector map's polynomial; default 0: no map (one scan's own views do not determine one)")
+    ap.add_argument("--map-order", type=int, default=None, help="order of the detector map's polynomial; default: the calibration's for a scan alone, which is 0: no map (one scan's own views do not determine one)")
     ap.add_argument("--measure-row-time", action="store_true", help="measure the rows' timing from a ring refill among the frames")
     ap.add_argument("--filters", default=None, help='a filter chain, e.g. "paganin(delta_beta=200)"; default: the ramp filter alone')
     ap.add_argument("--angle-subset", default=None, help='interleaved projection subset, e.g. "0/4" for 4x faster preview')

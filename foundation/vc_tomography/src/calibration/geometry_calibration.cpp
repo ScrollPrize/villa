@@ -1348,7 +1348,7 @@ TilesFound place_tiles(Session& session, const Acquisition& acq, const std::vect
     all.insert(all.end(), between.begin(), between.end());
 
     std::size_t unknowns_first = 0;
-    found.solution = solve_tiles(acq, own, between, places, options.order > 0, &unknowns_first);
+    found.solution = solve_tiles(acq, own, between, places, map_order(options.order, acq.scans.size()) > 0, &unknowns_first);
     double moved = 0;
     for (std::size_t k = 0; k < n; ++k) moved = std::max(moved, std::hypot(found.solution.parameters.scans[k].d[0] - places.scans[k].d[0], found.solution.parameters.scans[k].d[1] - places.scans[k].d[1]));
     say(log, fmt("  three solves: all together (%zu unknowns), each tile's own parameters from its own views, the shared terms and the places with a scale per tile (%zu unknowns); the tiles lie up to "
@@ -1407,8 +1407,11 @@ GeometrySolution solve_tiles(const Acquisition& acq, const std::vector<Compariso
     return solve_geometry(acq, all, b.parameters, three);
 }
 
+int map_order(int order, std::size_t scans) { return order >= 0 ? order : scans == 1 ? 0 : 3; }
+
 std::string calibrate_geometry(const std::vector<std::string>& scans, const Options& options) {
     if (scans.empty()) throw Error("the geometry calibration takes the master files of the scans of one sample");
+    const int order = map_order(options.order, scans.size());
     const Log& log = options.log;
     const auto t_start = std::chrono::steady_clock::now();
     const auto seconds_since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
@@ -1486,12 +1489,13 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
         say(log, fmt("  the rows' timing counts the rows from the middle row to both ends (%+.3f us per stored row: %s)", row_time * 1e6 / reduced_by,
                      row_time < 0 ? "the first and last row are exposed first" : "the middle row is exposed first"));
     say(log, "solve");
+    if (options.order < 0 && order == 0 && !options.radial_map) say(log, "  a scan alone: no detector map (its own views do not determine one; an order given solves one)");
     Parameters start = empty_parameters(acq);
     for (std::size_t k = 0; k < acq.scans.size(); ++k)
         if (!std::isnan(acq.scans[k].axis)) start.scans[k].axis = acq.scans[k].axis;
     GeometryOptions how;
-    if (options.radial_map || options.order > 0) {
-        start.map = geometry::empty_map(acq.rows, acq.cols, options.radial_map ? 3 : options.order);
+    if (options.radial_map || order > 0) {
+        start.map = geometry::empty_map(acq.rows, acq.cols, options.radial_map ? 3 : order);
         how.radial_map = options.radial_map;
         how.freed.push_back("map");
         how.undetermined_map = 0.95;  // (a term the comparisons cannot tell from a scan's place is not solved for)
@@ -1590,6 +1594,7 @@ std::string calibrate_geometry(const std::vector<std::string>& scans, const Opti
     cal.set("layout", Json::parse(acquisition_json(acq)));
     cal.set("row_time", Json::dict().set("seconds_per_row", num(row_time)).set("frame_period_s", num(acq.period_s)).set("frames_per_row", num(acq.row_time)).set("from_middle", Json::of_bool(acq.rows_from_middle)).set("measured", timing));
     if (radial.is(Json::Object)) cal.set("map_radial", radial);  // (what the map below is the terms of)
+    cal.set("map_order", count(options.radial_map ? 3 : order));
     cal.set("map", map).set("parameters", parameters).set("solution", solve).set("report", Json::parse(report_json(acq, told)));
     cal.set("comparisons", Json::dict().set("blocks", count(static_cast<long long>(planned.size() + (tiles ? tiles->blocks : 0)))).set("patch", count(patch * reduced_by)).set("accepted", counts));
     if (tiles) {
