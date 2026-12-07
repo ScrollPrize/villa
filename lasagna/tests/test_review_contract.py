@@ -267,7 +267,7 @@ def test_field_retry_reports_the_saved_delivery(tmp_path, monkeypatch, capsys,
         state = np.zeros((6, 6), np.int8)
         params["_input_domain"] = np.ones_like(state, dtype=bool)
         return dict(accepted=False, verdict=2, xyz=start_xyz, state=state,
-                    evidence={}, grid_step=4., median_fit_normal_move_vox=10.,
+                    evidence={}, grid_step=4., grid_subdivision=1, median_fit_normal_move_vox=10.,
                     paper_threshold=50., fallback_marched=False,
                     fallback_refused=initial_reason, refusal_reason=initial_reason)
 
