@@ -5,6 +5,7 @@
 #include "vc_reader/sftp.hpp"
 #include "vc_reader/zarr.hpp"
 #include "files.hpp"
+#include "../http.hpp"
 #include "vc_reader/native/utf8_path.hpp"
 #include "vc_reader/native/http.hpp"
 
@@ -225,8 +226,7 @@ std::optional<std::string> bucketRegion(const std::string& bucket)
         if (const auto it = regions.find(bucket); it != regions.end())
             return it->second;
     }
-    static std::once_flag init;
-    std::call_once(init, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
+    initCurl();
     std::string region;
     if (CURL* h = curl_easy_init()) {
         const auto url = "https://" + bucket + ".s3.amazonaws.com/";
