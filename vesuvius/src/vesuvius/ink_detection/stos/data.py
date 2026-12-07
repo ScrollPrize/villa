@@ -904,7 +904,9 @@ def load_labels(
     raw_points_N3 = pts_col.values.values.to_numpy(zero_copy_only=False).reshape(-1, 3).astype(np.float32, copy=False)
     if len(raw_points_N3) == 0 or not np.isfinite(raw_points_N3).all():
         raise ValueError(f"{path}: points_zyx must be non-empty and finite")
-    raw_points_N3 = raw_points_N3 / np.float32(2 ** int(resolution))  # labels are level 0 voxels
+    # Level-0 voxels to block-reduced level-`resolution` voxel centres.
+    scale = np.float32(2 ** int(resolution))
+    raw_points_N3 = (raw_points_N3 + np.float32(0.5)) / scale - np.float32(0.5)
 
     if "label" in columns:
         labels_M = table["label"].to_pylist()
@@ -1604,6 +1606,12 @@ def prepare_batch_on_device(
     }
 
 
+def check_labels_inside(spec: ScrollSpec, shape: tuple[int, ...], points_zyx_N3: np.ndarray) -> None:
+    inside = ((points_zyx_N3 >= -0.5) & (points_zyx_N3 < np.array(shape[:3]) - 0.5)).all(axis=1)  # voxel footprints
+    if not inside.any():
+        raise ValueError(f"{spec.name}: no label point lies inside the level {spec.resolution} volume {tuple(shape[:3])}")
+
+
 class ScribbleCropDataset(IterableDataset):
     def __init__(
         self,
@@ -1691,9 +1699,7 @@ class ScribbleCropDataset(IterableDataset):
                         )
                     )
         for spec, vol, ls in zip(self.specs, volumes, self.label_sets, strict=True):
-            inside = ((ls.points_zyx_N3 >= 0) & (ls.points_zyx_N3 < np.array(vol.shape[:3]))).all(axis=1)
-            if not inside.any():
-                raise ValueError(f"{spec.name}: no label point lies inside the level {spec.resolution} volume {tuple(vol.shape[:3])}")
+            check_labels_inside(spec, vol.shape, ls.points_zyx_N3)
         all_staged = all(isinstance(v, (SharedChunkVolume, RawZarrVolume)) for v in volumes)
         label_sets = self.label_sets
         reach = float(self.view_side - self.field_stride)

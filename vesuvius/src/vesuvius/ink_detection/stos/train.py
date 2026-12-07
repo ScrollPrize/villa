@@ -21,6 +21,7 @@ from vesuvius.ink_detection.stos.data import (
     ScribbleCropDataset,
     SharedChunkStore,
     SharedVolumeSpec,
+    check_labels_inside,
     collate_crops,
     load_labels,
     load_manifest,
@@ -145,6 +146,7 @@ def preload_shared_volumes(
 ) -> tuple[list[SharedChunkStore], list[SharedVolumeSpec]]:
     stores: list[SharedChunkStore] = []
     local_specs: list[SharedVolumeSpec] | None = None
+    failure: Exception | None = None
     if local_rank == 0:
         remaining_gb = args.preload_max_gb
         local_specs = []
@@ -161,6 +163,7 @@ def preload_shared_volumes(
                         cache_max_gb=spec.cache_max_gb,
                     )
                 label_set = load_labels(spec.labels, scroll=spec.scroll, tube_radius=args.tube_radius, resolution=spec.resolution)
+                check_labels_inside(spec, volume.shape, label_set.points_zyx_N3)
                 store = preload_volume_chunks(
                     volume,
                     label_set.points_zyx_N3,
@@ -183,16 +186,23 @@ def preload_shared_volumes(
                     ),
                     flush=True,
                 )
-        except BaseException:
+        except BaseException as exc:
             for store in stores:
                 store.close(unlink=True)
-            raise
+            if world_size == 1 or not isinstance(exc, Exception):
+                raise
+            failure = exc  # raised after the gather so peers do not wait in it
     if world_size == 1:
         assert local_specs is not None
         return stores, local_specs
     host = socket.gethostname()
-    gathered: list[tuple[str, int, list[SharedVolumeSpec] | None] | None] = [None] * world_size
-    dist.all_gather_object(gathered, (host, local_rank, local_specs))
+    gathered: list[tuple[str, int, list[SharedVolumeSpec] | None, str | None] | None] = [None] * world_size
+    dist.all_gather_object(gathered, (host, local_rank, local_specs, None if failure is None else repr(failure)))
+    if failure is not None:
+        raise failure
+    for item in gathered:
+        if item is not None and item[3] is not None:
+            raise RuntimeError(f"preload failed on {item[0]!r}: {item[3]}")
     for item in gathered:
         if item is not None and item[0] == host and item[1] == 0 and item[2] is not None:
             return stores, item[2]

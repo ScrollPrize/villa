@@ -45,6 +45,11 @@ def test_level0_labels_are_scaled_to_the_manifest_resolution(tmp_path):
     assert _first_crop(ds) is not None
 
 
+def test_level0_labels_map_to_block_reduced_voxel_centres(tmp_path):
+    ds = _dataset(tmp_path, np.array([[131, 131, 131]], np.float32))
+    np.testing.assert_allclose(ds.label_sets[0].points_zyx_N3.min(axis=0), [32.375] * 3)
+
+
 def test_labels_outside_the_volume_raise(tmp_path):
     ds = _dataset(tmp_path, np.array([[5000, 5000, 5000]], np.float32))
     with pytest.raises(ValueError, match="no label point lies inside"):
