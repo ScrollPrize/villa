@@ -592,6 +592,8 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
                bool /*format_given*/) {
     const auto t0 = std::chrono::steady_clock::now();
     if (a.get("reference_volume") || a.get("bbox")) fail("a mosaic takes no --reference_volume or --bbox");
+    // (its tiles are the geometry's scans, and its store is written whole by one run: not yet in parts)
+    if (a.get("part_of_z") || a.get("scans")) fail("a mosaic takes no --part_of_z or --scans");
     const std::string format = a.text("format");
     // the settings: the geometry is given here; tile_taper and tile_levels are the blend's, the rest every tile's pipeline's
     MosaicOptions o;
