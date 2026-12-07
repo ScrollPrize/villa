@@ -808,10 +808,9 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 // is as stiff as a tenth of the mean diagonal.
                 prepareRung(backend, rung, b.data());
                 const double whole = .1 * edge * edge * double(free) / backend.sum(free, on(Value{inverse.data()}));
-                // It falls to a ten-thousandth of that. A level that starts from a coarser one starts settled at
-                // the coarser level's limits, a hundred times above the last weight.
+                // It falls to a ten-thousandth of that.
                 last = 1e-4 * whole;
-                weight = coarse ? 100 * last : whole;
+                weight = whole;
             }
             outcome.barrier = weight;
             if (backend.sum(nodes, Barrier{guard, x.data(), weight, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()}) > 0)

@@ -20,7 +20,7 @@
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
 //                  left out of the solve; their distance to the solved sheet is reported (default 0)
 //   field          optional {cell, spacing, normal_weight, mask_radius, levels, iterations,
-//                  tolerance, device, v_margin, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus}; device is a CUDA device index, -1
+//                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
 //   surface        optional {step, relax_sweeps}
@@ -258,7 +258,9 @@ int run(const std::string& configPath)
     // The H layer under a V sample: with v_clearance 0 its value at the measured distance (weight factor
     // v_offset_weight); with v_clearance > 0 only kept that fraction of the measured distance away from the sample.
     const double vOffsetWeight = fieldCfg.value("v_offset_weight", 1.), vClearance = fieldCfg.value("v_clearance", 0.);
-    if (!(vOffsetWeight >= 0) || !(vClearance >= 0 && vClearance <= 1)) throw std::runtime_error("field.v_offset_weight must be >= 0 and field.v_clearance in [0, 1]");
+    // Factor on the weight of every V bound.
+    const double vWeight = fieldCfg.value("v_weight", 1.);
+    if (!(vWeight >= 0) || !(vOffsetWeight >= 0) || !(vClearance >= 0 && vClearance <= 1)) throw std::runtime_error("field.v_offset_weight must be >= 0 and field.v_clearance in [0, 1]");
     if (family[seedFiber] != 0) throw std::runtime_error("the seed fiber is a V fiber: only H windings have a field value to trace");
 
     // Where the H layer of its own winding lies under each V sample: `lift` is the signed distance to it
@@ -373,7 +375,7 @@ int run(const std::string& configPath)
             boundXyz.insert(boundXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
             boundLow.push_back(region.value[i] - regionOptions.perpendicularOffset + vMargin);
             boundHigh.push_back(region.value[i] - regionOptions.perpendicularOffset + 1 - vMargin);
-            boundWeight.push_back(region.weight[i]);
+            boundWeight.push_back(vWeight * region.weight[i]);
             // And where its H layer lies under it, that layer's value.
             if (std::isfinite(lift[i])) {
                 double at[3]; bool inside = true;
@@ -385,7 +387,7 @@ int run(const std::string& configPath)
                 else if (vClearance > 0) {
                     boundXyz.insert(boundXyz.end(), at, at + 3);
                     boundLow.push_back(boundLow.back()); boundHigh.push_back(boundHigh.back());
-                    boundWeight.push_back(region.weight[i]);
+                    boundWeight.push_back(vWeight * region.weight[i]);
                 } else if (vOffsetWeight > 0) {
                     solveXyz.insert(solveXyz.end(), at, at + 3);
                     solveValue.push_back(region.value[i] - regionOptions.perpendicularOffset); solveWeight.push_back(vOffsetWeight * region.weight[i]);
@@ -465,7 +467,21 @@ int run(const std::string& configPath)
         residual[family[region.fiber[i]]].push_back(std::abs(value - region.value[i]));
         if (slope > 0) spacing.push_back(1 / slope);
     }
-    std::vector<double> edges;
+    std::vector<double> edges, bends;
+    // How far a grid point lies from the middle of its two neighbours along a row or a column: the wobble of the surface.
+    const auto bendAt = [&](std::int64_t a, std::int64_t b, std::int64_t c) {
+        if (!surface.valid[a] || !surface.valid[b] || !surface.valid[c]) return;
+        double squared = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double off = surface.xyz[3*b + k] - .5 * (surface.xyz[3*a + k] + surface.xyz[3*c + k]);
+            squared += off * off;
+        }
+        bends.push_back(std::sqrt(squared));
+    };
+    for (std::int64_t r = 0; r < surface.rows; ++r) for (std::int64_t c = 0; c < surface.columns; ++c) {
+        if (c + 2 < surface.columns) bendAt(r*surface.columns + c, r*surface.columns + c + 1, r*surface.columns + c + 2);
+        if (r + 2 < surface.rows) bendAt(r*surface.columns + c, (r+1)*surface.columns + c, (r+2)*surface.columns + c);
+    }
     std::int64_t placed = 0;
     const auto edge = [&](std::int64_t a, std::int64_t b) {
         if (!surface.valid[a] || !surface.valid[b]) return;
@@ -505,7 +521,7 @@ int run(const std::string& configPath)
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
                      {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}}}, {"step", surfaceOptions.step},
-                     {"edge_length_voxels", percentiles(edges)}}}};
+                     {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)}}}};
     if (holdout > 0) {
         report["holdout_distance_voxels"] = percentiles(holdoutDistance);
         report["holdout_missed"] = holdoutMissed;
