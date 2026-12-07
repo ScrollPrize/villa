@@ -1328,3 +1328,108 @@ def test_scan_edge_subcell_patch_and_sigkill_atomic_publish(tmp_path: Path) -> N
                 reopened_kill = tifxyz.read(dst_kill)
                 assert np.allclose(reopened_kill.xyz[..., 2], 37.0, atol=1e-4)
                 assert json.loads((dst_kill / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]["verdict"] == "NEW"
+
+
+def test_interrupted_fix_after_verify_keeps_matching_outputs_and_allows_retry(tmp_path: Path) -> None:
+    """Killing --fix right after mesh rename leaves matching PNG/JSON; killing before rename lets retry finish."""
+    pytest.importorskip("torch")
+    import os
+    import signal
+    import subprocess
+    import sys
+    from vesuvius.fix_airgaps.cli import main as cli_main
+
+    if not hasattr(signal, "SIGKILL"):
+        pytest.skip("SIGKILL unavailable on this platform")
+
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - 38.0) / 1.3) ** 2)), 0, 255).astype(np.uint8)
+    vol = np.broadcast_to(vol, (64, 64, 64)).copy()
+    zarr_root = tmp_path / "drift6.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((8, 8), dtype=np.float32)
+    xyz = np.stack([16.0 + gx * 4.0, 16.0 + gy * 4.0, np.full_like(gx, 32.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "drift6.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.25, 0.25)))
+
+    child_script = (
+        "import os, signal\n"
+        "from pathlib import Path\n"
+        "from vesuvius.fix_airgaps import repair as R\n"
+        "real_ren = R.os.rename\n"
+        "target_dst = Path(os.environ['TEST_DST'])\n"
+        "def _wrapped(a, b):\n"
+        "    if Path(b) == target_dst:\n"
+        "        if os.environ['KILL_PHASE'] == 'before':\n"
+        "            os.kill(os.getpid(), signal.SIGKILL)\n"
+        "        real_ren(a, b)\n"
+        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    return real_ren(a, b)\n"
+        "R.os.rename = _wrapped\n"
+        "R.verify_and_repair_tifxyz(\n"
+        "    Path(os.environ['TEST_SRC']), os.environ['TEST_ZARR'],\n"
+        "    out_dir=Path(os.environ['TEST_OUT']), atlas_dir=Path(os.environ['TEST_ATLAS']),\n"
+        "    max_off=8, device='cpu', fix=True,\n"
+        ")\n"
+    )
+
+    # 1. Verify (--max-off 1, no --fix), then --fix (--max-off 8) killed right AFTER mesh rename:
+    # PNG and JSON must already match the newly published mesh (not the earlier --max-off 1 verification).
+    out_after = tmp_path / "out_after"
+    rep_v1 = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=out_after, atlas_dir=atlas_dir, max_off=1, device="cpu", fix=False
+    )
+    assert rep_v1["mean_sheet_prob_repaired"] < 0.15
+    png_v1 = (out_after / "same_sheet_verification.png").read_bytes()
+
+    dst_after = out_after / "repaired_tifxyz"
+    env_after = dict(
+        os.environ,
+        TEST_SRC=str(mdir),
+        TEST_ZARR=str(zarr_root),
+        TEST_OUT=str(out_after),
+        TEST_ATLAS=str(atlas_dir),
+        TEST_DST=str(dst_after),
+        KILL_PHASE="after",
+    )
+    proc_after = subprocess.run([sys.executable, "-c", child_script], env=env_after, check=False)
+    assert proc_after.returncode == -signal.SIGKILL
+    assert dst_after.is_dir()
+    reopened_after = tifxyz.read(dst_after)
+    assert float(np.median(reopened_after.xyz[..., 2])) == pytest.approx(38.0, abs=0.4)
+    rep_after = json.loads((out_after / "same_sheet_report.json").read_text(encoding="utf-8"))
+    mesh_meta = json.loads((dst_after / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]
+    assert rep_after["mean_sheet_prob_repaired"] > 0.85
+    assert rep_after["mean_sheet_prob_repaired"] == pytest.approx(mesh_meta["mean_sheet_prob_repaired"], abs=1e-6)
+    assert rep_after["repaired_tifxyz"] == str(dst_after)
+    assert (out_after / "same_sheet_verification.png").read_bytes() != png_v1
+
+    # 2. Verify (--max-off 1), then --fix (--max-off 8) killed right BEFORE mesh rename (after PNG/JSON written):
+    # repaired_tifxyz does not exist yet, so retrying via CLI finishes cleanly (exit 0) with matching outputs.
+    out_before = tmp_path / "out_before"
+    verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=out_before, atlas_dir=atlas_dir, max_off=1, device="cpu", fix=False
+    )
+    dst_before = out_before / "repaired_tifxyz"
+    env_before = dict(env_after, TEST_OUT=str(out_before), TEST_DST=str(dst_before), KILL_PHASE="before")
+    proc_before = subprocess.run([sys.executable, "-c", child_script], env=env_before, check=False)
+    assert proc_before.returncode == -signal.SIGKILL
+    assert not dst_before.exists()
+
+    rc = cli_main(
+        [
+            str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir),
+            "--out-dir", str(out_before), "--max-off", "8", "--fix", "--device", "cpu",
+        ]
+    )
+    assert rc == 0
+    assert dst_before.is_dir()
+    rep_retry = json.loads((out_before / "same_sheet_report.json").read_text(encoding="utf-8"))
+    mesh_retry = json.loads((dst_before / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]
+    assert rep_retry["mean_sheet_prob_repaired"] > 0.85
+    assert rep_retry["mean_sheet_prob_repaired"] == pytest.approx(mesh_retry["mean_sheet_prob_repaired"], abs=1e-6)
+    assert rep_retry["repaired_tifxyz"] == str(dst_before)

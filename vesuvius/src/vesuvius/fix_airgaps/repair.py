@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -434,6 +435,7 @@ def export_repaired_tifxyz(
     uv_step: int = 1,
     vol_bounds_l0: tuple[float, float, float] | None = None,
     vol_min_l0: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    _before_publish: Callable[[], None] | None = None,
 ) -> None:
     """Apply smooth normal offset `dz_grid` and write a VC3D-compatible .tifxyz to a new directory.
 
@@ -529,6 +531,13 @@ def export_repaired_tifxyz(
             else:
                 doc["bbox"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
             atomic_write(meta_path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+        if dst_tdir.exists() or dst_tdir.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite existing export destination {dst_tdir}. "
+                "Pass a fresh --out-dir or remove the existing directory first."
+            )
+        if _before_publish is not None:
+            _before_publish()
         _publish_new_directory(stage_dir, dst_tdir)
     finally:
         if stage_parent.exists():
@@ -1502,7 +1511,17 @@ def verify_and_repair_tifxyz(
             ),
         ]
     )
+    ok_png, png_buf = cv2.imencode(".png", diag)
+    if not ok_png:
+        raise RuntimeError("Failed to encode same_sheet_verification.png")
+    png_bytes = png_buf.tobytes()
+
+    def _write_diagnostics(rep_doc: dict) -> None:
+        atomic_write(out_dir / "same_sheet_verification.png", png_bytes)
+        atomic_write(out_dir / "same_sheet_report.json", (json.dumps(rep_doc, indent=2) + "\n").encode("utf-8"))
+
     if fix and valid.any() and scale_res["pr2686_pass"]:
+        report_with_export = dict(report, repaired_tifxyz=str(dst_tdir))
         export_repaired_tifxyz(
             tdir,
             dst_tdir,
@@ -1511,8 +1530,9 @@ def verify_and_repair_tifxyz(
             uv_step=1,
             vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
             vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
+            _before_publish=lambda: _write_diagnostics(report_with_export),
         )
         report["repaired_tifxyz"] = str(dst_tdir)
-    cv2.imwrite(str(out_dir / "same_sheet_verification.png"), diag)
-    atomic_write(out_dir / "same_sheet_report.json", (json.dumps(report, indent=2) + "\n").encode("utf-8"))
+    else:
+        _write_diagnostics(report)
     return report
