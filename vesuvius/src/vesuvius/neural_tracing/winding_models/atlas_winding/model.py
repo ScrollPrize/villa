@@ -46,7 +46,11 @@ class AtlasWindingModel(nn.Module):
             if hasattr(self.atlas.backbone, "set_grad_checkpointing"):
                 self.atlas.backbone.set_grad_checkpointing(bool(grad_checkpointing))
         else:
-            self.atlas = AtlasMiniH(trainable_blocks=0, grad_checkpointing=grad_checkpointing)
+            self.atlas = AtlasMiniH(
+                trainable_blocks=0,
+                grad_checkpointing=grad_checkpointing,
+                load_base_backbone=False,
+            )
 
         c3, _, _, c0 = WIDTHS  # (120, 88, 56, 32)
         # Global /8 token context branch shared by embedding & phase heads so wrap counts

@@ -1,0 +1,214 @@
+"""Unit tests for AtlasSurfaceModel multi-patch growth and overlap-aligned blending."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from vc_reader import tifxyz
+from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
+    GrowConfig,
+    GrowResult,
+    _SelfOverlapIndex,
+    align_patch_uv_to_overlap,
+    filter_patch_local_geometry,
+    fit_local_frame_from_grid,
+    keep_connected_component,
+    make_blend_window,
+)
+
+
+def test_blend_window_properties():
+    w = make_blend_window(33, power=2.0, border_cells=1)
+    assert w.shape == (33, 33)
+    assert abs(float(w[16, 16]) - 1.0) < 1e-6
+    assert float(w[0, :].max()) < 1e-12
+    assert float(w[-1, :].max()) < 1e-12
+    assert float(w[:, 0].max()) < 1e-12
+    assert float(w[:, -1].max()) < 1e-12
+    assert np.allclose(w, w.T, atol=1e-6)
+
+
+def test_fit_local_frame_on_cylinder():
+    # Cylinder of radius R=200 around Z axis; r -> circumferential, c -> axial Z
+    R = 200.0
+    spacing = 4.0
+    G = 41
+    half = (G - 1) // 2
+    rr, cc = np.meshgrid(np.arange(G) - half, np.arange(G) - half, indexing="ij")
+    theta = rr * spacing / R
+    z = 100.0 + cc * spacing
+    y = R * np.sin(theta)
+    x = R * np.cos(theta)
+    pts = np.stack([z, y, x], axis=-1).astype(np.float32)
+    valid = np.ones((G, G), dtype=bool)
+    weights = np.ones((G, G), dtype=np.float64)
+
+    res = fit_local_frame_from_grid(pts, valid, weights, (half + 8, half - 4), radius=5)
+    assert res is not None
+    anc, fr = res
+    assert np.allclose(anc, pts[half + 8, half - 4], atol=1e-4)
+    # Orthonormal right-handed frame
+    assert np.allclose(fr @ fr.T, np.eye(3), atol=1e-5)
+    assert abs(float(np.linalg.det(fr)) - 1.0) < 1e-5
+    # Normal should match radial direction at theta = 8 * 4 / 200
+    th0 = 8 * spacing / R
+    expected_n = np.array([0.0, math.sin(th0), math.cos(th0)], dtype=np.float32)
+    assert abs(float(np.dot(fr[2], expected_n))) > 0.999
+
+
+def test_align_patch_uv_recovers_tangential_shift():
+    G = 33
+    spacing = 4.0
+    R = 160.0
+    ii, jj = np.meshgrid(np.arange(G, dtype=np.float32), np.arange(G, dtype=np.float32), indexing="ij")
+
+    def make_cyl(u_grid: np.ndarray, v_grid: np.ndarray) -> np.ndarray:
+        th = (u_grid - 16.0) * spacing / R
+        z = (v_grid - 16.0) * spacing
+        y = R * np.sin(th)
+        x = R * (np.cos(th) - 1.0)
+        return np.stack([z, y, x], axis=-1).astype(np.float32)
+
+    pts_cur = make_cyl(ii, jj)
+    # Simulate a predicted patch shifted tangentially by (+0.75, -0.6) cells with 3% scale drift
+    pts_new = make_cyl(ii * 0.97 + 0.75 + 0.48, jj * 1.02 - 0.60 - 0.32)
+    valid_new = np.ones((G, G), dtype=bool)
+    valid_cur = np.zeros((G, G), dtype=bool)
+    valid_cur[:, :21] = True  # 64% overlap on left side
+
+    before_err = float(np.linalg.norm(pts_new[valid_cur] - pts_cur[valid_cur], axis=-1).mean())
+    warped_pts, warped_valid, _, shift_mag = align_patch_uv_to_overlap(
+        pts_new, valid_new, pts_cur, valid_cur, n_iters=6, ridge=1.0
+    )
+    both = valid_cur & warped_valid
+    after_err = float(np.linalg.norm(warped_pts[both] - pts_cur[both], axis=-1).mean())
+    assert shift_mag > 0.3
+    assert after_err < 0.25 * before_err
+    assert after_err < 0.35
+
+
+def test_grow_result_to_tifxyz_roundtrip(tmp_path: Path):
+    pts = np.zeros((20, 20, 3), dtype=np.float32)
+    val = np.zeros((20, 20), dtype=bool)
+    for r in range(5, 15):
+        for c in range(6, 16):
+            pts[r, c] = [100.0 + c * 4.0, 200.0 + r * 4.0, 300.0]
+            val[r, c] = True
+    res = GrowResult(
+        pts_zyx=pts,
+        valid=val,
+        weights=val.astype(np.float32),
+        cover_count=val.astype(np.int32),
+        seed_rc=(10, 10),
+        spacing=4.0,
+    )
+    surf = res.to_tifxyz(uuid="unit_test_grow", scale_mult=4.0)
+    assert surf.shape == (10, 10)
+    assert np.allclose(surf.scale, (1.0 / 16.0, 1.0 / 16.0))
+    out_dir = tmp_path / "grown_surf"
+    tifxyz.write(out_dir, surf, overwrite=True)
+    loaded = tifxyz.read(out_dir)
+    assert loaded.shape == (10, 10)
+    assert bool(loaded.valid.all())
+    # Check XYZ order and scale_mult=4.0
+    assert np.allclose(loaded.xyz[0, 0], [300.0 * 4.0, (200.0 + 5 * 4.0) * 4.0, (100.0 + 6 * 4.0) * 4.0], atol=1e-2)
+
+
+def test_self_overlap_index_detects_nonlocal_loop_closure_only():
+    idx = _SelfOverlapIndex(merge_every=2)
+    # Build a flat sheet along r=0..19, c=0..19 (spacing=4 vx)
+    rr, cc = np.meshgrid(np.arange(20), np.arange(20), indexing="ij")
+    pts = np.stack([np.zeros_like(rr), rr * 4.0, cc * 4.0], axis=-1).reshape(-1, 3).astype(np.float32)
+    rc = np.stack([rr, cc], axis=-1).reshape(-1, 2).astype(np.int32)
+    nrm = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+    idx.add_vertices(pts, rc, nrm)
+
+    # Query 1: local continuation at grid (18, 10) right next to existing (18, 10) -> MUST NOT trigger
+    q_local_pts = np.array([[0.5, 18 * 4.0, 10 * 4.0]], dtype=np.float32)
+    q_local_rc = np.array([[18, 10]], dtype=np.int32)
+    q_local_n = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    hit, hit_w, _, _, _ = idx.query_nonlocal_collisions(
+        q_local_pts, q_local_rc, q_local_n, dist_thresh_vx=6.5, min_grid_dist=10.0
+    )
+    assert not bool(hit[0])
+    assert not bool(hit_w[0])
+
+    # Query 2: loop-closure wrap-around where grid (50, 10) lands at exact same 3D pos as (10, 10)!
+    q_loop_pts = np.array([[1.0, 10 * 4.0, 10 * 4.0], [100.0, 200.0, 200.0]], dtype=np.float32)
+    q_loop_rc = np.array([[50, 10], [50, 11]], dtype=np.int32)
+    q_loop_n = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    hit2, hit_w2, min_d3, min_gd, mean_ncos = idx.query_nonlocal_collisions(
+        q_loop_pts, q_loop_rc, q_loop_n, dist_thresh_vx=6.5, min_grid_dist=10.0
+    )
+    assert bool(hit2[0]) is True
+    assert bool(hit2[1]) is False
+    assert abs(min_d3 - 1.0) < 1e-4
+    assert min_gd >= 30.0
+    assert abs(mean_ncos - 1.0) < 1e-4
+
+    # Query 3: two-wrap normal stacking (10 vx directly above (10, 10) at nearby grid (15, 10)!)
+    q_wrap_pts = np.array([[10.0, 10 * 4.0 + 1.0, 10 * 4.0], [0.0, 22 * 4.0, 10 * 4.0]], dtype=np.float32)
+    q_wrap_rc = np.array([[15, 10], [22, 10]], dtype=np.int32)
+    q_wrap_n = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    hit_s3, hit_w3, _, _, _ = idx.query_nonlocal_collisions(
+        q_wrap_pts, q_wrap_rc, q_wrap_n, dist_thresh_vx=6.5, min_grid_dist=10.0, check_two_wrap=True
+    )
+    assert bool(hit_s3[0]) is False
+    assert bool(hit_w3[0]) is True
+    assert bool(hit_w3[1]) is False
+
+
+def test_keep_connected_component_blocks_crack_island():
+    valid = np.zeros((15, 15), dtype=bool)
+    valid[1:6, 1:14] = True    # Island A (anchored)
+    valid[9:14, 1:14] = True   # Island B (across a 3-cell crack)
+    ov = np.zeros((15, 15), dtype=bool)
+    ov[2:5, 2:10] = True
+    kept = keep_connected_component(valid, ov, (7, 7))
+    assert bool(kept[3, 5]) is True
+    assert bool(kept[11, 5]) is False
+
+
+def test_filter_patch_local_geometry_drops_folded_quads():
+    G = 9
+    rr, cc = np.meshgrid(np.arange(G, dtype=np.float32), np.arange(G, dtype=np.float32), indexing="ij")
+    pts = np.stack([np.zeros_like(rr), rr * 4.0, cc * 4.0], axis=-1)
+    # Normal is cross([0,4,0], [0,0,4]) = [+16, 0, 0] -> +Z
+    frame_n = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    valid = np.ones((G, G), dtype=bool)
+    # Fold the last row backward so its quads invert!
+    pts[-1, :, 1] = (G - 4) * 4.0
+    clean = filter_patch_local_geometry(pts, valid, frame_n, max_edge=8.0, min_edge=1.2)
+    assert bool(clean[2, 2]) is True
+    assert bool(clean[-1, 4]) is False
+
+
+def test_filter_local_geometry_cuts_wrap_ramp_and_air_gap():
+    G = 11
+    rr, cc = np.meshgrid(np.arange(G, dtype=np.float32), np.arange(G, dtype=np.float32), indexing="ij")
+    pts = np.stack([np.zeros_like(rr), rr * 4.0, cc * 4.0], axis=-1)
+    # Create a 1-wrap ramp at rows 5->6 (jumps +10 vx in normal Z across 2 rows -> ~51 deg ramp!)
+    pts[6:, :, 0] = 10.0
+    pts[5, :, 0] = 5.0
+    frame_n = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    enc_n = np.tile(frame_n[None, None, :], (G, G, 1))
+    valid = np.ones((G, G), dtype=bool)
+    quad_bp = np.full((G - 1, G - 1), 0.85, dtype=np.float32)
+    quad_bp[4:6, :] = 0.05  # air gap between wraps
+
+    clean = filter_patch_local_geometry(
+        pts, valid, frame_n,
+        enc_normals_zyx=enc_n, min_enc_normal_cos=0.62, max_edge_normal_slope=0.50,
+        quad_band_p=quad_bp, min_quad_band_p=0.15,
+    )
+    # Row 5 (on the ramp) must be cut, cleanly separating rows 0..4 from rows 6..10!
+    assert bool(clean[2, 5]) is True
+    assert bool(clean[5, 5]) is False
+    ov = np.zeros((G, G), dtype=bool)
+    ov[:4, :] = True
+    anchored = keep_connected_component(clean, ov, (2, 5))
+    assert bool(anchored[2, 5]) is True
+    assert bool(anchored[8, 5]) is False  # second wrap completely severed!

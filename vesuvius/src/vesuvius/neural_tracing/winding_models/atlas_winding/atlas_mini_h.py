@@ -136,10 +136,16 @@ def base_backbone_weights():
 
 
 class AtlasMiniH(nn.Module):
-    def __init__(self, trainable_blocks: int = 0, grad_checkpointing: bool = False):
+    def __init__(
+        self,
+        trainable_blocks: int = 0,
+        grad_checkpointing: bool = False,
+        load_base_backbone: bool = True,
+    ):
         super().__init__()
         self.backbone = build_backbone(dict(BACKBONE, grad_checkpointing=grad_checkpointing))
-        self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+        if load_base_backbone:
+            self.backbone.load_state_dict(base_backbone_weights(), strict=True)
         self.backbone.return_embed_skips = True
         self.backbone.embed_skip_grid_start = 0
         self.decoder = Decoder()
