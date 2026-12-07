@@ -1599,7 +1599,7 @@ def prepare_batch_on_device(
         "ink_VQ": ink_VQ,
         "weight_VQ": weight_VQ,
         "queries": batch["queries"],
-        "scroll_idxs": batch.get("scroll_idxs") or [0] * V,
+        "scroll_idxs": batch["scroll_idxs"],
     }
 
 
@@ -1818,6 +1818,7 @@ class ScribbleCropDataset(IterableDataset):
                         torch.from_numpy(voxel_Q3),
                         torch.from_numpy(ink_Q),
                         torch.from_numpy(weight_Q),
+                        scroll_idx,
                     )
         finally:
             for handle in shared_handles:
@@ -1850,9 +1851,9 @@ def collate_crops(batch: list[tuple[Any, ...]]) -> dict[str, Any]:
         "ink_VQ": ink_VQ,
         "weight_VQ": weight_VQ,
         "queries": sum(lengths),
+        "scroll_idxs": [int(item[0 if is_shared else -1]) for item in batch],
     }
     if is_shared:
-        out["scroll_idxs"] = [int(item[0]) for item in batch]
         out["bboxes"] = [item[1] for item in batch]
     else:
         out["raws"] = [item[0] for item in batch]
