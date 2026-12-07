@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import json
 import math
@@ -401,6 +402,49 @@ def _sample_b_at_world_xyz(
     return out, covered
 
 
+@contextlib.contextmanager
+def _out_dir_lock(out_dir: Path):
+    """Acquire a non-blocking exclusive OS kernel lock on `out_dir` (auto-released on exit or SIGKILL)."""
+    lock_path = out_dir / ".fix_airgaps.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    locked = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            contention_errnos = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, getattr(errno, "EDEADLOCK", -1))
+            if isinstance(exc, BlockingIOError) or exc.errno in contention_errnos:
+                raise FileExistsError(
+                    f"Another vesuvius.fix_airgaps run is already writing to {out_dir}. "
+                    "Wait for it to finish or pass a fresh --out-dir."
+                ) from exc
+            raise
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _publish_new_directory(stage_dir: Path, dst_tdir: Path) -> None:
     """Atomically publish `stage_dir` to a previously absent `dst_tdir`, refusing any existing path.
 
@@ -436,6 +480,7 @@ def export_repaired_tifxyz(
     vol_bounds_l0: tuple[float, float, float] | None = None,
     vol_min_l0: tuple[float, float, float] = (0.0, 0.0, 0.0),
     _before_publish: Callable[[], None] | None = None,
+    _locked: bool = False,
 ) -> None:
     """Apply smooth normal offset `dz_grid` and write a VC3D-compatible .tifxyz to a new directory.
 
@@ -516,32 +561,41 @@ def export_repaired_tifxyz(
         extra=extra,
     )
     dst_tdir.parent.mkdir(parents=True, exist_ok=True)
-    stage_parent = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_stage_", dir=str(dst_tdir.parent)))
-    stage_dir = stage_parent / "tifxyz"
-    try:
-        tifxyz.write(stage_dir, repaired, mask=False, overwrite=False, channels=channels)
-        if hidden_valid.any():
-            meta_path = stage_dir / "meta.json"
-            doc = json.loads(meta_path.read_text(encoding="utf-8"))
-            if ok.any():
-                doc["bbox"] = [
-                    [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
-                    [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
-                ]
-            else:
-                doc["bbox"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
-            atomic_write(meta_path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+    lock_cm = contextlib.nullcontext() if _locked else _out_dir_lock(dst_tdir.parent)
+    with lock_cm:
         if dst_tdir.exists() or dst_tdir.is_symlink():
             raise FileExistsError(
                 f"Refusing to overwrite existing export destination {dst_tdir}. "
                 "Pass a fresh --out-dir or remove the existing directory first."
             )
-        if _before_publish is not None:
-            _before_publish()
-        _publish_new_directory(stage_dir, dst_tdir)
-    finally:
-        if stage_parent.exists():
-            shutil.rmtree(stage_parent, ignore_errors=True)
+        for stale in dst_tdir.parent.glob(f".{dst_tdir.name}_stage_*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        stage_parent = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_stage_", dir=str(dst_tdir.parent)))
+        stage_dir = stage_parent / "tifxyz"
+        try:
+            tifxyz.write(stage_dir, repaired, mask=False, overwrite=False, channels=channels)
+            if hidden_valid.any():
+                meta_path = stage_dir / "meta.json"
+                doc = json.loads(meta_path.read_text(encoding="utf-8"))
+                if ok.any():
+                    doc["bbox"] = [
+                        [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
+                        [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
+                    ]
+                else:
+                    doc["bbox"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+                atomic_write(meta_path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+            if dst_tdir.exists() or dst_tdir.is_symlink():
+                raise FileExistsError(
+                    f"Refusing to overwrite existing export destination {dst_tdir}. "
+                    "Pass a fresh --out-dir or remove the existing directory first."
+                )
+            if _before_publish is not None:
+                _before_publish()
+            _publish_new_directory(stage_dir, dst_tdir)
+        finally:
+            if stage_parent.exists():
+                shutil.rmtree(stage_parent, ignore_errors=True)
 
 
 def _load_atlas_module(atlas_dir: Path) -> Any:
@@ -820,8 +874,6 @@ def verify_and_repair_tifxyz(
     tile_cache_ram_limit: int = 64,
 ) -> dict:
     """Run full sparse surface verification, render 3-panel audit PNG, and optionally export repaired .tifxyz."""
-    import torch
-
     if not (1 <= max_off <= _MAX_OFF_LIMIT):
         raise ValueError(f"max_off must be in [1, {_MAX_OFF_LIMIT}], got {max_off}")
     if not (math.isfinite(voxel_um) and voxel_um > 0.0):
@@ -842,12 +894,65 @@ def verify_and_repair_tifxyz(
     t0 = time.time()
     out_dir = Path(out_dir)
     dst_tdir = out_dir / "repaired_tifxyz"
-    if fix and (dst_tdir.exists() or dst_tdir.is_symlink()):
+    if dst_tdir.exists() or dst_tdir.is_symlink():
         raise FileExistsError(
-            f"Refusing to overwrite existing export destination {dst_tdir}. "
+            f"Refusing to overwrite outputs beside existing export destination {dst_tdir}. "
             "Pass a fresh --out-dir or remove the existing directory first."
         )
     out_dir.mkdir(parents=True, exist_ok=True)
+    with _out_dir_lock(out_dir):
+        if dst_tdir.exists() or dst_tdir.is_symlink():
+            raise FileExistsError(
+                f"Refusing to overwrite outputs beside existing export destination {dst_tdir}. "
+                "Pass a fresh --out-dir or remove the existing directory first."
+            )
+        for stale in out_dir.glob(f".{dst_tdir.name}_stage_*"):
+            shutil.rmtree(stale, ignore_errors=True)
+        return _verify_and_repair_tifxyz_locked(
+            tdir,
+            zarr_url,
+            t0=t0,
+            out_dir=out_dir,
+            dst_tdir=dst_tdir,
+            atlas_dir=atlas_dir,
+            ckpt_path=ckpt_path,
+            zarr_level=zarr_level,
+            cache_dir=cache_dir,
+            max_off=max_off,
+            voxel_um=voxel_um,
+            valley_thr=valley_thr,
+            max_slope=max_slope,
+            uv_step=uv_step,
+            max_native_side=max_native_side,
+            device=device,
+            fix=fix,
+            tile_cache_ram_limit=tile_cache_ram_limit,
+        )
+
+
+def _verify_and_repair_tifxyz_locked(
+    tdir: Path,
+    zarr_url: str,
+    *,
+    t0: float,
+    out_dir: Path,
+    dst_tdir: Path,
+    atlas_dir: Path,
+    ckpt_path: str,
+    zarr_level: str,
+    cache_dir: Path | None,
+    max_off: int,
+    voxel_um: float,
+    valley_thr: float,
+    max_slope: float,
+    uv_step: int,
+    max_native_side: int,
+    device: str,
+    fix: bool,
+    tile_cache_ram_limit: int,
+) -> dict:
+    import torch
+
     scale_res = check_pr2686_scale_guard(tdir)
     atlas_mod = _load_atlas_module(atlas_dir)
 
@@ -1531,6 +1636,7 @@ def verify_and_repair_tifxyz(
             vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
             vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
             _before_publish=lambda: _write_diagnostics(report_with_export),
+            _locked=True,
         )
         report["repaired_tifxyz"] = str(dst_tdir)
     else:

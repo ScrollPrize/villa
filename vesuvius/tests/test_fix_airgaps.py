@@ -1057,6 +1057,11 @@ def test_disk_tile_cache_matches_ram_and_publish_refuses_existing_destination(
         verify_and_repair_tifxyz(
             mdir, str(zarr_root), out_dir=out_ram, atlas_dir=atlas_dir, max_off=4, device="cpu", fix=True
         )
+    # Verify-only into an out-dir that already holds a completed export is also refused untouched
+    with pytest.raises(FileExistsError, match="existing export destination"):
+        verify_and_repair_tifxyz(
+            mdir, str(zarr_root), out_dir=out_ram, atlas_dir=atlas_dir, max_off=1, device="cpu", fix=False
+        )
     rc = cli_main(
         [str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_ram), "--fix", "--device", "cpu"]
     )
@@ -1428,8 +1433,68 @@ def test_interrupted_fix_after_verify_keeps_matching_outputs_and_allows_retry(tm
     )
     assert rc == 0
     assert dst_before.is_dir()
+    assert not list(out_before.glob(".repaired_tifxyz_stage_*"))
     rep_retry = json.loads((out_before / "same_sheet_report.json").read_text(encoding="utf-8"))
     mesh_retry = json.loads((dst_before / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]
     assert rep_retry["mean_sheet_prob_repaired"] > 0.85
     assert rep_retry["mean_sheet_prob_repaired"] == pytest.approx(mesh_retry["mean_sheet_prob_repaired"], abs=1e-6)
     assert rep_retry["repaired_tifxyz"] == str(dst_before)
+
+    # 3. Overlapping --fix runs targeting the same out_dir: pausing run 1 at its first diagnostic write must
+    # cause run 2 to exit 2 cleanly via the kernel out_dir lock without clobbering run 1's outputs.
+    import time
+
+    out_overlap = tmp_path / "out_overlap"
+    ready_file = tmp_path / "run1.ready"
+    go_file = tmp_path / "run1.go"
+    pause_script = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from vesuvius.fix_airgaps import repair as R\n"
+        "real_aw = R.atomic_write\n"
+        "paused = {'done': False}\n"
+        "def _pause_once(p, data):\n"
+        "    if Path(p).name == 'same_sheet_verification.png' and not paused['done']:\n"
+        "        paused['done'] = True\n"
+        "        Path(os.environ['READY_FILE']).write_text('ready', encoding='utf-8')\n"
+        "        deadline = time.time() + 15.0\n"
+        "        while not Path(os.environ['GO_FILE']).exists() and time.time() < deadline:\n"
+        "            time.sleep(0.02)\n"
+        "    return real_aw(p, data)\n"
+        "R.atomic_write = _pause_once\n"
+        "R.verify_and_repair_tifxyz(\n"
+        "    Path(os.environ['TEST_SRC']), os.environ['TEST_ZARR'],\n"
+        "    out_dir=Path(os.environ['TEST_OUT']), atlas_dir=Path(os.environ['TEST_ATLAS']),\n"
+        "    max_off=8, device='cpu', fix=True,\n"
+        ")\n"
+    )
+    env_ov = dict(
+        os.environ,
+        TEST_SRC=str(mdir),
+        TEST_ZARR=str(zarr_root),
+        TEST_OUT=str(out_overlap),
+        TEST_ATLAS=str(atlas_dir),
+        READY_FILE=str(ready_file),
+        GO_FILE=str(go_file),
+    )
+    p1 = subprocess.Popen([sys.executable, "-c", pause_script], env=env_ov)
+    try:
+        deadline = time.time() + 15.0
+        while not ready_file.exists() and p1.poll() is None and time.time() < deadline:
+            time.sleep(0.02)
+        assert ready_file.exists(), "run 1 did not reach diagnostic write pause point"
+        rc2 = cli_main(
+            [
+                str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir),
+                "--out-dir", str(out_overlap), "--max-off", "1", "--fix", "--device", "cpu",
+            ]
+        )
+        assert rc2 == 2
+    finally:
+        go_file.write_text("go", encoding="utf-8")
+        p1.wait(timeout=30)
+    assert p1.returncode == 0
+    rep_ov = json.loads((out_overlap / "same_sheet_report.json").read_text(encoding="utf-8"))
+    mesh_ov = json.loads((out_overlap / "repaired_tifxyz" / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]
+    assert rep_ov["mean_sheet_prob_repaired"] > 0.85
+    assert rep_ov["mean_sheet_prob_repaired"] == pytest.approx(mesh_ov["mean_sheet_prob_repaired"], abs=1e-6)
