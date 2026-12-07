@@ -153,7 +153,7 @@ def resample_tifxyz_to_canonical_grid(
     grid_size: int = 33,
     spacing: float = 4.0,
     side: int = 128,
-    border: float = 3.0,
+    border: float = 0.0,
     max_quad_edge: float = 35.0,
     normal_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
@@ -252,7 +252,9 @@ def resample_tifxyz_to_canonical_grid(
         & (interp[..., 2] >= border) & (interp[..., 2] <= side - 1.0 - border)
     )
     v_out = q_ok & in_cube
-    pts[v_out] = interp[v_out]
+    # Preserve true uncropped tifxyz coordinates outside [0, side-1]^3 so overhang supervision
+    # teaches the decoder to march straight out past the crop edge without folding back onto walls.
+    pts[q_ok] = interp[q_ok]
     return pts, v_out, p0.astype(np.float32), frame
 
 
@@ -353,7 +355,7 @@ def discover_windings_in_cube(
     device = band_p.device
     large_cube = min(d, h, w) >= 160
     b_thr = 0.50 if band_thresh is None else float(band_thresh)
-    brd = 2 if border is None else int(border)
+    brd = 0 if border is None else int(border)
     m_vox = (80 if large_cube else 100) if min_vox is None else int(min_vox)
     m_wind = (40 if large_cube else 24) if max_windings is None else int(max_windings)
     m_cand = (48000 if large_cube else 16000) if max_candidates is None else int(max_candidates)

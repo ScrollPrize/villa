@@ -34,7 +34,7 @@ def _render_flat_grid_from_cube(ct_np: np.ndarray, pts_33: np.ndarray, valid_33:
     val_t = torch.from_numpy(valid_33.astype(np.float32))[None, None]
     out_g = (pts_33.shape[0] - 1) * sub + 1
     pts_hi = F.interpolate(pts_t, size=(out_g, out_g), mode="bilinear", align_corners=True)[0].permute(1, 2, 0)
-    val_hi = F.interpolate(val_t, size=(out_g, out_g), mode="bilinear", align_corners=True)[0, 0] > 0.7
+    val_hi = F.interpolate(val_t, size=(out_g, out_g), mode="bilinear", align_corners=True)[0, 0] > 0.5
 
     d, h, w = ct_np.shape
     ct_t = torch.from_numpy(ct_np.astype(np.float32))[None, None]
@@ -76,7 +76,7 @@ def _save_all_windings_figure(
             pt_t = torch.from_numpy(p33[wi]).permute(2, 0, 1)[None]
             vl_t = torch.from_numpy(v33[wi].astype(np.float32))[None, None]
             pt_hi = F.interpolate(pt_t, size=(hi_sz, hi_sz), mode="bilinear", align_corners=True)[0].permute(1, 2, 0).numpy()
-            vl_hi = F.interpolate(vl_t, size=(hi_sz, hi_sz), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.7
+            vl_hi = F.interpolate(vl_t, size=(hi_sz, hi_sz), mode="bilinear", align_corners=True)[0, 0].numpy() > 0.5
             surf_pts_all.append((pt_hi[vl_hi], p33[wi], v33[wi]))
 
     # Row 0: XY (Z=mid), XZ (Y=mid), YZ (X=mid) + Band coverage overlay (Z=mid)

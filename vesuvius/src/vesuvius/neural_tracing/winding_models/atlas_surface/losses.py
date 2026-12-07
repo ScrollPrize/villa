@@ -44,8 +44,8 @@ def _uncollapsed_grid_mask(
     pts_grid: torch.Tensor,
     spacing: float,
     *,
-    min_ratio: float = 0.68,
-    min_cos: float = 0.55,
+    min_ratio: float = 0.45,
+    min_cos: float = 0.25,
 ) -> torch.Tensor:
     """Return (M, G, G) bool mask that is False on compressed or folded-back grid vertices (e.g. wall skirts)."""
     m, g, _, _ = pts_grid.shape
@@ -93,7 +93,7 @@ def _partial_gt_valid_sup_mask(
     emb_m: torch.Tensor,
     *,
     spacing: float = 5.0,
-    border: float = 3.0,
+    border: float = 0.0,
     band_thresh: float = 0.60,
     cos_thresh: float = 0.70,
     dphi_thresh: float = 0.25,
@@ -211,47 +211,47 @@ def _grid_regularization(pts: torch.Tensor, valid: torch.Tensor, spacing: float 
     dv = pts[:, :, 1:] - pts[:, :, :-1]
     vv = valid[:, :, 1:] & valid[:, :, :-1]
 
-    min_proj = 0.72 * float(spacing)
+    min_proj = 0.50 * float(spacing)
     terms = []
     if vu.any():
         lu = (du.square().sum(dim=-1) + 1e-8).sqrt()
         terms.append(F.smooth_l1_loss(lu[vu], torch.full_like(lu[vu], spacing), beta=1.0))
-        terms.append(1.5 * F.relu(min_proj - lu[vu]).square().mean())
+        terms.append(F.relu(min_proj - lu[vu]).square().mean())
     if vv.any():
         lv = (dv.square().sum(dim=-1) + 1e-8).sqrt()
         terms.append(F.smooth_l1_loss(lv[vv], torch.full_like(lv[vv], spacing), beta=1.0))
-        terms.append(1.5 * F.relu(min_proj - lv[vv]).square().mean())
+        terms.append(F.relu(min_proj - lv[vv]).square().mean())
 
     lap_u = pts[:, 2:, :] - 2.0 * pts[:, 1:-1, :] + pts[:, :-2, :]
     vlu = valid[:, 2:, :] & valid[:, 1:-1, :] & valid[:, :-2, :]
     if vlu.any():
-        terms.append(0.75 * F.smooth_l1_loss(lap_u[vlu], torch.zeros_like(lap_u[vlu]), beta=0.5))
+        terms.append(0.5 * F.smooth_l1_loss(lap_u[vlu], torch.zeros_like(lap_u[vlu]), beta=0.5))
         # Directed outward continuation barrier: non-singular even if an outer ring collapses to 0 length
         lu_det = du.detach().norm(dim=-1, keepdim=True)
         u_dir = du.detach() / lu_det.clamp_min(1e-4)
-        ok_prev = vlu & (lu_det[:, :-1, 0] > 0.45 * spacing)
+        ok_prev = vlu & (lu_det[:, :-1, 0] > 0.40 * spacing)
         if ok_prev.any():
             proj_fwd = (du[:, 1:, :] * u_dir[:, :-1, :]).sum(dim=-1)
-            terms.append(1.5 * F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
-        ok_next = vlu & (lu_det[:, 1:, 0] > 0.45 * spacing)
+            terms.append(F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
+        ok_next = vlu & (lu_det[:, 1:, 0] > 0.40 * spacing)
         if ok_next.any():
             proj_bwd = (du[:, :-1, :] * u_dir[:, 1:, :]).sum(dim=-1)
-            terms.append(1.5 * F.relu(min_proj - proj_bwd[ok_next]).square().mean())
+            terms.append(F.relu(min_proj - proj_bwd[ok_next]).square().mean())
 
     lap_v = pts[:, :, 2:] - 2.0 * pts[:, :, 1:-1] + pts[:, :, :-2]
     vlv = valid[:, :, 2:] & valid[:, :, 1:-1] & valid[:, :, :-2]
     if vlv.any():
-        terms.append(0.75 * F.smooth_l1_loss(lap_v[vlv], torch.zeros_like(lap_v[vlv]), beta=0.5))
+        terms.append(0.5 * F.smooth_l1_loss(lap_v[vlv], torch.zeros_like(lap_v[vlv]), beta=0.5))
         lv_det = dv.detach().norm(dim=-1, keepdim=True)
         v_dir = dv.detach() / lv_det.clamp_min(1e-4)
-        ok_prev = vlv & (lv_det[:, :, :-1, 0] > 0.45 * spacing)
+        ok_prev = vlv & (lv_det[:, :, :-1, 0] > 0.40 * spacing)
         if ok_prev.any():
             proj_fwd = (dv[:, :, 1:] * v_dir[:, :, :-1]).sum(dim=-1)
-            terms.append(1.5 * F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
-        ok_next = vlv & (lv_det[:, :, 1:, 0] > 0.45 * spacing)
+            terms.append(F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
+        ok_next = vlv & (lv_det[:, :, 1:, 0] > 0.40 * spacing)
         if ok_next.any():
             proj_bwd = (dv[:, :, :-1] * v_dir[:, :, 1:]).sum(dim=-1)
-            terms.append(1.5 * F.relu(min_proj - proj_bwd[ok_next]).square().mean())
+            terms.append(F.relu(min_proj - proj_bwd[ok_next]).square().mean())
 
     return torch.stack(terms).mean() if terms else pts.new_zeros(())
 
@@ -266,7 +266,8 @@ def surface_decoder_loss(
     *,
     spacing: float = 4.0,
     winding_weight: float = 0.35,
-    reg_weight: float = 0.25,
+    reg_weight: float = 0.12,
+    overhang_weight: float = 0.25,
     mask_partial_gt_valid: bool = True,
     curvature_weight_alpha: float = 0.0,
     tail_weight: float = 0.0,
@@ -304,6 +305,22 @@ def surface_decoder_loss(
     l_pc, en_c, e3_c = _decomposed_vertex_loss(
         pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
         beta=1.5, vertex_weights=vw_c, tail_weight=tail_weight * 0.5, tail_frac=tail_frac,
+    )
+
+    # Direct GT out-of-cube overhang position supervision from uncropped tifxyz so outer rings
+    # march straight out past [0, side-1]^3 cleanly instead of folding back onto the crop walls.
+    side_f = float(enc["band_p"].shape[2])
+    gt_out_c = (
+        (~gt_valid_c)
+        & ((gt_pts_c < -1e-3).any(dim=-1) | (gt_pts_c > side_f - 1.0 + 1e-3).any(dim=-1))
+        & (gt_pts_c > -side_f).all(dim=-1)
+        & (gt_pts_c < 2.0 * side_f).all(dim=-1)
+    )
+    gt_out_f = (
+        (~gt_valid_33)
+        & ((gt_pts_33 < -1e-3).any(dim=-1) | (gt_pts_33 > side_f - 1.0 + 1e-3).any(dim=-1))
+        & (gt_pts_33 > -side_f).all(dim=-1)
+        & (gt_pts_33 < 2.0 * side_f).all(dim=-1)
     )
 
     pts_final = pts_steps[-1]
@@ -345,6 +362,10 @@ def surface_decoder_loss(
         sup_f = None
 
     total = w_pc * l_pc + w_vc * _dice_bce_loss(pred["valid_17"], gt_valid_c, sup_mask=sup_c)
+    if overhang_weight > 0.0 and gt_out_c.any():
+        total = total + (w_pc * overhang_weight) * F.smooth_l1_loss(
+            pred["pts_17"][gt_out_c], gt_pts_c[gt_out_c], beta=2.0
+        )
     en_f = pts_final.new_zeros(())
     e3_f = pts_final.new_zeros(())
     for idx in range(n_ref):
@@ -358,6 +379,10 @@ def surface_decoder_loss(
         )
         l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33, sup_mask=sup_steps[idx])
         total = total + stage_p_w[idx] * l_ps + stage_v_w[idx] * l_vs
+        if overhang_weight > 0.0 and gt_out_f.any():
+            total = total + (stage_p_w[idx] * overhang_weight) * F.smooth_l1_loss(
+                pts_steps[idx][gt_out_f], gt_pts_33[gt_out_f], beta=2.0
+            )
         if is_last:
             en_f, e3_f = en_s, e3_s
 
@@ -511,9 +536,9 @@ def discovered_surface_consistency_loss(
     cube_idx: torch.Tensor,
     *,
     spacing: float = 4.0,
-    reg_weight: float = 0.25,
+    reg_weight: float = 0.15,
     valid_weight: float = 0.40,
-    border: float = 3.0,
+    border: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Self-supervised surface loss on windings discovered via `discover_windings_in_cube`.
 
@@ -566,7 +591,7 @@ def discovered_surface_consistency_loss(
             )
             healthy = _uncollapsed_grid_mask(pts_g, sp).reshape(m, g * g)
             pos = healthy & in_cube & (b_p.detach() > 0.60) & (cos_p.detach() > 0.70) & (dphi_p.detach() < 0.25)
-            neg = (~in_cube) | (~healthy) | (b_p.detach() < 0.15) | ((dphi_p.detach() > 0.55) & (cos_p.detach() < 0.35))
+            neg = (~in_cube) | (b_p.detach() < 0.15) | ((dphi_p.detach() > 0.55) & (cos_p.detach() < 0.35))
             sup_m = (pos | neg).reshape(m, g, g)
             pos_g = pos.reshape(m, g, g)
             active = healthy & in_cube & ((val_l.detach().sigmoid().reshape(m, g * g) > 0.40) | pos)
@@ -633,13 +658,13 @@ def winding_completeness_loss(
     emb_h = enc["emb_64"].detach().float()
     phase_h = enc["phase_64"].detach().float()
     b, _, dh, hh, wh = band_h.shape
-    brd = 2 if min(dh, hh, wh) >= 32 else 1
+    brd = 0
 
     pts_flat = pts_g.reshape(m, g * g, 3)
     val_flat = val_l.reshape(m, g * g)
     healthy_flat = _uncollapsed_grid_mask(pts_g, spacing).reshape(m, g * g)
     side_d, side_h, side_w = float(dh * 2), float(hh * 2), float(wh * 2)
-    val_border = 3.0
+    val_border = 0.0
     # Half-diagonal of a spacing x spacing quad is 0.707*spacing; keep deadzone above it so
     # interior quad centers never distort isometric grid spacing.
     tol = 0.80 * float(spacing)
@@ -729,7 +754,7 @@ def evaluate_cube_extraction(
     gt_pts_list: list[torch.Tensor],
     gt_valid_list: list[torch.Tensor],
     *,
-    border: int = 8,
+    border: int = 1,
     band_thresh: float = 0.50,
     hit_thresh: float = 1.5,
     hit_thresh_loose: float = 2.5,

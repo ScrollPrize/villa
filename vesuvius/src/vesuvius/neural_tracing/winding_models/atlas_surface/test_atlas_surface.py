@@ -156,8 +156,8 @@ def test_partial_gt_validity_masking():
     # [0,0]: continuation on wrap 0 inside cube (z=32,y=32,x=32) -> MUST BE IGNORED (sup=False)
     # [0,1]: air inside cube (z=32,y=32,x=12) -> MUST BE SUPERVISED (sup=True)
     # [1,0]: adjacent wrap 1 inside cube (z=32,y=32,x=48) -> MUST BE SUPERVISED (sup=True)
-    # [1,1]: out-of-cube border (z=1,y=32,x=32) -> MUST BE SUPERVISED (sup=True)
-    pts = torch.tensor([[[[32.0, 32.0, 32.0], [32.0, 32.0, 12.0]], [[32.0, 32.0, 48.0], [1.0, 32.0, 32.0]]]])
+    # [1,1]: out-of-cube (z=-1,y=32,x=32) -> MUST BE SUPERVISED (sup=True)
+    pts = torch.tensor([[[[32.0, 32.0, 32.0], [32.0, 32.0, 12.0]], [[32.0, 32.0, 48.0], [-1.0, 32.0, 32.0]]]])
     gt_valid = torch.zeros((1, 2, 2), dtype=torch.bool)
     cube_idx = torch.zeros((1,), dtype=torch.long)
     phi_m = torch.tensor([0.0])
@@ -657,7 +657,7 @@ def test_grid_normals_masked_and_completeness_border_guard():
     enc = {"band_64": band_64, "emb_64": emb_64, "phase_64": phase_64}
 
     pts_out = torch.full((1, 3, 3, 3), 32.0)
-    pts_out[..., 0] = 1.0  # ALL vertices outside border=3.0 (at z=1.0, within 3.5 vx of z=4.5!)
+    pts_out[..., 0] = -2.0  # ALL vertices outside [0, side-1]^3 (at z=-2.0, still within 4.5 vx of z=2.5!)
     val_out = torch.full((1, 3, 3), -4.0, requires_grad=True)
     pred = {
         "pts_33": pts_out, "valid_33": val_out,
@@ -869,4 +869,60 @@ def test_wall_skirt_collapsed_overhang_rejected_and_pushed_outward():
     l_reg.backward()
     assert pts.grad is not None and torch.isfinite(pts.grad).all()
     # Gradient descent does z <- z - lr * grad_z, so grad_z > 0 on every vertex pushes z=14 outward toward z=9!
-    assert float(pts.grad[0, 1, :, 0].min().item()) > 0.01
+    assert float(pts.grad[0, 1, :, 0].min().item()) > 0.005
+
+
+def test_border_zero_full_edge_gt_and_direct_overhang_supervision():
+    """border=0 marks valid right to [0, side-1]^3 and preserves uncropped GT overhang for outward supervision."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import resample_tifxyz_to_canonical_grid
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+
+    # Planar uncropped tifxyz spanning z in [-20, 84], y in [-20, 84], x = 32 inside a 64^3 crop
+    side = 64
+    r = np.linspace(-20.0, 84.0, 53, dtype=np.float32)
+    c = np.linspace(-20.0, 84.0, 53, dtype=np.float32)
+    rr, cc = np.meshgrid(r, c, indexing="ij")
+    xyz_zyx = np.stack([rr, cc, np.full_like(rr, 32.0)], axis=-1)
+    valid = np.ones((53, 53), dtype=bool)
+
+    res = resample_tifxyz_to_canonical_grid(xyz_zyx, valid, (26, 26), grid_size=17, spacing=5.0, side=side)
+    assert res is not None
+    gt_pts, gt_val, _, frm = res
+    # Inside [0, 63] must be valid right up to the edge (e.g. z <= 2 and z >= 61)
+    assert float(gt_pts[gt_val, 0].min()) <= 2.5
+    assert float(gt_pts[gt_val, 0].max()) >= 60.5
+    # Out-of-cube overhang vertices must be gt_val=False yet preserve true <0 / >63 coordinates!
+    out_mask = (~gt_val) & ((gt_pts[..., 0] < -1.0) | (gt_pts[..., 0] > side))
+    assert int(out_mask.sum()) > 20
+
+    # Verify surface_decoder_loss directly pulls an overhang vertex trapped at the cube wall (z=2)
+    # back outward toward its true GT overhang coordinate (z < 0)
+    gt_pts_t = torch.from_numpy(gt_pts)[None]
+    gt_val_t = torch.from_numpy(gt_val)[None]
+    frm_t = torch.from_numpy(frm)[None]
+    pts_pred = gt_pts_t.clone()
+    neg_z = (~gt_val_t) & (gt_pts_t[..., 0] < -2.0)
+    pts_pred[neg_z, 0] = 2.0  # trap out-of-cube overhang inside the wall at z=2!
+    pts_pred = pts_pred.clone().requires_grad_(True)
+    pts_c = pts_pred[:, ::2, ::2]
+    val_f = torch.where(gt_val_t, torch.full_like(gt_val_t, 4.0, dtype=torch.float32), torch.full_like(gt_val_t, -4.0, dtype=torch.float32))
+    val_c = val_f[:, ::2, ::2]
+
+    enc = {
+        "band_p": torch.full((1, 1, side, side, side), 0.9),
+        "phase": torch.full((1, 1, side, side, side), 1.0),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+    }
+    enc["embedding"][:, 0] = 1.0
+    pred = {
+        "pts_17": pts_c, "valid_17": val_c,
+        "pts_33_mid": pts_pred, "valid_33_mid": val_f,
+        "pts_33": pts_pred, "valid_33": val_f,
+        "pts_refine_steps": [pts_pred], "valid_refine_steps": [val_f],
+        "phi_m": torch.tensor([1.0]), "emb_m": enc["embedding"][0, :, 0, 0, 0][None],
+    }
+    loss, _ = surface_decoder_loss(pred, enc, torch.tensor([0]), frm_t, gt_pts_t, gt_val_t, spacing=5.0, reg_weight=0.0)
+    loss.backward()
+    assert pts_pred.grad is not None and torch.isfinite(pts_pred.grad).all()
+    # Positive grad_z pushes trapped z=2 vertices outward toward negative z!
+    assert float(pts_pred.grad[neg_z, 0].min().item()) > 1e-4
