@@ -49,7 +49,6 @@ def _partial_gt_valid_sup_mask(
     band_thresh: float = 0.60,
     cos_thresh: float = 0.70,
     dphi_thresh: float = 0.25,
-    fused_bpe: torch.Tensor | None = None,
     pre_sampled: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Return bool supervision mask for validity loss that ignores partial-GT mid-sheet cutoffs."""
@@ -68,14 +67,9 @@ def _partial_gt_valid_sup_mask(
         cos_p = cos_p.detach()
         dphi_p = dphi_p.detach()
     else:
-        if fused_bpe is None:
-            fused_bpe = torch.cat(
-                (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
-            )
-        samp = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
-        b_p = samp[..., 0]
-        ph_p = samp[..., 1]
-        em_p = F.normalize(samp[..., 2:], dim=-1, eps=1e-6)
+        b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat)[..., 0]
+        ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
+        em_p = F.normalize(_sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat), dim=-1, eps=1e-6)
         cos_p = (em_p * emb_m.detach()[:, None, :]).sum(dim=-1)
         dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
 
@@ -161,23 +155,19 @@ def surface_decoder_loss(
     l_pmid, en_mid, e3_mid = _decomposed_vertex_loss(pred["pts_33_mid"], gt_pts_33, gt_valid_33, gt_n_f, beta=1.0)
     l_pf, en_f, e3_f = _decomposed_vertex_loss(pred["pts_33"], gt_pts_33, gt_valid_33, gt_n_f, beta=0.75)
 
-    fused_bpe = torch.cat(
-        (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
-    )
     pts_flat = pred["pts_33"].reshape(pred["pts_33"].shape[0], -1, 3)
-    samp_f = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
-    b_p = samp_f[..., 0]
-    ph_p = samp_f[..., 1]
-    em_p = F.normalize(samp_f[..., 2:], dim=-1, eps=1e-6)
+    b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat)[..., 0]
+    ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
+    em_p = F.normalize(_sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat), dim=-1, eps=1e-6)
     cos_p = (em_p * pred["emb_m"].detach()[:, None, :]).sum(dim=-1)
     dphi_p = (ph_p - pred["phi_m"].detach()[:, None]).abs()
 
     if mask_partial_gt_valid:
         sup_c = _partial_gt_valid_sup_mask(
-            pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"], fused_bpe=fused_bpe
+            pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"]
         )
         sup_mid = _partial_gt_valid_sup_mask(
-            pred["pts_33_mid"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"], fused_bpe=fused_bpe
+            pred["pts_33_mid"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"]
         )
         sup_f = _partial_gt_valid_sup_mask(
             pred["pts_33"], gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
@@ -329,9 +319,9 @@ def discovered_surface_consistency_loss(
          (ignoring the uncertain boundary zone so validity never collapses).
     """
     side = float(enc["band_p"].shape[2])
-    fused_bpe = torch.cat(
-        (enc["band_p"].detach(), enc["phase"].detach(), enc["embedding"].detach()), dim=1
-    )
+    band_d = enc["band_p"].detach()
+    phase_d = enc["phase"].detach()
+    emb_d = enc["embedding"].detach()
     phi_m = pred["phi_m"].detach()
     emb_m = pred["emb_m"].detach()
 
@@ -352,10 +342,9 @@ def discovered_surface_consistency_loss(
         m, g, _, _ = pts_g.shape
         pts_flat = pts_g.reshape(m, g * g, 3)
 
-        samp = _sample_grouped_3d(fused_bpe, cube_idx, pts_flat)
-        b_p = samp[..., 0]
-        ph_p = samp[..., 1]
-        em_p = F.normalize(samp[..., 2:], dim=-1, eps=1e-6)
+        b_p = _sample_grouped_3d(band_d, cube_idx, pts_flat)[..., 0]
+        ph_p = _sample_grouped_3d(phase_d, cube_idx, pts_flat)[..., 0]
+        em_p = F.normalize(_sample_grouped_3d(emb_d, cube_idx, pts_flat), dim=-1, eps=1e-6)
         cos_p = (em_p * emb_m[:, None, :]).sum(dim=-1)
         dphi_p = (ph_p - phi_m[:, None]).abs()
 
