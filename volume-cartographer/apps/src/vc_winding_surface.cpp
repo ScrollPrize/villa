@@ -28,8 +28,13 @@
 //                  fibers of the seed's sheet drawn as lines over transparency: "h fibers" (the
 //                  seed's own winding), "v fibers +0.5" and "v fibers -0.5" (the V fibers half a
 //                  winding outside and inside)
+//                  and profile.tif, the side view: the plane through the seed along the scroll
+//                  axis and the sheet normal (it cuts across the H fibers), one pixel per level-0
+//                  voxel, `profile_half_height` voxels to either side of the seed (default 400):
+//                  "ct", the field's level sets, the seed's sheet, the H fibers as dots where they
+//                  cross the plane and the V fibers within `profile_slab` voxels of it (default 40)
 //   workers        CPU threads (default 32)
-//   output         directory: surface/ (tifxyz), report.json, render.tif
+//   output         directory: surface/ (tifxyz), report.json, render.tif, profile.tif
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 
 #include <vc_object_store/geometry/WindingField.hpp>
@@ -271,6 +276,9 @@ int run(const std::string& configPath)
     // Field value against the solve's label at the samples, per family, and the left-out samples'
     // distance to the solved sheet (to first order: value over slope).
     std::vector<double> residual[2], spacing, holdoutDistance, sheetDistance;
+    // Samples of the other sheets within the surface's extent, by label: how many there are and how many
+    // the solved seed sheet passes on the wrong side of (the field's sign there is not the label's).
+    std::map<double, std::array<std::int64_t, 2>> sides;
     std::int64_t holdoutMissed = 0, heldCount = 0;
     for (std::size_t i = 0; i < samples; ++i) {
         double value; Point gradient;
@@ -284,6 +292,11 @@ int run(const std::string& configPath)
         if (!inside) continue;
         // The seed sheet's own samples within the surface's extent: how far the solved sheet is from them.
         if (region.value[i] == 0 && slope > 0 && distanceToSeed(i) <= halfSize) sheetDistance.push_back(std::abs(value) / slope);
+        if (region.value[i] != 0 && distanceToSeed(i) <= halfSize) {
+            auto& side = sides[region.value[i]];
+            ++side[0];
+            side[1] += (value > 0) != (region.value[i] > 0);
+        }
         residual[family[region.fiber[i]]].push_back(std::abs(value - region.value[i]));
         if (slope > 0) spacing.push_back(1 / slope);
     }
@@ -300,6 +313,10 @@ int run(const std::string& configPath)
         if (c + 1 < surface.columns) edge(r*surface.columns + c, r*surface.columns + c + 1);
         if (r + 1 < surface.rows) edge(r*surface.columns + c, (r + 1)*surface.columns + c);
     }
+    Json wrongSide = Json::array();
+    for (const auto& [label, side] : sides)
+        wrongSide.push_back(Json{{"label", label}, {"samples", side[0]}, {"wrong", side[1]},
+                                 {"percent", 100. * double(side[1]) / double(side[0])}});
     Json levels = Json::array();
     for (const auto& level : field.levels)
         levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes},
@@ -312,6 +329,7 @@ int run(const std::string& configPath)
         {"levels", levels}, {"seconds", timings},
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},
+        {"wrong_side", wrongSide},
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns}, {"step", surfaceOptions.step},
@@ -380,6 +398,116 @@ int run(const std::string& configPath)
             layers[layer.name] = Json{{"segments", segments}, {"distance_to_surface_voxels", percentiles(offs)}};
         }
         writer.finish();
+
+        // The side profile: the plane through the seed spanned by the scroll-axis direction of the
+        // sheet (image x) and the sheet normal (image y, toward higher windings), so it cuts across
+        // the H fibers. One pixel per level-0 voxel.
+        {
+            const std::int64_t middle = surfaceOptions.radius, side = surface.columns;
+            const auto vertex = [&](std::int64_t r, std::int64_t c) {
+                const auto i = 3 * (r * side + c);
+                return Point{surface.xyz[i], surface.xyz[i + 1], surface.xyz[i + 2]};
+            };
+            if (!surface.valid[middle * side + middle + 1] || !surface.valid[middle * side + middle - 1])
+                throw std::runtime_error("the surface has no column step at the seed");
+            const Point origin = vertex(middle, middle), next = vertex(middle, middle + 1), previous = vertex(middle, middle - 1);
+            const auto dot = [](const Point& a, const Point& b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+            const auto unit = [&](Point a) { const double n = std::sqrt(dot(a, a)); for (auto& v : a) v /= n; return a; };
+            double seedValue; Point normal;
+            if (!field.sample(origin, seedValue, normal)) throw std::runtime_error("the seed is outside the field");
+            normal = unit(normal);
+            Point across{next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]};  // along the H fibers
+            const double tilt = dot(across, normal);
+            for (int k = 0; k < 3; ++k) across[k] -= tilt * normal[k];
+            across = unit(across);
+            const Point along = {normal[1]*across[2] - normal[2]*across[1], normal[2]*across[0] - normal[0]*across[2],
+                                 normal[0]*across[1] - normal[1]*across[0]};
+            const int width = 2 * int(halfSize) + 1, height = 2 * render.value("profile_half_height", 400) + 1;
+            const auto pixelOf = [&](const Point& p, double& x, double& y, double& out) {
+                const Point d{p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]};
+                x = dot(d, along) + width / 2; y = dot(d, normal) + height / 2; out = dot(d, across);
+            };
+            const auto pointOf = [&](int x, int y) {
+                Point p;
+                for (int k = 0; k < 3; ++k) p[k] = origin[k] + (x - width / 2) * along[k] + (y - height / 2) * normal[k];
+                return p;
+            };
+            auto full = vcr::zarr::openPyramidLevel(render.at("volume").get<std::string>(), 0, openOptions);
+            const Point corner = pointOf(0, 0);
+            vcr::grid::Request planeRequest;
+            planeRequest.levels = {vcr::zarr::gridLevel(full)};
+            const auto slice = vcr::grid::sample(vcr::grid::Plane{{float(corner[0]), float(corner[1]), float(corner[2])},
+                {float(along[0]), float(along[1]), float(along[2])}, {float(normal[0]), float(normal[1]), float(normal[2])},
+                {float(across[0]), float(across[1]), float(across[2])}, width, height}, planeRequest);
+            const std::size_t count = std::size_t(width) * height;
+            std::vector<std::uint8_t> sliceGray(count), sliceCovered(count);
+            vcr::display::toUint8(slice.values.data(), count, sliceGray.data(), sliceCovered.data());
+            cv::Mat_<cv::Vec4b> image(height, width);
+            for (std::size_t i = 0; i < count; ++i)
+                image(int(i / width), int(i % width)) = {sliceGray[i], sliceGray[i], sliceGray[i], std::uint8_t(sliceCovered[i] ? 255 : 0)};
+            vcr::sources::TiffOptions profileOptions;
+            profileOptions.compression = "lzw"; profileOptions.pages = 8; profileOptions.alpha = true;
+            vcr::sources::TiffWriter profile(output / "profile.tif", "|u1", height, width, 4, profileOptions);
+            profile.writePage(image.data, "ct");
+
+            // The field in the plane, in half windings: its level sets are where the whole part changes.
+            std::vector<float> halves(count, std::numeric_limits<float>::quiet_NaN());
+            vc::objects::parallelFor(std::size_t(height), workers, [&](std::size_t y) {
+                for (int x = 0; x < width; ++x) {
+                    double value; Point gradient;
+                    if (field.sample(pointOf(x, int(y)), value, gradient)) halves[y * width + x] = float(2 * value);
+                }
+            });
+            // Level sets between this pixel and its right and lower neighbour; `seed` picks the seed's sheet or all others.
+            const auto levels = [&](bool seed, cv::Vec4b whole, cv::Vec4b half) {
+                image.setTo(cv::Vec4b{0, 0, 0, 0});
+                for (int y = 0; y + 1 < height; ++y) for (int x = 0; x + 1 < width; ++x) {
+                    const float here = halves[std::size_t(y) * width + x];
+                    for (const float there : {halves[std::size_t(y) * width + x + 1], halves[std::size_t(y + 1) * width + x]}) {
+                        if (!std::isfinite(here) || !std::isfinite(there) || std::floor(here) == std::floor(there)) continue;
+                        const int level = int(std::max(std::floor(here), std::floor(there)));
+                        if ((level == 0) != seed) continue;
+                        const auto color = level % 2 == 0 ? whole : half;
+                        image(y, x) = color;
+                        if (seed) { image(y + 1, x) = color; if (y > 0) image(y - 1, x) = color; }
+                    }
+                }
+            };
+            levels(false, {255, 255, 255, 255}, {150, 150, 150, 255});
+            profile.writePage(image.data, "field levels: whole windings white, half windings grey");
+            levels(true, {255, 255, 0, 255}, {255, 255, 0, 255});
+            profile.writePage(image.data, "fit: the seed's sheet");
+
+            // The fibers: H fibers cross the plane (a dot where a segment passes through it), V fibers
+            // run along it (their segments within `slab` voxels of the plane).
+            const double slab = render.value("profile_slab", 40.);
+            struct Kind { const char* name; int family; int which; cv::Scalar color; };  // which: 0 seed value, 1 other
+            const double seedV[2] = {.5, -.5};
+            for (const Kind& kind : {Kind{"h fibers of the seed winding", 0, 0, {255, 40, 40, 255}}, Kind{"h fibers of other windings", 0, 1, {255, 150, 0, 255}},
+                                     Kind{"v fibers +0.5", 1, 0, {60, 255, 60, 255}}, Kind{"v fibers -0.5", 1, 1, {80, 140, 255, 255}},
+                                     Kind{"v fibers of other windings", 1, 2, {200, 80, 255, 255}}}) {
+                image.setTo(cv::Vec4b{0, 0, 0, 0});
+                for (std::size_t i = 0; i + 1 < samples; ++i) {
+                    if (region.fiber[i + 1] != region.fiber[i] || region.point[i + 1] != region.point[i] + 1) continue;
+                    if (family[region.fiber[i]] != kind.family) continue;
+                    const double value = region.value[i];
+                    const int which = kind.family == 0 ? (value == 0 ? 0 : 1) : value == seedV[0] ? 0 : value == seedV[1] ? 1 : 2;
+                    if (which != kind.which) continue;
+                    double x0, y0, o0, x1, y1, o1;
+                    pixelOf({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, x0, y0, o0);
+                    pixelOf({region.xyz[3*i+3], region.xyz[3*i+4], region.xyz[3*i+5]}, x1, y1, o1);
+                    if (kind.family == 0) {
+                        if ((o0 < 0) == (o1 < 0)) continue;
+                        const double t = o0 / (o0 - o1);
+                        cv::circle(image, cv::Point2d(x0 + t * (x1 - x0), y0 + t * (y1 - y0)), 4, kind.color, cv::FILLED, cv::LINE_AA);
+                    } else if (std::abs(o0) <= slab && std::abs(o1) <= slab) {
+                        cv::line(image, cv::Point2d(x0, y0), cv::Point2d(x1, y1), kind.color, 2, cv::LINE_AA);
+                    }
+                }
+                profile.writePage(image.data, kind.name);
+            }
+            profile.finish();
+        }
         timings["render"] = seconds(started);
         report["seconds"] = timings;
         report["render"] = Json{{"width", raster.width}, {"height", raster.height}, {"voxels_per_pixel", pixel}, {"layers", layers}};
