@@ -43,8 +43,8 @@ inline void apply(const Ridges& t, Sample& s, const Parameters& p) {
                     h[r*d+q][i]=h[q*d+r][i]=ridge_detail::derivative(first.data(),i,g.coord(i,r),g.shape[r],g.stride[r]);
             }
             for(std::size_t i=0;i<g.size;++i) {
-                T matrix[9];for(int j=0;j<d*d;++j)matrix[j]=h[j][i];
-                input[i]=ridge_detail::response(matrix,d,T(t.sigma),T(t.gamma),T(t.beta1),T(t.beta2));
+                double matrix[9];for(int j=0;j<d*d;++j)matrix[j]=h[j][i];
+                input[i]=T(ridge_detail::response(matrix,d,t.sigma,t.gamma,t.beta1,t.beta2));
             }
             a.channel(c.channel,input);
         };

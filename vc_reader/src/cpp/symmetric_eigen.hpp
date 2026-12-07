@@ -25,7 +25,7 @@ template<class T> VCR_EIGEN_HD inline void eigen_2x2_scaled(T s00, T s01, T s11,
         l0 = s00; l1 = s11; c = T(1); s = T(0);
     } else {
         const T diff = s11 - s00;
-        const T h = std::sqrt(diff * diff + T(4) * s01 * s01);
+        const T h = std::hypot(diff, T(2) * s01);
         const T tt = (T(2) * s01) / (diff >= T(0) ? diff + h : diff - h);
         c = T(1) / std::sqrt(tt * tt + T(1));
         s = tt * c;
@@ -51,12 +51,11 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
         const T a00 = a[0], a01 = a[1], a11 = a[3];
         const T scale = std::fmax(std::fmax(std::fabs(a00), std::fabs(a11)), std::fabs(a01));
         if (scale == T(0)) { values[0] = values[1] = T(0); return; }
-        const T inv_s = T(1) / scale;
-        const T s00 = a00 * inv_s, s01 = a01 * inv_s, s11 = a11 * inv_s;
+        const T s00 = a00 / scale, s01 = a01 / scale, s11 = a11 / scale;
         T l0 = s00, l1 = s11;
         if (s01 != T(0)) {
             const T diff = s11 - s00;
-            const T h = std::sqrt(diff * diff + T(4) * s01 * s01);
+            const T h = std::hypot(diff, T(2) * s01);
             const T tt = (T(2) * s01) / (diff >= T(0) ? diff + h : diff - h);
             l0 = s00 - tt * s01;
             l1 = s11 + tt * s01;
@@ -73,9 +72,8 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
         const T max_off = std::fmax(std::fabs(a01), std::fmax(std::fabs(a02), std::fabs(a12)));
         const T scale = std::fmax(max_diag, max_off);
         if (scale == T(0)) { values[0] = values[1] = values[2] = T(0); return; }
-        const T inv_s = T(1) / scale;
-        const T s00 = a00 * inv_s, s01 = a01 * inv_s, s02 = a02 * inv_s;
-        const T s11 = a11 * inv_s, s12 = a12 * inv_s, s22 = a22 * inv_s;
+        const T s00 = a00 / scale, s01 = a01 / scale, s02 = a02 / scale;
+        const T s11 = a11 / scale, s12 = a12 / scale, s22 = a22 / scale;
         const T p1 = s01 * s01 + s02 * s02 + s12 * s12;
         if (p1 == T(0)) {
             T v0 = a00, v1 = a11, v2 = a22;
@@ -131,7 +129,7 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
         T l0 = m00, l1 = m11;
         if (m01 != T(0)) {
             const T diff = m11 - m00;
-            const T h = std::sqrt(diff * diff + T(4) * m01 * m01);
+            const T h = std::hypot(diff, T(2) * m01);
             const T tt = (T(2) * m01) / (diff >= T(0) ? diff + h : diff - h);
             l0 = m00 - tt * m01;
             l1 = m11 + tt * m01;
@@ -150,9 +148,8 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigenvalues(const T* a, int
     const double max_off = std::fmax(std::fabs(a01), std::fmax(std::fabs(a02), std::fabs(a12)));
     const double scale = std::fmax(max_diag, max_off);
     if (scale == 0.0) { values[0] = values[1] = values[2] = T(0); return; }
-    const double inv_s = 1.0 / scale;
-    const double s00 = a00 * inv_s, s01 = a01 * inv_s, s02 = a02 * inv_s;
-    const double s11 = a11 * inv_s, s12 = a12 * inv_s, s22 = a22 * inv_s;
+    const double s00 = a00 / scale, s01 = a01 / scale, s02 = a02 / scale;
+    const double s11 = a11 / scale, s12 = a12 / scale, s22 = a22 / scale;
     const double p1 = s01 * s01 + s02 * s02 + s12 * s12;
     if (p1 == 0.0) {
         double v0 = a00, v1 = a11, v2 = a22;
@@ -206,9 +203,8 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigen(T* a, int d, T* value
             vectors[2] = T(0); vectors[3] = T(1);
             return;
         }
-        const T inv_s = T(1) / scale;
         T l0, l1, c, s;
-        eigen_detail::eigen_2x2_scaled(a00 * inv_s, a01 * inv_s, a11 * inv_s, l0, l1, c, s);
+        eigen_detail::eigen_2x2_scaled(a00 / scale, a01 / scale, a11 / scale, l0, l1, c, s);
         T v00 = c, v10 = -s, v01 = s, v11 = c;
         if (l1 < l0) {
             const T tmp = l0; l0 = l1; l1 = tmp;
@@ -235,9 +231,8 @@ template<class T> VCR_EIGEN_HD inline void symmetric_eigen(T* a, int d, T* value
         vectors[6] = T(0); vectors[7] = T(0); vectors[8] = T(1);
         return;
     }
-    const T inv_s = T(1) / scale;
-    const T s00 = a00 * inv_s, s01 = a01 * inv_s, s02 = a02 * inv_s;
-    const T s11 = a11 * inv_s, s12 = a12 * inv_s, s22 = a22 * inv_s;
+    const T s00 = a00 / scale, s01 = a01 / scale, s02 = a02 / scale;
+    const T s11 = a11 / scale, s12 = a12 / scale, s22 = a22 / scale;
     const T p1 = s01 * s01 + s02 * s02 + s12 * s12;
     if (p1 == T(0)) {
         values[0] = a00; values[1] = a11; values[2] = a22;

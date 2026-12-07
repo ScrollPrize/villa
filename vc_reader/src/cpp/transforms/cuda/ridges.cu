@@ -30,7 +30,7 @@ template<class T> __device__ inline T d2_pair(const T* in, std::size_t i,
 
 template<class T, class Index> __device__ void ridges_3d(KernelIndex vcr_launch, const T* __restrict__ in, T* __restrict__ out,
                                                          Index nz, Index ny, Index nx,
-                                                         T sigma, T gamma, T b1, T b2) {
+                                                         double sigma, double gamma, double b1, double b2) {
     const std::size_t sy = nx, sz = std::size_t(ny) * nx, total = std::size_t(nz) * sz;
     EACH_INDEX(total) {
         const Index u = Index(i);
@@ -55,18 +55,18 @@ template<class T, class Index> __device__ void ridges_3d(KernelIndex vcr_launch,
             hyx = d2_pair(in, i, y, ny, sy, x, nx, 1);
             hxx = d2_pair(in, i, x, nx, 1,  x, nx, 1);
         }
-        T m[9] = {
+        double m[9] = {
             hzz, hzy, hzx,
             hzy, hyy, hyx,
             hzx, hyx, hxx
         };
-        out[i] = ridge_detail::response(m, 3, sigma, gamma, b1, b2);
+        out[i] = T(ridge_detail::response(m, 3, sigma, gamma, b1, b2));
     }
 }
 
 template<class T, class Index> __device__ void ridges_2d(KernelIndex vcr_launch, const T* __restrict__ in, T* __restrict__ out,
                                                          Index ny, Index nx,
-                                                         T sigma, T gamma, T b1, T b2) {
+                                                         double sigma, double gamma, double b1, double b2) {
     const std::size_t sy = nx, total = std::size_t(ny) * nx;
     EACH_INDEX(total) {
         const Index u = Index(i);
@@ -82,8 +82,8 @@ template<class T, class Index> __device__ void ridges_2d(KernelIndex vcr_launch,
             hyx = d2_pair(in, i, y, ny, sy, x, nx, 1);
             hxx = d2_pair(in, i, x, nx, 1,  x, nx, 1);
         }
-        T m[4] = {hyy, hyx, hyx, hxx};
-        out[i] = ridge_detail::response(m, 2, sigma, gamma, b1, b2);
+        double m[4] = {hyy, hyx, hyx, hxx};
+        out[i] = T(ridge_detail::response(m, 2, sigma, gamma, b1, b2));
     }
 }
 
@@ -106,11 +106,11 @@ void apply_cuda(const Ridges& t, Sample& s, const Parameters& p, Session& sessio
             if (d == 3)
                 launch(blocks(g.size), 256, 0, vcr::device::stream(), ridges_3d_call<T, Index>{},
                        data.ptr, out.ptr, Index(g.shape[0]), Index(g.shape[1]), Index(g.shape[2]),
-                       T(t.sigma), T(t.gamma), T(t.beta1), T(t.beta2));
+                       t.sigma, t.gamma, t.beta1, t.beta2);
             else
                 launch(blocks(g.size), 256, 0, vcr::device::stream(), ridges_2d_call<T, Index>{},
                        data.ptr, out.ptr, Index(g.shape[0]), Index(g.shape[1]),
-                       T(t.sigma), T(t.gamma), T(t.beta1), T(t.beta2));
+                       t.sigma, t.gamma, t.beta1, t.beta2);
         };
         if (g.size <= 0xffffffffull) run(unsigned{}); else run(std::size_t{});
         check(cudaGetLastError());
