@@ -280,3 +280,35 @@ def test_unlabeled_tight_4vx_wraps():
     l_comp.backward()
     assert float(m_comp["unlab_step_loss"].item()) > 0.08
     assert phase_comp.grad is not None and torch.isfinite(phase_comp.grad).all()
+
+
+def test_save_val_figure(tmp_path):
+    """3x4 validation diagnostic figure renders cleanly with and without target_normal."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.train import save_val_figure
+
+    side = 32
+    ct = np.random.randint(0, 255, size=(side, side, side), dtype=np.uint8)
+    x = torch.arange(side, dtype=torch.float32)
+    band = torch.full((1, 1, side, side, side), -2.0)
+    band[:, :, :, :, 10] = 2.0
+    band[:, :, :, :, 20] = 2.0
+    normal = torch.zeros((1, 3, side, side, side))
+    normal[:, 0] = 1.0
+    phase = (x[None, None, None, None, :] / 10.0).expand(1, 1, side, side, side).clone()
+    emb = torch.randn((1, 8, side, side, side))
+    out = {"band": band, "normal": normal, "phase": phase, "embedding": emb}
+
+    pts_zyx = np.array([[16.0, 16.0, 10.0], [16.0, 16.0, 20.0]], dtype=np.float32)
+    pts_sid = np.array([0, 1], dtype=np.int64)
+    pts_valid = np.array([True, True], dtype=bool)
+    tgt_n = np.zeros((3, side, side, side), dtype=np.int8)
+    tgt_n[0, :, :, 10] = 127
+    tgt_n[0, :, :, 20] = -127  # sign-invariant match
+
+    p1 = tmp_path / "val_with_gt.png"
+    save_val_figure(p1, ct, out, pts_zyx, pts_sid, pts_valid, step=1500, target_normal=tgt_n)
+    assert p1.is_file() and p1.stat().st_size > 10_000
+
+    p2 = tmp_path / "val_no_gt.png"
+    save_val_figure(p2, ct, out, pts_zyx, pts_sid, pts_valid, step=1500, target_normal=None)
+    assert p2.is_file() and p2.stat().st_size > 10_000

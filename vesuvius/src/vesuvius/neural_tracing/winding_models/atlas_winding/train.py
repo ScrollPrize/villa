@@ -65,11 +65,26 @@ def save_val_figure(
     pts_sid: np.ndarray,
     pts_valid: np.ndarray,
     step: int,
+    target_normal: np.ndarray | None = None,
 ) -> None:
-    """Save 2x3 diagnostic slice: CT+sheets, band, phase, sin(2pi*phase), click cosine sim, emb PCA."""
+    """Save 3x4 diagnostic figure: CT, band, normals+quiver, GT normal err,
+    phase, sin(2pi*phi), n·grad(phi) alignment, local wrap spacing,
+    click cosine sim, neighbor-wrap overlay, embedding PCA, and XZ cross-section.
+    """
     band = out["band"][0, 0].sigmoid().float().cpu().numpy()
+    normal = out["normal"][0].float().cpu().numpy()  # (3, Z, Y, X) in (nx, ny, nz)
+    n_norm = np.linalg.norm(normal, axis=0, keepdims=True)
+    normal = normal / np.maximum(n_norm, 1e-6)
     phase = out["phase"][0, 0].float().cpu().numpy()
     emb = out["embedding"][0].float().cpu().numpy()  # (D, Z, Y, X)
+
+    # 3D phase gradient in (x, y, z) to match normal channel order
+    gz, gy, gx = np.gradient(phase.astype(np.float32))
+    g_xyz = np.stack([gx, gy, gz], axis=0)
+    g_mag = np.linalg.norm(g_xyz, axis=0)
+    g_hat = g_xyz / np.maximum(g_mag[None], 1e-6)
+    n_dot_g = (normal * g_hat).sum(axis=0)  # (Z, Y, X) in [-1, 1]
+    spacing_vx = 1.0 / np.maximum(g_mag, 1e-3)
 
     # Pick z-slice with the most labeled sheet points
     valid_pts = pts_zyx[pts_valid]
@@ -81,8 +96,12 @@ def save_val_figure(
 
     ct_sl = ct_3d[z_slice]
     band_sl = band[z_slice]
+    norm_sl = normal[:, z_slice]  # (3, H, W) in (nx, ny, nz)
     phase_sl = phase[z_slice]
     emb_sl = emb[:, z_slice]  # (D, H, W)
+    ndg_sl = n_dot_g[z_slice]
+    sp_sl = spacing_vx[z_slice]
+    on_sheet_hi = band_sl > 0.45
 
     # Pick an anchor point on sheet 0 closest to z_slice for click-query cosine similarity
     s0 = valid_pts[valid_sids == 0]
@@ -105,7 +124,28 @@ def save_val_figure(
     lo, hi = np.percentile(rgb, 2), np.percentile(rgb, 98)
     rgb = np.clip((rgb - lo) / max(hi - lo, 1e-5), 0.0, 1.0)
 
-    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    # Normalized CT background for overlays
+    ct_hi = max(float(np.percentile(ct_sl, 99)), 1.0)
+    ct_norm = np.clip(ct_sl.astype(np.float32) / ct_hi, 0.0, 1.0)
+
+    # Neighbor overlay on CT: Red=same, Green=+1, Cyan=-1, Yellow=±2
+    dphi_sl = phase_sl - phase_sl[ay, ax]
+    adphi_sl = np.abs(dphi_sl)
+    on_sheet = band_sl > 0.35
+    nbr_overlay = np.stack([ct_norm, ct_norm, ct_norm], axis=-1)
+    same_m = on_sheet & (cos_map > 0.5) & (adphi_sl < 0.45)
+    nbr_p1 = on_sheet & (cos_map < 0.45) & (dphi_sl > 0.55) & (dphi_sl < 1.45)
+    nbr_m1 = on_sheet & (cos_map < 0.45) & (dphi_sl < -0.55) & (dphi_sl > -1.45)
+    nbr_2 = on_sheet & (cos_map < 0.45) & (adphi_sl >= 1.55) & (adphi_sl < 2.45)
+    nbr_overlay[same_m] = 0.35 * nbr_overlay[same_m] + 0.65 * np.array([1.0, 0.15, 0.15])
+    nbr_overlay[nbr_p1] = 0.35 * nbr_overlay[nbr_p1] + 0.65 * np.array([0.1, 0.95, 0.2])
+    nbr_overlay[nbr_m1] = 0.35 * nbr_overlay[nbr_m1] + 0.65 * np.array([0.1, 0.8, 1.0])
+    nbr_overlay[nbr_2] = 0.35 * nbr_overlay[nbr_2] + 0.65 * np.array([1.0, 0.85, 0.1])
+
+    q_stride = max(6, min(h, w) // 20)
+    fig, axes = plt.subplots(3, 4, figsize=(20, 14.5))
+
+    # --- Row 0: CT, Band, Normals ---
     axes[0, 0].imshow(ct_sl, cmap="gray")
     near_z = np.abs(valid_pts[:, 0] - z_slice) <= 2.5
     if near_z.any():
@@ -119,24 +159,99 @@ def save_val_figure(
     axes[0, 1].imshow(band_sl, cmap="inferno", vmin=0, vmax=1)
     axes[0, 1].set_title("Predicted recto band")
 
-    im_p = axes[0, 2].imshow(phase_sl, cmap="turbo")
-    fig.colorbar(im_p, ax=axes[0, 2], fraction=0.046)
-    axes[0, 2].set_title("Predicted winding phase phi")
+    norm_rgb = np.clip(0.5 * (np.transpose(norm_sl, (1, 2, 0)) + 1.0), 0.0, 1.0)
+    axes[0, 2].imshow(norm_rgb)
+    ys, xs = np.mgrid[q_stride // 2 : h : q_stride, q_stride // 2 : w : q_stride]
+    q_mask = on_sheet_hi[ys, xs]
+    if q_mask.any():
+        axes[0, 2].quiver(
+            xs[q_mask], ys[q_mask],
+            norm_sl[0, ys[q_mask], xs[q_mask]],
+            norm_sl[1, ys[q_mask], xs[q_mask]],
+            angles="xy", scale_units="xy", scale=1.0 / (q_stride * 0.75),
+            color="black", width=0.004, headwidth=3.5, headlength=4.0, alpha=0.85,
+        )
+    axes[0, 2].set_title("Pred normal RGB (XYZ) + quiver")
 
-    axes[1, 0].imshow(np.sin(2.0 * np.pi * phase_sl), cmap="RdBu_r", vmin=-1, vmax=1)
-    axes[1, 0].set_title("sin(2 pi phi) wrap bands")
+    # GT vs Pred normal angular error (sign-invariant) overlaid on dim CT
+    gt_plotted = False
+    if target_normal is not None and target_normal.shape[1:] == ct_3d.shape:
+        tgt_n_sl = target_normal[:, z_slice].astype(np.float32) / 127.0
+        tgt_mag = np.linalg.norm(tgt_n_sl, axis=0)
+        known_sl = tgt_mag > 0.5
+        if int(known_sl.sum()) >= 10:
+            tgt_unit = tgt_n_sl / np.maximum(tgt_mag[None], 1e-6)
+            cos_gt = np.clip(np.abs((norm_sl * tgt_unit).sum(axis=0)), 0.0, 1.0)
+            err_deg = np.degrees(np.arccos(cos_gt))
+            err_masked = np.ma.masked_where(~known_sl, err_deg)
+            axes[0, 3].imshow(ct_norm * 0.55, cmap="gray", vmin=0, vmax=1)
+            im_ne = axes[0, 3].imshow(err_masked, cmap="plasma", vmin=0, vmax=45)
+            fig.colorbar(im_ne, ax=axes[0, 3], fraction=0.046)
+            m_deg = float(err_deg[known_sl].mean())
+            p90_deg = float(np.percentile(err_deg[known_sl], 90))
+            axes[0, 3].set_title(f"Normal err vs GT (mean={m_deg:.1f}°, p90={p90_deg:.1f}°)")
+            gt_plotted = True
+    if not gt_plotted:
+        abs_rgb = np.clip(np.abs(np.transpose(norm_sl, (1, 2, 0))), 0.0, 1.0)
+        axes[0, 3].imshow(abs_rgb)
+        axes[0, 3].set_title("Unsigned |normal| RGB (|nx|,|ny|,|nz|)")
 
-    im_c = axes[1, 1].imshow(cos_map, cmap="coolwarm", vmin=-0.5, vmax=1.0)
-    axes[1, 1].plot(ax, ay, "k*", markersize=10)
-    fig.colorbar(im_c, ax=axes[1, 1], fraction=0.046)
-    axes[1, 1].set_title("Cosine sim to red star (sheet 0)")
+    # --- Row 1: Phase, Fringes, Normal-Phase Alignment, Wrap Spacing ---
+    im_p = axes[1, 0].imshow(phase_sl, cmap="turbo")
+    fig.colorbar(im_p, ax=axes[1, 0], fraction=0.046)
+    axes[1, 0].set_title("Predicted winding phase phi")
 
-    axes[1, 2].imshow(rgb)
-    axes[1, 2].set_title("Embedding PCA (RGB)")
+    axes[1, 1].imshow(np.sin(2.0 * np.pi * phase_sl), cmap="RdBu_r", vmin=-1, vmax=1)
+    axes[1, 1].set_title("sin(2 pi phi) wrap fringes")
+
+    im_ng = axes[1, 2].imshow(ndg_sl, cmap="RdBu_r", vmin=-1.0, vmax=1.0)
+    fig.colorbar(im_ng, ax=axes[1, 2], fraction=0.046)
+    align_abs = float(np.abs(ndg_sl[on_sheet_hi]).mean()) if on_sheet_hi.any() else float(np.abs(ndg_sl).mean())
+    axes[1, 2].set_title(f"n_pred · grad(phi)_hat (|cos|={align_abs:.3f})")
+
+    im_sp = axes[1, 3].imshow(np.clip(sp_sl, 0.0, 30.0), cmap="viridis", vmin=0.0, vmax=30.0)
+    fig.colorbar(im_sp, ax=axes[1, 3], fraction=0.046)
+    med_sp = float(np.median(sp_sl[on_sheet_hi])) if on_sheet_hi.any() else float(np.median(sp_sl))
+    axes[1, 3].set_title(f"Wrap spacing 1/|grad(phi)| (med={med_sp:.1f} vx)")
+
+    # --- Row 2: Embeddings, Neighbor Overlay, Orthogonal XZ Cross-Section ---
+    im_c = axes[2, 0].imshow(cos_map, cmap="coolwarm", vmin=-0.5, vmax=1.0)
+    axes[2, 0].plot(ax, ay, "k*", markersize=10)
+    fig.colorbar(im_c, ax=axes[2, 0], fraction=0.046)
+    axes[2, 0].set_title("Cosine sim to red star (sheet 0)")
+
+    axes[2, 1].imshow(nbr_overlay)
+    axes[2, 1].plot(ax, ay, "w*", markersize=10)
+    axes[2, 1].set_title("Neighbors: R=same G=+1 C=-1 Y=±2")
+
+    axes[2, 2].imshow(rgb)
+    axes[2, 2].set_title("Embedding PCA (RGB)")
+
+    # Orthogonal XZ slice at y = ay: sin(2pi*phi) + band contour + grad-aligned (nx, nz) quiver
+    phase_xz = phase[:, ay, :]
+    band_xz = band[:, ay, :]
+    norm_xz = normal[:, :, ay, :]  # (3, Z, X)
+    sign_xz = np.where(n_dot_g[:, ay, :] >= 0.0, 1.0, -1.0)
+    axes[2, 3].imshow(np.sin(2.0 * np.pi * phase_xz), cmap="RdBu_r", vmin=-1, vmax=1)
+    if (band_xz > 0.45).any() and (band_xz <= 0.45).any():
+        axes[2, 3].contour(band_xz, levels=[0.45], colors=["yellow"], linewidths=0.7, alpha=0.8)
+    axes[2, 3].axhline(z_slice, color="lime", linestyle="--", linewidth=0.9, alpha=0.85)
+    dz, dx = phase_xz.shape
+    zs_q, xs_q = np.mgrid[q_stride // 2 : dz : q_stride, q_stride // 2 : dx : q_stride]
+    q_xz = band_xz[zs_q, xs_q] > 0.45
+    if q_xz.any():
+        axes[2, 3].quiver(
+            xs_q[q_xz], zs_q[q_xz],
+            (norm_xz[0, zs_q[q_xz], xs_q[q_xz]] * sign_xz[zs_q[q_xz], xs_q[q_xz]]),
+            (norm_xz[2, zs_q[q_xz], xs_q[q_xz]] * sign_xz[zs_q[q_xz], xs_q[q_xz]]),
+            angles="xy", scale_units="xy", scale=1.0 / (q_stride * 0.75),
+            color="black", width=0.004, headwidth=3.5, headlength=4.0, alpha=0.85,
+        )
+    axes[2, 3].set_title(f"XZ slice (y={ay}): fringes + (nx,nz) quiver")
 
     for a in axes.ravel():
         a.axis("off")
-    fig.suptitle(f"AtlasWindingModel validation step {step}", fontsize=13)
+    fig.suptitle(f"AtlasWindingModel validation step {step} ({ct_3d.shape[0]}³)", fontsize=14)
     fig.tight_layout()
     fig.savefig(out_path, dpi=130)
     plt.close(fig)
@@ -213,6 +328,7 @@ def evaluate(
                         batch["pts_sid"][si].numpy(),
                         batch["pts_valid"][si].numpy(),
                         step,
+                        target_normal=batch["target_normal"][si].numpy(),
                     )
                     plotted = True
                 else:
@@ -223,6 +339,7 @@ def evaluate(
                         batch["pts_zyx"][si].numpy().copy(),
                         batch["pts_sid"][si].numpy().copy(),
                         batch["pts_valid"][si].numpy().copy(),
+                        batch["target_normal"][si].numpy().copy(),
                     )
                     if len(reservoir) < 4:
                         reservoir.append(item_tuple)
@@ -232,9 +349,9 @@ def evaluate(
                             reservoir[j] = item_tuple
 
     if fig_path is not None and reservoir:
-        for r_i, (r_ct, r_out, r_pts, r_sid, r_val) in enumerate(reservoir, start=1):
+        for r_i, (r_ct, r_out, r_pts, r_sid, r_val, r_tn) in enumerate(reservoir, start=1):
             r_path = fig_path.with_name(f"{fig_path.stem}_r{r_i}{fig_path.suffix}")
-            save_val_figure(r_path, r_ct, r_out, r_pts, r_sid, r_val, step)
+            save_val_figure(r_path, r_ct, r_out, r_pts, r_sid, r_val, step, target_normal=r_tn)
 
     metrics = {k: sums[k] / max(counts[k], 1) for k in sums}
     metrics["band_dice"] = dice_num / max(dice_den, 1.0)
