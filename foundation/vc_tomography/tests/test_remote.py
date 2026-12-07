@@ -2,6 +2,7 @@
 S3 bucket (helpers.s3_server): the scan reader's answers are those of the same files on disk; frames are read by
 byte ranges with nothing written to disk; files a reader is told it will come back to are held in the stream
 directory until it lets go of them."""
+import json
 import os
 import time
 
@@ -15,6 +16,7 @@ from helpers import s3_server
 from test_scan import ROWS, COLS, _write_scan
 
 h5py = pytest.importorskip("h5py")
+DEVICES = ["cpu"] + (["cuda"] if vc_tomography.cuda_available() else [])
 
 
 @pytest.fixture()
@@ -307,130 +309,133 @@ def test_http_range_coalescing_reduces_requests(tmp_path, no_stream_directory):
         assert n_added <= 4, f"expected range coalescing (<= 4 requests for 16 adjacent frames), got {n_added}"
 
 
+def _mosaic_tile(root, name, n_per_turn, angle_offset_deg=0.0):
+    """a helical tile of a synthetic mosaic: 3 turns of a bright cylinder, 16 x 32 px frames"""
+    rows, cols = 16, 32
+    n_proj = 3 * n_per_turn + 1
+    d = root / name / f"{name}_0001"
+    d.mkdir(parents=True)
+    master = d / f"{name}_0001.h5"
+    rng = np.random.default_rng(abs(hash(name)) % (2**31))
+    # Smooth synthetic projection frames with a bright central cylinder
+    c = np.arange(cols, dtype=np.float32) - (cols - 1) / 2.0
+    angles = angle_offset_deg + np.arange(n_proj, dtype=np.float64) * (360.0 / n_per_turn)
+    z_mm = np.arange(n_proj, dtype=np.float64) * (0.06 * 8.64e-3)
+    proj = np.empty((n_proj, rows, cols), np.uint16)
+    for p in range(n_proj):
+        th = np.radians(angles[p])
+        shift = 3.0 * np.cos(th)
+        att = 0.25 * np.exp(-0.5 * ((c - shift) / 4.0) ** 2)
+        proj[p] = np.rint(40000.0 * np.exp(-att) + 100.0).astype(np.uint16)[None, :]
+    dark = np.full((3, rows, cols), 100, np.uint16)
+    flat = np.full((4, rows, cols), 40100, np.uint16)
+
+    with h5py.File(master, "w") as f:
+        g = f.create_group("1.1")
+        g["title"] = "tomo:helical"
+        g["start_time"] = "2025-05-10T10:00:00.000000+02:00"
+        g["end_time"] = "2025-05-10T10:01:00.000000+02:00"
+        g["sample/name"] = name
+        tc = g.create_group("technique/tomoconfig")
+        tc["detector"] = np.array([b"det3"], dtype=object)
+        tc["rotation"] = np.array([b"mrsrot", b"srot"], dtype=object)
+        tc["translation_z"] = np.array([b"mrsz", b"sz"], dtype=object)
+        tc["translation_y"] = np.array([b"mryrot", b"yrot"], dtype=object)
+        sc = g.create_group("technique/scan")
+        for key, value, unit in (("energy", 116.0, "keV"), ("effective_propagation_distance", 1000.0, "mm"),
+                                 ("exposure_time", 10.0, "ms"), ("latency_time", 1.0, "ms"), ("sample_pixel_size", 8.64, "um")):
+            sc[key] = value
+            sc[key].attrs["units"] = unit
+        sc["scan_type"] = "CONTINUOUS"
+        g["technique/optic/sample_pixel_size"] = 8.64
+        g["technique/optic/sample_pixel_size"].attrs["units"] = "um"
+        for si, stype in enumerate(("tomo:dark", "tomo:flat", "tomo:projections", "tomo:flat")):
+            g[f"technique/subscans/scan{si}/type"] = stype
+
+        entries = [
+            ("2.1", "dark images", 2, dark, None, None),
+            ("3.1", "flat images 1", 1, flat, None, None),
+            ("4.1", "projections", 0, proj, angles, z_mm),
+            ("5.1", "flat images 2", 1, flat, None, None),
+        ]
+        for idx, (entry, title, key, arr, ang, zm) in enumerate(entries):
+            e = f.create_group(entry)
+            e["title"] = title
+            e["start_time"] = f"2025-05-10T10:00:{idx * 10:02d}.000000+02:00"
+            e["end_time"] = f"2025-05-10T10:00:{idx * 10 + 9:02d}.000000+02:00"
+            e["technique/image_key"] = key
+            e["instrument/machine/current"] = 200.0
+            e["instrument/machine/current"].attrs["units"] = "mA"
+            e["instrument/positioners/yrot"] = 0.0
+            e["instrument/positioners/sz"] = 0.0
+            sub = d / f"scan{idx + 2:04d}"
+            sub.mkdir()
+            fn = sub / "det3_0000.h5"
+            with h5py.File(fn, "w") as lf:
+                lf.create_dataset("/entry_0000/instrument/det3/data", data=arr, chunks=(1, rows, cols))
+            layout = h5py.VirtualLayout(shape=arr.shape, dtype=np.uint16)
+            layout[:] = h5py.VirtualSource(f"scan{idx + 2:04d}/det3_0000.h5", "/entry_0000/instrument/det3/data", shape=arr.shape)
+            e.create_virtual_dataset("instrument/det3/image", layout)
+            if key == 0:
+                e["measurement/mrsrot"] = ang
+                e["measurement/mrsrot"].attrs["units"] = "deg"
+                e["measurement/mrsz"] = zm
+                e["measurement/mrsz"].attrs["units"] = "mm"
+                e["measurement/mrsrot_delta"] = np.full(len(ang), 360.0 / n_per_turn)
+                e["measurement/mrsrot_period"] = np.full(len(ang), 0.011)
+                e["instrument/mrsrot_trig/data"] = ang
+                e["instrument/mrsrot_delta/data"] = np.full(len(ang), 360.0 / n_per_turn)
+                e["instrument/mrsz_center/data"] = zm
+    return master
+
+
+def _mosaic_cal(masters):
+    """a joint geometry calibration of two such tiles, the second moved on the stage"""
+    return json.dumps({
+        "model": "joint",
+        "scans": masters,
+        "layout": {
+            "rows": 16, "cols": 32, "frames_per_turn": 62, "pixel_um": 8.64,
+            "row_sign": 1.0, "row_time": 0.0, "rows_from_middle": False,
+            "frame_period_s": 0.011, "fan": 0.0, "per_depth": 0.0, "window_columns": 32, "anchor": 0,
+            "scans": [
+                {"name": "tile_A", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": False,
+                 "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
+                {"name": "tile_B", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": True,
+                 "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
+            ],
+        },
+        "map": {"i": [], "j": [], "eu": [], "ev": [], "c0": 15.5, "cs": 16.0, "v0": 7.5, "vs": 8.0},
+        "row_time": {"seconds_per_row": 0.0, "frame_period_s": 0.011, "frames_per_row": 0.0, "from_middle": False},
+        "parameters": {
+            "roll": 0.0, "pitch": 0.0, "about_height": 2.0,
+            "stage": {"height_once": [0.0, 0.0], "axis_twice": [0.0, 0.0]},
+            "scans": [
+                {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [0.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
+                {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [8.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
+            ],
+        },
+    })
+
+
 def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
     """MosaicReconstruction works over remote HTTP URLs (no std::filesystem::path mangling) and with angle_subset
     (including odd subsetted n_grid rounded to even and synchronized angle_grid_phase across tiles)."""
-    import json
     from vc_tomography import mosaic
-
-    def write_helical_tile(root, name, n_per_turn, angle_offset_deg=0.0):
-        rows, cols = 16, 32
-        n_proj = 3 * n_per_turn + 1
-        d = root / name / f"{name}_0001"
-        d.mkdir(parents=True)
-        master = d / f"{name}_0001.h5"
-        rng = np.random.default_rng(abs(hash(name)) % (2**31))
-        # Smooth synthetic projection frames with a bright central cylinder
-        c = np.arange(cols, dtype=np.float32) - (cols - 1) / 2.0
-        angles = angle_offset_deg + np.arange(n_proj, dtype=np.float64) * (360.0 / n_per_turn)
-        z_mm = np.arange(n_proj, dtype=np.float64) * (0.06 * 8.64e-3)
-        proj = np.empty((n_proj, rows, cols), np.uint16)
-        for p in range(n_proj):
-            th = np.radians(angles[p])
-            shift = 3.0 * np.cos(th)
-            att = 0.25 * np.exp(-0.5 * ((c - shift) / 4.0) ** 2)
-            proj[p] = np.rint(40000.0 * np.exp(-att) + 100.0).astype(np.uint16)[None, :]
-        dark = np.full((3, rows, cols), 100, np.uint16)
-        flat = np.full((4, rows, cols), 40100, np.uint16)
-
-        with h5py.File(master, "w") as f:
-            g = f.create_group("1.1")
-            g["title"] = "tomo:helical"
-            g["start_time"] = "2025-05-10T10:00:00.000000+02:00"
-            g["end_time"] = "2025-05-10T10:01:00.000000+02:00"
-            g["sample/name"] = name
-            tc = g.create_group("technique/tomoconfig")
-            tc["detector"] = np.array([b"det3"], dtype=object)
-            tc["rotation"] = np.array([b"mrsrot", b"srot"], dtype=object)
-            tc["translation_z"] = np.array([b"mrsz", b"sz"], dtype=object)
-            tc["translation_y"] = np.array([b"mryrot", b"yrot"], dtype=object)
-            sc = g.create_group("technique/scan")
-            for key, value, unit in (("energy", 116.0, "keV"), ("effective_propagation_distance", 1000.0, "mm"),
-                                     ("exposure_time", 10.0, "ms"), ("latency_time", 1.0, "ms"), ("sample_pixel_size", 8.64, "um")):
-                sc[key] = value
-                sc[key].attrs["units"] = unit
-            sc["scan_type"] = "CONTINUOUS"
-            g["technique/optic/sample_pixel_size"] = 8.64
-            g["technique/optic/sample_pixel_size"].attrs["units"] = "um"
-            for si, stype in enumerate(("tomo:dark", "tomo:flat", "tomo:projections", "tomo:flat")):
-                g[f"technique/subscans/scan{si}/type"] = stype
-
-            entries = [
-                ("2.1", "dark images", 2, dark, None, None),
-                ("3.1", "flat images 1", 1, flat, None, None),
-                ("4.1", "projections", 0, proj, angles, z_mm),
-                ("5.1", "flat images 2", 1, flat, None, None),
-            ]
-            for idx, (entry, title, key, arr, ang, zm) in enumerate(entries):
-                e = f.create_group(entry)
-                e["title"] = title
-                e["start_time"] = f"2025-05-10T10:00:{idx * 10:02d}.000000+02:00"
-                e["end_time"] = f"2025-05-10T10:00:{idx * 10 + 9:02d}.000000+02:00"
-                e["technique/image_key"] = key
-                e["instrument/machine/current"] = 200.0
-                e["instrument/machine/current"].attrs["units"] = "mA"
-                e["instrument/positioners/yrot"] = 0.0
-                e["instrument/positioners/sz"] = 0.0
-                sub = d / f"scan{idx + 2:04d}"
-                sub.mkdir()
-                fn = sub / "det3_0000.h5"
-                with h5py.File(fn, "w") as lf:
-                    lf.create_dataset("/entry_0000/instrument/det3/data", data=arr, chunks=(1, rows, cols))
-                layout = h5py.VirtualLayout(shape=arr.shape, dtype=np.uint16)
-                layout[:] = h5py.VirtualSource(f"scan{idx + 2:04d}/det3_0000.h5", "/entry_0000/instrument/det3/data", shape=arr.shape)
-                e.create_virtual_dataset("instrument/det3/image", layout)
-                if key == 0:
-                    e["measurement/mrsrot"] = ang
-                    e["measurement/mrsrot"].attrs["units"] = "deg"
-                    e["measurement/mrsz"] = zm
-                    e["measurement/mrsz"].attrs["units"] = "mm"
-                    e["measurement/mrsrot_delta"] = np.full(len(ang), 360.0 / n_per_turn)
-                    e["measurement/mrsrot_period"] = np.full(len(ang), 0.011)
-                    e["instrument/mrsrot_trig/data"] = ang
-                    e["instrument/mrsrot_delta/data"] = np.full(len(ang), 360.0 / n_per_turn)
-                    e["instrument/mrsz_center/data"] = zm
-        return master
 
     bucket = tmp_path / "bucket" / "mosaic"
     # 62 angles/turn: even at full rate, odd (31) under angle_subset="0/2" -> tests odd-to-even rounding!
-    m0 = write_helical_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
-    m1 = write_helical_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
+    m0 = _mosaic_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
+    m1 = _mosaic_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
 
-    def make_cal(masters):
-        return json.dumps({
-            "model": "joint",
-            "scans": masters,
-            "layout": {
-                "rows": 16, "cols": 32, "frames_per_turn": 62, "pixel_um": 8.64,
-                "row_sign": 1.0, "row_time": 0.0, "rows_from_middle": False,
-                "frame_period_s": 0.011, "fan": 0.0, "per_depth": 0.0, "window_columns": 32, "anchor": 0,
-                "scans": [
-                    {"name": "tile_A", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": False,
-                     "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
-                    {"name": "tile_B", "mid_height": 5.5, "coarse_axis": 15.5, "axis_in_field": True, "moved_on_stage": True,
-                     "stretches": [{"name": "helix", "index": 0, "helix": True, "frames": 187, "first": 0, "end": 187, "offset": 0}]},
-                ],
-            },
-            "map": {"i": [], "j": [], "eu": [], "ev": [], "c0": 15.5, "cs": 16.0, "v0": 7.5, "vs": 8.0},
-            "row_time": {"seconds_per_row": 0.0, "frame_period_s": 0.011, "frames_per_row": 0.0, "from_middle": False},
-            "parameters": {
-                "roll": 0.0, "pitch": 0.0, "about_height": 2.0,
-                "stage": {"height_once": [0.0, 0.0], "axis_twice": [0.0, 0.0]},
-                "scans": [
-                    {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [0.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
-                    {"axis": 15.5, "axis_slope": 0.0, "axial_scale": 0.0, "column_scale": 0.0, "mid_height": 5.5, "d": [8.0, 0.0], "height": 0.0, "height_once": [0.0, 0.0], "rotation": [0.0, 0.0, 0.0], "stretch_height": {"helix": 0.0}},
-                ],
-            },
-        })
-
-    local_cal = make_cal([str(m0), str(m1)])
+    local_cal = _mosaic_cal([str(m0), str(m1)])
     local_rec = mosaic.canvas_reconstruction(str(bucket), local_cal, device="cpu", taper=4, log=None)
     lo, hi = local_rec.doable
     mid = (lo + hi) // 2
     local_slice = local_rec.reconstruct(mid, mid + 1)
 
     with s3_server(tmp_path / "bucket") as url:
-        remote_cal = make_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
+        remote_cal = _mosaic_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
         remote_rec = mosaic.canvas_reconstruction(f"{url}/mosaic", remote_cal, device="cpu", taper=4, log=None)
         assert remote_rec.doable == local_rec.doable
         remote_slice = remote_rec.reconstruct(mid, mid + 1)
@@ -527,6 +532,29 @@ def test_remote_mosaic_and_angle_subset(tmp_path, no_stream_directory):
         f32_arr = zarr.open(str(run_dir / "volume.zarr" / "0"), mode="r")[:]
         assert f32_arr.shape == tuple(manifest["shape_zyx"])
         assert np.isfinite(f32_arr).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("streamed", [False, True])
+def test_a_remote_mosaic_gives_one_slice_after_another(tmp_path, no_stream_directory, device, streamed):
+    """A canvas reconstruction asked for slices apart from each other (as --fractions asks), each its own run over the
+    tiles, every tile's device buffers released in between: each slice is the one asked for alone."""
+    from vc_tomography import mosaic
+
+    bucket = tmp_path / "bucket" / "mosaic"
+    _mosaic_tile(bucket, "tile_A", 62, angle_offset_deg=0.0)
+    _mosaic_tile(bucket, "tile_B", 62, angle_offset_deg=0.8)
+    if streamed:
+        vc_tomography.set_stream_directory(str(tmp_path / "stream"))
+    with s3_server(tmp_path / "bucket") as url:
+        cal = _mosaic_cal([f"{url}/mosaic/tile_A/tile_A_0001/tile_A_0001.h5", f"{url}/mosaic/tile_B/tile_B_0001/tile_B_0001.h5"])
+        lo, hi = mosaic.canvas_reconstruction(f"{url}/mosaic", cal, device=device, taper=4, log=None).doable
+        wanted = [lo + (hi - lo) // 4, lo + (hi - lo) // 2, lo + 3 * (hi - lo) // 4]
+        alone = [mosaic.canvas_reconstruction(f"{url}/mosaic", cal, device=device, taper=4, log=None).reconstruct(h, h + 1) for h in wanted]
+        rec = mosaic.canvas_reconstruction(f"{url}/mosaic", cal, device=device, taper=4, log=None)
+        for h, want in zip(wanted, alone):
+            got = rec.reconstruct(h, h + 1)
+            assert np.isfinite(got).all() and np.array_equal(got, want)
 
 
 def _role_environment(monkeypatch, tmp_path, url):
