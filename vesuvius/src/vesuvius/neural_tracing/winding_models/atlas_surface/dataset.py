@@ -100,6 +100,7 @@ def _extract_canonical_sheets(
     anchor_jitter_vx: float,
     normal_jitter_deg: float,
     rng: np.random.Generator,
+    anchor_center_frac: float = 0.5,
 ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     anchors, frames, gt_pts_list, gt_val_list = [], [], [], []
     used_centroids: list[np.ndarray] = []
@@ -122,7 +123,8 @@ def _extract_canonical_sheets(
 
         dists = np.linalg.norm(pts_in - centroid[None, :], axis=-1)
         if augment and len(rc_in) >= 6:
-            order = np.argsort(dists)[: max(4, len(rc_in) // 2)]
+            k_cand = max(4, min(len(rc_in), int(round(len(rc_in) * float(anchor_center_frac)))))
+            order = np.argsort(dists)[:k_cand]
             pick = int(order[int(rng.integers(0, len(order)))])
         else:
             pick = int(np.argmin(dists))
@@ -375,6 +377,7 @@ class JointAtlasDataset(Dataset):
         epoch_length: int = 100_000,
         anchor_jitter_vx: float = 1.2,
         normal_jitter_deg: float = 4.0,
+        anchor_center_frac: float = 0.5,
     ):
         self.side = int(side)
         self.grid_size = int(grid_size)
@@ -391,6 +394,7 @@ class JointAtlasDataset(Dataset):
         self.epoch_length = int(epoch_length)
         self.anchor_jitter_vx = float(anchor_jitter_vx) if self.augment else 0.0
         self.normal_jitter_deg = float(normal_jitter_deg) if self.augment else 0.0
+        self.anchor_center_frac = float(anchor_center_frac)
 
         self.scrolls = index_data["scrolls"]
         self.scroll_boxes = []
@@ -630,6 +634,7 @@ class JointAtlasDataset(Dataset):
                 anchor_jitter_vx=self.anchor_jitter_vx,
                 normal_jitter_deg=self.normal_jitter_deg,
                 rng=rng,
+                anchor_center_frac=self.anchor_center_frac,
             )
 
             if anchors:

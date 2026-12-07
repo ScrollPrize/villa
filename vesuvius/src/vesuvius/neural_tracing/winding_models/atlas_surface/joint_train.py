@@ -338,6 +338,9 @@ def _load_config(cfg_path: Path | None) -> dict:
         "tail_weight": 0.0,
         "tail_frac": 0.15,
         "residual_val_pass": True,
+        "anchor_jitter_vx": 1.2,
+        "normal_jitter_deg": 4.0,
+        "anchor_center_frac": 0.5,
         "steps": 12000,
         "freeze_encoder_steps": 500,
         "trainable_blocks": 4,
@@ -592,6 +595,9 @@ def main() -> None:
         unlabeled_manifest=cfg["unlabeled_manifest"],
         unlabeled_fraction=float(cfg["unlabeled_fraction"]),
         epoch_length=max(int(cfg["steps"]) * int(cfg["batch"]) * int(cfg["accum"]) * 2, 100_000),
+        anchor_jitter_vx=float(cfg.get("anchor_jitter_vx", 1.2)),
+        normal_jitter_deg=float(cfg.get("normal_jitter_deg", 4.0)),
+        anchor_center_frac=float(cfg.get("anchor_center_frac", 0.5)),
     )
     train_loader = DataLoader(
         train_ds,
