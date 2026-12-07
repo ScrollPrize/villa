@@ -501,7 +501,7 @@ struct SliceReconstructor::Impl {
         Rr.reset(); RWr.reset(); R2r.reset(); RW2r.reset();
         slice_host.reset(); slice_u8.reset(); slice_mask.reset(); slice_u8_host.reset();
         ghbp.reset();
-        copy.reset();
+        // (the copy stream and its events stay: they hold no memory, and are made only once, at setup)
         start_d.reset(); start_wd.reset(); start_img_d.reset();
         up_d.reset(); Icache.reset(); d_z_lut.reset(); d_opposite.reset();
         band2d.reset();
