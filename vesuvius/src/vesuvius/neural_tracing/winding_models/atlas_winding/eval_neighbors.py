@@ -72,11 +72,14 @@ def save_neighbor_figure(
     emb = out["embedding"][0].float().cpu().numpy()
 
     if anchor_zyx is None:
-        z_sl = 64
+        s_z, s_y, s_x = ct_3d.shape
+        z_sl = s_z // 2
+        y0, y1 = s_y // 3, s_y - s_y // 3
+        x0, x1 = s_x // 3, s_x - s_x // 3
         # Pick highest-confidence band pixel near center
-        sub = band[z_sl, 44:84, 44:84]
+        sub = band[z_sl, y0:y1, x0:x1]
         iy, ix = np.unravel_index(int(np.argmax(sub)), sub.shape)
-        ay, ax = 44 + int(iy), 44 + int(ix)
+        ay, ax = y0 + int(iy), x0 + int(ix)
     else:
         z_sl, ay, ax = anchor_zyx
 
@@ -140,39 +143,56 @@ def save_neighbor_figure(
 
 @torch.no_grad()
 def main():
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("ckpt", nargs="?", type=Path, default=Path("/scratch/sean/winding_atlas/runs/atlas_winding_v1/last.pt"))
+    ap.add_argument("out_dir", nargs="?", type=Path, default=Path("/scratch/sean/winding_atlas/runs/atlas_winding_v1/eval_latest"))
+    ap.add_argument("--side", type=int, default=128)
+    ap.add_argument("--index-path", type=Path, default=None)
+    ap.add_argument("--max-val-crops", type=int, default=64)
+    ap.add_argument("--batch-size", type=int, default=1)
+    args = ap.parse_args()
+
     device = torch.device("cuda")
-    import sys
-    ckpt_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/scratch/sean/winding_atlas/runs/atlas_winding_v1/last.pt")
-    out_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/scratch/sean/winding_atlas/runs/atlas_winding_v1/eval_latest")
+    side = int(args.side)
+    ckpt_path = args.ckpt
+    out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    index_path = args.index_path or Path(
+        f"/scratch/sean/winding_atlas/window_index_{side}.json" if side != 128 else "/scratch/sean/winding_atlas/window_index.json"
+    )
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     step = int(ckpt.get("step", -1))
-    print(f"Evaluating {ckpt_path} (step={step}, best_score={ckpt.get('best_score', 0):.4f})", flush=True)
+    print(f"Evaluating {ckpt_path} (side={side}, step={step}, best_score={ckpt.get('best_score', 0):.4f})", flush=True)
 
     model = AtlasWindingModel(embed_dim=32, trainable_blocks=0, grad_checkpointing=False, pretrained=True).to(device).eval()
-    model.load_state_dict(ckpt["model"], strict=True)
+    sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
+    model.load_state_dict(sd, strict=True)
     if "ema" in ckpt:
         pmap = dict(model.named_parameters())
         for k, v in ckpt["ema"].items():
-            if k in pmap:
-                pmap[k].data.copy_(v.to(device))
+            kc = k.replace("_orig_mod.", "")
+            if kc in pmap:
+                pmap[kc].data.copy_(v.to(device))
     teacher = load_winding_teacher(device=device)
 
     # ---------------- PART 1: Held-out 1024^3-tile validation crops ----------------
     sources = load_scroll_sources("/scratch/sean/sheets_output/atlas15k_l0_prior/config.json")
-    index_data = build_or_load_window_index(sources, "/scratch/sean/winding_atlas/window_index.json")
-    val_ds = AtlasWindingDataset(index_data, "val", cache_dir="/scratch/sean/volume_cache", multiview_fraction=0.0)
-    val_loader = DataLoader(val_ds, batch_size=2, shuffle=False, num_workers=6)
+    index_data = build_or_load_window_index(sources, index_path, side=side)
+    val_ds = AtlasWindingDataset(index_data, "val", cache_dir="/scratch/sean/volume_cache", multiview_fraction=0.0, side=side)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=4)
 
     all_same_cos, all_same_dphi, all_same_lbl, all_adj_mask = [], [], [], []
-    # Sheet-pair records: (pred_dphi_mean, pred_dphi_pt_median, pred_cos, k_band, teacher_dphi, median_dist)
+    # Sheet-pair records: (pred_dphi_mean, pred_cos, k_band, peak_std, teacher_dphi, t_std, med_dist)
     sheet_pairs = []
-    # Single point-pair records on agreed k_band == round(teacher) pairs: (pt_dphi, pt_cos, true_k)
+    # Single point-pair records on certified pairs: (pt_dphi, pt_cos)
     point_pairs_by_k: dict[int, list[tuple[float, float]]] = {1: [], 2: [], 3: []}
     n_saved_val = 0
+    max_batches = max(1, (args.max_val_crops + args.batch_size - 1) // args.batch_size)
 
     for b_idx, batch in enumerate(val_loader):
-        if b_idx >= 32:  # 64 held-out crops
+        if b_idx >= max_batches:
             break
         ct = batch["ct"].to(device)
         pts_zyx = batch["pts_zyx"].to(device)
@@ -180,12 +200,12 @@ def main():
         pts_valid = batch["pts_valid"].to(device)
         dom_axis = batch["dominant_axis"].to(device)
 
-        tphi = infer_teacher_phase(teacher, ct, dom_axis)
+        tphi = infer_teacher_phase(teacher, ct, dom_axis) if side == 128 else None
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = model(ct)
 
         phi_pts = sample_volume_points(out["phase"], pts_zyx)[..., 0]
-        tphi_pts = sample_volume_points(tphi[:, None], pts_zyx)[..., 0]
+        tphi_pts = sample_volume_points(tphi[:, None], pts_zyx)[..., 0] if tphi is not None else None
         emb_pts = F.normalize(sample_volume_points(out["embedding"], pts_zyx), dim=-1, eps=1e-6)
         band_prob = out["band"][:, 0].sigmoid()
 
@@ -197,7 +217,7 @@ def main():
             sid = pts_sid[i, v]
             ep = emb_pts[i, v]
             pp = phi_pts[i, v]
-            tp = tphi_pts[i, v]
+            tp = tphi_pts[i, v] if tphi_pts is not None else None
             usids = torch.unique(sid)
             if usids.numel() < 2:
                 continue
@@ -206,16 +226,16 @@ def main():
             if n_saved_val < 4 and usids.numel() >= 3:
                 pos_np = pos.cpu().numpy()
                 sid_np = sid.cpu().numpy()
-                z_sl = int(np.clip(np.median(pos_np[:, 0]), 12, 115))
+                z_sl = int(np.clip(np.median(pos_np[:, 0]), 12, side - 13))
                 s0 = pos_np[sid_np == int(usids[0].item())]
                 a_pt = s0[np.argmin(np.abs(s0[:, 0] - z_sl))]
-                anchor = (z_sl, int(np.clip(round(a_pt[1]), 0, 127)), int(np.clip(round(a_pt[2]), 0, 127)))
+                anchor = (z_sl, int(np.clip(round(a_pt[1]), 0, side - 1)), int(np.clip(round(a_pt[2]), 0, side - 1)))
                 single_out = {k: val[i : i + 1] for k, val in out.items()}
                 save_neighbor_figure(
                     out_dir / f"val_heldout_{n_saved_val}.png",
                     batch["ct"][i].numpy(),
                     single_out,
-                    f"Held-out val crop #{n_saved_val} ({usids.numel()} GT sheets, step {step})",
+                    f"Held-out val crop #{n_saved_val} ({side}^3, {usids.numel()} GT sheets, step {step})",
                     anchor_zyx=anchor,
                     pts_zyx=pos_np,
                     pts_sid=sid_np,
@@ -245,23 +265,29 @@ def main():
                 ms = sid == s
                 if int(ms.sum()) < 8:
                     continue
-                sheets.append((pp[ms], tp[ms], ep[ms], pos[ms]))
+                sheets.append((pp[ms], tp[ms] if tp is not None else None, ep[ms], pos[ms]))
             for a_i in range(len(sheets)):
                 pa, ta, ea, xa = sheets[a_i]
                 for b_i in range(a_i + 1, len(sheets)):
                     pb, tb, eb, xb = sheets[b_i]
-                    k_band, med_dist, _ = _estimate_intervening_band_peaks(band_prob[i], xa, xb)
+                    k_band, med_dist, peak_std = _estimate_intervening_band_peaks(band_prob[i], xa, xb)
                     d_pred = float((pb.mean() - pa.mean()).abs().item())
-                    d_t = float((tb.mean() - ta.mean()).abs().item())
-                    t_std = float((ta.std(unbiased=False).square() + tb.std(unbiased=False).square()).sqrt().item())
+                    if ta is not None and tb is not None:
+                        d_t = float((tb.mean() - ta.mean()).abs().item())
+                        t_std = float((ta.std(unbiased=False).square() + tb.std(unbiased=False).square()).sqrt().item())
+                    else:
+                        d_t, t_std = float("nan"), float("nan")
                     cos_ab = float((ea @ eb.t()).mean().item())
-                    sheet_pairs.append((d_pred, cos_ab, k_band, d_t, t_std, med_dist))
+                    sheet_pairs.append((d_pred, cos_ab, k_band, peak_std, d_t, t_std, med_dist))
 
-                    # High-confidence proxy for true integer wrap separation: band peaks & teacher agree!
-                    if k_band is not None and t_std <= 0.35 and abs(d_t - k_band) <= 0.30:
+                    # High-confidence proxy for true integer wrap separation
+                    if side == 128:
+                        cert = k_band is not None and t_std <= 0.35 and abs(d_t - k_band) <= 0.30
+                    else:
+                        cert = k_band is not None and peak_std <= 0.45 and med_dist <= 120.0
+                    if cert:
                         true_k = int(round(k_band))
                         bucket = min(true_k, 3)
-                        # Sample random individual point pairs across the two sheets (tests full-crop stability!)
                         k_s = min(32, len(pa), len(pb))
                         pt_dphi = (pb[:k_s] - pa[:k_s]).abs().cpu().numpy()
                         pt_cos = (ea[:k_s] * eb[:k_s]).sum(dim=-1).cpu().numpy()
@@ -273,7 +299,7 @@ def main():
     lbl_arr = np.concatenate(all_same_lbl)
     adj_arr = np.concatenate(all_adj_mask)
 
-    print("\n================ PART 1: HELD-OUT 1024^3 VAL CROPS (64 crops) ================")
+    print(f"\n================ PART 1: HELD-OUT 1024^3 VAL CROPS ({side}^3, up to {args.max_val_crops} crops) ================")
     print("Task A — Same winding (Delta=0) vs Different winding (Delta>=1):")
     for tag, mask in [("ALL point pairs", np.ones_like(lbl_arr, dtype=bool)), ("HARD nearby pairs (<=22 vx)", adj_arr | lbl_arr)]:
         m_cos = binary_metrics(cos_arr[mask], lbl_arr[mask], 0.5)
@@ -290,8 +316,12 @@ def main():
         print(f"    |dphi|<=0.45:       prec={m_phi['prec']:.4f} rec={m_phi['rec']:.4f} F1={m_phi['f1']:.4f} AUROC={m_phi['auroc']:.4f}")
         print(f"    cos>=0.5 & phi<=.45: prec={p_c:.4f} rec={r_c:.4f} F1={f1_c:.4f}")
 
-    print("\nTask B — Neighboring winding (Delta=1) vs Multi-wrap (Delta>=2) on agreed pairs (band peaks == teacher):")
-    agreed = [p for p in sheet_pairs if p[2] is not None and p[4] <= 0.35 and abs(p[3] - p[2]) <= 0.30]
+    if side == 128:
+        print("\nTask B — Neighboring winding (Delta=1) vs Multi-wrap (Delta>=2) on agreed pairs (band peaks == teacher):")
+        agreed = [p for p in sheet_pairs if p[2] is not None and p[5] <= 0.35 and abs(p[4] - p[2]) <= 0.30]
+    else:
+        print("\nTask B — Neighboring winding (Delta=1) vs Multi-wrap (Delta>=2) on certified band-peak pairs (peak_std<=0.45):")
+        agreed = [p for p in sheet_pairs if p[2] is not None and p[3] <= 0.45 and p[6] <= 120.0]
     for k_lbl, pred_fn in [("k=1 (TRUE NEIGHBORS)", lambda k: k == 1), ("k=2 (2 wraps apart)", lambda k: k == 2), ("k>=3 (3+ wraps apart)", lambda k: k >= 3)]:
         sub = [p for p in agreed if pred_fn(int(round(p[2])))]
         if not sub:
@@ -325,15 +355,14 @@ def main():
         )
 
     # ---------------- PART 2: Unseen scroll PHerc1667 (level 2, 9.6 um/vx) ----------------
-    print("\n================ PART 2: UNSEEN SCROLL PHerc1667 (level 2, 9.6 um/vx) ================")
+    print(f"\n================ PART 2: UNSEEN SCROLL PHerc1667 ({side}^3, level 2, 9.6 um/vx) ================")
     v1667 = open_zarr(
         "s3://vesuvius-challenge-open-data/PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr",
         level=2,
-        cache_dir="/scratch/sean/volume_cache",
+        cache_dir=None,
         memory_cache=128 << 20,
     )
     Z, Y, X = v1667.shape
-    # Sample 4 diverse interior regions (different z heights and radial zones of PHerc1667)
     candidates = [
         (int(Z * 0.30), int(Y * 0.50), int(X * 0.40)),
         (int(Z * 0.45), int(Y * 0.38), int(X * 0.55)),
@@ -346,14 +375,13 @@ def main():
     for idx_c, (z0, y0, x0) in enumerate(candidates):
         if evaluated_1667 >= 4:
             break
-        ct_np = np.asarray(v1667[z0 : z0 + 128, y0 : y0 + 128, x0 : x0 + 128], dtype=np.uint8)
-        if (ct_np > 15).mean() < 0.35 or ct_np.std() < 15.0:
+        ct_np = np.asarray(v1667[z0 : z0 + side, y0 : y0 + side, x0 : x0 + side], dtype=np.uint8)
+        if ct_np.shape != (side, side, side) or (ct_np > 15).mean() < 0.35 or ct_np.std() < 15.0:
             continue
         ct_t = torch.from_numpy(ct_np)[None].to(device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = model(ct_t)
 
-        # Pick dominant normal axis from atlas predicted normal on band > 0.5
         band_p = out["band"][0, 0].sigmoid()
         nrm = out["normal"][0]  # (3, Z, Y, X) in (x, y, z)
         on_b = band_p > 0.5
@@ -361,43 +389,44 @@ def main():
             continue
         mean_n_xyz = nrm[:, on_b].abs().mean(dim=1).cpu().numpy()
         dom_ax = int(np.argmax([mean_n_xyz[2], mean_n_xyz[1], mean_n_xyz[0]]))
-        tphi = infer_teacher_phase(teacher, ct_t, torch.tensor([dom_ax], device=device))[0]
+        # Run 128^3 teacher on center 128^3 sub-crop for cross-check
+        c0 = (side - 128) // 2
+        c1 = c0 + 128
+        ct_center = ct_t[:, c0:c1, c0:c1, c0:c1]
+        tphi = infer_teacher_phase(teacher, ct_center, torch.tensor([dom_ax], device=device))[0]
 
         phi = out["phase"][0, 0].float()
         emb = out["embedding"][0].float()
-        fg = ct_t[0] > 10
-        p_c = phi[fg] - phi[fg].mean()
+        phi_c = phi[c0:c1, c0:c1, c0:c1]
+        fg = ct_center[0] > 10
+        p_c = phi_c[fg] - phi_c[fg].mean()
         t_c = tphi[fg] - tphi[fg].mean()
         sign = 1.0 if float((p_c * t_c).sum().item()) >= 0 else -1.0
         mae_vs_wm = float((sign * p_c - t_c).abs().mean().item())
         corr_vs_wm = float(torch.corrcoef(torch.stack([sign * p_c, t_c]))[0, 1].item())
 
-        # Cast 64 rays along dom_ax: measure consecutive band-peak phase step & adjacent vs same-wrap cosine
+        # Cast 64 rays along dom_ax across the full side^3 volume
         band_np = band_p.cpu().numpy()
         phi_np = (sign * phi).cpu().numpy()
         emb_np = emb.cpu().numpy()
-        step_dphis, adj_coss, same_coss = [], [], []
-        coords = np.linspace(16, 112, 8, dtype=int)
+        step_dphis, adj_coss = [], []
+        coords = np.linspace(16, side - 16, 8, dtype=int)
         for u in coords:
             for v_c in coords:
                 if dom_ax == 0:
                     b_line = band_np[:, u, v_c]
                     p_line = phi_np[:, u, v_c]
-                    e_line = emb_np[:, :, u, v_c]  # (D, 128)
-                    e_shift = emb_np[:, :, min(u + 12, 127), v_c]
+                    e_line = emb_np[:, :, u, v_c]
                 elif dom_ax == 1:
                     b_line = band_np[u, :, v_c]
                     p_line = phi_np[u, :, v_c]
                     e_line = emb_np[:, u, :, v_c]
-                    e_shift = emb_np[:, min(u + 12, 127), :, v_c]
                 else:
                     b_line = band_np[u, v_c, :]
                     p_line = phi_np[u, v_c, :]
                     e_line = emb_np[:, u, v_c, :]
-                    e_shift = emb_np[:, min(u + 12, 127), v_c, :]
-                # Local maxima of band_line > 0.5 separated by >= 5 vx
                 peaks = []
-                for t in range(3, 125):
+                for t in range(3, side - 3):
                     if b_line[t] > 0.5 and b_line[t] >= b_line[t - 1] and b_line[t] >= b_line[t + 1]:
                         if not peaks or t - peaks[-1] >= 5:
                             peaks.append(t)
@@ -405,17 +434,13 @@ def main():
                     if 5 <= (b_t - a_t) <= 35:
                         step_dphis.append(abs(p_line[b_t] - p_line[a_t]))
                         adj_coss.append(float(np.dot(e_line[:, a_t], e_line[:, b_t])))
-                for a_t in peaks:
-                    # Find same-wrap point on shifted ray (+12 vx transversely) via nearest band peak within +/-6 vx
-                    win = b_line[max(0, a_t - 4) : min(128, a_t + 5)]
-                    same_coss.append(float(np.dot(e_line[:, a_t], e_shift[:, a_t])))
 
         sd = np.array(step_dphis) if step_dphis else np.array([np.nan])
         ac = np.array(adj_coss) if adj_coss else np.array([np.nan])
         in_one = float(np.mean((sd >= 0.6) & (sd <= 1.4))) if step_dphis else float("nan")
         print(
             f"  PHerc1667 region #{evaluated_1667} (z={z0},y={y0},x={x0}, dom_ax={dom_ax}): "
-            f"vs_wm9um MAE={mae_vs_wm:.3f} r={corr_vs_wm:.3f} | "
+            f"vs_wm9um(center128) MAE={mae_vs_wm:.3f} r={corr_vs_wm:.3f} | "
             f"consec_band_step (n={len(step_dphis)}): med={np.nanmedian(sd):.3f} mean={np.nanmean(sd):.3f} "
             f"in_[0.6,1.4]={in_one:.1%} | adj_peak_cos={np.nanmean(ac):.3f}"
         )
@@ -423,11 +448,11 @@ def main():
             out_dir / f"pherc1667_{evaluated_1667}.png",
             ct_np,
             out,
-            f"Unseen PHerc1667 (z={z0}, y={y0}, x={x0}) — step {step} | vs wm9um r={corr_vs_wm:.3f}",
+            f"Unseen PHerc1667 ({side}^3, z={z0}, y={y0}, x={x0}) — step {step} | vs wm9um r={corr_vs_wm:.3f}",
         )
         evaluated_1667 += 1
 
-    print(f"\nSaved visual overlays to {out_dir} (view at http://127.0.0.1:8766/eval_3k/)", flush=True)
+    print(f"\nSaved visual overlays to {out_dir}", flush=True)
 
 
 if __name__ == "__main__":
