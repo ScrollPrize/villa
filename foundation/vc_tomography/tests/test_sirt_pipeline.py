@@ -134,6 +134,26 @@ def test_next_chunk_read_ahead(tmp_path, device):
     vc_tomography.release_pinned_memory()
 
 
+def test_next_chunk_read_ahead_over_budget(tmp_path, device):
+    """a read-ahead that would take the raw windows' page-locked memory (this chunk's and the next's) above
+    read_ahead_gb is not made: the next chunk is read when its turn comes, and the slices are the same
+    (ReconConfig::read_ahead_gb)"""
+    if device != "cuda":
+        pytest.skip("only the CUDA path reads the next chunk ahead")
+    scan, *_ = helical_scan(tmp_path)
+    kw = dict(backprojector="fbp", filters=[{"type": "paganin", "delta_beta": 1000.}], pixel_size_m=1e-5)
+    r = recon(scan, device, **kw)
+    plain = np.concatenate([r.reconstruct(h, h + 1) for h in (7, 8, 9)])
+    del r
+    for budget, taken in ((None, "stat_read_ahead"), (1e3, "stat_read_ahead"), (0.0, "stat_read_ahead_skipped")):
+        r = recon(scan, device, **kw) if budget is None else recon(scan, device, read_ahead_gb=budget, **kw)
+        got = [r.reconstruct(h, h + 1, next=(h + 1, h + 2) if h < 9 else None, timing=True) for h in (7, 8, 9)]
+        assert [sorted(k for k in g["seconds"] if k.startswith("stat_read_ahead")) for g in got] == [[taken], [taken], []], budget
+        np.testing.assert_array_equal(np.concatenate([g["slices"] for g in got]), plain)
+        del r
+    vc_tomography.release_pinned_memory()
+
+
 def test_log_before_fractional_vertical_rebinning(tmp_path, device):
     scan, angles, z, raw = helical_scan(tmp_path, row_pattern=True)
     h = 7

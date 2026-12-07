@@ -196,6 +196,13 @@ from 0 (top) to 1 (bottom).
 | `--levels N` | pyramid levels in the OME-Zarr (default 1) |
 | `--zarr_chunks CZ CY CX` | OME-Zarr chunk shape (default 128³) |
 
+On CUDA the raw rows a chunk needs are held in page-locked host memory, and the next chunk's are read into a second
+such buffer while the current one computes. Each holds every projection that sees a chunk: on a pair of 4416-column
+helical scans with Paganin and unsharp about 60 GB. Where both together would take more than 0.7 of the memory the
+process may use (its cgroup's limit, else the machine's), the next chunk is read when its turn comes instead: the
+same slices, with the reading no longer overlapped with the computing. The environment variable
+`VC_TOMOGRAPHY_READ_AHEAD_GB` sets that limit in GiB (0: never read ahead).
+
 Both modes take:
 
 | Option | Meaning |

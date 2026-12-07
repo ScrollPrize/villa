@@ -139,6 +139,12 @@ struct ReconConfig {
     std::uint32_t noise_split_seed = 0;
     float mend_threshold = 1e-4f;       // mending domain: the merged columns the scans' weight maps cover
     float log_clip_min = 1e-6f, log_clip_max = 10.f;
+    // The page-locked host memory the raw windows may take [GiB] (CUDA): the chunk's and, read in the background while
+    // it computes, the next chunk's (SliceReconstructor::reconstruct's next_lo, next_hi). Where both together would
+    // exceed it the next chunk is read when its turn comes: the same slices, the reading no longer overlapped with
+    // the computing. Below 0: the environment's VC_TOMOGRAPHY_READ_AHEAD_GB, else 0.7 of the memory the process may
+    // use (its cgroup's limit, else the machine's).
+    double read_ahead_gb = -1;
     int block_angles = 500;             // grid angles gridded at once, at most (fewer for a tall stack: a block is kept to
                                         // about 24 000 rows of the merged frame, which bounds its share of the device)
     // reconstruction

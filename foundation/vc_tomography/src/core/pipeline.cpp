@@ -13,7 +13,11 @@
 #include <thread>
 #include <map>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <unistd.h>
 
 #include "vc_tomography/accumulate.hpp"
 #include "vc_tomography/band.hpp"
@@ -60,6 +64,35 @@ struct ScanChunk {  // host data of one scan for the current chunk
     std::vector<int32_t> win0;   // first raw row of each projection's window (row0 - vertical kernel context)
     std::vector<float> z_w;      // vertical kernel weights (z_kernel_weights)
 };
+
+#ifdef VC_TOMOGRAPHY_WITH_CUDA
+// The memory the process may use [bytes]: its cgroup's limit (v2 memory.max, v1 memory.limit_in_bytes), else the
+// machine's (0: not known)
+std::size_t usable_memory() {
+    std::size_t machine = 0;
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page > 0) machine = static_cast<std::size_t>(pages) * static_cast<std::size_t>(page);
+    for (const char* path : {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) {
+        std::ifstream f(path);
+        unsigned long long v = 0;
+        if (f >> v && v > 0 && (machine == 0 || v < machine)) return static_cast<std::size_t>(v);   // ("max": none)
+    }
+    return machine;
+}
+
+// ReconConfig::read_ahead_gb resolved [bytes]
+std::size_t read_ahead_budget(double gb) {
+    if (gb < 0)
+        if (const char* env = std::getenv("VC_TOMOGRAPHY_READ_AHEAD_GB"); env && *env) {
+            char* end = nullptr;
+            const double v = std::strtod(env, &end);
+            if (end != env && v >= 0) gb = v;
+        }
+    if (gb >= 0) return static_cast<std::size_t>(gb * static_cast<double>(std::size_t(1) << 30));
+    const std::size_t usable = usable_memory();
+    return usable ? static_cast<std::size_t>(0.7 * static_cast<double>(usable)) : SIZE_MAX;
+}
+#endif
 
 std::vector<int32_t> window_rows(const ChunkScan& c, int z_pad) {
     std::vector<int32_t> w(c.row0);
@@ -314,6 +347,20 @@ struct SliceReconstructor::Impl {
             cap_m = m;
         }
         return cap_proj[s];
+    }
+    // Whether reading a chunk of `rows` ahead keeps `pinned` and `pinned_next` together within ReconConfig::
+    // read_ahead_gb; if not, pinned_next is let go
+    bool read_ahead_fits(int rows, int m) {
+        const std::size_t budget = read_ahead_budget(cfg.read_ahead_gb);
+        std::size_t bytes = 0;
+        for (std::size_t s = 0; s < scans.size(); ++s) {
+            const std::size_t per = static_cast<std::size_t>(rows + 2 * m + 1 + 2 * z_pad) * scans[s].traj.det_cols;
+            bytes += (s < pinned.size() ? pinned[s].size() : 0) +
+                     std::max(s < pinned_next.size() ? pinned_next[s].size() : 0, raw_capacity(s, rows, m) * per);
+        }
+        if (bytes * sizeof(uint16_t) <= budget) return true;
+        pinned_next.clear();
+        return false;
     }
     std::thread pf_thread;
     int pf_lo = 0, pf_hi = 0, pf_m = -1;
@@ -1925,7 +1972,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         });
     // the next chunk's raw windows are read while this one computes (its rows shared with this chunk are copied from
     // `pinned`: once that is complete)
-    const bool want_next = next_hi > next_lo && next_lo >= I.doable.first && next_hi <= I.doable.second;
+    const bool next_doable = next_hi > next_lo && next_lo >= I.doable.first && next_hi <= I.doable.second;
+    const bool want_next = next_doable && read_ahead_fits(next_hi - next_lo, m);
+    if (timing && next_doable) dbg->stats[want_next ? "read_ahead" : "read_ahead_skipped"] = 1;
     if (want_next && prefetched) start_prefetch(next_lo, next_hi, m);
     cudaStream_t cs = copy->get();
     auto issue_upload = [&](std::size_t b) {

@@ -875,6 +875,7 @@ class PySliceReconstructor {
         f("log_clip_min", cfg.log_clip_min);
         f("log_clip_max", cfg.log_clip_max);
         f("block_angles", cfg.block_angles);
+        f("read_ahead_gb", cfg.read_ahead_gb);
         f("rot_center", cfg.rot_center);
         f("backprojector", cfg.backprojector);
         if (c.contains("tomo_params") && !nb::object(c["tomo_params"]).is_none())
