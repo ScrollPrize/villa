@@ -69,22 +69,69 @@ def make_plane_grid_torch(
     return anchor_zyx[:, None, None, :] + uu[None, :, :, None] * tu + vv[None, :, :, None] * tv
 
 
-def grid_normals_torch(pts_zyx: torch.Tensor, fallback_n: torch.Tensor) -> torch.Tensor:
-    """Estimate unit surface normals (M, G, G, 3) from a parametric surface grid via central diffs."""
+def grid_normals_torch(
+    pts_zyx: torch.Tensor,
+    fallback_n: torch.Tensor,
+    valid: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Estimate unit surface normals (M, G, G, 3) from a parametric surface grid.
+
+    When `valid` (M, G, G) bool is provided, never differentiates across invalid (e.g. (0,0,0))
+    neighbors: uses central diffs when both neighbors are valid, one-sided diffs at valid
+    boundaries/holes, and `fallback_n` for isolated vertices.
+    """
+    if valid is None:
+        du = torch.zeros_like(pts_zyx)
+        du[:, 1:-1] = 0.5 * (pts_zyx[:, 2:] - pts_zyx[:, :-2])
+        du[:, 0] = pts_zyx[:, 1] - pts_zyx[:, 0]
+        du[:, -1] = pts_zyx[:, -1] - pts_zyx[:, -2]
+
+        dv = torch.zeros_like(pts_zyx)
+        dv[:, :, 1:-1] = 0.5 * (pts_zyx[:, :, 2:] - pts_zyx[:, :, :-2])
+        dv[:, :, 0] = pts_zyx[:, :, 1] - pts_zyx[:, :, 0]
+        dv[:, :, -1] = pts_zyx[:, :, -1] - pts_zyx[:, :, -2]
+
+        n = torch.cross(du, dv, dim=-1)
+        n_len = n.norm(dim=-1, keepdim=True)
+        fb = F.normalize(fallback_n[:, None, None, :].expand_as(pts_zyx), dim=-1, eps=1e-6)
+        n_unit = torch.where(n_len > 1e-4, n / n_len.clamp_min(1e-6), fb)
+        sign = torch.where((n_unit * fb).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
+        return n_unit * sign
+
+    v = valid.bool()
     du = torch.zeros_like(pts_zyx)
-    du[:, 1:-1] = 0.5 * (pts_zyx[:, 2:] - pts_zyx[:, :-2])
-    du[:, 0] = pts_zyx[:, 1] - pts_zyx[:, 0]
-    du[:, -1] = pts_zyx[:, -1] - pts_zyx[:, -2]
+    has_du = torch.zeros_like(v)
+    if pts_zyx.shape[1] >= 3:
+        c_u = v[:, 2:] & v[:, :-2]
+        du[:, 1:-1] = torch.where(c_u[..., None], 0.5 * (pts_zyx[:, 2:] - pts_zyx[:, :-2]), du[:, 1:-1])
+        has_du[:, 1:-1] = has_du[:, 1:-1] | c_u
+    if pts_zyx.shape[1] >= 2:
+        f_u = (~has_du[:, :-1]) & v[:, :-1] & v[:, 1:]
+        du[:, :-1] = torch.where(f_u[..., None], pts_zyx[:, 1:] - pts_zyx[:, :-1], du[:, :-1])
+        has_du[:, :-1] = has_du[:, :-1] | f_u
+        b_u = (~has_du[:, 1:]) & v[:, 1:] & v[:, :-1]
+        du[:, 1:] = torch.where(b_u[..., None], pts_zyx[:, 1:] - pts_zyx[:, :-1], du[:, 1:])
+        has_du[:, 1:] = has_du[:, 1:] | b_u
 
     dv = torch.zeros_like(pts_zyx)
-    dv[:, :, 1:-1] = 0.5 * (pts_zyx[:, :, 2:] - pts_zyx[:, :, :-2])
-    dv[:, :, 0] = pts_zyx[:, :, 1] - pts_zyx[:, :, 0]
-    dv[:, :, -1] = pts_zyx[:, :, -1] - pts_zyx[:, :, -2]
+    has_dv = torch.zeros_like(v)
+    if pts_zyx.shape[2] >= 3:
+        c_v = v[:, :, 2:] & v[:, :, :-2]
+        dv[:, :, 1:-1] = torch.where(c_v[..., None], 0.5 * (pts_zyx[:, :, 2:] - pts_zyx[:, :, :-2]), dv[:, :, 1:-1])
+        has_dv[:, :, 1:-1] = has_dv[:, :, 1:-1] | c_v
+    if pts_zyx.shape[2] >= 2:
+        f_v = (~has_dv[:, :, :-1]) & v[:, :, :-1] & v[:, :, 1:]
+        dv[:, :, :-1] = torch.where(f_v[..., None], pts_zyx[:, :, 1:] - pts_zyx[:, :, :-1], dv[:, :, :-1])
+        has_dv[:, :, :-1] = has_dv[:, :, :-1] | f_v
+        b_v = (~has_dv[:, :, 1:]) & v[:, :, 1:] & v[:, :, :-1]
+        dv[:, :, 1:] = torch.where(b_v[..., None], pts_zyx[:, :, 1:] - pts_zyx[:, :, :-1], dv[:, :, 1:])
+        has_dv[:, :, 1:] = has_dv[:, :, 1:] | b_v
 
     n = torch.cross(du, dv, dim=-1)
     n_len = n.norm(dim=-1, keepdim=True)
     fb = F.normalize(fallback_n[:, None, None, :].expand_as(pts_zyx), dim=-1, eps=1e-6)
-    n_unit = torch.where(n_len > 1e-4, n / n_len.clamp_min(1e-6), fb)
+    ok = (has_du & has_dv)[..., None] & (n_len > 1e-4)
+    n_unit = torch.where(ok, n / n_len.clamp_min(1e-6), fb)
     sign = torch.where((n_unit * fb).sum(dim=-1, keepdim=True) >= 0.0, 1.0, -1.0)
     return n_unit * sign
 

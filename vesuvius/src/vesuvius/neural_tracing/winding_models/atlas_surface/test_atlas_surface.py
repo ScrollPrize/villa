@@ -626,3 +626,43 @@ def test_normal_profile_zero_pads_outside_cube():
     assert float(out[0, 2, 0, 1].item()) == 1.0
     assert float(out[0, 3, 0, 1].item()) == 0.0
     assert float(out[0, 4:, 0, 1].abs().max().item()) == 0.0
+
+
+def test_grid_normals_masked_and_completeness_border_guard():
+    """Masked grid normals ignore (0,0,0) invalid borders; completeness never pushes out-of-cube vertices valid."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import grid_normals_torch
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import winding_completeness_loss
+
+    # 1. Planar sheet at x=50 with invalid (0,0,0) exterior ring -> masked normals MUST stay exact [0,0,1] everywhere!
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    anc = torch.tensor([[50.0, 50.0, 50.0]])
+    pts = make_plane_grid_torch(anc, frm, 9, 5.0)
+    valid = torch.zeros((1, 9, 9), dtype=torch.bool)
+    valid[:, 2:7, 2:7] = True
+    pts_zeroed = torch.where(valid[..., None], pts, torch.zeros_like(pts))
+
+    n_unmasked = grid_normals_torch(pts_zeroed, frm[:, 2, :])
+    n_masked = grid_normals_torch(pts_zeroed, frm[:, 2, :], valid=valid)
+    # Unmasked fails badly on the perimeter, masked is exact [0,0,1] on every single valid vertex
+    assert float((n_unmasked[valid][:, 2]).abs().min().item()) < 0.7
+    assert float((n_masked[valid][:, 2]).abs().min().item()) > 0.999
+
+    # 2. Completeness validity pull must NOT push an out-of-cube vertex (z=1.0) to valid=1
+    dh = 32  # full side = 64
+    band_64 = torch.zeros((1, 1, dh, dh, dh), dtype=torch.float32)
+    band_64[:, :, 2:5, 10:22, 16] = 0.92  # winding voxels near z=4.5..8.5
+    emb_64 = torch.zeros((1, 8, dh, dh, dh), dtype=torch.float32)
+    emb_64[:, 0] = 1.0
+    phase_64 = torch.full((1, 1, dh, dh, dh), 1.0, dtype=torch.float32)
+    enc = {"band_64": band_64, "emb_64": emb_64, "phase_64": phase_64}
+
+    pts_out = torch.full((1, 3, 3, 3), 32.0)
+    pts_out[..., 0] = 1.0  # ALL vertices outside border=3.0 (at z=1.0, within 3.5 vx of z=4.5!)
+    val_out = torch.full((1, 3, 3), -4.0, requires_grad=True)
+    pred = {
+        "pts_33": pts_out, "valid_33": val_out,
+        "phi_m": torch.tensor([1.0]), "emb_m": emb_64[0, :, 3, 16, 16][None],
+    }
+    l_comp, _ = winding_completeness_loss(pred, enc, torch.tensor([0]), spacing=5.0)
+    l_comp.backward()
+    assert val_out.grad is not None and float(val_out.grad.abs().max().item()) == 0.0

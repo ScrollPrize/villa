@@ -195,7 +195,7 @@ def surface_decoder_loss(
     tail_frac: float = 0.15,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
-    gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :])
+    gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
     gt_pts_c = gt_pts_33[:, ::2, ::2]
     gt_valid_c = gt_valid_33[:, ::2, ::2]
     gt_n_c = gt_n_f[:, ::2, ::2]
@@ -522,6 +522,8 @@ def winding_completeness_loss(
 
     pts_flat = pts_g.reshape(m, g * g, 3)
     val_flat = val_l.reshape(m, g * g)
+    side_d, side_h, side_w = float(dh * 2), float(hh * 2), float(wh * 2)
+    val_border = 3.0
     tol = 0.65 * float(spacing)
     val_hit_r = max(1.5 * float(spacing), 6.0)
     cov_hit_r = max(0.85 * float(spacing), 3.5)
@@ -569,7 +571,13 @@ def winding_completeness_loss(
                 excess = F.relu(min_d[in_reach] - tol)
                 geom_terms.append(F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=2.0))
 
-            near_mask = min_d.detach() <= val_hit_r
+            pts_m_det = pts_flat[mi].detach()
+            vert_in_cube = (
+                (pts_m_det[:, 0] >= val_border) & (pts_m_det[:, 0] <= side_d - 1.0 - val_border)
+                & (pts_m_det[:, 1] >= val_border) & (pts_m_det[:, 1] <= side_h - 1.0 - val_border)
+                & (pts_m_det[:, 2] >= val_border) & (pts_m_det[:, 2] <= side_w - 1.0 - val_border)
+            )
+            near_mask = (min_d.detach() <= val_hit_r) & vert_in_cube[nearest_j]
             if bool(near_mask.any()):
                 matched_j = torch.unique(nearest_j[near_mask])
                 val_terms.append(
