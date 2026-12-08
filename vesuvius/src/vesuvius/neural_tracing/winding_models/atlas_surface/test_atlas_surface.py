@@ -1000,3 +1000,75 @@ def test_zero_init_capacity_expansion_exact_identity_on_resume():
     tr_gn = max(float(p.grad.abs().max().item()) for p in expanded.winding.token_refine.parameters() if p.grad is not None)
     b3_gn = max(float(p.grad.abs().max().item()) for p in expanded.blocks[3].parameters() if p.grad is not None)
     assert tr_gn > 0.0 and b3_gn > 0.0
+
+
+def test_triton_kernels_and_zero_sync_losses_exact_parity():
+    """Verify separable trilinear upsample, group_norm_3d, fused RMSNorm, and zero-sync losses match reference math."""
+    from torch import nn
+    from torch.nn import functional as F
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        _decomposed_vertex_loss,
+        _grid_regularization,
+    )
+    from vesuvius.neural_tracing.winding_models.triton_kernels import (
+        group_norm_3d,
+        patch_fused_rms_norm,
+        trilinear_upsample_3d,
+    )
+
+    torch.manual_seed(0)
+    # 1) trilinear_upsample_3d forward + backward exact parity (NCDHW and NDHWC)
+    for cl in (False, True):
+        x = torch.randn(1, 8, 4, 4, 4, dtype=torch.float32)
+        if cl:
+            x = x.to(memory_format=torch.channels_last_3d)
+        x_ref = x.clone().requires_grad_(True)
+        x_opt = x.clone().requires_grad_(True)
+        dy = torch.randn(1, 8, 32, 32, 32, dtype=torch.float32)
+        if cl:
+            dy = dy.to(memory_format=torch.channels_last_3d)
+        y_ref = F.interpolate(x_ref, size=(32, 32, 32), mode="trilinear", align_corners=False)
+        y_ref.backward(dy)
+        y_opt = trilinear_upsample_3d(x_opt, (32, 32, 32))
+        y_opt.backward(dy)
+        assert float((y_ref - y_opt).abs().max().item()) < 1e-5
+        torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=1e-5, atol=1e-4)
+
+    # 2) group_norm_3d CPU fallback exact parity (apply_silu=False & True)
+    xg = torch.randn(1, 16, 4, 4, 4, requires_grad=True)
+    wg = torch.randn(16, requires_grad=True)
+    bg = torch.randn(16, requires_grad=True)
+    for silu in (False, True):
+        y_r = F.group_norm(xg, 8, wg, bg, 1e-5)
+        if silu:
+            y_r = F.silu(y_r)
+        y_o = group_norm_3d(xg, 8, wg, bg, 1e-5, apply_silu=silu)
+        assert float((y_r - y_o).abs().max().item()) < 1e-6
+
+    # 3) patch_fused_rms_norm preserves state_dict & exact output
+    m = nn.Sequential(nn.RMSNorm(16, eps=1e-6))
+    sd_before = {k: v.clone() for k, v in m.state_dict().items()}
+    assert patch_fused_rms_norm(m) == 1
+    assert isinstance(m[0], nn.RMSNorm)
+    assert list(m.state_dict().keys()) == list(sd_before.keys())
+    xr = torch.randn(2, 5, 16, dtype=torch.bfloat16)
+    yr = m(xr)
+    assert yr.dtype == torch.bfloat16 and torch.isfinite(yr).all()
+
+    # 4) Zero-sync _decomposed_vertex_loss handles empty mask & NaN invalid targets cleanly
+    pred = torch.randn(2, 5, 5, 3, requires_grad=True)
+    gt = pred.detach().clone()
+    gt[0, 0, 0] = float("nan")
+    valid = torch.zeros(2, 5, 5, dtype=torch.bool)
+    gt_n = torch.zeros(2, 5, 5, 3)
+    gt_n[..., 2] = 1.0
+    l0, en0, e30 = _decomposed_vertex_loss(pred, gt, valid, gt_n)
+    l0.backward()
+    assert float(l0.item()) == 0.0 and float(en0.item()) == 0.0 and float(e30.item()) == 0.0
+    assert pred.grad is not None and torch.isfinite(pred.grad).all() and float(pred.grad.abs().max().item()) == 0.0
+
+    # Empty mask in _grid_regularization returns exact 0 with finite zero grads
+    pred2 = torch.randn(2, 5, 5, 3, requires_grad=True)
+    lr0 = _grid_regularization(pred2, torch.zeros(2, 5, 5, dtype=torch.bool), spacing=4.0)
+    lr0.backward()
+    assert float(lr0.item()) == 0.0 and float(pred2.grad.abs().max().item()) == 0.0

@@ -477,7 +477,13 @@ class _JointDDPModule(nn.Module):
                     shift_zyx[sel], torch.ones(len(sel), dtype=torch.bool, device=device),
                 )
             l_unlab, m_unlab = unlabeled_self_supervision_loss(
-                enc["phase"], enc["embedding"], enc["band"], enc["normal"], code
+                enc["phase"],
+                enc["embedding"],
+                enc["band"],
+                enc["normal"],
+                code,
+                band_p_detached=enc["band_p"][:, 0],
+                normal_normalized=True,
             )
             l_ramp = ct.new_zeros((), dtype=torch.float32)
             m_ramp: dict[str, torch.Tensor] = {}
@@ -746,16 +752,20 @@ def main() -> None:
     model.freeze_encoder = False
     model.winding.requires_grad_(True)
     model.winding.set_trainable_blocks(int(cfg["trainable_blocks"]))
+    if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
+        model.enable_channels_last_3d()
     ema = _EMA(model, decay=float(cfg["ema"]))
     if cfg.get("resume") and Path(cfg["resume"]).is_file():
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
         if "ema" in ck:
             for k, v in ck["ema"].items():
                 if k in ema.shadow and ema.shadow[k].shape == v.shape:
-                    ema.shadow[k] = v.to(device).float()
+                    ema.shadow[k].copy_(v.to(device=device, dtype=torch.float32))
 
     if bool(cfg.get("compile_encoder", False)):
         model.enable_encoder_compile()
+    if bool(cfg.get("compile_decoder", False)):
+        model.enable_decoder_compile()
 
     def configure_phase(frozen_enc: bool, phase_steps: int):
         model.freeze_encoder = frozen_enc
@@ -825,8 +835,8 @@ def main() -> None:
     stream = iter(train_loader)
     t_log = time.time()
     data_t = 0.0
-    acc_m: dict[str, float] = {}
-    acc_loss = 0.0
+    acc_m_t: dict[str, torch.Tensor] = {}
+    acc_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     acc_n = 0
 
     for frozen_enc, p_start, p_end in phases:
@@ -845,8 +855,8 @@ def main() -> None:
                 pg["lr"] = blr * scale
 
             opt.zero_grad(set_to_none=True)
-            step_loss = 0.0
             accum = int(cfg["accum"])
+            inv_accum = 1.0 / float(accum)
 
             for micro_i in range(accum):
                 sync_ctx = (
@@ -864,15 +874,18 @@ def main() -> None:
 
                 with sync_ctx:
                     loss, m_all = ddp_runner(batch, device, cfg, frozen_enc)
-                    (loss / accum).backward()
-                step_loss += float(loss.item()) / accum
+                    (loss * inv_accum).backward()
+                acc_loss_t.add_(loss.detach().float(), alpha=inv_accum)
                 for k, v in m_all.items():
-                    acc_m[k] = acc_m.get(k, 0.0) + float(v.item()) / accum
+                    vf = v.detach().float()
+                    if k in acc_m_t:
+                        acc_m_t[k].add_(vf, alpha=inv_accum)
+                    else:
+                        acc_m_t[k] = vf * inv_accum
 
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
             ema.update(model)
-            acc_loss += step_loss
             acc_n += 1
 
             if step % int(cfg["log_every"]) == 0:
@@ -880,9 +893,10 @@ def main() -> None:
                     dt = max(time.time() - t_log, 1e-3)
                     crops_s = (acc_n * int(cfg["batch"]) * accum * world_size) / dt
                     vram_g = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
-                    avg = {k: v / max(acc_n, 1) for k, v in acc_m.items()}
+                    avg_loss = float(acc_loss_t.item()) / max(acc_n, 1)
+                    avg = {k: float(v.item()) / max(acc_n, 1) for k, v in acc_m_t.items()}
                     print(
-                        f"[IT {step:6d}] loss={acc_loss/acc_n:.3f} gap={avg.get('sep_gap',0):.3f} "
+                        f"[IT {step:6d}] loss={avg_loss:.3f} gap={avg.get('sep_gap',0):.3f} "
                         f"iso={avg.get('isophase_mae',0):.3f} u1={avg.get('unlab_step_med',0):.2f} | "
                         f"err_n={avg.get('err_n',0):.2f} p50={avg.get('err_n_p50',0):.2f} "
                         f"f1={avg.get('valid_f1',0):.3f} db={avg.get('disc_band',0):.2f} ov={avg.get('sheet_overlap_rate',0):.3f} | "
@@ -891,8 +905,8 @@ def main() -> None:
                     )
                 t_log = time.time()
                 data_t = 0.0
-                acc_m.clear()
-                acc_loss = 0.0
+                acc_m_t.clear()
+                acc_loss_t.zero_()
                 acc_n = 0
 
             if step % int(cfg["val_every"]) == 0:

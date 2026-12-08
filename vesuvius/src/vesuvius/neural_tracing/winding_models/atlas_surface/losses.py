@@ -160,6 +160,12 @@ def _gt_curvature_weights(
     return 1.0 + float(alpha) * curv.clamp(0.0, 2.0)
 
 
+def _masked_mean(val: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Zero-sync masked mean over bool mask (exact match to val[mask].mean(), 0 when empty)."""
+    m = mask.to(dtype=val.dtype)
+    return torch.where(mask, val, torch.zeros_like(val)).sum() / m.sum().clamp_min(1.0)
+
+
 def _decomposed_vertex_loss(
     pred: torch.Tensor,
     gt: torch.Tensor,
@@ -174,86 +180,109 @@ def _decomposed_vertex_loss(
     tail_frac: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Decompose 3D error into normal error (tight) and tangential error (gentle), with optional curvature/tail focus."""
-    if not valid.any():
-        z = pred.new_zeros(())
-        return z, z, z
-    diff = pred[valid] - gt[valid]
-    n = gt_n[valid]
+    v = valid.to(dtype=pred.dtype)
+    v_sum = v.sum().clamp_min(1.0)
+    zero3 = torch.zeros_like(pred)
+    diff = torch.where(valid[..., None], pred - gt, zero3)
+    n = torch.where(valid[..., None], gt_n, zero3)
     n_err = (diff * n).sum(dim=-1)
-    t_vec = diff - n_err[:, None] * n
+    t_vec = diff - n_err[..., None] * n
     t_err = (t_vec.square().sum(dim=-1) + 1e-8).sqrt()
 
     loss_n_elem = F.smooth_l1_loss(n_err, torch.zeros_like(n_err), beta=beta, reduction="none")
     loss_t_elem = F.smooth_l1_loss(t_err, torch.zeros_like(t_err), beta=2.0, reduction="none")
     if vertex_weights is not None:
-        vw = vertex_weights[valid].float()
+        vw = torch.where(valid, vertex_weights.to(dtype=pred.dtype), torch.zeros_like(v))
         w_sum = vw.sum().clamp_min(1.0)
         loss_n = (loss_n_elem * vw).sum() / w_sum
         loss_t = (loss_t_elem * vw).sum() / w_sum
     else:
-        loss_n = loss_n_elem.mean()
-        loss_t = loss_t_elem.mean()
+        loss_n = (loss_n_elem * v).sum() / v_sum
+        loss_t = (loss_t_elem * v).sum() / v_sum
 
-    if tail_weight > 0.0 and loss_n_elem.numel() >= 4:
-        k = max(1, int(round(loss_n_elem.numel() * float(tail_frac))))
-        loss_n = loss_n + float(tail_weight) * torch.topk(loss_n_elem, k=k, largest=True).values.mean()
+    if tail_weight > 0.0 and valid.any():
+        ln_v = loss_n_elem[valid]
+        if ln_v.numel() >= 4:
+            k = max(1, int(round(ln_v.numel() * float(tail_frac))))
+            loss_n = loss_n + float(tail_weight) * torch.topk(ln_v, k=k, largest=True).values.mean()
 
     loss = normal_weight * loss_n + tangent_weight * loss_t
-    err_3d = (diff.square().sum(dim=-1) + 1e-8).sqrt().detach().mean()
-    err_n = n_err.abs().detach().mean()
+    err_3d = ((diff.square().sum(dim=-1) + 1e-8).sqrt() * v).sum().detach() / v_sum.detach()
+    err_n = (n_err.abs() * v).sum().detach() / v_sum.detach()
     return loss, err_n, err_3d
 
 
 def _grid_regularization(pts: torch.Tensor, valid: torch.Tensor, spacing: float = 4.0) -> torch.Tensor:
-    """Isometric spacing + 2nd-order smoothness + outward anti-collapse / anti-foldback barrier."""
+    """Isometric spacing + 2nd-order smoothness + outward anti-collapse / anti-foldback barrier (zero-sync)."""
     du = pts[:, 1:, :] - pts[:, :-1, :]
     vu = valid[:, 1:, :] & valid[:, :-1, :]
     dv = pts[:, :, 1:] - pts[:, :, :-1]
     vv = valid[:, :, 1:] & valid[:, :, :-1]
 
     min_proj = 0.50 * float(spacing)
-    terms = []
-    if vu.any():
-        lu = (du.square().sum(dim=-1) + 1e-8).sqrt()
-        terms.append(F.smooth_l1_loss(lu[vu], torch.full_like(lu[vu], spacing), beta=1.0))
-        terms.append(F.relu(min_proj - lu[vu]).square().mean())
-    if vv.any():
-        lv = (dv.square().sum(dim=-1) + 1e-8).sqrt()
-        terms.append(F.smooth_l1_loss(lv[vv], torch.full_like(lv[vv], spacing), beta=1.0))
-        terms.append(F.relu(min_proj - lv[vv]).square().mean())
+    dt = pts.dtype
+    total = pts.new_zeros(())
+    cnt = pts.new_zeros(())
+
+    lu = (du.square().sum(dim=-1) + 1e-8).sqrt()
+    has_vu = vu.any().to(dt)
+    total = total + (
+        _masked_mean(F.smooth_l1_loss(lu, torch.full_like(lu, spacing), beta=1.0, reduction="none"), vu)
+        + _masked_mean(F.relu(min_proj - lu).square(), vu)
+    ) * has_vu
+    cnt = cnt + 2.0 * has_vu
+
+    lv = (dv.square().sum(dim=-1) + 1e-8).sqrt()
+    has_vv = vv.any().to(dt)
+    total = total + (
+        _masked_mean(F.smooth_l1_loss(lv, torch.full_like(lv, spacing), beta=1.0, reduction="none"), vv)
+        + _masked_mean(F.relu(min_proj - lv).square(), vv)
+    ) * has_vv
+    cnt = cnt + 2.0 * has_vv
 
     lap_u = pts[:, 2:, :] - 2.0 * pts[:, 1:-1, :] + pts[:, :-2, :]
     vlu = valid[:, 2:, :] & valid[:, 1:-1, :] & valid[:, :-2, :]
-    if vlu.any():
-        terms.append(0.5 * F.smooth_l1_loss(lap_u[vlu], torch.zeros_like(lap_u[vlu]), beta=0.5))
-        # Directed outward continuation barrier: non-singular even if an outer ring collapses to 0 length
-        lu_det = du.detach().norm(dim=-1, keepdim=True)
-        u_dir = du.detach() / lu_det.clamp_min(1e-4)
-        ok_prev = vlu & (lu_det[:, :-1, 0] > 0.40 * spacing)
-        if ok_prev.any():
-            proj_fwd = (du[:, 1:, :] * u_dir[:, :-1, :]).sum(dim=-1)
-            terms.append(F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
-        ok_next = vlu & (lu_det[:, 1:, 0] > 0.40 * spacing)
-        if ok_next.any():
-            proj_bwd = (du[:, :-1, :] * u_dir[:, 1:, :]).sum(dim=-1)
-            terms.append(F.relu(min_proj - proj_bwd[ok_next]).square().mean())
+    has_vlu = vlu.any().to(dt)
+    lap_u_loss = F.smooth_l1_loss(lap_u, torch.zeros_like(lap_u), beta=0.5, reduction="none").mean(dim=-1)
+    total = total + 0.5 * _masked_mean(lap_u_loss, vlu) * has_vlu
+    cnt = cnt + has_vlu
+
+    lu_det = du.detach().norm(dim=-1, keepdim=True)
+    u_dir = du.detach() / lu_det.clamp_min(1e-4)
+    ok_u_prev = vlu & (lu_det[:, :-1, 0] > 0.40 * spacing)
+    has_u_prev = ok_u_prev.any().to(dt)
+    proj_u_fwd = (du[:, 1:, :] * u_dir[:, :-1, :]).sum(dim=-1)
+    total = total + _masked_mean(F.relu(min_proj - proj_u_fwd).square(), ok_u_prev) * has_u_prev
+    cnt = cnt + has_u_prev
+
+    ok_u_next = vlu & (lu_det[:, 1:, 0] > 0.40 * spacing)
+    has_u_next = ok_u_next.any().to(dt)
+    proj_u_bwd = (du[:, :-1, :] * u_dir[:, 1:, :]).sum(dim=-1)
+    total = total + _masked_mean(F.relu(min_proj - proj_u_bwd).square(), ok_u_next) * has_u_next
+    cnt = cnt + has_u_next
 
     lap_v = pts[:, :, 2:] - 2.0 * pts[:, :, 1:-1] + pts[:, :, :-2]
     vlv = valid[:, :, 2:] & valid[:, :, 1:-1] & valid[:, :, :-2]
-    if vlv.any():
-        terms.append(0.5 * F.smooth_l1_loss(lap_v[vlv], torch.zeros_like(lap_v[vlv]), beta=0.5))
-        lv_det = dv.detach().norm(dim=-1, keepdim=True)
-        v_dir = dv.detach() / lv_det.clamp_min(1e-4)
-        ok_prev = vlv & (lv_det[:, :, :-1, 0] > 0.40 * spacing)
-        if ok_prev.any():
-            proj_fwd = (dv[:, :, 1:] * v_dir[:, :, :-1]).sum(dim=-1)
-            terms.append(F.relu(min_proj - proj_fwd[ok_prev]).square().mean())
-        ok_next = vlv & (lv_det[:, :, 1:, 0] > 0.40 * spacing)
-        if ok_next.any():
-            proj_bwd = (dv[:, :, :-1] * v_dir[:, :, 1:]).sum(dim=-1)
-            terms.append(F.relu(min_proj - proj_bwd[ok_next]).square().mean())
+    has_vlv = vlv.any().to(dt)
+    lap_v_loss = F.smooth_l1_loss(lap_v, torch.zeros_like(lap_v), beta=0.5, reduction="none").mean(dim=-1)
+    total = total + 0.5 * _masked_mean(lap_v_loss, vlv) * has_vlv
+    cnt = cnt + has_vlv
 
-    return torch.stack(terms).mean() if terms else pts.new_zeros(())
+    lv_det = dv.detach().norm(dim=-1, keepdim=True)
+    v_dir = dv.detach() / lv_det.clamp_min(1e-4)
+    ok_v_prev = vlv & (lv_det[:, :, :-1, 0] > 0.40 * spacing)
+    has_v_prev = ok_v_prev.any().to(dt)
+    proj_v_fwd = (dv[:, :, 1:] * v_dir[:, :, :-1]).sum(dim=-1)
+    total = total + _masked_mean(F.relu(min_proj - proj_v_fwd).square(), ok_v_prev) * has_v_prev
+    cnt = cnt + has_v_prev
+
+    ok_v_next = vlv & (lv_det[:, :, 1:, 0] > 0.40 * spacing)
+    has_v_next = ok_v_next.any().to(dt)
+    proj_v_bwd = (dv[:, :, :-1] * v_dir[:, :, 1:]).sum(dim=-1)
+    total = total + _masked_mean(F.relu(min_proj - proj_v_bwd).square(), ok_v_next) * has_v_next
+    cnt = cnt + has_v_next
+
+    return total / cnt.clamp_min(1.0)
 
 
 def surface_decoder_loss(
@@ -362,10 +391,10 @@ def surface_decoder_loss(
         sup_f = None
 
     total = w_pc * l_pc + w_vc * _dice_bce_loss(pred["valid_17"], gt_valid_c, sup_mask=sup_c)
-    if overhang_weight > 0.0 and gt_out_c.any():
-        total = total + (w_pc * overhang_weight) * F.smooth_l1_loss(
-            pred["pts_17"][gt_out_c], gt_pts_c[gt_out_c], beta=2.0
-        )
+    if overhang_weight > 0.0:
+        ov_c_diff = torch.where(gt_out_c[..., None], pred["pts_17"] - gt_pts_c, torch.zeros_like(pred["pts_17"]))
+        ov_c_loss = F.smooth_l1_loss(ov_c_diff, torch.zeros_like(ov_c_diff), beta=2.0, reduction="none").mean(dim=-1)
+        total = total + (w_pc * overhang_weight) * _masked_mean(ov_c_loss, gt_out_c)
     en_f = pts_final.new_zeros(())
     e3_f = pts_final.new_zeros(())
     for idx in range(n_ref):
@@ -379,10 +408,10 @@ def surface_decoder_loss(
         )
         l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33, sup_mask=sup_steps[idx])
         total = total + stage_p_w[idx] * l_ps + stage_v_w[idx] * l_vs
-        if overhang_weight > 0.0 and gt_out_f.any():
-            total = total + (stage_p_w[idx] * overhang_weight) * F.smooth_l1_loss(
-                pts_steps[idx][gt_out_f], gt_pts_33[gt_out_f], beta=2.0
-            )
+        if overhang_weight > 0.0:
+            ov_f_diff = torch.where(gt_out_f[..., None], pts_steps[idx] - gt_pts_33, torch.zeros_like(pts_steps[idx]))
+            ov_f_loss = F.smooth_l1_loss(ov_f_diff, torch.zeros_like(ov_f_diff), beta=2.0, reduction="none").mean(dim=-1)
+            total = total + (stage_p_w[idx] * overhang_weight) * _masked_mean(ov_f_loss, gt_out_f)
         if is_last:
             en_f, e3_f = en_s, e3_s
 
@@ -397,17 +426,13 @@ def surface_decoder_loss(
         l_reg = l_reg + 0.30 * _grid_regularization(pts_steps[0], all_f, spacing=spacing)
 
     v_flat = reg_mask.reshape(reg_mask.shape[0], -1)
-    if v_flat.any():
-        l_band = (1.0 - b_p[v_flat]).mean()
-        l_emb = F.relu(0.92 - cos_p[v_flat]).mean()
-        l_phi = F.smooth_l1_loss(dphi_p[v_flat], torch.zeros_like(dphi_p[v_flat]), beta=0.15)
-        l_wind = l_band + l_emb + l_phi
-        m_band = b_p[v_flat].detach().mean()
-        m_cos = cos_p[v_flat].detach().mean()
-        m_dphi = dphi_p[v_flat].detach().mean()
-    else:
-        z = pts_final.new_zeros(())
-        l_wind = m_band = m_cos = m_dphi = z
+    l_band = _masked_mean(1.0 - b_p, v_flat)
+    l_emb = _masked_mean(F.relu(0.92 - cos_p), v_flat)
+    l_phi = _masked_mean(F.smooth_l1_loss(dphi_p, torch.zeros_like(dphi_p), beta=0.15, reduction="none"), v_flat)
+    l_wind = l_band + l_emb + l_phi
+    m_band = _masked_mean(b_p.detach(), v_flat)
+    m_cos = _masked_mean(cos_p.detach(), v_flat)
+    m_dphi = _masked_mean(dphi_p.detach(), v_flat)
 
     pv = val_final.detach().sigmoid() > 0.5
     eval_mask = sup_f if sup_f is not None else torch.ones_like(gt_valid_33)
@@ -596,20 +621,18 @@ def discovered_surface_consistency_loss(
             pos_g = pos.reshape(m, g, g)
             active = healthy & in_cube & ((val_l.detach().sigmoid().reshape(m, g * g) > 0.40) | pos)
 
-        l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) if sup_m.any() else (0.0 * val_l.sum())
+        has_sup = sup_m.any().to(val_l.dtype)
+        l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) * has_sup
         l_reg = _grid_regularization(pts_g, torch.ones((m, g, g), dtype=torch.bool, device=pts_g.device), spacing=sp)
-        if active.any():
-            l_w = (
-                (1.0 - b_p[active]).mean()
-                + F.relu(0.92 - cos_p[active]).mean()
-                + F.smooth_l1_loss(dphi_p[active], torch.zeros_like(dphi_p[active]), beta=0.15)
-            )
-            if is_final:
-                m_band = b_p[active].detach().mean()
-                m_cos = cos_p[active].detach().mean()
-                m_dphi = dphi_p[active].detach().mean()
-        else:
-            l_w = pts_g.new_zeros(())
+        l_w = (
+            _masked_mean(1.0 - b_p, active)
+            + _masked_mean(F.relu(0.92 - cos_p), active)
+            + _masked_mean(F.smooth_l1_loss(dphi_p, torch.zeros_like(dphi_p), beta=0.15, reduction="none"), active)
+        )
+        if is_final:
+            m_band = _masked_mean(b_p.detach(), active)
+            m_cos = _masked_mean(cos_p.detach(), active)
+            m_dphi = _masked_mean(dphi_p.detach(), active)
 
         total = total + w_stage * (l_w + reg_weight * l_reg + valid_weight * l_val)
 
@@ -672,12 +695,13 @@ def winding_completeness_loss(
     cov_hit_r = max(0.85 * float(spacing), 3.5)
 
     geom_terms = []
+    geom_has = []
     val_terms = []
     rec_terms = []
 
     for bi in range(b):
-        sheet_ids = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0]
-        if sheet_ids.numel() == 0:
+        sheet_ids = torch.nonzero(cube_idx == bi, as_tuple=False)[:, 0].tolist()
+        if not sheet_ids:
             continue
         sub_b = band_h[bi, 0, brd : dh - brd, brd : hh - brd, brd : wh - brd]
         cand = torch.nonzero(sub_b > band_thresh, as_tuple=False)
@@ -695,8 +719,7 @@ def winding_completeness_loss(
         c_phi = phase_h[bi, 0, hz, hy, hx]
         c_emb = F.normalize(emb_h[bi, :, hz, hy, hx].t(), dim=-1, eps=1e-6)
 
-        for mi_t in sheet_ids:
-            mi = int(mi_t.item())
+        for mi in sheet_ids:
             sim = c_emb @ emb_m[mi]
             dphi = (c_phi - phi_m[mi]).abs()
             own_idx = torch.nonzero((sim > emb_cos_thresh) & (dphi < dphi_thresh), as_tuple=False)[:, 0]
@@ -711,9 +734,13 @@ def winding_completeness_loss(
             min_d, nearest_j = d_mat.min(dim=1)
 
             in_reach = min_d.detach() <= max_pull_dist
-            if bool(in_reach.any()):
-                excess = F.relu(min_d[in_reach] - tol)
-                geom_terms.append(F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=2.0))
+            excess = F.relu(min_d - tol)
+            has_reach = in_reach.any().to(pts_g.dtype)
+            geom_terms.append(
+                _masked_mean(F.smooth_l1_loss(excess, torch.zeros_like(excess), beta=2.0, reduction="none"), in_reach)
+                * has_reach
+            )
+            geom_has.append(has_reach)
 
             pts_m_det = pts_flat[mi].detach()
             vert_in_cube = (
@@ -735,13 +762,15 @@ def winding_completeness_loss(
 
             with torch.no_grad():
                 v_ok = val_flat[mi].sigmoid() > 0.5
-                if bool(v_ok.any()):
-                    d_val = d_mat[:, v_ok].min(dim=1).values
-                    rec_terms.append((d_val <= cov_hit_r).float().mean())
-                else:
-                    rec_terms.append(zero)
+                has_v = v_ok.any().float()
+                d_val = torch.where(v_ok[None, :], d_mat, torch.full_like(d_mat, 1e6)).min(dim=1).values
+                rec_terms.append((d_val <= cov_hit_r).float().mean() * has_v)
 
-    l_geom = torch.stack(geom_terms).mean() if geom_terms else (0.0 * pts_g.sum())
+    l_geom = (
+        torch.stack(geom_terms).sum() / torch.stack(geom_has).sum().clamp_min(1.0)
+        if geom_terms
+        else (0.0 * pts_g.sum())
+    )
     l_val = torch.stack(val_terms).mean() if val_terms else (0.0 * val_l.sum())
     total = l_geom + float(valid_weight) * l_val
     rec_mean = torch.stack(rec_terms).mean().detach() if rec_terms else zero

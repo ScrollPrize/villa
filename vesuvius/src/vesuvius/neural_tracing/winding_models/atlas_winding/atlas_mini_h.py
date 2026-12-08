@@ -16,6 +16,12 @@ from torch.nn import functional as F
 
 from dinovol_2.model.backbone import build_backbone
 from dinovol_2.training.checkpoint import backbone_state
+from vesuvius.neural_tracing.winding_models.triton_kernels import (
+    ConvGNSiLU3d,
+    ConvGNSiLUConv3d,
+    group_norm_3d,
+    patch_fused_rms_norm,
+)
 
 BASE_REPO = "scrollprize/g256_compassrope_qknorm_step_781000"
 BASE_REVISION = "b84d07080a77ae12a76df6bd3e5a46a6e302b0ae"
@@ -83,12 +89,27 @@ class Block(nn.Module):
         self.skip = nn.Conv3d(inputs, outputs, 1, bias=False) if inputs != outputs else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = F.silu(self.norm_first(self.first(x)))
-        return F.silu(self.norm_second(self.second(y)) + self.skip(x))
+        y = group_norm_3d(
+            self.first(x),
+            self.norm_first.num_groups,
+            self.norm_first.weight,
+            self.norm_first.bias,
+            self.norm_first.eps,
+            apply_silu=True,
+        )
+        z = group_norm_3d(
+            self.second(y),
+            self.norm_second.num_groups,
+            self.norm_second.weight,
+            self.norm_second.bias,
+            self.norm_second.eps,
+            apply_silu=False,
+        )
+        return F.silu(z + self.skip(x))
 
 
 def reduce(inputs: int, outputs: int) -> nn.Sequential:
-    return nn.Sequential(nn.Conv3d(inputs, outputs, 1, bias=False), nn.GroupNorm(8, outputs), nn.SiLU())
+    return ConvGNSiLU3d(nn.Conv3d(inputs, outputs, 1, bias=False), nn.GroupNorm(8, outputs), nn.SiLU())
 
 
 class Decoder(nn.Module):
@@ -104,7 +125,7 @@ class Decoder(nn.Module):
         self.skip0, self.up0, self.block0 = reduce(32, c0), nn.ConvTranspose3d(c1, c0, 2, stride=2), Block(2 * c0 + 1, c0)
         self.refine = Block(c0, c0)
         self.band = nn.Conv3d(c0, 1, 1)
-        self.normal = nn.Sequential(
+        self.normal = ConvGNSiLUConv3d(
             nn.Conv3d(c0, c0, 3, padding=1, bias=False),
             nn.GroupNorm(8, c0),
             nn.SiLU(),
@@ -146,6 +167,7 @@ class AtlasMiniH(nn.Module):
         self.backbone = build_backbone(dict(BACKBONE, grad_checkpointing=grad_checkpointing))
         if load_base_backbone:
             self.backbone.load_state_dict(base_backbone_weights(), strict=True)
+        patch_fused_rms_norm(self.backbone)
         self.backbone.return_embed_skips = True
         self.backbone.embed_skip_grid_start = 0
         self.decoder = Decoder()

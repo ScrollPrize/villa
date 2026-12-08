@@ -24,6 +24,12 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
     WIDTHS,
     standardise,
 )
+from vesuvius.neural_tracing.winding_models.triton_kernels import (
+    ConvGNSiLU3d,
+    convert_conv3d_to_channels_last_3d,
+    group_norm_3d,
+    trilinear_upsample_3d,
+)
 
 
 class _ZeroRes3dBlock(nn.Module):
@@ -42,7 +48,12 @@ class _ZeroRes3dBlock(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.net(x)
+        gn1 = self.net[0]
+        h = group_norm_3d(x, gn1.num_groups, gn1.weight, gn1.bias, gn1.eps, apply_silu=True)
+        h = self.net[2](h)
+        gn2 = self.net[3]
+        h = group_norm_3d(h, gn2.num_groups, gn2.weight, gn2.bias, gn2.eps, apply_silu=True)
+        return x + self.net[5](h)
 
 
 class AtlasWindingModel(nn.Module):
@@ -83,7 +94,7 @@ class AtlasWindingModel(nn.Module):
         )
         # Global /8 token context branch shared by embedding & phase heads so wrap counts
         # and sheet identity stay globally coherent across the entire 128^3 crop.
-        self.token_ctx = nn.Sequential(
+        self.token_ctx = ConvGNSiLU3d(
             nn.Conv3d(480, 32, 1, bias=False),
             nn.GroupNorm(8, 32),
             nn.SiLU(),
@@ -104,6 +115,15 @@ class AtlasWindingModel(nn.Module):
         nn.init.zeros_(self.phase_head[-1].bias)
 
         self.set_trainable_blocks(trainable_blocks)
+        self._channels_last_3d = False
+
+    def enable_channels_last_3d(self) -> None:
+        """Convert 3D decoder & winding head conv weights to channels_last_3d (zero numeric change)."""
+        for mod in (self.atlas.decoder, self.token_ctx, self.embed_head, self.phase_head):
+            convert_conv3d_to_channels_last_3d(mod)
+        if self.token_refine is not None:
+            convert_conv3d_to_channels_last_3d(self.token_refine)
+        self._channels_last_3d = True
 
     def set_trainable_blocks(self, count: int) -> None:
         self.atlas.set_trainable_blocks(count)
@@ -126,9 +146,14 @@ class AtlasWindingModel(nn.Module):
             .transpose(1, 2)
             .reshape(b, 480, d // 8, h // 8, w // 8)
         )
+        skips = features["embed_skips"][:3]
+        x_dec = x
+        if self._channels_last_3d and x.is_cuda:
+            tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+            skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+            x_dec = x.contiguous(memory_format=torch.channels_last_3d)
         if self.token_refine is not None:
             tokens = self.token_refine(tokens)
-        skips = features["embed_skips"][:3]
 
         dec = self.atlas.decoder
         use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
@@ -136,23 +161,18 @@ class AtlasWindingModel(nn.Module):
         y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), 1))
         if use_ckpt:
             y = checkpoint(lambda a, s: dec.block1(torch.cat((dec.up1(a), dec.skip1(s)), 1)), y, skips[1], use_reentrant=False)
-            y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x, use_reentrant=False)
+            y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x_dec, use_reentrant=False)
             feat = checkpoint(dec.refine, y, use_reentrant=False)
             band = dec.band(feat).float()
             normal = F.normalize(checkpoint(dec.normal, feat, use_reentrant=False).float(), dim=1, eps=1e-6)
         else:
             y = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), 1))
-            y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x.to(y.dtype)), 1))
+            y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x_dec.to(y.dtype)), 1))
             feat = dec.refine(y)  # (B, 32, Z, Y, X)
             band = dec.band(feat).float()
             normal = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
 
-        ctx = F.interpolate(
-            self.token_ctx(tokens),
-            size=(d, h, w),
-            mode="trilinear",
-            align_corners=False,
-        )
+        ctx = trilinear_upsample_3d(self.token_ctx(tokens), (d, h, w))
         fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
         if use_ckpt:
             embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)

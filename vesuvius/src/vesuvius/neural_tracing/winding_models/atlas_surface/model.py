@@ -15,6 +15,11 @@ from torch.utils.checkpoint import checkpoint
 
 from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import standardise
 from vesuvius.neural_tracing.winding_models.atlas_winding.model import AtlasWindingModel
+from vesuvius.neural_tracing.winding_models.triton_kernels import (
+    ConvGNSiLU3d,
+    convert_conv3d_to_channels_last_3d,
+    trilinear_upsample_3d,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
     discover_windings_in_cube,
     grid_normals_torch,
@@ -199,7 +204,7 @@ class AtlasSurfaceModel(nn.Module):
         else:
             self.winding.set_trainable_blocks(int(trainable_blocks))
 
-        self.tok_proj = nn.Sequential(
+        self.tok_proj = ConvGNSiLU3d(
             nn.Conv3d(480, dim - 64, 1, bias=False),
             nn.GroupNorm(8, dim - 64),
             nn.SiLU(),
@@ -245,11 +250,30 @@ class AtlasSurfaceModel(nn.Module):
         uv_lin = torch.linspace(-1.0, 1.0, fine_grid, dtype=torch.float32)
         uu, vv = torch.meshgrid(uv_lin, uv_lin, indexing="ij")
         self.register_buffer("uv_fine", torch.stack((uu, vv), dim=0)[None], persistent=False)
+        self.register_buffer("pos_2d_buf", _sincos_2d(coarse_grid, dim, torch.device("cpu")), persistent=False)
         self._compiled_encode = None
+        self._compiled_cross_attn = None
+        self._channels_last_3d = False
+
+    def enable_channels_last_3d(self) -> None:
+        """Convert 3D encoder/projection conv weights to channels_last_3d (zero numeric change)."""
+        self.winding.enable_channels_last_3d()
+        convert_conv3d_to_channels_last_3d(self.tok_proj)
+        self._channels_last_3d = True
 
     def enable_encoder_compile(self) -> None:
         """Compile the fixed-shape 3D winding encoder path without altering state_dict keys."""
         self._compiled_encode = torch.compile(self._encode_cube_impl)
+
+    def _cross_attn_stack(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        use_q_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and kv.shape[1] > 4096
+        for blk in self.blocks:
+            q = checkpoint(blk, q, kv, use_reentrant=False) if use_q_ckpt else blk(q, kv)
+        return self.coarse_norm(q)
+
+    def enable_decoder_compile(self) -> None:
+        """Compile the variable-sheet cross-attention stack without altering state_dict keys."""
+        self._compiled_cross_attn = torch.compile(self._cross_attn_stack, dynamic=True)
 
     def load_winding_checkpoint(self, ckpt_path: str | Path) -> int:
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -396,30 +420,33 @@ class AtlasSurfaceModel(nn.Module):
                 .transpose(1, 2)
                 .reshape(b, 480, d // 8, h // 8, w // 8)
             )
+            skips = features["embed_skips"][:3]
+            x_dec = x
+            if self._channels_last_3d and x.is_cuda:
+                tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+                skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+                x_dec = x.contiguous(memory_format=torch.channels_last_3d)
             if self.winding.token_refine is not None:
                 tokens = self.winding.token_refine(tokens)
-            skips = features["embed_skips"][:3]
             dec = self.winding.atlas.decoder
             y = dec.bottom(dec.tokens(tokens))
             y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), 1))
             if use_ckpt:
                 y = checkpoint(lambda a, s: dec.block1(torch.cat((dec.up1(a), dec.skip1(s)), 1)), y, skips[1], use_reentrant=False)
-                y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x, use_reentrant=False)
+                y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x_dec, use_reentrant=False)
                 feat = checkpoint(dec.refine, y, use_reentrant=False)
                 band_logits = dec.band(feat).float()
                 normal_xyz = F.normalize(checkpoint(dec.normal, feat, use_reentrant=False).float(), dim=1, eps=1e-6)
             else:
                 y = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), 1))
-                y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x.to(y.dtype)), 1))
+                y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x_dec.to(y.dtype)), 1))
                 feat = dec.refine(y)
                 band_logits = dec.band(feat).float()
                 normal_xyz = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
 
             band_p = band_logits.sigmoid()
             normal_zyx = normal_xyz[:, [2, 1, 0]]
-            ctx = F.interpolate(
-                self.winding.token_ctx(tokens), size=(d, h, w), mode="trilinear", align_corners=False
-            )
+            ctx = trilinear_upsample_3d(self.winding.token_ctx(tokens), (d, h, w))
             fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
             if use_ckpt:
                 embedding = F.normalize(checkpoint(self.winding.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
@@ -591,12 +618,11 @@ class AtlasSurfaceModel(nn.Module):
         scene = self.scene_fuse[2](self.scene_fuse[1](tok_fused[cube_idx] + aff_fused))
         kv = scene.flatten(2).transpose(1, 2)
 
-        pos_2d = _sincos_2d(self.coarse_grid, self.dim, device)
-        q = (self.uv_query + pos_2d).expand(m, -1, -1)
-        use_q_ckpt = self.grad_checkpointing and torch.is_grad_enabled() and kv.shape[1] > 4096
-        for blk in self.blocks:
-            q = checkpoint(blk, q, kv, use_reentrant=False) if use_q_ckpt else blk(q, kv)
-        q_out = self.coarse_norm(q)
+        q = (self.uv_query + self.pos_2d_buf.to(dtype=self.uv_query.dtype)).expand(m, -1, -1)
+        if self._compiled_cross_attn is not None and torch.is_grad_enabled():
+            q_out = self._compiled_cross_attn(q, kv)
+        else:
+            q_out = self._cross_attn_stack(q, kv)
 
         gc = self.coarse_grid
         gf = self.fine_grid

@@ -505,6 +505,8 @@ def unlabeled_self_supervision_loss(
     max_gap_vx: int = 28,
     normal_cos_thresh: float = 0.88,
     diff_emb_cos_thresh: float = 0.25,
+    band_p_detached: torch.Tensor | None = None,
+    normal_normalized: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Cross-head self-supervision on unlabeled sheet voxels (code == 0).
 
@@ -518,9 +520,19 @@ def unlabeled_self_supervision_loss(
     """
     b, _, d, h, w = phase.shape
     device = phase.device
-    band_p = band_logits[:, 0].sigmoid().detach()                  # (B, Z, Y, X)
-    n_det = F.normalize(pred_normal.detach().float(), dim=1, eps=1e-6)  # (B, 3, Z, Y, X) xyz
-    emb_det = F.normalize(embedding.detach().float(), dim=1, eps=1e-6)
+    band_p = (
+        band_p_detached.detach()
+        if band_p_detached is not None
+        else band_logits[:, 0].sigmoid().detach()
+    )  # (B, Z, Y, X)
+    n_det = (
+        pred_normal.detach().float()
+        if normal_normalized
+        else F.normalize(pred_normal.detach().float(), dim=1, eps=1e-6)
+    )  # (B, 3, Z, Y, X) xyz
+    # Note: sampled embeddings e1_sel/e2_sel are L2-normalized after trilinear lookup;
+    # avoid a redundant 1.8 GB full-volume normalize over (B, 32, 192^3).
+    emb_det = embedding.detach().float()
     unlab = code == 0
 
     # --- #1: Triple-gated Delta=1 step loss ---
@@ -643,15 +655,12 @@ def unlabeled_self_supervision_loss(
     grad_xyz = torch.stack((dx, dy, dz), dim=1)
     n_mid = n_det[:, :, 1:-1, 1:-1, 1:-1]
     tang_mask = unlab[:, 1:-1, 1:-1, 1:-1] & (band_p[:, 1:-1, 1:-1, 1:-1] > 0.75)
-    if tang_mask.any():
-        dot = (grad_xyz * n_mid).sum(dim=1, keepdim=True)
-        tang = grad_xyz - dot * n_mid
-        tang_mag = (tang.square().sum(dim=1) + 1e-8).sqrt()
-        loss_tang = F.smooth_l1_loss(
-            tang_mag[tang_mask], torch.zeros_like(tang_mag[tang_mask]), beta=0.05
-        )
-    else:
-        loss_tang = phase.new_zeros(())
+    dot = (grad_xyz * n_mid).sum(dim=1, keepdim=True)
+    tang = grad_xyz - dot * n_mid
+    tang_mag = (tang.square().sum(dim=1) + 1e-8).sqrt()
+    tm_f = tang_mask.float()
+    tang_elem = F.smooth_l1_loss(tang_mag, torch.zeros_like(tang_mag), beta=0.05, reduction="none")
+    loss_tang = (tang_elem * tm_f).sum() / tm_f.sum().clamp_min(1.0)
 
     # --- #3: Unlabeled phase-gated hard-negative cosine sharpening ---
     neg_losses = []
