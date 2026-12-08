@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -339,6 +340,24 @@ struct Restrict {
             total += (di ? .5 : 1.) * (dj ? .5 : 1.) * (dk ? .5 : 1.) * share[f] * (rhs[f] - applied[f]);
         }
         out[m] = total;
+    }
+};
+// Takes a coarse node out of the solved ones unless all 27 fine nodes around it, the nodes its correction
+// reaches, are solved on the finer level: the coarse system then has the finer one's fixed nodes. Returns 1 for a node kept.
+struct Nest {
+    Lattice coarse, fine;
+    const Index* fineSolved; Index* mark;
+    VC_WINDING_FIELD_FN double operator()(int64_t m) const {
+        if (!mark[m]) return 0.;
+        const int64_t ijk[3] = {m % coarse.shape[0], m / coarse.shape[0] % coarse.shape[1], m / (coarse.shape[0] * coarse.shape[1])};
+        int64_t centre[3];
+        for (int a = 0; a < 3; ++a) centre[a] = int64_t(floor((coarse.origin[a] + coarse.cell * double(ijk[a]) - fine.origin[a]) / fine.cell + .5));
+        for (int dk = -1; dk <= 1; ++dk) for (int dj = -1; dj <= 1; ++dj) for (int di = -1; di <= 1; ++di) {
+            const int64_t i = centre[0] + di, j = centre[1] + dj, k = centre[2] + dk;
+            const bool in = i >= 0 && j >= 0 && k >= 0 && i < fine.shape[0] && j < fine.shape[1] && k < fine.shape[2];
+            if (!in || !fineSolved[(k * fine.shape[1] + j) * fine.shape[0] + i]) { mark[m] = 0; return 0.; }
+        }
+        return 1.;
     }
 };
 // The start of the level without a coarser one: rising along one direction.
@@ -900,7 +919,9 @@ template<class B> void correct(B& backend, std::vector<std::unique_ptr<Rung<B>>>
         backend.each(rung.free, DenseSolve{rung.solved.data(), rung.list.data(), rung.free, rung.rhs.data(), rung.sol.data()});
         return;
     }
-    if (!at || !descend) { sweepRung(backend, rung, at ? 8 : 40, at ? 1 / 30. : 1 / 2000., true); return; }
+    // The last rung with nodes sweeps over all its eigenvalues.
+    const bool top = at + 1 == ladder.size();
+    if (!at || !descend || !ladder[at - 1]->free) { sweepRung(backend, rung, at && top ? 8 : 40, at && top ? 1 / 30. : 1 / 2000., true); return; }
     sweepRung(backend, rung, 3, 1 / 8., true);
     auto& coarse = *ladder[at - 1];
     applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
@@ -1013,6 +1034,19 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             backend.select(nodes, rimMark, rimmed, rim);
         }
         const auto around = [&](auto f) { return Listed<decltype(f)>{rim.data(), f}; };
+        // The coarser levels correct this one's system: each on the nodes whose correction stays within the solved
+        // nodes of the level above it.
+        for (size_t below = ladder.size() - 1; options.coarse && below-- > 0;) {
+            auto& other = *ladder[below];
+            const auto& above = *ladder[below + 1];
+            backend.each(other.free, other.on(Fill{other.sol.data(), 0.}));
+            const int64_t all = other.lattice.shape[0] * other.lattice.shape[1] * other.lattice.shape[2];
+            const int64_t kept = int64_t(backend.sum(other.free, other.on(Nest{other.lattice, above.lattice, above.mark.data(), other.mark.data()})));
+            if (kept) backend.select(all, other.mark, kept, other.list);
+            if (options.progress) options.progress("winding field: " + std::to_string(int64_t(other.lattice.cell)) + "-voxel level corrects on " +
+                std::to_string(kept) + " of " + std::to_string(other.free) + " nodes");
+            other.free = kept; other.prepared = -1; other.warm = false; other.plain.clear();
+        }
         const auto on = [&](auto f) { return rung.on(f); };
         auto nowWeight = backend.template array<double>(rows), target = backend.template array<double>(rows);
         rung.cellRight = backend.template array<double>(rung.cells * corners);
@@ -1087,6 +1121,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             double finer = 8;
             for (size_t below = ladder.size() - 1; options.coarse && below-- > 0; finer *= 8) {
                 auto& other = *ladder[below];
+                if (!other.free) break;
                 other.scale = finer * weight / other.weight;
                 if (!below && !other.plain.empty()) invertRung(backend, other);
                 else if (other.prepared != other.scale) { prepareRung(backend, other, other.rhs.data()); other.prepared = other.scale; }
