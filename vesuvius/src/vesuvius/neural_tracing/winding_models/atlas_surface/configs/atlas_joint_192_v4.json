@@ -46,7 +46,7 @@
   "anchor_jitter_vx": 1.5,
   "normal_jitter_deg": 8.0,
   "anchor_center_frac": 0.75,
-  "warmup_winding_heads_steps": 500,
+  "warmup_winding_heads_steps": 250,
   "warmup_winding_heads_lr": 3.0e-4,
   "freeze_encoder_steps": 0,
   "steps": 12500,

@@ -145,11 +145,14 @@ def _save_all_windings_figure(
     axes[1, 2].set_title(f"Encoder winding phase phi @ Z={mid}", fontsize=9)
     axes[1, 2].axis("off")
 
-    emb_sl = enc["embedding"][0, :, mid].detach().float().cpu().numpy()
+    emb_vol = enc["embedding"][0].detach().float()
+    ed, eh, ew = emb_vol.shape[1:]
+    mid_e = min(int(round(mid * ed / max(ct_np.shape[0], 1))), ed - 1)
+    emb_sl = emb_vol[:, mid_e].cpu().numpy()
     flat_e = emb_sl.reshape(emb_sl.shape[0], -1).T
     flat_c = flat_e - flat_e.mean(axis=0, keepdims=True)
-    _, _, vt = np.linalg.svd(flat_c[::4], full_matrices=False)
-    pca_rgb = (flat_c @ vt[:3].T).reshape(h_sl, w_sl, 3)
+    _, _, vt = np.linalg.svd(flat_c[:: max(1, flat_c.shape[0] // 2048)], full_matrices=False)
+    pca_rgb = (flat_c @ vt[:3].T).reshape(eh, ew, 3)
     p_lo, p_hi = np.percentile(pca_rgb, 2), np.percentile(pca_rgb, 98)
     pca_rgb = np.clip((pca_rgb - p_lo) / max(p_hi - p_lo, 1e-5), 0.0, 1.0)
     axes[1, 3].imshow(pca_rgb)

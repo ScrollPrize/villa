@@ -1014,6 +1014,18 @@ def main() -> None:
 
             if step % int(cfg["val_every"]) == 0:
                 if is_main:
+                    # Persist checkpoint BEFORE validation/plotting so no training work is ever lost
+                    pre_payload = {
+                        "step": step,
+                        "model": model.state_dict(),
+                        "ema": {k: v.cpu() for k, v in ema.shadow.items()},
+                        "best_err_n": best_err_n,
+                        "cfg": cfg,
+                    }
+                    tmp = out_dir / "last.tmp.pt"
+                    torch.save(pre_payload, tmp)
+                    tmp.rename(out_dir / "last.pt")
+
                     backup = ema.apply_to(model)
                     vm = run_joint_validation(
                         model, val_loader, device, out_dir, step,
