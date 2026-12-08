@@ -1,0 +1,95 @@
+cff-version: 1.2.0
+message: >-
+  If you use any software from this repository in academic work, please cite
+  the paper below. Some tools ask for additional citations: spiral-fitting
+  (Henderson, WACV 2026) and volume-cartographer / VC3D (EduceLab's Volume
+  Cartographer). See the "Citing" section of the README.
+title: "villa: Vesuvius Challenge tools for reading the Herculaneum scrolls"
+type: software
+authors:
+  - name: Vesuvius Challenge
+repository-code: "https://github.com/ScrollPrize/villa"
+url: "https://scrollprize.org"
+license: MIT
+preferred-citation:
+  type: article
+  title: "Complete virtual unwrapping and reading of a rolled Herculaneum papyrus"
+  year: 2026
+  journal: arXiv preprint
+  identifiers:
+    - type: other
+      value: "arXiv:2606.29085"
+  url: "https://arxiv.org/abs/2606.29085"
+  authors:
+    - family-names: Angelotti
+      given-names: Giorgio
+    - family-names: Parsons
+      given-names: Stephen
+    - family-names: Nicolardi
+      given-names: Federica
+    - family-names: Nader
+      given-names: Youssef
+    - family-names: Johnson
+      given-names: Sean
+    - family-names: Josey
+      given-names: David
+    - family-names: Henderson
+      given-names: Paul
+    - family-names: Schilling
+      given-names: Hendrik
+    - family-names: Rudolph
+      given-names: Johannes
+    - family-names: McDonald
+      given-names: Forrest
+    - family-names: Dal Prá
+      given-names: Elian Rafael
+    - family-names: Tafforeau
+      given-names: Paul
+    - family-names: Mirone
+      given-names: Alessandro
+    - family-names: Parker
+      given-names: C. Seth
+    - family-names: Posma
+      given-names: Jan Paul
+    - family-names: Kyles
+      given-names: Benjamin
+    - family-names: Vergara
+      given-names: Claudio
+    - family-names: Lavorante
+      given-names: Alessia
+    - family-names: Villa
+      given-names: Rossella
+    - family-names: Robustelli
+      given-names: Maria Chiara
+    - family-names: D'Angelo
+      given-names: Marzia
+    - family-names: Del Mastro
+      given-names: Gianluca
+    - family-names: McOsker
+      given-names: Michael
+    - family-names: Fleischer
+      given-names: Kilian
+    - family-names: Chapman
+      given-names: Christy
+    - family-names: Friedman
+      given-names: Nat
+    - family-names: Seales
+      given-names: W. Brent
+references:
+  - type: conference-paper
+    title: "Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting"
+    authors:
+      - family-names: Henderson
+        given-names: Paul
+    year: 2026
+    collection-title: "IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)"
+    identifiers:
+      - type: other
+        value: "arXiv:2512.04927"
+    url: "https://arxiv.org/abs/2512.04927"
+  - type: software
+    title: "Volume Cartographer"
+    authors:
+      - name: EduceLab
+    doi: 10.5281/zenodo.4604881
+    repository-code: "https://github.com/educelab/volume-cartographer"

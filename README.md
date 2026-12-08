@@ -59,6 +59,30 @@ Training run logs.
 
 ---
 
+## Citing
+
+If you use any software from this repository in academic work, please cite:
+
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Dal Pr{\'a}, Elian Rafael and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
+
+Some tools ask for additional citations:
+
+- **[spiral fitting](spiral-fitting/)**: please also cite Henderson, *Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting*, WACV 2026 (BibTeX in the [spiral-fitting README](spiral-fitting/README.md#citing)).
+- **[VC3D](volume-cartographer/)**: please also cite EduceLab's original Volume Cartographer ([doi:10.5281/zenodo.4604881](https://doi.org/10.5281/zenodo.4604881)), using the citation given on that Zenodo record.
+
+Publications that use Vesuvius Challenge data must also cite the dataset; see [How to Cite](https://scrollprize.org/data#how-to-cite).
+
+---
+
 ## Deprecated
 
 ### [thaumato-anakalyptor](deprecated/thaumato-anakalyptor/)
