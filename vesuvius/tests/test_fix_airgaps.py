@@ -1498,3 +1498,236 @@ def test_interrupted_fix_after_verify_keeps_matching_outputs_and_allows_retry(tm
     mesh_ov = json.loads((out_overlap / "repaired_tifxyz" / "meta.json").read_text(encoding="utf-8"))["fix_airgaps"]
     assert rep_ov["mean_sheet_prob_repaired"] > 0.85
     assert rep_ov["mean_sheet_prob_repaired"] == pytest.approx(mesh_ov["mean_sheet_prob_repaired"], abs=1e-6)
+
+
+def test_v12_tile_cache_lru_eviction_disk_spill_and_enospc_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """uint8 _TileProbCache spills under spill_parent with bounded mmap LRU, parity vs RAM, and clean ENOSPC cleanup."""
+    import errno
+    import shutil
+    from vesuvius.fix_airgaps import repair as R
+
+    rng = np.random.default_rng(123)
+    spill_root = tmp_path / "spill"
+    with (
+        R._TileProbCache(ram_limit=128, side=16, spill_parent=spill_root) as tc_ram,
+        R._TileProbCache(ram_limit=4, side=16, spill_parent=spill_root, max_open_mmaps=8) as tc_disk,
+    ):
+        for gz in range(4):
+            for gy in range(4):
+                for gx in range(4):
+                    cube = rng.uniform(0.0, 1.0, size=(16, 16, 16)).astype(np.float32)
+                    tc_ram.add(gz * 12, gy * 12, gx * 12, cube)
+                    tc_disk.add(gz * 12, gy * 12, gx * 12, cube)
+        assert tc_disk.spilled_tiles == 60
+        assert tc_disk.spilled_bytes == 60 * 16 * 16 * 16
+        assert tc_disk._tmp_dir is not None and Path(tc_disk._tmp_dir.name).parent == spill_root
+        tmp_path_seen = Path(tc_disk._tmp_dir.name)
+
+        pts = rng.uniform(2.0, 48.0, size=(32, 32, 3)).astype(np.float32)
+        m = np.ones((32, 32), dtype=bool)
+        b_ram, c_ram = R._sample_b_at_world_xyz(pts, m, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (56, 56, 56), tc_ram, side=16, ray_m=2)
+        b_disk, c_disk = R._sample_b_at_world_xyz(pts, m, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (56, 56, 56), tc_disk, side=16, ray_m=2)
+        assert np.array_equal(c_ram, c_disk)
+        assert float(np.max(np.abs(b_ram - b_disk))) < 1e-6
+        assert len(tc_disk._mmap_lru) <= 8
+    assert not tmp_path_seen.exists()
+
+    # Low-disk warning (<5 GiB) fires once without failing; <1 GiB raises ENOSPC and cleans up spill dir
+    du_warn = SimpleNamespace(total=100 * 1024**3, used=97 * 1024**3, free=3 * 1024**3)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: du_warn)
+    with R._TileProbCache(ram_limit=0, side=16, spill_parent=spill_root, disk_check_interval=1) as tc_w:
+        tc_w.add(0, 0, 0, np.zeros((16, 16, 16), dtype=np.float32))
+        tc_w.add(12, 0, 0, np.zeros((16, 16, 16), dtype=np.float32))
+    err_w = capsys.readouterr().err
+    assert err_w.count("low free disk space") == 1
+
+    du_low = SimpleNamespace(total=100 * 1024**3, used=100 * 1024**3, free=512 * 1024**2)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: du_low)
+    with pytest.raises(OSError) as exc_info:
+        with R._TileProbCache(ram_limit=0, side=16, spill_parent=spill_root) as tc_e:
+            tc_e.add(0, 0, 0, np.zeros((16, 16, 16), dtype=np.float32))
+    assert exc_info.value.errno == errno.ENOSPC
+    assert list(spill_root.glob(".fix_airgaps_tiles_*")) == []
+
+    # CLI catches ENOSPC cleanly (exit 2) and sweeps stale .fix_airgaps_tiles_* in locked out_dir on retry
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas_enospc")
+    vol = np.full((64, 64, 64), 180, dtype=np.uint8)
+    zarr_root = tmp_path / "enospc64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+    gy, gx = np.indices((6, 6), dtype=np.float32)
+    mdir = tmp_path / "enospc.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(np.stack([16.0 + gx * 6.0, 16.0 + gy * 6.0, np.full_like(gx, 32.0)], axis=-1), scale=(1.0 / 6.0, 1.0 / 6.0)))
+    out_enospc = tmp_path / "out_enospc"
+    stale_spill = out_enospc / ".fix_airgaps_tiles_stale"
+    stale_spill.mkdir(parents=True)
+    (stale_spill / "t_0.u8").write_bytes(b"1234")
+    real_tpc = R._TileProbCache
+    monkeypatch.setattr(R, "_TileProbCache", lambda **kw: real_tpc(**{**kw, "ram_limit": 0}))
+    rc_e = cli_main([str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_enospc), "--fix", "--device", "cpu"])
+    err_e = capsys.readouterr().err
+    assert rc_e == 2
+    assert "Insufficient free disk space" in err_e
+    assert not stale_spill.exists()
+    assert list(out_enospc.glob(".fix_airgaps_tiles_*")) == []
+
+
+def test_v12_multistrip_8x_subcell_parity_chord_valley_and_phase2_oob(tmp_path: Path) -> None:
+    """Verify bit-for-bit 8x/cell strip parity, 3D chord wrap-jump guard, and guaranteed-clean Phase 2 OOB zeroing."""
+    from vesuvius.fix_airgaps import repair as R
+
+    # 1. Multi-strip vs single-strip bit-for-bit parity + 3D chord wrap-jump guard on two-sheet volume
+    # Sheet A at z=24, air valley at z=28 (b<0.05), Sheet B at z=32.
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    b_cube = (
+        0.92 * np.exp(-0.5 * ((z_ax - 24.0) / 1.1) ** 2)
+        + 0.95 * np.exp(-0.5 * ((z_ax - 32.0) / 1.1) ** 2)
+    ).astype(np.float32)
+    b_cube = np.broadcast_to(b_cube, (64, 64, 64)).copy()
+
+    gy, gx = np.indices((10, 10), dtype=np.float32)
+    x_o = 10.0 + gx * 4.0
+    y_o = 10.0 + gy * 4.0
+    z_o = np.full_like(gx, 24.0)
+    ok_o = np.ones((10, 10), dtype=bool)
+    surf_o = tifxyz.Surface(np.stack([x_o, y_o, z_o], axis=-1), scale=(0.25, 0.25))
+    # Coarse native grid (10x10) triggers 8x/cell sub-cell strips; propose a jump of +8.0 across the air valley!
+    rq, cq = np.indices((10, 10), dtype=np.float32)
+    orig_bic = np.stack([x_o, y_o, z_o], axis=-1).astype(np.float32)
+    nx0 = np.zeros((10, 10), dtype=np.float32)
+    ny0 = np.zeros((10, 10), dtype=np.float32)
+    nz0 = np.ones((10, 10), dtype=np.float32)
+    dz_jump = np.zeros((10, 10), dtype=np.float32)
+    dz_jump[3:7, 3:7] = 8.0
+
+    with R._TileProbCache(ram_limit=8, side=64, spill_parent=tmp_path) as tc:
+        tc.add(0, 0, 0, b_cube)
+        b_raw, _ = R._sample_b_at_world_xyz(orig_bic, ok_o, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (64, 64, 64), tc, side=64, ray_m=0)
+        lobe_lo = np.full((10, 10), -8.0, dtype=np.float32)
+        lobe_hi = np.full((10, 10), 8.0, dtype=np.float32)
+        res_single = R._damp_stored_offsets_bicubic(
+            dz_jump,
+            surf_orig=surf_o, x_orig=x_o, y_orig=y_o, z_orig=z_o,
+            nx_orig=nx0, ny_orig=ny0, nz_orig=nz0, ok_orig=ok_o, in_scan_v=ok_o,
+            orig_bic_xyz=orig_bic, rows_q=rq, cols_q=cq, nx=nx0, ny=ny0, nz=nz0,
+            b_raw_map=b_raw, lobe_lo=lobe_lo, lobe_hi=lobe_hi, valid=ok_o,
+            max_off=8, valley_thr=0.20, scale_zyx=(1.0, 1.0, 1.0), offset_zyx=(0.0, 0.0, 0.0),
+            vol_shape=(64, 64, 64), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(63.0, 63.0, 63.0),
+            tile_cache=tc, side=64, ray_m=0, strip_max_samples=10_000_000,
+        )
+        res_multi = R._damp_stored_offsets_bicubic(
+            dz_jump,
+            surf_orig=surf_o, x_orig=x_o, y_orig=y_o, z_orig=z_o,
+            nx_orig=nx0, ny_orig=ny0, nz_orig=nz0, ok_orig=ok_o, in_scan_v=ok_o,
+            orig_bic_xyz=orig_bic, rows_q=rq, cols_q=cq, nx=nx0, ny=ny0, nz=nz0,
+            b_raw_map=b_raw, lobe_lo=lobe_lo, lobe_hi=lobe_hi, valid=ok_o,
+            max_off=8, valley_thr=0.20, scale_zyx=(1.0, 1.0, 1.0), offset_zyx=(0.0, 0.0, 0.0),
+            vol_shape=(64, 64, 64), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(63.0, 63.0, 63.0),
+            tile_cache=tc, side=64, ray_m=0, strip_max_samples=512,
+        )
+        assert np.array_equal(res_single[0], res_multi[0])
+        assert res_single[5] == pytest.approx(res_multi[5], abs=1e-7)
+        assert res_single[6] == res_multi[6]
+        assert res_single[6]["subcell_checked"] is True
+        assert res_single[6]["subcell_steps_per_cell"] == 8
+        assert res_single[6]["residual_vcross_violations"] == 0
+        assert res_single[6]["hard_bounds_clean"] is True
+        assert float(res_single[0].max()) < 4.0
+
+    # 2. Phase 2 cascading OOB chain near z_max=63.0 terminates cleanly with 0 OOB violations
+    z_edge = np.full_like(gx, 62.6)
+    z_edge[:, 5:] = 52.0
+    orig_edge = np.stack([x_o, y_o, z_edge], axis=-1).astype(np.float32)
+    surf_edge = tifxyz.Surface(orig_edge, scale=(0.25, 0.25))
+    dz_oob = np.where(gx <= 4, 0.4, -7.5).astype(np.float32)
+    with R._TileProbCache(ram_limit=8, side=64, spill_parent=tmp_path) as tc2:
+        tc2.add(0, 0, 0, np.ones((64, 64, 64), dtype=np.float32))
+        b_all = np.ones((10, 10), dtype=np.float32)
+        dz_clean, _, _, _, _, _, st_oob = R._damp_stored_offsets_bicubic(
+            dz_oob,
+            surf_orig=surf_edge, x_orig=x_o, y_orig=y_o, z_orig=z_edge,
+            nx_orig=nx0, ny_orig=ny0, nz_orig=nz0, ok_orig=ok_o, in_scan_v=ok_o,
+            orig_bic_xyz=orig_edge, rows_q=rq, cols_q=cq, nx=nx0, ny=ny0, nz=nz0,
+            b_raw_map=b_all, lobe_lo=np.full((10, 10), -8.0, np.float32), lobe_hi=np.full((10, 10), 8.0, np.float32),
+            valid=ok_o, max_off=8, valley_thr=0.20, scale_zyx=(1.0, 1.0, 1.0), offset_zyx=(0.0, 0.0, 0.0),
+            vol_shape=(64, 64, 64), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(63.0, 63.0, 63.0),
+            tile_cache=tc2, side=64, ray_m=0, max_quality_iters=0, max_hard_iters=16,
+        )
+        assert st_oob["hard_bounds_clean"] is True
+        assert st_oob["residual_oob_violations"] == 0
+        assert st_oob["residual_uncovered_violations"] == 0
+
+
+def test_v12_lobe_damping_recovers_full_curved_repair_without_overdamping(tmp_path: Path) -> None:
+    """Smoothly curving pocket shifted +4.5 vx must retain real repair under v1.2 lobe damping (no tight-box erasure)."""
+    pytest.importorskip("torch")
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+
+    # 64x128x128 Zarr with smoothly curved papyrus sheet rising +4.5 vx at center
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    z_sheet = 28.0 + 4.5 * np.exp(-0.5 * (((xx - 64.0) ** 2 + (yy - 64.0) ** 2) / (26.0**2)))
+    vol = np.clip(np.rint(18.0 + 195.0 * np.exp(-0.5 * ((z_ax - z_sheet[None]) / 1.5) ** 2)), 0, 255).astype(np.uint8)
+    zarr_root = tmp_path / "curve.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 64, 64), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((12, 12), dtype=np.float32)
+    xyz = np.stack([16.0 + gx * 8.0, 16.0 + gy * 8.0, np.full_like(gx, 28.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "curve.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(0.125, 0.125)))
+
+    odir = tmp_path / "out_curve"
+    rep = verify_and_repair_tifxyz(
+        mdir, str(zarr_root), out_dir=odir, atlas_dir=atlas_dir, max_off=8, max_slope=0.10, device="cpu", fix=True
+    )
+    assert rep["damping"]["hard_bounds_clean"] is True
+    assert rep["damping"]["within_checked_limits"] is True
+    assert rep["damping"]["residual_oob_violations"] == 0
+    assert rep["damping"]["residual_vcross_violations"] == 0
+    assert list(odir.glob(".fix_airgaps_tiles_*")) == []
+
+    reopened = tifxyz.read(odir / "repaired_tifxyz")
+    center_z = float(reopened.xyz[5:7, 5:7, 2].mean())
+    assert center_z >= 30.8, f"Curved pocket repair was over-damped: center_z={center_z:.2f} (expected >= 30.8)"
+    assert rep["mean_sheet_prob_repaired"] > rep["mean_sheet_prob_raw"] + 0.10
+
+
+def test_v12_refuses_export_and_exits_2_when_hard_bounds_unclean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """If damping reports hard_bounds_clean=False, verify_and_repair_tifxyz refuses export and CLI exits 2."""
+    pytest.importorskip("torch")
+    from vesuvius.fix_airgaps import repair as R
+
+    atlas_dir = _write_stub_atlas(tmp_path / "stub_atlas")
+    vol = np.full((64, 64, 64), 180, dtype=np.uint8)
+    zarr_root = tmp_path / "clean64.zarr"
+    create_group(zarr_root)
+    ZarrWriter.create(zarr_root / "0", shape=vol.shape, chunks=(32, 32, 32), dtype="u1")[:] = vol
+
+    gy, gx = np.indices((6, 6), dtype=np.float32)
+    xyz = np.stack([16.0 + gx * 6.0, 16.0 + gy * 6.0, np.full_like(gx, 32.0)], axis=-1).astype(np.float32)
+    mdir = tmp_path / "m6.tifxyz"
+    tifxyz.write(mdir, tifxyz.Surface(xyz, scale=(1.0 / 6.0, 1.0 / 6.0)))
+
+    real_damp = R._damp_stored_offsets_bicubic
+
+    def _fake_unclean(*args, **kwargs):
+        dz_s, dz_e, rxyz, brep, mr, mp, st = real_damp(*args, **kwargs)
+        st = dict(st, hard_bounds_clean=False, within_checked_limits=False, residual_oob_violations=3)
+        return dz_s, dz_e, rxyz, brep, mr, mp, st
+
+    monkeypatch.setattr(R, "_damp_stored_offsets_bicubic", _fake_unclean)
+    odir = tmp_path / "out_unclean"
+    rc = cli_main([str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(odir), "--fix", "--device", "cpu"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "refusing to export" in err
+    assert not (odir / "repaired_tifxyz").exists()
+    rep = json.loads((odir / "same_sheet_report.json").read_text(encoding="utf-8"))
+    assert rep["damping"]["hard_bounds_clean"] is False
+    assert "repaired_tifxyz" not in rep

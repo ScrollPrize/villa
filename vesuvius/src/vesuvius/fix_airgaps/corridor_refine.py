@@ -226,7 +226,8 @@ def compute_non_valley_corridor(
     corridor_half_width_vx: float | None = None,
     valid: np.ndarray | None = None,
     config: CorridorConfig | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_lobe: bool = False,
+) -> tuple[np.ndarray, ...]:
     """Compute single-sheet peak `dz_atlas` and non-valley-crossing corridor [dz_lo, dz_hi].
 
     - On-sheet vertices (`b_bar[mid] >= valley_thr`): walk outward and stop at the first air valley
@@ -266,6 +267,8 @@ def compute_non_valley_corridor(
         raise ValueError(f"voxel_um must be finite > 0, got {voxel_um}")
     if H == 0 or W == 0:
         z0 = np.zeros((H, W), dtype=np.float32)
+        if return_lobe:
+            return z0, z0.copy(), z0.copy(), z0.copy(), z0.copy()
         return z0, z0.copy(), z0.copy()
     if np.issubdtype(b_stack.dtype, np.floating) and not np.isfinite(b_stack).all():
         b_stack = np.nan_to_num(b_stack, nan=0.0, posinf=1.0, neginf=0.0)
@@ -446,6 +449,10 @@ def compute_non_valley_corridor(
     hw = float(corridor_half_width_vx)
     dz_lo = np.where(has_sig, np.maximum(lo_eff, dz_atlas - hw), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
     dz_hi = np.where(has_sig, np.minimum(hi_eff, dz_atlas + hw), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
+    if return_lobe:
+        lobe_lo = np.where(has_sig, lo_idx.astype(np.float32), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
+        lobe_hi = np.where(has_sig, hi_idx.astype(np.float32), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
+        return dz_atlas, dz_lo, dz_hi, lobe_lo, lobe_hi
     return dz_atlas, dz_lo, dz_hi
 
 

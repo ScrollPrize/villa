@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -109,8 +110,17 @@ def main(argv: list[str] | None = None) -> int:
     except FileExistsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        raise
     print(json.dumps(rep, indent=2))
-    ok_exit = bool(rep["scale_guard"]["pr2686_pass"]) and rep.get("verdict") != "FAIL_NO_VOLUME_OVERLAP"
+    ok_exit = (
+        bool(rep["scale_guard"]["pr2686_pass"])
+        and rep.get("verdict") != "FAIL_NO_VOLUME_OVERLAP"
+        and (not args.fix or bool(rep.get("damping", {}).get("hard_bounds_clean", True)))
+    )
     return 0 if ok_exit else 2
 
 

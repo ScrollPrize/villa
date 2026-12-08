@@ -11,7 +11,7 @@ import shutil
 import sys
 import tempfile
 import time
-import zlib
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -233,13 +233,38 @@ def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv
 
 
 class _TileProbCache:
-    """Stores 3D Atlas `b_prob` tiles in RAM up to `ram_limit`, spilling compressed float16 tiles to temp disk."""
+    """Spatially-indexed uint8 3D Atlas `b_prob` cache with bounded-RAM memmap disk spill.
 
-    def __init__(self, *, ram_limit: int = 64, side: int = 128) -> None:
+    Stores tiles as `uint8` (`2 MB` per `128^3` tile -> `512 MB` for `ram_limit=256`). Overflow tiles
+    spill uncompressed `.u8` cubes under `spill_parent` (e.g. `--cache-dir` or `--out-dir`) and are
+    read via a bounded LRU of read-only memmaps that are closed deterministically on `close()`.
+    """
+
+    def __init__(
+        self,
+        *,
+        ram_limit: int = 256,
+        side: int = 128,
+        spill_parent: Path | None = None,
+        max_open_mmaps: int = 32,
+        warn_free_gib: float = 5.0,
+        min_free_gib: float = 1.0,
+        disk_check_interval: int = 128,
+    ) -> None:
         self.ram_limit = max(0, int(ram_limit))
         self.side = int(side)
-        self._ram: list[tuple[int, int, int, np.ndarray]] = []
-        self._disk: list[tuple[int, int, int, Path]] = []
+        self._spill_parent = Path(spill_parent) if spill_parent is not None else None
+        self._max_open_mmaps = max(4, int(max_open_mmaps))
+        self._warn_free_bytes = int(max(0.0, float(warn_free_gib)) * (1024.0**3))
+        self._min_free_bytes = int(max(0.0, float(min_free_gib)) * (1024.0**3))
+        self._disk_check_interval = max(1, int(disk_check_interval))
+        self._warned_low_disk = False
+        self._tiles: list[tuple[int, int, int, np.ndarray | Path]] = []
+        self._bins: dict[int, list[int]] = {}
+        self._n_ram = 0
+        self.spilled_tiles = 0
+        self.spilled_bytes = 0
+        self._mmap_lru: OrderedDict[int, np.memmap] = OrderedDict()
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def __enter__(self) -> _TileProbCache:
@@ -249,51 +274,122 @@ class _TileProbCache:
         self.close()
 
     def close(self) -> None:
-        self._ram.clear()
-        self._disk.clear()
+        while self._mmap_lru:
+            _, mm = self._mmap_lru.popitem(last=False)
+            try:
+                mm._mmap.close()
+            except Exception:
+                pass
+            del mm
+        self._tiles.clear()
+        self._bins.clear()
+        self._n_ram = 0
+        self.spilled_tiles = 0
+        self.spilled_bytes = 0
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
 
     def __bool__(self) -> bool:
-        return bool(self._ram or self._disk)
+        return bool(self._tiles)
 
     def __len__(self) -> int:
-        return len(self._ram) + len(self._disk)
+        return len(self._tiles)
 
     def add(self, z0: int, y0: int, x0: int, b_prob: np.ndarray) -> None:
-        arr_f32 = np.ascontiguousarray(b_prob, dtype=np.float32)
-        if len(self._ram) < self.ram_limit:
-            self._ram.append((int(z0), int(y0), int(x0), arr_f32.copy()))
-            return
-        if self._tmp_dir is None:
-            self._tmp_dir = tempfile.TemporaryDirectory(prefix="fix_airgaps_tiles_")
-        idx = len(self._disk)
-        p = Path(self._tmp_dir.name) / f"t_{idx}.z16"
-        p.write_bytes(zlib.compress(arr_f32.astype(np.float16).tobytes(), level=1))
-        self._disk.append((int(z0), int(y0), int(x0), p))
+        iz0, iy0, ix0 = int(z0), int(y0), int(x0)
+        arr_u8 = np.ascontiguousarray(np.clip(np.rint(np.asarray(b_prob, dtype=np.float32) * 255.0), 0.0, 255.0), dtype=np.uint8)
+        tid = len(self._tiles)
+        if self._n_ram < self.ram_limit:
+            self._tiles.append((iz0, iy0, ix0, arr_u8))
+            self._n_ram += 1
+        else:
+            if self._tmp_dir is None:
+                if self._spill_parent is not None:
+                    self._spill_parent.mkdir(parents=True, exist_ok=True)
+                self._tmp_dir = tempfile.TemporaryDirectory(
+                    prefix=".fix_airgaps_tiles_",
+                    dir=str(self._spill_parent) if self._spill_parent is not None else None,
+                )
+            if self.spilled_tiles == 0 or (self.spilled_tiles % self._disk_check_interval == 0):
+                check_dir = Path(self._tmp_dir.name)
+                free_b = shutil.disk_usage(check_dir).free
+                if free_b < self._min_free_bytes:
+                    raise OSError(
+                        errno.ENOSPC,
+                        f"Insufficient free disk space under {check_dir} "
+                        f"({free_b / (1024.0**3):.2f} GiB < {self._min_free_bytes / (1024.0**3):.2f} GiB) "
+                        f"for 3D Atlas tile spill; pass --out-dir on a larger disk or --zarr-level 1.",
+                    )
+                if free_b < self._warn_free_bytes and not self._warned_low_disk:
+                    self._warned_low_disk = True
+                    print(
+                        f"[fix_airgaps] WARNING: low free disk space under {check_dir} "
+                        f"({free_b / (1024.0**3):.2f} GiB < {self._warn_free_bytes / (1024.0**3):.2f} GiB) "
+                        f"during 3D Atlas tile spill; consider --out-dir on a larger disk or --zarr-level 1.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            p = Path(self._tmp_dir.name) / f"t_{tid}.u8"
+            arr_u8.tofile(p)
+            self.spilled_tiles += 1
+            self.spilled_bytes += int(arr_u8.nbytes)
+            self._tiles.append((iz0, iy0, ix0, p))
+        s = self.side
+        s_end = s - 1
+        for bz in range(max(0, iz0 // s), (iz0 + s_end) // s + 1):
+            for by in range(max(0, iy0 // s), (iy0 + s_end) // s + 1):
+                for bx in range(max(0, ix0 // s), (ix0 + s_end) // s + 1):
+                    key = (bz << 40) | (by << 20) | bx
+                    self._bins.setdefault(key, []).append(tid)
 
-    def iter_overlapping(
-        self, z_lo: float, z_hi: float, y_lo: float, y_hi: float, x_lo: float, x_hi: float
-    ):
-        s_lim = float(self.side - 1)
-        for z0, y0, x0, arr in self._ram:
-            if (
-                z0 + s_lim >= z_lo and z0 <= z_hi
-                and y0 + s_lim >= y_lo and y0 <= y_hi
-                and x0 + s_lim >= x_lo and x0 <= x_hi
-            ):
-                yield z0, y0, x0, arr
-        shape = (self.side, self.side, self.side)
-        for z0, y0, x0, p in self._disk:
-            if (
-                z0 + s_lim >= z_lo and z0 <= z_hi
-                and y0 + s_lim >= y_lo and y0 <= y_hi
-                and x0 + s_lim >= x_lo and x0 <= x_hi
-            ):
-                raw = zlib.decompress(p.read_bytes())
-                arr = np.frombuffer(raw, dtype=np.float16).reshape(shape).astype(np.float32)
-                yield z0, y0, x0, arr
+    def get_tile(self, tid: int) -> tuple[int, int, int, np.ndarray]:
+        z0, y0, x0, payload = self._tiles[tid]
+        if isinstance(payload, np.ndarray):
+            return z0, y0, x0, payload
+        mm = self._mmap_lru.get(tid)
+        if mm is not None:
+            self._mmap_lru.move_to_end(tid)
+            return z0, y0, x0, mm
+        mm = np.memmap(payload, dtype=np.uint8, mode="r", shape=(self.side, self.side, self.side))
+        if len(self._mmap_lru) >= self._max_open_mmaps:
+            _, old_mm = self._mmap_lru.popitem(last=False)
+            try:
+                old_mm._mmap.close()
+            except Exception:
+                pass
+            del old_mm
+        self._mmap_lru[tid] = mm
+        return z0, y0, x0, mm
+
+
+def _trilinear_u8(cube_u8: np.ndarray, sz: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.ndarray:
+    """Fast trilinear interpolation on a `(D, H, W)` uint8 probability cube returning float32 in `[0, 1]`."""
+    D, H, W = cube_u8.shape
+    zc = np.clip(sz, 0.0, float(D - 1))
+    yc = np.clip(sy, 0.0, float(H - 1))
+    xc = np.clip(sx, 0.0, float(W - 1))
+    z0 = np.floor(zc).astype(np.int32)
+    y0 = np.floor(yc).astype(np.int32)
+    x0 = np.floor(xc).astype(np.int32)
+    z1 = np.minimum(z0 + 1, D - 1)
+    y1 = np.minimum(y0 + 1, H - 1)
+    x1 = np.minimum(x0 + 1, W - 1)
+    fz = (zc - z0).astype(np.float32)
+    fy = (yc - y0).astype(np.float32)
+    fx = (xc - x0).astype(np.float32)
+    gz, gy, gx = 1.0 - fz, 1.0 - fy, 1.0 - fx
+    v = (
+        cube_u8[z0, y0, x0].astype(np.float32) * (gz * gy * gx)
+        + cube_u8[z0, y0, x1].astype(np.float32) * (gz * gy * fx)
+        + cube_u8[z0, y1, x0].astype(np.float32) * (gz * fy * gx)
+        + cube_u8[z0, y1, x1].astype(np.float32) * (gz * fy * fx)
+        + cube_u8[z1, y0, x0].astype(np.float32) * (fz * gy * gx)
+        + cube_u8[z1, y0, x1].astype(np.float32) * (fz * gy * fx)
+        + cube_u8[z1, y1, x0].astype(np.float32) * (fz * fy * gx)
+        + cube_u8[z1, y1, x1].astype(np.float32) * (fz * fy * fx)
+    )
+    return (v * (1.0 / 255.0)).astype(np.float32)
 
 
 def _sample_b_at_world_xyz(
@@ -307,7 +403,7 @@ def _sample_b_at_world_xyz(
     side: int = 128,
     ray_m: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Directly sample 3D Atlas `b_prob` tiles at world-level-0 XYZ `(H, W, 3)`.
+    """Directly sample 3D Atlas `b_prob` tiles at world-level-0 XYZ `(H, W, 3)` via O(touched bins) lookup.
 
     Prefers tile cores (`[z0+ray_m, z1-ray_m)`) to match `b_stack` without CNN border artifacts,
     falling back to full cached tile bounds `[z0, z1-1]` only where no tile core covers a point.
@@ -331,61 +427,73 @@ def _sample_b_at_world_xyz(
         return np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=bool)
 
     qv, qu = np.where(in_vol)
-    zq = z_q[qv, qu]
-    yq = y_q[qv, qu]
-    xq = x_q[qv, qu]
-    z_lo, z_hi = float(zq.min()), float(zq.max())
-    y_lo, y_hi = float(yq.min()), float(yq.max())
-    x_lo, x_hi = float(xq.min()), float(xq.max())
-
+    zq, yq, xq = z_q[qv, qu], y_q[qv, qu], x_q[qv, qu]
     n_q = qv.size
     b_core = np.zeros(n_q, dtype=np.float32)
     w_core = np.zeros(n_q, dtype=np.float32)
     b_marg = np.zeros(n_q, dtype=np.float32)
     w_marg = np.zeros(n_q, dtype=np.float32)
+    s_lim = float(side - 1)
+    half = float(side) / 2.0
 
-    for z0, y0, x0, b_tile in tile_cache.iter_overlapping(z_lo, z_hi, y_lo, y_hi, x_lo, x_hi):
-        z1, y1, x1 = z0 + side, y0 + side, x0 + side
-        in_full = (
-            (zq >= float(z0)) & (zq <= float(z1 - 1))
-            & (yq >= float(y0)) & (yq <= float(y1 - 1))
-            & (xq >= float(x0)) & (xq <= float(x1 - 1))
-        )
-        if not in_full.any():
+    bin_sz = int(tile_cache.side)
+    bz = (zq // bin_sz).astype(np.int64)
+    by = (yq // bin_sz).astype(np.int64)
+    bx = (xq // bin_sz).astype(np.int64)
+    keys = (bz << 40) | (by << 20) | bx
+    order = np.argsort(keys, kind="mergesort")
+    sorted_keys = keys[order]
+    ukeys, starts, counts = np.unique(sorted_keys, return_index=True, return_counts=True)
+
+    tile_slices: dict[int, list[np.ndarray]] = {}
+    bins = tile_cache._bins
+    for uk, st, ct in zip(ukeys.tolist(), starts.tolist(), counts.tolist()):
+        tids = bins.get(uk)
+        if not tids:
             continue
-        idx = np.flatnonzero(in_full)
-        zl, yl, xl = zq[idx], yq[idx], xq[idx]
-        z_hi_ok = (zl <= z_max_lvl) if z1 >= Z_vol else (zl < float(z1 - ray_m))
-        y_hi_ok = (yl <= y_max_lvl) if y1 >= Y_vol else (yl < float(y1 - ray_m))
-        x_hi_ok = (xl <= x_max_lvl) if x1 >= X_vol else (xl < float(x1 - ray_m))
-        is_c = (
-            (zl >= float(z0 + (0 if z0 == 0 else ray_m)))
-            & z_hi_ok
-            & (yl >= float(y0 + (0 if y0 == 0 else ray_m)))
-            & y_hi_ok
-            & (xl >= float(x0 + (0 if x0 == 0 else ray_m)))
-            & x_hi_ok
+        sl = order[st : st + ct]
+        for tid in tids:
+            tile_slices.setdefault(tid, []).append(sl)
+
+    for tid, slices in tile_slices.items():
+        cand_idx = slices[0] if len(slices) == 1 else np.concatenate(slices)
+        z0, y0, x0, cube_u8 = tile_cache.get_tile(tid)
+        zc, yc, xc = zq[cand_idx], yq[cand_idx], xq[cand_idx]
+        m_full = (
+            (zc >= float(z0)) & (zc <= float(z0) + s_lim)
+            & (yc >= float(y0)) & (yc <= float(y0) + s_lim)
+            & (xc >= float(x0)) & (xc <= float(x0) + s_lim)
         )
+        if not m_full.any():
+            continue
+        idx = cand_idx[m_full]
+        zi, yi, xi = zc[m_full], yc[m_full], xc[m_full]
+        sz = (zi - float(z0)).astype(np.float32)
+        sy = (yi - float(y0)).astype(np.float32)
+        sx = (xi - float(x0)).astype(np.float32)
         wt = np.clip(
-            (1.0 - np.abs((zl - z0) / (side / 2.0) - 1.0))
-            * (1.0 - np.abs((yl - y0) / (side / 2.0) - 1.0))
-            * (1.0 - np.abs((xl - x0) / (side / 2.0) - 1.0)),
+            (1.0 - np.abs(sz / half - 1.0)) * (1.0 - np.abs(sy / half - 1.0)) * (1.0 - np.abs(sx / half - 1.0)),
             0.05,
             1.0,
         ).astype(np.float32)
-        pts = np.ascontiguousarray(
-            np.stack([zl - float(z0), yl - float(y0), xl - float(x0)], axis=-1),
-            dtype=np.float32,
+        bv = _trilinear_u8(cube_u8, sz, sy, sx)
+        z1, y1, x1 = z0 + side, y0 + side, x0 + side
+        z_hi_ok = (zi <= z_max_lvl) if z1 >= Z_vol else (zi < float(z1 - ray_m))
+        y_hi_ok = (yi <= y_max_lvl) if y1 >= Y_vol else (yi < float(y1 - ray_m))
+        x_hi_ok = (xi <= x_max_lvl) if x1 >= X_vol else (xi < float(x1 - ray_m))
+        in_core = (
+            (zi >= float(z0 + (0 if z0 == 0 else ray_m))) & z_hi_ok
+            & (yi >= float(y0 + (0 if y0 == 0 else ray_m))) & y_hi_ok
+            & (xi >= float(x0 + (0 if x0 == 0 else ray_m))) & x_hi_ok
         )
-        vals = resident.sample_array(b_tile, pts, order=1, boundary="border")
-        if is_c.any():
-            ic = idx[is_c]
-            b_core[ic] += vals[is_c] * wt[is_c]
-            w_core[ic] += wt[is_c]
-        if (~is_c).any():
-            im = idx[~is_c]
-            b_marg[im] += vals[~is_c] * wt[~is_c]
-            w_marg[im] += wt[~is_c]
+        if in_core.any():
+            ic = idx[in_core]
+            b_core[ic] += bv[in_core] * wt[in_core]
+            w_core[ic] += wt[in_core]
+        if (~in_core).any():
+            im = idx[~in_core]
+            b_marg[im] += bv[~in_core] * wt[~in_core]
+            w_marg[im] += wt[~in_core]
 
     has_core = w_core > 0.0
     has_marg = (~has_core) & (w_marg > 0.0)
@@ -400,6 +508,545 @@ def _sample_b_at_world_xyz(
     out[qv, qu] = out_q
     covered[qv, qu] = cov_q
     return out, covered
+
+
+def _check_chord_valley_3d(
+    xyz_orig: np.ndarray,
+    xyz_rep: np.ndarray,
+    abs_dz_lvl: np.ndarray,
+    cand_mask: np.ndarray,
+    *,
+    valley_thr: float,
+    max_off: int,
+    scale_zyx: tuple[float, float, float],
+    offset_zyx: tuple[float, float, float],
+    vol_shape: tuple[int, int, int],
+    tile_cache: _TileProbCache,
+    ray_m: int = 8,
+) -> np.ndarray:
+    """Check interior 0.5-voxel steps along 3D chord `p_orig -> p_rep` for air-valley crossings (`b < valley_thr`)."""
+    cand = cand_mask & (abs_dz_lvl >= 1.25)
+    vcross = np.zeros(cand.shape, dtype=bool)
+    if not cand.any():
+        return vcross
+    max_half = min(2 * int(max_off) - 1, int(math.floor(float(abs_dz_lvl[cand].max()) * 2.0 - 0.5)))
+    safe_dz = np.maximum(abs_dz_lvl, 1e-6)
+    dxyz = xyz_rep - xyz_orig
+    for h in range(1, max_half + 1):
+        dist = 0.5 * float(h)
+        act = cand & (~vcross) & (abs_dz_lvl > dist + 0.25)
+        if not act.any():
+            break
+        frac = np.where(act, dist / safe_dz, 0.0).astype(np.float32)[..., None]
+        pts_s = xyz_orig + frac * dxyz
+        bs, cs = _sample_b_at_world_xyz(
+            pts_s, act, scale_zyx, offset_zyx, vol_shape, tile_cache, side=tile_cache.side, ray_m=ray_m
+        )
+        vcross |= act & cs & (bs < valley_thr)
+    return vcross
+
+
+def _dilate_4x4_cells(changed_v: np.ndarray, n_cells_r: int, n_cells_c: int) -> np.ndarray:
+    """Return boolean mask of cells `(r, c)` whose 4x4 Catmull-Rom stencil `[r-1..r+2, c-1..c+2]` overlaps `changed_v`."""
+    H_o, W_o = changed_v.shape
+    out = np.zeros((n_cells_r, n_cells_c), dtype=bool)
+    if not changed_v.any():
+        return out
+    rr_base = np.arange(n_cells_r, dtype=np.int32)
+    cc_base = np.arange(n_cells_c, dtype=np.int32)
+    for dr in (-1, 0, 1, 2):
+        vr = np.clip(rr_base + dr, 0, H_o - 1)
+        for dc in (-1, 0, 1, 2):
+            vc = np.clip(cc_base + dc, 0, W_o - 1)
+            out |= changed_v[np.ix_(vr, vc)]
+    return out
+
+
+def _mark_phase1_vertices(
+    bad_v: np.ndarray,
+    bm: np.ndarray,
+    bstr: np.ndarray,
+    rq: np.ndarray,
+    cq: np.ndarray,
+    dz_s: np.ndarray,
+    it: int,
+) -> None:
+    """Mark nearest vertices (and single dominant corner / 4x4 stencil vertex for stuck strong violations)."""
+    if not bm.any():
+        return
+    H_orig, W_orig = dz_s.shape
+    bi, bj = np.where(bm)
+    rf, cf = rq[bi, bj], cq[bi, bj]
+    rn = np.clip(np.rint(rf).astype(np.int32), 0, H_orig - 1)
+    cn = np.clip(np.rint(cf).astype(np.int32), 0, W_orig - 1)
+    bad_v[rn, cn] = True
+    if it >= 8:
+        stuck = bstr[bi, bj] & (np.abs(dz_s[rn, cn]) < 0.5)
+        if stuck.any():
+            rfs, cfs = rf[stuck], cf[stuck]
+            r0s = np.clip(np.floor(rfs).astype(np.int32), 0, max(H_orig - 2, 0))
+            c0s = np.clip(np.floor(cfs).astype(np.int32), 0, max(W_orig - 2, 0))
+            r1s = np.minimum(r0s + 1, H_orig - 1)
+            c1s = np.minimum(c0s + 1, W_orig - 1)
+            cr = np.stack([r0s, r0s, r1s, r1s], axis=0)
+            cc = np.stack([c0s, c1s, c0s, c1s], axis=0)
+            cmag = np.abs(dz_s[cr, cc])
+            best_k = np.argmax(cmag, axis=0)
+            idx_s = np.arange(rfs.size)
+            max_c = cmag[best_k, idx_s]
+            use_c = max_c >= 0.25
+            if use_c.any():
+                bad_v[cr[best_k[use_c], idx_s[use_c]], cc[best_k[use_c], idx_s[use_c]]] = True
+            if it >= 12 and (~use_c).any():
+                r0t, c0t = r0s[~use_c], c0s[~use_c]
+                sr = np.stack([np.clip(r0t + dr, 0, H_orig - 1) for dr in (-1, 0, 1, 2) for _ in range(4)], axis=0)
+                sc = np.stack([np.clip(c0t + dc, 0, W_orig - 1) for _ in range(4) for dc in (-1, 0, 1, 2)], axis=0)
+                smag = np.abs(dz_s[sr, sc])
+                bk_t = np.argmax(smag, axis=0)
+                idx_t = np.arange(r0t.size)
+                bad_v[sr[bk_t, idx_t], sc[bk_t, idx_t]] = True
+
+
+def _mark_4x4_vertices(bad_v: np.ndarray, hm: np.ndarray, rq: np.ndarray, cq: np.ndarray) -> None:
+    """Mark the full 4x4 Catmull-Rom stencil of every hard-violating sample."""
+    if not hm.any():
+        return
+    H_orig, W_orig = bad_v.shape
+    bi, bj = np.where(hm)
+    r0 = np.clip(np.floor(rq[bi, bj]).astype(np.int32), 0, H_orig - 1)
+    c0 = np.clip(np.floor(cq[bi, bj]).astype(np.int32), 0, W_orig - 1)
+    for dr in (-1, 0, 1, 2):
+        rr = np.clip(r0 + dr, 0, H_orig - 1)
+        for dc in (-1, 0, 1, 2):
+            cc = np.clip(c0 + dc, 0, W_orig - 1)
+            bad_v[rr, cc] = True
+
+
+def _damp_stored_offsets_bicubic(
+    dz_stored_lvl: np.ndarray,
+    *,
+    surf_orig: Any,
+    x_orig: np.ndarray,
+    y_orig: np.ndarray,
+    z_orig: np.ndarray,
+    nx_orig: np.ndarray,
+    ny_orig: np.ndarray,
+    nz_orig: np.ndarray,
+    ok_orig: np.ndarray,
+    in_scan_v: np.ndarray,
+    orig_bic_xyz: np.ndarray,
+    rows_q: np.ndarray,
+    cols_q: np.ndarray,
+    nx: np.ndarray,
+    ny: np.ndarray,
+    nz: np.ndarray,
+    b_raw_map: np.ndarray,
+    lobe_lo: np.ndarray,
+    lobe_hi: np.ndarray,
+    valid: np.ndarray,
+    max_off: int,
+    valley_thr: float,
+    scale_zyx: tuple[float, float, float],
+    offset_zyx: tuple[float, float, float],
+    vol_shape: tuple[int, int, int],
+    vol_min_l0: tuple[float, float, float],
+    vol_max_l0: tuple[float, float, float],
+    tile_cache: _TileProbCache,
+    side: int = 128,
+    ray_m: int = 8,
+    max_quality_iters: int = 20,
+    max_hard_iters: int = 16,
+    lobe_tol_vx: float = 0.5,
+    strip_max_samples: int = 524_288,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, dict]:
+    """Damp stored-vertex offsets against native `vc_reader` bicubic coordinates.
+
+    Checks the true non-valley same-sheet lobe `[lobe_lo, lobe_hi]`, direct-3D on-sheet band
+    preservation (`b_raw >= valley_thr -> b_rep >= valley_thr`), 0.5-vx 3D chord valley crossings,
+    and hard CT scan bounds + tile coverage. Whenever native resolution is coarser than 8 sub-steps
+    per stored cell, always checks the full 8x/cell bicubic grid in bounded-RAM 2D cell strips with
+    exact 4x4-stencil dirty-cell tracking. Phase 1 uses localized nearest-vertex damping with
+    single-vertex escalation for stuck non-marginal violations; Phase 2 halves and then zeroes
+    offending 4x4 blocks until scan-bounds and coverage violations reach zero.
+    """
+    H_orig, W_orig = x_orig.shape
+    H, W = valid.shape
+    Z_vol, Y_vol, X_vol = vol_shape
+    sc_z, sc_y, sc_x = float(scale_zyx[0]), float(scale_zyx[1]), float(scale_zyx[2])
+    off_z, off_y, off_x = float(offset_zyx[0]), float(offset_zyx[1]), float(offset_zyx[2])
+    level_scale = sc_z
+    z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
+    z_min_l0, y_min_l0, x_min_l0 = float(vol_min_l0[0]), float(vol_min_l0[1]), float(vol_min_l0[2])
+    z_max_l0, y_max_l0, x_max_l0 = float(vol_max_l0[0]), float(vol_max_l0[1]), float(vol_max_l0[2])
+
+    dz_s = dz_stored_lvl.astype(np.float32, copy=True)
+    safe_lobe_lo = np.minimum(lobe_lo, 0.0).astype(np.float32)
+    safe_lobe_hi = np.maximum(lobe_hi, 0.0).astype(np.float32)
+    mask_orig_u8 = np.ascontiguousarray(ok_orig, dtype=np.uint8)
+    n_checked_p = int(valid.sum())
+    n_on20_p = int((valid & (b_raw_map >= valley_thr)).sum())
+
+    # Full 8x/cell sub-cell verification in bounded-RAM 2D cell strips whenever native grid is coarser than 8/cell
+    need_mid_r = H_orig >= 2 and H < 8 * (H_orig - 1) + 1
+    need_mid_c = W_orig >= 2 and W < 8 * (W_orig - 1) + 1
+    has_mid = (H_orig >= 2 and W_orig >= 2) and (need_mid_r or need_mid_c)
+    sub_steps_reported = 8 if has_mid else 0
+    if has_mid:
+        sub_r = 8 if need_mid_r else 1
+        sub_c = 8 if need_mid_c else 1
+        n_cells_r = H_orig - 1
+        n_cells_c = W_orig - 1
+        rm_all = np.linspace(0.0, float(H_orig - 1), sub_r * n_cells_r + 1, dtype=np.float32) if need_mid_r else np.arange(H_orig, dtype=np.float32)
+        cm_all = np.linspace(0.0, float(W_orig - 1), sub_c * n_cells_c + 1, dtype=np.float32) if need_mid_c else np.arange(W_orig, dtype=np.float32)
+        cr_all = np.minimum(np.floor(rm_all).astype(np.int32), n_cells_r - 1)
+        cc_all = np.minimum(np.floor(cm_all).astype(np.int32), n_cells_c - 1)
+        r_starts = np.searchsorted(cr_all, np.arange(n_cells_r, dtype=np.int32), side="left")
+        r_ends = np.searchsorted(cr_all, np.arange(n_cells_r, dtype=np.int32), side="right")
+        c_starts = np.searchsorted(cc_all, np.arange(n_cells_c, dtype=np.int32), side="left")
+        c_ends = np.searchsorted(cc_all, np.arange(n_cells_c, dtype=np.int32), side="right")
+        s_cap = max(int(strip_max_samples), (sub_r + 1) * (sub_c + 1))
+        if cm_all.size * (sub_r + 1) <= s_cap:
+            step_c = n_cells_c
+            step_r = max(1, min(n_cells_r, int((s_cap // max(cm_all.size, 1)) // max(sub_r, 1))))
+        else:
+            step_r = 1
+            step_c = max(1, min(n_cells_c, int((s_cap // max(sub_r + 1, 1)) // max(sub_c, 1))))
+        strips: list[tuple[int, int, int, int]] = [
+            (r_s, min(r_s + step_r, n_cells_r), c_s, min(c_s + step_c, n_cells_c))
+            for r_s in range(0, n_cells_r, step_r)
+            for c_s in range(0, n_cells_c, step_c)
+        ]
+        cell_checked = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_on20 = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_lobe = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_band = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_vcross = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_oob = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_uncov = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_has_bad = np.zeros((n_cells_r, n_cells_c), dtype=bool)
+        cell_has_hard = np.zeros((n_cells_r, n_cells_c), dtype=bool)
+        cell_audit_cnt = np.zeros((n_cells_r, n_cells_c), dtype=np.int32)
+        cell_sum_b_raw = np.zeros((n_cells_r, n_cells_c), dtype=np.float64)
+        cell_sum_b_rep = np.zeros((n_cells_r, n_cells_c), dtype=np.float64)
+        sub_prev_dz: list[np.ndarray | None] = [None]
+    else:
+        strips = []
+
+    prev_rep_bic_xyz: list[np.ndarray | None] = [None]
+    b_rep_dir_cache = np.zeros((H, W), dtype=np.float32)
+    cov_rep_cache = np.zeros((H, W), dtype=bool)
+    vcross_p_cache = np.zeros((H, W), dtype=bool)
+
+    def _eval_all(cur_dz: np.ndarray, *, it_phase1: int | None = None, hard_only: bool = False) -> dict:
+        dz_l0 = cur_dz * level_scale
+        x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, x_min_l0, x_max_l0), x_orig), -1.0).astype(np.float32)
+        y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, y_min_l0, y_max_l0), y_orig), -1.0).astype(np.float32)
+        z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, z_min_l0, z_max_l0), z_orig), -1.0).astype(np.float32)
+        xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
+        rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
+        rep_bic_xyz, rep_bic_ok = rep_surf.points_at(rows_q, cols_q, interpolation="bicubic")
+        rep_bic_xyz = np.asarray(rep_bic_xyz, dtype=np.float32)
+        use_bic = valid & np.asarray(rep_bic_ok, dtype=bool)
+        dz_eff_lvl = np.where(
+            use_bic,
+            (
+                (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
+                + (rep_bic_xyz[..., 1] - orig_bic_xyz[..., 1]) * ny
+                + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
+            )
+            / level_scale,
+            0.0,
+        ).astype(np.float32)
+        moved_p = use_bic & (np.sum((rep_bic_xyz - orig_bic_xyz) ** 2, axis=-1) > 1e-10)
+
+        if prev_rep_bic_xyz[0] is None:
+            chg_p = use_bic
+        else:
+            chg_p = use_bic & np.any(rep_bic_xyz != prev_rep_bic_xyz[0], axis=-1)
+        if chg_p.any():
+            bp_d, cp_d = _sample_b_at_world_xyz(
+                rep_bic_xyz, chg_p, scale_zyx, offset_zyx, vol_shape, tile_cache, side=side, ray_m=ray_m
+            )
+            b_rep_dir_cache[chg_p] = bp_d[chg_p]
+            cov_rep_cache[chg_p] = cp_d[chg_p]
+            vc_p = _check_chord_valley_3d(
+                orig_bic_xyz, rep_bic_xyz, np.abs(dz_eff_lvl), chg_p & (b_raw_map >= valley_thr),
+                valley_thr=valley_thr, max_off=max_off, scale_zyx=scale_zyx, offset_zyx=offset_zyx,
+                vol_shape=vol_shape, tile_cache=tile_cache, ray_m=ray_m,
+            )
+            vcross_p_cache[chg_p] = vc_p[chg_p]
+        if (~use_bic).any():
+            b_rep_dir_cache[~use_bic] = 0.0
+            cov_rep_cache[~use_bic] = False
+            vcross_p_cache[~use_bic] = False
+        prev_rep_bic_xyz[0] = rep_bic_xyz.copy()
+
+        b_rep_p = np.where(cov_rep_cache, b_rep_dir_cache, np.where(~moved_p, b_raw_map, 0.0)).astype(np.float32)
+        bad_lobe_p = use_bic & ((dz_eff_lvl < safe_lobe_lo - lobe_tol_vx) | (dz_eff_lvl > safe_lobe_hi + lobe_tol_vx))
+        bad_band_p = use_bic & (b_raw_map >= valley_thr) & (b_rep_p < valley_thr) & (b_rep_p < b_raw_map - 1e-4)
+        bad_vcross_p = use_bic & vcross_p_cache
+        bad_oob_p = use_bic & (
+            ((rep_bic_xyz[..., 0] < x_min_l0) & (rep_bic_xyz[..., 0] < orig_bic_xyz[..., 0]))
+            | ((rep_bic_xyz[..., 0] > x_max_l0) & (rep_bic_xyz[..., 0] > orig_bic_xyz[..., 0]))
+            | ((rep_bic_xyz[..., 1] < y_min_l0) & (rep_bic_xyz[..., 1] < orig_bic_xyz[..., 1]))
+            | ((rep_bic_xyz[..., 1] > y_max_l0) & (rep_bic_xyz[..., 1] > orig_bic_xyz[..., 1]))
+            | ((rep_bic_xyz[..., 2] < z_min_l0) & (rep_bic_xyz[..., 2] < orig_bic_xyz[..., 2]))
+            | ((rep_bic_xyz[..., 2] > z_max_l0) & (rep_bic_xyz[..., 2] > orig_bic_xyz[..., 2]))
+        )
+        bad_uncov_p = moved_p & (~cov_rep_cache)
+        bad_p = bad_lobe_p | bad_band_p | bad_vcross_p | bad_oob_p | bad_uncov_p
+        hard_p = bad_oob_p | bad_uncov_p
+        bad_v = np.zeros((H_orig, W_orig), dtype=bool)
+        if it_phase1 is not None:
+            bad_strong_p = (
+                bad_lobe_p | bad_vcross_p | bad_oob_p | bad_uncov_p
+                | (bad_band_p & ((b_raw_map >= valley_thr + 0.05) | (b_rep_p < b_raw_map - 0.03) | (np.abs(dz_eff_lvl) >= 1.0)))
+            )
+            _mark_phase1_vertices(bad_v, bad_p, bad_strong_p, rows_q, cols_q, cur_dz, it_phase1)
+        elif hard_only:
+            _mark_4x4_vertices(bad_v, hard_p, rows_q, cols_q)
+
+        if has_mid:
+            is_first_sub = sub_prev_dz[0] is None
+            if is_first_sub:
+                dirty_cell = np.ones((n_cells_r, n_cells_c), dtype=bool)
+            else:
+                stencil_chg = _dilate_4x4_cells(cur_dz != sub_prev_dz[0], n_cells_r, n_cells_c)
+                if it_phase1 is not None:
+                    dirty_cell = stencil_chg | cell_has_bad
+                elif hard_only:
+                    dirty_cell = stencil_chg | cell_has_hard
+                else:
+                    dirty_cell = stencil_chg
+            if dirty_cell.any():
+                for r_s, r_e, c_s, c_e in strips:
+                    d_sub = dirty_cell[r_s:r_e, c_s:c_e]
+                    if not d_sub.any():
+                        continue
+                    i0, i1 = int(r_starts[r_s]), int(r_ends[r_e - 1])
+                    j0, j1 = int(c_starts[c_s]), int(c_ends[c_e - 1])
+                    rm_s, cm_s = rm_all[i0:i1], cm_all[j0:j1]
+                    rows_s = np.ascontiguousarray(rm_s[:, None].repeat(cm_s.size, axis=1), dtype=np.float32)
+                    cols_s = np.ascontiguousarray(cm_s[None, :].repeat(rm_s.size, axis=0), dtype=np.float32)
+                    lcr = (cr_all[i0:i1] - r_s)[:, None]
+                    lcc = (cc_all[j0:j1] - c_s)[None, :]
+                    n_rs, n_cs = r_e - r_s, c_e - c_s
+                    dirty_px = d_sub[lcr, lcc]
+
+                    orig_s_xyz, orig_s_ok, orig_s_nrm = surf_orig.points_at(rows_s, cols_s, interpolation="bicubic", normals=True)
+                    orig_s_xyz = np.asarray(orig_s_xyz, dtype=np.float32)
+                    orig_s_nrm = np.asarray(orig_s_nrm, dtype=np.float32)
+                    rep_s_xyz, rep_s_ok = rep_surf.points_at(rows_s, cols_s, interpolation="bicubic")
+                    rep_s_xyz = np.asarray(rep_s_xyz, dtype=np.float32)
+
+                    mx_s_lvl = (orig_s_xyz[..., 0].astype(np.float64) - off_x) / sc_x
+                    my_s_lvl = (orig_s_xyz[..., 1].astype(np.float64) - off_y) / sc_y
+                    mz_s_lvl = (orig_s_xyz[..., 2].astype(np.float64) - off_z) / sc_z
+                    in_scan_s = (
+                        np.asarray(orig_s_ok, dtype=bool)
+                        & np.asarray(rep_s_ok, dtype=bool)
+                        & valid_tifxyz_mask(orig_s_xyz[..., 0], orig_s_xyz[..., 1], orig_s_xyz[..., 2])
+                        & (mx_s_lvl >= 0.0) & (mx_s_lvl <= x_max_lvl)
+                        & (my_s_lvl >= 0.0) & (my_s_lvl <= y_max_lvl)
+                        & (mz_s_lvl >= 0.0) & (mz_s_lvl <= z_max_lvl)
+                    )
+                    use_s = in_scan_s & dirty_px
+                    map_x_s = np.ascontiguousarray(cols_s * (float(max(W - 1, 0)) / float(max(W_orig - 1, 1))), dtype=np.float32)
+                    map_y_s = np.ascontiguousarray(rows_s * (float(max(H - 1, 0)) / float(max(H_orig - 1, 1))), dtype=np.float32)
+                    val_s = cv2.remap(valid.astype(np.float32), map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) > 0.99
+
+                    nx_ref = cv2.remap(nx.astype(np.float32), map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    ny_ref = cv2.remap(ny.astype(np.float32), map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    nz_ref = cv2.remap(nz.astype(np.float32), map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    nm_fin = use_s & np.isfinite(orig_s_nrm).all(axis=-1)
+                    nm_len = np.sqrt(np.where(nm_fin, np.sum(orig_s_nrm**2, axis=-1), 0.0))
+                    nm_ok = nm_fin & (nm_len > 1e-6)
+                    nx_s = np.where(nm_ok, orig_s_nrm[..., 0] / np.maximum(nm_len, 1e-6), nx_ref)
+                    ny_s = np.where(nm_ok, orig_s_nrm[..., 1] / np.maximum(nm_len, 1e-6), ny_ref)
+                    nz_s = np.where(nm_ok, orig_s_nrm[..., 2] / np.maximum(nm_len, 1e-6), nz_ref)
+                    if nm_ok.any():
+                        if float(np.median(nx_s[nm_ok] * nx_ref[nm_ok] + ny_s[nm_ok] * ny_ref[nm_ok] + nz_s[nm_ok] * nz_ref[nm_ok])) < 0.0:
+                            nx_s, ny_s, nz_s = -nx_s, -ny_s, -nz_s
+
+                    dz_eff_s = np.where(
+                        use_s,
+                        (
+                            (rep_s_xyz[..., 0] - orig_s_xyz[..., 0]) * nx_s
+                            + (rep_s_xyz[..., 1] - orig_s_xyz[..., 1]) * ny_s
+                            + (rep_s_xyz[..., 2] - orig_s_xyz[..., 2]) * nz_s
+                        )
+                        / level_scale,
+                        0.0,
+                    ).astype(np.float32)
+                    moved_s = use_s & (np.sum((rep_s_xyz - orig_s_xyz) ** 2, axis=-1) > 1e-10)
+
+                    b_raw_s, cov_raw_s = _sample_b_at_world_xyz(
+                        orig_s_xyz, use_s, scale_zyx, offset_zyx, vol_shape, tile_cache, side=side, ray_m=ray_m
+                    )
+                    corridor_ok_s = val_s & cov_raw_s
+                    slo_s = np.where(corridor_ok_s, cv2.remap(safe_lobe_lo, map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE), 0.0).astype(np.float32)
+                    shi_s = np.where(corridor_ok_s, cv2.remap(safe_lobe_hi, map_x_s, map_y_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE), 0.0).astype(np.float32)
+
+                    b_rep_d, cov_rep_d = _sample_b_at_world_xyz(
+                        rep_s_xyz, use_s, scale_zyx, offset_zyx, vol_shape, tile_cache, side=side, ray_m=ray_m
+                    )
+                    b_rep_s = np.where(cov_rep_d, b_rep_d, np.where(~moved_s, b_raw_s, 0.0)).astype(np.float32)
+                    bad_uncov_s = moved_s & (~cov_rep_d)
+                    bad_vcross_s = _check_chord_valley_3d(
+                        orig_s_xyz, rep_s_xyz, np.abs(dz_eff_s), use_s & cov_raw_s & (b_raw_s >= valley_thr),
+                        valley_thr=valley_thr, max_off=max_off, scale_zyx=scale_zyx, offset_zyx=offset_zyx,
+                        vol_shape=vol_shape, tile_cache=tile_cache, ray_m=ray_m,
+                    )
+                    bad_lobe_s = use_s & ((dz_eff_s < slo_s - lobe_tol_vx) | (dz_eff_s > shi_s + lobe_tol_vx))
+                    bad_band_s = use_s & cov_raw_s & (b_raw_s >= valley_thr) & (b_rep_s < valley_thr) & (b_rep_s < b_raw_s - 1e-4)
+                    bad_oob_s = use_s & (
+                        ((rep_s_xyz[..., 0] < x_min_l0) & (rep_s_xyz[..., 0] < orig_s_xyz[..., 0]))
+                        | ((rep_s_xyz[..., 0] > x_max_l0) & (rep_s_xyz[..., 0] > orig_s_xyz[..., 0]))
+                        | ((rep_s_xyz[..., 1] < y_min_l0) & (rep_s_xyz[..., 1] < orig_s_xyz[..., 1]))
+                        | ((rep_s_xyz[..., 1] > y_max_l0) & (rep_s_xyz[..., 1] > orig_s_xyz[..., 1]))
+                        | ((rep_s_xyz[..., 2] < z_min_l0) & (rep_s_xyz[..., 2] < orig_s_xyz[..., 2]))
+                        | ((rep_s_xyz[..., 2] > z_max_l0) & (rep_s_xyz[..., 2] > orig_s_xyz[..., 2]))
+                    )
+                    bad_s = bad_lobe_s | bad_band_s | bad_vcross_s | bad_oob_s | bad_uncov_s
+                    hard_s = bad_oob_s | bad_uncov_s
+
+                    n_c_strip = n_rs * n_cs
+                    lcid = np.broadcast_to(lcr * n_cs + lcc, rows_s.shape)
+                    sub_sl = (slice(r_s, r_e), slice(c_s, c_e))
+                    audit_s = use_s & cov_raw_s
+                    if is_first_sub:
+                        cell_checked[sub_sl] = np.bincount(lcid[use_s], minlength=n_c_strip).reshape(n_rs, n_cs)
+                        cell_on20[sub_sl] = np.bincount(lcid[audit_s & (b_raw_s >= valley_thr)], minlength=n_c_strip).reshape(n_rs, n_cs)
+                        cell_audit_cnt[sub_sl] = np.bincount(lcid[audit_s], minlength=n_c_strip).reshape(n_rs, n_cs)
+                        cell_sum_b_raw[sub_sl] = np.bincount(lcid[audit_s], weights=b_raw_s[audit_s].astype(np.float64), minlength=n_c_strip).reshape(n_rs, n_cs)
+                    sum_rep_s = np.bincount(lcid[audit_s], weights=b_rep_s[audit_s].astype(np.float64), minlength=n_c_strip).reshape(n_rs, n_cs)
+                    cell_sum_b_rep[sub_sl][d_sub] = sum_rep_s[d_sub]
+                    for target_arr, flag_arr in (
+                        (cell_lobe, bad_lobe_s),
+                        (cell_band, bad_band_s),
+                        (cell_vcross, bad_vcross_s),
+                        (cell_oob, bad_oob_s),
+                        (cell_uncov, bad_uncov_s),
+                    ):
+                        cnt = np.bincount(lcid[flag_arr], minlength=n_c_strip).reshape(n_rs, n_cs)
+                        target_arr[sub_sl][d_sub] = cnt[d_sub]
+                    cell_has_bad[sub_sl][d_sub] = (
+                        (cell_lobe[sub_sl] + cell_band[sub_sl] + cell_vcross[sub_sl] + cell_oob[sub_sl] + cell_uncov[sub_sl]) > 0
+                    )[d_sub]
+                    cell_has_hard[sub_sl][d_sub] = ((cell_oob[sub_sl] + cell_uncov[sub_sl]) > 0)[d_sub]
+
+                    if it_phase1 is not None:
+                        bad_strong_s = (
+                            bad_lobe_s | bad_vcross_s | bad_oob_s | bad_uncov_s
+                            | (bad_band_s & ((b_raw_s >= valley_thr + 0.05) | (b_rep_s < b_raw_s - 0.03) | (np.abs(dz_eff_s) >= 1.0)))
+                        )
+                        _mark_phase1_vertices(bad_v, bad_s, bad_strong_s, rows_s, cols_s, cur_dz, it_phase1)
+                    elif hard_only:
+                        _mark_4x4_vertices(bad_v, hard_s, rows_s, cols_s)
+            sub_prev_dz[0] = cur_dz.copy()
+
+        res_lobe_p = int(bad_lobe_p.sum())
+        res_band_p = int(bad_band_p.sum())
+        res_vcross_p = int(bad_vcross_p.sum())
+        res_oob_p = int(bad_oob_p.sum())
+        res_uncov_p = int(bad_uncov_p.sum())
+        if has_mid:
+            res_lobe_m = int(cell_lobe.sum())
+            res_band_m = int(cell_band.sum())
+            res_vcross_m = int(cell_vcross.sum())
+            res_oob_m = int(cell_oob.sum())
+            res_uncov_m = int(cell_uncov.sum())
+            n_checked_m = int(cell_checked.sum())
+            n_on20_m = int(cell_on20.sum())
+        else:
+            res_lobe_m = res_band_m = res_vcross_m = res_oob_m = res_uncov_m = n_checked_m = n_on20_m = 0
+
+        return {
+            "rep_bic_xyz": rep_bic_xyz,
+            "dz_eff_lvl": dz_eff_lvl,
+            "b_rep_p": b_rep_p,
+            "bad_v": bad_v,
+            "any_bad": (res_lobe_p + res_band_p + res_vcross_p + res_oob_p + res_uncov_p + res_lobe_m + res_band_m + res_vcross_m + res_oob_m + res_uncov_m) > 0,
+            "any_hard": (res_oob_p + res_uncov_p + res_oob_m + res_uncov_m) > 0,
+            "res_lobe": res_lobe_p + res_lobe_m,
+            "res_band": res_band_p + res_band_m,
+            "res_vcross": res_vcross_p + res_vcross_m,
+            "res_oob": res_oob_p + res_oob_m,
+            "res_uncov": res_uncov_p + res_uncov_m,
+            "n_checked_m": n_checked_m,
+            "n_on20_total": max(n_on20_p + n_on20_m, 1),
+        }
+
+    # Phase 1: Quality + true non-valley lobe + 3D chord valley damping (no 16-vertex cascade, no fill(0.0))
+    q_iters = 0
+    for it in range(int(max_quality_iters)):
+        ev = _eval_all(dz_s, it_phase1=it)
+        if not ev["any_bad"] or not np.any(dz_s != 0.0):
+            break
+        q_iters = it + 1
+        scale = 0.65 if it < 14 else 0.5
+        dz_s = np.where(ev["bad_v"], dz_s * scale, dz_s).astype(np.float32)
+
+    # Phase 2: Dedicated hard-only scan-bounds & uncovered-site pass over full 4x4 Catmull-Rom stencil.
+    # Halves for the first min(8, max_hard_iters) steps, then zeroes offending 4x4 blocks until clean.
+    h_iters = 0
+    n_halve = min(8, max(0, int(max_hard_iters)))
+    max_total_hard = n_halve + int(H_orig * W_orig) + 1
+    while h_iters < max_total_hard:
+        ev = _eval_all(dz_s, hard_only=True)
+        if not ev["any_hard"] or not np.any(dz_s != 0.0):
+            break
+        h_iters += 1
+        bad_v = ev["bad_v"]
+        if h_iters <= n_halve:
+            dz_s = np.where(bad_v, dz_s * 0.5, dz_s).astype(np.float32)
+        else:
+            if not np.any(bad_v & (dz_s != 0.0)):
+                break
+            dz_s = np.where(bad_v, 0.0, dz_s).astype(np.float32)
+
+    # Mandatory final verification AFTER both phases so reported metrics strictly match exported dz_s
+    final_ev = _eval_all(dz_s)
+    res_lobe = final_ev["res_lobe"]
+    res_band = final_ev["res_band"]
+    res_vcross = final_ev["res_vcross"]
+    res_oob = final_ev["res_oob"]
+    res_uncov = final_ev["res_uncov"]
+    n_checked_m = final_ev["n_checked_m"]
+    n_on20_total = final_ev["n_on20_total"]
+    checked_on20_pct = round(float(res_band) / float(n_on20_total) * 100.0, 3)
+    checked_vcross_pct = round(float(res_vcross) / float(n_on20_total) * 100.0, 3)
+    hard_bounds_clean = (res_oob == 0 and res_uncov == 0)
+
+    b_rep_map = final_ev["b_rep_p"]
+    if has_mid and int(cell_audit_cnt.sum()) > n_checked_p:
+        den_sub = float(int(cell_audit_cnt.sum()))
+        mean_band_raw = float(cell_sum_b_raw.sum() / max(den_sub, 1.0))
+        mean_band_rep = float(cell_sum_b_rep.sum() / max(den_sub, 1.0))
+    else:
+        mean_band_raw = float(b_raw_map[valid].mean()) if valid.any() else 0.0
+        mean_band_rep = float(b_rep_map[valid].mean()) if valid.any() else 0.0
+
+    stats = {
+        "quality_iters": q_iters,
+        "hard_oob_iters": h_iters,
+        "hard_bounds_clean": hard_bounds_clean,
+        "within_checked_limits": (hard_bounds_clean and checked_on20_pct <= 0.5 and checked_vcross_pct <= 0.05),
+        "subcell_checked": bool(has_mid),
+        "subcell_steps_per_cell": sub_steps_reported,
+        "direct_3d_checked": True,
+        "primary_checked_samples": n_checked_p,
+        "subcell_checked_samples": n_checked_m,
+        "checked_samples": n_checked_p + n_checked_m,
+        "residual_lobe_violations": res_lobe,
+        "residual_band_violations": res_band,
+        "residual_vcross_violations": res_vcross,
+        "residual_oob_violations": res_oob,
+        "residual_uncovered_violations": res_uncov,
+        "checked_sample_on20_drop_pct": checked_on20_pct,
+        "checked_sample_vcross_pct": checked_vcross_pct,
+    }
+    return dz_s, final_ev["dz_eff_lvl"], final_ev["rep_bic_xyz"], b_rep_map, mean_band_raw, mean_band_rep, stats
 
 
 @contextlib.contextmanager
@@ -871,7 +1518,7 @@ def verify_and_repair_tifxyz(
     max_native_side: int = 4096,
     device: str = "cuda",
     fix: bool = False,
-    tile_cache_ram_limit: int = 64,
+    tile_cache_ram_limit: int = 256,
 ) -> dict:
     """Run full sparse surface verification, render 3-panel audit PNG, and optionally export repaired .tifxyz."""
     if not (1 <= max_off <= _MAX_OFF_LIMIT):
@@ -908,6 +1555,8 @@ def verify_and_repair_tifxyz(
             )
         for stale in out_dir.glob(f".{dst_tdir.name}_stage_*"):
             shutil.rmtree(stale, ignore_errors=True)
+        for stale_t in out_dir.glob(".fix_airgaps_tiles_*"):
+            shutil.rmtree(stale_t, ignore_errors=True)
         return _verify_and_repair_tifxyz_locked(
             tdir,
             zarr_url,
@@ -965,7 +1614,9 @@ def _verify_and_repair_tifxyz_locked(
     model, is_plus, has_aff = _load_atlas_checkpoint(atlas_mod, ckpt_path, dev)
 
     reader, scale_zyx, offset_zyx = _open_zarr_volume_and_placement(zarr_url, zarr_level, cache_dir)
-    with reader, _TileProbCache(ram_limit=tile_cache_ram_limit, side=128) as tile_cache:
+    # Spill strictly under the exclusively locked out_dir so SIGKILL leftovers are swept on retry without racing shared cache_dir
+    spill_parent = out_dir
+    with reader, _TileProbCache(ram_limit=tile_cache_ram_limit, side=128, spill_parent=spill_parent) as tile_cache:
         if len(reader.shape) != 3:
             raise ValueError(f"Expected 3D ZYX Zarr array, got shape {reader.shape}.")
         Z_vol, Y_vol, X_vol = (int(reader.shape[0]), int(reader.shape[1]), int(reader.shape[2]))
@@ -1156,6 +1807,15 @@ def _verify_and_repair_tifxyz_locked(
                     aff_sum[vi, ui] += aff_vals * wt
                 w_sum[vi, ui] += wt
 
+        if tile_cache.spilled_tiles > 0:
+            spill_loc = tile_cache._tmp_dir.name if tile_cache._tmp_dir is not None else str(spill_parent)
+            print(
+                f"[fix_airgaps] Spilled {tile_cache.spilled_tiles} 3D Atlas tiles "
+                f"({tile_cache.spilled_bytes / (1024.0 * 1024.0):.1f} MB) under {spill_loc} (auto-cleaned on exit)",
+                file=sys.stderr,
+                flush=True,
+            )
+
         valid = in_vol & (w_sum > 0)
         if not valid.all():
             ct_stack[:, ~valid] = 0
@@ -1165,13 +1825,14 @@ def _verify_and_repair_tifxyz_locked(
             b_stack[:, ~valid] = 0.0
 
         # eff_vx_per_px is measured on level-0 coordinates, so 2D physical spacing is always eff_vx_per_px * voxel_um
-        dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(
+        dz_atlas, dz_lo, dz_hi, lobe_lo, lobe_hi = compute_non_valley_corridor(
             b_stack,
             max_off=max_off,
             valley_thr=valley_thr,
             vx_per_px=eff_vx_per_px,
             voxel_um=float(voxel_um),
             valid=valid,
+            return_lobe=True,
         )
         scan_lo_nat, scan_hi_nat, _ = _ray_aabb_dz_bounds(
             x_lvl, y_lvl, z_lvl, nx, ny, nz, x_max_lvl, y_max_lvl, z_max_lvl, float(max_off)
@@ -1179,6 +1840,9 @@ def _verify_and_repair_tifxyz_locked(
         dz_lo = np.where(valid, np.clip(dz_lo, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
         dz_hi = np.where(valid, np.clip(dz_hi, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
         dz_lo = np.minimum(dz_lo, dz_hi)
+        lobe_lo = np.where(valid, np.clip(lobe_lo, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+        lobe_hi = np.where(valid, np.clip(lobe_hi, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+        lobe_lo = np.minimum(lobe_lo, lobe_hi)
         dz_atlas = np.where(valid, np.clip(dz_atlas, dz_lo, dz_hi), 0.0).astype(np.float32)
 
         dz_final, hv_span = g3_hv_corridor_refine(
@@ -1204,23 +1868,39 @@ def _verify_and_repair_tifxyz_locked(
             )
         dz_final = np.where(valid, np.clip(dz_final, dz_lo, dz_hi), 0.0).astype(np.float32)
 
-        # Direct 3D Atlas input band score at exact bicubic reopened input coordinates (unlimited tile cache, zero 1D fallback)
+        # Direct 3D Atlas input band score at exact bicubic reopened input coordinates
         b_raw_dir, cov_raw = _sample_b_at_world_xyz(
             orig_bic_xyz, valid, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
         )
         b_raw_map = np.where(cov_raw, b_raw_dir, 0.0).astype(np.float32)
 
-        # Project dense offsets onto stored .tifxyz vertices and damp Catmull-Rom support vertices
-        # with re-checking until 0 corridor, scan-bounds, band-drop, or uncovered-site violations remain.
+        # Project dense offsets onto stored .tifxyz vertices and damp against reopened bicubic coordinates
+        # using true non-valley same-sheet lobe + direct-3D band + 0.5-vx chord valley crossing + hard bounds.
         dz_stored_lvl = np.zeros((H_orig, W_orig), dtype=np.float32)
         dz_eff_lvl = np.zeros((H, W), dtype=np.float32)
         b_rep_map = b_raw_map.copy()
         ct_rep = ct_stack[max_off].copy()
-        b_raw_mid = np.zeros((0, 0), dtype=np.float32)
-        b_rep_mid = np.zeros((0, 0), dtype=np.float32)
-        mid_valid = np.zeros((0, 0), dtype=bool)
-        mid_audit_mask = np.zeros((0, 0), dtype=bool)
-        mid_is_denser_audit = False
+        mean_band_raw = float(b_raw_map[valid].mean()) if valid.any() else 0.0
+        mean_band_rep = mean_band_raw
+        damping_stats: dict[str, Any] = {
+            "quality_iters": 0,
+            "hard_oob_iters": 0,
+            "hard_bounds_clean": True,
+            "within_checked_limits": True,
+            "subcell_checked": False,
+            "subcell_steps_per_cell": 0,
+            "direct_3d_checked": True,
+            "primary_checked_samples": 0,
+            "subcell_checked_samples": 0,
+            "checked_samples": 0,
+            "residual_lobe_violations": 0,
+            "residual_band_violations": 0,
+            "residual_vcross_violations": 0,
+            "residual_oob_violations": 0,
+            "residual_uncovered_violations": 0,
+            "checked_sample_on20_drop_pct": 0.0,
+            "checked_sample_vcross_pct": 0.0,
+        }
         if valid.any():
             dz_stored_lvl = _sample_native_to_stored(
                 np.where(valid, dz_final, 0.0).astype(np.float32), H_orig, W_orig, 1
@@ -1246,271 +1926,46 @@ def _verify_and_repair_tifxyz_locked(
                 0.0,
             ).astype(np.float32)
 
-            safe_lo = np.minimum(dz_lo, 0.0)
-            safe_hi = np.maximum(dz_hi, 0.0)
-            mask_orig_u8 = np.ascontiguousarray(ok_orig, dtype=np.uint8)
-            rep_bic_xyz = orig_bic_xyz.copy()
-
-            # When the native grid has fewer than 4 sub-steps per stored cell along either axis
-            # (e.g. coarse --uv-step, zarr_level > 0, or max_native_side cap), evaluate an auxiliary
-            # sub-cell bicubic grid (up to 4x/cell) for corridor, scan bounds, direct 3D band score,
-            # and tile coverage so interior points between stored vertices can never drop off-sheet.
-            need_mid_r = H_orig >= 2 and H < 4 * (H_orig - 1) + 1
-            need_mid_c = W_orig >= 2 and W < 4 * (W_orig - 1) + 1
-            has_mid_check = need_mid_r or need_mid_c
-            b_raw_mid = np.zeros((0, 0), dtype=np.float32)
-            b_rep_mid = np.zeros((0, 0), dtype=np.float32)
-            mid_valid = np.zeros((0, 0), dtype=bool)
-            mid_is_denser_audit = False
-            if has_mid_check:
-                n_r8 = (8 * (H_orig - 1) + 1) if need_mid_r else H_orig
-                n_c8 = (8 * (W_orig - 1) + 1) if need_mid_c else W_orig
-                n_r4 = (4 * (H_orig - 1) + 1) if need_mid_r else H_orig
-                n_c4 = (4 * (W_orig - 1) + 1) if need_mid_c else W_orig
-                n_r2 = (2 * (H_orig - 1) + 1) if need_mid_r else H_orig
-                n_c2 = (2 * (W_orig - 1) + 1) if need_mid_c else W_orig
-                if n_r8 * n_c8 <= 1_048_576:
-                    rm_1d = np.linspace(0.0, float(H_orig - 1), n_r8, dtype=np.float32)
-                    cm_1d = np.linspace(0.0, float(W_orig - 1), n_c8, dtype=np.float32)
-                    mid_is_denser_audit = (n_r8 * n_c8) > (H * W)
-                elif n_r4 * n_c4 <= 4_194_304:
-                    rm_1d = np.linspace(0.0, float(H_orig - 1), n_r4, dtype=np.float32)
-                    cm_1d = np.linspace(0.0, float(W_orig - 1), n_c4, dtype=np.float32)
-                    mid_is_denser_audit = (n_r4 * n_c4) > (H * W)
-                elif n_r2 * n_c2 <= 16_777_216:
-                    rm_1d = np.linspace(0.0, float(H_orig - 1), n_r2, dtype=np.float32)
-                    cm_1d = np.linspace(0.0, float(W_orig - 1), n_c2, dtype=np.float32)
-                    mid_is_denser_audit = (n_r2 * n_c2) > (H * W)
-                else:
-                    rm_1d = (np.arange(H_orig - 1, dtype=np.float32) + 0.5) if need_mid_r else np.arange(H_orig, dtype=np.float32)
-                    cm_1d = (np.arange(W_orig - 1, dtype=np.float32) + 0.5) if need_mid_c else np.arange(W_orig, dtype=np.float32)
-                    mid_is_denser_audit = False
-                rows_m = np.ascontiguousarray(rm_1d[:, None].repeat(cm_1d.size, axis=1), dtype=np.float32)
-                cols_m = np.ascontiguousarray(cm_1d[None, :].repeat(rm_1d.size, axis=0), dtype=np.float32)
-                orig_mid_xyz, orig_mid_ok, orig_mid_nrm = surf_orig.points_at(
-                    rows_m, cols_m, interpolation="bicubic", normals=True
-                )
-                orig_mid_xyz = np.asarray(orig_mid_xyz, dtype=np.float32)
-                orig_mid_nrm = np.asarray(orig_mid_nrm, dtype=np.float32)
-                map_x_m = np.ascontiguousarray(cols_m * (float(max(W - 1, 0)) / float(max(W_orig - 1, 1))), dtype=np.float32)
-                map_y_m = np.ascontiguousarray(rows_m * (float(max(H - 1, 0)) / float(max(H_orig - 1, 1))), dtype=np.float32)
-                mx_lvl = (orig_mid_xyz[..., 0].astype(np.float64) - off_x) / sc_x
-                my_lvl = (orig_mid_xyz[..., 1].astype(np.float64) - off_y) / sc_y
-                mz_lvl = (orig_mid_xyz[..., 2].astype(np.float64) - off_z) / sc_z
-                # Never drop in-scan sub-cell points near a scan/coverage boundary via coarse-mask interpolation:
-                # evaluate every in-scan bicubic point, and freeze [0, 0] corridor where coarse coverage is incomplete.
-                mid_valid = (
-                    np.asarray(orig_mid_ok, dtype=bool)
-                    & valid_tifxyz_mask(orig_mid_xyz[..., 0], orig_mid_xyz[..., 1], orig_mid_xyz[..., 2])
-                    & (mx_lvl >= 0.0) & (mx_lvl <= x_max_lvl)
-                    & (my_lvl >= 0.0) & (my_lvl <= y_max_lvl)
-                    & (mz_lvl >= 0.0) & (mz_lvl <= z_max_lvl)
-                )
-                mid_has_corridor = mid_valid & (
-                    cv2.remap(valid.astype(np.float32), map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) > 0.99
-                )
-                safe_lo_m_raw = cv2.remap(safe_lo, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                safe_hi_m_raw = cv2.remap(safe_hi, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                nx_m_ref = cv2.remap(nx, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                ny_m_ref = cv2.remap(ny, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                nz_m_ref = cv2.remap(nz, map_x_m, map_y_m, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                nm_fin = mid_valid & np.isfinite(orig_mid_nrm).all(axis=-1)
-                nm_len = np.sqrt(np.where(nm_fin, np.sum(orig_mid_nrm**2, axis=-1), 0.0))
-                nm_ok = nm_fin & (nm_len > 1e-6)
-                nx_m = np.where(nm_ok, orig_mid_nrm[..., 0] / np.maximum(nm_len, 1e-6), nx_m_ref)
-                ny_m = np.where(nm_ok, orig_mid_nrm[..., 1] / np.maximum(nm_len, 1e-6), ny_m_ref)
-                nz_m = np.where(nm_ok, orig_mid_nrm[..., 2] / np.maximum(nm_len, 1e-6), nz_m_ref)
-                if nm_ok.any():
-                    if float(np.median(nx_m[nm_ok] * nx_m_ref[nm_ok] + ny_m[nm_ok] * ny_m_ref[nm_ok] + nz_m[nm_ok] * nz_m_ref[nm_ok])) < 0.0:
-                        nx_m, ny_m, nz_m = -nx_m, -ny_m, -nz_m
-                b_raw_mid_dir, cov_raw_mid = _sample_b_at_world_xyz(
-                    orig_mid_xyz, mid_valid, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
-                )
-                mid_corridor_ok = mid_has_corridor & cov_raw_mid
-                safe_lo_m = np.where(mid_corridor_ok, safe_lo_m_raw, 0.0).astype(np.float32)
-                safe_hi_m = np.where(mid_corridor_ok, safe_hi_m_raw, 0.0).astype(np.float32)
-                mid_audit_mask = mid_valid & cov_raw_mid
-                b_raw_mid = np.where(mid_audit_mask, b_raw_mid_dir, 0.0).astype(np.float32)
-                b_rep_mid = b_raw_mid.copy()
-
-            prev_rep_bic_xyz: np.ndarray | None = None
-            b_rep_dir = np.zeros((H, W), dtype=np.float32)
-            cov_rep = np.zeros((H, W), dtype=bool)
-            prev_rep_mid_xyz: np.ndarray | None = None
-            b_rep_mid_dir = np.zeros(mid_valid.shape, dtype=np.float32)
-            cov_rep_mid = np.zeros(mid_valid.shape, dtype=bool)
-
-            for it_damp in range(28):
-                dz_l0 = dz_stored_lvl * level_scale
-                x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, x_min_l0, x_max_l0), x_orig), -1.0).astype(np.float32)
-                y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, y_min_l0, y_max_l0), y_orig), -1.0).astype(np.float32)
-                z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, z_min_l0, z_max_l0), z_orig), -1.0).astype(np.float32)
-
-                xyz_rep_o = np.ascontiguousarray(np.stack([x_rep_o, y_rep_o, z_rep_o], axis=-1), dtype=np.float32)
-                rep_surf = tifxyz.Surface(xyz_rep_o, mask=mask_orig_u8, scale=surf_orig.scale)
-                rep_bic_xyz, rep_bic_ok = rep_surf.points_at(rows_q, cols_q, interpolation="bicubic")
-                rep_bic_xyz = np.asarray(rep_bic_xyz, dtype=np.float32)
-                use_bic = valid & np.asarray(rep_bic_ok, dtype=bool)
-                dz_eff_lvl = np.where(
-                    use_bic,
-                    (
-                        (rep_bic_xyz[..., 0] - orig_bic_xyz[..., 0]) * nx
-                        + (rep_bic_xyz[..., 1] - orig_bic_xyz[..., 1]) * ny
-                        + (rep_bic_xyz[..., 2] - orig_bic_xyz[..., 2]) * nz
-                    )
-                    / level_scale,
-                    0.0,
-                ).astype(np.float32)
-
-                # Incrementally resample 3D Atlas tiles only on changed pixels after iteration 0
-                if prev_rep_bic_xyz is None:
-                    b_rep_dir, cov_rep = _sample_b_at_world_xyz(
-                        rep_bic_xyz, use_bic, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
-                    )
-                else:
-                    changed = use_bic & np.any(rep_bic_xyz != prev_rep_bic_xyz, axis=-1)
-                    if changed.any():
-                        b_chg, cov_chg = _sample_b_at_world_xyz(
-                            rep_bic_xyz, changed, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
-                        )
-                        b_rep_dir[changed] = b_chg[changed]
-                        cov_rep[changed] = cov_chg[changed]
-                    if (~use_bic).any():
-                        b_rep_dir[~use_bic] = 0.0
-                        cov_rep[~use_bic] = False
-                prev_rep_bic_xyz = rep_bic_xyz.copy()
-
-                moved_3d = use_bic & (np.sum((rep_bic_xyz - orig_bic_xyz) ** 2, axis=-1) > 1e-10)
-                b_rep_map = np.where(
-                    cov_rep,
-                    b_rep_dir,
-                    np.where(~moved_3d, b_raw_map, 0.0),
-                ).astype(np.float32)
-
-                bad_corr = use_bic & (
-                    (dz_eff_lvl < safe_lo - 0.05) | (dz_eff_lvl > safe_hi + 0.05)
-                )
-                bad_oob = use_bic & (
-                    ((rep_bic_xyz[..., 0] < x_min_l0) & (rep_bic_xyz[..., 0] < orig_bic_xyz[..., 0]))
-                    | ((rep_bic_xyz[..., 0] > x_max_l0) & (rep_bic_xyz[..., 0] > orig_bic_xyz[..., 0]))
-                    | ((rep_bic_xyz[..., 1] < y_min_l0) & (rep_bic_xyz[..., 1] < orig_bic_xyz[..., 1]))
-                    | ((rep_bic_xyz[..., 1] > y_max_l0) & (rep_bic_xyz[..., 1] > orig_bic_xyz[..., 1]))
-                    | ((rep_bic_xyz[..., 2] < z_min_l0) & (rep_bic_xyz[..., 2] < orig_bic_xyz[..., 2]))
-                    | ((rep_bic_xyz[..., 2] > z_max_l0) & (rep_bic_xyz[..., 2] > orig_bic_xyz[..., 2]))
-                )
-                bad_band = use_bic & (b_raw_map >= valley_thr) & (b_rep_map < valley_thr) & (b_rep_map < b_raw_map - 1e-4)
-                bad_uncovered = moved_3d & (~cov_rep)
-                bad = bad_corr | bad_oob | bad_band | bad_uncovered
-
-                rf_parts: list[np.ndarray] = []
-                cf_parts: list[np.ndarray] = []
-                if bad.any():
-                    bi, bj = np.where(bad)
-                    rf_parts.append(rows_q[bi, bj])
-                    cf_parts.append(cols_q[bi, bj])
-
-                if has_mid_check:
-                    rep_mid_xyz, rep_mid_ok = rep_surf.points_at(rows_m, cols_m, interpolation="bicubic")
-                    rep_mid_xyz = np.asarray(rep_mid_xyz, dtype=np.float32)
-                    use_mid = mid_valid & np.asarray(rep_mid_ok, dtype=bool)
-                    dz_mid_lvl = np.where(
-                        use_mid,
-                        (
-                            (rep_mid_xyz[..., 0] - orig_mid_xyz[..., 0]) * nx_m
-                            + (rep_mid_xyz[..., 1] - orig_mid_xyz[..., 1]) * ny_m
-                            + (rep_mid_xyz[..., 2] - orig_mid_xyz[..., 2]) * nz_m
-                        )
-                        / level_scale,
-                        0.0,
-                    ).astype(np.float32)
-                    if prev_rep_mid_xyz is None:
-                        b_rep_mid_dir, cov_rep_mid = _sample_b_at_world_xyz(
-                            rep_mid_xyz, use_mid, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
-                        )
-                    else:
-                        changed_m = use_mid & np.any(rep_mid_xyz != prev_rep_mid_xyz, axis=-1)
-                        if changed_m.any():
-                            bm_chg, covm_chg = _sample_b_at_world_xyz(
-                                rep_mid_xyz, changed_m, scale_zyx, offset_zyx, (Z_vol, Y_vol, X_vol), tile_cache, side=side, ray_m=ray_m
-                            )
-                            b_rep_mid_dir[changed_m] = bm_chg[changed_m]
-                            cov_rep_mid[changed_m] = covm_chg[changed_m]
-                        if (~use_mid).any():
-                            b_rep_mid_dir[~use_mid] = 0.0
-                            cov_rep_mid[~use_mid] = False
-                    prev_rep_mid_xyz = rep_mid_xyz.copy()
-
-                    moved_mid_3d = use_mid & (np.sum((rep_mid_xyz - orig_mid_xyz) ** 2, axis=-1) > 1e-10)
-                    b_rep_mid = np.where(
-                        cov_rep_mid,
-                        b_rep_mid_dir,
-                        np.where(~moved_mid_3d, b_raw_mid, 0.0),
-                    ).astype(np.float32)
-                    bad_mid_corr = use_mid & ((dz_mid_lvl < safe_lo_m - 0.05) | (dz_mid_lvl > safe_hi_m + 0.05))
-                    bad_mid_oob = use_mid & (
-                        ((rep_mid_xyz[..., 0] < x_min_l0) & (rep_mid_xyz[..., 0] < orig_mid_xyz[..., 0]))
-                        | ((rep_mid_xyz[..., 0] > x_max_l0) & (rep_mid_xyz[..., 0] > orig_mid_xyz[..., 0]))
-                        | ((rep_mid_xyz[..., 1] < y_min_l0) & (rep_mid_xyz[..., 1] < orig_mid_xyz[..., 1]))
-                        | ((rep_mid_xyz[..., 1] > y_max_l0) & (rep_mid_xyz[..., 1] > orig_mid_xyz[..., 1]))
-                        | ((rep_mid_xyz[..., 2] < z_min_l0) & (rep_mid_xyz[..., 2] < orig_mid_xyz[..., 2]))
-                        | ((rep_mid_xyz[..., 2] > z_max_l0) & (rep_mid_xyz[..., 2] > orig_mid_xyz[..., 2]))
-                    )
-                    bad_mid_band = (
-                        use_mid & cov_raw_mid & (b_raw_mid >= valley_thr) & (b_rep_mid < valley_thr) & (b_rep_mid < b_raw_mid - 1e-4)
-                    )
-                    bad_mid_uncovered = moved_mid_3d & (~cov_rep_mid)
-                    bad_mid = bad_mid_corr | bad_mid_oob | bad_mid_band | bad_mid_uncovered
-                    if bad_mid.any():
-                        mi, mj = np.where(bad_mid)
-                        rf_parts.append(rows_m[mi, mj])
-                        cf_parts.append(cols_m[mi, mj])
-
-                if not rf_parts:
-                    break
-                if not np.any(dz_stored_lvl != 0.0):
-                    break
-
-                rf = np.concatenate(rf_parts) if len(rf_parts) > 1 else rf_parts[0]
-                cf = np.concatenate(cf_parts) if len(cf_parts) > 1 else cf_parts[0]
-                r0 = np.clip(np.floor(rf).astype(np.int32), 0, H_orig - 1)
-                c0 = np.clip(np.floor(cf).astype(np.int32), 0, W_orig - 1)
-                tr = (rf - r0).astype(np.float32)
-                tc = (cf - c0).astype(np.float32)
-                tr2, tr3 = tr * tr, tr * tr * tr
-                tc2, tc3 = tc * tc, tc * tc * tc
-                wr = (
-                    -0.5 * tr + tr2 - 0.5 * tr3,
-                    1.0 - 2.5 * tr2 + 1.5 * tr3,
-                    0.5 * tr + 2.0 * tr2 - 1.5 * tr3,
-                    -0.5 * tr2 + 0.5 * tr3,
-                )
-                wc = (
-                    -0.5 * tc + tc2 - 0.5 * tc3,
-                    1.0 - 2.5 * tc2 + 1.5 * tc3,
-                    0.5 * tc + 2.0 * tc2 - 1.5 * tc3,
-                    -0.5 * tc2 + 0.5 * tc3,
-                )
-                bad_v_hi = np.zeros((H_orig, W_orig), dtype=bool)
-                bad_v_all = np.zeros((H_orig, W_orig), dtype=bool)
-                for ir, dr in enumerate((-1, 0, 1, 2)):
-                    rr = np.clip(r0 + dr, 0, H_orig - 1)
-                    for ic, dc in enumerate((-1, 0, 1, 2)):
-                        cc = np.clip(c0 + dc, 0, W_orig - 1)
-                        w2 = np.abs(wr[ir] * wc[ic])
-                        hit_all = w2 > 1e-6
-                        if hit_all.any():
-                            bad_v_all[rr[hit_all], cc[hit_all]] = True
-                        hit_hi = w2 >= 0.08
-                        if hit_hi.any():
-                            bad_v_hi[rr[hit_hi], cc[hit_hi]] = True
-                if it_damp < 10 and np.any(bad_v_hi & (dz_stored_lvl != 0.0)):
-                    dz_stored_lvl = np.where(bad_v_hi, dz_stored_lvl * 0.65, dz_stored_lvl).astype(np.float32)
-                elif it_damp < 20:
-                    dz_stored_lvl = np.where(bad_v_all, dz_stored_lvl * 0.5, dz_stored_lvl).astype(np.float32)
-                elif it_damp < 26:
-                    dz_stored_lvl = np.where(bad_v_all, 0.0, dz_stored_lvl).astype(np.float32)
-                else:
-                    dz_stored_lvl.fill(0.0)
+            (
+                dz_stored_lvl,
+                dz_eff_lvl,
+                rep_bic_xyz,
+                b_rep_map,
+                mean_band_raw,
+                mean_band_rep,
+                damping_stats,
+            ) = _damp_stored_offsets_bicubic(
+                dz_stored_lvl,
+                surf_orig=surf_orig,
+                x_orig=x_orig,
+                y_orig=y_orig,
+                z_orig=z_orig,
+                nx_orig=nx_orig,
+                ny_orig=ny_orig,
+                nz_orig=nz_orig,
+                ok_orig=ok_orig,
+                in_scan_v=in_scan_v,
+                orig_bic_xyz=orig_bic_xyz,
+                rows_q=rows_q,
+                cols_q=cols_q,
+                nx=nx,
+                ny=ny,
+                nz=nz,
+                b_raw_map=b_raw_map,
+                lobe_lo=lobe_lo,
+                lobe_hi=lobe_hi,
+                valid=valid,
+                max_off=max_off,
+                valley_thr=valley_thr,
+                scale_zyx=scale_zyx,
+                offset_zyx=offset_zyx,
+                vol_shape=(Z_vol, Y_vol, X_vol),
+                vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
+                vol_max_l0=(z_max_l0, y_max_l0, x_max_l0),
+                tile_cache=tile_cache,
+                side=side,
+                ray_m=ray_m,
+            )
 
             xyz_rep_lvl = np.ascontiguousarray(
                 np.stack(
@@ -1543,12 +1998,6 @@ def _verify_and_repair_tifxyz_locked(
     valid_vertex_pct = float(valid.sum() / max(int(ok.sum()), 1) * 100.0)
     pct_on_sheet_2vx = float((has_band_sig & (abs_drift_all <= 2.0)).sum() / valid.sum() * 100.0) if valid.any() else 0.0
     pct_drifted_45vx = float((has_band_sig & (abs_drift_all > 4.5)).sum() / valid.sum() * 100.0) if valid.any() else 0.0
-    if valid.any() and mid_is_denser_audit and mid_audit_mask.any():
-        mean_band_raw = float(b_raw_mid[mid_audit_mask].mean())
-        mean_band_rep = float(b_rep_mid[mid_audit_mask].mean())
-    else:
-        mean_band_raw = float(b_raw_map[valid].mean()) if valid.any() else 0.0
-        mean_band_rep = float(b_rep_map[valid].mean()) if valid.any() else 0.0
     aff_mean = float((aff_sum / denom)[valid].mean()) if (has_aff and valid.any()) else None
 
     if not scale_res["pr2686_pass"]:
@@ -1582,7 +2031,17 @@ def _verify_and_repair_tifxyz_locked(
         "mean_3d_same_sheet_affinity": round(aff_mean, 4) if aff_mean is not None else None,
         "g3_hv_recto_span": round(hv_span, 2),
         "dominant_fiber_tilt_deg": round(tilt_deg, 1),
+        "damping": damping_stats,
     }
+    if not damping_stats["within_checked_limits"]:
+        print(
+            "[fix_airgaps] WARNING: damping residuals exceeded checked thresholds "
+            f"(hard_bounds_clean={damping_stats['hard_bounds_clean']}, "
+            f"checked_on20_drop_pct={damping_stats['checked_sample_on20_drop_pct']}, "
+            f"checked_vcross_pct={damping_stats['checked_sample_vcross_pct']}).",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _norm8(a: np.ndarray) -> np.ndarray:
         nz_a = a[a > 0]
@@ -1626,19 +2085,29 @@ def _verify_and_repair_tifxyz_locked(
         atomic_write(out_dir / "same_sheet_report.json", (json.dumps(rep_doc, indent=2) + "\n").encode("utf-8"))
 
     if fix and valid.any() and scale_res["pr2686_pass"]:
-        report_with_export = dict(report, repaired_tifxyz=str(dst_tdir))
-        export_repaired_tifxyz(
-            tdir,
-            dst_tdir,
-            dz_stored_lvl * level_scale,
-            report,
-            uv_step=1,
-            vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
-            vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
-            _before_publish=lambda: _write_diagnostics(report_with_export),
-            _locked=True,
-        )
-        report["repaired_tifxyz"] = str(dst_tdir)
+        if not damping_stats["hard_bounds_clean"]:
+            print(
+                "[fix_airgaps] ERROR: refusing to export repaired .tifxyz because hard scan-bounds / coverage "
+                f"violations remain (oob={damping_stats['residual_oob_violations']}, "
+                f"uncovered={damping_stats['residual_uncovered_violations']}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            _write_diagnostics(report)
+        else:
+            report_with_export = dict(report, repaired_tifxyz=str(dst_tdir))
+            export_repaired_tifxyz(
+                tdir,
+                dst_tdir,
+                dz_stored_lvl * level_scale,
+                report,
+                uv_step=1,
+                vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
+                vol_min_l0=(z_min_l0, y_min_l0, x_min_l0),
+                _before_publish=lambda: _write_diagnostics(report_with_export),
+                _locked=True,
+            )
+            report["repaired_tifxyz"] = str(dst_tdir)
     else:
         _write_diagnostics(report)
     return report
