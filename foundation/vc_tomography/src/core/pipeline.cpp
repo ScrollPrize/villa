@@ -1024,7 +1024,7 @@ ChunkScan SliceReconstructor::Impl::chunk_geometry(std::size_t s, int lo, int hi
     return c;
 }
 
-SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::pair<int, int>>& chunks) {
+SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::pair<int, int>>& chunks, std::int64_t max_held) {
     Impl& I = *impl_;
     for (std::size_t j = I.plan_at; j < I.plan_release.size(); ++j)  // what an earlier plan still holds
         for (std::size_t s = 0; s < I.scans.size(); ++s)
@@ -1033,7 +1033,13 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
     I.plan_release.assign(chunks.size(), std::vector<std::vector<int>>(I.scans.size()));
     I.plan_at = 0;
     StreamPlan out;
-    std::vector<std::int64_t> change(chunks.size() + 1, 0);  // bytes held from chunk j on, less those let go before it
+    struct Wanted {   // a file worth holding: held from chunk `first` to `last`, saving `gain` bytes of transfer
+        std::size_t s;
+        int f, first, last;
+        std::int64_t size, gain;
+    };
+    std::vector<Wanted> wanted;
+    std::vector<std::size_t> planned;   // the scans with remote files
     const int m = I.margin, z_pad = I.z_pad;
     constexpr std::int64_t request_cost = std::int64_t{1} << 20;  // a request, in bytes of transfer
     for (std::size_t s = 0; s < I.scans.size(); ++s) {
@@ -1072,22 +1078,36 @@ SliceReconstructor::StreamPlan SliceReconstructor::plan(const std::vector<std::p
                 if (fresh) cost[f] += fresh * row_bytes + request_cost;
             }
         }
-        std::vector<int> keep;
+        planned.push_back(s);
         for (int f = 0; f < n_files; ++f) {
             if (first[f] < 0) continue;
             const std::int64_t size = sd.reader->stored_bytes(f);
             if (cost[f] < size) continue;
-            keep.push_back(f);
-            ++out.files;
-            out.bytes += size;
-            change[static_cast<std::size_t>(first[f])] += size;
-            change[static_cast<std::size_t>(last[f]) + 1] -= size;
-            I.plan_release[static_cast<std::size_t>(last[f])][s].push_back(f);
+            wanted.push_back({s, f, first[f], last[f], size, cost[f] - size});
+            ++out.wanted_files;
+            out.wanted_bytes += size;
         }
-        sd.reader->keep_whole(keep);
     }
-    std::int64_t held = 0;
-    for (std::size_t j = 0; j < chunks.size(); ++j) out.peak_bytes = std::max(out.peak_bytes, held += change[j]);
+    // the most transfer saved per byte held first (ties: in the order of the scans and files), each where it fits
+    std::stable_sort(wanted.begin(), wanted.end(), [](const Wanted& a, const Wanted& b) {
+        return static_cast<double>(a.gain) / static_cast<double>(a.size) > static_cast<double>(b.gain) / static_cast<double>(b.size);
+    });
+    std::vector<std::int64_t> held(chunks.size(), 0);   // bytes held while chunk j is reconstructed
+    std::vector<std::vector<int>> keep(I.scans.size());
+    for (const Wanted& w : wanted) {
+        const auto from = held.begin() + w.first, to = held.begin() + w.last + 1;
+        if (*std::max_element(from, to) > max_held - w.size) continue;
+        for (auto it = from; it != to; ++it) *it += w.size;
+        keep[w.s].push_back(w.f);
+        ++out.files;
+        out.bytes += w.size;
+        I.plan_release[static_cast<std::size_t>(w.last)][w.s].push_back(w.f);
+    }
+    for (std::size_t s : planned) {
+        std::sort(keep[s].begin(), keep[s].end());
+        I.scans[s].reader->keep_whole(keep[s]);
+    }
+    for (std::int64_t h : held) out.peak_bytes = std::max(out.peak_bytes, h);
     return out;
 }
 

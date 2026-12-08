@@ -335,6 +335,20 @@ def test_projections_from_a_remote_location(tmp_path, acquisition):
         # where the user names the stream directory, it is used, and left empty too
         _run(tmp_path / "remote", remote, *block[:-1], "named", "--stream_dir", str(tmp_path / "held"))
         assert not list((tmp_path / "held").iterdir())
+        # where the files worth holding take more than the stream directory may hold, fewer are held (none: every
+        # frame by byte ranges) and the slices are the same
+        for gb, held in ((0.75 * size / 2**30, 1), (0.0, 0)):   # (size: both files)
+            tag = f"room{held}"
+            p = _run(tmp_path / "remote", remote, *block[:-1], tag, "--stream_max_gb", str(gb))
+            out = p.stdout + p.stderr
+            assert f"({held} of the 2 worth holding" in out and "fit --stream_max_gb" in out, out
+            assert ("nothing is held on disk" in out) == (held == 0)
+            m = json.loads((tmp_path / "remote" / tag / "manifest.json").read_text())
+            assert m["remote"]["files_held"] == held
+            disk = sorted((tmp_path / "disk" / "block").rglob("z*.tif*"))
+            assert len(disk) == 6
+            for f in disk:
+                np.testing.assert_array_equal(tifffile.imread(tmp_path / "remote" / tag / f.relative_to(tmp_path / "disk" / "block")), tifffile.imread(f))
     # While a chunk waits for its frames the log says what has arrived (--fetch_report): on a slow connection, lines
     # of the files fetched whole and of the bytes, none of them once the slices come.
     with s3_server(proj.parent, delay=0.25) as url:

@@ -66,9 +66,11 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
   tool plans the run first: a frame file whose rows the run reads again and again is fetched whole into the stream
   directory when it is first needed, and deleted when the last chunk that reads it is done. A file is on disk only
   while later chunks of the same run still read it, and the stream directory is empty when the run ends (also
-  when it fails). The log says how many files will be held and how much disk they take at most; the run stops at
-  the start if the disk has less.
-- `--stream_dir DIR` sets the stream directory (default `OUT_ROOT/TAG/stream`). A run through a helix holds a few
+  when it fails). The log says how many files will be held and how much disk they take at most. At most the
+  stream directory's free space less 2 GiB is held at once (or `--stream_max_gb GIB`): where the files worth
+  holding would take more, those that save the most transfer per byte held are held and the others are read by
+  byte ranges (the log says how many of them fit).
+- `--stream_dir DIR` sets the stream directory (default `OUT_ROOT/TAG/stream`). A run through a helix may hold a few
   hundred GB at once (the files of every frame that sees the current chunk), so put it on a disk with room.
 - Short ranges are read by byte ranges alone: a file is held only when reading it by ranges would cost more than
   fetching it, counting each request as a mebibyte of transfer.
@@ -500,8 +502,8 @@ vol = r.reconstruct_heights(h, h + 32)                        # 32 slices from v
 
 `"PROJ"` may be a remote location (see [Reading the scans from S3](#reading-the-scans-from-s3)).
 From Python every remote read is by byte ranges unless the reconstructor is told what will be asked of it:
-`vc_tomography.set_stream_directory(DIR)`, then `SliceReconstructor.plan([(h_lo, h_hi), ...])` with the chunks in
-the order they will be reconstructed. `vc_tomography.remote_counts()` reports the requests made and what is held.
+`vc_tomography.set_stream_directory(DIR)`, then `SliceReconstructor.plan([(h_lo, h_hi), ...], max_held=None)` with
+the chunks in the order they will be reconstructed (`max_held`: the most bytes held at once). `vc_tomography.remote_counts()` reports the requests made and what is held.
 
 ## Limitations
 

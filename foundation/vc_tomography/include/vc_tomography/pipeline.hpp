@@ -4,6 +4,7 @@
 //   -> luminosity equalisation -> divide -> mend -> filter chain (filters.hpp; before / after -log) -> -log
 //   -> rebalance (half acquisition) -> ramp filter -> x balanced weights -> backprojection
 // Every stage is a separate kernel call with a CPU and a CUDA implementation.
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -303,13 +304,15 @@ class SliceReconstructor {
     // it, counted once, plus a mebibyte for each request (a frame's rows in a chunk), come to its size or more. A
     // file is thus held only while later chunks of the same plan are going to read it. The plan steers what is
     // held, never what is computed: chunks may differ from it, and are then read by ranges where nothing is held.
-    // Returns what will be held: the files, their bytes, and the most bytes held at once. A new plan replaces the
-    // old one (files it held are released).
+    // At most `max_held` bytes are held at once: of the files worth holding, those that save the most transfer per
+    // byte held go first, each only if the bytes held while it is fit (the others are read by ranges).
+    // Returns what will be held: the files, their bytes, and the most bytes held at once; and the files worth holding
+    // (`wanted_*`, what an unlimited plan would hold). A new plan replaces the old one (files it held are released).
     struct StreamPlan {
-        std::size_t files = 0;
-        std::int64_t bytes = 0, peak_bytes = 0;
+        std::size_t files = 0, wanted_files = 0;
+        std::int64_t bytes = 0, peak_bytes = 0, wanted_bytes = 0;
     };
-    StreamPlan plan(const std::vector<std::pair<int, int>>& chunks);
+    StreamPlan plan(const std::vector<std::pair<int, int>>& chunks, std::int64_t max_held = INT64_MAX);
 
     void reconstruct(int h_lo, int h_hi, const SliceOutput& out, ChunkDebug* debug = nullptr, const SliceRoi* roi = nullptr,
                      int next_lo = 0, int next_hi = 0, ProgressBar* progress = nullptr);
