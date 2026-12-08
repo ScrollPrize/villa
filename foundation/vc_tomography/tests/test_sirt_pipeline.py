@@ -195,6 +195,57 @@ def test_overlap_reused_without_read_ahead(tmp_path, device):
     vc_tomography.release_pinned_memory()
 
 
+def test_new_rows_read_ahead(tmp_path, device, monkeypatch):
+    """with read_ahead_gb too small for the next chunk's raw windows besides this one's, only the next chunk's rows
+    this one does not hold are read ahead (start_prefetch_rows), if they fit; the slices are those of chunks read
+    whole. Remote reads also in one stream (VC_TOMOGRAPHY_READ_STREAMS=1, the former single call). (The bytes
+    requested differ with the grouping of the reads: nearby ranges of a file are coalesced into one request.)"""
+    if device != "cuda":
+        pytest.skip("only the CUDA path reads ahead")
+    vc_tomography.set_stream_directory("")
+    with s3_server(tmp_path) as url:
+        for where, kw in ((None, dict(filters=[{"type": "paganin", "delta_beta": 1000.}], pixel_size_m=1e-5)),
+                          (url, dict(filters=[]))):
+            scan, *_ = helical_scan(tmp_path, url=where)
+            kw["backprojector"] = "fbp"
+            chunks = [(5, 7), (7, 9), (9, 11), (11, 12), (12, 14)]
+            following = lambda i: chunks[i + 1] if i + 1 < len(chunks) else None
+            r = recon(scan, device, **kw)
+            whole = {c: r.reconstruct(*c) for c in reversed(chunks)}   # (none follows the one held)
+            whole = np.concatenate([whole[c] for c in chunks])
+            assert np.abs(whole).max() > 0
+            del r
+
+            def run(budget):
+                r = recon(scan, device, read_ahead_gb=budget, **kw)
+                return [r.reconstruct(*c, next=following(i), timing=True) for i, c in enumerate(chunks)]
+
+            reused = run(0.0)   # (nothing fits: the overlap is reused when each chunk's turn comes)
+            assert all(g["seconds"].get("stat_rows_ahead", 0) == 0 for g in reused)
+            np.testing.assert_array_equal(np.concatenate([g["slices"] for g in reused]), whole)
+            seen = set()
+            for budget in np.geomspace(1e-6, 1e-2, 41):
+                got = run(float(budget))
+                np.testing.assert_array_equal(np.concatenate([g["slices"] for g in got]), whole, err_msg=str(budget))
+                stats = [g["seconds"] for g in got]
+                rows = [st.get("stat_rows_ahead", 0) > 0 for st in stats]
+                assert not rows[0]
+                for i in range(1, len(stats)):   # (each chunk's read-ahead: decided by the one before)
+                    assert rows[i] == ("stat_read_ahead_skipped" in stats[i - 1] and "stat_rows_ahead_skipped" not in stats[i]), (i, stats)
+                if any(rows):
+                    if where and "rows" not in seen:
+                        monkeypatch.setenv("VC_TOMOGRAPHY_READ_STREAMS", "1")
+                        one = run(float(budget))
+                        monkeypatch.delenv("VC_TOMOGRAPHY_READ_STREAMS")
+                        np.testing.assert_array_equal(np.concatenate([g["slices"] for g in one]), whole)
+                    seen.add("rows")
+                if any("stat_read_ahead" in st for st in stats):
+                    seen.add("whole")
+            assert seen == {"rows", "whole"}, (where, seen)   # (budgets with new rows ahead, and with whole windows)
+    vc_tomography.set_stream_directory("")
+    vc_tomography.release_pinned_memory()
+
+
 def test_log_before_fractional_vertical_rebinning(tmp_path, device):
     scan, angles, z, raw = helical_scan(tmp_path, row_pattern=True)
     h = 7
