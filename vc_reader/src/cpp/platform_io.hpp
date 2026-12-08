@@ -40,6 +40,23 @@ struct FileStat {
 
 #ifdef _WIN32
 
+// Windows replaces a file in two steps, and in between, rarely but then for up to a second, its
+// name opens nothing. replace_file holds this lock meanwhile, and open_file tries again under it.
+class RenameLock {
+public:
+    RenameLock(const std::filesystem::path& file, bool replaces);
+    ~RenameLock();
+    RenameLock(const RenameLock&) = delete;
+    RenameLock& operator=(const RenameLock&) = delete;
+
+    // Whether any process of this computer has replaced files, as far as is known.
+    bool found() const { return found_; }
+
+private:
+    void* mutex_ = nullptr;  // named, so shared between processes
+    bool found_ = false, locked_ = false;
+};
+
 // open(2). The descriptor is binary and not inherited, and the file is shared for
 // read, write and delete, so it can be renamed over or removed while open, as on POSIX.
 int open_file(const std::filesystem::path& path, int flags, int mode = 0644);
