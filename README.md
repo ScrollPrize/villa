@@ -90,24 +90,6 @@ Some tools ask for additional citations:
 
 Publications that use Vesuvius Challenge data must also cite the dataset; see [How to Cite](https://scrollprize.org/data#how-to-cite).
 
----
-
-## Deprecated
-
-### [thaumato-anakalyptor](deprecated/thaumato-anakalyptor/)
-A semi-automatic segmentation pipeline to extract papyrus sheets from CT scans of ancient scrolls.  
-Originally developed by [Julian Schilliger](https://github.com/schillij95). Superseded by [VC3D](volume-cartographer) and [lasagna](lasagna/).
-
-### [vesuvius-c](deprecated/vesuvius-c/)
-A single-header C library for accessing CT scans of ancient scrolls.
-
-### [crackle-viewer](deprecated/crackle-viewer/)
-A GUI tool to inspect and label ink on virtually unwrapped segments of ancient scrolls.  
-Originally developed by [Julian Schilliger](https://github.com/schillij95).
-
-### [discord_chatbot](deprecated/discord_chatbot/)
-A Retrieval-Augmented Generation chatbot for answering questions from Discord chat history.
-
 [licence-badge]: https://img.shields.io/github/license/ScrollPrize/villa?color=blue
 [licence-url]: https://github.com/ScrollPrize/villa/blob/main/LICENSE
 [stars-badge]: https://img.shields.io/github/stars/ScrollPrize/villa?style=social
