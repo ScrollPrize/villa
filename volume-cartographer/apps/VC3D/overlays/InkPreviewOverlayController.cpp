@@ -74,17 +74,32 @@ struct Sampled {
 
 } // namespace
 
-// A copy of the segmentation surface's grid taken on the GUI thread, which workers
-// sample while the user goes on editing the original. The copy has the stored
-// surface's origin (an origin moved in memory does not move the canvas); its layer
-// surface is built for one level of one volume at a time, on a worker. A level's layer
-// surface holds that volume's placement of the level, so another volume takes another
-// snapshot (which shares the copy of the grid).
-struct InkPreviewSnapshot {
+// A copy of a window of the segmentation surface's grid taken on the GUI thread, which
+// workers sample while the user goes on editing the original. The window holds the
+// vertices the requested pixels read (vc::renderGridWindow) and a margin, so the copy
+// costs the view, not the segment. A worker places it in a grid of the surface's size
+// whose other vertices are invalid: the stored surface's origin and canvas (an origin
+// moved in memory does not move the canvas), and the same values for the pixels inside
+// the window as the whole grid.
+struct InkPreviewGrid {
     std::string surfaceId;
     quint64 edit = 0;
-    std::string volumeId;
+    cv::Size size;  // the whole grid
+    cv::Vec2f scale;
+    std::vector<std::pair<int, int>> components;
+    cv::Rect window;  // in the grid
+    cv::Mat_<cv::Vec3f> points;  // the window's vertices
+    // Built from `points` on a worker; one worker samples at a time, so it needs no lock.
+    // The GUI thread never reads it.
     std::shared_ptr<const QuadSurface> surface;
+};
+
+// A grid's layer surface, built for one level of one volume at a time, on a worker. A
+// level's layer surface holds that volume's placement of the level, so another volume
+// takes another snapshot (which shares the grid).
+struct InkPreviewSnapshot {
+    std::shared_ptr<InkPreviewGrid> grid;
+    std::string volumeId;
     int level = 0;
     std::shared_ptr<const vc::RenderSurface> layers;
 };
@@ -118,20 +133,28 @@ Sampled sampleLayers(const std::shared_ptr<OpenedVolumes>& opened,
         if (array.meta.shape.size() != 3 || !sampleableType(array.meta.type)) {
             throw std::runtime_error("the live preview samples 3-D uint8 or uint16 volumes");
         }
-        // One worker samples at a time, so the snapshot's layer surface needs no lock.
+        // One worker samples at a time, so the snapshot's grid and layer surface need no lock.
+        InkPreviewGrid& grid = *snapshot->grid;
+        if (!grid.surface) {
+            auto surface = std::make_shared<QuadSurface>(
+                new cv::Mat_<cv::Vec3f>(vc::renderGridWindowed(grid.points, grid.window.tl(), grid.size)), grid.scale);
+            surface->setComponents(grid.components);
+            grid.surface = std::move(surface);
+        }
         if (!snapshot->layers || snapshot->level != level) {
             snapshot->layers.reset();  // before the build: one level's surface at the peak
             snapshot->layers = std::make_shared<const vc::RenderSurface>(vc::renderSurface(
-                *snapshot->surface, vcr::grid::Interpolation::Bicubic, 1.0f, false, vcr::catalog::Affine{},
+                *grid.surface, vcr::grid::Interpolation::Bicubic, 1.0f, false, vcr::catalog::Affine{},
                 levelMap(opened_level, level)));
             snapshot->level = level;
         }
         const auto layers = snapshot->layers;
+        const auto surface = grid.surface;
         // The level alone: no coarser level, no GPU reader, and its placement is in `layers`.
         vcr::grid::Level plain;
         plain.array = array.array.get();
         plain.type = array.meta.type;
-        const cv::Mat stack = vc::sampleRenderLayers(*snapshot->surface, *layers, plain, canvas, pixels, offsets,
+        const cv::Mat stack = vc::sampleRenderLayers(*surface, *layers, plain, canvas, pixels, offsets,
                                                      false, cancel.get());
         out.wide = stack.elemSize() == 2;
         out.voxels = QByteArray(reinterpret_cast<const char*>(stack.data),
@@ -792,37 +815,49 @@ void InkPreviewOverlayController::sampleNeed(const QRect& need)
         return;
     }
 
-    if (_snapshot && _snapshot->surfaceId == surface->id && _snapshot->edit == _edit &&
-        _snapshot->volumeId != _flight->frame.volumeId) {
-        // The same grid on another volume: its levels are placed differently.
-        auto snapshot = std::make_shared<InkPreviewSnapshot>();
-        snapshot->surfaceId = _snapshot->surfaceId;
-        snapshot->edit = _snapshot->edit;
-        snapshot->volumeId = _flight->frame.volumeId;
-        snapshot->surface = _snapshot->surface;
-        _snapshot = std::move(snapshot);
-    }
-    if (!_snapshot || _snapshot->surfaceId != surface->id || _snapshot->edit != _edit) {
+    const vc::RenderCanvas canvas = _flight->frame.canvas;
+    const cv::Rect pixels(need.x(), need.y(), need.width(), need.height());
+    const cv::Size gridSize = surface->gridSize();
+    // The vertices the pixels read. The canvas is the surface's (the key names its grid).
+    const cv::Rect reach = vc::renderGridWindow(canvas, pixels);
+    std::shared_ptr<InkPreviewGrid> grid = _snapshot ? _snapshot->grid : nullptr;
+    const bool current = grid && grid->surfaceId == surface->id && grid->edit == _edit && grid->size == gridSize &&
+                         grid->scale == surface->scale();
+    if (!current || (grid->window & reach) != reach) {
+        grid.reset();
         const cv::Mat_<cv::Vec3f>* points = static_cast<const QuadSurface&>(*surface).rawPointsPtr();
-        if (!points || points->empty()) {
+        if (!points || points->empty() || points->size() != gridSize || reach.empty()) {
             setStatus(tr("The surface has no points to sample."), true);
             finishFlight(false);
             return;
         }
-        auto copy = std::make_shared<QuadSurface>(new cv::Mat_<cv::Vec3f>(points->clone()), surface->scale());
-        copy->setComponents(surface->components());
+        // After an edit, the window and its size again on each side, so pans of up to a
+        // view reuse the copy. A view that leaves it before the next edit copies the whole
+        // grid: one more layer surface build per edit at most, not one per pan.
+        const cv::Rect whole(cv::Point(), gridSize);
+        const cv::Rect window =
+            current ? whole
+                    : cv::Rect(reach.x - reach.width, reach.y - reach.height, 3 * reach.width, 3 * reach.height) & whole;
+        auto copy = std::make_shared<InkPreviewGrid>();
+        copy->surfaceId = surface->id;
+        copy->edit = _edit;
+        copy->size = gridSize;
+        copy->scale = surface->scale();
+        copy->components = surface->components();
+        copy->window = window;
+        copy->points = (*points)(window).clone();
+        grid = std::move(copy);
+    }
+    if (!_snapshot || _snapshot->grid != grid || _snapshot->volumeId != _flight->frame.volumeId) {
+        // A new grid, or the same grid on another volume, whose levels are placed differently.
         auto snapshot = std::make_shared<InkPreviewSnapshot>();
-        snapshot->surfaceId = surface->id;
-        snapshot->edit = _edit;
+        snapshot->grid = std::move(grid);
         snapshot->volumeId = _flight->frame.volumeId;
-        snapshot->surface = std::move(copy);
         _snapshot = std::move(snapshot);
     }
 
     const quint64 id = _flight->id;
     const int level = _flight->frame.level;
-    const vc::RenderCanvas canvas = _flight->frame.canvas;
-    const cv::Rect pixels(need.x(), need.y(), need.width(), need.height());
     const auto offsets = layerOffsets();
     const auto cancel = _flight->cancel;
     const auto snapshot = _snapshot;
@@ -999,6 +1034,15 @@ std::optional<vc::RenderCanvas> InkPreviewOverlayController::canvasForTesting(Vo
     auto* surface = viewer ? dynamic_cast<QuadSurface*>(viewer->currentSurface()) : nullptr;
     const auto frame = surface ? frameFor(viewer, *surface) : std::nullopt;
     return frame ? std::optional<vc::RenderCanvas>(frame->canvas) : std::nullopt;
+}
+
+QRect InkPreviewOverlayController::copiedWindowForTesting() const
+{
+    if (!_snapshot || !_snapshot->grid) {
+        return {};
+    }
+    const cv::Rect w = _snapshot->grid->window;
+    return QRect(w.x, w.y, w.width, w.height);
 }
 
 std::optional<QRect> InkPreviewOverlayController::visibleRectForTesting(VolumeViewerBase* viewer) const

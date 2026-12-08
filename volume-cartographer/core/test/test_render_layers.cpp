@@ -207,6 +207,15 @@ TEST_CASE("windows sampled by sampleRenderLayers equal the same pixels of a vc_r
         const auto sample = [&](const cv::Rect& pixels, bool flip) {
             return bytesOf(vc::sampleRenderLayers(*surf, surface, level, canvas, pixels, offsets, flip));
         };
+        // A copy of the vertices `pixels` read, `halo` past their cells, placed in a grid of
+        // invalid vertices: what VC3D's live preview copies of a segment it edits.
+        const cv::Mat_<cv::Vec3f>& points = *surf->rawPointsPtr();
+        const auto sampleWindowed = [&](const cv::Rect& pixels, int halo) {
+            const cv::Rect reach = vc::renderGridWindow(canvas, pixels, halo);
+            QuadSurface part(vc::renderGridWindowed(points(reach).clone(), reach.tl(), points.size()), surf->scale());
+            const auto partLayers = vc::renderSurface(part, vcr::grid::Interpolation::Bicubic, 1.0f, false, {}, map);
+            return bytesOf(vc::sampleRenderLayers(part, partLayers, level, canvas, pixels, offsets, c.flip));
+        };
 
         // The hole on the canvas: the cells next to an invalid vertex have no point either.
         const cv::Vec2d a = canvas.gridToCanvas({double(kHole.x - 1), double(kHole.y - 1)});
@@ -231,6 +240,8 @@ TEST_CASE("windows sampled by sampleRenderLayers equal the same pixels of a vc_r
             const auto window = sample(w.pixels, c.flip);
             REQUIRE(window.size() == std::size_t(layers) * std::size_t(w.pixels.area()) * whole.element);
             CHECK_MESSAGE(window == windowOf(whole, w.pixels), name << ": " << w.what << " differs from the render");
+            CHECK_MESSAGE(sampleWindowed(w.pixels, vc::kRenderGridHalo) == window,
+                          name << ": " << w.what << " differs when only the vertices it reads are copied");
             const std::size_t empty = emptyPixels(window, layers), plane = window.size() / std::size_t(layers);
             CHECK_MESSAGE(empty < plane, name << ": " << w.what << " holds no data");
             if (w.empty) {
@@ -255,6 +266,26 @@ TEST_CASE("windows sampled by sampleRenderLayers equal the same pixels of a vc_r
                                               forward.begin() + std::ptrdiff_t(std::size_t(layers - 1 - k) * plane));
         CHECK(mirrored);
 
+        if (c.group == 0 && !c.wide && !c.flip && std::string(c.scale) == "1") {
+            // A small window copies a small part of the grid and reads the render's bytes;
+            // the control: without the halo the cells at the copy's edge lose the
+            // neighbors their derivatives read, and the window differs.
+            const cv::Rect small(150, 20, 40, 30);
+            const cv::Rect reach = vc::renderGridWindow(canvas, small);
+            CHECK(reach.area() * 2 < points.rows * points.cols);
+            CHECK((reach & cv::Rect(cv::Point(), points.size())) == reach);
+            // The reach covers the renderer's tile that holds the window: its middle
+            // pixel anchors the tile's volume indices.
+            CHECK(reach == vc::renderGridWindow(canvas, {vc::kRenderTile, 0, vc::kRenderTile, vc::kRenderTile}));
+            CHECK(vc::renderGridWindow(canvas, {}).empty());
+            CHECK(sampleWindowed(small, vc::kRenderGridHalo) == windowOf(whole, small));
+            const cv::Rect tile(vc::kRenderTile, 0, vc::kRenderTile, vc::kRenderTile);
+            const auto expected = windowOf(whole, tile);
+            CHECK(sampleWindowed(tile, vc::kRenderGridHalo) == expected);
+            CHECK(sampleWindowed(tile, 0) != expected);
+            CHECK_THROWS_AS((void)vc::renderGridWindowed(points(reach).clone(), {kCols - 2, 0}, points.size()),
+                            std::invalid_argument);
+        }
         if (c.group == 0 && !c.wide && !c.flip) {
             CHECK_THROWS_AS((void)sample({W - 10, 0, 11, 5}, false), std::invalid_argument);
             CHECK_THROWS_AS((void)sample({0, 0, 0, 5}, false), std::invalid_argument);

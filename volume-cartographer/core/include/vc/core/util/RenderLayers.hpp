@@ -100,4 +100,22 @@ void renderLayerPixels(const vcr::grid::Result& result, int layer, std::uint16_t
                                          const std::vector<float>& offsets, bool flipNormals = false,
                                          const std::atomic<bool>* cancel = nullptr);
 
+// Vertices that reach past a cell when sampling it: a bicubic Hermite patch reads its
+// corners' derivatives, and a corner's derivatives read its neighbors (one vertex), plus
+// one vertex of slack for the rounding of raster positions.
+inline constexpr int kRenderGridHalo = 2;
+
+// The grid vertices (x: column, y: row) that sampling the pixels `pixels` of `canvas`
+// reads: the cells under the renderer's tiles that hold the pixels (sampleRenderLayers
+// samples whole tiles, and each tile's middle point anchors its volume indices),
+// widened by `halo` vertices on every side and clipped to the grid. With the default halo, sampleRenderLayers over a grid whose
+// vertices outside the window are invalid (renderGridWindowed) gives the same values
+// for those pixels as over the whole grid. Empty when `pixels` is.
+[[nodiscard]] cv::Rect renderGridWindow(const RenderCanvas& canvas, const cv::Rect& pixels, int halo = kRenderGridHalo);
+
+// A grid of `grid` vertices holding `window` (a copy of those vertices of a surface's
+// grid) at `origin` and invalid vertices (-1, -1, -1) everywhere else: a surface with
+// the original's canvas, built from a small copy of it.
+[[nodiscard]] cv::Mat_<cv::Vec3f> renderGridWindowed(const cv::Mat_<cv::Vec3f>& window, cv::Point origin, cv::Size grid);
+
 }  // namespace vc

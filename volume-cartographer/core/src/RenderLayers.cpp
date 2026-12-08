@@ -115,6 +115,37 @@ void renderLayerPixels(const vcr::grid::Result& result, int layer, std::uint16_t
     vcr::display::toUint16(v, n, out);
 }
 
+cv::Rect renderGridWindow(const RenderCanvas& canvas, const cv::Rect& pixels, int halo)
+{
+    if (pixels.empty())
+        return {};
+    // sampleRenderLayers samples the renderer's whole tiles, and a tile reads its middle
+    // pixel's point as the reference of its volume indices: every pixel of those tiles.
+    const int tx0 = pixels.x / kRenderTile, ty0 = pixels.y / kRenderTile;
+    const int tx1 = (pixels.x + pixels.width - 1) / kRenderTile + 1, ty1 = (pixels.y + pixels.height - 1) / kRenderTile + 1;
+    const cv::Rect tiles = cv::Rect(tx0 * kRenderTile, ty0 * kRenderTile, (tx1 - tx0) * kRenderTile, (ty1 - ty0) * kRenderTile) &
+                           cv::Rect(cv::Point(), canvas.size);
+    // Pixel centers sit inside the tiles' canvas rectangle, whose corners map to the
+    // grid; a position's cell starts at its floor and ends one vertex later.
+    const cv::Vec2d a = canvas.canvasToGrid({double(tiles.x), double(tiles.y)});
+    const cv::Vec2d b = canvas.canvasToGrid({double(tiles.x + tiles.width), double(tiles.y + tiles.height)});
+    const auto lo = [halo](double v) { return int(std::max(-1.0e9, std::floor(v))) - halo; };
+    const auto hi = [halo](double v) { return int(std::min(1.0e9, std::floor(v))) + 2 + halo; };
+    const int x0 = lo(a[0]), y0 = lo(a[1]), x1 = hi(b[0]), y1 = hi(b[1]);
+    return cv::Rect(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)) & cv::Rect(cv::Point(), canvas.grid);
+}
+
+cv::Mat_<cv::Vec3f> renderGridWindowed(const cv::Mat_<cv::Vec3f>& window, cv::Point origin, cv::Size grid)
+{
+    const cv::Rect place(origin, window.size());
+    if ((place & cv::Rect(cv::Point(), grid)) != place)
+        throw std::invalid_argument("renderGridWindowed: the window is not inside the grid");
+    cv::Mat_<cv::Vec3f> out(grid, cv::Vec3f(-1.f, -1.f, -1.f));
+    if (!place.empty())
+        window.copyTo(out(place));
+    return out;
+}
+
 cv::Mat sampleRenderLayers(const QuadSurface& surf, const RenderSurface& surface, const vcr::grid::Level& level,
                            const RenderCanvas& canvas, const cv::Rect& pixels, const std::vector<float>& offsets,
                            bool flipNormals, const std::atomic<bool>* cancel)

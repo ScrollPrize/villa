@@ -41,6 +41,7 @@
 #include <QThread>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -810,6 +811,73 @@ TEST_CASE("after a switch to a volume whose levels are placed differently, the l
     CHECK(onB.body == directLayers(state, b.volume, *surface, 1, onB.rect));
     // The control: vol-a's placement on vol-b's data reads other voxels.
     CHECK(onB.body != directLayers(state, a.volume, *surface, 1, onB.rect));
+}
+
+TEST_CASE("after an edit a long segment copies only the vertices around the view, and samples what the whole grid samples")
+{
+    // 1,200 x 110 vertices at scale 1: a 1,200 x 110 canvas at level 0, six views wide.
+    // The surface winds back and forth across the volume and curves in depth, so a copy
+    // missing a vertex that a pixel's patch or its derivatives read would sample other bytes.
+    cv::Mat_<cv::Vec3f> points(110, 1200);
+    for (int r = 0; r < points.rows; ++r) {
+        for (int c = 0; c < points.cols; ++c) {
+            points(r, c) = cv::Vec3f(float(110.0 + 90.0 * std::sin(c * 0.01)), float(5 + r),
+                                     float(kSurfaceZ + 1.5 * std::sin(c * 0.05 + r * 0.03)));
+        }
+    }
+    auto surface = std::make_shared<QuadSurface>(points, cv::Vec2f(1.0f, 1.0f));
+    surface->id = "long-seg";
+    VolumeFixture data;
+    CState state;
+    FakeViewer viewer;
+    viewer.setCurrentSurface(surface);
+    viewer.setCurrentVolume(data.volume);
+    viewer.setCamera(1.0, QPointF(550.0, 55.0));  // surface x -550 to -350: the left end
+    state.setSurface("segmentation", surface, false, false);
+    RecordingServer server;
+
+    ProbePreviewController preview(&state);
+    preview.clientForTesting()->setServerUrl(server.url());
+    preview.setEnabled(true);
+    REQUIRE(waitFor([&] { return preview.health().has_value(); }));
+    preview.setLevelsForTesting("preview-volume", {{0, 1.0f, 9.0}});
+    preview.images(&viewer);
+    REQUIRE_MESSAGE(waitFor([&] { return server.count() == 1 && preview.statusText().startsWith("Model output"); }),
+                    preview.statusText().toStdString());
+    const auto left = server.upload(0);
+    const QRect leftCopy = preview.copiedWindowForTesting();
+    CHECK(left.body == directLayers(state, data.volume, *surface, 0, left.rect));
+    // The copy holds the vertices the upload reads and not the far end of the segment.
+    CHECK(leftCopy.contains(QRect(left.rect.x(), 0, left.rect.width(), 110)));
+    CHECK(leftCopy.right() < 1000);
+
+    // A pan to the right end before any edit: the whole grid is copied once, and later
+    // pans reuse it.
+    viewer.setCamera(1.0, QPointF(-350.0, 55.0));
+    preview.images(&viewer);
+    REQUIRE_MESSAGE(waitFor([&] { return server.count() == 2 && preview.statusText().startsWith("Model output"); }),
+                    preview.statusText().toStdString());
+    const auto right = server.upload(1);
+    const QRect rightCopy = preview.copiedWindowForTesting();
+    CHECK(right.body == directLayers(state, data.volume, *surface, 0, right.rect));
+    CHECK(rightCopy == QRect(0, 0, 1200, 110));
+    // Control: the right end's bytes are not the left end's.
+    CHECK(right.body != directLayers(state, data.volume, *surface, 0, right.rect.translated(-700, 0)));
+
+    // An edit in the view: the next sample copies the window again, at the new geometry.
+    (*surface->rawPointsPtr())(5, 1100)[2] += 2.0f;
+    state.setSurface("segmentation", surface, false, true);
+    preview.images(&viewer);
+    REQUIRE_MESSAGE(waitFor([&] { return server.count() == 3 && preview.statusText().startsWith("Model output"); }),
+                    preview.statusText().toStdString());
+    const auto edited = server.upload(2);
+    CHECK(edited.key != right.key);
+    CHECK(edited.body == directLayers(state, data.volume, *surface, 0, edited.rect));
+    CHECK(edited.body != right.body);
+    // After the edit, only the vertices around the view again.
+    const QRect editedCopy = preview.copiedWindowForTesting();
+    CHECK(editedCopy.contains(QRect(edited.rect.x(), 0, edited.rect.width(), 110)));
+    CHECK(editedCopy.left() > 200);
 }
 
 TEST_CASE("a view hidden before the settle timer fires starts no request, and asks again when shown")

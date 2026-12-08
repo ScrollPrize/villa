@@ -87,6 +87,8 @@ public:
     [[nodiscard]] std::optional<vc::RenderCanvas> canvasForTesting(VolumeViewerBase* viewer) const;
     [[nodiscard]] std::optional<QRect> visibleRectForTesting(VolumeViewerBase* viewer) const;
     [[nodiscard]] QRect requestedRectForTesting() const { return _lastRequested; }
+    // The grid vertices (columns, rows) the last sample copied; empty before the first.
+    [[nodiscard]] QRect copiedWindowForTesting() const;
     // Installs `pixels` (one byte per pixel) as the reply for canvas rectangle `rect`.
     void showForTesting(VolumeViewerBase* viewer, const QRect& rect, const cv::Mat_<uint8_t>& pixels);
     [[nodiscard]] InkPreviewClient* clientForTesting() const { return _client; }

@@ -95,15 +95,25 @@ error and nothing is sampled. For ink_9um (17 layers, patch 128), a square
 request at the full view budget on a uint16 volume, with a need that reaches
 127 pixels past it on every side, takes about 360 MB at the peak.
 
-The copy of the segment does not depend on the view: the first sample after
-each edit copies the whole grid on the GUI thread (12 bytes per vertex), and a
-worker then builds the layer surface of the chosen level from the copy (about
-46 bytes per vertex). For a segment of 12 million vertices that is about
-700 MB, about 0.1 s on the GUI thread and about 5 s on the worker, measured on
-one Linux build; the first preview after an edit of a large segment waits for
-it. One worker samples at a time: a request waits for a cancelled one's worker to
-finish. VC3D keeps one copy and the layer surface of one level, and releases them
-when the preview is turned off.
+VC3D copies only the part of the segment that a request reads: the grid
+vertices under the renderer's 128 px tiles that hold the rectangle the server
+asks for, two vertices past them for the reach of the bicubic patches
+(`vc::renderGridWindow`), and that window's own width and height again on each
+side, so pans of up to a view reuse the copy. The copy is taken on the GUI
+thread at the first sample after each edit, so its cost follows the view, not
+the segment: for a segment of 6.1 million vertices and a view at the view
+budget, about 0.2 ms instead of about 33 ms for the whole grid (one Linux
+build, median of five). A view that leaves the window before the next edit
+copies the whole grid once, which later pans reuse. A worker places it in a
+grid of the segment's size whose other vertices are invalid
+(`vc::renderGridWindowed`), which keeps the canvas and the renderer's tiles
+where they are and samples the same values for the pixels inside the window as
+the whole grid. The worker then builds the layer surface of the chosen level
+from that grid; its memory (about 58 bytes per vertex of the whole grid) and
+time still follow the segment's size, so an edit followed by a pan out of the
+window builds it twice. One worker samples at a time: a request waits for a
+cancelled one's worker to finish. VC3D keeps one copy and the layer surface of
+one level, and releases them when the preview is turned off.
 
 ## The reversed view
 
