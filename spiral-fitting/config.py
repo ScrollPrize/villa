@@ -26,6 +26,7 @@ _ENUMS = {
     "loss_gap_fine_residual_norm": ["l2", "l1"],
     "loss_gap_surface_smoothness_space": ["table", "slice"],
     "dt_target_mode": ["strip_median", "whole_object_quantile"],
+    "fiber_multiplier_families": ["H", "HV"],
     "spiral_outward_sense": ["CW", "ACW"],
 }
 
@@ -370,6 +371,7 @@ def _field_spec(key, default):
                     "theta_crossing_map_update_interval",
                     "dt_target_update_interval",
                     "fiber_dt_target_update_interval",
+                    "fiber_multiplier_update_interval",
                     "sample_count_fiber_ccs",
                 } else 0),
             maximum=(1_000_000 if key == "output_num_slices_for_visualization"
@@ -535,6 +537,17 @@ class Config:
         self.fiber_vertical_barrier_margin_voxels = 0.0
         self.fiber_vertical_barrier_free_voxels = 8.0
         self.fiber_vertical_barrier_pull_weight = 0.0
+        # An augmented Lagrangian on the fiber residuals (fiber_cc_loss): a
+        # multiplier per point (dimensionless; the term is lambda * r beside
+        # the Huber error), updated every `update_interval` steps from a full
+        # pass, lambda += step * r / delta, clamped to +-max. Horizontal
+        # points carry one; with families "HV" vertical points too, which
+        # the vertical barrier excludes (their loss is one-sided).
+        self.fiber_multiplier_enabled = False
+        self.fiber_multiplier_update_interval = 500
+        self.fiber_multiplier_step = 1.0
+        self.fiber_multiplier_max = 1.0
+        self.fiber_multiplier_families = "H"
         self.fiber_rejected_fraction_warn = 0.01
         self.fiber_label_step_mismatch_warn = 0.001
         self.track_min_sample_spacing = 20.0
@@ -689,6 +702,13 @@ class Config:
             raise ValueError("fiber_vertical_barrier_pull_weight must be in [0, 1]")
         if values["fiber_vertical_barrier_margin_voxels"] < 0 or values["fiber_vertical_barrier_free_voxels"] < 0:
             raise ValueError("fiber_vertical_barrier margin and free distances must be >= 0")
+        if values["fiber_multiplier_max"] <= 0:
+            raise ValueError("fiber_multiplier_max must be positive")
+        if (values["fiber_multiplier_enabled"] and values["fiber_multiplier_families"] == "HV"
+                and values["fiber_vertical_barrier_enabled"]):
+            raise ValueError(
+                "fiber_multiplier_families HV needs fiber_vertical_barrier_enabled off: the "
+                "barrier's vertical loss is one-sided and carries no multipliers")
         if values["model_gap_expander_capacity_windings"] < 3:
             raise ValueError(
                 "model_gap_expander_capacity_windings must be at least 3")

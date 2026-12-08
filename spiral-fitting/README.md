@@ -665,7 +665,37 @@ python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spira
 ```
 
 `--overrides` may change any loss or sampling setting and the gap lattice's
-own model keys, nothing else of the model.
+own model keys, nothing else of the model. `--train all` continues the whole
+loaded model instead (no new lattice, `--init warm`, the optimizer state
+kept), and `--train flow` does the same with the gap expander frozen. The
+report then also gives, before and after on fixed seeded samples, the
+symmetric Dirichlet, the dense-normals loss (unweighted; when the fit has
+one) and the largest component's fiber distances in fit voxels per family.
+
+`fiber_multiplier_enabled` (off by default) puts an augmented Lagrangian on
+the fiber residuals, so the flow and the gap table share the last voxels of
+correction a post-fit `pin_gap_table.py` would put in the table alone. Each
+carrying point (horizontal fibers; with `fiber_multiplier_families` `HV`
+vertical ones too, which needs `fiber_vertical_barrier_enabled` off) holds a
+multiplier λ, and its loss is `huber(r) + λ r` (r the residual in voxels).
+Every `fiber_multiplier_update_interval` steps, starting one interval after
+the option takes effect and only in the fiber DT phase, a full no-grad pass
+sets `λ ← clamp(λ + fiber_multiplier_step · r / δ, ±fiber_multiplier_max)`,
+δ the Huber delta in voxels, and logs the residuals and multipliers; points
+rejected by phase or without a target keep theirs. λ = 1 equals the pull of
+the Huber loss's linear tail, so a fiber that keeps disagreeing saturates at
+the bound rather than tearing the surface. The multipliers are not in the
+checkpoint (they restart at 0, as they do when the offsets or targets are
+reset, and per component when its whole-winding target changes); the final
+outputs include `fiber_multipliers_<suffix>.npz` (per point: λ, carrier and
+vertical flags, the last residual; per fiber: uuid and point count). With
+`refit_gap_table.py`:
+
+```sh
+python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spiral-inputs.json \
+  --cache cache-dir --out-dir auglag-run --steps 5000 --init warm --train all \
+  --overrides '{"fiber_multiplier_enabled": true, "fiber_multiplier_update_interval": 500}'
+```
 
 `splice_patches.py` splices patches into the outputs of a fit trained without
 them (the fibers-only fit, or a checkpoint `pin_gap_table.py` wrote from one),

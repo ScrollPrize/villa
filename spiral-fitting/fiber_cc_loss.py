@@ -33,6 +33,25 @@ alone, a vertical point being anywhere in the gap behind its sheet; a
 component without horizontal points uses the V_ONLY_QUANTILE of its vertical
 points (those nearest the sheet). The metrics keep the fixed offset.
 
+With fiber_multiplier_enabled (an augmented Lagrangian on the residuals)
+each point carrying a multiplier (every horizontal point; every vertical one
+too with fiber_multiplier_families "HV", which the vertical barrier excludes)
+holds a dimensionless lambda (FiberCCLoss.multiplier, 0 at the start), and
+its per-point term is huber(r) + lambda * r, r = s_vox - target * dr (the
+residual the loss charges, fixed offset included). Every
+fiber_multiplier_update_interval steps after the option takes effect (the
+first interval is the plain loss) a no-grad pass over every carrying point
+sets lambda <- clamp(lambda + fiber_multiplier_step * r / delta, +-
+fiber_multiplier_max), delta the Huber delta in voxels; a point that is not
+valid in that pass (phase rejected, or a non-largest component without a
+target) keeps its lambda. The pass runs only while the DT phase is on
+(loss_start_fiber_dt), when every point's target is the one the loss uses
+(c0 or T_CC); before it the term applies to the largest component's points
+only. The multipliers restart at 0 (and the plain interval with them) when
+the targets or offsets are reset (refill_vertical_offsets, reset_targets) or
+the carrying set changes; the points of a component whose T_CC changes in a
+refresh restart at 0. They are not in the checkpoint.
+
 The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
 (fiber_constraint_cut), which takes a mislabelled group out of the largest.
@@ -48,6 +67,7 @@ c0 = fiber_largest_cc_min_winding - n_low, so the innermost kept sheet is
 that winding.
 """
 import math
+import time
 
 import numpy as np
 import torch
@@ -347,6 +367,7 @@ class FiberCCLoss:
         self.other_point_cc = as_long(fiber_cc[fiber_local[others]])
         self.offset = None
         self.has_offsets = False
+        self.multiplier = None
         self.refill_vertical_offsets(config)
 
     @classmethod
@@ -398,8 +419,11 @@ class FiberCCLoss:
         self.reset_targets()
 
     def reset_targets(self):
+        """Drop the DT targets (recomputed at the next eligible step) and
+        the multipliers measured against them."""
         self.targets = None
         self.targets_iteration = None
+        self.drop_multipliers()
 
     # --- evaluation -------------------------------------------------------
 
@@ -451,16 +475,174 @@ class FiberCCLoss:
             targets[self.cc_is_largest] = float('nan')
         previous = self.targets
         has = torch.isfinite(targets)
+        reset = 0
         if previous is None:
             changed = None
         else:
             same = (torch.isfinite(previous) == has) & (~has | (previous == targets))
             changed = int((~same).sum())
+            if changed and self.multiplier is not None:
+                # A changed T_CC moves its points' residuals by whole turns:
+                # their multipliers start again.
+                moved = (~same)[self.multiplier_point_cc.long()]
+                reset = int(moved.sum())
+                self.multiplier[self.multiplier_index[moved].long()] = 0.0
         self.targets = targets
         self.targets_iteration = iteration
         self.log(f'fiber DT targets (step {iteration}): {int(has.sum()):,} of '
                  f'{self.num_cc - (self.largest_local >= 0):,} other components'
-                 + ('' if changed is None else f', {changed:,} changed'))
+                 + ('' if changed is None else f', {changed:,} changed')
+                 + (f' ({reset:,} multipliers reset)' if reset else ''))
+
+    # --- augmented-Lagrangian multipliers -------------------------------------
+
+    def drop_multipliers(self):
+        """Forget the multipliers; the next enabled step starts them at 0."""
+        self.multiplier = None
+        self.multiplier_carrier = None
+        self.multiplier_index = None
+        self.multiplier_point_cc = None
+        self.multiplier_families = None
+        self.multiplier_anchor = None
+        self.multiplier_updates = 0
+        self.multiplier_iteration = None
+
+    def multiplier_carriers(self, config):
+        """bool [num_points]: the points that carry a multiplier under
+        ``config`` (horizontals; verticals too with families HV and no
+        vertical barrier)."""
+        if config['fiber_multiplier_families'] == 'HV' and not self.vertical_barrier:
+            return torch.ones_like(self.vertical)
+        return ~self.vertical
+
+    def sync_multipliers(self, config):
+        """Allocate (zeros), keep or drop the multipliers as ``config`` asks."""
+        if not config['fiber_multiplier_enabled']:
+            if self.multiplier is not None:
+                self.drop_multipliers()
+            return
+        families = config['fiber_multiplier_families']
+        if self.multiplier is not None and self.multiplier_families == families:
+            return
+        self.drop_multipliers()
+        carrier = self.multiplier_carriers(config)
+        point_fiber = torch.repeat_interleave(
+            torch.arange(len(self.fiber_point_count), device=self.device),
+            torch.as_tensor(self.fiber_point_count, device=self.device))
+        point_cc = torch.as_tensor(self.fiber_cc, device=self.device)[point_fiber]
+        index = torch.nonzero(carrier).squeeze(-1)
+        self.multiplier = torch.zeros(self.num_points, dtype=torch.float32, device=self.device)
+        self.multiplier_carrier = carrier
+        # int32 to halve the resident size; widened per chunk.
+        self.multiplier_index = index.to(torch.int32)
+        self.multiplier_point_cc = point_cc[index].to(torch.int32)
+        self.multiplier_families = families
+
+    def multiplier_residuals(self, transform, dr):
+        """(residual, valid) over the carrying points (multiplier_index
+        order), no grad, in chunks: residual = s_vox - target * dr in spiral
+        voxels with the loss's targets (c0; T_CC for the others, invalid
+        without one) and fixed offsets; valid = phase accepted and a
+        target."""
+        residuals, masks = [], []
+        targets = self.targets
+        with torch.no_grad():
+            for begin in range(0, self.multiplier_index.numel(), CHUNK):
+                index = self.multiplier_index[begin:begin + CHUNK].long()
+                cc = self.multiplier_point_cc[begin:begin + CHUNK].long()
+                _, _, _, rho, s_vox = self._evaluate(transform, dr, index)
+                largest = self.cc_is_largest[cc]
+                other = (targets[cc] if targets is not None
+                         else torch.full_like(s_vox, float('nan')))
+                target = torch.where(largest, torch.full_like(s_vox, float(self.c0)), other)
+                valid = accepted(rho) & torch.isfinite(target)
+                residuals.append(s_vox - torch.where(valid, target, torch.zeros_like(target)) * dr)
+                masks.append(valid)
+        if not residuals:
+            return (torch.zeros(0, device=self.device),
+                    torch.zeros(0, dtype=torch.bool, device=self.device))
+        return torch.cat(residuals), torch.cat(masks)
+
+    def multiplier_line(self, residual, valid, config, label, seconds=None):
+        """The log line of a multiplier pass: points measured, |r| (spiral
+        voxels) mean and median per family, mean |lambda| and the share at
+        +-fiber_multiplier_max."""
+        bound = float(config['fiber_multiplier_max'])
+        index = self.multiplier_index.long()
+        vertical = self.vertical[index]
+        lam = self.multiplier[index].abs()
+        parts = [f'{int(valid.sum()):,} of {index.numel():,} points valid']
+        for name, family in (('H', ~vertical), ('V', vertical)):
+            if not bool(family.any()):
+                continue
+            r = residual[valid & family].abs()
+            text = f'{name}: |r| ' + (f'mean {float(r.mean()):.3f} median {float(r.median()):.3f} vx'
+                                      if r.numel() else 'n/a')
+            parts.append(f'{text}, mean |lambda| {float(lam[family].mean()):.4f}, '
+                         f'{100 * float((lam[family] >= bound).float().mean()):.2f}% saturated')
+        if seconds is not None:
+            parts.append(f'{seconds:.2f}s')
+        return f'fiber multipliers ({label}): ' + '; '.join(parts)
+
+    def update_multipliers(self, transform, dr, config, iteration):
+        """One full pass: lambda <- clamp(lambda + step * r / delta, +-max)
+        at every valid carrying point; the others keep theirs. Logs the
+        residuals the update used."""
+        synchronize = self.device.type == 'cuda'
+        if synchronize:
+            torch.cuda.synchronize(self.device)
+        started = time.perf_counter()
+        dr = dr.detach()
+        residual, valid = self.multiplier_residuals(transform, dr)
+        delta = float(config['fiber_huber_delta_turns']) * dr
+        bound = float(config['fiber_multiplier_max'])
+        index = self.multiplier_index.long()
+        current = self.multiplier[index]
+        updated = torch.clamp(current + float(config['fiber_multiplier_step']) * residual / delta,
+                              -bound, bound)
+        self.multiplier[index] = torch.where(valid, updated, current)
+        self.multiplier_updates += 1
+        self.multiplier_iteration = iteration
+        if synchronize:
+            torch.cuda.synchronize(self.device)
+        self.log(self.multiplier_line(residual, valid, config, f'update {self.multiplier_updates}, '
+                                      f'step {iteration}', time.perf_counter() - started))
+
+    def _step_multipliers(self, transform, dr, config, iteration, dt_active):
+        """Sync the multipliers with ``config`` and run the update when due:
+        fiber_multiplier_update_interval steps after the last one (or after
+        the first step with them), and only in the DT phase."""
+        self.sync_multipliers(config)
+        if self.multiplier is None:
+            return
+        if self.multiplier_anchor is None:
+            self.multiplier_anchor = iteration
+        elif dt_active and iteration - self.multiplier_anchor >= int(
+                config['fiber_multiplier_update_interval']):
+            self.update_multipliers(transform, dr, config, iteration)
+            self.multiplier_anchor = iteration
+
+    def multiplier_state(self):
+        """The multipliers as CPU numpy, for saving (None when off): per
+        eligible point (grouped by fiber in fiber_uuid order, fiber_point_count
+        each) the multiplier, whether it carries one and its family."""
+        if self.multiplier is None:
+            return None
+        return {
+            'multiplier': self.multiplier.cpu().numpy(),
+            'carrier': self.multiplier_carrier.cpu().numpy(),
+            'vertical': self.vertical.cpu().numpy(),
+            'fiber_point_count': np.asarray(self.fiber_point_count, dtype=np.int64),
+            'fiber_uuid': np.asarray(self.fiber_uuid),
+            'fiber_cc': np.asarray(self.fiber_cc, dtype=np.int64),
+            'c0': np.array(self.c0, dtype=np.int64),
+            'run_uuid': np.array(self.run_uuid or ''),
+            'families': np.array(self.multiplier_families),
+            'updates': np.array(self.multiplier_updates, dtype=np.int64),
+            'last_update_iteration': np.array(
+                -1 if self.multiplier_iteration is None else self.multiplier_iteration,
+                dtype=np.int64),
+        }
 
     def loss(self, transform, dr, config, *, iteration, dt_active, generator=None):
         """The weighted-mean Huber error of the step's sampled points, in
@@ -468,6 +650,7 @@ class FiberCCLoss:
         if dt_active and (self.targets is None or iteration - self.targets_iteration
                           >= max(1, int(config['fiber_dt_target_update_interval']))):
             self.refresh_targets(transform, dr, iteration)
+        self._step_multipliers(transform, dr, config, iteration, dt_active)
         cc, index = self.points.sample(
             int(config['sample_count_fiber_ccs']),
             int(config['sample_count_points_per_fiber_cc']), generator,
@@ -494,6 +677,15 @@ class FiberCCLoss:
         residual = s_vox - target * dr
         delta = float(config['fiber_huber_delta_turns']) * dr.detach()
         per_point = _huber_abs(residual, delta)
+        recorded = per_point
+        if self.multiplier is not None:
+            # The augmented-Lagrangian term (zero where a point carries no
+            # multiplier); before the DT phase only the largest component's
+            # targets are the ones the multipliers were measured against.
+            lam = self.multiplier[index]
+            if not dt_active:
+                lam = torch.where(largest, lam, torch.zeros_like(lam))
+            per_point = per_point + lam * residual
         if barrier:
             # The point's distance behind its sheet, without the fixed offset.
             behind = residual + self.offset[index] * stretch if self.has_offsets else residual
@@ -502,6 +694,7 @@ class FiberCCLoss:
             one_sided = (_huber_abs(wall, delta) + pull * _huber_abs(far, delta)
                          + (1.0 - pull) * _huber_abs(outer, delta))
             per_point = torch.where(self.vertical[index], one_sided, per_point)
+            recorded = torch.where(self.vertical[index], one_sided, recorded)
         weight = valid.to(per_point.dtype)
         loss = (per_point * weight).sum() / weight.sum().clamp(min=1)
         if diagnostics_enabled():
@@ -510,7 +703,7 @@ class FiberCCLoss:
             radius = (torch.linalg.norm(spiral[..., 1:], dim=-1) - residual).detach()
             display = torch.stack([spiral[..., 0], torch.sin(theta) * radius,
                                    torch.cos(theta) * radius], dim=-1).detach()
-            record_loss_samples('fiber', spiral, per_point, valid, display_spiral_zyx=display)
+            record_loss_samples('fiber', spiral, recorded, valid, display_spiral_zyx=display)
         return loss
 
     # --- health metrics -----------------------------------------------------

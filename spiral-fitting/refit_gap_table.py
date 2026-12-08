@@ -24,6 +24,20 @@ metrics and the mesh export), so pin_gap_table.py and the other tools run on
 the result, plus refit_report.json (arguments, overrides, timings, the loss
 every --log-every steps, the satisfaction summaries before and after).
 
+--train all instead continues every parameter of the loaded fit (no new
+lattice, the optimizer state kept), and --train flow the same with the gap
+expander frozen, so only the flow field (and dr and the linear logits)
+moves. The fiber multipliers (fiber_multiplier_enabled in --overrides) start
+at 0 with the first step and their first update is
+fiber_multiplier_update_interval steps in; with them on the run directory
+also gets fiber_multipliers_fitted.npz.
+
+refit_report.json also holds, before and after, measured on fixed seeded
+samples: the symmetric Dirichlet (pin_gap_table.dirichlet), the dense-normals
+loss unweighted when the fit has one (dense_normals_value), and the largest
+component's fiber distances along the sheet normal in fit voxels per family
+(fiber_voxel_distances).
+
 The fiber loss's DT targets of the non-largest components are first taken
 from the loaded fit (and refreshed at the configured interval after). The
 steps are numbered on from the checkpoint's last iteration, so iteration-
@@ -71,11 +85,12 @@ def build_parser():
     parser.add_argument('--init', choices=('cold', 'warm'), default='cold',
                         help="'cold': the new table starts at the identity (uniform gaps); "
                              "'warm': at the checkpoint's gap field")
-    parser.add_argument('--train', choices=('gap', 'all'), default='gap',
+    parser.add_argument('--train', choices=('gap', 'all', 'flow'), default='gap',
                         help="'gap': only a new gap table trains (the rest frozen); 'all': every "
                              'parameter of the loaded fit trains on from the checkpoint (a warm '
                              'continuation of the whole model; no new gap lattice, --init warm '
-                             'only, the optimizer state kept)')
+                             "only, the optimizer state kept); 'flow': as 'all' with the gap "
+                             'expander frozen')
     parser.add_argument('--lr', type=float, default=None,
                         help="initial learning rate (default: the configuration's "
                              'optimizer_learning_rate)')
@@ -84,6 +99,11 @@ def build_parser():
                              "configuration's optimizer_lr_final_factor; exponential schedule "
                              'when optimizer_exp_lr_schedule, else constant)')
     parser.add_argument('--log-every', type=int, default=200)
+    parser.add_argument('--metric-points', type=int, default=400_000,
+                        help='sample size of the before/after symmetric Dirichlet and dense-normals '
+                             'measurements')
+    parser.add_argument('--voxel-tolerances', type=float, nargs='+', default=(1.0, 2.0, 3.0, 5.0),
+                        help='tolerances (fit voxels) of the before/after fiber distance metrics')
     parser.add_argument('--no-export', action='store_true',
                         help='save the checkpoint and run the fiber satisfaction pass only')
     return parser
@@ -164,6 +184,67 @@ def warm_start(ctx, new, previous):
     return float(error)
 
 
+def dense_normals_value(ctx, transform, dr, points, seed=0x5D2):
+    """The dense-normals loss (losses.iter_lasagna_losses), unweighted, as
+    the mean over chunks of a fixed seeded sample of ``points``; None when
+    the fit has no active normals loss (input_use_normals off, a zero
+    weight, or no Lasagna volume)."""
+    from losses import iter_lasagna_losses
+    if not (getattr(ctx, 'dense_normals_enabled', False)
+            and float(ctx.config['loss_weight_dense_normals']) > 0
+            and getattr(ctx, 'lasagna_volume', None) is not None):
+        return None
+    values = []
+    chunk = 50_000
+    with torch.random.fork_rng(devices=[ctx.device] if ctx.device.type == 'cuda' else []):
+        torch.manual_seed(seed)
+        with torch.no_grad():
+            for _ in range(max(1, points // chunk)):
+                for _name, value in iter_lasagna_losses(
+                        transform, dr, ctx.lasagna_volume, ctx.shell_outer_winding_idx,
+                        min(chunk, points), compute_spacing=False, compute_normals=True,
+                        cfg=ctx.config, z_begin=ctx.z_begin, z_end=ctx.z_end):
+                    values.append(float(value))
+    return float(np.mean(values))
+
+
+def fiber_voxel_distances(ctx, tolerances):
+    """The largest component's distances to their target sheets along the
+    normal in fit voxels, per family (All, H, V; V at the fixed offset),
+    as pin_gap_table reports them (collect_points,
+    normal_distance_fit_voxels, voxel_metrics); None without the fiber loss."""
+    from pin_gap_table import collect_points, normal_distance_fit_voxels, voxel_metrics
+    loss = getattr(ctx, 'fiber_cc_loss', None)
+    if loss is None or not ctx._fiber_loss_active():
+        return None
+    points = collect_points(ctx)
+    dr = float(ctx.spiral_and_transform.get_dr_per_winding().detach())
+    distance = normal_distance_fit_voxels(points['s'], loss.c0, dr, points['stretch'])
+    vertical = points['vertical']
+    out = {name: voxel_metrics(distance, points['ok'], points['fiber'], mask, tolerances)
+           for name, mask in (('All', torch.ones_like(vertical)), ('H', ~vertical),
+                              ('V', vertical)) if bool(mask.any())}
+    del points, distance
+    if ctx.device.type == 'cuda':
+        torch.cuda.empty_cache()
+    return out
+
+
+def measure(ctx, args):
+    """The before/after measurements of the report: symmetric Dirichlet,
+    dense normals (or None) and the fiber voxel distances."""
+    from pin_gap_table import dirichlet
+    model = ctx.spiral_and_transform
+    transform = model.get_slice_to_spiral_transform()
+    dr = model.get_dr_per_winding().detach()
+    started = time.perf_counter()
+    out = {'sym_dirichlet': dirichlet(ctx, transform, dr, args.metric_points),
+           'dense_normals': dense_normals_value(ctx, transform, dr, args.metric_points),
+           'fiber_voxels': fiber_voxel_distances(ctx, tuple(args.voxel_tolerances))}
+    out['seconds'] = time.perf_counter() - started
+    return out
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -171,8 +252,9 @@ def main(argv=None):
         parser.error('--steps must be positive')
     overrides = parse_overrides(args.overrides)
     check_override_keys(overrides)
-    if args.train == 'all' and (args.init != 'warm' or any(k in overrides for k in GAP_LATTICE_KEYS)):
-        parser.error('--train all continues the loaded model: --init warm, no gap-lattice overrides')
+    if args.train != 'gap' and (args.init != 'warm' or any(k in overrides for k in GAP_LATTICE_KEYS)):
+        parser.error(f'--train {args.train} continues the loaded model: --init warm, no gap-lattice '
+                     'overrides')
     from fit_spiral import realign_optimizer_lr_schedule, replace_gap_expander_params
 
     # Settings that shape what is read (e.g. fiber_exclude_uuids_path) must
@@ -195,6 +277,11 @@ def main(argv=None):
             iteration0)
 
     ctx.config.update(merged)
+    report['measured_before'] = measure(ctx, args)
+    print(f'before: {json.dumps(report["measured_before"])[:2000]}')
+    if args.train == 'flow':
+        for param in model.gap_expander_params.parameters():
+            param.requires_grad_(False)
     if args.train == 'gap':
         # Freeze everything, then put the new (trainable) gap lattice in.
         for param in model.parameters():
@@ -264,10 +351,19 @@ def main(argv=None):
         ctx.collapse_gap_expander_scales()
         ctx._save_model('fitted', ctx.num_training_steps)
         report['satisfaction_after'] = ctx._fiber_satisfaction('fitted')
+        ctx._write_fiber_multipliers('fitted')
     else:
         ctx.write_final_outputs('fitted')
         with open(os.path.join(ctx.out_path, 'satisfaction_metrics_fitted.json')) as stream:
             report['satisfaction_after'] = json.load(stream)['summary']
+    report['measured_after'] = measure(ctx, args)
+    for key in ('sym_dirichlet', 'dense_normals'):
+        print(f'{key}: {report["measured_before"][key]} -> {report["measured_after"][key]}')
+    for family, after in (report['measured_after']['fiber_voxels'] or {}).items():
+        before = report['measured_before']['fiber_voxels'][family]
+        print(f'fiber distance {family} (fit voxels): median {before.get("median_voxels")} -> '
+              f'{after.get("median_voxels")}, p90 {before.get("p90_voxels")} -> '
+              f'{after.get("p90_voxels")}')
     for key in ('satisfied_fiber_points_largest_cc_fraction', 'satisfied_fibers_largest_cc_fraction',
                 'fiber_largest_cc_mean_abs_offset'):
         before = (report['satisfaction_reference'] or {}).get(key)

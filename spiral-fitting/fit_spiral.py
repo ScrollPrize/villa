@@ -1602,6 +1602,31 @@ class FitContext:
         write_fiber_satisfaction(result, self.out_path, suffix)
         return result.summary
 
+    def _write_fiber_multipliers(self, suffix):
+        """With fiber_multiplier_enabled: one last pass over the carrying
+        points (logged; nothing updated) and fiber_multipliers_<suffix>.npz
+        (FiberCCLoss.multiplier_state plus that pass's residual, spiral
+        voxels, and validity per point, NaN / False where no multiplier is
+        carried). Returns the path, or None when the multipliers are off or
+        not yet allocated. Main process only."""
+        loss = getattr(self, 'fiber_cc_loss', None)
+        if not self._fiber_loss_active() or loss.multiplier is None:
+            return None
+        state = loss.multiplier_state()
+        transform = self.spiral_and_transform.get_slice_to_spiral_transform()
+        dr = self.spiral_and_transform.get_dr_per_winding().detach()
+        residual, valid = loss.multiplier_residuals(transform, dr)
+        print(loss.multiplier_line(residual, valid, self.config, f'final, {suffix}'))
+        index = loss.multiplier_index.long().cpu().numpy()
+        state['residual_voxels'] = np.full(loss.num_points, np.nan, dtype=np.float32)
+        state['residual_voxels'][index] = residual.cpu().numpy()
+        state['residual_valid'] = np.zeros(loss.num_points, dtype=bool)
+        state['residual_valid'][index] = valid.cpu().numpy()
+        path = os.path.join(self.out_path, f'fiber_multipliers_{suffix}.npz')
+        np.savez_compressed(path, **state)
+        print(f'wrote {path}')
+        return path
+
     def _fiber_range_windings(self):
         """The fiber labels in the z range that winding-range and shell-index
         inference read (the largest component's, fiber_cc_loss), or None
@@ -4007,8 +4032,8 @@ class FitContext:
     def write_final_outputs(self, suffix):
         """The end-of-stage outputs of the main process: the final
         checkpoint (completed_iterations = the configured horizon), the fiber
-        health metrics, the fiber and patch satisfaction passes and the mesh
-        export."""
+        health metrics, the fiber and patch satisfaction passes, the fiber
+        multipliers (when on) and the mesh export."""
         progress = progress_or_null(self.progress)
         # The finished fit is stored (and measured, and exported) as a
         # single-scale table; an interrupted one keeps both levels to resume.
@@ -4044,6 +4069,7 @@ class FitContext:
         progress.begin(
             'finalizing', 'Computing satisfaction metrics and outputs')
         fiber_summary = self._fiber_satisfaction(suffix)
+        self._write_fiber_multipliers(suffix)
         save_overlay_and_print_satisfaction(
             suffix,
             spiral_and_transform=self.spiral_and_transform,

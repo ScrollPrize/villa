@@ -178,3 +178,37 @@ def test_refit_harness_train_all_continues_the_whole_model_with_the_slice_penalt
     with pytest.raises(SystemExit):
         refit_gap_table.main(['--checkpoint', checkpoint, '--inputs', manifest, '--cache', 'c',
                               '--out-dir', str(tmp_path / 'x'), '--steps', '1', '--train', 'all'])
+
+
+def test_refit_harness_train_flow_freezes_the_gap_table_and_runs_the_fiber_multipliers(
+        tmp_path, monkeypatch, capsys):
+    import refit_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
+    before = load_checkpoint_cpu(checkpoint)['spiral_and_transform']
+    out = tmp_path / 'flow'
+    overrides = {'fiber_multiplier_enabled': True, 'fiber_multiplier_update_interval': 2}
+    assert refit_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--steps', '5', '--init', 'warm', '--train', 'flow', '--lr', '1e-3',
+        '--overrides', json.dumps(overrides), '--no-export', '--metric-points', '2000',
+        '--log-every', '1']) == 0
+    printed = capsys.readouterr().out
+    # Updates two and four steps after the first (steps 14 and 16 of 12..16).
+    assert 'fiber multipliers (update 1, step 14)' in printed
+    assert 'fiber multipliers (update 2, step 16)' in printed
+    assert 'fiber multipliers (final, fitted)' in printed
+    after = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))['spiral_and_transform']
+    assert torch.equal(after['gap_expander_params.logits'], before['gap_expander_params.logits'])
+    assert any(not torch.equal(after[k], before[k]) for k in after if k.startswith('flow_field'))
+    report = json.loads((out / 'refit_report.json').read_text())
+    for label in ('measured_before', 'measured_after'):
+        measured = report[label]
+        assert math.isfinite(measured['sym_dirichlet'])
+        assert measured['dense_normals'] is None  # the fixture fit has no normals loss
+        assert 'median_voxels' in measured['fiber_voxels']['All']
+    with np.load(out / 'fiber_multipliers_fitted.npz') as saved:
+        count = int(saved['fiber_point_count'].sum())
+        assert saved['multiplier'].shape == (count,) and int(saved['updates']) == 2
+        assert np.abs(saved['multiplier']).max() > 0
+        assert saved['residual_voxels'].shape == (count,)
