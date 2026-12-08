@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstdint>
@@ -37,7 +38,22 @@ using Index = int32_t;
 constexpr int corners = 8, sides = 6;
 
 // The node grid of a level: node (i,j,k) at origin + cell*(i,j,k) has the dense index (k*shape[1]+j)*shape[0]+i.
-struct Lattice { double origin[3]; double cell; int64_t shape[3]; };
+// A level's nodes: node (i,j,k) at origin + cell * (i,j,k), or with graded layers along Z at the height `heights[k]`.
+struct Lattice {
+    double origin[3]; double cell; int64_t shape[3];
+    const double* heights = nullptr;
+    double flat = 1;  // with graded layers: the least step along Z over `cell`
+    VC_WINDING_FIELD_FN double height(int64_t k) const { return heights ? heights[k] : origin[2] + cell * double(k); }
+    // The layer of height z and the fraction above it, as one number; below 0 or at least shape[2] - 1 outside the layers.
+    VC_WINDING_FIELD_FN double layer(double z) const {
+        if (!heights) return (z - origin[2]) / cell;
+        if (!(z >= heights[0])) return -1.;
+        int64_t low = 0, high = shape[2] - 1;
+        if (!(z < heights[high])) return double(high);
+        while (high - low > 1) { const int64_t mid = (low + high) / 2; if (z < heights[mid]) high = mid; else low = mid; }
+        return double(low) + (z - heights[low]) / (heights[high] - heights[low]);
+    }
+};
 // The neighbours of a node: side 2a is before it along axis a, side 2a + 1 after it; -1 where the box
 // has no field. A node with a field is at least two nodes inside the box.
 struct Net {
@@ -62,6 +78,7 @@ struct LevelInput {
     std::vector<double> rowCoefficient;        // rows x corners
     std::vector<double> rowWeight, rowLow, rowHigh;
     std::vector<Index> cellNode;               // cells with rows x corners
+    std::vector<double> heights;               // with graded layers: the height of every layer, which `lattice.heights` points at
     std::vector<Index> cellStart, cellRow;     // per cell, its rows: cellRow[cellStart[c] .. cellStart[c+1])
     std::vector<Index> cellSplit;              // per cell: from here in cellRow its rows have a range, before it one wanted value
     // The cells transposed: per node that is a corner of such a cell, the slots (cell * corners + corner).
@@ -190,12 +207,22 @@ VC_WINDING_FIELD_FN void nodeGradient(const double* x, Net near, int64_t n, doub
 
 // Marks the nodes a level solves: those within `reach` voxels of the target winding (value 0), by
 // the winding number and the gradient they start with. Returns 1 for a marked node.
+// With graded layers also by the layers between the node and the target along Z: the gradient at a node says
+// nothing of the spacing of the layers nearer the centre.
 struct Focus {
-    const double* x; Net near; double cell, least, reach; Index* solved;
+    const double* x; Net near; Lattice lattice; double least, reach; Index* solved;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        const double cell = lattice.cell;
         double g[3];
         nodeGradient(x, near, n, cell, g);
-        solved[n] = !(reach > 0) || fabs(x[n]) <= reach * fmax(least, sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]));
+        bool in = !(reach > 0) || fabs(x[n]) <= reach * fmax(least, sqrt(g[0]*g[0] + g[1]*g[1] + g[2]*g[2]));
+        if (in && reach > 0 && lattice.heights && g[2] > 0) {
+            const int64_t k = n / (lattice.shape[0] * lattice.shape[1]);
+            // The height the target has over the node, by the rise per height here.
+            const double perHeight = g[2] * 2 * cell / (lattice.height(k + 1) - lattice.height(k - 1));
+            in = fabs(lattice.layer(lattice.height(k) - x[n] / perHeight) - double(k)) * cell <= reach;
+        }
+        solved[n] = in;
         return double(solved[n]);
     }
 };
@@ -203,19 +230,36 @@ struct Focus {
 // The curvature energy of the winding number: the squared second differences along the axes
 // plus twice the squared mixed ones, each weighted by the factors of its two axes. A second
 // difference exists where its three nodes do, a mixed one where the four nodes of its face do.
-struct Bending { double weight; double axis[3]; };
+// With graded layers along Z, `layer` holds 5 numbers per layer k for curvature per height: the share of its
+// thickness in a cell (for the differences within the layer), the three factors of its second difference along Z
+// on the layers k - 1, k, k + 1, and the factor of the mixed differences on the faces between layers k and k + 1.
+// Evenly spaced layers have 1, (1, -2, 1), 1 and no table.
+struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1; };
+constexpr int layerNumbers = 5;
 VC_WINDING_FIELD_FN Index hop(const Net& near, Index n, int side) { return n < 0 ? -1 : near.at(n, side); }
 // Row n of the curvature operator applied to x.
 template<class T> VC_WINDING_FIELD_FN T bendApply(const T* x, Net near, int64_t n, const Bending& bend)
 {
+    const double* own = bend.layer ? bend.layer + layerNumbers * (n / bend.sheet) : nullptr;
+    const T within = own ? T(own[0]) : T(1);
     T total = 0;
     for (int a = 0; a < 3; ++a) {
         const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
         const Index further = hop(near, below, 2*a), beyond = hop(near, above, 2*a + 1);
+        if (a == 2 && own) {
+            // The second differences of the layers below, here and above, each with its own factors.
+            const double* under = own - layerNumbers; const double* over = own + layerNumbers;
+            T sum = 0;
+            if (further >= 0) sum += T(under[3]) * (T(under[1]) * x[further] + T(under[2]) * x[below] + T(under[3]) * x[n]);
+            if (below >= 0 && above >= 0) sum += T(own[2]) * (T(own[1]) * x[below] + T(own[2]) * x[n] + T(own[3]) * x[above]);
+            if (beyond >= 0) sum += T(over[1]) * (T(over[1]) * x[n] + T(over[2]) * x[above] + T(over[3]) * x[beyond]);
+            total += T(bend.axis[a] * bend.axis[a]) * sum;
+            continue;
+        }
         const T here = below >= 0 && above >= 0 ? x[below] - 2*x[n] + x[above] : T(0);
         const T before = further >= 0 ? x[further] - 2*x[below] + x[n] : T(0);
         const T after = beyond >= 0 ? x[n] - 2*x[above] + x[beyond] : T(0);
-        total += T(bend.axis[a] * bend.axis[a]) * (before - 2*here + after);
+        total += T(bend.axis[a] * bend.axis[a]) * within * (before - 2*here + after);
     }
     for (int a = 0; a < 3; ++a) for (int b = a + 1; b < 3; ++b)
         // The four faces around n in the plane of the two axes.
@@ -223,7 +267,8 @@ template<class T> VC_WINDING_FIELD_FN T bendApply(const T* x, Net near, int64_t 
             const int sideA = 2*a + (corner & 1 ? 0 : 1), sideB = 2*b + (corner & 2 ? 0 : 1);
             const Index alongA = near.at(n, sideA), alongB = near.at(n, sideB), across = hop(near, alongA, sideB);
             if (alongA < 0 || alongB < 0 || across < 0) continue;
-            total += T(2 * bend.axis[a] * bend.axis[b]) * (x[n] - x[alongA] - x[alongB] + x[across]);
+            const T factor = !own ? T(1) : b < 2 ? within : T(corner & 2 ? own[4 - layerNumbers] : own[4]);
+            total += T(2 * bend.axis[a] * bend.axis[b]) * factor * (x[n] - x[alongA] - x[alongB] + x[across]);
         }
     return T(bend.weight) * total;
 }
@@ -234,6 +279,7 @@ constexpr uint8_t rowed = 4;   // it is a corner of a cell with rows
 // The same row at a `whole` node: all 25 nodes of the stencil, without looking for them.
 template<class T> VC_WINDING_FIELD_FN T bendWhole(const T* x, const Net& near, int64_t n, const Bending& bend)
 {
+    if (bend.layer) return bendApply(x, near, n, bend);
     const T here = x[n];
     T total = 0;
     for (int a = 0; a < 3; ++a) {
@@ -259,16 +305,24 @@ struct Interior {
 // The diagonal entry of the curvature operator at n.
 VC_WINDING_FIELD_FN double bendDiagonal(Net near, int64_t n, const Bending& bend)
 {
+    const double* own = bend.layer ? bend.layer + layerNumbers * (n / bend.sheet) : nullptr;
+    const double within = own ? own[0] : 1.;
     double total = 0;
     for (int a = 0; a < 3; ++a) {
         const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
-        total += bend.axis[a] * bend.axis[a] * double(4 * (below >= 0 && above >= 0) + (hop(near, below, 2*a) >= 0) + (hop(near, above, 2*a + 1) >= 0));
+        const bool further = hop(near, below, 2*a) >= 0, beyond = hop(near, above, 2*a + 1) >= 0, both = below >= 0 && above >= 0;
+        if (a == 2 && own) {
+            const double under = own[3 - layerNumbers], over = own[1 + layerNumbers];
+            total += bend.axis[a] * bend.axis[a] * (further * under * under + both * own[2] * own[2] + beyond * over * over);
+        } else
+            total += bend.axis[a] * bend.axis[a] * within * double(4 * both + further + beyond);
     }
     for (int a = 0; a < 3; ++a) for (int b = a + 1; b < 3; ++b)
         for (int corner = 0; corner < 4; ++corner) {
             const int sideA = 2*a + (corner & 1 ? 0 : 1), sideB = 2*b + (corner & 2 ? 0 : 1);
             const Index alongA = near.at(n, sideA);
-            if (alongA >= 0 && near.at(n, sideB) >= 0 && hop(near, alongA, sideB) >= 0) total += 2 * bend.axis[a] * bend.axis[b];
+            if (alongA >= 0 && near.at(n, sideB) >= 0 && hop(near, alongA, sideB) >= 0)
+                total += 2 * bend.axis[a] * bend.axis[b] * (!own ? 1. : b < 2 ? within : corner & 2 ? own[4 - layerNumbers] : own[4]);
         }
     return bend.weight * total;
 }
@@ -285,7 +339,7 @@ VC_WINDING_FIELD_FN double coarseSum(const Lattice& fine, const Lattice& coarse,
     int64_t base = 0;
     total = 0;
     for (int a = 0; a < 3; ++a) {
-        const double g = (fine.origin[a] + fine.cell * double(ijk[a]) - coarse.origin[a]) / coarse.cell, i = floor(g);
+        const double g = a == 2 ? coarse.layer(fine.height(ijk[a])) : (fine.origin[a] + fine.cell * double(ijk[a]) - coarse.origin[a]) / coarse.cell, i = floor(g);
         if (!(i >= 0) || !(i < double(coarse.shape[a] - 1))) return 0.;
         f[a] = g - i; base += int64_t(i) * stride[a];
     }
@@ -367,7 +421,7 @@ struct Ramp {
         const int64_t at = n;
         const int64_t ijk[3] = {at % lattice.shape[0], at / lattice.shape[0] % lattice.shape[1], at / (lattice.shape[0] * lattice.shape[1])};
         double along = 0;
-        for (int a = 0; a < 3; ++a) along += direction[a] * lattice.cell * double(ijk[a]);
+        for (int a = 0; a < 3; ++a) along += direction[a] * (a == 2 ? lattice.height(ijk[a]) - lattice.height(0) : lattice.cell * double(ijk[a]));
         x[n] = density * along;
     }
 };
@@ -764,6 +818,7 @@ template<class B> struct Rung {
     Lattice lattice{};
     int64_t free = 0, cells = 0, touched = 0;
     Bending bend{};
+    Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
@@ -938,9 +993,10 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
 {
     auto to = std::make_unique<Rung<B>>();
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
-    to->bend = from.bend; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
+    to->bend = from.bend; to->layer = backend.upload(from.layer); to->bend.layer = from.bend.layer ? to->layer.data() : nullptr;
+    to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
-    to->state->lattice = from.state->lattice; to->state->active = backend.upload(from.state->active); to->state->x = backend.upload(from.state->x);
+    to->state->lattice = to->lattice; to->state->active = backend.upload(from.state->active); to->state->x = backend.upload(from.state->x);
     to->dense = backend.upload(from.dense); to->flags = backend.upload(from.flags); to->mark = backend.upload(from.mark);
     to->list = backend.upload(from.list); to->up = backend.upload(from.up); to->cellNode = backend.upload(from.cellNode);
     to->touchedNode = backend.upload(from.touchedNode); to->touchedStart = backend.upload(from.touchedStart); to->entrySlot = backend.upload(from.entrySlot);
@@ -975,9 +1031,32 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         rung.lattice = in.lattice;
         rung.cells = int64_t(in.cellNode.size()) / corners; rung.touched = int64_t(in.touchedNode.size());
         // One second difference: cell volume (cell/spacing)^3 times the squared curvature (spacing/cell)^4 of a unit one.
+        // Graded layers are `flat` as far apart at the centre as the nodes along X and Y: the cells are that much
+        // smaller there, and a second difference along Z is that much squared smaller for the same curvature.
         rung.bend = Bending{options.bend / edge, {options.stiff[0], options.stiff[1], options.stiff[2]}};
+        if (!in.heights.empty()) {
+            // The curvature per height with layers at uneven heights.
+            const int64_t layers = in.lattice.shape[2];
+            std::vector<double> table(size_t(layerNumbers * layers));
+            for (int64_t k = 0; k < layers; ++k) {
+                const double here = in.lattice.height(k);
+                double up = k + 1 < layers ? in.lattice.height(k + 1) - here : here - in.lattice.height(k - 1);
+                double down = k > 0 ? here - in.lattice.height(k - 1) : up;
+                const double scale = std::sqrt(cell * cell * cell * .5 * (up + down));
+                double* row = table.data() + layerNumbers * k;
+                row[0] = .5 * (up + down) / cell;
+                row[1] = scale * 2 / (down * (up + down)); row[3] = scale * 2 / (up * (up + down)); row[2] = -(row[1] + row[3]);
+                row[4] = cell / up;
+            }
+            rung.layer = backend.upload(table);
+            rung.bend.layer = rung.layer.data(); rung.bend.sheet = in.lattice.shape[0] * in.lattice.shape[1];
+        }
+        // The least rise is per height at the centre.
+        const double flat = in.lattice.flat;
         rung.state = std::make_unique<LevelState<B>>();
-        rung.state->lattice = in.lattice;
+        rung.heights = backend.upload(in.heights);
+        rung.lattice.heights = in.heights.empty() ? nullptr : rung.heights.data();
+        rung.state->lattice = rung.lattice;
         rung.state->active = backend.upload(in.active);
         rung.state->x = backend.template array<double>(nodes);
         rung.dense = backend.upload(in.dense);
@@ -996,11 +1075,11 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         const auto rowCoefficient = backend.upload(in.rowCoefficient), rowWeight = backend.upload(in.rowWeight),
                    rowLow = backend.upload(in.rowLow), rowHigh = backend.upload(in.rowHigh);
         if (coarse) {
-            if (backend.sum(actives, all(Prolong{in.lattice, coarse->lattice, coarse->active.data(), coarse->x.data(), x.data(), rung.share.data()})) > 0)
+            if (backend.sum(actives, all(Prolong{rung.lattice, coarse->lattice, coarse->active.data(), coarse->x.data(), x.data(), rung.share.data()})) > 0)
                 throw std::runtime_error("a winding field node has no node of the coarser level around it");
         } else {
             // One winding per spacing along the one direction, at the height the rows ask for.
-            backend.each(actives, all(Ramp{in.lattice, {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()}));
+            backend.each(actives, all(Ramp{rung.lattice, {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()}));
             double share = 0;
             for (int64_t r = 0; r < rows; ++r) {
                 double sum = 0;
@@ -1015,14 +1094,35 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         LevelOutcome outcome;
         rung.up = backend.template array<Index>(nodes);
         auto margin = backend.template array<double>(nodes);
-        const double flat = backend.sum(actives, all(Guide{near, x.data(), options.least * cell, rung.up.data(), margin.data()}));
-        if (flat > 0) throw std::runtime_error("the winding field starts the " + std::to_string(cell) + "-voxel level with " +
-            std::to_string(int64_t(flat)) + " nodes that rise along no grid axis");
-        outcome.narrow = int64_t(backend.sum(actives, all(Narrow{rung.up.data(), margin.data(), options.least * cell})));
+        const double stuck = backend.sum(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data()}));
+        if (stuck > 0) {
+            // Where: the first of them, with its neighbours along Z, X and Y (value, or "-" without a field).
+            std::vector<double> start;
+            backend.download(x, start);
+            const int64_t stride[3] = {in.lattice.shape[0] * in.lattice.shape[1], 1, in.lattice.shape[0]};
+            std::string where;
+            for (int64_t q = 0; q < actives && where.empty(); ++q) {
+                const int64_t n = in.dense[size_t(q)];
+                bool rises = false;
+                for (const int64_t s : stride) {
+                    const bool low = in.active[size_t(n - s)], high = in.active[size_t(n + s)];
+                    const double after = high ? start[size_t(n + s)] - start[size_t(n)] : 0., before = low ? start[size_t(n)] - start[size_t(n - s)] : 0.;
+                    rises = rises || (low && high ? after * before > 0 : std::fabs(after + before) > 0);
+                }
+                if (rises) continue;
+                where = "; first at node " + std::to_string(n % stride[2]) + " " + std::to_string(n / stride[2] % in.lattice.shape[1]) + " " +
+                        std::to_string(n / stride[0]) + " (height " + std::to_string(in.lattice.height(n / stride[0])) + "), value " + std::to_string(start[size_t(n)]) + ", neighbours";
+                for (const int64_t s : stride) for (const int64_t m : {n - s, n + s})
+                    where += in.active[size_t(m)] ? " " + std::to_string(start[size_t(m)]) : " -";
+            }
+            throw std::runtime_error("the winding field starts the " + std::to_string(cell) + "-voxel level with " +
+                std::to_string(int64_t(stuck)) + " nodes that rise along no grid axis" + where);
+        }
+        outcome.narrow = int64_t(backend.sum(actives, all(Narrow{rung.up.data(), margin.data(), options.least * cell * flat})));
         const Guard guard{near, rung.up.data(), margin.data()};
         // The solved nodes, in order.
         rung.mark = backend.template array<Index>(nodes);
-        outcome.solved = int64_t(backend.sum(actives, all(Focus{x.data(), near, cell, options.least, options.focus * cell, rung.mark.data()})));
+        outcome.solved = int64_t(backend.sum(actives, all(Focus{x.data(), near, rung.lattice, options.least * flat, options.focus * cell, rung.mark.data()})));
         backend.select(nodes, rung.mark, outcome.solved, rung.list);
         const int64_t free = rung.free = outcome.solved;
         // The limits a step can change are those of the solved nodes and their neighbours; the others stay as they start.
@@ -1178,9 +1278,9 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             if (length > .5 || settled) weight = .1 * weight < 1.5 * last ? last : .1 * weight;
         }
         // What the construction is for: every node rising along its guide, and no pocket.
-        outcome.minRise = backend.least(actives, all(Rise{guard, x.data()})) / cell;
+        outcome.minRise = backend.least(actives, all(Rise{guard, x.data()})) / (cell * flat);
         outcome.tight = int64_t(backend.sum(actives, all(Tight{guard, x.data()})));
-        const double pockets = backend.sum(free, on(Pocket{in.lattice, rung.state->active.data(), x.data()}));
+        const double pockets = backend.sum(free, on(Pocket{rung.lattice, rung.state->active.data(), x.data()}));
         outcome.solveSeconds = since(solving);
         if (pockets > 0 || &in == &inputs.back()) backend.download(x, values);
         if (pockets > 0) {
@@ -1194,7 +1294,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 const int64_t ijk[3] = {at % in.lattice.shape[0], at / in.lattice.shape[0] % in.lattice.shape[1],
                                         at / (in.lattice.shape[0] * in.lattice.shape[1])};
                 message += " (" + std::to_string(in.lattice.origin[0] + cell * double(ijk[0])) + " " + std::to_string(in.lattice.origin[1] + cell * double(ijk[1])) +
-                           " " + std::to_string(in.lattice.origin[2] + cell * double(ijk[2])) + " " + std::to_string(values[size_t(n)]) + ")";
+                           " " + std::to_string(in.lattice.height(ijk[2])) + " " + std::to_string(values[size_t(n)]) + ")";
                 ++listed;
             }
             throw std::runtime_error(message);

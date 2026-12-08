@@ -85,8 +85,9 @@ void fieldAndSurface(int device)
     require(std::abs(at(12, 13)[2] - at(12, 12)[2]) > 19, "columns do not run along z at the seed");
 }
 
-// The field on a slab over a start surface that is off the target cylinder by a smooth error.
-void fieldOnASlab(int device)
+// The field on a slab over a start surface that is off the target cylinder by a smooth error; `graded` with
+// layers half a cell apart at the base and farther apart away from it.
+void fieldOnASlab(int device, bool graded)
 {
     const Point low{radius - 400, -400, -400}, high{radius + 400, 400, 400};
     const auto data = cylinders(2, 12000, low, high);
@@ -105,8 +106,10 @@ void fieldOnASlab(int device)
     WindingFieldOptions options;
     options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4; options.focus = 0;
     options.iterations = 2000; options.device = device;
+    if (graded) options.grade = {0, 10, 1.2};
     const auto solved = solveWindingSlab(data.xyz, data.label, weight, {}, {}, {}, {}, start, slab, options);
     require(solved.side == 41, "slab base shape");
+    require(solved.field.heights.empty() != graded, "slab layers");
     for (const auto& level : solved.field.levels) require(level.residual <= options.tolerance, "a slab level did not converge");
     const Point probeLow{low[0] + 120, low[1] + 120, low[2] + 120}, probeHigh{high[0] - 120, high[1] - 120, high[2] - 120};
     const auto probe = cylinders(3, 2000, probeLow, probeHigh);
@@ -170,7 +173,7 @@ int main(int argc, char** argv)
     try {
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
-        fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1);
+        for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';
         return 1;

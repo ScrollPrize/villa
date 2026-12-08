@@ -24,13 +24,21 @@ struct Grid {
     std::array<double,3> origin{};
     double cell = 0;
     std::array<int64_t,3> shape{};
+    std::span<const double> heights;  // graded layers along Z, as winding_field::Lattice
+    winding_field::Lattice lattice() const {
+        winding_field::Lattice out{};
+        std::copy(origin.begin(), origin.end(), out.origin); std::copy(shape.begin(), shape.end(), out.shape);
+        out.cell = cell; out.heights = heights.empty() ? nullptr : heights.data();
+        return out;
+    }
+    double height(int64_t k) const { return lattice().height(k); }
     int64_t nodes() const { return shape[0]*shape[1]*shape[2]; }
     std::array<int64_t,3> stride() const { return {1, shape[0], shape[0]*shape[1]}; }
     // The cell holding p and the fractions inside it; false outside the grid.
     bool locate(const Point& p, int64_t& base, std::array<double,3>& f) const {
         const auto s = stride(); base = 0;
         for (size_t a = 0; a < 3; ++a) {
-            const double g = (p[a] - origin[a]) / cell, i = std::floor(g);
+            const double g = a == 2 ? lattice().layer(p[a]) : (p[a] - origin[a]) / cell, i = std::floor(g);
             if (!(i >= 0) || !(i < double(shape[a] - 1))) return false;
             f[a] = g - i; base += int64_t(i) * s[a];
         }
@@ -55,7 +63,11 @@ void trilinear(const std::array<double,3>& f, std::array<double,corners>& w, std
 }
 
 // Nodes within `reach` nodes (per axis) of a marked node, minus a two-node shell of the box.
-void dilate(std::vector<uint8_t>& mask, const Grid& grid, int64_t reach, size_t workers) {
+// Along Z with graded layers: as far as `radius` in height.
+void dilate(std::vector<uint8_t>& mask, const Grid& grid, int64_t reach, double radius, size_t workers) {
+    const auto near = [&](int a, int64_t i, int64_t j) {
+        return a == 2 && !grid.heights.empty() ? std::abs(grid.heights[size_t(i)] - grid.heights[size_t(j)]) <= radius : std::abs(i - j) <= reach;
+    };
     const auto shape = grid.shape; const auto stride = grid.stride();
     std::vector<uint8_t> next(mask.size());
     for (int a = 0; a < 3; ++a) {
@@ -63,15 +75,15 @@ void dilate(std::vector<uint8_t>& mask, const Grid& grid, int64_t reach, size_t 
         objects::parallelFor(size_t(shape[c]), workers, [&](size_t kc) {
             for (int64_t jb = 0; jb < shape[b]; ++jb) {
                 const int64_t line = int64_t(kc)*stride[c] + jb*stride[b];
-                int64_t last = std::numeric_limits<int64_t>::min()/2;
+                int64_t last = -1;
                 for (int64_t i = 0; i < shape[a]; ++i) {
                     if (mask[line + i*stride[a]]) last = i;
-                    next[line + i*stride[a]] = i - last <= reach;
+                    next[line + i*stride[a]] = last >= 0 && near(a, i, last);
                 }
-                last = std::numeric_limits<int64_t>::max()/2;
+                last = -1;
                 for (int64_t i = shape[a] - 1; i >= 0; --i) {
                     if (mask[line + i*stride[a]]) last = i;
-                    if (last - i <= reach) next[line + i*stride[a]] = 1;
+                    if (last >= 0 && near(a, i, last)) next[line + i*stride[a]] = 1;
                 }
             }
         });
@@ -145,7 +157,7 @@ WindingRegion windingRegion(const PackedFiberGeometry& geometry, std::span<const
 
 bool WindingField::sample(const Point& p, double& value, Point& gradient) const
 {
-    const Grid grid{origin, cell, shape};
+    const Grid grid{origin, cell, shape, heights};
     int64_t base; std::array<double,3> f;
     if (!grid.locate(p, base, f)) return false;
     const auto offsets = cornerOffsets(grid);
@@ -157,6 +169,11 @@ bool WindingField::sample(const Point& p, double& value, Point& gradient) const
         if (!active[n]) return false;
         value += w[c] * values[n];
         for (int a = 0; a < 3; ++a) gradient[a] += d[a][c] * values[n] / cell;
+    }
+    // Per height, not per layer.
+    if (!heights.empty()) {
+        const int64_t k = base / (shape[0] * shape[1]);
+        gradient[2] *= cell / (heights[size_t(k + 1)] - heights[size_t(k)]);
     }
     return true;
 }
@@ -186,8 +203,9 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
     if (!(options.cell > 0) || !(options.spacing > 0) || !(options.bend >= 0) || !(options.stiff[0] > 0 && options.stiff[1] > 0 && options.stiff[2] > 0) || !(options.minGradient > 0) ||
         !(options.focus >= 0) || !(options.barrierReach > 0) || !(options.settle > 0) || !(options.barrierFloor > 0 && options.barrierFloor <= options.barrierStart) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
-        options.device < -1)
+        options.device < -1 || !(options.grade.step >= 0) || !(options.grade.growth >= 1))
         throw std::invalid_argument("invalid winding field options");
+    if (options.grade.step > 0 && options.coarse) throw std::invalid_argument("graded winding field layers have no coarse correction");
     for (size_t a = 0; a < 3; ++a) if (!(high[a] > low[a])) throw std::invalid_argument("empty winding field box");
 
     WindingField field;
@@ -222,7 +240,53 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             const double cell = options.cell * double(int64_t(1) << depth);
             grid.cell = cell;
             const int64_t reach = std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell)));
+            const bool graded = options.grade.step > 0;
+            std::vector<double> heights;
+            // How far the nodes reach from a sample along Z with graded layers: farther on a coarser level, by the
+            // widest steps up to it, so that every node of a level has all the nodes of the coarser one around it.
+            double radius = options.maskRadius;
             for (size_t a = 0; a < 3; ++a) {
+                if (graded && a == 2) {
+                    // The finest level's layers: one at the centre, then outward, every step `growth` times the one
+                    // before, until past the box and as far apart as the coarsest level wants them, and four more.
+                    // A coarser level keeps of the finer one's layers those at least 3/4 of twice its step apart: a
+                    // layer of a level is one of the coarser level's or lies between two of them.
+                    const double coarsest = options.grade.step * double(int64_t(1) << (options.levels - 1));
+                    std::vector<double> below, above;
+                    for (const double side : {-1., 1.}) {
+                        auto& out = side < 0 ? below : above;
+                        double step = options.grade.step, at = options.grade.centre;
+                        // Evenly spaced layers are thinned on every coarser level: four of the coarsest then.
+                        for (int more = options.grade.growth == 1 ? 4 << (options.levels - 1) : 4; more > 0;) {
+                            if ((side < 0 ? at <= low[2] : at >= high[2]) && (step >= coarsest || options.grade.growth == 1)) --more;
+                            at += side * step; step *= options.grade.growth;
+                            out.push_back(at);
+                        }
+                    }
+                    double last = 0;
+                    for (int level = 0; level <= depth; ++level) {
+                        double widest = 0;
+                        for (auto* out : {&below, &above}) {
+                            std::vector<double> kept;
+                            double from = options.grade.centre;
+                            for (const double at : *out) {
+                                if (level && std::abs(at - from) < .75 * options.grade.step * double(int64_t(1) << level)) continue;
+                                if (out == &below ? from > low[2] : from < high[2]) widest = std::max(widest, std::abs(at - from));
+                                kept.push_back(at); from = at;
+                            }
+                            *out = std::move(kept);
+                        }
+                        // Both layers of the coarser level around a node of the finer one.
+                        if (level) radius += last + widest;
+                        last = widest;
+                    }
+                    heights.assign(below.rbegin(), below.rend());
+                    heights.push_back(options.grade.centre);
+                    heights.insert(heights.end(), above.begin(), above.end());
+                    grid.heights = heights;
+                    grid.origin[2] = heights.front(); grid.shape[2] = int64_t(heights.size());
+                    continue;
+                }
                 // The box as far as the nodes reach from the samples, its low side kept on every coarser level's nodes.
                 const double margin = double(reach + 1) * cell;
                 const double from = low[a] + 2 * cell * std::max(0., std::floor((sampleLow[a] - margin - low[a]) / (2 * cell)));
@@ -243,12 +307,13 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             };
             for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
             for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
-            dilate(active, grid, reach, inner);
+            dilate(active, grid, reach, radius, inner);
 
             winding_field::LevelInput in;
             std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
             std::copy(grid.shape.begin(), grid.shape.end(), in.lattice.shape);
             in.lattice.cell = cell;
+            if (graded) in.lattice.flat = options.grade.step / options.cell;
             for (size_t m = 0; m < active.size(); ++m) if (active[m]) in.dense.push_back(winding_field::Index(m));
             in.nodes = grid.nodes();
             WindingFieldLevelReport report;
@@ -329,7 +394,12 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 in.entrySlot.push_back(slot);
             }
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
-            if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = active; }
+            if (!depth) {
+                field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = active;
+                field.heights = heights;
+            }
+            in.heights = std::move(heights);
+            in.lattice.heights = in.heights.empty() ? nullptr : in.heights.data();
             in.active = std::move(active);
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
             inputs[index] = std::move(in); out[index] = report;

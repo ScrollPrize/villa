@@ -418,6 +418,12 @@ int run(const std::string& configPath)
     fieldOptions.tolerance = fieldCfg.value("tolerance", fieldOptions.tolerance);
     fieldOptions.device = fieldCfg.value("device", fieldOptions.device);
     fieldOptions.coarse = fieldCfg.value("coarse", fieldOptions.coarse);
+    if (fieldCfg.contains("grade")) {
+        // Graded layers across the sheets, around the slab's base.
+        if (!cfg.contains("slab")) throw std::invalid_argument("field.grade needs the slab");
+        const auto& grade = fieldCfg.at("grade");
+        fieldOptions.grade.step = grade.at("step").get<double>(); fieldOptions.grade.growth = grade.at("growth").get<double>();
+    }
     fieldOptions.progress = [](const std::string& where) {
         std::cerr << std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()) << " " << where << std::endl;
     };
@@ -456,6 +462,11 @@ int run(const std::string& configPath)
         auto startField = fieldOptions;
         startField.cell = slabCfg.value("start_cell", 128.);
         startField.levels = slabCfg.value("start_levels", 4);
+        startField.grade = {};
+        // The field on the slab starts near its solution and its Newton steps are cut short at the limits: a
+        // looser solve of each costs it nothing. The start field on the box needs the closer one.
+        auto slabField = fieldOptions;
+        slabField.tolerance = slabCfg.value("tolerance", .1);
         const auto rough = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
                                                            normalXyz, solveNormal, normalWeight, low, high, startField);
         timings["start_field"] = seconds(started);
@@ -466,7 +477,7 @@ int run(const std::string& configPath)
         const auto start = vc::geometry::traceWindingSurface(rough, region.center, along, startSurface);
         timings["start_surface"] = seconds(started);
         started = Clock::now();
-        slab = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, slabOptions, fieldOptions);
+        slab = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, slabOptions, slabField);
         timings["field"] = seconds(started);
         started = Clock::now();
         surface = slab->surface(surfaceOptions.radius);

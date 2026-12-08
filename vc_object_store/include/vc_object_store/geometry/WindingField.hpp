@@ -80,6 +80,14 @@ WindingRegion windingRegion(const PackedFiberGeometry& geometry, std::span<const
                             std::span<const int64_t> family, std::span<const uint8_t> use,
                             int64_t seedFiber, int64_t seedPoint, const WindingRegionOptions& options = {});
 
+// Graded layers along Z: on the finest level `step` apart at Z = `centre`, every step outward `growth` times the
+// one before; a coarser level keeps those of the finer level's layers that are about twice its step apart. For a box whose Z runs across the
+// sheets with the target near `centre` (WindingSlab.hpp): fine where the target is, coarse away from it. The
+// curvature is per height as with even layers; the least rise is that of the step at the centre.
+struct WindingFieldGrade {
+    double centre = 0, step = 0, growth = 1;  // step 0: no own layers, the nodes `cell` apart along Z too
+};
+
 struct WindingFieldOptions {
     double cell = 16;          // finest node spacing, level-0 voxels
     double spacing = 100;      // length unit of the weights: about one sheet spacing, level-0 voxels
@@ -105,6 +113,7 @@ struct WindingFieldOptions {
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
+    WindingFieldGrade grade;
     bool coarse = false;       // the conjugate gradients are corrected on the coarser levels too: as it is, that
                                // costs more than it saves
 };
@@ -138,6 +147,7 @@ struct WindingField {
     std::array<int64_t,3> shape{};  // nodes along X, Y, Z; node (i,j,k) is values[(k*shape[1]+j)*shape[0]+i]
     std::vector<double> values;
     std::vector<uint8_t> active;
+    std::vector<double> heights;    // with graded layers: Z of layer k, in place of origin[2] + cell * k
     std::vector<WindingFieldLevelReport> levels;
     // The field and its gradient at p by trilinear interpolation; false outside the active nodes.
     bool sample(const Point& p, double& value, Point& gradient) const;
