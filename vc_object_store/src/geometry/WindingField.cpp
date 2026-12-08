@@ -210,18 +210,31 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         if (options.device >= 0) device = std::async(std::launch::async, [&] { winding_field::startCuda(options.device); });
 #endif
         // The levels, coarsest first, each set up on its share of the workers.
-        const size_t levels = size_t(options.levels), inner = std::max<size_t>(1, options.workers / levels);
+        const size_t levels = size_t(options.levels);
+        // The box of the samples and bounds: a level's grid covers no more of [low, high] than its nodes can reach from it.
+        Point sampleLow = pointAt(xyz, 0), sampleHigh = sampleLow;
+        for (const auto& points : {xyz, boundXyz})
+            for (size_t i = 0; i < points.size(); ++i) {
+                sampleLow[i % 3] = std::min(sampleLow[i % 3], points[i]); sampleHigh[i % 3] = std::max(sampleHigh[i % 3], points[i]);
+            }
         inputs.resize(levels); out.resize(levels);
         objects::parallelFor(levels, std::min(options.workers, levels), [&](size_t index) {
             const int depth = options.levels - 1 - int(index);
+            // The two finest levels have most of the nodes.
+            const size_t inner = std::max<size_t>(1, depth == 0 ? options.workers / 2 : depth == 1 ? options.workers / 4 : 1);
             const auto started = Clock::now();
             Grid grid;
             const double cell = options.cell * double(int64_t(1) << depth);
             grid.cell = cell;
+            const int64_t reach = std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell)));
             for (size_t a = 0; a < 3; ++a) {
+                // The box as far as the nodes reach from the samples, its low side kept on every coarser level's nodes.
+                const double margin = double(reach + 1) * cell;
+                const double from = low[a] + 2 * cell * std::max(0., std::floor((sampleLow[a] - margin - low[a]) / (2 * cell)));
+                const double to = std::max(from + cell, std::min(high[a], sampleHigh[a] + margin));
                 // Two shell nodes without a field on each side, outside the box.
-                grid.origin[a] = low[a] - 2*cell;
-                grid.shape[a] = int64_t(std::ceil((high[a] - low[a]) / cell)) + 6;
+                grid.origin[a] = from - 2*cell;
+                grid.shape[a] = int64_t(std::ceil((to - from) / cell)) + 6;
             }
             if (grid.nodes() > std::numeric_limits<winding_field::Index>::max()) throw std::invalid_argument("the winding field box has too many nodes");
             const auto offsets = cornerOffsets(grid);
@@ -235,7 +248,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             };
             for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
             for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
-            dilate(active, grid, std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell))), inner);
+            dilate(active, grid, reach, inner);
 
             winding_field::LevelInput in;
             std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
