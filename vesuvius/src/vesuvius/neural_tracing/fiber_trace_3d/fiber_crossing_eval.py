@@ -45,7 +45,7 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
     from .fiber_packed_priors import _geometry
     with CollectionReader(str(config['database'])) as source:
         pinned = source.source
-    graph, paths, ids, family, sign, _ = adapter._read_winding_inputs(
+    graph, paths, ids, family, normal_sign, _ = adapter._read_winding_inputs(
         config, pinned, adapter._input_lineage(config, settings=settings), stage='winding', modes=settings)
     distance = np.asarray(graph.distance, float)
     measured = (np.asarray(graph.parallel) == parallel) & np.isfinite(distance)
@@ -60,7 +60,7 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
                         crossing_alternative=np.ascontiguousarray(np.asarray(graph.crossing_alternative)[keep], dtype=np.float64))
     prepared = _geometry(paths).prepare_winding_graph(
         np.ascontiguousarray(graph.i[keep]), np.ascontiguousarray(graph.j[keep]),
-        np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, sign,
+        np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, normal_sign,
         np.ascontiguousarray(graph.arc_a[keep]), np.ascontiguousarray(graph.arc_b[keep]),
         np.ascontiguousarray(distance[keep]), np.ascontiguousarray(graph.parallel[keep]),
         np.ascontiguousarray(graph.normal_a[keep]), np.ascontiguousarray(graph.normal_b[keep]),
@@ -68,7 +68,8 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
         np.ascontiguousarray(graph.valid_b[keep]), np.ascontiguousarray(graph.valid_connector[keep]),
         **findings, parallel_weight=float(parallel), perpendicular_weight=float(not parallel), event_targets=True,
         workers=workers)
-    return dict(ids=np.array([str(u) for u in ids]), family=np.asarray(family, np.int64), graph=graph, paths=paths,
+    return dict(ids=np.array([str(u) for u in ids]), family=np.asarray(family, np.int64),
+                sign=np.asarray(normal_sign, np.int64), graph=graph, paths=paths,
                 a=np.asarray(prepared['event_a'], np.int64), b=np.asarray(prepared['event_b'], np.int64),
                 target=np.asarray(prepared['event_measured'], float),
                 distance=np.asarray(prepared['event_distance'], float),

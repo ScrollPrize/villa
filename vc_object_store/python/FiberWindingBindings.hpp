@@ -3,10 +3,11 @@
 #include "vc_object_store/geometry/FiberWindingGraph.hpp"
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberWindingFlow.hpp"
-#include "vc_object_store/geometry/FiberTokenPooling.hpp"
+#include "vc_object_store/geometry/FiberCrossingStream.hpp"
 #include "vc_object_store/geometry/FiberCrossingSampler.hpp"
 #include "FiberUvEventBindings.hpp"
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/string.h>
@@ -116,43 +117,70 @@ void bindFiberWinding(nb::module_& module){
             },"crossings"_a,"samples"_a=48,"from"_a=-.5,"to"_a=1.5)
             .def("__len__",&Sampler::size);
     }
-    module.def("pool_fiber_tokens",[](const std::string& embedding,WindingI64 fiberOffset,
-                                      nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
-                                      WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
-                                      double levelScale,double levelOffset,int64_t window,
-                                      const std::vector<std::tuple<std::string,double,double>>& masks,double reach,
-                                      size_t workers,size_t readerThreads,size_t slabChunkRows){
-        if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
-            throw std::invalid_argument("expected XYZ triples");
-        vc::geometry::FiberTokenPoolingInput input{
-            {fiberOffset.data(),fiberOffset.shape(0)},{fiberXyz.data(),fiberXyz.shape(0)*3},
-            {inner.data(),inner.shape(0)},{outer.data(),outer.shape(0)},
-            {anchorInner.data(),anchorInner.shape(0)*3},{anchorOuter.data(),anchorOuter.shape(0)*3}};
-        vc::geometry::FiberTokenPoolingOptions options;
-        options.levelScale=levelScale;options.levelOffset=levelOffset;options.window=window;
-        using Kind=vc::geometry::FiberTokenMask::Kind;
-        options.masks.clear();
-        for(const auto& [kind,sigma,t]:masks){
-            const Kind k=kind=="inner"?Kind::Inner:kind=="outer"?Kind::Outer:kind=="connector"?Kind::Connector:
-                         kind=="connector_point"?Kind::ConnectorPoint:
-                         throw std::invalid_argument("mask kind must be inner, outer, connector or connector_point");
-            options.masks.push_back({k,sigma,t});
-        }
-        options.reach=reach;options.workers=workers;
-        options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;
-        vc::geometry::FiberTokenPoolingResult result;
-        {nb::gil_scoped_release release;result=vc::geometry::poolFiberTokens(embedding,input,options);}
-        const size_t n=inner.shape(0),channels=size_t(result.channels),pools=options.masks.size();
-        auto owned=std::make_unique<std::vector<float>>(std::move(result.features));
-        float* data=owned->data();
-        nb::capsule owner(owned.release(),[](void* p)noexcept{delete static_cast<std::vector<float>*>(p);});
-        return nb::ndarray<nb::numpy,float,nb::ndim<3>>(data,{n,pools,channels},owner);
-    },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
-      "level_scale"_a,"level_offset"_a,"window"_a,"masks"_a,"reach"_a=4.,"workers"_a=32,
-      "reader_threads"_a=32,"slab_chunk_rows"_a=8,
-      "Pooled token features of fiber crossings from a dinovol embedding (vc_object_store/geometry/FiberTokenPooling.hpp): "
-      "crossings x masks x channels, float32. masks: (kind, sigma in tokens, t) with kind inner, outer, "
-      "connector or connector_point (at fraction t from the inner to the outer anchor).");
+    {
+        using Stream=vc::geometry::FiberCrossingStream;
+        using Out64=nb::ndarray<int64_t,nb::ndim<1>,nb::c_contig,nb::device::cpu>;
+        using OutF=nb::ndarray<float,nb::c_contig,nb::device::cpu>;
+        using OutI8=nb::ndarray<int8_t,nb::c_contig,nb::device::cpu>;
+        nb::class_<Stream>(module,"FiberCrossingStream",
+            "Every crossing of a set once, with its pooled token features or token crops, read from a dinovol "
+            "embedding in z slabs into caller buffers (vc_object_store/geometry/FiberCrossingStream.hpp).")
+            .def("__init__",[](Stream* self,const std::string& embedding,WindingI64 fiberOffset,
+                               nb::ndarray<const float,nb::ndim<2>,nb::c_contig,nb::device::cpu> fiberXyz,
+                               WindingI64 inner,WindingI64 outer,WindingXYZ anchorInner,WindingXYZ anchorOuter,
+                               WindingI64 crossings,double levelScale,double levelOffset,
+                               std::optional<std::vector<std::tuple<std::string,double,double>>> masks,
+                               int64_t window,double reach,std::optional<int64_t> crop,double sigmaTokens,
+                               size_t workers,size_t readerThreads,size_t slabChunkRows){
+                if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
+                    throw std::invalid_argument("expected XYZ triples");
+                if(masks.has_value()==crop.has_value())
+                    throw std::invalid_argument("give either masks (pools) or crop (token crops)");
+                vc::geometry::FiberCrossingSet set;
+                set.fiberOffset.assign(fiberOffset.data(),fiberOffset.data()+fiberOffset.shape(0));
+                set.fiberXyz.assign(fiberXyz.data(),fiberXyz.data()+fiberXyz.shape(0)*3);
+                set.inner.assign(inner.data(),inner.data()+inner.shape(0));
+                set.outer.assign(outer.data(),outer.data()+outer.shape(0));
+                set.anchorInner.assign(anchorInner.data(),anchorInner.data()+anchorInner.shape(0)*3);
+                set.anchorOuter.assign(anchorOuter.data(),anchorOuter.data()+anchorOuter.shape(0)*3);
+                std::variant<vc::geometry::FiberTokenPools,vc::geometry::FiberTokenCrops> features;
+                if(masks){
+                    vc::geometry::FiberTokenPools pools;pools.window=window;pools.reach=reach;
+                    using Kind=vc::geometry::FiberTokenMask::Kind;
+                    for(const auto& [kind,sigma,t]:*masks){
+                        const Kind k=kind=="inner"?Kind::Inner:kind=="outer"?Kind::Outer:kind=="connector"?Kind::Connector:
+                                     kind=="connector_point"?Kind::ConnectorPoint:
+                                     throw std::invalid_argument("mask kind must be inner, outer, connector or connector_point");
+                        pools.masks.push_back({k,sigma,t});
+                    }
+                    features=std::move(pools);
+                }else features=vc::geometry::FiberTokenCrops{*crop,sigmaTokens};
+                vc::geometry::FiberCrossingStreamOptions options;
+                options.levelScale=levelScale;options.levelOffset=levelOffset;options.workers=workers;
+                options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;
+                std::vector<int64_t> streamed(crossings.data(),crossings.data()+crossings.shape(0));
+                nb::gil_scoped_release release;
+                new(self) Stream(embedding,std::move(set),std::move(streamed),std::move(features),options);
+            },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
+              "crossings"_a,"level_scale"_a,"level_offset"_a,"masks"_a=nb::none(),"window"_a=32,"reach"_a=4.,
+              "crop"_a=nb::none(),"sigma_tokens"_a=1.,"workers"_a=24,"reader_threads"_a=8,"slab_chunk_rows"_a=8,
+              "masks: (kind, sigma in tokens, t) with kind inner, outer, connector or connector_point (at fraction t "
+              "from the inner to the outer anchor); or crop (tokens per side) and sigma_tokens.")
+            .def("next_pools",[](Stream& self,Out64 crossing,OutF pools){
+                nb::gil_scoped_release release;
+                return self.nextPools({crossing.data(),crossing.shape(0)},{pools.data(),pools.size()});
+            },"crossing"_a,"pools"_a,"Fills the next crossings' indices and pooled vectors (crossings x masks x channels); "
+              "returns their count, 0 at the end.")
+            .def("next_crops",[](Stream& self,Out64 crossing,OutI8 tokens,OutF scale,OutF geometry){
+                nb::gil_scoped_release release;
+                return self.nextCrops({crossing.data(),crossing.shape(0)},{tokens.data(),tokens.size()},
+                                      {scale.data(),scale.size()},{geometry.data(),geometry.size()});
+            },"crossing"_a,"tokens"_a,"scale"_a,"geometry"_a,"Fills the next crossings' indices, token crops "
+              "(crossings x crop^3 x channels), scales and geometry (crossings x crop^3 x 6); returns their count, 0 at the end.")
+            .def_prop_ro("channels",&Stream::channels)
+            .def("__len__",&Stream::size)
+            .def_prop_ro("remaining",&Stream::remaining);
+    }
     using Seam=vc::geometry::WindingSeam;
     module.def("pack_winding_geometry",[](WindingI64 offsets,WindingXYZ xyz,WindingXYZ axis,
                                          double angle,int handedness,int64_t firstOwner,size_t workers){
