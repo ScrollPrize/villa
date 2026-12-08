@@ -30,8 +30,10 @@
 // PROJECTIONS may be a remote location (a public S3 prefix: s3://bucket/prefix, its https address, or the address a
 // bucket's browser page shows; vc_tomography/remote.hpp). Nothing is downloaded beforehand: frames are requested by
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
-// (default OUT/stream) only while later chunks of the run still read them. While a chunk waits for its frames, a
-// line every --fetch_report SECONDS (default 30; 0: none) says what has been fetched.
+// (default OUT/stream) only while later chunks of the run still read them: as many as fit at once in its free space
+// less 2 GiB, or --stream_max_gb GIB (those that save the most transfer first; the others are read by byte ranges).
+// While a chunk waits for its frames, a line every --fetch_report SECONDS (default 30; 0: none) says what has been
+// fetched.
 // --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
 // holds), so that PROJECTIONS may hold more than this acquisition: a session's RAW_DATA, each scan in a folder of
 // its own (--scans <base>_HA <base>_TA). Without it, all scans below PROJECTIONS make one acquisition.
@@ -106,6 +108,7 @@ const Spec& option_spec() {
                                {"previews", 0, 'b'},       {"no_preview", 0, 'b'},     {"overwrite", 0, 'b'},       {"set", -2, 's'},
                                {"device", 1, 's'},         {"cache_dir", 1, 's'},      {"projections", 1, 's'},
                                {"projection_store", 1, 's'}, {"reduce", 1, 'i'},          {"stream_dir", 1, 's'},          {"keep_tiles", 0, 'b'},
+                               {"stream_max_gb", 1, 'f'},
                                {"bin", 1, 'i'},
                                {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},      {"scans", -1, 's'},
                            },
@@ -124,7 +127,8 @@ int usage() {
                  "                           [--u8_compression vc-delta3d|none|zlib] [--u8_delta3d_preset fast|medium|slow|slower|delta]\n"
                  "                           [--tag TAG] [--out_root DIR] [--previews] [--overwrite] [--set KEY=VALUE ...] [--device cuda|cpu]\n"
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
-                 "                           [--stream_dir DIR] [--fetch_report SECONDS] [--part_of_z A B] [--scans NAME ...]\n"
+                 "                           [--stream_dir DIR] [--stream_max_gb GIB] [--fetch_report SECONDS] [--part_of_z A B]\n"
+                 "                           [--scans NAME ...]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -422,23 +426,38 @@ struct Run {
         for (int c0 = h0; c0 < h1; c0 += chunk) chunks.emplace_back(c0, std::min(h1, c0 + chunk));
         std::size_t held_files = 0;
         if (is_remote(a.text("projections"))) {
-            // what of the remote frames this run reads again in a later chunk is held on disk until then
-            const SliceReconstructor::StreamPlan held = rec->plan(chunks);
-            held_files = held.files;
-            const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
-            if (held.files) {
-                char line[400];
-                std::snprintf(line, sizeof line, "streaming: %zu frame files (%.1f GiB) are fetched whole and held while later chunks read them, at most %.1f GiB at once; "
-                              "the rest is read by byte ranges", held.files, gib(held.bytes), gib(held.peak_bytes));
-                say(line);
+            // what of the remote frames this run reads again in a later chunk is held on disk until then, as much as
+            // the stream directory takes (its free space less 2 GiB, or --stream_max_gb)
+            std::int64_t room = INT64_MAX;
+            std::string where;
+            if (a.get("stream_max_gb")) {
+                room = static_cast<std::int64_t>(a.number("stream_max_gb") * static_cast<double>(std::int64_t{1} << 30));
+                where = "--stream_max_gb";
+            } else {
                 std::error_code ec;
                 fs::create_directories(stream_directory(), ec);
                 const fs::space_info space = fs::space(stream_directory(), ec);
-                if (!ec && static_cast<std::int64_t>(space.available) < held.peak_bytes + (std::int64_t{2} << 30))
-                    fail("the stream directory " + stream_directory() + " has " + std::to_string(space.available >> 30) + " GiB free and the run holds up to " +
-                         std::to_string(held.peak_bytes >> 30) + " GiB of frame files at once: give --stream_dir on a larger disk, or reconstruct fewer slices per run");
+                if (!ec) {
+                    room = std::max<std::int64_t>(0, static_cast<std::int64_t>(space.available) - (std::int64_t{2} << 30));
+                    where = "the stream directory's free space";
+                }
+            }
+            const SliceReconstructor::StreamPlan held = rec->plan(chunks, room);
+            held_files = held.files;
+            const auto gib = [](std::int64_t b) { return static_cast<double>(b) / (1 << 30); };
+            char line[600];
+            std::string fewer;
+            if (held.files < held.wanted_files) {
+                std::snprintf(line, sizeof line, " (%zu of the %zu worth holding, %.1f GiB, fit %s, %.1f GiB)", held.files, held.wanted_files,
+                              gib(held.wanted_bytes), where.c_str(), gib(room));
+                fewer = line;
+            }
+            if (held.files) {
+                std::snprintf(line, sizeof line, "streaming: %zu frame files (%.1f GiB) are fetched whole and held while later chunks read them, at most %.1f GiB at once; "
+                              "the rest is read by byte ranges", held.files, gib(held.bytes), gib(held.peak_bytes));
+                say(line + fewer);
             } else {
-                say("streaming: every frame is read by byte ranges; nothing is held on disk");
+                say("streaming: every frame is read by byte ranges; nothing is held on disk" + fewer);
             }
         }
         // the reference volume's mask of a chunk is read while the chunk before it reconstructs (two buffers in turn)

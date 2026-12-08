@@ -1441,13 +1441,16 @@ NB_MODULE(_core, m) {
         return d;
     }, "What this process has requested from remote locations: requests, bytes, whole files, and what the stream directory holds.");
     nb::class_<PySliceReconstructor>(m, "SliceReconstructor")
-        .def("plan", [](PySliceReconstructor& r, const std::vector<std::pair<int, int>>& chunks) {
-            const SliceReconstructor::StreamPlan p = r.native()->plan(chunks);
+        .def("plan", [](PySliceReconstructor& r, const std::vector<std::pair<int, int>>& chunks, std::optional<std::int64_t> max_held) {
+            const SliceReconstructor::StreamPlan p = r.native()->plan(chunks, max_held.value_or(INT64_MAX));
             nb::dict d;
             d["files"] = p.files, d["bytes"] = p.bytes, d["peak_bytes"] = p.peak_bytes;
+            d["wanted_files"] = p.wanted_files, d["wanted_bytes"] = p.wanted_bytes;
             return d;
-        }, "chunks"_a, "Remote frames: the chunks (h_lo, h_hi) that will be reconstructed, in order. Frame files the plan reads a good part of "
-           "are fetched whole when first needed and deleted after the last chunk that reads them; the rest is read by byte ranges.")
+        }, "chunks"_a, "max_held"_a = nb::none(),
+           "Remote frames: the chunks (h_lo, h_hi) that will be reconstructed, in order. Frame files the plan reads a good part of "
+           "are fetched whole when first needed and deleted after the last chunk that reads them; the rest is read by byte ranges. "
+           "max_held: the most bytes held at once (the files that save the most transfer per byte first; wanted_*: all worth holding).")
         .def(nb::init<std::vector<ScanData>, const nb::dict&>(), "scans"_a, "config"_a)
         .def("nearest_view_angles", &PySliceReconstructor::nearest_view_angles, "h_lo"_a, "h_hi"_a)
         .def_prop_ro("info", &PySliceReconstructor::info)
