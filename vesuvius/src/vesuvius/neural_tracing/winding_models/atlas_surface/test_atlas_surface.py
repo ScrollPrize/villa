@@ -950,3 +950,53 @@ def test_factored_scene_fuse_matches_dense_concat_exactly():
         )
     )
     assert float((ref - factored).abs().max().item()) < 1e-5
+
+
+def test_zero_init_capacity_expansion_exact_identity_on_resume():
+    """Expanding surface_layers + winding.token_refine via load_joint_resume_state_dict must be exact identity at step 0."""
+    torch.manual_seed(7)
+    base = AtlasSurfaceModel(
+        winding_ckpt=None, dim=96, heads=4, num_layers=2,
+        coarse_grid=5, fine_grid=9, spacing=4.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=False, trainable_blocks=0,
+        token_refine_dilations=(),
+    ).eval()
+    expanded = AtlasSurfaceModel(
+        winding_ckpt=None, dim=96, heads=4, num_layers=4,
+        coarse_grid=5, fine_grid=9, spacing=4.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=False, trainable_blocks=0,
+        token_refine_dilations=(1, 2),
+    ).eval()
+
+    missing = expanded.load_joint_resume_state_dict(base.state_dict())
+    assert any(k.startswith("blocks.2.") for k in missing)
+    assert any(k.startswith("blocks.3.") for k in missing)
+    assert any(k.startswith("winding.token_refine.") for k in missing)
+
+    ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    cidx = torch.tensor([0], dtype=torch.long)
+    anc = torch.tensor([[16.0, 16.0, 16.0]])
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+
+    with torch.no_grad():
+        enc0 = base.encode_cube(ct)
+        enc1 = expanded.encode_cube(ct)
+        p0 = base.decode_windings(enc0, cidx, anc, frm)
+        p1 = expanded.decode_windings(enc1, cidx, anc, frm)
+
+    assert float((enc0["band"] - enc1["band"]).abs().max().item()) < 1e-5
+    assert float((enc0["phase"] - enc1["phase"]).abs().max().item()) < 1e-5
+    assert float((p0["pts_33"] - p1["pts_33"]).abs().max().item()) < 1e-5
+    assert float((p0["valid_33"] - p1["valid_33"]).abs().max().item()) < 1e-5
+
+    # Verify gradients flow cleanly into BOTH new token_refine blocks and new cross-attention blocks
+    expanded.train()
+    enc_g = expanded.encode_cube(ct)
+    p_g = expanded.decode_windings(enc_g, cidx, anc, frm)
+    loss = p_g["pts_33"].square().mean() + p_g["valid_33"].square().mean() + enc_g["band"].square().mean()
+    loss.backward()
+    tr_gn = max(float(p.grad.abs().max().item()) for p in expanded.winding.token_refine.parameters() if p.grad is not None)
+    b3_gn = max(float(p.grad.abs().max().item()) for p in expanded.blocks[3].parameters() if p.grad is not None)
+    assert tr_gn > 0.0 and b3_gn > 0.0

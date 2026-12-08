@@ -83,6 +83,15 @@ class _CrossAttnBlock(nn.Module):
             nn.Linear(hid, dim),
         )
 
+    def zero_init_residual(self) -> None:
+        """Zero residual output projections so this block starts as an exact identity (y = x)."""
+        nn.init.zeros_(self.self_out.weight)
+        nn.init.zeros_(self.self_out.bias)
+        nn.init.zeros_(self.cross_out.weight)
+        nn.init.zeros_(self.cross_out.bias)
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
     def forward(self, x: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
         b, n, c = x.shape
         h, hd = self.heads, self.head_dim
@@ -150,6 +159,7 @@ class AtlasSurfaceModel(nn.Module):
         refine_channels: int = 128,
         refine_dilations: tuple[int, ...] = (1, 1, 1),
         use_local_normal_input: bool = False,
+        token_refine_dilations: tuple[int, ...] = (),
         freeze_encoder: bool = True,
         trainable_blocks: int = 0,
         grad_checkpointing: bool = False,
@@ -178,6 +188,7 @@ class AtlasSurfaceModel(nn.Module):
             trainable_blocks=0 if self.freeze_encoder else int(trainable_blocks),
             grad_checkpointing=grad_checkpointing,
             pretrained=pretrained_atlas,
+            token_refine_dilations=tuple(int(d) for d in token_refine_dilations),
         )
         if winding_ckpt is not None:
             self.load_winding_checkpoint(winding_ckpt)
@@ -245,7 +256,12 @@ class AtlasSurfaceModel(nn.Module):
         raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
         has_pref = any(k.startswith("winding.") for k in raw_sd)
         sd = {k[len("winding."):]: v for k, v in raw_sd.items() if k.startswith("winding.")} if has_pref else raw_sd
-        self.winding.load_state_dict(sd, strict=True)
+        missing, unexpected = self.winding.load_state_dict(sd, strict=False)
+        bad_missing = [k for k in missing if not k.startswith("token_refine.")]
+        if unexpected or bad_missing:
+            raise RuntimeError(
+                f"Incompatible winding checkpoint {ckpt_path}: missing={bad_missing[:8]}, unexpected={unexpected[:8]}"
+            )
         if "ema" in ckpt:
             pmap = dict(self.winding.named_parameters())
             for k, v in ckpt["ema"].items():
@@ -294,7 +310,34 @@ class AtlasSurfaceModel(nn.Module):
                 own[k].zero_()
                 own[k][:, : v.shape[1]].copy_(v)
                 loaded += 1
+        # Zero-init any newly appended cross-attention blocks not present in the warm-start checkpoint
+        loaded_block_ids = {
+            int(k.split(".")[1])
+            for k in raw_sd
+            if k.startswith("blocks.") and k in own and raw_sd[k].shape == own[k].shape
+        }
+        if loaded_block_ids:
+            for bi, blk in enumerate(self.blocks):
+                if bi not in loaded_block_ids:
+                    blk.zero_init_residual()
         return loaded
+
+    def load_joint_resume_state_dict(self, raw_sd: dict[str, torch.Tensor]) -> list[str]:
+        """Load joint checkpoint allowing zero-init capacity extensions (extra blocks.* or winding.token_refine.*)."""
+        sd = {k.replace("_orig_mod.", ""): v for k, v in raw_sd.items()}
+        missing, unexpected = self.load_state_dict(sd, strict=False)
+        bad_missing = [
+            k for k in missing
+            if not (k.startswith("blocks.") or k.startswith("winding.token_refine."))
+        ]
+        if unexpected or bad_missing:
+            raise RuntimeError(
+                f"Incompatible joint resume state_dict: missing={bad_missing[:8]}, unexpected={unexpected[:8]}"
+            )
+        missing_blocks = sorted({int(k.split(".")[1]) for k in missing if k.startswith("blocks.")})
+        for bi in missing_blocks:
+            self.blocks[bi].zero_init_residual()
+        return missing
 
     def surface_head_parameters(self) -> list[nn.Parameter]:
         return [p for n, p in self.named_parameters() if (not n.startswith("winding.")) and p.requires_grad]
@@ -306,6 +349,7 @@ class AtlasSurfaceModel(nn.Module):
         winding_head_lr: float = 3.0e-5,
         decoder_lr: float = 3.0e-5,
         backbone_lr: float = 1.0e-5,
+        token_refine_lr: float | None = None,
     ) -> list[dict]:
         groups = [{"params": self.surface_head_parameters(), "lr": surface_lr, "name": "surface_head"}]
         if not self.freeze_encoder:
@@ -314,6 +358,7 @@ class AtlasSurfaceModel(nn.Module):
                     head_lr=winding_head_lr,
                     decoder_lr=decoder_lr,
                     backbone_lr=backbone_lr,
+                    token_refine_lr=token_refine_lr,
                 )
             )
         return groups
@@ -351,6 +396,8 @@ class AtlasSurfaceModel(nn.Module):
                 .transpose(1, 2)
                 .reshape(b, 480, d // 8, h // 8, w // 8)
             )
+            if self.winding.token_refine is not None:
+                tokens = self.winding.token_refine(tokens)
             skips = features["embed_skips"][:3]
             dec = self.winding.atlas.decoder
             y = dec.bottom(dec.tokens(tokens))

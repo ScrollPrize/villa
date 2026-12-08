@@ -716,6 +716,7 @@ def main() -> None:
         refine_channels=int(cfg["refine_channels"]),
         refine_dilations=tuple(int(d) for d in cfg["refine_dilations"]),
         use_local_normal_input=bool(cfg.get("use_local_normal_input", False)),
+        token_refine_dilations=tuple(int(d) for d in cfg.get("token_refine_dilations", ())),
         freeze_encoder=freeze_init,
         trainable_blocks=int(cfg["trainable_blocks"]),
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
@@ -734,11 +735,12 @@ def main() -> None:
     best_err_n = 999.0
     if cfg.get("resume") and Path(cfg["resume"]).is_file():
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
-        model.load_state_dict(ck["model"], strict=True)
+        missing_ext = model.load_joint_resume_state_dict(ck["model"])
         start_step = int(ck.get("step", 0))
         best_err_n = float(ck.get("best_err_n", 999.0))
         if is_main:
-            print(f"Resumed joint model from {cfg['resume']} at step {start_step}", flush=True)
+            ext_note = f" (+{len(missing_ext)} zero-init extension tensors)" if missing_ext else ""
+            print(f"Resumed joint model from {cfg['resume']} at step {start_step}{ext_note}", flush=True)
 
     # Track EMA over all params that will ever be trained (surface head + winding heads + decoder + last 4 ViT)
     model.freeze_encoder = False
@@ -775,6 +777,7 @@ def main() -> None:
             winding_head_lr=float(cfg["winding_head_lr"]),
             decoder_lr=float(cfg["decoder_lr"]),
             backbone_lr=float(cfg["backbone_lr"]),
+            token_refine_lr=float(cfg["token_refine_lr"]) if cfg.get("token_refine_lr") is not None else None,
         )
         opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]), fused=torch.cuda.is_available())
         trainable = [p for g in groups for p in g["params"]]

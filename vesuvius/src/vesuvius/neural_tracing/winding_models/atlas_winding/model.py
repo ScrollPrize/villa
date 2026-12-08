@@ -26,6 +26,25 @@ from vesuvius.neural_tracing.winding_models.atlas_winding.atlas_mini_h import (
 )
 
 
+class _ZeroRes3dBlock(nn.Module):
+    """Zero-initialized residual 3D conv block: exact identity (y = x) at initialization."""
+
+    def __init__(self, channels: int, dilation: int = 1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+            nn.Conv3d(channels, channels, 3, padding=dilation, dilation=dilation, bias=False),
+            nn.GroupNorm(8, channels),
+            nn.SiLU(),
+            nn.Conv3d(channels, channels, 3, padding=1, bias=False),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.net(x)
+
+
 class AtlasWindingModel(nn.Module):
     """Warm-started AtlasMiniH extended with sharpened same-winding embedding & winding phase heads."""
 
@@ -35,10 +54,12 @@ class AtlasWindingModel(nn.Module):
         trainable_blocks: int = 0,
         grad_checkpointing: bool = True,
         pretrained: bool = True,
+        token_refine_dilations: tuple[int, ...] = (),
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.token_refine_dilations = tuple(int(d) for d in token_refine_dilations)
         if pretrained:
             self.atlas = AtlasMiniH.from_pretrained()
             # Enable gradient checkpointing on backbone blocks if requested
@@ -53,6 +74,13 @@ class AtlasWindingModel(nn.Module):
             )
 
         c3, _, _, c0 = WIDTHS  # (120, 88, 56, 32)
+        # Optional zero-init residual 3D refinement on /8 ViT tokens (480 ch @ D/8^3),
+        # shared by both the 3D U-Net winding decoder and downstream surface decoder.
+        self.token_refine: nn.Module | None = (
+            nn.Sequential(*[_ZeroRes3dBlock(480, dilation=d) for d in self.token_refine_dilations])
+            if self.token_refine_dilations
+            else None
+        )
         # Global /8 token context branch shared by embedding & phase heads so wrap counts
         # and sheet identity stay globally coherent across the entire 128^3 crop.
         self.token_ctx = nn.Sequential(
@@ -98,6 +126,8 @@ class AtlasWindingModel(nn.Module):
             .transpose(1, 2)
             .reshape(b, 480, d // 8, h // 8, w // 8)
         )
+        if self.token_refine is not None:
+            tokens = self.token_refine(tokens)
         skips = features["embed_skips"][:3]
 
         dec = self.atlas.decoder
@@ -137,7 +167,13 @@ class AtlasWindingModel(nn.Module):
             "phase": phase,
         }
 
-    def trainable_parameter_groups(self, head_lr: float, decoder_lr: float, backbone_lr: float):
+    def trainable_parameter_groups(
+        self,
+        head_lr: float,
+        decoder_lr: float,
+        backbone_lr: float,
+        token_refine_lr: float | None = None,
+    ):
         head_params = (
             list(self.token_ctx.parameters())
             + list(self.embed_head.parameters())
@@ -149,6 +185,14 @@ class AtlasWindingModel(nn.Module):
             {"params": head_params, "lr": head_lr, "name": "heads"},
             {"params": dec_params, "lr": decoder_lr, "name": "decoder"},
         ]
+        if self.token_refine is not None:
+            tr_params = [p for p in self.token_refine.parameters() if p.requires_grad]
+            if tr_params:
+                groups.append({
+                    "params": tr_params,
+                    "lr": head_lr if token_refine_lr is None else float(token_refine_lr),
+                    "name": "token_refine",
+                })
         if bb_params:
             groups.append({"params": bb_params, "lr": backbone_lr, "name": "backbone"})
         return groups
