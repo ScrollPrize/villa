@@ -386,6 +386,23 @@ class FitDataManifestLazyTests(unittest.TestCase):
 		with self.assertRaisesRegex(ValueError, "cannot save a remote"):
 			vol.save()
 
+	def test_legacy_extent_probe_opens_remote_group(self) -> None:
+		with tempfile.TemporaryDirectory() as td:
+			manifest = _write_manifest(Path(td), groups=_surface_group("surface.ome.zarr/4"))
+			d = json.loads(manifest.read_text(encoding="utf-8"))
+		del d["base_shape_zyx"]
+		with (
+			mock.patch(
+				"lasagna_volume._read_remote_manifest",
+				return_value=(json.dumps(d), "https://example.test/lasagna"),
+			),
+			mock.patch.object(fit_data, "open_zarr", return_value=mock.Mock(shape=(3, 4, 5, 6))) as opened,
+		):
+			params = fit_data.get_preprocessed_params("https://example.test/lasagna/vol.lasagna.json")
+
+		opened.assert_called_once_with("https://example.test/lasagna/surface.ome.zarr/4")
+		self.assertEqual(params["base_shape_zyx"], (4, 5, 6))
+
 	def test_remote_manifest_is_read_from_its_parent_store(self) -> None:
 		import lasagna_volume
 
@@ -403,6 +420,15 @@ class FitDataManifestLazyTests(unittest.TestCase):
 		self.assertEqual((json.loads(text)["version"], base), (2, "s3://bucket/a/b"))
 		opened.assert_called_with("s3://bucket/a/b", auth="access")
 		store.read.assert_called_with("vol.lasagna.json")
+
+	def test_remote_manifest_rejects_credentials_before_reading(self) -> None:
+		import lasagna_volume
+
+		with mock.patch("vc_reader.reader.ObjectStore") as opened:
+			for url in ("https://example.test/a/vol.lasagna.json?sig=x", "https://u:p@example.test/a/vol.lasagna.json"):
+				with self.assertRaisesRegex(ValueError, "credentials"):
+					lasagna_volume._read_remote_manifest(url)
+		opened.assert_not_called()
 
 	def test_remote_artifact_join_preserves_query_and_fragment(self) -> None:
 		self.assertEqual(

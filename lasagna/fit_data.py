@@ -1186,8 +1186,8 @@ def get_preprocessed_params(path: str) -> dict:
 	# This is a fallback only; modern manifests do not validate data at startup.
 	last_exc: Exception | None = None
 	for group_name, g in sorted(vol.groups.items(), key=lambda item: item[1].sd_fac):
-		zarr_path = str(vol.path.parent / g.zarr_path)
 		try:
+			zarr_path = resolve_streaming_zarr_source(vol, g).zarr_path
 			zsrc = open_zarr(zarr_path)
 			shape = tuple(int(v) for v in zsrc.shape)
 			Z, Y, X, _is_3d = _validate_group_zarr_shape(
