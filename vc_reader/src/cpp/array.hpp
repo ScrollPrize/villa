@@ -2009,8 +2009,10 @@ private:
                 for (auto c = std::size_t(lo)/plane; c < (std::size_t(end)+plane-1)/plane; ++c)
                     needed.insert(c);
             };
-            for (const auto& p : w.pieces)
-                for (auto c = p.src_lo[0]; c < p.src_lo[0]+p.extent[0]; ++c) needed.insert(c);
+            for (const auto& p : w.pieces) {
+                const std::int64_t step0 = p.step.empty() ? 1 : p.step[0];  // planes read are src_lo + k * step
+                for (std::int64_t k = 0; k < p.extent[0]; ++k) needed.insert(std::size_t(p.src_lo[0] + k*step0));
+            }
             if (op && op->channels) op->channels(w,needed);
             else if (op) {
                 for (const auto& p : w.points) add(p.src, p.src+op->reach);
@@ -2032,16 +2034,19 @@ private:
             if (direct) {
                 // Region copies can address each cached plane directly. Point
                 // gathers group only their small index list, never copy planes.
-                for (const auto& p : w.pieces)
-                    for (auto c=p.src_lo[0]; c<p.src_lo[0]+p.extent[0]; ++c) {
+                for (const auto& p : w.pieces) {
+                    const std::int64_t step0 = p.step.empty() ? 1 : p.step[0];
+                    for (std::int64_t k=0; k<p.extent[0]; ++k) {
+                        const std::size_t c = std::size_t(p.src_lo[0] + k*step0);
                         auto part = p;
                         part.src_lo[0] = 0;
                         part.extent[0] = 1;
-                        part.dst += (c-p.src_lo[0])*out_strides[p.region][0];
+                        part.dst += k*out_strides[p.region][0];
                         if (planes[c]) copy_piece(planes[c]->data()+offset_of(part.src_lo,chunk_strides_),
                                                   part,out_strides,output);
                         else fill_box(part.dst,out_strides[p.region],part.extent,output ? output->fill : spec_.fill);
                     }
+                }
                 if (w.has_points()) {
                     std::vector<Point> group;
                     group.reserve(w.points.size());
