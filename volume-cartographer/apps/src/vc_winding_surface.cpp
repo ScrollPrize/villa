@@ -23,6 +23,11 @@
 //                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
+//   slab           optional {start_cell, start_levels, refine}: the field is solved on a grid that follows the sheets
+//                  (vc_object_store/geometry/WindingSlab.hpp). A field of `start_levels` levels down to `start_cell`
+//                  voxels (default 4 levels to 128) on the box places the seed sheet roughly; it is traced at
+//                  `surface.step * refine` voxels (default refine 8) and is the slab's base. `field` is then the
+//                  solve in the slab, and the surface is its seed sheet over the base nodes
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
@@ -49,6 +54,7 @@
 #include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
 
 #include <vc_object_store/geometry/WindingField.hpp>
+#include <vc_object_store/geometry/WindingSlab.hpp>
 #include <vc_object_store/objects/FiberConstraintGraph.hpp>
 #include <vc_object_store/objects/FiberGraphSolveExtension.hpp>
 #include <vc_object_store/objects/ObjectCollection.hpp>
@@ -428,22 +434,57 @@ int run(const std::string& configPath)
     Point low, high;
     for (int a = 0; a < 3; ++a) { low[a] = region.center[a] - regionOptions.halfSize; high[a] = region.center[a] + regionOptions.halfSize; }
     if (deviceStart.valid()) deviceStart.get();
-    started = Clock::now();
-    const auto field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
-                                                       normalXyz, solveNormal, normalWeight,
-                                                       low, high, fieldOptions);
-    timings["field"] = seconds(started);
-
     vc::geometry::WindingSurfaceOptions surfaceOptions;
     const Json surfaceCfg = cfg.value("surface", Json::object());
     surfaceOptions.step = surfaceCfg.value("step", surfaceOptions.step);
     surfaceOptions.relaxSweeps = surfaceCfg.value("relax_sweeps", surfaceOptions.relaxSweeps);
     surfaceOptions.radius = std::int64_t(std::llround(halfSize / surfaceOptions.step));
-    started = Clock::now();
     // Columns run around the scroll (across the axis and the seed's radius), rows along its axis.
     const auto radial = seam.relative(region.center);
-    auto surface = vc::geometry::traceWindingSurface(field, region.center, Point{-radial[1], radial[0], 0}, surfaceOptions);
-    timings["surface"] = seconds(started);
+    const Point along{-radial[1], radial[0], 0};
+    vc::geometry::WindingField field;
+    std::optional<vc::geometry::WindingSlab> slab;
+    vc::geometry::WindingSurface surface;
+    if (cfg.contains("slab")) {
+        const Json slabCfg = cfg.at("slab");
+        vc::geometry::WindingSlabOptions slabOptions;
+        slabOptions.cell = surfaceOptions.step;
+        slabOptions.refine = slabCfg.value("refine", slabOptions.refine);
+        slabOptions.workers = workers;
+        // The seed sheet placed roughly, by a coarse field on the box.
+        started = Clock::now();
+        auto startField = fieldOptions;
+        startField.cell = slabCfg.value("start_cell", 128.);
+        startField.levels = slabCfg.value("start_levels", 4);
+        const auto rough = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
+                                                           normalXyz, solveNormal, normalWeight, low, high, startField);
+        timings["start_field"] = seconds(started);
+        started = Clock::now();
+        auto startSurface = surfaceOptions;
+        startSurface.step = surfaceOptions.step * slabOptions.refine;
+        startSurface.radius = std::int64_t(std::ceil((halfSize + margin) / startSurface.step));
+        const auto start = vc::geometry::traceWindingSurface(rough, region.center, along, startSurface);
+        timings["start_surface"] = seconds(started);
+        started = Clock::now();
+        slab = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, slabOptions, fieldOptions);
+        timings["field"] = seconds(started);
+        started = Clock::now();
+        surface = slab->surface(surfaceOptions.radius);
+        timings["surface"] = seconds(started);
+    } else {
+        started = Clock::now();
+        field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
+                                                normalXyz, solveNormal, normalWeight, low, high, fieldOptions);
+        timings["field"] = seconds(started);
+        started = Clock::now();
+        surface = vc::geometry::traceWindingSurface(field, region.center, along, surfaceOptions);
+        timings["surface"] = seconds(started);
+    }
+    // The winding number and its gradient at a level-0 point.
+    const auto windingAt = [&](const Point& p, double& value, Point& gradient) {
+        return slab ? slab->sample(p, value, gradient) : field.sample(p, value, gradient);
+    };
+    const auto& fieldLevels = slab ? slab->field.levels : field.levels;
 
     // Field value against the solve's label at the samples, per family, and the left-out samples'
     // distance to the solved sheet (to first order: value over slope).
@@ -455,7 +496,7 @@ int run(const std::string& configPath)
     std::int64_t holdoutMissed = 0, heldCount = 0;
     for (std::size_t i = 0; i < samples; ++i) {
         double value; Point gradient;
-        const bool inside = field.sample({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient);
+        const bool inside = windingAt({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient);
         const double slope = inside ? std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] + gradient[2]*gradient[2]) : 0.;
         if (held[i]) {
             ++heldCount;
@@ -511,7 +552,7 @@ int run(const std::string& configPath)
         wrongSide.push_back(Json{{"label", label}, {"samples", side[0]}, {"wrong", side[1]},
                                  {"percent", 100. * double(side[1]) / double(side[0])}});
     Json levels = Json::array();
-    for (const auto& level : field.levels)
+    for (const auto& level : fieldLevels)
         levels.push_back(Json{{"cell", level.cell}, {"nodes", level.nodes}, {"active_nodes", level.activeNodes}, {"solved_nodes", level.solvedNodes},
                               {"value_rows", level.valueRows}, {"normal_rows", level.normalRows},
                               {"bound_rows", level.boundRows}, {"rounds", level.rounds}, {"converged", level.converged}, {"left_of_first_step", level.left},
@@ -524,7 +565,7 @@ int run(const std::string& configPath)
         {"center", region.center}, {"target", region.target},
         {"fibers", fibers}, {"samples", samples}, {"held_out", heldCount}, {"v_offsets", liftReport},
         {"v_samples_lifted_outside_box", liftedOutside},
-        {"levels", levels}, {"seconds", timings},
+        {"levels", levels}, {"samples_not_over_the_slab_base", slab ? slab->outside : 0}, {"seconds", timings},
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},
         {"wrong_side", wrongSide},
@@ -608,7 +649,7 @@ int run(const std::string& configPath)
         for (std::size_t i = 0; i < corners && !outward; i += 97) {
             if (!std::isfinite(at[3*i]) || !std::isfinite(along[3*i])) continue;
             double value; vc::geometry::Point rise;
-            if (!field.sample({at[3*i], at[3*i+1], at[3*i+2]}, value, rise)) continue;
+            if (!windingAt({at[3*i], at[3*i+1], at[3*i+2]}, value, rise)) continue;
             const double along_ = rise[0] * along[3*i] + rise[1] * along[3*i+1] + rise[2] * along[3*i+2];
             if (along_ != 0) outward = along_ > 0 ? 1 : -1;
         }
@@ -725,7 +766,7 @@ int run(const std::string& configPath)
             vc::objects::parallelFor(std::size_t(height), workers, [&](std::size_t y) {
                 for (int x = 0; x < width; ++x) {
                     double value; Point gradient, at;
-                    if (pointOf(x, int(y), at) && field.sample(at, value, gradient)) halves[y * width + x] = float(2 * value);
+                    if (pointOf(x, int(y), at) && windingAt(at, value, gradient)) halves[y * width + x] = float(2 * value);
                 }
             });
             // How far the field is from the seed's winding: 0 on it, 255 one winding away or more.
@@ -790,7 +831,7 @@ int run(const std::string& configPath)
                 throw std::runtime_error("the surface has no column step in its middle row at column " + std::to_string(column));
             const Point origin = vertex(middle, column), next = vertex(middle, after), previous = vertex(middle, before);
             double seedValue; Point normal;
-            if (!field.sample(origin, seedValue, normal)) throw std::runtime_error("the seed is outside the field");
+            if (!windingAt(origin, seedValue, normal)) throw std::runtime_error("the seed is outside the field");
             normal = unit(normal);
             Point across{next[0] - previous[0], next[1] - previous[1], next[2] - previous[2]};  // along the H fibers
             const double tilt = dot(across, normal);
@@ -828,7 +869,7 @@ int run(const std::string& configPath)
                 if (!surface.valid[r * side + column]) continue;
                 base[r] = vertex(r, column);
                 double value;
-                if (!field.sample(base[r], value, normal[r])) continue;
+                if (!windingAt(base[r], value, normal[r])) continue;
                 normal[r] = unit(normal[r]);
                 known[r] = 1;
             }
@@ -855,7 +896,7 @@ int run(const std::string& configPath)
             writeProfile(name, width, height, slice.values.data(), pointOf, [&](std::size_t i) {
                 Placed out;
                 double value; Point gradient;
-                if (!drawn[i].on || !field.sample({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient)) return out;
+                if (!drawn[i].on || !windingAt({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient)) return out;
                 // The side of the surface a sample is on is the sign of the field there.
                 out = {drawn[i].y * perPixel * surfaceOptions.step, height / 2 + (value < 0 ? -drawn[i].off : drawn[i].off),
                        (drawn[i].x * perPixel - double(column)) * surfaceOptions.step, true};

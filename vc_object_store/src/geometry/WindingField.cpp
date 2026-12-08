@@ -1,5 +1,6 @@
 #include "vc_object_store/geometry/WindingField.hpp"
 #include "vc_object_store/ParallelFor.hpp"
+#include "geometry/PointOps.hpp"
 #include "geometry/WindingFieldKernels.hpp"
 #ifdef VC_OBJECT_STORE_HAS_CUDA
 #include "geometry/WindingFieldCuda.hpp"
@@ -17,20 +18,6 @@
 
 namespace vc::geometry {
 namespace {
-
-double dot(const Point& a, const Point& b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
-Point cross(const Point& a, const Point& b) {
-    return {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
-}
-Point axpy(const Point& a, double s, const Point& b) { return {a[0] + s*b[0], a[1] + s*b[1], a[2] + s*b[2]}; }
-Point minus(const Point& a, const Point& b) { return {a[0]-b[0], a[1]-b[1], a[2]-b[2]}; }
-double norm(const Point& a) { return std::sqrt(dot(a, a)); }
-bool normalize(Point& a) {
-    const double n = norm(a);
-    if (!(n > 1e-12) || !std::isfinite(n)) return false;
-    for (auto& v : a) v /= n;
-    return true;
-}
 
 // A regular node grid; node (i,j,k) is index (k*ny+j)*nx+i at origin + cell*(i,j,k).
 struct Grid {
@@ -96,8 +83,6 @@ void dilate(std::vector<uint8_t>& mask, const Grid& grid, int64_t reach, size_t 
                 mask[(int64_t(k)*shape[1] + j)*shape[0] + i] = 0;
     });
 }
-
-Point pointAt(std::span<const double> xyz, size_t i) { return {xyz[3*i], xyz[3*i+1], xyz[3*i+2]}; }
 
 }
 

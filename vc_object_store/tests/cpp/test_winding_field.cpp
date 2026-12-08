@@ -1,6 +1,6 @@
 // The local winding field and its traced sheet on synthetic sheets with a known field.
 // An optional argument is the CUDA device to solve on; without it the solve runs on CPU threads.
-#include "vc_object_store/geometry/WindingField.hpp"
+#include "vc_object_store/geometry/WindingSlab.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -85,6 +85,53 @@ void fieldAndSurface(int device)
     require(std::abs(at(12, 13)[2] - at(12, 12)[2]) > 19, "columns do not run along z at the seed");
 }
 
+// The field on a slab over a start surface that is off the target cylinder by a smooth error.
+void fieldOnASlab(int device)
+{
+    const Point low{radius - 400, -400, -400}, high{radius + 400, 400, 400};
+    const auto data = cylinders(2, 12000, low, high);
+    const std::vector<double> weight(data.label.size(), 1.);
+    WindingSlabOptions slab;
+    slab.cell = 20; slab.refine = 4; slab.workers = 4;
+    // Columns run around the axis, rows along it; the start is up to 15 voxels off the cylinder.
+    WindingSurface start;
+    start.rows = start.columns = 11;
+    const double step = slab.cell * slab.refine;
+    for (int64_t r = 0; r < start.rows; ++r) for (int64_t c = 0; c < start.columns; ++c) {
+        const double z = step * double(r - 5), angle = step * double(c - 5) / radius, at = radius + 15 * std::sin(z / 150) * std::cos(angle * radius / 200);
+        start.xyz.insert(start.xyz.end(), {at * std::cos(angle), at * std::sin(angle), z});
+        start.valid.push_back(1);
+    }
+    WindingFieldOptions options;
+    options.cell = 20; options.spacing = pitch; options.maskRadius = 120; options.levels = 3; options.workers = 4; options.focus = 0;
+    options.iterations = 2000; options.device = device;
+    const auto solved = solveWindingSlab(data.xyz, data.label, weight, {}, {}, {}, {}, start, slab, options);
+    require(solved.side == 41, "slab base shape");
+    for (const auto& level : solved.field.levels) require(level.residual <= options.tolerance, "a slab level did not converge");
+    const Point probeLow{low[0] + 120, low[1] + 120, low[2] + 120}, probeHigh{high[0] - 120, high[1] - 120, high[2] - 120};
+    const auto probe = cylinders(3, 2000, probeLow, probeHigh);
+    int inside = 0, close = 0, aligned = 0;
+    double slope = 0;
+    for (size_t i = 0; i < probe.label.size(); ++i) {
+        double value; Point gradient;
+        if (!solved.sample({probe.xyz[3*i], probe.xyz[3*i+1], probe.xyz[3*i+2]}, value, gradient)) continue;
+        ++inside;
+        close += std::abs(value - probe.label[i]) < .05;
+        const double length = std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] + gradient[2]*gradient[2]);
+        aligned += (gradient[0]*probe.normal[3*i] + gradient[1]*probe.normal[3*i+1]) / length > .99;
+        slope += length;
+    }
+    require(inside > 1000, "the slab does not cover the probes");
+    require(close > .95 * inside, "the slab field misses the sheets between samples");
+    require(aligned > .95 * inside, "the slab field gradient is not the sheet normal");
+    require(std::abs(slope / inside * pitch - 1) < .05, "the slab field slope is not one winding per pitch");
+    const auto surface = solved.surface(12);
+    for (int64_t n = 0; n < surface.rows * surface.columns; ++n) {
+        require(surface.valid[n], "a slab surface point was not placed");
+        require(std::abs(std::hypot(surface.xyz[3*n], surface.xyz[3*n+1]) - radius) < .05 * pitch, "a slab surface point is off the sheet");
+    }
+}
+
 // A spiral in the winding direction (handedness +1): the radius grows by `pitch` per turn; fibers are
 // short arcs of it. The seam is at angle 0, so arcs around a whole turn cross it.
 void regionAcrossTheSeam()
@@ -123,6 +170,7 @@ int main(int argc, char** argv)
     try {
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
+        fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1);
     } catch (const std::exception& error) {
         std::cerr << "test_winding_field: " << error.what() << '\n';
         return 1;

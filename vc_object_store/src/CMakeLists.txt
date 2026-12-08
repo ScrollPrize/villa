@@ -20,7 +20,8 @@ endif()
 
 # Shared owned geometry and operations; no SQLite, OpenCV or application types.
 add_library(vc_geometry ${_vc_store_library_type} geometry/TypedGeometry.cpp geometry/PointMap.cpp geometry/FiberWindingFlow.cpp
-    geometry/WindingField.cpp)
+    geometry/WindingField.cpp
+    geometry/WindingSlab.cpp)
 target_include_directories(vc_geometry PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>" "$<INSTALL_INTERFACE:include>"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vc_geometry PUBLIC nlohmann_json::nlohmann_json PRIVATE vc_reader::catalog)
