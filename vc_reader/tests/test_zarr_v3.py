@@ -3860,6 +3860,7 @@ class V3RemoteTests(RemoteFixtureCase):
                                          (cz, cy, cx * per_shard))
                 replacement = (self.root / (name + '-new') / 'c/0/0/0').read_bytes()
                 shard = self.root / name / 'c/0/0/0'
+                original = shard.read_bytes()  # A is answered from it: B may be replacing the file
                 crop = [np.s_[:, :, cx * j:cx * (j + 1)] for j in crop_chunks]
                 url = self.url + '/' + name
                 requests, ranges, state = [], [], {}
@@ -3890,7 +3891,7 @@ class V3RemoteTests(RemoteFixtureCase):
                         return True
                     if role != 'A':
                         return False
-                    current = shard.read_bytes()
+                    current = original
                     if case == 'refresh_refused':
                         first, last = handler.headers['Range'].removeprefix('bytes=').split('-')
                         body = current[int(first):int(last) + 1]
