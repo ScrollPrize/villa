@@ -7,13 +7,15 @@ centre) is pooled by Gaussian masks (``--masks``, each ``kind:sigma[:t]`` with
 sigma in tokens): ``inner`` / ``outer`` fiber, ``connector`` (the segment from
 the inner to the outer anchor), ``connector_point`` (the point at fraction t
 along it). A mask's spec is its pool's name. The work is native
-(``vc_object_store.pool_fiber_tokens``): it streams the tokens once in z slabs
+(``vc_object_store.FiberCrossingStream``): it streams the tokens once in z slabs
 and pools each crossing from memory on its own workers.
 
 Input: a ``dinovol-embeddings/1`` zarr (``embed_volume``) of the scan the fibers
-live in. Splits: the test crossings of an earlier `features` run (``--like``),
+live in. ``crossing_stream`` is the native stream itself (pools or token crops, into caller
+buffers), shared with ``infer_crossings``. Splits: the test crossings of an earlier `features` run (``--like``),
 training that run's too or with ``--all-train`` every usable crossing outside its
-test band and margin; or, for a label set of its own (``--test-band``,
+test band and margin, or with ``--band`` only every usable crossing in that test
+band (``band.npz``, for scoring); or, for a label set of its own (``--test-band``,
 ``--margin``, ``--test-per-class``), a balanced test sample (per head and class)
 in the band and every usable crossing outside band and margin for training.
 """
@@ -36,8 +38,21 @@ def parse_mask(spec):
     return kind, float(sigma), float(t[0]) if t else 0.0
 
 
-def pooled(crossings, index, *, embedding, placement, window, masks, workers, reader_threads, slab_chunk_rows):
-    from vc_object_store import pool_fiber_tokens
+def level_placement(embedding, volume, cache_dir):
+    """(scale, offset) of the embedded level of `volume`: level0 = scale * index + offset (isotropic)."""
+    from vc_reader.reader.zarr_group import open_group
+    attrs = json.loads((Path(embedding) / '.zattrs').read_text())
+    scale, offset = open_group(volume, cache_dir=cache_dir).placement(str(attrs['level']))
+    if len(set(scale)) != 1 or len(set(offset)) != 1:
+        raise ValueError('Expected an isotropic level placement')
+    return float(scale[0]), float(offset[0])
+
+
+def crossing_stream(crossings, index, *, embedding, placement, masks=None, window=32, crop=None, sigma_tokens=1.0,
+                    workers=24, reader_threads=8, slab_chunk_rows=8):
+    """The native stream of crossings `index` of `crossings`: pooled by `masks` (specs, see parse_mask) in a
+    `window`, or token crops of side `crop`."""
+    from vc_object_store import FiberCrossingStream
     labels, fibers = crossings.labels, crossings.fibers
     ids = fibers['ids']
     def fiber_index(names):
@@ -46,14 +61,28 @@ def pooled(crossings, index, *, embedding, placement, window, masks, workers, re
             raise ValueError('A crossing names a fiber without geometry')
         return np.ascontiguousarray(at, np.int64)
     scale, offset = placement
-    return pool_fiber_tokens(
-        embedding, np.ascontiguousarray(fibers['offset'], np.int64),
-        np.ascontiguousarray(fibers['xyz'], np.float32),
-        fiber_index(labels['inner'][index]), fiber_index(labels['outer'][index]),
-        np.ascontiguousarray(labels['anchor_inner'][index], np.float64),
-        np.ascontiguousarray(labels['anchor_outer'][index], np.float64),
-        float(scale), float(offset), window=window, masks=[parse_mask(m) for m in masks], workers=workers,
-        reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows)
+    return FiberCrossingStream(
+        embedding, np.ascontiguousarray(fibers['offset'], np.int64), np.ascontiguousarray(fibers['xyz'], np.float32),
+        fiber_index(labels['inner']), fiber_index(labels['outer']),
+        np.ascontiguousarray(labels['anchor_inner'], np.float64), np.ascontiguousarray(labels['anchor_outer'], np.float64),
+        np.ascontiguousarray(index, np.int64), float(scale), float(offset),
+        masks=None if masks is None else [parse_mask(m) for m in masks], window=window, crop=crop,
+        sigma_tokens=sigma_tokens, workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows)
+
+
+def pooled(crossings, index, *, embedding, placement, window, masks, workers, reader_threads, slab_chunk_rows,
+           batch=4096):
+    """Pooled features (len(index), masks, channels), float32, in the order of `index`."""
+    stream = crossing_stream(crossings, index, embedding=embedding, placement=placement, masks=masks, window=window,
+                             workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows)
+    out = np.empty((len(index), len(masks), stream.channels), np.float32)
+    where = np.empty(len(crossings.labels['inner']), np.int64)
+    where[index] = np.arange(len(index))
+    got = np.empty(batch, np.int64)
+    pools = np.empty((batch, len(masks), stream.channels), np.float32)
+    while n := stream.next_pools(got, pools):
+        out[where[got[:n]]] = pools[:n]
+    return out
 
 
 def main(argv=None):
@@ -68,31 +97,35 @@ def main(argv=None):
     split.add_argument('--test-band', type=float, nargs=2, help='level-0 z range of the test crossings')
     parser.add_argument('--all-train', action='store_true',
                         help="train on every usable crossing outside the --like run's test band and margin")
+    parser.add_argument('--band', action='store_true',
+                        help="only every usable crossing in the --like run's test band, to band.npz")
     parser.add_argument('--margin', type=float, help='with --test-band: level-0 voxels kept out of training around it')
     parser.add_argument('--test-per-class', type=int, help='with --test-band: test crossings per head and class')
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--window', type=int, default=32, help='window side in tokens')
     parser.add_argument('--masks', nargs='+', default=list(DEFAULT_MASKS))
-    parser.add_argument('--workers', type=int, default=32, help='crossings pooled in parallel')
-    parser.add_argument('--reader-threads', type=int, default=32, help='threads decoding a slab')
+    parser.add_argument('--workers', type=int, default=24, help='crossings pooled in parallel')
+    parser.add_argument('--reader-threads', type=int, default=8, help='threads decoding a slab')
     parser.add_argument('--slab-chunk-rows', type=int, default=8, help='chunk rows of window starts per slab')
     parser.add_argument('--out', required=True)
     args = parser.parse_args(argv)
-    from vc_reader.reader.zarr_group import open_group
-    attrs = json.loads((Path(args.embedding) / '.zattrs').read_text())
-    scale, offset = open_group(args.volume, cache_dir=args.cache_dir).placement(str(attrs['level']))
-    if len(set(scale)) != 1 or len(set(offset)) != 1:
-        raise ValueError('Expected an isotropic level placement')
+    placement = level_placement(args.embedding, args.volume, args.cache_dir)
     crossings = Crossings.load(args.labels, args.fibers)
     if args.like:
         like = Path(args.like)
+        if args.band and args.all_train:
+            raise ValueError('--band pools no training crossings')
         splits = {name: np.load(like / f'{name}.npz')['index'] for name in ('test', 'train')}
         if args.all_train:
             settings = json.loads((like / 'settings.json').read_text())
             train, _ = z_band_split(crossings, settings['test_band'], settings['margin'])
             splits['train'] = np.flatnonzero(train & crossings.usable())
+        if args.band:
+            settings = json.loads((like / 'settings.json').read_text())
+            _, band = z_band_split(crossings, settings['test_band'], settings['margin'])
+            splits = dict(band=np.flatnonzero(band & crossings.usable()))
     else:
-        if args.margin is None or args.test_per_class is None or args.all_train:
+        if args.margin is None or args.test_per_class is None or args.all_train or args.band:
             raise ValueError('--test-band takes --margin and --test-per-class (training is every crossing outside)')
         train, test = z_band_split(crossings, args.test_band, args.margin)
         usable = crossings.usable()
@@ -104,7 +137,7 @@ def main(argv=None):
     (out / 'settings.json').write_text(json.dumps(vars(args), indent=1))
     for name, index in splits.items():
         started = time.monotonic()
-        features = pooled(crossings, index, embedding=args.embedding, placement=(scale[0], offset[0]),
+        features = pooled(crossings, index, embedding=args.embedding, placement=placement,
                           window=args.window, masks=args.masks, workers=args.workers,
                           reader_threads=args.reader_threads, slab_chunk_rows=args.slab_chunk_rows)
         seconds = time.monotonic() - started

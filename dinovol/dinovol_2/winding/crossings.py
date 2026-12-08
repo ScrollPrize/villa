@@ -50,7 +50,7 @@ class Crossings:
         return tuple(str(c) for c in self.labels['classes'])
 
     def __len__(self):
-        return len(self.labels['label'])
+        return len(self.labels['inner'])
 
     def usable(self):
         d = np.linalg.norm(self.labels['anchor_outer'] - self.labels['anchor_inner'], axis=1)

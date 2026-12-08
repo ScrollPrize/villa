@@ -63,6 +63,24 @@ def split(path, labels, heads, pools):
     return x, labels[data['index']], heads[data['index']], data['index']
 
 
+def trained_heads(saved, device):
+    """The pools a ``heads.pt`` was trained on and its per-head models (eval, on `device`), by head name."""
+    s = saved['settings']
+    used = saved['pools'] or list(np.load(Path(s['features']) / 'test.npz')['pools'])
+    state = next(iter(saved['heads'].values()))
+    embed = int(state['0.weight'].shape[0]) // len(used) if s.get('model', 'mlp') == 'mlp' else int(state['norm.weight'].shape[0])
+    models = {}
+    for head, state in saved['heads'].items():
+        if s.get('model', 'mlp') == 'mlp':
+            model = head_model(len(used) * embed, s['hidden'], s['layers'], s['dropout'], len(saved['classes']))
+        else:
+            model = PoolTransformer(len(used), embed, s['hidden'], s['layers'], s['attention_heads'], s['dropout'],
+                                    len(saved['classes']))
+        model.load_state_dict(state)
+        models[head] = model.to(device).eval()
+    return [str(p) for p in used], models
+
+
 def evaluate(model, x, y, loss_fn, batch=65536):
     model.eval()
     with torch.no_grad():
