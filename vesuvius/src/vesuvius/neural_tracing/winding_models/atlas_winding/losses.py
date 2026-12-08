@@ -14,16 +14,34 @@ import torch
 from torch.nn import functional as F
 
 
-def sample_volume_points(vol: torch.Tensor, pts_zyx: torch.Tensor) -> torch.Tensor:
-    """Trilinearly sample vol (B, C, Z, Y, X) at pts_zyx (B, N, 3) -> (B, N, C)."""
+def sample_volume_points(
+    vol: torch.Tensor,
+    pts_zyx: torch.Tensor,
+    *,
+    coord_shape: tuple[int, int, int] | None = None,
+) -> torch.Tensor:
+    """Trilinearly sample vol (B, C, Z, Y, X) at pts_zyx (B, N, 3) -> (B, N, C).
+
+    When `coord_shape` is provided and differs from `vol.shape[2:]` (e.g. sampling a half-res
+    96^3 embedding map at full-res 192^3 voxel coordinates), uses align_corners=False scaling
+    matching trilinear_upsample_3d so no full-res volume needs to be materialized.
+    """
     b, c, d, h, w = vol.shape
     n = pts_zyx.shape[1]
-    z = pts_zyx[..., 0] / max(d - 1, 1) * 2.0 - 1.0
-    y = pts_zyx[..., 1] / max(h - 1, 1) * 2.0 - 1.0
-    x = pts_zyx[..., 2] / max(w - 1, 1) * 2.0 - 1.0
+    if coord_shape is not None and (d, h, w) != (int(coord_shape[0]), int(coord_shape[1]), int(coord_shape[2])):
+        cd, ch, cw = float(coord_shape[0]), float(coord_shape[1]), float(coord_shape[2])
+        z = (pts_zyx[..., 0] + 0.5) / max(cd, 1.0) * 2.0 - 1.0
+        y = (pts_zyx[..., 1] + 0.5) / max(ch, 1.0) * 2.0 - 1.0
+        x = (pts_zyx[..., 2] + 0.5) / max(cw, 1.0) * 2.0 - 1.0
+        align_c = False
+    else:
+        z = pts_zyx[..., 0] / max(d - 1, 1) * 2.0 - 1.0
+        y = pts_zyx[..., 1] / max(h - 1, 1) * 2.0 - 1.0
+        x = pts_zyx[..., 2] / max(w - 1, 1) * 2.0 - 1.0
+        align_c = True
     grid = torch.stack((x, y, z), dim=-1).view(b, n, 1, 1, 3)
     sampled = F.grid_sample(
-        vol.float(), grid, mode="bilinear", padding_mode="border", align_corners=True
+        vol.float(), grid, mode="bilinear", padding_mode="border", align_corners=align_c
     )
     return sampled[:, :, :, 0, 0].transpose(1, 2)
 
@@ -57,7 +75,7 @@ def band_normal_loss(
         cos_abs = (pred_normal.float() * tgt_n).sum(dim=1).abs().clamp(0.0, 1.0)
         loss_norm = 0.5 * (1.0 - cos_abs[known]).mean()
     else:
-        loss_norm = band_logits.new_zeros(())
+        loss_norm = pred_normal.float().sum() * 0.0
 
     total = loss_band + normal_weight * loss_norm
     return total, {"band_loss": loss_band.detach(), "normal_loss": loss_norm.detach()}
@@ -73,9 +91,10 @@ def contrastive_embedding_loss(
     neg_margin: float = 0.0,
     adj_sigma: float = 16.0,
     adj_boost: float = 4.0,
+    coord_shape: tuple[int, int, int] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Sharpen same-winding vs different-winding cosine similarities."""
-    feats = F.normalize(sample_volume_points(embedding, pts_zyx), dim=-1, eps=1e-6)
+    feats = F.normalize(sample_volume_points(embedding, pts_zyx, coord_shape=coord_shape), dim=-1, eps=1e-6)
     b = feats.shape[0]
     losses = []
     same_cos_list, diff_cos_list, adj_cos_list = [], [], []
@@ -124,7 +143,7 @@ def contrastive_embedding_loss(
             losses.append(0.5 * pos_pull)
 
     zero = embedding.new_zeros(())
-    total = torch.stack(losses).mean() if losses else zero
+    total = torch.stack(losses).mean() if losses else (embedding.float().sum() * 0.0)
     same_c = torch.stack(same_cos_list).mean() if same_cos_list else zero
     diff_c = torch.stack(diff_cos_list).mean() if diff_cos_list else zero
     adj_c = torch.stack(adj_cos_list).mean() if adj_cos_list else diff_c
@@ -184,6 +203,8 @@ def isophase_and_stability_loss(
             iso_maes.append(res.abs().detach().mean())
             sheet_info.append((int(s.item()), ps, xs))
 
+        if cross_crop_weight <= 0.0:
+            continue
         for idx_a in range(len(sheet_info)):
             _, pa, xa = sheet_info[idx_a]
             if xa.shape[0] < 12:
@@ -243,7 +264,7 @@ def isophase_and_stability_loss(
         loss_tang = phase.new_zeros(())
 
     zero = phase.new_zeros(())
-    loss_iso = torch.stack(iso_losses).mean() if iso_losses else zero
+    loss_iso = torch.stack(iso_losses).mean() if iso_losses else (phase.float().sum() * 0.0)
     loss_drift = torch.stack(drift_losses).mean() if drift_losses else zero
     total = loss_iso + cross_crop_weight * loss_drift + tangent_weight * loss_tang
     return total, {
@@ -313,6 +334,7 @@ def winding_count_and_teacher_loss(
     pair_weight: float = 1.0,
     min_wrap_thickness_vx: float = 2.8,
     snap_gate: float = 0.25,
+    snap_weight: float = 0.25,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Anchor winding counts using teacher (or detached student after handoff) + band peaks + bounds."""
     phi = phase[:, 0].float()
@@ -420,7 +442,7 @@ def winding_count_and_teacher_loss(
                     snap_res = abs_d - abs_d.detach().round()
                     snap_act = ((abs_d >= 1.0) & (snap_res.abs() <= snap_gate)).float()
                     snap = 0.5 * snap_res.square() * snap_act
-                    pair_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi + 0.25 * snap)
+                    pair_losses.append(0.5 * hinge_lo + 0.5 * hinge_hi + float(snap_weight) * snap)
 
     zero = phase.new_zeros(())
     loss_dense = torch.stack(dense_losses).mean() if dense_losses else zero
@@ -626,10 +648,10 @@ def unlabeled_self_supervision_loss(
         n_ok = (n1_sel * n2_sel).sum(dim=-1).abs() > normal_cos_thresh
 
         e1_sel = F.normalize(
-            sample_volume_points(emb_det[i : i + 1], p1_sel[None])[0], dim=-1, eps=1e-6
+            sample_volume_points(emb_det[i : i + 1], p1_sel[None], coord_shape=(d, h, w))[0], dim=-1, eps=1e-6
         )
         e2_sel = F.normalize(
-            sample_volume_points(emb_det[i : i + 1], p2_sel[None])[0], dim=-1, eps=1e-6
+            sample_volume_points(emb_det[i : i + 1], p2_sel[None], coord_shape=(d, h, w))[0], dim=-1, eps=1e-6
         )
         e_ok = (e1_sel * e2_sel).sum(dim=-1) < diff_emb_cos_thresh
 
@@ -671,7 +693,9 @@ def unlabeled_self_supervision_loss(
         m_cnt = min(n_emb_pts, int(cand.shape[0]))
         perm = torch.randperm(cand.shape[0], device=device)[:m_cnt]
         pts = cand[perm].float()  # (M, 3) zyx
-        f = F.normalize(sample_volume_points(embedding[i : i + 1], pts[None])[0], dim=-1, eps=1e-6)
+        f = F.normalize(
+            sample_volume_points(embedding[i : i + 1], pts[None], coord_shape=(d, h, w))[0], dim=-1, eps=1e-6
+        )
         p_det = sample_volume_points(phase[i : i + 1].detach(), pts[None])[0, :, 0]
         diff = (p_det[:, None] - p_det[None, :]).abs() >= 0.85
         if not diff.any():

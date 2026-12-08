@@ -66,11 +66,13 @@ class AtlasWindingModel(nn.Module):
         grad_checkpointing: bool = True,
         pretrained: bool = True,
         token_refine_dilations: tuple[int, ...] = (),
+        half_res_winding_heads: bool = False,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.token_refine_dilations = tuple(int(d) for d in token_refine_dilations)
+        self.half_res_winding_heads = bool(half_res_winding_heads)
         if pretrained:
             self.atlas = AtlasMiniH.from_pretrained()
             # Enable gradient checkpointing on backbone blocks if requested
@@ -84,7 +86,8 @@ class AtlasWindingModel(nn.Module):
                 load_base_backbone=False,
             )
 
-        c3, _, _, c0 = WIDTHS  # (120, 88, 56, 32)
+        c3, _, c1, c0 = WIDTHS  # (120, 88, 56, 32)
+        head_in = (c1 + 32) if self.half_res_winding_heads else (c0 + 32)
         # Optional zero-init residual 3D refinement on /8 ViT tokens (480 ch @ D/8^3),
         # shared by both the 3D U-Net winding decoder and downstream surface decoder.
         self.token_refine: nn.Module | None = (
@@ -93,20 +96,20 @@ class AtlasWindingModel(nn.Module):
             else None
         )
         # Global /8 token context branch shared by embedding & phase heads so wrap counts
-        # and sheet identity stay globally coherent across the entire 128^3 crop.
+        # and sheet identity stay globally coherent across the entire 128^3/192^3 crop.
         self.token_ctx = ConvGNSiLU3d(
             nn.Conv3d(480, 32, 1, bias=False),
             nn.GroupNorm(8, 32),
             nn.SiLU(),
         )
-        # Same-winding cosine-similarity embedding head (full voxel resolution)
+        # Same-winding cosine-similarity embedding head (full-res or /2 half-res)
         self.embed_head = nn.Sequential(
-            Block(c0 + 32, 48),
+            Block(head_in, 48),
             nn.Conv3d(48, self.embed_dim, 1),
         )
-        # Winding phase head (multi-scale: fine decoder + global /8 DINOvol tokens)
+        # Winding phase head (multi-scale: fine/half decoder + global /8 DINOvol tokens)
         self.phase_head = nn.Sequential(
-            Block(c0 + 32, 48),
+            Block(head_in, 48),
             Block(48, 32),
             nn.Conv3d(32, 1, 1),
         )
@@ -134,57 +137,102 @@ class AtlasWindingModel(nn.Module):
         self.atlas.backbone.eval()
         return self
 
-    def forward(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
-        """ct: (B, Z, Y, X) or (B, 1, Z, Y, X) uint8 or float, side multiple of 8."""
+    def forward_with_features(
+        self,
+        ct: torch.Tensor,
+        *,
+        allow_grad: bool = True,
+    ) -> dict[str, torch.Tensor | None]:
+        """Shared backbone + 3D U-Net + winding heads path used by both AtlasWindingModel and AtlasSurfaceModel."""
         x = standardise(ct)
         b, _, d, h, w = x.shape
-        tuned = any(p.requires_grad for p in self.atlas.backbone.parameters())
-        with torch.set_grad_enabled(tuned and torch.is_grad_enabled()):
-            features = self.atlas.backbone.forward_features(x)
-        tokens = (
-            features["x_norm_patchtokens"]
-            .transpose(1, 2)
-            .reshape(b, 480, d // 8, h // 8, w // 8)
-        )
-        skips = features["embed_skips"][:3]
-        x_dec = x
-        if self._channels_last_3d and x.is_cuda:
-            tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
-            skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
-            x_dec = x.contiguous(memory_format=torch.channels_last_3d)
-        if self.token_refine is not None:
-            tokens = self.token_refine(tokens)
+        enc_grad = allow_grad and torch.is_grad_enabled()
+        use_ckpt = self.grad_checkpointing and enc_grad
 
-        dec = self.atlas.decoder
-        use_ckpt = self.grad_checkpointing and torch.is_grad_enabled()
-        y = dec.bottom(dec.tokens(tokens))
-        y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), 1))
-        if use_ckpt:
-            y = checkpoint(lambda a, s: dec.block1(torch.cat((dec.up1(a), dec.skip1(s)), 1)), y, skips[1], use_reentrant=False)
-            y = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y, skips[0], x_dec, use_reentrant=False)
-            feat = checkpoint(dec.refine, y, use_reentrant=False)
-            band = dec.band(feat).float()
-            normal = F.normalize(checkpoint(dec.normal, feat, use_reentrant=False).float(), dim=1, eps=1e-6)
-        else:
-            y = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), 1))
-            y = dec.block0(torch.cat((dec.up0(y), dec.skip0(skips[0]), x_dec.to(y.dtype)), 1))
-            feat = dec.refine(y)  # (B, 32, Z, Y, X)
-            band = dec.band(feat).float()
-            normal = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
+        with torch.set_grad_enabled(enc_grad):
+            bb_tuned = enc_grad and any(p.requires_grad for p in self.atlas.backbone.parameters())
+            with torch.set_grad_enabled(bb_tuned):
+                features = self.atlas.backbone.forward_features(x)
+            tokens = (
+                features["x_norm_patchtokens"]
+                .transpose(1, 2)
+                .reshape(b, 480, d // 8, h // 8, w // 8)
+            )
+            skips = features["embed_skips"][:3]
+            x_dec = x
+            if self._channels_last_3d and x.is_cuda:
+                tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+                skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+                x_dec = x.contiguous(memory_format=torch.channels_last_3d)
+            if self.token_refine is not None:
+                tokens = self.token_refine(tokens)
 
-        ctx = trilinear_upsample_3d(self.token_ctx(tokens), (d, h, w))
-        fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
-        if use_ckpt:
-            embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
-            phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
-        else:
-            embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
-            phase = self.phase_head(fused).float()
+            dec = self.atlas.decoder
+            y = dec.bottom(dec.tokens(tokens))
+            y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), 1))
+            if use_ckpt:
+                y_half = checkpoint(lambda a, s: dec.block1(torch.cat((dec.up1(a), dec.skip1(s)), 1)), y, skips[1], use_reentrant=False)
+                y0 = checkpoint(lambda a, s, inp: dec.block0(torch.cat((dec.up0(a), dec.skip0(s), inp.to(a.dtype)), 1)), y_half, skips[0], x_dec, use_reentrant=False)
+                feat = checkpoint(dec.refine, y0, use_reentrant=False)
+                band = dec.band(feat).float()
+                normal = F.normalize(checkpoint(dec.normal, feat, use_reentrant=False).float(), dim=1, eps=1e-6)
+            else:
+                y_half = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), 1))
+                y0 = dec.block0(torch.cat((dec.up0(y_half), dec.skip0(skips[0]), x_dec.to(y_half.dtype)), 1))
+                feat = dec.refine(y0)  # (B, 32, Z, Y, X)
+                band = dec.band(feat).float()
+                normal = F.normalize(dec.normal(feat).float(), dim=1, eps=1e-6)
+
+            if self.half_res_winding_heads:
+                ctx_half = trilinear_upsample_3d(self.token_ctx(tokens), (d // 2, h // 2, w // 2))
+                fused_half = torch.cat((y_half, ctx_half.to(y_half.dtype)), dim=1)
+                if use_ckpt:
+                    emb_half = F.normalize(checkpoint(self.embed_head, fused_half, use_reentrant=False).float(), dim=1, eps=1e-6)
+                    phase_half = checkpoint(self.phase_head, fused_half, use_reentrant=False).float()
+                else:
+                    emb_half = F.normalize(self.embed_head(fused_half).float(), dim=1, eps=1e-6)
+                    phase_half = self.phase_head(fused_half).float()
+                embedding = emb_half
+                phase = trilinear_upsample_3d(phase_half, (d, h, w))
+            else:
+                ctx = trilinear_upsample_3d(self.token_ctx(tokens), (d, h, w))
+                fused = torch.cat((feat, ctx.to(feat.dtype)), dim=1)
+                if use_ckpt:
+                    embedding = F.normalize(checkpoint(self.embed_head, fused, use_reentrant=False).float(), dim=1, eps=1e-6)
+                    phase = checkpoint(self.phase_head, fused, use_reentrant=False).float()
+                else:
+                    embedding = F.normalize(self.embed_head(fused).float(), dim=1, eps=1e-6)
+                    phase = self.phase_head(fused).float()
+                emb_half = None
+                phase_half = None
+
         return {
+            "tokens": tokens,
+            "feat": feat,
             "band": band,
             "normal": normal,
             "embedding": embedding,
             "phase": phase,
+            "emb_half": emb_half,
+            "phase_half": phase_half,
+        }
+
+    def forward(self, ct: torch.Tensor) -> dict[str, torch.Tensor]:
+        """ct: (B, Z, Y, X) or (B, 1, Z, Y, X) uint8 or float, side multiple of 8."""
+        out = self.forward_with_features(ct, allow_grad=True)
+        emb = out["embedding"]
+        band = out["band"]
+        if emb.shape[2:] != band.shape[2:]:
+            emb = F.normalize(
+                trilinear_upsample_3d(emb, (band.shape[2], band.shape[3], band.shape[4])),
+                dim=1,
+                eps=1e-6,
+            )
+        return {
+            "band": band,
+            "normal": out["normal"],
+            "embedding": emb,
+            "phase": out["phase"],
         }
 
     def trainable_parameter_groups(

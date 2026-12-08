@@ -176,16 +176,17 @@ def _sample_sheet_winding_identity(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute sheet-wide median phase + normalized mean embedding over valid GT vertices (matching inference)."""
     m = cube_idx.shape[0]
+    c_shape = tuple(int(v) for v in enc["phase"].shape[2:])
     p_sub = gt_pts[:, ::stride, ::stride].reshape(m, -1, 3)
     v_sub = gt_valid[:, ::stride, ::stride].reshape(m, -1).bool()
     ph_all = _sample_grouped_3d(enc["phase"].detach(), cube_idx, p_sub)[..., 0]
     em_all = torch.nn.functional.normalize(
-        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, p_sub), dim=-1, eps=1e-6
+        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, p_sub, coord_shape=c_shape), dim=-1, eps=1e-6
     )
 
     fb_phi = _sample_grouped_3d(enc["phase"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, 0]
     fb_emb = torch.nn.functional.normalize(
-        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, anchor_zyx[:, None, :])[:, 0, :],
+        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, anchor_zyx[:, None, :], coord_shape=c_shape)[:, 0, :],
         dim=-1,
         eps=1e-6,
     )
@@ -253,8 +254,9 @@ def run_joint_validation(
         dice_num += float((2.0 * (pred_pos & gt_pos).sum()).item())
         dice_den += float((pred_pos.sum() + gt_pos.sum()).item())
 
+        c_shape = tuple(int(v) for v in enc["band"].shape[2:])
         _, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
-        _, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid)
+        _, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape)
         _, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid, t_norm)
         _, m_wc = winding_count_and_teacher_loss(
             enc["phase"], None, enc["band_p"][:, 0].detach(), ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
@@ -310,6 +312,15 @@ def run_joint_validation(
             )
             if vis_done == 0:
                 if int(batch["pts_valid"][ci].sum().item()) >= 4:
+                    emb_vis = enc["embedding"][ci : ci + 1].detach().float()
+                    if emb_vis.shape[2:] != enc["band"].shape[2:]:
+                        emb_vis = torch.nn.functional.normalize(
+                            torch.nn.functional.interpolate(
+                                emb_vis, size=enc["band"].shape[2:], mode="trilinear", align_corners=False
+                            ),
+                            dim=1,
+                            eps=1e-6,
+                        )
                     save_winding_val_figure(
                         out_dir / f"val_{step:06d}_winding.png",
                         batch["ct"][ci].numpy(),
@@ -317,7 +328,7 @@ def run_joint_validation(
                             "band": enc["band"][ci : ci + 1].detach().cpu(),
                             "normal": enc["normal"][ci : ci + 1].detach().cpu(),
                             "phase": enc["phase"][ci : ci + 1].detach().cpu(),
-                            "embedding": enc["embedding"][ci : ci + 1].detach().cpu(),
+                            "embedding": emb_vis.cpu(),
                         },
                         batch["pts_zyx"][ci].numpy(),
                         batch["pts_sid"][ci].numpy(),
@@ -434,8 +445,13 @@ class _JointDDPModule(nn.Module):
         batch: dict,
         device: torch.device,
         cfg: dict,
-        frozen_enc: bool,
+        phase_mode: str | bool,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if isinstance(phase_mode, bool):
+            phase_mode = "freeze_encoder" if phase_mode else "joint"
+        frozen_enc = phase_mode == "freeze_encoder"
+        winding_warmup = phase_mode == "warmup_winding_heads"
+
         ct = batch["ct"].to(device, non_blocking=True)
         t_band = batch["target_band"].to(device, non_blocking=True)
         code = batch["code"].to(device, non_blocking=True)
@@ -456,13 +472,31 @@ class _JointDDPModule(nn.Module):
 
         m_all: dict[str, torch.Tensor] = {}
         loss = ct.new_zeros((), dtype=torch.float32)
+        c_shape = tuple(int(v) for v in enc["band"].shape[2:])
 
         if not frozen_enc and float(cfg["winding_loss_weight"]) > 0.0:
             l_bn, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
-            l_emb, m_emb = contrastive_embedding_loss(enc["embedding"], pts_zyx, pts_sid, pts_valid)
-            l_iso, m_iso = isophase_and_stability_loss(enc["phase"], pts_zyx, pts_sid, pts_valid, t_norm)
+            l_emb, m_emb = contrastive_embedding_loss(
+                enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape
+            )
+            l_iso, m_iso = isophase_and_stability_loss(
+                enc["phase"],
+                pts_zyx,
+                pts_sid,
+                pts_valid,
+                t_norm,
+                cross_crop_weight=float(cfg.get("cross_crop_weight", 0.5)),
+            )
             l_wc, m_wc = winding_count_and_teacher_loss(
-                enc["phase"], None, enc["band_p"][:, 0].detach(), ct, pts_zyx, pts_sid, pts_valid, dense_weight=0.0
+                enc["phase"],
+                None,
+                enc["band_p"][:, 0].detach(),
+                ct,
+                pts_zyx,
+                pts_sid,
+                pts_valid,
+                dense_weight=0.0,
+                snap_weight=float(cfg.get("winding_snap_weight", 0.25)),
             )
             l_mv = ct.new_zeros((), dtype=torch.float32)
             if bool(has_pair.any()):
@@ -476,15 +510,18 @@ class _JointDDPModule(nn.Module):
                     enc_b["phase"], enc_b["embedding"],
                     shift_zyx[sel], torch.ones(len(sel), dtype=torch.bool, device=device),
                 )
-            l_unlab, m_unlab = unlabeled_self_supervision_loss(
-                enc["phase"],
-                enc["embedding"],
-                enc["band"],
-                enc["normal"],
-                code,
-                band_p_detached=enc["band_p"][:, 0],
-                normal_normalized=True,
-            )
+            l_unlab = ct.new_zeros((), dtype=torch.float32)
+            m_unlab: dict[str, torch.Tensor] = {}
+            if float(cfg.get("unlabeled_loss_weight", 1.0)) > 0.0:
+                l_unlab, m_unlab = unlabeled_self_supervision_loss(
+                    enc["phase"],
+                    enc["embedding"],
+                    enc["band"],
+                    enc["normal"],
+                    code,
+                    band_p_detached=enc["band_p"][:, 0],
+                    normal_normalized=True,
+                )
             l_ramp = ct.new_zeros((), dtype=torch.float32)
             m_ramp: dict[str, torch.Tensor] = {}
             if float(cfg.get("phase_ramp_weight", 0.0)) > 0.0:
@@ -496,7 +533,7 @@ class _JointDDPModule(nn.Module):
                     min_wrap_vx=float(cfg.get("phase_ramp_min_wrap_vx", 2.5)),
                 )
             l_wind = (
-                0.5 * l_bn
+                (0.0 if winding_warmup else 0.5) * l_bn
                 + 1.0 * l_emb
                 + 1.5 * l_iso
                 + 1.0 * l_wc
@@ -507,6 +544,10 @@ class _JointDDPModule(nn.Module):
             loss = loss + float(cfg["winding_loss_weight"]) * l_wind
             for md in (m_bn, m_emb, m_iso, m_wc, m_unlab, m_ramp):
                 m_all.update(md)
+
+        if winding_warmup:
+            loss = loss + 0.0 * (enc["embedding"].sum() + enc["phase"].sum())
+            return loss, m_all
 
         # Batch GT + discovered prompts into ONE decode_windings pass
         want_gt = cube_idx.numel() > 0 and float(cfg["surface_loss_weight"]) > 0.0
@@ -544,6 +585,9 @@ class _JointDDPModule(nn.Module):
         else:
             all_anc = all_frm = all_phi = all_emb = None
 
+        spacing_dz = float(cfg.get("spacing_deadzone_frac", 0.0))
+        gt_valid_allow_box: list[torch.Tensor] = []
+
         if all_cidx is not None:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred_all = self.model.decode_windings(enc, all_cidx, all_anc, all_frm, all_phi, all_emb)
@@ -557,6 +601,8 @@ class _JointDDPModule(nn.Module):
                     curvature_weight_alpha=float(cfg.get("curvature_weight_alpha", 0.0)),
                     tail_weight=float(cfg.get("tail_weight", 0.0)),
                     tail_frac=float(cfg.get("tail_frac", 0.15)),
+                    spacing_deadzone_frac=spacing_dz,
+                    out_gt_valid_allow=gt_valid_allow_box,
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
@@ -564,14 +610,30 @@ class _JointDDPModule(nn.Module):
             if m_disc > 0 and disc_pack is not None:
                 pred_disc = _slice_pred(pred_all, slice(m_gt, None))
                 l_disc, m_disc_m = discovered_surface_consistency_loss(
-                    pred_disc, enc, disc_pack[0], spacing=float(cfg["spacing"]),
+                    pred_disc, enc, disc_pack[0],
+                    spacing=float(cfg["spacing"]),
+                    spacing_deadzone_frac=spacing_dz,
                 )
                 loss = loss + float(cfg["discovered_loss_weight"]) * l_disc
                 m_all.update(m_disc_m)
 
             if float(cfg.get("completeness_loss_weight", 0.0)) > 0.0 and pred_all["pts_33"].shape[0] >= 1:
+                comp_valid_allow = None
+                if bool(cfg.get("completeness_mask_gt_negatives", False)) and gt_valid_allow_box:
+                    g_allow = gt_valid_allow_box[0]
+                    if m_disc > 0:
+                        d_allow = torch.ones(
+                            (m_disc, g_allow.shape[1], g_allow.shape[2]),
+                            dtype=torch.bool,
+                            device=g_allow.device,
+                        )
+                        comp_valid_allow = torch.cat((g_allow, d_allow), dim=0)
+                    else:
+                        comp_valid_allow = g_allow
                 l_comp, m_comp = winding_completeness_loss(
-                    pred_all, enc, all_cidx, spacing=float(cfg["spacing"]),
+                    pred_all, enc, all_cidx,
+                    spacing=float(cfg["spacing"]),
+                    valid_allow_mask=comp_valid_allow,
                 )
                 loss = loss + float(cfg["completeness_loss_weight"]) * l_comp
                 m_all.update(m_comp)
@@ -599,6 +661,8 @@ class _JointDDPModule(nn.Module):
             )
         if pred_all is not None:
             head_guard = pred_all["pts_17"].sum() + pred_all["valid_17"].sum()
+            for t_a in pred_all.get("pts_17_aux", ()):
+                head_guard = head_guard + t_a.sum()
             for t_p in pred_all.get("pts_refine_steps", [pred_all["pts_33_mid"], pred_all["pts_33"]]):
                 head_guard = head_guard + t_p.sum()
             for t_v in pred_all.get("valid_refine_steps", [pred_all["valid_33_mid"], pred_all["valid_33"]]):
@@ -669,6 +733,8 @@ def main() -> None:
         multiview_fraction=float(cfg["multiview_fraction"]),
         unlabeled_manifest=cfg["unlabeled_manifest"],
         unlabeled_fraction=float(cfg["unlabeled_fraction"]),
+        pseudo_manifest=cfg.get("pseudo_manifest"),
+        pseudo_fraction=float(cfg.get("pseudo_fraction", 0.0)),
         epoch_length=max(int(cfg["steps"]) * int(cfg["batch"]) * int(cfg["accum"]) * 2, 100_000),
         anchor_jitter_vx=float(cfg.get("anchor_jitter_vx", 1.2)),
         normal_jitter_deg=float(cfg.get("normal_jitter_deg", 4.0)),
@@ -722,6 +788,14 @@ def main() -> None:
         refine_channels=int(cfg["refine_channels"]),
         refine_dilations=tuple(int(d) for d in cfg["refine_dilations"]),
         use_local_normal_input=bool(cfg.get("use_local_normal_input", False)),
+        use_local_refine_frame=bool(cfg.get("use_local_refine_frame", False)),
+        detach_physical_heads_for_surface=bool(cfg.get("detach_physical_heads_for_surface", False)),
+        use_pooled_kv_deformable=bool(cfg.get("use_pooled_kv_deformable", False)),
+        use_cross_sheet_attn=bool(cfg.get("use_cross_sheet_attn", False)),
+        cross_sheet_pool_grid=int(cfg.get("cross_sheet_pool_grid", 5)),
+        coarse_span_scale=float(cfg.get("coarse_span_scale", 1.0)),
+        embed_dim=int(cfg.get("embed_dim", 32)),
+        half_res_winding_heads=bool(cfg.get("half_res_winding_heads", False)),
         token_refine_dilations=tuple(int(d) for d in cfg.get("token_refine_dilations", ())),
         freeze_encoder=freeze_init,
         trainable_blocks=int(cfg["trainable_blocks"]),
@@ -767,33 +841,59 @@ def main() -> None:
     if bool(cfg.get("compile_decoder", False)):
         model.enable_decoder_compile()
 
-    def configure_phase(frozen_enc: bool, phase_steps: int):
-        model.freeze_encoder = frozen_enc
-        if frozen_enc:
+    def configure_phase(phase_mode: str, phase_steps: int):
+        if phase_mode == "warmup_winding_heads":
+            model.freeze_encoder = False
+            model.requires_grad_(False)
+            for mod in (model.winding.token_ctx, model.winding.embed_head, model.winding.phase_head):
+                mod.requires_grad_(True)
+            model.train()
+            groups = [{
+                "params": [
+                    p
+                    for mod in (model.winding.token_ctx, model.winding.embed_head, model.winding.phase_head)
+                    for p in mod.parameters()
+                    if p.requires_grad
+                ],
+                "lr": float(cfg.get("warmup_winding_heads_lr", 3.0e-4)),
+                "name": "warmup_winding_heads",
+            }]
+        elif phase_mode == "freeze_encoder":
+            model.freeze_encoder = True
+            model.requires_grad_(True)
             model.winding.requires_grad_(False)
             model.winding.eval()
+            groups = model.joint_parameter_groups(
+                surface_lr=float(cfg["surface_lr"]),
+                winding_head_lr=float(cfg["winding_head_lr"]),
+                decoder_lr=float(cfg["decoder_lr"]),
+                backbone_lr=float(cfg["backbone_lr"]),
+                token_refine_lr=float(cfg["token_refine_lr"]) if cfg.get("token_refine_lr") is not None else None,
+            )
         else:
+            model.freeze_encoder = False
+            model.requires_grad_(True)
             model.winding.requires_grad_(True)
             model.winding.set_trainable_blocks(int(cfg["trainable_blocks"]))
             model.train()
+            groups = model.joint_parameter_groups(
+                surface_lr=float(cfg["surface_lr"]),
+                winding_head_lr=float(cfg["winding_head_lr"]),
+                decoder_lr=float(cfg["decoder_lr"]),
+                backbone_lr=float(cfg["backbone_lr"]),
+                token_refine_lr=float(cfg["token_refine_lr"]) if cfg.get("token_refine_lr") is not None else None,
+            )
         wrapper = _JointDDPModule(model)
         ddp_runner = (
             DDP(wrapper, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False)
             if is_ddp
             else wrapper
         )
-        groups = model.joint_parameter_groups(
-            surface_lr=float(cfg["surface_lr"]),
-            winding_head_lr=float(cfg["winding_head_lr"]),
-            decoder_lr=float(cfg["decoder_lr"]),
-            backbone_lr=float(cfg["backbone_lr"]),
-            token_refine_lr=float(cfg["token_refine_lr"]) if cfg.get("token_refine_lr") is not None else None,
-        )
         opt = torch.optim.AdamW(groups, weight_decay=float(cfg["weight_decay"]), fused=torch.cuda.is_available())
         trainable = [p for g in groups for p in g["params"]]
         if is_main:
             print(
-                f"=== Joint phase freeze_encoder={frozen_enc} (world={world_size}): "
+                f"=== Joint phase mode={phase_mode} (world={world_size}): "
                 f"trainable={sum(p.numel() for p in trainable)/1e6:.2f}M, steps={phase_steps} ===",
                 flush=True,
             )
@@ -824,13 +924,16 @@ def main() -> None:
     if is_ddp:
         dist.barrier()
 
-    freeze_until = int(cfg["freeze_encoder_steps"])
+    warmup_heads_until = int(cfg.get("warmup_winding_heads_steps", 0))
+    freeze_until = max(warmup_heads_until, int(cfg["freeze_encoder_steps"]))
     total_steps = int(cfg["steps"])
-    phases = []
-    if start_step < freeze_until:
-        phases.append((True, start_step, freeze_until))
+    phases: list[tuple[str, int, int]] = []
+    if start_step < warmup_heads_until:
+        phases.append(("warmup_winding_heads", start_step, warmup_heads_until))
+    if max(start_step, warmup_heads_until) < freeze_until:
+        phases.append(("freeze_encoder", max(start_step, warmup_heads_until), freeze_until))
     if total_steps > max(start_step, freeze_until):
-        phases.append((False, max(start_step, freeze_until), total_steps))
+        phases.append(("joint", max(start_step, freeze_until), total_steps))
 
     stream = iter(train_loader)
     t_log = time.time()
@@ -839,9 +942,9 @@ def main() -> None:
     acc_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     acc_n = 0
 
-    for frozen_enc, p_start, p_end in phases:
+    for phase_mode, p_start, p_end in phases:
         phase_len = p_end - p_start
-        ddp_runner, opt, trainable, base_lrs = configure_phase(frozen_enc, phase_len)
+        ddp_runner, opt, trainable, base_lrs = configure_phase(phase_mode, phase_len)
         warmup = min(int(cfg["warmup"]), max(phase_len // 4, 1))
 
         for step in range(p_start + 1, p_end + 1):
@@ -873,7 +976,7 @@ def main() -> None:
                 data_t += time.time() - t0
 
                 with sync_ctx:
-                    loss, m_all = ddp_runner(batch, device, cfg, frozen_enc)
+                    loss, m_all = ddp_runner(batch, device, cfg, phase_mode)
                     (loss * inv_accum).backward()
                 acc_loss_t.add_(loss.detach().float(), alpha=inv_accum)
                 for k, v in m_all.items():

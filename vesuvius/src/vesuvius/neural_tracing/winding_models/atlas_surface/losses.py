@@ -119,10 +119,13 @@ def _partial_gt_valid_sup_mask(
         cos_p = cos_p.detach()
         dphi_p = dphi_p.detach()
     else:
+        c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
         b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat, padding_mode="zeros")[..., 0]
         ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
         em_p = F.normalize(
-            _sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat, padding_mode="zeros"), dim=-1, eps=1e-6
+            _sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat, padding_mode="zeros", coord_shape=c_shape),
+            dim=-1,
+            eps=1e-6,
         )
         cos_p = (em_p * emb_m.detach()[:, None, :]).sum(dim=-1)
         dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
@@ -212,7 +215,13 @@ def _decomposed_vertex_loss(
     return loss, err_n, err_3d
 
 
-def _grid_regularization(pts: torch.Tensor, valid: torch.Tensor, spacing: float = 4.0) -> torch.Tensor:
+def _grid_regularization(
+    pts: torch.Tensor,
+    valid: torch.Tensor,
+    spacing: float = 4.0,
+    *,
+    spacing_deadzone_frac: float = 0.0,
+) -> torch.Tensor:
     """Isometric spacing + 2nd-order smoothness + outward anti-collapse / anti-foldback barrier (zero-sync)."""
     du = pts[:, 1:, :] - pts[:, :-1, :]
     vu = valid[:, 1:, :] & valid[:, :-1, :]
@@ -220,22 +229,25 @@ def _grid_regularization(pts: torch.Tensor, valid: torch.Tensor, spacing: float 
     vv = valid[:, :, 1:] & valid[:, :, :-1]
 
     min_proj = 0.50 * float(spacing)
+    dz = float(spacing_deadzone_frac) * float(spacing)
     dt = pts.dtype
     total = pts.new_zeros(())
     cnt = pts.new_zeros(())
 
     lu = (du.square().sum(dim=-1) + 1e-8).sqrt()
     has_vu = vu.any().to(dt)
+    lu_err = F.relu((lu - spacing).abs() - dz) if dz > 0.0 else (lu - spacing)
     total = total + (
-        _masked_mean(F.smooth_l1_loss(lu, torch.full_like(lu, spacing), beta=1.0, reduction="none"), vu)
+        _masked_mean(F.smooth_l1_loss(lu_err, torch.zeros_like(lu_err), beta=1.0, reduction="none"), vu)
         + _masked_mean(F.relu(min_proj - lu).square(), vu)
     ) * has_vu
     cnt = cnt + 2.0 * has_vu
 
     lv = (dv.square().sum(dim=-1) + 1e-8).sqrt()
     has_vv = vv.any().to(dt)
+    lv_err = F.relu((lv - spacing).abs() - dz) if dz > 0.0 else (lv - spacing)
     total = total + (
-        _masked_mean(F.smooth_l1_loss(lv, torch.full_like(lv, spacing), beta=1.0, reduction="none"), vv)
+        _masked_mean(F.smooth_l1_loss(lv_err, torch.zeros_like(lv_err), beta=1.0, reduction="none"), vv)
         + _masked_mean(F.relu(min_proj - lv).square(), vv)
     ) * has_vv
     cnt = cnt + 2.0 * has_vv
@@ -301,6 +313,8 @@ def surface_decoder_loss(
     curvature_weight_alpha: float = 0.0,
     tail_weight: float = 0.0,
     tail_frac: float = 0.15,
+    spacing_deadzone_frac: float = 0.0,
+    out_gt_valid_allow: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -355,10 +369,13 @@ def surface_decoder_loss(
     pts_final = pts_steps[-1]
     val_final = val_steps[-1]
     pts_flat = pts_final.reshape(pts_final.shape[0], -1, 3)
+    c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
     b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat, padding_mode="zeros")[..., 0]
     ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
     em_p = F.normalize(
-        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat, padding_mode="zeros"), dim=-1, eps=1e-6
+        _sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat, padding_mode="zeros", coord_shape=c_shape),
+        dim=-1,
+        eps=1e-6,
     )
     cos_p = (em_p * pred["emb_m"].detach()[:, None, :]).sum(dim=-1)
     dphi_p = (ph_p - pred["phi_m"].detach()[:, None]).abs()
@@ -395,6 +412,19 @@ def surface_decoder_loss(
         ov_c_diff = torch.where(gt_out_c[..., None], pred["pts_17"] - gt_pts_c, torch.zeros_like(pred["pts_17"]))
         ov_c_loss = F.smooth_l1_loss(ov_c_diff, torch.zeros_like(ov_c_diff), beta=2.0, reduction="none").mean(dim=-1)
         total = total + (w_pc * overhang_weight) * _masked_mean(ov_c_loss, gt_out_c)
+    pts_c_aux = pred.get("pts_17_aux")
+    if pts_c_aux:
+        aux_w = 0.25 * w_pc / float(len(pts_c_aux))
+        for p_aux in pts_c_aux:
+            l_pa, _, _ = _decomposed_vertex_loss(
+                p_aux, gt_pts_c, gt_valid_c, gt_n_c,
+                beta=1.5, vertex_weights=vw_c, tail_weight=0.0, tail_frac=tail_frac,
+            )
+            total = total + aux_w * l_pa
+            if overhang_weight > 0.0:
+                ov_a_diff = torch.where(gt_out_c[..., None], p_aux - gt_pts_c, torch.zeros_like(p_aux))
+                ov_a_loss = F.smooth_l1_loss(ov_a_diff, torch.zeros_like(ov_a_diff), beta=2.0, reduction="none").mean(dim=-1)
+                total = total + (aux_w * overhang_weight) * _masked_mean(ov_a_loss, gt_out_c)
     en_f = pts_final.new_zeros(())
     e3_f = pts_final.new_zeros(())
     for idx in range(n_ref):
@@ -416,14 +446,22 @@ def surface_decoder_loss(
             en_f, e3_f = en_s, e3_s
 
     reg_mask = gt_valid_33 if sup_f is None else (gt_valid_33 | (~sup_f))
+    if out_gt_valid_allow is not None:
+        out_gt_valid_allow.append(reg_mask.detach())
     all_c = torch.ones_like(gt_valid_c)
     all_f = torch.ones_like(gt_valid_33)
     l_reg = (
-        0.40 * _grid_regularization(pred["pts_17"], all_c, spacing=spacing * 2.0)
-        + _grid_regularization(pts_final, all_f, spacing=spacing)
+        0.40 * _grid_regularization(
+            pred["pts_17"], all_c, spacing=spacing * 2.0, spacing_deadzone_frac=spacing_deadzone_frac
+        )
+        + _grid_regularization(
+            pts_final, all_f, spacing=spacing, spacing_deadzone_frac=spacing_deadzone_frac
+        )
     )
     if n_ref > 1:
-        l_reg = l_reg + 0.30 * _grid_regularization(pts_steps[0], all_f, spacing=spacing)
+        l_reg = l_reg + 0.30 * _grid_regularization(
+            pts_steps[0], all_f, spacing=spacing, spacing_deadzone_frac=spacing_deadzone_frac
+        )
 
     v_flat = reg_mask.reshape(reg_mask.shape[0], -1)
     l_band = _masked_mean(1.0 - b_p, v_flat)
@@ -564,6 +602,7 @@ def discovered_surface_consistency_loss(
     reg_weight: float = 0.15,
     valid_weight: float = 0.40,
     border: float = 0.0,
+    spacing_deadzone_frac: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Self-supervised surface loss on windings discovered via `discover_windings_in_cube`.
 
@@ -574,6 +613,7 @@ def discovered_surface_consistency_loss(
          (ignoring the uncertain boundary zone so validity never collapses).
     """
     side = float(enc["band_p"].shape[2])
+    c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
     band_d = enc["band_p"].detach()
     phase_d = enc["phase"].detach()
     emb_d = enc["embedding"].detach()
@@ -602,7 +642,9 @@ def discovered_surface_consistency_loss(
         b_p = _sample_grouped_3d(band_d, cube_idx, pts_flat, padding_mode="zeros")[..., 0]
         ph_p = _sample_grouped_3d(phase_d, cube_idx, pts_flat)[..., 0]
         em_p = F.normalize(
-            _sample_grouped_3d(emb_d, cube_idx, pts_flat, padding_mode="zeros"), dim=-1, eps=1e-6
+            _sample_grouped_3d(emb_d, cube_idx, pts_flat, padding_mode="zeros", coord_shape=c_shape),
+            dim=-1,
+            eps=1e-6,
         )
         cos_p = (em_p * emb_m[:, None, :]).sum(dim=-1)
         dphi_p = (ph_p - phi_m[:, None]).abs()
@@ -623,7 +665,12 @@ def discovered_surface_consistency_loss(
 
         has_sup = sup_m.any().to(val_l.dtype)
         l_val = _dice_bce_loss(val_l, pos_g, sup_mask=sup_m) * has_sup
-        l_reg = _grid_regularization(pts_g, torch.ones((m, g, g), dtype=torch.bool, device=pts_g.device), spacing=sp)
+        l_reg = _grid_regularization(
+            pts_g,
+            torch.ones((m, g, g), dtype=torch.bool, device=pts_g.device),
+            spacing=sp,
+            spacing_deadzone_frac=spacing_deadzone_frac,
+        )
         l_w = (
             _masked_mean(1.0 - b_p, active)
             + _masked_mean(F.relu(0.92 - cos_p), active)
@@ -656,6 +703,7 @@ def winding_completeness_loss(
     max_vox_per_sheet: int = 256,
     max_pull_dist: float = 48.0,
     valid_weight: float = 0.40,
+    valid_allow_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Single-mesh winding-to-mesh completeness (recall) loss.
 
@@ -686,6 +734,7 @@ def winding_completeness_loss(
     pts_flat = pts_g.reshape(m, g * g, 3)
     val_flat = val_l.reshape(m, g * g)
     healthy_flat = _uncollapsed_grid_mask(pts_g, spacing).reshape(m, g * g)
+    allow_val_flat = valid_allow_mask.bool().reshape(m, g * g) if valid_allow_mask is not None else None
     side_d, side_h, side_w = float(dh * 2), float(hh * 2), float(wh * 2)
     val_border = 0.0
     # Half-diagonal of a spacing x spacing quad is 0.707*spacing; keep deadzone above it so
@@ -752,6 +801,8 @@ def winding_completeness_loss(
             # and tight distance <= val_hit_r so off-edge vertices never conflict with GT/discovered valid=0.
             hi_conf_v = (c_band[own_idx] > 0.60) & (sim[own_idx] > 0.70) & (dphi[own_idx] < 0.25)
             near_mask = hi_conf_v & (min_d.detach() <= val_hit_r) & vert_in_cube[nearest_j] & healthy_flat[mi, nearest_j]
+            if allow_val_flat is not None:
+                near_mask = near_mask & allow_val_flat[mi, nearest_j]
             if bool(near_mask.any()):
                 matched_j = torch.unique(nearest_j[near_mask])
                 val_terms.append(

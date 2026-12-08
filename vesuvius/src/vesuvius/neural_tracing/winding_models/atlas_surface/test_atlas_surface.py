@@ -1072,3 +1072,196 @@ def test_triton_kernels_and_zero_sync_losses_exact_parity():
     lr0 = _grid_regularization(pred2, torch.zeros(2, 5, 5, dtype=torch.bool), spacing=4.0)
     lr0.backward()
     assert float(lr0.item()) == 0.0 and float(pred2.grad.abs().max().item()) == 0.0
+
+
+def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
+    """Verify v4: half-res 16-ch heads, exact physical-head grad detach, local refine frame, and v3 warm-start."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+        canonical_frame_torch,
+        local_grid_frame_torch,
+        make_plane_grid_torch,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import (
+        _grid_regularization,
+        surface_decoder_loss,
+        winding_completeness_loss,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import contrastive_embedding_loss
+
+    torch.manual_seed(0)
+    # 1) local_grid_frame_torch equals anchor frame on a flat plane and stays orthonormal on a curved fold
+    anc = torch.tensor([[16.0, 16.0, 16.0]])
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    plane = make_plane_grid_torch(anc, frm, grid_size=9, spacing=4.0)
+    tu_l, tv_l, n_l = local_grid_frame_torch(plane, frm)
+    assert float((tu_l - frm[:, 0][:, None, None, :]).abs().max().item()) < 1e-5
+    assert float((tv_l - frm[:, 1][:, None, None, :]).abs().max().item()) < 1e-5
+    assert float((n_l - frm[:, 2][:, None, None, :]).abs().max().item()) < 1e-5
+
+    # Curved 120-deg cylinder: verify (tu_l, tv_l, n_l) are orthonormal & right-handed everywhere
+    theta = torch.linspace(-1.0, 1.0, 9) * 1.1
+    v_lin = torch.linspace(-16.0, 16.0, 9)
+    tt, vv = torch.meshgrid(theta, v_lin, indexing="ij")
+    cyl = torch.stack([16.0 + 12.0 * torch.sin(tt), 16.0 + vv, 16.0 + 12.0 * torch.cos(tt)], dim=-1)[None]
+    tu_c, tv_c, n_c = local_grid_frame_torch(cyl, frm)
+    assert float(((tu_c * tv_c).sum(-1)).abs().max().item()) < 1e-5
+    assert float(((tu_c * n_c).sum(-1)).abs().max().item()) < 1e-5
+    assert float((torch.cross(tu_c, tv_c, dim=-1) - n_c).abs().max().item()) < 1e-5
+
+    # 2) v3 -> v4 warm-start skips full-res embed/phase heads cleanly while loading backbone/decoder/surface
+    v3 = AtlasSurfaceModel(
+        winding_ckpt=None, pretrained_atlas=False, freeze_encoder=False,
+        dim=96, heads=4, num_layers=2, coarse_grid=5, fine_grid=9, spacing=4.0,
+        refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(6.0,), refine_channels=16, refine_dilations=(1,),
+        use_local_normal_input=True, token_refine_dilations=(1,),
+    )
+    v3_ckpt = tmp_path / "v3_fake.pt"
+    torch.save({"model": v3.state_dict(), "step": 20000}, v3_ckpt)
+
+    v4 = AtlasSurfaceModel(
+        winding_ckpt=v3_ckpt, pretrained_atlas=False, freeze_encoder=False,
+        dim=96, heads=4, num_layers=2, coarse_grid=5, fine_grid=9, spacing=4.0,
+        refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(6.0,), refine_channels=16, refine_dilations=(1,),
+        use_local_normal_input=True, use_local_refine_frame=True,
+        detach_physical_heads_for_surface=True, use_pooled_kv_deformable=True,
+        use_cross_sheet_attn=True, cross_sheet_pool_grid=3, coarse_span_scale=2.0,
+        embed_dim=16, half_res_winding_heads=True,
+        token_refine_dilations=(1,),
+    )
+    loaded_s = v4.load_surface_head_checkpoint(v3_ckpt)
+    assert loaded_s > 20
+    assert v4.deform_blocks is not None and v4.cross_sheet_blocks is not None
+
+    # 3) Half-res shapes + exact physical-head detach + multi-sheet cross-sheet attn (M=3 across 1 cube)
+    ct = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    enc = v4.encode_cube(ct)
+    assert enc["embedding"].shape == (1, 16, 16, 16, 16)
+    assert enc["emb_64"].shape == (1, 16, 16, 16, 16)
+    assert enc["phase"].shape == (1, 1, 32, 32, 32)
+    assert enc["phase_64"].shape == (1, 1, 16, 16, 16)
+
+    cidx = torch.tensor([0, 0, 0], dtype=torch.long)
+    anc3 = torch.tensor([[16.0, 16.0, 10.0], [16.0, 16.0, 16.0], [16.0, 16.0, 22.0]])
+    frm3 = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 3))
+    pred = v4.decode_windings(enc, cidx, anc3, frm3)
+    assert "pts_17_aux" in pred and len(pred["pts_17_aux"]) == 1
+    assert pred["pts_17_aux"][0].shape == pred["pts_17"].shape
+    gt_p3 = make_plane_grid_torch(anc3, frm3, 9, 4.0)
+    gt_v3 = torch.ones((3, 9, 9), dtype=torch.bool)
+    surf_only_loss, _ = surface_decoder_loss(
+        pred, enc, cidx, frm3, gt_p3, gt_v3, spacing=4.0, spacing_deadzone_frac=0.15
+    )
+    surf_only_loss.backward()
+
+    # Zero-init deformable & cross-sheet output projections MUST receive non-zero gradients
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.deform_blocks.parameters())
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.cross_sheet_blocks.parameters())
+
+    # Physical heads MUST receive ZERO grad from surface decoder
+    for head_name, mod in (
+        ("embed_head", v4.winding.embed_head),
+        ("phase_head", v4.winding.phase_head),
+        ("band", v4.winding.atlas.decoder.band),
+        ("normal", v4.winding.atlas.decoder.normal),
+    ):
+        g_max = max((float(p.grad.abs().max().item()) for p in mod.parameters() if p.grad is not None), default=0.0)
+        assert g_max == 0.0, f"{head_name} leaked surface grad={g_max}"
+    # Shared features (tok_proj + decoder.refine) MUST still receive live gradients!
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.tok_proj.parameters())
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.winding.atlas.decoder.refine.parameters())
+
+    # Also test M=1 single-sheet cube through cross-sheet attn (uses null_kv cleanly without NaNs)
+    with torch.no_grad():
+        p_single = v4.decode_windings(enc, torch.tensor([0]), anc, frm)
+        assert torch.isfinite(p_single["pts_33"]).all()
+
+    # 4) Contrastive loss on half-res embedding with coord_shape=(32,32,32) + spacing deadzone + completeness mask
+    v4.zero_grad(set_to_none=True)
+    enc2 = v4.encode_cube(ct)
+    pts_z = torch.rand(1, 16, 3) * 30.0
+    sids = torch.tensor([[0] * 8 + [1] * 8], dtype=torch.long)
+    p_val = torch.ones(1, 16, dtype=torch.bool)
+    l_c, _ = contrastive_embedding_loss(enc2["embedding"], pts_z, sids, p_val, coord_shape=(32, 32, 32))
+    l_c.backward()
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in v4.winding.embed_head.parameters())
+
+    # Spacing deadzone produces 0 spacing penalty for lengths within +-15% of nominal spacing
+    stretched = make_plane_grid_torch(anc, frm, grid_size=7, spacing=4.4)  # +10% of 4.0 -> inside 15% deadzone
+    assert float(_grid_regularization(stretched, torch.ones(1, 7, 7, dtype=torch.bool), spacing=4.0, spacing_deadzone_frac=0.15).item()) < 1e-6
+
+    # Inference unprompted works cleanly with half-res 16-ch embedding
+    v4.eval()
+    inf = v4.infer_cube_all_windings(ct[0])
+    assert "windings" in inf and "enc" in inf
+
+
+def test_two_view_consensus_and_pseudo_dataset(tmp_path):
+    """Verify 2-view consensus rejects hallucinations/overlaps, keeps agreeing sheets, and loads in JointAtlasDataset."""
+    import json
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import (
+        JointAtlasDataset,
+        _apply_3d_sym_ct_and_pts,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.generate_pseudo_sheets import (
+        _invert_3d_sym_pts,
+        build_two_view_consensus_sheets,
+    )
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+        canonical_frame_torch,
+        make_plane_grid_torch,
+    )
+
+    # 1) Exact inverse of 3D flip + axis permutation
+    side = 64
+    pts0 = torch.rand(1, 5, 5, 3) * (side - 2) + 1.0
+    ct0 = np.zeros((side, side, side), dtype=np.uint8)
+    for flips, perm in [((True, False, False), (1, 2, 0)), ((False, True, True), (2, 1, 0))]:
+        _, sh = _apply_3d_sym_ct_and_pts(ct0, [(pts0[0].numpy(), np.ones((5, 5), dtype=bool))], flips, perm)
+        p_inv = _invert_3d_sym_pts(torch.from_numpy(sh[0][0])[None], side, flips, perm)
+        assert float((p_inv - pts0).abs().max().item()) < 1e-5
+
+    # 2) Consensus keeps 2 real agreeing sheets, rejects 1 hallucination and 1 overlapping duplicate
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]] * 4))
+    anc1 = torch.tensor([[48.0, 48.0, 24.0], [48.0, 48.0, 40.0], [48.0, 48.0, 24.4], [48.0, 48.0, 56.0]])
+    p1 = make_plane_grid_torch(anc1, frm, 17, 4.0)  # 4 sheets: 0 & 1 real, 2 dup of 0, 3 hallucination
+    v1 = torch.ones((4, 17, 17), dtype=torch.bool)
+    n1 = frm[:, 2, :][:, None, None, :].expand_as(p1).clone()
+
+    # View 2 only has sheets 0 and 1 (shifted by +0.4 vx along X)
+    p2 = p1[:2].clone()
+    p2[..., 2] += 0.4
+    v2 = torch.ones((2, 17, 17), dtype=torch.bool)
+    n2 = n1[:2].clone()
+    band1 = torch.full((64, 64, 64), 0.85)
+
+    pts_out, val_out, stats = build_two_view_consensus_sheets(
+        p1, v1, n1, band1, (16, 16, 16), p2, v2, n2,
+        max_view_dist=1.25, min_normal_cos=0.90, min_band_p=0.50, min_verts=50,
+    )
+    assert pts_out.shape[0] == 2, f"Expected exactly 2 consensus sheets, got {pts_out.shape[0]} ({stats})"
+    # Averaged X coordinates should sit near 24.2 and 40.2
+    xs = sorted(float(pts_out[k, val_out[k], 2].mean()) for k in range(2))
+    assert abs(xs[0] - 24.2) < 0.15 and abs(xs[1] - 40.2) < 0.15
+
+    # 3) JointAtlasDataset._sample_pseudo loads the .npz cleanly with code==0 & dense sheets
+    blk_path = tmp_path / "blk.npy"
+    npz_path = tmp_path / "pseudo_0.npz"
+    man_path = tmp_path / "pseudo_manifest.json"
+    np.save(blk_path, np.full((80, 80, 80), 128, dtype=np.uint8))
+    np.savez_compressed(npz_path, pts_zyx=pts_out.astype(np.float16), valid=val_out)
+    man_path.write_text(json.dumps({
+        "block_size": 80, "side": 64,
+        "items": [{"scroll": "S1", "ct_path": str(blk_path), "sheets_path": str(npz_path)}],
+    }))
+    ds = JointAtlasDataset(
+        {"scrolls": [{"patches": []}], "train_windows": [], "val_windows": []},
+        "train",
+        side=64, grid_size=17, spacing=4.0, max_surface_sheets=4, min_valid_verts=20,
+        unlabeled_fraction=0.0, pseudo_manifest=man_path, pseudo_fraction=1.0,
+    )
+    sample = ds[0]
+    assert sample["ct"].shape == (64, 64, 64)
+    assert int(sample["code"].sum().item()) == 0
+    assert int(sample["pts_valid"].sum().item()) >= 32
+    assert sample["gt_pts_33"].shape[0] >= 1 and sample["gt_pts_33"].shape[1:] == (17, 17, 3)

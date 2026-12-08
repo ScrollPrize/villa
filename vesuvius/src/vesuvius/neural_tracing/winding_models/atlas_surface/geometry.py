@@ -145,6 +145,35 @@ def grid_normals_torch(
     return torch.where(ok, n_unit * sheet_sign, fb)
 
 
+def local_grid_frame_torch(
+    pts_zyx: torch.Tensor,
+    anchor_frame_zyx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build per-vertex right-handed orthonormal frame (tu_loc, tv_loc, n_loc) matching canonical_frame_torch.
+
+    On a flat plane `p0 + u*tu + v*tv`, `(tu_loc, tv_loc, n_loc)` equals `(tu, tv, n)` identically;
+    on strongly curved/folded sheets (>90 deg), `n_loc` stays perpendicular to the local surface
+    and `(tu_loc, tv_loc)` stay tangent to the local sheet.
+    """
+    n_loc = grid_normals_torch(pts_zyx, anchor_frame_zyx[:, 2, :])
+    du = torch.zeros_like(pts_zyx)
+    du[:, 1:-1] = 0.5 * (pts_zyx[:, 2:] - pts_zyx[:, :-2])
+    du[:, 0] = pts_zyx[:, 1] - pts_zyx[:, 0]
+    du[:, -1] = pts_zyx[:, -1] - pts_zyx[:, -2]
+
+    tu_raw = du - (du * n_loc).sum(dim=-1, keepdim=True) * n_loc
+    tu_len = tu_raw.norm(dim=-1, keepdim=True)
+    tu_anc = anchor_frame_zyx[:, 0, :][:, None, None, :].expand_as(pts_zyx)
+    tu_fb = tu_anc - (tu_anc * n_loc).sum(dim=-1, keepdim=True) * n_loc
+    tu_fb_len = tu_fb.norm(dim=-1, keepdim=True)
+    tv_anc = anchor_frame_zyx[:, 1, :][:, None, None, :].expand_as(pts_zyx)
+    tu_fb2 = tv_anc - (tv_anc * n_loc).sum(dim=-1, keepdim=True) * n_loc
+    tu_use = torch.where(tu_len > 1e-4, tu_raw, torch.where(tu_fb_len > 1e-4, tu_fb, tu_fb2))
+    tu_loc = F.normalize(tu_use, dim=-1, eps=1e-6)
+    tv_loc = F.normalize(torch.cross(n_loc, tu_loc, dim=-1), dim=-1, eps=1e-6)
+    return tu_loc, tv_loc, n_loc
+
+
 def resample_tifxyz_to_canonical_grid(
     xyz_zyx: np.ndarray,
     valid: np.ndarray,

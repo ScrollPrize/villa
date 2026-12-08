@@ -373,6 +373,8 @@ class JointAtlasDataset(Dataset):
         multiview_fraction: float = 0.15,
         unlabeled_manifest: str | Path | None = None,
         unlabeled_fraction: float = 0.20,
+        pseudo_manifest: str | Path | None = None,
+        pseudo_fraction: float = 0.0,
         epoch_length: int = 100_000,
         anchor_jitter_vx: float = 1.2,
         normal_jitter_deg: float = 4.0,
@@ -390,6 +392,7 @@ class JointAtlasDataset(Dataset):
         self.min_valid_verts = int(min_valid_verts)
         self.multiview_fraction = float(multiview_fraction) if self.augment else 0.0
         self.unlabeled_fraction = float(unlabeled_fraction) if self.augment else 0.0
+        self.pseudo_fraction = float(pseudo_fraction) if self.augment else 0.0
         self.epoch_length = int(epoch_length)
         self.anchor_jitter_vx = float(anchor_jitter_vx) if self.augment else 0.0
         self.normal_jitter_deg = float(normal_jitter_deg) if self.augment else 0.0
@@ -418,6 +421,16 @@ class JointAtlasDataset(Dataset):
                 mf = json.loads(mp.read_text())
                 self.unlabeled_paths = [
                     it["path"] for it in mf.get("items", []) if Path(it["path"]).is_file()
+                ]
+
+        self.pseudo_items: list[dict] = []
+        if pseudo_manifest and self.augment:
+            pmp = Path(pseudo_manifest)
+            if pmp.is_file():
+                pmf = json.loads(pmp.read_text())
+                self.pseudo_items = [
+                    it for it in pmf.get("items", [])
+                    if Path(it.get("ct_path", "")).is_file() and Path(it.get("sheets_path", "")).is_file()
                 ]
 
         self._zarr_cache: dict[int, object] = {}
@@ -528,12 +541,125 @@ class JointAtlasDataset(Dataset):
             "scroll": "unlabeled",
         }
 
+    def _sample_pseudo(self, rng: np.random.Generator) -> dict | None:
+        """Sample a 2-view consensus pseudo-labeled 224^3 crop with dense verified sheets.
+
+        Keeps `code == 0` so band/normal stay 100% anchored to real human GT while supplying
+        clean multi-sheet supervision for embedding, phase, surface decoder, and cross-sheet attn.
+        """
+        s = self.side
+        g = self.grid_size
+        max_pts = self.max_winding_sheets * self.points_per_sheet
+        for _ in range(8):
+            item = self.pseudo_items[int(rng.integers(0, len(self.pseudo_items)))]
+            blk = np.load(item["ct_path"], mmap_mode="r")
+            bs = int(blk.shape[0])
+            # Stay within +-8 vx of the View-1 center offset (16) so verified sheets span the crop cleanly
+            c_off = max((bs - s) // 2, 0)
+            lo_o = max(0, c_off - 8)
+            hi_o = min(max(bs - s, 0), c_off + 8)
+            z0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
+            y0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
+            x0 = int(rng.integers(lo_o, hi_o + 1)) if hi_o > lo_o else lo_o
+            ct = np.array(blk[z0 : z0 + s, y0 : y0 + s, x0 : x0 + s], dtype=np.uint8)
+
+            with np.load(item["sheets_path"]) as npz:
+                pts_all = np.asarray(npz["pts_zyx"], dtype=np.float32)
+                val_all = np.asarray(npz["valid"], dtype=bool)
+            if pts_all.shape[0] == 0:
+                continue
+
+            off = np.array([z0, y0, x0], dtype=np.float32)
+            local_sheets = [(pts_all[k] - off[None, None, :], val_all[k]) for k in range(pts_all.shape[0])]
+
+            flips = tuple(bool(v) for v in rng.integers(0, 2, size=3))
+            perm = tuple(int(v) for v in rng.permutation(3))
+            ct, local_sheets = _apply_3d_sym_ct_and_pts(ct, local_sheets, flips, perm)
+
+            # Shuffle sheet order so random subsets of sheets interact across epochs
+            order = rng.permutation(len(local_sheets))
+            local_sheets = [local_sheets[int(i)] for i in order]
+
+            # Build winding point cloud (pts_zyx, pts_sid, pts_valid) from verified pseudo-sheets
+            pts_zyx = np.zeros((max_pts, 3), dtype=np.float32)
+            pts_sid = np.full((max_pts,), -1, dtype=np.int64)
+            pts_valid = np.zeros((max_pts,), dtype=bool)
+            cursor = 0
+            n_wind_sheets = 0
+            for sid, (p_s, v_s) in enumerate(local_sheets):
+                if n_wind_sheets >= self.max_winding_sheets:
+                    break
+                in_c = (
+                    v_s
+                    & (p_s[..., 0] >= 1.0) & (p_s[..., 0] <= s - 2.0)
+                    & (p_s[..., 1] >= 1.0) & (p_s[..., 1] <= s - 2.0)
+                    & (p_s[..., 2] >= 1.0) & (p_s[..., 2] <= s - 2.0)
+                )
+                pts_in = p_s[in_c]
+                if pts_in.shape[0] < 16:
+                    continue
+                k_take = min(self.points_per_sheet, pts_in.shape[0])
+                pick = rng.choice(pts_in.shape[0], size=k_take, replace=False)
+                pts_zyx[cursor : cursor + k_take] = pts_in[pick]
+                pts_sid[cursor : cursor + k_take] = sid
+                pts_valid[cursor : cursor + k_take] = True
+                cursor += k_take
+                n_wind_sheets += 1
+
+            anchors, frames, gt_pts_list, gt_val_list = _extract_canonical_sheets(
+                local_sheets,
+                side=s,
+                grid_size=g,
+                spacing=self.spacing,
+                max_sheets=self.max_surface_sheets,
+                min_valid_verts=self.min_valid_verts,
+                augment=True,
+                anchor_jitter_vx=self.anchor_jitter_vx,
+                normal_jitter_deg=self.normal_jitter_deg,
+                rng=rng,
+                anchor_center_frac=self.anchor_center_frac,
+            )
+            if cursor < 16 or not anchors:
+                continue
+
+            return {
+                "ct": torch.from_numpy(np.ascontiguousarray(ct)),
+                "target_band": torch.zeros((s, s, s), dtype=torch.uint8),
+                "code": torch.zeros((s, s, s), dtype=torch.uint8),
+                "target_normal": torch.zeros((3, s, s, s), dtype=torch.int8),
+                "pts_zyx": torch.from_numpy(pts_zyx),
+                "pts_sid": torch.from_numpy(pts_sid),
+                "pts_valid": torch.from_numpy(pts_valid),
+                "dominant_axis": torch.tensor(0, dtype=torch.long),
+                "num_sheets": torch.tensor(n_wind_sheets, dtype=torch.long),
+                "ct_pair": torch.zeros((s, s, s), dtype=torch.uint8),
+                "shift_zyx": torch.tensor((0, 0, 0), dtype=torch.long),
+                "has_pair": torch.tensor(False, dtype=torch.bool),
+                "anchor_zyx": torch.from_numpy(np.stack(anchors, axis=0)),
+                "frame_zyx": torch.from_numpy(np.stack(frames, axis=0)),
+                "gt_pts_33": torch.from_numpy(np.stack(gt_pts_list, axis=0)),
+                "gt_valid_33": torch.from_numpy(np.stack(gt_val_list, axis=0)),
+                "low_xyz": torch.tensor([0, 0, 0], dtype=torch.int64),
+                "scroll": f"pseudo:{item.get('scroll', 'unlabeled')}",
+            }
+        return None
+
     def __getitem__(self, idx: int) -> dict:
         s = self.side
         g = self.grid_size
         rng = np.random.default_rng() if self.augment else np.random.default_rng(10000 + idx)
-        if self.unlabeled_paths and self.unlabeled_fraction > 0.0 and float(rng.random()) < self.unlabeled_fraction:
-            return self._sample_unlabeled(rng)
+        if self.augment:
+            u_draw = float(rng.random())
+            if self.pseudo_items and self.pseudo_fraction > 0.0 and u_draw < self.pseudo_fraction:
+                ps = self._sample_pseudo(rng)
+                if ps is not None:
+                    return ps
+            elif (
+                self.unlabeled_paths
+                and self.unlabeled_fraction > 0.0
+                and u_draw < (self.pseudo_fraction + self.unlabeled_fraction)
+            ):
+                return self._sample_unlabeled(rng)
 
         for attempt in range(20):
             if self.augment:
