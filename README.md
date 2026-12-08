@@ -5,14 +5,20 @@
 [![Discord chat][discord-badge]][discord-url]
 
 Vesuvius Challenge is an open science research organization reading the carbonized Herculaneum scrolls without unrolling them.  
-This repository contains the source code for Vesuvius Challenge: scroll tools, libraries, our website, data processing scripts, and [more](https://github.com/ScrollPrize/villa/blob/main/scrollprize.org/docs/20_community_projects.md).
+This repository contains the source code for Vesuvius Challenge: scroll tools, libraries, our website, and data processing scripts.
 
 ---
 
 ## Libraries for Accessing Scrolls
 
+### [vc_reader](vc_reader/)
+Tools for working with Vesuvius Challenge data: discover scans and annotations, read and sample large CT volumes, and transform image and label inputs on CPU or CUDA for PyTorch training pipelines.
+
 ### [vesuvius](vesuvius/)
 A Python library for accessing CT scans of ancient scrolls, and for training and running the ML models used throughout the pipeline (e.g. surface prediction).
+
+### [vc_object_store](vc_object_store/)
+A SQLite object database (`.vcobj`) for scroll geometry: surfaces, fibers, point collections, tracks and umbilici, with revision history and links between objects. Used by VC3D and spiral fitting.
 
 ---
 
@@ -30,7 +36,7 @@ A self-supervised 3D DINO implementation for learning volumetric representations
 
 ---
 
-## Automatic Unwrapping (Segmentation) Pipelines
+## Unwrapping (Segmentation) Pipelines
 
 ### [VC3D (surface tracer)](volume-cartographer)
 A semi-automatic segmentation pipeline to extract papyrus sheets from CT scans of ancient scrolls.
@@ -56,6 +62,9 @@ Released model checkpoints.
 
 ### [Weights & Biases](https://wandb.ai/vesuvius-challenge/projects)
 Training run logs.
+
+### [gpu_manager](gpu_manager/)
+A cooperative manager for sharing CPU, GPU and VRAM budgets between jobs on one machine.
 
 ---
 
