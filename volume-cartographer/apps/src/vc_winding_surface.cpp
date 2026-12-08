@@ -23,7 +23,7 @@
 //                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
-//   slab           optional {start_cell, start_levels, refine}: the field is solved on a grid that follows the sheets
+//   slab           optional {start_cell, start_levels, refine, tolerance, stiff}: the field is solved on a grid that follows the sheets
 //                  (vc_object_store/geometry/WindingSlab.hpp). A field of `start_levels` levels down to `start_cell`
 //                  voxels (default 4 levels to 128) on the box places the seed sheet roughly; it is traced at
 //                  `surface.step * refine` voxels (default refine 8) and is the slab's base. `field` is then the
@@ -467,6 +467,8 @@ int run(const std::string& configPath)
         // looser solve of each costs it nothing. The start field on the box needs the closer one.
         auto slabField = fieldOptions;
         slabField.tolerance = slabCfg.value("tolerance", .1);
+        // In the slab the axes are around the scroll axis, along it and across the sheets.
+        slabField.stiff = slabCfg.value("stiff", fieldOptions.stiff);
         const auto rough = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
                                                            normalXyz, solveNormal, normalWeight, low, high, startField);
         timings["start_field"] = seconds(started);
