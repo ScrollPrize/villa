@@ -48,7 +48,7 @@
 //   workers        CPU threads (default 32)
 //   output         directory: surface/ (tifxyz), report.json, render.tif, profile*.tif, and obj/:
 //                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
-//                  (line segments), level-0 voxels; with `render` also surface_ct_+NNN.obj / .mtl / .jpg: the
+//                  (line segments), level-0 voxels; with `render` also ct+NNN_<output folder>_<id of its path>.obj / .mtl / .jpg: the
 //                  surface moved NNN voxels along its normal, textured with the CT sampled there
 #include "vc/fiber_tracer/FiberNeighbourNormals.hpp"
 #include "vc/fiber_tracer/FiberRibbonCrossings.hpp"
@@ -785,10 +785,10 @@ int run(const std::string& configPath)
             const auto folder = output / "obj";
             vcr::sources::writeImage(folder / (name + ".jpg"), {texture.data(), "|u1", raster.height, raster.width, 1});
             std::ofstream material(folder / (name + ".mtl"));
-            material << "newmtl ct\nKa 1 1 1\nKd 1 1 1\nmap_Kd " << name << ".jpg\n";
+            material << "newmtl " << name << "\nKa 1 1 1\nKd 1 1 1\nmap_Kd " << name << ".jpg\n";
             std::ofstream quads(folder / (name + ".obj"));
             quads.precision(9);
-            quads << "mtllib " << name << ".mtl\nusemtl ct\n";
+            quads << "mtllib " << name << ".mtl\nusemtl " << name << "\n";
             std::vector<std::int64_t> number(corners, 0);
             std::int64_t count = 0;
             for (std::size_t i = 0; i < corners; ++i) {
@@ -815,14 +815,25 @@ int run(const std::string& configPath)
         vcr::sources::TiffOptions tiffOptions;
         tiffOptions.compression = "lzw"; tiffOptions.pages = 4 + shifts.size(); tiffOptions.alpha = true;
         vcr::sources::TiffWriter writer(output / "render.tif", "|u1", raster.height, raster.width, 4, tiffOptions);
+        // The textured files are named after the output folder and an id of its whole path: a viewer may take a
+        // texture of the same name from another folder (MeshLab looks in its working directory before the mesh's own).
+        std::string run;
+        {
+            const auto whole = std::filesystem::absolute(output).lexically_normal();
+            std::uint32_t hash = 2166136261u;
+            for (const char c : whole.string()) hash = (hash ^ std::uint8_t(c)) * 16777619u;
+            char id[8];
+            std::snprintf(id, sizeof id, "%06x", unsigned(hash & 0xffffffu));
+            run = "_" + (whole.has_filename() ? whole.filename() : whole.parent_path().filename()).string() + "_" + id;
+        }
         for (std::size_t layer = 0; layer <= shifts.size(); ++layer) {
             vcr::display::toUint8(sampled.values.data() + layer * pixels, pixels, gray.data(), covered.data());
             for (std::size_t i = 0; i < pixels; ++i) page(int(i / raster.width), int(i % raster.width)) = {gray[i], gray[i], gray[i], std::uint8_t(covered[i] ? 255 : 0)};
             char name[32];
             std::snprintf(name, sizeof name, "ct %+g", layer ? shifts[layer - 1] : 0.);
             writer.writePage(page.data, layer ? name : "ct");
-            std::snprintf(name, sizeof name, "surface_ct_%+04d", int(std::lround(layer ? shifts[layer - 1] : 0.)));
-            textured(name, layer ? shifts[layer - 1] : 0., gray);
+            std::snprintf(name, sizeof name, "ct%+04d", int(std::lround(layer ? shifts[layer - 1] : 0.)));
+            textured(name + run, layer ? shifts[layer - 1] : 0., gray);
         }
 
         // Every sample's place on the surface, in pixels, and its distance from it.
