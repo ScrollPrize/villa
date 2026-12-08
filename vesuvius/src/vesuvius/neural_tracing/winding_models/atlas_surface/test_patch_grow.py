@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from vc_reader import tifxyz
+from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
 from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
     GrowConfig,
     GrowResult,
@@ -16,6 +17,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
     filter_patch_local_geometry,
     fit_local_frame_from_grid,
     keep_connected_component,
+    load_surface_model,
     make_blend_window,
 )
 
@@ -212,3 +214,57 @@ def test_filter_local_geometry_cuts_wrap_ramp_and_air_gap():
     anchored = keep_connected_component(clean, ov, (2, 5))
     assert bool(anchored[2, 5]) is True
     assert bool(anchored[8, 5]) is False  # second wrap completely severed!
+
+
+def test_load_surface_model_supports_192_cfg_and_ema(tmp_path: Path):
+    cfg = {
+        "side": 192,
+        "coarse_grid": 25,
+        "fine_grid": 49,
+        "spacing": 4.0,
+        "surface_dim": 384,
+        "surface_heads": 12,
+        "surface_layers": 6,
+        "refine_channels": 160,
+        "refine_dilations": [1, 2, 4, 1],
+        "refine_radii": [
+            [-16.0, -10.0, -5.0, 0.0, 5.0, 10.0, 16.0],
+            [-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0],
+        ],
+        "refine_caps": [24.0, 8.0],
+    }
+    ref = AtlasSurfaceModel(
+        winding_ckpt=None,
+        dim=384,
+        heads=12,
+        num_layers=6,
+        coarse_grid=25,
+        fine_grid=49,
+        spacing=4.0,
+        refine_channels=160,
+        refine_dilations=(1, 2, 4, 1),
+        refine_radii=tuple(tuple(r) for r in cfg["refine_radii"]),
+        refine_caps=(24.0, 8.0),
+        freeze_encoder=True,
+        pretrained_atlas=False,
+    )
+    ema_uv = torch.full_like(ref.uv_query, 0.123)
+    ckpt_path = tmp_path / "dummy_192.pt"
+    torch.save(
+        {
+            "step": 3500,
+            "cfg": cfg,
+            "model": ref.state_dict(),
+            "ema": {"_orig_mod.uv_query": ema_uv},
+        },
+        ckpt_path,
+    )
+    loaded = load_surface_model(ckpt_path, device="cpu", use_ema=True, compile_encoder=False)
+    assert loaded.cube_side == 192
+    assert loaded.dim == 384
+    assert loaded.coarse_grid == 25
+    assert loaded.fine_grid == 49
+    assert len(loaded.blocks) == 6
+    assert loaded.blocks[0].heads == 12
+    assert loaded.refine_caps == (24.0, 8.0)
+    assert torch.allclose(loaded.uv_query, ema_uv)

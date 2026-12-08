@@ -32,7 +32,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurf
 class GrowConfig:
     """Hyperparameters for multi-patch surface growing, blending, topology guards, and I/O."""
 
-    cube_side: int = 128
+    cube_side: int | None = None    # None -> use model.cube_side (128 or 192)
     stride_cells: int = 12          # 12 * 4 = 48 vx step -> 21/33 = 64% overlap
     radius_tiles: int = 4           # lattice range [-radius_tiles, +radius_tiles]
     radius_tiles_r: int | None = None
@@ -88,6 +88,7 @@ class GrowConfig:
     snap_seed_to_band: bool = False
     min_valid_weight: float = 0.05
     min_ct_std: float = 8.0
+    progress_every: int = 0         # print progress every N attempted tiles (0 = silent)
 
 
 @dataclass
@@ -180,26 +181,53 @@ def load_surface_model(
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     raw_sd = {k.replace("_orig_mod.", ""): v for k, v in ckpt["model"].items()}
 
+    meta: dict[str, Any] = {}
+    if isinstance(ckpt.get("args"), dict):
+        meta.update(ckpt["args"])
+    if isinstance(ckpt.get("cfg"), dict):
+        meta.update(ckpt["cfg"])
+
     n_uv = int(raw_sd["uv_query"].shape[1])
-    coarse_grid = int(round(math.sqrt(n_uv)))
-    fine_grid = (coarse_grid - 1) * 2 + 1
-    args = ckpt.get("args", {}) if isinstance(ckpt.get("args"), dict) else {}
-    spacing = float(args.get("spacing", 4.0))
-    refine_radii = args.get("refine_radii")
-    refine_caps = args.get("refine_caps")
+    coarse_grid = int(meta.get("coarse_grid", round(math.sqrt(n_uv))))
+    fine_grid = int(meta.get("fine_grid", (coarse_grid - 1) * 2 + 1))
+    spacing = float(meta.get("spacing", 4.0))
+    dim = int(meta.get("surface_dim", meta.get("dim", raw_sd["uv_query"].shape[-1])))
+    heads = int(meta.get("surface_heads", meta.get("heads", 8 if dim == 256 else max(1, dim // 32))))
+    block_idxs = {int(k.split(".")[1]) for k in raw_sd if k.startswith("blocks.")}
+    num_layers = int(meta.get("surface_layers", meta.get("num_layers", len(block_idxs) or 4)))
+    refine_channels = int(meta.get("refine_channels", raw_sd["refine_delta.0.weight"].shape[1]))
+    res_idxs = {
+        int(k.split(".")[2])
+        for k in raw_sd
+        if k.startswith("refiners.0.") and ".net." in k
+    }
+    raw_dils = meta.get("refine_dilations")
+    refine_dilations = (
+        tuple(int(d) for d in raw_dils)
+        if raw_dils is not None
+        else (1,) * (len(res_idxs) or 3)
+    )
+    refine_radii = meta.get("refine_radii")
+    refine_caps = meta.get("refine_caps")
 
     kwargs: dict[str, Any] = {
         "winding_ckpt": None,
+        "dim": dim,
+        "heads": heads,
+        "num_layers": num_layers,
         "coarse_grid": coarse_grid,
         "fine_grid": fine_grid,
         "spacing": spacing,
+        "refine_channels": refine_channels,
+        "refine_dilations": refine_dilations,
+        "use_local_normal_input": bool(meta.get("use_local_normal_input", False)),
         "freeze_encoder": True,
         "pretrained_atlas": False,
     }
     if refine_radii is not None:
         kwargs["refine_radii"] = tuple(tuple(float(v) for v in r) for r in refine_radii)
     if refine_caps is not None:
-        kwargs["refine_caps"] = (float(refine_caps[0]), float(refine_caps[1]))
+        kwargs["refine_caps"] = tuple(float(v) for v in refine_caps)
 
     model = AtlasSurfaceModel(**kwargs)
     model.load_state_dict(raw_sd, strict=True)
@@ -209,6 +237,7 @@ def load_surface_model(
             kc = k.replace("_orig_mod.", "")
             if kc in pmap and pmap[kc].shape == v.shape:
                 pmap[kc].data.copy_(v)
+    model.cube_side = int(meta.get("side", 128 if fine_grid <= 33 else 192))
     model = model.to(dev).eval()
     if compile_encoder and dev.type == "cuda" and hasattr(torch, "compile"):
         model._compiled_encode_cube = torch.compile(model.encode_cube, mode="default")
@@ -407,7 +436,8 @@ class _SelfOverlapIndex:
         self._buf_rc.append(np.ascontiguousarray(rc, dtype=np.int32))
         self._buf_n.append(np.ascontiguousarray(normals_zyx, dtype=np.float32))
         self._adds_since_merge += 1
-        if self._adds_since_merge >= self.merge_every:
+        eff_merge = max(self.merge_every, min(128, len(self._main_pts) // 4000))
+        if self._adds_since_merge >= eff_merge:
             self._merge_buffer()
         else:
             self._buf_pts_cat = np.concatenate(self._buf_pts, axis=0)
@@ -764,6 +794,7 @@ def _estimate_winding_from_overlap(
     ov_grid_dist2: np.ndarray,
     device: torch.device,
     border: float = 8.0,
+    sigma_cells: float = 10.0,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Estimate robust (phi_m, emb_m) for the active winding by sampling enc at overlap vertices."""
     side = float(enc["band_p"].shape[2])
@@ -783,7 +814,7 @@ def _estimate_winding_from_overlap(
     ph = _sample_grouped_3d(enc["phase"], ci, pts_t)[0, :, 0].float().cpu().numpy()
     em = F.normalize(_sample_grouped_3d(enc["embedding"], ci, pts_t)[0].float(), dim=-1, eps=1e-6).cpu().numpy()
 
-    w_spatial = np.exp(-0.5 * d2_in / (10.0 ** 2))
+    w_spatial = np.exp(-0.5 * d2_in / (float(sigma_cells) ** 2))
     w = np.maximum(bp, 0.02) * w_spatial
     if float(w.sum()) < 1e-4:
         return None
@@ -846,13 +877,14 @@ def discover_seed_in_cube(
     volume: Any,
     cube_center_zyx: np.ndarray,
     *,
-    cube_side: int = 128,
+    cube_side: int | None = None,
     device: str | torch.device = "cuda",
     pick_rank: int = 0,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Discover windings unprompted in a single CT cube and return (seed_zyx, seed_frame) for one."""
     dev = torch.device(device)
-    cube = _read_ct_cube(volume, np.asarray(cube_center_zyx, dtype=np.float32), cube_side)
+    side = int(cube_side if cube_side is not None else getattr(model, "cube_side", 128))
+    cube = _read_ct_cube(volume, np.asarray(cube_center_zyx, dtype=np.float32), side)
     if cube is None:
         return None
     ct_np, origin_zyx = cube
@@ -885,8 +917,10 @@ def grow_surface_from_seed(
     cfg = config or GrowConfig()
     dev = torch.device(device)
     encode_fn = getattr(model, "_compiled_encode_cube", model.encode_cube)
+    cube_side = int(cfg.cube_side if cfg.cube_side is not None else getattr(model, "cube_side", 128))
     G = model.fine_grid
     half_g = (G - 1) // 2
+    ov_sigma_cells = max(10.0, 0.625 * half_g)
     S = int(cfg.stride_cells)
     R_r = int(cfg.radius_tiles_r if cfg.radius_tiles_r is not None else cfg.radius_tiles)
     R_c = int(cfg.radius_tiles_c if cfg.radius_tiles_c is not None else cfg.radius_tiles)
@@ -915,6 +949,24 @@ def grow_surface_from_seed(
         pts[val] = (pts_sum[val] / w_sum[val, None]).astype(np.float32)
         return pts, val
 
+    def _current_surface_slice(ra: int, rb: int, ca: int, cb: int) -> tuple[np.ndarray, np.ndarray]:
+        w_sub = w_sum[ra:rb, ca:cb]
+        val = w_sub >= cfg.min_valid_weight
+        pts = np.zeros((rb - ra, cb - ca, 3), dtype=np.float32)
+        if val.any():
+            pts[val] = (pts_sum[ra:rb, ca:cb][val] / w_sub[val, None]).astype(np.float32)
+        return pts, val
+
+    def _fit_local_frame_at(rc_q: int, cc_q: int, radius: int, max_center_dist: int | None) -> tuple[np.ndarray, np.ndarray] | None:
+        ra_f, rb_f = max(0, rc_q - radius), min(H, rc_q + radius + 1)
+        ca_f, cb_f = max(0, cc_q - radius), min(W, cc_q + radius + 1)
+        sub_pts, sub_val = _current_surface_slice(ra_f, rb_f, ca_f, cb_f)
+        sub_w = w_sum[ra_f:rb_f, ca_f:cb_f]
+        return fit_local_frame_from_grid(
+            sub_pts, sub_val, sub_w, (rc_q - ra_f, cc_q - ca_f),
+            radius=radius, max_center_dist=max_center_dist,
+        )
+
     def _run_tile(
         kr: int,
         kc: int,
@@ -936,7 +988,7 @@ def grow_surface_from_seed(
             reason="",
         )
 
-        cube = prefetched_cube if prefetched_cube is not None else _read_ct_cube(volume, anchor_world, cfg.cube_side)
+        cube = prefetched_cube if prefetched_cube is not None else _read_ct_cube(volume, anchor_world, cube_side)
         if cube is None:
             rec.reason = "out_of_volume"
             rec.elapsed_s = time.time() - t0
@@ -961,7 +1013,7 @@ def grow_surface_from_seed(
         if is_seed and cfg.snap_seed_to_band:
             offs = np.arange(-3, 4, dtype=np.float32)
             pts_p = anc_loc[None] + offs[:, None] * frame_zyx[2][None]
-            pi = np.clip(np.round(pts_p).astype(int), 0, cfg.cube_side - 1)
+            pi = np.clip(np.round(pts_p).astype(int), 0, cube_side - 1)
             bp = enc["band_p"][0, 0].float().cpu().numpy()
             best = int(np.argmax(bp[pi[:, 0], pi[:, 1], pi[:, 2]]))
             if bp[pi[best, 0], pi[best, 1], pi[best, 2]] > 0.35:
@@ -969,9 +1021,7 @@ def grow_surface_from_seed(
 
         ra, rb = rc - half_g, rc + half_g + 1
         ca, cb = cc - half_g, cc + half_g + 1
-        cur_pts_all, cur_val_all = _current_surface()
-        ov_pts_world = cur_pts_all[ra:rb, ca:cb]
-        ov_val = cur_val_all[ra:rb, ca:cb]
+        ov_pts_world, ov_val = _current_surface_slice(ra, rb, ca, cb)
 
         phi_m: torch.Tensor | None = None
         emb_m: torch.Tensor | None = None
@@ -979,7 +1029,7 @@ def grow_surface_from_seed(
             oi, oj = np.where(ov_val)
             ov_pts_loc = ov_pts_world[oi, oj] - origin_zyx[None, :]
             ov_d2 = (oi - half_g).astype(np.float32) ** 2 + (oj - half_g).astype(np.float32) ** 2
-            est = _estimate_winding_from_overlap(enc, ov_pts_loc, ov_d2, dev)
+            est = _estimate_winding_from_overlap(enc, ov_pts_loc, ov_d2, dev, sigma_cells=ov_sigma_cells)
             if est is not None:
                 phi_m, emb_m = est
                 if cfg.snap_anchor_to_winding:
@@ -1020,9 +1070,9 @@ def grow_surface_from_seed(
 
         bdr = cfg.cube_border_vx
         in_cube = (
-            (p_loc[..., 0] >= bdr) & (p_loc[..., 0] <= cfg.cube_side - 1.0 - bdr)
-            & (p_loc[..., 1] >= bdr) & (p_loc[..., 1] <= cfg.cube_side - 1.0 - bdr)
-            & (p_loc[..., 2] >= bdr) & (p_loc[..., 2] <= cfg.cube_side - 1.0 - bdr)
+            (p_loc[..., 0] >= bdr) & (p_loc[..., 0] <= cube_side - 1.0 - bdr)
+            & (p_loc[..., 1] >= bdr) & (p_loc[..., 1] <= cube_side - 1.0 - bdr)
+            & (p_loc[..., 2] >= bdr) & (p_loc[..., 2] <= cube_side - 1.0 - bdr)
         )
         v_mask = (v_prob >= cfg.valid_thresh) & in_cube
         if cfg.min_vertex_band_p > 0.0:
@@ -1310,7 +1360,8 @@ def grow_surface_from_seed(
     def _schedule_prefetches() -> None:
         if pool is None or len(prefetched) >= cfg.prefetch_ahead:
             return
-        cur_pts, cur_val = _current_surface()
+        eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
+        fit_rad = max(4, S // 2)
         # Peek top candidates from PQ without mutating it
         for item in heapq.nsmallest(cfg.prefetch_ahead * 2, pq):
             if len(prefetched) >= cfg.prefetch_ahead:
@@ -1321,16 +1372,14 @@ def grow_surface_from_seed(
                 continue
             rc_p = r0_seed + pk_r * S
             cc_p = c0_seed + pk_c * S
-            eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
-            fit_p = fit_local_frame_from_grid(
-                cur_pts, cur_val, w_sum, (rc_p, cc_p),
-                radius=max(4, S // 2), max_center_dist=eff_center_dist,
-            )
+            fit_p = _fit_local_frame_at(rc_p, cc_p, fit_rad, eff_center_dist)
             if fit_p is not None:
                 anc_p = fit_p[0]
-                prefetched[key] = (anc_p, pool.submit(_read_ct_cube, volume, anc_p, cfg.cube_side))
+                prefetched[key] = (anc_p, pool.submit(_read_ct_cube, volume, anc_p, cube_side))
 
     try:
+        eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
+        fit_rad = max(4, S // 2)
         while pq and n_accepted < cfg.max_tiles:
             _schedule_prefetches()
             _, _, _, kr, kc = heapq.heappop(pq)
@@ -1340,12 +1389,7 @@ def grow_surface_from_seed(
 
             rc = r0_seed + kr * S
             cc = c0_seed + kc * S
-            cur_pts, cur_val = _current_surface()
-            eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
-            fit = fit_local_frame_from_grid(
-                cur_pts, cur_val, w_sum, (rc, cc),
-                radius=max(4, S // 2), max_center_dist=eff_center_dist,
-            )
+            fit = _fit_local_frame_at(rc, cc, fit_rad, eff_center_dist)
             pf_entry = prefetched.pop((kr, kc), None)
             if fit is None:
                 tiles_log.append(
@@ -1371,6 +1415,13 @@ def grow_surface_from_seed(
                 _push_neighbors(kr, kc)
             elif rec.reason.startswith(("self_overlap", "two_wrap")):
                 hard_blocked.add((kr, kc))
+            if cfg.progress_every > 0 and len(tiles_log) % cfg.progress_every == 0:
+                dt = time.time() - t_start
+                print(
+                    f"  [grow] attempted={len(tiles_log)} accepted={n_accepted}/{cfg.max_tiles} "
+                    f"pq={len(pq)} guards={len(loop_closures)} elapsed={dt:.1f}s ({len(tiles_log)/max(dt,1e-3):.2f} tiles/s)",
+                    flush=True,
+                )
 
         # 3. Hole-fill retry pass: revisit unaccepted tiles now surrounded by >= 2 accepted neighbors
         for _ in range(max(0, int(cfg.hole_fill_rounds))):
@@ -1393,11 +1444,7 @@ def grow_surface_from_seed(
                     break
                 rc = r0_seed + kr * S
                 cc = c0_seed + kc * S
-                cur_pts, cur_val = _current_surface()
-                fit = fit_local_frame_from_grid(
-                    cur_pts, cur_val, w_sum, (rc, cc),
-                    radius=max(4, S // 2), max_center_dist=cfg.max_frame_center_dist,
-                )
+                fit = _fit_local_frame_at(rc, cc, fit_rad, eff_center_dist)
                 if fit is None:
                     continue
                 anc_w, fr_w = fit
