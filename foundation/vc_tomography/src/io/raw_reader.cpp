@@ -1017,14 +1017,14 @@ void RawReader::read_rows(const int32_t* files, const int32_t* frames, const int
                           int nrows, uint16_t* out, int threads, std::size_t stride) {
     if (sample_bytes_ != 2) throw Error("RawReader: output type does not match reader dtype");
     if (bin_ > 1) read_binned(files, frames, row0, n, nrows, out, threads, stride);
-    else read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
+    else read_streamed(files, frames, row0, n, nrows, out, threads, stride);
 }
 
 void RawReader::read_rows(const int32_t* files, const int32_t* frames, const int32_t* row0, std::size_t n,
                           int nrows, float* out, int threads, std::size_t stride) {
     if (sample_bytes_ != 4) throw Error("RawReader: output type does not match reader dtype");
     if (bin_ > 1) read_binned(files, frames, row0, n, nrows, out, threads, stride);
-    else read_rows_impl(files, frames, row0, n, nrows, out, threads, stride);
+    else read_streamed(files, frames, row0, n, nrows, out, threads, stride);
 }
 
 namespace {
@@ -1064,6 +1064,48 @@ void bin_rows(const float* in, int nrows, int cols_in, int bin, float* out, int 
     }
 }
 
+long env_long(const char* name, long fallback, long lo, long hi) {
+    if (const char* e = std::getenv(name); e && *e) {
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        if (end && *end == '\0') return std::clamp(v, lo, hi);
+    }
+    return fallback;
+}
+
+// Runs stream(take) on `streams` threads (on the calling one alone for 1): each calls take() for the index of its
+// next batch of [0, n_batches) and stops when it returns n_batches. The first exception stops the other streams (their
+// take() returns n_batches) and is rethrown.
+template <class Stream>
+void in_streams(std::size_t n_batches, int streams, Stream&& stream) {
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+    const auto take = [&]() -> std::size_t {
+        if (failed.load(std::memory_order_relaxed)) return n_batches;
+        return std::min(next.fetch_add(1), n_batches);
+    };
+    const auto run = [&] {
+        try {
+            stream(take);
+        } catch (...) {
+            failed = true;
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!error) error = std::current_exception();
+        }
+    };
+    if (streams <= 1) {
+        run();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<std::size_t>(streams));
+        for (int i = 0; i < streams; ++i) threads.emplace_back(run);
+        for (auto& t : threads) t.join();
+    }
+    if (error) std::rethrow_exception(error);
+}
+
 }  // namespace
 
 template <class T>
@@ -1082,58 +1124,57 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     // 1 x 256 MiB 170-193 s, 8 x 32 MiB 118 s, 16 x 16 MiB 102 s, 32 x 8 MiB 57 s, 64 x 8 MiB 37 s (up to 2.2 GB/s),
     // all with identical output. VC_TOMOGRAPHY_BIN_STREAMS (default 64) and VC_TOMOGRAPHY_BIN_BATCH_MB (default 8)
     // set them; 1 and 256 give the former behaviour.
-    auto env_int = [](const char* name, long fallback, long lo, long hi) {
-        if (const char* e = std::getenv(name); e && *e) {
-            char* end = nullptr;
-            const long v = std::strtol(e, &end, 10);
-            if (end && *end == '\0') return std::clamp(v, lo, hi);
-        }
-        return fallback;
-    };
     const std::size_t stored_frame = static_cast<std::size_t>(nrows) * B * static_cast<std::size_t>(cols_);
-    const std::size_t batch_bytes = static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_BATCH_MB", 8, 1, 4096)) << 20;
+    const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / (stored_frame * sizeof(T)));
     const std::size_t n_batches = (n + batch - 1) / batch;
-    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64))));
+    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64))));
     const int nt_stream = std::max(1, nt / streams);
-    std::atomic<std::size_t> next{0};
-    std::atomic<bool> failed{false};
-    std::exception_ptr error;
-    std::mutex error_mutex;
-    auto stream = [&]() {
-        try {
-            std::vector<T> stored(std::min(batch, n) * stored_frame);
-            std::vector<int32_t> stored_row0(std::min(batch, n));
-            for (std::size_t b; !failed.load(std::memory_order_relaxed) && (b = next.fetch_add(1)) < n_batches;) {
-                const std::size_t i0 = b * batch, m = std::min(batch, n - i0);
-                for (std::size_t j = 0; j < m; ++j) stored_row0[j] = row0[i0 + j] * B;
-                read_rows_impl(file_index + i0, frame_index + i0, stored_row0.data(), m, nrows * B, stored.data(), nt_stream, 0);
-                for (std::size_t j = 0; j < m; ++j)
-                    for (int r = 0; r < nrows; ++r) {
-                        T* o = out + (i0 + j) * out_stride + static_cast<std::size_t>(r) * C;
-                        const int binned_row = row0[i0 + j] + r;
-                        if (binned_row < 0 || binned_row >= binned_rows_) {  // (beyond the last whole bin: as beyond the frame)
-                            std::fill(o, o + C, T(0));
-                            continue;
-                        }
-                        bin_rows(stored.data() + j * stored_frame + static_cast<std::size_t>(r) * B * cols_, 1, cols_, B, o, C);
+    in_streams(n_batches, streams, [&](const auto& take) {
+        std::vector<T> stored(std::min(batch, n) * stored_frame);
+        std::vector<int32_t> stored_row0(std::min(batch, n));
+        for (std::size_t b; (b = take()) < n_batches;) {
+            const std::size_t i0 = b * batch, m = std::min(batch, n - i0);
+            for (std::size_t j = 0; j < m; ++j) stored_row0[j] = row0[i0 + j] * B;
+            read_rows_impl(file_index + i0, frame_index + i0, stored_row0.data(), m, nrows * B, stored.data(), nt_stream, 0);
+            for (std::size_t j = 0; j < m; ++j)
+                for (int r = 0; r < nrows; ++r) {
+                    T* o = out + (i0 + j) * out_stride + static_cast<std::size_t>(r) * C;
+                    const int binned_row = row0[i0 + j] + r;
+                    if (binned_row < 0 || binned_row >= binned_rows_) {  // (beyond the last whole bin: as beyond the frame)
+                        std::fill(o, o + C, T(0));
+                        continue;
                     }
-            }
-        } catch (...) {
-            failed = true;
-            std::lock_guard<std::mutex> lock(error_mutex);
-            if (!error) error = std::current_exception();
+                    bin_rows(stored.data() + j * stored_frame + static_cast<std::size_t>(r) * B * cols_, 1, cols_, B, o, C);
+                }
         }
-    };
-    if (streams <= 1) {
-        stream();
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(static_cast<std::size_t>(streams));
-        for (int s = 0; s < streams; ++s) threads.emplace_back(stream);
-        for (auto& t : threads) t.join();
-    }
-    if (error) std::rethrow_exception(error);
+    });
+}
+
+// read_rows of a reader without a bin: batches of frames (about VC_TOMOGRAPHY_READ_BATCH_MB, default 8 MiB, of
+// rows) read through read_rows_impl by VC_TOMOGRAPHY_READ_STREAMS (default 64) streams, as read_binned's. One call
+// for all frames made its requests together but then waited for the slowest of them, and calls of a few hundred
+// frames (a chunk's block of projections) kept few requests in flight; 1 stream gives the former behaviour.
+void RawReader::read_streamed(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n,
+                              int nrows, void* out, int n_threads, std::size_t out_stride) {
+    if (nrows <= 0 || n == 0) return read_rows_impl(file_index, frame_index, row0, n, nrows, out, n_threads, out_stride);
+    const std::size_t frame_bytes = static_cast<std::size_t>(nrows) * cols_ * sample_bytes_;
+    const std::size_t batch_bytes = static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_BATCH_MB", 8, 1, 4096)) << 20;
+    const std::size_t batch = std::max<std::size_t>(1, batch_bytes / frame_bytes);
+    const std::size_t n_batches = (n + batch - 1) / batch;
+    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_long("VC_TOMOGRAPHY_READ_STREAMS", 64, 1, 64))));
+    // (a call from a parallel region, one of many at once, keeps to itself)
+    if (streams <= 1 || omp_in_parallel()) return read_rows_impl(file_index, frame_index, row0, n, nrows, out, n_threads, out_stride);
+    const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());
+    const int nt_stream = std::max(1, nt / streams);
+    const std::size_t stride = (out_stride ? out_stride : static_cast<std::size_t>(nrows) * cols_) * sample_bytes_;
+    in_streams(n_batches, streams, [&](const auto& take) {
+        for (std::size_t b; (b = take()) < n_batches;) {
+            const std::size_t i0 = b * batch, m = std::min(batch, n - i0);
+            read_rows_impl(file_index + i0, frame_index + i0, row0 + i0, m, nrows, static_cast<std::uint8_t*>(out) + i0 * stride,
+                           nt_stream, out_stride);
+        }
+    });
 }
 
 void RawReader::read_rows_impl(const int32_t* file_index, const int32_t* frame_index, const int32_t* row0, std::size_t n,
