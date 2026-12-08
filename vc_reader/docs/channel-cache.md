@@ -14,6 +14,12 @@ volume = ZarrReader.open(path, memory_cache=cache)
 
 C++ uses `vcr::MemoryCache::automatic(0.5, 10)` as `zarr::OpenOptions::memoryCache`. Share this cache between volumes to give them one combined budget.
 
+A fixed budget can be changed while the cache is in use: `MemoryCache::set_max_bytes` (Python `MemoryCache.set_max_bytes`) stores the new budget, and a smaller one evicts down to it. An auto-sized cache has no byte budget and rejects the call.
+
+### Process memory cache
+
+`vcr::cache::processMemoryCache()` (`vc_reader/cache.hpp`) is one `MemoryCache` for the whole process, created by the first call. Readers that pass it as `zarr::OpenOptions::memoryCache` hold their chunks under one budget, whoever opened the array. `vcr::cache::configureProcessCaches({.memoryBytes = ...})` (or `.memoryAvailableFraction`) sets that budget: before the cache exists the last call counts (default `kDefaultProcessMemoryCacheBytes`, 2 GiB; a fraction in (0, 1) selects an auto-sized cache); afterwards another byte budget resizes the cache, and a change to, from or between available-memory shares throws `std::logic_error`. The cache is not for forked workers: create it after forking. `ProcessCacheSettings::diskRoot` sets the disk cache directory of remote sources (`processCacheRoot()`); it can be set again, and arrays opened afterwards are cached under the directory set last. An application or tool sets both for its run. `_reader.process_memory_cache()` and `_reader.configure_process_caches(max_bytes, available_fraction)` bind the same functions.
+
 During active reads/writes, at most once per second, the target is `fraction * (available_memory + this_cache_resident_bytes)`. Including its own resident bytes avoids shrinking the target just because the cache fills. The initial budget uses that target immediately. Later changes use a time-based EMA with a default 10-second time constant: the update fraction is `1-exp(-elapsed/10)`, independent of the number of reads. Set `smoothing_seconds=0` to disable smoothing.
 
 The smoothed budget is capped by `resident_bytes + fraction * available_memory`: a stale high target cannot authorize growth into unavailable memory. This cap can reduce the budget faster than the EMA when headroom disappears. There are no extra hidden pressure thresholds. Independent active caches react to one another's allocations; two equally busy 50% caches tend toward one third each of the otherwise available pool. This is a budget, not an allocation reservation or an exact equilibrium guarantee.
@@ -36,8 +42,21 @@ Local files and ranged HTTP/S3/SFTP sources, including indexed Zarr shards, use 
 
 `Array::stats()` / Python `stats()` expose `channel_read_bytes` and `channel_decoded_bytes` for the selective path. The latter includes unavoidable complete codec blocks. `remote_bytes` includes actual HTTP payload bytes, including probes. These counters measure application I/O, not physical device traffic or page-cache misses.
 
+### Activity meters
+
+`stats()` answers "how much has this array read". An `ActivityMeter` (`vc_reader/activity.hpp`, Python `_reader.ActivityMeter`) answers "is anything being read right now", for any number of arrays at once: the caller creates one per logical stream, hands it to each array of that stream when opening it (`zarr::OpenOptions::activity`, Python `OpenOptions.activity`) and polls it. It holds `network_started` and `network_active` (chunk requests to a remote source: started so far, outstanding now, including waits for a connection and retries) and `disk_completed` and `disk_active` (chunk reads from local files, whether the persistent disk cache of a remote array or a local array; completed counts what `disk_hits` counts). Chunks served from memory, metadata requests and cache writes are not activity. The meter outlives the arrays, so short-lived readers leave their counts behind. Like the stats, it measures logical reads, not device utilisation. An array opened without a meter does no accounting.
+
 ## Lock profiling
 
+### Shared chunk-load coordination
+
+Whole-chunk and channel-selective decoded reads use the same per-key in-flight result, across reader instances and local, remote, or computed sources. The key includes the decoded-cache quality namespace. A short-lived registration entry shares the producer's result or exception with concurrent waiters; failures do not poison subsequent retries. Partial results can supply the requested channel planes; another request loads only planes still missing. Resident cache hits bypass registration entirely.
+
+Registration maps use independent hash shards (hardware concurrency by default), like the decoded LRU, but do not share its locks. No registration lock covers source I/O, decoding, cache admission, or waiting on another producer. Different chunks that hash to the same shard only serialize their brief registration/completion steps, not their source work. Cache-only requests return a miss rather than wait on an active source load. Explicit caller-thread-only computed sources retain caller-thread execution. Uncached raw range streaming retains bounded range reads rather than materializing an entire chunk just to share it.
+
+See [coordination benchmarks](../benchmarks/singleflight.md) for reproducible whole/selected read cases and sustained contention tests, including oversubscribed users.
+
+For sampled producer/waiter/queued-task counts on real workloads, see [coordination profiling](coordination-profiling.md).
 C++ callers can opt in with `MemoryCache::enable_profiling()` and read `profile()` snapshots. Counters distinguish acquisition wait and time holding shard mutexes for get, put, erase and clear, aggregated across shards. Memory-availability probe time and refresh call counts are separate. The legacy `refresh` lock-timing member is zero in the sharded implementation: pressure trimming across shards is not currently instrumented. Profiling is off by default; enabled timing uses the real steady clock, independently of the injectable budget clock. Counters are updated under the owning mutex without another counter lock. Clock reads and counter updates perturb the measured workload, so compare a profiling-disabled control. Wait times sum across threads: they are not wall-clock percentages. Two readers sharing a cache report the same counters; do not sum those snapshots twice.
 
 ## Validation
@@ -53,7 +72,6 @@ Hits, misses and replacements that preserve the byte count require no shared ato
 Equal-size replacements update the existing entry in place and release the old payload outside the shard lock. Aggregate statistics visit the shards and are not a globally atomic snapshot during concurrent operations. Clear also visits shards, so callers requiring an empty cache must stop concurrent insertions first.
 
 Effective channel registrations are published as immutable snapshots. A forked Python reader copies that shared snapshot before reopening its engine, including channels registered only by other readers; this never takes a mutex inherited from the parent.
-
 ## Background maintenance and caller assistance
 
 Fixed-size and auto-sized caches start four maintenance workers by default; zero-byte fixed caches need none. Each writer can try one sampled batch inline when it crosses the eviction watermark and no other reclaimer is active. If it encounters contention or doesn't reclaim enough, the background workers take over. Selection is based on pressure and contention, not the number of callers. Native callers can construct `MemoryCache(budget_or_options, shards, false)` for synchronous eviction, or enable a custom maintenance policy on that cache before concurrent use. Injected auto-budget callbacks must support access from the maintenance thread. Construct native caches after forking; do not use or destroy inherited caches in the child. Python reader wrappers rebuild their cache on first use in a child process. Destruction stops and joins the maintenance threads.
@@ -68,4 +86,4 @@ Admission reserves bytes atomically against the shared budget. If a fitting chun
 
 `maintenance_stats()` reports admission bytes, total eviction bytes/batches, effective headroom, pending reclamation, oversized admission skips, caller-assisted puts/bytes/batches, candidate-array scans, prefix byte claims and evicted entry counts. `wait_for_maintenance()` is an explicit diagnostic drain barrier with a timeout, not part of ordinary reads or writes. Auto-budget shrink is asynchronous in this mode, so existing occupancy can temporarily exceed a newly reduced budget; new growth is still constrained by admission reservations. Statistics are concurrent snapshots, not a transactionally consistent view.
 
-`test_native_cache_maintenance` covers 1/2/4/8 maintenance workers, concurrent admissions, no capacity-based skips, reader-held payload lifetime, large incoming chunks, budget shrink, clear and destruction. Use the contention benchmark's maintenance and pacing arguments to compare foreground latency, accepted work, hit retention, assistance and headroom—not just raw request rate.
+`test_native_cache_maintenance` covers 1/2/4/8 maintenance workers, concurrent admissions, no capacity-based skips, global cold-before-hot eviction, reader-held payload lifetime, large incoming chunks, budget shrink, clear and destruction. Use the contention benchmark's maintenance and pacing arguments to compare foreground latency, accepted work, hit retention, assistance and headroom—not just raw request rate.

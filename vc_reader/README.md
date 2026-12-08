@@ -20,9 +20,10 @@ training pipelines; its Zarr reader and transforms also work with your own data.
 
 Opening a volume also gathers what is known about it, from the store's `meta.json` /
 `metadata.json` and the Open Data catalog, merged into one value per field (the store's
-own documents win). Remote stores do this on first open only; the result is kept with
-the volume in the disk cache. `ZarrReader.open(url, refresh=True)` reads both sources again
-and replaces it.
+own documents win). A remote store's files are read once and then come from the disk
+cache, like its chunks; the merged result is computed from them and from the catalog's
+cache and is stored nowhere of its own. A store never changes; the catalog does and is
+refreshed as a catalog (`Catalog.load(..., refresh=True)`).
 
 ```python
 volume = ZarrReader.open(url, level=2, cache_dir=cache)
@@ -70,23 +71,25 @@ entry points, so also search `include/vc_reader/` before concluding something is
 | Open a Zarr v2/v3 array, OME-Zarr group or pyramid level (local, HTTP, S3, SFTP; online or offline) | `zarr.hpp`: `zarr::openArray`, `openPyramidLevel`, `pyramidLevels`, `Group` | `zarr/open.cpp` | `reader/zarr_reader.py`, `reader/zarr_group.py`: `ZarrReader`, `open_zarr`, `ZarrGroup`, `open_group`, `open_node` |
 | Level placement in level-0 coordinates; a level ready for `grid::sample` | `zarr.hpp`: `zarr::LevelPlacement`, `levelPlacement`, `declaredPlacement`, `gridLevel` | `zarr/open.cpp` | `ZarrGroup.placement` |
 | Parse `.zarray` / `zarr.json` | `zarr_array_meta.hpp`: `zarr::parseArrayMeta`, `ArrayMeta` | `zarr/meta.cpp` | `reader/zarr_meta.py`: `ArrayMeta` |
-| Region reads, integer point reads, nearest and linear sampling, affine grids, cache-only sampling, single chunks | `array.hpp`: `Array::read_many`, `read_points`, `sample_nearest`, `sample_linear`, `read_affine`, `sample_nearest_cached`, `sample_linear_cached`, `chunk`, `cached_chunk` | `array.hpp`, `chunk_io.hpp`, `zarr_storage.hpp`, `shard_index.hpp` | `ZarrReader` |
+| Region reads, integer point reads, nearest and linear sampling, [custom C++ interpolation policies](docs/interpolation-policies.md), affine grids, cache-only sampling, single chunks | `array.hpp`: `Array::read_many`, `read_points`, `sample_nearest`, `sample_linear`, `sample_interpolated_coordinates`, `read_affine`, `sample_nearest_cached`, `sample_linear_cached`, `chunk`, `cached_chunk` | `array.hpp`, `chunk_io.hpp`, `zarr_storage.hpp`, `shard_index.hpp` | `ZarrReader` (built-in sampling) |
 | The same reads on the GPU; one device brick cache shared by several readers (e.g. a pyramid's levels) | `cuda_reader.hpp`: `reader_cuda::Reader`, `reader_cuda::Pool` | `reader_cuda/reader.hpp`, `reader_cuda/kernels.cu` | `reader/cuda.py`: `CudaReader`, `CudaPool` |
 | Chunks computed on demand, read and sampled like a stored array, with a persistent cache | `computed.hpp`: `computed::open` | `computed.cpp` | `_reader.open_computed` |
 | Credentials and access: anonymous, basic, signed S3, AWS profiles, bucket region | `zarr.hpp`: `zarr::resolveAccess`, `s3Access`, `basicAccess`, `awsCredentials`, `bucketRegion`, `loadBasicAuth` | `zarr/access.cpp`, `http.hpp`, `sigv4.hpp` | `reader/auth.py` |
 | Service API requests: status and body of every final answer (4xx included), transport errors/429/5xx retried; `http::Options::pathAsIs` preserves dot segments in opaque identifier paths | `http.hpp`: `http::Session::request` | `http_session.cpp`, `http.hpp` (`HttpClient::exchange`) | — |
 | List S3 prefixes; URL helpers | `zarr.hpp`: `zarr::listChildren`, `listObjects`, `listPage`, `isRemote`, `httpUrl`, `s3Location`, `levelGroupLocation`; `s3_listing.hpp`: `s3::listUrl`, `parseListPage` | `zarr/access.cpp`, `s3_listing.cpp` | `ObjectStore`, `reader/auth.py` |
 | SFTP sessions, pooled fetches, directory listing; owned SSH forwards to hosted services | `sftp.hpp`: `sftp::Session`, `Fetcher`, `Url`, `setAuthenticator`, `Forward`, `parseForwardUrl` | `sftp/` | through any `sftp://` location; `SshForward` |
-| Prefill array chunks or download a remote prefix through the existing disk caches, with progress and cancellation | `cache.hpp`: `cache::prefill`, `cache::downloadPrefix` | `cache.cpp` | `_reader.prefill`, `_reader.download_prefix`, `_reader.CacheCancellation` |
-| Decoded chunk memory cache; optional available-memory budget and shared channel-selective caching/decoding | `array.hpp`: `MemoryCache::automatic`, `Array::request_channel_cache`, `read_many` | `memory_cache.hpp`, `channel_policy.hpp`, `channel_decode.hpp`, `lru.hpp` | `MemoryCache("auto")`, `ZarrReader.request_channel_cache`, `read_many` |
-| Disk caches: budgets, cache discovery, VC3D cache roots and leases, low-disk handling | `zarr.hpp`: `zarr::openLayers`, `diskBudget`, `decodedCachePath`, `vc3dConfigDirectory`, `vc3dCacheRoot`, `selectedVc3dCacheRoot`, `vc3dVolumeId`, `createVc3dVolumeDir`, `Vc3dLease`, `LowDiskSpace` | `zarr/layers.cpp`, `disk_budget.cpp`, `disk_cache.hpp`, `write_behind.hpp` | `reader/disk_cache.py` |
+| Prefill array chunks or download a remote prefix through the existing disk caches, with progress and cancellation | `cache.hpp`: `cache::prefill`, `cache::downloadPrefix` | `cache.cpp` | `ZarrReader.prefill`, `ZarrReader.prefill_chunks`, `_reader.download_prefix`, `_reader.CacheCancellation` |
+| Live read activity of a set of arrays: network requests started and in flight, disk reads completed and in progress | `activity.hpp`: `ActivityMeter`, `NetworkActivity`, `DiskActivity`; `zarr.hpp`: `OpenOptions::activity` | `array.hpp`, `zarr_storage.hpp` | `_reader.ActivityMeter`, `OpenOptions.activity` |
+| Decoded chunk memory cache; optional available-memory budget and shared channel-selective caching/decoding; resizing a fixed budget | `array.hpp`: `MemoryCache::automatic`, `MemoryCache::set_max_bytes`, `Array::request_channel_cache`, `read_many` | `memory_cache.hpp`, `channel_policy.hpp`, `channel_decode.hpp`, `lru.hpp` | `MemoryCache("auto")`, `MemoryCache.set_max_bytes`, `ZarrReader.request_channel_cache`, `read_many` |
+| The caches of a process: one memory cache, created on first use, and the disk cache directory of remote sources, both set by the application or tool | `cache.hpp`: `cache::processMemoryCache`, `configureProcessCaches`, `ProcessCacheSettings`, `processCacheRoot`, `processMemoryCacheCreated` | `cache.cpp` | `_reader.process_memory_cache`, `_reader.configure_process_caches`, `_reader.process_memory_cache_created` |
+| Disk caches: budgets, cache discovery, VC3D's cache root, low-disk handling; a remote store's chunks and files (Zarr documents, sidecars) kept once read, in one folder per node | `zarr.hpp`: `zarr::openLayers`, `diskBudget`, `decodedCachePath`, `vc3dConfigDirectory`, `vc3dCacheRoot`, `selectedVc3dCacheRoot`, `vc3dVolumeId`, `LowDiskSpace` | `zarr/layers.cpp`, `zarr/source_documents.cpp`, `disk_budget.cpp`, `disk_cache.hpp`, `write_behind.hpp` | `reader/disk_cache.py` |
 | Write arrays (v2/v3, shards, local or S3), attributes, groups, inventories | `zarr_write.hpp`: `zarr::Writer`, `createGroup`, `removeNode`, `nodeChildren`, `readAttributes`, `writeAttributes`, `inventory`, `atomicWrite`, `compressBytes`, `decompressBytes`, `decompressZstdFrame` | `zarr/writer.cpp` | `reader/writer.py`: `ZarrWriter`, `create_group`, `zarr_inventory`, `atomic_write`, `compress_bytes`, `decompress_bytes`, `decompress_zstd_frame` |
 | Object store over a local directory or S3 prefix | `zarr_write.hpp`: `zarr::Store` | `zarr/store.cpp` | `ObjectStore` |
 | Build pyramids and OME multiscales metadata | `zarr_write.hpp`: `zarr::writePyramid`, `writePyramidLevel`, `createPyramidLevels`, `omeMultiscales` | `zarr/pyramid.cpp` | `write_pyramid`, `write_pyramid_level`, `create_pyramid_levels`, `ome_multiscales` |
 | Compress and decompress bytes | `zarr_write.hpp`: `zarr::compressBytes`, `decompressBytes` | `zarr/writer.cpp`, `codecs.hpp`, `lzw.hpp` | `compress_bytes`, `decompress_bytes` |
 | Atomic and durable file writes; directory publication with rollback; snapshots | `zarr.hpp`: `zarr::atomicWrite`, `Durability`; `publication.hpp` (`vc_reader::catalog`): `files::publishDirectory`, `replaceFile`, `recoverDirectory`, `snapshot` | `atomic_file.hpp`, `zarr/layers.cpp`, `publication.cpp` | `snapshot` |
 
-For opt-in memory-pressure-aware budgets and selective compound-channel reads, see [adaptive and channel-selective caching](docs/channel-cache.md).
+For opt-in memory-pressure-aware budgets and selective compound-channel reads, see [adaptive and channel-selective caching](docs/channel-cache.md). For nonlinear interpolation of encoded fields, including pairs stored in independent arrays, see [C++ interpolation policies](docs/interpolation-policies.md).
 
 ### Images and labelled sources
 
@@ -95,17 +98,18 @@ For opt-in memory-pressure-aware budgets and selective compound-channel reads, s
 | Read TIFF, PNG or JPEG, whole, by page or windowed; memory-map a TIFF | `source_reader.hpp`: `sources::imageSource`, `readImage`, `readImagePage`, `tiffMapping`, `ImageFile` | `sources/image_file.cpp`, `sources/source_reader.cpp` | `images.py`: `read`, `open`, `memmap` |
 | Write TIFF, PNG or JPEG atomically; encode to memory | `image_write.hpp`: `sources::writeTiff`, `TiffWriter`, `writeImage`, `encodePng`, `encodeJpeg` | `sources/image_write.cpp`, `sources/image_encode.cpp` | `images.py`: `write_tiff`, `TiffWriter`; `write_image`, `encode_png`, `encode_jpeg` |
 | Crops of any Zarr, image or stack source, with exact encodings and decode budgets | `source_reader.hpp`: `sources::SourceReader`, `DecodedCache`, `EncodedFiles` | `sources/source_reader.cpp`, `sources/caches.cpp` | `reader/source_reader.py`, `reader/decoded_cache.py` |
+| Byte ranges of one local or remote file without downloading it whole, pinned to one object version | `source_reader.hpp`: `sources::EncodedFiles::readRanges` | `sources/caches.cpp` | — |
 | Aligned multi-target reads in a reference grid; flattened image and label pairs | `aligned_reader.hpp`: `sources::SampleReader`, `PairedReader` | `sources/aligned_reader.cpp` | `sampling.py`: `open_sample`; `paired.py`: `PairedReader` |
 
 ### Surfaces and tifxyz
 
 | Need | C++ API | Implementation | Python |
 | --- | --- | --- | --- |
-| Read tifxyz: metadata, shape, mask, windows, whole surface; list a folder | `tifxyz.hpp`: `tifxyz::read`, `Reader`, `readMetadata`, `parseMetadata`, `storedShape`, `readMask`, `list`, `vertexValid`, `fullExtent` | `tifxyz/tifxyz.cpp` | `tifxyz.py`: `read`, `read_metadata`, `stored_shape`, `read_mask`, `list_surfaces`, `full_extent` |
+| Read tifxyz: metadata, shape, mask, windows, whole surface; list a folder | `tifxyz.hpp`: `tifxyz::read`, `Reader`, `readMetadata`, `parseMetadata`, `storedShape`, `readMask`, `list`, `vertexValid`, `fullExtent`, `measureSpacing`, `checkScale` (vertex spacing against scale) | `tifxyz/tifxyz.cpp` | `tifxyz.py`: `read`, `read_metadata`, `stored_shape`, `read_mask`, `list_surfaces`, `full_extent` |
 | Write tifxyz with channels and rollback | `tifxyz.hpp`: `tifxyz::write`, `WriteOptions`, `Channel` | `tifxyz/tifxyz.cpp` | `tifxyz.write` |
 | In-memory surface: bounds, retargeting to another level, positions, normals and tangents | `tifxyz.hpp`: `tifxyz::Surface` | `tifxyz/tifxyz.cpp` | `tifxyz.Surface` |
 | Bilinear or bicubic Hermite interpolation of a vertex grid, with normals and tangents | `grid.hpp`: `grid::Surface`, `resample`, `pointsAt`, `snapshot`, `Raster`, `Interpolation` | `grid/grid.cpp`, `grid/points.hpp` | `tifxyz.Surface.resample`, `.points_at` |
-| Sample a volume along a surface or plane: layers along the normal, pyramid fallback, cache-only reads, masks; scalar CZYX channel views (CPU and uint8 CUDA, shared packed chunk cache) | `grid.hpp`: `grid::sample`, `Request`, `Level` (`channel` for CZYX), `Plane`, `Points`, `levelFromMap` | `grid/grid.cpp`, `grid/level_map.hpp`, `grid/kernels.cu` | `grid.sample_grid` (every request field); `GridLevel.channel`; `ZarrReader.cuda(channel=…)`; `SampleReader.render_surface`; prepared per-pixel XYZ/directions: `ZarrReader.render_points` |
+| Sample a volume along a surface or plane: layers along the normal, pyramid fallback, cache-only reads, masks, whether each value read only in-volume voxels (`reportInside`); scalar CZYX channel views (CPU and uint8 CUDA, shared packed chunk cache) | `grid.hpp`: `grid::sample`, `Request`, `Level` (`channel` for CZYX), `Plane`, `Points`, `levelFromMap` | `grid/grid.cpp`, `grid/level_map.hpp`, `grid/kernels.cu` | `grid.sample_grid` (every request field except `reportInside`, which is C++ only); `GridLevel.channel`; `ZarrReader.cuda(channel=…)`; `SampleReader.render_surface`; prepared per-pixel XYZ/directions: `ZarrReader.render_points` |
 | Reduce layers to one value per pixel: mean, max, min, median, min-abs, alpha, Beer-Lambert | `composite.hpp`: `composite::reduce` | `composite/` | `_reader.composite_reduce` |
 | Render surface layers; project a label patch into CT | `aligned_reader.hpp`: `sources::SampleReader`, `SurfaceProjection` | `sources/surface_reader.cpp`, `projection/` | `SampleReader.render_surface`, `.project_surface`, `.iter_project_surface` |
 
@@ -153,6 +157,7 @@ integer writes. All these operations use float32 on CPU and CUDA.
 | Low-level aligned and projection sampling plans | `sampling.hpp`: `aligned::Plan`, `PointPlan`, `projection::Plan` | `aligned/`, `projection/` | through `SampleReader` |
 | Triangle slice labels, interpolated normals and surface frames (ordered DDA rasterization) | `sampling.hpp`: `geometry::MeshSlice`, `raster_slice` | `geometry/triangle_mesh.hpp`, `geometry/kernels.cu` | `geometry.rasterize_mesh_slice` |
 | Sheet normals from CT | `reader.hpp`: `sheetNormals`, `sheetNormalsCpu`; `cuda_reader.hpp`: `sheet_normal::sample_cuda` | `sheet_normal/`, `native_reader.cpp`, `symmetric_eigen.hpp` | `sheet_normal.py`: `sheet_normals`, `sample_sheet_normals` |
+| Compact unsigned axes and signed three-byte normal/direction encoding | `compact_normal.hpp`: `normal::encodeCompactAxis`, `decodeCompactAxis`, `encodeSignedCompact`, `decodeSignedCompact` | header only | Consumed by native object-store measurement bindings |
 | Shortest path over a 2D cost grid | `pathfinding.hpp`: `pathfinding::shortestPath` | `pathfinding/` | `shortest_path` |
 | Connected components of a 2D/3D mask (4/8, 6/18/26-connected), numbered as `scipy.ndimage.label`; CPU (threaded, run-based) or CUDA | `components.hpp`: `components::label`, `components::cuda::label` | `components/` | `geometry.label_components`; `transforms.ConnectedComponents` |
 | Fill holes of a 2D/3D mask (`scipy.ndimage.binary_fill_holes`), CPU or CUDA | `components.hpp`: `components::fillHoles`, `components::cuda::fillHoles` | `components/` | `geometry.fill_holes` |
@@ -191,7 +196,7 @@ included as `vc_reader/native/<file>`. They have no stability guarantee beyond t
 | Bilinear, trilinear and masked interpolation; corner weights | `sampling_math.hpp`, `sample_point.hpp` |
 | Numpy typestrs and element types; encoding element values | `element_type.hpp`, `element_value.hpp` |
 | Symmetric eigendecomposition | `symmetric_eigen.hpp` |
-| LRU storage, thread pool, reused output buffers | `lru.hpp`, `thread_pool.hpp`, `output_pool.hpp` |
+| LRU storage, [shared reader scheduling](docs/reader-scheduling.md), owned chunk bytes, reused output buffers and [worker-local decoder scratch/contexts](docs/decoder-scratch.md) | `lru.hpp`, `thread_pool.hpp`, `chunk_buffer.hpp`, `output_pool.hpp`, `scratch_pool.hpp`, `decoder_context.hpp` |
 | Atomic file writes | `atomic_file.hpp` |
 | Portable file I/O (open, pread, fstat, mmap, file locks, rename-over, temp dirs) on POSIX and Windows; headers must not include `<windows.h>` | `platform_io.hpp` (Windows bodies in `platform_io.cpp`) |
 | OME storage transforms | `storage_transform.hpp` |
@@ -1703,6 +1708,19 @@ AGENTS_AGENT_MODE=1 CCACHE_DISABLE=1 cmake --build vc_reader/build-native-cuda -
 AGENTS_AGENT_MODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_READER_BUILD_DIR="$PWD/vc_reader/build-native-cuda" vesuvius/.venv/bin/python -m pytest vc_reader/tests/test_image_processing.py
 ```
 
+To run the whole Python suite, run it in parallel with
+[pytest-xdist](https://pypi.org/project/pytest-xdist/) (`pip install pytest-xdist`);
+each test uses its own temporary directories and loopback servers:
+
+```bash
+VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 32
+```
+
+With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` add `-p xdist`. On a 240-core host the
+652 tests took 51 s with 64 workers against 169 s serially (one run each);
+`-n auto` starts one worker per core, 240 there, and took 110 s. Name a worker
+count such as 32, all the more on a shared machine.
+
 Run these commands from the monorepo root, substituting your existing CMake
 build and Python environment. Tests cover forward values, gradients, EDT edge
 cases, mesh labels/frames, and the bundled PHerc0139 CT crop when available.
@@ -1749,6 +1767,10 @@ resolver used by Python. Include `<vc_reader/catalog.hpp>` to load a catalog,
 browse its samples, scans, volumes, segments and artifacts, or build a
 `RegistrationGraph`. `loadCatalog` accepts a cache file and refresh policy;
 its result reports cached fallback and a warning when refresh fails.
+
+Native builds require Boost headers (Ubuntu: `libboost-dev`; Homebrew: `boost`) and the header-only concurrentqueue CMake package for shared scheduling (Ubuntu: `libconcurrentqueue-dev`; Homebrew: `concurrentqueue`). Neither dependency needs a queue runtime library. On other platforms, install upstream concurrentqueue with its CMake package available through `CMAKE_PREFIX_PATH`.
+
+Volume-reader builds also require Blosc2 2.13 or newer in addition to Blosc1, for reusable decompression contexts. Ubuntu 24.04 provides `libblosc2-dev`; Homebrew provides `c-blosc2`. Its `blosc2.pc` must be discoverable by pkg-config (set `PKG_CONFIG_PATH` for a nonstandard installation). The shared VC3D Ubuntu/macOS dependency scripts install these prerequisites; catalog-only builds do not require Blosc2.
 
 The catalog target requires nlohmann_json, libcurl and zlib; it does not require
 Python, Qt, OpenCV, CUDA or the volume reader. Configure with

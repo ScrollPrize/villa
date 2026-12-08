@@ -11,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace vc::meshing {
 
@@ -63,42 +64,48 @@ LiftedUVs liftGridUVs(const GridMesh& fine, const cv::Mat_<cv::Vec3f>& coarsePoi
     cv::Mat_<int> index(coarsePoints.size(), -1);
     for (std::size_t i = 0; i < coarse.cells.size(); ++i) index(coarse.cells[i]) = static_cast<int>(i);
     const auto uvOf = [&](int r, int c) { return coarseUVs[index(r, c)]; };
+    // The UV of grid position (gr, gc) under decimated quad (qr, qc). The quad's
+    // faces are (r+1,c)(r,c)(r,c+1) below the diagonal u+v=1 and
+    // (r+1,c)(r,c+1)(r+1,c+1) above it; outside the quad the affine map of the
+    // face on that side of the diagonal carries on.
+    const auto quadUV = [&](int qr, int qc, double gr, double gc) {
+        const double u = gc - qc, v = gr - qr;
+        return u + v <= 1.0
+            ? (1.0 - u - v) * uvOf(qr, qc) + u * uvOf(qr, qc + 1) + v * uvOf(qr + 1, qc)
+            : (u + v - 1.0) * uvOf(qr + 1, qc + 1) + (1.0 - v) * uvOf(qr, qc + 1) + (1.0 - u) * uvOf(qr + 1, qc);
+    };
 
     LiftedUVs lifted;
     lifted.uvs.resize(fine.cells.size());
     lifted.valid.assign(fine.cells.size(), 0);
     const int rows = coarsePoints.rows, cols = coarsePoints.cols;
+    if (rows < 2 || cols < 2) return lifted;
 #pragma omp parallel for schedule(static)
     for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(fine.cells.size()); ++i) {
-        const double gr = double(fine.cells[i][0]) / stride;
-        const double gc = double(fine.cells[i][1]) / stride;
-        const int qr = std::clamp(int(std::floor(gr)), 0, std::max(0, rows - 2));
-        const int qc = std::clamp(int(std::floor(gc)), 0, std::max(0, cols - 2));
-        if (rows > 1 && cols > 1 && loc_valid(coarsePoints, cv::Vec2d(qr, qc))) {
-            // The quad's faces are (r+1,c)(r,c)(r,c+1) below the diagonal u+v=1
-            // and (r+1,c)(r,c+1)(r+1,c+1) above it.
-            const double u = std::clamp(gc - qc, 0.0, 1.0);
-            const double v = std::clamp(gr - qr, 0.0, 1.0);
-            const cv::Vec2d uv = u + v <= 1.0
-                ? (1.0 - u - v) * uvOf(qr, qc) + u * uvOf(qr, qc + 1) + v * uvOf(qr + 1, qc)
-                : (u + v - 1.0) * uvOf(qr + 1, qc + 1) + (1.0 - v) * uvOf(qr, qc + 1) + (1.0 - u) * uvOf(qr + 1, qc);
-            lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
-            lifted.valid[i] = 1;
-            continue;
-        }
-        double best = std::numeric_limits<double>::infinity();
-        const int cr = int(std::lround(gr)), cc = int(std::lround(gc));
-        for (int r = std::max(0, cr - 2); r <= std::min(rows - 1, cr + 2); ++r)
-            for (int c = std::max(0, cc - 2); c <= std::min(cols - 1, cc + 2); ++c) {
-                if (index(r, c) < 0) continue;
-                const double d = (r - gr) * (r - gr) + (c - gc) * (c - gc);
-                if (d < best) {
+        const int row = fine.cells[i][0], col = fine.cells[i][1];
+        const double gr = double(row) / stride;
+        const double gc = double(col) / stride;
+        // The valid decimated quad nearest to the vertex, within two cells: the
+        // one it lies in when there is one. Distances are in fine cells.
+        const int reach = 2 * stride;
+        int best = std::numeric_limits<int>::max();
+        int bestRow = -1, bestCol = -1;
+        for (int r = std::max(0, int(std::ceil(gr)) - 3); r <= std::min(rows - 2, int(std::floor(gr)) + 2); ++r)
+            for (int c = std::max(0, int(std::ceil(gc)) - 3); c <= std::min(cols - 2, int(std::floor(gc)) + 2); ++c) {
+                if (!loc_valid(coarsePoints, cv::Vec2d(r, c))) continue;
+                const int dr = row - std::clamp(row, r * stride, (r + 1) * stride);
+                const int dc = col - std::clamp(col, c * stride, (c + 1) * stride);
+                const int d = dr * dr + dc * dc;
+                if (d <= reach * reach && d < best) {
                     best = d;
-                    const cv::Vec2d uv = uvOf(r, c);
-                    lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
-                    lifted.valid[i] = 1;
+                    bestRow = r;
+                    bestCol = c;
                 }
             }
+        if (bestRow < 0) continue;
+        const cv::Vec2d uv = quadUV(bestRow, bestCol, gr, gc);
+        lifted.uvs[i] = cv::Vec2f(float(uv[0]), float(uv[1]));
+        lifted.valid[i] = 1;
     }
     return lifted;
 }
@@ -213,6 +220,11 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
 
     std::cout << "UV bounds: [" << uv_min[0] << ", " << uv_min[1] << "] to [" 
               << uv_max[0] << ", " << uv_max[1] << "]" << std::endl;
+    const cv::Vec2f face_min = uv_min, face_max = uv_max;
+    if (grid_min && grid_max) {
+        uv_min = *grid_min;
+        uv_max = *grid_max;
+    }
 
     // Build raw grid (pre-decimation) from UV range and stretch factor
     const cv::Vec2f uv_range = uv_max - uv_min;
@@ -255,22 +267,19 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
         int gw_src = std::max(2, static_cast<int>(std::lround(uv_range[0] * src_scale[0])) + 1);
         int gh_src = std::max(2, static_cast<int>(std::lround(uv_range[1] * src_scale[1])) + 1);
         // Honor any further user decimation / pixel cap on top of source density.
-        gw_src = apply_decimation(gw_src, decim);
-        gh_src = apply_decimation(gh_src, decim);
-        grid_size[0] = gw_src;
-        grid_size[1] = gh_src;
-        scale[0] = src_scale[0];
-        scale[1] = src_scale[1];
+        grid_size[0] = apply_decimation(gw_src, decim);
+        grid_size[1] = apply_decimation(gh_src, decim);
+        // The source scale, divided by the decimation actually applied.
+        scale[0] = float(src_scale[0] * double(grid_size[0] - 1) / double(gw_src - 1));
+        scale[1] = float(src_scale[1] * double(grid_size[1] - 1) / double(gh_src - 1));
         std::cout << "Source-scale mode: grid " << grid_size[0] << " x " << grid_size[1]
                   << "  scale: " << scale[0] << ", " << scale[1]
                   << "  (matched to input tifxyz)" << std::endl;
     } else if (uv_is_metric) {
-        // --- Preserve physical pixel size (scale) from the RAW grid ---
-        // du_raw/dv_raw are UV units per pixel *before* decimation.
-        const float du_raw = (gw_raw > 1) ? uv_range[0] / float(gw_raw - 1) : 0.f;
-        const float dv_raw = (gh_raw > 1) ? uv_range[1] / float(gh_raw - 1) : 0.f;
-        scale[0] = du_raw * uv_to_obj; // OBJ units per pixel (unchanged by decimation)
-        scale[1] = dv_raw * uv_to_obj;
+        // The tifxyz scale is grid cells per OBJ unit (as QuadSurface::size, vc_render_tifxyz and
+        // vc_tifxyz2obj read it, and GrowPatch writes 1/step), on the grid actually written.
+        scale[0] = (uv_range[0] > 0.f) ? float((grid_size[0] - 1) / (double(uv_range[0]) * uv_to_obj)) : 1.f;
+        scale[1] = (uv_range[1] > 0.f) ? float((grid_size[1] - 1) / (double(uv_range[1]) * uv_to_obj)) : 1.f;
 
         std::cout << "UV-metric mode: grid " << grid_size[0] << " x " << grid_size[1]
                   << "  scale(OBJ units): " << scale[0] << ", " << scale[1] << std::endl;
@@ -303,6 +312,17 @@ void UvGridRasterizer::determineGridDimensions(float stretch_factor) {
         std::cout << "Final grid: " << grid_size[0] << " x " << grid_size[1] << std::endl;
         std::cout << "Scale(OBJ units; compensated to raw-pixel spacing): "
                   << measured[0] << ", " << measured[1] << std::endl;
+    }
+
+    if (grid_min && grid_max) {
+        for (int a = 0; a < 2; ++a) {
+            const double step = double(uv_max[a] - uv_min[a]) / (grid_size[a] - 1);
+            const int before = std::max(0, static_cast<int>(std::ceil((uv_min[a] - face_min[a]) / step)));
+            const int after = std::max(0, static_cast<int>(std::ceil((face_max[a] - uv_max[a]) / step)));
+            uv_min[a] = static_cast<float>(uv_min[a] - before * step);
+            uv_max[a] = static_cast<float>(uv_max[a] + after * step);
+            grid_size[a] += before + after;
+        }
     }
 
     // rasterizeTriangle evaluates edge functions in int64 on fixed-point
@@ -349,9 +369,41 @@ QuadSurface* UvGridRasterizer::createQuadSurface(float mesh_units) {
         // Scale was adopted verbatim from the source tifxyz; do not rescale.
         std::cout << "Scale (from source tifxyz): " << scale[0] << ", " << scale[1] << std::endl;
     } else if (uv_is_metric) {
-        scale[0] *= mesh_units;
-        scale[1] *= mesh_units;
-        std::cout << "Scale from UV (micrometers): " << scale[0] << ", " << scale[1] << std::endl;
+        // The UV extent need not be in voxels (a normalized import spans [0, 1]), so the scale is calibrated to the
+        // geometry actually written, per axis: grid cells per OBJ unit, the inverse of the mean spacing of
+        // neighbouring points. Positions stay in OBJ units, so mesh_units does not apply.
+        const float uv_scale[2] = {scale[0], scale[1]};
+        // Median spacing per axis over every pair of neighbouring points that the output keeps: the median
+        // is not moved by a few stretched triangles (a mean of every fourth interior row and column is).
+        const auto kept = [this](const cv::Vec3f& p) {
+            return vc::geometry::validSurfacePoint(p) && (keep_negative_xy || (p[0] >= 0.f && p[1] >= 0.f));
+        };
+        std::vector<float> dx, dy;
+        for (int j = 0; j < points->rows; ++j) {
+            for (int i = 0; i < points->cols; ++i) {
+                if (!kept((*points)(j, i))) continue;
+                if (i + 1 < points->cols && kept((*points)(j, i + 1)))
+                    dx.push_back(static_cast<float>(cv::norm((*points)(j, i + 1) - (*points)(j, i))));
+                if (j + 1 < points->rows && kept((*points)(j + 1, i)))
+                    dy.push_back(static_cast<float>(cv::norm((*points)(j + 1, i) - (*points)(j, i))));
+            }
+        }
+        const auto median = [](std::vector<float>& v) {
+            v.erase(std::remove_if(v.begin(), v.end(), [](float d) { return !(d > 0.f); }), v.end());
+            if (v.empty()) return 0.f;
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+        const float sx = median(dx), sy = median(dy);
+        if (sx > 0.f && sy > 0.f) {
+            scale[0] = 1.f / sx;
+            scale[1] = 1.f / sy;
+        } else {
+            std::cerr << "Warning: could not measure the scale from the grid, using the UV extent" << std::endl;
+            scale[0] = uv_scale[0];
+            scale[1] = uv_scale[1];
+        }
+        std::cout << "Scale from the written geometry (grid cells per OBJ unit): " << scale[0] << ", " << scale[1] << std::endl;
     } else {
         // Measure from 3D to preserve anisotropy and noise-robustness (already compensated in determineGridDimensions)
         calculateScaleFromGrid(*points, mesh_units);

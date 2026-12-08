@@ -2,6 +2,7 @@
 
 #include "vc_object_store/Uuid.hpp"
 #include "vc_object_store/objects/TransactionJson.hpp"
+#include <vc_reader/native/reader_types.hpp>
 #include "vc_object_store/Uuid.hpp"
 #include "internal/Artifacts.hpp"
 #include "internal/JsonFields.hpp"
@@ -62,7 +63,7 @@ HostedStore::HostedStore(std::string endpoint, HostedStoreOptions options)
     : endpoint_(std::move(endpoint)), rangeBytes_(std::max<int64_t>(options.rangeBytes, 1)),
       impl_(std::make_unique<Impl>(options, vcr::sftp::isSftpUrl(endpoint_)))
 {
-    while (!endpoint_.empty() && endpoint_.back() == '/') endpoint_.pop_back();
+    endpoint_ = vcr::withoutTrailingSlashes(std::move(endpoint_));
     if (endpoint_.empty()) throw std::invalid_argument("hosted store: endpoint required");
     if (vcr::sftp::isSftpUrl(endpoint_))
         impl_->forward = std::make_unique<vcr::sftp::Forward>(endpoint_);
@@ -767,10 +768,11 @@ std::vector<SelectedRelationship> HostedStore::relationshipsAt(const std::vector
     return relationshipQueryResultFromJson(expectOk(response, "relationship query").body, asOf);
 }
 
-SelectedInputs HostedStore::selectedInputs(const std::vector<ObjectVersion>& refs, const StoreStatus& position)
+SelectedInputs HostedStore::selectedInputs(const std::vector<ObjectVersion>& refs, const StoreStatus& position,
+    const std::optional<std::vector<ObjectVersion>>& relationshipVersions)
 {
     const auto response = impl_->http.request("POST", requestEndpoint_ + "/v1/query/selected-inputs",
-        selectedInputsRequestToJson(refs, position), {{"Content-Type", "application/json"}});
+        selectedInputsRequestToJson(refs, position, relationshipVersions), {{"Content-Type", "application/json"}});
     if (response.status == 409 && Json::parse(response.body).value("store_busy", false))
         throw StoreBusy(serverError(response));
     return selectedInputsFromJson(expectOk(response, "selected input query").body);

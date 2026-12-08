@@ -79,9 +79,12 @@ class ZarrReader:
             opened = _reader.open_computed(**computed, memory_cache=cache._engine if cache is not None else None,
                                            threads=settings["threads"] or (1 if _loader_worker() else 0))
         elif opened is None:
-            opened = _reader.open_array(self.location, self._options, settings["group"], settings["level_key"],
-                                        settings["meta"], settings["attrs"])
+            opened = _reader.open_array(self.location, self._options)
         self._opened = opened
+        # The store this array is a level of, and the path the store names it by:
+        # as the group that opened it said, else as its location says.
+        self._store: str = settings["group"] or opened.store
+        self._level_key: str = settings["level_key"] if settings["level_key"] is not None else opened.level_key
         self._array = opened.array
         self.threads: int = self._array.threads
         self.meta = ArrayMeta.from_native(opened.meta)
@@ -90,9 +93,6 @@ class ZarrReader:
         self._metadata: StoreMetadata | None = settings["store_metadata"]
         self.cache_layers = opened.layers
         self.write_layer = self.cache_layers[opened.writer] if opened.writer >= 0 else None
-        for busy in opened.busy:
-            warnings.warn(f"VC3D cache {busy} is being replaced by another process (its lease is held "
-                          "exclusively); not using it", stacklevel=3)
         # Queued cache writes finish even if the reader is dropped without close().
         self._finalizer = weakref.finalize(self, _shutdown, opened, self._pid)
 
@@ -179,7 +179,6 @@ class ZarrReader:
         read_mode: str = "mmap",
         auth: Any = "auto",
         offline: bool = False,
-        refresh: bool = False,
     ) -> ZarrReader:
         """Open the Zarr v2/v3 array at ``location`` (a directory, ``http(s)://`` or ``s3://`` URL).
 
@@ -223,9 +222,9 @@ class ZarrReader:
         ``read_mode`` is how uncompressed chunk files are read: ``"mmap"``
         (persistent memory maps, the default) or ``"slab"`` (``pread``).
 
-        ``refresh`` reads the store's documents and the catalog as published now and
-        replaces the metadata kept with the volume (see :attr:`metadata`), which is
-        otherwise gathered only the first time a volume is opened.
+        A remote store is immutable to its readers: its files and chunks are read
+        once and then come from this process and ``cache_dir``. A store that
+        changes after it was read is not supported.
 
         The reader works on background threads. In a process forked after this
         call (e.g. a Linux DataLoader worker) it rebuilds them on first use.
@@ -237,7 +236,7 @@ class ZarrReader:
                                          read_mode=read_mode, auth=auth, offline=offline)
         reader = cls(settings, cache)
         reader._metadata = StoreMetadata.from_json(
-            _reader.volume_metadata_json(reader._opened.store, reader._options, refresh))
+            _reader.volume_metadata_json(reader._store, reader._options))
         return reader
 
     def __getstate__(self):
@@ -274,14 +273,14 @@ class ZarrReader:
         """What is known about the volume: its store's ``meta.json`` / ``metadata.json``
         and the Open Data catalog, read when it was opened."""
         if self._metadata is None:
-            self._metadata = StoreMetadata.from_json(_reader.volume_metadata_json(self._opened.store, self._options))
+            self._metadata = StoreMetadata.from_json(_reader.volume_metadata_json(self._store, self._options))
         return self._metadata
 
     @property
     def voxel_size_zyx(self) -> tuple[float, float, float] | None:
         """Micrometers per voxel of this array along Z, Y, X; ``None`` when the store does not say."""
         metadata = self.metadata
-        size = _reader.level_voxel_size_zyx(metadata.voxel_size_um, metadata.documents, self._opened.level_key)
+        size = _reader.level_voxel_size_zyx(metadata.voxel_size_um, metadata.documents, self._level_key)
         return None if size is None else tuple(size)
 
     @property
@@ -385,6 +384,26 @@ class ZarrReader:
         if self._array is None:
             raise ValueError("reader is closed")
         return self._array.stats()
+
+    def prefill(self, *, cancel=None, progress=None):
+        """Fetch every chunk of the array into the disk cache (``cache_dir`` at open).
+
+        ``progress(done, total)`` is called as chunks resolve; ``cancel`` is a
+        :class:`vc_reader._reader.CacheCancellation`. Returns the native
+        ``PrefillResult`` (``status``, ``total_chunks``, ``fetched_chunks``,
+        ``empty_chunks``, ``error_chunks``, ``message``).
+        """
+        self._check_process()
+        if self._array is None:
+            raise ValueError("reader is closed")
+        return _reader.prefill(self._array, cancel, progress)
+
+    def prefill_chunks(self, chunks: Sequence[Sequence[int]], *, cancel=None, progress=None):
+        """As :meth:`prefill`, for the listed chunk-grid indices only (for example a crop's)."""
+        self._check_process()
+        if self._array is None:
+            raise ValueError("reader is closed")
+        return _reader.prefill_chunks(self._array, [[int(v) for v in chunk] for chunk in chunks], cancel, progress)
 
     # -- reads ---------------------------------------------------------------------
 

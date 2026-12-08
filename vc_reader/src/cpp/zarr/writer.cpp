@@ -3,6 +3,7 @@
 #include "vc_reader/zarr_write.hpp"
 #include "vc_reader/array.hpp"
 #include "vc_reader/native/codecs.hpp"
+#include "vc_reader/native/utf8_path.hpp"
 #include "format.hpp"
 #include "files.hpp"
 
@@ -11,6 +12,9 @@
 #include <charconv>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <string_view>
 #include <unistd.h>
@@ -61,8 +65,8 @@ std::vector<Index> chunkKeyIndices(const Store& store, const std::string& prefix
             continue;
         }
         if(strict && !store.remote()) {
-            const auto root=fs::weakly_canonical(store.location());
-            const auto relative=fs::weakly_canonical(root/object.key).lexically_relative(root);
+            const auto root=fs::weakly_canonical(utf8Path(store.location()));
+            const auto relative=fs::weakly_canonical(root/utf8Path(object.key)).lexically_relative(root);
             if(relative.empty() || *relative.begin()=="..")throw std::invalid_argument("chunk path escapes its array root");
         }
         result.push_back(std::move(index));
@@ -82,6 +86,10 @@ EncodeOptions encodeOptions(const Json& compressor)
     o.blocksize = compressor.value("blocksize", o.blocksize);
     o.q = compressor.value("q", o.q);
     o.checksum = compressor.value("checksum", false);
+    o.predictor = compressor.value("predictor", o.predictor);
+    if (compressor.value("id", "") == "vc-delta3d")
+        delta3d_predictor(o.predictor);  // an unknown name fails here, not at the first chunk
+    o.channel_axis = compressor.value("channel_axis", std::string());
     return o;
 }
 
@@ -98,7 +106,13 @@ Json compressorConfig(const CreateOptions& options)
     if (id == "lz4")
         return {{"id", "lz4"}, {"acceleration", level > 0 ? level : 1}};
     if (id == "vc-delta3d")
-        return {{"id", "vc-delta3d"}, {"quant", 1}};
+    {
+        Json config{{"id", "vc-delta3d"}, {"quant", 1}};
+        // The codec needs to be told which axis of a 4-D chunk holds the channels.
+        if (options.chunks.size() == 4)
+            config["channel_axis"] = options.channelAxis.empty() ? "first" : options.channelAxis;
+        return config;
+    }
     if (id == "volcomp")
         return {{"id", "volcomp"}, {"q", level >= 0 ? double(level) : 8.0}};
     throw std::invalid_argument("cannot write Zarr chunks compressed with '" + id + "'");
@@ -168,6 +182,18 @@ Json storedMetadata(const ArrayMeta& meta)
     return meta.v3 ? meta.v3->metadata : meta.raw;
 }
 
+// The array in `store` as `document` describes it, read from the store with
+// no cache in between, in slab mode so it sees atomic replacements by this or
+// another writer.
+OpenedArray openStored(const Store& store, Json document)
+{
+    OpenOptions options;
+    options.access = store.access();
+    options.threads = 4;
+    options.readMode = "slab";
+    return detail::openArrayAs(store.location(), options, std::optional<Json>(std::move(document)));
+}
+
 const char* metadataName(const ArrayMeta& meta)
 {
     return meta.v3 ? "zarr.json" : ".zarray";
@@ -197,7 +223,7 @@ struct TemporaryFile {
 // The location's parent, when it has one to hold a group marker.
 std::optional<fs::path> parentLocation(const Store& store)
 {
-    const fs::path path(store.location());
+    const fs::path path = utf8Path(store.location());
     if (store.remote() && store.location().find('/', store.location().find("://") + 3) == std::string::npos)
         return std::nullopt;  // a bucket has no parent
     return path.has_parent_path() ? std::optional<fs::path>(path.parent_path()) : std::nullopt;
@@ -208,7 +234,7 @@ std::optional<fs::path> parentLocation(const Store& store)
 std::mutex& shardMutex(const fs::path& path)
 {
     static std::array<std::mutex, 256> locks;
-    return locks[std::hash<std::string>{}(path.string()) % locks.size()];
+    return locks[std::hash<std::string>{}(utf8String(path)) % locks.size()];
 }
 
 void putLittle(std::uint8_t* out, std::uint64_t value, int bytes)
@@ -242,23 +268,24 @@ struct Writer::Impl {
         return (meta.v3 ? meta.v3->prefix : "") + vcr::chunkKey(stored, meta.separator);
     }
 
-    // A remote shard edited as a local file: downloaded, patched and uploaded whole.
-    bool updateShard(const std::string& key, std::size_t target, const std::vector<std::uint8_t>* replacement)
+    // One stored position of a shard and its new encoded payload; null removes it.
+    using ShardEdit = std::pair<std::size_t, const std::vector<std::uint8_t>*>;
+
+    // Applies every edit in one rewrite of the shard. A remote shard is edited as a local
+    // file: downloaded, patched and uploaded whole. Whether any edited position was stored.
+    bool updateShard(const std::string& key, std::span<const ShardEdit> edits)
     {
         if (!store->remote()) {
-            std::lock_guard lock(shardMutex((canonicalPath / key).string()));
-            return patchShard(path / key, target, replacement);
+            std::lock_guard lock(shardMutex(canonicalPath / key));
+            return patchShard(path / key, edits);
         }
-        std::lock_guard lock(shardMutex(store->location() + "/" + key));
+        std::lock_guard lock(shardMutex(utf8Path(store->location() + "/" + key)));
         TemporaryFile local;
         if (const auto stored = store->read(key))
             atomicWrite(local.path, *stored);
-        const bool result = patchShard(local.path, target, replacement);
-        std::ifstream in(local.path, std::ios::binary);
-        if (in) {
-            std::ostringstream text;
-            text << in.rdbuf();
-            store->write(key, text.str());
+        const bool result = patchShard(local.path, edits);
+        if (const auto text = detail::readTextFile(local.path)) {
+            store->write(key, *text);
         } else {
             store->discard(key);
         }
@@ -267,21 +294,32 @@ struct Writer::Impl {
 
     // Keep encoded neighbors intact and bound scratch memory to one payload
     // and the index. A failed copy never replaces the existing shard.
-    bool patchShard(const fs::path& file, std::size_t target, const std::vector<std::uint8_t>* replacement)
+    bool patchShard(const fs::path& file, std::span<const ShardEdit> edits)
     {
         const auto& layout = *shards;
+        const std::size_t count = layout.indexBytes / 16;
         LocalShard previous(file, layout);
-        bool existed = false;
+        std::vector<const std::vector<std::uint8_t>*> replacement(count, nullptr);
+        std::vector<char> edited(count, 0);
+        for (const auto& [position, payload] : edits) {
+            if (position >= count) throw std::out_of_range("shard index position outside grid");
+            edited[position] = 1;
+            replacement[position] = payload;
+        }
+        bool existed = false, stores = false;
         std::size_t remaining = 0;
-        if (!previous.index.empty()) {
-            for (std::size_t i = 0; i < layout.indexBytes / 16; ++i) {
-                const bool present = layout.entry(previous.index, i, previous.total).has_value();
-                if (i == target) existed = present;
-                else remaining += present;
+        for (std::size_t i = 0; i < count; ++i) {
+            const bool present = !previous.index.empty() && layout.entry(previous.index, i, previous.total).has_value();
+            if (edited[i]) {
+                existed |= present;
+                stores |= replacement[i] != nullptr;
+                remaining += replacement[i] != nullptr;
+            } else {
+                remaining += present;
             }
         }
-        if (!replacement && !existed) return false;
-        if (!replacement && !remaining) {
+        if (!stores && !existed) return false;
+        if (!remaining) {
             fs::remove(file);
             return true;
         }
@@ -289,10 +327,10 @@ struct Writer::Impl {
             std::vector<std::uint8_t> index(layout.indexBytes, 255), buffer;
             if (!layout.indexEnd)
                 out.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
-            for (std::size_t i = 0; i < layout.indexBytes / 16; ++i) {
-                const std::vector<std::uint8_t>* payload = replacement;
-                if (i == target) {
-                    if (!replacement) continue;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::vector<std::uint8_t>* payload = replacement[i];
+                if (edited[i]) {
+                    if (!payload) continue;
                 } else {
                     if (!previous.readEntry(i, buffer)) continue;
                     payload = &buffer;
@@ -310,6 +348,14 @@ struct Writer::Impl {
             out.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
         });
         return existed;
+    }
+
+    bool isFill(const std::uint8_t* data, std::size_t size) const
+    {
+        bool allFill = size % meta.fill.size() == 0;
+        for (std::size_t i = 0; allFill && i < size; i += meta.fill.size())
+            allFill = std::memcmp(data + i, meta.fill.data(), meta.fill.size()) == 0;
+        return allFill;
     }
 };
 
@@ -359,6 +405,7 @@ CreateOptions createOptionsLike(const ArrayMeta& meta)
         options.level = options.compressor == "volcomp" ? int(encode.q) : encode.level;
         options.cname = encode.cname;
         options.shuffle = encode.shuffle;
+        options.channelAxis = encode.channel_axis;
     }
     if (meta.v3) {
         options.version = 3;
@@ -386,14 +433,13 @@ void createObjectArray(const fs::path& path,const Index& shape,const Index& chun
 {
     const auto document=objectArrayDocument(shape,chunks,filters,separator);
     const Store store(path,access);
-    if(store.isNode())throw std::invalid_argument("Zarr node already exists at " + path.string());
+    if(store.isNode())throw std::invalid_argument("Zarr node already exists at " + utf8String(path));
     store.write(".zarray",document.dump(2)+"\n",durability);
 }
 ArrayInventory inventory(const fs::path& path,const Access& access,bool strict)
 {
-    OpenOptions options; options.access = access;
-    const auto metadata = readArrayDocument(path.string(), options);
-    if (!metadata) throw NotFound("no Zarr array at " + path.string());
+    const auto metadata = Store(path, access).arrayDocument();
+    if (!metadata) throw NotFound("no Zarr array at " + utf8String(path));
     ArrayInventory out; out.metadata = *metadata;
     if(out.metadata.value("zarr_format",0)==3) {
         auto writer=Writer::open(path,access);out.chunks=writer.storedChunks(strict);
@@ -432,40 +478,47 @@ Writer Writer::create(const fs::path& path, const CreateOptions& options, const 
     if (store.exists(".zgroup") ||
         (options.version == 3 && store.exists(".zarray")) ||
         (options.version == 2 && store.exists("zarr.json")))
-        throw std::invalid_argument("cannot replace a group or change the Zarr format at " + path.string());
+        throw std::invalid_argument("cannot replace a group or change the Zarr format at " + utf8String(path));
     if (options.version == 3) {
         const auto existing = store.read("zarr.json");
         if (existing && Json::parse(*existing).value("node_type", "") != "array")
-            throw std::invalid_argument("cannot replace a group with an array at " + path.string());
+            throw std::invalid_argument("cannot replace a group with an array at " + utf8String(path));
     }
     Json zarray = v2Document(options, options.packbits ? Json::array({{{"id", "packbits"}}}) : Json(nullptr));
     auto meta = parseArrayMeta(zarray);  // validates before anything is written
     const auto codec = parse_chunk_codec(meta.codec());
     if (codec == Codec::Volcomp && (meta.itemsize() != 1 || meta.chunks != Index{128, 128, 128}))
         throw std::invalid_argument("volcomp requires uint8 data and 128^3 chunks");
-    if (codec == Codec::Delta3d && (meta.chunks.size() != 3 || meta.type.kind != 'u' || meta.itemsize() > 2))
-        throw std::invalid_argument("vc-delta3d requires 3-D uint8 or uint16 chunks");
+    if (codec == Codec::Delta3d &&
+        (!delta3d_layout_supported(meta.chunks.size(), encodeOptions(meta.compressor).channel_axis) ||
+         meta.type.kind != 'u' || meta.itemsize() > 2))
+        throw std::invalid_argument("vc-delta3d requires 3-D, or 4-D with channel axis first or last, uint8 or uint16 chunks");
     if (options.version == 3) {
         zarray = v3Metadata(meta, options);
         meta = parseArrayMeta(zarray);
     }
     if (!store.remote())
         fs::create_directories(path);
+    if (!options.delta3dPredictor.empty())
+        delta3d_predictor(options.delta3dPredictor);  // checked before anything is written
     store.write(metadataName(meta), zarray.dump(2) + "\n");
     if (const auto parent = parentLocation(store)) {
         const Store above(*parent, access, 1);
         if (!above.exists(".zgroup") && !above.exists("zarr.json"))
             above.write(meta.v3 ? "zarr.json" : ".zgroup", groupMarker(meta.v3 ? 3 : 2));
     }
-    return open(path, access);
+    auto writer = open(path, access);
+    if (!options.delta3dPredictor.empty())
+        writer.setDelta3dPredictor(options.delta3dPredictor);
+    return writer;
 }
 
 Writer Writer::open(const fs::path& path, const Access& access)
 {
     Store store(path, access);
-    OpenOptions options; options.access = access;
-    const auto stored = readArrayDocument(path.string(), options);
-    if (!stored) throw NotFound("no Zarr array to write at " + path.string());
+    // A writer works on the array as the store holds it; it never reads through a cache.
+    const auto stored = store.arrayDocument();
+    if (!stored) throw NotFound("no Zarr array to write at " + utf8String(path));
     auto impl = std::make_unique<Impl>();
     impl->path = path;
     impl->store = std::move(store);
@@ -478,16 +531,19 @@ Writer Writer::open(const fs::path& path, const Access& access)
     }
     impl->codec = parse_chunk_codec(impl->meta.codec());
     impl->encode = encodeOptions(impl->meta.compressor);
-    options.threads = 4;
-    // Mutable arrays must see atomic replacements by this or another writer.
-    options.readMode = "slab";
-    impl->reader = std::move(openArray(impl->store->location(), options).array);
+    impl->reader = std::move(openStored(*impl->store, *stored).array);
     return Writer(std::move(impl));
 }
 
 const ArrayMeta& Writer::meta() const { return impl_->meta; }
+void Writer::setDelta3dPredictor(const std::string& name)
+{
+    delta3d_predictor(name);
+    impl_->encode.predictor = name;
+}
 const fs::path& Writer::path() const { return impl_->path; }
 Array& Writer::reader() { return *impl_->reader; }
+OpenedArray Writer::openReader() const { return openStored(*impl_->store, storedMetadata(impl_->meta)); }
 
 void Writer::setFillValue(const Json& value)
 {
@@ -497,13 +553,8 @@ void Writer::setFillValue(const Json& value)
         raw = Json::parse(impl_->store->read(metadataName(impl_->meta)).value());
     raw["fill_value"] = value;
     auto meta = parseArrayMeta(raw);
-    OpenOptions options;
-    options.access = impl_->store->access();
-    options.threads = 4;
-    options.readMode = "slab";
-    ArrayHints hints;
-    hints.metadata = raw;
-    auto opened = openArray(impl_->store->location(), options, hints);
+    // As the changed document describes it, before the store holds it.
+    auto opened = openStored(*impl_->store, raw);
     impl_->store->write(metadataName(meta), raw.dump(2) + "\n");
     impl_->meta = std::move(meta);
     impl_->reader = std::move(opened.array);
@@ -586,7 +637,8 @@ void Writer::writeChunk(const Index& chunk, const std::uint8_t* data, std::size_
     const auto key = impl_->chunkKey(chunk);
     const auto bytes = encode(impl_->codec, impl_->encode, data, size, meta.itemsize(), meta.chunks);
     if (impl_->shards) {
-        impl_->updateShard(key, impl_->shards->locate(chunk).second, &bytes);
+        const Impl::ShardEdit edit{impl_->shards->locate(chunk).second, &bytes};
+        impl_->updateShard(key, {&edit, 1});
         return;
     }
     impl_->store->write(key, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
@@ -596,11 +648,7 @@ bool Writer::writeChunkSkipEmpty(const Index& chunk, const std::uint8_t* data, s
 {
     if (size != impl_->meta.chunkBytes())
         throw std::invalid_argument("wrong chunk data size");
-    const auto& fill = impl_->meta.fill;
-    bool allFill = size % fill.size() == 0;
-    for (std::size_t i = 0; allFill && i < size; i += fill.size())
-        allFill = std::memcmp(data + i, fill.data(), fill.size()) == 0;
-    if (allFill) {
+    if (impl_->isFill(data, size)) {
         if (impl_->shards)
             removeChunk(chunk);
         else
@@ -614,8 +662,10 @@ bool Writer::writeChunkSkipEmpty(const Index& chunk, const std::uint8_t* data, s
 bool Writer::removeChunk(const Index& chunk)
 {
     const auto key = impl_->chunkKey(chunk);
-    if (impl_->shards)
-        return impl_->updateShard(key, impl_->shards->locate(chunk).second, nullptr);
+    if (impl_->shards) {
+        const Impl::ShardEdit edit{impl_->shards->locate(chunk).second, nullptr};
+        return impl_->updateShard(key, {&edit, 1});
+    }
     return impl_->store->remove(key);
 }
 
@@ -639,6 +689,8 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
         c1[i] = (start[i] + shape[i] - 1) / meta.chunks[i];
     }
     std::vector<std::uint8_t> buffer(meta.chunkBytes());
+    // A shard is rewritten once for all of the region's chunks in it, not once per chunk.
+    std::map<std::string, std::vector<std::pair<std::size_t, std::optional<std::vector<std::uint8_t>>>>> shardEdits;
     Index idx = c0;
     do {
         Index base(nd), lo(nd), extent(nd);
@@ -666,11 +718,23 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
         }
         copy_box(data + offset_of(src, regionStrides), regionStrides, buffer.data() + offset_of(dst, chunkStrides),
                  chunkStrides, extent, itemsize);
-        if (skipEmpty)
+        if (impl_->shards) {
+            auto& edits = shardEdits[impl_->chunkKey(idx)];
+            edits.emplace_back(impl_->shards->locate(idx).second, std::nullopt);
+            if (!skipEmpty || !impl_->isFill(buffer.data(), buffer.size()))
+                edits.back().second = encode(impl_->codec, impl_->encode, buffer.data(), buffer.size(), itemsize, meta.chunks);
+        } else if (skipEmpty) {
             writeChunkSkipEmpty(idx, buffer.data(), buffer.size());
-        else
+        } else {
             writeChunk(idx, buffer.data(), buffer.size());
+        }
     } while (nextIndex(idx, c0, c1));
+    for (const auto& [key, chunks] : shardEdits) {
+        std::vector<Impl::ShardEdit> edits;
+        for (const auto& [position, payload] : chunks)
+            edits.emplace_back(position, payload ? &*payload : nullptr);
+        impl_->updateShard(key, edits);
+    }
 }
 
 bool removeNode(const fs::path& path, const Access& access)
@@ -682,7 +746,7 @@ std::vector<std::string> nodeChildren(const fs::path& path, const Access& access
 {
     std::vector<std::string> out;
     for (const auto& name : Store(path, access, 1).children())
-        if (Store(path / name, access, 1).isNode())
+        if (Store(path / utf8Path(name), access, 1).isNode())
             out.push_back(name);
     return out;
 }
@@ -696,7 +760,7 @@ void createGroup(const fs::path& path, const std::optional<Json>& attributes, in
     if (!store.remote())
         fs::create_directories(path);
     if (store.exists(".zarray"))
-        throw std::invalid_argument("an array is at " + path.string());
+        throw std::invalid_argument("an array is at " + utf8String(path));
     if (!store.exists(".zgroup") && !store.exists("zarr.json"))
         store.write(version == 3 ? "zarr.json" : ".zgroup", groupMarker(version), durability);
     if (attributes)

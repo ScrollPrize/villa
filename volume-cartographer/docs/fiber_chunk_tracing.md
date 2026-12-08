@@ -367,8 +367,9 @@ print(len(result.failures), result.seed_search_skipped_base, result.filtered_sto
 Width sampling is opt-in; omit `enable_width` and keep width tolerance/join
 weight disabled for models without a width channel. The source identity must
 identify immutable model, volume, normal data and coordinate transforms, not
-just a generic model name. Existing callers of `open_prediction_field` retain
-their previous behavior by default.
+just a generic model name. `open_prediction_field` and `open_normal_sampler` take
+no cache arguments: every dataset reads through the caches of the process, set
+once with `ft.configure_caches(memory_bytes=..., remote_cache_root=...)`.
 
 `cache.route(center_base, direction, metric, maximum_distance_base,
 maximum_steps)` traces without GT evaluation. `metric` is the positive-definite
@@ -580,8 +581,9 @@ must be chosen explicitly for the intended baseline, not inferred from a model):
 when trace coordinates equal base coordinates. `scaledown_power` is the existing
 prediction-to-trace coordinate adapter, not an extra downsampling operation.
 CPU construction uses an empty/omitted `gpu_library`. Omit `normal_manifest` only
-when predictions actually contain `sheet_nx/sheet_ny/sheet_grad_mag`; native
-normal aliasing preserves packed channel indices. Missing normal heads fail
+when predictions actually contain `sheet_nx/sheet_ny`; native normal aliasing
+preserves packed channel indices and uses the prediction's declared validity
+(chunk existence, or a channel such as `presence`). Missing normal heads fail
 explicitly. This example illustrates the schema, not a tuned benchmark preset.
 
 Sparse enumeration supports local Zarr v2 ZYX/CZYX arrays, dot/slash chunk keys,
@@ -921,7 +923,7 @@ replacement for the manager-controlled end-to-end tracing benchmark.
 ### Reading channels
 
 Chunk tensors read their channels through the opened `vcr::Array`s of the prediction
-and normal bindings, which share the field's memory cache (`cache_bytes`). There is no
+and normal bindings, which share the process memory cache (`cache_bytes`). There is no
 loader to configure: vc_reader fetches and decodes in parallel. The numbers reported in
 `channel_loader_20261025_v1` measured the removed VC chunk cache and queued loader; they
 do not describe this path.
@@ -1015,8 +1017,9 @@ from the host-only refinement tests.
 spatial-companion weighting, float widths and axial tensor direction/normal
 averaging. `source`, `source_level` and/or a `channels` mapping are explicit;
 channel paths may be relative to source. Compatibility default level is 1.
-Seven required channels: presence, nx, ny, width, sheet_nx, sheet_ny,
-sheet_grad_mag. Output width metadata must be `<f4`; other channels `|u1`.
+Six required channels: presence, nx, ny, width, sheet_nx, sheet_ny (an old
+`sheet_grad_mag` channel is ignored). Output width metadata must be `<f4`;
+other channels `|u1`.
 Output is raw, C-order, slash-separated chunks with half the source chunk size
 and ceiling-half shape. Source chunks must be even-sized and aligned.
 

@@ -2,11 +2,50 @@
 
 Lasagna datasets (normals, fiber predictions, widths, embeddings) are read
 through vc_reader. Each channel group's Zarr array is opened once with
-`vcr::zarr::openArray` (`openLasagnaGroupArray`); the groups a sampler binds
-share one `vcr::MemoryCache`, whose size is the sampler's `maxCachedBytes`.
-Remote groups are cached on disk by vc_reader under the dataset's remote cache
-root, laid out by URL (`<root>/<scheme>/<bucket>/<path>`), so every tool and
-dataset using that root shares the cached chunks.
+`vcr::zarr::openArray` (`openLasagnaGroupArray`) through the caches of its
+dataset, described next. Remote groups are cached on disk by vc_reader under
+the caches' remote cache root, laid out by URL
+(`<root>/<scheme>/<bucket>/<path>`), so every tool and dataset using that root
+shares the cached chunks.
+
+## Caches
+
+Every reader of volume data reads through the caches of its process, and
+readers have no cache parameters of their own.
+
+- **The caches** are vc_reader's (`vc_reader/cache.hpp`): one decoded-chunk
+  memory cache (`vcr::cache::processMemoryCache()`), which vc_object_store's CT
+  readers use as well, and the disk cache directory of remote sources. Nothing
+  is allocated until a reader opens an array.
+- **Readers use them without being told.** `LasagnaNormalSampler`,
+  `FiberPredictionField`, `LasagnaGroupArrays`, `openLasagnaGroupArray` and
+  `Volume::sourceOpenOptions()` open their arrays with
+  `vc::settings::volumeOpenOptions`. None of them accepts a byte budget or a
+  cache, so two readers always share: a sampler built later finds the chunks an
+  earlier one decoded, whichever volume, dataset or view of a dataset it reads.
+- **One budget and one cache directory.** A tool passes its cache options to
+  `vcr::cache::configureProcessCaches` before it reads (`memoryBytes`, or
+  `memoryAvailableFraction` for a share of available memory, and `diskRoot`);
+  VC3D passes its RAM cache setting when the first state is created. Without a
+  call the budget is `vcr::cache::kDefaultProcessMemoryCacheBytes` (2 GiB) and
+  the directory is the one described under *Cache location and authentication*.
+  A later call with another byte budget resizes the cache; a change to or from
+  a share of available memory once the cache exists throws `std::logic_error`.
+  Arrays opened after another directory is set are cached there.
+- **Remote data always has its disk cache.** A remote volume or channel group
+  cannot be opened without one.
+- **Reads that keep nothing** use `Volume::uncachedSourceOpenOptions()`,
+  `openLasagnaGroupArray(..., false)` or `LasagnaGroupArrays::uncached`
+  (`vc::settings::uncachedVolumeOpenOptions`): metadata checks, one pass over
+  every chunk, the stored source of a computed array. They open without a
+  memory cache (the disk cache stays) and never create a cache of their own.
+- **There are no separate caches.** A test that needs a cold read empties the
+  memory cache (`MemoryCache::clear`).
+
+Python: `vc.volume.configure_caches` and `vc.fiber_trace.configure_caches`
+(`memory_bytes`, `memory_available_fraction`, `remote_cache_root`) set the
+process caches; `NormalSampler`, `open_prediction_field`, `open_normal_sampler`
+and `open_fiber_normal_sampler` take no cache arguments.
 
 Sampling reads the eight trilinear corners of each point with one
 `Array::read_points` call per channel and applies the Lasagna decoding in VC:
@@ -26,8 +65,10 @@ normals, valid = normal_sampler.sample(points, threads=1)
 
 Normal points are base-volume **XYZ**, and returned normals are unit XYZ axes
 (sign-ambiguous), with a boolean validity array. Interpolation uses the native
-axis-tensor decoder, not interpolation of encoded nx/ny bytes. Zero grad_mag
-marks invalid samples. The opt-in manifest setting `mask_invalid_normal_corners`
+axis-tensor decoder, not interpolation of encoded nx/ny bytes. The manifest's
+validity marks invalid samples: a zero value of its validity channel (`grad_mag`
+for Lasagna normals), or an absent chunk when `validity_channel` is `chunks`.
+The opt-in manifest setting `mask_invalid_normal_corners`
 also excludes invalid corners from interpolation; the default remains unchanged.
 The binding owns its dataset and releases the GIL for native sampling.
 
@@ -42,7 +83,10 @@ earlier gate are not reused.
 
 ## Cache location and authentication
 
-`vcr::zarr::selectedVc3dCacheRoot()` resolves without creating directories:
+The remote cache root of the process caches is
+`vc::settings::remoteCachePath()`: the directory given to
+`vcr::cache::configureProcessCaches`, else VC3D's configured one. `vcr::zarr::selectedVc3dCacheRoot()` resolves it without
+creating directories:
 
 1. Explicit `{"version": 1, "root": "/absolute/path"}` in
    `$VC3D_CONFIG_DIR/cache.json` (default `$HOME/.VC3D/cache.json`).

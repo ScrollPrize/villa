@@ -7,6 +7,27 @@ Python 3.14. The recommended installer creates an editable virtual environment,
 selects a driver-compatible official PyTorch build, and installs the fit
 service, downloader, and full 2D/3D preprocessing stack.
 
+The bootstrap compiles the sibling `volume-cartographer`, `vc_reader` and
+`vc_object_store` packages from C++ source, and `uv` does not install system
+C++ libraries. Install them first. On Ubuntu 24.04, with the Universe
+component enabled (as root, for example in a container, run the commands
+without `sudo`):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends build-essential ca-certificates \
+  curl git ninja-build pkg-config python3 libblosc-dev libblosc2-dev \
+  libboost-dev libceres-dev libconcurrentqueue-dev libcurl4-openssl-dev \
+  libeigen3-dev libjpeg-dev liblz4-dev libopencv-contrib-dev libopencv-dev \
+  libpng-dev libsqlite3-dev libssl-dev libsuitesparse-dev libtiff-dev \
+  libzstd-dev nlohmann-json3-dev qt6-base-dev zlib1g-dev
+```
+
+The C++ build takes about half an hour on a 16-thread CPU, and one compiler
+process can use more than 4 GiB of memory. If the build is killed for lack of
+memory, set `CMAKE_BUILD_PARALLEL_LEVEL` to a lower job count (for example `6`)
+in the environment before running the bootstrap.
+
 ```bash
 cd /path/to/villa/lasagna
 python3 scripts/bootstrap_venv.py --venv .venv
@@ -38,8 +59,8 @@ packaged by the sibling Volume Cartographer Python distribution:
 
 ```bash
 lasagna-fit-service --help
-lasagna-download --help
-lasagna-download-list --help
+lasagna-prefill --help
+lasagna-prefill-list --help
 lasagna-preprocess --help
 lasagna-preprocess integrate --help
 lasagna-preprocess predict3d --help
@@ -152,10 +173,13 @@ and managed Lasagna inference write portable provenance.
 
 New Fiber and Lasagna outputs default to the [compact schema v3](docs/volume_schema_v3.md):
 one Zarr store, an embedded manifest, and resolution-based full-channel chunks.
-Existing sidecar outputs remain resumable. Fiber additionally defaults to
-blanking auxiliary channels at zero presence and rounding/clamping width to
-uint8 base-volume voxels; `--no-blank-invalid` and `--no-width-uint8-base`
-disable those changes independently.
+Existing sidecar outputs remain resumable; Fiber outputs written before stores
+recorded their tiling resume only with `--adopt-unrecorded-tiling`, to be passed
+only when they were predicted with the same tiling. Fiber output declares
+`validity_channel: chunks` (every stored chunk is a complete prediction; the
+input region is widened to the output chunk grid) and rounds/clamps width to
+uint8 base-volume voxels; `--blank-invalid` additionally zeroes the other
+channels at zero presence, and `--no-width-uint8-base` keeps float widths.
 
 Atlas/catalogue publication and manager Fiberlet discovery still require
 legacy output until their v3 integration is available. For those workflows,
@@ -186,36 +210,90 @@ directory is therefore not yet a supported standalone installation. On Linux,
 the bootstrap selects an available GCC 13 or newer for that C++23 build unless
 `CC` or `CXX` is already set.
 
-### Batch-download the PHerc scale-0 volumes
+### Prefill the PHerc scale-0 volumes
 
-Pass a one-S3-URI-per-line list from the directory that should contain the
-scroll directories:
+Volumes are not copied; their chunks are fetched into the vc_reader disk cache
+that inference and the manager read through (`<cache_dir>/volumes` for a
+managed setup). Pass a one-S3-URI-per-line list and the cache directory:
 
 ```bash
-cd /path/to/scrolls
-lasagna-download-list /ephemeral/hendrik/las_volumes/pherc_volumes.txt
+lasagna-prefill-list /ephemeral/hendrik/las_volumes/pherc_volumes.txt /path/to/cache/volumes
 ```
 
-This processes one volume at a time and uses 512 parallel chunk-transfer
-workers inside each volume. The resulting layout is:
+This processes one volume at a time with 64 parallel reads inside each volume
+(`--connections`). A cancelled run resumes. The cache layout is vc_reader's:
 
 ```text
-scrolls/
-  PHerc0125/
-    info.json
-    volumes/
-      20250821151825-9.362um-1.2m-113keV-masked.zarr/
+cache/volumes/
+  s3/vesuvius-challenge-open-data/PHerc0125/volumes/
+    20250821151825-9.362um-1.2m-113keV-masked.zarr/0/...
 ```
 
-Use `--dry-run` to inspect a run without writing anything:
+`lasagna-prefill` does the same for one volume, any set of levels and an
+optional base-voxel region (`--bbox`, `--center`/`--radius`, `--zrange`).
+Use `--dry-run` to inspect a list run without fetching:
 
 ```bash
-lasagna-download-list /path/to/other-volumes.txt
-lasagna-download-list /ephemeral/hendrik/las_volumes/pherc_volumes.txt --dry-run
+lasagna-prefill-list /path/to/other-volumes.txt /path/to/cache/volumes --dry-run
+lasagna-prefill s3://vesuvius-challenge-open-data/PHerc0125/volumes/example.zarr /path/to/cache/volumes --scales 0,1 --anon
 ```
 
 CuPy remains an optional acceleration path and is not required for the
 preprocessing commands above.
+
+## Apple-silicon Macs (MPS) and CPU-only machines
+
+The 3D fit runs on CUDA, on Apple-silicon GPUs and on the CPU. Pass `--device mps` or `--device cpu` to `fit.py`; for
+the fit service, set `device` in the job config's `args`. The default stays `cuda`. Without CUDA the fit stops rather
+than fall back silently; on a Mac its error names `--device mps`. PyPI's macOS PyTorch wheels include MPS. The
+service's `/export_vis` takes `device` from its request body, also defaulting to `cuda`; VC3D's vis export doesn't set
+it, so that export still needs a CUDA service.
+
+How the volumes are read:
+- **CUDA and ROCm** (`device.type == "cuda"`) keep the device-pointer chunk cache and its `.cu` kernels, unchanged.
+- **Every other device** uses `sparse_pool_cache.PooledChunkGroupCache`:
+  - it reads the same padded 34³ chunks into one pooled tensor, with an int32 slot table;
+  - it samples them with Metal kernels on MPS;
+  - otherwise it uses torch ops that follow the `.cu` kernels term by term.
+  - On MPS the Metal and torch-ops samplers give bitwise identical results.
+
+`LASAGNA_METAL` picks the MPS samplers, both the chunk cache's and the dense `grid_sample_3d_u8*`:
+
+| value | MPS samplers |
+|---|---|
+| unset | Metal when the kernels compile (the chunk cache's must also pass a known-answer self-check); otherwise torch ops, with the reason printed once |
+| `0` | torch ops |
+| `1` | Metal, or an error |
+| anything else | an error |
+
+- The cache's start-up line names what runs: `sampler=metal`, `sampler=metal (contraction: compiler default)` (the
+  compiler rejected the no-contraction pragma, so Metal isn't bitwise equal to torch ops), `sampler=torch
+  (LASAGNA_METAL=0)` or `sampler=torch (metal unavailable: ...)`.
+- A chunk-cache call its Metal kernels can't take, such as a dispatch beyond their size limits, falls back to torch
+  ops with a warning. Under `LASAGNA_METAL=1` it raises instead.
+- The dense Metal samplers have neither the self-check nor a size fallback: they run whenever their shader compiles.
+  `LASAGNA_METAL=0` gives their torch ops.
+- On the CPU only the chunk cache reads the variable: `1` raises there, as does an invalid value. The dense samplers
+  ignore it off MPS, and CUDA never reads it.
+
+What to expect:
+- **Memory.** Nothing is evicted: every chunk a fit touches stays loaded until the fit ends, as with the CUDA cache.
+  - A loaded chunk costs 39 KB per channel (34³ uint8 with its halo).
+  - On a Mac this is the machine's RAM.
+  - The cylinder initialisation (`configs/init_cyl.json`) keeps touching new chunks as its shells move. On PHerc0826
+    with `--model-h 300` (on the CPU) it loaded about 20 chunks per channel per iteration, reaching about 10,500
+    chunks per channel and a 1.9 GB process footprint after 250 iterations. Its full step counts keep growing past
+    that.
+  - A 1,500-step refine with the cos data loss on a 17×553 mesh peaked at 1.7 GB on the CPU and 3.5 GB on MPS
+    (process footprint, which on MPS includes the GPU's buffers). 60-iteration runs of the same refine, on meshes up
+    to 33×1105, stayed at or below 1.5 GB on the CPU and 2.4 GB on MPS.
+- **Speed.** On MPS the fit is bound by per-operation overhead across the whole optimisation, not only by sampling.
+  It pays off on larger meshes. On a 64 GB M5 Pro, a refine with the cos data loss ran faster on MPS (Metal) than on
+  4 CPU threads at about 144k samples per call (31 vs 46 ms per iteration) and 4.8x faster at about 583k (33 vs
+  157 ms). At about 23k the CPU was faster (14 vs 29 ms), and so is the cylinder initialisation.
+- **`cyl_outside`.** It builds a C++ extension that needs the Eigen headers and libigl 2.6 or newer (for
+  `WindingNumberAABB<Scalar, Index>`; volume-cartographer pins commit ae8f959e in `cmake/FetchLibigl.cmake`), on every
+  platform. Point `LIBIGL_INCLUDE_DIR` and `EIGEN_INCLUDE_DIR` at them. The build needs more than 5.6 GB of RAM.
 
 ## Design decisions
 
@@ -343,11 +421,15 @@ runner:
 lasagna-preprocess predict3d ... --devices all
 ```
 
-New Fiber and Lasagna `predict3d` OME-Zarr arrays use the same Zarr-v2
-Blosc/Zstd compressor (`clevel=3`, byte shuffle) at every pyramid level.
-Existing arrays keep their compressor when inference resumes; a mismatch is
-reported. Use `--ome-compressor none` only when uncompressed compatibility
-output is required.
+New packed Fiber and Lasagna `predict3d` uint8 arrays use lossless Delta3D
+(`vc-delta3d`, its `fast` preset) at every pyramid level. It is smaller but
+slower to write and read than Blosc/Zstd (`clevel=3`, byte shuffle), which
+float32 arrays (Fiber `--no-width-uint8-base`) and `--output-format legacy`
+use unless `--ome-compressor` says otherwise. Existing arrays keep their
+compressor when inference resumes; for unpacked arrays a mismatch with
+`--ome-compressor` is reported, and a packed output rejects it. Use
+`--ome-compressor none` only when uncompressed compatibility output is
+required.
 
 Use a subset with `--devices cuda:0,cuda:2`. Input tiles are read in the
 background through `vc_reader` outside GPU workers. The tile Cartesian product
@@ -397,29 +479,28 @@ the synchronous A/B baseline. The native `accumulator_add` module runtime-
 dispatches an AVX-512F+F16C row kernel where available and uses a portable
 fallback elsewhere; the package is never globally compiled for AVX-512.
 
-Automatic S3 chunk fetching defaults to 64 transfer threads. Set it separately
-from inference prefetch with, for example, `--download-workers 256`. Interrupted
-or malformed `.dl_cache/*.noremote.json` files are advisory: they are ignored
-with a warning and rewritten atomically rather than aborting inference.
-
-For full-volume inference when one selected input scale is too large to keep,
-enable the shared rolling disk cache:
+The input is opened through `vc_reader`, so `--input` may be a local level
+directory or a remote OME-Zarr level URL (`s3://bucket/volume.zarr/1`,
+`https://.../volume.zarr/1`); there is no separate download step. A remote
+level's chunks are cached decoded in `--input-disk-cache-dir` and reused by
+later runs. `--input-disk-cache-gib` bounds that cache (least recently used
+chunks are removed), which is how a full volume too large to keep is processed:
 
 ```bash
-lasagna-preprocess predict3d ... --input /cache/volume.zarr/0 --live-fetch
+lasagna-preprocess predict3d ... --input s3://bucket/volume.zarr/0 \
+  --input-disk-cache-dir /cache --input-disk-cache-gib 10240
 python -m vesuvius.neural_tracing.fiber_trace_3d.infer ... \
-  --input /cache/volume.zarr/0 --live-fetch
+  --input s3://bucket/volume.zarr/0 --input-disk-cache-dir /cache
 ```
 
-The local OME root must contain `_download` S3 metadata. The defaults are a
-10 TiB selected-scale target (`--live-cache-gib 10240`) and 10,000 lazy tile
-descriptors (`--live-fetch-ahead-tiles 10000`); this read-ahead is separate
-from the much smaller `--prefetch-tiles-per-gpu` array window. Chunks are read
-through `vc_reader` into `<ome root>/.live_cache`, decoded; past the target its
-least recently used chunks are removed. Chunks a plain download left in the
-level are not used. Live mode is intentionally full-volume only, conflicts with
-`--no-download`, and currently rejects a separately remote Lasagna `--pred-dt`.
-Interrupted runs keep the cache and can be rerun directly.
+Remote tiles are read ahead into the caches on `--input-connections` parallel
+reads (default 64), up to `--read-ahead-tiles` (default 10,000) canonical tiles
+ahead of the GPU; this read-ahead is separate from the much smaller
+`--prefetch-tiles-per-gpu` array window. Sparse volumes are handled from a
+per-z-plane chunk listing of the level (local directories and S3 alike), so
+empty regions are skipped without reading them. Crops work with remote input;
+only the crop's chunks are read. Interrupted runs keep the cache and can be
+rerun directly.
 
 ### Multi-axis processing
 
