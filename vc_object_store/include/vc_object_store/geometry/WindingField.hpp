@@ -98,6 +98,8 @@ struct WindingFieldOptions {
                                // field along one direction of the X-Y plane per node: the one it is flattest along, taken anew
                                // from the field at every Newton step. On a slab (X and Y along the sheets) the sheets bend one
                                // way and stay straight the other, as paper does, and that way can turn from node to node
+    int straightReach = 1;     // nodes to either side over which that second derivative is taken and the direction is averaged:
+                               // more of them and the term acts on the bending over that distance, not on that from node to node
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent

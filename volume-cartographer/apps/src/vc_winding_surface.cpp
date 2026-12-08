@@ -23,7 +23,7 @@
 //                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
-//   slab           optional {start_cell, start_levels, refine, tolerance, stiff, straight}: the field is solved on a grid that follows the sheets
+//   slab           optional {start_cell, start_levels, refine, tolerance, stiff, straight, straight_reach}: the field is solved on a grid that follows the sheets
 //                  (vc_object_store/geometry/WindingSlab.hpp). A field of `start_levels` levels down to `start_cell`
 //                  voxels (default 4 levels to 128) on the box places the seed sheet roughly; it is traced at
 //                  `surface.step * refine` voxels (default refine 8) and is the slab's base. `field` is then the
@@ -470,6 +470,7 @@ int run(const std::string& configPath)
         // In the slab the axes are around the scroll axis, along it and across the sheets.
         slabField.stiff = slabCfg.value("stiff", fieldOptions.stiff);
         slabField.straight = slabCfg.value("straight", 0.);
+        slabField.straightReach = slabCfg.value("straight_reach", 1);
         const auto rough = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
                                                            normalXyz, solveNormal, normalWeight, low, high, startField);
         timings["start_field"] = seconds(started);
@@ -552,12 +553,14 @@ int run(const std::string& configPath)
     // The bending of the surface itself at a grid point with all its neighbours: its two principal curvatures, each
     // as the distance of the point from the middle of two points a grid step away on either side along that
     // direction. Paper bends along one direction and stays straight along the other.
-    std::vector<double> flattest, steepest;
-    for (std::int64_t r = 1; r + 1 < surface.rows; ++r) for (std::int64_t c = 1; c + 1 < surface.columns; ++c) {
+    // `wide`: the same over 4 grid steps to either side, the bending over that distance.
+    std::vector<double> flattest, steepest, wideFlattest, wideSteepest;
+    for (const std::int64_t q : {std::int64_t(1), std::int64_t(4)})
+    for (std::int64_t r = q; r + q < surface.rows; ++r) for (std::int64_t c = q; c + q < surface.columns; ++c) {
         bool whole = true;
-        for (std::int64_t dr = -1; dr <= 1; ++dr) for (std::int64_t dc = -1; dc <= 1; ++dc) whole = whole && surface.valid[(r+dr)*surface.columns + c + dc];
+        for (std::int64_t dr = -1; dr <= 1; ++dr) for (std::int64_t dc = -1; dc <= 1; ++dc) whole = whole && surface.valid[(r+q*dr)*surface.columns + c + q*dc];
         if (!whole) continue;
-        const auto at = [&](std::int64_t dr, std::int64_t dc, int k) { return surface.xyz[3*((r+dr)*surface.columns + c + dc) + k]; };
+        const auto at = [&](std::int64_t dr, std::int64_t dc, int k) { return surface.xyz[3*((r+q*dr)*surface.columns + c + q*dc) + k]; };
         double u[3], v[3], uu[3], vv[3], uv[3];
         for (int k = 0; k < 3; ++k) {
             u[k] = .5 * (at(0, 1, k) - at(0, -1, k)); v[k] = .5 * (at(1, 0, k) - at(-1, 0, k));
@@ -570,10 +573,10 @@ int run(const std::string& configPath)
         const auto dot3 = [](const double* a, const double* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
         const double E = dot3(u, u), F = dot3(u, v), G = dot3(v, v), L = dot3(uu, n) / area, M = dot3(uv, n) / area, N = dot3(vv, n) / area;
         const double mean = (E*N - 2*F*M + G*L) / (2 * area * area), gauss = (L*N - M*M) / (area * area);
-        const double spread = std::sqrt(std::max(0., mean*mean - gauss)), sag = .5 * surfaceOptions.step * surfaceOptions.step;
+        const double spread = std::sqrt(std::max(0., mean*mean - gauss)), sag = .5 * surfaceOptions.step * surfaceOptions.step * double(q * q);
         const double one = std::abs(mean + spread) * sag, other = std::abs(mean - spread) * sag;
-        flattest.push_back(std::min(one, other));
-        steepest.push_back(std::max(one, other));
+        (q == 1 ? flattest : wideFlattest).push_back(std::min(one, other));
+        (q == 1 ? steepest : wideSteepest).push_back(std::max(one, other));
     }
     std::int64_t placed = 0;
     const auto edge = [&](std::int64_t a, std::int64_t b) {
@@ -615,7 +618,8 @@ int run(const std::string& configPath)
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
                      {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}}}, {"step", surfaceOptions.step},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
-                     {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)}}}};
+                     {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)},
+                     {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)}}}};
     if (holdout > 0) {
         report["holdout_distance_voxels"] = percentiles(holdoutDistance);
         report["holdout_missed"] = holdoutMissed;
