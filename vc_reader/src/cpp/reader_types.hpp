@@ -113,6 +113,25 @@ inline std::string parentLocation(const std::string& location, bool windows = on
     return split->first + suffix;
 }
 
+// The key of `location` in `group`, a location above it (parentLocation): the names between
+// them, joined by "/". nullopt: `location` is not below `group`.
+inline std::optional<std::string> keyBelow(const std::string& location, const std::string& group, bool windows = onWindows)
+{
+    const bool windowsPath = isWindowsPath(location, windows);
+    const std::string_view slashes = windowsPath ? "/\\" : "/";
+    if (!location.starts_with(group))
+        return std::nullopt;
+    auto key = location.substr(group.size());
+    const auto name = key.find_first_not_of(slashes);
+    const bool root = !group.empty() && slashes.find(group.back()) != slashes.npos;  // "C:/" ends in its slash
+    if (name == std::string::npos || (name == 0 && !root))
+        return std::nullopt;
+    key.erase(0, name);
+    if (windowsPath)
+        std::replace(key.begin(), key.end(), '\\', '/');
+    return key;
+}
+
 struct Auth {
     std::string kind;  // "" (anonymous), "basic" or "s3"
     std::string user;  // basic: user name; s3: access key id

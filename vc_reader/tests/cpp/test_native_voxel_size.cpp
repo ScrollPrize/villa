@@ -408,6 +408,15 @@ void windowsPaths()
         require(level == std::pair{store, std::string("5")}, "the store of " + path);
         require(vcr::parentLocation(path, true) == store, "the parent of " + path);
     }
+    // The key of an array listed in the consolidated metadata of a group above it.
+    const struct { std::string path, group, key; } nodes[] = {
+        {"C:/5", "C:/", "5"}, {R"(C:\5)", R"(C:\)", "5"}, {R"(\\?\C:\5)", R"(\\?\C:\)", "5"}, {"/5", "", "5"},
+        {R"(C:\v.zarr\a\5)", R"(C:\v.zarr)", "a/5"}, {"C:/v.zarr//5", "C:/v.zarr/", "5"}, {R"(s3://b/v.zarr\5)", "s3://b", R"(v.zarr\5)"},
+    };
+    for (const auto& [path, group, key] : nodes)
+        require(vcr::keyBelow(path, group, true) == key, "the key of " + path);
+    require(!vcr::keyBelow("C:/v.zarr/5", "C:/v", true) && !vcr::keyBelow("C:/", "C:/", true), "not below");
+    require(vcr::keyBelow(R"(/v.zarr/a\5)", "/v.zarr", false) == R"(a\5)" && !vcr::keyBelow(R"(/v.zarr\5)", "/v.zarr", false), "POSIX key");
     for (const std::string root : {R"(C:\)", "C:/", "C:", "/"})
         require(vcr::withoutTrailingSlashes(root, true, true) == root, "a root stays: " + root);
     require(!vcr::levelOf(R"(C:\scans\v.zarr\5a)", true) && !vcr::levelOf("C:5", true), "not a level");
@@ -434,6 +443,12 @@ int main()
     writeTextFile(store / "meta.json", R"({"voxelsize": 7.91})");
     require(vcr::zarr::levelGroupLocation((store / "3").string()) == store.string(), "a level's group");
     require(vcr::zarr::storeVoxelSizeUm((store / "3").string()) == 7.91, "a level reads its store's documents");
+    // A level listed only in its store's consolidated metadata opens by its own path, however that is spelled.
+    writeTextFile(store / ".zmetadata", R"({"metadata": {"5/.zarray": {"zarr_format": 2, "shape": [1, 2, 3], "chunks": [1, 2, 3],
+        "dtype": "|u1", "compressor": null, "fill_value": 0, "order": "C", "filters": null}}})");
+    for (const auto& level : {store / "5", store / "5" / ""})
+        for (const auto& location : {level.string(), level.generic_string()})
+            require(vcr::zarr::openArray(location, {}).meta.shape == vcr::Index{1, 2, 3}, "a level listed in its store: " + location);
     std::filesystem::remove_all(store);
     std::cout << cases().size() << " voxel size cases passed\n";
 }

@@ -140,10 +140,11 @@ std::optional<ArrayDocuments> findArray(const std::string& location, const OpenO
     }
     for (auto node = location, group = parentLocation(location); group != node;
          node = group, group = parentLocation(group)) {
-        if (!location.starts_with(group + "/"))
+        const auto key = keyBelow(location, group);
+        if (!key)
             return std::nullopt;
         if (const auto metadata = consolidatedMetadata(group, options))
-            return consolidatedArray(*metadata, location.substr(group.size() + 1));
+            return consolidatedArray(*metadata, *key);
     }
     return std::nullopt;
 }
