@@ -188,7 +188,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         throw std::invalid_argument("winding field sample column sizes differ");
     if (!samples) throw std::invalid_argument("a winding field needs samples");
     if (!(options.cell > 0) || !(options.spacing > 0) || !(options.bend >= 0) || !(options.stiff[0] > 0 && options.stiff[1] > 0 && options.stiff[2] > 0) || !(options.minGradient > 0) ||
-        !(options.focus >= 0) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
+        !(options.focus >= 0) || !(options.barrierReach > 0) || !(options.barrierFloor > 0 && options.barrierFloor <= options.barrierStart) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
         options.device < -1)
         throw std::invalid_argument("invalid winding field options");
@@ -319,7 +319,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         winding_field::SolveOptions solve;
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
-        solve.least = options.minGradient / options.spacing; solve.focus = options.focus;
+        solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;
         std::vector<winding_field::LevelOutcome> outcomes;
         std::vector<double> values;

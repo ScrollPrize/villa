@@ -62,6 +62,8 @@ struct SolveOptions {
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double least = 0;   // the least rise along a node's guide, windings per voxel
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
+    double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
+    double reach = 0;   // the barrier acts within this many margins of a limit
     int iterations = 0, rounds = 0;
     double tolerance = 0;
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
@@ -340,18 +342,23 @@ struct Tight {
     Guard guard; const double* x;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const { return Rise{guard, x}(n) < 2 * guard.margin[n] ? 1. : 0.; }
 };
-// The barrier that keeps the rises above their margins: -weight * log(rise - margin) per limit.
-// Its first and second derivative by the rise, at x: toward[n] and wall[n] for the higher
-// neighbour of n, from[n] and floor[n] for the lower one. Returns 1 for a node beyond a limit.
+// The barrier that keeps the rises above their margins. It acts on a limit only within `reach`
+// margins of it: with the slack s = rise - margin and s0 = reach * margin, a limit costs
+// weight * (s / s0 - 1 - log(s / s0)) for s < s0 and nothing beyond, so a field well inside its
+// limits is not bent by them.
+VC_WINDING_FIELD_FN double barrierValue(double slack, double support) { return slack < support ? slack / support - 1 - log(slack / support) : 0.; }
+// Minus its first and its second derivative by the rise, at x: toward[n] and wall[n] for the
+// higher neighbour of n, from[n] and floor[n] for the lower one. Returns 1 for a node beyond a limit.
 struct Barrier {
-    Guard guard; const double* x; double weight;
+    Guard guard; const double* x; double weight, reach;
     double* toward; double* wall; double* from; double* floor;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
         const Index above = higher(guard, n), below = lower(guard, n);
-        const double over = above >= 0 ? x[above] - x[n] - guard.margin[n] : 1., under = below >= 0 ? x[n] - x[below] - guard.margin[n] : 1.;
-        toward[n] = above >= 0 ? weight / over : 0.; wall[n] = above >= 0 ? weight / (over * over) : 0.;
-        from[n] = below >= 0 ? weight / under : 0.; floor[n] = below >= 0 ? weight / (under * under) : 0.;
-        return over > 0 && under > 0 ? 0. : 1.;
+        const double support = reach * guard.margin[n];
+        const double over = above >= 0 ? x[above] - x[n] - guard.margin[n] : support, under = below >= 0 ? x[n] - x[below] - guard.margin[n] : support;
+        toward[n] = over < support ? weight * (1 / over - 1 / support) : 0.; wall[n] = over < support ? weight / (over * over) : 0.;
+        from[n] = under < support ? weight * (1 / under - 1 / support) : 0.; floor[n] = under < support ? weight / (under * under) : 0.;
+        return (above < 0 || over > 0) && (below < 0 || under > 0) ? 0. : 1.;
     }
 };
 // `scale` is a factor on the second derivative.
@@ -396,12 +403,19 @@ struct StepLimit {
 };
 // The change of a node's barrier terms (without the weight) after `length` steps.
 struct BarrierChange {
-    Guard guard; const double* x; const double* step; double length;
+    Guard guard; const double* x; const double* step; double length, reach;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
         const Index above = higher(guard, n), below = lower(guard, n);
+        const double support = reach * guard.margin[n];
         double total = 0;
-        if (above >= 0) total -= log1p(length * (step[above] - step[n]) / (x[above] - x[n] - guard.margin[n]));
-        if (below >= 0) total -= log1p(length * (step[n] - step[below]) / (x[n] - x[below] - guard.margin[n]));
+        if (above >= 0) {
+            const double slack = x[above] - x[n] - guard.margin[n];
+            total += barrierValue(slack + length * (step[above] - step[n]), support) - barrierValue(slack, support);
+        }
+        if (below >= 0) {
+            const double slack = x[n] - x[below] - guard.margin[n];
+            total += barrierValue(slack + length * (step[n] - step[below]), support) - barrierValue(slack, support);
+        }
         return total;
     }
 };
@@ -808,12 +822,11 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 // is as stiff as a tenth of the mean diagonal.
                 prepareRung(backend, rung, b.data());
                 const double whole = .1 * edge * edge * double(free) / backend.sum(free, on(Value{inverse.data()}));
-                // It falls to a ten-thousandth of that.
-                last = 1e-4 * whole;
-                weight = whole;
+                last = options.floor * whole;
+                weight = options.start * whole;
             }
             outcome.barrier = weight;
-            if (backend.sum(nodes, Barrier{guard, x.data(), weight, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()}) > 0)
+            if (backend.sum(nodes, Barrier{guard, x.data(), weight, options.reach, rung.toward.data(), rung.wall.data(), rung.from.data(), rung.floor.data()}) > 0)
                 throw std::runtime_error("the winding field left its limits");
             rung.weight = weight; rung.scale = 1;
             prepareRung(backend, rung, b.data());
@@ -861,7 +874,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             int halvings = 0;
             for (; halvings < 40; ++halvings, length *= .5) {
                 const double change = -length * (descent - push) + .5 * length * length * curvature +
-                                      weight * backend.sum(nodes, BarrierChange{guard, x.data(), step.data(), length});
+                                      weight * backend.sum(nodes, BarrierChange{guard, x.data(), step.data(), length, options.reach});
                 if (change <= -1e-4 * length * descent) break;
             }
             if (halvings == 40) break;

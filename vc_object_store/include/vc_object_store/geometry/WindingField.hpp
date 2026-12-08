@@ -83,11 +83,16 @@ WindingRegion windingRegion(const PackedFiberGeometry& geometry, std::span<const
 struct WindingFieldOptions {
     double cell = 16;          // finest node spacing, level-0 voxels
     double spacing = 100;      // length unit of the weights: about one sheet spacing, level-0 voxels
-    double bend = .01;         // weight of the curvature of the winding number itself (thin plate): it carries the
+    double bend = 5e-4;        // weight of the curvature of the winding number itself (thin plate): it carries the
                                // field between the samples
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
-    double normalWeight = 1;   // weight of the normal rows
+    double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
+                                 // times the least rise above the least: a field well inside its limits is not bent
+    double barrierStart = 1;     // the barrier weight a level starts at, over the full one (a limit one cell's rise away
+                                 // as stiff as a tenth of the mean diagonal)
+    double barrierFloor = 1;     // the barrier weight a level ends at, over the full one (falls tenfold per settled step)
+    double normalWeight = 0;   // weight of the normal rows; fibre normals are too noisy to help the fit
     double focus = 4;          // > 0: a level solves only the nodes within this many of its cells of the target
                                // winding, as the next coarser level places it; the other nodes keep the coarser
                                // level's field. 0: every level solves all its nodes
@@ -95,7 +100,7 @@ struct WindingFieldOptions {
     int levels = 4;            // grid levels, each twice as coarse as the next
     int iterations = 400;      // conjugate gradient iterations per Newton step at most
     int rounds = 100;          // Newton steps per level at most; a level stops when converged
-    double tolerance = 1e-3;   // relative preconditioned residual at which a Newton step's system counts as solved
+    double tolerance = 1e-2;   // relative preconditioned residual at which a Newton step's system counts as solved
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
