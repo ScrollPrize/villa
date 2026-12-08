@@ -66,6 +66,12 @@ carrying set changes; dropping the DT targets (reset_targets, every
 interactive Run boundary) keeps them, and each refresh restarts at 0 the
 points of a component whose T_CC differs from the one its multipliers were
 last measured against (multiplier_targets). They are not in the checkpoint.
+Each update also records diagnostics (multiplier_statistics, logged and kept
+in multiplier_history): mean and median |r|, the share at the bound, the
+correlation of r with the previous pass's r (and of the cell means), and the
+correlation and sign agreement of the multipliers before the update with r.
+fiber_multiplier_step 0 runs the passes and diagnostics with every lambda
+left at 0 (a no-multiplier control).
 
 The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
@@ -108,6 +114,12 @@ METRIC_SAMPLES = 8192
 METRIC_SEED = 0x5F1BE2
 # Points transformed per chunk by the DT-target refresh.
 CHUNK = 65536
+# The statistics each multiplier update records (multiplier_statistics),
+# saved as history_<key> in fiber_multipliers_<suffix>.npz.
+MULTIPLIER_HISTORY = (
+    'iteration', 'points', 'mean_abs_residual', 'median_abs_residual', 'saturated_fraction',
+    'persistent_points', 'corr_residual_previous', 'corr_cell_mean_previous',
+    'lambda_points', 'corr_lambda_residual', 'sign_agreement')
 
 
 def branch_target(w_cont, phi):
@@ -259,6 +271,17 @@ def cell_means(values, include, keys):
     cell = (prefix[end] - prefix[end - counts]) / counts
     mean[picked] = cell[inverse].to(values.dtype)
     return mean, int(counts.numel())
+
+
+def pearson(x, y):
+    """Pearson correlation of two equal-length tensors (float64), NaN with
+    fewer than two values or no spread in either."""
+    if x.numel() < 2:
+        return float('nan')
+    x = x.double() - x.double().mean()
+    y = y.double() - y.double().mean()
+    norm = float(torch.sqrt((x * x).sum() * (y * y).sum()))
+    return float((x * y).sum()) / norm if norm > 0 else float('nan')
 
 
 def whole_winding_targets(group, s, ok, num_groups, vertical=None):
@@ -574,6 +597,11 @@ class FiberCCLoss:
         self.multiplier_dt_steps = 0
         self.multiplier_updates = 0
         self.multiplier_iteration = None
+        # The previous update's residuals (and cell means), for the
+        # persistence statistics; one list per MULTIPLIER_HISTORY key, one
+        # entry per update.
+        self.multiplier_previous = None
+        self.multiplier_history = {key: [] for key in MULTIPLIER_HISTORY}
 
     def multiplier_carriers(self, config):
         """bool [num_points]: the points that carry a multiplier under
@@ -718,6 +746,8 @@ class FiberCCLoss:
         jumped = valid & (residual.abs() > 0.5 * dr)
         updated = torch.where(jumped, torch.zeros_like(updated), updated)
         self.multiplier[index] = torch.where(valid, updated, current)
+        statistics = self.multiplier_statistics(residual, valid, current, dr, bound,
+                                                cell_mean, iteration)
         if self.targets is not None:
             self.multiplier_targets = torch.where(
                 torch.isfinite(self.targets), self.targets, self.multiplier_targets)
@@ -728,7 +758,68 @@ class FiberCCLoss:
         line = self.multiplier_line(residual, valid, config, f'update {self.multiplier_updates}, '
                                     f'step {iteration}', time.perf_counter() - started,
                                     cell_mean=cell_mean, cells=cells)
-        self.log(line + f'; {int(jumped.sum()):,} beyond half a turn reset')
+        self.log(line + f'; {int(jumped.sum()):,} beyond half a turn reset; '
+                 + self.multiplier_statistics_text(statistics))
+
+    def multiplier_statistics(self, residual, valid, before, dr, bound, cell_mean, iteration):
+        """The diagnostics of one update, appended to multiplier_history
+        (dict, one entry per key of MULTIPLIER_HISTORY). Over the valid
+        points: mean and median |r| (spiral voxels); over the carrying
+        points, the share at +-bound after the update. Over the points the
+        update moves (valid, |r| <= dr / 2) in this pass and the previous
+        one: the Pearson correlation of r with the previous pass's r (NaN on
+        the first update) and, with cells, of the cell-mean r with the
+        previous cell-mean r (points in a cell both times; NaN without
+        cells). Over the points the update moves whose lambda before it
+        (``before``) is non-zero: corr(lambda, r) and the share where their
+        signs agree. Keeps this pass's r, mask and cell means for the next
+        update (the pass's device and dtype)."""
+        moved = valid & (residual.abs() <= 0.5 * dr)
+        stats = {'iteration': int(iteration), 'points': int(valid.sum())}
+        r = residual[valid].abs()
+        stats['mean_abs_residual'] = float(r.mean()) if r.numel() else float('nan')
+        stats['median_abs_residual'] = float(r.median()) if r.numel() else float('nan')
+        lam = self.multiplier[self.multiplier_index.long()]
+        stats['saturated_fraction'] = (float((lam.abs() >= bound).float().mean())
+                                       if lam.numel() else float('nan'))
+        previous = self.multiplier_previous
+        stats['persistent_points'] = 0
+        stats['corr_residual_previous'] = stats['corr_cell_mean_previous'] = float('nan')
+        if previous is not None:
+            both = moved & previous['moved']
+            stats['persistent_points'] = int(both.sum())
+            stats['corr_residual_previous'] = pearson(residual[both],
+                                                      previous['residual'][both])
+            if cell_mean is not None and previous['cell_mean'] is not None:
+                cells = torch.isfinite(cell_mean) & torch.isfinite(previous['cell_mean'])
+                stats['corr_cell_mean_previous'] = pearson(cell_mean[cells],
+                                                           previous['cell_mean'][cells])
+        held = moved & (before != 0)
+        stats['lambda_points'] = int(held.sum())
+        stats['corr_lambda_residual'] = pearson(before[held], residual[held])
+        stats['sign_agreement'] = (
+            float((torch.sign(before[held]) == torch.sign(residual[held])).float().mean())
+            if stats['lambda_points'] else float('nan'))
+        self.multiplier_previous = {'residual': residual, 'moved': moved,
+                                    'cell_mean': cell_mean}
+        for key in MULTIPLIER_HISTORY:
+            self.multiplier_history[key].append(stats[key])
+        return stats
+
+    @staticmethod
+    def multiplier_statistics_text(stats):
+        """The persistence part of an update's log line."""
+        def value(x):
+            return 'n/a' if x != x else f'{x:.3f}'
+        text = (f'corr(r, previous r) {value(stats["corr_residual_previous"])} over '
+                f'{stats["persistent_points"]:,}')
+        if stats['corr_cell_mean_previous'] == stats['corr_cell_mean_previous']:
+            text += f', cell-mean {value(stats["corr_cell_mean_previous"])}'
+        agree = stats['sign_agreement']
+        text += (f'; corr(lambda before, r) {value(stats["corr_lambda_residual"])}, signs agree '
+                 + ('n/a' if agree != agree else f'{100 * agree:.1f}%')
+                 + f' over {stats["lambda_points"]:,}')
+        return text
 
     def _step_multipliers(self, transform, dr, config, iteration, dt_active, training):
         """Sync the multipliers with ``config``; on a training step in the
@@ -764,6 +855,10 @@ class FiberCCLoss:
             'last_update_iteration': np.array(
                 -1 if self.multiplier_iteration is None else self.multiplier_iteration,
                 dtype=np.int64),
+            **{f'history_{key}': np.asarray(
+                values, dtype=np.int64 if key in ('iteration', 'points', 'persistent_points',
+                                                  'lambda_points') else np.float64)
+               for key, values in self.multiplier_history.items()},
         }
 
     def loss(self, transform, dr, config, *, iteration, dt_active, generator=None,

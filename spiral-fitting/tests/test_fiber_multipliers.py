@@ -114,7 +114,7 @@ def test_update_rule_clamp_half_turn_guard_and_invalid_points_unchanged():
     # point with |r| = 12 > dr / 2 = 4 gets 0 (|r| = 4 is not beyond).
     expected = [2 * 2 / DELTA, -0.5, 0.0, 0.0, 2 * 1 / DELTA, 2 * 2 / DELTA, 2 * -2 / DELTA]
     np.testing.assert_allclose(loss.multiplier.numpy(), expected, rtol=1e-6)
-    assert lines[-1].endswith('; 1 beyond half a turn reset')
+    assert '; 1 beyond half a turn reset; corr(r, previous r) ' in lines[-1]
     assert loss.multiplier_targets.tolist()[1] == 7.0
     # Accumulates; a component without a target keeps its multipliers.
     loss.targets[1] = float('nan')
@@ -417,7 +417,7 @@ def test_a_large_cell_moves_every_valid_point_by_the_mean_and_excludes_the_other
     assert '; 2 cells of 1000 vx; H: |r| mean ' in lines[-1]
     # Point-weighted mean |cell mean|: (3 * 1/3 + 2 * 0) / 5.
     assert 'cell-mean |r| mean 0.200 vx' in lines[-1]
-    assert lines[-1].endswith('; 1 beyond half a turn reset')
+    assert '; 1 beyond half a turn reset; corr(r, previous r) ' in lines[-1]
     # The helper the npz writer uses: NaN where the update leaves r out.
     residual, valid, keys = loss.multiplier_pass(identity, torch.tensor(DR), 1000.0)
     cell_mean, cells = loss.multiplier_cells(residual, valid, keys, torch.tensor(DR))
@@ -523,3 +523,109 @@ def test_packed_cell_keys_group_exactly_as_the_rows():
     _, by_packed = np.unique(packed.numpy(), return_inverse=True)
     # The same partition (both inverses number the groups in sorted order).
     np.testing.assert_array_equal(by_rows.ravel(), by_packed)
+
+
+# --- per-update diagnostics: residual persistence between passes ------------
+
+
+def test_update_statistics_persistence_and_lambda_agreement():
+    lines = []
+    loss = _loss(FIBERS)
+    loss.log = lines.append
+    config = _on(fiber_multiplier_step=1.0)
+    dr = torch.tensor(DR)
+    loss.refresh_targets(identity, dr, iteration=0)
+    loss.sync_multipliers(config)
+    loss.update_multipliers(identity, dr, config, iteration=10)
+    history = loss.multiplier_history
+    # Valid points' r: 2, -4, 12, 1, 2, -2 (the rejected one left out).
+    assert history['iteration'] == [10] and history['points'] == [6]
+    assert history['mean_abs_residual'][0] == pytest.approx(23 / 6)
+    assert history['median_abs_residual'][0] == 2.0  # torch's lower median
+    # -4 / delta is under the 0.5 bound: nothing saturated.
+    assert history['saturated_fraction'] == [0.0]
+    # First update: no previous pass, no lambda yet.
+    assert np.isnan(history['corr_residual_previous'][0])
+    assert history['persistent_points'] == [0] and history['lambda_points'] == [0]
+    assert np.isnan(history['corr_lambda_residual'][0])
+    assert np.isnan(history['sign_agreement'][0])
+    assert 'corr(r, previous r) n/a over 0; corr(lambda before, r) n/a, signs agree n/a over 0' \
+        in lines[-1]
+    # Same residuals again: perfectly persistent, and every non-zero lambda
+    # (the five moved points) has r's sign.
+    loss.update_multipliers(identity, dr, config, iteration=20)
+    assert history['persistent_points'][1] == 5
+    assert history['corr_residual_previous'][1] == pytest.approx(1.0)
+    assert history['lambda_points'][1] == 5
+    assert history['corr_lambda_residual'][1] == pytest.approx(1.0)
+    assert history['sign_agreement'][1] == 1.0
+    assert 'corr(r, previous r) 1.000 over 5' in lines[-1]
+    assert 'signs agree 100.0% over 5' in lines[-1]
+    # Residuals flipped against unchanged lambdas: anti-correlated, no
+    # sign agreement. Flip the largest component's points about their
+    # target by mirroring x about the sheet (x = 32, s = 3); the point at
+    # r = 12 lands at -12, still beyond half a turn.
+    def mirrored(points):
+        return points * torch.tensor([1.0, 1.0, -1.0]) + torch.tensor([0.0, 0.0, 8.0 * DR])
+    loss.targets = None  # component 1 then has no target: only the largest's points
+    loss.update_multipliers(mirrored, dr, config, iteration=30)
+    assert history['lambda_points'][2] == 3
+    # (Not exactly -1: the r = -4 point's lambda is clamped at -0.5.)
+    assert history['corr_lambda_residual'][2] < -0.99
+    assert history['sign_agreement'][2] == 0.0
+    assert history['corr_residual_previous'][2] == pytest.approx(-1.0)
+    assert len(history['iteration']) == 3
+    # The npz state carries one entry per update for every statistic.
+    state = loss.multiplier_state()
+    assert state['history_iteration'].tolist() == [10, 20, 30]
+    for key in ('corr_residual_previous', 'corr_cell_mean_previous', 'sign_agreement',
+                'corr_lambda_residual', 'mean_abs_residual', 'median_abs_residual',
+                'saturated_fraction', 'points', 'persistent_points', 'lambda_points'):
+        assert state[f'history_{key}'].shape == (3,)
+    assert np.isnan(state['history_corr_cell_mean_previous']).all()  # no cells
+    # Dropping the multipliers forgets the history and the previous pass.
+    loss.drop_multipliers()
+    assert loss.multiplier_previous is None and loss.multiplier_history['iteration'] == []
+
+
+def test_update_statistics_cell_mean_persistence():
+    lines = []
+    loss = _loss(FIBERS)
+    loss.log = lines.append
+    config = _on(fiber_multiplier_cell_voxels=1000.0)
+    dr = torch.tensor(DR)
+
+    def shifted(points):
+        # A different, non-uniform residual pattern on the second pass.
+        return points + torch.tensor([0.0, 0.0, 0.5]) * points[..., 0:1]
+    loss.refresh_targets(identity, dr, iteration=0)
+    loss.sync_multipliers(config)
+    loss.update_multipliers(identity, dr, config, iteration=10)
+    assert np.isnan(loss.multiplier_history['corr_cell_mean_previous'][0])
+    loss.update_multipliers(identity, dr, config, iteration=20)
+    # Cell means -1/3 (largest) and 0 (component 1), unchanged: corr 1.
+    assert loss.multiplier_history['corr_cell_mean_previous'][1] == pytest.approx(1.0)
+    assert 'cell-mean 1.000' in lines[-1]
+
+
+def test_step_zero_records_statistics_and_leaves_lambda_at_zero():
+    Config({'fiber_multiplier_enabled': True, 'fiber_multiplier_step': 0.0})
+    lines = []
+    loss = _loss(FIBERS)
+    loss.log = lines.append
+    config = _on(fiber_multiplier_step=0.0, fiber_multiplier_update_interval=2,
+                 fiber_dt_target_update_interval=1000)
+    step = _stepper(loss, config)
+    for iteration in range(10, 17):
+        step(iteration)
+    assert loss.multiplier_updates == 3
+    assert float(loss.multiplier.abs().sum()) == 0.0
+    history = loss.multiplier_history
+    assert history['iteration'] == [12, 14, 16]
+    # The fit's identity transform does not move: the residuals persist
+    # exactly, and with every lambda 0 there is nothing to agree with.
+    assert np.isnan(history['corr_residual_previous'][0])
+    np.testing.assert_allclose(history['corr_residual_previous'][1:], [1.0, 1.0])
+    assert history['lambda_points'] == [0, 0, 0] and history['saturated_fraction'] == [0.0] * 3
+    assert all(v > 0 for v in history['mean_abs_residual'])
+    assert loss.multiplier_state()['history_points'].tolist() == [6, 6, 6]

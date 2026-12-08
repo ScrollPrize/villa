@@ -1608,7 +1608,9 @@ class FitContext:
         (FiberCCLoss.multiplier_state plus that pass's residual, spiral
         voxels, and validity per point, NaN / False where no multiplier is
         carried; with fiber_multiplier_cell_voxels > 0 also the cell-mean
-        residual the update would use, NaN where it would not). Returns the
+        residual the update would use, NaN where it would not; history_<key>
+        arrays hold each update's diagnostics, FiberCCLoss.multiplier_history).
+        Returns the
         path, or None when the multipliers are off or not yet allocated.
         Main process only."""
         loss = getattr(self, 'fiber_cc_loss', None)

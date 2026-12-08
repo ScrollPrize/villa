@@ -706,11 +706,22 @@ invalid ones take no part. Fibers that disagree with each other below the
 model's lattice spacing leave a residual no fit removes, and a per-point λ
 integrates it to the bound; the cell mean keeps only the part the fit can
 act on. The update line then also logs the occupied cells and the mean
-|cell-mean r|. They are not in the
+|cell-mean r|. Every update line ends with diagnostics of whether the
+residuals persist: the Pearson correlation of r with the previous pass's r
+over the points both passes move (valid, |r| ≤ dr/2), with cells also of the
+cell means, and the correlation and sign agreement of λ before the update
+with r over the points whose λ was non-zero. `fiber_multiplier_step` 0 is a
+control: the passes and diagnostics run but every λ stays 0 (the plain
+loss). They are not in the
 checkpoint (a resumed fit starts them at 0); the final
 outputs include `fiber_multipliers_<suffix>.npz` (per point: λ, carrier and
 vertical flags, the last residual and, with cells, its cell mean; per
-fiber: uuid and point count). With
+fiber: uuid and point count; per update, `history_iteration`,
+`history_points`, `history_mean_abs_residual`, `history_median_abs_residual`,
+`history_saturated_fraction`, `history_persistent_points`,
+`history_corr_residual_previous`, `history_corr_cell_mean_previous`,
+`history_lambda_points`, `history_corr_lambda_residual` and
+`history_sign_agreement`, NaN where undefined). With
 `refit_gap_table.py`:
 
 ```sh
