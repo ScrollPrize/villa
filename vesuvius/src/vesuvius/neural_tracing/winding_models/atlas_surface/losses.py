@@ -975,7 +975,17 @@ def evaluate_cube_extraction(
                 b_zyx = b_zyx[:: max(1, b_zyx.shape[0] // 16384)]
             bz, by, bx = b_zyx[:, 0], b_zyx[:, 1], b_zyx[:, 2]
             b_phi = enc["phase"][0, 0, bz, by, bx].float()
-            b_emb = F.normalize(enc["embedding"][0, :, bz, by, bx].float().t(), dim=-1, eps=1e-6)
+            emb_raw = enc["embedding"][0:1].float()
+            if emb_raw.shape[2:] != (d, h, w):
+                b_emb_raw = _sample_grouped_3d(
+                    emb_raw,
+                    torch.zeros(1, dtype=torch.long, device=device),
+                    b_zyx[None].float(),
+                    coord_shape=(d, h, w),
+                )[0]
+            else:
+                b_emb_raw = emb_raw[0, :, bz, by, bx].t()
+            b_emb = F.normalize(b_emb_raw, dim=-1, eps=1e-6)
             pw_covs = []
             for wi in eval_ids:
                 own = ((b_emb @ emb_u[wi]) > 0.65) & ((b_phi - phi_d[wi]).abs() < 0.35)

@@ -1190,10 +1190,27 @@ def test_v4_half_res_detach_local_frame_and_v3_warmstart(tmp_path):
     stretched = make_plane_grid_torch(anc, frm, grid_size=7, spacing=4.4)  # +10% of 4.0 -> inside 15% deadzone
     assert float(_grid_regularization(stretched, torch.ones(1, 7, 7, dtype=torch.bool), spacing=4.0, spacing_deadzone_frac=0.15).item()) < 1e-6
 
-    # Inference unprompted works cleanly with half-res 16-ch embedding
+    # Inference unprompted + evaluate_cube_extraction work cleanly with half-res 16-ch embedding
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import evaluate_cube_extraction
     v4.eval()
     inf = v4.infer_cube_all_windings(ct[0])
     assert "windings" in inf and "enc" in inf
+    inf_syn = {
+        "enc": {
+            "band_p": torch.full((1, 1, 32, 32, 32), 0.9),
+            "phase": torch.zeros((1, 1, 32, 32, 32)),
+            "embedding": torch.randn((1, 16, 16, 16, 16)),  # half-res embedding
+        },
+        "windings": [{"is_residual": False}],
+        "pred": {
+            "pts_33": make_plane_grid_torch(anc, frm, grid_size=9, spacing=3.0),
+            "valid_33": torch.full((1, 9, 9), 5.0),
+            "phi_m": torch.zeros(1),
+            "emb_m": torch.nn.functional.normalize(torch.randn(1, 16), dim=-1),
+        },
+    }
+    ext = evaluate_cube_extraction(inf_syn, [make_plane_grid_torch(anc, frm, grid_size=9, spacing=3.0)[0]], [torch.ones(9, 9, dtype=torch.bool)])
+    assert "per_winding_cov" in ext and ext["band_coverage"] >= 0.0
 
 
 def test_two_view_consensus_and_pseudo_dataset(tmp_path):
