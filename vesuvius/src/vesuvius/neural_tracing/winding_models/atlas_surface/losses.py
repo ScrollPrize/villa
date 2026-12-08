@@ -98,58 +98,24 @@ def _partial_gt_valid_sup_mask(
     cos_thresh: float = 0.70,
     dphi_thresh: float = 0.25,
     pre_sampled: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    is_pseudo_sheet: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return bool supervision mask for validity loss that ignores partial-GT mid-sheet cutoffs.
+    """Return bool supervision mask for validity loss that never penalizes unlabeled interior vertices.
 
-    Collapsed or folded-back vertices (e.g. overhang rings piled onto cube walls) are never
-    treated as valid continuations, so they remain supervised toward valid=0.
-
-    For pseudo-GT sheets (`is_pseudo_sheet[m] == True`), `gt_valid == False` inside the cube is
-    unverified (the teacher consensus filter may have abstained on faint/cracked/folded papyrus),
-    so negative `valid=0` supervision is restricted to high-confidence negatives (outside cube,
-    collapsed, empty air `band_p < 0.15`, or clearly wrong winding `|dphi| > 0.55 & cos < 0.35`).
+    Every wrap physically spans the entire crop without interior holes, so `gt_valid == False`
+    vertices inside the cube are treated as unlabeled (`sup = False`, 0 BCE loss). Only labeled
+    positives (`gt_valid == True`), out-of-cube overhang (`~in_cube`), and collapsed/folded-back
+    rings (`~healthy`) are supervised.
     """
     m, g, _, _ = pts_grid.shape
     side = float(enc["band_p"].shape[2])
-    pts_flat = pts_grid.detach().reshape(m, g * g, 3)
-
-    in_cube = (
-        (pts_flat[..., 0] >= border) & (pts_flat[..., 0] <= side - 1.0 - border)
-        & (pts_flat[..., 1] >= border) & (pts_flat[..., 1] <= side - 1.0 - border)
-        & (pts_flat[..., 2] >= border) & (pts_flat[..., 2] <= side - 1.0 - border)
+    pts_det = pts_grid.detach()
+    in_cube_g = (
+        (pts_det[..., 0] >= border) & (pts_det[..., 0] <= side - 1.0 - border)
+        & (pts_det[..., 1] >= border) & (pts_det[..., 1] <= side - 1.0 - border)
+        & (pts_det[..., 2] >= border) & (pts_det[..., 2] <= side - 1.0 - border)
     )
-    if pre_sampled is not None:
-        b_p, cos_p, dphi_p = pre_sampled
-        b_p = b_p.detach()
-        cos_p = cos_p.detach()
-        dphi_p = dphi_p.detach()
-    else:
-        c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
-        b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat, padding_mode="zeros")[..., 0]
-        ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
-        em_p = F.normalize(
-            _sample_grouped_3d(enc["embedding"].detach(), cube_idx, pts_flat, padding_mode="zeros", coord_shape=c_shape),
-            dim=-1,
-            eps=1e-6,
-        )
-        cos_p = (em_p * emb_m.detach()[:, None, :]).sum(dim=-1)
-        dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
-
     healthy = _uncollapsed_grid_mask(pts_grid, spacing)
-    in_cube_g = in_cube.reshape(m, g, g)
-    b_g = b_p.reshape(m, g, g)
-    cos_g = cos_p.reshape(m, g, g)
-    dphi_g = dphi_p.reshape(m, g, g)
-    continuation = healthy & in_cube_g & (b_g > band_thresh) & (cos_g > cos_thresh) & (dphi_g < dphi_thresh)
-    sup = gt_valid | (~continuation)
-
-    if is_pseudo_sheet is not None and bool(is_pseudo_sheet.any()):
-        clear_neg = (~in_cube_g) | (~healthy) | (b_g < 0.15) | ((dphi_g > 0.55) & (cos_g < 0.35))
-        sup_pseudo = gt_valid | clear_neg
-        pm = is_pseudo_sheet.to(device=sup.device, dtype=torch.bool)[:, None, None]
-        sup = torch.where(pm, sup_pseudo, sup)
-    return sup
+    return gt_valid | (~in_cube_g) | (~healthy)
 
 
 @torch.no_grad()
@@ -330,7 +296,6 @@ def surface_decoder_loss(
     tail_frac: float = 0.15,
     spacing_deadzone_frac: float = 0.0,
     out_gt_valid_allow: list[torch.Tensor] | None = None,
-    is_pseudo_sheet: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -400,26 +365,14 @@ def surface_decoder_loss(
         sup_c = _partial_gt_valid_sup_mask(
             pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"],
             spacing=spacing * 2.0,
-            is_pseudo_sheet=is_pseudo_sheet,
         )
-        sup_steps = []
-        for idx, ps in enumerate(pts_steps):
-            if idx == n_ref - 1:
-                sup_steps.append(
-                    _partial_gt_valid_sup_mask(
-                        ps, gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
-                        spacing=spacing, pre_sampled=(b_p, cos_p, dphi_p),
-                        is_pseudo_sheet=is_pseudo_sheet,
-                    )
-                )
-            else:
-                sup_steps.append(
-                    _partial_gt_valid_sup_mask(
-                        ps, gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
-                        spacing=spacing,
-                        is_pseudo_sheet=is_pseudo_sheet,
-                    )
-                )
+        sup_steps = [
+            _partial_gt_valid_sup_mask(
+                ps, gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
+                spacing=spacing,
+            )
+            for ps in pts_steps
+        ]
         sup_f = sup_steps[-1]
     else:
         sup_c = None

@@ -134,7 +134,7 @@ def test_3d_sym_and_tifxyz_write(tmp_path: Path):
 
 
 def test_partial_gt_validity_masking():
-    """gt_valid=0 on strong same-winding continuations inside cube must be ignored; air/border/other-wrap must still be penalized."""
+    """Unlabeled interior gt_valid=0 vertices must NEVER be penalized; gt_valid=1 and out-of-cube must be supervised."""
     from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _partial_gt_valid_sup_mask
 
     side = 64
@@ -143,32 +143,26 @@ def test_partial_gt_validity_masking():
         "phase": torch.zeros((1, 1, side, side, side)),
         "embedding": torch.zeros((1, 32, side, side, side)),
     }
-    enc["embedding"][:, 0] = 1.0  # wrap 0 everywhere by default
-    # Put a crisp continuation sheet at x=32 with wrap 0 (cos=1, dphi=0, band=0.9)
-    enc["band_p"][:, :, :, :, 31:34] = 0.90
-    # Put an adjacent wrap 1 at x=48 (band=0.9, but emb=e1 -> cos=0, dphi=1.0)
-    enc["band_p"][:, :, :, :, 47:50] = 0.90
-    enc["phase"][:, :, :, :, 46:] = 1.0
-    enc["embedding"][:, 0, :, :, 46:] = 0.0
-    enc["embedding"][:, 1, :, :, 46:] = 1.0
+    enc["embedding"][:, 0] = 1.0
 
-    # 2x2 grid of 4 test points, all with gt_valid=False:
-    # [0,0]: continuation on wrap 0 inside cube (z=32,y=32,x=32) -> MUST BE IGNORED (sup=False)
-    # [0,1]: air inside cube (z=32,y=32,x=12) -> MUST BE SUPERVISED (sup=True)
-    # [1,0]: adjacent wrap 1 inside cube (z=32,y=32,x=48) -> MUST BE SUPERVISED (sup=True)
-    # [1,1]: out-of-cube (z=-1,y=32,x=32) -> MUST BE SUPERVISED (sup=True)
+    # 2x2 grid of 4 test points (well-spaced so healthy=True):
+    # [0,0]: gt_valid=True inside cube -> supervised (sup=True)
+    # [0,1]: gt_valid=False inside cube -> unlabeled, MUST BE IGNORED (sup=False)
+    # [1,0]: gt_valid=False inside cube -> unlabeled, MUST BE IGNORED (sup=False)
+    # [1,1]: gt_valid=False out-of-cube (z=-1) -> MUST BE SUPERVISED as valid=0 (sup=True)
     pts = torch.tensor([[[[32.0, 32.0, 32.0], [32.0, 32.0, 12.0]], [[32.0, 32.0, 48.0], [-1.0, 32.0, 32.0]]]])
     gt_valid = torch.zeros((1, 2, 2), dtype=torch.bool)
+    gt_valid[0, 0, 0] = True
     cube_idx = torch.zeros((1,), dtype=torch.long)
     phi_m = torch.tensor([0.0])
     emb_m = torch.zeros((1, 32))
     emb_m[0, 0] = 1.0
 
     sup = _partial_gt_valid_sup_mask(pts, gt_valid, enc, cube_idx, phi_m, emb_m)
-    assert bool(sup[0, 0, 0].item()) is False  # same-winding continuation ignored!
-    assert bool(sup[0, 0, 1].item()) is True   # air penalized
-    assert bool(sup[0, 1, 0].item()) is True   # adjacent wrap penalized
-    assert bool(sup[0, 1, 1].item()) is True   # out-of-cube penalized
+    assert bool(sup[0, 0, 0].item()) is True   # labeled positive supervised
+    assert bool(sup[0, 0, 1].item()) is False  # unlabeled interior ignored
+    assert bool(sup[0, 1, 0].item()) is False  # unlabeled interior ignored
+    assert bool(sup[0, 1, 1].item()) is True   # out-of-cube penalized as valid=0
 
 
 def test_192_49x49_joint_forward_backward_and_uv_resize(tmp_path: Path):
@@ -1283,41 +1277,21 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     assert int(sample["pts_valid"].sum().item()) >= 32
     assert sample["gt_pts_33"].shape[0] >= 1 and sample["gt_pts_33"].shape[1:] == (17, 17, 3)
 
-    # 4) Pseudo-GT validity supervision mask ignores uncertain/faint missed sheet spots (band_p in [0.15, 0.60])
-    #    while still supervising clear negatives (air < 0.15, wrong winding, out-of-cube) toward valid=0
+    # 4) All healthy interior gt_valid=False vertices are treated as unlabeled (0 BCE loss),
+    #    while labeled positives (gt_valid=True) and out-of-cube overhang are supervised.
     from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _partial_gt_valid_sup_mask
 
     anc_m = torch.tensor([[32.0, 32.0, 32.0]])
     frm_m = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
-    pts_g = make_plane_grid_torch(anc_m, frm_m, grid_size=5, spacing=4.0)  # all healthy & inside [0, 63]^3
+    pts_g = make_plane_grid_torch(anc_m, frm_m, grid_size=5, spacing=4.0)
+    pts_g[0, 0, 0, 0] = -2.0  # out-of-cube corner
     gt_v = torch.zeros((1, 5, 5), dtype=torch.bool)
-    gt_v[0, 2, 2] = True  # verified positive
-    # Put 4 distinct test zones in pre_sampled (b_p, cos_p, dphi_p):
-    #   (2,2): gt_valid=True -> must be supervised
-    #   (2,3): faint/missed sheet (b=0.30, cos=0.55, dphi=0.20) -> IGNORED on pseudo, supervised on real
-    #   (1,1): empty air (b=0.05, cos=0.50, dphi=0.10) -> supervised as negative on both
-    #   (3,3): wrong winding (b=0.90, cos=0.10, dphi=1.00) -> supervised as negative on both
-    b_p = torch.full((1, 25), 0.30)
-    cos_p = torch.full((1, 25), 0.55)
-    dphi_p = torch.full((1, 25), 0.20)
-    b_p[0, 1 * 5 + 1] = 0.05
-    b_p[0, 3 * 5 + 3] = 0.90
-    cos_p[0, 3 * 5 + 3] = 0.10
-    dphi_p[0, 3 * 5 + 3] = 1.00
+    gt_v[0, 2, 2] = True
     enc_dummy = {"band_p": torch.zeros((1, 1, 64, 64, 64))}
     cidx = torch.zeros(1, dtype=torch.long)
     phi_m = torch.zeros(1)
     emb_m = torch.zeros((1, 16))
-    sup_real = _partial_gt_valid_sup_mask(
-        pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0,
-        pre_sampled=(b_p, cos_p, dphi_p), is_pseudo_sheet=torch.tensor([False]),
-    )
-    sup_pseudo = _partial_gt_valid_sup_mask(
-        pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0,
-        pre_sampled=(b_p, cos_p, dphi_p), is_pseudo_sheet=torch.tensor([True]),
-    )
-    assert bool(sup_pseudo[0, 2, 2]) is True
-    assert bool(sup_real[0, 2, 3]) is True
-    assert bool(sup_pseudo[0, 2, 3]) is False, "Faint/missed pseudo-GT vertex must NOT be penalized as valid=0!"
-    assert bool(sup_pseudo[0, 1, 1]) is True, "Empty air (band_p < 0.15) must remain supervised as valid=0"
-    assert bool(sup_pseudo[0, 3, 3]) is True, "Wrong winding must remain supervised as valid=0"
+    sup = _partial_gt_valid_sup_mask(pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0)
+    assert bool(sup[0, 2, 2]) is True, "Labeled positive must be supervised"
+    assert bool(sup[0, 2, 3]) is False, "Unlabeled interior vertex must NOT be penalized as valid=0"
+    assert bool(sup[0, 0, 0]) is True, "Out-of-cube vertex must be supervised as valid=0"
