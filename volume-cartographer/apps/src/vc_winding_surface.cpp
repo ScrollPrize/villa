@@ -84,6 +84,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -556,28 +557,83 @@ int run(const std::string& configPath)
     // direction. Paper bends along one direction and stays straight along the other.
     // `wide`: the same over 4 grid steps to either side, the bending over that distance.
     std::vector<double> flattest, steepest, wideFlattest, wideSteepest;
-    for (const std::int64_t q : {std::int64_t(1), std::int64_t(4)})
-    for (std::int64_t r = q; r + q < surface.rows; ++r) for (std::int64_t c = q; c + q < surface.columns; ++c) {
-        bool whole = true;
-        for (std::int64_t dr = -1; dr <= 1; ++dr) for (std::int64_t dc = -1; dc <= 1; ++dc) whole = whole && surface.valid[(r+q*dr)*surface.columns + c + q*dc];
-        if (!whole) continue;
+    // The first and second fundamental form of the surface at grid point (r, c), from the points q grid steps
+    // around it; false where they are not all placed.
+    struct Forms { double u[3], v[3], n[3], E, F, G, L, M, N, area; };
+    const auto dot3 = [](const double* a, const double* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+    const auto forms = [&](std::int64_t r, std::int64_t c, std::int64_t q, Forms& f) {
+        if (r < q || c < q || r + q >= surface.rows || c + q >= surface.columns) return false;
+        for (std::int64_t dr = -1; dr <= 1; ++dr) for (std::int64_t dc = -1; dc <= 1; ++dc)
+            if (!surface.valid[(r+q*dr)*surface.columns + c + q*dc]) return false;
         const auto at = [&](std::int64_t dr, std::int64_t dc, int k) { return surface.xyz[3*((r+q*dr)*surface.columns + c + q*dc) + k]; };
-        double u[3], v[3], uu[3], vv[3], uv[3];
+        double uu[3], vv[3], uv[3];
         for (int k = 0; k < 3; ++k) {
-            u[k] = .5 * (at(0, 1, k) - at(0, -1, k)); v[k] = .5 * (at(1, 0, k) - at(-1, 0, k));
+            f.u[k] = .5 * (at(0, 1, k) - at(0, -1, k)); f.v[k] = .5 * (at(1, 0, k) - at(-1, 0, k));
             uu[k] = at(0, 1, k) - 2 * at(0, 0, k) + at(0, -1, k); vv[k] = at(1, 0, k) - 2 * at(0, 0, k) + at(-1, 0, k);
             uv[k] = .25 * (at(1, 1, k) - at(1, -1, k) - at(-1, 1, k) + at(-1, -1, k));
         }
-        const double n[3] = {u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]};
-        const double area = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
-        if (!(area > 0)) continue;
-        const auto dot3 = [](const double* a, const double* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
-        const double E = dot3(u, u), F = dot3(u, v), G = dot3(v, v), L = dot3(uu, n) / area, M = dot3(uv, n) / area, N = dot3(vv, n) / area;
-        const double mean = (E*N - 2*F*M + G*L) / (2 * area * area), gauss = (L*N - M*M) / (area * area);
+        f.n[0] = f.u[1]*f.v[2] - f.u[2]*f.v[1]; f.n[1] = f.u[2]*f.v[0] - f.u[0]*f.v[2]; f.n[2] = f.u[0]*f.v[1] - f.u[1]*f.v[0];
+        f.area = std::sqrt(dot3(f.n, f.n));
+        if (!(f.area > 0)) return false;
+        f.E = dot3(f.u, f.u); f.F = dot3(f.u, f.v); f.G = dot3(f.v, f.v);
+        f.L = dot3(uu, f.n) / f.area; f.M = dot3(uv, f.n) / f.area; f.N = dot3(vv, f.n) / f.area;
+        return true;
+    };
+    for (const std::int64_t q : {std::int64_t(1), std::int64_t(4)})
+    for (std::int64_t r = q; r + q < surface.rows; ++r) for (std::int64_t c = q; c + q < surface.columns; ++c) {
+        Forms f;
+        if (!forms(r, c, q, f)) continue;
+        const double mean = (f.E*f.N - 2*f.F*f.M + f.G*f.L) / (2 * f.area * f.area), gauss = (f.L*f.N - f.M*f.M) / (f.area * f.area);
         const double spread = std::sqrt(std::max(0., mean*mean - gauss)), sag = .5 * surfaceOptions.step * surfaceOptions.step * double(q * q);
         const double one = std::abs(mean + spread) * sag, other = std::abs(mean - spread) * sag;
         (q == 1 ? flattest : wideFlattest).push_back(std::min(one, other));
         (q == 1 ? steepest : wideSteepest).push_back(std::max(one, other));
+    }
+    // The bending of the surface where the seed sheet's H fibers lie on it, at the grid point nearest to each of
+    // their samples (within a grid step): along the fiber and across it in the surface, as above over one grid
+    // step. A surface that the fibers pull and push bends across them, not along. `signed`: across, toward the
+    // side of the grid's normal (columns x rows) positive.
+    std::vector<double> alongFiber, acrossFiber, acrossSigned;
+    {
+        const double box = 2 * surfaceOptions.step;
+        const auto key = [&](const double* p, int dx, int dy, int dz) {
+            const auto part = [&](double v, int d) { return (std::int64_t(std::floor(v / box)) + d) & 0x1fffff; };
+            return part(p[0], dx) << 42 | part(p[1], dy) << 21 | part(p[2], dz);
+        };
+        std::unordered_map<std::int64_t, std::vector<std::int64_t>> boxes;
+        for (std::int64_t n = 0; n < surface.rows * surface.columns; ++n) if (surface.valid[n]) boxes[key(&surface.xyz[3*n], 0, 0, 0)].push_back(n);
+        for (std::size_t i = 1; i + 1 < samples; ++i) {
+            if (region.value[i] != 0 || family[region.fiber[i]] != 0) continue;
+            if (region.fiber[i-1] != region.fiber[i] || region.fiber[i+1] != region.fiber[i] || region.point[i-1] + 1 != region.point[i] || region.point[i+1] != region.point[i] + 1) continue;
+            const double* p = &region.xyz[3*i];
+            std::int64_t nearest = -1; double best = surfaceOptions.step * surfaceOptions.step;
+            for (int dz = -1; dz <= 1; ++dz) for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                const auto found = boxes.find(key(p, dx, dy, dz));
+                if (found == boxes.end()) continue;
+                for (const auto n : found->second) {
+                    const double* v = &surface.xyz[3*n];
+                    const double d = (v[0]-p[0])*(v[0]-p[0]) + (v[1]-p[1])*(v[1]-p[1]) + (v[2]-p[2])*(v[2]-p[2]);
+                    if (d < best) { best = d; nearest = n; }
+                }
+            }
+            Forms f;
+            if (nearest < 0 || !forms(nearest / surface.columns, nearest % surface.columns, 1, f)) continue;
+            double t[3];
+            for (int k = 0; k < 3; ++k) t[k] = region.xyz[3*(i+1) + k] - region.xyz[3*(i-1) + k];
+            // The normal curvature along d = a u + b v.
+            const double det = f.E*f.G - f.F*f.F;
+            const auto bend = [&](const double* d, double& sag) {
+                const double du = dot3(d, f.u), dv = dot3(d, f.v), a = (du*f.G - dv*f.F) / det, b = (dv*f.E - du*f.F) / det;
+                const double length = f.E*a*a + 2*f.F*a*b + f.G*b*b;
+                if (!(length > 0)) return false;
+                sag = (f.L*a*a + 2*f.M*a*b + f.N*b*b) / length * .5 * surfaceOptions.step * surfaceOptions.step;
+                return true;
+            };
+            const double across[3] = {f.n[1]*t[2] - f.n[2]*t[1], f.n[2]*t[0] - f.n[0]*t[2], f.n[0]*t[1] - f.n[1]*t[0]};
+            double one, other;
+            if (!bend(t, one) || !bend(across, other)) continue;
+            alongFiber.push_back(std::abs(one)); acrossFiber.push_back(std::abs(other)); acrossSigned.push_back(other);
+        }
     }
     std::int64_t placed = 0;
     const auto edge = [&](std::int64_t a, std::int64_t b) {
@@ -620,7 +676,9 @@ int run(const std::string& configPath)
                      {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}}}, {"step", surfaceOptions.step},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
                      {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)},
-                     {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)}}}};
+                     {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)},
+                     {"bend_along_h_fibers_voxels", percentiles(alongFiber)}, {"bend_across_h_fibers_voxels", percentiles(acrossFiber)},
+                     {"bend_across_h_fibers_signed_voxels", percentiles(acrossSigned)}}}};
     if (holdout > 0) {
         report["holdout_distance_voxels"] = percentiles(holdoutDistance);
         report["holdout_missed"] = holdoutMissed;
