@@ -1838,7 +1838,7 @@ NB_MODULE(_core, m) {
           "then the group's attributes (vc_tomography::assemble_parts). Returns parts, gaps, first_shared_level, chunks_written.");
 
     nb::class_<OmeZarrWriter>(m, "OmeZarrWriter",
-                              "Streaming OME-Zarr (NGFF 0.4, Zarr v2) writer of a (z, y, x) uint8 or float32 volume: level "
+                              "Streaming OME-Zarr (NGFF 0.4 on Zarr v2, or zarr_version=3: NGFF 0.5, optionally sharded) writer of a (z, y, x) uint8 or float32 volume: level "
                               "0 is stored z-chunk by z-chunk as slices arrive (any order, each once), chunks raw, zlib or "
                               "(uint8) lossless vc-delta3d, on worker threads; chunks that are all 0 are not stored; "
                               "close() builds the further pyramid levels (2x mean pooling). A SliceReconstructor writes "
@@ -1847,7 +1847,8 @@ NB_MODULE(_core, m) {
                             std::array<std::int64_t, 3> chunks, double voxel_size_um, std::array<std::int64_t, 3> origin_zyx,
                             int levels, const std::string& compression, int zlib_level, nb::object name, nb::object attrs,
                             bool overwrite, int threads, bool skip_empty, const std::string& delta3d_preset,
-                            std::optional<std::array<std::int64_t, 2>> part) {
+                            std::optional<std::array<std::int64_t, 2>> part, int zarr_version, nb::object shards,
+                            bool origin_in_translation, bool metadata_json) {
                  OmeZarrOptions o;
                  o.shape = shape;
                  o.dtype = nb::cast<std::string>(nb::module_::import_("numpy").attr("dtype")(dtype).attr("str"));
@@ -1865,13 +1866,30 @@ NB_MODULE(_core, m) {
                  o.skip_empty = skip_empty;
                  o.delta3d_preset = delta3d_preset;
                  if (part) o.part = *part;
+                 o.zarr_version = zarr_version;
+                 o.ngff = zarr_version == 3 ? "0.5" : "0.4";
+                 if (!shards.is_none())
+                     for (nb::handle sh : shards) {
+                         if (nb::isinstance<nb::int_>(sh)) {
+                             const auto e = nb::cast<std::int64_t>(sh);
+                             o.shards.push_back({e, e, e});
+                         } else {
+                             o.shards.push_back(nb::cast<std::array<std::int64_t, 3>>(sh));
+                         }
+                     }
+                 o.origin_in_translation = origin_in_translation;
+                 o.metadata_json = metadata_json;
                  new (self) OmeZarrWriter(path, o);
              }, "path"_a, "shape"_a, "dtype"_a, "chunks"_a = std::array<std::int64_t, 3>{32, 256, 256}, "voxel_size_um"_a = 1.0,
              "origin_zyx"_a = std::array<std::int64_t, 3>{0, 0, 0}, "levels"_a = 1, "compression"_a = "none", "zlib_level"_a = 1,
              "name"_a = nb::none(), "attrs"_a = nb::none(), "overwrite"_a = false, "threads"_a = 16, "skip_empty"_a = true,
-             "delta3d_preset"_a = "fast", "part"_a = nb::none(),
+             "delta3d_preset"_a = "fast", "part"_a = nb::none(), "zarr_version"_a = 2, "shards"_a = nb::none(),
+             "origin_in_translation"_a = true, "metadata_json"_a = false,
              "part: (z0, z1), this writer one of several that write a volume's slices (each its own, starting and ending on "
-             "z-chunks): see assemble_parts")
+             "z-chunks, or on level 0's shards): see assemble_parts. zarr_version 3: NGFF 0.5 attributes (under \"ome\"). "
+             "shards: per level, a cube edge or (z, y, x) shard shape in voxels (levels past the list: the last; Zarr v3). "
+             "origin_in_translation: False leaves only the pooling offset in the translations. metadata_json: write "
+             "metadata.json (the reconstruction's record) last")
         .def_prop_ro("path", &OmeZarrWriter::path)
         .def_prop_ro("shape", [](const OmeZarrWriter& w) { return nb::make_tuple(w.shape()[0], w.shape()[1], w.shape()[2]); })
         .def_prop_ro("chunks", [](const OmeZarrWriter& w) { return nb::make_tuple(w.chunks()[0], w.chunks()[1], w.chunks()[2]); })

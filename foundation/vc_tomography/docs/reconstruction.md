@@ -174,6 +174,52 @@ vc_tomography_assemble volume_uint8.zarr
   parts. A copy of a store too large to hold needs only the records, the arrays' `.zarray` and the levels from that
   level less one; `vc_tomography_assemble STORE --plan` prints which level that is.
 
+### The vesuvius-atlas compressed layout
+
+The atlas publishes compressed volumes as Zarr v3 with vc-delta3d chunks in shards (`ome-zarr-vcd3d`, the layout
+`zarr-transform-vcd3d` makes). A reconstruction writes that layout directly with these options:
+
+```bash
+vc_tomography_reconstruct PROJ --z 0 2048 --part_of_z 0 15897 --uint8_only --tag vol --cache_dir CAL \
+    --u8_compression vc-delta3d --u8_delta3d_preset fast \
+    --zarr_version 3 --zarr_chunks 64 64 64 --levels 8 --zarr_shards 1024 1024 512 256 128 64 1024 1024 \
+    --zarr_name / --ngff_translation pooling --metadata_json
+```
+
+`--u8_compression vc-delta3d --u8_delta3d_preset fast` are the defaults, given here so the command states the whole
+layout. vc-delta3d is always written lossless (`quant 1`): there is no lossy setting.
+
+- Every level has 64³ chunks, kept at 64 even where a level is smaller. Each level's shard is one object
+  (`<level>/c/z/y/x`): 1024³ voxels at levels 0 and 1, then 512³, 256³, 128³ and 64³ (one chunk), and 1024³ at
+  levels 6 and 7. The codec is `sharding_indexed` with `bytes` and `vc-delta3d {predictor, quant 1}` per chunk and
+  the index (with crc32c) at the end. Empty chunks are not stored, and neither is a shard without chunks.
+- A shard is written once. Level 0's shards are built as their z-chunks come in: each chunk is appended to a spool
+  file beside the shard (`<shard>.spool.tmp.*`), and when the shard's last z-chunk is in, the index is appended
+  and the file renamed into place. The coarser levels are built from the stored level below when the run ends,
+  one whole shard at a time. A shard's bytes do not depend on the order its chunks came in.
+- The attributes are OME-NGFF 0.5 (`attributes.ome`). The scale is the voxel size times 2^l, in micrometers.
+  `--ngff_translation pooling` leaves only the pooling offset ((2^l − 1)/2 voxels) in the translation. The
+  array's place in the full volume (`origin_zyx`) is in `metadata.json`.
+- `metadata.json` is written last and marks the volume complete. It holds `vc_tomography_record`: every
+  `vc_tomography*` attribute (the run, its calibration, the uint8 window, the reference volume, the parts), the
+  voxel size, the origin and the shape.
+- Parts start on multiples of 2048 slices of the published array, after any z-crop. Then every shard of levels
+  0 to 5 lies inside one part and has one writer, and only levels 6 and 7 are left to `vc_tomography_assemble`.
+  A part that does not start on a level-0 shard (1024 slices) is refused.
+
+Syncing parts to S3 and assembling there:
+
+1. Sync each part only after its run has ended, when no spool or temporary files are left. Leave out the root
+   `zarr.json`, which each part writes as a bare group marker:
+   `aws s3 sync PART/volume_uint8.zarr s3://B/V.zarr --exclude zarr.json`.
+2. Copy what assemble reads into a local store: the parts' records, the arrays' metadata and level 5:
+   `aws s3 sync s3://B/V.zarr LOCAL --exclude '*' --include 'vc_tomography_parts/*' --include '*/zarr.json' --include '5/*'`.
+   Then run `vc_tomography_assemble LOCAL`.
+3. Upload levels 6 and 7 and the root `zarr.json`, then `metadata.json` last, and remove the parts' records:
+   `aws s3 sync LOCAL s3://B/V.zarr --exclude metadata.json --exclude '5/*'`, then
+   `aws s3 cp LOCAL/metadata.json s3://B/V.zarr/metadata.json`, then
+   `aws s3 rm --recursive s3://B/V.zarr/vc_tomography_parts/`.
+
 ## Choosing slices
 
 There are two modes.

@@ -30,7 +30,7 @@ using ZarrIndex = std::array<std::int64_t, 3>;   // z, y, x
 struct OmeZarrOptions {
     ZarrIndex shape{0, 0, 0};
     std::string dtype = "|u1";            // "|u1" or "<f4"
-    ZarrIndex chunks{32, 256, 256};       // capped to the shape
+    ZarrIndex chunks{32, 256, 256};       // capped to the shape (unsharded; sharded levels keep them however small)
     double voxel_size_um = 1.0;
     ZarrIndex origin{0, 0, 0};            // of the array in the full volume (z, y, x)
     int levels = 1;                       // pyramid levels (2x mean pooling above level 0)
@@ -39,6 +39,18 @@ struct OmeZarrOptions {
     std::string delta3d_preset = "fast";  // the vc-delta3d predictor: fast, medium, slow, slower or delta (not stored)
     std::string name;                     // of the multiscale image (default: the directory's name)
     std::string attrs_json;               // a JSON object whose members join "multiscales" in the group's attributes
+    int zarr_version = 2;                 // 2 or 3
+    // Zarr v3 sharding: each level's shard shape ([0] level 0's; levels past the list take the last one's). Empty:
+    // unsharded. Level 0's shards are built whole as their z-chunks come in (vcr::zarr::ShardBuilder), each written
+    // once; further levels are written a shard at a time when the writer is closed.
+    std::vector<ZarrIndex> shards;
+    std::string ngff = "0.4";             // OME-NGFF of the group's attributes: 0.4 (Zarr v2) or 0.5 (Zarr v3, under "ome")
+    // The translation of each level: the pooling offset ((2^l - 1) / 2 voxels) plus, when set, the origin (the array's
+    // place in the full volume). Unset, the origin is only in metadata.json's record.
+    bool origin_in_translation = true;
+    // Write metadata.json beside the levels, last (a reader takes the volume as complete once it is there): the
+    // reconstruction's record (vc_tomography_record()). A part's is written by assemble_parts.
+    bool metadata_json = false;
     bool overwrite = false;               // replace whatever is at the path
     int threads = 16;                     // chunk encoding / storing workers
     bool skip_empty = true;
@@ -47,7 +59,8 @@ struct OmeZarrOptions {
     // this writer stores slices [part[0], part[1]) of level 0 and the chunks of further levels that lie wholly inside
     // them, and, once closed, a record of the part (vc_tomography_parts/Z0-Z1.json, with the group's attributes);
     // assemble_parts() then writes the chunks of further levels the parts share, and the group's attributes. Parts
-    // start and end on level 0's z-chunks (the last may end with the volume). {0, 0}: the whole array, one writer.
+    // start and end on level 0's z-chunks, sharded on its shards (the last may end with the volume); a part writes
+    // the chunks or shards of a further level that lie wholly inside it. {0, 0}: the whole array, one writer.
     // An existing store at `path` is written into (its arrays must be the ones these options make).
     std::array<std::int64_t, 2> part{0, 0};
 };
@@ -90,7 +103,8 @@ class OmeZarrWriter : public BlockSink {
 // checked to be of one volume (their group attributes equal, but for the "vc_tomography" member, the run's own) and
 // not to overlap; every chunk of the further levels that does not lie wholly inside one part written from the level
 // below (level by level), then the group with the first part's attributes and "vc_tomography_parts" (each part's
-// slices and "vc_tomography" member). Only those chunks are read and written: a copy of a store too large to hold
+// slices and "vc_tomography" member), then - when the parts were written with metadata_json - metadata.json, and the
+// parts' records (vc_tomography_parts/) are removed. Sharded levels are written in whole shards. Only those chunks are read and written: a copy of a store too large to hold
 // needs the records, the arrays' metadata and the levels from first_shared_level - 1 up (plan_only: just say which
 // level that is, from the records and metadata). Slices no part covers are 0; that is an error unless allow_gaps.
 struct AssembledVolume {
@@ -98,6 +112,12 @@ struct AssembledVolume {
     int first_shared_level = 0;  // the lowest level with chunks the parts share (0: none)
     std::int64_t chunks_written = 0;  // of the further levels (written, or left out as all 0)
 };
+// The record of a reconstruction that metadata.json holds: {"vc_tomography_record": {...}} with every member of the
+// group's attributes but the OME ones ("vc_tomography", "vc_tomography_calibration", the window, the reference
+// volume, whatever the caller's attrs_json adds, and for a volume written in parts "vc_tomography_parts"), the voxel
+// size, the array's origin in the full volume (voxels, z y x) and its shape.
+std::string vc_tomography_record(const std::string& group_attrs_json, double voxel_size_um, const ZarrIndex& origin, const ZarrIndex& shape);
+
 AssembledVolume assemble_parts(const std::string& path, bool allow_gaps = false, bool plan_only = false, int threads = 16,
                                const std::function<void(const std::string&)>& log = {});
 

@@ -22,6 +22,15 @@
 //   zarr chunk from A) and the coarser levels' chunks wholly inside them, and a record of the part. Copied over each
 //   other, the parts' stores make one; vc_tomography_assemble then completes it (the levels' chunks across parts, the
 //   group's attributes). The parts must share calibration, options and window (assemble checks).
+//   Store layout: --zarr_version 3 writes Zarr v3 with OME-NGFF 0.5 attributes (default 2: v2, NGFF 0.4);
+//   --zarr_shards S0 S1 ... shards level l in cubes of S_l voxels (levels past the list: the last one), chunks are then
+//   kept at --zarr_chunks on every level, and parts start on level 0's shards; --zarr_name NAME names the multiscale
+//   image; --ngff_translation pooling leaves the origin out of the translations (only the pooling offset; default
+//   origin); --metadata_json writes metadata.json last, the reconstruction's record (by assemble for parts).
+//   The vesuvius-atlas compressed layout: --uint8_only --u8_compression vc-delta3d --u8_delta3d_preset fast (the
+//   defaults; vc-delta3d is always lossless, quant 1) --zarr_version 3 --zarr_chunks 64 64 64 --levels 8
+//   --zarr_shards 1024 1024 512 256 128 64 1024 1024 --zarr_name / --ngff_translation pooling --metadata_json, parts
+//   on multiples of 2048 slices (so levels 1-5 have one writer per shard too).
 //
 // Units: attenuation in cm^-1 by default; --set mode=legacy_reference gives the reference workflow's units (half of
 // it) and conventions. The default uint8 window is the reference one in the run's units.
@@ -112,6 +121,8 @@ const Spec& option_spec() {
                                {"stream_max_gb", 1, 'f'},
                                {"bin", 1, 'i'},
                                {"fetch_report", 1, 'f'},   {"part_of_z", 2, 'i'},      {"scans", -1, 's'},
+                               {"zarr_version", 1, 'i'},   {"zarr_shards", -1, 'i'},   {"zarr_name", 1, 's'},       {"ngff_translation", 1, 's'},
+                               {"metadata_json", 0, 'b'},
                            },
                            {{"-n", "n_slices"}},
                            "projections",
@@ -130,6 +141,8 @@ int usage() {
                  "                           [--cache_dir DIR] [--projection_store STORE.zarr] [--reduce 0|1|2|3] [--bin B] [--keep_tiles]\n"
                  "                           [--stream_dir DIR] [--stream_max_gb GIB] [--fetch_report SECONDS] [--part_of_z A B]\n"
                  "                           [--scans NAME ...]\n"
+                 "                           [--zarr_version 2|3] [--zarr_shards S0 S1 ...] [--zarr_name NAME] [--ngff_translation origin|pooling]\n"
+                 "                           [--metadata_json]\n"
                  "(see the head of tools/vc_tomography_reconstruct.cpp and docs/reconstruction.md)\n");
     return 2;
 }
@@ -137,6 +150,23 @@ int usage() {
 std::string now_iso() { return command_line::now(command_line::kIso); }
 std::string now_tag() { return command_line::now(command_line::kTag); }
 double since(std::chrono::steady_clock::time_point t0) { return command_line::seconds_since(t0); }
+
+// The store layout options every OME-Zarr output takes (--zarr_version, --zarr_shards, --zarr_name, --ngff_translation,
+// --metadata_json); the NGFF version follows the Zarr version (0.4 with v2, 0.5 with v3).
+void store_layout(const Args& a, OmeZarrOptions& o) {
+    o.zarr_version = static_cast<int>(a.number("zarr_version"));
+    if (o.zarr_version != 2 && o.zarr_version != 3) fail("--zarr_version is 2 or 3");
+    o.ngff = o.zarr_version == 3 ? "0.5" : "0.4";
+    if (a.get("zarr_shards")) {
+        if (o.zarr_version != 3) fail("--zarr_shards needs --zarr_version 3");
+        for (const int edge : a.ints("zarr_shards")) o.shards.push_back({edge, edge, edge});
+    }
+    if (a.get("zarr_name")) o.name = a.text("zarr_name");
+    const std::string translation = a.text("ngff_translation");
+    if (translation != "origin" && translation != "pooling") fail("--ngff_translation is origin or pooling");
+    o.origin_in_translation = translation == "origin";
+    o.metadata_json = a.flag("metadata_json");
+}
 
 std::string fmt(const char* f, double v) {
     char b[64];
@@ -404,6 +434,7 @@ struct Run {
                 if (in_parts) o.part = {z0 - vol0, z0 + n - vol0};
                 o.attrs_json = attrs.text();
                 o.overwrite = a.flag("overwrite");
+                store_layout(a, o);
                 return o;
             };
             if (!uint8_only)
@@ -704,6 +735,7 @@ int run_mosaic(const Args& a, const std::vector<std::string>& sets, const std::s
             zo.name = name;
             zo.attrs_json = attrs.text();
             zo.overwrite = a.flag("overwrite");
+            store_layout(a, zo);
             return zo;
         };
         std::vector<std::pair<std::string, std::unique_ptr<OmeZarrWriter>>> writers;
@@ -872,6 +904,8 @@ int run(int argc, char** argv) {
                              .set("fetch_report", Json::of(30.0))
                              .set("chunk", Json::whole_number(32))
                              .set("levels", Json::whole_number(1))
+                             .set("zarr_version", Json::whole_number(2))
+                             .set("ngff_translation", Json::of("origin"))
                              .set("compression", Json::of("none"))
                              .set("u8_compression", Json::of("vc-delta3d"))
                              .set("u8_delta3d_preset", Json::of("fast"))

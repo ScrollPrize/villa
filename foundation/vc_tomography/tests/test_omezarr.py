@@ -141,3 +141,107 @@ def test_parts_must_be_of_one_volume_and_cover_it(tmp_path):
     w.close()
     with pytest.raises(Exception, match="not of one volume"):
         assemble_parts(root)
+
+
+# The vesuvius-atlas compressed layout, scaled down: Zarr v3, chunks kept on every level, a shard shape per level,
+# NGFF 0.5 with the pooling offset only, metadata.json last.
+ATLAS = dict(chunks=(8, 8, 8), levels=4, zarr_version=3, shards=[16, 16, 8, 16], name="/", origin_in_translation=False,
+             metadata_json=True, voxel_size_um=2.0, origin_zyx=(100, 3, 5))
+
+
+def _atlas_volume():
+    rng = np.random.default_rng(11)
+    vol = (rng.random((70, 37, 29)) * 200).astype(np.uint8)
+    vol[:, :, :8] = 0                                       # empty chunks
+    vol[:16] = 0                                            # an empty row of level-0 shards
+    return vol
+
+
+def _no_spool_files(root):
+    return not [n for _, _, names in os.walk(root) for n in names if ".tmp." in n]
+
+
+@pytest.mark.parametrize("compression", ["none", "vc-delta3d"])
+def test_atlas_layout(tmp_path, compression):
+    import json
+    from vc_tomography import _core
+    if compression == "vc-delta3d" and not _core.delta3d_available():
+        pytest.skip("built without vc-delta3d")
+    vol = _atlas_volume()
+    w = OmeZarrWriter(str(tmp_path / "a.zarr"), vol.shape, np.uint8, compression=compression,
+                      attrs={"vc_tomography_calibration": {"geometry": "g"}}, **ATLAS)
+    for z0, z1 in [(40, 56), (0, 24), (56, 70), (24, 40)]:  # out of order: shards still come out in C order
+        w.write(z0, vol[z0:z1])
+    w.close()
+    v2 = OmeZarrWriter(str(tmp_path / "v2.zarr"), vol.shape, np.uint8, chunks=(8, 8, 8), levels=4, compression=compression)
+    v2.write(0, vol)
+    v2.close()
+    for level in range(4):                                  # the values of the v2 pyramid
+        n = w.level_shapes[level][0]
+        np.testing.assert_array_equal(w.read(level, 0, n), v2.read(level, 0, n))
+    root = tmp_path / "a.zarr"
+    assert _no_spool_files(root)
+    group = json.loads((root / "zarr.json").read_text())
+    assert group["zarr_format"] == 3 and group["node_type"] == "group"
+    ome = group["attributes"]["ome"]
+    assert ome["version"] == "0.5" and "version" not in ome["multiscales"][0] and ome["multiscales"][0]["name"] == "/"
+    ds = ome["multiscales"][0]["datasets"]
+    assert ds[2]["coordinateTransformations"] == [{"type": "scale", "scale": [8.0, 8.0, 8.0]},
+                                                  {"type": "translation", "translation": [3.0, 3.0, 3.0]}]
+    for level, shard in enumerate([16, 16, 8, 16]):
+        meta = json.loads((root / str(level) / "zarr.json").read_text())
+        assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [shard] * 3
+        (sharding,) = meta["codecs"]
+        assert sharding["name"] == "sharding_indexed"
+        cfg = sharding["configuration"]
+        assert cfg["chunk_shape"] == [8, 8, 8] and cfg["index_location"] == "end"
+        assert [c["name"] for c in cfg["index_codecs"]] == ["bytes", "crc32c"]
+        if compression == "vc-delta3d":
+            assert cfg["codecs"][1] == {"name": "vc-delta3d", "configuration": {"predictor": "fast", "quant": 1}}
+    assert not (root / "0" / "c" / "0" / "0" / "0").exists()     # (the empty shard row: no shards)
+    record = json.loads((root / "metadata.json").read_text())["vc_tomography_record"]
+    assert record["origin_zyx"] == [100, 3, 5] and record["voxel_size_um"] == 2.0 and record["shape_zyx"] == list(vol.shape)
+    assert record["vc_tomography_calibration"] == {"geometry": "g"}
+    if compression == "none":                               # the shards as another reader sees them
+        zarr = pytest.importorskip("zarr")
+        if int(zarr.__version__.split(".")[0]) < 3:
+            pytest.skip("zarr-python 3 reads Zarr v3")
+        g = zarr.open_group(str(root), mode="r")
+        np.testing.assert_array_equal(g["0"][:], vol)
+        np.testing.assert_array_equal(g["2"][:], v2.read(2, 0, w.level_shapes[2][0]))
+
+
+def test_atlas_layout_in_parts_is_the_volume_written_whole(tmp_path):
+    import json
+    import shutil
+    from vc_tomography import _core
+    from vc_tomography.omezarr import assemble_parts
+    compression = "vc-delta3d" if _core.delta3d_available() else "none"
+    vol = _atlas_volume()
+    opts = dict(compression=compression, attrs={"vc_tomography_calibration": {"geometry": "g"}}, **ATLAS)
+    whole = OmeZarrWriter(str(tmp_path / "whole.zarr"), vol.shape, np.uint8, **opts)
+    whole.write(0, vol)
+    whole.close()
+    with pytest.raises(Exception, match="shard"):           # parts start on level 0's shards (16 slices)
+        OmeZarrWriter(str(tmp_path / "bad.zarr"), vol.shape, np.uint8, part=(8, 32), **opts)
+    merged = tmp_path / "merged" / "a.zarr"
+    for k, (z0, z1) in enumerate([(32, 64), (0, 32), (64, 70)]):   # levels 1, 2: shards of 32 slices, inside parts
+        part = tmp_path / f"part{k}" / "a.zarr"
+        w = OmeZarrWriter(str(part), vol.shape, np.uint8, part=(z0, z1),
+                          **{**opts, "attrs": {**opts["attrs"], "vc_tomography": {"z": [z0, z1], "run": k}}})
+        w.write(z0, vol[z0:z1])
+        w.close()
+        assert not (part / "metadata.json").exists() and _no_spool_files(part)
+        shutil.copytree(part, merged, dirs_exist_ok=True)
+    assert assemble_parts(str(merged), plan_only=True)["first_shared_level"] == 3   # (level 3: one shard of 128 slices)
+    assemble_parts(str(merged))
+
+    def shards(root):
+        return {k: v for k, v in _chunk_files(root).items() if not k.endswith(("zarr.json", "metadata.json"))}
+    assert shards(merged) == shards(tmp_path / "whole.zarr")
+    assert not (merged / "vc_tomography_parts").exists()
+    got, want = (json.loads((p / "zarr.json").read_text())["attributes"] for p in (merged, tmp_path / "whole.zarr"))
+    assert got["ome"] == want["ome"]
+    record = json.loads((merged / "metadata.json").read_text())["vc_tomography_record"]
+    assert [p["z"] for p in record["vc_tomography_parts"]] == [[0, 32], [32, 64], [64, 70]]
+    assert record["origin_zyx"] == [100, 3, 5]
