@@ -98,11 +98,17 @@ def _partial_gt_valid_sup_mask(
     cos_thresh: float = 0.70,
     dphi_thresh: float = 0.25,
     pre_sampled: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    is_pseudo_sheet: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return bool supervision mask for validity loss that ignores partial-GT mid-sheet cutoffs.
 
     Collapsed or folded-back vertices (e.g. overhang rings piled onto cube walls) are never
     treated as valid continuations, so they remain supervised toward valid=0.
+
+    For pseudo-GT sheets (`is_pseudo_sheet[m] == True`), `gt_valid == False` inside the cube is
+    unverified (the teacher consensus filter may have abstained on faint/cracked/folded papyrus),
+    so negative `valid=0` supervision is restricted to high-confidence negatives (outside cube,
+    collapsed, empty air `band_p < 0.15`, or clearly wrong winding `|dphi| > 0.55 & cos < 0.35`).
     """
     m, g, _, _ = pts_grid.shape
     side = float(enc["band_p"].shape[2])
@@ -131,10 +137,19 @@ def _partial_gt_valid_sup_mask(
         dphi_p = (ph_p - phi_m.detach()[:, None]).abs()
 
     healthy = _uncollapsed_grid_mask(pts_grid, spacing)
-    continuation = healthy & (in_cube & (b_p > band_thresh) & (cos_p > cos_thresh) & (dphi_p < dphi_thresh)).reshape(
-        m, g, g
-    )
-    return gt_valid | (~continuation)
+    in_cube_g = in_cube.reshape(m, g, g)
+    b_g = b_p.reshape(m, g, g)
+    cos_g = cos_p.reshape(m, g, g)
+    dphi_g = dphi_p.reshape(m, g, g)
+    continuation = healthy & in_cube_g & (b_g > band_thresh) & (cos_g > cos_thresh) & (dphi_g < dphi_thresh)
+    sup = gt_valid | (~continuation)
+
+    if is_pseudo_sheet is not None and bool(is_pseudo_sheet.any()):
+        clear_neg = (~in_cube_g) | (~healthy) | (b_g < 0.15) | ((dphi_g > 0.55) & (cos_g < 0.35))
+        sup_pseudo = gt_valid | clear_neg
+        pm = is_pseudo_sheet.to(device=sup.device, dtype=torch.bool)[:, None, None]
+        sup = torch.where(pm, sup_pseudo, sup)
+    return sup
 
 
 @torch.no_grad()
@@ -315,6 +330,7 @@ def surface_decoder_loss(
     tail_frac: float = 0.15,
     spacing_deadzone_frac: float = 0.0,
     out_gt_valid_allow: list[torch.Tensor] | None = None,
+    is_pseudo_sheet: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -384,6 +400,7 @@ def surface_decoder_loss(
         sup_c = _partial_gt_valid_sup_mask(
             pred["pts_17"], gt_valid_c, enc, cube_idx, pred["phi_m"], pred["emb_m"],
             spacing=spacing * 2.0,
+            is_pseudo_sheet=is_pseudo_sheet,
         )
         sup_steps = []
         for idx, ps in enumerate(pts_steps):
@@ -392,6 +409,7 @@ def surface_decoder_loss(
                     _partial_gt_valid_sup_mask(
                         ps, gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
                         spacing=spacing, pre_sampled=(b_p, cos_p, dphi_p),
+                        is_pseudo_sheet=is_pseudo_sheet,
                     )
                 )
             else:
@@ -399,6 +417,7 @@ def surface_decoder_loss(
                     _partial_gt_valid_sup_mask(
                         ps, gt_valid_33, enc, cube_idx, pred["phi_m"], pred["emb_m"],
                         spacing=spacing,
+                        is_pseudo_sheet=is_pseudo_sheet,
                     )
                 )
         sup_f = sup_steps[-1]

@@ -1282,3 +1282,42 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     assert int(sample["code"].sum().item()) == 0
     assert int(sample["pts_valid"].sum().item()) >= 32
     assert sample["gt_pts_33"].shape[0] >= 1 and sample["gt_pts_33"].shape[1:] == (17, 17, 3)
+
+    # 4) Pseudo-GT validity supervision mask ignores uncertain/faint missed sheet spots (band_p in [0.15, 0.60])
+    #    while still supervising clear negatives (air < 0.15, wrong winding, out-of-cube) toward valid=0
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _partial_gt_valid_sup_mask
+
+    anc_m = torch.tensor([[32.0, 32.0, 32.0]])
+    frm_m = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    pts_g = make_plane_grid_torch(anc_m, frm_m, grid_size=5, spacing=4.0)  # all healthy & inside [0, 63]^3
+    gt_v = torch.zeros((1, 5, 5), dtype=torch.bool)
+    gt_v[0, 2, 2] = True  # verified positive
+    # Put 4 distinct test zones in pre_sampled (b_p, cos_p, dphi_p):
+    #   (2,2): gt_valid=True -> must be supervised
+    #   (2,3): faint/missed sheet (b=0.30, cos=0.55, dphi=0.20) -> IGNORED on pseudo, supervised on real
+    #   (1,1): empty air (b=0.05, cos=0.50, dphi=0.10) -> supervised as negative on both
+    #   (3,3): wrong winding (b=0.90, cos=0.10, dphi=1.00) -> supervised as negative on both
+    b_p = torch.full((1, 25), 0.30)
+    cos_p = torch.full((1, 25), 0.55)
+    dphi_p = torch.full((1, 25), 0.20)
+    b_p[0, 1 * 5 + 1] = 0.05
+    b_p[0, 3 * 5 + 3] = 0.90
+    cos_p[0, 3 * 5 + 3] = 0.10
+    dphi_p[0, 3 * 5 + 3] = 1.00
+    enc_dummy = {"band_p": torch.zeros((1, 1, 64, 64, 64))}
+    cidx = torch.zeros(1, dtype=torch.long)
+    phi_m = torch.zeros(1)
+    emb_m = torch.zeros((1, 16))
+    sup_real = _partial_gt_valid_sup_mask(
+        pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0,
+        pre_sampled=(b_p, cos_p, dphi_p), is_pseudo_sheet=torch.tensor([False]),
+    )
+    sup_pseudo = _partial_gt_valid_sup_mask(
+        pts_g, gt_v, enc_dummy, cidx, phi_m, emb_m, spacing=4.0,
+        pre_sampled=(b_p, cos_p, dphi_p), is_pseudo_sheet=torch.tensor([True]),
+    )
+    assert bool(sup_pseudo[0, 2, 2]) is True
+    assert bool(sup_real[0, 2, 3]) is True
+    assert bool(sup_pseudo[0, 2, 3]) is False, "Faint/missed pseudo-GT vertex must NOT be penalized as valid=0!"
+    assert bool(sup_pseudo[0, 1, 1]) is True, "Empty air (band_p < 0.15) must remain supervised as valid=0"
+    assert bool(sup_pseudo[0, 3, 3]) is True, "Wrong winding must remain supervised as valid=0"

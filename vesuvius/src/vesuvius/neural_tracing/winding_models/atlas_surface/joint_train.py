@@ -594,6 +594,16 @@ class _JointDDPModule(nn.Module):
 
             if m_gt > 0:
                 pred_gt = _slice_pred(pred_all, slice(0, m_gt))
+                scrolls_b = batch.get("scroll", [])
+                cidx_cpu = batch["cube_idx"].tolist()
+                is_pseudo_sheet = torch.tensor(
+                    [
+                        (0 <= int(ci) < len(scrolls_b)) and str(scrolls_b[int(ci)]).startswith("pseudo:")
+                        for ci in cidx_cpu
+                    ],
+                    dtype=torch.bool,
+                    device=device,
+                )
                 l_surf, m_surf = surface_decoder_loss(
                     pred_gt, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
                     spacing=float(cfg["spacing"]),
@@ -603,6 +613,7 @@ class _JointDDPModule(nn.Module):
                     tail_frac=float(cfg.get("tail_frac", 0.15)),
                     spacing_deadzone_frac=spacing_dz,
                     out_gt_valid_allow=gt_valid_allow_box,
+                    is_pseudo_sheet=is_pseudo_sheet,
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
