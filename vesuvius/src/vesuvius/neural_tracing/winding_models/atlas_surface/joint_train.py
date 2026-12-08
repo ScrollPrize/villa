@@ -26,7 +26,7 @@ import torch
 from torch import nn
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from vc_reader import tifxyz
 from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import (
@@ -220,6 +220,8 @@ def run_joint_validation(
     spacing: float = 4.0,
     mask_partial_gt_valid: bool = True,
     residual_val_pass: bool = False,
+    use_closest_point_fine: bool = False,
+    tangent_weight: float = 0.5,
 ) -> dict[str, float]:
     model.eval()
     sums: dict[str, float] = {}
@@ -270,6 +272,8 @@ def run_joint_validation(
             l_s, m_s = surface_decoder_loss(
                 pred, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
                 spacing=spacing, mask_partial_gt_valid=mask_partial_gt_valid,
+                use_closest_point_fine=use_closest_point_fine,
+                tangent_weight=tangent_weight,
             )
             m_s["surf_loss"] = l_s.detach()
             metric_dicts.append(m_s)
@@ -603,6 +607,8 @@ class _JointDDPModule(nn.Module):
                     tail_frac=float(cfg.get("tail_frac", 0.15)),
                     spacing_deadzone_frac=spacing_dz,
                     out_gt_valid_allow=gt_valid_allow_box,
+                    use_closest_point_fine=bool(cfg.get("use_closest_point_fine", False)),
+                    tangent_weight=float(cfg.get("tangent_weight", 0.5)),
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
@@ -764,8 +770,15 @@ def main() -> None:
             multiview_fraction=0.0,
             unlabeled_fraction=0.0,
         )
+        # Deterministically stride across ALL validation windows (all scrolls) instead of only the first N
+        n_val_target = min(len(val_ds), int(cfg["val_batches"]) * int(cfg["batch"]))
+        if 0 < n_val_target < len(val_ds):
+            val_indices = np.linspace(0, len(val_ds) - 1, n_val_target, dtype=int).tolist()
+            val_ds_eval = Subset(val_ds, val_indices)
+        else:
+            val_ds_eval = val_ds
         val_loader = DataLoader(
-            val_ds,
+            val_ds_eval,
             batch_size=int(cfg["batch"]),
             shuffle=False,
             num_workers=int(cfg["val_workers"]),
@@ -813,14 +826,19 @@ def main() -> None:
 
     start_step = 0
     best_err_n = 999.0
+    resumed_opt_state: dict | None = None
+    resumed_ema_state: dict | None = None
     if cfg.get("resume") and Path(cfg["resume"]).is_file():
         ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
         missing_ext = model.load_joint_resume_state_dict(ck["model"])
         start_step = int(ck.get("step", 0))
         best_err_n = float(ck.get("best_err_n", 999.0))
+        resumed_opt_state = ck.get("opt")
+        resumed_ema_state = ck.get("ema")
         if is_main:
             ext_note = f" (+{len(missing_ext)} zero-init extension tensors)" if missing_ext else ""
-            print(f"Resumed joint model from {cfg['resume']} at step {start_step}{ext_note}", flush=True)
+            opt_note = " + opt state" if resumed_opt_state is not None else " (no opt state in ckpt)"
+            print(f"Resumed joint model from {cfg['resume']} at step {start_step}{ext_note}{opt_note}", flush=True)
 
     # Track EMA over all params that will ever be trained (surface head + winding heads + decoder + last 4 ViT)
     model.freeze_encoder = False
@@ -829,12 +847,11 @@ def main() -> None:
     if device.type == "cuda" and bool(cfg.get("channels_last_3d", True)):
         model.enable_channels_last_3d()
     ema = _EMA(model, decay=float(cfg["ema"]))
-    if cfg.get("resume") and Path(cfg["resume"]).is_file():
-        ck = torch.load(cfg["resume"], map_location="cpu", weights_only=False)
-        if "ema" in ck:
-            for k, v in ck["ema"].items():
-                if k in ema.shadow and ema.shadow[k].shape == v.shape:
-                    ema.shadow[k].copy_(v.to(device=device, dtype=torch.float32))
+    if resumed_ema_state is not None:
+        for k, v in resumed_ema_state.items():
+            if k in ema.shadow and ema.shadow[k].shape == v.shape:
+                ema.shadow[k].copy_(v.to(device=device, dtype=torch.float32))
+        resumed_ema_state = None
 
     if bool(cfg.get("compile_encoder", False)):
         model.enable_encoder_compile()
@@ -907,6 +924,8 @@ def main() -> None:
             spacing=float(cfg["spacing"]),
             mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
             residual_val_pass=bool(cfg.get("residual_val_pass", False)),
+            use_closest_point_fine=bool(cfg.get("use_closest_point_fine", False)),
+            tangent_weight=float(cfg.get("tangent_weight", 0.5)),
         )
         ema.restore(model, backup)
         print(
@@ -945,15 +964,42 @@ def main() -> None:
     for phase_mode, p_start, p_end in phases:
         phase_len = p_end - p_start
         ddp_runner, opt, trainable, base_lrs = configure_phase(phase_mode, phase_len)
-        warmup = min(int(cfg["warmup"]), max(phase_len // 4, 1))
+
+        restored_opt = False
+        if resumed_opt_state is not None:
+            saved_pgs = resumed_opt_state.get("param_groups", [])
+            if len(saved_pgs) == len(opt.param_groups) and all(
+                len(sg["params"]) == len(pg["params"]) for sg, pg in zip(saved_pgs, opt.param_groups)
+            ):
+                opt.load_state_dict(resumed_opt_state)
+                for pg, blr in zip(opt.param_groups, base_lrs):
+                    pg["lr"] = blr
+                restored_opt = True
+                if is_main:
+                    print(f"Restored AdamW optimizer state cleanly for phase={phase_mode}", flush=True)
+            resumed_opt_state = None
+
+        # Anchor cosine schedule to global phase span [sched_start, p_end] so resumes never reset decay!
+        if phase_mode == "warmup_winding_heads":
+            sched_start = 0
+        elif phase_mode == "freeze_encoder":
+            sched_start = warmup_heads_until
+        else:
+            sched_start = freeze_until
+        sched_len = max(p_end - sched_start, 1)
+        warmup = min(int(cfg["warmup"]), max(sched_len // 4, 1))
+        # If resuming mid-phase from a legacy checkpoint without saved opt state, use a brief 100-step cold-Adam ramp
+        cold_ramp = 100 if (p_start > sched_start and not restored_opt) else 0
 
         for step in range(p_start + 1, p_end + 1):
-            local_s = step - p_start - 1
-            if local_s < warmup:
-                scale = float(local_s + 1) / max(warmup, 1)
+            global_s = step - sched_start - 1
+            if global_s < warmup:
+                scale = float(global_s + 1) / max(warmup, 1)
             else:
-                prog = (local_s - warmup) / max(phase_len - warmup, 1)
+                prog = (global_s - warmup) / max(sched_len - warmup, 1)
                 scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+            if cold_ramp > 0 and (step - p_start) <= cold_ramp:
+                scale *= float(step - p_start) / float(cold_ramp)
             for pg, blr in zip(opt.param_groups, base_lrs):
                 pg["lr"] = blr * scale
 
@@ -1014,11 +1060,13 @@ def main() -> None:
 
             if step % int(cfg["val_every"]) == 0:
                 if is_main:
-                    # Persist checkpoint BEFORE validation/plotting so no training work is ever lost
+                    # Persist checkpoint + optimizer state BEFORE validation/plotting so no work is ever lost
+                    opt_sd = opt.state_dict()
                     pre_payload = {
                         "step": step,
                         "model": model.state_dict(),
                         "ema": {k: v.cpu() for k, v in ema.shadow.items()},
+                        "opt": opt_sd,
                         "best_err_n": best_err_n,
                         "cfg": cfg,
                     }
@@ -1033,6 +1081,8 @@ def main() -> None:
                         spacing=float(cfg["spacing"]),
                         mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
                         residual_val_pass=bool(cfg.get("residual_val_pass", False)),
+                        use_closest_point_fine=bool(cfg.get("use_closest_point_fine", False)),
+                        tangent_weight=float(cfg.get("tangent_weight", 0.5)),
                     )
                     ema.restore(model, backup)
                     print(
@@ -1051,6 +1101,7 @@ def main() -> None:
                         "step": step,
                         "model": model.state_dict(),
                         "ema": {k: v.cpu() for k, v in ema.shadow.items()},
+                        "opt": opt_sd,
                         "best_err_n": min(best_err_n, vm.get("err_n", 999.0)),
                         "val": vm,
                         "cfg": cfg,

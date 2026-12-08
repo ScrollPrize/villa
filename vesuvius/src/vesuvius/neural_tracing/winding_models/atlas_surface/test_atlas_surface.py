@@ -1312,3 +1312,27 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     du_len = float(np.linalg.norm(pts_res[7, 6] - pts_res[6, 6]))
     dv_len = float(np.linalg.norm(pts_res[6, 7] - pts_res[6, 6]))
     assert abs(du_len - 4.0) < 0.15 and abs(dv_len - 4.0) < 0.15, f"Pinched quad distorted spacing: du={du_len}, dv={dv_len}"
+
+    # 6) Local closest-point surface loss gives ~0 normal error under pure tangential slide along a curved cylinder,
+    #    while accurately measuring true 2.0-vx radial off-surface error
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _local_closest_surface_loss
+
+    g_cyl = 17
+    rad = 60.0
+    ang = torch.linspace(-0.4, 0.4, g_cyl)  # arc spacing ~3.0 vx
+    zv = torch.linspace(20.0, 68.0, g_cyl)
+    aa, zz = torch.meshgrid(ang, zv, indexing="ij")
+    gt_cyl = torch.stack([zz, rad * aa.sin() + 64.0, rad * aa.cos() + 20.0], dim=-1)[None]
+    gn_cyl = torch.stack([torch.zeros_like(aa), aa.sin(), aa.cos()], dim=-1)[None]
+    val_cyl = torch.ones((1, g_cyl, g_cyl), dtype=torch.bool)
+
+    # Pure tangential slide (+4.0 vx along cylinder arc) -> on-surface, err_n must be < 0.05 vx!
+    aa_slide = aa + (4.0 / rad)
+    pred_slide = torch.stack([zz, rad * aa_slide.sin() + 64.0, rad * aa_slide.cos() + 20.0], dim=-1)[None]
+    _, en_slide, _, _ = _local_closest_surface_loss(pred_slide, gt_cyl, val_cyl, gn_cyl, tangent_weight=0.05)
+    assert float(en_slide.item()) < 0.05, f"Tangential slide gave false normal err={en_slide.item()}"
+
+    # Radial 2.0-vx off-surface shift -> must measure ~2.0 vx!
+    pred_off = gt_cyl + 2.0 * gn_cyl
+    _, en_off, _, _ = _local_closest_surface_loss(pred_off, gt_cyl, val_cyl, gn_cyl, tangent_weight=0.05)
+    assert abs(float(en_off.item()) - 2.0) < 0.05, f"Expected 2.0 vx off-surface err, got {en_off.item()}"

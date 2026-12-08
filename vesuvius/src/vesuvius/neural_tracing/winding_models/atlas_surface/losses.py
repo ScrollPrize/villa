@@ -196,6 +196,84 @@ def _decomposed_vertex_loss(
     return loss, err_n, err_3d
 
 
+def _local_closest_surface_loss(
+    pred: torch.Tensor,
+    gt: torch.Tensor,
+    valid: torch.Tensor,
+    gt_n: torch.Tensor,
+    *,
+    window: int = 7,
+    normal_weight: float = 2.5,
+    tangent_weight: float = 0.05,
+    beta: float = 0.75,
+    vertex_weights: torch.Tensor | None = None,
+    tail_weight: float = 0.0,
+    tail_frac: float = 0.15,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Local-window closest-point normal loss removing unobservable in-plane rim stretch noise.
+
+    For each valid vertex (u, v), finds the nearest valid GT vertex k* inside its local
+    window x window neighborhood (default 7x7 = +-15 vx, preventing cross-fold jumps) and
+    penalizes the point-to-plane normal distance |(pred - gt_k*) . gt_n_k*|, with a small
+    tangent anchor relative to indexed gt[u, v]. Returns (loss, err_n_mean, err_3d_mean, n_err_abs_map).
+    """
+    m, g, h, _ = pred.shape
+    pad = window // 2
+    k2 = window * window
+    # Unfold local (window x window) GT neighborhoods without O(N^2) cdist
+    gt_u = F.unfold(gt.permute(0, 3, 1, 2).float(), kernel_size=window, padding=pad).reshape(m, 3, k2, g, h)
+    gn_u = F.unfold(gt_n.permute(0, 3, 1, 2).float(), kernel_size=window, padding=pad).reshape(m, 3, k2, g, h)
+    gv_u = (
+        F.unfold(valid[:, None].float(), kernel_size=window, padding=pad).reshape(m, k2, g, h) > 0.5
+    )
+
+    p_det = pred.detach().float().permute(0, 3, 1, 2)[:, :, None, :, :]  # (M, 3, 1, G, H)
+    d2 = (gt_u - p_det).square().sum(dim=1)  # (M, K2, G, H)
+    d2 = d2.masked_fill(~gv_u, 1e12)
+    best_k = d2.argmin(dim=1, keepdim=True)  # (M, 1, G, H)
+    best_k3 = best_k[:, None].expand(m, 3, 1, g, h)
+    gt_near = gt_u.gather(2, best_k3)[:, :, 0].permute(0, 2, 3, 1).to(dtype=pred.dtype)
+    gn_near = gn_u.gather(2, best_k3)[:, :, 0].permute(0, 2, 3, 1).to(dtype=pred.dtype)
+    has_near = gv_u.any(dim=1)
+    gt_near = torch.where(has_near[..., None], gt_near, gt)
+    gn_near = torch.where(has_near[..., None], gn_near, gt_n)
+
+    v = valid.to(dtype=pred.dtype)
+    v_sum = v.sum().clamp_min(1.0)
+    zero3 = torch.zeros_like(pred)
+    diff_near = torch.where(valid[..., None], pred - gt_near, zero3)
+    n_near = torch.where(valid[..., None], gn_near, zero3)
+    n_err = (diff_near * n_near).sum(dim=-1)
+
+    diff_idx = torch.where(valid[..., None], pred - gt, zero3)
+    n_idx = torch.where(valid[..., None], gt_n, zero3)
+    t_vec = diff_idx - (diff_idx * n_idx).sum(dim=-1, keepdim=True) * n_idx
+    t_err = (t_vec.square().sum(dim=-1) + 1e-8).sqrt()
+
+    loss_n_elem = F.smooth_l1_loss(n_err, torch.zeros_like(n_err), beta=beta, reduction="none")
+    loss_t_elem = F.smooth_l1_loss(t_err, torch.zeros_like(t_err), beta=2.0, reduction="none")
+    if vertex_weights is not None:
+        vw = torch.where(valid, vertex_weights.to(dtype=pred.dtype), torch.zeros_like(v))
+        w_sum = vw.sum().clamp_min(1.0)
+        loss_n = (loss_n_elem * vw).sum() / w_sum
+        loss_t = (loss_t_elem * vw).sum() / w_sum
+    else:
+        loss_n = (loss_n_elem * v).sum() / v_sum
+        loss_t = (loss_t_elem * v).sum() / v_sum
+
+    if tail_weight > 0.0 and valid.any():
+        ln_v = loss_n_elem[valid]
+        if ln_v.numel() >= 4:
+            k = max(1, int(round(ln_v.numel() * float(tail_frac))))
+            loss_n = loss_n + float(tail_weight) * torch.topk(ln_v, k=k, largest=True).values.mean()
+
+    loss = normal_weight * loss_n + tangent_weight * loss_t
+    err_3d = ((diff_near.square().sum(dim=-1) + 1e-8).sqrt() * v).sum().detach() / v_sum.detach()
+    n_err_abs_map = n_err.abs().detach().float()
+    err_n = (n_err_abs_map * v.float()).sum() / v_sum.detach().float()
+    return loss, err_n, err_3d, n_err_abs_map
+
+
 def _grid_regularization(
     pts: torch.Tensor,
     valid: torch.Tensor,
@@ -296,6 +374,8 @@ def surface_decoder_loss(
     tail_frac: float = 0.15,
     spacing_deadzone_frac: float = 0.0,
     out_gt_valid_allow: list[torch.Tensor] | None = None,
+    use_closest_point_fine: bool = False,
+    tangent_weight: float = 0.5,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -328,6 +408,7 @@ def surface_decoder_loss(
 
     l_pc, en_c, e3_c = _decomposed_vertex_loss(
         pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
+        tangent_weight=min(float(tangent_weight), 0.20) if use_closest_point_fine else float(tangent_weight),
         beta=1.5, vertex_weights=vw_c, tail_weight=tail_weight * 0.5, tail_frac=tail_frac,
     )
 
@@ -390,6 +471,7 @@ def surface_decoder_loss(
         for p_aux in pts_c_aux:
             l_pa, _, _ = _decomposed_vertex_loss(
                 p_aux, gt_pts_c, gt_valid_c, gt_n_c,
+                tangent_weight=min(float(tangent_weight), 0.20) if use_closest_point_fine else float(tangent_weight),
                 beta=1.5, vertex_weights=vw_c, tail_weight=0.0, tail_frac=tail_frac,
             )
             total = total + aux_w * l_pa
@@ -399,15 +481,29 @@ def surface_decoder_loss(
                 total = total + (aux_w * overhang_weight) * _masked_mean(ov_a_loss, gt_out_c)
     en_f = pts_final.new_zeros(())
     e3_f = pts_final.new_zeros(())
+    n_err_abs_final: torch.Tensor | None = None
     for idx in range(n_ref):
         is_last = (idx == n_ref - 1)
-        l_ps, en_s, e3_s = _decomposed_vertex_loss(
-            pts_steps[idx], gt_pts_33, gt_valid_33, gt_n_f,
-            beta=stage_betas[idx],
-            vertex_weights=vw_f,
-            tail_weight=tail_weight if is_last else tail_weight * 0.5,
-            tail_frac=tail_frac,
-        )
+        if use_closest_point_fine:
+            l_ps, en_s, e3_s, n_map_s = _local_closest_surface_loss(
+                pts_steps[idx], gt_pts_33, gt_valid_33, gt_n_f,
+                tangent_weight=float(tangent_weight),
+                beta=stage_betas[idx],
+                vertex_weights=vw_f,
+                tail_weight=tail_weight if is_last else tail_weight * 0.5,
+                tail_frac=tail_frac,
+            )
+            if is_last:
+                n_err_abs_final = n_map_s
+        else:
+            l_ps, en_s, e3_s = _decomposed_vertex_loss(
+                pts_steps[idx], gt_pts_33, gt_valid_33, gt_n_f,
+                tangent_weight=float(tangent_weight),
+                beta=stage_betas[idx],
+                vertex_weights=vw_f,
+                tail_weight=tail_weight if is_last else tail_weight * 0.5,
+                tail_frac=tail_frac,
+            )
         l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33, sup_mask=sup_steps[idx])
         total = total + stage_p_w[idx] * l_ps + stage_v_w[idx] * l_vs
         if overhang_weight > 0.0:
@@ -453,7 +549,10 @@ def surface_decoder_loss(
     ignored_frac = (~sup_f).float().mean() if sup_f is not None else pts_final.new_zeros(())
 
     if gt_valid_33.any():
-        n_err_abs = ((pts_final.detach() - gt_pts_33) * gt_n_f).sum(dim=-1).abs()[gt_valid_33].float()
+        if n_err_abs_final is not None:
+            n_err_abs = n_err_abs_final[gt_valid_33]
+        else:
+            n_err_abs = ((pts_final.detach() - gt_pts_33) * gt_n_f).sum(dim=-1).abs()[gt_valid_33].float()
         en_p50 = n_err_abs.median()
         en_p90 = torch.quantile(n_err_abs, 0.90)
         en_p95 = torch.quantile(n_err_abs, 0.95)
