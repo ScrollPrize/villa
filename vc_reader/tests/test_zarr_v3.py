@@ -3836,6 +3836,108 @@ class V3RemoteTests(RemoteFixtureCase):
                         release.set()
                         self.server.request_hook = None
 
+    def test_reader_keeps_the_index_when_the_shard_changes_between_ranges(self):
+        """The shard changes while a read has two ranges A and B of one shard visit out, with the
+        shard's index kept from an earlier visit. B is refused with HTTP 412 and cannot be read
+        again with a refreshed index, because the read has used A: in 'committed', A is used
+        before B is refused; in 'refresh_refused', B is refused first and A is used before the
+        refresh would start; 'per_chunk' is 'committed' for chunks over 512 KiB, which are read
+        one by one. The read fails, and the same reader keeps failing on the index it used,
+        without reading an index."""
+        for case in ('committed', 'refresh_refused', 'per_chunk'):
+            with self.subTest(case=case):
+                name = f'keep-index-two-ranges-{case}'
+                if case == 'per_chunk':
+                    chunk, per_shard, crop_chunks, warm = (64, 64, 130), 3, (0, 1), (2, 3)
+                else:
+                    chunk, per_shard, crop_chunks, warm = (4, 4, 4), 64, (0, 2), (40, 64)
+                cz, cy, cx = chunk
+                data = np.empty((cz, cy, cx * per_shard * 2), dtype=np.uint8)
+                for j in range(per_shard * 2):
+                    data[:, :, cx * j:cx * (j + 1)] = j % 251 + 1
+                write_custom_shard_array(self.root / name, data, chunk, (cz, cy, cx * per_shard))
+                write_custom_shard_array(self.root / (name + '-new'), (data % 250) + 2, chunk,
+                                         (cz, cy, cx * per_shard))
+                replacement = (self.root / (name + '-new') / 'c/0/0/0').read_bytes()
+                shard = self.root / name / 'c/0/0/0'
+                crop = [np.s_[:, :, cx * j:cx * (j + 1)] for j in crop_chunks]
+                url = self.url + '/' + name
+                requests, ranges, state = [], [], {}
+                lock = threading.Lock()
+                b_arrived, a_answered, b_refused = threading.Event(), threading.Event(), threading.Event()
+
+                def record(handler):
+                    if handler.path == f'/{name}/c/0/0/0':
+                        requests.append((handler.headers.get('Range'), handler.headers.get('If-Match')))
+                    return False
+
+                def two_ranges(handler):
+                    record(handler)
+                    if handler.path != f'/{name}/c/0/0/0' or not handler.headers.get('If-Match') or \
+                            self._range_start(handler) is None:
+                        return False
+                    with lock:
+                        ranges.append(handler.headers['Range'])
+                        role = 'AB'[len(ranges) - 1] if len(ranges) <= 2 else None
+                    if role == 'B':
+                        b_arrived.set()
+                        if case != 'refresh_refused':
+                            state['a_used'] = a_answered.wait(timeout=10)
+                            time.sleep(0.5)  # the read uses A before B is refused
+                        shard.write_bytes(replacement)
+                        handler.send_error(412)
+                        b_refused.set()
+                        return True
+                    if role != 'A':
+                        return False
+                    current = shard.read_bytes()
+                    if case == 'refresh_refused':
+                        first, last = handler.headers['Range'].removeprefix('bytes=').split('-')
+                        body = current[int(first):int(last) + 1]
+                        handler.send_response(206)
+                        handler.send_header('ETag', '"' + hashlib.sha256(current).hexdigest() + '"')
+                        handler.send_header('Content-Range', f'bytes {first}-{last}/{len(current)}')
+                        handler.send_header('Content-Length', str(len(body)))
+                        handler.end_headers()
+                        handler.wfile.write(body[:1])
+                        handler.wfile.flush()
+                        state['b_refused_first'] = b_refused.wait(timeout=10)
+                        time.sleep(0.5)  # the read takes B's refusal before it uses A
+                        handler.wfile.write(body[1:])
+                    else:
+                        state['b_out_with_a'] = b_arrived.wait(timeout=2)
+                        self._send_range(handler, current)
+                        a_answered.set()
+                    return True
+
+                try:
+                    with self._open_cached(url, 'slab', self.cache / name, None, 4) as reader:
+                        self.server.request_hook = record
+                        for j in warm:  # shard 0 outside the crop, then shard 1: shard 0's index is kept
+                            reader[:, :, cx * j:cx * (j + 1)]
+                        self.server.request_hook = two_ranges
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            reader.read_many(crop)
+                        self.assertEqual(len(ranges), 2)
+                        if case == 'refresh_refused':
+                            self.assertTrue(state['b_refused_first'])
+                        else:
+                            self.assertTrue(state['a_used'])
+                        if case == 'per_chunk':  # B was requested before the read used A
+                            self.assertTrue(state['b_out_with_a'])
+                        self.server.request_hook = record
+                        for _ in range(2):
+                            del requests[:]
+                            with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                reader.read_many(crop)
+                            self.assertNotEqual(requests, [])
+                            self.assertTrue(all(tag for _, tag in requests))  # no index read
+                finally:
+                    b_arrived.set()
+                    a_answered.set()
+                    b_refused.set()
+                    self.server.request_hook = None
+
     def test_batched_read_serves_compatible_late_fills_while_the_shard_is_denied(self):
         """The unchanged shard: the 33rd chunk is cached by another reader while the first two
         payload ranges are paused, or before the read starts. The source then serves exactly the
