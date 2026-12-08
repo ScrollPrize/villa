@@ -29,8 +29,8 @@ private:
 };
 
 constexpr int threads = 256;
-// Elements reduced by one thread; the partial results are combined on the host in order.
-constexpr int64_t grain = 256;
+// Elements reduced by one thread, and of those results again by one thread; what is left is combined on the host, in order.
+constexpr int64_t fine = 32, grain = 256;
 unsigned blocks(int64_t count) { return unsigned((count + threads - 1) / threads); }
 
 template<class F> __global__ void eachKernel(F f, int64_t count)
@@ -38,7 +38,7 @@ template<class F> __global__ void eachKernel(F f, int64_t count)
     const int64_t n = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (n < count) f(n);
 }
-template<class F> __global__ void reduceKernel(F f, int64_t count, double* partial, bool least)
+template<class F> __global__ void reduceKernel(F f, int64_t count, int64_t grain, double* partial, bool least)
 {
     const int64_t t = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, first = t * grain;
     if (first >= count) return;
@@ -52,7 +52,7 @@ template<class F> __global__ void reduceKernel(F f, int64_t count, double* parti
 
 struct CudaBackend {
     template<class T> using Array = Buffer<T>;
-    Buffer<double> partial;
+    Buffer<double> partial, combined;
     std::vector<double> hostPartial;
 
     template<class T> Array<T> array(int64_t count) const { return Array<T>(size_t(count)); }
@@ -74,11 +74,13 @@ struct CudaBackend {
         if (count > 0) eachKernel<<<blocks(count), threads>>>(f, count);
     }
     template<class F> std::vector<double>& reduce(int64_t count, const F& f, bool least) {
-        const size_t partials = size_t((count + grain - 1) / grain);
-        if (partial.size() < partials) partial = Buffer<double>(partials);
-        reduceKernel<<<blocks(int64_t(partials)), threads>>>(f, count, partial.data(), least);
+        const size_t firsts = size_t((count + fine - 1) / fine), partials = (firsts + size_t(grain) - 1) / size_t(grain);
+        if (partial.size() < firsts) partial = Buffer<double>(firsts);
+        if (combined.size() < partials) combined = Buffer<double>(partials);
+        reduceKernel<<<blocks(int64_t(firsts)), threads>>>(f, count, fine, partial.data(), least);
+        reduceKernel<<<blocks(int64_t(partials)), threads>>>(Value{partial.data()}, int64_t(firsts), grain, combined.data(), least);
         hostPartial.resize(partials);
-        check(cudaMemcpy(hostPartial.data(), partial.data(), partials * sizeof(double), cudaMemcpyDeviceToHost), "winding field kernels");
+        check(cudaMemcpy(hostPartial.data(), combined.data(), partials * sizeof(double), cudaMemcpyDeviceToHost), "winding field kernels");
         return hostPartial;
     }
     template<class F> double sum(int64_t count, const F& f) {
