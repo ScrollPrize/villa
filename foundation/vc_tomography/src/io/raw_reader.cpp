@@ -1076,10 +1076,12 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
     if (out_stride < static_cast<std::size_t>(nrows) * C) throw Error("RawReader: output stride is too small");
     const int nt = n_threads > 0 ? n_threads : std::min(32, omp_get_max_threads());
     // The stored rows of every bin of the request, read by several streams at once: each takes the next batch of
-    // frames (about 32 MiB of stored rows), reads it and bins it into `out`, then takes the next. One stream with a
-    // large batch waited for the slowest request of every batch with the others idle (0.2-0.5 GB/s from S3 with
-    // 32 requests a batch); independent streams keep the connections busy. VC_TOMOGRAPHY_BIN_STREAMS (default 8)
-    // and VC_TOMOGRAPHY_BIN_BATCH_MB (default 32) set them; 1 and 256 give the former behaviour.
+    // frames (about 8 MiB of stored rows, one frame at bin 8), reads it and bins it into `out`, then takes the next.
+    // One stream with a large batch waited for the slowest request of every batch with the others idle (0.2-0.5 GB/s
+    // from S3); independent streams keep the connections busy. PHerc1482 8.139 um, bin 8, one chunk of 128 (44 GB):
+    // 1 x 256 MiB 170-193 s, 8 x 32 MiB 118 s, 16 x 16 MiB 102 s, 32 x 8 MiB 57 s, 64 x 8 MiB 37 s (up to 2.2 GB/s),
+    // all with identical output. VC_TOMOGRAPHY_BIN_STREAMS (default 64) and VC_TOMOGRAPHY_BIN_BATCH_MB (default 8)
+    // set them; 1 and 256 give the former behaviour.
     auto env_int = [](const char* name, long fallback, long lo, long hi) {
         if (const char* e = std::getenv(name); e && *e) {
             char* end = nullptr;
@@ -1089,10 +1091,10 @@ void RawReader::read_binned(const int32_t* file_index, const int32_t* frame_inde
         return fallback;
     };
     const std::size_t stored_frame = static_cast<std::size_t>(nrows) * B * static_cast<std::size_t>(cols_);
-    const std::size_t batch_bytes = static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_BATCH_MB", 32, 1, 4096)) << 20;
+    const std::size_t batch_bytes = static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_BATCH_MB", 8, 1, 4096)) << 20;
     const std::size_t batch = std::max<std::size_t>(1, batch_bytes / (stored_frame * sizeof(T)));
     const std::size_t n_batches = (n + batch - 1) / batch;
-    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_STREAMS", 8, 1, 64))));
+    const int streams = static_cast<int>(std::min<std::size_t>(n_batches, static_cast<std::size_t>(env_int("VC_TOMOGRAPHY_BIN_STREAMS", 64, 1, 64))));
     const int nt_stream = std::max(1, nt / streams);
     std::atomic<std::size_t> next{0};
     std::atomic<bool> failed{false};
