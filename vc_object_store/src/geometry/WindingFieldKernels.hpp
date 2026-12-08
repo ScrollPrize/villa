@@ -244,9 +244,12 @@ struct Focus {
 struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1;
                  const float* straight = nullptr; int64_t reach = 1; double along = 0;
                  // The change of the curvature: see changeApply.
-                 double change = 0; const uint8_t* has = nullptr; const double* wide = nullptr; const float* wide32 = nullptr; };
+                 double change = 0; const uint8_t* has = nullptr; const double* wide = nullptr; const float* wide32 = nullptr;
+                 const double* curve = nullptr; const float* curve32 = nullptr; const double* diagonal = nullptr; };
 VC_WINDING_FIELD_FN const double* changeField(const Bending& bend, double) { return bend.wide; }
 VC_WINDING_FIELD_FN const float* changeField(const Bending& bend, float) { return bend.wide32; }
+VC_WINDING_FIELD_FN const double* curveField(const Bending& bend, double) { return bend.curve; }
+VC_WINDING_FIELD_FN const float* curveField(const Bending& bend, float) { return bend.curve32; }
 // Whether the node (i, j) times `reach` nodes from n in the X-Y plane is in the box.
 VC_WINDING_FIELD_FN bool inSheet(const Net& near, int64_t n, int64_t reach, int64_t i, int64_t j)
 {
@@ -294,6 +297,7 @@ template<class T> VC_WINDING_FIELD_FN T bendApply(const T* x, Net near, int64_t 
 constexpr uint8_t whole = 1;   // every node of its curvature stencil has a field
 constexpr uint8_t walled = 2;  // a limit of the barrier acts on it
 constexpr uint8_t rowed = 4;   // it is a corner of a cell with rows
+constexpr uint8_t deep = 8;    // it and its 6 neighbours are `whole`
 // The same row at a `whole` node: all 25 nodes of the stencil, without looking for them.
 template<class T> VC_WINDING_FIELD_FN T bendWhole(const T* x, const Net& near, int64_t n, const Bending& bend)
 {
@@ -416,16 +420,54 @@ template<class T> VC_WINDING_FIELD_FN T changeApply(const T* wide, const Net& ne
     }
     return T(bend.change) * total;
 }
+// Row n of the curvature operator at weight 1 applied to x, kept per node: with the change of the curvature every
+// node's row is taken once and used by it and its neighbours.
+template<class T> struct Curve {
+    Net near; const uint8_t* flags; const T* x; Bending unit; T* curve;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { curve[n] = flags[n] & whole ? bendWhole(x, near, n, unit) : bendApply(x, near, n, unit); }
+};
+struct Deep {
+    Net near; uint8_t* flags;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        bool all = flags[n] & whole;
+        for (int side = 0; side < sides && all; ++side) { const Index k = near.at(n, side); all = k >= 0 && (flags[k] & whole); }
+        if (all) flags[n] |= deep;
+    }
+};
+// 1 for a node within two nodes (along every axis) of a solved node that is not `deep`: there the differences of
+// changeApply are needed.
+struct ShallowNear {
+    Net near; const Index* solved; const uint8_t* flags; Index* out;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        out[n] = 0;
+        for (int k = -2; k <= 2; ++k) for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) {
+            const int64_t m = n + i * near.step[0] + j * near.step[1] + k * near.step[2];
+            if (near.active[m] && solved[m] && !(flags[m] & deep)) { out[n] = 1; return 1.; }
+        }
+        return 0.;
+    }
+};
+struct ChangeDiagonal {
+    Net near; Bending bend; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = changeApply<double>(nullptr, near, n, bend); }
+};
 // Row n of the whole curvature operator applied to x; `f` are the node's flags.
 template<class T> VC_WINDING_FIELD_FN T curveApply(const T* x, const Net& near, int64_t n, const Bending& bend, uint8_t f)
 {
-    T total = 0;
-    if (bend.weight > 0) {
-        total = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
-        if (bend.straight) total += straightApply(x, near, n, bend);
+    if (bend.has) {
+        // The rows of Curve. At a `deep` node the change of the curvature is their difference to the 6 neighbours'.
+        const T* row = curveField(bend, T(0));
+        const T own = row[n];
+        T total = T(bend.weight) * own;
+        if (bend.weight > 0 && bend.straight) total += straightApply(x, near, n, bend);
+        if (!(f & deep)) return total + changeApply(changeField(bend, T(0)), near, n, bend);
+        T around = 0;
+        for (int a = 0; a < 3; ++a) around += row[n - near.step[a]] + row[n + near.step[a]];
+        return total + T(bend.change) * (6 * own - around);
     }
-    if (bend.has) total += changeApply(changeField(bend, T(0)), near, n, bend);
-    return total;
+    if (!(bend.weight > 0)) return T(0);
+    const T plain = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
+    return bend.straight ? plain + straightApply(x, near, n, bend) : plain;
 }
 // The second derivatives of x in the X-Y plane at n over `reach` nodes to either side: xx, xy, yy. False where the
 // 8 nodes it takes are not all nodes of the box.
@@ -809,7 +851,7 @@ struct NodeSetup {
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         b[n] = 0;
         diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) +
-                      (bend.has ? changeApply<double>(nullptr, near, n, bend) : 0.) + wallApply<double>(walls, nullptr, n);
+                      (bend.has ? bend.diagonal[n] : 0.) + wallApply<double>(walls, nullptr, n);
     }
 };
 // The rows [first, last) of one cell as they pull now, added to `fromMatrix` and `fromRight` (to nothing
@@ -1011,9 +1053,10 @@ template<class B> struct Rung {
     Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
     Array<float> straight;         // the directions of `bend`
     Array<uint8_t> has;            // with the change of the curvature: which differences exist, and them of what is applied
-    Array<double> change;
-    Array<float> change32;
-    int64_t actives = 0;
+    Array<double> change, curve, changeDiagonal;
+    Array<float> change32, curve32;
+    Array<Index> rim, wide;        // the solved nodes and their neighbours; the nodes ShallowNear marks
+    int64_t rimmed = 0, wides = 0;
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
@@ -1038,7 +1081,12 @@ template<class B> struct Rung {
 // to = the rung's system times in, on its solved nodes.
 template<class B> void applyRung(B& backend, Rung<B>& rung, const double* in, double* to, bool barrier)
 {
-    if (rung.bend.has) backend.each(rung.actives, Listed<Change<double>>{rung.dense.data(), Change<double>{rung.near(), rung.bend.has, in, rung.change.data()}});
+    if (rung.bend.has) {
+        Bending unit = rung.bend;
+        unit.weight = 1;
+        backend.each(rung.rimmed, Listed<Curve<double>>{rung.rim.data(), Curve<double>{rung.near(), rung.flags.data(), in, unit, rung.curve.data()}});
+        if (rung.wides) backend.each(rung.wides, Listed<Change<double>>{rung.wide.data(), Change<double>{rung.near(), rung.bend.has, in, rung.change.data()}});
+    }
     backend.each(rung.free, rung.on(ApplyNodes<double>{rung.near(), rung.flags.data(), in, rung.bend, rung.walls(), barrier, to}));
     backend.each(rung.cells, CellsForward<double>{in, rung.cellNode.data(), rung.cellMatrix.data(), rung.cellValue.data()});
     backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(), rung.cellValue.data(), to});
@@ -1155,7 +1203,12 @@ template<class B> void smoothRung(B& backend, Rung<B>& rung, int sweeps, double 
         const double next = 1 / (2 * sigma - rho), keep = next * rho, gain = 2 * next / delta;
         rho = next;
         backend.each(rung.cells, CellsForward<float>{in, rung.cellNode.data(), rung.cellMatrix32.data(), rung.cellValue32.data()});
-        if (rung.bend.has) backend.each(rung.actives, Listed<Change<float>>{rung.dense.data(), Change<float>{rung.near(), rung.bend.has, in, rung.change32.data()}});
+        if (rung.bend.has) {
+            Bending unit = rung.bend;
+            unit.weight = 1;
+            backend.each(rung.rimmed, Listed<Curve<float>>{rung.rim.data(), Curve<float>{rung.near(), rung.flags.data(), in, unit, rung.curve32.data()}});
+            if (rung.wides) backend.each(rung.wides, Listed<Change<float>>{rung.wide.data(), Change<float>{rung.near(), rung.bend.has, in, rung.change32.data()}});
+        }
         backend.each(rung.free, rung.on(Smooth{rung.near(), rung.flags.data(), rung.bend, rung.walls(), rung.slot.data(), rung.touchedStart.data(),
                                                rung.entrySlot.data(), rung.cellValue32.data(), rung.rhs32.data(), rung.inverse32.data(),
                                                float(keep), float(gain), in, rung.dir32.data(), out, k + 1 == sweeps ? z : nullptr}));
@@ -1192,6 +1245,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
     to->bend = from.bend; to->layer = backend.upload(from.layer); to->bend.layer = from.bend.layer ? to->layer.data() : nullptr;
     to->bend.has = nullptr; to->bend.wide = nullptr; to->bend.wide32 = nullptr; to->bend.change = 0;
+    to->bend.curve = nullptr; to->bend.curve32 = nullptr; to->bend.diagonal = nullptr;
     to->straight = backend.upload(from.straight); to->bend.straight = from.bend.straight ? to->straight.data() : nullptr;
     to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
@@ -1274,17 +1328,6 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         // Over the nodes with a field.
         const int64_t actives = int64_t(in.dense.size());
         const auto all = [&](auto f) { return Listed<decltype(f)>{dense.data(), f}; };
-        rung.actives = actives;
-        if (options.change > 0) {
-            if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the change of the winding field's curvature goes with neither graded layers nor the coarse correction");
-            rung.has = backend.template array<uint8_t>(nodes);
-            backend.each(nodes, ClearBytes{rung.has.data()});
-            backend.each(actives, all(ChangeHas{near, rung.has.data()}));
-            rung.change = backend.template array<double>(kinds * nodes); rung.change32 = backend.template array<float>(kinds * nodes);
-            // One third difference: cell volume (cell/spacing)^3 times the squared change (spacing/cell)^6 of a unit one.
-            rung.bend.change = options.change / (edge * edge * edge);
-            rung.bend.has = rung.has.data(); rung.bend.wide = rung.change.data(); rung.bend.wide32 = rung.change32.data();
-        }
         const auto& cellNode = rung.cellNode;
         auto& x = rung.state->x;
         const auto rowCell = backend.upload(in.rowCell), cellStart = backend.upload(in.cellStart), cellRow = backend.upload(in.cellRow),
@@ -1343,8 +1386,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         backend.select(nodes, rung.mark, outcome.solved, rung.list);
         const int64_t free = rung.free = outcome.solved;
         // The limits a step can change are those of the solved nodes and their neighbours; the others stay as they start.
-        typename B::template Array<Index> rim;
-        int64_t rimmed = 0;
+        auto& rim = rung.rim;
+        int64_t& rimmed = rung.rimmed;
         {
             auto rimMark = backend.template array<Index>(nodes);
             rimmed = int64_t(backend.sum(actives, all(RimMark{near, rung.mark.data(), rimMark.data()})));
@@ -1377,6 +1420,28 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         rung.slot = backend.template array<Index>(nodes);
         backend.each(actives, all(Interior{near, rung.flags.data()}));
         backend.each(rung.touched, TouchMark{rung.touchedNode.data(), rung.flags.data(), rung.slot.data()});
+        if (options.change > 0) {
+            if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the change of the winding field's curvature goes with neither graded layers nor the coarse correction");
+            rung.has = backend.template array<uint8_t>(nodes);
+            backend.each(nodes, ClearBytes{rung.has.data()});
+            backend.each(actives, all(ChangeHas{near, rung.has.data()}));
+            backend.each(actives, all(Deep{near, rung.flags.data()}));
+            // The differences themselves only around the solved nodes that are not deep.
+            {
+                auto wideMark = backend.template array<Index>(nodes);
+                rung.wides = int64_t(backend.sum(actives, all(ShallowNear{near, rung.mark.data(), rung.flags.data(), wideMark.data()})));
+                backend.select(nodes, wideMark, rung.wides, rung.wide);
+            }
+            rung.change = backend.template array<double>(kinds * nodes); rung.change32 = backend.template array<float>(kinds * nodes);
+            rung.curve = backend.template array<double>(nodes); rung.curve32 = backend.template array<float>(nodes);
+            rung.changeDiagonal = backend.template array<double>(nodes);
+            // One third difference: cell volume (cell/spacing)^3 times the squared change (spacing/cell)^6 of a unit one.
+            rung.bend.change = options.change / (edge * edge * edge);
+            rung.bend.has = rung.has.data(); rung.bend.wide = rung.change.data(); rung.bend.wide32 = rung.change32.data();
+            rung.bend.curve = rung.curve.data(); rung.bend.curve32 = rung.curve32.data();
+            backend.each(free, rung.on(ChangeDiagonal{near, rung.bend, rung.changeDiagonal.data()}));
+            rung.bend.diagonal = rung.changeDiagonal.data();
+        }
         for (auto* column : {&rung.inverse32, &rung.rhs32, &rung.dir32, &rung.solA, &rung.solB}) *column = backend.template array<float>(nodes);
         rung.cellMatrix32 = backend.template array<float>(rung.cells * corners * corners);
         rung.cellValue32 = backend.template array<float>(rung.cells * corners);
