@@ -13,6 +13,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
     GrowConfig,
     GrowResult,
     _SelfOverlapIndex,
+    align_frame_to_normal,
     align_patch_uv_to_overlap,
     filter_patch_local_geometry,
     fit_local_frame_from_grid,
@@ -268,3 +269,43 @@ def test_load_surface_model_supports_192_cfg_and_ema(tmp_path: Path):
     assert loaded.blocks[0].heads == 12
     assert loaded.refine_caps == (24.0, 8.0)
     assert torch.allclose(loaded.uv_query, ema_uv)
+
+
+def test_align_frame_to_normal_preserves_orthonormality_and_respects_cap():
+    fr = np.eye(3, dtype=np.float32)  # tu=[1,0,0], tv=[0,1,0], n=[0,0,1]
+    # 20-deg tilt toward +X with flipped sign (-target) should sign-align and blend smoothly
+    ang = math.radians(20.0)
+    target = -np.array([math.sin(ang), 0.0, math.cos(ang)], dtype=np.float32)
+    aligned = align_frame_to_normal(fr, target, blend=0.5, max_deg=45.0)
+    assert np.allclose(aligned @ aligned.T, np.eye(3), atol=1e-5)
+    assert abs(float(np.linalg.det(aligned)) - 1.0) < 1e-5
+    # Normal should move ~10 deg toward +X, tv=[0,1,0] stays untouched
+    moved_deg = math.degrees(math.acos(float(np.clip(np.dot(aligned[2], fr[2]), -1.0, 1.0))))
+    assert 9.5 <= moved_deg <= 10.5
+    assert np.allclose(aligned[1], fr[1], atol=1e-5)
+    # 70-deg tilt exceeds max_deg=45 -> frame must remain unchanged
+    ang_big = math.radians(70.0)
+    big_t = np.array([math.sin(ang_big), 0.0, math.cos(ang_big)], dtype=np.float32)
+    unchanged = align_frame_to_normal(fr, big_t, blend=0.65, max_deg=45.0)
+    assert np.allclose(unchanged, fr, atol=1e-6)
+
+
+def test_self_overlap_index_returns_wrap_ref_pts():
+    idx = _SelfOverlapIndex(merge_every=2)
+    rr, cc = np.meshgrid(np.arange(12), np.arange(12), indexing="ij")
+    pts = np.stack([np.zeros_like(rr), rr * 5.0, cc * 5.0], axis=-1).reshape(-1, 3).astype(np.float32)
+    rc = np.stack([rr, cc], axis=-1).reshape(-1, 2).astype(np.int32)
+    nrm = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+    idx.add_vertices(pts, rc, nrm)
+
+    q_pts = np.array([[9.0, 6 * 5.0, 6 * 5.0]], dtype=np.float32)
+    q_rc = np.array([[9, 6]], dtype=np.int32)
+    q_n = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    hit_s, hit_w, _, _, _, ref_pts = idx.query_nonlocal_collisions(
+        q_pts, q_rc, q_n, dist_thresh_vx=6.5, min_grid_dist=8.0,
+        check_two_wrap=True, two_wrap_min_grid_dist=2.0, spacing=5.0,
+        return_wrap_ref_pts=True,
+    )
+    assert not bool(hit_s[0])
+    assert bool(hit_w[0])
+    assert np.allclose(ref_pts[0], [0.0, 30.0, 30.0], atol=1e-4)

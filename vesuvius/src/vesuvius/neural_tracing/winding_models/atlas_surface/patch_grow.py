@@ -54,6 +54,11 @@ class GrowConfig:
     # Per-vertex & per-quad winding / geometry guards
     use_overlap_winding: bool = True
     snap_anchor_to_winding: bool = True
+    use_encoder_normal_align: bool = True    # minimally tilt tile frame toward enc["normal_zyx"] at anchor
+    encoder_normal_blend: float = 0.65
+    encoder_normal_max_deg: float = 45.0
+    use_confidence_blending: bool = True     # weight blend by band_p, (cos, dphi), and refiner convergence
+    use_encoder_wrap_verify: bool = True     # verify overlap & two-wrap collisions with enc phase + embedding
     filter_winding_cos: float = 0.52
     filter_winding_dphi: float = 0.36
     min_vertex_band_p: float = 0.12
@@ -483,13 +488,17 @@ class _SelfOverlapIndex:
         two_wrap_max_grid_dist: float = 35.0,
         spacing: float = 4.0,
         k: int = 12,
-    ) -> tuple[np.ndarray, np.ndarray, float, float, float]:
-        """Return (self_ov_mask, two_wrap_mask, min_3d_dist, min_grid_dist_hit, mean_abs_ncos)."""
+        return_wrap_ref_pts: bool = False,
+    ) -> tuple[Any, ...]:
+        """Return (self_ov_mask, two_wrap_mask, min_3d_dist, min_grid_dist_hit, mean_abs_ncos[, wrap_ref_pts])."""
         m = len(query_pts)
         hit_self = np.zeros(m, dtype=bool)
         hit_wrap = np.zeros(m, dtype=bool)
+        wrap_ref_pts = np.full((m, 3), np.nan, dtype=np.float32) if return_wrap_ref_pts else None
+        wrap_best_d = np.full(m, np.inf, dtype=np.float32) if return_wrap_ref_pts else None
         if m == 0 or (self._main_tree is None and self._buf_tree is None):
-            return hit_self, hit_wrap, float("nan"), float("nan"), float("nan")
+            base = (hit_self, hit_wrap, float("nan"), float("nan"), float("nan"))
+            return (*base, wrap_ref_pts) if return_wrap_ref_pts else base
 
         r_search = max(dist_thresh_vx, two_wrap_max_dist_vx) if check_two_wrap else dist_thresh_vx
         min_d3 = float("inf")
@@ -543,15 +552,23 @@ class _SelfOverlapIndex:
                     if m_stack.any():
                         wq = nq[m_stack]
                         wr = nr[m_stack]
+                        d_w = d_pair[m_near][m_stack]
                         hit_wrap[wq] = True
-                        min_d3 = min(min_d3, float(d_pair[m_near][m_stack].min()))
+                        if return_wrap_ref_pts and wrap_ref_pts is not None and wrap_best_d is not None:
+                            for q_idx, r_idx, d_val in zip(wq, wr, d_w):
+                                if float(d_val) < float(wrap_best_d[q_idx]):
+                                    wrap_best_d[q_idx] = float(d_val)
+                                    wrap_ref_pts[q_idx] = pts_ref[r_idx]
+                        min_d3 = min(min_d3, float(d_w.min()))
                         min_gd = min(min_gd, float(gd_n[m_stack].min()))
                         ncos_list.append(np.abs((query_n[wq] * n_ref[wr]).sum(axis=-1)))
 
         if not (hit_self.any() or hit_wrap.any()):
-            return hit_self, hit_wrap, float("nan"), float("nan"), float("nan")
+            base = (hit_self, hit_wrap, float("nan"), float("nan"), float("nan"))
+            return (*base, wrap_ref_pts) if return_wrap_ref_pts else base
         mean_ncos = float(np.concatenate(ncos_list).mean()) if ncos_list else float("nan")
-        return hit_self, hit_wrap, min_d3, min_gd, mean_ncos
+        base = (hit_self, hit_wrap, min_d3, min_gd, mean_ncos)
+        return (*base, wrap_ref_pts) if return_wrap_ref_pts else base
 
 
 def fit_local_frame_from_grid(
@@ -640,6 +657,58 @@ def fit_local_frame_from_grid(
     anchor = pts_zyx[r0, c0].astype(np.float32) if valid[r0, c0] else p_fit.astype(np.float32)
     frame = np.stack([tu, tv, n], axis=0).astype(np.float32)
     return anchor, frame
+
+
+def align_frame_to_normal(
+    frame_zyx: np.ndarray,
+    target_normal_zyx: np.ndarray,
+    *,
+    blend: float = 0.65,
+    max_deg: float = 45.0,
+) -> np.ndarray:
+    """Minimally Rodrigues-rotate right-handed [tu, tv, n] so its normal tilts toward target_normal_zyx."""
+    n0 = np.asarray(frame_zyx[2], dtype=np.float64)
+    n0_len = float(np.linalg.norm(n0))
+    nt = np.asarray(target_normal_zyx, dtype=np.float64)
+    nt_len = float(np.linalg.norm(nt))
+    if n0_len < 1e-6 or nt_len < 1e-6:
+        return frame_zyx
+    n0 = n0 / n0_len
+    nt = nt / nt_len
+    if float(np.dot(n0, nt)) < 0.0:
+        nt = -nt
+    cos_a = float(np.clip(np.dot(n0, nt), -1.0, 1.0))
+    ang = math.acos(cos_a)
+    if ang < 1e-4 or ang > math.radians(max_deg):
+        return frame_zyx
+
+    b = float(np.clip(blend, 0.0, 1.0))
+    n1 = (1.0 - b) * n0 + b * nt
+    n1_len = float(np.linalg.norm(n1))
+    if n1_len < 1e-6:
+        return frame_zyx
+    n1 /= n1_len
+
+    v = np.cross(n0, n1)
+    s2 = float(np.dot(v, v))
+    if s2 < 1e-12:
+        return frame_zyx
+    c = float(np.dot(n0, n1))
+    vx = np.array(
+        [
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ],
+        dtype=np.float64,
+    )
+    R = np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / s2)
+    tu = R @ np.asarray(frame_zyx[0], dtype=np.float64)
+    tu = tu - float(np.dot(tu, n1)) * n1
+    tu /= max(float(np.linalg.norm(tu)), 1e-8)
+    tv = np.cross(n1, tu)
+    tv /= max(float(np.linalg.norm(tv)), 1e-8)
+    return np.stack([tu, tv, n1], axis=0).astype(np.float32)
 
 
 def _bilinear_eval_and_jac(
@@ -1032,6 +1101,7 @@ def grow_surface_from_seed(
 
         phi_m: torch.Tensor | None = None
         emb_m: torch.Tensor | None = None
+        ov_wrong_wrap = np.zeros((G, G), dtype=bool)
         if (not is_seed) and cfg.use_overlap_winding and ov_val.any():
             oi, oj = np.where(ov_val)
             ov_pts_loc = ov_pts_world[oi, oj] - origin_zyx[None, :]
@@ -1041,6 +1111,50 @@ def grow_surface_from_seed(
                 phi_m, emb_m = est
                 if cfg.snap_anchor_to_winding:
                     anc_loc = _snap_anchor_to_same_winding(enc, anc_loc, frame_zyx[2], phi_m, emb_m, dev)
+                if cfg.use_encoder_wrap_verify:
+                    in_ov_c = (
+                        (ov_pts_loc[:, 0] >= 4.0) & (ov_pts_loc[:, 0] <= cube_side - 5.0)
+                        & (ov_pts_loc[:, 1] >= 4.0) & (ov_pts_loc[:, 1] <= cube_side - 5.0)
+                        & (ov_pts_loc[:, 2] >= 4.0) & (ov_pts_loc[:, 2] <= cube_side - 5.0)
+                    )
+                    if in_ov_c.any():
+                        ov_t = torch.from_numpy(ov_pts_loc[in_ov_c][None].astype(np.float32)).to(dev)
+                        ci_ov = torch.zeros(1, dtype=torch.long, device=dev)
+                        bp_ov = _sample_grouped_3d(enc["band_p"], ci_ov, ov_t)[0, :, 0].float().cpu().numpy()
+                        ph_ov = _sample_grouped_3d(enc["phase"], ci_ov, ov_t)[0, :, 0].float().cpu().numpy()
+                        em_ov = F.normalize(_sample_grouped_3d(enc["embedding"], ci_ov, ov_t)[0].float(), dim=-1, eps=1e-6)
+                        cos_ov = (em_ov @ emb_m[0].float()).cpu().numpy()
+                        dphi_ov = np.abs(ph_ov - float(phi_m[0].item()))
+                        bad_w = (bp_ov >= 0.25) & (dphi_ov >= 0.65) & (cos_ov <= 0.35)
+                        if bad_w.any():
+                            idx_in = np.where(in_ov_c)[0][bad_w]
+                            ov_wrong_wrap[oi[idx_in], oj[idx_in]] = True
+
+        # Encoder-normal frame alignment: minimally tilt tile frame flush with local enc["normal_zyx"]
+        # at the snapped anchor so tight bends stay well inside the model's normal training distribution.
+        if (not is_seed) and cfg.use_encoder_normal_align:
+            if (
+                4.0 <= float(anc_loc[0]) <= cube_side - 5.0
+                and 4.0 <= float(anc_loc[1]) <= cube_side - 5.0
+                and 4.0 <= float(anc_loc[2]) <= cube_side - 5.0
+            ):
+                ci_a = torch.zeros(1, dtype=torch.long, device=dev)
+                pt_a = torch.from_numpy(anc_loc[None, None].astype(np.float32)).to(dev)
+                bp_a = float(_sample_grouped_3d(enc["band_p"], ci_a, pt_a)[0, 0, 0].item())
+                align_ok = bp_a >= 0.35
+                if align_ok and phi_m is not None and emb_m is not None:
+                    ph_a = float(_sample_grouped_3d(enc["phase"], ci_a, pt_a)[0, 0, 0].item())
+                    em_a = F.normalize(_sample_grouped_3d(enc["embedding"], ci_a, pt_a)[0, 0].float(), dim=-1, eps=1e-6)
+                    cos_a = float((em_a * emb_m[0].float()).sum().item())
+                    align_ok = (cos_a >= 0.55) and (abs(ph_a - float(phi_m[0].item())) <= 0.35)
+                if align_ok:
+                    n_anc = _sample_grouped_3d(enc["normal_zyx"], ci_a, pt_a)[0, 0].float().cpu().numpy()
+                    frame_zyx = align_frame_to_normal(
+                        frame_zyx,
+                        n_anc,
+                        blend=cfg.encoder_normal_blend,
+                        max_deg=cfg.encoder_normal_max_deg,
+                    )
 
         ci = torch.zeros(1, dtype=torch.long, device=dev)
         anc_t = torch.from_numpy(anc_loc[None]).to(dev)
@@ -1118,10 +1232,24 @@ def grow_surface_from_seed(
         rec.cos_mean = float(cos_s[v_mask].mean())
         rec.dphi_mean = float(dphi_s[v_mask].mean())
 
+        # Encoder + refiner-convergence per-vertex confidence map for soft overlap blending
+        conf_map = np.ones((G, G), dtype=np.float32)
+        if cfg.use_confidence_blending:
+            w_band = np.clip(bp_s / 0.65, 0.15, 1.0)
+            w_wind = np.clip((cos_s - 0.45) / 0.50, 0.10, 1.0) * np.exp(-0.5 * (dphi_s / 0.22) ** 2)
+            refine_steps = pred.get("pts_refine_steps")
+            if isinstance(refine_steps, list) and len(refine_steps) >= 2:
+                step_d = (refine_steps[-1][0].float() - refine_steps[-2][0].float()).norm(dim=-1).cpu().numpy()
+                w_stab = np.exp(-0.5 * (step_d / 1.5) ** 2)
+            else:
+                w_stab = 1.0
+            conf_map = np.clip(w_band * w_wind * w_stab, 0.05, 1.0).astype(np.float32)
+
         uv_shift = 0.0
         p_use = p_world
         v_use = v_mask
         w_prob = v_prob
+        w_conf = conf_map
         if (not is_seed) and cfg.blend_mode == "uv_aligned":
             p_use, v_use, uv_map, uv_shift = align_patch_uv_to_overlap(
                 p_world,
@@ -1133,6 +1261,8 @@ def grow_surface_from_seed(
                 max_disp=cfg.uv_align_max_disp,
             )
             w_prob = _bilinear_sample_2d(v_prob.astype(np.float32), uv_map[..., 0], uv_map[..., 1])
+            if cfg.use_confidence_blending:
+                w_conf = _bilinear_sample_2d(conf_map, uv_map[..., 0], uv_map[..., 1])
             if cfg.keep_anchor_component and v_use.any():
                 v_use = keep_connected_component(v_use, ov_val, (half_g, half_g))
         rec.uv_shift_cells = uv_shift
@@ -1154,7 +1284,8 @@ def grow_surface_from_seed(
             d3 = d3_map[both]
             rec.overlap_n_p50 = float(np.median(n_err))
             rec.overlap_n_p95 = float(np.percentile(n_err, 95))
-            rec.overlap_bad_frac = float((n_err > cfg.loop_conflict_thresh_vx).mean())
+            bad_geom_or_wrap = (n_err > cfg.loop_conflict_thresh_vx) | (ov_wrong_wrap[both] if cfg.use_encoder_wrap_verify else False)
+            rec.overlap_bad_frac = float(bad_geom_or_wrap.mean())
             rec.overlap_3d_p50 = float(np.median(d3))
 
             n_ov_grid, n_ov_ok = _grid_normals_np(ov_pts_world, ov_val)
@@ -1180,11 +1311,16 @@ def grow_surface_from_seed(
                 rec.elapsed_s = time.time() - t0
                 return rec
 
-            if rec.overlap_n_p95 > cfg.max_overlap_normal_p95 and rec.overlap_bad_frac > cfg.max_overlap_bad_frac:
+            has_enc_wrap_conflict = cfg.use_encoder_wrap_verify and bool(ov_wrong_wrap[both].any())
+            if (rec.overlap_n_p95 > cfg.max_overlap_normal_p95 or has_enc_wrap_conflict) and rec.overlap_bad_frac > cfg.max_overlap_bad_frac:
                 trimmed_ok = False
                 if rec.overlap_bad_frac <= cfg.max_trim_bad_frac:
-                    bad_ov = both & ((n_err_map > cfg.loop_conflict_thresh_vx) | (n_both & (n_dot_map < 0.35)))
-                    good_ov = both & (n_err_map <= cfg.max_overlap_normal_err) & ((~n_both) | (n_dot_map >= 0.55))
+                    bad_ov = both & (
+                        (n_err_map > cfg.loop_conflict_thresh_vx)
+                        | (n_both & (n_dot_map < 0.35))
+                        | (ov_wrong_wrap if cfg.use_encoder_wrap_verify else False)
+                    )
+                    good_ov = both & (n_err_map <= cfg.max_overlap_normal_err) & ((~n_both) | (n_dot_map >= 0.55)) & (~(ov_wrong_wrap if cfg.use_encoder_wrap_verify else False))
                     if int(good_ov.sum()) >= cfg.min_overlap_cells and bad_ov.any():
                         bad_zone = nd.binary_dilation(bad_ov, iterations=cfg.conflict_trim_margin)
                         v_trim = v_use & (~bad_zone)
@@ -1228,7 +1364,7 @@ def grow_surface_from_seed(
             q_pts = p_use[vi, vj]
             q_rc = np.stack([ra + vi, ca + vj], axis=1).astype(np.int32)
             q_n = np.where(n_new_ok[vi, vj, None], n_new_grid[vi, vj], frame_zyx[2][None, :])
-            hit_self_f, hit_wrap_f, min_d3, min_gd, mean_ncos = spatial_index.query_nonlocal_collisions(
+            col_res = spatial_index.query_nonlocal_collisions(
                 q_pts,
                 q_rc,
                 q_n,
@@ -1240,7 +1376,34 @@ def grow_surface_from_seed(
                 two_wrap_min_grid_dist=cfg.two_wrap_min_grid_dist,
                 two_wrap_max_grid_dist=cfg.two_wrap_max_grid_dist,
                 spacing=model.spacing,
+                return_wrap_ref_pts=cfg.use_encoder_wrap_verify,
             )
+            if cfg.use_encoder_wrap_verify:
+                hit_self_f, hit_wrap_f, min_d3, min_gd, mean_ncos, wrap_ref_pts = col_res
+            else:
+                hit_self_f, hit_wrap_f, min_d3, min_gd, mean_ncos = col_res
+                wrap_ref_pts = None
+            # Suppress false-positive geometric two-wrap hits on tight same-wrap folds when the
+            # encoder certifies with high confidence that the matched reference vertex is the same wrap.
+            if cfg.use_encoder_wrap_verify and hit_wrap_f.any() and wrap_ref_pts is not None:
+                w_idx = np.where(hit_wrap_f)[0]
+                ref_loc = wrap_ref_pts[w_idx] - origin_zyx[None, :]
+                in_ref = (
+                    np.isfinite(ref_loc).all(axis=-1)
+                    & (ref_loc[:, 0] >= 4.0) & (ref_loc[:, 0] <= cube_side - 5.0)
+                    & (ref_loc[:, 1] >= 4.0) & (ref_loc[:, 1] <= cube_side - 5.0)
+                    & (ref_loc[:, 2] >= 4.0) & (ref_loc[:, 2] <= cube_side - 5.0)
+                )
+                if in_ref.any():
+                    ref_t = torch.from_numpy(ref_loc[in_ref][None].astype(np.float32)).to(dev)
+                    bp_r = _sample_grouped_3d(enc["band_p"], ci, ref_t)[0, :, 0].float().cpu().numpy()
+                    ph_r = _sample_grouped_3d(enc["phase"], ci, ref_t)[0, :, 0].float().cpu().numpy()
+                    em_r = F.normalize(_sample_grouped_3d(enc["embedding"], ci, ref_t)[0].float(), dim=-1, eps=1e-6)
+                    cos_r = (em_r @ emb_used.float()).cpu().numpy()
+                    dphi_r = np.abs(ph_r - float(phi_used.item()))
+                    same_wrap_cert = (bp_r >= 0.35) & (dphi_r < 0.25) & (cos_r > 0.75)
+                    if same_wrap_cert.any():
+                        hit_wrap_f[w_idx[in_ref][same_wrap_cert]] = False
             hit_any_f = hit_self_f | hit_wrap_f
             if hit_any_f.any():
                 hit_2d = np.zeros((G, G), dtype=bool)
@@ -1287,6 +1450,8 @@ def grow_surface_from_seed(
         # Smooth raised-cosine weighted accumulation into global canvas
         # Include a smooth 3D cube-wall cosine taper so spacing=5.0 grids exiting cube walls blend seamlessly.
         w_patch = win_2d * np.clip(w_prob, 0.0, 1.0)
+        if cfg.use_confidence_blending:
+            w_patch = w_patch * np.clip(w_conf, 0.05, 1.0)
         if cfg.cube_taper_vx > 0.0:
             p_use_loc = p_use - origin_zyx[None, None, :]
             d_wall = np.minimum(p_use_loc - bdr, (cube_side - 1.0 - bdr) - p_use_loc).min(axis=-1)
