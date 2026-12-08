@@ -89,6 +89,7 @@ struct SolveOptions {
     double spacing = 0;
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
+    double change = 0;            // weight of the change of the curvature
     double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
@@ -241,7 +242,11 @@ struct Focus {
 // `along` squared times the square of the field's second derivative along it, taken over `reach` nodes to either
 // side (x^2 Dxx + 2 x y Dxy + y^2 Dyy).
 struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1;
-                 const float* straight = nullptr; int64_t reach = 1; double along = 0; };
+                 const float* straight = nullptr; int64_t reach = 1; double along = 0;
+                 // The change of the curvature: see changeApply.
+                 double change = 0; const uint8_t* has = nullptr; const double* wide = nullptr; const float* wide32 = nullptr; };
+VC_WINDING_FIELD_FN const double* changeField(const Bending& bend, double) { return bend.wide; }
+VC_WINDING_FIELD_FN const float* changeField(const Bending& bend, float) { return bend.wide32; }
 // Whether the node (i, j) times `reach` nodes from n in the X-Y plane is in the box.
 VC_WINDING_FIELD_FN bool inSheet(const Net& near, int64_t n, int64_t reach, int64_t i, int64_t j)
 {
@@ -337,12 +342,90 @@ VC_WINDING_FIELD_FN double straightDiagonal(const Net& near, int64_t n, const Be
     }
     return bend.weight * bend.along * bend.along * total;
 }
+// The energy of the change of the curvature: the six kinds of difference of the curvature energy (the second
+// differences along X, Y, Z at a node; the mixed ones on the faces XY, XZ, YZ, each stored at the face's lowest
+// node), each with the factor it has there, and of each kind the squared differences between neighbours along the
+// three axes. A difference exists where its nodes do (bit `kind` of `has`), a difference of two where both do.
+constexpr int kinds = 6;
+VC_WINDING_FIELD_FN int kindAxis(int kind, int second) { return kind < 3 ? kind : second ? (kind == 3 ? 1 : 2) : (kind == 5 ? 1 : 0); }
+// The factor of the node in the difference of `kind` stored (o[0], o[1], o[2]) nodes from it.
+VC_WINDING_FIELD_FN int kindFactor(int kind, const int o[3])
+{
+    const int a = kindAxis(kind, 0), b = kindAxis(kind, 1);
+    for (int c = 0; c < 3; ++c) if (c != a && c != b && o[c]) return 0;
+    if (kind < 3) return o[a] == 0 ? -2 : o[a] == 1 || o[a] == -1 ? 1 : 0;
+    if (o[a] > 0 || o[a] < -1 || o[b] > 0 || o[b] < -1) return 0;
+    return o[a] == o[b] ? 1 : -1;
+}
+VC_WINDING_FIELD_FN double kindWeight(int kind, const Bending& bend)
+{
+    return kind < 3 ? bend.axis[kind] * bend.axis[kind] : 2 * bend.axis[kindAxis(kind, 0)] * bend.axis[kindAxis(kind, 1)];
+}
+// Which of the differences exist at a node.
+struct ChangeHas {
+    Net near; uint8_t* has;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        uint8_t bits = 0;
+        for (int kind = 0; kind < kinds; ++kind) {
+            const int64_t s = near.step[kindAxis(kind, 0)], t = near.step[kindAxis(kind, 1)];
+            if (kind < 3 ? near.active[n - s] && near.active[n + s] : near.active[n + s] && near.active[n + t] && near.active[n + s + t]) bits |= uint8_t(1 << kind);
+        }
+        has[n] = bits;
+    }
+};
+struct ClearBytes {
+    uint8_t* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { out[n] = 0; }
+};
+// The differences of x at a node.
+template<class T> struct Change {
+    Net near; const uint8_t* has; const T* x; T* wide;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        for (int kind = 0; kind < kinds; ++kind) {
+            const int64_t s = near.step[kindAxis(kind, 0)], t = near.step[kindAxis(kind, 1)];
+            wide[kinds * n + kind] = !(has[n] >> kind & 1) ? T(0) : kind < 3 ? x[n - s] - 2*x[n] + x[n + s] : x[n] - x[n + s] - x[n + t] + x[n + s + t];
+        }
+    }
+};
+// Row n of that energy's operator: on the differences `wide` of x when there are, else its diagonal entry.
+template<class T> VC_WINDING_FIELD_FN T changeApply(const T* wide, const Net& near, int64_t n, const Bending& bend)
+{
+    T total = 0;
+    for (int kind = 0; kind < kinds; ++kind) {
+        const int a = kindAxis(kind, 0), b = kindAxis(kind, 1);
+        T sum = 0;
+        // The differences the node is in.
+        for (int j = -1; j <= (kind < 3 ? 0 : 0); ++j) for (int i = -1; i <= (kind < 3 ? 1 : 0); ++i) {
+            if (kind < 3 && j) continue;
+            int o[3] = {0, 0, 0};
+            o[a] += i; if (kind >= 3) o[b] += j;
+            const int64_t at = n + o[0] * near.step[0] + o[1] * near.step[1] + o[2] * near.step[2];
+            if (!(bend.has[at] >> kind & 1)) continue;
+            const T here = wide ? wide[kinds * at + kind] : T(kindFactor(kind, o));
+            T lap = 0;
+            for (int side = 0; side < sides; ++side) {
+                const int64_t next = at + (side & 1 ? 1 : -1) * near.step[side / 2];
+                if (!(bend.has[next] >> kind & 1)) continue;
+                int p[3] = {o[0], o[1], o[2]};
+                p[side / 2] += side & 1 ? 1 : -1;
+                lap += here - (wide ? wide[kinds * next + kind] : T(kindFactor(kind, p)));
+            }
+            sum += T(kindFactor(kind, o)) * lap;
+        }
+        total += T(kindWeight(kind, bend)) * sum;
+    }
+    return T(bend.change) * total;
+}
 // Row n of the whole curvature operator applied to x; `f` are the node's flags.
 template<class T> VC_WINDING_FIELD_FN T curveApply(const T* x, const Net& near, int64_t n, const Bending& bend, uint8_t f)
 {
-    if (!(bend.weight > 0)) return T(0);
-    const T plain = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
-    return bend.straight ? plain + straightApply(x, near, n, bend) : plain;
+    T total = 0;
+    if (bend.weight > 0) {
+        total = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
+        if (bend.straight) total += straightApply(x, near, n, bend);
+    }
+    if (bend.has) total += changeApply(changeField(bend, T(0)), near, n, bend);
+    return total;
 }
 // The second derivatives of x in the X-Y plane at n over `reach` nodes to either side: xx, xy, yy. False where the
 // 8 nodes it takes are not all nodes of the box.
@@ -725,7 +808,8 @@ struct NodeSetup {
     double* b; double* diagonal;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         b[n] = 0;
-        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) + wallApply<double>(walls, nullptr, n);
+        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) +
+                      (bend.has ? changeApply<double>(nullptr, near, n, bend) : 0.) + wallApply<double>(walls, nullptr, n);
     }
 };
 // The rows [first, last) of one cell as they pull now, added to `fromMatrix` and `fromRight` (to nothing
@@ -926,6 +1010,10 @@ template<class B> struct Rung {
     Bending bend{};
     Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
     Array<float> straight;         // the directions of `bend`
+    Array<uint8_t> has;            // with the change of the curvature: which differences exist, and them of what is applied
+    Array<double> change;
+    Array<float> change32;
+    int64_t actives = 0;
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
@@ -950,6 +1038,7 @@ template<class B> struct Rung {
 // to = the rung's system times in, on its solved nodes.
 template<class B> void applyRung(B& backend, Rung<B>& rung, const double* in, double* to, bool barrier)
 {
+    if (rung.bend.has) backend.each(rung.actives, Listed<Change<double>>{rung.dense.data(), Change<double>{rung.near(), rung.bend.has, in, rung.change.data()}});
     backend.each(rung.free, rung.on(ApplyNodes<double>{rung.near(), rung.flags.data(), in, rung.bend, rung.walls(), barrier, to}));
     backend.each(rung.cells, CellsForward<double>{in, rung.cellNode.data(), rung.cellMatrix.data(), rung.cellValue.data()});
     backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(), rung.cellValue.data(), to});
@@ -1066,6 +1155,7 @@ template<class B> void smoothRung(B& backend, Rung<B>& rung, int sweeps, double 
         const double next = 1 / (2 * sigma - rho), keep = next * rho, gain = 2 * next / delta;
         rho = next;
         backend.each(rung.cells, CellsForward<float>{in, rung.cellNode.data(), rung.cellMatrix32.data(), rung.cellValue32.data()});
+        if (rung.bend.has) backend.each(rung.actives, Listed<Change<float>>{rung.dense.data(), Change<float>{rung.near(), rung.bend.has, in, rung.change32.data()}});
         backend.each(rung.free, rung.on(Smooth{rung.near(), rung.flags.data(), rung.bend, rung.walls(), rung.slot.data(), rung.touchedStart.data(),
                                                rung.entrySlot.data(), rung.cellValue32.data(), rung.rhs32.data(), rung.inverse32.data(),
                                                float(keep), float(gain), in, rung.dir32.data(), out, k + 1 == sweeps ? z : nullptr}));
@@ -1101,6 +1191,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     auto to = std::make_unique<Rung<B>>();
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
     to->bend = from.bend; to->layer = backend.upload(from.layer); to->bend.layer = from.bend.layer ? to->layer.data() : nullptr;
+    to->bend.has = nullptr; to->bend.wide = nullptr; to->bend.wide32 = nullptr; to->bend.change = 0;
     to->straight = backend.upload(from.straight); to->bend.straight = from.bend.straight ? to->straight.data() : nullptr;
     to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
@@ -1183,6 +1274,17 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         // Over the nodes with a field.
         const int64_t actives = int64_t(in.dense.size());
         const auto all = [&](auto f) { return Listed<decltype(f)>{dense.data(), f}; };
+        rung.actives = actives;
+        if (options.change > 0) {
+            if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the change of the winding field's curvature goes with neither graded layers nor the coarse correction");
+            rung.has = backend.template array<uint8_t>(nodes);
+            backend.each(nodes, ClearBytes{rung.has.data()});
+            backend.each(actives, all(ChangeHas{near, rung.has.data()}));
+            rung.change = backend.template array<double>(kinds * nodes); rung.change32 = backend.template array<float>(kinds * nodes);
+            // One third difference: cell volume (cell/spacing)^3 times the squared change (spacing/cell)^6 of a unit one.
+            rung.bend.change = options.change / (edge * edge * edge);
+            rung.bend.has = rung.has.data(); rung.bend.wide = rung.change.data(); rung.bend.wide32 = rung.change32.data();
+        }
         const auto& cellNode = rung.cellNode;
         auto& x = rung.state->x;
         const auto rowCell = backend.upload(in.rowCell), cellStart = backend.upload(in.cellStart), cellRow = backend.upload(in.cellRow),

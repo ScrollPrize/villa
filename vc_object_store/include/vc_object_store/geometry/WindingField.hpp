@@ -93,6 +93,9 @@ struct WindingFieldOptions {
     double spacing = 100;      // length unit of the weights: about one sheet spacing, level-0 voxels
     double bend = 5e-4;        // weight of the curvature of the winding number itself (thin plate): it carries the
                                // field between the samples
+    double bendChange = 0;     // weight of the change of that curvature from node to node (its third derivatives): a steady
+                               // bend costs nothing here, one that comes and goes does. Samples along lines crease a field held
+                               // by its curvature alone; this spreads the bending out
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
                                // derivative of the field along it, on top of the curvature above. The directions are unknowns of
