@@ -382,7 +382,8 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
 - `-v` takes the URL itself, and no local copy of the volume is needed.
   Since #1657 the renderer opens the remote volume the same way the
   tracer does, so the chunks it fetches persist in the shared remote cache root
-  (`~/.VC3D/remote_cache` by default; `vc_cache_root` prints it); `--cache-gb` (default 16, or half the memory
+  (`vc_cache_root` prints it: a configured root, else `/volpkgs/remote_cache` or
+  `/ephemeral/remote_cache` if that mount exists, else `~/.VC3D/remote_cache`); `--cache-gb` (default 16, or half the memory
   available to the process if that is less) sizes the process's decoded-chunk
   memory cache. The renderer fetches only the chunks its samples
   read, in parallel.
@@ -409,7 +410,9 @@ This writes `render/00.tif` (360×360 pixels for the segment above, about
   scale (45×45 pixels, about 4 MiB fetched). A level the remote pyramid does
   not have fails immediately with
   `Error opening remote zarr: group index 6: ...`.
-- `-n N` renders N layers along the surface normal, one TIFF each (`00.tif`,
+- With `--tif-output` and neither `--accum` nor compositing
+  (`--composite-collapse`, or `--accum-type` `alpha` or `beerlambert`), `-n N`
+  renders N layers along the surface normal, one TIFF each (`00.tif`,
   `01.tif`, ...), centred on the surface: for an odd N the middle layer is
   the `-n 1` render. `--slice-step` is the distance between neighbouring
   layers in voxels of the rendered level, so its physical size follows `-g`.
