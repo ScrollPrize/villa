@@ -4,7 +4,7 @@
 [![Stars][stars-badge]][stars-url]
 [![Discord chat][discord-badge]][discord-url]
 
-Vesuvius Challenge is a machine learning and computer vision competition to read the Herculaneum scrolls.  
+Vesuvius Challenge is an open science research organization reading the carbonized Herculaneum scrolls without unrolling them.  
 This repository contains the source code for Vesuvius Challenge: scroll tools, libraries, our website, data processing scripts, and [more](https://github.com/ScrollPrize/villa/blob/main/scrollprize.org/docs/20_community_projects.md).
 
 ---
