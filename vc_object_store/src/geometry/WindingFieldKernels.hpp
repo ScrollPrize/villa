@@ -90,7 +90,8 @@ struct SolveOptions {
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double straight = 0;          // the factor on the squared second derivative along each node's flattest direction of the X-Y plane
-    int64_t span = 1;             // nodes to either side that derivative is taken over, and the direction is averaged over
+    double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
+    double smooth = 0;            // voxels to either side over which the field's second derivatives are averaged for the direction
     double least = 0;   // the least rise along a node's guide, windings per voxel
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
@@ -241,7 +242,7 @@ struct Focus {
 // plane with a = f x^2, b = f x y, c = f y^2. The differences are over `reach` nodes to either side.
 struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1; const float* straight = nullptr; int64_t reach = 1; };
 // Whether the node (i, j) times `reach` nodes from n in the X-Y plane is in the box.
-VC_WINDING_FIELD_FN bool inSheet(const Net& near, int64_t n, int64_t reach, int i, int j)
+VC_WINDING_FIELD_FN bool inSheet(const Net& near, int64_t n, int64_t reach, int64_t i, int64_t j)
 {
     const int64_t wide = near.step[1], tall = near.step[2] / near.step[1], c = n % wide + i * reach, r = n / wide % tall + j * reach;
     return c >= 0 && c < wide && r >= 0 && r < tall;
@@ -355,8 +356,21 @@ struct Flex {
         of[2] = all ? float(x[n - t] - 2*x[n] + x[n + t]) : 0.f;
     }
 };
-// The direction of every node: that of the lesser of the two principal second derivatives in the X-Y plane, of
-// `flex` averaged over the nodes within `reach` of it there; with `factor` on its square. Zero where the 8 nodes
+// to = the sum of `from` (3 numbers per node) over the nodes within `radius` along one axis of the X-Y plane.
+struct FlexSum {
+    Net near; const float* from; int64_t radius; int axis; float* to;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        float sum[3] = {0, 0, 0};
+        for (int64_t i = -radius; i <= radius; ++i) {
+            if (!inSheet(near, n, i, axis == 0, axis == 1)) continue;
+            const float* at = from + 3 * (n + i * near.step[axis]);
+            sum[0] += at[0]; sum[1] += at[1]; sum[2] += at[2];
+        }
+        for (int k = 0; k < 3; ++k) to[3 * n + k] = sum[k];
+    }
+};
+// The direction of every node: that of the lesser of the two principal second derivatives in the X-Y plane that
+// `flex` states (the field's, summed over the nodes around); with `factor` on its square. Zero where the 8 nodes
 // `reach` away in the plane are not all nodes.
 struct Straighten {
     Net near; const float* flex; int64_t reach; double factor; float* straight;
@@ -367,11 +381,7 @@ struct Straighten {
         for (int j = -1; j <= 1 && all; ++j) for (int i = -1; i <= 1 && all; ++i)
             all = inSheet(near, n, reach, i, j) && near.active[n + reach * (i * s + j * t)];
         if (!all) { of[0] = of[1] = of[2] = 0; return; }
-        double xx = 0, xy = 0, yy = 0;
-        for (int64_t j = -reach; j <= reach; ++j) for (int64_t i = -reach; i <= reach; ++i) {
-            const float* at = flex + 3 * (n + i * s + j * t);
-            xx += at[0]; xy += at[1]; yy += at[2];
-        }
+        const double xx = flex[3 * n], xy = flex[3 * n + 1], yy = flex[3 * n + 2];
         const double mean = .5 * (xx + yy), half = .5 * (xx - yy), spread = sqrt(half * half + xy * xy);
         const double lesser = mean >= 0 ? mean - spread : mean + spread;
         // Its eigenvector, from the row of the matrix that states it better.
@@ -1147,14 +1157,18 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             rung.layer = backend.upload(table);
             rung.bend.layer = rung.layer.data(); rung.bend.sheet = in.lattice.shape[0] * in.lattice.shape[1];
         }
-        typename B::template Array<float> flex;
-        if (options.straight > 0) {
+        typename B::template Array<float> flex, flexRow;
+        const int64_t span = options.straight > 0 ? int64_t(std::llround(options.span / cell)) : 0;
+        const int64_t smooth = int64_t(std::llround(options.smooth / cell));
+        if (span > 0) {
             if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the winding field's straight direction goes with neither graded layers nor the coarse correction");
             rung.straight = backend.template array<float>(3 * nodes);
             backend.each(3 * nodes, Unstraight{rung.straight.data()});
-            rung.bend.straight = rung.straight.data(); rung.bend.reach = options.span;
-            flex = backend.template array<float>(3 * nodes);
-            backend.each(3 * nodes, Unstraight{flex.data()});
+            rung.bend.straight = rung.straight.data(); rung.bend.reach = span;
+            for (auto* column : {&flex, &flexRow}) {
+                *column = backend.template array<float>(3 * nodes);
+                backend.each(3 * nodes, Unstraight{column->data()});
+            }
         }
         // The least rise is per height at the centre.
         const double flat = in.lattice.flat;
@@ -1303,9 +1317,11 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         };
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
             // The flattest direction of every node, as the field is now.
-            if (options.straight > 0) {
+            if (span > 0) {
                 backend.each(actives, all(Flex{near, x.data(), flex.data()}));
-                backend.each(actives, all(Straighten{near, flex.data(), options.span, std::sqrt(options.straight) / double(options.span * options.span), rung.straight.data()}));
+                backend.each(actives, all(FlexSum{near, flex.data(), smooth, 0, flexRow.data()}));
+                backend.each(actives, all(FlexSum{near, flexRow.data(), smooth, 1, flex.data()}));
+                backend.each(actives, all(Straighten{near, flex.data(), span, std::sqrt(options.straight) / double(span * span), rung.straight.data()}));
             }
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
