@@ -89,6 +89,9 @@ struct SolveOptions {
     double spacing = 0;
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
+    double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
+    double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
+    double smooth = 0;            // voxels over which the directions are held alike
     double least = 0;   // the least rise along a node's guide, windings per voxel
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
@@ -234,7 +237,17 @@ struct Focus {
 // thickness in a cell (for the differences within the layer), the three factors of its second difference along Z
 // on the layers k - 1, k, k + 1, and the factor of the mixed differences on the faces between layers k and k + 1.
 // Evenly spaced layers have 1, (1, -2, 1), 1 and no table.
-struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1; };
+// `straight` holds a direction (x, y) of the X-Y plane per node, zero where the node has none: the node adds
+// `along` squared times the square of the field's second derivative along it, taken over `reach` nodes to either
+// side (x^2 Dxx + 2 x y Dxy + y^2 Dyy).
+struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1;
+                 const float* straight = nullptr; int64_t reach = 1; double along = 0; };
+// Whether the node (i, j) times `reach` nodes from n in the X-Y plane is in the box.
+VC_WINDING_FIELD_FN bool inSheet(const Net& near, int64_t n, int64_t reach, int64_t i, int64_t j)
+{
+    const int64_t wide = near.step[1], tall = near.step[2] / near.step[1], c = n % wide + i * reach, r = n / wide % tall + j * reach;
+    return c >= 0 && c < wide && r >= 0 && r < tall;
+}
 constexpr int layerNumbers = 5;
 VC_WINDING_FIELD_FN Index hop(const Net& near, Index n, int side) { return n < 0 ? -1 : near.at(n, side); }
 // Row n of the curvature operator applied to x.
@@ -292,6 +305,99 @@ template<class T> VC_WINDING_FIELD_FN T bendWhole(const T* x, const Net& near, i
     }
     return T(bend.weight) * total;
 }
+// The factor on node n in the directed second derivative of the node (i, j) reaches away from it in the plane,
+// whose direction is `of`.
+VC_WINDING_FIELD_FN float straightFactor(const float* of, int i, int j)
+{
+    return !i && !j ? -2 * (of[0] * of[0] + of[1] * of[1]) : !j ? of[0] * of[0] : !i ? of[1] * of[1] : .5f * of[0] * of[1] * float(i * j);
+}
+// Row n of the directed second derivatives' operator applied to x.
+template<class T> VC_WINDING_FIELD_FN T straightApply(const T* x, const Net& near, int64_t n, const Bending& bend)
+{
+    const int64_t s = bend.reach * near.step[0], t = bend.reach * near.step[1];
+    T total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!inSheet(near, n, bend.reach, i, j)) continue;
+        const int64_t m = n + i * s + j * t;
+        const float* of = bend.straight + 2 * m;
+        if (of[0] == 0 && of[1] == 0) continue;
+        const T along = T(of[0] * of[0]) * (x[m - s] - 2*x[m] + x[m + s]) + T(of[1] * of[1]) * (x[m - t] - 2*x[m] + x[m + t]) +
+                        T(.5f * of[0] * of[1]) * (x[m + s + t] - x[m + s - t] - x[m - s + t] + x[m - s - t]);
+        total += T(straightFactor(of, i, j)) * along;
+    }
+    return T(bend.weight * bend.along * bend.along) * total;
+}
+VC_WINDING_FIELD_FN double straightDiagonal(const Net& near, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!inSheet(near, n, bend.reach, i, j)) continue;
+        const double factor = straightFactor(bend.straight + 2 * (n + bend.reach * (i * near.step[0] + j * near.step[1])), i, j);
+        total += factor * factor;
+    }
+    return bend.weight * bend.along * bend.along * total;
+}
+// Row n of the whole curvature operator applied to x; `f` are the node's flags.
+template<class T> VC_WINDING_FIELD_FN T curveApply(const T* x, const Net& near, int64_t n, const Bending& bend, uint8_t f)
+{
+    if (!(bend.weight > 0)) return T(0);
+    const T plain = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
+    return bend.straight ? plain + straightApply(x, near, n, bend) : plain;
+}
+// The second derivatives of x in the X-Y plane at n over `reach` nodes to either side: xx, xy, yy. False where the
+// 8 nodes it takes are not all nodes of the box.
+VC_WINDING_FIELD_FN bool flexAt(const Net& near, const double* x, int64_t n, int64_t reach, double h[3])
+{
+    const int64_t s = reach * near.step[0], t = reach * near.step[1];
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i)
+        if (!inSheet(near, n, reach, i, j) || !near.active[n + i * s + j * t]) return false;
+    h[0] = x[n - s] - 2*x[n] + x[n + s]; h[2] = x[n - t] - 2*x[n] + x[n + t];
+    h[1] = .25 * (x[n + s + t] - x[n + s - t] - x[n - s + t] + x[n - s - t]);
+    return true;
+}
+// Their squared size, for the mean over the nodes.
+struct FlexSize {
+    Net near; const double* x; int64_t reach;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        double h[3];
+        return flexAt(near, x, n, reach, h) ? h[0]*h[0] + 2*h[1]*h[1] + h[2]*h[2] : 0.;
+    }
+};
+// The direction of a node of one colour of the checkerboard in the X-Y plane, with the field and the directions of
+// its 4 neighbours there (the other colour) as they are: the one that makes the least of the squared second
+// derivative along it minus `smooth` times the squared cosines to the neighbours' directions. That is the node's
+// part of one sum over all nodes, which every such choice lowers.
+struct Turn {
+    Net near; const double* x; int64_t reach; double smooth; int colour; float* straight;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t wide = near.step[1], tall = near.step[2] / near.step[1];
+        if (int((n % wide + n / wide % tall) & 1) != colour) return;
+        float* of = straight + 2 * n;
+        double h[3];
+        if (!flexAt(near, x, n, reach, h)) { of[0] = of[1] = 0; return; }
+        double xx = 0, xy = 0, yy = 0;
+        for (int side = 0; side < 4; ++side) {
+            const float* at = straight + 2 * (n + (side & 1 ? 1 : -1) * near.step[side / 2]);
+            xx += at[0] * at[0]; xy += at[0] * at[1]; yy += at[1] * at[1];
+        }
+        const auto cost = [&](double angle) {
+            const double c = cos(angle), d = sin(angle), along = h[0]*c*c + 2*h[1]*c*d + h[2]*d*d;
+            return along * along - smooth * (xx*c*c + 2*xy*c*d + yy*d*d);
+        };
+        const double pi = 3.14159265358979323846;
+        double best = 0, least = cost(0), step = pi / 24;
+        for (int k = 1; k < 24; ++k) if (const double v = cost(step * k); v < least) { least = v; best = step * k; }
+        for (int pass = 0; pass < 8; ++pass) {
+            step *= .5;
+            for (const double angle : {best - step, best + step}) if (const double v = cost(angle); v < least) { least = v; best = angle; }
+        }
+        of[0] = float(cos(best)); of[1] = float(sin(best));
+    }
+};
+struct Unstraight {
+    float* straight;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { straight[n] = 0; }
+};
 struct Interior {
     Net near; uint8_t* flags;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
@@ -619,7 +725,7 @@ struct NodeSetup {
     double* b; double* diagonal;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         b[n] = 0;
-        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) : 0.) + wallApply<double>(walls, nullptr, n);
+        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) + wallApply<double>(walls, nullptr, n);
     }
 };
 // The rows [first, last) of one cell as they pull now, added to `fromMatrix` and `fromRight` (to nothing
@@ -677,7 +783,7 @@ template<class T> struct ApplyNodes {
     Net near; const uint8_t* flags; const T* in; Bending bend; Walls walls; bool barrier; T* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
-        T total = bend.weight > 0 ? (f & whole ? bendWhole(in, near, n, bend) : bendApply(in, near, n, bend)) : T(0);
+        T total = curveApply(in, near, n, bend, f);
         if (barrier && (f & walled)) total += T(wallApply(walls, in, n));
         out[n] = total;
     }
@@ -737,7 +843,7 @@ struct Smooth {
     const float* in; float* dir; float* out; double* wide;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
-        float applied = bend.weight > 0 ? (f & whole ? bendWhole(in, near, n, bend) : bendApply(in, near, n, bend)) : 0.f;
+        float applied = curveApply(in, near, n, bend, f);
         if (f & walled) applied += float(wallApply(walls, in, n));
         if (f & rowed) for (Index e = touchedStart[slot[n]]; e < touchedStart[slot[n] + 1]; ++e) applied += cellValue[entrySlot[e]];
         const float d = keep * dir[n] + gain * inverse[n] * (rhs[n] - applied), v = in[n] + d;
@@ -819,6 +925,7 @@ template<class B> struct Rung {
     int64_t free = 0, cells = 0, touched = 0;
     Bending bend{};
     Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
+    Array<float> straight;         // the directions of `bend`
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
@@ -994,6 +1101,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     auto to = std::make_unique<Rung<B>>();
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
     to->bend = from.bend; to->layer = backend.upload(from.layer); to->bend.layer = from.bend.layer ? to->layer.data() : nullptr;
+    to->straight = backend.upload(from.straight); to->bend.straight = from.bend.straight ? to->straight.data() : nullptr;
     to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
     to->state->lattice = to->lattice; to->state->active = backend.upload(from.state->active); to->state->x = backend.upload(from.state->x);
@@ -1050,6 +1158,13 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             }
             rung.layer = backend.upload(table);
             rung.bend.layer = rung.layer.data(); rung.bend.sheet = in.lattice.shape[0] * in.lattice.shape[1];
+        }
+        const int64_t span = options.straight > 0 ? int64_t(std::floor(options.span / cell)) : 0;
+        if (span > 0) {
+            if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the winding field's straight direction goes with neither graded layers nor the coarse correction");
+            rung.straight = backend.template array<float>(2 * nodes);
+            backend.each(2 * nodes, Unstraight{rung.straight.data()});
+            rung.bend.straight = rung.straight.data(); rung.bend.reach = span; rung.bend.along = std::sqrt(options.straight) / double(span * span);
         }
         // The least rise is per height at the centre.
         const double flat = in.lattice.flat;
@@ -1196,7 +1311,22 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 " (" + std::to_string(outcome.iterations) + " on this level), relative residual " + std::to_string(residual) +
                 ", last step could lower " + std::to_string(outcome.left) + " of the first");
         };
+        // The directions are unknowns beside the field: one sum, of the squared second derivatives along them and of
+        // how unlike neighbouring directions are, is lowered in turns by the directions (field as it is) and by a
+        // Newton step of the field (directions as they are). The weight of the unlikeness is the mean squared second
+        // derivative the level starts with, times the squared count of nodes the directions are held alike over.
+        double alike = 0;
+        const auto turn = [&](int sweeps) {
+            for (int sweep = 0; sweep < sweeps; ++sweep) for (const int colour : {0, 1})
+                backend.each(actives, all(Turn{near, x.data(), span, alike, colour, rung.straight.data()}));
+        };
+        if (span > 0) {
+            const double size = backend.sum(actives, all(FlexSize{near, x.data(), span})) / double(actives);
+            alike = size * (options.smooth / cell) * (options.smooth / cell);
+            turn(8);
+        }
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
+            if (span > 0 && outcome.rounds) turn(2);
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(rung.cells, CellSetup{cellSplit.data(), cellStart.data() + 1, cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),

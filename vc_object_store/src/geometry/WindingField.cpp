@@ -205,6 +205,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
         options.device < -1 || !(options.grade.step >= 0) || !(options.grade.growth >= 1))
         throw std::invalid_argument("invalid winding field options");
+    if (!(options.straight >= 0) || !(options.straightReach > 0) || !(options.straightSmooth >= 0))
+        throw std::invalid_argument("the winding field's straight factor or smoothing is negative, or its reach not positive");
     if (options.grade.step > 0 && options.coarse) throw std::invalid_argument("graded winding field layers have no coarse correction");
     for (size_t a = 0; a < 3; ++a) if (!(high[a] > low[a])) throw std::invalid_argument("empty winding field box");
 
@@ -408,6 +410,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         winding_field::SolveOptions solve;
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
+        solve.straight = options.straight; solve.span = options.straightReach; solve.smooth = options.straightSmooth;
         solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.settle = options.settle; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;
         std::vector<winding_field::LevelOutcome> outcomes;

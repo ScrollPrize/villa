@@ -94,6 +94,14 @@ struct WindingFieldOptions {
     double bend = 5e-4;        // weight of the curvature of the winding number itself (thin plate): it carries the
                                // field between the samples
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
+    double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
+                               // derivative of the field along it, on top of the curvature above. The directions are unknowns of
+                               // the solve as the field is: each takes the way the field is flattest along, as far as it stays
+                               // like its neighbours'. On a slab (X and Y along the sheets) the sheets bend one way and stay
+                               // straight the other, as paper does, and that way turns slowly from node to node
+    double straightReach = 64; // level-0 voxels to either side over which that second derivative is taken: the term acts on the
+                               // bending over that distance. A level with larger cells has no such term
+    double straightSmooth = 256;  // level-0 voxels over which the directions are held alike
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent
