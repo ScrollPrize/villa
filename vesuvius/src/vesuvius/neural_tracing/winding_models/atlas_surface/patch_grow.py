@@ -59,8 +59,9 @@ class GrowConfig:
     min_vertex_band_p: float = 0.12
     keep_anchor_component: bool = True
     filter_local_geometry: bool = True
-    max_local_edge_vx: float = 7.5
-    min_local_edge_vx: float = 1.2
+    max_local_edge_vx: float | None = None  # None -> 1.875 * model.spacing (7.5 @ 4vx, 9.375 @ 5vx)
+    min_local_edge_vx: float | None = None  # None -> 0.30 * model.spacing (1.2 @ 4vx, 1.5 @ 5vx)
+    cube_taper_vx: float = 12.0             # smooth cosine weight taper to 0 at cube walls (critical for spacing=5)
     min_quad_enc_normal_cos: float = 0.62  # cuts 50-80 deg wrap-jump ramps
     max_edge_normal_slope: float = 0.50    # |dp . n_enc| / ||dp|| <= 0.50
     min_quad_band_p: float = 0.15          # cuts dark inter-wrap air-gap bridges
@@ -209,6 +210,8 @@ def load_surface_model(
     )
     refine_radii = meta.get("refine_radii")
     refine_caps = meta.get("refine_caps")
+    raw_tok_dils = meta.get("token_refine_dilations")
+    token_refine_dilations = tuple(int(d) for d in raw_tok_dils) if raw_tok_dils else ()
 
     kwargs: dict[str, Any] = {
         "winding_ckpt": None,
@@ -221,6 +224,7 @@ def load_surface_model(
         "refine_channels": refine_channels,
         "refine_dilations": refine_dilations,
         "use_local_normal_input": bool(meta.get("use_local_normal_input", False)),
+        "token_refine_dilations": token_refine_dilations,
         "freeze_encoder": True,
         "pretrained_atlas": False,
     }
@@ -920,7 +924,10 @@ def grow_surface_from_seed(
     cube_side = int(cfg.cube_side if cfg.cube_side is not None else getattr(model, "cube_side", 128))
     G = model.fine_grid
     half_g = (G - 1) // 2
-    ov_sigma_cells = max(10.0, 0.625 * half_g)
+    eff_half_g = min(half_g, max(4, int((0.5 * cube_side - cfg.cube_border_vx) / max(model.spacing, 1e-3))))
+    ov_sigma_cells = max(10.0, 0.625 * eff_half_g)
+    max_edge_vx = float(cfg.max_local_edge_vx) if cfg.max_local_edge_vx is not None else 1.875 * float(model.spacing)
+    min_edge_vx = float(cfg.min_local_edge_vx) if cfg.min_local_edge_vx is not None else 0.30 * float(model.spacing)
     S = int(cfg.stride_cells)
     R_r = int(cfg.radius_tiles_r if cfg.radius_tiles_r is not None else cfg.radius_tiles)
     R_c = int(cfg.radius_tiles_c if cfg.radius_tiles_c is not None else cfg.radius_tiles)
@@ -1088,8 +1095,8 @@ def grow_surface_from_seed(
         if cfg.filter_local_geometry and v_mask.any():
             v_mask = filter_patch_local_geometry(
                 p_world, v_mask, frame_zyx[2],
-                max_edge=cfg.max_local_edge_vx,
-                min_edge=cfg.min_local_edge_vx,
+                max_edge=max_edge_vx,
+                min_edge=min_edge_vx,
                 enc_normals_zyx=n_enc_s,
                 min_enc_normal_cos=cfg.min_quad_enc_normal_cos,
                 max_edge_normal_slope=cfg.max_edge_normal_slope,
@@ -1278,7 +1285,14 @@ def grow_surface_from_seed(
                     return rec
 
         # Smooth raised-cosine weighted accumulation into global canvas
+        # Include a smooth 3D cube-wall cosine taper so spacing=5.0 grids exiting cube walls blend seamlessly.
         w_patch = win_2d * np.clip(w_prob, 0.0, 1.0)
+        if cfg.cube_taper_vx > 0.0:
+            p_use_loc = p_use - origin_zyx[None, None, :]
+            d_wall = np.minimum(p_use_loc - bdr, (cube_side - 1.0 - bdr) - p_use_loc).min(axis=-1)
+            t_wall = np.clip(d_wall / float(cfg.cube_taper_vx), 0.0, 1.0)
+            w_cube = (0.5 - 0.5 * np.cos(np.pi * t_wall)).astype(np.float32)
+            w_patch = w_patch * w_cube
         w_patch = np.where(v_use, w_patch, 0.0).astype(np.float64)
         mask_add = w_patch > 1e-6
 
@@ -1360,7 +1374,7 @@ def grow_surface_from_seed(
     def _schedule_prefetches() -> None:
         if pool is None or len(prefetched) >= cfg.prefetch_ahead:
             return
-        eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
+        eff_center_dist = max(cfg.max_frame_center_dist, S - eff_half_g + 4)
         fit_rad = max(4, S // 2)
         # Peek top candidates from PQ without mutating it
         for item in heapq.nsmallest(cfg.prefetch_ahead * 2, pq):
@@ -1378,7 +1392,7 @@ def grow_surface_from_seed(
                 prefetched[key] = (anc_p, pool.submit(_read_ct_cube, volume, anc_p, cube_side))
 
     try:
-        eff_center_dist = max(cfg.max_frame_center_dist, S - half_g + 4)
+        eff_center_dist = max(cfg.max_frame_center_dist, S - eff_half_g + 4)
         fit_rad = max(4, S // 2)
         while pq and n_accepted < cfg.max_tiles:
             _schedule_prefetches()
