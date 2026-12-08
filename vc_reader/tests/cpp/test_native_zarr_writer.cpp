@@ -824,6 +824,151 @@ void signsAwsGetExampleWithARange()
             "AWS GET signature: " + headers.back().second);
 }
 
+// Whole shards built by appending: the same reads as chunk-by-chunk writes, the same bytes whatever
+// order the chunks come in, fill chunks left out, nothing published before commit.
+void shardBuilder(const fs::path& root)
+{
+    for (bool end : {false, true}) for (bool crc : {false, true}) {
+        vcr::zarr::CreateOptions o;
+        o.version = 3;
+        o.shape = {5, 7, 9}; o.chunks = {2, 3, 4}; o.shardShape = {4, 6, 8};
+        o.shardIndexEnd = end; o.shardIndexCrc = crc; o.separator = "/";
+        o.compressor = "gzip"; o.fillValue = 3;
+        const std::string tag = std::string(end ? "end" : "start") + (crc ? "-crc" : "");
+        auto reference = vcr::zarr::Writer::create(root / ("built-reference-" + tag), o);
+        auto forward = vcr::zarr::Writer::create(root / ("built-forward-" + tag), o);
+        auto backward = vcr::zarr::Writer::create(root / ("built-backward-" + tag), o);
+        std::vector<uint8_t> volume(5 * 7 * 9);
+        for (size_t i = 0; i < volume.size(); ++i) volume[i] = uint8_t((i * 7) % 251);
+        // chunk {0, 1, 0} is all fill: no shard stores it
+        for (int z = 0; z < 2; ++z) for (int y = 3; y < 6; ++y) for (int x = 0; x < 4; ++x)
+            volume[(z * 7 + y) * 9 + x] = 3;
+        reference.writeRegion({0, 0, 0}, o.shape, volume.data(), true);
+        const auto chunkData = [&](const vcr::Index& c) {
+            std::vector<uint8_t> out(reference.meta().chunkBytes(), 3);
+            for (int z = 0; z < 2; ++z) for (int y = 0; y < 3; ++y) for (int x = 0; x < 4; ++x) {
+                const auto gz = c[0] * 2 + z, gy = c[1] * 3 + y, gx = c[2] * 4 + x;
+                if (gz < 5 && gy < 7 && gx < 9) out[(z * 3 + y) * 4 + x] = volume[(gz * 7 + gy) * 9 + gx];
+            }
+            return out;
+        };
+        for (const vcr::Index shard : {vcr::Index{0, 0, 0}, vcr::Index{0, 0, 1}, vcr::Index{0, 1, 0}, vcr::Index{0, 1, 1},
+                                       vcr::Index{1, 0, 0}, vcr::Index{1, 0, 1}, vcr::Index{1, 1, 0}, vcr::Index{1, 1, 1}}) {
+            auto f = forward.buildShard(shard);
+            auto b = backward.buildShard(shard);
+            std::vector<vcr::Index> chunks;
+            const auto lo = f.firstChunk(), hi = f.endChunk();
+            for (auto z = lo[0]; z < hi[0]; ++z) for (auto y = lo[1]; y < hi[1]; ++y) for (auto x = lo[2]; x < hi[2]; ++x)
+                chunks.push_back({z, y, x});
+            for (const auto& c : chunks) {
+                const auto d = chunkData(c);
+                f.put(c, d.data(), d.size());
+            }
+            for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+                const auto d = chunkData(*it);
+                if (const auto payload = backward.encodeChunk(d.data(), d.size())) b.putEncoded(*it, *payload);
+            }
+            require(f.stored() == b.stored(), "both orders store the same chunks");
+            require(!fs::exists(forward.chunkPath(lo)), "nothing published before commit");
+            const auto n = f.commit();
+            b.commit();
+            require(n == b.stored(), "commit counts the stored chunks");
+            require(fs::exists(forward.chunkPath(lo)) == (n > 0), "a shard without chunks is not stored");
+            if (n) require(fileBytes(forward.chunkPath(lo)) == fileBytes(backward.chunkPath(lo)),
+                           "a built shard's bytes do not depend on the order of its chunks");
+        }
+        require(read(forward.reader(), {0, 0, 0}, o.shape, 1) == volume, "built shards read back");
+        require(read(backward.reader(), {0, 0, 0}, o.shape, 1) == volume, "built shards read back in any order");
+        require(!forward.chunkExists({0, 1, 0}) && forward.chunkExists({0, 0, 0}), "fill chunk left out of a built shard");
+        // A shard built with no chunk removes the stored one; an uncommitted one changes nothing.
+        {
+            auto keep = forward.buildShard({0, 0, 0});
+            const auto d = chunkData({0, 0, 0});
+            keep.put({0, 0, 0}, d.data(), d.size());
+            must_fail([&] { keep.put({0, 0, 0}, d.data(), d.size()); }, "a chunk stored twice is refused");
+            must_fail([&] { keep.put({2, 0, 0}, d.data(), d.size()); }, "a chunk outside the shard is refused");
+        }
+        require(read(forward.reader(), {0, 0, 0}, o.shape, 1) == volume, "an abandoned builder publishes nothing");
+        forward.buildShard({0, 0, 0}).commit();
+        require(!fs::exists(forward.chunkPath({0, 0, 0})), "an empty build removes the stored shard");
+        for (const auto& dir : {forward.path(), backward.path()})
+            for (const auto& entry : fs::recursive_directory_iterator(dir))
+                require(entry.path().filename().string().find(".tmp.") == std::string::npos, "no spool files left");
+    }
+    vcr::zarr::CreateOptions plain;
+    plain.version = 3; plain.shape = {4, 4, 4}; plain.chunks = {2, 2, 2}; plain.compressor = "gzip";
+    auto unsharded = vcr::zarr::Writer::create(root / "built-unsharded", plain);
+    must_fail([&] { unsharded.buildShard({0, 0, 0}); }, "an unsharded array has no shards to build");
+}
+
+// A sharded pyramid: every level keeps level 0's chunks, takes its own shard shape, is written a whole shard at a
+// time with the same values as an unsharded one, and stores the vc-delta3d predictor in its codec metadata.
+void shardedPyramids(const fs::path& root)
+{
+    vcr::zarr::CreateOptions plain;
+    plain.shape = {13, 11, 9};
+    plain.chunks = {2, 2, 2};
+    plain.compressor = "vc-delta3d";
+    plain.version = 3;
+    plain.separator = "/";
+    auto sharded = plain;
+    sharded.shardShape = {4, 4, 4};
+    sharded.delta3dPredictor = "fast";
+    std::vector<std::uint8_t> voxels(13 * 11 * 9);
+    for (std::size_t i = 0; i < voxels.size(); ++i)
+        voxels[i] = (i % 17 == 3) ? 0 : std::uint8_t((i * 37) % 251);
+    std::fill_n(voxels.begin(), 9 * 11 * 8, std::uint8_t(0));  // the first 8 slices are empty: level 1 has an empty shard
+    vcr::zarr::PyramidOptions options;
+    options.levels = 3;
+    options.threads = 3;
+    options.shardShapes = {{4, 4, 4}, {2, 2, 2}};  // level 3 takes level 0's
+    for (const auto& [name, create] : {std::pair{"pyramid-plain", plain}, std::pair{"pyramid-sharded", sharded}}) {
+        auto level0 = vcr::zarr::Writer::create(root / name / "0", create);
+        level0.writeRegion({0, 0, 0}, create.shape, voxels.data(), true);
+        auto o = options;
+        if (create.shardShape.empty()) o.shardShapes.clear();
+        vcr::zarr::createPyramidLevels(root / name, create, o);
+        if (create.shardShape.empty()) {
+            for (int l = 1; l <= 3; ++l) vcr::zarr::writePyramidLevel(root / name, l, o);
+        } else {
+            // level 1 in two ranges of whole shards (its chunk grid is 4 x 3 x 3, shards of 2 x 2 x 2 chunks)
+            must_fail([&] { vcr::zarr::writePyramidLevel(root / name, 1, o, vcr::zarr::ChunkRange{{0, 0, 0}, {1, 99, 99}}); },
+                      "a range splitting shards is refused");
+            vcr::zarr::writePyramidLevel(root / name, 1, o, vcr::zarr::ChunkRange{{0, 0, 0}, {2, 99, 99}});
+            vcr::zarr::writePyramidLevel(root / name, 1, o, vcr::zarr::ChunkRange{{2, 0, 0}, {99, 99, 99}});
+            for (int l = 2; l <= 3; ++l) vcr::zarr::writePyramidLevel(root / name, l, o);
+        }
+    }
+    const vcr::Index shards[] = {{2, 2, 2}, {2, 2, 2}, {1, 1, 1}, {2, 2, 2}};
+    for (int l = 0; l <= 3; ++l) {
+        auto a = vcr::zarr::Writer::open(root / "pyramid-plain" / std::to_string(l));
+        auto b = vcr::zarr::Writer::open(root / "pyramid-sharded" / std::to_string(l));
+        require(b.meta().chunks == plain.chunks, "sharded levels keep level 0's chunks");
+        require(b.meta().v3->shards == shards[l], "each level has its own shard shape");
+        require(b.meta().compressor.value("predictor", "") == "fast", "the predictor is in the v3 codec metadata");
+        require(a.meta().shape == b.meta().shape, "the same level shapes");
+        require(read(a.reader(), {0, 0, 0}, a.meta().shape, 1) == read(b.reader(), {0, 0, 0}, b.meta().shape, 1),
+                "a sharded pyramid holds the values of an unsharded one");
+        if (l == 1) require(!b.chunkExists({0, 0, 0}) && !fs::exists(b.chunkPath({0, 0, 0})), "an all-fill shard is not stored");
+    }
+    // the 0.5 attributes
+    vcr::zarr::MultiscalesOptions m;
+    m.name = "/";
+    m.levels = 2;
+    m.scale = {2.4, 2.4, 2.4};
+    m.unit = "micrometer";
+    m.ngff = "0.5";
+    const auto attrs = vcr::zarr::omeZarrAttributes(m);
+    require(attrs.at("ome").at("version") == "0.5" && !attrs.at("ome").at("multiscales")[0].contains("version"),
+            "0.5: the version beside the multiscales");
+    const auto& level2 = attrs["ome"]["multiscales"][0]["datasets"][2]["coordinateTransformations"];
+    require(std::abs(level2[0]["scale"][0].get<double>() - 9.6) < 1e-12 &&
+                std::abs(level2[1]["translation"][0].get<double>() - 3.6) < 1e-12,
+            "scale voxel * 2^l, translation the pooling offset (2^l - 1) / 2 voxels");
+    m.ngff = "0.4";
+    require(vcr::zarr::omeZarrAttributes(m).at("multiscales")[0].at("version") == "0.4", "0.4 as before");
+}
+
 int main()
 {
     const auto root = fs::temp_directory_path() /
@@ -858,8 +1003,10 @@ int main()
         codecs(root / "sharded-codecs", 3, true);
         mutableChunks(root / "sharded-mutable", 3, true);
         shardEditing(root);
+        shardBuilder(root);
         concurrentShards(root);
         pyramids(root);
+        shardedPyramids(root);
         std::cout << "every codec round-trips; skip-empty, regions, attributes and validation passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

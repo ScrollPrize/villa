@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
@@ -165,12 +166,19 @@ void createPyramidLevels(const fs::path& root, const CreateOptions& level0, cons
     checkFactors(options);
     if (level0.shape.size() != 3 || level0.chunks.size() != 3)
         throw std::invalid_argument("pyramid levels must be 3-D");
+    const bool sharded = !level0.shardShape.empty();
+    if (!options.shardShapes.empty() && !sharded)
+        throw std::invalid_argument("per-level shard shapes need a sharded level 0");
+    if (options.shardShapes.size() > std::size_t(options.levels))
+        throw std::invalid_argument("more shard shapes than pyramid levels");
     auto level = level0;
     for (int l = 1; l <= options.levels; ++l) {
         for (std::size_t axis = 0; axis < 3; ++axis) {
             level.shape[axis] = ceilDiv(level.shape[axis], options.factors[axis]);
-            level.chunks[axis] = std::min(level0.chunks[axis], level.shape[axis]);
+            // A shard holds whole chunks, so sharded levels keep level 0's chunks however small they get.
+            level.chunks[axis] = sharded ? level0.chunks[axis] : std::min(level0.chunks[axis], level.shape[axis]);
         }
+        level.shardShape = std::size_t(l) <= options.shardShapes.size() ? options.shardShapes[std::size_t(l - 1)] : level0.shardShape;
         Writer::create(root / std::to_string(l), level);
     }
 }
@@ -200,22 +208,24 @@ void writePyramidLevel(const fs::path& root, int level, const PyramidOptions& op
         throw std::invalid_argument("pyramid levels must be 3-D arrays of one dtype");
     checkReducible(options.reduction, meta);
 
+    const auto* shards = meta.v3 && !meta.v3->shards.empty() ? &meta.v3->shards : nullptr;
     Index begin{0, 0, 0}, end(3);
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const auto grid = ceilDiv(meta.shape[axis], meta.chunks[axis]);
         end[axis] = range ? std::min(range->end[axis], grid) : grid;
         begin[axis] = range ? std::min(range->begin[axis], end[axis]) : 0;
+        // A shard is written whole (its chunks outside a range would be dropped), so a range covers whole shards.
+        if (shards && begin[axis] < end[axis] &&
+            (begin[axis] % (*shards)[axis] || (end[axis] % (*shards)[axis] && end[axis] != grid)))
+            throw std::invalid_argument("a range of a sharded pyramid level must cover whole shards");
     }
     const auto count = std::size_t((end[0] - begin[0]) * (end[1] - begin[1]) * (end[2] - begin[2]));
     const auto itemsize = meta.itemsize();
     std::atomic<std::size_t> done{0};
 
     ThreadPool pool(options.threads ? options.threads : std::max(1u, std::thread::hardware_concurrency()));
-    pool.parallel_for(count, [&](std::size_t index) {
-        const auto rows = end[1] - begin[1], columns = end[2] - begin[2];
-        const Index chunk{begin[0] + std::int64_t(index) / (rows * columns),
-                          begin[1] + std::int64_t(index) / columns % rows,
-                          begin[2] + std::int64_t(index) % columns};
+    // One output chunk, as stored: nothing when it is entirely fill.
+    const auto reduceOne = [&](const Index& chunk) -> std::vector<std::uint8_t> {
         // The source voxels under this output chunk.
         Index start(3), srcSize(3), dstSize(3);
         for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -237,10 +247,48 @@ void writePyramidLevel(const fs::path& root, int level, const PyramidOptions& op
                 std::memcpy(output.data() + std::size_t((z * meta.chunks[1] + y) * meta.chunks[2]) * itemsize,
                             block.data() + std::size_t((z * dstSize[1] + y) * dstSize[2]) * itemsize,
                             std::size_t(dstSize[2]) * itemsize);
-        dst.writeChunkSkipEmpty(chunk, output.data(), output.size());
-        if (progress)
-            progress(++done, count);
-    });
+        return output;
+    };
+    if (!shards) {
+        pool.parallel_for(count, [&](std::size_t index) {
+            const auto rows = end[1] - begin[1], columns = end[2] - begin[2];
+            const Index chunk{begin[0] + std::int64_t(index) / (rows * columns),
+                              begin[1] + std::int64_t(index) / columns % rows,
+                              begin[2] + std::int64_t(index) % columns};
+            const auto output = reduceOne(chunk);
+            dst.writeChunkSkipEmpty(chunk, output.data(), output.size());
+            if (progress)
+                progress(++done, count);
+        });
+        return;
+    }
+    // Sharded: one shard at a time, each written once. Its chunks are reduced and encoded in parallel,
+    // one z layer of the shard at a time (bounding the payloads held), and put in C order.
+    const auto& ratio = *shards;
+    for (auto sz = begin[0] / ratio[0]; sz * ratio[0] < end[0]; ++sz)
+        for (auto sy = begin[1] / ratio[1]; sy * ratio[1] < end[1]; ++sy)
+            for (auto sx = begin[2] / ratio[2]; sx * ratio[2] < end[2]; ++sx) {
+                auto builder = dst.buildShard({sz, sy, sx});
+                const auto lo = builder.firstChunk(), hi = builder.endChunk();
+                const auto rows = hi[1] - lo[1], columns = hi[2] - lo[2];
+                std::vector<std::optional<std::vector<std::uint8_t>>> payloads(std::size_t(rows * columns));
+                for (auto z = lo[0]; z < hi[0]; ++z) {
+                    pool.parallel_for(payloads.size(), [&](std::size_t index) {
+                        const Index chunk{z, lo[1] + std::int64_t(index) / columns, lo[2] + std::int64_t(index) % columns};
+                        const auto output = reduceOne(chunk);
+                        payloads[index] = dst.encodeChunk(output.data(), output.size());
+                        if (progress)
+                            progress(++done, count);
+                    });
+                    for (std::size_t index = 0; index < payloads.size(); ++index) {
+                        if (payloads[index])
+                            builder.putEncoded({z, lo[1] + std::int64_t(index) / columns, lo[2] + std::int64_t(index) % columns},
+                                               *payloads[index]);
+                        payloads[index].reset();
+                    }
+                }
+                builder.commit();
+            }
 }
 
 void writePyramid(const fs::path& root, const PyramidOptions& options, bool overwrite)
@@ -276,13 +324,25 @@ Json omeMultiscales(const MultiscalesOptions& options)
                              Json::array({Json{{"type", "scale"}, {"scale", std::move(scale)}},
                                           Json{{"type", "translation"}, {"translation", std::move(translation)}}})}});
     }
-    return {{"version", "0.4"},
-            {"name", options.name},
+    Json entry{{"name", options.name},
             {"axes", std::move(axes)},
             {"datasets", std::move(datasets)},
             {"metadata", {{"downsampling_method", options.reduction == Reduction::Mean      ? "mean"
                                                   : options.reduction == Reduction::Nearest ? "nearest"
                                                                                             : "mode"}}}};
+    if (options.ngff == "0.4")
+        entry["version"] = "0.4";
+    else if (options.ngff != "0.5")
+        throw std::invalid_argument("OME-NGFF multiscales are written as 0.4 or 0.5: " + options.ngff);
+    return entry;
+}
+
+Json omeZarrAttributes(const MultiscalesOptions& options)
+{
+    auto multiscales = Json::array({omeMultiscales(options)});
+    if (options.ngff == "0.4")
+        return {{"multiscales", std::move(multiscales)}};
+    return {{"ome", {{"version", options.ngff}, {"multiscales", std::move(multiscales)}}}};
 }
 
 }  // namespace vcr::zarr

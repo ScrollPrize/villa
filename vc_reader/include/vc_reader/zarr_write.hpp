@@ -107,13 +107,17 @@ struct CreateOptions {
     bool shardIndexEnd = true, shardIndexCrc = true;
     bool packbits = false;          // bool only: elements stored as bits, before the compressor
     // vc-delta3d: the encoder's predictor, "fast" (empty: the default), "medium", "slow", "slower" or "delta".
-    // An encoding choice only: the metadata does not store it, and every payload decodes alike.
+    // An encoding choice only: every payload decodes alike. Zarr v2 metadata does not store it; Zarr v3
+    // metadata does, in the codec's configuration (as numcodecs' VcDelta3d does), and a writer opened on
+    // such an array encodes with it.
     std::string delta3dPredictor;
 };
 
 // What creates an array like `meta`: its shape, chunks, dtype, codec, separator, fill,
 // format, shards and packbits. Packbits is the only filter Writer stores.
 CreateOptions createOptionsLike(const ArrayMeta& meta);
+
+class ShardBuilder;
 
 // A Zarr v2/v3 array, in a local directory or at an s3:// location, opened for writing.
 // Chunks are replaced atomically, so readers never see a partial chunk. Thread-safe for
@@ -134,7 +138,7 @@ public:
     const ArrayMeta& meta() const;
     const std::filesystem::path& path() const;
     // The vc-delta3d predictor chunks written from now on are encoded with (CreateOptions::delta3dPredictor);
-    // an opened writer encodes with "fast".
+    // an opened writer encodes with the one its Zarr v3 metadata states, else "fast".
     void setDelta3dPredictor(const std::string& name);
     // Reads the stored array (no memory cache: always what is stored).
     Array& reader();
@@ -167,9 +171,57 @@ public:
     // out entirely fill is not stored, and any stored one is removed.
     void writeRegion(const Index& start, const Index& shape, const std::uint8_t* data, bool skipEmpty = false);
 
+    // Sharded arrays: a builder of the whole shard at `shard` (a shard grid index: chunk index / chunks per
+    // shard). The writer must outlive it.
+    ShardBuilder buildShard(const Index& shard) const;
+    // One decoded chunk (meta().chunkBytes() bytes) encoded as the array stores it; nothing when it is
+    // entirely the fill value. Thread-safe: encode in parallel, then hand the payloads to a ShardBuilder.
+    std::optional<std::vector<std::uint8_t>> encodeChunk(const std::uint8_t* data, std::size_t size) const;
+
 private:
+    friend class ShardBuilder;
     struct Impl;
     explicit Writer(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+// One shard of a sharded array, built whole and written once. Writer::writeChunk rewrites the
+// whole shard for every chunk; a builder instead appends each encoded chunk to a spool file as it
+// comes and keeps only the shard index in memory (16 bytes per chunk), so memory does not grow
+// with the shard. commit() publishes the shard atomically. Its payloads are in C order of their
+// position in the shard whatever order they came in, so a shard's bytes depend only on its
+// chunks. When they came in that order (and the index is at the end) the spool itself becomes
+// the shard; otherwise commit copies the payloads once.
+//
+// The committed shard replaces the stored one: chunks it held that were not put are dropped,
+// and a shard that got no chunk is removed. A builder destroyed without commit publishes
+// nothing and removes its spool. A local shard spools beside itself, as <shard>.spool.tmp.*;
+// a remote one spools in the temporary directory and is uploaded at commit (in parts above
+// 64 MiB). put/putEncoded are thread-safe; commit must not overlap them.
+class ShardBuilder {
+public:
+    ShardBuilder(ShardBuilder&&) noexcept;
+    ShardBuilder& operator=(ShardBuilder&&) noexcept;
+    ~ShardBuilder();
+
+    // The shard's grid index, and its first and one-past-last chunk index (clamped to the array).
+    const Index& shard() const;
+    Index firstChunk() const;
+    Index endChunk() const;
+    // One decoded chunk of this shard (meta().chunkBytes() bytes). A chunk entirely the fill value
+    // is not stored. Whether it was stored. A chunk stored twice, or one outside the shard, throws.
+    bool put(const Index& chunk, const std::uint8_t* data, std::size_t size);
+    // A chunk already encoded (Writer::encodeChunk).
+    void putEncoded(const Index& chunk, std::span<const std::uint8_t> payload);
+    // How many chunks were put and stored so far.
+    std::size_t stored() const;
+    // Publishes the shard; the number of chunks it holds. A builder commits once.
+    std::size_t commit();
+
+private:
+    friend class Writer;
+    struct Impl;
+    explicit ShardBuilder(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 
@@ -204,9 +256,14 @@ struct PyramidOptions {
     std::size_t threads = 0;  // output-chunk workers; 0: all cores
     Reduction reduction = Reduction::Mean;
     std::string delta3dPredictor;  // vc-delta3d levels: the encoder's predictor (CreateOptions::delta3dPredictor)
+    // A sharded level 0: the shard shape (in elements) of level 1, 2, ... ([0] is level 1's); levels past the
+    // list take level 0's.
+    std::vector<Index> shardShapes;
 };
 // Creates the arrays of levels 1..levels (metadata only) to go with a level 0 created
-// from `level0`: the same dtype, codec and chunks, chunks capped to each level's shape.
+// from `level0`: the same dtype, codec and chunks. Unsharded, chunks are capped to each level's
+// shape; sharded, every level keeps level 0's chunks (a shard holds whole chunks) and takes its
+// shard shape from PyramidOptions::shardShapes.
 void createPyramidLevels(const std::filesystem::path& root, const CreateOptions& level0, const PyramidOptions& options);
 // The same for the level 0 already stored at <root>/0. `overwrite` replaces existing levels.
 void createPyramidLevels(const std::filesystem::path& root, const PyramidOptions& options, bool overwrite = false);
@@ -216,7 +273,8 @@ struct ChunkRange {
 };
 // Writes `level` from level - 1 on disk. Chunks that come out entirely fill are not
 // stored. Separate processes may write disjoint ranges. Integer means round to nearest,
-// ties to even. `progress(done, total)` may run on any worker.
+// ties to even. `progress(done, total)` may run on any worker. A sharded level is written
+// one whole shard at a time (ShardBuilder), each shard once; its range must cover whole shards.
 void writePyramidLevel(const std::filesystem::path& root, int level, const PyramidOptions& options,
                        const std::optional<ChunkRange>& range = std::nullopt,
                        const std::function<void(std::size_t, std::size_t)>& progress = {});
@@ -232,10 +290,15 @@ struct MultiscalesOptions {
     std::string unit;                      // axis unit of a physical scale; empty declares none
     Reduction reduction = Reduction::Mean;
     std::array<std::string, 3> axes{"z", "y", "x"};
+    std::string ngff = "0.4";  // OME-NGFF version: "0.4" (Zarr v2) or "0.5" (Zarr v3)
 };
-// One OME-NGFF 0.4 "multiscales" entry for such a pyramid, with each level's scale and
+// One OME-NGFF "multiscales" entry for such a pyramid, with each level's scale and
 // the translation that centres its voxels on the blocks they reduce. A Nearest voxel is
-// its block's first voxel, so it has no translation.
+// its block's first voxel, so it has no translation. A 0.4 entry states its version; a 0.5
+// one does not (omeZarrAttributes puts it beside).
 Json omeMultiscales(const MultiscalesOptions& options);
+// The group attributes declaring such a pyramid: {"multiscales": [...]} for 0.4,
+// {"ome": {"version": "0.5", "multiscales": [...]}} for 0.5.
+Json omeZarrAttributes(const MultiscalesOptions& options);
 
 }  // namespace vcr::zarr

@@ -6,6 +6,7 @@
 #include "vc_reader/native/utf8_path.hpp"
 #include "format.hpp"
 #include "files.hpp"
+#include "../atomic_file.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -155,6 +157,8 @@ Json v3Metadata(const ArrayMeta& meta, const CreateOptions& options)
         }
         if (id == "zstd")
             config["checksum"] = false;
+        if (id == "vc-delta3d" && !options.delta3dPredictor.empty())
+            config["predictor"] = options.delta3dPredictor;
         std::string name;
         for (const auto& [candidate, v2] : detail::v3Compressors)
             if (id == v2)
@@ -406,6 +410,8 @@ CreateOptions createOptionsLike(const ArrayMeta& meta)
         options.cname = encode.cname;
         options.shuffle = encode.shuffle;
         options.channelAxis = encode.channel_axis;
+        if (meta.v3 && meta.compressor.contains("predictor"))
+            options.delta3dPredictor = encode.predictor;
     }
     if (meta.v3) {
         options.version = 3;
@@ -735,6 +741,245 @@ void Writer::writeRegion(const Index& start, const Index& shape, const std::uint
             edits.emplace_back(position, payload ? &*payload : nullptr);
         impl_->updateShard(key, edits);
     }
+}
+
+std::optional<std::vector<std::uint8_t>> Writer::encodeChunk(const std::uint8_t* data, std::size_t size) const
+{
+    const auto& meta = impl_->meta;
+    if (size != meta.chunkBytes())
+        throw std::invalid_argument("chunk data has " + std::to_string(size) + " bytes, expected " +
+                                    std::to_string(meta.chunkBytes()));
+    if (impl_->isFill(data, size)) return std::nullopt;
+    return encode(impl_->codec, impl_->encode, data, size, meta.itemsize(), meta.chunks);
+}
+
+namespace {
+// A file written by appending, read back by offset, renamed into place or removed when dropped.
+class SpoolFile {
+public:
+    explicit SpoolFile(fs::path path) : path_(std::move(path))
+    {
+        if (path_.has_parent_path()) fs::create_directories(path_.parent_path());
+        fd_ = platform::open_file(path_, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "create " + utf8String(path_));
+    }
+    SpoolFile(const SpoolFile&) = delete;
+    SpoolFile& operator=(const SpoolFile&) = delete;
+    ~SpoolFile()
+    {
+        if (fd_ >= 0) ::close(fd_);
+        if (!path_.empty()) {
+            std::error_code ignored;
+            fs::remove(path_, ignored);
+        }
+    }
+    const fs::path& path() const { return path_; }
+    std::uint64_t size() const { return size_; }
+    void append(const std::uint8_t* data, std::size_t n)
+    {
+        for (std::size_t done = 0; done < n;) {
+            const auto k = ::write(fd_, data + done, std::min<std::size_t>(n - done, std::size_t(1) << 30));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) throw std::system_error(k < 0 ? errno : EIO, std::generic_category(), "write " + utf8String(path_));
+            done += std::size_t(k);
+        }
+        size_ += n;
+    }
+    void read(std::uint64_t offset, std::uint8_t* out, std::size_t n) const
+    {
+        for (std::size_t done = 0; done < n;) {
+            const auto k = platform::pread(fd_, out + done, n - done, std::int64_t(offset + done));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) throw std::system_error(k < 0 ? errno : EIO, std::generic_category(), "read " + utf8String(path_));
+            done += std::size_t(k);
+        }
+    }
+    void close()
+    {
+        const int fd = fd_;
+        fd_ = -1;
+        if (fd >= 0 && ::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + utf8String(path_));
+    }
+    // Renames the closed file to `target`; it is no longer this spool's.
+    void publishAs(const fs::path& target)
+    {
+        close();
+        platform::replace_file(path_, target, false);
+        path_.clear();
+    }
+
+private:
+    fs::path path_;
+    int fd_ = -1;
+    std::uint64_t size_ = 0;
+};
+
+fs::path remoteSpoolPath()
+{
+    static std::atomic<std::uint64_t> sequence{0};
+    return utf8Path(vcr::temporary_path(utf8String(fs::temp_directory_path() / "vc_reader-shard")) + "." +
+                    std::to_string(++sequence));
+}
+}  // namespace
+
+struct ShardBuilder::Impl {
+    const Writer::Impl* writer;
+    Index shard, first, end;
+    std::string key;
+    std::unique_ptr<SpoolFile> spool;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> entries;  // spool offset, length; length 0: absent
+    std::mutex mutex;
+    std::size_t count = 0, last = 0;
+    bool ordered = true, committed = false;
+
+    std::size_t position(const Index& chunk) const
+    {
+        if (chunk.size() != shard.size()) throw std::invalid_argument("chunk index rank does not match the array");
+        for (std::size_t i = 0; i < chunk.size(); ++i)
+            if (chunk[i] < first[i] || chunk[i] >= end[i])
+                throw std::out_of_range("chunk outside the shard being built");
+        return writer->shards->locate(chunk).second;
+    }
+
+    void add(std::size_t at, std::span<const std::uint8_t> payload)
+    {
+        if (payload.empty()) throw std::invalid_argument("empty chunk payload");
+        std::lock_guard lock(mutex);
+        if (committed) throw std::logic_error("shard already committed");
+        if (entries[at].second) throw std::invalid_argument("chunk put twice into a shard");
+        if (count && at < last) ordered = false;
+        last = at;
+        entries[at] = {spool->size(), payload.size()};
+        spool->append(payload.data(), payload.size());
+        ++count;
+    }
+};
+
+ShardBuilder::ShardBuilder(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ShardBuilder::ShardBuilder(ShardBuilder&&) noexcept = default;
+ShardBuilder& ShardBuilder::operator=(ShardBuilder&&) noexcept = default;
+ShardBuilder::~ShardBuilder() = default;
+
+ShardBuilder Writer::buildShard(const Index& shard) const
+{
+    const auto& meta = impl_->meta;
+    if (!impl_->shards) throw std::invalid_argument("buildShard needs a sharded array");
+    if (shard.size() != meta.shape.size()) throw std::invalid_argument("shard index rank does not match the array");
+    auto b = std::make_unique<ShardBuilder::Impl>();
+    b->writer = impl_.get();
+    b->shard = shard;
+    b->first.resize(shard.size());
+    b->end.resize(shard.size());
+    for (std::size_t i = 0; i < shard.size(); ++i) {
+        const auto ratio = impl_->shards->ratios[i];
+        const auto grid = std::max<std::int64_t>(meta.shape[i] / meta.chunks[i] + (meta.shape[i] % meta.chunks[i] != 0), 1);
+        if (shard[i] < 0 || shard[i] * ratio >= grid) throw std::out_of_range("shard index outside the array");
+        b->first[i] = shard[i] * ratio;
+        b->end[i] = std::min(grid, b->first[i] + ratio);
+    }
+    b->key = impl_->chunkKey(b->first);
+    b->entries.assign(impl_->shards->indexBytes / 16, {0, 0});
+    b->spool = std::make_unique<SpoolFile>(
+        impl_->store->remote() ? remoteSpoolPath() : utf8Path(vcr::temporary_path(utf8String(impl_->path / b->key) + ".spool")));
+    return ShardBuilder(std::move(b));
+}
+
+const Index& ShardBuilder::shard() const { return impl_->shard; }
+Index ShardBuilder::firstChunk() const { return impl_->first; }
+Index ShardBuilder::endChunk() const { return impl_->end; }
+
+std::size_t ShardBuilder::stored() const
+{
+    std::lock_guard lock(impl_->mutex);
+    return impl_->count;
+}
+
+bool ShardBuilder::put(const Index& chunk, const std::uint8_t* data, std::size_t size)
+{
+    const auto at = impl_->position(chunk);
+    const auto& w = *impl_->writer;
+    if (size != w.meta.chunkBytes())
+        throw std::invalid_argument("chunk data has " + std::to_string(size) + " bytes, expected " +
+                                    std::to_string(w.meta.chunkBytes()));
+    if (w.isFill(data, size)) return false;
+    const auto bytes = encode(w.codec, w.encode, data, size, w.meta.itemsize(), w.meta.chunks);
+    impl_->add(at, bytes);
+    return true;
+}
+
+void ShardBuilder::putEncoded(const Index& chunk, std::span<const std::uint8_t> payload)
+{
+    impl_->add(impl_->position(chunk), payload);
+}
+
+std::size_t ShardBuilder::commit()
+{
+    auto& b = *impl_;
+    std::lock_guard lock(b.mutex);
+    if (b.committed) throw std::logic_error("shard already committed");
+    b.committed = true;
+    const auto& w = *b.writer;
+    const auto& layout = *w.shards;
+    const bool remote = w.store->remote();
+    if (!b.count) {
+        b.spool.reset();
+        w.store->discard(b.key);
+        return 0;
+    }
+    std::vector<std::uint8_t> index(layout.indexBytes, 255);
+    const auto entry = [&](std::size_t i, std::uint64_t offset, std::uint64_t length) {
+        putLittle(index.data() + 16 * i, offset, 8);
+        putLittle(index.data() + 16 * i + 8, length, 8);
+    };
+    const auto seal = [&] {
+        if (layout.indexCrc) putLittle(index.data() + index.size() - 4, crc32c(index.data(), index.size() - 4), 4);
+    };
+    if (b.ordered && layout.indexEnd) {
+        // The spool holds the payloads in C order already: it becomes the shard.
+        for (std::size_t i = 0; i < b.entries.size(); ++i)
+            if (b.entries[i].second) entry(i, b.entries[i].first, b.entries[i].second);
+        seal();
+        b.spool->append(index.data(), index.size());
+        if (remote) {
+            b.spool->close();
+            w.store->writeFile(b.key, b.spool->path());
+            b.spool.reset();
+        } else {
+            b.spool->publishAs(w.path / b.key);
+            b.spool.reset();
+        }
+        return b.count;
+    }
+    // Copy the payloads in C order, beside the spool.
+    SpoolFile out(remote ? remoteSpoolPath() : utf8Path(vcr::temporary_path(utf8String(w.path / b.key))));
+    if (!layout.indexEnd) out.append(index.data(), index.size());  // (a placeholder, rewritten below)
+    std::vector<std::uint8_t> buffer;
+    for (std::size_t i = 0; i < b.entries.size(); ++i) {
+        const auto [offset, length] = b.entries[i];
+        if (!length) continue;
+        buffer.resize(length);
+        b.spool->read(offset, buffer.data(), length);
+        entry(i, out.size(), length);
+        out.append(buffer.data(), length);
+    }
+    seal();
+    b.spool.reset();
+    if (layout.indexEnd) {
+        out.append(index.data(), index.size());
+    } else {
+        // over the placeholder at the start
+        out.close();
+        std::fstream file(out.path(), std::ios::in | std::ios::out | std::ios::binary);
+        file.write(reinterpret_cast<const char*>(index.data()), std::streamsize(index.size()));
+        if (!file) throw std::runtime_error("cannot write the index of " + utf8String(out.path()));
+    }
+    if (remote) {
+        out.close();
+        w.store->writeFile(b.key, out.path());
+    } else {
+        out.publishAs(w.path / b.key);
+    }
+    return b.count;
 }
 
 bool removeNode(const fs::path& path, const Access& access)
