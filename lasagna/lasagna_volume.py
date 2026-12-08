@@ -31,23 +31,19 @@ def is_remote_location(location: str) -> bool:
 
 def _read_remote_manifest(location: str) -> tuple[str, str]:
 	"""Return a remote manifest's text and the URL of the directory that holds it."""
+	from vc_reader.reader import ObjectStore
+	from vc_reader.reader.auth import resolve_access
+
 	parsed = urlsplit(location)
+	if parsed.query or "@" in parsed.netloc:
+		# The fit saves --input in its checkpoint and tifxyz metadata.
+		raise ValueError("remote Lasagna manifest locations must not carry credentials or a query string")
 	path = parsed.path.rstrip("/")
-	if parsed.query:
-		# A signed query belongs to this object; ObjectStore names objects by key only.
-		from urllib.request import urlopen
-		if parsed.scheme not in ("http", "https"):
-			raise ValueError("signed Lasagna manifest locations require an HTTP(S) URL")
-		with urlopen(location, timeout=30) as response:
-			payload = response.read()
-	else:
-		from vc_reader.reader import ObjectStore
-		from vc_reader.reader.auth import resolve_access
-		parent = urlunsplit(parsed._replace(path=posixpath.dirname(path), fragment=""))
-		payload = ObjectStore(parent, auth=resolve_access(parent)).read(posixpath.basename(path))
-		if payload is None:
-			raise FileNotFoundError(f"remote Lasagna manifest does not exist: {location}")
-	return bytes(payload).decode("utf-8"), urlunsplit(parsed._replace(path=posixpath.dirname(path)))
+	parent = urlunsplit(parsed._replace(path=posixpath.dirname(path), fragment=""))
+	payload = ObjectStore(parent, auth=resolve_access(parent)).read(posixpath.basename(path))
+	if payload is None:
+		raise FileNotFoundError(f"remote Lasagna manifest does not exist: {location}")
+	return bytes(payload).decode("utf-8"), parent
 
 
 @dataclass
