@@ -38,19 +38,29 @@ each point carrying a multiplier (every horizontal point; every vertical one
 too with fiber_multiplier_families "HV", which the vertical barrier excludes)
 holds a dimensionless lambda (FiberCCLoss.multiplier, 0 at the start), and
 its per-point term is huber(r) + lambda * r, r = s_vox - target * dr (the
-residual the loss charges, fixed offset included). Every
-fiber_multiplier_update_interval steps after the option takes effect (the
-first interval is the plain loss) a no-grad pass over every carrying point
-sets lambda <- clamp(lambda + fiber_multiplier_step * r / delta, +-
-fiber_multiplier_max), delta the Huber delta in voxels; a point that is not
-valid in that pass (phase rejected, or a non-largest component without a
-target) keeps its lambda. The pass runs only while the DT phase is on
-(loss_start_fiber_dt), when every point's target is the one the loss uses
-(c0 or T_CC); before it the term applies to the largest component's points
-only. The multipliers restart at 0 (and the plain interval with them) when
-the targets or offsets are reset (refill_vertical_offsets, reset_targets) or
-the carrying set changes; the points of a component whose T_CC changes in a
-refresh restart at 0. They are not in the checkpoint.
+residual the loss charges, fixed offset included). The Huber slope beyond
+delta is 1, so with |lambda| < fiber_multiplier_max < 1 the far side's tail
+still pulls back with slope 1 - |lambda| (a bound of 1 would leave it flat).
+Training steps in the DT phase (loss_start_fiber_dt) are counted, and every
+fiber_multiplier_update_interval of them a no-grad pass over every carrying
+point, at the next such step, sets lambda <- clamp(lambda +
+fiber_multiplier_step * r / delta, +-fiber_multiplier_max), delta the Huber
+delta in voxels; so the first update comes after one full interval of the
+plain loss against the DT targets, however long the run was before the DT
+phase. A point that is not valid in that pass (phase rejected, or a
+non-largest component without a target) keeps its lambda; a point whose
+|r| exceeds half a turn (dr / 2) gets lambda = 0 instead (its sheet label
+has most likely changed since the last pass, moving r by a whole turn, so
+its lambda was measured against another sheet). Only training steps move
+the schedule (loss(training=False), the preview's call, applies the current
+lambdas and changes nothing). In the DT phase every point's target is the
+one the loss uses (c0 or T_CC); before it the term applies to the largest
+component's points only. The multipliers are dropped (and the count
+restarts) when the offsets are refilled (refill_vertical_offsets) or the
+carrying set changes; dropping the DT targets (reset_targets, every
+interactive Run boundary) keeps them, and each refresh restarts at 0 the
+points of a component whose T_CC differs from the one its multipliers were
+last measured against (multiplier_targets). They are not in the checkpoint.
 
 The CCs are the solve's, or those left after cutting the crossings the
 solve violates by more than fiber_constraint_cut_turns
@@ -367,7 +377,7 @@ class FiberCCLoss:
         self.other_point_cc = as_long(fiber_cc[fiber_local[others]])
         self.offset = None
         self.has_offsets = False
-        self.multiplier = None
+        self.drop_multipliers()
         self.refill_vertical_offsets(config)
 
     @classmethod
@@ -408,7 +418,8 @@ class FiberCCLoss:
 
     def refill_vertical_offsets(self, config):
         """Per-point outward offsets from each fiber's family and the current
-        settings; drops the DT targets computed against the old ones."""
+        settings; drops the DT targets and the multipliers measured against
+        the old ones."""
         offset = vertical_radial_offset(config)
         self.offset = torch.where(
             self.vertical, torch.tensor(offset, device=self.device),
@@ -417,13 +428,15 @@ class FiberCCLoss:
         self.vertical_barrier = (bool(config['fiber_vertical_barrier_enabled'])
                                  and bool(self.vertical.any()))
         self.reset_targets()
+        self.drop_multipliers()
 
     def reset_targets(self):
-        """Drop the DT targets (recomputed at the next eligible step) and
-        the multipliers measured against them."""
+        """Drop the DT targets (recomputed at the next eligible step). The
+        multipliers stay: the next refresh restarts only the components
+        whose new T_CC differs from the one their multipliers were measured
+        against."""
         self.targets = None
         self.targets_iteration = None
-        self.drop_multipliers()
 
     # --- evaluation -------------------------------------------------------
 
@@ -481,12 +494,20 @@ class FiberCCLoss:
         else:
             same = (torch.isfinite(previous) == has) & (~has | (previous == targets))
             changed = int((~same).sum())
-            if changed and self.multiplier is not None:
-                # A changed T_CC moves its points' residuals by whole turns:
-                # their multipliers start again.
-                moved = (~same)[self.multiplier_point_cc.long()]
+        if self.multiplier is not None:
+            # A T_CC other than the one a component's multipliers were
+            # measured against moves its points' residuals by whole turns:
+            # they start again. Compared with the measured targets, not the
+            # previous ones, which reset_targets may have dropped. A
+            # component without a target now keeps them (they do not apply
+            # until it has one, and are compared again then).
+            measured = self.multiplier_targets
+            moved_cc = torch.isfinite(measured) & has & (measured != targets)
+            if bool(moved_cc.any()):
+                moved = moved_cc[self.multiplier_point_cc.long()]
                 reset = int(moved.sum())
                 self.multiplier[self.multiplier_index[moved].long()] = 0.0
+                measured[moved_cc] = float('nan')
         self.targets = targets
         self.targets_iteration = iteration
         self.log(f'fiber DT targets (step {iteration}): {int(has.sum()):,} of '
@@ -503,7 +524,11 @@ class FiberCCLoss:
         self.multiplier_index = None
         self.multiplier_point_cc = None
         self.multiplier_families = None
-        self.multiplier_anchor = None
+        # Per component, the T_CC its multipliers were last measured against
+        # (NaN: never, or restarted since); c0 for the largest is fixed.
+        self.multiplier_targets = None
+        # DT-phase training steps since the last update (or the start).
+        self.multiplier_dt_steps = 0
         self.multiplier_updates = 0
         self.multiplier_iteration = None
 
@@ -537,6 +562,8 @@ class FiberCCLoss:
         self.multiplier_index = index.to(torch.int32)
         self.multiplier_point_cc = point_cc[index].to(torch.int32)
         self.multiplier_families = families
+        self.multiplier_targets = torch.full(
+            (self.num_cc,), float('nan'), dtype=torch.float32, device=self.device)
 
     def multiplier_residuals(self, transform, dr):
         """(residual, valid) over the carrying points (multiplier_index
@@ -586,8 +613,10 @@ class FiberCCLoss:
 
     def update_multipliers(self, transform, dr, config, iteration):
         """One full pass: lambda <- clamp(lambda + step * r / delta, +-max)
-        at every valid carrying point; the others keep theirs. Logs the
-        residuals the update used."""
+        at every valid carrying point with |r| <= dr / 2, lambda <- 0 at a
+        valid one beyond (a changed sheet label: r moved by a whole turn);
+        the others keep theirs. Records the targets measured against and
+        logs the residuals the update used."""
         synchronize = self.device.type == 'cuda'
         if synchronize:
             torch.cuda.synchronize(self.device)
@@ -600,27 +629,33 @@ class FiberCCLoss:
         current = self.multiplier[index]
         updated = torch.clamp(current + float(config['fiber_multiplier_step']) * residual / delta,
                               -bound, bound)
+        jumped = valid & (residual.abs() > 0.5 * dr)
+        updated = torch.where(jumped, torch.zeros_like(updated), updated)
         self.multiplier[index] = torch.where(valid, updated, current)
+        if self.targets is not None:
+            self.multiplier_targets = torch.where(
+                torch.isfinite(self.targets), self.targets, self.multiplier_targets)
         self.multiplier_updates += 1
         self.multiplier_iteration = iteration
         if synchronize:
             torch.cuda.synchronize(self.device)
-        self.log(self.multiplier_line(residual, valid, config, f'update {self.multiplier_updates}, '
-                                      f'step {iteration}', time.perf_counter() - started))
+        line = self.multiplier_line(residual, valid, config, f'update {self.multiplier_updates}, '
+                                    f'step {iteration}', time.perf_counter() - started)
+        self.log(line + f'; {int(jumped.sum()):,} beyond half a turn reset')
 
-    def _step_multipliers(self, transform, dr, config, iteration, dt_active):
-        """Sync the multipliers with ``config`` and run the update when due:
-        fiber_multiplier_update_interval steps after the last one (or after
-        the first step with them), and only in the DT phase."""
+    def _step_multipliers(self, transform, dr, config, iteration, dt_active, training):
+        """Sync the multipliers with ``config``; on a training step in the
+        DT phase run the update when fiber_multiplier_update_interval such
+        steps have passed since the last one (or the start), then count this
+        step. Steps outside the DT phase, and calls that are not training
+        steps, neither count nor update."""
         self.sync_multipliers(config)
-        if self.multiplier is None:
+        if self.multiplier is None or not training or not dt_active:
             return
-        if self.multiplier_anchor is None:
-            self.multiplier_anchor = iteration
-        elif dt_active and iteration - self.multiplier_anchor >= int(
-                config['fiber_multiplier_update_interval']):
+        if self.multiplier_dt_steps >= int(config['fiber_multiplier_update_interval']):
             self.update_multipliers(transform, dr, config, iteration)
-            self.multiplier_anchor = iteration
+            self.multiplier_dt_steps = 0
+        self.multiplier_dt_steps += 1
 
     def multiplier_state(self):
         """The multipliers as CPU numpy, for saving (None when off): per
@@ -644,13 +679,17 @@ class FiberCCLoss:
                 dtype=np.int64),
         }
 
-    def loss(self, transform, dr, config, *, iteration, dt_active, generator=None):
+    def loss(self, transform, dr, config, *, iteration, dt_active, generator=None,
+             training=True):
         """The weighted-mean Huber error of the step's sampled points, in
-        scroll voxels (an error of e turns is e * dr voxels)."""
+        scroll voxels (an error of e turns is e * dr voxels). ``training``
+        False (a preview or diagnostic evaluation) leaves the multiplier
+        schedule alone: no update and no step counted; the current
+        multipliers still apply to the value."""
         if dt_active and (self.targets is None or iteration - self.targets_iteration
                           >= max(1, int(config['fiber_dt_target_update_interval']))):
             self.refresh_targets(transform, dr, iteration)
-        self._step_multipliers(transform, dr, config, iteration, dt_active)
+        self._step_multipliers(transform, dr, config, iteration, dt_active, training)
         cc, index = self.points.sample(
             int(config['sample_count_fiber_ccs']),
             int(config['sample_count_points_per_fiber_cc']), generator,

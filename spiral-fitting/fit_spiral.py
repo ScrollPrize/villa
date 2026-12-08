@@ -3023,7 +3023,8 @@ class FitContext:
         """Clear every transient state installed for one interactive Run."""
         self.clear_dt_loss_schedule()
         # The fiber DT targets are recomputed at the next Run's first
-        # eligible step, never carried across Runs.
+        # eligible step, never carried across Runs. The fiber multipliers
+        # stay (restarted per component whose recomputed T_CC differs).
         if getattr(self, 'fiber_cc_loss', None) is not None:
             self.fiber_cc_loss.reset_targets()
 
@@ -3154,9 +3155,12 @@ class FitContext:
                     get_track_radius_loss(
                         transform, dr, self.prepared_main_tracks, self.config)
                 if self._fiber_loss_active():
-                    # The equal-radius targets: no DT-target refresh here.
+                    # The equal-radius targets: no DT-target refresh here,
+                    # and not a training step (the multiplier schedule
+                    # stays where training left it).
                     self.fiber_cc_loss.loss(
-                        transform, dr, self.config, iteration=0, dt_active=False)
+                        transform, dr, self.config, iteration=0, dt_active=False,
+                        training=False)
             # This block is a one-shot consumer: no later sampler call would
             # drain its deferred unset-potential verdicts, so resolve them
             # before the diagnostics are published.

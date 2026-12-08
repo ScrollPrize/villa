@@ -27,16 +27,23 @@ every --log-every steps, the satisfaction summaries before and after).
 --train all instead continues every parameter of the loaded fit (no new
 lattice, the optimizer state kept), and --train flow the same with the gap
 expander frozen, so only the flow field (and dr and the linear logits)
-moves. The fiber multipliers (fiber_multiplier_enabled in --overrides) start
-at 0 with the first step and their first update is
-fiber_multiplier_update_interval steps in; with them on the run directory
-also gets fiber_multipliers_fitted.npz.
+moves. Both continue at the learning rate the fit ended at (the
+configuration's schedule at the checkpoint's iteration,
+fit_spiral.get_exponential_lr_at_step), held constant unless
+--lr-final-factor is given; --lr sets another starting rate. The report
+records the rate used and whether the gap expander's parameters had
+optimizer state on load. The fiber multipliers (fiber_multiplier_enabled in
+--overrides) start at 0 with the first step and their first update is
+fiber_multiplier_update_interval DT-phase steps in; with them on the run
+directory also gets fiber_multipliers_fitted.npz.
 
 refit_report.json also holds, before and after, measured on fixed seeded
 samples: the symmetric Dirichlet (pin_gap_table.dirichlet), the dense-normals
 loss unweighted when the fit has one (dense_normals_value), and the largest
 component's fiber distances along the sheet normal in fit voxels per family
-(fiber_voxel_distances).
+(fiber_voxel_distances). The Dirichlet and normals samples are drawn in
+spiral space, scaled by the current dr: before and after are the same draws
+but, when dr trains, not literally the same scroll points.
 
 The fiber loss's DT targets of the non-largest components are first taken
 from the loaded fit (and refreshed at the configured interval after). The
@@ -92,12 +99,13 @@ def build_parser():
                              "only, the optimizer state kept); 'flow': as 'all' with the gap "
                              'expander frozen')
     parser.add_argument('--lr', type=float, default=None,
-                        help="initial learning rate (default: the configuration's "
-                             'optimizer_learning_rate)')
+                        help="initial learning rate (default: --train gap, the configuration's "
+                             "optimizer_learning_rate; all and flow, the rate the fit ended at)")
     parser.add_argument('--lr-final-factor', type=float, default=None,
-                        help="the learning rate's final factor over the steps (default: the "
-                             "configuration's optimizer_lr_final_factor; exponential schedule "
-                             'when optimizer_exp_lr_schedule, else constant)')
+                        help="the learning rate's final factor over the steps (default: --train "
+                             "gap, the configuration's optimizer_lr_final_factor; all and flow, "
+                             '1, a constant rate; exponential schedule when '
+                             'optimizer_exp_lr_schedule, else constant)')
     parser.add_argument('--log-every', type=int, default=200)
     parser.add_argument('--metric-points', type=int, default=400_000,
                         help='sample size of the before/after symmetric Dirichlet and dense-normals '
@@ -185,27 +193,36 @@ def warm_start(ctx, new, previous):
 
 
 def dense_normals_value(ctx, transform, dr, points, seed=0x5D2):
-    """The dense-normals loss (losses.iter_lasagna_losses), unweighted, as
-    the mean over chunks of a fixed seeded sample of ``points``; None when
-    the fit has no active normals loss (input_use_normals off, a zero
-    weight, or no Lasagna volume)."""
+    """The dense-normals loss (losses.iter_lasagna_losses), unweighted, over
+    a fixed seeded sample of exactly ``points`` points in chunks
+    (pin_gap_table.chunk_sizes; the chunk means weighted by their sizes);
+    None when the fit has no active normals loss (input_use_normals off, a
+    zero weight, no Lasagna volume or no outer winding, where
+    iter_lasagna_losses would yield a stand-in 0). The points are drawn in
+    spiral space scaled by ``dr``: the same seed gives the same draws, the
+    same scroll points only at the same dr and transform."""
     from losses import iter_lasagna_losses
+    from pin_gap_table import chunk_sizes
     if not (getattr(ctx, 'dense_normals_enabled', False)
             and float(ctx.config['loss_weight_dense_normals']) > 0
-            and getattr(ctx, 'lasagna_volume', None) is not None):
+            and getattr(ctx, 'lasagna_volume', None) is not None
+            and getattr(ctx, 'shell_outer_winding_idx', None) is not None):
         return None
-    values = []
-    chunk = 50_000
+    values, sizes = [], []
     with torch.random.fork_rng(devices=[ctx.device] if ctx.device.type == 'cuda' else []):
         torch.manual_seed(seed)
         with torch.no_grad():
-            for _ in range(max(1, points // chunk)):
-                for _name, value in iter_lasagna_losses(
+            for size in chunk_sizes(points):
+                for name, value in iter_lasagna_losses(
                         transform, dr, ctx.lasagna_volume, ctx.shell_outer_winding_idx,
-                        min(chunk, points), compute_spacing=False, compute_normals=True,
+                        size, compute_spacing=False, compute_normals=True,
                         cfg=ctx.config, z_begin=ctx.z_begin, z_end=ctx.z_end):
-                    values.append(float(value))
-    return float(np.mean(values))
+                    if name == 'dense_normals':
+                        values.append(float(value))
+                        sizes.append(size)
+    if not values:
+        return None
+    return float(np.average(values, weights=sizes))
 
 
 def fiber_voxel_distances(ctx, tolerances):
@@ -228,6 +245,19 @@ def fiber_voxel_distances(ctx, tolerances):
     if ctx.device.type == 'cuda':
         torch.cuda.empty_cache()
     return out
+
+
+def ended_lr(config, completed_steps):
+    """The base learning rate of ``config``'s schedule after
+    ``completed_steps`` steps (the rate a fit checkpointed there ended at):
+    fit_spiral.get_exponential_lr_at_step with optimizer_exp_lr_schedule,
+    else the constant optimizer_learning_rate."""
+    from fit_spiral import get_exponential_lr_at_step
+    if not config['optimizer_exp_lr_schedule']:
+        return float(config['optimizer_learning_rate'])
+    return get_exponential_lr_at_step(
+        config['optimizer_learning_rate'], config['optimizer_lr_final_factor'],
+        completed_steps, config['optimizer_num_training_steps'])
 
 
 def measure(ctx, args):
@@ -266,7 +296,10 @@ def main(argv=None):
     merged = check_overrides(ctx.config, overrides)
     model = ctx.spiral_and_transform
     report = {'args': vars(args), 'overrides': overrides,
-              'source_gap_lattice': {key: ctx.config[key] for key in GAP_LATTICE_KEYS}}
+              'source_gap_lattice': {key: ctx.config[key] for key in GAP_LATTICE_KEYS},
+              'gap_expander_optimizer_state_on_load': any(
+                  bool(ctx.optimiser.state.get(param))
+                  for param in model.gap_expander_params.parameters())}
     report['satisfaction_reference'] = ctx._fiber_satisfaction('reference')
 
     # The fiber loss's other-component targets under the loaded fit.
@@ -299,14 +332,26 @@ def main(argv=None):
     print(f'trainable: {trainable}; gap lattice '
           + ', '.join(f'{key} {ctx.config[key]}' for key in GAP_LATTICE_KEYS))
 
-    lr = float(args.lr if args.lr is not None else ctx.config['optimizer_learning_rate'])
+    if args.train == 'gap':
+        default_lr = float(ctx.config['optimizer_learning_rate'])
+        default_final_factor = float(ctx.config['optimizer_lr_final_factor'])
+    else:
+        # A continuation picks up where the fit's schedule left off.
+        default_lr = ended_lr(ctx.config, iteration0)
+        default_final_factor = 1.0
+    lr = float(args.lr if args.lr is not None else default_lr)
     final_factor = float(args.lr_final_factor if args.lr_final_factor is not None
-                         else ctx.config['optimizer_lr_final_factor'])
+                         else default_final_factor)
     ctx.lr_scheduler, _ = realign_optimizer_lr_schedule(
         ctx.optimiser, ctx.lr_scheduler, initial_lr=lr, final_factor=final_factor,
         completed_steps=0, training_horizon=args.steps,
         exponential=bool(ctx.config['optimizer_exp_lr_schedule']))
-    report['lr'] = {'initial': lr, 'final_factor': final_factor}
+    report['lr'] = {'initial': lr, 'final_factor': final_factor,
+                    'initial_source': ('--lr' if args.lr is not None else
+                                       'configuration' if args.train == 'gap' else 'fit_end')}
+    print(f"learning rate {lr:.4g} ({report['lr']['initial_source']}), final factor "
+          f'{final_factor:g}; gap expander optimizer state on load: '
+          f"{report['gap_expander_optimizer_state_on_load']}")
     # The fit's per-step flow-group settings read the base learning rate from
     # the configuration (the frozen flow groups take no steps either way).
     ctx.config.update({'optimizer_learning_rate': lr})

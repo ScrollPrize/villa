@@ -540,13 +540,14 @@ class Config:
         # An augmented Lagrangian on the fiber residuals (fiber_cc_loss): a
         # multiplier per point (dimensionless; the term is lambda * r beside
         # the Huber error), updated every `update_interval` steps from a full
-        # pass, lambda += step * r / delta, clamped to +-max. Horizontal
+        # pass, lambda += step * r / delta, clamped to +-max (max < 1: the
+        # Huber tail's slope is 1, so the far side keeps 1 - |lambda|). Horizontal
         # points carry one; with families "HV" vertical points too, which
         # the vertical barrier excludes (their loss is one-sided).
         self.fiber_multiplier_enabled = False
         self.fiber_multiplier_update_interval = 500
         self.fiber_multiplier_step = 1.0
-        self.fiber_multiplier_max = 1.0
+        self.fiber_multiplier_max = 0.5
         self.fiber_multiplier_families = "H"
         self.fiber_rejected_fraction_warn = 0.01
         self.fiber_label_step_mismatch_warn = 0.001
@@ -702,8 +703,10 @@ class Config:
             raise ValueError("fiber_vertical_barrier_pull_weight must be in [0, 1]")
         if values["fiber_vertical_barrier_margin_voxels"] < 0 or values["fiber_vertical_barrier_free_voxels"] < 0:
             raise ValueError("fiber_vertical_barrier margin and free distances must be >= 0")
-        if values["fiber_multiplier_max"] <= 0:
-            raise ValueError("fiber_multiplier_max must be positive")
+        if not 0 < values["fiber_multiplier_max"] < 1:
+            raise ValueError(
+                "fiber_multiplier_max must be in (0, 1): the Huber tail's slope is 1, so a "
+                "multiplier of magnitude 1 leaves the far side's tail flat")
         if (values["fiber_multiplier_enabled"] and values["fiber_multiplier_families"] == "HV"
                 and values["fiber_vertical_barrier_enabled"]):
             raise ValueError(

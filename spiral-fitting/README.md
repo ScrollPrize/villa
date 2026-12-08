@@ -667,8 +667,12 @@ python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spira
 `--overrides` may change any loss or sampling setting and the gap lattice's
 own model keys, nothing else of the model. `--train all` continues the whole
 loaded model instead (no new lattice, `--init warm`, the optimizer state
-kept), and `--train flow` does the same with the gap expander frozen. The
-report then also gives, before and after on fixed seeded samples, the
+kept), and `--train flow` does the same with the gap expander frozen. Both
+continue at the learning rate the fit ended at (its schedule at the
+checkpoint's iteration), held constant unless `--lr-final-factor` is given;
+`--lr` overrides the starting rate. The report records the learning rate
+used and whether the gap expander's parameters had optimizer state on load,
+and also gives, before and after on fixed seeded samples, the
 symmetric Dirichlet, the dense-normals loss (unweighted; when the fit has
 one) and the largest component's fiber distances in fit voxels per family.
 
@@ -678,15 +682,22 @@ correction a post-fit `pin_gap_table.py` would put in the table alone. Each
 carrying point (horizontal fibers; with `fiber_multiplier_families` `HV`
 vertical ones too, which needs `fiber_vertical_barrier_enabled` off) holds a
 multiplier λ, and its loss is `huber(r) + λ r` (r the residual in voxels).
-Every `fiber_multiplier_update_interval` steps, starting one interval after
-the option takes effect and only in the fiber DT phase, a full no-grad pass
-sets `λ ← clamp(λ + fiber_multiplier_step · r / δ, ±fiber_multiplier_max)`,
-δ the Huber delta in voxels, and logs the residuals and multipliers; points
-rejected by phase or without a target keep theirs. λ = 1 equals the pull of
-the Huber loss's linear tail, so a fiber that keeps disagreeing saturates at
-the bound rather than tearing the surface. The multipliers are not in the
-checkpoint (they restart at 0, as they do when the offsets or targets are
-reset, and per component when its whole-winding target changes); the final
+Every `fiber_multiplier_update_interval` training steps in the fiber DT
+phase (only those count, so the first update follows a full interval of the
+plain loss against the DT targets) a full no-grad pass sets
+`λ ← clamp(λ + fiber_multiplier_step · r / δ, ±fiber_multiplier_max)`, δ the
+Huber delta in voxels, and logs the residuals and multipliers; points
+rejected by phase or without a target keep theirs, and a point with
+|r| > dr/2 gets λ = 0 (its sheet label has changed since the last pass, so
+r moved by a whole turn). The Huber loss's linear tail has slope 1, so on
+the far side (r of the sign opposite to λ) the tail pulls back with slope
+1 − |λ|: `fiber_multiplier_max` must lie in (0, 1) (default 0.5), and a fiber
+that keeps disagreeing saturates at the bound rather than tearing the
+surface. The multipliers carry across interactive Runs (per component they
+restart at 0 when its whole-winding target differs from the one they were
+measured against) and restart at 0 when the vertical offset or barrier
+settings change; previews do not move them. They are not in the
+checkpoint (a resumed fit starts them at 0); the final
 outputs include `fiber_multipliers_<suffix>.npz` (per point: λ, carrier and
 vertical flags, the last residual; per fiber: uuid and point count). With
 `refit_gap_table.py`:
