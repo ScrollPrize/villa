@@ -390,7 +390,7 @@ struct SourceReader::Backend {
         if (selection.arrayPath) {
             auto p = *selection.arrayPath;
             while (!p.empty() && p.front() == '/') p.erase(0, 1);
-            while (!p.empty() && p.back() == '/') p.pop_back();
+            p = withoutTrailingSlashes(std::move(p));
             return p;
         }
         if (selection.level) {
@@ -543,8 +543,7 @@ struct SourceReader::Backend {
     {
         const auto& selection = source.storage.selection;
         const auto& location = *source.storage.location;
-        auto trimmed = location;
-        while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+        auto trimmed = withoutTrailingSlashes(location, true);
         if (source.storage.pyramid) {
             group.emplace(zarr::Group::open(trimmed, options));
         } else {
@@ -834,7 +833,7 @@ void SourceReader::open()
     const auto& storage = source_.storage;
     stack_ = storage.format == "stack";
     const auto endsWithZarr = [](std::string location) {
-        while (!location.empty() && location.back() == '/') location.pop_back();
+        location = withoutTrailingSlashes(std::move(location));
         return location.ends_with(".zarr");
     };
     zarr_ = storage.format == "zarr" || (!storage.format && storage.location && endsWithZarr(*storage.location));

@@ -7,6 +7,7 @@
 // prompt (password, key passphrase, one-time code, new host key) is answered by
 // the application through SSH_ASKPASS (Linux and macOS).
 
+#include "vc_reader/exception_type.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -90,7 +91,7 @@ enum Status : uint32_t {
     NoConnection = 6, ConnectionLost = 7, OpUnsupported = 8,
 };
 // The server answered with an error status; the session remains usable.
-struct StatusError : std::runtime_error {
+struct VCR_EXCEPTION_TYPE StatusError : std::runtime_error {
     uint32_t status;
     StatusError(uint32_t status, const std::string& message);
 };
@@ -122,6 +123,8 @@ public:
     void setOptions(Options options);
     const Url& destination() const;
     bool supports(std::string_view extension) const;  // e.g. "fsync@openssh.com"
+    uint32_t readChunkSize() const;                   // negotiated READ chunk size (32 KiB .. 256 KiB)
+    uint64_t maxOpenHandles() const;                  // limits@openssh.com max-open-handles (0 if unknown)
     // Best-effort local EOF check, without a network request. False does not
     // prove the server is reachable; normal request deadlines still apply.
     bool transportClosed() const;
@@ -146,6 +149,15 @@ public:
     // Reads up to out.size() bytes with several requests in flight; returns
     // fewer only at end of file.
     size_t read(const Handle& handle, uint64_t offset, std::span<std::byte> out);
+    // Reads every range in full, the requests of all ranges in flight together
+    // (one round trip does not wait for the one before: many small ranges of a
+    // file cost about what one read of their total size costs). Throws when the
+    // file ends inside a range.
+    struct ReadRange {
+        uint64_t offset = 0;
+        std::span<std::byte> out;
+    };
+    void read(const Handle& handle, std::span<const ReadRange> ranges);
     // Streams [offset, offset + length) to sink in order; stops early at end of
     // file and returns the number of bytes delivered.
     uint64_t read(const Handle& handle, uint64_t offset, uint64_t length,

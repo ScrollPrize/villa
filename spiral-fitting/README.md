@@ -4,6 +4,31 @@ Code and helpers to fit a canonical Archimedean spiral to deformed scrolls.
 `spiral_service.py` hosts one persistent interactive fit session over HTTP for
 the VC3D Spiral workspace; `fit_spiral.py` is the underlying fitter.
 
+## Citing
+
+If you use spiral fitting in academic work, please cite both of the following:
+
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Rafael Dal Pr{\'a}, Elian and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
+
+```bibtex
+@inproceedings{henderson2026spiral,
+  title     = {Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting},
+  author    = {Henderson, Paul},
+  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2512.04927}
+}
+```
+
 ## Running the object-store workflow
 
 Use VC3D and the Spiral service from the same checkout: the store-location
@@ -142,6 +167,11 @@ comparing a CPU run with an MPS one. `get_ink_metrics.py --device` picks the
 nnU-Net device; without it the folds take CUDA, else MPS, else the CPU, whatever
 the fitting variables say.
 
+The spiral's winding angles (`sample_spiral.get_spiral_yxs`) are always built
+in float64, since float32 angles move the outer nodes by up to half a voxel.
+Where `float_hi()` is float32 they are built on the CPU and only the node
+positions are copied to the device.
+
 ## Opt-in flow-field switches
 
 Both are off by default and do not change the math.
@@ -184,8 +214,9 @@ the fitter's checkpoint input-manifest checks still apply when fitting resumes.
   "scroll": {
     "name": "PHerc0826",
     "voxel_size_um": 9.362,
-    "base_shape_zyx": [12000, 8000, 8000],
-    "spiral_outward_sense": "CW"
+    "base_shape_zyx": [16920, 8169, 8169],
+    "z_direction_is_top_to_bottom": true,
+    "left_handed_coordinates": false
   },
   "umbilicus": {"path": "umbilicus.json", "coordinate_scale": 1},
   "lasagna": {
@@ -374,7 +405,7 @@ to update a store; edit objects through the store's API instead.
 
 The command-line fit reads its inputs from the store named by `--object-store`
 (required: a store file, or the endpoint of the `vc_object_server` serving one,
-`http://host:port` or `ssh://host:port`; the config keys `object_store_location`,
+`https://host:port` or `ssh://host:port`; the config keys `object_store_location`,
 `object_store_author` and `object_store_link_timeout_s` are set from the command
 line, and `FIT_SPIRAL_CONFIG_OVERRIDES` cannot name them). A served store links
 on its server, so `--object-store-link-timeout` must cover the longest link
@@ -866,9 +897,9 @@ authenticated HTTP protocol:
   tunnel, reads the service's auto-generated API key over SSH, and attaches to
   a persistent loopback service you start on the host. VC3D never starts the
   service on a remote host.
-- **Remote (LAN)** — direct HTTP on a trusted network, authenticated with the
-  service's auto-generated API key. No reverse proxies, VPNs, or manual
-  tunnels are ever required.
+- **Remote (LAN)** — direct HTTPS through a TLS reverse proxy, authenticated with the
+  service's auto-generated API key. An HTTP-only deployment should use
+  the SSH profile instead.
 
 In every mode the service — not the client — owns the host paths: it is
 launched with `--object-store` (patches, point collections, fibers, tracks and
@@ -1053,7 +1084,29 @@ lease file under its output directory. Uploads accept resume checkpoints only.
 ### Creating the Spiral Python environment
 
 The service host needs the Spiral environment (a CUDA-capable PyTorch plus the
-dependencies in `pyproject.toml`, Python ≥ 3.14). With [uv](https://docs.astral.sh/uv/):
+dependencies in `pyproject.toml`, Python ≥ 3.14).
+
+`uv sync` compiles the local `vc_reader` and `vc_object_store` packages, and
+`uv` does not install system C++ libraries. Install them first. On Ubuntu,
+with the Universe component enabled:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build pkg-config git \
+  libboost-dev libconcurrentqueue-dev nlohmann-json3-dev libsqlite3-dev \
+  libssl-dev libcurl4-openssl-dev zlib1g-dev libblosc-dev libblosc2-dev \
+  liblz4-dev libzstd-dev libopencv-dev libtiff-dev libpng-dev libjpeg-dev \
+  python3-dev
+```
+
+`python3-dev` is needed when `uv` builds against the system Python, as it does
+on Ubuntu 26.04 (Python 3.14) unless it already has a managed 3.14.
+`volume-cartographer/scripts/install_build_deps.sh` installs the C++ libraries
+(plus Qt and the other VC3D dependencies). The standalone `vc_object_ingest`,
+`vc_object_server` and `vc_object_convert` tools build from `vc_object_store`
+with the same packages; leave `VC_OBJECT_STORE_BUILD_LINKING` on (the default,
+unlike its README's test build), because Spiral's link refresh needs it in
+`vc_object_server`. Then, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 cd spiral-fitting
@@ -1062,7 +1115,8 @@ uv sync            # creates .venv from pyproject.toml
 
 This also builds Spiral's native helpers as `vc_spiral.spiral_sampling`,
 `vc_spiral.track_crossings` and `vc_spiral.track_store`. OpenMP is used when the toolchain provides it; the
-same modules build with serial kernels when it does not.
+same modules build with serial kernels when it does not, and always on Windows
+(MSVC) and macOS, where torch's wheels load their own OpenMP runtime.
 
 or with conda/pip, install `torch` for your CUDA version and then
 `pip install -e . --group cuda` from `spiral-fitting/` (pip 25.1 or newer).
@@ -1089,6 +1143,24 @@ uv pip install -e '.[cpu]'
 
 Use `.venv/bin/python` (or `uv run --no-sync`) afterwards: a plain `uv sync`
 or `uv run` would reinstall the CUDA build of torch and the `cuda` group.
+
+On macOS, `vc_object_store` links Homebrew's OpenCV, which links OpenBLAS, which
+loads Homebrew's `libomp.dylib`, and torch loads its own copy. The two copies share
+symbols, and whichever loads first serves both, which crashes torch's threads when
+`vc_object_store` is imported first. So on macOS, when torch is installed,
+importing `vc_object_store` loads and starts torch's `libomp.dylib` first and keeps
+the copy it brings itself to one thread. Two runtimes stop Python with
+`OMP: Error #15` unless `KMP_DUPLICATE_LIB_OK=TRUE` is set, so the import sets it
+while the two start and then removes it (a value you set is left alone): torch and
+`vc_object_store` can be imported in either order, and later loads and child
+processes keep the check. If another `libomp.dylib` was loaded before torch's when
+`vc_object_store` is imported (pykdtree's, which `import kimimaro` loads), or you set
+`KMP_DUPLICATE_LIB_OK` to a false value, the import arranges nothing and OpenMP's own
+check reports it. Wheels that bundle a `libomp.dylib` are otherwise not covered:
+`import kimimaro` before `import torch` crashes torch's threads, with or without
+`vc_object_store`; pykdtree's copy stops Python with `OMP: Error #15` when it starts
+beside torch's, and with `KMP_DUPLICATE_LIB_OK=TRUE` the two crash when both run
+threads. Spiral's own modules use no OpenMP on macOS.
 
 ### Resident sparse field pools
 
@@ -1198,23 +1270,18 @@ restarts the remote service and reconnects automatically. The service replaces
 its own process in place, so a containing `tmux` session remains alive and an
 attached terminal is not disconnected.
 
-### Trusted-LAN flow (direct HTTP)
+### Direct HTTPS flow
 
-```sh
-python spiral_service.py --bind 0.0.0.0 --port 8765 \
-    --object-store /data/scrolls/s1.vcobj \
-    --output /data/spiral-output/s1
-```
+The Python service speaks HTTP. Keep it bound to loopback (the default) and put
+an HTTPS reverse proxy on the same machine in front of it. Configure the proxy
+with a trusted certificate and support for the service's streaming responses.
+Create a *Remote (LAN)* profile with the proxy's `https://` URL and HTTPS port,
+and copy the API key printed at service startup into the API key field. A direct
+remote `http://` profile is rejected before sending the key.
 
-Copy the API key printed at startup into the *Remote (LAN)* profile's API key
-field (or export `SPIRAL_API_KEY` before starting VC3D). A non-loopback bind
-always requires an API key (auto-generated when absent).
-
-**Plaintext-HTTP risk note:** direct HTTP is not encrypted — on-path observers
-can read the API key and the transferred data, so use it only on networks the
-operator trusts. Over the internet, use an SSH profile instead. HTTPS
-endpoints behind an existing TLS proxy also work; VC3D uses normal system CA
-validation and never ignores certificate errors.
+If no TLS proxy is configured, use *Remote (SSH)* instead; VC3D manages an
+encrypted forward to the service's loopback HTTP port. HTTP on `127.0.0.1`,
+`localhost`, or `::1` remains supported for local services and SSH forwards.
 
 ### API key file
 

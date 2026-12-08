@@ -5,6 +5,7 @@ _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 del _os
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
@@ -38,7 +39,7 @@ except ImportError:
 	_HAS_NUMBA = False
 import torch
 import vc_reader
-from vc_reader.reader import ZarrGroup, ZarrWriter, open_group, open_node, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 try:
 	from input_level import (
@@ -74,10 +75,12 @@ try:
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
 		_remove_path_quiet,
+		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -103,10 +106,12 @@ except ImportError:
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
 		_remove_path_quiet,
+		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -152,6 +157,11 @@ def _ds_size(v: int, f: int) -> int:
 	return max(1, int(v) // int(f))
 
 
+def _ds_end(v: int, f: int) -> int:
+	"""Exclusive output bound of an input bound: stored pyramid levels are ceil-sized."""
+	return (max(0, int(v)) + int(f) - 1) // int(f)
+
+
 def _ds_index(v: int, f: int) -> int:
 	return max(0, int(v) // int(f))
 
@@ -164,6 +174,32 @@ def _round_up_to_multiple(v: int, f: int) -> int:
 def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 	"""Scale grad_mag from input-voxel density units to base-voxel density units."""
 	return 1.0 / float(max(1, int(input_sd)))
+
+
+CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
+
+
+class _MPSResumeRequired(ValueError):
+	def __init__(self):
+		super().__init__(
+			"Output was started with MPS 2-D convolution kernels. "
+			"Resume inference on MPS or choose a new output path."
+		)
+
+
+def _conv3d_2d_kernels_for_run(
+	*, device: str | torch.device, output_exists: bool, marker_exists: bool, keep_native: bool,
+) -> bool:
+	"""Whether predict3d runs the UNet's 3-D convolutions through vesuvius' 2-D kernels for Apple GPUs.
+
+	The two kernel paths agree only to rounding, so a resumed output keeps the path it was started
+	with and its chunks never mix them. The marker attribute records a start with 2-D kernels; an output
+	holding chunks without it was started with PyTorch's own kernels. A fresh output on MPS uses the 2-D
+	kernels unless ``VESUVIUS_MPS_NATIVE_CONV3D=1``.
+	"""
+	if output_exists:
+		return marker_exists
+	return torch.device(device).type == "mps" and not keep_native
 
 
 class LasagnaCosPredict3DAdapter:
@@ -202,6 +238,7 @@ class LasagnaCosPredict3DAdapter:
 		self.upsample_mode = None
 		self.output_sigmoid = True
 		self.calibrated_instance_norm = False
+		self.conv3d_2d_kernels = False
 
 	@property
 	def model_output_products(self) -> tuple[OutputProductSpec, ...]:
@@ -232,6 +269,9 @@ class LasagnaCosPredict3DAdapter:
 		)
 		self.output_sigmoid = bool(output_sigmoid)
 		model.eval()
+		if self.conv3d_2d_kernels and device.type == "mps":
+			from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs
+			speed_up_3d_convs(model)
 		return model
 
 	def prepare_model_for_state_load(self, model, state, *, device: torch.device) -> None:
@@ -247,6 +287,8 @@ class LasagnaCosPredict3DAdapter:
 			module.running_var = torch.ones(module.num_features, device=device)
 
 	def run_tile_inference(self, model, tile: torch.Tensor, *, device: torch.device):
+		if self.conv3d_2d_kernels and device.type != "mps":
+			raise _MPSResumeRequired()
 		with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
 			output = model(tile)
 		return output["output"] if isinstance(output, dict) else output
@@ -1287,55 +1329,6 @@ def _calibrate_instance_norm(
 	print("[calibrate_norm] done")
 
 
-def _resolve_base_shape(
-	input_path: str,
-	base_ref: str | None,
-	base_scale: int | None,
-) -> tuple[int, int, int] | None:
-	"""Resolve base_shape_zyx from --base-ref/--base-scale or auto-detect.
-
-	Three modes (checked in order):
-	1. base_ref + base_scale: read zarr shape, multiply by 2^base_scale
-	2. base_ref alone: zarr IS 1× base, use shape directly
-	3. Neither: try to open the input as a zarr group and read level 0
-	"""
-	if base_ref is not None:
-		ref = open_node(base_ref)
-		if isinstance(ref, ZarrGroup):
-			raise ValueError(f"--base-ref must point to a zarr array, got group: {base_ref}")
-		sh = tuple(int(v) for v in ref.shape)
-		# Strip leading channel dim if present
-		if len(sh) == 4:
-			sh = sh[1:]
-		if len(sh) != 3:
-			raise ValueError(f"--base-ref array must be 3D or 4D (CZYX), got shape={sh}")
-		scale = base_scale if base_scale is not None else 0
-		f = 2 ** scale
-		return (sh[0] * f, sh[1] * f, sh[2] * f)
-
-	# Auto-detect: find the zarr group root and read actual level 0 shape.
-	try:
-		inp = Path(str(input_path).rstrip("/"))
-		group = open_group(inp.parent if inp.name.isdigit() else inp)
-		level_keys = sorted(int(k) for k in group.keys() if k.isdigit())
-		if level_keys:
-			finest_lv = level_keys[0]
-			sh = tuple(int(v) for v in group[str(finest_lv)].shape)
-			if len(sh) == 3 and finest_lv == 0:
-				print(f"[predict3d] base shape from level 0: {sh}", flush=True)
-				return sh
-			# Fall back to finest available level × 2^level (approximate!)
-			if len(sh) == 3:
-				f = 2 ** finest_lv
-				base = (sh[0] * f, sh[1] * f, sh[2] * f)
-				print(f"[predict3d] WARNING: base shape estimated from level {finest_lv} "
-					  f"shape={sh} × {f} → {base} (may be off by a few voxels)", flush=True)
-				return base
-	except Exception:
-		pass
-	return None
-
-
 def run_preprocess_3d(
 	*,
 	input_path: str,
@@ -1359,7 +1352,7 @@ def run_preprocess_3d(
 	base_scale: int | None = None,
 	n_levels: int = 5,
 	ome_chunk: int = 64,
-	ome_compressor: str = DEFAULT_OME_COMPRESSOR,
+	ome_compressor: str | None = DEFAULT_OME_COMPRESSOR,
 	devices: str | tuple[str, ...] | None = None,
 	prefetch_workers: int = 0,
 	slots_per_gpu: int = 2,
@@ -1376,6 +1369,7 @@ def run_preprocess_3d(
 	profile_pipeline: bool = False,
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
+	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
 
@@ -1482,21 +1476,18 @@ def run_preprocess_3d(
 	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
 	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
 	prefix = f"{json_stem}_" if json_stem else ""
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
-	if _removed_tmp > 0:
-		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 
 	# Output dimensions for each resolution
 	cos_sd = max(1, int(cos_scaledown))
 	other_sd = max(1, int(scaledown))
 
-	full_cos_z = _ds_size(sh[0], cos_sd)
-	full_cos_y = _ds_size(sh[1], cos_sd)
-	full_cos_x = _ds_size(sh[2], cos_sd)
+	full_cos_z = _ds_end(sh[0], cos_sd)
+	full_cos_y = _ds_end(sh[1], cos_sd)
+	full_cos_x = _ds_end(sh[2], cos_sd)
 
-	full_other_z = _ds_size(sh[0], other_sd)
-	full_other_y = _ds_size(sh[1], other_sd)
-	full_other_x = _ds_size(sh[2], other_sd)
+	full_other_z = _ds_end(sh[0], other_sd)
+	full_other_y = _ds_end(sh[1], other_sd)
+	full_other_x = _ds_end(sh[2], other_sd)
 
 	# OME-Zarr output chunk size (needed for crop rounding)
 	oc = max(1, int(ome_chunk))
@@ -1506,16 +1497,16 @@ def run_preprocess_3d(
 	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
 	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
 	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_index(z0, cos_sd) + _ds_size(nz, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_index(y0, cos_sd) + _ds_size(ny, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_index(x0, cos_sd) + _ds_size(nx_dim, cos_sd) + oc - 1) // oc) * oc)
+	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
 
 	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
 	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
 	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_index(z0, other_sd) + _ds_size(nz, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_index(y0, other_sd) + _ds_size(ny, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_index(x0, other_sd) + _ds_size(nx_dim, other_sd) + oc - 1) // oc) * oc)
+	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
 
 	# Expand input crop to cover the rounded output chunk boundaries.
 	# The accumulator must produce data for every output chunk.
@@ -1532,15 +1523,15 @@ def run_preprocess_3d(
 	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
 	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
 	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_index(z0, cos_sd) + _ds_size(nz, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_index(y0, cos_sd) + _ds_size(ny, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_index(x0, cos_sd) + _ds_size(nx_dim, cos_sd) + oc - 1) // oc) * oc)
+	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
 	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
 	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
 	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_index(z0, other_sd) + _ds_size(nz, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_index(y0, other_sd) + _ds_size(ny, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_index(x0, other_sd) + _ds_size(nx_dim, other_sd) + oc - 1) // oc) * oc)
+	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
 
 	# Recompute output region sizes with expanded crop
 	cos_wz = cos_oz1 - cos_oz0
@@ -1641,18 +1632,77 @@ def run_preprocess_3d(
 			else None
 		),
 	)
+	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
+	# The marker is a store attribute so it stays with the chunks it describes.
+	kernel_stores = [Path(output_path)] if output_format == "compact" else [
+		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+	stored_kernels = set()
+	for store in kernel_stores:
+		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+			attrs_path = store / ".zattrs"
+			stored_kernels.add(attrs_path.is_file()
+				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+	if len(stored_kernels) > 1:
+		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
+			"delete them and rerun")
+	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
+		device=torch_device,
+		output_exists=bool(stored_kernels),
+		marker_exists=True in stored_kernels,
+		keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
+	)
+	if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
+		print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
+	elif torch_device.type == "mps":
+		reason = ("VESUVIUS_MPS_NATIVE_CONV3D=1" if os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1"
+			else "resuming an output started with them")
+		print(f"[predict3d] 3-D convolutions: PyTorch's own kernels ({reason})", flush=True)
 	if output_format == "compact":
 		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
 			n_levels=n_levels, validity_channel="grad_mag")
+	else:
+		output_adapter = OmeZarrOutputAdapter(
+			products=predict_adapter.output_products, n_levels=n_levels,
+		)
+	cos_product = predict_adapter.cos_product
+	normal_product = predict_adapter.normal_product
+	output_regions = {
+		cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
+		normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
+	}
+	output_shapes = {
+		cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
+		normal_product.name: (full_other_z, full_other_y, full_other_x),
+	}
+	# A different backend can reopen stored chunks, but must reject missing
+	# supported chunks before publishing a crop or replacing its provenance.
+	if predict_adapter.conv3d_2d_kernels and any(d.type != "mps" for d in resolved_devices):
+		for product in predict_adapter.model_output_products:
+			z0_out, y0_out, x0_out, z1_out, y1_out, x1_out = output_regions[product.name]
+			shape = output_shapes[product.name]
+			array_exists = output_format != "compact" or (
+				output_adapter.array_path(product) / ".zarray"
+			).is_file()
+			for origin in _iter_chunk_origins_for_region(
+				z0_out, z1_out, y0_out, y1_out, x0_out, x1_out, oc, shape,
+			):
+				if array_exists and output_adapter.product_chunk_complete(product, chunk_origin_zyx=origin):
+					continue
+				if _output_chunk_has_source(origin, oc, shape, product.inference_scaledown, sh, input_level):
+					if owned_input_level:
+						input_level.close()
+					raise _MPSResumeRequired()
+	if on_output_start is not None:
+		on_output_start()
+	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+	if _removed_tmp > 0:
+		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
+	if output_format == "compact":
 		output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
 			source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,
 			crop=crop_xyzwhd, provenance="../inference.json")
 		output_groups = None
 	else:
-		output_adapter = OmeZarrOutputAdapter(
-			products=predict_adapter.output_products,
-			n_levels=n_levels,
-		)
 		output_groups = create_product_omezarr_groups(
 			products=predict_adapter.output_products,
 			base_shape_zyx=base_shape_zyx,
@@ -1669,8 +1719,11 @@ def run_preprocess_3d(
 			grad_mag_factor=_grad_mag_factor_from_input_sd(input_sd),
 			provenance_json="inference.json",
 		)
-	cos_product = predict_adapter.cos_product
-	normal_product = predict_adapter.normal_product
+	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
+		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
+	for group in kernel_groups:
+		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
+			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 
 	# Level arrays (3D) for writing
 	if dt_omezarr_path and output_format == "compact":
@@ -1755,7 +1808,7 @@ def run_preprocess_3d(
 			output_omezarr_path=dt_omezarr_path,
 			output_level_key=str(cos_level),
 			pred_z0=base_z0 // pred_sd,
-			pred_z1=base_z1 // pred_sd,
+			pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
 			pred_y0=pdt_y0,
 			pred_y1=pdt_y1,
 			pred_x0=pdt_x0,
@@ -1782,14 +1835,8 @@ def run_preprocess_3d(
 			model_adapter=predict_adapter,
 			output_adapter=output_adapter,
 			products=predict_adapter.model_output_products,
-			output_regions_zyx={
-				cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
-				normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
-			},
-			full_output_shapes_zyx={
-				cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
-				normal_product.name: (full_other_z, full_other_y, full_other_x),
-			},
+			output_regions_zyx=output_regions,
+			full_output_shapes_zyx=output_shapes,
 			output_scaledown_base={
 				cos_product.name: effective_cos_sd,
 				normal_product.name: effective_other_sd,
@@ -2716,7 +2763,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			"border": int(args.border),
 			"overlap": int(args.overlap),
 			"ome_chunk": int(args.ome_chunk),
-			"ome_compressor_requested": str(args.ome_compressor),
+			"ome_compressor_requested": args.ome_compressor,
 			"product_accumulator_dtype": str(args.product_accumulator_dtype),
 			"input": {
 				"location": str(args.input),
@@ -2739,7 +2786,6 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		},
 		"manifest": output_manifest.name,
 	})
-	write_provenance(provenance_path, provenance)
 	input_level = None
 	try:
 		input_level = InputLevel(
@@ -2791,7 +2837,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		base_scale=args.base_scale,
 		n_levels=int(args.levels),
 		ome_chunk=int(args.ome_chunk),
-		ome_compressor=str(args.ome_compressor),
+		ome_compressor=args.ome_compressor,
 		prefetch_workers=int(args.prefetch_workers),
 		slots_per_gpu=int(args.slots_per_gpu),
 		flush_workers=int(args.flush_workers),
@@ -2808,6 +2854,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_connections=int(args.input_connections),
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
+		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
 		input_level.close()
 		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
@@ -2816,6 +2863,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
+	except _MPSResumeRequired:
+		raise
 	except BaseException as error:
 		if input_level is not None:
 			input_level.close()

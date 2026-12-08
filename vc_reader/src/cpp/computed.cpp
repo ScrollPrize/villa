@@ -3,6 +3,8 @@
 #include "vc_reader/computed.hpp"
 #include "vc_reader/zarr.hpp"
 #include "vc_reader/array.hpp"
+#include "vc_reader/native/utf8_path.hpp"
+#include "zarr/files.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -22,15 +24,6 @@ Json zarray(const Options& o)
                 {"dimension_separator", "."}};
 }
 
-std::optional<Json> readJson(const fs::path& path)
-{
-    std::ifstream in(path);
-    if (!in)
-        return std::nullopt;
-    std::stringstream text;
-    text << in.rdbuf();
-    return Json::parse(text.str());
-}
 }  // namespace
 
 fs::path cachePath(const Options& options)
@@ -70,21 +63,21 @@ std::unique_ptr<Array> open(const Options& options, ChunkCompute compute)
         const Json stored = options.compressCache ? meta.delta3dZarray() : meta.decodedZarray();
         const Json attributes = {{"vc_reader_computed", {{"identity", options.identity}}}};
         fs::create_directories(dir);
-        if (auto existing = readJson(dir / ".zarray")) {
+        if (auto existing = zarr::detail::readJsonFile(dir / ".zarray")) {
             if (*existing != stored)
-                throw std::runtime_error(dir.string() + " holds computed chunks of another shape, dtype or fill: " +
+                throw std::runtime_error(utf8String(dir) + " holds computed chunks of another shape, dtype or fill: " +
                                          existing->dump());
-            const auto attrs = readJson(dir / ".zattrs");
+            const auto attrs = zarr::detail::readJsonFile(dir / ".zattrs");
             if (!attrs || *attrs != attributes)
-                throw std::runtime_error(dir.string() + " holds computed chunks of another identity");
+                throw std::runtime_error(utf8String(dir) + " holds computed chunks of another identity");
         } else {
             zarr::atomicWrite(dir / ".zattrs", attributes.dump());
             zarr::atomicWrite(dir / ".zarray", stored.dump());
         }
-        spec.layers.push_back(LayerSpec{"decoded", dir.string(), options.compressCache ? "vc-delta3d" : "", "", false});
+        spec.layers.push_back(LayerSpec{"decoded", utf8String(dir), options.compressCache ? "vc-delta3d" : "", false});
         spec.write_layer = 0;
         if (options.cacheMaxBytes)
-            spec.disk_cache = zarr::diskBudget(options.cacheDir->string(), options.cacheMaxBytes);
+            spec.disk_cache = zarr::diskBudget(utf8String(*options.cacheDir), options.cacheMaxBytes);
     }
     return std::make_unique<Array>(std::move(spec), options.memoryCache);
 }

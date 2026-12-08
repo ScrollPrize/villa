@@ -1,10 +1,13 @@
 #include "vc/core/util/GridStore.hpp"
 #include "vc/core/util/LineSegList.hpp"
+#include "vc/core/util/RemoteGridFile.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <iostream>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <limits>
@@ -133,7 +136,9 @@ public:
         return range;
     }
 
-    void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch) const {
+    void collect_query_results(const cv::Rect& query_rect, GridStore::QueryScratch& scratch,
+                               bool* read_failed = nullptr) const {
+        if (read_failed) *read_failed = false;
         scratch.ids.clear();
         scratch.results.clear();
         const QueryBucketRange range = queryBucketRange(query_rect);
@@ -142,6 +147,17 @@ public:
         }
 
         if (read_only_) {
+            if (remote_) {
+                // Buckets that could not be fetched are not read: GridStore
+                // caches what it decodes, and their bytes are not in place.
+                bool failed = false;
+                fetch_or_fail([&] { remote_->ensureBuckets(range.startX, range.startY, range.endX, range.endY); },
+                              &failed);
+                if (failed) {
+                    if (read_failed) *read_failed = true;
+                    return;
+                }
+            }
             for (int y = range.startY; y <= range.endY; ++y) {
                 for (int x = range.startX; x <= range.endX; ++x) {
                     int index = y * grid_size_.width + x;
@@ -187,9 +203,9 @@ public:
         }
     }
 
-    std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect) const {
+    std::vector<std::shared_ptr<std::vector<cv::Point>>> get(const cv::Rect& query_rect, bool* read_failed = nullptr) const {
         GridStore::QueryScratch scratch;
-        collect_query_results(query_rect, scratch);
+        collect_query_results(query_rect, scratch, read_failed);
         return std::move(scratch.results);
     }
 
@@ -207,6 +223,11 @@ public:
     std::vector<std::shared_ptr<std::vector<cv::Point>>> get_all() const {
         std::vector<std::shared_ptr<std::vector<cv::Point>>> result;
         if (read_only_) {
+            if (remote_) {
+                bool failed = false;
+                fetch_or_fail([&] { remote_->ensureAll(); }, &failed);
+                if (failed) return result;
+            }
             std::unordered_set<size_t> all_offsets;
             size_t num_buckets = grid_size_.width * grid_size_.height;
             for(size_t i = 0; i < num_buckets; ++i) {
@@ -231,6 +252,18 @@ public:
     cv::Size size() const {
         return bounds_.size();
     }
+
+    uint64_t generation() const {
+        return generation_.load(std::memory_order_acquire);
+    }
+
+    size_t remote_resident_bytes() const {
+        return remote_ ? remote_->residentBytes() : 0;
+    }
+
+    bool is_remote() const { return remote_ != nullptr; }
+
+
 
     size_t mapped_bytes() const {
         return mmapped_data_ ? mmapped_data_->size : 0;
@@ -261,6 +294,11 @@ public:
 
     size_t numSegments() const {
         if (read_only_) {
+            if (remote_) {
+                bool failed = false;
+                fetch_or_fail([&] { remote_->ensureAll(); }, &failed);
+                if (failed) return 0;
+            }
             std::unordered_set<size_t> all_offsets;
             size_t num_buckets = grid_size_.width * grid_size_.height;
             for(size_t i = 0; i < num_buckets; ++i) {
@@ -459,6 +497,16 @@ public:
         }
     }
 
+    void load_remote(std::shared_ptr<RemoteGridFile> remote, GridStore::RemoteEvents events = {}) {
+        read_only_ = true;
+        remote_ = std::move(remote);
+        events_ = std::move(events);
+        mmapped_data_ = std::make_unique<MmappedData>();
+        mmapped_data_->data = remote_->data();
+        mmapped_data_->size = remote_->size();
+        parse_header(/*read_meta=*/false);
+    }
+
     void load_mmap(const std::string& path) {
         read_only_ = true;
         mmapped_data_ = std::make_unique<MmappedData>();
@@ -480,6 +528,10 @@ public:
 
         mmapped_data_->map.open(path);
         mmapped_data_->data = mmapped_data_->map.data();
+        parse_header(/*read_meta=*/true);
+    }
+
+    void parse_header(bool read_meta) {
 
         const char* current = static_cast<const char*>(mmapped_data_->data);
         const char* end = current + mmapped_data_->size;
@@ -590,7 +642,7 @@ public:
         }
         // For v3, we don't need to read descriptors. The bucket indices are read on-demand.
 
-        if (version >= 2 && json_meta_size > 0) {
+        if (read_meta && version >= 2 && json_meta_size > 0) {
             const char* meta_start = static_cast<const char*>(mmapped_data_->data) + json_meta_offset;
             if (meta_start + json_meta_size > end) {
                 throw std::runtime_error("Invalid GridStore file: metadata out of bounds.");
@@ -878,6 +930,36 @@ private:
     uint32_t paths_offset_in_file_;
     uint32_t buckets_offset_in_file_;
     std::unique_ptr<MmappedData> mmapped_data_;
+    std::shared_ptr<RemoteGridFile> remote_;
+    GridStore::RemoteEvents events_;
+    mutable std::atomic<uint64_t> generation_{0};
+
+    // Fetches what a query needs. A failure is retried once, except a change of
+    // the remote file's version (Changed): the slice is pinned to the version
+    // it was first read at, and another version is never read for it. When it
+    // still fails, the failure is reported (`events.failed`), generation()
+    // changes, and the query answers with no paths there.
+    void fetch_or_fail(const std::function<void()>& ensure, bool* failed) const {
+        *failed = false;
+        std::string why;
+        bool changed = false;
+        for (int attempt = 0; attempt < 2 && !changed; ++attempt) {
+            try {
+                ensure();
+                return;
+            } catch (const RemoteGridFile::Changed& e) {
+                why = e.what();
+                changed = true;
+            } catch (const std::exception& e) {
+                why = e.what();
+            }
+        }
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        RemoteGridFile::reportFailure(remote_->url() + ": " + why);
+        if (events_.failed) events_.failed();
+        *failed = true;
+    }
+
     mutable std::mutex bucket_mutex_;
     mutable std::mutex seglist_mutex_;
     mutable std::unordered_map<size_t, SegCacheEntry> seglist_cache_;
@@ -915,6 +997,15 @@ GridStore::GridStore(const std::string& path)
     meta = pimpl_->meta_;
 }
 
+GridStore::GridStore(std::shared_ptr<RemoteGridFile> remote, RemoteEvents events)
+    : pimpl_(std::make_unique<GridStoreImpl>(cv::Rect(), 1)) {
+    pimpl_->load_remote(std::move(remote), std::move(events));
+}
+
+uint64_t GridStore::generation() const {
+    return pimpl_->generation();
+}
+
 GridStore::~GridStore() = default;
 
 void GridStore::add(const std::vector<cv::Point>& points) {
@@ -923,6 +1014,10 @@ void GridStore::add(const std::vector<cv::Point>& points) {
 
 std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Rect& query_rect) const {
     return pimpl_->get(query_rect);
+}
+
+std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Rect& query_rect, bool* read_failed) const {
+    return pimpl_->get(query_rect, read_failed);
 }
 
 std::vector<std::shared_ptr<std::vector<cv::Point>>> GridStore::get(const cv::Point2f& center, float radius) const {
@@ -953,7 +1048,14 @@ size_t GridStore::get_memory_usage() const {
 }
 
 size_t GridStore::residentBytes() const {
-    return pimpl_->mapped_bytes() + pimpl_->get_memory_usage();
+    // A store read a part at a time holds what its mirror has been filled
+    // with, not the whole mapping it reserves.
+    const size_t mapped = pimpl_->is_remote() ? pimpl_->remote_resident_bytes() : pimpl_->mapped_bytes();
+    return mapped + pimpl_->get_memory_usage();
+}
+
+size_t GridStore::remoteResidentBytes() const {
+    return pimpl_->remote_resident_bytes();
 }
 
 size_t GridStore::numSegments() const {

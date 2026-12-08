@@ -4,11 +4,52 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+namespace vcr { class MemoryCache; }
+
 namespace vcr::cache {
+
+// ---- the process caches --------------------------------------------------------------
+// The memory budget until configureProcessCaches sets another.
+inline constexpr std::size_t kDefaultProcessMemoryCacheBytes = std::size_t(2) << 30;
+
+// What a tool or application sets for the caches of its process (a cache size
+// option, a cache directory). A field left unset keeps what is in effect.
+struct ProcessCacheSettings {
+    // The decoded-chunk memory budget in bytes.
+    std::optional<std::size_t> memoryBytes;
+    // Instead of a byte budget: this share (0, 1) of the memory the system has
+    // available, followed as it changes (MemoryCache::automatic).
+    std::optional<double> memoryAvailableFraction;
+    // The disk cache directory of remote sources.
+    std::filesystem::path diskRoot;
+};
+
+// Sets the process caches. Memory: before the cache exists, the last budget set is the
+// one it is created with. Once it exists, another byte budget resizes it in place
+// (MemoryCache::set_max_bytes); changing to, from or between shares of available
+// memory throws std::logic_error. Throws std::invalid_argument for a fraction outside
+// [0, 1). Disk: arrays opened from here on are cached under the directory set last.
+void configureProcessCaches(const ProcessCacheSettings& settings);
+
+// The one decoded-chunk memory cache of this process, created by the first call with
+// the configured budget. Every reader of volume data passes it as
+// zarr::OpenOptions::memoryCache, so all of them hold their chunks under one budget and
+// a chunk one of them decoded is not decoded again by another. Thread-safe.
+// Create it after forking; a child must not use the cache its parent created.
+[[nodiscard]] std::shared_ptr<MemoryCache> processMemoryCache();
+// Whether processMemoryCache() has created the cache.
+[[nodiscard]] bool processMemoryCacheCreated();
+// The disk cache directory configureProcessCaches set; empty when none was set.
+[[nodiscard]] std::filesystem::path processCacheRoot();
+
+// ---- filling disk caches -------------------------------------------------------------
 
 struct PrefillResult {
     enum class Status { Completed, Cancelled, Failed };
