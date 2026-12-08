@@ -56,16 +56,16 @@
   "completeness_loss_weight": 0.25,
   "repulsion_loss_weight": 0.25,
   "repulsion_min_sep": 2.0,
-  "surface_lr": 4.0e-5,
-  "token_refine_lr": 2.0e-5,
+  "surface_lr": 3.0e-5,
+  "token_refine_lr": 3.0e-6,
   "winding_head_lr": 3.0e-6,
   "decoder_lr": 2.0e-6,
   "backbone_lr": 5.0e-7,
   "weight_decay": 1e-4,
-  "warmup": 200,
+  "warmup": 400,
   "ema": 0.999,
   "log_every": 10,
   "val_every": 500,
   "ckpt_every": 1000,
-  "val_on_start": true
+  "val_on_start": false
 }
