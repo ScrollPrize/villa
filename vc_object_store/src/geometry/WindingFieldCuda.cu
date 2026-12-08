@@ -95,6 +95,12 @@ struct CudaBackend {
 
 }
 
+void startCuda(int device)
+{
+    check(cudaSetDevice(device), "cudaSetDevice");
+    check(cudaFree(nullptr), "CUDA start");
+}
+
 std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const SolveOptions& options,
                                     std::vector<LevelOutcome>& outcomes, int device)
 {
@@ -108,10 +114,13 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
     if (small == inputs.size()) return values;
     check(cudaSetDevice(device), "cudaSetDevice");
     CudaBackend backend;
+    if (options.progress) options.progress("winding field: device set");
     std::vector<std::unique_ptr<Rung<CudaBackend>>> ladder;
     for (const auto& rung : coarse) ladder.push_back(uploadRung(backend, *rung));
+    if (options.progress) options.progress("winding field: host levels on the device");
     values = solveLevels(backend, inputs, small, inputs.size(), options, outcomes, ladder);
     check(cudaGetLastError(), "winding field kernels");
+    if (options.progress) options.progress("winding field: device levels solved");
     return values;
 }
 

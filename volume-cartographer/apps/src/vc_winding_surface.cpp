@@ -20,7 +20,7 @@
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
 //                  left out of the solve; their distance to the solved sheet is reported (default 0)
 //   field          optional {cell, spacing, normal_weight, mask_radius, levels, iterations,
-//                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
+//                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
 //   surface        optional {step, relax_sweeps}
@@ -407,13 +407,16 @@ int run(const std::string& configPath)
     fieldOptions.tolerance = fieldCfg.value("tolerance", fieldOptions.tolerance);
     fieldOptions.device = fieldCfg.value("device", fieldOptions.device);
     fieldOptions.coarse = fieldCfg.value("coarse", fieldOptions.coarse);
-    fieldOptions.progress = [](const std::string& where) { std::cerr << where << std::endl; };
+    fieldOptions.progress = [](const std::string& where) {
+        std::cerr << std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()) << " " << where << std::endl;
+    };
     fieldOptions.rounds = fieldCfg.value("rounds", fieldOptions.rounds);
     fieldOptions.bend = fieldCfg.value("bend", fieldOptions.bend);
     fieldOptions.stiff = fieldCfg.value("stiff", fieldOptions.stiff);
     fieldOptions.minGradient = fieldCfg.value("min_gradient", fieldOptions.minGradient);
     fieldOptions.focus = fieldCfg.value("focus", fieldOptions.focus);
     fieldOptions.barrierFloor = fieldCfg.value("barrier_floor", fieldOptions.barrierFloor);
+    fieldOptions.settle = fieldCfg.value("settle", fieldOptions.settle);
     fieldOptions.barrierReach = fieldCfg.value("barrier_reach", fieldOptions.barrierReach);
     fieldOptions.barrierStart = fieldCfg.value("barrier_start", fieldOptions.barrierStart);
     fieldOptions.workers = workers;

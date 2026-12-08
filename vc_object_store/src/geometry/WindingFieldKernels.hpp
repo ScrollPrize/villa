@@ -64,6 +64,7 @@ struct SolveOptions {
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
     double reach = 0;   // the barrier acts within this many margins of a limit
+    double settle = 1e-6;  // a level is solved when a step can lower the energy by this much of what the first could
     int iterations = 0, rounds = 0;
     double tolerance = 0;
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
@@ -644,9 +645,11 @@ template<class B> struct Rung {
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
+    double prepared = -1;  // the scale it was last prepared at as a coarser rung
+    bool warm = false;   // `mode` holds the last estimate of the system's top eigenvector
     std::unique_ptr<LevelState<B>> state;
     Array<Index> dense, neighbour, mark, list, up, cellNode, touchedNode, touchedStart, entrySlot;
-    Array<double> share, toward, wall, from, floor, cellMatrix, cellRight, cellValue, inverse, rhs, sol, applied, dir;
+    Array<double> share, toward, wall, from, floor, cellMatrix, cellRight, cellValue, inverse, rhs, sol, applied, dir, mode;
     // The coarsest rung, once solved: its system on its solved nodes as dense matrices on the host (without the
     // barrier, and the barrier at scale 1), and the inverse of their sum at `solvedScale` for the backend.
     std::vector<double> plain, walled;
@@ -731,16 +734,18 @@ template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b)
     backend.each(rung.touched, TouchedSetup{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                             rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
-    backend.each(rung.free, rung.on(Noise{rung.sol.data()}));
-    double largest = 0, norm = std::sqrt(backend.sum(rung.free, rung.on(Dot{rung.sol.data(), rung.sol.data()})));
-    for (int iteration = 0; iteration < 20 && norm > 0; ++iteration) {
-        applyRung(backend, rung, rung.sol.data(), rung.applied.data(), true);
+    // Power iterations, from the last estimate when there is one.
+    if (!rung.warm) backend.each(rung.free, rung.on(Noise{rung.mode.data()}));
+    double largest = 0, norm = std::sqrt(backend.sum(rung.free, rung.on(Dot{rung.mode.data(), rung.mode.data()})));
+    for (int iteration = 0; iteration < (rung.warm ? 5 : 20) && norm > 0; ++iteration) {
+        applyRung(backend, rung, rung.mode.data(), rung.applied.data(), true);
         const double next = std::sqrt(backend.sum(rung.free, rung.on(ScaledSquare{rung.applied.data(), rung.inverse.data()})));
         largest = next / norm;
         if (!(next > 0)) break;
-        backend.each(rung.free, rung.on(Scaled{rung.applied.data(), rung.inverse.data(), 1 / next, rung.sol.data()}));
+        backend.each(rung.free, rung.on(Scaled{rung.applied.data(), rung.inverse.data(), 1 / next, rung.mode.data()}));
         norm = 1;
     }
+    rung.warm = true;
     if (!(largest > 0)) throw std::runtime_error("a winding field level has no system");
     rung.largest = 1.2 * largest;
 }
@@ -785,7 +790,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
 {
     auto to = std::make_unique<Rung<B>>();
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
-    to->bend = from.bend; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest;
+    to->bend = from.bend; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
     to->state->lattice = from.state->lattice; to->state->map = backend.upload(from.state->map); to->state->x = backend.upload(from.state->x);
     to->dense = backend.upload(from.dense); to->neighbour = backend.upload(from.neighbour); to->mark = backend.upload(from.mark);
@@ -795,7 +800,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     to->from = backend.upload(from.from); to->floor = backend.upload(from.floor); to->cellMatrix = backend.upload(from.cellMatrix);
     to->cellRight = backend.upload(from.cellRight); to->cellValue = backend.upload(from.cellValue); to->inverse = backend.upload(from.inverse);
     to->plain = from.plain; to->walled = from.walled;
-    to->rhs = backend.upload(from.rhs); to->sol = backend.upload(from.sol); to->applied = backend.upload(from.applied); to->dir = backend.upload(from.dir);
+    to->rhs = backend.upload(from.rhs); to->sol = backend.upload(from.sol); to->applied = backend.upload(from.applied); to->dir = backend.upload(from.dir); to->mode = backend.upload(from.mode);
     return to;
 }
 
@@ -873,7 +878,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         rung.cellRight = backend.template array<double>(rung.cells * corners);
         rung.cellMatrix = backend.template array<double>(rung.cells * corners * corners);
         rung.cellValue = backend.template array<double>(rung.cells * corners);
-        for (auto* column : {&rung.toward, &rung.wall, &rung.from, &rung.floor, &rung.inverse, &rung.rhs, &rung.sol, &rung.applied, &rung.dir})
+        for (auto* column : {&rung.toward, &rung.wall, &rung.from, &rung.floor, &rung.inverse, &rung.rhs, &rung.sol, &rung.applied, &rung.dir, &rung.mode})
             *column = backend.template array<double>(nodes);
         auto& inverse = rung.inverse;
         // The step and the search direction p are zero on the nodes not solved.
@@ -926,7 +931,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 auto& other = *ladder[below];
                 other.scale = finer * weight / other.weight;
                 if (!below && !other.plain.empty()) invertRung(backend, other);
-                else prepareRung(backend, other, other.rhs.data());
+                else if (other.prepared != other.scale) { prepareRung(backend, other, other.rhs.data()); other.prepared = other.scale; }
             }
             apply(x.data(), ap.data(), false);
             backend.each(free, on(Residual{b.data(), ap.data(), rung.walls(), r.data()}));
@@ -970,7 +975,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             }
             if (halvings == 40) break;
             backend.each(free, on(Combine{x.data(), length, step.data(), x.data()}));
-            const bool settled = length * descent <= 1e-6 * reference;
+            const bool settled = length * descent <= options.settle * reference;
             if (options.progress) options.progress("winding field " + std::to_string(int64_t(since(began))) + " s: " + std::to_string(int64_t(cell)) +
                 "-voxel level, Newton step " + std::to_string(outcome.rounds + 1) + ": " + std::to_string(stepIterations) + " iterations, residual " +
                 std::to_string(outcome.residual) + ", step length " + std::to_string(length) + ", barrier weight " + std::to_string(weight / last) +

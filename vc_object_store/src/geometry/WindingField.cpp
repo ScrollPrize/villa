@@ -6,6 +6,7 @@
 #endif
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -188,7 +189,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         throw std::invalid_argument("winding field sample column sizes differ");
     if (!samples) throw std::invalid_argument("a winding field needs samples");
     if (!(options.cell > 0) || !(options.spacing > 0) || !(options.bend >= 0) || !(options.stiff[0] > 0 && options.stiff[1] > 0 && options.stiff[2] > 0) || !(options.minGradient > 0) ||
-        !(options.focus >= 0) || !(options.barrierReach > 0) || !(options.barrierFloor > 0 && options.barrierFloor <= options.barrierStart) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
+        !(options.focus >= 0) || !(options.barrierReach > 0) || !(options.settle > 0) || !(options.barrierFloor > 0 && options.barrierFloor <= options.barrierStart) || !(options.normalWeight >= 0) || !(options.maskRadius >= 0) ||
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
         options.device < -1)
         throw std::invalid_argument("invalid winding field options");
@@ -199,7 +200,20 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         std::vector<winding_field::LevelInput> inputs;
         std::vector<WindingFieldLevelReport> out;
         using Clock = std::chrono::steady_clock;
-        for (int depth = options.levels - 1; depth >= 0; --depth) {
+        const auto began = Clock::now();
+        const auto tell = [&](const char* what) {
+            if (options.progress) options.progress(std::string("winding field: ") + what + " at " + std::to_string(std::chrono::duration<double>(Clock::now() - began).count()) + " s");
+        };
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+        // The device starts up while the host sets up the levels.
+        std::future<void> device;
+        if (options.device >= 0) device = std::async(std::launch::async, [&] { winding_field::startCuda(options.device); });
+#endif
+        // The levels, coarsest first, each set up on its share of the workers.
+        const size_t levels = size_t(options.levels), inner = std::max<size_t>(1, options.workers / levels);
+        inputs.resize(levels); out.resize(levels);
+        objects::parallelFor(levels, std::min(options.workers, levels), [&](size_t index) {
+            const int depth = options.levels - 1 - int(index);
             const auto started = Clock::now();
             Grid grid;
             const double cell = options.cell * double(int64_t(1) << depth);
@@ -221,7 +235,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             };
             for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
             for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
-            dilate(active, grid, std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell))), options.workers);
+            dilate(active, grid, std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell))), inner);
 
             winding_field::LevelInput in;
             std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
@@ -234,8 +248,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             }
             in.nodes = int64_t(in.dense.size());
             in.neighbour.resize(size_t(in.nodes) * winding_field::sides);
-            objects::parallelFor(options.workers, options.workers, [&](size_t worker) {
-                for (int64_t n = in.nodes * int64_t(worker) / int64_t(options.workers); n < in.nodes * int64_t(worker + 1) / int64_t(options.workers); ++n)
+            objects::parallelFor(inner, inner, [&](size_t worker) {
+                for (int64_t n = in.nodes * int64_t(worker) / int64_t(inner); n < in.nodes * int64_t(worker + 1) / int64_t(inner); ++n)
                     for (int k = 0; k < winding_field::sides; ++k)
                         in.neighbour[size_t(n) * winding_field::sides + k] = in.map[in.dense[n] + (k & 1 ? stride[k/2] : -stride[k/2])];
             });
@@ -314,17 +328,19 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
             if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = std::move(active); }
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
-            inputs.push_back(std::move(in)); out.push_back(report);
-        }
+            inputs[index] = std::move(in); out[index] = report;
+        });
+        tell("levels set up");
         winding_field::SolveOptions solve;
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
-        solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.reach = options.barrierReach; solve.start = options.barrierStart;
+        solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.settle = options.settle; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;
         std::vector<winding_field::LevelOutcome> outcomes;
         std::vector<double> values;
         if (options.device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
+            device.get();
             values = winding_field::solveLevelsCuda(inputs, solve, outcomes, options.device);
 #else
             throw std::runtime_error("this build has no CUDA winding field solve (VC_OBJECT_STORE_WITH_CUDA)");
@@ -334,6 +350,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             std::vector<std::unique_ptr<winding_field::Rung<winding_field::HostBackend>>> ladder;
             values = winding_field::solveLevels(backend, inputs, 0, inputs.size(), solve, outcomes, ladder);
         }
+        tell("levels solved");
         for (size_t l = 0; l < out.size(); ++l) {
             out[l].solvedNodes = outcomes[l].solved; out[l].boundRows = outcomes[l].heldBounds; out[l].rounds = outcomes[l].rounds; out[l].iterations = outcomes[l].iterations;
             out[l].startSeconds = outcomes[l].startSeconds; out[l].solveSeconds = outcomes[l].solveSeconds;
@@ -343,9 +360,11 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         field.values.assign(field.active.size(), 0.);
         const auto& dense = inputs.back().dense;
         for (size_t n = 0; n < dense.size(); ++n) field.values[dense[n]] = values[n];
+        tell("values placed");
         return out;
     };
     field.levels = reports();
+    if (options.progress) options.progress("winding field: returned");
     return field;
 }
 
