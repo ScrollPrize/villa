@@ -737,7 +737,13 @@ def _damp_stored_offsets_bicubic(
     cov_rep_cache = np.zeros((H, W), dtype=bool)
     vcross_p_cache = np.zeros((H, W), dtype=bool)
 
-    def _eval_all(cur_dz: np.ndarray, *, it_phase1: int | None = None, hard_only: bool = False) -> dict:
+    def _eval_all(
+        cur_dz: np.ndarray,
+        *,
+        it_phase1: int | None = None,
+        all_4x4: bool = False,
+        hard_only: bool = False,
+    ) -> dict:
         dz_l0 = cur_dz * level_scale
         x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, x_min_l0, x_max_l0), x_orig), -1.0).astype(np.float32)
         y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, y_min_l0, y_max_l0), y_orig), -1.0).astype(np.float32)
@@ -803,6 +809,8 @@ def _damp_stored_offsets_bicubic(
                 | (bad_band_p & ((b_raw_map >= valley_thr + 0.05) | (b_rep_p < b_raw_map - 0.03) | (np.abs(dz_eff_lvl) >= 1.0)))
             )
             _mark_phase1_vertices(bad_v, bad_p, bad_strong_p, rows_q, cols_q, cur_dz, it_phase1)
+        elif all_4x4:
+            _mark_4x4_vertices(bad_v, bad_p, rows_q, cols_q)
         elif hard_only:
             _mark_4x4_vertices(bad_v, hard_p, rows_q, cols_q)
 
@@ -812,7 +820,7 @@ def _damp_stored_offsets_bicubic(
                 dirty_cell = np.ones((n_cells_r, n_cells_c), dtype=bool)
             else:
                 stencil_chg = _dilate_4x4_cells(cur_dz != sub_prev_dz[0], n_cells_r, n_cells_c)
-                if it_phase1 is not None:
+                if it_phase1 is not None or all_4x4:
                     dirty_cell = stencil_chg | cell_has_bad
                 elif hard_only:
                     dirty_cell = stencil_chg | cell_has_hard
@@ -941,6 +949,8 @@ def _damp_stored_offsets_bicubic(
                             | (bad_band_s & ((b_raw_s >= valley_thr + 0.05) | (b_rep_s < b_raw_s - 0.03) | (np.abs(dz_eff_s) >= 1.0)))
                         )
                         _mark_phase1_vertices(bad_v, bad_s, bad_strong_s, rows_s, cols_s, cur_dz, it_phase1)
+                    elif all_4x4:
+                        _mark_4x4_vertices(bad_v, bad_s, rows_s, cols_s)
                     elif hard_only:
                         _mark_4x4_vertices(bad_v, hard_s, rows_s, cols_s)
             sub_prev_dz[0] = cur_dz.copy()
@@ -977,7 +987,17 @@ def _damp_stored_offsets_bicubic(
             "n_on20_total": max(n_on20_p + n_on20_m, 1),
         }
 
-    # Phase 1: Quality + true non-valley lobe + 3D chord valley damping (no 16-vertex cascade, no fill(0.0))
+    def _limits_from_ev(ev_d: dict) -> tuple[bool, bool, float, float, float]:
+        n_chk_tot = max(n_checked_p + int(ev_d["n_checked_m"]), 1)
+        n_on_tot = max(int(ev_d["n_on20_total"]), 1)
+        lobe_pct = round(float(ev_d["res_lobe"]) / float(n_chk_tot) * 100.0, 3)
+        on20_pct = round(float(ev_d["res_band"]) / float(n_on_tot) * 100.0, 3)
+        vc_pct = round(float(ev_d["res_vcross"]) / float(n_on_tot) * 100.0, 3)
+        hard_ok = (ev_d["res_oob"] == 0 and ev_d["res_uncov"] == 0)
+        within_ok = (hard_ok and lobe_pct <= 0.05 and on20_pct <= 0.5 and vc_pct <= 0.05)
+        return hard_ok, within_ok, lobe_pct, on20_pct, vc_pct
+
+    # Phase 1: Localized quality + true non-valley lobe + 3D chord valley damping (no 16-vertex cascade)
     q_iters = 0
     for it in range(int(max_quality_iters)):
         ev = _eval_all(dz_s, it_phase1=it)
@@ -987,7 +1007,7 @@ def _damp_stored_offsets_bicubic(
         scale = 0.65 if it < 14 else 0.5
         dz_s = np.where(ev["bad_v"], dz_s * scale, dz_s).astype(np.float32)
 
-    # Phase 2: Dedicated hard-only scan-bounds & uncovered-site pass over full 4x4 Catmull-Rom stencil.
+    # Phase 2a: Dedicated hard-only scan-bounds & uncovered-site pass over full 4x4 Catmull-Rom stencil.
     # Halves for the first min(8, max_hard_iters) steps, then zeroes offending 4x4 blocks until clean.
     h_iters = 0
     n_halve = min(8, max(0, int(max_hard_iters)))
@@ -1005,7 +1025,29 @@ def _damp_stored_offsets_bicubic(
                 break
             dz_s = np.where(bad_v, 0.0, dz_s).astype(np.float32)
 
-    # Mandatory final verification AFTER both phases so reported metrics strictly match exported dz_s
+    # Phase 2b: Conditional limit-recovery pass (runs ONLY if Phase 1 + 2a still exceed checked limits).
+    # Once triggered, damps/zeroes offending 4x4 patches until all checked violations clear (guaranteed termination).
+    lim_iters = 0
+    ev_check = _eval_all(dz_s, all_4x4=True)
+    _, within_now, _, _, _ = _limits_from_ev(ev_check)
+    if not within_now and np.any(dz_s != 0.0):
+        n_lim_halve = min(6, max(0, int(max_hard_iters)))
+        max_total_lim = n_lim_halve + int(H_orig * W_orig) + 1
+        ev = ev_check
+        while lim_iters < max_total_lim:
+            if not ev["any_bad"] or not np.any(dz_s != 0.0):
+                break
+            lim_iters += 1
+            bad_v = ev["bad_v"]
+            if lim_iters <= n_lim_halve:
+                dz_s = np.where(bad_v, dz_s * 0.5, dz_s).astype(np.float32)
+            else:
+                if not np.any(bad_v & (dz_s != 0.0)):
+                    break
+                dz_s = np.where(bad_v, 0.0, dz_s).astype(np.float32)
+            ev = _eval_all(dz_s, all_4x4=True)
+
+    # Mandatory final verification AFTER all phases so reported metrics strictly match exported dz_s
     final_ev = _eval_all(dz_s)
     res_lobe = final_ev["res_lobe"]
     res_band = final_ev["res_band"]
@@ -1013,10 +1055,7 @@ def _damp_stored_offsets_bicubic(
     res_oob = final_ev["res_oob"]
     res_uncov = final_ev["res_uncov"]
     n_checked_m = final_ev["n_checked_m"]
-    n_on20_total = final_ev["n_on20_total"]
-    checked_on20_pct = round(float(res_band) / float(n_on20_total) * 100.0, 3)
-    checked_vcross_pct = round(float(res_vcross) / float(n_on20_total) * 100.0, 3)
-    hard_bounds_clean = (res_oob == 0 and res_uncov == 0)
+    hard_bounds_clean, within_checked_limits, checked_lobe_pct, checked_on20_pct, checked_vcross_pct = _limits_from_ev(final_ev)
 
     b_rep_map = final_ev["b_rep_p"]
     if has_mid and int(cell_audit_cnt.sum()) > n_checked_p:
@@ -1030,8 +1069,9 @@ def _damp_stored_offsets_bicubic(
     stats = {
         "quality_iters": q_iters,
         "hard_oob_iters": h_iters,
+        "limit_recovery_iters": lim_iters,
         "hard_bounds_clean": hard_bounds_clean,
-        "within_checked_limits": (hard_bounds_clean and checked_on20_pct <= 0.5 and checked_vcross_pct <= 0.05),
+        "within_checked_limits": within_checked_limits,
         "subcell_checked": bool(has_mid),
         "subcell_steps_per_cell": sub_steps_reported,
         "direct_3d_checked": True,
@@ -1043,6 +1083,7 @@ def _damp_stored_offsets_bicubic(
         "residual_vcross_violations": res_vcross,
         "residual_oob_violations": res_oob,
         "residual_uncovered_violations": res_uncov,
+        "checked_sample_lobe_pct": checked_lobe_pct,
         "checked_sample_on20_drop_pct": checked_on20_pct,
         "checked_sample_vcross_pct": checked_vcross_pct,
     }
@@ -1885,6 +1926,7 @@ def _verify_and_repair_tifxyz_locked(
         damping_stats: dict[str, Any] = {
             "quality_iters": 0,
             "hard_oob_iters": 0,
+            "limit_recovery_iters": 0,
             "hard_bounds_clean": True,
             "within_checked_limits": True,
             "subcell_checked": False,
@@ -1898,6 +1940,7 @@ def _verify_and_repair_tifxyz_locked(
             "residual_vcross_violations": 0,
             "residual_oob_violations": 0,
             "residual_uncovered_violations": 0,
+            "checked_sample_lobe_pct": 0.0,
             "checked_sample_on20_drop_pct": 0.0,
             "checked_sample_vcross_pct": 0.0,
         }
@@ -2033,10 +2076,11 @@ def _verify_and_repair_tifxyz_locked(
         "dominant_fiber_tilt_deg": round(tilt_deg, 1),
         "damping": damping_stats,
     }
-    if not damping_stats["within_checked_limits"]:
+    if (not fix) and (not damping_stats["within_checked_limits"]):
         print(
             "[fix_airgaps] WARNING: damping residuals exceeded checked thresholds "
             f"(hard_bounds_clean={damping_stats['hard_bounds_clean']}, "
+            f"checked_lobe_pct={damping_stats['checked_sample_lobe_pct']}, "
             f"checked_on20_drop_pct={damping_stats['checked_sample_on20_drop_pct']}, "
             f"checked_vcross_pct={damping_stats['checked_sample_vcross_pct']}).",
             file=sys.stderr,
@@ -2085,10 +2129,14 @@ def _verify_and_repair_tifxyz_locked(
         atomic_write(out_dir / "same_sheet_report.json", (json.dumps(rep_doc, indent=2) + "\n").encode("utf-8"))
 
     if fix and valid.any() and scale_res["pr2686_pass"]:
-        if not damping_stats["hard_bounds_clean"]:
+        if not damping_stats["within_checked_limits"]:
             print(
-                "[fix_airgaps] ERROR: refusing to export repaired .tifxyz because hard scan-bounds / coverage "
-                f"violations remain (oob={damping_stats['residual_oob_violations']}, "
+                "[fix_airgaps] ERROR: refusing to export repaired .tifxyz because final repair audit exceeded "
+                f"checked limits (hard_bounds_clean={damping_stats['hard_bounds_clean']}, "
+                f"lobe_pct={damping_stats['checked_sample_lobe_pct']}, "
+                f"on20_drop_pct={damping_stats['checked_sample_on20_drop_pct']}, "
+                f"vcross_pct={damping_stats['checked_sample_vcross_pct']}, "
+                f"oob={damping_stats['residual_oob_violations']}, "
                 f"uncovered={damping_stats['residual_uncovered_violations']}).",
                 file=sys.stderr,
                 flush=True,

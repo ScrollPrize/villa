@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     ok_exit = (
         bool(rep["scale_guard"]["pr2686_pass"])
         and rep.get("verdict") != "FAIL_NO_VOLUME_OVERLAP"
-        and (not args.fix or bool(rep.get("damping", {}).get("hard_bounds_clean", True)))
+        and (not args.fix or bool(rep.get("damping", {}).get("within_checked_limits", True)))
     )
     return 0 if ok_exit else 2
 

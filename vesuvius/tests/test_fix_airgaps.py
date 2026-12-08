@@ -1731,3 +1731,82 @@ def test_v12_refuses_export_and_exits_2_when_hard_bounds_unclean(
     rep = json.loads((odir / "same_sheet_report.json").read_text(encoding="utf-8"))
     assert rep["damping"]["hard_bounds_clean"] is False
     assert "repaired_tifxyz" not in rep
+
+    # Even when hard_bounds_clean=True, within_checked_limits=False (e.g. band/lobe drops) must also refuse export & exit 2
+    def _fake_limits_fail(*args, **kwargs):
+        dz_s, dz_e, rxyz, brep, mr, mp, st = real_damp(*args, **kwargs)
+        st = dict(
+            st,
+            hard_bounds_clean=True,
+            within_checked_limits=False,
+            residual_band_violations=29,
+            checked_sample_on20_drop_pct=2.5,
+        )
+        return dz_s, dz_e, rxyz, brep, mr, mp, st
+
+    monkeypatch.setattr(R, "_damp_stored_offsets_bicubic", _fake_limits_fail)
+    odir2 = tmp_path / "out_limits_fail"
+    rc2 = cli_main([str(mdir), "--zarr", str(zarr_root), "--atlas-dir", str(atlas_dir), "--out-dir", str(odir2), "--fix", "--device", "cpu"])
+    err2 = capsys.readouterr().err
+    assert rc2 == 2
+    assert "refusing to export" in err2
+    assert not (odir2 / "repaired_tifxyz").exists()
+    rep2 = json.loads((odir2 / "same_sheet_report.json").read_text(encoding="utf-8"))
+    assert rep2["damping"]["hard_bounds_clean"] is True
+    assert rep2["damping"]["within_checked_limits"] is False
+    assert "repaired_tifxyz" not in rep2
+
+
+def test_v12_phase2b_recovers_failing_patch_locally_and_keeps_safe_patch(tmp_path: Path) -> None:
+    """When Phase 1 cannot clear band drops within checked limits, Phase 2b zeroes only failing 4x4 patches while preserving safe ones."""
+    from vesuvius.fix_airgaps import repair as R
+
+    # Sheet stays at z=24 on left half (cols 0..4), rises smoothly to z=28 on right half (cols 7..11)
+    z_ax = np.arange(64, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((128, 128), dtype=np.float32)
+    z_sh = np.where(xx < 60.0, 24.0, 28.0).astype(np.float32)
+    b_cube = (0.95 * np.exp(-0.5 * ((z_ax - z_sh[None]) / 1.1) ** 2)).astype(np.float32)
+
+    gy, gx = np.indices((10, 12), dtype=np.float32)
+    x_o = 12.0 + gx * 8.0
+    y_o = 12.0 + gy * 8.0
+    z_o = np.full_like(gx, 24.0)
+    ok_o = np.ones((10, 12), dtype=bool)
+    surf_o = tifxyz.Surface(np.stack([x_o, y_o, z_o], axis=-1), scale=(0.125, 0.125))
+    rq, cq = np.indices((10, 12), dtype=np.float32)
+    orig_bic = np.stack([x_o, y_o, z_o], axis=-1).astype(np.float32)
+    nx0 = np.zeros((10, 12), dtype=np.float32)
+    ny0 = np.zeros((10, 12), dtype=np.float32)
+    nz0 = np.ones((10, 12), dtype=np.float32)
+
+    # Propose a bad +6.0 shift on already-aligned left patch (cols 1..3 -> pulls off z=24 into air!)
+    # AND a valid +4.0 shift on right patch (cols 8..10 -> snaps from air z=24 onto z=28 sheet!)
+    dz_prop = np.zeros((10, 12), dtype=np.float32)
+    dz_prop[2:8, 1:4] = 6.0
+    dz_prop[2:8, 8:11] = 4.0
+
+    with R._TileProbCache(ram_limit=8, side=128, spill_parent=tmp_path) as tc:
+        cube_pad = np.zeros((128, 128, 128), dtype=np.float32)
+        cube_pad[:64] = b_cube
+        tc.add(0, 0, 0, cube_pad)
+        b_raw, _ = R._sample_b_at_world_xyz(orig_bic, ok_o, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (128, 128, 128), tc, side=128, ray_m=0)
+        dz_out, _, _, _, _, _, st = R._damp_stored_offsets_bicubic(
+            dz_prop,
+            surf_orig=surf_o, x_orig=x_o, y_orig=y_o, z_orig=z_o,
+            nx_orig=nx0, ny_orig=ny0, nz_orig=nz0, ok_orig=ok_o, in_scan_v=ok_o,
+            orig_bic_xyz=orig_bic, rows_q=rq, cols_q=cq, nx=nx0, ny=ny0, nz=nz0,
+            b_raw_map=b_raw,
+            lobe_lo=np.full((10, 12), -8.0, np.float32),
+            lobe_hi=np.full((10, 12), 8.0, np.float32),
+            valid=ok_o, max_off=8, valley_thr=0.20, scale_zyx=(1.0, 1.0, 1.0), offset_zyx=(0.0, 0.0, 0.0),
+            vol_shape=(128, 128, 128), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(127.0, 127.0, 127.0),
+            tile_cache=tc, side=128, ray_m=0, max_quality_iters=0, max_hard_iters=16,
+        )
+        assert st["within_checked_limits"] is True
+        assert st["hard_bounds_clean"] is True
+        assert st["limit_recovery_iters"] > 0
+        assert st["checked_sample_on20_drop_pct"] <= 0.5
+        # Bad left patch damped back onto z=24 sheet (0 drops!) while valid right patch preserved at +4.0!
+        assert st["residual_band_violations"] == 0
+        assert float(np.abs(dz_out[3:7, 1:3]).max()) <= 1.6
+        assert float(dz_out[3:7, 9].mean()) == pytest.approx(4.0, abs=1e-4)
