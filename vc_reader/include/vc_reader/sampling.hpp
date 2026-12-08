@@ -7,3 +7,4 @@
 
 #include "vc_reader/native/projection/transfer.hpp"
 #include "vc_reader/native/projection/mask.hpp"
+#include "vc_reader/native/projection/surface_locate.hpp"
