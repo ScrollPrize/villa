@@ -569,7 +569,7 @@ int run(const std::string& configPath)
     // around it; false where they are not all placed.
     struct Forms { double u[3], v[3], n[3], E, F, G, L, M, N, area; };
     const auto dot3 = [](const double* a, const double* b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
-    const auto forms = [&](std::int64_t r, std::int64_t c, std::int64_t q, Forms& f) {
+    const auto forms = [&](const vc::geometry::WindingSurface& surface, std::int64_t r, std::int64_t c, std::int64_t q, Forms& f) {
         if (r < q || c < q || r + q >= surface.rows || c + q >= surface.columns) return false;
         for (std::int64_t dr = -1; dr <= 1; ++dr) for (std::int64_t dc = -1; dc <= 1; ++dc)
             if (!surface.valid[(r+q*dr)*surface.columns + c + q*dc]) return false;
@@ -587,15 +587,27 @@ int run(const std::string& configPath)
         f.L = dot3(uu, f.n) / f.area; f.M = dot3(uv, f.n) / f.area; f.N = dot3(vv, f.n) / f.area;
         return true;
     };
+    // The two principal bendings of every point of `surface`, over 1 and over 4 grid steps.
+    const auto principal = [&](const vc::geometry::WindingSurface& surface, std::vector<double>& flattest, std::vector<double>& steepest,
+                               std::vector<double>& wideFlattest, std::vector<double>& wideSteepest) {
     for (const std::int64_t q : {std::int64_t(1), std::int64_t(4)})
     for (std::int64_t r = q; r + q < surface.rows; ++r) for (std::int64_t c = q; c + q < surface.columns; ++c) {
         Forms f;
-        if (!forms(r, c, q, f)) continue;
+        if (!forms(surface, r, c, q, f)) continue;
         const double mean = (f.E*f.N - 2*f.F*f.M + f.G*f.L) / (2 * f.area * f.area), gauss = (f.L*f.N - f.M*f.M) / (f.area * f.area);
         const double spread = std::sqrt(std::max(0., mean*mean - gauss)), sag = .5 * surfaceOptions.step * surfaceOptions.step * double(q * q);
         const double one = std::abs(mean + spread) * sag, other = std::abs(mean - spread) * sag;
         (q == 1 ? flattest : wideFlattest).push_back(std::min(one, other));
         (q == 1 ? steepest : wideSteepest).push_back(std::max(one, other));
+    }
+    };
+    principal(surface, flattest, steepest, wideFlattest, wideSteepest);
+    // The same of the slab's base, which the field is smooth against.
+    std::vector<double> baseFlattest, baseSteepest, baseWideFlattest, baseWideSteepest;
+    if (slab) {
+        vc::geometry::WindingSurface base;
+        base.rows = base.columns = slab->side; base.xyz = slab->xyz; base.valid = slab->valid;
+        principal(base, baseFlattest, baseSteepest, baseWideFlattest, baseWideSteepest);
     }
     // The bending of the surface where the seed sheet's H fibers lie on it, at the grid point nearest to each of
     // their samples (within a grid step): along the fiber and across it in the surface, as above over one grid
@@ -625,7 +637,7 @@ int run(const std::string& configPath)
                 }
             }
             Forms f;
-            if (nearest < 0 || !forms(nearest / surface.columns, nearest % surface.columns, 1, f)) continue;
+            if (nearest < 0 || !forms(surface, nearest / surface.columns, nearest % surface.columns, 1, f)) continue;
             double t[3];
             for (int k = 0; k < 3; ++k) t[k] = region.xyz[3*(i+1) + k] - region.xyz[3*(i-1) + k];
             // The normal curvature along d = a u + b v.
@@ -673,6 +685,8 @@ int run(const std::string& configPath)
         {"center", region.center}, {"target", region.target},
         {"fibers", fibers}, {"samples", samples}, {"held_out", heldCount}, {"v_offsets", liftReport},
         {"v_samples_lifted_outside_box", liftedOutside},
+        {"slab_base", {{"bend_flattest_direction_voxels", percentiles(baseFlattest)}, {"bend_steepest_direction_voxels", percentiles(baseSteepest)},
+                       {"bend_wide_flattest_direction_voxels", percentiles(baseWideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(baseWideSteepest)}}},
         {"levels", levels}, {"samples_not_over_the_slab_base", slab ? slab->outside : 0}, {"seconds", timings},
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},
