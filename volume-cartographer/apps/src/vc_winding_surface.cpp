@@ -20,7 +20,7 @@
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
 //                  left out of the solve; their distance to the solved sheet is reported (default 0)
 //   field          optional {cell, spacing, normal_weight, mask_radius, levels, iterations,
-//                  tolerance, device, v_margin, v_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
+//                  tolerance, device, v_margin, v_weight, v_seed_weight, v_inner_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
 //   slab           optional {start_cell, start_levels, refine, tolerance, bend, bend_change, stiff, straight, straight_reach, straight_smooth}: the field is solved on a grid that follows the sheets
@@ -272,6 +272,11 @@ int run(const std::string& configPath)
     const double vOffsetWeight = fieldCfg.value("v_offset_weight", 1.), vClearance = fieldCfg.value("v_clearance", 0.);
     // Factor on the weight of every V bound.
     const double vWeight = fieldCfg.value("v_weight", 1.);
+    // The V fibers of the seed's own winding bound the seed sheet itself: their rows can weigh less than the others'.
+    const double vSeedWeight = fieldCfg.value("v_seed_weight", 1.);
+    // And those of the winding inside it, which bound the seed sheet from its other side.
+    const double vInnerWeight = fieldCfg.value("v_inner_weight", 1.);
+    if (!(vSeedWeight >= 0) || !(vInnerWeight >= 0)) throw std::runtime_error("field.v_seed_weight and field.v_inner_weight must be >= 0");
     if (!(vWeight >= 0) || !(vOffsetWeight >= 0) || !(vClearance >= 0 && vClearance <= 1)) throw std::runtime_error("field.v_offset_weight must be >= 0 and field.v_clearance in [0, 1]");
     if (family[seedFiber] != 0) throw std::runtime_error("the seed fiber is a V fiber: only H windings have a field value to trace");
 
@@ -387,7 +392,8 @@ int run(const std::string& configPath)
             boundXyz.insert(boundXyz.end(), region.xyz.begin() + 3*i, region.xyz.begin() + 3*i + 3);
             boundLow.push_back(region.value[i] - regionOptions.perpendicularOffset + vMargin);
             boundHigh.push_back(region.value[i] - regionOptions.perpendicularOffset + 1 - vMargin);
-            boundWeight.push_back(vWeight * region.weight[i]);
+            const double ownWeight = (region.value[i] == regionOptions.perpendicularOffset ? vSeedWeight : region.value[i] == regionOptions.perpendicularOffset - 1 ? vInnerWeight : 1.) * vWeight * region.weight[i];
+            boundWeight.push_back(ownWeight);
             // And where its H layer lies under it, that layer's value.
             if (std::isfinite(lift[i])) {
                 double at[3]; bool inside = true;
@@ -399,7 +405,7 @@ int run(const std::string& configPath)
                 else if (vClearance > 0) {
                     boundXyz.insert(boundXyz.end(), at, at + 3);
                     boundLow.push_back(boundLow.back()); boundHigh.push_back(boundHigh.back());
-                    boundWeight.push_back(vWeight * region.weight[i]);
+                    boundWeight.push_back(ownWeight);
                 } else if (vOffsetWeight > 0) {
                     solveXyz.insert(solveXyz.end(), at, at + 3);
                     solveValue.push_back(region.value[i] - regionOptions.perpendicularOffset); solveWeight.push_back(vOffsetWeight * region.weight[i]);
