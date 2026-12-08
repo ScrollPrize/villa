@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace vc::geometry {
 namespace {
@@ -180,7 +181,7 @@ WindingSurface WindingSlab::surface(int64_t radius, double level) const
     out.valid.assign(size_t(out.rows * out.columns), 0);
     for (int64_t r = 0; r < out.rows; ++r) for (int64_t c = 0; c < out.columns; ++c) {
         const int64_t row = centre - radius + r, column = centre - radius + c;
-        if (!valid[row*side + column]) { ++out.rejected[0]; continue; }
+        if (!valid[row*side + column]) { ++out.rejected[3]; continue; }
         // The height at which the field is `level` over the node.
         Point slab{double(column) * cell, double(row) * cell, 0};
         bool found = false, inside = true;
@@ -200,6 +201,55 @@ WindingSurface WindingSlab::surface(int64_t radius, double level) const
     return out;
 }
 
+namespace {
+// `start` with its holes closed: the points not placed that the placed ones enclose are put where the grid lines
+// through their placed neighbours lead (between two of them, or on from two on one side). The slab only needs a
+// base there; where the sheet is, the field says.
+WindingSurface closed(WindingSurface start)
+{
+    const int64_t rows = start.rows, columns = start.columns;
+    const auto in = [&](int64_t r, int64_t c) { return r >= 0 && c >= 0 && r < rows && c < columns; };
+    // The points not placed that reach the grid's edge stay as they are.
+    std::vector<uint8_t> open(size_t(rows * columns), 0);
+    std::vector<int64_t> front;
+    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c)
+        if ((r == 0 || c == 0 || r == rows - 1 || c == columns - 1) && !start.valid[r*columns + c]) { open[r*columns + c] = 1; front.push_back(r*columns + c); }
+    while (!front.empty()) {
+        const int64_t n = front.back(); front.pop_back();
+        for (const auto [dr, dc] : {std::pair{-1, 0}, std::pair{1, 0}, std::pair{0, -1}, std::pair{0, 1}}) {
+            const int64_t r = n / columns + dr, c = n % columns + dc;
+            if (!in(r, c) || start.valid[r*columns + c] || open[r*columns + c]) continue;
+            open[r*columns + c] = 1; front.push_back(r*columns + c);
+        }
+    }
+    for (bool placed = true; placed;) {
+        placed = false;
+        std::vector<int64_t> found;
+        std::vector<double> at;
+        for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
+            if (start.valid[r*columns + c] || open[r*columns + c]) continue;
+            const auto have = [&](int64_t dr, int64_t dc) { return in(r + dr, c + dc) && start.valid[(r + dr)*columns + c + dc]; };
+            const auto point = [&](int64_t dr, int64_t dc, int k) { return start.xyz[3*((r + dr)*columns + c + dc) + k]; };
+            double sum[3] = {0, 0, 0}; int count = 0;
+            for (const auto [dr, dc] : {std::pair{-1, 0}, std::pair{1, 0}, std::pair{0, -1}, std::pair{0, 1}}) {
+                if (!have(dr, dc)) continue;
+                if (have(-dr, -dc)) { for (int k = 0; k < 3; ++k) sum[k] += .5 * (point(dr, dc, k) + point(-dr, -dc, k)); ++count; }
+                else if (have(2*dr, 2*dc)) { for (int k = 0; k < 3; ++k) sum[k] += 2 * point(dr, dc, k) - point(2*dr, 2*dc, k); ++count; }
+            }
+            if (!count) continue;
+            found.push_back(r*columns + c);
+            for (int k = 0; k < 3; ++k) at.push_back(sum[k] / count);
+        }
+        for (size_t i = 0; i < found.size(); ++i) {
+            std::copy(at.begin() + 3*i, at.begin() + 3*i + 3, start.xyz.begin() + 3*found[i]);
+            start.valid[found[i]] = 1;
+            placed = true;
+        }
+    }
+    return start;
+}
+}
+
 WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                              std::span<const double> boundXyz, std::span<const double> boundLow,
                              std::span<const double> boundHigh, std::span<const double> boundWeight,
@@ -211,7 +261,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     if (!(slab.cell > 0) || slab.refine < 1 || !slab.workers) throw std::invalid_argument("invalid winding slab options");
     WindingSlab out;
     out.cell = slab.cell; out.coarse = slab.refine;
-    setBase(start, out.coarse, out);
+    setBase(closed(start), out.coarse, out);
     setNormals(out, std::max(out.coarse, int64_t(std::ceil(2 * options.spacing / slab.cell))), slab.workers);
 
     // The samples and bounds in slab coordinates; those not over the base are left out.

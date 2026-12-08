@@ -190,7 +190,8 @@ struct WindingSurface {
     std::vector<uint8_t> valid;  // rows x columns
     // Points not placed although a neighbour was: the point left the field's nodes, it did not reach the
     // level set, or its distance to a neighbour was off by more than `stretch`.
-    std::array<int64_t,3> rejected{};
+    // The fourth, on a slab: the grid point has no base node, the start surface was not traced there.
+    std::array<int64_t,4> rejected{};
 };
 
 // The level set of `field` through `seed` (projected onto it), as a quad grid

@@ -477,7 +477,8 @@ int run(const std::string& configPath)
         // In the slab the axes are around the scroll axis, along it and across the sheets.
         slabField.stiff = slabCfg.value("stiff", fieldOptions.stiff);
         slabField.bend = slabCfg.value("bend", fieldOptions.bend);
-        slabField.bendChange = slabCfg.value("bend_change", 0.);
+        // Lines of samples crease a field held by its curvature alone; the change of the curvature spreads the bending out.
+        slabField.bendChange = slabCfg.value("bend_change", 3e-4);
         slabField.straight = slabCfg.value("straight", 0.);
         slabField.straightReach = slabCfg.value("straight_reach", slabField.straightReach);
         slabField.straightSmooth = slabCfg.value("straight_smooth", slabField.straightSmooth);
@@ -695,7 +696,7 @@ int run(const std::string& configPath)
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
-                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}}}, {"step", surfaceOptions.step},
+                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
                      {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)},
                      {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)},
