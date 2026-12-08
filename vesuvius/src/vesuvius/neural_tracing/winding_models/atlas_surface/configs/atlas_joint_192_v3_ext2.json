@@ -38,7 +38,7 @@
   "grad_checkpointing": false,
   "compile_encoder": true,
   "batch": 1,
-  "accum": 2,
+  "accum": 3,
   "workers": 12,
   "val_workers": 8,
   "val_batches": 32,
