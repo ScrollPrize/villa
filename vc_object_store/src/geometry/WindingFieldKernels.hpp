@@ -125,6 +125,25 @@ struct Chebyshev {
         sol[n] = applied ? sol[n] + d : d;
     }
 };
+// a[list[at]] = value
+struct SetAt {
+    const Index* list; int64_t at; double value; double* a;
+    VC_WINDING_FIELD_FN void operator()(int64_t) const { a[list[at]] = value; }
+};
+// out[i] = a[list[i]]
+struct Gather {
+    const Index* list; const double* a; double* out;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const { out[i] = a[list[i]]; }
+};
+// sol at the listed nodes = a dense matrix times rhs at them.
+struct DenseSolve {
+    const double* inverse; const Index* list; int64_t count; const double* rhs; double* sol;
+    VC_WINDING_FIELD_FN void operator()(int64_t i) const {
+        double total = 0;
+        for (int64_t j = 0; j < count; ++j) total += inverse[i*count + j] * rhs[list[j]];
+        sol[list[i]] = total;
+    }
+};
 // Values in [-1, 1) that differ from node to node.
 struct Noise {
     double* out;
@@ -628,6 +647,11 @@ template<class B> struct Rung {
     std::unique_ptr<LevelState<B>> state;
     Array<Index> dense, neighbour, mark, list, up, cellNode, touchedNode, touchedStart, entrySlot;
     Array<double> share, toward, wall, from, floor, cellMatrix, cellRight, cellValue, inverse, rhs, sol, applied, dir;
+    // The coarsest rung, once solved: its system on its solved nodes as dense matrices on the host (without the
+    // barrier, and the barrier at scale 1), and the inverse of their sum at `solvedScale` for the backend.
+    std::vector<double> plain, walled;
+    double solvedScale = -1;
+    Array<double> solved;
     Walls walls() const { return {neighbour.data(), up.data(), toward.data(), wall.data(), from.data(), floor.data(), scale}; }
     template<class F> Listed<F> on(F f) const { return {list.data(), f}; }
 };
@@ -637,6 +661,67 @@ template<class B> void applyRung(B& backend, Rung<B>& rung, const double* in, do
     backend.each(rung.free, rung.on(ApplyNodes{rung.neighbour.data(), in, rung.bend, rung.walls(), barrier, to}));
     backend.each(rung.cells, CellsForward{in, rung.cellNode.data(), rung.cellMatrix.data(), rung.cellValue.data()});
     backend.each(rung.touched, CellsBack{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(), rung.cellValue.data(), to});
+}
+// The largest coarsest rung whose system is inverted densely.
+constexpr int64_t denseNodes = 1200;
+// The rung's system as dense matrices on the host.
+template<class B> void assembleRung(B& backend, Rung<B>& rung)
+{
+    const int64_t n = rung.free;
+    auto column = backend.template array<double>(n);
+    std::vector<double> host;
+    rung.scale = 1;
+    for (const bool barrier : {false, true}) {
+        auto& matrix = barrier ? rung.walled : rung.plain;
+        matrix.assign(size_t(n * n), 0.);
+        backend.each(rung.free, rung.on(Fill{rung.sol.data(), 0.}));
+        for (int64_t i = 0; i < n; ++i) {
+            backend.each(1, SetAt{rung.list.data(), i, 1., rung.sol.data()});
+            applyRung(backend, rung, rung.sol.data(), rung.applied.data(), barrier);
+            backend.each(n, Gather{rung.list.data(), rung.applied.data(), column.data()});
+            backend.download(column, host);
+            std::copy(host.begin(), host.end(), matrix.begin() + i * n);
+            backend.each(1, SetAt{rung.list.data(), i, 0., rung.sol.data()});
+        }
+    }
+    for (size_t k = 0; k < rung.walled.size(); ++k) rung.walled[k] -= rung.plain[k];
+}
+// The inverse of the rung's dense system at its present scale.
+template<class B> void invertRung(B& backend, Rung<B>& rung)
+{
+    if (rung.solvedScale == rung.scale) return;
+    const size_t n = size_t(rung.free);
+    std::vector<double> l(n * n), inverse(n * n, 0.);
+    for (size_t k = 0; k < n * n; ++k) l[k] = rung.plain[k] + rung.scale * rung.walled[k];
+    // Cholesky: l lower triangular with l l^T = the system.
+    for (size_t j = 0; j < n; ++j) {
+        double d = l[j*n + j];
+        for (size_t k = 0; k < j; ++k) d -= l[j*n + k] * l[j*n + k];
+        if (!(d > 0)) throw std::runtime_error("the coarsest winding field system is not positive definite");
+        d = std::sqrt(d);
+        l[j*n + j] = d;
+        for (size_t i = j + 1; i < n; ++i) {
+            double v = l[i*n + j];
+            for (size_t k = 0; k < j; ++k) v -= l[i*n + k] * l[j*n + k];
+            l[i*n + j] = v / d;
+        }
+    }
+    // Column by column: l y = e, l^T z = y.
+    std::vector<double> y(n);
+    for (size_t c = 0; c < n; ++c) {
+        for (size_t i = 0; i < n; ++i) {
+            double v = i == c ? 1. : 0.;
+            for (size_t k = c; k < i; ++k) v -= l[i*n + k] * y[k];
+            y[i] = i < c ? 0. : v / l[i*n + i];
+        }
+        for (size_t i = n; i-- > 0;) {
+            double v = y[i];
+            for (size_t k = i + 1; k < n; ++k) v -= l[k*n + i] * inverse[k*n + c];
+            inverse[i*n + c] = v / l[i*n + i];
+        }
+    }
+    rung.solved = backend.upload(inverse);
+    rung.solvedScale = rung.scale;
 }
 // The rung's right-hand side without the barrier into b, the inverse of its diagonal, and the
 // bound on its eigenvalues over the diagonal.
@@ -679,6 +764,10 @@ template<class B> void sweepRung(B& backend, Rung<B>& rung, int sweeps, double f
 template<class B> void correct(B& backend, std::vector<std::unique_ptr<Rung<B>>>& ladder, size_t at, bool descend)
 {
     auto& rung = *ladder[at];
+    if (!at && !rung.plain.empty()) {
+        backend.each(rung.free, DenseSolve{rung.solved.data(), rung.list.data(), rung.free, rung.rhs.data(), rung.sol.data()});
+        return;
+    }
     if (!at || !descend) { sweepRung(backend, rung, at ? 8 : 40, at ? 1 / 30. : 1 / 2000., true); return; }
     sweepRung(backend, rung, 3, 1 / 8., true);
     auto& coarse = *ladder[at - 1];
@@ -705,6 +794,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     to->share = backend.upload(from.share); to->toward = backend.upload(from.toward); to->wall = backend.upload(from.wall);
     to->from = backend.upload(from.from); to->floor = backend.upload(from.floor); to->cellMatrix = backend.upload(from.cellMatrix);
     to->cellRight = backend.upload(from.cellRight); to->cellValue = backend.upload(from.cellValue); to->inverse = backend.upload(from.inverse);
+    to->plain = from.plain; to->walled = from.walled;
     to->rhs = backend.upload(from.rhs); to->sol = backend.upload(from.sol); to->applied = backend.upload(from.applied); to->dir = backend.upload(from.dir);
     return to;
 }
@@ -835,7 +925,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             for (size_t below = ladder.size() - 1; options.coarse && below-- > 0; finer *= 8) {
                 auto& other = *ladder[below];
                 other.scale = finer * weight / other.weight;
-                prepareRung(backend, other, other.rhs.data());
+                if (!below && !other.plain.empty()) invertRung(backend, other);
+                else prepareRung(backend, other, other.rhs.data());
             }
             apply(x.data(), ap.data(), false);
             backend.each(free, on(Residual{b.data(), ap.data(), rung.walls(), r.data()}));
@@ -910,6 +1001,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             }
             throw std::runtime_error(message);
         }
+        if (ladder.size() == 1 && free <= denseNodes) assembleRung(backend, rung);
         outcomes.push_back(outcome);
     }
     return values;
