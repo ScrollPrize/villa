@@ -182,6 +182,8 @@ class RawReader {
     // time, and averaged
     template <class T>
     void read_binned(const int32_t*, const int32_t*, const int32_t*, std::size_t, int, T*, int, std::size_t);
+    // read_rows of a reader without a bin: batches of frames read through read_rows_impl by several streams at once
+    void read_streamed(const int32_t*, const int32_t*, const int32_t*, std::size_t, int, void*, int, std::size_t);
     int bin_ = 1, binned_rows_ = 0, binned_cols_ = 0;
     std::string dtype_;
     int sample_bytes_;

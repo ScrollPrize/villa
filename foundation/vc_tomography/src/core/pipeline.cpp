@@ -329,6 +329,12 @@ struct SliceReconstructor::Impl {
     cudaEvent_t ev_up[2] = {nullptr, nullptr}, ev_done[2] = {nullptr, nullptr};
     // read-ahead of the next chunk's raw windows (background thread, second pinned set)
     std::vector<cuda::PinnedBuffer<uint16_t>> pinned_next;
+    // or, where both would not fit, only the rows of the next chunk that `pinned` does not hold (start_prefetch_rows):
+    // per scan the new rows of its first pf_shared projections (those whose other rows are moved in place), then the
+    // whole windows of the others
+    std::vector<cuda::PinnedBuffer<uint16_t>> pinned_new;
+    std::vector<int> pf_shared, pf_p0, pf_n;
+    bool pf_rows = false, pf_over = false;   // (pf_over: the new rows would not fit read_ahead_gb either: not read)
     // the chunk whose raw windows `pinned` holds (its 2m + 1 bottom rows are the next chunk's top rows)
     struct Held { int lo = 0, hi = 0, m = -1; std::vector<int> p0, p1; std::vector<std::vector<int32_t>> row0; };
     Held held;
@@ -362,11 +368,31 @@ struct SliceReconstructor::Impl {
         pinned_next.clear();
         return false;
     }
+    // How many of a chunk's first projections (scan s, the chunk from `lo`, margin m, `per` raw values a projection)
+    // take the top 2m + 1 + 2 z_pad rows of their windows from the held chunk's bottom rows, moved within pinned[s]
+    // itself in ascending order: the rows must be the same, each move must end before the next one's source (no move
+    // overwrites rows still to move) and pinned[s] must not grow (`need` values: it would lose them). 0 otherwise.
+    int movable(std::size_t s, const ChunkScan& c, int lo, int m, std::size_t per, std::size_t need) const {
+        if (!reuse_overlap || held.m != m || held.hi != lo || held.p0.size() != scans.size()) return 0;
+        const int a = c.p0, b = std::min(c.p1, held.p1[s]);
+        if (b <= a || c.p0 < held.p0[s] || s >= pinned.size() || need > pinned[s].size()) return 0;
+        const std::size_t cols = scans[s].traj.det_cols, ov = static_cast<std::size_t>(2 * m + 1 + 2 * z_pad);
+        const int dy_old = held.hi - held.lo;
+        const std::size_t per_old = (dy_old + ov) * cols;
+        const auto src = [&](int k) { return static_cast<std::size_t>(k - held.p0[s]) * per_old + dy_old * cols; };
+        const auto dst = [&](int k) { return static_cast<std::size_t>(k - c.p0) * per; };
+        for (int k = a; k < b; ++k)
+            if (c.row0[k - c.p0] != held.row0[s][k - held.p0[s]] + dy_old || (k + 1 < b && dst(k) + ov * cols > src(k + 1))) return 0;
+        return b - a;
+    }
     std::thread pf_thread;
     int pf_lo = 0, pf_hi = 0, pf_m = -1;
     std::exception_ptr pf_err;
     void start_prefetch(int lo, int hi, int m);
-    bool take_prefetch(int lo, int hi, int m);  // true: pinned now holds that chunk's raw windows
+    void start_prefetch_rows(int lo, int hi, int m);
+    // 0: nothing read ahead for that chunk; 1: pinned now holds its raw windows; 2: pinned_new holds its new rows;
+    // 3: its new rows were not read (over read_ahead_gb)
+    int take_prefetch(int lo, int hi, int m);
     ~Impl() {
         if (pf_thread.joinable()) pf_thread.join();
         if (cfg.device == Device::CUDA) release_device_scratch();   // (the kernels' thread_local scratch: see common.hpp)
@@ -495,6 +521,7 @@ struct SliceReconstructor::Impl {
         }
         pinned.clear();
         pinned_next.clear();
+        pinned_new.clear();
         R.reset(); RW.reset(); Wp.reset(); Aha.reset(); Bha.reset(); Atot.reset(); Btot.reset(); S.reset(); W.reset();
         row.reset(); wrow.reset(); pad.reset(); slice.reset(); arc_d.reset();
         R2.reset(); RW2.reset(); Wp2.reset(); Aha2.reset(); Bha2.reset(); Atot2.reset(); Btot2.reset(); W2.reset(); w2row.reset(); brow.reset();
@@ -1346,7 +1373,7 @@ SliceReconstructor::Impl::ChunkGlare SliceReconstructor::Impl::chunk_glare(std::
 #ifdef VC_TOMOGRAPHY_WITH_CUDA
 void SliceReconstructor::Impl::start_prefetch(int lo, int hi, int m) {
     if (pf_thread.joinable()) pf_thread.join();
-    pf_lo = lo; pf_hi = hi; pf_m = m; pf_err = nullptr;
+    pf_lo = lo; pf_hi = hi; pf_m = m; pf_err = nullptr; pf_rows = false;
     if (pinned_next.size() != scans.size()) pinned_next.resize(scans.size());
     const bool chained = reuse_overlap && held.m == m && held.hi == lo && held.p0.size() == scans.size();
     std::vector<std::size_t> cap(scans.size());
@@ -1400,14 +1427,73 @@ void SliceReconstructor::Impl::start_prefetch(int lo, int hi, int m) {
     });
 }
 
-bool SliceReconstructor::Impl::take_prefetch(int lo, int hi, int m) {
-    if (!pf_thread.joinable()) return false;
+// The rows of the next chunk that are not in `pinned`, read while this chunk computes into pinned_new (a fraction of
+// pinned_next: DY of a window's DY + 2m + 1 + 2 z_pad rows for most projections), if `pinned` and pinned_new fit
+// ReconConfig::read_ahead_gb together. The projections the next chunk shares with the held one are those of
+// movable(): the same the next run() moves in place (`pinned` keeps its size until then, and `held` its chunk).
+void SliceReconstructor::Impl::start_prefetch_rows(int lo, int hi, int m) {
+    if (pf_thread.joinable()) pf_thread.join();
+    pf_lo = lo; pf_hi = hi; pf_m = m; pf_err = nullptr; pf_rows = true; pf_over = false;
+    const std::size_t nsc = scans.size();
+    if (pinned_new.size() != nsc) pinned_new.resize(nsc);
+    pf_shared.assign(nsc, 0); pf_p0.assign(nsc, 0); pf_n.assign(nsc, 0);
+    std::vector<std::size_t> cap(nsc);
+    for (std::size_t s = 0; s < nsc; ++s) cap[s] = raw_capacity(s, hi - lo, m);
+    pf_thread = std::thread([this, lo, hi, m, cap, nsc] {
+        try {
+            const int ov = 2 * m + 1 + 2 * z_pad, win = hi - lo + ov;
+            std::vector<ChunkScan> cs;
+            std::vector<std::size_t> size(nsc);
+            std::size_t total = 0;
+            for (std::size_t s = 0; s < nsc; ++s) {
+                const auto& sd = scans[s];
+                cs.push_back(prepare_chunk_scan(sd.traj, spans[s], sd.control_A, sd.flat_info, lo, hi, m, n_grid, 0.2,
+                                                full_context, !measured, rows_of_scans));
+                const ChunkScan& c = cs.back();
+                const int n = c.p1 - c.p0;
+                const std::size_t cols = sd.traj.det_cols, per = static_cast<std::size_t>(win) * cols;
+                const int sh = movable(s, c, lo, m, per, std::max(static_cast<std::size_t>(n), cap[s]) * per);
+                pf_shared[s] = sh; pf_p0[s] = c.p0; pf_n[s] = n;
+                size[s] = static_cast<std::size_t>(sh) * (win - ov) * cols + static_cast<std::size_t>(n - sh) * per;
+                total += (s < pinned.size() ? pinned[s].size() : 0) + (s < pinned_next.size() ? pinned_next[s].size() : 0) + size[s];
+            }
+            if (total * sizeof(uint16_t) > read_ahead_budget(cfg.read_ahead_gb)) {
+                pinned_new.clear();
+                pf_over = true;
+                return;
+            }
+            for (std::size_t s = 0; s < nsc; ++s) {
+                const auto& sd = scans[s];
+                const ChunkScan& c = cs[s];
+                const int n = c.p1 - c.p0, sh = pf_shared[s];
+                const std::size_t cols = sd.traj.det_cols;
+                const std::vector<int32_t> win0 = window_rows(c, z_pad);
+                pinned_new[s].ensure(std::max<std::size_t>(1, size[s]));
+                uint16_t* dst = pinned_new[s].data();
+                if (sh > 0) {
+                    std::vector<int32_t> r0(win0.begin(), win0.begin() + sh);
+                    for (auto& r : r0) r += ov;
+                    sd.reader->read_rows(sd.file_index.data() + c.p0, sd.frame_index.data() + c.p0, r0.data(), sh, win - ov, dst);
+                }
+                if (n > sh)
+                    sd.reader->read_rows(sd.file_index.data() + c.p0 + sh, sd.frame_index.data() + c.p0 + sh, win0.data() + sh,
+                                         n - sh, win, dst + static_cast<std::size_t>(sh) * (win - ov) * cols);
+            }
+        } catch (...) {
+            pf_err = std::current_exception();
+        }
+    });
+}
+
+int SliceReconstructor::Impl::take_prefetch(int lo, int hi, int m) {
+    if (!pf_thread.joinable()) return 0;
     pf_thread.join();
     const bool match = pf_lo == lo && pf_hi == hi && pf_m == m && !pf_err;
     pf_m = -1;
-    if (!match) return false;
+    if (!match) return 0;
+    if (pf_rows) return pf_over ? 3 : 2;
     std::swap(pinned, pinned_next);
-    return true;
+    return 1;
 }
 #endif
 
@@ -1827,7 +1913,8 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     if (pinned.size() != nsc) pinned.resize(nsc);
     if (d_raw[0].size() != nsc)
         for (int r = 0; r < 2; ++r) { d_raw[r].resize(nsc); d_slot[r].resize(nsc); }
-    const bool prefetched = take_prefetch(h_lo, h_hi, m);
+    const int took = take_prefetch(h_lo, h_hi, m);
+    const bool prefetched = took == 1;
     tick("read_wait");
     if (prefetched) step("grid");
     struct DevChunk {
@@ -1838,34 +1925,46 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     std::vector<std::size_t> per(nsc);
     for (std::size_t s = 0; s < nsc; ++s) per[s] = static_cast<std::size_t>(chunks[s].win_rows) * I.scans[s].traj.det_cols;
     // Not prefetched, after the held chunk: its bottom 2m + 1 rows of the projections both share are moved to the top
-    // of their slots in `pinned` itself, and only the new rows are read (shared[s]: the first that many projections).
-    // Moved in ascending order, each to end before the next one's source (so no move overwrites rows still to move);
-    // skipped where that does not hold, the rows differ or `pinned` would grow (and lose them).
+    // of their slots in `pinned` itself (movable(); shared[s]: the first that many projections), and only the new rows
+    // are read, or copied from pinned_new where start_prefetch_rows read them ahead for the same projections
+    // (complete[s]: `pinned` holds the scan's whole chunk).
     const int ov = 2 * m + 1 + 2 * I.z_pad;
-    const bool chained = !prefetched && reuse_overlap && held.m == m && held.hi == h_lo && held.p0.size() == nsc;
     std::vector<int> shared(nsc, 0);
-    if (!prefetched) held.m = -1;   // (held again once `pinned` is complete)
+    std::vector<char> complete(nsc, prefetched ? 1 : 0);
+    std::vector<std::size_t> need(nsc, 0);
+    if (!prefetched) {
+        for (std::size_t s = 0; s < nsc; ++s) {
+            const auto& c = chunks[s].cs;
+            need[s] = std::max(static_cast<std::size_t>(c.p1 - c.p0), raw_capacity(s, DY, m)) * per[s];
+            shared[s] = movable(s, c, h_lo, m, per[s], need[s]);
+        }
+        held.m = -1;   // (held again once `pinned` is complete)
+    }
     for (std::size_t s = 0; s < nsc; ++s) {
         const auto& c = chunks[s].cs;
         if (!prefetched) {
-            const std::size_t need = std::max(static_cast<std::size_t>(c.p1 - c.p0), next_hi > next_lo ? raw_capacity(s, DY, m) : 0) * per[s];
-            const int a = c.p0, b = chained ? std::min(c.p1, held.p1[s]) : a;
-            if (b > a && c.p0 >= held.p0[s] && need <= pinned[s].size()) {
-                const std::size_t cols = I.scans[s].traj.det_cols, dy_old = held.hi - held.lo, per_old = (dy_old + ov) * cols;
-                const auto src = [&](int k) { return static_cast<std::size_t>(k - held.p0[s]) * per_old + dy_old * cols; };
-                const auto dst = [&](int k) { return static_cast<std::size_t>(k - c.p0) * per[s]; };
-                bool ok = true;
-                for (int k = a; ok && k < b; ++k)
-                    ok = c.row0[k - c.p0] == held.row0[s][k - held.p0[s]] + static_cast<int>(dy_old) &&
-                         (k + 1 == b || dst(k) + ov * cols <= src(k + 1));
-                if (ok) {
-                    uint16_t* p = pinned[s].data();
-                    for (int k = a; k < b; ++k) std::memmove(p + dst(k), p + src(k), ov * cols * sizeof(uint16_t));
-                    shared[s] = b - a;
-                }
+            const std::size_t cols = I.scans[s].traj.det_cols;
+            if (shared[s] > 0) {
+                const std::size_t dy_old = held.hi - held.lo, per_old = (dy_old + ov) * cols;
+                uint16_t* p = pinned[s].data();
+                for (int k = c.p0; k < c.p0 + shared[s]; ++k)
+                    std::memmove(p + static_cast<std::size_t>(k - c.p0) * per[s],
+                                 p + static_cast<std::size_t>(k - held.p0[s]) * per_old + dy_old * cols, ov * cols * sizeof(uint16_t));
             }
             if (timing) dbg->stats["overlap_reused"] += shared[s];
-            pinned[s].ensure(need);
+            pinned[s].ensure(need[s]);
+            const int n = c.p1 - c.p0, sh = shared[s];
+            if (took == 2 && s < pf_shared.size() && pf_p0[s] == c.p0 && pf_n[s] == n && pf_shared[s] == sh) {
+                const std::size_t fresh = (chunks[s].win_rows - ov) * cols;
+                const uint16_t* q = pinned_new[s].data();
+                uint16_t* p = pinned[s].data();
+#pragma omp parallel for schedule(static) num_threads(8)
+                for (int k = 0; k < n; ++k)
+                    if (k < sh) std::memcpy(p + k * per[s] + ov * cols, q + k * fresh, fresh * sizeof(uint16_t));
+                    else std::memcpy(p + k * per[s], q + sh * fresh + (k - sh) * per[s], per[s] * sizeof(uint16_t));
+                complete[s] = 1;
+                if (timing) dbg->stats["rows_ahead"] += 1;
+            }
             tick("alloc");
         }
         dc[s].row0.upload(c.row0.data(), c.row0.size());
@@ -1892,6 +1991,9 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             dc[s].gfrac.upload(cg[s].frac.data(), cg[s].frac.size());
         }
     }
+    if (timing && took == 3) dbg->stats["rows_ahead_skipped"] = 1;
+    // `pinned` holds the whole chunk (read ahead): the next chunk's read-ahead starts before this one computes
+    const bool ready = std::all_of(complete.begin(), complete.end(), [](char v) { return v != 0; });
     // block plans: contributors, contiguous projection ranges, projection -> slot maps
     struct BlockPlan {
         int g0, g1;
@@ -1941,7 +2043,7 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             held.row0[s] = chunks[s].cs.row0;
         }
     };
-    if (prefetched) hold();
+    if (ready) hold();
     // Not prefetched: a background thread reads the raw windows in the order the blocks need them, so the uploads and
     // the gridding start with the first block's projections (wait(b): block b's are in `pinned`).
     struct RawRead {
@@ -1959,11 +2061,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
             if (err) std::rethrow_exception(err);
         }
     } raw_read;
-    if (!prefetched)
+    if (!ready)
         raw_read.t = std::thread([&] {
             try {
-                std::vector<std::vector<char>> got(nsc);
-                for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, 0);
+                std::vector<std::vector<char>> got(nsc);   // (a scan complete already: nothing to read)
+                for (std::size_t s = 0; s < nsc; ++s) got[s].assign(chunks[s].cs.p1 - chunks[s].cs.p0, complete[s]);
                 // Stream each block's projections directly into pinned[s] on this background thread (no duplicate
                 // prefetch_rows buffer or extra host-to-host memcpy).
                 // (shared projections: only the rows below the moved ones)
@@ -2011,11 +2113,16 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
     const bool next_doable = next_hi > next_lo && next_lo >= I.doable.first && next_hi <= I.doable.second;
     const bool want_next = next_doable && read_ahead_fits(next_hi - next_lo, m);
     if (timing && next_doable) dbg->stats[want_next ? "read_ahead" : "read_ahead_skipped"] = 1;
-    if (want_next && prefetched) start_prefetch(next_lo, next_hi, m);
+    // (not all of it: its new rows, if they fit)
+    const auto read_ahead = [&] {
+        if (want_next) start_prefetch(next_lo, next_hi, m);
+        else if (next_doable && reuse_overlap) start_prefetch_rows(next_lo, next_hi, m);
+    };
+    if (ready) read_ahead();
     cudaStream_t cs = copy->get();
     auto issue_upload = [&](std::size_t b) {
         const int r = static_cast<int>(b & 1);
-        if (!prefetched) {
+        if (!ready) {
             raw_read.wait(b);
             tick("read_raw");
         }
@@ -2108,11 +2215,11 @@ void SliceReconstructor::Impl::run(int h_lo, int h_hi, ChunkDebug* dbg, const st
         if (sharp) CudaOps::crop(W2.data(), RW2.data(), g0, L, H, DY, m, NX);
         tick("sino_crop");
     }
-    if (!prefetched) {
+    if (!ready) {
         raw_read.wait(plans.size());
         raw_read.t.join();
         hold();
-        if (want_next) start_prefetch(next_lo, next_hi, m);
+        read_ahead();
     }
     if (progress) {
         // the gridding and filtering queued above finish here rather than inside the first slice's download, so
