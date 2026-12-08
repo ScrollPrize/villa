@@ -51,7 +51,12 @@ phase. A point that is not valid in that pass (phase rejected, or a
 non-largest component without a target) keeps its lambda; a point whose
 |r| exceeds half a turn (dr / 2) gets lambda = 0 instead (its sheet label
 has most likely changed since the last pass, moving r by a whole turn, so
-its lambda was measured against another sheet). Only training steps move
+its lambda was measured against another sheet). With
+fiber_multiplier_cell_voxels > 0 the update uses, in place of a point's own
+r, the mean r of its cell (multiplier_cells): the valid carrying points of
+its family sharing its component, its sheet label n and a bin of that many
+spiral voxels along the spiral z and along the sheet's arc length theta *
+radius; the points beyond half a turn take no part. Only training steps move
 the schedule (loss(training=False), the preview's call, applies the current
 lambdas and changes nothing). In the DT phase every point's target is the
 one the loss uses (c0 or T_CC); before it the term applies to the largest
@@ -216,6 +221,44 @@ def component_reference(group, s, ok, num_groups, vertical=None, min_count=1):
     v_reference, v_count = _group_median(group, s, ok & vertical, num_groups, V_ONLY_QUANTILE)
     use_h = h_count >= min_count
     return torch.where(use_h, h_reference, v_reference), torch.where(use_h, h_count, v_count)
+
+
+def _packed_keys(keys):
+    """int64 [N, k] rows as one int64 per row that is equal exactly when
+    the rows are: each column ranked among its distinct values, then the
+    ranks in mixed radix (a 1-D sort is far faster than torch.unique over
+    rows). Rows themselves (unique over dim 0) when the radix product would
+    not fit in 62 bits."""
+    packed = torch.zeros(keys.shape[0], dtype=torch.int64, device=keys.device)
+    capacity = 1
+    for column in keys.unbind(-1):
+        distinct, rank = torch.unique(column, return_inverse=True)
+        capacity *= int(distinct.numel())
+        if capacity >= 1 << 62:
+            return torch.unique(keys, dim=0, return_inverse=True)[1]
+        packed = packed * int(distinct.numel()) + rank
+    return packed
+
+
+def cell_means(values, include, keys):
+    """(mean, cells): per point the mean of ``values`` over the included
+    points sharing its row of ``keys`` (int64 [N, k]), NaN where not
+    included (float32, like ``values``), and the number of occupied cells.
+    Deterministic: the cells come from a sort (torch.unique) and each sum is
+    a difference of a float64 prefix sum in cell order, no atomics."""
+    mean = torch.full_like(values, float('nan'))
+    picked = torch.nonzero(include).squeeze(-1)
+    if not picked.numel():
+        return mean, 0
+    _, inverse, counts = torch.unique(_packed_keys(keys[picked]), return_inverse=True,
+                                      return_counts=True)
+    order = torch.argsort(inverse, stable=True)
+    prefix = torch.cat([torch.zeros(1, dtype=torch.float64, device=values.device),
+                        torch.cumsum(values[picked][order].double(), 0)])
+    end = torch.cumsum(counts, 0)
+    cell = (prefix[end] - prefix[end - counts]) / counts
+    mean[picked] = cell[inverse].to(values.dtype)
+    return mean, int(counts.numel())
 
 
 def whole_winding_targets(group, s, ok, num_groups, vertical=None):
@@ -571,13 +614,26 @@ class FiberCCLoss:
         voxels with the loss's targets (c0; T_CC for the others, invalid
         without one) and fixed offsets; valid = phase accepted and a
         target."""
-        residuals, masks = [], []
+        return self.multiplier_pass(transform, dr)[:2]
+
+    def multiplier_pass(self, transform, dr, cell_voxels=0.0):
+        """multiplier_residuals plus, with ``cell_voxels`` > 0, each carrying
+        point's cell key (int64 [P, 5]: component, vertical, sheet label n,
+        floor(spiral z / cell_voxels), floor(theta * radius / cell_voxels),
+        theta and radius the point's own in spiral space); None otherwise."""
+        residuals, masks, keys = [], [], []
         targets = self.targets
         with torch.no_grad():
             for begin in range(0, self.multiplier_index.numel(), CHUNK):
                 index = self.multiplier_index[begin:begin + CHUNK].long()
                 cc = self.multiplier_point_cc[begin:begin + CHUNK].long()
-                _, _, _, rho, s_vox = self._evaluate(transform, dr, index)
+                spiral, theta, n, rho, s_vox = self._evaluate(transform, dr, index)
+                if cell_voxels > 0:
+                    arc = theta * torch.linalg.norm(spiral[..., 1:], dim=-1)
+                    keys.append(torch.stack([
+                        cc, self.vertical[index].long(), n.long(),
+                        torch.floor(spiral[..., 0] / cell_voxels).long(),
+                        torch.floor(arc / cell_voxels).long()], dim=-1))
                 largest = self.cc_is_largest[cc]
                 other = (targets[cc] if targets is not None
                          else torch.full_like(s_vox, float('nan')))
@@ -585,26 +641,47 @@ class FiberCCLoss:
                 valid = accepted(rho) & torch.isfinite(target)
                 residuals.append(s_vox - torch.where(valid, target, torch.zeros_like(target)) * dr)
                 masks.append(valid)
+        cells = None
+        if cell_voxels > 0:
+            cells = (torch.cat(keys) if keys
+                     else torch.zeros((0, 5), dtype=torch.int64, device=self.device))
         if not residuals:
             return (torch.zeros(0, device=self.device),
-                    torch.zeros(0, dtype=torch.bool, device=self.device))
-        return torch.cat(residuals), torch.cat(masks)
+                    torch.zeros(0, dtype=torch.bool, device=self.device), cells)
+        return torch.cat(residuals), torch.cat(masks), cells
 
-    def multiplier_line(self, residual, valid, config, label, seconds=None):
+    @staticmethod
+    def multiplier_cells(residual, valid, keys, dr):
+        """(cell mean residual, occupied cells) of a multiplier_pass: the
+        mean over the valid points with |r| <= dr / 2 (those the update
+        moves) sharing a key; NaN at the others."""
+        return cell_means(residual, valid & (residual.abs() <= 0.5 * dr), keys)
+
+    def multiplier_line(self, residual, valid, config, label, seconds=None, cell_mean=None,
+                        cells=None):
         """The log line of a multiplier pass: points measured, |r| (spiral
         voxels) mean and median per family, mean |lambda| and the share at
-        +-fiber_multiplier_max."""
+        +-fiber_multiplier_max; with ``cell_mean`` (multiplier_cells) the
+        occupied cells and, per family, the mean |cell-mean r| over the
+        points in a cell."""
         bound = float(config['fiber_multiplier_max'])
         index = self.multiplier_index.long()
         vertical = self.vertical[index]
         lam = self.multiplier[index].abs()
         parts = [f'{int(valid.sum()):,} of {index.numel():,} points valid']
+        if cell_mean is not None:
+            parts.append(f'{cells:,} cells of {float(config["fiber_multiplier_cell_voxels"]):g} vx')
         for name, family in (('H', ~vertical), ('V', vertical)):
             if not bool(family.any()):
                 continue
             r = residual[valid & family].abs()
             text = f'{name}: |r| ' + (f'mean {float(r.mean()):.3f} median {float(r.median()):.3f} vx'
                                       if r.numel() else 'n/a')
+            if cell_mean is not None:
+                mean = cell_mean[family]
+                mean = mean[torch.isfinite(mean)].abs()
+                text += ', cell-mean |r| ' + (f'mean {float(mean.mean()):.3f} vx'
+                                              if mean.numel() else 'n/a')
             parts.append(f'{text}, mean |lambda| {float(lam[family].mean()):.4f}, '
                          f'{100 * float((lam[family] >= bound).float().mean()):.2f}% saturated')
         if seconds is not None:
@@ -615,19 +692,28 @@ class FiberCCLoss:
         """One full pass: lambda <- clamp(lambda + step * r / delta, +-max)
         at every valid carrying point with |r| <= dr / 2, lambda <- 0 at a
         valid one beyond (a changed sheet label: r moved by a whole turn);
-        the others keep theirs. Records the targets measured against and
-        logs the residuals the update used."""
+        the others keep theirs. With fiber_multiplier_cell_voxels > 0, r is
+        the point's cell mean (multiplier_cells). Records the targets
+        measured against and logs the residuals the update used."""
         synchronize = self.device.type == 'cuda'
         if synchronize:
             torch.cuda.synchronize(self.device)
         started = time.perf_counter()
         dr = dr.detach()
-        residual, valid = self.multiplier_residuals(transform, dr)
+        cell_voxels = float(config['fiber_multiplier_cell_voxels'])
+        residual, valid, keys = self.multiplier_pass(transform, dr, cell_voxels)
+        drive, cell_mean, cells = residual, None, None
+        if keys is not None:
+            # NaN at the points it leaves out, all of which take the
+            # torch.where branches below that ignore it.
+            cell_mean, cells = self.multiplier_cells(residual, valid, keys, dr)
+            drive = cell_mean
+            del keys
         delta = float(config['fiber_huber_delta_turns']) * dr
         bound = float(config['fiber_multiplier_max'])
         index = self.multiplier_index.long()
         current = self.multiplier[index]
-        updated = torch.clamp(current + float(config['fiber_multiplier_step']) * residual / delta,
+        updated = torch.clamp(current + float(config['fiber_multiplier_step']) * drive / delta,
                               -bound, bound)
         jumped = valid & (residual.abs() > 0.5 * dr)
         updated = torch.where(jumped, torch.zeros_like(updated), updated)
@@ -640,7 +726,8 @@ class FiberCCLoss:
         if synchronize:
             torch.cuda.synchronize(self.device)
         line = self.multiplier_line(residual, valid, config, f'update {self.multiplier_updates}, '
-                                    f'step {iteration}', time.perf_counter() - started)
+                                    f'step {iteration}', time.perf_counter() - started,
+                                    cell_mean=cell_mean, cells=cells)
         self.log(line + f'; {int(jumped.sum()):,} beyond half a turn reset')
 
     def _step_multipliers(self, transform, dr, config, iteration, dt_active, training):

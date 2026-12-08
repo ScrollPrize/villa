@@ -549,6 +549,12 @@ class Config:
         self.fiber_multiplier_step = 1.0
         self.fiber_multiplier_max = 0.5
         self.fiber_multiplier_families = "H"
+        # > 0: each update drives a point's multiplier by the mean residual
+        # of its cell (same component, sheet label and family; bins of this
+        # many spiral voxels along z and along the sheet's arc length,
+        # theta * radius) instead of its own: the part of the residual
+        # finer than the model's lattices is left out. 0: per point.
+        self.fiber_multiplier_cell_voxels = 0.0
         self.fiber_rejected_fraction_warn = 0.01
         self.fiber_label_step_mismatch_warn = 0.001
         self.track_min_sample_spacing = 20.0

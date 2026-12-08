@@ -1607,19 +1607,32 @@ class FitContext:
         points (logged; nothing updated) and fiber_multipliers_<suffix>.npz
         (FiberCCLoss.multiplier_state plus that pass's residual, spiral
         voxels, and validity per point, NaN / False where no multiplier is
-        carried). Returns the path, or None when the multipliers are off or
-        not yet allocated. Main process only."""
+        carried; with fiber_multiplier_cell_voxels > 0 also the cell-mean
+        residual the update would use, NaN where it would not). Returns the
+        path, or None when the multipliers are off or not yet allocated.
+        Main process only."""
         loss = getattr(self, 'fiber_cc_loss', None)
         if not self._fiber_loss_active() or loss.multiplier is None:
             return None
         state = loss.multiplier_state()
         transform = self.spiral_and_transform.get_slice_to_spiral_transform()
         dr = self.spiral_and_transform.get_dr_per_winding().detach()
-        residual, valid = loss.multiplier_residuals(transform, dr)
-        print(loss.multiplier_line(residual, valid, self.config, f'final, {suffix}'))
+        cell_voxels = float(self.config['fiber_multiplier_cell_voxels'])
+        residual, valid, keys = loss.multiplier_pass(transform, dr, cell_voxels)
+        cell_mean = cells = None
+        if keys is not None:
+            cell_mean, cells = loss.multiplier_cells(residual, valid, keys, dr)
+            del keys
+        print(loss.multiplier_line(residual, valid, self.config, f'final, {suffix}',
+                                   cell_mean=cell_mean, cells=cells))
         index = loss.multiplier_index.long().cpu().numpy()
         state['residual_voxels'] = np.full(loss.num_points, np.nan, dtype=np.float32)
         state['residual_voxels'][index] = residual.cpu().numpy()
+        if cell_mean is not None:
+            state['cell_voxels'] = np.array(cell_voxels, dtype=np.float64)
+            state['cell_mean_residual_voxels'] = np.full(loss.num_points, np.nan,
+                                                         dtype=np.float32)
+            state['cell_mean_residual_voxels'][index] = cell_mean.cpu().numpy()
         state['residual_valid'] = np.zeros(loss.num_points, dtype=bool)
         state['residual_valid'][index] = valid.cpu().numpy()
         path = os.path.join(self.out_path, f'fiber_multipliers_{suffix}.npz')

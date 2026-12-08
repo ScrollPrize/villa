@@ -187,7 +187,8 @@ def test_refit_harness_train_flow_freezes_the_gap_table_and_runs_the_fiber_multi
     checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
     before = load_checkpoint_cpu(checkpoint)['spiral_and_transform']
     out = tmp_path / 'flow'
-    overrides = {'fiber_multiplier_enabled': True, 'fiber_multiplier_update_interval': 2}
+    overrides = {'fiber_multiplier_enabled': True, 'fiber_multiplier_update_interval': 2,
+                 'fiber_multiplier_cell_voxels': 16.0}
     assert refit_gap_table.main([
         '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
         '--out-dir', str(out), '--steps', '5', '--init', 'warm', '--train', 'flow',
@@ -203,6 +204,7 @@ def test_refit_harness_train_flow_freezes_the_gap_table_and_runs_the_fiber_multi
     # off, so the guard holds every multiplier at 0 (the update itself is
     # covered in test_fiber_multipliers).
     assert 'beyond half a turn reset' in printed
+    assert 'cells of 16 vx' in printed
     after = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))['spiral_and_transform']
     assert torch.equal(after['gap_expander_params.logits'], before['gap_expander_params.logits'])
     assert any(not torch.equal(after[k], before[k]) for k in after if k.startswith('flow_field'))
@@ -221,6 +223,9 @@ def test_refit_harness_train_flow_freezes_the_gap_table_and_runs_the_fiber_multi
         count = int(saved['fiber_point_count'].sum())
         assert saved['multiplier'].shape == (count,) and int(saved['updates']) == 2
         assert saved['residual_voxels'].shape == (count,)
+        # The cell means, NaN at every point beyond half a turn.
+        assert saved['cell_mean_residual_voxels'].shape == (count,)
+        assert float(saved['cell_voxels']) == 16.0
 
 
 def test_ended_lr_follows_the_fit_schedule():

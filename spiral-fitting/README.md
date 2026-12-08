@@ -696,10 +696,21 @@ that keeps disagreeing saturates at the bound rather than tearing the
 surface. The multipliers carry across interactive Runs (per component they
 restart at 0 when its whole-winding target differs from the one they were
 measured against) and restart at 0 when the vertical offset or barrier
-settings change; previews do not move them. They are not in the
+settings change; previews do not move them. `fiber_multiplier_cell_voxels`
+(0, the default: per point) above 0 moves each λ by the mean r of its cell
+instead of its own r: the valid carrying points of one family sharing the
+component, the sheet label n the loss measures them against, and a bin of
+that many spiral voxels along the spiral z axis and along the sheet's arc
+length θ · radius (the point's own radius); points beyond half a turn and
+invalid ones take no part. Fibers that disagree with each other below the
+model's lattice spacing leave a residual no fit removes, and a per-point λ
+integrates it to the bound; the cell mean keeps only the part the fit can
+act on. The update line then also logs the occupied cells and the mean
+|cell-mean r|. They are not in the
 checkpoint (a resumed fit starts them at 0); the final
 outputs include `fiber_multipliers_<suffix>.npz` (per point: λ, carrier and
-vertical flags, the last residual; per fiber: uuid and point count). With
+vertical flags, the last residual and, with cells, its cell mean; per
+fiber: uuid and point count). With
 `refit_gap_table.py`:
 
 ```sh

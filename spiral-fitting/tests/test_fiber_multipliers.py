@@ -362,3 +362,164 @@ def test_a_preview_evaluation_does_not_move_the_schedule():
     without = float(step(0, dt_active=False, training=False))
     loss.multiplier.copy_(lam)
     assert with_term != without
+
+
+# --- fiber_multiplier_cell_voxels: the update from cell-mean residuals ---------
+
+
+def test_cell_voxels_off_by_default_and_validated():
+    assert Config().as_dict()['fiber_multiplier_cell_voxels'] == 0.0
+    with pytest.raises(ValueError):
+        Config({'fiber_multiplier_cell_voxels': -1.0})
+    Config({'fiber_multiplier_cell_voxels': 16.0})
+
+
+def test_cell_voxels_zero_is_the_per_point_update_bit_for_bit():
+    # A transform with non-dyadic residuals; the per-point rule computed
+    # here from the residual pass, exactly as before the option.
+    loss = _loss(FIBERS)
+    config = _on(fiber_multiplier_step=1.7, fiber_multiplier_cell_voxels=0.0)
+    dr = torch.tensor(DR)
+
+    def transform(points):
+        return points * torch.tensor([1.0, 1.0, 1.0137]) + torch.tensor([0.0, 0.0, 0.31])
+    loss.refresh_targets(transform, dr, iteration=0)
+    loss.sync_multipliers(config)
+    loss.multiplier.copy_(torch.tensor([0.1, -0.2, 0.3, 0.4, -0.05, 0.2, -0.3]))
+    for update in range(3):
+        before = loss.multiplier.clone()
+        residual, valid = loss.multiplier_residuals(transform, dr)
+        assert loss.multiplier_pass(transform, dr)[2] is None
+        delta = 1.5 * dr
+        updated = torch.clamp(before + 1.7 * residual / delta, -0.5, 0.5)
+        updated = torch.where(valid & (residual.abs() > 0.5 * dr),
+                              torch.zeros_like(updated), updated)
+        expected = torch.where(valid, updated, before)
+        loss.update_multipliers(transform, dr, config, iteration=10 + update)
+        assert torch.equal(loss.multiplier, expected)
+
+
+def test_a_large_cell_moves_every_valid_point_by_the_mean_and_excludes_the_others():
+    lines = []
+    loss = _loss(FIBERS)
+    loss.log = lines.append
+    config = _on(fiber_multiplier_cell_voxels=1000.0)
+    loss.refresh_targets(identity, torch.tensor(DR), iteration=0)
+    loss.sync_multipliers(config)
+    loss.multiplier[2] = 0.25   # the rejected point: kept
+    loss.multiplier[3] = 0.3    # |r| = 12 > dr / 2: reset, and not in the mean
+    loss.update_multipliers(identity, torch.tensor(DR), config, iteration=10)
+    # Largest component, valid within half a turn: r = 2, -4, 1 (mean -1/3);
+    # component 1 (its own cell): r = 2, -2, zero mean, so unchanged.
+    mean = -1.0 / 3.0 / DELTA
+    np.testing.assert_allclose(loss.multiplier.numpy(),
+                               [mean, mean, 0.25, 0.0, mean, 0.0, 0.0], rtol=1e-6, atol=1e-7)
+    assert '; 2 cells of 1000 vx; H: |r| mean ' in lines[-1]
+    # Point-weighted mean |cell mean|: (3 * 1/3 + 2 * 0) / 5.
+    assert 'cell-mean |r| mean 0.200 vx' in lines[-1]
+    assert lines[-1].endswith('; 1 beyond half a turn reset')
+    # The helper the npz writer uses: NaN where the update leaves r out.
+    residual, valid, keys = loss.multiplier_pass(identity, torch.tensor(DR), 1000.0)
+    cell_mean, cells = loss.multiplier_cells(residual, valid, keys, torch.tensor(DR))
+    assert cells == 2
+    np.testing.assert_allclose(
+        cell_mean.numpy(), [-1 / 3, -1 / 3, np.nan, np.nan, -1 / 3, 0.0, 0.0], rtol=1e-6)
+
+
+def _relabelled_solve(fibers, next_sheet=()):
+    """synthetic_solve on the axis with the points ``next_sheet`` moved one
+    sheet out (label 2, radius + dr): same s, another sheet."""
+    solve = synthetic_solve(fibers, on_axis=True, dr=DR)
+    for i in next_sheet:
+        solve.w_s[i] += 1
+        solve.zyx[i, 2] += DR
+    return solve
+
+
+def _update(solve, config, transform=identity):
+    loss = fiber_loss(solve, **{k: v for k, v in config.items() if k.startswith('fiber_v')})
+    loss.refresh_targets(transform, torch.tensor(DR), iteration=0)
+    loss.sync_multipliers(config)
+    loss.update_multipliers(transform, torch.tensor(DR), config, iteration=10)
+    return loss.multiplier.numpy() * DELTA  # the residual each point was driven by
+
+
+def test_points_share_a_cell_only_within_sheet_family_component_and_bins():
+    # Pairs of points at r = +2 and -2 voxels: zero mean if they share a
+    # cell, their own r if they do not. All z within one 16-voxel bin and
+    # theta = 0 (arc 0) unless a transform moves them.
+    pair = [(3.25, 0.0), (2.75, 0.0)]
+    hv = _on(fiber_multiplier_families='HV', fiber_multiplier_cell_voxels=16.0)
+    shared = [0.0, 0.0]
+    own = [2.0, -2.0]
+    # Same fiber, sheet, bins: shared.
+    np.testing.assert_allclose(_update(_relabelled_solve([(0, False, pair)]), hv), shared,
+                               atol=1e-5)
+    # Two fibers of one component and family: shared too.
+    np.testing.assert_allclose(
+        _update(_relabelled_solve([(0, False, pair[:1]), (0, False, pair[1:])]), hv), shared,
+        atol=1e-5)
+    # Another sheet label.
+    np.testing.assert_allclose(_update(_relabelled_solve([(0, False, pair)], [1]), hv), own,
+                               rtol=1e-5)
+    # Another family (H and V of one component, no offset).
+    np.testing.assert_allclose(
+        _update(_relabelled_solve([(0, False, pair[:1]), (0, True, pair[1:])]), hv), own,
+        rtol=1e-5)
+    # Another component (each component's target from its own median: two
+    # points per component, at r = +2 and -2 against T_CC = 7 for component 1).
+    two = [(0, False, [(3.25, 0.0), (3.25, 0.0)]),
+           (1, False, [(7.25, 0.0), (6.75, 0.0)]), (2, False, [(6.75, 0.0), (7.25, 0.0)])]
+    per = _update(_relabelled_solve(two), _on(fiber_multiplier_cell_voxels=1000.0))
+    np.testing.assert_allclose(per, [2.0, 2.0, 0.0, 0.0, 0.0, 0.0], atol=1e-5)
+    mixed = [(0, False, [(3.25, 0.0), (3.25, 0.0)]),
+             (1, False, [(7.25, 0.0)]), (2, False, [(6.75, 0.0)]),
+             (1, False, [(7.25, 0.0)]), (2, False, [(6.75, 0.0)])]
+    per = _update(_relabelled_solve(mixed), _on(fiber_multiplier_cell_voxels=1000.0))
+    # Components 1 and 2 hold r = +2 and -2 only: not averaged together.
+    np.testing.assert_allclose(per, [2.0, 2.0, 2.0, -2.0, 2.0, -2.0], rtol=1e-5)
+
+    # Far apart along z: the second point 100 voxels up.
+    def up(points):
+        return points + torch.tensor([100.0, 0.0, 0.0]) * (points[..., 0:1] >= 1)
+    np.testing.assert_allclose(_update(_relabelled_solve([(0, False, pair)]), hv, up), own,
+                               rtol=1e-5)
+
+    # Far apart along the sheet: the second point turned a quarter turn
+    # (its radius raised by dr / 4, so s and the sheet label stay; arc
+    # about pi/2 * 26 voxels from the first's 0).
+    def turned(points):
+        second = points[..., 0:1] >= 1
+        radius = points[..., 2:3] + DR / 4
+        quarter = torch.cat([points[..., 0:1], radius, torch.zeros_like(radius)], dim=-1)
+        return torch.where(second, quarter, points)
+    np.testing.assert_allclose(_update(_relabelled_solve([(0, False, pair)]), hv, turned), own,
+                               rtol=1e-4)
+    # ... which a cell wider than that arc puts back together.
+    wide = _on(fiber_multiplier_cell_voxels=64.0)
+    np.testing.assert_allclose(_update(_relabelled_solve([(0, False, pair)]), wide, turned),
+                               shared, atol=1e-4)
+
+
+def test_cell_means_helper_is_exact_and_ignores_excluded_points():
+    from fiber_cc_loss import cell_means
+    values = torch.tensor([1.0, 2.0, 3.0, 10.0, -4.0, 7.0])
+    include = torch.tensor([True, True, True, False, True, True])
+    keys = torch.tensor([[0, 1], [5, 1], [0, 1], [0, 1], [5, 1], [0, 2]])
+    mean, cells = cell_means(values, include, keys)
+    assert cells == 3
+    np.testing.assert_allclose(mean.numpy(), [2.0, -1.0, 2.0, np.nan, -1.0, 7.0])
+    empty, none = cell_means(values, torch.zeros(6, dtype=torch.bool), keys)
+    assert none == 0 and bool(torch.isnan(empty).all())
+
+
+def test_packed_cell_keys_group_exactly_as_the_rows():
+    from fiber_cc_loss import _packed_keys
+    g = torch.Generator().manual_seed(3)
+    keys = torch.randint(-3, 4, (5000, 5), generator=g)
+    keys[:, 0] *= 1 << 40   # wide values, few distinct ones
+    packed = _packed_keys(keys)
+    _, by_rows = np.unique(keys.numpy(), axis=0, return_inverse=True)
+    _, by_packed = np.unique(packed.numpy(), return_inverse=True)
+    # The same partition (both inverses number the groups in sorted order).
+    np.testing.assert_array_equal(by_rows.ravel(), by_packed)
