@@ -105,7 +105,8 @@ struct WindingFieldOptions {
     std::size_t workers = 32;
     int device = -1;           // CUDA device of the conjugate gradients; -1 solves on CPU threads
     std::function<void(const std::string&)> progress;  // told where the solve is: every Newton step, and every 10 seconds within one
-    bool coarse = true;        // the conjugate gradients are corrected on the coarser levels
+    bool coarse = false;       // the conjugate gradients are corrected on the coarser levels too: as it is, that
+                               // costs more than it saves
 };
 
 struct WindingFieldLevelReport {

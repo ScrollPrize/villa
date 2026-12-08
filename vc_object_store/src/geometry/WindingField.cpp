@@ -353,8 +353,9 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         std::vector<double> values;
         if (options.device >= 0) {
 #ifdef VC_OBJECT_STORE_HAS_CUDA
-            device.get();
+            // The levels solved on the host do not wait for the device.
             values = winding_field::solveLevelsCuda(inputs, solve, outcomes, options.device);
+            device.get();
 #else
             throw std::runtime_error("this build has no CUDA winding field solve (VC_OBJECT_STORE_WITH_CUDA)");
 #endif

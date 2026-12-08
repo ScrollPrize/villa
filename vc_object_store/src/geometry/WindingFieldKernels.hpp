@@ -1006,7 +1006,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             }
             throw std::runtime_error(message);
         }
-        if (ladder.size() == 1 && free <= denseNodes) assembleRung(backend, rung);
+        if (options.coarse && ladder.size() == 1 && free <= denseNodes) assembleRung(backend, rung);
         outcomes.push_back(outcome);
     }
     return values;
