@@ -123,6 +123,9 @@ struct ScaffoldGraph {
     std::vector<double> linePoints; // XYZ triples
     std::vector<ScaffoldLink> links;
     std::vector<geometry::Point> umbilicus;
+    // The direction around the umbilicus in which the winding rises along a
+    // sheet (geometry::WindingSeam). Across the sheets it rises outward,
+    // whatever this is.
     int handedness = 0;
     double seamAngle = -std::numbers::pi / 2;
     std::string volume;
@@ -173,7 +176,7 @@ struct ScaffoldLoadOptions {
     // an error, never silently mixed.
     std::string volume;
     double scale = 1;
-    // The scroll's winding direction. Unset reads `winding_handedness` from
+    // The scroll's winding direction around the umbilicus. Unset reads `winding_handedness` from
     // the volume's umbilicus object; a store that states it nowhere falls
     // back to `fallbackHandedness` (the caller's own source, such as the
     // open-data catalog's orientation) and is an error without one. It is

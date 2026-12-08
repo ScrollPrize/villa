@@ -151,13 +151,13 @@ struct Scaffold {
         entry.approval.approvedNormals = {{double(firstPoint), double(lastPoint)}};
     }
 
-    // The test's way to give fibers their outward facing, as a run gets it
-    // from a traced volume: neighbour normals right beside the named fibers'
-    // own lines (8 voxels inside and outside, facing outward) that reach no
-    // other fiber of the scaffold.
+    // The test's way to give fibers their facing, as a run gets it from a
+    // traced volume: neighbour normals right beside the named fibers' own
+    // lines (8 voxels inside and outside, facing inward as a volume's signed
+    // normals do) that reach no other fiber of the scaffold.
     std::vector<std::size_t> faced;
     std::shared_ptr<const vc::fiber_tracer::FiberNeighbourField> facingField;
-    void faceOutward(std::size_t fiber) { faced.push_back(fiber); }
+    void faceInward(std::size_t fiber) { faced.push_back(fiber); }
     ScaffoldNormalOptions facing()
     {
         std::vector<std::vector<vc::fiber_tracer::FiberStripSample>> beside;
@@ -173,7 +173,7 @@ struct Scaffold {
                     const auto normal = outward(point);
                     const cv::Vec3d moved{point[0] + offset * normal[0], point[1] + offset * normal[1], point[2]};
                     if (j > 0) arc += cv::norm(moved - previous);
-                    samples.push_back({arc, moved, {normal[0], normal[1], 0.}, {0., 0., 0.}});
+                    samples.push_back({arc, moved, {-normal[0], -normal[1], 0.}, {0., 0., 0.}});
                     previous = moved;
                 }
                 beside.push_back(std::move(samples));
@@ -213,11 +213,9 @@ ScaffoldWindingDistances constantDistance(double turns)
     };
 }
 
-// Two fibers, both in the outward gauge.
-const std::vector<std::int64_t> kOutwardSigns{1, 1};
-// The same two as the bulk winding assembly takes them: turned the way the
-// winding falls, which in these scrolls (handedness +1) is inward.
-const std::vector<std::int64_t> kFallingSigns{-1, -1};
+// Two fibers, both in the inward gauge: their normals point the way the
+// winding falls, as the bulk winding assembly takes them.
+const std::vector<std::int64_t> kInwardSigns{1, 1};
 
 ScaffoldEventOptions withoutDistances()
 {
@@ -235,8 +233,8 @@ TEST_CASE("the cache reuses unchanged fibers and pairs, and nothing else")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
     // A manual normal on each: what fixes a fiber's normal is part of its key.
     scaffold.manualOutwardNormal(horizontal, 2);
     scaffold.manualOutwardNormal(vertical, 1);
@@ -332,8 +330,8 @@ TEST_CASE("a fractional separation is split or rounded as the mode says")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
     ScaffoldEventReport events;
@@ -344,12 +342,12 @@ TEST_CASE("a fractional separation is split or rounded as the mode says")
     ScaffoldMeasuredOptions split = unitWeights();
     split.separations = ScaffoldSeparationMode::Split;
     const auto splitArcs =
-        scaffoldMeasuredConstraints(scaffold.graph, geometry, crossings, kOutwardSigns, split, splitReport);
+        scaffoldMeasuredConstraints(scaffold.graph, geometry, crossings, kInwardSigns, split, splitReport);
     ScaffoldMeasuredReport roundedReport;
     ScaffoldMeasuredOptions rounded = unitWeights();
     rounded.separations = ScaffoldSeparationMode::Rounded;
     const auto roundedArcs =
-        scaffoldMeasuredConstraints(scaffold.graph, geometry, crossings, kOutwardSigns, rounded, roundedReport);
+        scaffoldMeasuredConstraints(scaffold.graph, geometry, crossings, kInwardSigns, rounded, roundedReport);
 
     CHECK(splitReport.used == roundedReport.used);
     CHECK(splitReport.fractional == roundedReport.fractional);
@@ -373,38 +371,22 @@ TEST_CASE("a fractional separation is split or rounded as the mode says")
                         roundedArcs[i].event == roundedArcs[j].event);
 }
 
-TEST_CASE("an adjacent link fixes the outward normal of both of its fibers")
+TEST_CASE("an adjacent link states no normal")
 {
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(250., 45., -150., 150., 30));
-    const auto anchorH = polar(300., 45., 0.);
-    const auto anchorV = polar(250., 45., 0.);
-    scaffold.link(horizontal, vertical, anchorH, anchorV, true);
+    scaffold.link(horizontal, vertical, polar(300., 45., 0.), polar(250., 45., 0.), true);
 
+    // A link is a relation between windings: the fibers keep the gauge of their
+    // geometry and their sign is left to the sign solve.
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry);
-    CHECK(normals.report().adjacentLinkAnchors == 2);
-    CHECK(normals.report().manualAnchors == 0);
-    CHECK(normals.report().anchoredFibers == 2);
-    CHECK(normals.report().unanchoredFibers == 0);
-    CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::AdjacentLink);
-    CHECK(normals.fixedSigns()[vertical] == 1);
-
-    // The V fiber lies one winding below the H fiber and, in this scroll
-    // (handedness +1, the winding falls inward), inside it: the outward
-    // normal of both points from the V anchor towards the H anchor, here
-    // exactly the outward radial.
-    const Point radial{std::cos(radians(45.)), std::sin(radians(45.)), 0.};
-    for (const auto& anchor : normals.anchors()) CHECK(dot(anchor.outward, radial) == doctest::Approx(1.).epsilon(1e-6));
-    const auto solvedH = normals.at(horizontal, geometry.project(horizontal, anchorH).arc);
-    const auto solvedV = normals.at(vertical, geometry.project(vertical, anchorV).arc);
-    REQUIRE(solvedH);
-    REQUIRE(solvedV);
-    CHECK(dot(*solvedH, radial) > 0.99);
-    CHECK(dot(*solvedV, radial) > 0.99);
-    // Every signed normal points outward, so it agrees with the outward radial prior.
-    CHECK(normals.radialAgreement()[horizontal] > 0.9);
+    CHECK(normals.anchors().empty());
+    CHECK(normals.report().anchoredFibers == 0);
+    CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::None);
+    CHECK(normals.fixedSigns()[horizontal] == 0);
+    CHECK(normals.fixedSigns()[vertical] == 0);
 }
 
 TEST_CASE("a manual display normal fixes its axis at the control point, not the fiber's facing")
@@ -512,7 +494,8 @@ TEST_CASE("approved normals are faced together before anything is solved")
             const auto at = std::size_t(3 * (entry.pointFirst + j));
             const Point point{scaffold.graph.linePoints[at], scaffold.graph.linePoints[at + 1], scaffold.graph.linePoints[at + 2]};
             const Point normal{normals.normals()[at], normals.normals()[at + 1], normals.normals()[at + 2]};
-            CHECK(dot(normal, outward(point)) > 0.7);
+            // Faced inward, as every signed normal.
+            CHECK(dot(normal, outward(point)) < -0.7);
         }
     }
     // The events carry the faced normals.
@@ -693,7 +676,7 @@ TEST_CASE("crossings by the field's fibers and by the scaffold's own give the cr
     }
 }
 
-TEST_CASE("an anchor outranks the neighbour normals, and a field elsewhere is refused")
+TEST_CASE("the neighbour normals face a fiber an adjacent link is on, and a field elsewhere is refused")
 {
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
@@ -704,15 +687,14 @@ TEST_CASE("an anchor outranks the neighbour normals, and a field elsewhere is re
     options.neighbours.identity = "test field";
     options.neighbours.volume = "test-volume";
     {
-        // A field facing inward against the adjacent link's outward anchor: the link wins.
+        // The field alone says which way the fiber faces: the link has no say.
         const auto field = radialField(-1.);
         options.neighbours.field = &field;
         const ScaffoldNormals normals(scaffold.graph, geometry, options);
-        CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::AdjacentLink);
-        CHECK(normals.report().neighbourFacedFibers == 0);
+        CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::Neighbours);
         const auto solved = normals.at(horizontal, geometry.project(horizontal, polar(300., 45., 0.)).arc);
         REQUIRE(solved);
-        CHECK(dot(*solved, outward(polar(300., 45., 0.))) > 0.99);
+        CHECK(dot(*solved, outward(polar(300., 45., 0.))) < -0.99);
     }
     {
         // No field fiber within reach of any scaffold fiber.
@@ -734,8 +716,8 @@ TEST_CASE("an H and a V fiber that pass each other cross perpendicularly")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
 
@@ -760,7 +742,7 @@ TEST_CASE("an H and a V fiber that pass each other cross perpendicularly")
     // Without a measured separation no arc is asserted, but the signed order
     // still witnesses the pair's enclosure.
     ScaffoldMeasuredReport measuredReport;
-    const auto measured = scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns, unitWeights(), measuredReport);
+    const auto measured = scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns, unitWeights(), measuredReport);
     CHECK(measuredReport.used == 0);
     CHECK(measuredReport.withoutDistance == report.events);
     CHECK(measuredReport.enclosurePairs == 1);
@@ -773,8 +755,8 @@ TEST_CASE("a measured separation asserts the integer step of a crossing")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
 
@@ -787,7 +769,7 @@ TEST_CASE("a measured separation asserts the integer step of a crossing")
     CHECK(report.withDistance == report.events);
 
     ScaffoldMeasuredReport measuredReport;
-    const auto measured = scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns, unitWeights(), measuredReport);
+    const auto measured = scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns, unitWeights(), measuredReport);
     CHECK(measuredReport.used == report.events);
     CHECK(measuredReport.perpendicular == report.events);
     REQUIRE_FALSE(measured.empty());
@@ -814,8 +796,8 @@ TEST_CASE("a pair that crosses twice in opposite order fixes its enclosure exact
     // it inside.
     const auto spiral = scaffold.fiber(ScaffoldFamily::Horizontal, spiralLine(250., 350., 200., 680., 0., 260));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(300., 250., -150., 150., 30));
-    scaffold.faceOutward(spiral);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(spiral);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
     CHECK(normals.report().anchoredFibers == 2);
@@ -828,7 +810,7 @@ TEST_CASE("a pair that crosses twice in opposite order fixes its enclosure exact
     ScaffoldMeasuredReport measuredReport;
     ScaffoldMeasuredOptions measuredOptions = unitWeights();
     const auto measured =
-        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns, measuredOptions, measuredReport);
+        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns, measuredOptions, measuredReport);
     INFO("pairs=" << measuredReport.enclosurePairs << " arcs=" << measuredReport.enclosureArcs << " one_sided="
                   << measuredReport.enclosureOneSided << " contradictory=" << measuredReport.enclosureContradictory
                   << " nonunique=" << measuredReport.enclosureNonunique);
@@ -848,7 +830,7 @@ TEST_CASE("a pair that crosses twice in opposite order fixes its enclosure exact
     boundOptions.signWeight = 10.;
     ScaffoldMeasuredReport boundReport;
     const auto bounds =
-        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns, boundOptions, boundReport);
+        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns, boundOptions, boundReport);
     CHECK(boundReport.signConstraints == std::int64_t(bounds.size()));
     CHECK(boundReport.enclosureArcs == 0);
     std::int64_t atLeast = 0, atMost = 0;
@@ -876,7 +858,7 @@ TEST_CASE("the sign solve decides the gauge of a fiber no anchor fixed")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
+    scaffold.faceInward(horizontal);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
     REQUIRE(normals.report().anchoredFibers == 1);
@@ -902,8 +884,8 @@ TEST_CASE("the sign solve decides the gauge of a fiber no anchor fixed")
     const Point radial{std::cos(radians(45.)), std::sin(radians(45.)), 0.};
     // A straight V fiber's gauge direction is arbitrary within the plane
     // perpendicular to it - only its sign is decided here, and the decided
-    // one points to the outward half space.
-    CHECK(dot(*solved, radial) * double(signs.sign[vertical]) > 0.5);
+    // one points to the inward half space, as the H fiber's does.
+    CHECK(dot(*solved, radial) * double(signs.sign[vertical]) < -0.5);
     CHECK(signs.fixedDisagreements == 0);
 }
 
@@ -912,7 +894,7 @@ TEST_CASE("the sign stage falls back to the anchors when it is switched off")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
+    scaffold.faceInward(horizontal);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
     ScaffoldSignOptions options;
@@ -1015,8 +997,8 @@ TEST_CASE("a link whose order the normals contradict accuses both fibers of a fl
         Scaffold scaffold;
         const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
         const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-        scaffold.faceOutward(horizontal);
-        scaffold.faceOutward(vertical);
+        scaffold.faceInward(horizontal);
+        scaffold.faceInward(vertical);
         scaffold.link(horizontal, vertical, polar(300., 45., 0.), polar(260., 45., 0.), adjacent);
         const ScaffoldGeometry geometry(scaffold.graph);
         const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
@@ -1060,8 +1042,8 @@ TEST_CASE("a scaffold's measured relations are the ones the bulk assembly builds
     Scaffold scaffold;
     const auto spiral = scaffold.fiber(ScaffoldFamily::Horizontal, spiralLine(250., 350., 200., 680., 0., 260));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(300., 250., -150., 150., 30));
-    scaffold.faceOutward(spiral);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(spiral);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
 
@@ -1075,7 +1057,7 @@ TEST_CASE("a scaffold's measured relations are the ones the bulk assembly builds
     measuredOptions.parallelWeight = 3.;
     ScaffoldMeasuredReport measuredReport;
     const auto measured =
-        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns, measuredOptions, measuredReport);
+        scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns, measuredOptions, measuredReport);
 
     // The same events as the bulk preparation's columns.
     std::vector<std::int64_t> a, b;
@@ -1108,7 +1090,7 @@ TEST_CASE("a scaffold's measured relations are the ones the bulk assembly builds
     input.a = {a.data(), a.size(), 1};
     input.b = {b.data(), b.size(), 1};
     input.family = family;
-    input.normalSign = kFallingSigns;
+    input.normalSign = kInwardSigns;
     input.arcA = {arcA.data(), arcA.size(), 1};
     input.arcB = {arcB.data(), arcB.size(), 1};
     input.distance = {distance.data(), distance.size(), 1};
@@ -1161,8 +1143,8 @@ TEST_CASE("a reviewed crossing states its distance, never its side")
     Scaffold scaffold;
     const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
     const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(260., 45., -150., 150., 30));
-    scaffold.faceOutward(horizontal);
-    scaffold.faceOutward(vertical);
+    scaffold.faceInward(horizontal);
+    scaffold.faceInward(vertical);
     const ScaffoldGeometry geometry(scaffold.graph);
     const ScaffoldNormals normals(scaffold.graph, geometry, scaffold.facing());
     auto options = unitWeights();
@@ -1179,7 +1161,7 @@ TEST_CASE("a reviewed crossing states its distance, never its side")
         REQUIRE_FALSE(events.empty());
         const std::vector<ScaffoldNeighbour> stated(events.size(), review);
         Stated out;
-        for (const auto& constraint : scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kOutwardSigns,
+        for (const auto& constraint : scaffoldMeasuredConstraints(scaffold.graph, geometry, events, kInwardSigns,
                                                                   options, out.report, stated, &out.crossings)) {
             if (constraint.event != 0) continue;
             (scaffoldConstraintSide(constraint.kind) != 0 ? out.sign : out.separation) = constraint;
@@ -1337,24 +1319,6 @@ TEST_CASE("the neighbour normals face a fiber whose normals are approved, and an
         // The approved axis, faced the way the neighbours face.
         const auto expected = tilted(scaffold.graph.fibers[horizontal].content.controlPoints[2]);
         CHECK(facing * dot(*solved, expected) > 0.999);
-    }
-    {
-        Scaffold scaffold;
-        const auto horizontal = scaffold.fiber(ScaffoldFamily::Horizontal, arcLine(300., 20., 70., 0., 40));
-        const auto vertical = scaffold.fiber(ScaffoldFamily::Vertical, verticalLine(250., 45., -150., 150., 30));
-        // Stored facing inward; the link says which side is outward.
-        scaffold.approveNormals(horizontal, 0, 40, [](std::size_t, const Point& at) {
-            const auto normal = tilted(at);
-            return Point{-normal[0], -normal[1], -normal[2]};
-        });
-        scaffold.link(horizontal, vertical, polar(300., 45., 0.), polar(250., 45., 0.), true);
-        const ScaffoldGeometry geometry(scaffold.graph);
-        const ScaffoldNormals normals(scaffold.graph, geometry);
-        CHECK(normals.signSources()[horizontal] == ScaffoldSignSource::AdjacentLink);
-        CHECK(normals.fixedSigns()[horizontal] == 1);
-        const auto solved = normals.at(horizontal, geometry.project(horizontal, polar(300., 45., 0.)).arc);
-        REQUIRE(solved);
-        CHECK(dot(*solved, tilted(polar(300., 45., 0.))) > 0.999);
     }
 }
 

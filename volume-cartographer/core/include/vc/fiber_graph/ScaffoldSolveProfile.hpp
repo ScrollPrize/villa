@@ -40,9 +40,6 @@ struct ScaffoldSolveProfile {
 {
     ScaffoldSolveProfile profile;
     profile.solve.flow.backend = geometry::WindingFlowBackend::CostScaling;
-    // The links that anchor a normal are the links that constrain a winding.
-    profile.normals.linkApprovalStates = profile.solve.links.approvalStates;
-    profile.normals.includeAutoLinks = profile.solve.links.includeAuto;
     return profile;
 }
 

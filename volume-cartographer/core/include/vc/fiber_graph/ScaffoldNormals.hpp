@@ -7,12 +7,17 @@
 // (vc/fiber_tracer/FiberStripNormals.hpp).
 //
 // One convention for every signed normal, here and in the whole-volume
-// pipeline: it points OUTWARD, away from the umbilicus. A fiber's solved
-// normal times its whole-fiber sign is that outward normal. The winding
-// relations need the direction of falling winding instead, which is the
-// outward one in a scroll whose winding falls outward and the inward one
-// otherwise; scaffoldFallingWindingSign() is that one conversion, and nothing
-// else flips a normal.
+// pipeline (vc/fiber_tracer/FiberNormalSign.hpp, the stored normal_sign
+// column): it points INWARD, toward the umbilicus. A fiber's solved normal
+// times its whole-fiber sign is that inward normal.
+//
+// One convention for the winding number, the fiber map's: it rises outward.
+// The sheet farther from the umbilicus has the higher winding, in every
+// scroll. The winding relations order two fibers by the direction the winding
+// falls in, which is therefore the signed normal itself: nothing converts or
+// flips it. The scroll's handedness has no part in this: it states only which
+// way around the umbilicus the winding rises along a sheet
+// (geometry::WindingSeam).
 //
 // The annotation fixes the normal where it states one, as an axis: the
 // annotator approves the cross-section they see, and cannot know which of its
@@ -28,17 +33,12 @@
 //      its axis - without an approval nothing says how far it reaches.
 //
 // The strip solve faces those nodes by continuity along the fiber, so a fiber
-// has one facing, and that facing is resolved like any other fiber's. Only an
-// adjacent link states a facing: the V fiber lies one winding below the H
-// fiber, so the direction from the H anchor to the V anchor is the one of
-// falling winding, and the outward normal of both fibers there follows.
-//
-// A fiber an adjacent link anchors comes out in the outward gauge: its whole-
-// fiber sign is decided here. Any other fiber takes its facing from the
-// neighbour normals where they cover it, or keeps the arbitrary gauge of its
-// geometry solve, and its sign is left to the sign solve
-// (ScaffoldConstraints.hpp) - that is what the `normalSign` column of the
-// winding assembly means.
+// has one facing. Nothing in the annotation states which way it faces: a link
+// states a relation between windings, not a normal. A fiber takes its facing
+// from the neighbour normals - the volume's signed normals - where they cover
+// it; any other fiber keeps the arbitrary gauge of its geometry solve, and its
+// sign is left to the sign solve (ScaffoldConstraints.hpp) - that is what the
+// `normalSign` column of the winding assembly means.
 //
 // Nothing here samples a volume: variant A of the scaffold workflow reads its
 // normals from the annotation and the fiber geometry only.
@@ -71,27 +71,22 @@ namespace vc::fiber_graph {
 // (ScaffoldConstraints.hpp) reports for the fibers it decided itself.
 // `Neighbours` is a fiber no anchor fixed, faced by the neighbour normals.
 enum class ScaffoldSignSource : int {
-    None = 0, Manual = 1, ApprovedPiece = 2, AdjacentLink = 3, Crossings = 4, Neighbours = 5
+    None = 0, Manual = 1, ApprovedPiece = 2, Crossings = 4, Neighbours = 5
 };
 
 const char* scaffoldSignSourceName(ScaffoldSignSource);
 
-// +1 where the scroll's winding falls outward (handedness -1), -1 where it
-// falls inward: an outward normal times this points the way the winding
-// falls, which is the direction the winding relations order two fibers by
-// (geometry::fiberSignedOrder, windingEventRelation). Throws when the graph
-// states no handedness.
-double scaffoldFallingWindingSign(const ScaffoldGraph&);
 
-// One fixed normal direction on one fiber.
+// One fixed normal axis on one fiber: which of its two directions is the
+// inward one is not stated.
 struct ScaffoldNormalAnchor {
     std::int64_t fiber = 0;
     double arc = 0;
-    geometry::Point outward{};
+    geometry::Point axis{};
     ScaffoldSignSource source = ScaffoldSignSource::None;
-    // The link an adjacent-link anchor came from, or the control point a
-    // display normal came from; -1 for the other kind.
-    std::int64_t link = -1, control = -1;
+    // The control point a display normal came from; -1 for an approved
+    // stretch's node.
+    std::int64_t control = -1;
     double weight = 1;
 };
 
@@ -190,12 +185,8 @@ struct ScaffoldNormalOptions {
     ScaffoldNeighbourOptions neighbours;
     bool manualDisplayNormals = true;
     bool approvedNormalPieces = true;
-    bool adjacentLinkAnchors = true;
     // Weight every anchor enters the strip solve's orientation vote with.
     double anchorWeight = 1.0;
-    // Record approval states whose adjacent links may anchor a normal.
-    std::vector<std::string> linkApprovalStates{"approved", "pending"};
-    bool includeAutoLinks = false;
     std::size_t workers = 1;
     // Reuse: the normals of a fiber whose version and input digest are
     // already cached are read instead of solved, and what this run solves is
@@ -222,7 +213,7 @@ struct ScaffoldNormalOptions {
 };
 
 // The facing of one stretch approved for normals: `sign` times the solved
-// (gauge) normal is the outward normal on it. Decided for all approved
+// (gauge) normal is the inward normal on it. Decided for all approved
 // stretches together (scaffoldApprovedFacing, ScaffoldConstraints.hpp).
 struct ScaffoldApprovedFacing {
     std::int64_t fiber = 0;
@@ -236,17 +227,16 @@ struct ScaffoldNormalReport {
     std::int64_t reused = 0, cached = 0;
     std::int64_t fibers = 0, solved = 0, degenerate = 0, converged = 0;
     std::int64_t anchoredFibers = 0, unanchoredFibers = 0;
-    // Manual control-point normals that fix a node, chain nodes an approved
-    // stretch fixes, and adjacent-link anchors.
-    std::int64_t manualAnchors = 0, approvedPieceAnchors = 0, adjacentLinkAnchors = 0;
+    // Manual control-point normals that fix a node, and chain nodes an
+    // approved stretch fixes.
+    std::int64_t manualAnchors = 0, approvedPieceAnchors = 0;
     // Line points that carry an approved normal, and live normals approvals
     // that approve nothing as they stand (the fiber changed since, or the
     // approval predates stored normals): those need approving again.
     std::int64_t approvedNormalPoints = 0, staleNormalApprovals = 0;
-    // Anchors dropped because the two link anchors coincide, or because the
-    // stored display normal is parallel to the fiber there.
+    // Anchors dropped because the stored display normal is parallel to the
+    // fiber there.
     std::int64_t degenerateAnchors = 0;
-    std::int64_t skippedLinks = 0;
     // Variant B: the prediction's own contribution.
     std::int64_t predictedVertices = 0, verticesWithAxis = 0, chainNodes = 0, nodesWithAxis = 0;
     double meanAxisWeight = 0, predictionSeconds = 0;
@@ -286,14 +276,16 @@ public:
     const std::vector<ScaffoldNormalAnchor>& anchors() const { return anchors_; }
     const std::vector<ScaffoldSignSource>& signSources() const { return signSources_; }
     // Per fiber: the mean dot of its gauge normal with the outward radial
-    // direction, weighted by the arc each line point represents, in [-1, 1].
-    // The weak prior of the sign solve; 0 for a fiber without normals.
+    // direction, weighted by the arc each line point represents, in [-1, 1]:
+    // negative for a gauge that already points inward. The weak prior of the
+    // sign solve, which reports the sign that turns the gauge inward; 0 for a
+    // fiber without normals.
     const std::vector<double>& radialAgreement() const { return radialAgreement_; }
-    // Per fiber: +1 for an anchored fiber (its gauge is the outward one), 0 for
+    // Per fiber: +1 for a faced fiber (its gauge is the inward one), 0 for
     // a fiber whose sign the sign solve decides.
     const std::vector<int>& fixedSigns() const { return fixedSigns_; }
     const ScaffoldNormalReport& report() const { return report_; }
-    // Turns the normals of every fiber with a faced stretch into outward
+    // Turns the normals of every fiber with a faced stretch into inward
     // normals, traced out from its approved stretches: each stretch takes its
     // facing, the fiber before the first and after the last follows the
     // nearest one, and between two stretches the solved normal is kept where

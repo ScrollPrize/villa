@@ -161,11 +161,12 @@ library states those exactly as the automatic pipeline does
 - **normals** (`ScaffoldNormals.hpp`). Each fiber gets a strip normal from its
   own geometry (`solveFiberStripNormals`), which is an axis without a sign.
   One convention holds for every signed normal, here and in the whole-volume
-  pipeline: it points outward, away from the umbilicus. The winding relations
-  order two fibers by the direction the winding falls in, which is the
-  outward one where the scroll's winding falls outward (handedness -1) and
-  the inward one otherwise; `scaffoldFallingWindingSign` is that single
-  conversion. A fiber whose geometry carries no normal (fewer than three
+  pipeline (the stored `normal_sign`): it points inward, toward the umbilicus.
+  One convention holds for the winding number, the fiber map's: it rises
+  outward, in every scroll. The winding relations order two fibers by the
+  direction the winding falls in, which is therefore the signed normal itself.
+  The handedness has no part in this: it states only which way around the
+  umbilicus the winding rises along a sheet. A fiber whose geometry carries no normal (fewer than three
   distinct points) fails the run: a solve has a normal for every fiber.
   The annotation fixes the normal where it states one, as an **axis**: the
   annotator approves the cross-section they see and cannot know which of its
@@ -184,11 +185,9 @@ library states those exactly as the automatic pipeline does
   an approval nothing says how far it reaches.
   Between held nodes the strip solve runs as everywhere else, and it faces the
   held nodes by continuity along the fiber, so a fiber has one facing. That
-  facing is resolved like any other fiber's: by an adjacent link, whose two
-  anchors give the direction of falling winding (the V fiber lies one winding
-  below the H fiber) and with it the outward normal of both fibers; by the
-  neighbour normals; or by the sign solve. A link that lands on a held node
-  keeps the annotated axis and only says which way it faces.
+  facing is resolved like any other fiber's: by the neighbour normals (the
+  volume's signed normals), or by the sign solve. No link states a facing: a
+  link, adjacent or not, is a relation between windings only.
   A stretch or normal point that no longer matches its line points (the line
   moved) is not used. The run counts those
   (`normal_approvals_stale`) and the dock's summary names them: approve the
@@ -217,8 +216,7 @@ library states those exactly as the automatic pipeline does
   each connector comes from a Lasagna normal volume's `grad_mag` density
   through a sampler the caller supplies; without one every relation keeps a
   NaN separation, which asserts no arc but still witnesses an enclosure.
-- **signs**. The fibers neither an adjacent link nor the neighbour normals
-  faced are decided by the perpendicular crossings, with the native sign solve
+- **signs**. The fibers the neighbour normals did not face are decided by the perpendicular crossings, with the native sign solve
   (`vc/fiber_tracer/FiberNormalSign.hpp`, `irls` or `ceres`), from the radial
   prior of each fiber's own normals. A faced fiber's sign is held. An approved
   or manual normal fixes an axis and never a sign. The run records how many signs each source
@@ -318,8 +316,7 @@ and signed by the scaffold's few crossings:
    prediction.
 
 Annotated normals still hold the nodes they fix, and those nodes' signed
-targets still vote on the fiber's facing. A fiber no adjacent link faces
-whose chain nodes got a target on at least a quarter of its length is faced by
+targets still vote on the fiber's facing. A fiber whose chain nodes got a target on at least a quarter of its length is faced by
 the field (`ScaffoldSignSource::Neighbours`) and held in the sign solve like an
 anchored one; a fiber the field does not cover is left to the crossings. The
 field must be in the run's frame: a run in another volume or at another scale
@@ -535,7 +532,6 @@ vc_scaffold_solve config.json
 | `winding.manifest` | — | the Lasagna normal dataset the separations are measured on; opened when the first separation has to be measured, so a run whose crossings are all cached does not open it |
 | `normals.twist_weight`, `.lateral_weight`, `.smoothing_sigma`, `.resample_spacing` | `300`, `1`, `64`, `64` | the strip solve, at the whole-volume pipeline's settings |
 | `normals.manual_display_normals`, `.approved_pieces` | `true` | which annotated normals are held as axes |
-| `normals.adjacent_links` | `true` | whether adjacent links fix a fiber's facing |
 | `normals.source` | `neighbours` | `geometry` (variant A), `fused` (variant B) or `neighbours` |
 | `neighbours.sign_store`, `.sign_run` | `<store>.neighbour_signs.vcobj` | the volume's sign store a `neighbours` run reads its signed strip normals from (`sign_run` selects one of several runs); by default the store (or a link to it) beside the scaffold store that the dock reads too. A missing store fails the run |
 | `neighbours.weight`, `.sigma`, `.minimum_coverage` | `300`, `32`, `0.25` | the signed target's weight, its arc sigma, and the share of a fiber the field must cover to face it |
@@ -553,6 +549,7 @@ vc_scaffold_solve config.json
 | `output`, `windings_output` | — | JSON summary / per-fiber windings |
 | `approvals` | `true` | `false` solves as if nothing had been approved, marked broken or reviewed |
 | `constraints_output` | — | the relations the solve was asked to satisfy, as columns: the two fibers (indices into `ids`), their arcs, kind, step, weight, measured separation, the point of each fiber there |
+| `strips_output` (`directory`, `width_vx` 24, `step_vx` 16, `normal_length_vx` 160, `normal_spacing_vx` 64, `tifxyz` false) | — | every fiber as its own OBJ (`<family>_w<winding>_<uuid>.obj`): a thin strip lying in the sheet, the signed (inward) normal as vertex normal and as the side the faces front; beside it `<...>_normals.obj`, the same normals as spikes standing on the fiber. The strip has texture coordinates and names `<...>.jpg` as its texture (`<...>.mtl`); `tifxyz: true` also writes it as a tifxyz surface `<...>.tifxyz`, which `vc_render_tifxyz` renders into that texture |
 | `crossing_planes.output` (with `sigma_vx`, `spacing_vx`, `direction_scale_vx`, `iterations`, `tolerance_vx`) | — | every crossing of two perpendicular fibers located again by a plane per fiber, as columns in the order of `constraints_output`: arcs, points, plane normals, sheet normal, gap, plane angle, residuals |
 | `uv_layout` | `false` | with `persist_run`: the saved run also states its UV layout (the fibers' lines as position rows of the final layer, the windings' widths as width rows), solved at the Fiber Map's options (`scaffoldUvLayoutOptions`). The Fiber Map draws a run that has one on it; the solver dock's "UV layout" box does the same |
 | `uv` | — | lay the largest component out on the unrolled sheet at the windings just solved (`FiberUvSolve.hpp`, `ScaffoldUv.hpp`): every fiber a segment of its own length, H along U and V along height, one width per winding. `uv.output` takes the anchors, the fibers as laid out (`line_u_vx`, `line_v_vx`), the widths and every crossing's mismatch; `scripts/plot_scaffold_uv.py` draws it |

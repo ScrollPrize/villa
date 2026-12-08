@@ -163,8 +163,8 @@ struct ScaffoldSignOptions {
 struct ScaffoldSignResult {
     // Crossings the shared crossing rule left out of the sign solve.
     std::int64_t crossingFiltered = 0;
-    // Per fiber: the multiplier that turns its gauge normal into the outward
-    // one, as the winding assembly's `normalSign` column.
+    // Per fiber: the multiplier that turns its gauge normal into the inward
+    // one, the winding assembly's `normalSign` column.
     std::vector<std::int64_t> sign;
     // Per fiber: what decided that sign.
     std::vector<ScaffoldSignSource> source;

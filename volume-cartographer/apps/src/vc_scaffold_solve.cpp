@@ -35,9 +35,13 @@
 #include <vc_object_store/objects/ObjectStore.hpp>
 #include <vc_object_store/objects/StoreReader.hpp>
 
+#include "vc/core/util/QuadSurface.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <filesystem>
+#include <cmath>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -138,20 +142,10 @@ ScaffoldNormalOptions normalOptionsFrom(const Json& cfg)
     options.predictionChunkPoints = section.value("prediction_chunk", options.predictionChunkPoints);
     options.manualDisplayNormals = section.value("manual_display_normals", options.manualDisplayNormals);
     options.approvedNormalPieces = section.value("approved_pieces", options.approvedNormalPieces);
-    options.adjacentLinkAnchors = section.value("adjacent_links", options.adjacentLinkAnchors);
     options.anchorWeight = section.value("anchor_weight", options.anchorWeight);
     options.strip.axisWeight = section.value("axis_weight", options.strip.axisWeight);
     options.presenceFloor = section.value("presence_floor", options.presenceFloor);
     options.presenceFull = section.value("presence_full", options.presenceFull);
-    // The links that anchor a normal are the links that constrain a winding,
-    // unless the caller names its own set.
-    const auto links = cfg.value("links", Json::object());
-    if (links.contains("approval_states"))
-        options.linkApprovalStates = links.at("approval_states").get<std::vector<std::string>>();
-    options.includeAutoLinks = links.value("include_auto", options.includeAutoLinks);
-    if (section.contains("link_approval_states"))
-        options.linkApprovalStates = section.at("link_approval_states").get<std::vector<std::string>>();
-    options.includeAutoLinks = section.value("include_auto", options.includeAutoLinks);
     options.workers = cfg.value("workers", std::size_t{1});
     return options;
 }
@@ -857,9 +851,7 @@ int run(const std::string& configPath)
                                   {"approved_piece_anchors", normalReport.approvedPieceAnchors},
                                   {"approved_normal_points", normalReport.approvedNormalPoints},
                                   {"stale_normal_approvals", normalReport.staleNormalApprovals},
-                                  {"adjacent_link_anchors", normalReport.adjacentLinkAnchors},
                                   {"degenerate_anchors", normalReport.degenerateAnchors},
-                                  {"skipped_links", normalReport.skippedLinks},
                                   {"source", normalSourceFrom(cfg)},
                                   {"predicted_vertices", normalReport.predictedVertices},
                                   {"vertices_with_axis", normalReport.verticesWithAxis},
@@ -1220,6 +1212,111 @@ int run(const std::string& configPath)
                        {"winding_distance", std::move(distance)}, {"event", std::move(event)},
                        {"point_a_vx", std::move(pointA)}, {"point_b_vx", std::move(pointB)},
                        {"link", std::move(link)}});
+    }
+    // strips_output: every fiber as its own OBJ, a thin strip lying in the sheet with the fiber's
+    // signed normal as vertex normal (`vn`) and as the side its faces front. The normal is the
+    // solved gauge normal times the whole-fiber sign - the inward normal; a fiber the sign solve
+    // left undecided (sign 0) keeps its gauge and says so in the file's header. `directory` takes
+    // the files (<family>_w<winding>_<uuid>.obj), `width_vx` the strip's width, `step_vx` the arc
+    // between two cross-sections. Beside each goes <...>_normals.obj, the same normals as
+    // geometry for viewers that do not draw vertex normals: a spike `normal_length_vx` long
+    // standing on the fiber every `normal_spacing_vx` of arc, flat in the plane of the fiber's
+    // direction and the normal, both windings so that it shows from either side.
+    // The strip carries texture coordinates (u along the fiber, v across it) and names
+    // <...>.jpg as its texture through <...>.mtl. `tifxyz` also writes the strip as a tifxyz
+    // surface, <...>.tifxyz, one grid row per `step_vx` across and one column per cross-section:
+    // rendered with vc_render_tifxyz it is that texture (row 0 is the image's top, v = 1).
+    if (cfg.contains("strips_output")) {
+        if (!normals) throw std::invalid_argument("strips_output needs constraints.enabled: it writes the run's normals");
+        const auto& section = cfg.at("strips_output");
+        const std::filesystem::path directory = section.at("directory").get<std::string>();
+        const double width = section.value("width_vx", 24.0), step = section.value("step_vx", 16.0);
+        const double spikeLength = section.value("normal_length_vx", 160.0);
+        const double spikeSpacing = section.value("normal_spacing_vx", 64.0);
+        if (!(width > 0) || !(step > 0) || !(spikeLength > 0) || !(spikeSpacing > 0))
+            throw std::invalid_argument("strips_output: widths, lengths and spacings must be positive");
+        const bool tifxyz = section.value("tifxyz", false);
+        const auto rows = std::max<std::size_t>(2, std::size_t(std::llround(width / step)) + 1);
+        const auto spikeEvery = std::max<std::size_t>(1, std::size_t(std::llround(spikeSpacing / step)));
+        std::filesystem::create_directories(directory);
+        using Point = vc::geometry::Point;
+        const auto unit = [](Point v) {
+            const double n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return n > 0 ? Point{v[0] / n, v[1] / n, v[2] / n} : Point{0, 0, 0};
+        };
+        for (std::size_t i = 0; i < graph.fibers.size(); ++i) {
+            const double length = geometry.arcLength(i);
+            if (!normals->solved(i) || !(length > 0)) continue;
+            const double sign = signs.sign[i] < 0 ? -1.0 : 1.0;
+            const auto sections = std::max<std::size_t>(2, std::size_t(std::ceil(length / step)) + 1);
+            const auto stem = std::format("{}_w{:03d}_{}", graph.fibers[i].family == ScaffoldFamily::Horizontal ? "h" : "v",
+                                          result.winding[i], graph.fibers[i].uuid);
+            std::ofstream out(directory / (stem + ".obj")), spikes(directory / (stem + "_normals.obj"));
+            std::size_t spikeCount = 0;
+            std::ofstream(directory / (stem + ".mtl")) << "newmtl strip\nKa 1 1 1\nKd 1 1 1\nmap_Kd " << stem << ".jpg\n";
+            out << "mtllib " << stem << ".mtl\nusemtl strip\n";
+            cv::Mat_<cv::Vec3f> grid(tifxyz ? int(rows) : 0, tifxyz ? int(sections) : 0);
+            out << "# fiber " << graph.fibers[i].uuid << " family " << int(graph.fibers[i].family) << " winding "
+                << result.winding[i] << " component " << result.component[i] << " normal_sign " << signs.sign[i]
+                << (signs.sign[i] == 0 ? " (undecided: gauge normal)" : " (inward normal)") << " radial_agreement "
+                << normals->radialAgreement()[i] << "\n";
+            {
+                const auto start = geometry.packed().sample(std::int64_t(i), 0.).point;
+                const auto relative = geometry.seam().relative(start);
+                out << "# umbilicus at the first point's height: " << start[0] - relative[0] << ' ' << start[1] - relative[1] << "\n";
+            }
+            std::vector<Point> normalAt(sections);
+            for (std::size_t k = 0; k < sections; ++k) {
+                const double arc = length * double(k) / double(sections - 1);
+                const auto at = geometry.packed().sample(std::int64_t(i), arc).point;
+                const auto ahead = geometry.packed().sample(std::int64_t(i), std::min(length, arc + 0.5 * step)).point;
+                const auto behind = geometry.packed().sample(std::int64_t(i), std::max(0.0, arc - 0.5 * step)).point;
+                const Point tangent = unit({ahead[0] - behind[0], ahead[1] - behind[1], ahead[2] - behind[2]});
+                const auto gauge = normals->at(i, arc);
+                const Point normal = gauge ? unit({sign * (*gauge)[0], sign * (*gauge)[1], sign * (*gauge)[2]}) : Point{0, 0, 0};
+                const Point across = unit({tangent[1] * normal[2] - tangent[2] * normal[1],
+                                           tangent[2] * normal[0] - tangent[0] * normal[2],
+                                           tangent[0] * normal[1] - tangent[1] * normal[0]});
+                for (const double side : {-0.5, 0.5})
+                    out << "v " << at[0] + side * width * across[0] << ' ' << at[1] + side * width * across[1] << ' '
+                        << at[2] + side * width * across[2] << "\n";
+                normalAt[k] = normal;
+                for (int r = 0; r < grid.rows; ++r) {
+                    const double side = double(r) / double(rows - 1) - 0.5;
+                    grid(r, int(k)) = cv::Vec3f(float(at[0] + side * width * across[0]), float(at[1] + side * width * across[1]),
+                                                float(at[2] + side * width * across[2]));
+                }
+                if (k % spikeEvery == 0) {
+                    const double half = 0.2 * spikeSpacing;
+                    for (const double along : {-half, half})
+                        spikes << "v " << at[0] + along * tangent[0] << ' ' << at[1] + along * tangent[1] << ' '
+                               << at[2] + along * tangent[2] << "\n";
+                    spikes << "v " << at[0] + spikeLength * normal[0] << ' ' << at[1] + spikeLength * normal[1] << ' '
+                           << at[2] + spikeLength * normal[2] << "\n";
+                    ++spikeCount;
+                }
+            }
+            for (std::size_t k = 0; k < spikeCount; ++k)
+                spikes << "f " << 3 * k + 1 << ' ' << 3 * k + 2 << ' ' << 3 * k + 3 << "\nf " << 3 * k + 2 << ' ' << 3 * k + 1
+                       << ' ' << 3 * k + 3 << "\n";
+            for (std::size_t k = 0; k < sections; ++k)
+                // The render has one grid cell per row and column, the last ones included.
+                for (const double v : {1.0, 1.0 / double(rows)}) out << "vt " << double(k) / double(sections) << ' ' << v << "\n";
+            if (tifxyz) {
+                const float perVoxel = float(double(sections - 1) / length);
+                QuadSurface(grid, cv::Vec2f(perVoxel, float(double(rows - 1) / width))).save(directory / (stem + ".tifxyz"), true);
+            }
+            for (const auto& normal : normalAt) out << "vn " << normal[0] << ' ' << normal[1] << ' ' << normal[2] << "\n";
+            // Counter-clockwise seen from the normal's side: across = tangent x normal, so
+            // (left, right, next right) turns about +normal.
+            for (std::size_t k = 0; k + 1 < sections; ++k) {
+                const std::size_t l0 = 2 * k + 1, r0 = l0 + 1, l1 = l0 + 2, r1 = l0 + 3, n0 = k + 1, n1 = k + 2;
+                out << "f " << l0 << '/' << l0 << '/' << n0 << ' ' << l1 << '/' << l1 << '/' << n1 << ' ' << r1 << '/' << r1 << '/'
+                    << n1 << "\n";
+                out << "f " << l0 << '/' << l0 << '/' << n0 << ' ' << r1 << '/' << r1 << '/' << n1 << ' ' << r0 << '/' << r0 << '/'
+                    << n0 << "\n";
+            }
+        }
     }
     // uv: the fixed-winding UV layout of the solve (ScaffoldUv.hpp, FiberUvSolve.hpp) - every fiber
     // of the largest component as a straight segment on the unrolled sheet, at the windings just

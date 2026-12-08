@@ -552,7 +552,8 @@ std::vector<ScaffoldApprovedFacing> scaffoldApprovedFacing(const ScaffoldGraph& 
                     const auto relative = geometry.seam().relative(
                         geometry::Point{query[k].point[0], query[k].point[1], query[k].point[2]});
                     const double radius = std::sqrt(relative[0] * relative[0] + relative[1] * relative[1]);
-                    if (radius > 0) vote((gauge[k][0] * relative[0] + gauge[k][1] * relative[1]) / radius);
+                    // Signed normals point inward: toward the umbilicus.
+                    if (radius > 0) vote(-(gauge[k][0] * relative[0] + gauge[k][1] * relative[1]) / radius);
                 }
                 continue;
             }
@@ -748,7 +749,6 @@ bool eventStatesRelation(const ScaffoldGraph& graph, const ScaffoldEvent& event,
 // normal signs given.
 geometry::WindingEventConstraints eventConstraints(const ScaffoldGraph& graph, const ScaffoldGeometry& geometry,
                                                    const ScaffoldEvent& event, std::int64_t signA, std::int64_t signB,
-                                                   std::int64_t fallingSign,
                                                    const geometry::WindingConstraintOptions& shared)
 {
     geometry::WindingEvent input;
@@ -756,9 +756,11 @@ geometry::WindingEventConstraints eventConstraints(const ScaffoldGraph& graph, c
     input.b = event.b;
     input.familyA = familyIndex(graph.fibers[std::size_t(event.a)].family);
     input.familyB = familyIndex(graph.fibers[std::size_t(event.b)].family);
-    // The relation orders two fibers by the direction their winding falls in.
-    input.signA = signA * fallingSign;
-    input.signB = signB * fallingSign;
+    // The relation orders two fibers by the direction their winding falls in,
+    // which is the signed normal's own: it points inward and the winding rises
+    // outward.
+    input.signA = signA;
+    input.signB = signB;
     input.arcA = event.arcA;
     input.arcB = event.arcB;
     input.distance = event.distance;
@@ -858,7 +860,6 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
 
     report = ScaffoldMeasuredReport{};
     report.events = std::int64_t(events.size());
-    const auto fallingSign = std::int64_t(scaffoldFallingWindingSign(graph));
     std::vector<ScaffoldConstraint> constraints;
     // One signed bound on the H->V step of a pair, with the event that
     // witnessed it: an accepted enclosure keeps that event's anchors so the
@@ -890,7 +891,7 @@ std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&
         if (review == ScaffoldNeighbour::Direct && options.windingScale > 0)
             event.distance = options.perpendicularOffset / options.windingScale;
         auto built = eventConstraints(graph, geometry, event, normalSign[std::size_t(event.a)],
-                                      normalSign[std::size_t(event.b)], fallingSign,
+                                      normalSign[std::size_t(event.b)],
                                       review != ScaffoldNeighbour::Undecided ? stated_ : shared);
         if (built.filtered) { ++report.crossingFiltered; continue; }
         if (review == ScaffoldNeighbour::Distant) {
@@ -970,7 +971,6 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph& gra
 {
     if (normalSign.size() != graph.fibers.size())
         throw std::invalid_argument("scaffold constraints: the normal signs cover a different fiber set");
-    const auto fallingSign = std::int64_t(scaffoldFallingWindingSign(graph));
     // Every class states its relation here, so the transport is always there.
     auto shared = sharedConstraintOptions(options);
     shared.enclosures = true;
@@ -985,7 +985,7 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph& gra
         readout.familyDelta = familyIndex(graph.fibers[std::size_t(event.b)].family) -
                               familyIndex(graph.fibers[std::size_t(event.a)].family);
         const auto built = eventConstraints(graph, geometry, event, normalSign[std::size_t(event.a)],
-                                            normalSign[std::size_t(event.b)], fallingSign, shared);
+                                            normalSign[std::size_t(event.b)], shared);
         readout.filtered = built.filtered;
         readout.sign = built.relation.sign;
         readout.hasTransport = built.relation.hasTransport;
@@ -1409,11 +1409,11 @@ std::vector<ScaffoldNormalFlip> scaffoldLinkNormalFlips(const ScaffoldGraph& gra
         const auto& constraint = constraints[index];
         if (constraint.link < 0 || constraint.kind == ScaffoldConstraintKind::Enclosure) continue;
         ++report.checked;
-        // The signed normal turned the way the winding falls, which is what orders two fibers.
+        // The signed normal: inward, the way the winding falls, which is what orders two fibers.
         const auto falling = [&](std::int64_t fiber, double arc) -> std::optional<geometry::Point> {
             const auto normal = normals.at(std::size_t(fiber), arc);
             if (!normal) return std::nullopt;
-            const double sign = double(normalSign[std::size_t(fiber)]) * scaffoldFallingWindingSign(graph);
+            const double sign = double(normalSign[std::size_t(fiber)]);
             return geometry::Point{(*normal)[0] * sign, (*normal)[1] * sign, (*normal)[2] * sign};
         };
         const auto normalA = falling(constraint.a, constraint.arcA), normalB = falling(constraint.b, constraint.arcB);
