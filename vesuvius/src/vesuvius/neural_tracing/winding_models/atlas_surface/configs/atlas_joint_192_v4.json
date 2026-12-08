@@ -3,9 +3,9 @@
   "winding_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v3/ckpt_020000.pt",
   "surface_head_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v3/ckpt_020000.pt",
   "resume": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4/last.pt",
-  "sheets_config": "/scratch/sean/sheets_output/atlas15k_l0_prior/config.json",
+  "sheets_config": "/scratch/sean/winding_atlas/sheets_config_fixed.json",
   "cache_dir": "/scratch/sean/volume_cache",
-  "index_path": "/scratch/sean/winding_atlas/window_index_192.json",
+  "index_path": "/scratch/sean/winding_atlas/window_index_192_fixed.json",
   "unlabeled_manifest": "/scratch/sean/winding_atlas/unlabeled_crops_224/manifest.json",
   "pseudo_manifest": "/scratch/sean/winding_atlas/pseudo_sheets_v3_224/pseudo_manifest.json",
   "pseudo_fraction": 0.30,
@@ -85,5 +85,5 @@
   "log_every": 10,
   "val_every": 500,
   "ckpt_every": 1000,
-  "val_on_start": false
+  "val_on_start": true
 }
