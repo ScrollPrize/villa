@@ -89,6 +89,7 @@ struct SolveOptions {
     double spacing = 0;
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
+    double straight = 0;          // the factor on the squared second derivative along each node's flattest direction of the X-Y plane
     double least = 0;   // the least rise along a node's guide, windings per voxel
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
@@ -234,7 +235,10 @@ struct Focus {
 // thickness in a cell (for the differences within the layer), the three factors of its second difference along Z
 // on the layers k - 1, k, k + 1, and the factor of the mixed differences on the faces between layers k and k + 1.
 // Evenly spaced layers have 1, (1, -2, 1), 1 and no table.
-struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1; };
+// `straight` holds 3 numbers (a, b, c) per node, zero where its 8 neighbours in the X-Y plane are not all nodes: the
+// node adds the square of a Dxx + 2 b Dxy + c Dyy there, the second derivative along one direction (x, y) of the
+// plane with a = f x^2, b = f x y, c = f y^2.
+struct Bending { double weight; double axis[3]; const double* layer = nullptr; int64_t sheet = 1; const float* straight = nullptr; };
 constexpr int layerNumbers = 5;
 VC_WINDING_FIELD_FN Index hop(const Net& near, Index n, int side) { return n < 0 ? -1 : near.at(n, side); }
 // Row n of the curvature operator applied to x.
@@ -292,6 +296,68 @@ template<class T> VC_WINDING_FIELD_FN T bendWhole(const T* x, const Net& near, i
     }
     return T(bend.weight) * total;
 }
+// The factor on node n in the directed second derivative of the node (i, j) steps away from it in the plane.
+VC_WINDING_FIELD_FN float straightFactor(const float* of, int i, int j)
+{
+    return !i && !j ? -2 * (of[0] + of[2]) : !j ? of[0] : !i ? of[2] : .5f * of[1] * float(i * j);
+}
+// Row n of the directed second derivatives' operator applied to x.
+template<class T> VC_WINDING_FIELD_FN T straightApply(const T* x, const Net& near, int64_t n, const Bending& bend)
+{
+    const int64_t s = near.step[0], t = near.step[1];
+    T total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const int64_t m = n + i * s + j * t;
+        const float* of = bend.straight + 3 * m;
+        if (of[0] == 0 && of[1] == 0 && of[2] == 0) continue;
+        const T along = T(of[0]) * (x[m - s] - 2*x[m] + x[m + s]) + T(of[2]) * (x[m - t] - 2*x[m] + x[m + t]) +
+                        T(.5f * of[1]) * (x[m + s + t] - x[m + s - t] - x[m - s + t] + x[m - s - t]);
+        total += T(straightFactor(of, i, j)) * along;
+    }
+    return T(bend.weight) * total;
+}
+VC_WINDING_FIELD_FN double straightDiagonal(const Net& near, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const double factor = straightFactor(bend.straight + 3 * (n + i * near.step[0] + j * near.step[1]), i, j);
+        total += factor * factor;
+    }
+    return bend.weight * total;
+}
+// Row n of the whole curvature operator applied to x; `f` are the node's flags.
+template<class T> VC_WINDING_FIELD_FN T curveApply(const T* x, const Net& near, int64_t n, const Bending& bend, uint8_t f)
+{
+    if (!(bend.weight > 0)) return T(0);
+    const T plain = f & whole ? bendWhole(x, near, n, bend) : bendApply(x, near, n, bend);
+    return bend.straight ? plain + straightApply(x, near, n, bend) : plain;
+}
+// The direction of every node: that of the lesser of the two principal second derivatives of x in the X-Y plane,
+// with `factor` on its square.
+struct Straighten {
+    Net near; const double* x; double factor; float* straight;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        const int64_t s = near.step[0], t = near.step[1];
+        float* of = straight + 3 * n;
+        bool all = true;
+        for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) all = all && near.active[n + i * s + j * t];
+        if (!all) { of[0] = of[1] = of[2] = 0; return; }
+        const double xx = x[n - s] - 2*x[n] + x[n + s], yy = x[n - t] - 2*x[n] + x[n + t],
+                     xy = .25 * (x[n + s + t] - x[n + s - t] - x[n - s + t] + x[n - s - t]);
+        const double mean = .5 * (xx + yy), half = .5 * (xx - yy), spread = sqrt(half * half + xy * xy);
+        const double lesser = mean >= 0 ? mean - spread : mean + spread;
+        // Its eigenvector, from the row of the matrix that states it better.
+        double dx = xy, dy = lesser - xx;
+        if (fabs(lesser - yy) > fabs(dy)) { dx = lesser - yy; dy = xy; }
+        const double length = sqrt(dx * dx + dy * dy);
+        if (length > 0) { dx /= length; dy /= length; } else { dx = 1; dy = 0; }
+        of[0] = float(factor * dx * dx); of[1] = float(factor * dx * dy); of[2] = float(factor * dy * dy);
+    }
+};
+struct Unstraight {
+    float* straight;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const { straight[n] = 0; }
+};
 struct Interior {
     Net near; uint8_t* flags;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
@@ -619,7 +685,7 @@ struct NodeSetup {
     double* b; double* diagonal;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         b[n] = 0;
-        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) : 0.) + wallApply<double>(walls, nullptr, n);
+        diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) + wallApply<double>(walls, nullptr, n);
     }
 };
 // The rows [first, last) of one cell as they pull now, added to `fromMatrix` and `fromRight` (to nothing
@@ -677,7 +743,7 @@ template<class T> struct ApplyNodes {
     Net near; const uint8_t* flags; const T* in; Bending bend; Walls walls; bool barrier; T* out;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
-        T total = bend.weight > 0 ? (f & whole ? bendWhole(in, near, n, bend) : bendApply(in, near, n, bend)) : T(0);
+        T total = curveApply(in, near, n, bend, f);
         if (barrier && (f & walled)) total += T(wallApply(walls, in, n));
         out[n] = total;
     }
@@ -737,7 +803,7 @@ struct Smooth {
     const float* in; float* dir; float* out; double* wide;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
-        float applied = bend.weight > 0 ? (f & whole ? bendWhole(in, near, n, bend) : bendApply(in, near, n, bend)) : 0.f;
+        float applied = curveApply(in, near, n, bend, f);
         if (f & walled) applied += float(wallApply(walls, in, n));
         if (f & rowed) for (Index e = touchedStart[slot[n]]; e < touchedStart[slot[n] + 1]; ++e) applied += cellValue[entrySlot[e]];
         const float d = keep * dir[n] + gain * inverse[n] * (rhs[n] - applied), v = in[n] + d;
@@ -819,6 +885,7 @@ template<class B> struct Rung {
     int64_t free = 0, cells = 0, touched = 0;
     Bending bend{};
     Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
+    Array<float> straight;         // the directions of `bend`
     double weight = 0;   // the barrier weight its barrier arrays are for
     double scale = 1;    // the factor on them now
     double largest = 0;  // bound on the eigenvalues of its system over its diagonal
@@ -994,6 +1061,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     auto to = std::make_unique<Rung<B>>();
     to->lattice = from.lattice; to->free = from.free; to->cells = from.cells; to->touched = from.touched;
     to->bend = from.bend; to->layer = backend.upload(from.layer); to->bend.layer = from.bend.layer ? to->layer.data() : nullptr;
+    to->straight = backend.upload(from.straight); to->bend.straight = from.bend.straight ? to->straight.data() : nullptr;
     to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
     to->state->lattice = to->lattice; to->state->active = backend.upload(from.state->active); to->state->x = backend.upload(from.state->x);
@@ -1050,6 +1118,12 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             }
             rung.layer = backend.upload(table);
             rung.bend.layer = rung.layer.data(); rung.bend.sheet = in.lattice.shape[0] * in.lattice.shape[1];
+        }
+        if (options.straight > 0) {
+            if (options.coarse || !in.heights.empty()) throw std::invalid_argument("the winding field's straight direction goes with neither graded layers nor the coarse correction");
+            rung.straight = backend.template array<float>(3 * nodes);
+            backend.each(3 * nodes, Unstraight{rung.straight.data()});
+            rung.bend.straight = rung.straight.data();
         }
         // The least rise is per height at the centre.
         const double flat = in.lattice.flat;
@@ -1197,6 +1271,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 ", last step could lower " + std::to_string(outcome.left) + " of the first");
         };
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
+            // The flattest direction of every node a step can reach, as the field is now.
+            if (options.straight > 0) backend.each(rimmed, around(Straighten{near, x.data(), std::sqrt(options.straight), rung.straight.data()}));
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(rung.cells, CellSetup{cellSplit.data(), cellStart.data() + 1, cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),

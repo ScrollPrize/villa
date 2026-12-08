@@ -94,6 +94,10 @@ struct WindingFieldOptions {
     double bend = 5e-4;        // weight of the curvature of the winding number itself (thin plate): it carries the
                                // field between the samples
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
+    double straight = 0;       // > 0: on top of the curvature above, this factor on the squared second derivative of the
+                               // field along one direction of the X-Y plane per node: the one it is flattest along, taken anew
+                               // from the field at every Newton step. On a slab (X and Y along the sheets) the sheets bend one
+                               // way and stay straight the other, as paper does, and that way can turn from node to node
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent
