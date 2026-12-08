@@ -15,6 +15,20 @@ training pipelines; its Zarr reader and transforms also work with your own data.
   transforms to 2D or 3D inputs while keeping images and labels aligned.
   `CudaLoader` adds GPU transforms and prefetching to a PyTorch DataLoader.
 
+CPU point metadata can share image geometry without allocating an image:
+
+```python
+from vc_reader import transforms as A
+
+geometry = A.Pipeline([A.Transpose(order="xyz"), A.Flip(axes="z", p_axis=1)],
+                      targets={"points": A.Points()})
+mapped = geometry.map_points({"points": points}, shape=(128, 128, 128), seed=42)
+```
+
+`map_points()` uses native geometry for Flip, Rotate90, Transpose, CropPad and
+Affine, with the same seed semantics as CPU/CUDA image processing. Point arrays
+stay on CPU and preserve their NumPy or Torch container type. Label targets use
+nearest-neighbor geometry; image intensity transforms do not change labels.
 
 ### Volume metadata
 
@@ -180,10 +194,11 @@ integer writes. All these operations use float32 on CPU and CUDA.
 | Need | C++ API | Implementation | Python |
 | --- | --- | --- | --- |
 | Augmentation and processing pipelines with seeded replay, on CPU or CUDA ([catalog](#transforms)) | `transforms.hpp`: `transforms::Pipeline`, `Op`, `Sample`, `Plan`, `save_plan`, `load_plan` | `transforms/pipeline.hpp`, `transforms/ops/`, `transforms/cpu/`, `transforms/cuda/` | `vc_reader.transforms` |
-| Device buffers, streams, resident pipelines and batches; how much freed memory the default CUDA pool keeps (all, by default) | `cuda.hpp`: `transforms::cuda::begin_device`, `run_device`, `run_batch`; `cuda_available.hpp`: `cuda::available` | `cuda_buffer.hpp`, `cuda_stream.hpp`, `cuda_pool.hpp`, `transforms/cuda/device_run.hpp` | `cuda.py`: `DeviceArray`, `is_available`, `asarray`, `wrap`, `set_pool_release_threshold`, `pool_release_threshold` |
+| Device buffers, streams, resident pipelines and batches; how much freed memory the default CUDA pool keeps (all, by default) | `cuda.hpp`: `transforms::cuda::begin_device`, `run_device`, `run_batch`; `cuda_available.hpp`: `cuda::available` | `cuda_buffer.hpp`, `cuda_stream.hpp`, `cuda_pool.hpp`, `transforms/cuda/device_run.hpp` | `cuda.py`: `DeviceArray`, `is_available`, `asarray`, `wrap`, `set_pool_release_threshold`, `pool_release_threshold`, `pool_stats` |
 | PyTorch GPU transforms and prefetching; masked normalization; differentiable structure tensors | `transforms.hpp`: `StructureTensor` (component cotangent via `gradient`) | `transforms/` | `torch.py`: `CudaLoader`, `structure_tensor`; direct calls `A.Normalize(...).batch` |
 | Pavel/Gaussian structure components, directions; Euclidean distances; Hessian ridge responses | `transforms.hpp`: `StructureTensor`, `DistanceTransform`, `Ridges` | `transforms/cpu/`, `transforms/cuda/` | `transforms.StructureTensor`, `DistanceTransform`, `Ridges` |
 | Coherence-enhancing diffusion of a single image or volume, on CPU or CUDA | `transforms.hpp`: `CoherenceEnhancingDiffusion` | `transforms/cpu/coherence_enhancing_diffusion.hpp`, `transforms/cuda/coherence_enhancing_diffusion.cu` | `transforms.CoherenceEnhancingDiffusion` |
+| Self-supervised patch-lattice views: 48 signed axis orientations, token support, teacher/student crop placement, oriented token correspondence, random or 3D multiblock token masks, masked-cell fill. Support, correspondence and fill run on CPU or CUDA; placement and masks are sequential host code | `views.hpp`: `views::orientation`, `drawOrientations`, `tokenSupport`, `planViewSets`, `correspondence`, `patchMasks`, `maskPatchCells`, `views::cuda::` | `views/` | `views.py`: `orientation`, `draw_orientations`, `token_support`, `plan_view_sets`, `correspondence`, `patch_masks`, `mask_patch_cells` |
 
 ### Shared primitives
 
@@ -193,6 +208,7 @@ included as `vc_reader/native/<file>`. They have no stability guarantee beyond t
 | Need | File |
 | --- | --- |
 | Tie rules for rounding coordinates and values | `rounding.hpp` |
+| Counter-based SplitMix64 stream for seeded draws on CPU and CUDA | `splitmix.hpp` |
 | Bilinear, trilinear and masked interpolation; corner weights | `sampling_math.hpp`, `sample_point.hpp` |
 | Numpy typestrs and element types; encoding element values | `element_type.hpp`, `element_value.hpp` |
 | Symmetric eigendecomposition | `symmetric_eigen.hpp` |
@@ -469,6 +485,9 @@ Rotate, translate and scale the volume, applying the same geometry to images and
 
 ```python
 A.Affine(degrees=5, translate=2, scale=0.95)
+# Resize each spatial axis with voxel-center alignment (Y,X or Z,Y,X).
+A.Affine(shape=target_shape, border=True,
+         scale_factors=[out / size for out, size in zip(target_shape, input_shape)])
 ```
 
 | CPU | CUDA uploaded | CUDA resident | Uploaded speedup | Resident speedup |
@@ -762,6 +781,21 @@ A.FDA(reference=reference, blend=1, fraction=0.1)
 | Z slice · YX plane | Y slice · ZX plane | X slice · ZY plane |
 | :---: | :---: | :---: |
 | [![FDA: original and transformed Z slices](docs/transforms/previews/FDA-z.webp)](docs/transforms/previews/FDA-z.webp) | [![FDA: original and transformed Y slices](docs/transforms/previews/FDA-y.webp)](docs/transforms/previews/FDA-y.webp) | [![FDA: original and transformed X slices](docs/transforms/previews/FDA-x.webp)](docs/transforms/previews/FDA-x.webp) |
+
+A named reference target supports a different style crop per sample, including
+CUDA tensors passed to `Pipeline.batch()`:
+
+```python
+pipeline = A.Pipeline(
+    [A.FDA("style", blend=(0.1, 0.3), fraction=0.05, on="image")],
+    targets={"image": A.Image(valid=None), "style": A.ScalarField()},
+    backend="cuda",
+)
+result = pipeline.batch({"image": crops, "style": reference_crops}, seeds=seeds)
+```
+
+Spatial dimensions must match; reference channels must be one or match the image.
+`on="image"` keeps the reference unchanged. CUDA references stay on device.
 
 </details>
 
@@ -1203,6 +1237,12 @@ A.PixelDistributionAdaptation(reference=reference, blend=1, mode='standard')
 | Z slice · YX plane | Y slice · ZX plane | X slice · ZY plane |
 | :---: | :---: | :---: |
 | [![PixelDistributionAdaptation: original and transformed Z slices](docs/transforms/previews/PixelDistributionAdaptation-z.webp)](docs/transforms/previews/PixelDistributionAdaptation-z.webp) | [![PixelDistributionAdaptation: original and transformed Y slices](docs/transforms/previews/PixelDistributionAdaptation-y.webp)](docs/transforms/previews/PixelDistributionAdaptation-y.webp) | [![PixelDistributionAdaptation: original and transformed X slices](docs/transforms/previews/PixelDistributionAdaptation-x.webp)](docs/transforms/previews/PixelDistributionAdaptation-x.webp) |
+
+`reference` can also name a sample target, as in
+`A.PixelDistributionAdaptation("style", blend=(0.1, 0.3), on="image")`.
+Declare `style` as `ScalarField()` and pass a crop with matching spatial shape
+and one or matching image channels. CPU and CUDA support named references;
+`Pipeline.batch()` keeps CUDA reference crops and their statistics on device.
 
 </details>
 
