@@ -1,19 +1,22 @@
 """Offline 2-view geometric consensus pseudo-GT sheet generator from a trained AtlasSurfaceModel.
 
 For each pre-cached 224^3 unlabeled CT block:
-  1. View 1: runs `infer_cube_all_windings` on the center 192^3 crop (offset 16, 16, 16).
-  2. View 2: applies a non-trivial 3D flip + axis permutation and a shifted 192^3 crop inside
-     the 224^3 block, runs `infer_cube_all_windings`, and maps decoded meshes back to 224^3 coords.
-  3. Consensus filter: keeps only vertices where View 1 and View 2 agree to <= `max_view_dist`
-     (default 1.25 vx) with aligned normals (`|n1 . n2| >= 0.90`) and `band_p >= 0.55`, averages
+  1. View 1: center 192^3 crop (offset 16, 16, 16).
+  2. View 2: non-trivial 3D flip + axis permutation + shifted 192^3 crop inside 224^3.
+  3. Batched compiled eval: encodes `blocks_per_batch * 2` views in a single `torch.compile`-d
+     `encode_cube` call (default `blocks_per_batch=2` -> `B=4` views), discovers windings per
+     view, and decodes all windings across all views in ONE batched `decode_windings` call.
+  4. Consensus filter: keeps only vertices where View 1 and View 2 agree to <= `max_view_dist`
+     (default 1.25 vx) with aligned normals (`|n1 . n2| >= 0.90`) and `band_p >= 0.50`, averages
      matched coordinates for sub-voxel precision, rejects small fragments (`< min_verts`), and
      enforces strict non-overlap (`>= min_sheet_sep` vx) across all accepted sheets.
-  4. Saves compact `.npz` files (`pts_zyx` float16/float32, `valid` bool) in 224^3 block coordinates
-     plus a `pseudo_manifest.json` directly consumable by `JointAtlasDataset`.
+  5. Async background threads write compact `.npz` files (`pts_zyx` float16, `valid` bool) in
+     224^3 block coords plus per-rank `shard_rank*.json` merged into `pseudo_manifest.json`.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import time
 from pathlib import Path
@@ -21,9 +24,22 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
+from torch.utils.data import DataLoader, Dataset
 
-from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import grid_normals_torch
+from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import (
+    discover_windings_in_cube,
+    grid_normals_torch,
+)
 from vesuvius.neural_tracing.winding_models.atlas_surface.model import AtlasSurfaceModel
+
+
+# Deterministic diverse View-2 transforms (flips + axis perms + shifted offsets inside 224^3)
+_VIEW2_SPECS: list[tuple[tuple[bool, bool, bool], tuple[int, int, int], tuple[int, int, int]]] = [
+    ((True, False, False), (1, 2, 0), (4, 28, 12)),
+    ((False, True, False), (2, 0, 1), (28, 4, 20)),
+    ((False, False, True), (0, 2, 1), (8, 24, 28)),
+    ((True, True, False), (2, 1, 0), (24, 8, 4)),
+]
 
 
 def _invert_3d_sym_pts(
@@ -43,25 +59,46 @@ def _invert_3d_sym_pts(
     return p
 
 
-@torch.no_grad()
-def _extract_view_sheets(
-    model: AtlasSurfaceModel,
-    ct_192: np.ndarray,
-    device: torch.device,
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
-    """Run unprompted inference on one 192^3 cube -> (pts_33, val_33, norm_33, band_p_3d)."""
-    ct_t = torch.from_numpy(np.ascontiguousarray(ct_192)).to(device)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        inf = model.infer_cube_all_windings(ct_t, residual_pass=False)
-    band_p = inf["enc"]["band_p"][0, 0].float()
-    pred = inf["pred"]
-    if pred is None or pred["pts_33"].shape[0] == 0:
-        return None, None, None, band_p
-    pts = pred["pts_33"].float()
-    val = pred["valid_33"].float().sigmoid() > 0.5
-    fb_n = torch.stack([w["frame_zyx"][2] for w in inf["windings"]], dim=0).to(device=device, dtype=torch.float32)
-    nrms = grid_normals_torch(pts, fb_n, valid=val)
-    return pts, val, nrms, band_p
+class _BlockPairDataset(Dataset):
+    """Prefetches 224^3 unlabeled blocks and prepares (View-1, View-2) 192^3 uint8 crops off-GPU."""
+
+    def __init__(self, indexed_items: list[tuple[int, dict]]):
+        self.items = indexed_items
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict | None:
+        global_i, item = self.items[idx]
+        ct_path = Path(item["path"])
+        if not ct_path.is_file():
+            return None
+        blk = np.load(ct_path)
+        if blk.shape != (224, 224, 224):
+            return None
+        ct1 = np.ascontiguousarray(blk[16:208, 16:208, 16:208], dtype=np.uint8)
+        flips, perm, off2 = _VIEW2_SPECS[global_i % len(_VIEW2_SPECS)]
+        ct2 = blk[off2[0] : off2[0] + 192, off2[1] : off2[1] + 192, off2[2] : off2[2] + 192]
+        flip_axes = tuple(ax for ax, fl in enumerate(flips) if fl)
+        if flip_axes:
+            ct2 = np.flip(ct2, axis=flip_axes)
+        if perm != (0, 1, 2):
+            ct2 = np.transpose(ct2, perm)
+        ct2 = np.ascontiguousarray(ct2, dtype=np.uint8)
+        return {
+            "global_i": global_i,
+            "ct_path": str(ct_path),
+            "scroll": item.get("scroll", "unlabeled"),
+            "ct1": torch.from_numpy(ct1),
+            "ct2": torch.from_numpy(ct2),
+            "flips": flips,
+            "perm": perm,
+            "off2": off2,
+        }
+
+
+def _collate_keep_valid(batch: list[dict | None]) -> list[dict]:
+    return [b for b in batch if b is not None]
 
 
 @torch.no_grad()
@@ -212,12 +249,24 @@ def build_two_view_consensus_sheets(
     return pts_np, val_np, stats
 
 
+def _save_npz(path: Path, pts_f16: np.ndarray, val_b: np.ndarray, compress: bool) -> None:
+    if compress:
+        np.savez_compressed(path, pts_zyx=pts_f16, valid=val_b)
+    else:
+        np.savez(path, pts_zyx=pts_f16, valid=val_b)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ckpt", type=Path, required=True, help="Trained v3 joint checkpoint (e.g. ckpt_017000.pt)")
     ap.add_argument("--manifest", type=Path, required=True, help="Input unlabeled_crops_224/manifest.json")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for .npz sheets + pseudo_manifest.json")
-    ap.add_argument("--max-crops", type=int, default=3000, help="Total number of 224^3 crops to pseudo-label (strided)")
+    ap.add_argument("--max-crops", type=int, default=0, help="Total 224^3 crops to process (0 = ALL crops in manifest)")
+    ap.add_argument("--blocks-per-batch", type=int, default=2, help="Blocks per GPU forward (2 -> B=4 views; keep <=2 for int32 3D conv)")
+    ap.add_argument("--workers", type=int, default=4, help="DataLoader CPU prefetch workers per rank")
+    ap.add_argument("--max-candidates", type=int, default=24000, help="Band voxel budget in discover_windings_in_cube")
+    ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile on eval encode_cube")
+    ap.add_argument("--compress", action="store_true", help="Use gzip np.savez_compressed instead of uncompressed np.savez")
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--world", type=int, default=1)
     ap.add_argument("--min-sheets", type=int, default=3, help="Skip crops with fewer than this many consensus sheets")
@@ -233,7 +282,17 @@ def main() -> None:
             merged.extend(json.loads(sf.read_text()))
         out_m = args.out_dir / "pseudo_manifest.json"
         out_m.write_text(json.dumps({"block_size": 224, "side": 192, "items": merged}, indent=2))
-        print(f"Merged {len(merged)} pseudo-labeled crops -> {out_m}", flush=True)
+        if merged:
+            avg_s = float(np.mean([it["num_sheets"] for it in merged]))
+            avg_v = float(np.mean([it["mean_verts"] for it in merged]))
+            avg_a = float(np.mean([it["mean_agree_vx"] for it in merged]))
+            print(
+                f"Merged {len(merged)} pseudo-labeled crops -> {out_m} "
+                f"(avg_sheets={avg_s:.1f}, avg_verts={avg_v:.0f}, avg_agree={avg_a:.3f}vx)",
+                flush=True,
+            )
+        else:
+            print(f"Merged 0 pseudo-labeled crops -> {out_m}", flush=True)
         return
 
     src_m = json.loads(args.manifest.read_text())
@@ -246,7 +305,8 @@ def main() -> None:
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    # Keep cudnn.benchmark=False: variable winding count M across crops otherwise triggers multi-second autotune stalls!
+    torch.backends.cudnn.benchmark = False
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cfg = ck.get("cfg", {})
@@ -264,6 +324,12 @@ def main() -> None:
         refine_channels=int(cfg.get("refine_channels", 160)),
         refine_dilations=tuple(int(d) for d in cfg.get("refine_dilations", (1, 2, 4, 1))),
         use_local_normal_input=bool(cfg.get("use_local_normal_input", True)),
+        use_local_refine_frame=bool(cfg.get("use_local_refine_frame", False)),
+        use_pooled_kv_deformable=bool(cfg.get("use_pooled_kv_deformable", False)),
+        use_cross_sheet_attn=bool(cfg.get("use_cross_sheet_attn", False)),
+        coarse_span_scale=float(cfg.get("coarse_span_scale", 1.0)),
+        embed_dim=int(cfg.get("embed_dim", 32)),
+        half_res_winding_heads=bool(cfg.get("half_res_winding_heads", False)),
         token_refine_dilations=tuple(int(d) for d in cfg.get("token_refine_dilations", ())),
         freeze_encoder=True,
     ).to(device)
@@ -276,96 +342,194 @@ def main() -> None:
                 pmap[kc].data.copy_(v.to(device))
     model.enable_channels_last_3d()
     model.eval()
-    print(f"[rank {args.rank}/{args.world}] Loaded {args.ckpt} (step={ck.get('step')}), processing {len(my_items)} crops...", flush=True)
 
-    # Deterministic diverse View-2 transforms (flips + axis perms + shifted offsets inside 224^3)
-    view2_specs = [
-        ((True, False, False), (1, 2, 0), (4, 28, 12)),
-        ((False, True, False), (2, 0, 1), (28, 4, 20)),
-        ((False, False, True), (0, 2, 1), (8, 24, 28)),
-        ((True, True, False), (2, 1, 0), (24, 8, 4)),
-    ]
+    encode_fn = model._encode_cube_impl if args.no_compile else torch.compile(model._encode_cube_impl)
+    b_per = max(1, int(args.blocks_per_batch))
+    loader = DataLoader(
+        _BlockPairDataset(my_items),
+        batch_size=b_per,
+        shuffle=False,
+        num_workers=max(0, int(args.workers)),
+        collate_fn=_collate_keep_valid,
+        prefetch_factor=2 if int(args.workers) > 0 else None,
+        persistent_workers=False,
+    )
+    print(
+        f"[rank {args.rank}/{args.world}] Loaded {args.ckpt} (step={ck.get('step')}), "
+        f"processing {len(my_items)} crops (blocks_per_batch={b_per}, compile={not args.no_compile})...",
+        flush=True,
+    )
 
-    kept_records = []
+    kept_records: list[dict] = []
     tot_raw = tot_kept = tot_agree = 0.0
+    processed = 0
+    next_log = 100
+    off1 = (16, 16, 16)
+    off1_t = torch.tensor(off1, device=device, dtype=torch.float32)
+
+    writer_pool = ThreadPoolExecutor(max_workers=2)
+    pending_writes: list[Future] = []
     t0 = time.time()
+    t_warm: float | None = None
 
-    for local_i, (global_i, item) in enumerate(my_items):
-        ct_path = Path(item["path"])
-        if not ct_path.is_file():
+    for batch_items in loader:
+        if not batch_items:
             continue
-        blk = np.load(ct_path)
-        if blk.shape != (224, 224, 224):
-            continue
+        nb = len(batch_items)
+        # Stack [v1_0, v2_0, v1_1, v2_1, ...] -> (2*nb, 192, 192, 192)
+        views_ct = []
+        for it in batch_items:
+            views_ct.append(it["ct1"])
+            views_ct.append(it["ct2"])
+        ct_batch = torch.stack(views_ct, dim=0).to(device, non_blocking=True)
 
-        # View 1: center 192^3 crop
-        off1 = (16, 16, 16)
-        ct1 = blk[16:208, 16:208, 16:208]
-        p1, v1, n1, b1 = _extract_view_sheets(model, ct1, device)
-        if p1 is None or v1 is None or n1 is None:
-            continue
+        # Pad trailing short batch to fixed B = 2*b_per so torch.compile never recompiles on tail
+        real_views = ct_batch.shape[0]
+        if real_views < 2 * b_per and not args.no_compile:
+            pad = ct_batch[-1:].expand(2 * b_per - real_views, -1, -1, -1)
+            ct_in = torch.cat((ct_batch, pad), dim=0)
+        else:
+            ct_in = ct_batch
 
-        # View 2: shifted + flipped + permuted 192^3 crop
-        flips, perm, off2 = view2_specs[global_i % len(view2_specs)]
-        ct2 = blk[off2[0] : off2[0] + 192, off2[1] : off2[1] + 192, off2[2] : off2[2] + 192]
-        flip_axes = tuple(ax for ax, fl in enumerate(flips) if fl)
-        if flip_axes:
-            ct2 = np.flip(ct2, axis=flip_axes)
-        if perm != (0, 1, 2):
-            ct2 = np.transpose(ct2, perm)
-        p2, v2, n2, _ = _extract_view_sheets(model, ct2, device)
-        if p2 is None or v2 is None or n2 is None:
-            continue
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            enc = encode_fn(ct_in)
+            if t_warm is None:
+                # Start steady-state throughput timer after the first compiled batch
+                torch.cuda.synchronize()
+                t_warm = time.time()
 
-        # Map View-1 and View-2 back to shared 224^3 block coords
-        p1_224 = p1 + torch.tensor(off1, device=device, dtype=torch.float32)[None, None, None, :]
-        p2_un = _invert_3d_sym_pts(p2, 192, flips, perm)
-        p2_224 = p2_un + torch.tensor(off2, device=device, dtype=torch.float32)[None, None, None, :]
-        # Invert symmetry on View-2 normals (sign-invariant; only permute + flip sign)
-        inv_perm = [0, 0, 0]
-        for new_ax, old_ax in enumerate(perm):
-            inv_perm[old_ax] = new_ax
-        n2_un = n2[..., inv_perm].clone()
-        for ax, fl in enumerate(flips):
-            if fl:
-                n2_un[..., ax] = -n2_un[..., ax]
+            # Discover windings for every real view, then batch ALL views into ONE decode_windings call
+            view_windings: list[list[dict[str, torch.Tensor]]] = []
+            all_cidx, all_anc, all_frm, all_phi, all_emb = [], [], [], [], []
+            view_slices: list[tuple[int, int]] = []
+            cursor = 0
+            d_sz, h_sz, w_sz = enc["band_p"].shape[2:]
+            emb_raw = enc["embedding"]
+            half_emb = emb_raw.shape[2:] != (d_sz, h_sz, w_sz)
 
-        pts_np, val_np, st = build_two_view_consensus_sheets(
-            p1_224, v1, n1, b1, off1, p2_224, v2, n2_un,
-            max_view_dist=args.max_view_dist, min_verts=args.min_verts,
-        )
-        tot_raw += st["raw"]
-        tot_kept += st["kept"]
-        if pts_np.shape[0] >= args.min_sheets:
-            tot_agree += st.get("mean_agree_vx", 0.0)
-            npz_path = args.out_dir / f"pseudo_{global_i:05d}.npz"
-            np.savez_compressed(
-                npz_path,
-                pts_zyx=pts_np.astype(np.float16),
-                valid=val_np.astype(np.bool_),
+            for vi in range(real_views):
+                if half_emb:
+                    emb_3d = F.normalize(
+                        F.interpolate(emb_raw[vi : vi + 1].float(), size=(d_sz, h_sz, w_sz), mode="trilinear", align_corners=False),
+                        dim=1,
+                        eps=1e-6,
+                    )[0]
+                else:
+                    emb_3d = emb_raw[vi]
+                ws = discover_windings_in_cube(
+                    enc["band_p"][vi, 0],
+                    enc["normal_zyx"][vi],
+                    emb_3d,
+                    enc["phase"][vi, 0],
+                    max_candidates=args.max_candidates,
+                )
+                view_windings.append(ws)
+                n_w = len(ws)
+                view_slices.append((cursor, cursor + n_w))
+                cursor += n_w
+                if n_w > 0:
+                    all_cidx.append(torch.full((n_w,), vi, dtype=torch.long, device=device))
+                    all_anc.append(torch.stack([w["anchor_zyx"] for w in ws], dim=0))
+                    all_frm.append(torch.stack([w["frame_zyx"] for w in ws], dim=0))
+                    all_phi.append(torch.stack([w["phi_m"] for w in ws], dim=0))
+                    all_emb.append(torch.stack([w["emb_m"] for w in ws], dim=0))
+
+            if cursor == 0:
+                processed += nb
+                continue
+
+            pred_all = model.decode_windings(
+                enc,
+                torch.cat(all_cidx, dim=0),
+                torch.cat(all_anc, dim=0),
+                torch.cat(all_frm, dim=0),
+                torch.cat(all_phi, dim=0),
+                torch.cat(all_emb, dim=0),
             )
-            kept_records.append({
-                "scroll": item.get("scroll", "unlabeled"),
-                "ct_path": str(ct_path),
-                "sheets_path": str(npz_path),
-                "num_sheets": int(pts_np.shape[0]),
-                "mean_verts": round(st.get("mean_verts", 0.0), 1),
-                "mean_agree_vx": round(st.get("mean_agree_vx", 0.0), 3),
-            })
 
-        if (local_i + 1) % 50 == 0 or (local_i + 1) == len(my_items):
-            dt = max(time.time() - t0, 1e-3)
+        pts_all = pred_all["pts_33"].float()
+        val_all = pred_all["valid_33"].float().sigmoid() > 0.5
+        band_all = enc["band_p"][:, 0].float()
+
+        for bi, it in enumerate(batch_items):
+            v1_i = 2 * bi
+            v2_i = 2 * bi + 1
+            s1_a, s1_b = view_slices[v1_i]
+            s2_a, s2_b = view_slices[v2_i]
+            processed += 1
+            if s1_b <= s1_a or s2_b <= s2_a:
+                continue
+
+            p1 = pts_all[s1_a:s1_b]
+            v1 = val_all[s1_a:s1_b]
+            fb1 = torch.stack([w["frame_zyx"][2] for w in view_windings[v1_i]], dim=0).to(device=device, dtype=torch.float32)
+            n1 = grid_normals_torch(p1, fb1, valid=v1)
+
+            p2 = pts_all[s2_a:s2_b]
+            v2 = val_all[s2_a:s2_b]
+            fb2 = torch.stack([w["frame_zyx"][2] for w in view_windings[v2_i]], dim=0).to(device=device, dtype=torch.float32)
+            n2 = grid_normals_torch(p2, fb2, valid=v2)
+
+            flips = it["flips"]
+            perm = it["perm"]
+            off2 = it["off2"]
+
+            p1_224 = p1 + off1_t[None, None, None, :]
+            p2_un = _invert_3d_sym_pts(p2, 192, flips, perm)
+            p2_224 = p2_un + torch.tensor(off2, device=device, dtype=torch.float32)[None, None, None, :]
+            inv_perm = [0, 0, 0]
+            for new_ax, old_ax in enumerate(perm):
+                inv_perm[old_ax] = new_ax
+            n2_un = n2[..., inv_perm].clone()
+            for ax, fl in enumerate(flips):
+                if fl:
+                    n2_un[..., ax] = -n2_un[..., ax]
+
+            pts_np, val_np, st = build_two_view_consensus_sheets(
+                p1_224, v1, n1, band_all[v1_i], off1, p2_224, v2, n2_un,
+                max_view_dist=args.max_view_dist, min_verts=args.min_verts,
+            )
+            tot_raw += st["raw"]
+            tot_kept += st["kept"]
+            if pts_np.shape[0] >= args.min_sheets:
+                tot_agree += st.get("mean_agree_vx", 0.0)
+                npz_path = args.out_dir / f"pseudo_{it['global_i']:05d}.npz"
+                pending_writes.append(
+                    writer_pool.submit(_save_npz, npz_path, pts_np.astype(np.float16), val_np.astype(np.bool_), args.compress)
+                )
+                kept_records.append({
+                    "scroll": it["scroll"],
+                    "ct_path": it["ct_path"],
+                    "sheets_path": str(npz_path),
+                    "num_sheets": int(pts_np.shape[0]),
+                    "mean_verts": round(st.get("mean_verts", 0.0), 1),
+                    "mean_agree_vx": round(st.get("mean_agree_vx", 0.0), 3),
+                })
+
+        # Drain completed futures so memory stays bounded
+        if len(pending_writes) > 64:
+            for fut in pending_writes[:32]:
+                fut.result()
+            pending_writes = pending_writes[32:]
+
+        if processed >= next_log or processed >= len(my_items):
+            dt = max(time.time() - (t_warm or t0), 1e-3)
             n_k = max(len(kept_records), 1)
             print(
-                f"[rank {args.rank}] {local_i+1}/{len(my_items)} | kept={len(kept_records)} "
-                f"| avg_sheets={tot_kept/max(local_i+1,1):.1f}/{tot_raw/max(local_i+1,1):.1f} "
-                f"| agree={tot_agree/n_k:.2f}vx | {(local_i+1)/dt:.2f} blk/s",
+                f"[rank {args.rank}] {processed}/{len(my_items)} | kept={len(kept_records)} "
+                f"| avg_sheets={tot_kept/max(processed,1):.1f}/{tot_raw/max(processed,1):.1f} "
+                f"| agree={tot_agree/n_k:.2f}vx | {max(processed - b_per, 1)/dt:.2f} blk/s",
                 flush=True,
             )
+            next_log += 100
+
+    for fut in pending_writes:
+        fut.result()
+    writer_pool.shutdown(wait=True)
 
     shard_path = args.out_dir / f"shard_rank{args.rank}.json"
     shard_path.write_text(json.dumps(kept_records, indent=2))
-    print(f"[rank {args.rank}] Done: saved {len(kept_records)} crops -> {shard_path}", flush=True)
+    print(f"[rank {args.rank}] Done: saved {len(kept_records)} crops -> {shard_path} (total {time.time()-t0:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":
