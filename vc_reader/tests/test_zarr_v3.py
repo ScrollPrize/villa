@@ -3717,7 +3717,8 @@ class V3RemoteTests(RemoteFixtureCase):
         crop then misses offline. The batched read sends its last request to the shard after the
         third group's lookup, so it fails with HTTP 412 too. The chunks it fetched before stay
         cached, but the crop it leaves is not complete offline. Repeating the crop on the same
-        reader then has to request: it reads the shard's new index, as a new reader would."""
+        reader fails as well: the reader keeps the index the failed read used and requests the
+        missing chunk against it, without reading the shard's new index."""
         target = 32
         for kind in ('memory', 'slab', 'mmap'):
             with self.subTest(kind=kind):
@@ -3730,7 +3731,7 @@ class V3RemoteTests(RemoteFixtureCase):
 
                 def hook(handler):
                     if handler.path == f'/{name}/c/0/0/0':
-                        requests.append(handler.headers.get('Range'))
+                        requests.append((handler.headers.get('Range'), handler.headers.get('If-Match')))
                     return hold(handler)
 
                 self.server.request_hook = hook
@@ -3764,16 +3765,76 @@ class V3RemoteTests(RemoteFixtureCase):
                                     old += 1
                                 self.assertGreaterEqual(old, 2)  # chunks fetched before the failure stay cached
                         del requests[:]
-                        try:
-                            out = reader.read_many(selections)
-                        except RuntimeError:
-                            pass
-                        else:  # the same reader repeats the crop only with a request
-                            self.assertNotEqual(requests, [])
-                            del out
+                        with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                            reader.read_many(selections)
+                        self.assertNotEqual(requests, [])
+                        self.assertTrue(all(tag for _, tag in requests))  # payload ranges only, no index read
                 finally:
                     release.set()
                     self.server.request_hook = None
+
+    def test_reader_keeps_the_index_a_shard_change_failed(self):
+        """A read that a shard change fails leaves its reader on the index that read used, so
+        repeating the read on the same reader fails again and reads no index. 'visited': the
+        reader read half of the crop before the shard was replaced, so the crop's first range
+        fails. 'retained': the reader kept the shard's index from an earlier visit; the crop's
+        first two ranges are accepted and paused, the shard is replaced, and the shard's last
+        range fails after the read has used the first two."""
+        chunks = 64
+        for kind in ('memory', 'slab'):
+            for case in ('visited', 'retained'):
+                with self.subTest(kind=kind, case=case):
+                    name = f'keep-failed-index-{kind}-{case}'
+                    shards = 2 if case == 'retained' else 1
+                    data = np.empty((4, 4, 4 * chunks * shards), dtype=np.uint8)
+                    for i in range(chunks * shards):
+                        data[:, :, 4 * i:4 * i + 4] = i % 251 + 1
+                    write_custom_shard_array(self.root / name, data, (4, 4, 4), (4, 4, 4 * chunks))
+                    write_custom_shard_array(self.root / (name + '-new'), (data % 250) + 2, (4, 4, 4),
+                                             (4, 4, 4 * chunks))
+                    replacement = (self.root / (name + '-new') / 'c/0/0/0').read_bytes()
+                    url = self.url + '/' + name
+                    memory = MemoryCache(64 << 20) if kind == 'memory' else None
+                    requests = []
+
+                    def record(handler):
+                        if handler.path == f'/{name}/c/0/0/0':
+                            requests.append((handler.headers.get('Range'), handler.headers.get('If-Match')))
+                        return False
+
+                    crop = [np.s_[:, :, 4 * i:4 * i + 4] for i in range(32 if case == 'visited' else 33)]
+                    release = threading.Event()
+                    try:
+                        with self._open_cached(url, kind, self.cache / name, memory, 1) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as pool:
+                            if case == 'visited':
+                                self.server.request_hook = record
+                                reader.read_many(crop[:16])
+                                (self.root / name / 'c/0/0/0').write_bytes(replacement)
+                                with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                    reader.read_many(crop)
+                            else:
+                                reader[:, :, 160:164]  # shard 0, outside the crop
+                                reader[:, :, 4 * chunks:4 * chunks + 4]  # shard 1: shard 0's index is retained
+                                held = threading.Event()
+                                hold = self._hold_accepted_bodies(name, 2, held, release)
+                                self.server.request_hook = lambda handler: record(handler) or hold(handler)
+                                read = pool.submit(reader.read_many, crop)
+                                self.assertTrue(held.wait(timeout=10))
+                                (self.root / name / 'c/0/0/0').write_bytes(replacement)
+                                release.set()
+                                with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                    read.result(timeout=10)
+                                self.server.request_hook = record
+                            for _ in range(2):
+                                del requests[:]
+                                with self.assertRaisesRegex(RuntimeError, '412|changed'):
+                                    reader.read_many(crop)
+                                self.assertNotEqual(requests, [])
+                                self.assertTrue(all(tag for _, tag in requests))  # no index read
+                    finally:
+                        release.set()
+                        self.server.request_hook = None
 
     def test_batched_read_serves_compatible_late_fills_while_the_shard_is_denied(self):
         """The unchanged shard: the 33rd chunk is cached by another reader while the first two

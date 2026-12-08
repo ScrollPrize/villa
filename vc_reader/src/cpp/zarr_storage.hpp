@@ -337,7 +337,10 @@ private:
                 return result;
             } catch (const RetryShardRange&) {
                 ticket = consume_session_refresh(path, lookup.index, session);
-                if (ticket.action == RefreshAction::Abort) throw;
+                if (ticket.action == RefreshAction::Abort) {
+                    keep_failed_index(path, lookup.index);
+                    throw;
+                }
                 force_refresh = (ticket.action == RefreshAction::ForceRefresh);
             }
         }
@@ -844,7 +847,11 @@ private:
                 deliver(slot, BatchChunkResult{true, std::move(chunk_body), nullptr, rev});
             };
             auto handle_retry = [&](std::size_t inner, std::size_t slot, std::exception_ptr err) {
-                if (is_session_committed(path, lookup.index, session)) { deliver(slot, BatchChunkResult{false, {}, std::move(err), {}}); return; }
+                if (is_session_committed(path, lookup.index, session)) {
+                    keep_failed_index(path, lookup.index);
+                    deliver(slot, BatchChunkResult{false, {}, std::move(err), {}});
+                    return;
+                }
                 std::lock_guard lock(retry_mutex);
                 retry_items.push_back({inner, slot, std::move(err)});
             };
@@ -884,6 +891,7 @@ private:
             if (retry_items.empty()) return;
             if (local_refreshes >= max_shard_refreshes ||
                 (ticket = consume_session_refresh(path, lookup.index, session)).action == RefreshAction::Abort) {
+                keep_failed_index(path, lookup.index);
                 for (auto& item : retry_items) deliver(item.slot, BatchChunkResult{false, {}, std::move(item.error), {}});
                 return;
             }
@@ -962,9 +970,38 @@ private:
     [[noreturn]] void changed_shard(const std::string& path, const IndexLookup& lookup,
                                     bool can_retry, const HttpRangeChanged& error)
     {
+        if (!can_retry) {
+            keep_failed_index(path, lookup.index);
+            throw error;
+        }
         evict_shard(path, lookup.index);
-        if (can_retry) throw RetryShardRange(error.what());
-        throw error;
+        throw RetryShardRange(error.what());
+    }
+
+    static std::size_t index_cost(const std::string& path, const IndexData& index)
+    {
+        return index.bytes.capacity() + index.etag.capacity() + index.modified.capacity() + 2 * path.capacity() +
+               sizeof(IndexData);
+    }
+
+    // A shard change that fails a read leaves the index that read used as the reader's current index of the
+    // shard: the reader's later reads of the shard request their payloads against it and fail as well, until
+    // the reader looks up another shard. Forgetting it would let a later read of this reader fetch the shard's
+    // new revision next to the chunks cached from the revision the failed read used.
+    void keep_failed_index(const std::string& path, const std::shared_ptr<const IndexData>& failed)
+    {
+        if (!failed || failed->bytes.capacity() > retained_index_bytes) return;
+        std::lock_guard lock(index_mutex_);
+        const auto* cached = indexes_.peek(path);
+        if (cached && (*cached)->epoch > failed->epoch) return;  // a later lookup already holds a newer index
+        if (!cached || cached->get() != failed.get()) {
+            const auto cost = index_cost(path, *failed);
+            indexes_.erase(path);
+            indexes_.set_limit(std::max(retained_index_bytes, cost));
+            indexes_.put(path, failed, cost);
+        }
+        failed->evicted = false;
+        active_fresh_ = ActiveFreshVisit{path, failed, failed->epoch};
     }
 
     void read_shard_range(const std::string& path, const IndexLookup& lookup,
@@ -1135,8 +1172,7 @@ private:
                         indexes_.erase(path);
                 } else {
                     const auto index_bytes = fetched->bytes.capacity();
-                    const auto cost = index_bytes + fetched->etag.capacity() +
-                                      fetched->modified.capacity() + 2 * path.capacity() + sizeof(IndexData);
+                    const auto cost = index_cost(path, *fetched);
                     const auto* existing = indexes_.peek(path);
                     if (index_bytes <= retained_index_bytes && (!existing || (*existing)->epoch < my_flight->epoch)) {
                         indexes_.erase(path);

@@ -255,7 +255,10 @@ the other reader served from a cache carries no revision and is used as before.
 A retained index may be refreshed once per shard and read, and only before the
 read has used a chunk of that shard; a shard that changes after that fails the
 read. Ranges already sent with the index that the refresh replaced are read
-again with the refreshed index. Cache entries are trusted as before: these checks cover the payloads a read
+again with the refreshed index. A read that a shard change fails leaves its
+reader on the index it used: the reader's later reads of that shard fail as
+well, until the reader looks up another shard. A new reader reads the shard's
+new index. Cache entries are trusted as before: these checks cover the payloads a read
 fetches or joins, not chunks that other processes or readers cache while it runs,
 so a read is not a consistent snapshot of a shared cache that is being filled
 meanwhile.
