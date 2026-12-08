@@ -249,20 +249,10 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
             std::copy(grid.shape.begin(), grid.shape.end(), in.lattice.shape);
             in.lattice.cell = cell;
-            in.map.assign(active.size(), -1);
-            for (size_t m = 0; m < active.size(); ++m) if (active[m]) {
-                in.map[m] = winding_field::Index(in.dense.size());
-                in.dense.push_back(winding_field::Index(m));
-            }
-            in.nodes = int64_t(in.dense.size());
-            in.neighbour.resize(size_t(in.nodes) * winding_field::sides);
-            objects::parallelFor(inner, inner, [&](size_t worker) {
-                for (int64_t n = in.nodes * int64_t(worker) / int64_t(inner); n < in.nodes * int64_t(worker + 1) / int64_t(inner); ++n)
-                    for (int k = 0; k < winding_field::sides; ++k)
-                        in.neighbour[size_t(n) * winding_field::sides + k] = in.map[in.dense[n] + (k & 1 ? stride[k/2] : -stride[k/2])];
-            });
+            for (size_t m = 0; m < active.size(); ++m) if (active[m]) in.dense.push_back(winding_field::Index(m));
+            in.nodes = grid.nodes();
             WindingFieldLevelReport report;
-            report.cell = cell; report.nodes = grid.nodes(); report.activeNodes = in.nodes;
+            report.cell = cell; report.nodes = grid.nodes(); report.activeNodes = int64_t(in.dense.size());
 
             // A row on the cell of p whose value is pulled into [rowLow, rowHigh].
             std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
@@ -313,15 +303,20 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             // The rows by cell, and the cells transposed: grouped by node so that every node is written by one thread.
             std::vector<winding_field::Index> order(rowBase.size());
             std::iota(order.begin(), order.end(), winding_field::Index(0));
-            std::sort(order.begin(), order.end(), [&](auto a, auto b) { return rowBase[a] != rowBase[b] ? rowBase[a] < rowBase[b] : a < b; });
+            // Within a cell the rows with one wanted value first.
+            const auto ranged = [&](winding_field::Index r) { return in.rowLow[r] != in.rowHigh[r]; };
+            std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+                return rowBase[a] != rowBase[b] ? rowBase[a] < rowBase[b] : ranged(a) != ranged(b) ? ranged(b) : a < b; });
             in.rowCell.resize(rowBase.size());
             for (const auto r : order) {
                 if (in.cellStart.empty() || rowBase[r] != rowBase[in.cellRow.back()]) {
                     in.cellStart.push_back(winding_field::Index(in.cellRow.size()));
-                    for (int c = 0; c < corners; ++c) in.cellNode.push_back(in.map[rowBase[r] + offsets[c]]);
+                    in.cellSplit.push_back(winding_field::Index(in.cellRow.size()));
+                    for (int c = 0; c < corners; ++c) in.cellNode.push_back(winding_field::Index(rowBase[r] + offsets[c]));
                 }
                 in.rowCell[r] = winding_field::Index(in.cellStart.size() - 1);
                 in.cellRow.push_back(r);
+                if (!ranged(r)) in.cellSplit.back() = winding_field::Index(in.cellRow.size());
             }
             in.cellStart.push_back(winding_field::Index(in.cellRow.size()));
             std::vector<winding_field::Index> slots(in.cellNode.size());
@@ -334,7 +329,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 in.entrySlot.push_back(slot);
             }
             in.touchedStart.push_back(winding_field::Index(in.entrySlot.size()));
-            if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = std::move(active); }
+            if (!depth) { field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = active; }
+            in.active = std::move(active);
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
             inputs[index] = std::move(in); out[index] = report;
         });
@@ -366,9 +362,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             out[l].narrowNodes = outcomes[l].narrow; out[l].tightNodes = outcomes[l].tight;
             out[l].residual = outcomes[l].residual; out[l].minRise = outcomes[l].minRise * options.spacing; out[l].converged = outcomes[l].converged; out[l].left = outcomes[l].left;
         }
-        field.values.assign(field.active.size(), 0.);
-        const auto& dense = inputs.back().dense;
-        for (size_t n = 0; n < dense.size(); ++n) field.values[dense[n]] = values[n];
+        field.values = std::move(values);
         tell("values placed");
         return out;
     };

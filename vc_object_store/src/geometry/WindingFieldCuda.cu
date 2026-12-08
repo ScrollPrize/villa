@@ -107,7 +107,7 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
     // The levels with few nodes cost more to run on the device than to solve on one thread.
     constexpr int64_t hostNodes = 2000;
     size_t small = 0;
-    while (small < inputs.size() && inputs[small].nodes <= hostNodes) ++small;
+    while (small < inputs.size() && int64_t(inputs[small].dense.size()) <= hostNodes) ++small;
     HostBackend host{1};
     std::vector<std::unique_ptr<Rung<HostBackend>>> coarse;
     auto values = solveLevels(host, inputs, 0, small, options, outcomes, coarse);
