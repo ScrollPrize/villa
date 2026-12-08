@@ -66,6 +66,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -246,6 +247,10 @@ int run(const std::string& configPath)
         return std::sqrt(squared);
     };
     const Json fieldCfg = cfg.value("field", Json::object());
+    // The device starts up while the samples are read.
+    std::future<void> deviceStart;
+    if (const int device = fieldCfg.value("device", -1); device >= 0)
+        deviceStart = std::async(std::launch::async, [device] { vc::geometry::startWindingFieldDevice(device); });
     // The stored normals are signed inward; the windings rise outward, against them.
     const double rising = -1;
     // The samples solved with: all of the region but the held-out ones; each also gives its strip normal.
@@ -422,6 +427,7 @@ int run(const std::string& configPath)
     fieldOptions.workers = workers;
     Point low, high;
     for (int a = 0; a < 3; ++a) { low[a] = region.center[a] - regionOptions.halfSize; high[a] = region.center[a] + regionOptions.halfSize; }
+    if (deviceStart.valid()) deviceStart.get();
     started = Clock::now();
     const auto field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
                                                        normalXyz, solveNormal, normalWeight,

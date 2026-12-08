@@ -109,6 +109,10 @@ struct WindingFieldOptions {
                                // costs more than it saves
 };
 
+// Starts the CUDA runtime on `device` (most of a second to two, once per process), so that the first
+// solve does not wait for it. Throws in a build without CUDA.
+void startWindingFieldDevice(int device);
+
 struct WindingFieldLevelReport {
     double cell = 0;
     int64_t nodes = 0, activeNodes = 0;  // of the box; with a field

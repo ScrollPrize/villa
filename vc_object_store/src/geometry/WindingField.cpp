@@ -176,6 +176,16 @@ bool WindingField::sample(const Point& p, double& value, Point& gradient) const
     return true;
 }
 
+void startWindingFieldDevice(int device)
+{
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    winding_field::startCuda(device);
+#else
+    (void)device;
+    throw std::runtime_error("this build has no CUDA winding field solve (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+}
+
 WindingField solveWindingField(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                                std::span<const double> boundXyz, std::span<const double> boundLow,
                                std::span<const double> boundHigh, std::span<const double> boundWeight,
