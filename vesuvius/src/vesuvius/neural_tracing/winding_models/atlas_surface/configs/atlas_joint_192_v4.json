@@ -38,7 +38,8 @@
   "curvature_weight_alpha": 1.5,
   "tail_weight": 0.35,
   "tail_frac": 0.15,
-  "spacing_deadzone_frac": 0.15,
+  "spacing_deadzone_frac": 0.05,
+  "reg_weight": 0.25,
   "use_closest_point_fine": true,
   "tangent_weight": 0.05,
   "winding_snap_weight": 0.0,
@@ -87,5 +88,5 @@
   "log_every": 10,
   "val_every": 500,
   "ckpt_every": 1000,
-  "val_on_start": true
+  "val_on_start": false
 }

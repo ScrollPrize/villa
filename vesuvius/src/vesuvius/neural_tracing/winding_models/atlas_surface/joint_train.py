@@ -601,6 +601,7 @@ class _JointDDPModule(nn.Module):
                 l_surf, m_surf = surface_decoder_loss(
                     pred_gt, enc, cube_idx, frame_zyx, gt_pts, gt_valid,
                     spacing=float(cfg["spacing"]),
+                    reg_weight=float(cfg.get("reg_weight", 0.12)),
                     mask_partial_gt_valid=bool(cfg["mask_partial_gt_valid"]),
                     curvature_weight_alpha=float(cfg.get("curvature_weight_alpha", 0.0)),
                     tail_weight=float(cfg.get("tail_weight", 0.0)),
