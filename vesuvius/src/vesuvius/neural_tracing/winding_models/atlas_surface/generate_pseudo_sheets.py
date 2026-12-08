@@ -153,45 +153,54 @@ def build_two_view_consensus_sheets(
         band1_192[None, None], grid1, mode="bilinear", padding_mode="zeros", align_corners=True
     )[0, 0, :, 0, 0].reshape(m1, g, g)
 
-    # Chunked nearest-neighbor lookup from all View-1 vertices to View-2 dense surface points
+    # Batched nearest-neighbor lookup for ALL valid View-1 vertices at once (avoids m1 GPU->CPU syncs)
+    flat_pts = pts1_224[val1]  # (N1, 3)
+    flat_nrm = nrm1[val1]  # (N1, 3)
+    flat_b1 = b1_samp[val1]  # (N1,)
+    if flat_pts.shape[0] < min_verts:
+        return np.zeros((0, g, g, 3), dtype=np.float32), np.zeros((0, g, g), dtype=bool), {"raw": float(m1), "kept": 0.0}
+
+    n1_tot = flat_pts.shape[0]
+    best_d = torch.full((n1_tot,), 1e6, device=device, dtype=torch.float32)
+    best_idx = torch.zeros((n1_tot,), device=device, dtype=torch.long)
+    q_chunk = 4096
+    k_chunk = 4096
+    for q0 in range(0, n1_tot, q_chunk):
+        q1 = min(n1_tot, q0 + q_chunk)
+        pq = flat_pts[q0:q1]
+        bd = best_d[q0:q1]
+        bi = best_idx[q0:q1]
+        for s0 in range(0, v2_pts.shape[0], k_chunk):
+            s1 = min(v2_pts.shape[0], s0 + k_chunk)
+            d_c = torch.cdist(pq, v2_pts[s0:s1])
+            min_c, idx_c = d_c.min(dim=1)
+            better = min_c < bd
+            bd = torch.where(better, min_c, bd)
+            bi = torch.where(better, idx_c + s0, bi)
+        best_d[q0:q1] = bd
+        best_idx[q0:q1] = bi
+
+    matched_pts = v2_pts[best_idx]
+    matched_n = v2_nrm[best_idx]
+    ncos = (flat_nrm * matched_n).sum(dim=-1).abs()
+    ok_flat = (best_d <= float(max_view_dist)) & (ncos >= float(min_normal_cos)) & (flat_b1 >= float(min_band_p))
+
+    # Scatter back into (m1, g, g) tensors in one shot
+    p_avg_all = pts1_224.clone()
+    p_avg_all[val1] = torch.where(ok_flat[:, None], 0.5 * (flat_pts + matched_pts), flat_pts)
+    val_ok_all = torch.zeros_like(val1)
+    val_ok_all[val1] = ok_flat
+    dist_all = torch.zeros((m1, g, g), device=device, dtype=torch.float32)
+    dist_all[val1] = best_d
+
+    ok_counts = val_ok_all.sum(dim=(1, 2)).tolist()
+    dist_sums = (dist_all * val_ok_all.float()).sum(dim=(1, 2)).tolist()
     cand_sheets: list[tuple[int, torch.Tensor, torch.Tensor, float]] = []
     for wi in range(m1):
-        vm = val1[wi]
-        n_v1 = int(vm.sum().item())
-        if n_v1 < min_verts:
-            continue
-        p_w = pts1_224[wi, vm]  # (Nv, 3)
-        n_w = nrm1[wi, vm]  # (Nv, 3)
-        b_w = b1_samp[wi, vm]
-
-        # Chunked cdist to keep peak memory tiny even when N2 is ~40k
-        best_d = torch.full((p_w.shape[0],), 1e6, device=device, dtype=torch.float32)
-        best_idx = torch.zeros((p_w.shape[0],), device=device, dtype=torch.long)
-        chunk = 4096
-        for s0 in range(0, v2_pts.shape[0], chunk):
-            s1 = min(v2_pts.shape[0], s0 + chunk)
-            d_c = torch.cdist(p_w, v2_pts[s0:s1])
-            min_c, idx_c = d_c.min(dim=1)
-            better = min_c < best_d
-            best_d = torch.where(better, min_c, best_d)
-            best_idx = torch.where(better, idx_c + s0, best_idx)
-
-        matched_n = v2_nrm[best_idx]
-        ncos = (n_w * matched_n).sum(dim=-1).abs()
-        ok_v = (best_d <= float(max_view_dist)) & (ncos >= float(min_normal_cos)) & (b_w >= float(min_band_p))
-        n_ok = int(ok_v.sum().item())
+        n_ok = int(ok_counts[wi])
         if n_ok < min_verts:
             continue
-
-        # Average matched View-1 + View-2 positions on verified vertices for sub-voxel accuracy
-        pts_out = pts1_224[wi].clone()
-        p_avg = 0.5 * (p_w + v2_pts[best_idx])
-        p_upd = torch.where(ok_v[:, None], p_avg, p_w)
-        pts_out[vm] = p_upd
-
-        val_out = torch.zeros_like(vm)
-        val_out[vm] = ok_v
-        cand_sheets.append((n_ok, pts_out, val_out, float(best_d[ok_v].mean().item())))
+        cand_sheets.append((n_ok, p_avg_all[wi], val_ok_all[wi], float(dist_sums[wi]) / float(n_ok)))
 
     if not cand_sheets:
         return np.zeros((0, g, g, 3), dtype=np.float32), np.zeros((0, g, g), dtype=bool), {"raw": float(m1), "kept": 0.0}
