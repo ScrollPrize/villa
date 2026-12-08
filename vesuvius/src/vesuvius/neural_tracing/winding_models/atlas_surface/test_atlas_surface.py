@@ -1295,3 +1295,20 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     assert bool(sup[0, 2, 2]) is True, "Labeled positive must be supervised"
     assert bool(sup[0, 2, 3]) is False, "Unlabeled interior vertex must NOT be penalized as valid=0"
     assert bool(sup[0, 0, 0]) is True, "Out-of-cube vertex must be supervised as valid=0"
+
+    # 5) 3x3 neighborhood median Jacobian ignores a single pinched quad at (r0, c0)
+    from vesuvius.neural_tracing.winding_models.atlas_surface.geometry import resample_tifxyz_to_canonical_grid
+
+    r_n, c_n = 21, 21
+    rr, cc = np.meshgrid(np.arange(r_n, dtype=np.float32) * 4.0 + 16.0, np.arange(c_n, dtype=np.float32) * 4.0 + 16.0, indexing="ij")
+    sheet_zyx = np.stack([rr, cc, np.full_like(rr, 48.0)], axis=-1)
+    # Pinch only the single anchor vertex (10, 10) along Z so local 1-vertex dr is distorted, while 3x3 neighborhood is 4.0 vx
+    sheet_zyx[10, 10, 0] += 1.8
+    sheet_val = np.ones((r_n, c_n), dtype=bool)
+    res_g = resample_tifxyz_to_canonical_grid(sheet_zyx, sheet_val, (10, 10), grid_size=9, spacing=4.0, side=128)
+    assert res_g is not None
+    pts_res, val_res, _, _ = res_g
+    # Check away from the pinched center vertex (4,4) to verify global grid spacing stayed exact 4.0 vx
+    du_len = float(np.linalg.norm(pts_res[7, 6] - pts_res[6, 6]))
+    dv_len = float(np.linalg.norm(pts_res[6, 7] - pts_res[6, 6]))
+    assert abs(du_len - 4.0) < 0.15 and abs(dv_len - 4.0) < 0.15, f"Pinched quad distorted spacing: du={du_len}, dv={dv_len}"

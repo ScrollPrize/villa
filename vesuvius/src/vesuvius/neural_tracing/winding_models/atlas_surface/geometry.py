@@ -193,26 +193,42 @@ def resample_tifxyz_to_canonical_grid(
         return None
     p0 = xyz_zyx[r0, c0].astype(np.float64)
 
-    dr_vec = None
-    if r0 > 0 and r0 + 1 < r_tot and valid[r0 - 1, c0] and valid[r0 + 1, c0]:
-        dr_vec = 0.5 * (xyz_zyx[r0 + 1, c0] - xyz_zyx[r0 - 1, c0])
-    elif r0 + 1 < r_tot and valid[r0 + 1, c0]:
-        dr_vec = xyz_zyx[r0 + 1, c0] - xyz_zyx[r0, c0]
-    elif r0 > 0 and valid[r0 - 1, c0]:
-        dr_vec = xyz_zyx[r0, c0] - xyz_zyx[r0 - 1, c0]
+    # Estimate local tangent basis (dr_vec, dc_vec) robustly over a 3x3 neighborhood around (r0, c0)
+    # so a single pinched or stretched tifxyz quad never rescales the entire canonical grid.
+    dr_samples: list[np.ndarray] = []
+    dc_samples: list[np.ndarray] = []
+    for rr_i in range(max(0, r0 - 1), min(r_tot, r0 + 2)):
+        for cc_i in range(max(0, c0 - 1), min(c_tot, c0 + 2)):
+            if not valid[rr_i, cc_i]:
+                continue
+            v_r = None
+            if rr_i > 0 and rr_i + 1 < r_tot and valid[rr_i - 1, cc_i] and valid[rr_i + 1, cc_i]:
+                v_r = 0.5 * (xyz_zyx[rr_i + 1, cc_i] - xyz_zyx[rr_i - 1, cc_i])
+            elif rr_i + 1 < r_tot and valid[rr_i + 1, cc_i]:
+                v_r = xyz_zyx[rr_i + 1, cc_i] - xyz_zyx[rr_i, cc_i]
+            elif rr_i > 0 and valid[rr_i - 1, cc_i]:
+                v_r = xyz_zyx[rr_i, cc_i] - xyz_zyx[rr_i - 1, cc_i]
+            if v_r is not None:
+                n_vr = float(np.linalg.norm(v_r))
+                if 0.25 <= n_vr <= max_quad_edge:
+                    dr_samples.append(v_r.astype(np.float64))
 
-    dc_vec = None
-    if c0 > 0 and c0 + 1 < c_tot and valid[r0, c0 - 1] and valid[r0, c0 + 1]:
-        dc_vec = 0.5 * (xyz_zyx[r0, c0 + 1] - xyz_zyx[r0, c0 - 1])
-    elif c0 + 1 < c_tot and valid[r0, c0 + 1]:
-        dc_vec = xyz_zyx[r0, c0 + 1] - xyz_zyx[r0, c0]
-    elif c0 > 0 and valid[r0, c0 - 1]:
-        dc_vec = xyz_zyx[r0, c0] - xyz_zyx[r0, c0 - 1]
+            v_c = None
+            if cc_i > 0 and cc_i + 1 < c_tot and valid[rr_i, cc_i - 1] and valid[rr_i, cc_i + 1]:
+                v_c = 0.5 * (xyz_zyx[rr_i, cc_i + 1] - xyz_zyx[rr_i, cc_i - 1])
+            elif cc_i + 1 < c_tot and valid[rr_i, cc_i + 1]:
+                v_c = xyz_zyx[rr_i, cc_i + 1] - xyz_zyx[rr_i, cc_i]
+            elif cc_i > 0 and valid[rr_i, cc_i - 1]:
+                v_c = xyz_zyx[rr_i, cc_i] - xyz_zyx[rr_i, cc_i - 1]
+            if v_c is not None:
+                n_vc = float(np.linalg.norm(v_c))
+                if 0.25 <= n_vc <= max_quad_edge:
+                    dc_samples.append(v_c.astype(np.float64))
 
-    if dr_vec is None or dc_vec is None:
+    if not dr_samples or not dc_samples:
         return None
-    dr_vec = dr_vec.astype(np.float64)
-    dc_vec = dc_vec.astype(np.float64)
+    dr_vec = np.median(np.stack(dr_samples, axis=0), axis=0).astype(np.float64)
+    dc_vec = np.median(np.stack(dc_samples, axis=0), axis=0).astype(np.float64)
     nr, nc = float(np.linalg.norm(dr_vec)), float(np.linalg.norm(dc_vec))
     if nr < 0.25 or nc < 0.25 or nr > max_quad_edge or nc > max_quad_edge:
         return None

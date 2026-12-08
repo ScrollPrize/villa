@@ -282,9 +282,17 @@ def _build_crop_targets(
             )[0]
 
     target = np.clip(np.minimum(1.0 - d1 / HALF, (d2 - d1) / HALF), 0.0, 1.0)
-    code = np.where(region & facing, np.where(d2 - d1 < HALF, 2, 1), 0).astype(np.uint8)
     sheet = ct[d1 <= 1.0]
     dark = ct < 0.5 * float(np.median(sheet)) if sheet.size else np.zeros_like(ct, bool)
+    # Inside HALF (<= 3.0 vx): positive band supervision; between two labeled sheets (d2 - d1 < HALF):
+    # separation code 2. In the outer shell (HALF < d1 <= SHELL), only mark negative (code 1) where CT is
+    # dark so bright unlabeled neighboring wraps 3.0-4.5 vx away stay code=0 (unlabeled), not target_band=0.
+    in_band = (d1 <= HALF) & facing
+    in_sep = region & facing & (d2 - d1 < HALF)
+    in_dark_shell = region & facing & (d1 > HALF) & dark
+    code = np.zeros_like(ct, dtype=np.uint8)
+    code[in_band | in_dark_shell] = 1
+    code[in_sep] = 2
     code[(code == 0) & (d1 > SHELL) & dark] = 3
     normal = np.where(((d1 <= NEAR_NORMAL) & facing)[None], np.rint(127 * nearest), 0).astype(np.int8)
 

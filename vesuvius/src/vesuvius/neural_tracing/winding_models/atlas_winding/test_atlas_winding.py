@@ -383,3 +383,88 @@ def test_intervening_band_peaks_strips_oblique_endpoints():
     band_mid[:, :, 19:22] = 0.9
     k2, _, std2 = _estimate_intervening_band_peaks(band_mid, xa, xb)
     assert k2 == 2.0 and std2 == 0.0
+
+
+def test_audit_fixes_tight_stacks_shell_multiview_and_unlabeled():
+    """Regression suite for all 4 atlas_winding audit findings."""
+    from vesuvius.neural_tracing.winding_models.atlas_winding.dataset import _build_crop_targets
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
+        _estimate_intervening_band_peaks,
+        shifted_crop_consistency_loss,
+        unlabeled_self_supervision_loss,
+    )
+
+    # 1) Tight 3.0-vx touching stack: _estimate_intervening_band_peaks must count k=1,2,4 EXACTLY (never k-2!)
+    side = 48
+    x = torch.arange(side, dtype=torch.float32)
+    band3 = torch.zeros((side, side, side), dtype=torch.float32)
+    for cx in range(6, 42, 3):
+        dist = (x - float(cx)).abs()
+        band3 = torch.maximum(band3, torch.clamp(1.0 - dist / 1.5, 0.0, 1.0)[None, None, :])
+    z = torch.linspace(12.0, 36.0, 16)
+    xa = torch.stack([z, torch.full_like(z, 24.0), torch.full_like(z, 12.0)], dim=-1)
+    for k_true in (1, 2, 3, 4):
+        xb = torch.stack([z, torch.full_like(z, 24.0), torch.full_like(z, 12.0 + 3.0 * k_true)], dim=-1)
+        k_est, _, std = _estimate_intervening_band_peaks(band3, xa, xb)
+        assert k_est == float(k_true) and std == 0.0, f"k_true={k_true} got k_est={k_est} std={std}"
+
+    # 2) Bright unlabeled neighbor 3.5-4.0 vx from a labeled sheet must stay code=0 (unlabeled), not code=1 neg!
+    ct_bright = np.full((32, 32, 32), 160, dtype=np.uint8)
+    ct_bright[:, :, 24] = 20  # dark air gap at x=24 (d1=4 from sheet at x=20)
+    # Build one labeled sheet plane at x=20 (drawn coords are XYZ + MARGIN=8 -> x=28)
+    yy, zz = np.meshgrid(np.arange(8, 40), np.arange(8, 40), indexing="ij")
+    pts_s = np.stack([np.full(zz.size, 28, dtype=np.int64), yy.ravel(), zz.ravel()], axis=-1)
+    nrms_s = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (zz.size, 1))
+    built = _build_crop_targets(ct_bright, [(pts_s, nrms_s)], max_sheets=4, points_per_sheet=32)
+    # At x=16 (d1=4, bright=160): must be code=0 (unlabeled)!
+    assert int(built["code"][16, 16, 16]) == 0
+    # At x=24 (d1=4, dark=20): must still be code=1 (supervised negative in air gap)!
+    assert int(built["code"][16, 16, 24]) == 1
+
+    # 3) shifted_crop_consistency_loss with half-res embeddings must give ~0 loss on both + and - shifts!
+    full = 48
+    half = 24
+    # Smooth linear embedding field over global coords so shifted half-res crops match identically
+    g_h = torch.linspace(-1.0, 1.0, half)
+    zz_h, yy_h, xx_h = torch.meshgrid(g_h, g_h, g_h, indexing="ij")
+    for sh in ([8, 8, 8], [-8, -8, -8]):
+        sh_f = torch.tensor([sh], dtype=torch.long)
+        # Build full-res linear phase and half-res linear embedding shifted by exact shift/2
+        ph_a = torch.arange(full, dtype=torch.float32)[None, None, None, None, :].expand(1, 1, full, full, full).clone()
+        ph_b = (torch.arange(full, dtype=torch.float32) + float(sh[2]))[None, None, None, None, :].expand(1, 1, full, full, full).clone()
+        em_a = torch.stack([zz_h, yy_h, xx_h, torch.ones_like(xx_h)], dim=0)[None]
+        d_norm = float(sh[0]) / float(full) * 2.0
+        em_b = torch.stack([zz_h + d_norm, yy_h + d_norm, xx_h + d_norm, torch.ones_like(xx_h)], dim=0)[None]
+        loss_mv, m_mv = shifted_crop_consistency_loss(ph_a, em_a, ph_b, em_b, sh_f, torch.tensor([True]))
+        assert float(m_mv["mv_sim_loss"].item()) < 1e-3, f"shift={sh} mv_sim_loss={m_mv['mv_sim_loss'].item()}"
+
+    # 4) unlabeled_self_supervision_loss on 3-vx touching stack AND faint 0.55 intervening sheets must NEVER compress phase!
+    phi3 = (x / 3.0)[None, None, None, None, :].expand(1, 1, side, side, side).clone()
+    nrm_x = torch.zeros((1, 3, side, side, side), dtype=torch.float32)
+    nrm_x[:, 0] = 1.0  # normal along +X
+    emb3 = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    for k_i, cx in enumerate(range(6, 42, 3)):
+        emb3[:, k_i % 8, :, :, max(0, cx - 1) : min(side, cx + 2)] = 1.0
+    code_z = torch.zeros((1, side, side, side), dtype=torch.uint8)
+    torch.manual_seed(0)
+    _, m_u3 = unlabeled_self_supervision_loss(
+        phi3, emb3, torch.zeros_like(phi3), nrm_x, code_z,
+        band_p_detached=band3[None], normal_normalized=True,
+    )
+    assert abs(float(m_u3["unlab_step_med"].item()) - 1.0) < 0.15, f"3-vx stack compressed: {m_u3}"
+
+    # Faint 0.55 intervening sheets at x=18,24 between crisp 0.95 sheets at x=12,30 -> must be VETOED (0 pairs), NOT step=3!
+    band_faint = torch.zeros((side, side, side), dtype=torch.float32)
+    for cx, amp in ((12, 0.95), (18, 0.55), (24, 0.55), (30, 0.95)):
+        dist = (x - float(cx)).abs()
+        band_faint = torch.maximum(band_faint, (amp * torch.clamp(1.0 - dist / 2.0, 0.0, 1.0))[None, None, :])
+    phi6 = (x / 6.0)[None, None, None, None, :].expand(1, 1, side, side, side).clone()
+    emb6 = torch.zeros((1, 8, side, side, side), dtype=torch.float32)
+    for k_i, cx in enumerate((12, 18, 24, 30)):
+        emb6[:, k_i, :, :, cx - 2 : cx + 3] = 1.0
+    torch.manual_seed(0)
+    _, m_uf = unlabeled_self_supervision_loss(
+        phi6, emb6, torch.zeros_like(phi6), nrm_x, code_z,
+        band_p_detached=band_faint[None], normal_normalized=True,
+    )
+    assert float(m_uf["unlab_pairs"].item()) == 0.0, f"Skipped faint intervening sheets! {m_uf}"

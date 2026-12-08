@@ -294,19 +294,21 @@ def _estimate_intervening_band_peaks(
     k = min(n_rays, xa.shape[0])
     top_d, idx_a = torch.topk(min_d, k=k, largest=False)
     median_dist = float(top_d.median().item())
-    valid_rays = top_d >= 4.0
+    valid_rays = top_d >= 2.5
     if int(valid_rays.sum()) < 4 or median_dist > 120.0:
         return None, median_dist, 99.0
 
     p1 = xa[idx_a[valid_rays]]
     p2 = xb[best_b[idx_a[valid_rays]]]
     seg_len = (p2 - p1).norm(dim=-1)
-    margin = (2.5 / seg_len.clamp_min(6.0)).clamp(max=0.35)
-    t0 = torch.linspace(0.0, 1.0, n_samples, device=xa.device)[None, :]
-    t = margin[:, None] + (1.0 - 2.0 * margin[:, None]) * t0
+    max_len = float(seg_len.max().item())
+    # Sample at <= 0.5 vx step across full [0, 1] so left_out/right_out strip ONLY endpoints A and B
+    # without jumping past a 1.5-vx valley into the first/last intervening sheet on 3-vx touching stacks.
+    s_len = max(int(n_samples), int(round(max_len * 2.0)) + 1)
+    t = torch.linspace(0.0, 1.0, s_len, device=xa.device)[None, :].expand(p1.shape[0], -1)
     pts = p1[:, None, :] * (1.0 - t[..., None]) + p2[:, None, :] * t[..., None]
 
-    r, s_len, _ = pts.shape
+    r = pts.shape[0]
     vals = sample_volume_points(
         band_prob_3d[None, None], pts.reshape(1, r * s_len, 3)
     ).reshape(r, s_len)
@@ -492,12 +494,16 @@ def shifted_crop_consistency_loss(
         sign = 1.0 if float((pa_c.detach() * pb_c.detach()).sum().item()) >= 0.0 else -1.0
         phase_losses.append(F.smooth_l1_loss(pa_c, sign * pb_c, beta=0.2))
 
-        ea = emb_a[i, :, za0:za1, ya0:ya1, xa0:xa1].float().reshape(emb_a.shape[1], -1)
-        eb = emb_b[i, :, zb0:zb1, yb0:yb1, xb0:xb1].float().reshape(emb_b.shape[1], -1)
-        n_vox = ea.shape[1]
-        idx = torch.randint(0, n_vox, (min(n_emb_samples, n_vox),), device=ea.device)
-        fa = F.normalize(ea[:, idx].t(), dim=-1, eps=1e-6)
-        fb = F.normalize(eb[:, idx].t(), dim=-1, eps=1e-6)
+        # Sample shared 3D overlap coordinates via coord_shape=(d, h, w) so half-res & full-res embeddings match identically
+        n_ov = (za1 - za0) * (ya1 - ya0) * (xa1 - xa0)
+        n_samp = min(int(n_emb_samples), int(n_ov))
+        pz = torch.randint(za0, za1, (n_samp,), device=phase_a.device, dtype=torch.float32)
+        py = torch.randint(ya0, ya1, (n_samp,), device=phase_a.device, dtype=torch.float32)
+        px = torch.randint(xa0, xa1, (n_samp,), device=phase_a.device, dtype=torch.float32)
+        pts_a = torch.stack((pz, py, px), dim=-1)[None]  # (1, N, 3)
+        pts_b = torch.stack((pz - float(sz), py - float(sy), px - float(sx)), dim=-1)[None]
+        fa = F.normalize(sample_volume_points(emb_a[i : i + 1], pts_a, coord_shape=(d, h, w))[0], dim=-1, eps=1e-6)
+        fb = F.normalize(sample_volume_points(emb_b[i : i + 1], pts_b, coord_shape=(d, h, w))[0], dim=-1, eps=1e-6)
         sa = fa @ fa.t()
         sb = fb @ fb.t()
         sim_losses.append(F.smooth_l1_loss(sa, sb, beta=0.1))
@@ -523,7 +529,7 @@ def unlabeled_self_supervision_loss(
     n_emb_pts: int = 256,
     band_thresh: float = 0.62,
     valley_thresh: float = 0.35,
-    min_gap_vx: int = 4,
+    min_gap_vx: float = 2.5,
     max_gap_vx: int = 28,
     normal_cos_thresh: float = 0.88,
     diff_emb_cos_thresh: float = 0.25,
@@ -561,7 +567,8 @@ def unlabeled_self_supervision_loss(
     step_losses = []
     step_meds = []
     total_pairs = 0
-    s_steps = torch.arange(1, max_gap_vx + 3, device=device, dtype=torch.float32)  # [1..30]
+    # 0.5-vx ray stepping so 3-vx touching wraps (valley at s=1.5, next sheet at s=3.0) are resolved cleanly
+    s_steps = torch.arange(1, (max_gap_vx + 3) * 2 + 1, device=device, dtype=torch.float32) * 0.5
     s_len = int(s_steps.numel())
 
     for i in range(b):
@@ -609,32 +616,41 @@ def unlabeled_self_supervision_loss(
             band_p[i : i + 1, None], ray_pts_c.reshape(1, r_count * s_len, 3)
         ).reshape(r_count, s_len)  # (R, S)
 
-        # Find first crisp peak band preceded by a valley < valley_thresh, then snap p2 to its 1D band centroid
+        # Find the VERY FIRST sheet component re-entered after the first valley (< valley_thresh).
+        # Never skip over a tight (< min_gap_vx) or moderate (valley_thresh..band_thresh) intervening sheet!
         valley_seen = torch.cummin(b_vals, dim=1).values < valley_thresh  # (R, S)
-        is_hit = torch.zeros_like(b_vals, dtype=torch.bool)
-        lo_j = max(2, min_gap_vx - 1)
-        hi_j = min(s_len - 3, max_gap_vx - 1)
-        if hi_j >= lo_j:
-            is_hit[:, lo_j : hi_j + 1] = (
-                (b_vals[:, lo_j : hi_j + 1] > band_thresh)
-                & valley_seen[:, lo_j - 1 : hi_j]
-                & in_b[:, lo_j : hi_j + 1]
-            )
-        has_peak = is_hit.any(dim=1)
-        if not has_peak.any():
+        after_valley = torch.zeros_like(valley_seen)
+        after_valley[:, 1:] = valley_seen[:, :-1]
+        reentered = after_valley & (b_vals > valley_thresh) & in_b
+        has_re = reentered.any(dim=1)
+        if not has_re.any():
             continue
-        first_j = is_hit.float().argmax(dim=1)  # (R,)
-        r_idx = torch.nonzero(has_peak, as_tuple=False)[:, 0]
-        j_idx = first_j[r_idx]
+        r_idx_all = torch.nonzero(has_re, as_tuple=False)[:, 0]
+        j_start = reentered[r_idx_all].float().argmax(dim=1)  # first sample index of the NEXT sheet
+
+        # Walk strictly within that first re-entered component (up to +10 half-vx steps = +5 vx, stopping at next valley)
+        comp_offs = torch.arange(0, 10, device=device, dtype=torch.long)  # 0.0 .. +4.5 vx
+        jj = (j_start[:, None] + comp_offs[None, :]).clamp(0, s_len - 1)
+        b_comp = b_vals[r_idx_all[:, None], jj]
+        in_comp = (b_comp > valley_thresh) & in_b[r_idx_all[:, None], jj]
+        # Keep only the contiguous leading run of that first re-entered component
+        in_comp = torch.cummin(in_comp.int(), dim=1).values.bool()
+        peak_val = torch.where(in_comp, b_comp, torch.zeros_like(b_comp)).max(dim=1).values
+        bw = torch.where(in_comp, (b_comp - valley_thresh).clamp_min(0.0), torch.zeros_like(b_comp))
+        bw_sum = bw.sum(dim=1, keepdim=True)
+        s_center = (bw * s_steps[jj]).sum(dim=1, keepdim=True) / bw_sum.clamp_min(1e-5)
+
+        valid_first = (
+            (peak_val > band_thresh)
+            & (s_center[:, 0] >= float(min_gap_vx))
+            & (s_center[:, 0] <= float(max_gap_vx))
+            & (bw_sum[:, 0] > 1e-4)
+        )
+        if not valid_first.any():
+            continue
+        r_idx = r_idx_all[valid_first]
+        s_center = s_center[valid_first]
         p1_sel = p1[r_idx]
-        # Compute 1D centroid of the hit band over [j_idx - 1 .. j_idx + 3] so p2 sits at exact sheet centerline
-        loc_offs = torch.arange(-1, 4, device=device, dtype=torch.long)  # (5,)
-        jj = (j_idx[:, None] + loc_offs[None, :]).clamp(0, s_len - 1)
-        bw = (b_vals[r_idx[:, None], jj] - valley_thresh).clamp_min(0.0)
-        # Never bleed centroid weights past the far-side valley into a third tight wrap
-        bw[:, 3] = bw[:, 3] * (bw[:, 2] > 0.0).float()
-        bw[:, 4] = bw[:, 4] * (bw[:, 2] > 0.0).float() * (bw[:, 3] > 0.0).float()
-        s_center = (bw * s_steps[jj]).sum(dim=1, keepdim=True) / bw.sum(dim=1, keepdim=True).clamp_min(1e-5)
         p2_sel = p1_sel + s_center * dir_zyx[r_idx]
         p2_sel[..., 0].clamp_(0, d - 1)
         p2_sel[..., 1].clamp_(0, h - 1)

@@ -152,9 +152,10 @@ def _extract_canonical_sheets(
 
         anc_in = anc_zyx.copy()
         if anchor_jitter_vx > 0.0:
-            jt = rng.normal(0.0, anchor_jitter_vx, size=2).astype(np.float32)
+            # Apply only normal jitter (observable from CT so the decoder snaps back to the sheet);
+            # tangential jitter without shifting gt_pts_33 would inject unobservable label noise.
             jn = float(np.clip(rng.normal(0.0, 0.4 * anchor_jitter_vx), -1.0, 1.0))
-            delta = jt[0] * frame_zyx[0] + jt[1] * frame_zyx[1] + jn * frame_zyx[2]
+            delta = jn * frame_zyx[2]
             anc_in = np.clip(anc_in + delta.astype(np.float32), 4.0, side - 5.0)
 
         anchors.append(anc_in)
@@ -761,6 +762,9 @@ class JointAtlasDataset(Dataset):
                 rng=rng,
                 anchor_center_frac=self.anchor_center_frac,
             )
+
+            if not anchors and self.augment:
+                continue
 
             if anchors:
                 anc_t = torch.from_numpy(np.stack(anchors, axis=0))

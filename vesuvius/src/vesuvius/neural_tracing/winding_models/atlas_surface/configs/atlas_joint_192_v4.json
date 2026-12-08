@@ -2,7 +2,7 @@
   "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4",
   "winding_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v3/ckpt_020000.pt",
   "surface_head_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v3/ckpt_020000.pt",
-  "resume": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4/ckpt_005000.pt",
+  "resume": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4/last.pt",
   "sheets_config": "/scratch/sean/sheets_output/atlas15k_l0_prior/config.json",
   "cache_dir": "/scratch/sean/volume_cache",
   "index_path": "/scratch/sean/winding_atlas/window_index_192.json",
