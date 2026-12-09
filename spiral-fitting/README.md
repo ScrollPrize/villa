@@ -561,10 +561,11 @@ off nothing is written.
 ### Fibers-only fit and gap-table pinning
 
 `configs/fibers_only_single_phase.json` is the override set of the fibers-only
-fit of PHerc0332 (no patches, tracks or shell; fiber weight 150; gap table on
-an 8-voxel lattice; one phase of 30,000 steps with the high-resolution flow
-only). The z range, volume UUID, winding counts, `shell_outer_winding_idx`,
-flow bounds and core radius in it are that scroll's; the rest is the method.
+fit of PHerc0332 (no patches, tracks or shell; fiber weight 150 with 64
+points per fiber component per step; gap table on an 8-voxel lattice; one
+phase of 30,000 steps with the high-resolution flow only). The z range,
+volume UUID, winding counts, `shell_outer_winding_idx`, flow bounds and core
+radius in it are that scroll's; the rest is the method.
 
 ```sh
 FIT_SPIRAL_CONFIG_OVERRIDES="$(tr -d '\n' < configs/fibers_only_single_phase.json)" \
@@ -599,6 +600,43 @@ then kept between the neighbouring sheets. Without it a hole keeps what the
 short fill and the cross-sheet solve give it, which is mostly the fitted
 table's own surface plus its neighbours' correction, including any spike the
 fit left there.
+
+The fit is best finished with two `refit_gap_table.py` continuations (see
+below) before pinning. With 16 points per fiber component per step (the
+global default) optimiser jitter is about half of each fiber point's
+residual (residuals 100 steps apart correlate only 0.49); 64 points (about
+17% slower per step) and a decaying learning rate remove it. Each step
+continues the previous one's checkpoint (`...`: `--checkpoint`, `--inputs`,
+`--cache`, `--out-dir` as above):
+
+```sh
+O='{"sample_count_points_per_fiber_cc": 64}'
+python refit_gap_table.py ... --train all --init warm --steps 12000 --overrides "$O"
+python refit_gap_table.py ... --train all --init warm --steps 6000 --lr-final-factor 0.03 --overrides "$O"
+python pin_gap_table.py ... --pin-families H --v-offset 4.0 --gap-resolution 8 \
+  --fill-theta-voxels 8 --fill-z-voxels 48 --fill-mode holes --refine-iterations 10 \
+  --write-mode direct --direct-steps 200 --direct-smoothing 0.1
+```
+
+The first runs at the fit's final rate (9e-6) held constant, the second
+decays it to 0.03 of that. On PHerc0332 (symmetric Dirichlet / dense-normals
+loss / share of the largest component's whole H fibers with every point
+within 2 fit voxels):
+
+| stage | Dirichlet | normals | H fibers within 2 vx |
+|---|---|---|---|
+| 30,000-step fit (16 points) | 0.503 | 0.0561 | 27.9% |
+| after the constant continuation | 0.464 | 0.0517 | 51.2% |
+| after the decaying continuation | 0.431 | 0.0485 | 65.9% |
+| pinned | 0.470 | 0.0511 | 89.7% |
+| pinned without the continuations | 0.545 | 0.0588 | 88.1% |
+| optional `--train flow` after pinning | 0.462 | 0.0500 | 86.8% |
+
+The optional last step, `--train flow --init warm --steps 6000
+--lr-final-factor 0.03` with the same overrides on the pinned checkpoint,
+trades about 3 points of fiber fit for a little smoothness. The 64-point
+setting was validated as a continuation of a 16-point fit; a from-scratch fit
+with it has not yet been measured.
 
 `fiber_exclude_uuids_path` names a text file of winding-solve fibers to leave
 out (one per line, the 32 hex digits of the 16-byte fiber UUID, i.e.

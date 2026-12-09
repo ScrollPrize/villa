@@ -32,6 +32,7 @@
  "patch_sampling_core_weight": 0.2,
  "fit_volume_level": 2,
  "loss_weight_fiber": 150.0,
+ "sample_count_points_per_fiber_cc": 64,
  "loss_start_fiber_dt": 20000,
  "output_step_size": 5,
  "fiber_vertical_radial_offset_enabled": true,
