@@ -636,9 +636,13 @@ within 2 fit voxels):
 
 The optional last step, `--train flow --init warm --steps 6000
 --lr-final-factor 0.03` with the same overrides on the pinned checkpoint,
-trades about 3 points of fiber fit for a little smoothness. The 64-point
-setting was validated as a continuation of a 16-point fit; a from-scratch fit
-with it has not yet been measured.
+trades about 3 points of fiber fit for a little smoothness.
+
+The table's fit used 16 points and picked up the 64-point setting in the
+constant continuation. A 30,000-step fit from scratch with this config (64
+points) makes that continuation unnecessary: it reaches 0.473 / 0.0516 / 54.7%
+on its own, 0.437 / 0.0484 / 69.1% after the decaying continuation and
+0.471 / 90.0% pinned (one run each).
 
 `fiber_exclude_uuids_path` names a text file of winding-solve fibers to leave
 out (one per line, the 32 hex digits of the 16-byte fiber UUID, i.e.
