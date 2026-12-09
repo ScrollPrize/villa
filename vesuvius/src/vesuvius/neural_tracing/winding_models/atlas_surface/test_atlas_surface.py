@@ -1389,3 +1389,97 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     # Tangential Z, Y gradients must be strictly 0; normal X gradient must be non-zero!
     assert float(pts_w.grad[..., :2].abs().max().item()) < 1e-6, f"Tangential leak: {pts_w.grad[..., :2].abs().max().item()}"
     assert float(pts_w.grad[..., 2].abs().mean().item()) > 1e-4, "Normal gradient disappeared!"
+
+
+def test_v5_training_improvements():
+    """Verify v5 band_pos_weight, isophase tail_weight, scroll sqrt-balancing, border valid calibration, and refine dphi attenuation."""
+    from vesuvius.neural_tracing.winding_models.atlas_surface.dataset import JointAtlasDataset
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _auto_in_cube_wrap_valid_mask
+    from vesuvius.neural_tracing.winding_models.atlas_winding.losses import (
+        band_normal_loss,
+        isophase_and_stability_loss,
+    )
+
+    # 1) band_pos_weight > 1 increases loss on positive voxels while leaving pure-negative loss identical
+    b_log = torch.zeros((1, 1, 8, 8, 8))
+    p_nrm = torch.zeros((1, 3, 8, 8, 8))
+    p_nrm[:, 2] = 1.0
+    t_nrm = torch.zeros((1, 3, 8, 8, 8), dtype=torch.int8)
+    code = torch.ones((1, 8, 8, 8), dtype=torch.uint8)
+    t_pos = torch.full((1, 8, 8, 8), 255, dtype=torch.uint8)
+    t_neg = torch.zeros((1, 8, 8, 8), dtype=torch.uint8)
+    l_p1, _ = band_normal_loss(b_log, p_nrm, t_pos, code, t_nrm, band_pos_weight=1.0)
+    l_p2, _ = band_normal_loss(b_log, p_nrm, t_pos, code, t_nrm, band_pos_weight=2.0)
+    l_n1, _ = band_normal_loss(b_log, p_nrm, t_neg, code, t_nrm, band_pos_weight=1.0)
+    l_n2, _ = band_normal_loss(b_log, p_nrm, t_neg, code, t_nrm, band_pos_weight=2.0)
+    assert abs(float(l_p2.item()) - 2.0 * float(l_p1.item())) < 1e-4
+    assert abs(float(l_n2.item()) - float(l_n1.item())) < 1e-5
+
+    # 2) isophase tail_weight penalizes localized mid-sheet phase jumps strongly
+    ph = torch.zeros((1, 1, 16, 16, 16))
+    ph[:, :, :, :, 12:] = 1.0  # localized +1 wrap jump on 25% of cube
+    pts = torch.zeros((1, 20, 3))
+    pts[0, :18, 2] = 4.0  # 18 points at phi=0
+    pts[0, 18:, 2] = 14.0  # 2 outlier points (10%) jumped to phi=1
+    sid = torch.zeros((1, 20), dtype=torch.long)
+    val = torch.ones((1, 20), dtype=torch.bool)
+    l_iso0, _ = isophase_and_stability_loss(ph, pts, sid, val, torch.zeros((1, 3, 16, 16, 16), dtype=torch.int8), cross_crop_weight=0.0, tangent_weight=0.0, tail_weight=0.0)
+    l_iso1, _ = isophase_and_stability_loss(ph, pts, sid, val, torch.zeros((1, 3, 16, 16, 16), dtype=torch.int8), cross_crop_weight=0.0, tangent_weight=0.0, tail_weight=1.0, tail_frac=0.15)
+    assert float(l_iso1.item()) > float(l_iso0.item()) * 4.0
+
+    # 3) scroll_balance_alpha=0.5 yields sqrt-tempered probabilities (100 vs 4 -> 5:1 ratio instead of 25:1)
+    items = [{"s": 0}] * 100 + [{"s": 1}] * 4
+    groups, probs = JointAtlasDataset._build_scroll_groups(items, key_fn=lambda x: x["s"], alpha=0.5)
+    assert len(groups) == 2 and probs is not None
+    assert abs(float(probs[0] / probs[1]) - 5.0) < 1e-5
+
+    # 4) _auto_in_cube_wrap_valid_mask marks healthy in-cube on-wrap vertices True, out-of-cube & void False
+    side = 48
+    enc_v = {
+        "band_p": torch.zeros((1, 1, side, side, side)),
+        "phase": torch.full((1, 1, side, side, side), 2.0),
+        "embedding": torch.zeros((1, 8, side, side, side)),
+    }
+    enc_v["band_p"][:, :, :32, :, :] = 0.85  # bright papyrus for z < 32, dark void for z >= 32
+    enc_v["embedding"][:, 0] = 1.0
+    frm = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+    pts_g = make_plane_grid_torch(torch.tensor([[24.0, 24.0, 24.0]]), frm, 9, 5.0)
+    # Shift one row outside cube (z=-2) while keeping spacing clean
+    pts_g[0, 0, :, 0] = -2.0
+    auto_ok = _auto_in_cube_wrap_valid_mask(
+        pts_g, enc_v, torch.tensor([0]), torch.tensor([2.0]), enc_v["embedding"][0, :, 0, 0, 0][None], spacing=5.0
+    )
+    assert not bool(auto_ok[0, 0].any()), "Out-of-cube row must stay False"
+    assert bool(auto_ok[0, 4, 4]), "Healthy in-cube on-wrap center must be True"
+    void_mask = pts_g[0, :, :, 0] >= 33.0
+    assert bool(void_mask.any()) and not bool(auto_ok[0][void_mask].any()), "Dark void vertices (z >= 33) must stay False"
+
+    # 5) _sample_normal_profile dphi_scale & dphi_dropout attenuate/zero ONLY the dphi channel
+    mdl = AtlasSurfaceModel(
+        winding_ckpt=None, dim=64, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True,
+        refine_final_dphi_scale=0.25, refine_final_dphi_dropout=1.0,
+    )
+    enc_p = {
+        "band_p": torch.full((1, 1, 32, 32, 32), 0.9),
+        "phase": torch.full((1, 1, 32, 32, 32), 3.2),
+        "embedding": torch.zeros((1, 8, 32, 32, 32)),
+        "normal_zyx": torch.zeros((1, 3, 32, 32, 32)),
+        "feat": torch.ones((1, 32, 32, 32, 32)),
+    }
+    enc_p["embedding"][:, 0] = 1.0
+    enc_p["normal_zyx"][:, 2] = 1.0
+    p_in = torch.full((1, 3, 3, 3), 16.0)
+    n_in = torch.zeros((1, 3, 3, 3))
+    n_in[..., 2] = 1.0
+    mdl.eval()
+    prof_full = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=1.0)
+    prof_att = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=0.25)
+    # Channel 2 is dphi_s; channels 0,1,3 are band, cos, ncos (must be identical!)
+    assert abs(float(prof_att[0, 2, 1, 1].item()) - 0.25 * float(prof_full[0, 2, 1, 1].item())) < 1e-5
+    assert float((prof_att[:, [0, 1, 3]] - prof_full[:, [0, 1, 3]]).abs().max().item()) < 1e-6
+    mdl.train()
+    prof_drop = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=0.25, dphi_dropout=1.0)
+    assert float(prof_drop[0, 2].abs().max().item()) == 0.0

@@ -205,6 +205,28 @@ class AtlasSurfaceDataset(Dataset):
         self._patch_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._max_patch_cache = 256
 
+    @staticmethod
+    def _build_scroll_groups(items: list, *, key_fn, alpha: float) -> tuple[list[list], np.ndarray | None]:
+        """Group items by scroll with P(scroll) proportional to count^(1 - alpha) (alpha=0.5 -> sqrt balancing)."""
+        if not items or alpha <= 0.0:
+            return [], None
+        by_key: dict = {}
+        for it in items:
+            by_key.setdefault(key_fn(it), []).append(it)
+        groups = [by_key[k] for k in sorted(by_key.keys())]
+        counts = np.array([len(g) for g in groups], dtype=np.float64)
+        weights = np.power(counts, 1.0 - float(alpha))
+        probs = weights / weights.sum()
+        return groups, probs
+
+    @staticmethod
+    def _draw_from_pool(items: list, groups: list[list], probs: np.ndarray | None, rng: np.random.Generator):
+        if probs is not None and groups:
+            g_idx = int(rng.choice(len(groups), p=probs))
+            grp = groups[g_idx]
+            return grp[int(rng.integers(0, len(grp)))]
+        return items[int(rng.integers(0, len(items)))]
+
     def __len__(self) -> int:
         return len(self.windows)
 
@@ -380,6 +402,7 @@ class JointAtlasDataset(Dataset):
         anchor_jitter_vx: float = 1.2,
         normal_jitter_deg: float = 4.0,
         anchor_center_frac: float = 0.5,
+        scroll_balance_alpha: float = 0.0,
     ):
         self.side = int(side)
         self.grid_size = int(grid_size)
@@ -398,6 +421,7 @@ class JointAtlasDataset(Dataset):
         self.anchor_jitter_vx = float(anchor_jitter_vx) if self.augment else 0.0
         self.normal_jitter_deg = float(normal_jitter_deg) if self.augment else 0.0
         self.anchor_center_frac = float(anchor_center_frac)
+        self.scroll_balance_alpha = float(scroll_balance_alpha) if self.augment else 0.0
 
         self.scrolls = index_data["scrolls"]
         self.scroll_boxes = []
@@ -414,6 +438,12 @@ class JointAtlasDataset(Dataset):
         self.windows = index_data["train_windows" if split == "train" else "val_windows"]
         self.multi_windows = [w for w in self.windows if w.get("n_patches", 1) >= 2]
         self.single_windows = [w for w in self.windows if w.get("n_patches", 1) < 2]
+        self._multi_groups, self._multi_probs = self._build_scroll_groups(
+            self.multi_windows, key_fn=lambda w: int(w["scroll_idx"]), alpha=self.scroll_balance_alpha
+        )
+        self._single_groups, self._single_probs = self._build_scroll_groups(
+            self.single_windows, key_fn=lambda w: int(w["scroll_idx"]), alpha=self.scroll_balance_alpha
+        )
 
         self.unlabeled_paths: list[str] = []
         if unlabeled_manifest and self.augment:
@@ -433,11 +463,36 @@ class JointAtlasDataset(Dataset):
                     it for it in pmf.get("items", [])
                     if Path(it.get("ct_path", "")).is_file() and Path(it.get("sheets_path", "")).is_file()
                 ]
+        self._pseudo_groups, self._pseudo_probs = self._build_scroll_groups(
+            self.pseudo_items, key_fn=lambda it: str(it.get("scroll", "unlabeled")), alpha=self.scroll_balance_alpha
+        )
 
         self._zarr_cache: dict[int, object] = {}
         self._mem_cache: MemoryCache | None = None
         self._patch_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._max_patch_cache = 256
+
+    @staticmethod
+    def _build_scroll_groups(items: list, *, key_fn, alpha: float) -> tuple[list[list], np.ndarray | None]:
+        """Group items by scroll with P(scroll) proportional to count^(1 - alpha) (alpha=0.5 -> sqrt balancing)."""
+        if not items or alpha <= 0.0:
+            return [], None
+        by_key: dict = {}
+        for it in items:
+            by_key.setdefault(key_fn(it), []).append(it)
+        groups = [by_key[k] for k in sorted(by_key.keys())]
+        counts = np.array([len(g) for g in groups], dtype=np.float64)
+        weights = np.power(counts, 1.0 - float(alpha))
+        probs = weights / weights.sum()
+        return groups, probs
+
+    @staticmethod
+    def _draw_from_pool(items: list, groups: list[list], probs: np.ndarray | None, rng: np.random.Generator):
+        if probs is not None and groups:
+            g_idx = int(rng.choice(len(groups), p=probs))
+            grp = groups[g_idx]
+            return grp[int(rng.integers(0, len(grp)))]
+        return items[int(rng.integers(0, len(items)))]
 
     def __len__(self) -> int:
         return self.epoch_length if self.split == "train" else len(self.windows)
@@ -552,7 +607,7 @@ class JointAtlasDataset(Dataset):
         g = self.grid_size
         max_pts = self.max_winding_sheets * self.points_per_sheet
         for _ in range(8):
-            item = self.pseudo_items[int(rng.integers(0, len(self.pseudo_items)))]
+            item = self._draw_from_pool(self.pseudo_items, self._pseudo_groups, self._pseudo_probs, rng)
             blk = np.load(item["ct_path"], mmap_mode="r")
             bs = int(blk.shape[0])
             # Stay within +-8 vx of the View-1 center offset (16) so verified sheets span the crop cleanly
@@ -665,8 +720,10 @@ class JointAtlasDataset(Dataset):
         for attempt in range(20):
             if self.augment:
                 use_multi = bool(self.multi_windows) and (not self.single_windows or float(rng.random()) < 0.85)
-                pool = self.multi_windows if use_multi else self.single_windows
-                win = pool[int(rng.integers(0, len(pool)))]
+                if use_multi:
+                    win = self._draw_from_pool(self.multi_windows, self._multi_groups, self._multi_probs, rng)
+                else:
+                    win = self._draw_from_pool(self.single_windows, self._single_groups, self._single_probs, rng)
             else:
                 win = self.windows[(idx + attempt) % len(self.windows)]
 

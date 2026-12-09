@@ -479,7 +479,10 @@ class _JointDDPModule(nn.Module):
         c_shape = tuple(int(v) for v in enc["band"].shape[2:])
 
         if not frozen_enc and float(cfg["winding_loss_weight"]) > 0.0:
-            l_bn, m_bn = band_normal_loss(enc["band"], enc["normal"], t_band, code, t_norm)
+            l_bn, m_bn = band_normal_loss(
+                enc["band"], enc["normal"], t_band, code, t_norm,
+                band_pos_weight=float(cfg.get("band_pos_weight", 1.0)),
+            )
             l_emb, m_emb = contrastive_embedding_loss(
                 enc["embedding"], pts_zyx, pts_sid, pts_valid, coord_shape=c_shape
             )
@@ -490,6 +493,8 @@ class _JointDDPModule(nn.Module):
                 pts_valid,
                 t_norm,
                 cross_crop_weight=float(cfg.get("cross_crop_weight", 0.5)),
+                tail_weight=float(cfg.get("isophase_tail_weight", 0.0)),
+                tail_frac=float(cfg.get("isophase_tail_frac", 0.15)),
             )
             l_wc, m_wc = winding_count_and_teacher_loss(
                 enc["phase"],
@@ -610,6 +615,7 @@ class _JointDDPModule(nn.Module):
                     out_gt_valid_allow=gt_valid_allow_box,
                     use_closest_point_fine=bool(cfg.get("use_closest_point_fine", False)),
                     tangent_weight=float(cfg.get("tangent_weight", 0.5)),
+                    auto_valid_in_cube_target=bool(cfg.get("auto_valid_in_cube_target", False)),
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
@@ -746,6 +752,7 @@ def main() -> None:
         anchor_jitter_vx=float(cfg.get("anchor_jitter_vx", 1.2)),
         normal_jitter_deg=float(cfg.get("normal_jitter_deg", 4.0)),
         anchor_center_frac=float(cfg.get("anchor_center_frac", 0.5)),
+        scroll_balance_alpha=float(cfg.get("scroll_balance_alpha", 0.0)),
     )
     train_loader = DataLoader(
         train_ds,
@@ -814,6 +821,8 @@ def main() -> None:
         freeze_encoder=freeze_init,
         trainable_blocks=int(cfg["trainable_blocks"]),
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
+        refine_final_dphi_scale=float(cfg.get("refine_final_dphi_scale", 1.0)),
+        refine_final_dphi_dropout=float(cfg.get("refine_final_dphi_dropout", 0.0)),
     ).to(device)
 
     if cfg.get("surface_head_ckpt") and Path(cfg["surface_head_ckpt"]).is_file() and not cfg.get("resume"):

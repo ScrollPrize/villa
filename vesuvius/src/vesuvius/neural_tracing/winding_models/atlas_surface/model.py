@@ -339,6 +339,8 @@ class AtlasSurfaceModel(nn.Module):
         trainable_blocks: int = 0,
         grad_checkpointing: bool = False,
         pretrained_atlas: bool = True,
+        refine_final_dphi_scale: float = 1.0,
+        refine_final_dphi_dropout: float = 0.0,
     ):
         super().__init__()
         self.dim = int(dim)
@@ -364,6 +366,8 @@ class AtlasSurfaceModel(nn.Module):
         self.half_res_winding_heads = bool(half_res_winding_heads)
         self.freeze_encoder = bool(freeze_encoder)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.refine_final_dphi_scale = float(refine_final_dphi_scale)
+        self.refine_final_dphi_dropout = float(refine_final_dphi_dropout)
 
         self.winding = AtlasWindingModel(
             embed_dim=self.embed_dim,
@@ -740,6 +744,9 @@ class AtlasSurfaceModel(nn.Module):
         phi_m: torch.Tensor,
         emb_m: torch.Tensor,
         offs: tuple[float, ...],
+        *,
+        dphi_scale: float = 1.0,
+        dphi_dropout: float = 0.0,
     ) -> torch.Tensor:
         """Sample full-res winding features along a 5-point normal profile + center feat -> (M, 52, G, G)."""
         m, g, _, _ = pts_fine.shape
@@ -770,6 +777,11 @@ class AtlasSurfaceModel(nn.Module):
         cos_raw = (F.normalize(e_s, dim=-1, eps=1e-6) * emb_m[:, None, :]).sum(dim=-1, keepdim=True)
         cos_s = torch.where(in_all, cos_raw, torch.zeros_like(cos_raw))
         dphi_raw = (p_s - phi_m[:, None, None]).clamp(-3.0, 3.0) / 3.0
+        if float(dphi_scale) != 1.0:
+            dphi_raw = dphi_raw * float(dphi_scale)
+        if self.training and float(dphi_dropout) > 0.0:
+            keep_dphi = (torch.rand((m, 1, 1), device=dphi_raw.device) >= float(dphi_dropout)).to(dphi_raw.dtype)
+            dphi_raw = dphi_raw * keep_dphi
         dphi_s = torch.where(in_all, dphi_raw, torch.ones_like(dphi_raw))
         n_rep = n_flat.repeat(1, len(offs), 1)
         ncos_raw = (F.normalize(n_s, dim=-1, eps=1e-6) * n_rep).sum(dim=-1, keepdim=True).abs()
@@ -888,8 +900,11 @@ class AtlasSurfaceModel(nn.Module):
             else:
                 n_loc = grid_normals_torch(pts_f.detach(), nn_m)
                 tu_loc = tv_loc = None
+            is_final_ref = (r_idx == self.num_refine - 1)
             prof = self._sample_normal_profile(
-                enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx]
+                enc, cube_idx, pts_f.detach(), n_loc, phi_m, emb_m, self.refine_radii[r_idx],
+                dphi_scale=self.refine_final_dphi_scale if is_final_ref else 1.0,
+                dphi_dropout=self.refine_final_dphi_dropout if is_final_ref else 0.0,
             )
             disp_loc = torch.einsum("mij,muvj->miuv", frame_zyx, (pts_f.detach() - p_init_f) / self.span_half)
             if self.use_local_normal_input:

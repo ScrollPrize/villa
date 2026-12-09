@@ -119,6 +119,44 @@ def _partial_gt_valid_sup_mask(
 
 
 @torch.no_grad()
+def _auto_in_cube_wrap_valid_mask(
+    pts_grid: torch.Tensor,
+    enc: dict[str, torch.Tensor],
+    cube_idx: torch.Tensor,
+    phi_m: torch.Tensor,
+    emb_m: torch.Tensor,
+    *,
+    spacing: float = 5.0,
+    band_thresh: float = 0.50,
+    cos_thresh: float = 0.60,
+    dphi_thresh: float = 0.32,
+) -> torch.Tensor:
+    """Return bool mask of healthy in-cube vertices sitting clearly on the target wrap (for border valid=1 calibration)."""
+    m, g, h, _ = pts_grid.shape
+    c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
+    side_d, side_h, side_w = float(c_shape[0]), float(c_shape[1]), float(c_shape[2])
+    pts_det = pts_grid.detach().float()
+    in_cube_g = (
+        (pts_det[..., 0] >= 0.0) & (pts_det[..., 0] <= side_d - 1.0)
+        & (pts_det[..., 1] >= 0.0) & (pts_det[..., 1] <= side_h - 1.0)
+        & (pts_det[..., 2] >= 0.0) & (pts_det[..., 2] <= side_w - 1.0)
+    )
+    healthy = _uncollapsed_grid_mask(pts_det, spacing)
+    pts_flat = pts_det.reshape(m, g * h, 3)
+    b_s = _sample_grouped_3d(enc["band_p"].detach().float(), cube_idx, pts_flat, padding_mode="zeros")[..., 0]
+    ph_s = _sample_grouped_3d(enc["phase"].detach().float(), cube_idx, pts_flat)[..., 0]
+    em_s = F.normalize(
+        _sample_grouped_3d(enc["embedding"].detach().float(), cube_idx, pts_flat, padding_mode="zeros", coord_shape=c_shape),
+        dim=-1,
+        eps=1e-6,
+    )
+    cos_s = (em_s * F.normalize(emb_m.detach().float(), dim=-1, eps=1e-6)[:, None, :]).sum(dim=-1)
+    dphi_s = (ph_s - phi_m.detach().float()[:, None]).abs()
+    on_wrap = ((b_s > band_thresh) & (cos_s > cos_thresh) & (dphi_s < dphi_thresh)).reshape(m, g, h)
+    return in_cube_g & healthy & on_wrap
+
+
+@torch.no_grad()
 def _gt_curvature_weights(
     gt_pts: torch.Tensor,
     gt_valid: torch.Tensor,
@@ -386,6 +424,7 @@ def surface_decoder_loss(
     out_gt_valid_allow: list[torch.Tensor] | None = None,
     use_closest_point_fine: bool = False,
     tangent_weight: float = 0.5,
+    auto_valid_in_cube_target: bool = False,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -520,7 +559,13 @@ def surface_decoder_loss(
                 tail_weight=tail_weight if is_last else tail_weight * 0.5,
                 tail_frac=tail_frac,
             )
-        l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33, sup_mask=sup_steps[idx])
+        if auto_valid_in_cube_target and mask_partial_gt_valid and sup_steps[idx] is not None:
+            auto_ok_s = _auto_in_cube_wrap_valid_mask(
+                pts_steps[idx], enc, cube_idx, pred["phi_m"], pred["emb_m"], spacing=spacing
+            )
+            l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33 | auto_ok_s, sup_mask=sup_steps[idx] | auto_ok_s)
+        else:
+            l_vs = _dice_bce_loss(val_steps[idx], gt_valid_33, sup_mask=sup_steps[idx])
         total = total + stage_p_w[idx] * l_ps + stage_v_w[idx] * l_vs
         if overhang_weight > 0.0:
             ov_f_diff = torch.where(gt_out_f[..., None], pts_steps[idx] - gt_pts_33, torch.zeros_like(pts_steps[idx]))

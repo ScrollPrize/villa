@@ -56,6 +56,7 @@ def band_normal_loss(
     separation_weight: float = 10.0,
     background_weight: float = 0.05,
     normal_weight: float = 0.5,
+    band_pos_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Exact atlas-mini-h weighted BCE on band + sign-invariant cosine loss on normal."""
     weights = torch.tensor(
@@ -64,8 +65,13 @@ def band_normal_loss(
         dtype=torch.float32,
     )
     w = weights[code.long()]
+    pw = (
+        torch.tensor(float(band_pos_weight), device=band_logits.device, dtype=torch.float32)
+        if float(band_pos_weight) != 1.0
+        else None
+    )
     bce = F.binary_cross_entropy_with_logits(
-        band_logits[:, 0].float(), target_band.float() / 255.0, reduction="none"
+        band_logits[:, 0].float(), target_band.float() / 255.0, reduction="none", pos_weight=pw
     )
     loss_band = (bce * w).sum() / w.sum().clamp_min(1.0)
 
@@ -166,6 +172,8 @@ def isophase_and_stability_loss(
     huber_delta: float = 0.15,
     tangent_weight: float = 0.5,
     cross_crop_weight: float = 0.5,
+    tail_weight: float = 0.0,
+    tail_frac: float = 0.15,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Enforce constant phase along each wrap and stable wrap-to-wrap distance across the crop.
 
@@ -199,7 +207,12 @@ def isophase_and_stability_loss(
             xs = pos[mask]
             mean_s = ps.mean()
             res = ps - mean_s
-            iso_losses.append(F.smooth_l1_loss(res, torch.zeros_like(res), beta=huber_delta))
+            elem = F.smooth_l1_loss(res, torch.zeros_like(res), beta=huber_delta, reduction="none")
+            sheet_iso = elem.mean()
+            if tail_weight > 0.0 and elem.numel() >= 4:
+                k_tail = max(1, int(round(elem.numel() * float(tail_frac))))
+                sheet_iso = sheet_iso + float(tail_weight) * torch.topk(elem, k=k_tail, largest=True).values.mean()
+            iso_losses.append(sheet_iso)
             iso_maes.append(res.abs().detach().mean())
             sheet_info.append((int(s.item()), ps, xs))
 
