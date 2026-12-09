@@ -287,7 +287,7 @@ def _grid_regularization(
     dv = pts[:, :, 1:] - pts[:, :, :-1]
     vv = valid[:, :, 1:] & valid[:, :, :-1]
 
-    min_proj = 0.50 * float(spacing)
+    min_proj = 0.65 * float(spacing)
     dz = float(spacing_deadzone_frac) * float(spacing)
     dt = pts.dtype
     total = pts.new_zeros(())
@@ -440,7 +440,13 @@ def surface_decoder_loss(
 
     pts_final = pts_steps[-1]
     val_final = val_steps[-1]
-    pts_flat = pts_final.reshape(pts_final.shape[0], -1, 3)
+    # Project winding-field (band/phase/emb) gradients strictly onto the local surface normal:
+    # forward value is identical (pts_wind == pts_final), while zero tangential gradient prevents
+    # l_band from pulling vertices sideways off dim pores/Y-junctions into bright-spot pinwheels.
+    p_wind_det = pts_final.detach()
+    n_wind = grid_normals_torch(p_wind_det, frame_zyx[:, 2, :]).detach()
+    pts_wind = p_wind_det + ((pts_final - p_wind_det) * n_wind).sum(dim=-1, keepdim=True) * n_wind
+    pts_flat = pts_wind.reshape(pts_wind.shape[0], -1, 3)
     c_shape = tuple(int(v) for v in enc["band_p"].shape[2:])
     b_p = _sample_grouped_3d(enc["band_p"].detach(), cube_idx, pts_flat, padding_mode="zeros")[..., 0]
     ph_p = _sample_grouped_3d(enc["phase"].detach(), cube_idx, pts_flat)[..., 0]
@@ -718,7 +724,11 @@ def discovered_surface_consistency_loss(
 
     for pts_g, val_l, w_stage, sp, is_final in stage_tensors:
         m, g, _, _ = pts_g.shape
-        pts_flat = pts_g.reshape(m, g * g, 3)
+        p_g_det = pts_g.detach()
+        fb_n = pts_g.new_tensor((0.0, 0.0, 1.0)).expand(m, 3)
+        n_g = grid_normals_torch(p_g_det, fb_n).detach()
+        pts_g_wind = p_g_det + ((pts_g - p_g_det) * n_g).sum(dim=-1, keepdim=True) * n_g
+        pts_flat = pts_g_wind.reshape(m, g * g, 3)
 
         b_p = _sample_grouped_3d(band_d, cube_idx, pts_flat, padding_mode="zeros")[..., 0]
         ph_p = _sample_grouped_3d(phase_d, cube_idx, pts_flat)[..., 0]

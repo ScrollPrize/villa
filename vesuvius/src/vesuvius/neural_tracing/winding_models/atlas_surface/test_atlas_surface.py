@@ -1348,3 +1348,44 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     v_all = torch.ones((1, 5, 5), dtype=torch.bool)
     assert float(_grid_regularization(ortho, v_all, spacing=5.0).item()) < 1e-6
     assert float(_grid_regularization(sheared, v_all, spacing=5.0).item()) > 0.05
+
+    # 8) Normal-projected winding consistency gradient: even on a steep in-plane band cliff (along Z/Y),
+    #    l_wind must have ZERO tangential gradient on pts_final while preserving full normal gradient (along X).
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import surface_decoder_loss
+
+    side_w = 48
+    enc_w = {
+        "band_p": torch.zeros((1, 1, side_w, side_w, side_w), dtype=torch.float32),
+        "phase": torch.full((1, 1, side_w, side_w, side_w), 1.0, dtype=torch.float32),
+        "embedding": torch.zeros((1, 8, side_w, side_w, side_w), dtype=torch.float32),
+    }
+    # Steep in-plane ramp along Z (axis 0) + normal ramp along X (axis 2) around sheet at X=24
+    z_ramp = torch.linspace(0.1, 0.9, side_w)[:, None, None]
+    x_ramp = torch.linspace(0.1, 0.9, side_w)[None, None, :]
+    enc_w["band_p"][0, 0] = 0.5 * z_ramp + 0.5 * x_ramp
+    enc_w["embedding"][:, 0] = 1.0
+
+    frm_w = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))  # normal = +X (axis 2), tangent = Z, Y
+    gt_w = make_plane_grid_torch(torch.tensor([[24.0, 24.0, 24.0]]), frm_w, 5, 4.0)
+    val_w = torch.ones((1, 5, 5), dtype=torch.bool)
+    pts_w = gt_w.clone().requires_grad_(True)
+    pts_wc = pts_w[:, ::2, ::2].detach()
+    val_wl = torch.full((1, 5, 5), 4.0)
+    pred_w = {
+        "pts_17": pts_wc, "valid_17": val_wl[:, ::2, ::2],
+        "pts_33_mid": pts_w, "valid_33_mid": val_wl,
+        "pts_33": pts_w, "valid_33": val_wl,
+        "pts_refine_steps": [pts_w], "valid_refine_steps": [val_wl],
+        "phi_m": torch.tensor([1.0]), "emb_m": enc_w["embedding"][0, :, 0, 0, 0][None],
+    }
+    # Zero out gt/reg losses by exact GT match + reg_weight=0 so ONLY l_wind contributes gradient!
+    l_w_only, _ = surface_decoder_loss(
+        pred_w, enc_w, torch.tensor([0]), frm_w, gt_w, val_w,
+        spacing=4.0, reg_weight=0.0, overhang_weight=0.0, winding_weight=1.0,
+        use_closest_point_fine=True, tangent_weight=0.0,
+    )
+    l_w_only.backward()
+    assert pts_w.grad is not None and torch.isfinite(pts_w.grad).all()
+    # Tangential Z, Y gradients must be strictly 0; normal X gradient must be non-zero!
+    assert float(pts_w.grad[..., :2].abs().max().item()) < 1e-6, f"Tangential leak: {pts_w.grad[..., :2].abs().max().item()}"
+    assert float(pts_w.grad[..., 2].abs().mean().item()) > 1e-4, "Normal gradient disappeared!"
