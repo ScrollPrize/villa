@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-from .scale_guard import check_pr2686_scale_guard
+from .scale_guard import StoredGridTooLargeError, check_pr2686_scale_guard
 
 
 def _resolve_cli_device(requested: str | None) -> tuple[str | None, str]:
@@ -28,9 +28,12 @@ def _resolve_cli_device(requested: str | None) -> tuple[str | None, str]:
     if name == "cpu":
         return name, ""
     if name == "cuda" or (name.startswith("cuda:") and name[5:].isdigit()):
-        if torch.cuda.is_available():
-            return name, ""
-        return None, f"--device {requested} was requested but CUDA is not available"
+        if not torch.cuda.is_available():
+            return None, f"--device {requested} was requested but CUDA is not available"
+        n_visible = torch.cuda.device_count()
+        if name != "cuda" and int(name[5:]) >= n_visible:
+            return None, f"--device {requested} was requested but only {n_visible} CUDA device(s) are visible"
+        return name, ""
     if name == "mps":
         mps = getattr(torch.backends, "mps", None)
         if mps is not None and mps.is_available():
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         default=1,
         help="Coarsen native evaluation grid spacing by this factor (>=1; full surface extent is still audited)",
     )
-    ap.add_argument("--max-native-side", type=int, default=4096, help="Max native image side in px (0=unlimited)")
+    ap.add_argument("--max-native-side", type=int, default=4096, help="Max native image side in px (0 = no cap other than the 32766 px evaluation limit)")
     ap.add_argument(
         "--max-off",
         type=int,
@@ -155,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             fix=args.fix,
         )
-    except FileExistsError as exc:
+    except (FileExistsError, StoredGridTooLargeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:

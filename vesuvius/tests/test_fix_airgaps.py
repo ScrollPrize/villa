@@ -1,4 +1,4 @@
-"""Pure-CPU pytest suite for vesuvius.fix_airgaps (<3s, zero GPU/network required)."""
+"""Pure-CPU pytest suite for vesuvius.fix_airgaps (zero GPU/network required)."""
 from __future__ import annotations
 
 import builtins
@@ -1997,7 +1997,11 @@ def test_cli_rejects_unavailable_device_and_fails_fast_when_fix_cannot_export(
     assert "running on CPU" in capsys.readouterr().err
     assert cli_main(base + ["--device", " CPU "]) == 0 and seen[-1]["device"] == "cpu"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     assert cli_main(base + ["--device", "cuda:1"]) == 0 and seen[-1]["device"] == "cuda:1"
+    n_before = len(seen)
+    assert cli_main(base + ["--device", "cuda:2"]) == 2 and len(seen) == n_before
+    assert "only 2 CUDA device(s) are visible" in capsys.readouterr().err
     assert cli_main(base) == 0 and seen[-1]["device"] == "cuda"
 
     n_runs = len(seen)
@@ -2007,8 +2011,59 @@ def test_cli_rejects_unavailable_device_and_fails_fast_when_fix_cannot_export(
     assert "scale guard failed" in captured.err and '"pr2686_pass": false' in captured.out
     assert len(seen) == n_runs and not (tmp_path / "out_bad").exists()
     assert cli_main([str(bad_scale), "--zarr", str(tmp_path / "never_opened.zarr"), "--out-dir", str(tmp_path / "out_bad")]) == 0
+
+    def _oversized(tdir, zarr_url, **kw):
+        R.require_evaluable_grid(3, 33000)
+
+    monkeypatch.setattr(R, "verify_and_repair_tifxyz", _oversized)
+    capsys.readouterr()
+    assert cli_main(base) == 2
+    assert "error: Stored grid 3x33000 exceeds" in capsys.readouterr().err
+    monkeypatch.setattr(R, "verify_and_repair_tifxyz", _fake_run)
     assert len(seen) == n_runs + 1
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     for requested in (None, "auto", " AUTO ", "cuda"):
         assert R._select_device_and_amp(requested)[0].type == "cpu"
+
+
+def test_spilled_tile_cache_keeps_file_descriptors_within_the_process_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large spilled cache must not exhaust open files: evict before opening, and budget against RLIMIT_NOFILE."""
+    import errno
+
+    from vesuvius.fix_airgaps import repair as R
+
+    monkeypatch.setattr(R, "_open_mmap_budget", lambda: 6)
+    real_memmap = np.memmap
+    state = {"max_live_at_open": 0, "fail_next": False}
+    with R._TileProbCache(ram_limit=0, side=8, spill_parent=tmp_path, max_open_mmaps=256) as tc:
+
+        def _counting_memmap(*args, **kwargs):
+            state["max_live_at_open"] = max(state["max_live_at_open"], len(tc._mmap_lru))
+            if state["fail_next"]:
+                state["fail_next"] = False
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_memmap(*args, **kwargs)
+
+        monkeypatch.setattr(R.np, "memmap", _counting_memmap)
+        cubes = [np.full((8, 8, 8), i / 40.0, dtype=np.float32) for i in range(40)]
+        for i, cube in enumerate(cubes):
+            tc.add(i * 8, 0, 0, cube)
+        for tid in list(range(40)) + list(range(39, -1, -1)):
+            assert int(tc.get_tile(tid)[3][0, 0, 0]) == int(np.rint(cubes[tid][0, 0, 0] * 255.0))
+        assert state["max_live_at_open"] == 5 and len(tc._mmap_lru) == 6
+        latest = tc.get_tile(0)[3]
+        state["fail_next"] = True
+        assert tc.get_tile(20)[3].shape == (8, 8, 8) and len(tc._mmap_lru) == 2
+        assert int(latest[0, 0, 0]) == 0 and tc._max_open_mmaps == 4
+
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    monkeypatch.undo()
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+        assert R._open_mmap_budget() == 64
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

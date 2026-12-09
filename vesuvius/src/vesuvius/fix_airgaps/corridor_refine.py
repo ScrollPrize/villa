@@ -9,6 +9,8 @@ import cv2
 import numpy as np
 from scipy.ndimage import distance_transform_edt
 
+from .scale_guard import StoredGridTooLargeError
+
 
 @dataclass(frozen=True)
 class CorridorConfig:
@@ -117,6 +119,14 @@ def compute_masked_normals(
 _CV_REMAP_MAX_SIDE = 32766
 
 
+def require_evaluable_grid(n_rows: int, n_cols: int) -> None:
+    if max(n_rows, n_cols) > _CV_REMAP_MAX_SIDE:
+        raise StoredGridTooLargeError(
+            f"Stored grid {n_rows}x{n_cols} exceeds the {_CV_REMAP_MAX_SIDE}-px evaluation limit per side; "
+            f"subsample or split the stored mesh."
+        )
+
+
 def _warn_if_native_grid_floored(
     stored_shape: tuple[int, int],
     native_shape: tuple[int, int],
@@ -183,11 +193,7 @@ def upsample_tifxyz_to_native(
         cap_scale = float(side_cap) / float(max(raw_h, raw_w))
     H_nat = max(Hg, int(round(raw_h * cap_scale)))
     W_nat = max(Wg, int(round(raw_w * cap_scale)))
-    if max(H_nat, W_nat) > _CV_REMAP_MAX_SIDE:
-        raise ValueError(
-            f"Stored grid {Hg}x{Wg} exceeds the {_CV_REMAP_MAX_SIDE}-px evaluation limit per side; "
-            f"subsample or split the stored mesh."
-        )
+    require_evaluable_grid(H_nat, W_nat)
     _warn_if_native_grid_floored(
         (Hg, Wg),
         (H_nat, W_nat),

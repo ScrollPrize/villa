@@ -28,6 +28,7 @@ from .corridor_refine import (
     compute_valley_crossing_pct,
     detect_fiber_tilt_deg,
     g3_hv_corridor_refine,
+    require_evaluable_grid,
     smooth_dz_slope_limited,
     upsample_tifxyz_to_native,
 )
@@ -233,6 +234,21 @@ def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv
     return out
 
 
+def _open_mmap_budget() -> int:
+    """Largest number of spilled-tile mappings to keep open: a quarter of the process's open-file soft limit.
+
+    Each mapping holds a file descriptor; the rest stay free for the volume reader, model and output files.
+    """
+    try:
+        import resource
+    except ImportError:
+        return 256
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft <= 0:
+        return 256
+    return max(4, int(soft) // 4)
+
+
 class _TileProbCache:
     """Spatially-indexed uint8 3D Atlas `b_prob` cache with bounded-RAM memmap disk spill.
 
@@ -255,7 +271,7 @@ class _TileProbCache:
         self.ram_limit = max(0, int(ram_limit))
         self.side = int(side)
         self._spill_parent = Path(spill_parent) if spill_parent is not None else None
-        self._max_open_mmaps = max(4, int(max_open_mmaps))
+        self._max_open_mmaps = max(4, min(int(max_open_mmaps), _open_mmap_budget()))
         self._warn_free_bytes = int(max(0.0, float(warn_free_gib)) * (1024.0**3))
         self._min_free_bytes = int(max(0.0, float(min_free_gib)) * (1024.0**3))
         self._disk_check_interval = max(1, int(disk_check_interval))
@@ -275,13 +291,7 @@ class _TileProbCache:
         self.close()
 
     def close(self) -> None:
-        while self._mmap_lru:
-            _, mm = self._mmap_lru.popitem(last=False)
-            try:
-                mm._mmap.close()
-            except Exception:
-                pass
-            del mm
+        self._evict_mmaps(keep=0)
         self._tiles.clear()
         self._bins.clear()
         self._n_ram = 0
@@ -352,16 +362,27 @@ class _TileProbCache:
         if mm is not None:
             self._mmap_lru.move_to_end(tid)
             return z0, y0, x0, mm
-        mm = np.memmap(payload, dtype=np.uint8, mode="r", shape=(self.side, self.side, self.side))
-        if len(self._mmap_lru) >= self._max_open_mmaps:
+        self._evict_mmaps(keep=self._max_open_mmaps - 1)
+        shape = (self.side, self.side, self.side)
+        try:
+            mm = np.memmap(payload, dtype=np.uint8, mode="r", shape=shape)
+        except OSError as exc:
+            if exc.errno not in (errno.EMFILE, errno.ENFILE) or len(self._mmap_lru) < 2:
+                raise
+            self._evict_mmaps(keep=1)
+            self._max_open_mmaps = 4
+            mm = np.memmap(payload, dtype=np.uint8, mode="r", shape=shape)
+        self._mmap_lru[tid] = mm
+        return z0, y0, x0, mm
+
+    def _evict_mmaps(self, *, keep: int) -> None:
+        while len(self._mmap_lru) > keep:
             _, old_mm = self._mmap_lru.popitem(last=False)
             try:
                 old_mm._mmap.close()
             except Exception:
                 pass
             del old_mm
-        self._mmap_lru[tid] = mm
-        return z0, y0, x0, mm
 
 
 def _trilinear_u8(cube_u8: np.ndarray, sz: np.ndarray, sy: np.ndarray, sx: np.ndarray) -> np.ndarray:
@@ -1826,6 +1847,7 @@ def _verify_and_repair_tifxyz_locked(
         tdir, uv_step=1
     )
     H_orig, W_orig = x_orig.shape
+    require_evaluable_grid(H_orig, W_orig)
 
     dev, use_amp, amp_dtype = _select_device_and_amp(device)
     model, is_plus, has_aff = _load_atlas_checkpoint(atlas_mod, ckpt_path, dev)

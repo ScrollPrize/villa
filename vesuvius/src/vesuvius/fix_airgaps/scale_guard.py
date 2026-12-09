@@ -9,6 +9,10 @@ import numpy as np
 from vc_reader import tifxyz
 
 
+class StoredGridTooLargeError(ValueError):
+    """A stored mesh side exceeds what `cv2.remap` can evaluate."""
+
+
 def valid_tifxyz_mask(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
     """Return boolean mask of valid .tifxyz vertices.
 
