@@ -644,6 +644,20 @@ points) makes that continuation unnecessary: it reaches 0.473 / 0.0516 / 54.7%
 on its own, 0.437 / 0.0484 / 69.1% after the decaying continuation and
 0.471 / 90.0% pinned (one run each).
 
+Both tools are sized for a larger scroll than PHerc0332: on PHercParis4
+(z 3500-12000, 163 windings, 186M gap logits, 74.6M largest-component fiber
+points) the decaying continuation peaks at 18.8 GiB of GPU memory and 13.4
+GiB of host memory, the H-only pin at 17.5 GiB and 21.1 GiB. The pin keeps
+its per-point arrays on the host, releases the dense-normals volume (it
+evaluates no dense loss), builds the target in z-row blocks
+(`gap_pinning.BUILD_BLOCK_NODES`) and keeps only the target grid unless
+`--attribution` asks for the rest; the refit's fiber distances are gathered
+on the host. A grid that fits one block is built as before; blocking only
+changes float64 rounding (the z blur's prefix sums), and the direct write's
+regulariser is summed in row blocks (`DIRECT_BLOCK_LOGITS`) above 2^26
+logits, which, like the atomic grid_sample backward already does from run
+to run on CUDA, perturbs near-zero gradients at the float32 level.
+
 `fiber_exclude_uuids_path` names a text file of winding-solve fibers to leave
 out (one per line, the 32 hex digits of the 16-byte fiber UUID, i.e.
 `bytes.hex()` of a `fiber_uuid` row; `#` comments allowed). They are dropped
