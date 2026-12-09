@@ -11,9 +11,12 @@ import torch
 from config import Config, FitConfig
 
 
-def _finished_fixture_fit(tmp_path, monkeypatch, with_fibers=False, **extra_config):
+def _finished_fixture_fit(tmp_path, monkeypatch, with_fibers=False, vertical_component=1,
+                          **extra_config):
     """A 12-step CPU fit with the fiber loss on the object-store fixture
-    (test_fiber_smoke_fit's), saved finished, and its input manifest."""
+    (test_fiber_smoke_fit's), saved finished, and its input manifest. The
+    vertical fiber is in its own component (``vertical_component`` 0: in the
+    horizontal one's)."""
     pytest.importorskip('vc_object_store')
     from vc_object_store import ObjectStore
     import object_store_reference as reference
@@ -35,7 +38,7 @@ def _finished_fixture_fit(tmp_path, monkeypatch, with_fibers=False, **extra_conf
     spec = reference.scroll_spec()
     solve = write_winding_solve(
         tmp_path, [(sheet(8, 0.4, 5.0, 8, 56), 0, 0, 0),
-                   (sheet(9, 0.2, 1.4, 10, 50), 0, 1, 1)],
+                   (sheet(9, 0.2, 1.4, 10, 50), 0, vertical_component, 1)],
         handedness=1 if spec.spiral_outward_sense == 'CW' else -1)
     steps = 12
     config = {**reference.fit_config(), 'object_store_location': store,
@@ -292,3 +295,38 @@ def test_collect_points_chunked_on_the_cpu_equals_one_chunk_on_the_model_device(
                 for name, mask in (('All', torch.ones_like(vertical)), ('H', ~vertical),
                                    ('V', vertical))}
     assert fiber_voxel_distances(ctx, tolerances) == expected
+
+
+@pytest.mark.parametrize('extra', [
+    ['--attribution', '--holdout-fraction', '0.5'],
+    ['--v-barrier', '1.0', '--reject-mode', 'local'],
+])
+def test_pin_runs_end_to_end_with_its_points_on_the_cpu(tmp_path, monkeypatch, extra):
+    """pin_gap_table.main on a finished fit (the reference options): the
+    per-point arrays on the CPU, the dense volumes released, the report and
+    checkpoint written."""
+    import pin_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, source = _finished_fixture_fit(tmp_path, monkeypatch,
+                                                         vertical_component=0)
+    out = tmp_path / 'pin'
+    assert pin_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--no-export', '--pin-families', 'H', '--v-offset', '4.0',
+        '--fill-mode', 'holes', '--refine-iterations', '3', '--write-mode', 'direct',
+        '--direct-steps', '5', '--direct-smoothing', '0.1', '--dirichlet-points', '2000',
+        '--core-sheets', '0', '200', '--reject-turns', 'inf',
+        *extra]) == 0
+    report = json.loads((out / 'pinning_report.json').read_text())
+    assert report['pins']['used_h'] > 0
+    assert report['table']['logits_changed'] > 0
+    assert report['table']['target']['row_blocks'] == 1
+    assert 'after' in report['fiber_metrics_voxels']['all sheets H']
+    assert ('attribution' in report) == ('--attribution' in extra)
+    assert report['fiber_metrics_voxels']['all sheets V']['after']['points'] > 0
+    if '--v-barrier' in extra:
+        assert report['pins']['barrier_v'] > 0
+    saved = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))
+    assert not torch.equal(saved['spiral_and_transform']['gap_expander_params.logits'],
+                           source.cpu())
+    assert report['saved_checkpoint_preflight']['accepted']

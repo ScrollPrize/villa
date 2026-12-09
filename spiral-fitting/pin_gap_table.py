@@ -447,6 +447,7 @@ def check_voxel_conversion(loss, transform, dr, index, distances=(2.0, 5.0), cou
     from sample_spiral import get_radial_covector_in_scroll_space
     generator = torch.Generator().manual_seed(seed)
     pick = index[torch.randperm(index.numel(), generator=generator)[:count].to(index.device)]
+    pick = pick.to(loss.zyx.device)
     original = loss.zyx
     with torch.no_grad():
         normal = torch.cat([torch.nn.functional.normalize(get_radial_covector_in_scroll_space(
@@ -600,9 +601,10 @@ def collect_points(ctx, out_device=None, pin_fields=True, chunk=CHUNK):
     transform's normal stretch the loss itself uses).
 
     Evaluated ``chunk`` points at a time on the model device, each chunk's
-    results moved to ``out_device`` (default: the model device) as they
-    come, so only the gathered arrays (not every intermediate) are held
-    whole; every value is per point, so the chunking does not change them.
+    results written into the gathered arrays on ``out_device`` (default: the
+    model device) as they come, so only those arrays (not every
+    intermediate, nor a second copy) are held whole; every value is per
+    point, so the chunking does not change them.
     ``pin_fields=False`` gathers only what the fiber distances need (index,
     s, ok, fiber, vertical, stretch, offset, scroll_z)."""
     loss, model, device = ctx.fiber_cc_loss, ctx.spiral_and_transform, ctx.device
@@ -618,7 +620,7 @@ def collect_points(ctx, out_device=None, pin_fields=True, chunk=CHUNK):
     keys = ('s', 'ok', 'stretch', 'scroll_z')
     if pin_fields:
         keys += ('theta', 'z', 'r', 'rho', 'sheet', 'winding', 'r_pin')
-    parts = {k: [] for k in keys}
+    gathered = {}
     consistency = 0.0
     with torch.no_grad():
         for begin in range(0, index.numel(), chunk):
@@ -647,12 +649,55 @@ def collect_points(ctx, out_device=None, pin_fields=True, chunk=CHUNK):
                                'sheet': (n + loss.c0).long(), 'winding': winding,
                                'r_pin': r_pin})
             for key in keys:
-                parts[key].append(values[key].to(out))
+                value = values[key]
+                if key not in gathered:
+                    gathered[key] = torch.empty(index.numel(), dtype=value.dtype, device=out)
+                gathered[key][begin:begin + chunk] = value
             del values
-    points = {k: (torch.cat(v) if v else torch.zeros(0, device=out)) for k, v in parts.items()}
+    points = {k: gathered.get(k, torch.zeros(0, device=out)) for k in keys}
     points.update({'index': index.to(out), 'fiber': fiber, 'vertical': vertical,
                    'offset': offset, 'split_check': consistency})
     return points
+
+
+def evaluate_points_on(loss, transform, dr, index, device, out_device):
+    """loss.evaluate_points over ``index`` (on any device), chunk by chunk
+    (its own CHUNK) on ``device``, gathered on ``out_device``."""
+    s = torch.empty(index.numel(), dtype=torch.float32, device=out_device)
+    ok = torch.empty(index.numel(), dtype=torch.bool, device=out_device)
+    for begin in range(0, index.numel(), CHUNK):
+        part_s, part_ok = loss.evaluate_points(transform, dr, index[begin:begin + CHUNK].to(device))
+        s[begin:begin + CHUNK] = part_s
+        ok[begin:begin + CHUNK] = part_ok
+    return s, ok
+
+
+def normal_stretch_on(transform, loss, index, device, out_device):
+    """get_radial_normal_stretch at the loss's points ``index`` (on any
+    device), chunk by chunk on ``device``, gathered on ``out_device``."""
+    out = torch.empty(index.numel(), dtype=torch.float32, device=out_device)
+    for begin in range(0, index.numel(), CHUNK):
+        sel = index[begin:begin + CHUNK].to(device)
+        out[begin:begin + CHUNK] = get_radial_normal_stretch(transform, loss.zyx[sel], device=device)
+    return out
+
+
+def release_dense_volumes(ctx):
+    """Drop the fit's Lasagna volumes (the dense normals' resident pool):
+    the pinning evaluates no dense loss, and its outputs (checkpoint,
+    satisfaction passes, mesh export) do not read them. Returns the CUDA
+    memory freed (GiB) or None."""
+    if getattr(ctx, 'lasagna_volume', None) is None:
+        return None
+    import gc
+    before = torch.cuda.memory_allocated() if ctx.device.type == 'cuda' else None
+    ctx.lasagna_volume = None
+    ctx._lasagna_store = None
+    gc.collect()
+    if before is None:
+        return None
+    torch.cuda.empty_cache()
+    return (before - torch.cuda.memory_allocated()) / 2**30
 
 
 def residual_agreement(gap_expander, points, c0, dr):
@@ -746,7 +791,8 @@ def triton_agreement(gap_expander, points, count=200_000):
     Triton."""
     pick = torch.arange(0, points['r'].numel(), max(1, points['r'].numel() // count),
                         device=points['r'].device)
-    theta, z, r = points['theta'][pick], points['z'][pick], points['r'][pick]
+    device = gap_expander.params.logits.device
+    theta, z, r = (points[k][pick].to(device) for k in ('theta', 'z', 'r'))
     inter = torch.stack([z, torch.sin(theta) * r, torch.cos(theta) * r], dim=-1)
     with torch.no_grad():
         if not gap_expander._use_triton(inter, gap_expander.dr_per_winding):
@@ -863,13 +909,18 @@ def main(argv=None):
               'c': float(solve.c), 'c0': int(c0), 'components': int(loss.num_cc),
               'largest_fibers': int(loss.cc_fiber_count[loss.largest_local])}
     report['satisfaction_reference'] = ctx._fiber_satisfaction('prepin')
+    report['released_dense_volumes_gib'] = release_dense_volumes(ctx)
+    print(f'released the dense volumes: {report["released_dense_volumes_gib"]} GiB')
 
     dr = model.get_dr_per_winding().detach()
     drf = float(dr)
     lo, hi = args.core_sheets
 
-    # The loaded fit: points, pin radii, and how the pin residual matches the loss.
-    points = collect_points(ctx)
+    # The loaded fit: points, pin radii, and how the pin residual matches the
+    # loss. Every per-point array is held on the CPU (pdev); the transform
+    # evaluations run chunk by chunk on the model device.
+    points = collect_points(ctx, out_device='cpu')
+    pdev = points['index'].device
     core = (points['sheet'] >= lo) & (points['sheet'] <= hi)
     vertical, fiber = points['vertical'], points['fiber']
     print(f'intermediate split check: |gap_expander.inv(intermediate) - transform| max '
@@ -887,8 +938,8 @@ def main(argv=None):
     # read them as they are when it is first evaluated).
     sample = torch.Generator(device='cpu').manual_seed(7)
     pick = points['index'][torch.randperm(points['index'].numel(), generator=sample)[:100_000]
-                           .to(device)]
-    zyx_sample = loss.zyx[pick]
+                           .to(pdev)]
+    zyx_sample = loss.zyx[pick.to(device)]
     report['round_trip'] = {}
     report['sym_dirichlet'] = {'points': args.dirichlet_points}
 
@@ -906,7 +957,7 @@ def main(argv=None):
     # Optional finer lattice, resampled before pinning.
     if args.gap_resolution and args.gap_resolution != ctx.config['model_gap_expander_logit_resolution']:
         report['resample'] = swap_gap_lattice(ctx, args.gap_resolution)
-        resampled = collect_points(ctx)
+        resampled = collect_points(ctx, out_device='cpu')
         report['resample']['triton_vs_torch'] = triton_agreement(
             model.get_slice_to_intermediate_transform()[0], resampled)
         report['resample']['s_change_max_turns'] = float((resampled['s'] - points['s']).abs().max())
@@ -942,7 +993,7 @@ def main(argv=None):
         count = int(round(args.holdout_fraction * len(candidates)))
         chosen = (np.sort(rng.choice(candidates, size=count, replace=False)) if count
                   else np.zeros(0, np.int64))
-        held_fibers = torch.isin(fiber, torch.as_tensor(chosen, device=device, dtype=torch.long))
+        held_fibers = torch.isin(fiber, torch.as_tensor(chosen, device=pdev, dtype=torch.long))
         holdout |= held_fibers & families[name]
         holdout_counts[name] = {'fibers': count, 'points': int((held_fibers & families[name]).sum())}
 
@@ -960,12 +1011,12 @@ def main(argv=None):
         consensus, source = local_consensus(points['sheet'][pool], points['theta'][pool],
                                             points['z'][pool], delta, fiber[pool], drf, geometry)
         agree = ((as_float64(delta) - consensus.to(as_float64(delta).device)).abs()
-                 <= args.reject_turns * drf).to(device)
+                 <= args.reject_turns * drf).to(pdev)
         # Only the pool (accepted, in range) is judged; the rest keeps
         # within = True so the counts below attribute it to rho or range.
         within = torch.ones_like(candidate)
         within[pool] = agree
-        source = source.to(device)
+        source = source.to(pdev)
         report['local_consensus'] = {
             'pool': int(pool.numel()),
             'source_block': int((source == 2).sum()), 'source_column': int((source == 1).sum()),
@@ -987,7 +1038,7 @@ def main(argv=None):
     if 'V' in args.pin_families and 'H' in args.pin_families and suppression is not None:
         v_used = used & vertical
         near = near_cells(geom, u_all[used_h], points['z'][used_h], u_all[v_used],
-                          points['z'][v_used], suppression).to(device)
+                          points['z'][v_used], suppression).to(pdev)
         suppressed[torch.nonzero(v_used).squeeze(-1)[near]] = True
         used = used & ~suppressed
     counts = {
@@ -1018,8 +1069,8 @@ def main(argv=None):
               f'{far["fibers_entirely_far"]:,} entirely beyond, {far["fibers_partly_far"]:,} partly')
 
     def pin_set(mask):
-        return {'theta': points['theta'][mask], 'z': points['z'][mask],
-                'r': points['r_pin'][mask], 'sheet': points['sheet'][mask]}
+        return {'theta': points['theta'][mask].to(device), 'z': points['z'][mask].to(device),
+                'r': points['r_pin'][mask].to(device), 'sheet': points['sheet'][mask].to(device)}
 
     pins = pin_set(used)
     held = pin_set(holdout & pinnable)
@@ -1040,7 +1091,7 @@ def main(argv=None):
         # to reject_turns past the next one, the range the barrier allows
         # widened as the pins' is.
         behind = (as_float64(s_before) - c0
-                  + float(points['offset']) * as_float64(points['stretch']) / drf).to(device)
+                  + float(points['offset']) * as_float64(points['stretch']) / drf).to(pdev)
         b = (vertical & phase_ok & in_range & (points['sheet'] <= G - 2)
              & (behind >= -args.reject_turns) & (behind <= 1.0 + args.reject_turns))
         winding = points['winding'][b]
@@ -1048,13 +1099,15 @@ def main(argv=None):
                - pin_radii(gap_expander, points['theta'][b], points['z'][b], winding))
         radius, stretch = points['r'][b], points['stretch'][b]
         barriers = {'theta': points['theta'][b], 'z': points['z'][b], 'sheet': points['sheet'][b],
-                    'r_low': offset_pin_radius(radius, args.v_barrier, stretch, gap, dr),
-                    'r_high': offset_pin_radius(radius, -args.v_barrier, stretch, gap, dr),
-                    'weight': args.v_barrier_weight}
+                    'r_low': offset_pin_radius(radius, args.v_barrier, stretch, gap, dr.to(pdev)),
+                    'r_high': offset_pin_radius(radius, -args.v_barrier, stretch, gap, dr.to(pdev))}
+        barriers = {k: v.to(device) for k, v in barriers.items()}
+        barriers['weight'] = args.v_barrier_weight
         report['pins']['barrier_v'] = int(b.sum())
         print(f'V barriers: {int(b.sum()):,} points, margin {args.v_barrier} voxels')
 
-    diagnostics = {}
+    # The plan's grids are kept for the attribution only.
+    diagnostics = {} if args.attribution else None
     report['table'] = pin_gap_table(make_gap_expander, model.gap_expander_params.logits, pins,
                                     settings, args.iterations, holdout=held,
                                     diagnostics=diagnostics, barriers=barriers)
@@ -1072,7 +1125,7 @@ def main(argv=None):
     # After: the model's transform with the new logits (no stale caches).
     ctx.slice_to_spiral_transform = model.get_slice_to_spiral_transform()
     transform_after = ctx.slice_to_spiral_transform
-    s_after, ok_after = loss.evaluate_points(transform_after, dr, points['index'])
+    s_after, ok_after = evaluate_points_on(loss, transform_after, dr, points['index'], device, pdev)
     dist_after = (s_after - c0).abs()
     report['signed_by_band_core_after'] = signed_by_band(
         {**points, 's': s_after, 'ok': ok_after}, c0, drf, core)
@@ -1120,8 +1173,7 @@ def main(argv=None):
                         'before': fiber_metrics(dist_before, ok_before, fiber, hm),
                         'after': fiber_metrics(dist_after, ok_after, fiber, hm)}
     # The same in fit voxels along the sheet normal.
-    stretch_after = get_radial_normal_stretch(transform_after, loss.zyx[points['index']],
-                                              device=device)
+    stretch_after = normal_stretch_on(transform_after, loss, points['index'], device, pdev)
     vox = {'reference': (normal_distance_fit_voxels(reference_s, c0, drf, reference_stretch), reference_ok),
            'before': (normal_distance_fit_voxels(s_before, c0, drf, points['stretch']), ok_before),
            'after': (normal_distance_fit_voxels(s_after, c0, drf, stretch_after), ok_after)}
@@ -1157,6 +1209,15 @@ def main(argv=None):
     distortion('after')
     print(f'round trip |T^-1 T x - x|: {report["round_trip"]}')
     print(f'symmetric Dirichlet (fixed sample, unweighted): {report["sym_dirichlet"]}')
+    # Measured: release the per-point arrays before the outputs.
+    del (vox, groups, s_after, ok_after, dist_after, stretch_after, dist_before, s_before,
+         ok_before, reference_s, reference_ok, reference_stretch, residual_old, u_all, core,
+         vertical, fiber, families, pinned_family, holdout, candidate, phase_ok, in_range,
+         within, pinnable, used, used_h, suppressed, h_near, pins, held, barriers)
+    v_offset = points['offset']
+    points.clear()
+    import gc
+    gc.collect()
 
     # Outputs: checkpoint (same format, annotated), satisfaction pass, mesh export.
     if trained_v_offset is not None:
@@ -1164,7 +1225,7 @@ def main(argv=None):
         # fiber loss keeps using the override for the passes below).
         ctx.config.update(trained_v_offset)
     ctx.checkpoint_annotations = {'gap_pinning': {
-        'v_offset': points['offset'], 'reject_mode': args.reject_mode,
+        'v_offset': v_offset, 'reject_mode': args.reject_mode,
         'source_checkpoint': os.path.abspath(args.checkpoint),
         'settings': report['settings'], 'reject_turns': report['args']['reject_turns'],
         'pin_families': args.pin_families, 'suppress_v_near_h': args.suppress_v_near_h,

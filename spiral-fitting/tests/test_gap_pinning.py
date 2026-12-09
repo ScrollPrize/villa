@@ -933,3 +933,122 @@ def test_hole_membrane_with_nothing_to_solve_returns_the_input():
     # The only hole on the sheet past the pinned range's ratio support.
     change, report = _hole_fill_change('gap_ratio', [])
     assert change == 0.0 and report['free_nodes'] == 0
+
+
+def _tall_model(rows=60, num_windings=8):
+    """_model's table on a lattice of ``rows`` z rows (row blocks to split)."""
+    max_z = 24.0 * rows
+    params = GapExpanderParams(resolution=24, min_z=0.0, max_z=max_z,
+                               num_windings=num_windings, dr_per_winding=DR)
+    with torch.no_grad():
+        z = torch.linspace(0, 1, params.logits.shape[-2])[:, None]
+        x = torch.linspace(0, 1, params.logits.shape[-1])[None, :]
+        params.logits.copy_((0.002 * torch.sin(6 * x) * (1 + z) + 0.001 * torch.cos(9 * z))[None, None])
+    dr = torch.tensor(DR)
+
+    def make():
+        return GapExpandingTransform(params, dr, 0.0, max_z, gap_expander_lr_scale=0.3,
+                                     min_gap=1.0, softplus_bias=4.0)
+    return params, make, max_z
+
+
+def _tall_pins(make, max_z, count=6000, seed=3):
+    generator = torch.Generator().manual_seed(seed)
+    sheet = torch.randint(1, 7, (count,), generator=generator)
+    theta = torch.rand(count, generator=generator) * 2 * math.pi
+    # Dense in some rows, absent in others (holes the fill must bridge).
+    z = torch.rand(count, generator=generator) * max_z
+    keep = torch.sin(z / 90.0) > -0.6
+    sheet, theta, z = sheet[keep], theta[keep], z[keep]
+    r = (pin_radii(make(), theta, z, sheet) + 1.5 * torch.sin(3 * theta + sheet) * torch.cos(z / 200)
+         + 0.3 * torch.randn(sheet.numel(), generator=generator))
+    return {'theta': theta, 'z': z, 'r': r, 'sheet': sheet}
+
+
+@pytest.mark.parametrize('mode', ['holes', 'smooth'])
+def test_build_target_in_row_blocks_equals_the_whole_grid(mode):
+    # Row blocks with halos give the whole grid's target and per-pin values;
+    # only the z blur's prefix sums start elsewhere (float64 rounding).
+    params, make, max_z = _tall_model()
+    pins = _tall_pins(make, max_z)
+    settings = _settings(params, fill_mode=mode, refine_iterations=4, fill_z_voxels=48.0)
+    whole = build_target(make(), pins, settings, block_nodes=10**12)
+    geom = whole.geom
+    assert whole.report['row_blocks'] == 1
+    blocked = build_target(make(), pins, settings, block_nodes=36 * geom.num_u)
+    assert blocked.report['row_blocks'] >= 3
+    for name in ('radii', 'target', 'delta', 'pin_old', 'pin_intended', 'pin_splat', 'pin_fill',
+                 'pin_solve', 'pin_clamped'):
+        torch.testing.assert_close(getattr(blocked, name), getattr(whole, name), rtol=0,
+                                   atol=1e-9, msg=name)
+    assert torch.equal(blocked.fired, whole.fired)
+    for key, value in whole.report.items():
+        if key in ('row_blocks', 'hole_membrane'):
+            continue
+        if isinstance(value, dict) or (isinstance(value, list) and value
+                                       and isinstance(value[0], dict)):
+            rows = value if isinstance(value, list) else [value]
+            other = blocked.report[key] if isinstance(value, list) else [blocked.report[key]]
+            for a, b in zip(rows, other):
+                assert a.keys() == b.keys(), key
+                for k in a:
+                    assert b[k] == pytest.approx(a[k], rel=1e-9, abs=1e-9), (key, k)
+        else:
+            assert blocked.report[key] == pytest.approx(value, rel=1e-9, abs=1e-9), key
+    # keep_grids=False: the same target, and the changed-node mask alone.
+    lean = build_target(make(), pins, settings, block_nodes=36 * geom.num_u, keep_grids=False)
+    assert lean.radii is None and lean.delta is None and lean.fired is None
+    assert torch.equal(lean.target, blocked.target)
+    assert torch.equal(lean.changed_nodes(), blocked.delta != 0)
+    assert torch.equal(whole.changed_nodes(), whole.delta != 0)
+
+
+def test_grid_radii_in_row_chunks_equal_one_evaluation(monkeypatch):
+    import gap_pinning
+    params, make, max_z = _tall_model(rows=30)
+    geom = StripGeometry(make(), int(params.num_by_winding.max()))
+    whole = radii_grid(make(), geom)
+    theta = torch.linspace(0.1, 6.0, 40)[None, :].expand(geom.Z, -1)
+    z = geom.z_rows.float()[:, None].expand(-1, 40)
+    sheet_whole = gap_pinning._sheet_radii(make(), theta, z, 5, geom.work)
+    monkeypatch.setattr(gap_pinning, 'GRID_RADII_CHUNK', 1)
+    # Per point; on the CPU a vectorised kernel rounds a tensor's scalar tail
+    # differently (here up to a float32 ulp), on CUDA every element alike.
+    ulp = dict(rtol=3e-7, atol=0)
+    torch.testing.assert_close(radii_grid(make(), geom), whole, **ulp)
+    torch.testing.assert_close(radii_grid(make(), geom, (7, 19)), whole[7:19], **ulp)
+    torch.testing.assert_close(gap_pinning._sheet_radii(make(), theta, z, 5, geom.work),
+                               sheet_whole, **ulp)
+
+
+def test_direct_write_regulariser_in_row_blocks_matches_one_block(monkeypatch):
+    import gap_pinning
+    from gap_pinning import direct_write
+
+    def run(block):
+        monkeypatch.setattr(gap_pinning, 'DIRECT_BLOCK_LOGITS', block)
+        params, make, max_z = _tall_model(rows=24)
+        pins = _tall_pins(make, max_z, count=3000)
+        out = direct_write(make, params.logits, pins,
+                           _settings(params, write_mode='direct', direct_steps=30,
+                                     direct_smoothing=0.3), log=lambda *_: None)
+        return params.logits.detach().clone(), out
+
+    one, one_report = run(10**12)
+    blocked, blocked_report = run(5 * one.shape[-1])
+    # The same loss and gradient, accumulated per block (the rows where blocks
+    # meet sum their terms in another order). Adam steps about lr for any
+    # nonzero gradient, so where a gradient is near zero that rounding can
+    # flip a step: logits agree to the learning rate (2e-4; on CUDA the pins'
+    # term alone, grid_sample's atomic backward, already varies so from run
+    # to run).
+    torch.testing.assert_close(blocked, one, rtol=0, atol=2 * 2e-4)
+    assert float((blocked - one).abs().mean()) < 1e-5
+    assert float((one - _tall_model(rows=24)[0].logits.detach()).abs().max()) > 1e-3
+    first, last = one_report['history'], blocked_report['history']
+    # Step 0: the same pins; the change from the start is zero (up to a CPU
+    # kernel's vector-tail rounding of a row block's gaps).
+    assert last[0]['mean'] == first[0]['mean'] and first[0]['regulariser'] == 0.0
+    assert last[0]['regulariser'] < 1e-12
+    for a, b in zip(first, last):
+        assert b['mean'] == pytest.approx(a['mean'], rel=2e-2)

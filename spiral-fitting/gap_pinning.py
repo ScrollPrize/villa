@@ -59,10 +59,21 @@ import torch
 import torch.nn.functional as F
 
 from gap_parameterization import inverse_lower_bounded_gap, lower_bounded_gap
+from transforms import pinned_scaled_gap_logits
 from sample_spiral import get_theta_and_radii
 
 # Points per chunk when sampling winding radii at pins (each point gathers G radii).
 RADII_CHUNK = 65536
+# Winding radii (points x G) per evaluation when radii_grid and the writes
+# sample whole lattice rows (each evaluation holds several such float32
+# arrays and the sampling grid).
+GRID_RADII_CHUNK = 2 ** 24
+# Grid nodes per row block of build_target (a dozen float64 [rows, num_u]
+# grids are alive at once in a block); a grid that fits one block is built
+# whole.
+BUILD_BLOCK_NODES = 2 ** 25
+# Strip logits per row block of direct_write's regulariser.
+DIRECT_BLOCK_LOGITS = 2 ** 26
 # Data weight of the hard zero anchor (sheet 0) in the across-sheet solve.
 HARD_ANCHOR = 1.0e12
 
@@ -206,54 +217,70 @@ class StripGeometry:
 
 
 def pin_radii(gap_expander, theta, z, sheet):
-    """R_sheet(theta, z) under ``gap_expander`` (no grad, chunked; float32 on
-    the model device)."""
+    """R_sheet(theta, z) under ``gap_expander`` (no grad, chunked; float32,
+    evaluated on the model device, returned on ``theta``'s device)."""
+    model_device = gap_expander.params.logits.device
     out = []
     with torch.no_grad():
         for begin in range(0, theta.numel(), RADII_CHUNK):
             sl = slice(begin, begin + RADII_CHUNK)
-            radii = gap_expander.get_transformed_winding_radii(theta[sl], z[sl])
-            out.append(torch.gather(radii, -1, sheet[sl, None].long()).squeeze(-1))
+            radii = gap_expander.get_transformed_winding_radii(theta[sl].to(model_device),
+                                                               z[sl].to(model_device))
+            out.append(torch.gather(radii, -1, sheet[sl, None].long().to(model_device))
+                       .squeeze(-1).to(theta.device))
     if not out:
         return torch.zeros(0, device=theta.device)
     return torch.cat(out)
 
 
-def radii_grid(gap_expander, geom):
+def radii_grid(gap_expander, geom, rows=None):
     """R [Z, G, T + 1] (float64, work device) at theta = 2pi t / T, t = 0..T,
-    on the lattice's z rows."""
+    on the lattice's z rows; ``rows`` = (lo, hi) for rows lo..hi - 1 only.
+    Evaluated a few rows at a time (GRID_RADII_CHUNK radii; every value is
+    per point)."""
+    lo, hi = (0, geom.Z) if rows is None else rows
     t = torch.arange(geom.T + 1, device=geom.device, dtype=torch.float32)
-    theta = (2 * math.pi * t / geom.T).expand(geom.Z, -1).contiguous()
-    z = geom.z_rows.to(geom.device, torch.float32)[:, None].expand(-1, geom.T + 1).contiguous()
+    theta_row = 2 * math.pi * t / geom.T
+    z_rows = geom.z_rows.to(geom.device, torch.float32)
+    out = torch.empty(hi - lo, geom.G, geom.T + 1, dtype=torch.float64, device=geom.work)
+    step = max(1, GRID_RADII_CHUNK // ((geom.T + 1) * geom.G))
     with torch.no_grad():
-        radii = gap_expander.get_transformed_winding_radii(theta, z)  # [Z, T+1, G]
-    return as_float64(radii.permute(0, 2, 1)).to(geom.work)
+        for begin in range(lo, hi, step):
+            end = min(begin + step, hi)
+            theta = theta_row.expand(end - begin, -1).contiguous()
+            z = z_rows[begin:end, None].expand(-1, geom.T + 1).contiguous()
+            radii = gap_expander.get_transformed_winding_radii(theta, z)  # [n, T+1, G]
+            out[begin - lo:end - lo] = as_float64(radii.permute(0, 2, 1)).to(geom.work)
+    return out
 
 
-def splat(geom, u, z, value, weight):
-    """Bilinear splat of ``weight * value`` and ``weight`` onto the [Z, num_u] grid."""
+def splat(geom, u, z, value, weight, row0=0, rows=None):
+    """Bilinear splat of ``weight * value`` and ``weight`` onto the [Z, num_u]
+    grid, or onto its rows row0 .. row0 + rows - 1 (every pin's two rows
+    must lie there)."""
+    rows = geom.Z if rows is None else int(rows)
     uc = (as_float64(u).to(geom.work) * geom.T).clamp(0, geom.num_u - 1)
     zc = geom.z_to_row(z)
     u0 = uc.floor().clamp(max=geom.num_u - 2)
     z0 = zc.floor().clamp(max=max(geom.Z - 2, 0))
     fu = uc - u0
     fz = zc - z0
-    num = torch.zeros(geom.Z * geom.num_u, device=geom.work, dtype=torch.float64)
+    num = torch.zeros(rows * geom.num_u, device=geom.work, dtype=torch.float64)
     den = torch.zeros_like(num)
     value = as_float64(value).to(geom.work)
     weight = as_float64(weight).to(geom.work)
     for du, wu in ((0, 1 - fu), (1, fu)):
         for dz, wz in ((0, 1 - fz), (1, fz)):
             w = weight * wu * wz
-            index = ((z0 + dz).clamp(max=geom.Z - 1) * geom.num_u + (u0 + du)).long()
+            index = (((z0 + dz).clamp(max=geom.Z - 1) - row0) * geom.num_u + (u0 + du)).long()
             num.index_add_(0, index, w * value)
             den.index_add_(0, index, w)
-    return num.view(geom.Z, geom.num_u), den.view(geom.Z, geom.num_u)
+    return num.view(rows, geom.num_u), den.view(rows, geom.num_u)
 
 
-def sample_nodes(grid, geom, u, z):
-    """Bilinear sample of a [Z, num_u] node grid at pins (u, z): the
-    transpose of splat's weights."""
+def sample_nodes(grid, geom, u, z, row0=0):
+    """Bilinear sample of a [Z, num_u] node grid (or of its rows from
+    ``row0`` on) at pins (u, z): the transpose of splat's weights."""
     uc = (as_float64(u).to(geom.work) * geom.T).clamp(0, geom.num_u - 1)
     zc = geom.z_to_row(z)
     u0 = uc.floor().clamp(max=geom.num_u - 2)
@@ -262,7 +289,8 @@ def sample_nodes(grid, geom, u, z):
     out = 0
     for du, wu in ((0, 1 - fu), (1, fu)):
         for dz, wz in ((0, 1 - fz), (1, fz)):
-            out = out + wu * wz * grid[(z0 + dz).clamp(max=geom.Z - 1).long(), (u0 + du).long()]
+            out = out + wu * wz * grid[(z0 + dz).clamp(max=geom.Z - 1).long() - row0,
+                                       (u0 + du).long()]
     return out
 
 
@@ -305,7 +333,7 @@ def membrane_pull(values, along_u, along_z):
     return pull
 
 
-def refine_nodes(num, den, geom, settings, u, z, residual, weight):
+def refine_nodes(num, den, geom, settings, u, z, residual, weight, row0=0, record=None):
     """(values on the pinned nodes, misfit report per iteration): the splat
     mean, then ``refine_iterations`` preconditioned Jacobi steps on
 
@@ -335,7 +363,11 @@ def refine_nodes(num, den, geom, settings, u, z, residual, weight):
     so the hold weakens as the pins get denser (the edge weight is
     absolute, the data weight sums over pins).
     The membrane's stationary point is a regularised least squares, so more
-    iterations converge instead of running away."""
+    iterations converge instead of running away.
+
+    ``num``/``den`` may hold rows row0.. of the grid only (build_target's
+    row blocks); ``record(step, misfit)``, when given, receives the pins'
+    misfit at each step instead of the report's statistics."""
     pinned = den > 1e-12
     values = torch.where(pinned, num / den.clamp(min=1e-300), torch.zeros_like(num))
     iterations = int(settings.refine_iterations)
@@ -345,11 +377,14 @@ def refine_nodes(num, den, geom, settings, u, z, residual, weight):
         stiffness = membrane_stiffness(along_u, along_z)
     report = []
     for step in range(iterations + 1):
-        misfit = residual - sample_nodes(values, geom, u, z)
-        report.append(residual_stats(misfit))
+        misfit = residual - sample_nodes(values, geom, u, z, row0)
+        if record is None:
+            report.append(residual_stats(misfit))
+        else:
+            record(step, misfit)
         if step == iterations:
             break
-        correction, weights = splat(geom, u, z, misfit, weight)
+        correction, weights = splat(geom, u, z, misfit, weight, row0, values.shape[0])
         del misfit
         if smooth:
             correction += membrane_pull(values, along_u, along_z)
@@ -359,16 +394,16 @@ def refine_nodes(num, den, geom, settings, u, z, residual, weight):
     return values, report
 
 
-def hole_fill(num, den, geom, settings, dr, u, z, residual, weight):
+def hole_fill(num, den, geom, settings, dr, u, z, residual, weight, row0=0, record=None):
     """(fill, confidence, refinement report) for fill_mode 'holes': nodes
     with pin weight take their splat mean, refined against the ORIGINAL pin
     residuals by refine_nodes (a membrane-regularised least-squares fit of
     the bilinear surface); nodes without pins get the normalised blur of the
     pinned nodes' values (each pinned node weighing one), with the usual
     decaying confidence; pinned nodes get confidence pinned_stiffness /
-    anchor_stiffness."""
+    anchor_stiffness. ``row0``/``record``: as refine_nodes."""
     pinned = den > 1e-12
-    values, report = refine_nodes(num, den, geom, settings, u, z, residual, weight)
+    values, report = refine_nodes(num, den, geom, settings, u, z, residual, weight, row0, record)
     half_u, arc = along_theta_half_width(geom, settings, dr)
     half_z = z_half_width(geom, settings)
     passes = int(settings.fill_passes)
@@ -451,13 +486,14 @@ def solve_across_sheets(fill, confidence, geom, stiffness, rows_per_chunk=32):
     """D [Z, num_u]: per (theta node, z row) column over sheets 0..G, the
     minimiser of sum a_k (D_k - fill_k)^2 + sum (D_{k+1} - D_k)^2 with
     a_k = stiffness * conf_k, sheet 0 and u = 1 held at 0 (Thomas algorithm,
-    vectorised over the columns, ``rows_per_chunk`` z rows at a time)."""
+    vectorised over the columns, ``rows_per_chunk`` z rows at a time; any
+    number of rows)."""
     K = geom.G + 1
     D = torch.empty_like(fill)
     neighbours = torch.full((K, 1, 1), 2.0, dtype=fill.dtype, device=fill.device)
     neighbours[0] = neighbours[-1] = 1.0
-    for begin in range(0, geom.Z, rows_per_chunk):
-        rows = slice(begin, min(begin + rows_per_chunk, geom.Z))
+    for begin in range(0, fill.shape[0], rows_per_chunk):
+        rows = slice(begin, min(begin + rows_per_chunk, fill.shape[0]))
         n = rows.stop - rows.start
         f = fill[rows].view(n, K, geom.T).permute(1, 0, 2).clone()  # [K, rows, T]
         a = (stiffness * confidence[rows]).view(n, K, geom.T).permute(1, 0, 2).clone()
@@ -672,10 +708,16 @@ def _sheet_radii(gap_expander, theta, z, sheet, work):
     logits (its cache dropped first, as the logits change in place), as
     float64 on ``work``."""
     gap_expander._pinned_scaled_logits = None
+    G = len(gap_expander.params.num_by_winding)
+    step = max(1, GRID_RADII_CHUNK // max(1, theta.shape[-1] * G))
+    out = []
     with torch.no_grad():
-        radii = gap_expander.get_transformed_winding_radii(
-            theta.flatten(), z.flatten())[..., sheet]
-    return radii.view(theta.shape).to(work, torch.float64)
+        for begin in range(0, theta.shape[0], step):
+            part = theta[begin:begin + step]
+            radii = gap_expander.get_transformed_winding_radii(
+                part.flatten(), z[begin:begin + step].flatten())[..., sheet]
+            out.append(radii.view(part.shape).to(work, torch.float64))
+    return torch.cat(out)
 
 
 def write_radius_change(delta, geom, gap_expander, logits, reference=None):
@@ -775,8 +817,9 @@ def strip_gaps(gap_expander):
                                  gap_expander.softplus_scale)
 
 
-def interpolate_grid_at_pins(grid, geom, u, z):
-    """Bilinear sample of a [Z, G, T + 1] sheet grid at pins (u, z)."""
+def interpolate_grid_at_pins(grid, geom, u, z, row0=0):
+    """Bilinear sample of a [Z, G, T + 1] sheet grid (or of its rows from
+    ``row0`` on) at pins (u, z)."""
     u = as_float64(u).to(geom.work)
     sheet = u.floor().long().clamp(0, geom.G - 1)
     tc = ((u - sheet) * geom.T).clamp(0, geom.T)
@@ -788,14 +831,17 @@ def interpolate_grid_at_pins(grid, geom, u, z):
     out = 0
     for dz, wz in ((0, 1 - fz), (1, fz)):
         for dt, wt in ((0, 1 - ft), (1, ft)):
-            out = out + wz * wt * grid[(z0 + dz).clamp(max=geom.Z - 1).long(), sheet,
+            out = out + wz * wt * grid[(z0 + dz).clamp(max=geom.Z - 1).long() - row0, sheet,
                                        (t0 + dt).long()]
     return out
 
 
-def residual_stats(residual):
-    """count, mean, median, p95 and max of |residual|."""
-    a = as_float64(residual).abs().flatten()
+def residual_stats(residual, absolute=False):
+    """count, mean, median, p95 and max of |residual| (``absolute``: the
+    values are |residual| already, and are not copied when float64 on their
+    work device)."""
+    a = as_float64(residual)
+    a = (a if absolute else a.abs()).flatten()
     if not a.numel():
         return {'count': 0}
     p95 = torch.kthvalue(a, max(1, math.ceil(0.95 * a.numel()))).values
@@ -856,89 +902,185 @@ class PinTarget:
     pin_solve: torch.Tensor = None
     # After the clamp, before any pin round (pin_intended is the final target).
     pin_clamped: torch.Tensor = None
+    # build_target(keep_grids=False) keeps only target and this [Z, G, T + 1]
+    # mask of delta != 0 (radii, delta and fired are None).
+    changed: torch.Tensor = None
+
+    def changed_nodes(self):
+        """[Z, G, T + 1] bool: the nodes the target moves (delta != 0)."""
+        return self.changed if self.changed is not None else self.delta != 0
 
 
-def build_target(gap_expander, pins, settings):
+def build_target(gap_expander, pins, settings, *, block_nodes=BUILD_BLOCK_NODES,
+                 keep_grids=True):
     """Steps 1-5 once, from the residuals of the fitted table. ``pins``:
     dict of tensors theta, z, r and int sheet (canonical k, 1 <= k <= G - 1)
-    on the model device, and optionally a per-pin splat ``weight``."""
+    on the model device, and optionally a per-pin splat ``weight``.
+
+    The grid work runs in blocks of z rows of about ``block_nodes`` grid
+    nodes each, with the rows within reach of a block's own rows around it
+    (a halo: the fill's z blur, the refinement's one row per iteration, the
+    bilinear footprint), so a block's own rows and its pins' values are those
+    of the whole grid; the steps along z (blur prefix sums) start at the
+    block, so they round differently (float64, far below the float32
+    table). Each pin is reported by the block holding its lower row. A grid
+    that fits one block, and --hole-membrane-reach (a solve over the whole
+    strip), run whole. ``keep_grids=False`` keeps only the target and the
+    changed-node mask of the [Z, G, T + 1] grids (PinTarget.changed)."""
     geom = StripGeometry(gap_expander, settings.theta_nodes)
     theta, z, r, sheet = pins['theta'], pins['z'], pins['r'], pins['sheet']
     u = as_float64(sheet).to(geom.work) + as_float64(theta).to(geom.work) / (2 * math.pi)
     pin_old = as_float64(pin_radii(gap_expander, theta, z, sheet)).to(geom.work)
     residual = as_float64(r).to(geom.work) - pin_old
     weight = pins.get('weight')
-    num, den = splat(geom, u, z, residual,
-                     torch.ones_like(residual) if weight is None else weight)
+    weight = torch.ones_like(residual) if weight is None else weight
     dr = float(gap_expander.dr_per_winding.detach())
-    if settings.fill_mode == 'holes':
-        fill, confidence, refinement = hole_fill(
-            num, den, geom, settings, dr, u, z, residual,
-            torch.ones_like(residual) if weight is None else weight)
-    elif settings.fill_mode == 'smooth':
-        fill, confidence = fill_sheets(num, den, geom, settings, dr)
-        refinement = None
-    else:
+    if settings.fill_mode not in ('holes', 'smooth'):
         raise ValueError(f'fill_mode {settings.fill_mode!r}')
-    node_z, node_u = geom.nearest_node(u, z)
-    pin_splat = pin_old + (num[node_z, node_u] / den[node_z, node_u].clamp(min=1e-300))
-    del num, den
-    D = solve_across_sheets(fill, confidence, geom, settings.anchor_stiffness)
-    pin_fill = pin_old + interpolate_grid_at_pins(residual_on_sheets(fill, geom), geom, u, z)
-    del fill
-    radii = radii_grid(gap_expander, geom)
+    holes = settings.fill_mode == 'holes'
     min_step = gap_expander.min_gap + settings.min_gap_eps
-    hole_report = None
-    if float(settings.hole_membrane_reach_voxels) > 0:
-        pinned_nodes = splat(geom, u, z, torch.ones_like(residual), torch.ones_like(residual))[1] > 1e-12
-        D, hole_report = membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr,
-                                            sheet_range=(int(sheet.min()), int(sheet.max())),
-                                            min_step=min_step)
-        del pinned_nodes
-    D_sheets = residual_on_sheets(D, geom)
-    pinned = radii + D_sheets
-    target, fired = clamp_min_gap(pinned, min_step)
-    # The radius change per node: D, or the clamp's value where it fired.
-    delta = torch.where(fired, target - radii, D_sheets)
-    pin_intended = pin_old + interpolate_grid_at_pins(delta, geom, u, z)
-    pin_solve = pin_old + interpolate_grid_at_pins(D_sheets, geom, u, z)
-    confident = residual_on_sheets(confidence.clamp(max=1), geom) >= 0.5
-    overridden = fired & confident
+    hole_membrane = float(settings.hole_membrane_reach_voxels) > 0
+    halo = int(settings.fill_passes) * z_half_width(geom, settings) + 3
+    if holes:
+        halo += int(settings.refine_iterations) + 1
+    core = max(1, int(block_nodes) // geom.num_u - 2 * halo)
+    if hole_membrane or core >= geom.Z:
+        core = geom.Z
+    whole = core == geom.Z
+    zc = geom.z_to_row(z)
+    z0 = zc.floor().clamp(max=max(geom.Z - 2, 0)).long()
+    z1 = (z0 + 1).clamp(max=geom.Z - 1)
+    shape = (geom.Z, geom.G, geom.T + 1)
+    pin_splat, pin_fill, pin_solve, pin_intended = (torch.empty_like(residual) for _ in range(4))
+    target_grid = torch.empty(shape, dtype=torch.float64, device=geom.work)
+    if keep_grids:
+        radii_out = torch.empty_like(target_grid)
+        delta_out = torch.empty_like(target_grid)
+        fired_out = torch.empty(shape, dtype=torch.bool, device=geom.work)
+        changed_out = None
+    else:
+        radii_out = delta_out = fired_out = None
+        changed_out = torch.empty(shape, dtype=torch.bool, device=geom.work)
+    misfits = None
+    if holes and not whole:
+        misfits = torch.empty(int(settings.refine_iterations) + 1, residual.numel(),
+                              dtype=torch.float64)
+    counts = {'clamp_nodes': 0, 'clamp_confident_nodes': 0, 'clamp_confident_columns': 0,
+              'confident_nodes': 0}
+    overrides, max_abs_delta, refinement, hole_report = [], 0.0, None, None
+    for c0 in range(0, geom.Z, core):
+        c1 = min(c0 + core, geom.Z)
+        s0, s1 = (0, geom.Z) if whole else (max(0, c0 - halo), min(geom.Z, c1 + halo))
+        e1 = min(c1 + 1, s1)  # the core pins' upper rows reach c1
+        if whole:
+            idx = torch.arange(residual.numel(), device=geom.work)
+            own = torch.ones_like(idx, dtype=torch.bool)
+        else:
+            idx = torch.nonzero((z0 >= s0) & (z1 < s1)).squeeze(-1)
+            own = (z0[idx] >= c0) & (z0[idx] < c1)
+        bu, bz, bres, bw = u[idx], z[idx], residual[idx], weight[idx]
+        own_idx = idx[own]
+        ou, oz = bu[own], bz[own]
+        num, den = splat(geom, bu, bz, bres, bw, s0, s1 - s0)
+        if holes:
+            record = None
+            if misfits is not None:
+                def record(step, misfit, own=own, own_idx=own_idx.cpu()):
+                    misfits[step, own_idx] = misfit[own].cpu()
+            fill, confidence, refinement = hole_fill(num, den, geom, settings, dr, bu, bz, bres, bw,
+                                                     s0, record)
+        else:
+            fill, confidence = fill_sheets(num, den, geom, settings, dr)
+        node_z, node_u = geom.nearest_node(ou, oz)
+        node_z = node_z - s0
+        pin_splat[own_idx] = pin_old[own_idx] + (num[node_z, node_u]
+                                                 / den[node_z, node_u].clamp(min=1e-300))
+        del num, den, bu, bz, bres, bw
+        D = solve_across_sheets(fill, confidence, geom, settings.anchor_stiffness)
+        pin_fill[own_idx] = pin_old[own_idx] + interpolate_grid_at_pins(
+            residual_on_sheets(fill, geom), geom, ou, oz, s0)
+        del fill
+        rows = slice(c0 - s0, e1 - s0)
+        radii = radii_grid(gap_expander, geom, (c0, e1))
+        D = D[rows]
+        if hole_membrane:  # whole: rows are every row
+            pinned_nodes = splat(geom, u, z, torch.ones_like(residual),
+                                 torch.ones_like(residual))[1] > 1e-12
+            D, hole_report = membrane_hole_fill(D, radii, pinned_nodes, geom, settings, dr,
+                                                sheet_range=(int(sheet.min()), int(sheet.max())),
+                                                min_step=min_step)
+            del pinned_nodes
+        D_sheets = residual_on_sheets(D, geom)
+        del D
+        pinned = radii + D_sheets
+        target, fired = clamp_min_gap(pinned, min_step)
+        # The radius change per node: D, or the clamp's value where it fired.
+        delta = torch.where(fired, target - radii, D_sheets)
+        pin_intended[own_idx] = pin_old[own_idx] + interpolate_grid_at_pins(delta, geom, ou, oz, c0)
+        pin_solve[own_idx] = pin_old[own_idx] + interpolate_grid_at_pins(D_sheets, geom, ou, oz, c0)
+        del D_sheets
+        confident = residual_on_sheets(confidence[rows].clamp(max=1), geom) >= 0.5
+        del confidence
+        k = c1 - c0
+        overridden = (fired & confident)[:k]
+        counts['clamp_nodes'] += int(fired[:k].sum())
+        counts['clamp_confident_nodes'] += int(overridden.sum())
+        counts['clamp_confident_columns'] += int(overridden.any(dim=1).sum())
+        counts['confident_nodes'] += int(confident[:k].sum())
+        overrides.append((target - pinned)[:k][overridden] / dr)
+        max_abs_delta = max(max_abs_delta, float(delta[:k].abs().max()))
+        del target, pinned, confident, overridden
+        target_grid[c0:c1] = radii[:k] + delta[:k]
+        if keep_grids:
+            radii_out[c0:c1] = radii[:k]
+            delta_out[c0:c1] = delta[:k]
+            fired_out[c0:c1] = fired[:k]
+        else:
+            changed_out[c0:c1] = delta[:k] != 0
+        del radii, delta, fired
+    if misfits is not None:
+        refinement = [residual_stats(row) for row in misfits]
+        del misfits
     half_u, _ = along_theta_half_width(geom, settings, dr)
     report = {
         'residual_before': residual_stats(residual),
         'half_width_z_rows': z_half_width(geom, settings),
         'half_width_theta_nodes_min_max': [int(half_u.min()), int(half_u.max())],
-        'clamp_nodes': int(fired.sum()),
-        'grid_nodes': int(fired.numel()),
-        'clamp_confident_nodes': int(overridden.sum()),
-        'clamp_confident_columns': int(overridden.any(dim=1).sum()),
-        'clamp_confident_override_turns': residual_stats((target - pinned)[overridden] / dr),
-        'confident_nodes': int(confident.sum()),
-        'max_abs_delta': float(delta.abs().max()),
+        'clamp_nodes': counts['clamp_nodes'],
+        'grid_nodes': int(math.prod(shape)),
+        'clamp_confident_nodes': counts['clamp_confident_nodes'],
+        'clamp_confident_columns': counts['clamp_confident_columns'],
+        'clamp_confident_override_turns': residual_stats(torch.cat(overrides)),
+        'confident_nodes': counts['confident_nodes'],
+        'max_abs_delta': max_abs_delta,
         'cell_spread_residual': cell_spread(geom, u, z, residual / dr),
         'table_vs_pins': residual_stats(as_float64(r).to(geom.work) - pin_intended),
         'refinement_misfit_per_iteration': refinement,
         'hole_membrane': hole_report,
+        'row_blocks': len(range(0, geom.Z, core)),
     }
-    return PinTarget(geom, radii, radii + delta, delta, fired, pin_old, pin_intended, report,
-                     pin_splat, pin_fill, pin_solve, pin_intended.clone())
+    return PinTarget(geom, radii_out, target_grid, delta_out, fired_out, pin_old, pin_intended,
+                     report, pin_splat, pin_fill, pin_solve, pin_intended.clone(),
+                     changed=changed_out)
 
 
 def _write_once(plan, geom, make_gap_expander, logits, pins, holdout, changed_nodes,
                 iterations_report, iteration, iterations, log):
-    """One write toward plan.target and its errors (pin_gap_table)."""
+    """One write toward plan.target and its errors (pin_gap_table). The
+    grid differences are formed in place (one grid besides the target)."""
     gap_expander = make_gap_expander()
-    floored = write_radius_change(plan.target - radii_grid(gap_expander, geom), geom,
-                                  gap_expander, logits)
+    change = radii_grid(gap_expander, geom)
+    torch.sub(plan.target, change, out=change)
+    floored = write_radius_change(change, geom, gap_expander, logits)
+    del change
     gap_expander = make_gap_expander()
-    node_error = radii_grid(gap_expander, geom) - plan.target
+    node_error = radii_grid(gap_expander, geom).sub_(plan.target).abs_()
     achieved = as_float64(pin_radii(gap_expander, pins['theta'], pins['z'],
                                     pins['sheet'])).to(geom.work)
     entry = {
         'floored_pixels': floored,
-        'node_write_error': residual_stats(node_error),
-        'node_write_error_changed_nodes': residual_stats(node_error[changed_nodes]),
+        'node_write_error': residual_stats(node_error, absolute=True),
+        'node_write_error_changed_nodes': residual_stats(node_error[changed_nodes], absolute=True),
         'pin_write_error': residual_stats(achieved - plan.pin_intended),
         'pin_residual': residual_stats(as_float64(pins['r']).to(geom.work) - achieved),
     }
@@ -964,16 +1106,20 @@ def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, hold
     parameter, in place). ``make_gap_expander()`` returns a fresh transform
     over ``logits``. Per iteration: the write error at the grid nodes and at
     the pins (achieved minus intended), the pin residual and, with
-    ``holdout`` pins, theirs. Logs and returns the summary."""
+    ``holdout`` pins, theirs. Logs and returns the summary.
+
+    The starting logits and gaps (compared at the end) wait on the CPU, and
+    without ``diagnostics`` the plan keeps only its target grid
+    (build_target keep_grids), released before the direct write."""
     gap_expander = make_gap_expander()
-    original_logits = logits.detach().clone()
-    gaps_before = strip_gaps(gap_expander)
-    plan = build_target(gap_expander, pins, settings)
+    original_logits = logits.detach().to('cpu', copy=True)
+    gaps_before = strip_gaps(gap_expander).cpu()
+    plan = build_target(gap_expander, pins, settings, keep_grids=diagnostics is not None)
     if diagnostics is not None:
         diagnostics['plan'] = plan
     geom = plan.geom
     report = plan.report
-    changed_nodes = plan.delta != 0
+    changed_nodes = plan.changed_nodes()
     log(f'gap pinning target: pin |residual| mean {report["residual_before"]["mean"]:.3f}, '
         f'median {report["residual_before"]["median"]:.3f}, p95 '
         f'{report["residual_before"]["p95"]:.3f} voxels; table vs pins mean '
@@ -1019,6 +1165,9 @@ def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, hold
         log(f'gap pinning round {round_}/{rounds}: pin |residual| mean '
             f'{pin_rounds[-1]["mean"]:.3f}, median {pin_rounds[-1]["median"]:.3f}, p95 '
             f'{pin_rounds[-1]["p95"]:.3f} voxels')
+    del changed_nodes
+    if diagnostics is None:
+        del plan
     direct = None
     if settings.write_mode not in ('pixel', 'direct'):
         raise ValueError(f'write_mode {settings.write_mode!r}')
@@ -1026,8 +1175,9 @@ def pin_gap_table(make_gap_expander, logits, pins, settings, iterations, *, hold
         direct = direct_write(make_gap_expander, logits, pins, settings, log=log, barriers=barriers)
     gap_expander = make_gap_expander()
     gaps_after = strip_gaps(gap_expander)
-    changed = (logits.detach() != original_logits)
-    gap_change = as_float64(gaps_after - gaps_before).abs()
+    changed = (logits.detach() != original_logits.to(logits.device))
+    del original_logits
+    gap_change = as_float64(gaps_after - gaps_before.to(gaps_after.device)).abs()
     summary = {
         'target': report,
         'writes': iterations_report,
@@ -1247,21 +1397,35 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
                 log(f'direct write step {step}/{steps}: barriers violated {100 * barrier_history[-1]["violated"]:.2f}% '
                     f'(sheet past the point {100 * barrier_history[-1]["sheet_past_point"]:.2f}%, next sheet inside it '
                     f'{100 * barrier_history[-1]["next_sheet_inside_point"]:.2f}%)')
+        # The regulariser in blocks of z rows (DIRECT_BLOCK_LOGITS logits),
+        # each with its own backward: a block's z membrane takes in the first
+        # row of the next block, its anchor and angle terms only its own rows.
         current = make_gap_expander()
-        gaps = lower_bounded_gap(current._get_pinned_scaled_logits()[0, 0],
-                                 current.dr_per_winding.detach(), current.min_gap,
-                                 current.softplus_bias, current.softplus_scale)
-        change = gaps - start_gaps
-        regulariser = settings.direct_anchor * (anchor * change.pow(2)).sum() / anchor_total
-        if smoothing > 0:
-            # Column 0 is the transform's pinned logit: it never changes.
-            membrane = smoothing * ((change[1:] - change[:-1]).pow(2).sum()
-                                    + (change[:, 1:] - change[:, :-1]).pow(2).sum()) / n
-            regulariser = regulariser + membrane
-        regulariser.backward()
+        rows = start_gaps.shape[0]
+        block = max(1, DIRECT_BLOCK_LOGITS // max(1, start_gaps.shape[1]))
+        regulariser = 0.0
+        for begin in range(0, rows, block):
+            end = min(begin + block, rows)
+            reach = min(end + 1, rows) if smoothing > 0 else end
+            gaps = lower_bounded_gap(
+                pinned_scaled_gap_logits(current.params.combined_logits()[..., begin:reach, :],
+                                         current.gap_expander_lr_scale)[0, 0],
+                current.dr_per_winding.detach(), current.min_gap,
+                current.softplus_bias, current.softplus_scale)
+            change = gaps - start_gaps[begin:reach]
+            own = change[:end - begin]
+            part = settings.direct_anchor * (anchor[begin:end] * own.pow(2)).sum() / anchor_total
+            if smoothing > 0:
+                # Column 0 is the transform's pinned logit: it never changes.
+                membrane = smoothing * ((change[1:] - change[:-1]).pow(2).sum()
+                                        + (own[:, 1:] - own[:, :-1]).pow(2).sum()) / n
+                part = part + membrane
+            part.backward()
+            regulariser += float(part.detach())
+            del gaps, change, own, part
         if step % check_every == 0 or step == steps:
             entry = residual_stats(torch.cat(errors))
-            entry.update({'step': step, 'regulariser': float(regulariser.detach())})
+            entry.update({'step': step, 'regulariser': regulariser})
             history.append(entry)
             log(f'direct write step {step}/{steps}: pin misfit mean {entry["mean"]:.4f}, median '
                 f'{entry["median"]:.4f}, p95 {entry["p95"]:.4f}, max {entry["max"]:.3f} voxels; '
