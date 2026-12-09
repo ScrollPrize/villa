@@ -84,6 +84,7 @@ vc_object_links --db objects.vcobj --author "$USER" --link-surface-overlaps
 vc_object_links --db objects.vcobj --author "$USER" \
   --link-fiber-surfaces --ct /data/ct.zarr        # or --normal-x/--normal-y, --normal-pool, or none
 vc_object_export --db objects.vcobj --uuid SURFACE_UUID --output /data/out
+vc_object_sync snapshot.vcobj objects.vcobj --kind fiber --author "$USER"   # see docs/sync.md
 vc_object_server objects.vcobj --port 8750   # serve to clients (see docs/hosted.md)
 ```
 
@@ -108,6 +109,8 @@ Start at the [docs index](docs/README.md). In short:
   transformed views and edits.
 - [Typed geometry](docs/typed-geometry.md) — owned geometry values and
   snapshot views, in C++ and Python.
+- [Syncing between stores](docs/sync.md) — `vc_object_sync`, keeping one
+  store's fibres or point collections equal to another's.
 - [Hosted stores and sessions](docs/hosted.md) — `vc_object_server`,
   hosted clients, `ObjectStoreSession`, change events, durable drafts.
 

@@ -223,9 +223,9 @@ jobs:
           cmake --build build/ci-fast-core --target test_track_crossing_store --parallel 4
           ctest --test-dir build/ci-fast-core --output-on-failure \
             --no-tests=error -R '^object_store_track_crossing_store$'
-          cmake --build build/ci-fast-core --target vc_object_server_app --parallel 4
+          cmake --build build/ci-fast-core --target test_object_sync vc_object_sync vc_object_server_app --parallel 4
           ctest --test-dir build/ci-fast-core --output-on-failure \
-            --no-tests=error -R '^object_store_server_max_command_mib_.*$'
+            --no-tests=error -R '^object_store_(sync(_cli_.*)?|server_max_command_mib_.*)$'
           sccache --show-stats
 
   test-specialized:

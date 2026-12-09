@@ -111,6 +111,18 @@ endif()
 add_executable(vc_object_convert apps/vc_object_convert.cpp)
 target_link_libraries(vc_object_convert PRIVATE vc_object_migration)
 install(TARGETS vc_object_convert RUNTIME DESTINATION bin)
+add_executable(vc_object_sync apps/vc_object_sync.cpp)
+target_link_libraries(vc_object_sync PRIVATE vc_objects)
+install(TARGETS vc_object_sync RUNTIME DESTINATION bin)
+if(VC_OBJECT_STORE_BUILD_TESTS)
+    # Argument checks of the command-line tools (exit codes and messages).
+    add_test(NAME object_store_sync_cli_usage COMMAND vc_object_sync)
+    set_tests_properties(object_store_sync_cli_usage PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME object_store_sync_cli_missing_value
+             COMMAND vc_object_sync a.vcobj b.vcobj --kind fiber --author --dry-run)
+    set_tests_properties(object_store_sync_cli_missing_value PROPERTIES
+                         PASS_REGULAR_EXPRESSION "--author needs a value, not --dry-run")
+endif()
 if(VC_OBJECT_STORE_BUILD_SERVER)
     add_executable(vc_object_server_app apps/vc_object_server.cpp)
     set_target_properties(vc_object_server_app PROPERTIES OUTPUT_NAME vc_object_server)
