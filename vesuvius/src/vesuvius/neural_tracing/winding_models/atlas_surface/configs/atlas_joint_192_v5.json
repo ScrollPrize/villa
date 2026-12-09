@@ -46,7 +46,7 @@
   "reg_weight": 0.20,
   "use_closest_point_fine": true,
   "tangent_weight": 0.20,
-  "band_pos_weight": 2.0,
+  "band_pos_weight": 1.25,
   "isophase_tail_weight": 1.0,
   "isophase_tail_frac": 0.15,
   "winding_snap_weight": 0.0,
