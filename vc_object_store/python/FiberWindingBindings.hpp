@@ -14,7 +14,10 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/string.h>
+#include <chrono>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace {
@@ -75,14 +78,14 @@ template<class Label>nb::dict windingTargets(const PyPackedWindingGeometry& self
 
 void bindFiberWinding(nb::module_& module){
     using namespace nb::literals;
+    const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
+        using T=typename std::decay_t<decltype(values)>::value_type;
+        auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
+        nb::capsule owner(held.release(),[](void* p)noexcept{delete static_cast<std::vector<T>*>(p);});
+        return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
+    };
     {
         using Sampler=vc::geometry::FiberCrossingSampler;
-        const auto owned=[](auto&& values,std::initializer_list<size_t> shape){
-            using T=typename std::decay_t<decltype(values)>::value_type;
-            auto held=std::make_unique<std::vector<T>>(std::move(values));T* data=held->data();
-            nb::capsule owner(held.release(),[](void* p)noexcept{delete static_cast<std::vector<T>*>(p);});
-            return nb::ndarray<nb::numpy,T>(data,shape.size(),shape.begin(),owner);
-        };
         nb::class_<Sampler>(module,"FiberCrossingSampler",
             "Training samples of fiber crossings streamed from a dinovol embedding "
             "(vc_object_store/geometry/FiberCrossingSampler.hpp).")
@@ -134,7 +137,7 @@ void bindFiberWinding(nb::module_& module){
                                WindingI64 crossings,double levelScale,double levelOffset,
                                std::optional<std::vector<std::tuple<std::string,double,double>>> masks,
                                int64_t window,double reach,std::optional<int64_t> crop,double sigmaTokens,
-                               size_t workers,size_t readerThreads,size_t slabChunkRows){
+                               size_t workers,size_t readerThreads,size_t slabChunkRows,int cudaDevice){
                 if(fiberXyz.shape(1)!=3||anchorInner.shape(1)!=3||anchorOuter.shape(1)!=3)
                     throw std::invalid_argument("expected XYZ triples");
                 if(masks.has_value()==crop.has_value())
@@ -160,15 +163,16 @@ void bindFiberWinding(nb::module_& module){
                 }else features=vc::geometry::FiberTokenCrops{*crop,sigmaTokens};
                 vc::geometry::FiberCrossingStreamOptions options;
                 options.levelScale=levelScale;options.levelOffset=levelOffset;options.workers=workers;
-                options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;
+                options.readerThreads=readerThreads;options.slabChunkRows=slabChunkRows;options.cudaDevice=cudaDevice;
                 std::vector<int64_t> streamed(crossings.data(),crossings.data()+crossings.shape(0));
                 nb::gil_scoped_release release;
                 new(self) Stream(embedding,std::move(set),std::move(streamed),std::move(features),options);
             },"embedding"_a,"fiber_offset"_a,"fiber_xyz"_a,"inner"_a,"outer"_a,"anchor_inner"_a,"anchor_outer"_a,
               "crossings"_a,"level_scale"_a,"level_offset"_a,"masks"_a=nb::none(),"window"_a=32,"reach"_a=4.,
-              "crop"_a=nb::none(),"sigma_tokens"_a=1.,"workers"_a=24,"reader_threads"_a=8,"slab_chunk_rows"_a=8,
+              "crop"_a=nb::none(),"sigma_tokens"_a=1.,"workers"_a=24,"reader_threads"_a=8,"slab_chunk_rows"_a=8,"cuda_device"_a=-1,
               "masks: (kind, sigma in tokens, t) with kind inner, outer, connector or connector_point (at fraction t "
-              "from the inner to the outer anchor); or crop (tokens per side) and sigma_tokens.")
+              "from the inner to the outer anchor); or crop (tokens per side) and sigma_tokens. cuda_device: pool on "
+              "that GPU (a CUDA build), -1 on the CPU.")
             .def("next_pools",[](Stream& self,Out64 crossing,OutF pools){
                 nb::gil_scoped_release release;
                 return self.nextPools({crossing.data(),crossing.shape(0)},{pools.data(),pools.size()});
@@ -182,7 +186,10 @@ void bindFiberWinding(nb::module_& module){
               "(crossings x crop^3 x channels), scales and geometry (crossings x crop^3 x 6); returns their count, 0 at the end.")
             .def_prop_ro("channels",&Stream::channels)
             .def("__len__",&Stream::size)
-            .def_prop_ro("remaining",&Stream::remaining);
+            .def_prop_ro("remaining",&Stream::remaining)
+            .def_prop_ro("device_seconds",&Stream::deviceSeconds,"With cuda_device: seconds so far of the producer "
+                         "for bricks (slab reads, copies) and for batch geometry, of the device (uploads, kernels, "
+                         "downloads), and of the device waiting for the producer.");
     }
     using Seam=vc::geometry::WindingSeam;
     module.def("pack_winding_geometry",[](WindingI64 offsets,WindingXYZ xyz,WindingXYZ axis,
@@ -250,7 +257,7 @@ void bindFiberWinding(nb::module_& module){
             double scale,double offset,double parallelWeight,double perpendicularWeight,
             double dotWeightPower,bool dampByWindingDistance,double signWeight,bool enclosures,bool eventTargets,
             std::array<double,4> calibration,double fartherApartFactor,std::optional<WindingF64> stepCostWeights,double stepCostBinWidth,int64_t stepCostBins,int64_t stepCostMin,int64_t stepCostSteps,
-            size_t constraintBatch,size_t readBatch,size_t workers){
+            size_t constraintBatch,size_t readBatch,size_t workers,bool progress){
             if(normalA.shape(1)!=3||normalB.shape(1)!=3||connector.shape(1)!=3)
                 throw std::invalid_argument("winding graph normals require XYZ triples");
             vc::geometry::FiberWindingGraphInput input{
@@ -286,6 +293,15 @@ void bindFiberWinding(nb::module_& module){
                     throw std::invalid_argument("inconsistent step cost table");
                 options.stepCosts=std::move(table);
             }
+            // One line a minute, and the last batch.
+            std::mutex gate;const auto started=std::chrono::steady_clock::now();auto next=started+std::chrono::seconds(60);
+            if(progress)options.progress=[&](size_t rows,size_t total){
+                std::lock_guard lock(gate);const auto now=std::chrono::steady_clock::now();
+                if(now<next&&rows<total)return;
+                next=now+std::chrono::seconds(60);
+                std::clog<<"{\"stage\":\"winding_graph_constraints\",\"rows\":"<<rows<<",\"of\":"<<total
+                         <<",\"seconds\":"<<std::chrono::duration<double>(now-started).count()<<"}\n"<<std::flush;
+            };
             vc::geometry::FiberWindingL1Columns output;
             {nb::gil_scoped_release release;output=vc::geometry::prepareFiberWindingGraph(self.geometry,input,options);}
             nb::dict result;
@@ -332,7 +348,7 @@ void bindFiberWinding(nb::module_& module){
           "crossing_findings"_a=nb::none(),"crossing_alternative"_a=nb::none(),
           "lasagna_winding_scale"_a=1.,"perpendicular_offset"_a=.5,"parallel_weight"_a=1.,"perpendicular_weight"_a=1.,
           "dot_weight_power"_a=0.,"damp_by_winding_distance"_a=false,"sign_weight"_a=0.,
-          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32)
+          "enclosures"_a=false,"event_targets"_a=false,"calibration"_a=std::array<double,4>{1,0,1,0},"farther_apart_factor"_a=1.,"step_cost_weights"_a=nb::none(),"step_cost_bin_width"_a=0.,"step_cost_bins"_a=0,"step_cost_min"_a=0,"step_cost_steps"_a=0,"constraint_batch"_a=500000,"read_batch"_a=32768,"workers"_a=32,"progress"_a=false)
         .def("surface_winding_arcs",[](const PyPackedWindingGeometry& self,WindingI64 rows,WindingI64 columns,
             nb::ndarray<const float,nb::ndim<1>,nb::c_contig,nb::device::cpu> points,
             nb::ndarray<const uint8_t,nb::ndim<1>,nb::c_contig,nb::device::cpu> valid,

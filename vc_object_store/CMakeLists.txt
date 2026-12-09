@@ -17,6 +17,18 @@ option(VC_OBJECT_STORE_BUILD_BENCHMARKS "Build prepared-input storage diagnostic
 option(VC_OBJECT_STORE_SHARED "Build the runtime libraries as shared libraries" OFF)
 option(VC_OBJECT_STORE_BUILD_SERVER "Build vc_object_server (Boost.Beast/Asio)" ON)
 option(VC_OBJECT_STORE_WITH_LEMON "Build the LEMON min-cost-flow winding solver (needs liblemon-dev)" ON)
+# Pooling crossing features on a GPU (FiberCrossingStream): on where a CUDA compiler is found.
+include(CheckLanguage)
+check_language(CUDA)
+set(_vc_object_store_cuda_default OFF)
+if(CMAKE_CUDA_COMPILER AND VC_OBJECT_STORE_BUILD_LINKING)
+    set(_vc_object_store_cuda_default ON)
+endif()
+option(VC_OBJECT_STORE_WITH_CUDA "Pool crossing features on CUDA devices" ${_vc_object_store_cuda_default})
+if(VC_OBJECT_STORE_WITH_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+endif()
 if(APPLE AND NOT DEFINED SQLite3_LIBRARY AND NOT DEFINED SQLite3_ROOT)
     # The system SQLite (/usr/lib/libsqlite3.dylib) cannot open a store
     # read-only once its -wal and -shm files are gone: a sealed store (the

@@ -1,11 +1,20 @@
 #include "vc_object_store/geometry/FiberCrossingStream.hpp"
 #include "vc_object_store/ParallelFor.hpp"
 #include "FiberTokenGeometry.hpp"
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+#include "FiberCrossingPoolsCuda.hpp"
+#endif
 
 #include <vc_reader/array.hpp>
 #include <vc_reader/zarr.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <cstring>
 #include <future>
 #include <numeric>
@@ -17,6 +26,7 @@ using namespace token_detail;
 namespace {
 struct Slab {int64_t z0 = 0, z1 = 0; std::size_t begin = 0, end = 0;};  // token rows; positions in stream order
 struct Buffer {std::vector<int8_t> values; std::vector<float> scale;};
+struct BrickRange {std::array<int64_t, 3> origin{}, extent{}; std::size_t begin = 0, end = 0;};  // stream positions
 }  // namespace
 
 struct FiberCrossingStream::Impl {
@@ -29,6 +39,29 @@ struct FiberCrossingStream::Impl {
     std::vector<int64_t> order;                    // crossings in stream order
     std::vector<std::array<int64_t, 3>> first;     // their window starts (ZYX tokens)
     std::vector<Slab> slabs;
+    std::vector<BrickRange> bricks;
+    std::size_t brick = 0;                         // the next brick
+    std::size_t brickEnd = 0;                      // the current brick's end position
+    std::array<double, 4> seconds{};               // bricks, geometry, device, the device waiting for work
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    // With a device, a producer thread walks the bricks and prepares their batches ahead of the device: the
+    // work waits in a short queue, so the device is only idle when the CPU cannot keep up.
+    struct Work {
+        enum class Kind {Brick, Batch, End, Error} kind = Kind::End;
+        int slot = 0;                               // brick: its host buffers
+        std::array<int64_t, 3> extent{};
+        FiberCrossingPoolsCuda::Batch batch;
+        std::exception_ptr error;
+    };
+    std::unique_ptr<FiberCrossingPoolsCuda> device;
+    std::thread producer;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Work> queue;
+    bool slotFree[2] = {true, true};                // a brick's host buffers until it is uploaded
+    bool stop = false, finished = false;
+    std::size_t returned = 0;                       // crossings handed to the caller
+#endif
     std::size_t slab = 0, position = 0;            // current slab (once loaded) and stream position
     bool loaded = false;
     Buffer current, spare;
@@ -164,17 +197,154 @@ FiberCrossingStream::FiberCrossingStream(const std::string& embedding, FiberCros
         s.end = at;
         im.slabs.push_back(s);
     }
+    if (options.cudaDevice >= 0) {
+        if (!pooled || !options.brick) throw std::invalid_argument("a CUDA device pools crossings in bricks");
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+        im.device = std::make_unique<FiberCrossingPoolsCuda>(options.cudaDevice);
+#else
+        throw std::invalid_argument("vc_object_store was built without CUDA (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+        // Within a slab, the crossings of one brick of the plane follow each other.
+        const auto step = int64_t(options.brick);
+        const auto key = [&](std::size_t j) { return std::array<int64_t, 2>{im.first[j][1] / step, im.first[j][2] / step}; };
+        std::vector<std::size_t> at;
+        for (const auto& s : im.slabs) {
+            at.resize(s.end - s.begin);
+            std::iota(at.begin(), at.end(), s.begin);
+            std::stable_sort(at.begin(), at.end(), [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
+            const std::vector<int64_t> order(im.order.begin() + s.begin, im.order.begin() + s.end);
+            const std::vector<std::array<int64_t, 3>> starts(im.first.begin() + s.begin, im.first.begin() + s.end);
+            for (std::size_t j = 0; j < at.size(); ++j) {
+                im.order[s.begin + j] = order[at[j] - s.begin];
+                im.first[s.begin + j] = starts[at[j] - s.begin];
+            }
+            for (std::size_t j = s.begin; j < s.end;) {
+                BrickRange b;
+                b.begin = j;
+                auto lo = im.first[j], hi = im.first[j];
+                for (; j < s.end && key(j) == key(b.begin); ++j)
+                    for (int k = 0; k < 3; ++k) {
+                        lo[k] = std::min(lo[k], im.first[j][k]);
+                        hi[k] = std::max(hi[k], im.first[j][k]);
+                    }
+                b.end = j;
+                b.origin = lo;
+                for (int k = 0; k < 3; ++k) b.extent[k] = hi[k] - lo[k] + im.side;
+                im.bricks.push_back(b);
+            }
+        }
+    }
 }
 
 FiberCrossingStream::~FiberCrossingStream()
 {
-    if (impl_ && impl_->pending.valid()) impl_->pending.wait();
+    if (!impl_) return;
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    if (impl_->producer.joinable()) {
+        {
+            std::lock_guard lock(impl_->mutex);
+            impl_->stop = true;
+        }
+        impl_->changed.notify_all();
+        impl_->producer.join();
+    }
+#endif
+    if (impl_->pending.valid()) impl_->pending.wait();
 }
 
+bool FiberCrossingStream::nextBrick(std::span<int8_t> tokens, std::span<float> scale, FiberCrossingBrick& brick)
+{
+    auto& im = *impl_;
+    if (im.brick >= im.bricks.size()) return false;
+    const auto& b = im.bricks[im.brick];
+    const auto channels = std::size_t(this->channels());
+    const auto cells = std::size_t(b.extent[0] * b.extent[1] * b.extent[2]);
+    if (tokens.size() < cells * channels || scale.size() < cells) throw std::invalid_argument("a brick buffer is too small");
+    // The brick's crossings are the next of its slab.
+    im.position = b.begin;
+    if (!im.ready()) throw std::logic_error("a brick lies beyond the last slab");
+    im.position = b.begin;
+    const auto block = im.block();
+    const auto run = std::size_t(b.extent[2]);
+    vc::objects::parallelFor(std::size_t(b.extent[0] * b.extent[1]), im.options.workers, [&](std::size_t row) {
+        const int64_t z = int64_t(row) / b.extent[1], y = int64_t(row) % b.extent[1];
+        const auto cell = block.cell(b.origin[0] + z, b.origin[1] + y, b.origin[2]);
+        std::memcpy(tokens.data() + row * run * channels, block.values + cell * channels, run * channels);
+        std::memcpy(scale.data() + row * run, block.scale + cell, run * sizeof(float));
+    });
+    brick.origin = b.origin;
+    brick.extent = b.extent;
+    brick.crossings = b.end - b.begin;
+    im.brickEnd = b.end;
+    ++im.brick;
+    return true;
+}
+
+FiberCrossingGeometry FiberCrossingStream::nextGeometry(std::size_t count)
+{
+    auto& im = *impl_;
+    const auto* spec = std::get_if<FiberTokenPools>(&im.features);
+    if (!spec || !im.brick) throw std::logic_error("geometry is of the current brick's crossings");
+    const auto& origin = im.bricks[im.brick - 1].origin;
+    const std::size_t from = im.position, n = std::min(count, im.brickEnd - from), masks = spec->masks.size();
+    // The first mask on the same fiber, connector or point: its segments are the mask's too.
+    std::vector<std::size_t> source(masks);
+    for (std::size_t m = 0; m < masks; ++m)
+        for (source[m] = 0; source[m] < m; ++source[m]) {
+            const auto& x = spec->masks[source[m]];
+            const auto& y = spec->masks[m];
+            if (x.kind == y.kind && (x.kind != FiberTokenMask::Kind::ConnectorPoint || x.t == y.t)) break;
+        }
+    FiberCrossingGeometry g;
+    g.crossing.resize(n);
+    g.first.resize(n * 3);
+    g.box.resize(n * masks * 6);
+    g.range.resize(n * masks * 2);
+    std::vector<std::vector<float>> segments(n);
+    vc::objects::parallelFor(n, im.options.workers, [&](std::size_t j) {
+        const auto i = std::size_t(im.order[from + j]);
+        const auto& first = im.first[from + j];
+        g.crossing[j] = int64_t(i);
+        for (int k = 0; k < 3; ++k) g.first[3 * j + k] = int32_t(first[k] - origin[k]);
+        auto& own = segments[j];
+        for (std::size_t m = 0; m < masks; ++m) {
+            const auto shape = maskShape(im.set, i, first, spec->window, im.patch, spec->masks[m], spec->reach, im.at);
+            for (int k = 0; k < 3; ++k) {
+                g.box[(j * masks + m) * 6 + k] = int32_t(shape.lo[k]);
+                g.box[(j * masks + m) * 6 + 3 + k] = int32_t(shape.n[k]);
+            }
+            auto* range = &g.range[(j * masks + m) * 2];
+            if (source[m] < m) {  // relative to the crossing's own segments, shifted below
+                range[0] = g.range[(j * masks + source[m]) * 2];
+                range[1] = g.range[(j * masks + source[m]) * 2 + 1];
+                continue;
+            }
+            range[0] = int64_t(own.size() / 6);
+            for (const auto& s : shape.segments)
+                for (const auto& p : {s.a, s.b})
+                    for (int k = 0; k < 3; ++k) own.push_back(float(p[k]));
+            range[1] = int64_t(own.size() / 6);
+        }
+    });
+    std::vector<int64_t> start(n + 1, 0);
+    for (std::size_t j = 0; j < n; ++j) start[j + 1] = start[j] + int64_t(segments[j].size() / 6);
+    g.segment.resize(std::size_t(start[n]) * 6);
+    vc::objects::parallelFor(n, im.options.workers, [&](std::size_t j) {
+        std::copy(segments[j].begin(), segments[j].end(), g.segment.begin() + start[j] * 6);
+        for (std::size_t m = 0; m < masks * 2; ++m) g.range[j * masks * 2 + m] += start[j];
+    });
+    im.position += n;
+    return g;
+}
+
+std::array<double, 4> FiberCrossingStream::deviceSeconds() const { return impl_->seconds; }
 int64_t FiberCrossingStream::channels() const { return impl_->tokens.meta.shape[3]; }
 std::size_t FiberCrossingStream::size() const { return impl_->order.size(); }
 std::size_t FiberCrossingStream::remaining() const
 {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    if (impl_->device) return impl_->order.size() - impl_->returned;
+#endif
     return impl_->order.size() - (impl_->loaded ? impl_->position : 0);
 }
 
@@ -185,16 +355,110 @@ std::size_t FiberCrossingStream::nextPools(std::span<int64_t> crossing, std::spa
     if (!spec) throw std::logic_error("this stream has crops, not pools");
     const auto channels = std::size_t(this->channels()), per = spec->masks.size() * channels;
     if (pools.size() < crossing.size() * per) throw std::invalid_argument("the pool buffer is too small");
-    if (crossing.empty() || !im.ready()) return 0;
+    if (crossing.empty()) return 0;
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+    if (im.device) {
+        using Clock = std::chrono::steady_clock;
+        const auto seconds = [](Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); };
+        if (!im.producer.joinable()) {
+            // Bricks and batches of `batch` crossings, in stream order, until the end or an error.
+            im.producer = std::thread([this, &im, spec, channels, batch = crossing.size(), seconds] {
+                using Kind = Impl::Work::Kind;
+                const auto push = [&](Impl::Work work) {
+                    std::unique_lock lock(im.mutex);
+                    im.changed.wait(lock, [&] { return im.stop || im.queue.size() < 3; });
+                    if (im.stop) return false;
+                    im.queue.push_back(std::move(work));
+                    im.changed.notify_all();
+                    return true;
+                };
+                try {
+                    std::vector<float> sigma;
+                    for (const auto& mask : spec->masks) sigma.push_back(float(mask.sigmaTokens));
+                    for (std::size_t b = 0; b < im.bricks.size(); ++b) {
+                        Impl::Work work;
+                        work.kind = Kind::Brick;
+                        work.slot = int(b % 2);
+                        {
+                            std::unique_lock lock(im.mutex);
+                            im.changed.wait(lock, [&] { return im.stop || im.slotFree[work.slot]; });
+                            if (im.stop) return;
+                            im.slotFree[work.slot] = false;
+                        }
+                        const auto& extent = im.bricks[b].extent;
+                        const auto cells = std::size_t(extent[0] * extent[1] * extent[2]);
+                        auto started = Clock::now();
+                        FiberCrossingBrick brick;
+                        nextBrick(im.device->tokens(work.slot, cells, channels), im.device->scale(work.slot, cells), brick);
+                        work.extent = brick.extent;
+                        im.seconds[0] += seconds(started);
+                        if (!push(std::move(work))) return;
+                        while (im.position < im.brickEnd) {
+                            started = Clock::now();
+                            Impl::Work next;
+                            next.kind = Kind::Batch;
+                            next.batch = FiberCrossingPoolsCuda::prepare(nextGeometry(batch), sigma, im.patch, float(spec->reach));
+                            im.seconds[1] += seconds(started);
+                            if (!push(std::move(next))) return;
+                        }
+                    }
+                    push({});
+                } catch (...) {
+                    Impl::Work failed;
+                    failed.kind = Kind::Error;
+                    failed.error = std::current_exception();
+                    push(std::move(failed));
+                }
+            });
+        }
+        while (!im.finished) {
+            Impl::Work work;
+            {
+                const auto started = Clock::now();
+                std::unique_lock lock(im.mutex);
+                im.changed.wait(lock, [&] { return !im.queue.empty(); });
+                work = std::move(im.queue.front());
+                im.queue.pop_front();
+                im.changed.notify_all();
+                im.seconds[3] += seconds(started);
+            }
+            using Kind = Impl::Work::Kind;
+            const auto started = Clock::now();
+            if (work.kind == Kind::Error) {
+                im.finished = true;
+                std::rethrow_exception(work.error);
+            } else if (work.kind == Kind::End) {
+                im.finished = true;
+            } else if (work.kind == Kind::Brick) {
+                im.device->upload(work.slot, work.extent, channels);
+                {
+                    std::lock_guard lock(im.mutex);
+                    im.slotFree[work.slot] = true;
+                }
+                im.changed.notify_all();
+                im.seconds[2] += seconds(started);
+            } else {
+                const auto& ids = work.batch.geometry.crossing;
+                if (ids.size() > crossing.size()) throw std::invalid_argument("a later batch is smaller than the first");
+                im.device->pool(work.batch, im.patch, float(spec->reach), pools);
+                std::copy(ids.begin(), ids.end(), crossing.begin());
+                im.seconds[2] += seconds(started);
+                im.returned += ids.size();
+                return ids.size();
+            }
+        }
+        return 0;
+    }
+#endif
+    if (!im.ready()) return 0;
     const std::size_t count = std::min(crossing.size(), im.slabs[im.slab].end - im.position), from = im.position;
     const auto block = im.block();
     vc::objects::parallelFor(count, im.options.workers, [&](std::size_t j) {
-        thread_local std::vector<double> d2;
-        thread_local std::vector<float> sum;
+        thread_local PoolScratch scratch;
         const auto i = std::size_t(im.order[from + j]);
         crossing[j] = int64_t(i);
         poolCrossing(im.set, i, im.first[from + j], spec->window, im.patch, spec->masks, spec->reach, im.at, block,
-                     pools.data() + j * per, d2, sum);
+                     pools.data() + j * per, scratch);
     });
     im.position += count;
     return count;

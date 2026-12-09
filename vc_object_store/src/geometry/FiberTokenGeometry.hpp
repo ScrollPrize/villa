@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -114,77 +113,172 @@ inline Vec windowLocal(const Placement& at, const std::array<int64_t, 3>& first,
     return Vec{v[2] - double(first[0] * patch), v[1] - double(first[1] * patch), v[0] - double(first[2] * patch)};
 }
 
-// The pooled vectors (masks x channels) of crossing `i` in its `window` (first token `first`), from `block`:
-// per mask the token vectors weighted by the mask's Gaussian of the token centre's distance to its segments
-// (tokens beyond `reach` sigmas get none), the weights summing to 1. `d2` is scratch.
-inline void poolCrossing(const FiberCrossingSet& set, std::size_t i, const std::array<int64_t, 3>& first,
-                         int64_t window, int64_t patch, std::span<const FiberTokenMask> masks, double reach,
-                         const Placement& at, const TokenBlock& block, float* out, std::vector<double>& d2,
-                         std::vector<float>& sum)
+// Squared distances of the token centres of a box (`lo`, `n` tokens, ZYX, C order) to the nearest of a
+// polyline's segments: exact wherever that distance is at most `limit2`, larger than `limit2` elsewhere.
+struct TokenDistances {
+    std::array<int64_t, 3> lo{}, n{};
+    double limit2 = 0;
+    std::vector<double> d2;
+    double at(int64_t z, int64_t y, int64_t x) const
+    {
+        return d2[std::size_t(((z - lo[0]) * n[1] + y - lo[1]) * n[2] + x - lo[2])];
+    }
+};
+struct PoolScratch {
+    std::vector<TokenDistances> fields;
+    std::vector<float> sum;
+    std::vector<std::array<double, 4>> groups;  // bounding spheres (ZYX centre, radius) of runs of segments
+    std::vector<std::size_t> near;              // the groups in reach of one token row
+};
+
+// Fills `field.d2` for its box. Fiber segments are much shorter than a token, so the segments are bounded in
+// runs: a run is looked at only for the rows and tokens its sphere can be nearest to within the limit.
+inline void tokenDistances(std::span<const Segment> segments, int64_t patch, double half, TokenDistances& field,
+                           PoolScratch& scratch)
 {
-    const double size = double(window * patch), ball = size * std::sqrt(3.0) / 2 + 8, half = (patch - 1) / 2.0;
+    constexpr std::size_t run = 16;
+    const double limit = std::sqrt(field.limit2);
+    auto& groups = scratch.groups;
+    groups.clear();
+    for (std::size_t first = 0; first < segments.size(); first += run) {
+        const auto last = std::min(segments.size(), first + run);
+        Vec lo = segments[first].a, hi = lo;
+        for (std::size_t k = first; k < last; ++k)
+            for (const auto& p : {segments[k].a, segments[k].b})
+                for (int c = 0; c < 3; ++c) {lo[c] = std::min(lo[c], p[c]); hi[c] = std::max(hi[c], p[c]);}
+        double radius2 = 0;
+        for (int c = 0; c < 3; ++c) radius2 += (hi[c] - lo[c]) * (hi[c] - lo[c]) / 4;
+        groups.push_back({(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, std::sqrt(radius2)});
+    }
+    // A run farther than the bound (with a margin for rounding) holds no nearer segment.
+    const auto beyond = [](double gap2, double radius, double bound) {
+        const double reach = (radius + bound) * (1 + 1e-9) + 1e-9;
+        return gap2 > reach * reach;
+    };
+    const auto& n = field.n;
+    field.d2.assign(std::size_t(n[0] * n[1] * n[2]), std::numeric_limits<double>::infinity());
+    for (int64_t z = 0; z < n[0]; ++z)
+        for (int64_t y = 0; y < n[1]; ++y) {
+            const double pz = (field.lo[0] + z) * patch + half, py = (field.lo[1] + y) * patch + half;
+            scratch.near.clear();
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                const double dz = pz - groups[g][0], dy = py - groups[g][1];
+                if (!beyond(dz * dz + dy * dy, groups[g][3], limit)) scratch.near.push_back(g);
+            }
+            if (scratch.near.empty()) continue;
+            double* row = field.d2.data() + std::size_t((z * n[1] + y) * n[2]);
+            for (int64_t x = 0; x < n[2]; ++x) {
+                const Vec p{pz, py, (field.lo[2] + x) * patch + half};
+                double best = std::numeric_limits<double>::infinity(), bound = limit;
+                for (const auto g : scratch.near) {
+                    const double dz = p[0] - groups[g][0], dy = p[1] - groups[g][1], dx = p[2] - groups[g][2];
+                    if (beyond(dz * dz + dy * dy + dx * dx, groups[g][3], bound)) continue;
+                    for (std::size_t k = g * run; k < std::min(segments.size(), (g + 1) * run); ++k)
+                        best = std::min(best, distance2(p, segments[k]));
+                    if (best < bound * bound) bound = std::sqrt(best);
+                }
+                row[x] = best;
+            }
+        }
+}
+
+// What a mask weights by in crossing `i`'s window (first token `first`): its segments in window voxels (ZYX),
+// and the box of window tokens within `reach` sigmas of the segments' boxes that it is pooled over.
+struct MaskShape {
+    std::vector<Segment> segments;
+    std::array<int64_t, 3> lo{}, n{};
+};
+// The token box (`lo`, `n`) within `reach * sigma` of the segments' boxes, clamped into the window.
+inline void maskBox(std::span<const Segment> segments, double sigma, double reach, int64_t window, int64_t patch,
+                    std::size_t i, std::array<int64_t, 3>& lo, std::array<int64_t, 3>& n)
+{
+    const double half = (patch - 1) / 2.0;
+    std::array<int64_t, 3> hi{-1, -1, -1};
+    lo = {window, window, window};
+    for (const auto& s : segments)
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], std::max<int64_t>(0, int64_t(std::floor((std::min(s.a[k], s.b[k]) - reach * sigma - half) / patch))));
+            hi[k] = std::max(hi[k], std::min<int64_t>(window - 1, int64_t(std::ceil((std::max(s.a[k], s.b[k]) + reach * sigma - half) / patch))));
+        }
+    n = {hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1};
+    if (n[0] < 1 || n[1] < 1 || n[2] < 1)
+        throw std::runtime_error("crossing " + std::to_string(i) + ": a mask has no token in its window");
+}
+inline MaskShape maskShape(const FiberCrossingSet& set, std::size_t i, const std::array<int64_t, 3>& first,
+                           int64_t window, int64_t patch, const FiberTokenMask& mask, double reach, const Placement& at)
+{
+    const double size = double(window * patch), ball = size * std::sqrt(3.0) / 2 + 8;
     const Vec centre{size / 2, size / 2, size / 2};
     const auto local = [&](const double* xyz) { return windowLocal(at, first, patch, xyz); };
     const Vec a = local(&set.anchorInner[3 * i]), b = local(&set.anchorOuter[3 * i]);
-    std::optional<std::vector<Segment>> innerLine, outerLine;
-    const auto segmentsOf = [&](const FiberTokenMask& spec) -> std::vector<Segment> {
-        using Kind = FiberTokenMask::Kind;
-        switch (spec.kind) {
-        case Kind::Inner:
-            if (!innerLine) innerLine = windowPolyline(set.fiberOffset, set.fiberXyz, set.inner[i], local, centre, ball);
-            return *innerLine;
-        case Kind::Outer:
-            if (!outerLine) outerLine = windowPolyline(set.fiberOffset, set.fiberXyz, set.outer[i], local, centre, ball);
-            return *outerLine;
-        case Kind::Connector: return {{a, b}};
-        case Kind::ConnectorPoint: {
-            Vec p{};
-            for (int k = 0; k < 3; ++k) p[k] = a[k] + spec.t * (b[k] - a[k]);
-            return {{p, p}};
-        }
-        }
-        throw std::logic_error("unknown token mask kind");
+    MaskShape shape;
+    using Kind = FiberTokenMask::Kind;
+    switch (mask.kind) {
+    case Kind::Inner: shape.segments = windowPolyline(set.fiberOffset, set.fiberXyz, set.inner[i], local, centre, ball); break;
+    case Kind::Outer: shape.segments = windowPolyline(set.fiberOffset, set.fiberXyz, set.outer[i], local, centre, ball); break;
+    case Kind::Connector: shape.segments = {{a, b}}; break;
+    case Kind::ConnectorPoint: {
+        Vec p{};
+        for (int k = 0; k < 3; ++k) p[k] = a[k] + mask.t * (b[k] - a[k]);
+        shape.segments = {{p, p}};
+        break;
+    }
+    }
+    maskBox(shape.segments, mask.sigmaTokens * patch, reach, window, patch, i, shape.lo, shape.n);
+    return shape;
+}
+
+// The pooled vectors (masks x channels) of crossing `i` in its `window` (first token `first`), from `block`:
+// per mask the token vectors weighted by the mask's Gaussian of the token centre's distance to its segments
+// (tokens beyond `reach` sigmas get none), the weights summing to 1. Masks on the same fiber, connector or
+// point share one distance field, that of the widest of them.
+inline void poolCrossing(const FiberCrossingSet& set, std::size_t i, const std::array<int64_t, 3>& first,
+                         int64_t window, int64_t patch, std::span<const FiberTokenMask> masks, double reach,
+                         const Placement& at, const TokenBlock& block, float* out, PoolScratch& scratch)
+{
+    const double half = (patch - 1) / 2.0;
+    const auto same = [](const FiberTokenMask& x, const FiberTokenMask& y) {
+        return x.kind == y.kind && (x.kind != FiberTokenMask::Kind::ConnectorPoint || x.t == y.t);
     };
     const auto channels = std::size_t(block.channels);
-    sum.resize(channels);
+    scratch.sum.resize(channels);
+    scratch.fields.resize(masks.size());
+    for (auto& field : scratch.fields) field.limit2 = -1;
+    std::vector<std::size_t> source(masks.size());  // the mask whose field each mask reads
+    for (std::size_t m = 0; m < masks.size(); ++m) {
+        source[m] = m;
+        for (std::size_t k = 0; k < masks.size(); ++k)
+            if (same(masks[k], masks[m])
+                && (masks[k].sigmaTokens > masks[source[m]].sigmaTokens
+                    || (masks[k].sigmaTokens == masks[source[m]].sigmaTokens && k < source[m])))
+                source[m] = k;
+    }
     for (std::size_t m = 0; m < masks.size(); ++m) {
         const double sigma = masks[m].sigmaTokens * patch, limit2 = (reach * sigma) * (reach * sigma);
-        // Squared distance of every token centre in the segments' boxes (+ reach) to the nearest segment.
-        std::array<int64_t, 3> lo{window, window, window}, hi{-1, -1, -1};
-        const auto segments = segmentsOf(masks[m]);
-        for (const auto& s : segments)
-            for (int k = 0; k < 3; ++k) {
-                lo[k] = std::min(lo[k], std::max<int64_t>(0, int64_t(std::floor((std::min(s.a[k], s.b[k]) - reach * sigma - half) / patch))));
-                hi[k] = std::max(hi[k], std::min<int64_t>(window - 1, int64_t(std::ceil((std::max(s.a[k], s.b[k]) + reach * sigma - half) / patch))));
-            }
-        const std::array<int64_t, 3> n{hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1};
-        if (n[0] < 1 || n[1] < 1 || n[2] < 1)
-            throw std::runtime_error("crossing " + std::to_string(i) + ": a mask has no token in its window");
-        d2.assign(std::size_t(n[0] * n[1] * n[2]), std::numeric_limits<double>::infinity());
-        for (const auto& s : segments) {
-            std::array<int64_t, 3> slo{}, shi{};
-            for (int k = 0; k < 3; ++k) {
-                slo[k] = std::max(lo[k], int64_t(std::floor((std::min(s.a[k], s.b[k]) - reach * sigma - half) / patch)));
-                shi[k] = std::min(hi[k], int64_t(std::ceil((std::max(s.a[k], s.b[k]) + reach * sigma - half) / patch)));
-            }
-            for (int64_t z = slo[0]; z <= shi[0]; ++z)
-                for (int64_t y = slo[1]; y <= shi[1]; ++y)
-                    for (int64_t x = slo[2]; x <= shi[2]; ++x) {
-                        auto& best = d2[std::size_t(((z - lo[0]) * n[1] + y - lo[1]) * n[2] + x - lo[2])];
-                        best = std::min(best, distance2({z * patch + half, y * patch + half, x * patch + half}, s));
-                    }
+        const auto shape = maskShape(set, i, first, window, patch, masks[m], reach, at);
+        const auto& lo = shape.lo;
+        const auto& n = shape.n;
+        auto& field = scratch.fields[source[m]];
+        if (field.limit2 < 0) {  // the widest mask's field, computed for its first user
+            const double wide = masks[source[m]].sigmaTokens * patch;
+            maskBox(shape.segments, wide, reach, window, patch, i, field.lo, field.n);
+            field.limit2 = (reach * wide) * (reach * wide);
+            tokenDistances(shape.segments, patch, half, field, scratch);
         }
         double total = 0;
-        for (const double d : d2)
-            if (d <= limit2) total += std::exp(-d / (2 * sigma * sigma));
+        for (int64_t z = lo[0]; z < lo[0] + n[0]; ++z)
+            for (int64_t y = lo[1]; y < lo[1] + n[1]; ++y)
+                for (int64_t x = lo[2]; x < lo[2] + n[2]; ++x)
+                    if (const double d = field.at(z, y, x); d <= limit2) total += std::exp(-d / (2 * sigma * sigma));
         if (!(total > 0)) throw std::runtime_error("crossing " + std::to_string(i) + ": a mask has no token in its window");
+        auto& sum = scratch.sum;
         std::fill(sum.begin(), sum.end(), 0.f);
-        for (int64_t z = 0; z < n[0]; ++z)
-            for (int64_t y = 0; y < n[1]; ++y)
-                for (int64_t x = 0; x < n[2]; ++x) {
-                    const double d = d2[std::size_t((z * n[1] + y) * n[2] + x)];
+        for (int64_t z = lo[0]; z < lo[0] + n[0]; ++z)
+            for (int64_t y = lo[1]; y < lo[1] + n[1]; ++y)
+                for (int64_t x = lo[2]; x < lo[2] + n[2]; ++x) {
+                    const double d = field.at(z, y, x);
                     if (!(d <= limit2)) continue;
-                    const auto cell = block.cell(first[0] + lo[0] + z, first[1] + lo[1] + y, first[2] + lo[2] + x);
+                    const auto cell = block.cell(first[0] + z, first[1] + y, first[2] + x);
                     const float w = float(std::exp(-d / (2 * sigma * sigma)) / total * block.scale[cell]);
                     const int8_t* q = block.values + cell * channels;
                     for (std::size_t c = 0; c < channels; ++c) sum[c] += w * float(q[c]);

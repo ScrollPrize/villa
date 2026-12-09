@@ -18,8 +18,15 @@
 // plus the window depth) is read with vc_reader's parallel region read while the previous slab's crossings
 // are computed from memory on `workers` threads. `next` fills caller buffers with the next crossings of the
 // current slab, in stream order, so a batch never spans two slabs.
+//
+// With `cudaDevice` the pools are computed on that GPU (a build with VC_OBJECT_STORE_WITH_CUDA): a slab's
+// crossings are grouped by the brick of the plane their window starts in, a brick's token box goes to the
+// device once, and the CPU only states what each mask of a crossing weights by (FiberCrossingGeometry). Same
+// definition in float32; the crossings of a slab then come brick by brick. A producer thread prepares bricks
+// and batches ahead of the device; every call of `nextPools` then takes at most the first call's count.
 #include "vc_object_store/geometry/FiberCrossingSampler.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -55,6 +62,25 @@ struct FiberCrossingStreamOptions {
     std::size_t workers = 24;                // crossings computed in parallel
     std::size_t readerThreads = 8;           // decoding a slab
     std::size_t slabChunkRows = 8;           // chunk rows of window starts per slab
+    int cudaDevice = -1;                     // pools on this CUDA device; -1: on the CPU
+    std::size_t brick = 272;                 // with a device: tokens of window starts per brick in y and x
+};
+
+// A box of the token grid (ZYX tokens) holding the windows of `crossings` crossings.
+struct FiberCrossingBrick {
+    std::array<int64_t, 3> origin{}, extent{};
+    std::size_t crossings = 0;
+};
+
+// The masks of some crossings, for pooling outside the stream. Per crossing its index and window start in the
+// brick; per crossing and mask the box of window tokens it is pooled over (lo ZYX, count ZYX) and its segments
+// (a range of `segment`: end points a and b, ZYX in window voxels). Masks on the same fiber share their range.
+struct FiberCrossingGeometry {
+    std::vector<int64_t> crossing;
+    std::vector<int32_t> first;      // crossings x 3
+    std::vector<int32_t> box;        // crossings x masks x 6
+    std::vector<int64_t> range;      // crossings x masks x 2
+    std::vector<float> segment;      // segments x 6
 };
 
 class FiberCrossingStream {
@@ -72,9 +98,17 @@ public:
     int64_t channels() const;
     std::size_t size() const;       // crossings streamed in all
     std::size_t remaining() const;  // crossings not yet returned
+    // Seconds spent so far, with a CUDA device: the producer thread copying bricks (the slab reads they wait
+    // for included) and preparing batches, the device's uploads, kernels and downloads, and the device waiting
+    // for the producer.
+    std::array<double, 4> deviceSeconds() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // The next brick, its tokens and scales copied into the buffers (false at the end), and the geometry of
+    // the next crossings of that brick (at most `count`).
+    bool nextBrick(std::span<int8_t> tokens, std::span<float> scale, FiberCrossingBrick& brick);
+    FiberCrossingGeometry nextGeometry(std::size_t count);
 };
 
 }  // namespace vc::geometry

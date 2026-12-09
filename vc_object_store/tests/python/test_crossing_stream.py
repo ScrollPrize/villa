@@ -39,7 +39,7 @@ def embedding(tmp_path_factory):
     return str(root), tokens, scale
 
 
-def crossings(count=60, seed=1):
+def crossings(count=60, seed=1, samples=7):
     """Short H and V fibers (level-0 XYZ) through random crossing points, anchors on them."""
     rng = np.random.default_rng(seed)
     extent = np.array(SHAPE[::-1]) * PATCH * SCALE  # level-0 XYZ
@@ -48,14 +48,14 @@ def crossings(count=60, seed=1):
         centre = rng.uniform(0.15, 0.85, 3) * extent
         for f, direction in enumerate((rng.normal(size=3), rng.normal(size=3))):
             direction /= np.linalg.norm(direction)
-            t = np.linspace(-24, 24, 7)[:, None] * SCALE
+            t = np.linspace(-24, 24, samples)[:, None] * SCALE
             points = centre + t * direction + f * rng.normal(size=3) * 6 * SCALE
             xyz.append(points)
             offset.append(offset[-1] + len(points))
         inner.append(2 * k)
         outer.append(2 * k + 1)
-        a_in.append(xyz[-2][3])
-        a_out.append(xyz[-1][3])
+        a_in.append(xyz[-2][samples // 2])
+        a_out.append(xyz[-1][samples // 2])
     return dict(fiber_offset=np.array(offset, np.int64), fiber_xyz=np.concatenate(xyz).astype(np.float32),
                 inner=np.array(inner, np.int64), outer=np.array(outer, np.int64),
                 anchor_inner=np.array(a_in, np.float64), anchor_outer=np.array(a_out, np.float64))
@@ -115,10 +115,11 @@ MASKS = [("inner", 1.0, 0.0), ("outer", 1.0, 0.0), ("connector", 1.0, 0.0), ("in
          ("connector_point", 1.0, 0.25)]
 
 
-@pytest.mark.parametrize("slab_chunk_rows", [1, 8])
-def test_pools_match_direct_evaluation(embedding, slab_chunk_rows):
+# 7 points: segments longer than a token; 97: many segments per token, bounded in runs by the distance search.
+@pytest.mark.parametrize("slab_chunk_rows,points", [(1, 7), (8, 7), (8, 97)])
+def test_pools_match_direct_evaluation(embedding, slab_chunk_rows, points):
     path, tokens, scale = embedding
-    c = crossings()
+    c = crossings(samples=points)
     subset = np.arange(0, len(c["inner"]), 2, dtype=np.int64)[::-1].copy()
     window, reach = 8, 4.0
     stream = vc.FiberCrossingStream(path, **c, crossings=subset, level_scale=SCALE, level_offset=OFFSET,
@@ -129,6 +130,26 @@ def test_pools_match_direct_evaluation(embedding, slab_chunk_rows):
     assert sorted(got) == sorted(subset.tolist()) and stream.remaining == 0
     for i, (pools,) in got.items():
         np.testing.assert_allclose(pools, reference_pools(c, i, MASKS, window, reach, tokens, scale), rtol=1e-5, atol=1e-3)
+
+
+def test_cuda_pools_match_cpu_pools(embedding):
+    path, tokens, scale = embedding
+    c = crossings(samples=97)
+    subset = np.arange(len(c["inner"]), dtype=np.int64)
+    window, reach = 8, 4.0
+    def pools(**device):
+        stream = vc.FiberCrossingStream(path, **c, crossings=subset, level_scale=SCALE, level_offset=OFFSET,
+                                        masks=MASKS, window=window, reach=reach, workers=4, reader_threads=2,
+                                        slab_chunk_rows=1, **device)
+        got = drain(stream, 7, lambda b: [np.zeros((b, len(MASKS), CHANNELS), np.float32)])
+        return np.stack([got[int(i)][0] for i in subset])
+    try:
+        on_device = pools(cuda_device=0)
+    except (ValueError, RuntimeError) as error:
+        if "CUDA" not in str(error):
+            raise
+        pytest.skip(f"no CUDA pooling here: {error}")
+    np.testing.assert_allclose(on_device, pools(), rtol=1e-4, atol=1e-3)
 
 
 def test_crops_match_sampler(embedding):

@@ -2,6 +2,8 @@
 #include "vc_object_store/geometry/FiberCrossingFilter.hpp"
 #include "vc_object_store/geometry/FiberCrossingWeight.hpp"
 #include "vc_object_store/geometry/FiberWinding.hpp"
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <queue>
 #include <tuple>
@@ -100,6 +102,9 @@ struct FiberWindingGraphOptions : WindingConstraintOptions {
     // Also return one row per usable event with its fractional target, for a
     // readout that scores a solve against the measurements themselves.
     bool eventTargets=false;
+    // Called after every constraint batch, from the worker that finished it,
+    // with the constraint rows done so far and their total.
+    std::function<void(size_t,size_t)> progress;
 };
 struct FiberWindingL1Columns {
     std::unique_ptr<int64_t[]> a,b,target;
@@ -439,7 +444,7 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
                 std::vector<double> eventTarget,eventMeasured,eventDistance,eventWeight,eventAnchors;
                 size_t used{},expanded{},withoutDistance{},crossingFiltered{};};
     const size_t jobs=(m+options.constraintBatch-1)/options.constraintBatch;
-    std::vector<Job> parts(jobs);
+    std::vector<Job> parts(jobs);std::atomic<size_t> done{0};
     vc::objects::parallelFor(jobs,options.workers,[&](size_t job){
         auto& part=parts[job];const auto first=job*options.constraintBatch,last=std::min(m,first+options.constraintBatch);
         std::vector<Arc> batch,upper;batch.reserve(std::min(options.readBatch,last-first)*2);
@@ -485,6 +490,7 @@ inline FiberWindingL1Columns prepareFiberWindingGraph(const PackedFiberGeometry&
             aggregate(batch);part.arcs.insert(part.arcs.end(),batch.begin(),batch.end());
         }
         aggregate(part.arcs);
+        if(options.progress)options.progress(done+=last-first,m);
     });
     FiberWindingL1Columns out;out.read=m;
     for(const auto& part:parts){out.used+=part.used;out.expanded+=part.expanded;out.withoutDistance+=part.withoutDistance;out.crossingFiltered+=part.crossingFiltered;}

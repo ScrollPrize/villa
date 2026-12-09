@@ -123,7 +123,11 @@ its fixture data. The LEMON min-cost-flow winding solver
 (`VC_OBJECT_STORE_WITH_LEMON`, default ON) needs the `liblemon-dev` headers;
 `volume-cartographer/scripts/install_build_deps.sh` installs them. Set the
 option OFF to build without it (the Python `winding_min_cost_flow_available()`
-then reports false). A standalone build and regression run:
+then reports false). Pooling crossing features on a GPU
+(`VC_OBJECT_STORE_WITH_CUDA`, default ON where a CUDA compiler is found) builds
+the two kernels of `src/geometry/FiberCrossingPools.cu`; without it
+`FiberCrossingStream` pools on the CPU only and refuses a `cuda_device`.
+A standalone build and regression run:
 
 ```sh
 cmake -S vc_object_store -B /tmp/vc-object-store-build -G Ninja \
