@@ -1528,7 +1528,7 @@ static int run_main(int argc, char *argv[])
             refined.reset(tracer(tracing_volume, 1.0, {0, 0, 0}, refine, voxelsize,
                                  out_surf.get(),
                                  store ? std::filesystem::path() : out_dir, refine_meta, corrections,
-                                 nullptr, volume->baseScaleLevel()));
+                                 nullptr, level0->placement));
         } catch (const std::exception& e) {
             std::cerr << "ERROR: vc_grow_seg_from_seed: neighbor refinement failed: " << e.what() << std::endl;
             return EXIT_FAILURE;
@@ -1566,7 +1566,7 @@ static int run_main(int argc, char *argv[])
     QuadSurface *surf = nullptr;
     try {
         surf = tracer(tracing_volume, 1.0, origin, params, voxelsize, resume_surf.get(),
-                      staging_dir.empty() ? seg_dir : staging_dir, meta_params, corrections, nullptr, volume->baseScaleLevel());
+                      staging_dir.empty() ? seg_dir : staging_dir, meta_params, corrections, nullptr, level0->placement);
     } catch (const std::exception& e) {
         // A growth failure (e.g. a remote normal-grid store whose metadata
         // could not be fetched) must exit as a normal tool failure, not crash

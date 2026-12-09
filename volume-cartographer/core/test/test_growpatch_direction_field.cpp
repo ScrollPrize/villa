@@ -30,10 +30,10 @@ struct DirectionVoxel {
     std::array<std::uint8_t, 3> xyz;
 };
 
-vcr::zarr::CreateOptions arrayOptions(std::uint8_t fill)
+vcr::zarr::CreateOptions arrayOptions(std::uint8_t fill, const vcr::Index& shape = {4, 4, 4})
 {
     vcr::zarr::CreateOptions options;
-    options.shape = {4, 4, 4};
+    options.shape = shape;
     options.chunks = {1, 1, 1};
     options.fillValue = fill;
     options.separator = "/";
@@ -41,9 +41,9 @@ vcr::zarr::CreateOptions arrayOptions(std::uint8_t fill)
 }
 
 void writeDirections(const fs::path& root, int scale, std::initializer_list<DirectionVoxel> voxels,
-                     std::uint8_t fill = 128)
+                     std::uint8_t fill = 128, const vcr::Index& shape = {4, 4, 4})
 {
-    const auto options = arrayOptions(fill);
+    const auto options = arrayOptions(fill, shape);
     for (std::size_t axis = 0; axis < 3; ++axis) {
         const auto component = root / std::string(1, "xyz"[axis]) / std::to_string(scale);
         auto writer = vcr::zarr::Writer::create(component, options);
@@ -125,17 +125,99 @@ TEST_CASE("GrowPatch direction and confidence follow the working CT level")
     double localWeight = 0.0;
     const auto checkSample = [&](int ctLevel, const cv::Vec3d& working, const cv::Vec3d& expected,
                                  std::uint8_t confidence) {
-        const auto fields = vc::loadDirectionFields(parameters(config), ctLevel);
+        const auto placement = vcr::zarr::levelPlacement(json::object(), std::to_string(ctLevel));
+        const auto fields = vc::loadDirectionFields(parameters(config), placement);
         REQUIRE(fields.size() == 1);
         REQUIRE(fields.front().sample(working, direction, localWeight));
         CHECK(direction == expected);
         CHECK(localWeight == doctest::Approx(confidence / 255.0));
     };
     checkSample(0, {12, 8, 4}, {1, 0, 0}, targetWeight);
-    checkSample(0, {3, 2, 1}, {0, 0, 1}, decoyWeight);
+    checkSample(0, {7, 5, 2}, {0, 0, 1}, decoyWeight);
     checkSample(1, {6, 4, 2}, {1, 0, 0}, targetWeight);
     checkSample(2, {3, 2, 1}, {1, 0, 0}, targetWeight);
-    checkSample(3, {1.5, 1, 0.5}, {1, 0, 0}, targetWeight);
+    checkSample(3, {1.25, 0.75, 0.25}, {1, 0, 0}, targetWeight);
+}
+
+TEST_CASE("GrowPatch samples the voxel center with finer and coarser guides")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const auto guides = root / "guides", confidence = root / "confidence";
+    const std::uint8_t full = 255, partial = 64;
+    auto config = fieldConfig(guides, "normal", 0);
+    config["weight_zarr"] = confidence.string();
+    cv::Vec3d direction;
+    double weight = 0.0;
+
+    SUBCASE("level-2 CT center in a level-0 guide")
+    {
+        const vcr::Index shape{1027, 1411, 1411};
+        const vcr::Index center{1026, 1410, 1410}, corner{1024, 1408, 1408};
+        writeDirections(guides, 0, {{center, {255, 128, 128}}, {corner, {128, 255, 128}}}, 128, shape);
+        auto weights = vcr::zarr::Writer::create(confidence / "0", arrayOptions(0, shape));
+        weights.writeChunk(center, &full, 1);
+        weights.writeChunk(corner, &partial, 1);
+        const auto ct = vcr::zarr::levelPlacement(json::object(), "2");
+        const auto fields = vc::loadDirectionFields(parameters(config), ct);
+        REQUIRE(fields.at(0).sample({352, 352, 256}, direction, weight));
+        CHECK(direction == cv::Vec3d(1, 0, 0));
+        CHECK(weight == 1.0);
+    }
+    SUBCASE("level-2 guide covers four consecutive level-0 CT voxels")
+    {
+        config["scale"] = 2;
+        writeDirections(guides, 2, {{{0, 0, 2}, {255, 128, 128}}, {{0, 0, 3}, {128, 255, 128}}});
+        auto weights = vcr::zarr::Writer::create(confidence / "2", arrayOptions(0));
+        weights.writeChunk({0, 0, 2}, &full, 1);
+        weights.writeChunk({0, 0, 3}, &partial, 1);
+        const auto fields = vc::loadDirectionFields(parameters(config));
+        for (int x = 8; x <= 15; ++x) {
+            CAPTURE(x);
+            REQUIRE(fields.at(0).sample({double(x), 0, 0}, direction, weight));
+            CHECK(direction == (x < 12 ? cv::Vec3d(1, 0, 0) : cv::Vec3d(0, 1, 0)));
+            CHECK(weight == doctest::Approx(x < 12 ? 1.0 : partial / 255.0));
+        }
+        CHECK_FALSE(fields.at(0).sample({15.5, 0, 0}, direction, weight));
+    }
+}
+
+TEST_CASE("GrowPatch respects per-axis OME placements of matching guide and confidence arrays")
+{
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const fs::path root(temp.path().toStdString());
+    const auto guides = root / "guides", confidence = root / "confidence";
+    writeDirections(guides, 1, {{{1, 2, 3}, {255, 128, 128}}});
+    auto weights = vcr::zarr::Writer::create(confidence / "1", arrayOptions(0));
+    const std::uint8_t partial = 64;
+    weights.writeChunk({1, 2, 3}, &partial, 1);
+    const auto attrs = R"({"multiscales":[{"axes":["z","y","x"],"datasets":[
+      {"path":"0","coordinateTransformations":[{"type":"scale","scale":[1,1,1]}]},
+      {"path":"1","coordinateTransformations":[{"type":"scale","scale":[2,3,4]},
+          {"type":"translation","translation":[1,4,7]}]}]}]})";
+    for (const auto& path : {guides / "x", guides / "y", guides / "z", confidence})
+        REQUIRE((std::ofstream(path / ".zattrs") << attrs).good());
+    auto config = fieldConfig(guides, "normal", 1);
+    config["weight_zarr"] = confidence.string();
+    const vcr::zarr::LevelPlacement ct{{1, 2, 3}, {1, 4, 1}};
+    const auto fields = vc::loadDirectionFields(parameters(config), ct);
+    cv::Vec3d direction;
+    double weight = 0.0;
+    REQUIRE(fields.at(0).sample({6, 3, 2}, direction, weight));
+    CHECK(direction == cv::Vec3d(1, 0, 0));
+    CHECK(weight == doctest::Approx(partial / 255.0));
+
+    // Same shape, but a different confidence grid cannot share the component index.
+    REQUIRE((std::ofstream(confidence / ".zattrs") << "{}").good());
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config), ct));
+
+    // An existing array omitted by OME must not silently acquire identity placement.
+    config.erase("weight_zarr");
+    REQUIRE((std::ofstream(guides / "x" / ".zattrs")
+             << R"({"multiscales":[{"datasets":[{"path":"0"}]}]})").good());
+    CHECK_THROWS(vc::loadDirectionFields(parameters(config), ct));
 }
 
 TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
@@ -151,7 +233,9 @@ TEST_CASE("GrowPatch direction fields reject malformed opt-in settings")
     writeDirections(root, 2, {});
     const auto valid = fieldConfig(root, "normal", 2);
     REQUIRE(vc::loadDirectionFields(parameters(valid)).size() == 1);
-    CHECK_THROWS(vc::loadDirectionFields(parameters(valid), -1));
+    vcr::zarr::LevelPlacement invalidPlacement;
+    invalidPlacement.scale[0] = -1.0;
+    CHECK_THROWS(vc::loadDirectionFields(parameters(valid), invalidPlacement));
     auto invalid = valid;
     invalid.erase("scale");
     CHECK_THROWS(vc::loadDirectionFields(parameters(invalid)));

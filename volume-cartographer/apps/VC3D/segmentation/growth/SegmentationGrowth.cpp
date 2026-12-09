@@ -252,7 +252,7 @@ TracerGrowthResult runTracerGrowth(const SegmentationGrowthRequest& request,
                                       nlohmann::json{},
                                       correctionCollection,
                                       context.allowedGrowthMask.empty() ? nullptr : &context.allowedGrowthMask,
-                                      context.volume->baseScaleLevel());
+                                      level.placement);
 
         // Note: the mask channel is preserved inside the tracer
 

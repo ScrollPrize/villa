@@ -388,13 +388,18 @@ Each `dir` can be `horizontal` (along a mesh row), `vertical` (along a
 column), or `normal`. Opposite vector signs give the same alignment. Store
 the XYZ components as matching 3D uint8 Zarr arrays at
 `normals.zarr/{x,y,z}/1`, in Z,Y,X array order. The scale number selects the
-array and sets its voxel spacing to `2^scale` full-resolution voxels. Encode a
-unit-vector component `v` as `round(128 + 127*v)`. For alignment, the grower
-scales decoded vectors longer than one back to unit length. Shorter vectors
-retain their magnitude. It samples the nearest voxel at each base vertex.
-For a CT opened with `#vc-base-scale=N`, multiply the working coordinates by
-`2^(N - scale)` to get the index in both the direction and confidence arrays.
-For example, with both levels set to 2, working X=100 samples field X=100.
+guide level. Encode a unit-vector component `v` as `round(128 + 127*v)`.
+For alignment, the grower scales decoded vectors longer than one back to unit
+length. Shorter vectors retain their magnitude.
+
+GrowPatch maps each CT voxel center through level-0 coordinates into the guide
+grid, then samples the nearest voxel for both direction and confidence. This
+also applies to CT opened with `#vc-base-scale=N`. The component and confidence
+grids must share the same placement. OME scales and translations are relative
+to the first declared dataset in each pyramid. For numbered levels without OME metadata,
+a guide voxel at index `i` is centered at `2^scale * i + (2^scale - 1) / 2`
+in level-0 coordinates. For example, level-0 CT positions X=8 through X=11
+all sample X=2 in a level-2 guide.
 Field paths are local. A nonempty `neural_socket` selects the neural tracer,
 which requires either a zero global direction weight or zero weights on every
 supplied field.

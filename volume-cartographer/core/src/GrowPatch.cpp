@@ -2209,12 +2209,12 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                                 float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                                 const nlohmann::json& meta_params, const PointCollections& corrections,
                                 const cv::Mat* allowed_growth_mask, uint64_t& normal_read_failures,
-                                int ctLevel)
+                                const vcr::zarr::LevelPlacement& ctPlacement)
 {
     if (volume.itemsize() != 1)
         throw std::runtime_error("the tracer reads uint8 volumes");
     const auto growthMethod = params.value("growth_method", std::string("default"));
-    auto fields = vc::loadDirectionFields(params, ctLevel);
+    auto fields = vc::loadDirectionFields(params, ctPlacement);
     // Field reads can run in OpenMP or Ceres workers. Report any read failure
     // from the calling thread before the result can be saved.
     const auto checkDirectionReads = [&fields] {
@@ -4013,17 +4013,17 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params, float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path, const nlohmann::json& meta_params, const PointCollections &corrections, const cv::Mat* allowed_growth_mask)
 {
     return tracer(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                  corrections, allowed_growth_mask, 0);
+                  corrections, allowed_growth_mask, {});
 }
 
 QuadSurface *tracer(vcr::Array& volume, float scale, cv::Vec3f origin, const nlohmann::json &params,
                     float voxelsize, QuadSurface* resume_surf, const std::filesystem::path& tgt_path,
                     const nlohmann::json& meta_params, const PointCollections& corrections,
-                    const cv::Mat* allowed_growth_mask, int ctLevel)
+                    const cv::Mat* allowed_growth_mask, const vcr::zarr::LevelPlacement& ctPlacement)
 {
     uint64_t normal_read_failures = 0;
     QuadSurface* surf = tracer_body(volume, scale, origin, params, voxelsize, resume_surf, tgt_path, meta_params,
-                                    corrections, allowed_growth_mask, normal_read_failures, ctLevel);
+                                    corrections, allowed_growth_mask, normal_read_failures, ctPlacement);
     // A slice read a part at a time that could not be read (nor read whole)
     // answered with no paths: its normals are missing, not absent. Callers
     // save what tracer returns, so such a patch is not returned at all.

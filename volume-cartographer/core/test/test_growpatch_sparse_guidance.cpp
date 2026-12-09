@@ -3,6 +3,7 @@
 
 #include "vc/core/util/QuadSurface.hpp"
 #include <vc_reader/zarr_write.hpp>
+#include <opencv2/core.hpp>
 
 #include <QProcess>
 #include <QProcessEnvironment>

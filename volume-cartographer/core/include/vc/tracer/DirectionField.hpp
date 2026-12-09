@@ -75,10 +75,9 @@ private:
     {
         std::array<std::int64_t, 3> index;
         for (int axis = 0; axis < 3; ++axis) {
-            const double workingCoord = xyz[2 - axis];
-            const double coord = workingCoord * scale_;
+            const double coord = workingToGuide_.scale[axis] * xyz[2 - axis] + workingToGuide_.offset[axis];
             const double extent = static_cast<double>(components_[0]->spec().shape[axis]);
-            if (!(workingCoord >= 0.0 && coord < extent - 0.5))
+            if (!(coord >= -0.5 && coord < extent - 0.5))
                 return false;
             index[axis] = vcr::nearest_index(coord);
         }
@@ -129,13 +128,15 @@ private:
     std::unique_ptr<vcr::Array> confidence_;
     std::unique_ptr<ReadError> readError_ = std::make_unique<ReadError>();
     std::array<vcr::Index, 3> strides_;
-    double scale_ = 1.0;
+    vcr::zarr::LevelPlacement workingToGuide_;
     bool zeroFill_ = false;
 
-    friend std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params, int ctLevel);
+    friend std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params,
+                                                          const vcr::zarr::LevelPlacement& workingPlacement);
 };
 
-inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params, int ctLevel = 0)
+inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& params,
+                                                       const vcr::zarr::LevelPlacement& workingPlacement = {})
 {
     const auto entries = params.find("direction_fields");
     if (entries == params.end())
@@ -144,8 +145,6 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
         throw std::invalid_argument("direction_fields must be an array");
     if (entries->empty())
         return {};
-    if (ctLevel < 0)
-        throw std::invalid_argument("CT level must be a nonnegative integer");
 
     // Match the precision used by GrowPatch's LossSettings.
     float directionWeight = 1.0f;
@@ -180,11 +179,6 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                 level.get<double>() > std::numeric_limits<int>::max())
                 throw std::invalid_argument("scale must be a nonnegative integer");
             const int levelNumber = level.get<int>();
-            if (std::ldexp(1.0, -levelNumber) == 0.0)
-                throw std::invalid_argument("scale is too large");
-            field.scale_ = std::ldexp(1.0, ctLevel - levelNumber);
-            if (!std::isfinite(field.scale_))
-                throw std::invalid_argument("CT level is too large for direction field scale");
             field.weight = entry.value("weight", 1.0);
             if (!std::isfinite(field.weight) || field.weight < 0.0)
                 throw std::invalid_argument("weight must be finite and nonnegative");
@@ -196,22 +190,40 @@ inline std::vector<DirectionField> loadDirectionFields(const nlohmann::json& par
                 throw std::invalid_argument("zarr must be a nonempty location");
 
             vcr::Index shape;
+            vcr::zarr::LevelPlacement guidePlacement;
             const auto open = [&](const std::string& location) {
                 if (vcr::zarr::isRemote(location))
                     throw std::invalid_argument("direction field stores must be local paths");
                 vcr::zarr::OpenOptions options;
                 options.memoryCache = cache;
-                // Open the named array directly. Legacy direction fields can contain
-                // only their requested level, with no pyramid metadata or level 0.
-                auto opened = vcr::zarr::openArray(vcr::joinLocation(location, std::to_string(levelNumber)), options);
+                // A named level can be the sole array in an implicit group. The
+                // reader supplies its block-centered placement when OME metadata is absent.
+                const auto key = std::to_string(levelNumber);
+                auto group = vcr::zarr::Group::open(location, options);
+                if (!group.multiscales().empty()) {
+                    const auto levels = group.levels();
+                    if (std::find(levels.begin(), levels.end(), key) == levels.end())
+                        throw std::invalid_argument("OME metadata omits guide level " + key + " at " + location);
+                }
+                auto opened = group.array(key);
                 const auto& meta = opened.meta;
                 if (meta.type.kind != 'u' || meta.itemsize() != 1 || meta.shape.size() != 3 ||
                     std::any_of(meta.shape.begin(), meta.shape.end(), [](auto size) { return size <= 0; }))
                     throw std::invalid_argument("expected a nonempty 3D uint8 array at " + opened.location);
-                if (shape.empty())
+                if (shape.empty()) {
                     shape = meta.shape;
-                else if (shape != meta.shape)
+                    guidePlacement = opened.placement;
+                    field.workingToGuide_ = guidePlacement.indexMapFrom(workingPlacement);
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const double scale = field.workingToGuide_.scale[axis];
+                        if (!(std::isfinite(scale) && scale > 0.0 && std::isfinite(field.workingToGuide_.offset[axis])))
+                            throw std::invalid_argument("invalid CT or guide placement at " + opened.location);
+                    }
+                } else if (shape != meta.shape) {
                     throw std::invalid_argument("array shape differs from x component at " + opened.location);
+                } else if (opened.placement.scale != guidePlacement.scale || opened.placement.offset != guidePlacement.offset) {
+                    throw std::invalid_argument("array placement differs from x component at " + opened.location);
+                }
                 return std::move(opened.array);
             };
 
