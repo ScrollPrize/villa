@@ -163,6 +163,13 @@ RAM and 31-44 s per patch; float32 host storage needed over 12.7 GB of RAM.
 Leave at least that much RAM free: when it runs short, transfers slow down
 sharply. A threshold close to the GPU's capacity (128 on a 3 GB GPU) can stall
 on Windows, where the driver pages GPU memory to host RAM instead of failing.
+Where the GPU shares system memory, as on Apple silicon, streaming moves
+activations from GPU allocations into process memory in the same physical
+RAM, so it is not expected to lower total memory use. In one test reported
+on PR #2785 (Mac mini M4, 16 GB, torch 2.12.1, MPS, a randomly initialised
+4-level U-Net at 160^3), Metal allocations fell from 5.1 to 1.4 GB, but the
+peak process footprint stayed about the same (5.68 vs 5.62 GB) and inference
+was about 30% slower. The published checkpoints were not measured there.
 
 ## Checkpoints and metrics
 
