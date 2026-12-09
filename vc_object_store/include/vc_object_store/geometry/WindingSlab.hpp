@@ -25,6 +25,7 @@ struct WindingSlab {
     int64_t side = 0;             // the base is side x side nodes, the seed at its centre
     int64_t coarse = 1;           // base nodes per cell of the start surface
     double cell = 0;
+    std::size_t workers = 1;      // threads of `surface`
     std::vector<double> xyz;      // side x side x 3
     std::vector<double> normal;   // side x side x 3, toward rising windings: the direction of the height
     // side x side: where the sheet is taken to be, between samples of winding 0 along a row or a column of the

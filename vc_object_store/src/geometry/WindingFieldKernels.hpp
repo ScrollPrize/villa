@@ -94,6 +94,7 @@ struct SolveOptions {
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
     double least = 0;   // the least rise along a node's guide, windings per voxel
+    int rising = -1;    // >= 0: every node's guide is this axis
     double focus = 0;   // cells around the target winding that a level solves; 0 all nodes
     double start = 1, floor = 0;  // the barrier weight a level starts and ends at, over the full one
     double reach = 0;   // the barrier acts within this many margins of a limit
@@ -672,10 +673,11 @@ VC_WINDING_FIELD_FN Index lower(const Guard& g, int64_t n) { return g.up[n] < 0 
 // the margin: `least`, or half the rise the start has when that is less. Returns 1 for a node
 // whose start rises along no axis.
 struct Guide {
-    Net near; const double* x; double least; Index* up; double* margin;
+    Net near; const double* x; double least; Index* up; double* margin; int only;  // only >= 0: along that axis alone
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
         int best = -1; double rise = -1;
         for (int a = 0; a < 3; ++a) {
+            if (only >= 0 && a != only) continue;
             const Index below = near.at(n, 2*a), above = near.at(n, 2*a + 1);
             if (below < 0 && above < 0) continue;
             const double after = above >= 0 ? x[above] - x[n] : 0., before = below >= 0 ? x[n] - x[below] : 0.;
@@ -1354,7 +1356,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         LevelOutcome outcome;
         rung.up = backend.template array<Index>(nodes);
         auto margin = backend.template array<double>(nodes);
-        const double stuck = backend.sum(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data()}));
+        const double stuck = backend.sum(actives, all(Guide{near, x.data(), options.least * cell * flat, rung.up.data(), margin.data(), options.rising}));
         if (stuck > 0) {
             // Where: the first of them, with its neighbours along Z, X and Y (value, or "-" without a field).
             std::vector<double> start;

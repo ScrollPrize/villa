@@ -7,6 +7,7 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace vc::geometry {
@@ -192,43 +193,35 @@ WindingSurface WindingSlab::surface(int64_t radius, double level, bool everywher
     out.rows = out.columns = 2*radius + 1;
     out.xyz.assign(size_t(out.rows * out.columns * 3), std::numeric_limits<double>::quiet_NaN());
     out.valid.assign(size_t(out.rows * out.columns), 0);
-    for (int64_t r = 0; r < out.rows; ++r) for (int64_t c = 0; c < out.columns; ++c) {
+    std::vector<std::array<int64_t,4>> rejected(size_t(out.rows), std::array<int64_t,4>{});
+    objects::parallelFor(size_t(out.rows), workers, [&](size_t line) { const auto r = int64_t(line); for (int64_t c = 0; c < out.columns; ++c) {
         const int64_t row = centre - radius + r, column = centre - radius + c;
-        if (!everywhere && !valid[row*side + column]) { ++out.rejected[3]; continue; }
-        // The height at which the field is `level` over the node.
+        if (!everywhere && !valid[row*side + column]) { ++rejected[line][3]; continue; }
+        // The height at which the field is `level` over the node: it rises along the height, so it crosses the
+        // level between two of its layers there once, and is linear between them.
         Point slab{double(column) * cell, double(row) * cell, 0};
-        bool found = false, inside = true;
-        for (int iteration = 0; iteration < 30 && !found && inside; ++iteration) {
+        bool any = false, before = false;
+        int crossings = 0;
+        double last = 0, lastHeight = 0;
+        for (int64_t k = 0; k < field.shape[2]; ++k) {
+            const double height = field.heights.empty() ? field.origin[2] + field.cell * double(k) : field.heights[size_t(k)];
             double value; Point rise;
-            inside = field.sample(slab, value, rise) && rise[2] > 0;
-            if (!inside) break;
-            const double move = (value - level) / rise[2];
-            slab[2] -= move;
-            found = std::abs(move) < 1e-3;
-        }
-        if (!found) {
-            // The walk left the field's nodes or did not settle: the crossing nearest to the base among the
-            // field's layers over the node. Between two layers the field is linear along the height.
-            bool any = false, before = false;
-            double last = 0, lastHeight = 0;
-            for (int64_t k = 0; k < field.shape[2]; ++k) {
-                const double height = field.heights.empty() ? field.origin[2] + field.cell * double(k) : field.heights[size_t(k)];
-                double value; Point rise;
-                const bool here = field.sample(Point{slab[0], slab[1], height}, value, rise);
-                any = any || here;
-                if (here && before && last <= level && value > level) {
-                    const double crossing = lastHeight + (level - last) / (value - last) * (height - lastHeight);
-                    if (!found || std::abs(crossing) < std::abs(slab[2])) slab[2] = crossing;
-                    found = true;
-                }
-                before = here; last = value; lastHeight = height;
+            const bool here = field.sample(Point{slab[0], slab[1], height}, value, rise);
+            any = any || here;
+            if (here && before && (last <= level) != (value <= level)) {
+                slab[2] = lastHeight + (level - last) / (value - last) * (height - lastHeight);
+                ++crossings;
             }
-            if (!found) { ++out.rejected[any ? 1 : 0]; continue; }
+            before = here; last = value; lastHeight = height;
         }
+        // The field of a slab rises along the height at every node.
+        if (crossings > 1) throw std::runtime_error("the winding slab field crosses the level more than once over a base node");
+        if (!crossings) { ++rejected[line][any ? 1 : 0]; continue; }
         const Point at = place(slab);
         std::copy(at.begin(), at.end(), out.xyz.begin() + 3*(r*out.columns + c));
         out.valid[r*out.columns + c] = 1;
-    }
+    } });
+    for (const auto& line : rejected) for (size_t k = 0; k < 4; ++k) out.rejected[k] += line[k];
     return out;
 }
 
@@ -278,38 +271,58 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step)
     sheet.normal.assign(sheet.xyz.size(), 0.);
     const int64_t m = sheet.side, centre = (m - 1) / 2 * (m + 1);
     // Where on it each point lies, in start cells. The points move toward where their eight neighbours want them,
-    // `step` (the diagonal ones its root-two-fold) away, the centre one stays.
+    // `step` (the diagonal ones its root-two-fold) away, the centre one stays: first every eighth point with
+    // eight times the distances, then the points between those, down to all of them.
     std::vector<double> column(size_t(m * m)), row(column.size());
     for (int64_t i = 0; i < m * m; ++i) { column[i] = double(i % m); row[i] = double(i / m); }
     std::vector<Patch> at(column.size());
-    auto nextColumn = column, nextRow = row;
-    for (int64_t iteration = 0; iteration < 50 * m; ++iteration) {
-        for (int64_t i = 0; i < m * m; ++i) at[i] = patch(sheet, column[i], row[i]);
-        double most = 0;
-        for (int64_t i = 0; i < m * m; ++i) {
-            if (i == centre) continue;
-            Point move{0, 0, 0};
-            int count = 0;
-            for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
-                const int64_t r = i / m + dr, c = i % m + dc;
-                if ((!dr && !dc) || r < 0 || c < 0 || r >= m || c >= m) continue;
-                const Point d = minus(at[i].at, at[r*m + c].at);
-                const double length = std::sqrt(dot(d, d));
-                if (!(length > 0)) continue;
-                move = axpy(move, step * (dr && dc ? std::numbers::sqrt2 : 1.) / length - 1, d);
-                ++count;
+    int64_t stride = 1;
+    while (stride < 8 && (m - 1) % (4 * stride) == 0 && (m - 1) / (2 * stride) >= 4) stride *= 2;
+    for (; stride >= 1; stride /= 2) {
+        for (int64_t r = 0; r < m; r += stride) for (int64_t c = 0; c < m; c += stride) at[r*m + c] = patch(sheet, column[r*m + c], row[r*m + c]);
+        // Half the way at a time and no farther than a quarter of the distance between the points: where the
+        // sheet is continued beyond its placed points its two directions can be nearly one.
+        const double far = .25 * double(stride);
+        for (int64_t iteration = 0; iteration < 200; ++iteration) {
+            double most = 0;
+            for (int64_t r0 = 0; r0 < m; r0 += stride) for (int64_t c0 = 0; c0 < m; c0 += stride) {
+                const int64_t i = r0*m + c0;
+                if (i == centre) continue;
+                Point move{0, 0, 0};
+                int near = 0;
+                for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+                    const int64_t r = r0 + dr*stride, c = c0 + dc*stride;
+                    if ((!dr && !dc) || r < 0 || c < 0 || r >= m || c >= m) continue;
+                    const Point d = minus(at[i].at, at[r*m + c].at);
+                    const double length = std::sqrt(dot(d, d));
+                    if (!(length > 0)) continue;
+                    move = axpy(move, step * double(stride) * (dr && dc ? std::numbers::sqrt2 : 1.) / length - 1, d);
+                    ++near;
+                }
+                // Within the sheet: the nearest step along its two directions there.
+                const Point& a = at[i].alongColumn; const Point& b = at[i].alongRow;
+                const double aa = dot(a, a), ab = dot(a, b), bb = dot(b, b), det = aa*bb - ab*ab;
+                if (!near || !(det > 0)) continue;
+                const double ma = dot(a, move) / near, mb = dot(b, move) / near;
+                const double dc = std::clamp(.5 * (bb*ma - ab*mb) / det, -far, far), dr = std::clamp(.5 * (aa*mb - ab*ma) / det, -far, far);
+                column[i] = std::clamp(column[i] + dc, -2., double(m + 1)); row[i] = std::clamp(row[i] + dr, -2., double(m + 1));
+                at[i] = patch(sheet, column[i], row[i]);
+                most = std::max({most, std::abs(dc), std::abs(dr)});
             }
-            // Within the sheet: the nearest step along its two directions there.
-            const Point& a = at[i].alongColumn; const Point& b = at[i].alongRow;
-            const double aa = dot(a, a), ab = dot(a, b), bb = dot(b, b), det = aa*bb - ab*ab;
-            if (!count || !(det > 0)) continue;
-            const double ma = dot(a, move) / count, mb = dot(b, move) / count;
-            const double dc = .5 * (bb*ma - ab*mb) / det, dr = .5 * (aa*mb - ab*ma) / det;
-            nextColumn[i] = std::clamp(column[i] + dc, -2., double(m + 1)); nextRow[i] = std::clamp(row[i] + dr, -2., double(m + 1));
-            most = std::max({most, std::abs(dc), std::abs(dr)});
+            // To a hundredth of a start cell.
+            if (most < 1e-2) break;
         }
-        column = nextColumn; row = nextRow;
-        if (most < 1e-4) break;
+        // The points between these: midway.
+        const int64_t half = stride / 2;
+        if (!half) break;
+        for (int64_t r = 0; r < m; r += half) for (int64_t c = 0; c < m; c += half) {
+            if (r % stride == 0 && c % stride == 0) continue;
+            double sumColumn = 0, sumRow = 0; int near = 0;
+            for (const int64_t r1 : {r - r % stride, r - r % stride + (r % stride ? stride : 0)}) for (const int64_t c1 : {c - c % stride, c - c % stride + (c % stride ? stride : 0)}) {
+                sumColumn += column[r1*m + c1]; sumRow += row[r1*m + c1]; ++near;
+            }
+            column[r*m + c] = sumColumn / near; row[r*m + c] = sumRow / near;
+        }
     }
     WindingSurface out;
     out.rows = out.columns = m;
@@ -372,7 +385,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
         throw std::invalid_argument("winding slab sample column sizes differ");
     if (!(slab.cell > 0) || slab.refine < 1 || !(slab.thick >= 0) || !slab.workers) throw std::invalid_argument("invalid winding slab options");
     WindingSlab out;
-    out.cell = slab.cell; out.coarse = slab.refine;
+    out.cell = slab.cell; out.coarse = slab.refine; out.workers = slab.workers;
     setBase(closed(start), out.coarse, out);
     setNormals(out, std::max(out.coarse, int64_t(std::ceil(2 * options.spacing / slab.cell))), slab.workers);
 
@@ -418,6 +431,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     if (slabValue.empty()) throw std::invalid_argument("no winding slab sample lies in the slab");
     if (slab.thick > 0) { lowest = -slab.thick; highest = slab.thick; }
     auto columned = options;
+    columned.risingAxis = 2;
     columned.columns = {out.valid, out.side, slab.cell, lowest, highest};
     const double extent = double(out.side - 1) * slab.cell, reach = options.maskRadius + options.cell;
     out.field = solveWindingField(slabXyz, slabValue, slabWeight, slabBoundXyz, slabLow, slabHigh, slabBoundWeight, normalXyz, normal, normalWeight,

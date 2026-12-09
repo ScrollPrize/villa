@@ -106,6 +106,7 @@ struct WindingFieldOptions {
                                // bending over that distance. A level with larger cells has no such term
     double straightSmooth = 256;  // level-0 voxels over which the directions are held alike
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
+    int risingAxis = -1;       // >= 0: every node's guide is this grid axis, so the field rises along it everywhere
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent
     double barrierStart = 1;     // the barrier weight a level starts at, over the full one (a limit one cell's rise away
@@ -193,7 +194,7 @@ struct WindingSurface {
     std::vector<uint8_t> valid;  // rows x columns
     // Points not placed although a neighbour was: the point left the field's nodes, it did not reach the
     // level set, or its distance to a neighbour was off by more than `stretch`.
-    // The fourth, on a slab: the grid point has no base node, the start surface was not traced there.
+    // The fourth, on a slab: the sheet is not taken to be there.
     std::array<int64_t,4> rejected{};
 };
 

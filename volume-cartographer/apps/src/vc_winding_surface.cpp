@@ -467,16 +467,17 @@ int run(const std::string& configPath)
         slabOptions.refine = slabCfg.value("refine", slabOptions.refine);
         slabOptions.thick = slabCfg.value("thick", 300.);
         slabOptions.workers = workers;
-        // The seed sheet placed roughly, by a coarse field on the box.
+        // The seed sheet placed roughly, by a coarse field.
         started = Clock::now();
         auto startField = fieldOptions;
         startField.cell = slabCfg.value("start_cell", 128.);
         startField.levels = slabCfg.value("start_levels", 4);
         startField.grade = {};
         // The field on the slab starts near its solution and its Newton steps are cut short at the limits: a
-        // looser solve of each costs it nothing. The start field on the box needs the closer one.
+        // looser solve of each costs it nothing. The coarse fields before it only place its base.
         auto slabField = fieldOptions;
         slabField.tolerance = slabCfg.value("tolerance", .1);
+        startField.tolerance = slabField.tolerance;
         // In the slab the axes are around the scroll axis, along it and across the sheets.
         slabField.stiff = slabCfg.value("stiff", fieldOptions.stiff);
         slabField.bend = slabCfg.value("bend", fieldOptions.bend);
@@ -502,6 +503,8 @@ int run(const std::string& configPath)
         vc::geometry::WindingSlab rough;
         vc::geometry::WindingSurface read;
         for (int round = 0; round < 2; ++round) {
+            // Over its own sheet the field starts close: the two coarsest levels have nothing left to place.
+            if (round) startField.levels = std::max(1, startField.levels - 2);
             rough = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, startOptions, startField);
             read = rough.surface(startRadius, 0, true);
             start = vc::geometry::evenWindingSurface(read, startOptions.cell);

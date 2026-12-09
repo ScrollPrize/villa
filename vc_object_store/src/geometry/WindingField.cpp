@@ -429,6 +429,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         winding_field::SolveOptions solve;
         solve.spacing = options.spacing; solve.bend = options.bend;
         std::copy(options.stiff.begin(), options.stiff.end(), solve.stiff);
+        solve.rising = options.risingAxis;
         solve.change = options.bendChange; solve.straight = options.straight; solve.span = options.straightReach; solve.smooth = options.straightSmooth;
         solve.least = options.minGradient / options.spacing; solve.focus = options.focus; solve.floor = options.barrierFloor; solve.settle = options.settle; solve.reach = options.barrierReach; solve.start = options.barrierStart;
         solve.iterations = options.iterations; solve.progress = options.progress; solve.coarse = options.coarse; solve.rounds = options.rounds; solve.tolerance = options.tolerance;
