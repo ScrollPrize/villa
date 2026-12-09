@@ -27,7 +27,9 @@ every perpendicular crossing a winding solve on the sign-solved store would use,
 with no label, ordered by the sign solve alone - the inner fiber is the one the
 signed normals put inside (``fiber_signed_order`` of the connector and the two
 inward normals: +1 puts the row's fiber i inside). The crossings a classifier
-predicts for.
+predicts for. With ``kind='parallel'`` they are the parallel constraints, in the
+same signed order; a pair the signs do not order (the solve uses it only as
+"same winding") has fiber i first, as the labels of two fibers on one winding do.
 
 With ``--scaffold-crossings`` (``scaffold_sign_ordered_crossings``) the crossings are a scaffold
 solve's instead, read from its ``crossings_output``: the perpendicular crossings with a measured
@@ -123,32 +125,40 @@ def winding_labels(config, root, kind='perpendicular', workers=32):
     return out, fiber_geometry(events['paths'], np.union1d(out['inner'], out['outer']))
 
 
-def sign_ordered_crossings(config, root, workers=32):
-    """Every perpendicular crossing a winding solve on the config's sign-solved ``database`` would use (with its
-    crossing filter), inner fiber first by the sign solve, unlabelled; and the packed geometry of their fibers."""
+def sign_ordered_crossings(config, root, kind='perpendicular', workers=32):
+    """Every perpendicular crossing (or parallel constraint) a winding solve on the config's sign-solved
+    ``database`` would use (with its crossing filter), inner fiber first by the sign solve, unlabelled; and the
+    packed geometry of their fibers."""
     from . import fiber_wgraph_geometry as adapter
     from .fiber_crossing_eval import crossing_events
     from .fiber_uv_layout import signed_order
+    from .fiber_wgraph_stages import stage_progress
     config = _resolved(config, root)
     settings = adapter.winding_settings(config)
-    events = crossing_events(config, settings, distance_cut=None, workers=workers,
-                             crossing_filter=bool(settings['crossing_filter']), parallel=False)
+    with stage_progress('crossing_events'):
+        events = crossing_events(config, settings, distance_cut=None, workers=workers,
+                                 crossing_filter=bool(settings['crossing_filter']), parallel=kind == 'parallel')
     graph, row = events['graph'], events['row']
-    at = lambda names: _positions(events['ids'], names)
-    at_i, at_j = at(graph.ids[graph.i[row]]), at(graph.ids[graph.j[row]])
-    inward = []
-    for normal, valid, fiber in ((graph.normal_a, graph.valid_a, at_i), (graph.normal_b, graph.valid_b, at_j)):
-        n = np.asarray(normal)[row].astype(np.float64)
-        n[~np.asarray(valid)[row]] = np.nan
-        inward.append(n * events['sign'][fiber, None])
-    order = np.asarray(signed_order(np.asarray(graph.connector)[row], *inward, config.get('sign_cosine_min', .1)))
-    if (order == 0).any():
+    print(json.dumps(dict(stage='crossing_events', crossings=int(len(row)))), flush=True)
+    with stage_progress('sign_order'):
+        at = lambda names: _positions(events['ids'], names)
+        at_i, at_j = at(graph.ids[graph.i[row]]), at(graph.ids[graph.j[row]])
+        inward = []
+        for normal, valid, fiber in ((graph.normal_a, graph.valid_a, at_i), (graph.normal_b, graph.valid_b, at_j)):
+            n = np.asarray(normal)[row].astype(np.float64)
+            n[~np.asarray(valid)[row]] = np.nan
+            inward.append(n * events['sign'][fiber, None])
+        order = np.asarray(signed_order(np.asarray(graph.connector)[row], *inward, config.get('sign_cosine_min', .1)))
+    if kind == 'perpendicular' and (order == 0).any():
         raise ValueError(f'{int((order == 0).sum())} used perpendicular crossings have no sign order')
-    i_inner = order > 0
+    i_inner = order >= 0
     family_inner = np.where(i_inner, events['family'][at_i], events['family'][at_j])
-    out = _ordered(**_event_columns(events), i_inner=i_inner, columns=dict(head=np.where(family_inner == 0, 'hv', 'vh')))
-    out.update(classes=np.array(CLASSES['perpendicular']), heads=np.array(HEADS['perpendicular']))
-    return out, fiber_geometry(events['paths'], np.union1d(out['inner'], out['outer']))
+    with stage_progress('ordered_columns'):
+        out = _ordered(**_event_columns(events), i_inner=i_inner,
+                       columns=dict(head=np.where(family_inner == 0, *HEADS[kind])))
+    out.update(classes=np.array(CLASSES[kind]), heads=np.array(HEADS[kind]))
+    with stage_progress('fiber_geometry'):
+        return out, fiber_geometry(events['paths'], np.union1d(out['inner'], out['outer']))
 
 
 def scaffold_sign_ordered_crossings(path):
@@ -246,14 +256,16 @@ def main(argv=None):
         raise SystemExit('--config and --root are required')
     config = None if args.scaffold_crossings else json.loads(Path(args.config).read_text())
     if args.scaffold_crossings or args.order == 'sign':
-        if args.kind != 'perpendicular':
-            raise SystemExit('--order sign orders perpendicular crossings only')
+        if args.scaffold_crossings and args.kind != 'perpendicular':
+            raise SystemExit('--scaffold-crossings are perpendicular crossings only')
         crossings, fibers = (scaffold_sign_ordered_crossings(args.scaffold_crossings) if args.scaffold_crossings
-                             else sign_ordered_crossings(config, args.root, workers=args.workers))
-        np.savez(args.out, **crossings)
-        np.savez(str(Path(args.out).with_suffix('')) + '.fibers.npz', **fibers)
+                             else sign_ordered_crossings(config, args.root, args.kind, workers=args.workers))
+        from .fiber_wgraph_stages import stage_progress
+        with stage_progress('write'):
+            np.savez(args.out, **crossings)
+            np.savez(str(Path(args.out).with_suffix('')) + '.fibers.npz', **fibers)
         print(json.dumps(dict(crossings=int(len(crossings['row'])),
-                              per_head={h: int((crossings['head'] == h).sum()) for h in HEADS['perpendicular']})))
+                              per_head={h: int((crossings['head'] == h).sum()) for h in HEADS[args.kind]})))
         return
     labels, fibers = winding_labels(config, args.root, args.kind, workers=args.workers)
     np.savez(args.out, **labels)

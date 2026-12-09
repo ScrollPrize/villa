@@ -89,25 +89,36 @@ def scaffold_reference_settings(config):
     ``constraints`` is the dump ``vc_scaffold_solve`` writes for ``field_comparison`` (with its
     ``.json`` of fiber ids), ``windings`` that run's ``windings_output``. Only the scaffold's largest
     component is used. ``file_weights`` states the perpendicular / parallel / sign weights the dump
-    was written with (default 1 / 0 / 100), so its rows can be re-weighted with this stage's own."""
+    was written with (default 1 / 0 / 100), so its rows can be re-weighted with this stage's own.
+
+    ``pieces`` (optional) lets the scaffold float in pieces: each piece is one node of the solve, rigid
+    in itself at the windings ``windings`` gives its fibers, and placed by its own cross constraints.
+    It is a windings JSON of the same fibers whose ``component`` groups them (a scaffold solved on its
+    links alone: every link region one piece, every other fiber its own), or ``"fibers"``: every
+    fiber its own piece, an ordinary fiber of the solve."""
     reference=config.get('scaffold_reference')
     if reference is None:return None
     if config.get('fixed_object') is not None:
         raise ValueError('scaffold_reference and fixed_object are two ways of fixing the scaffold; use one')
-    unknown=set(reference)-{'constraints','windings','file_weights'}
+    unknown=set(reference)-{'constraints','windings','file_weights','pieces'}
     if unknown:raise ValueError('Unknown scaffold_reference settings: '+', '.join(sorted(unknown)))
     for key in ('constraints','windings'):
         if not isinstance(reference.get(key),str) or not reference[key]:
             raise ValueError(f'scaffold_reference needs {key}')
     weights=dict(perpendicular=1.,parallel=0.,sign=100.);weights.update(reference.get('file_weights') or {})
-    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights)
+    pieces=reference.get('pieces')
+    if pieces is not None and (not isinstance(pieces,str) or not pieces):
+        raise ValueError('scaffold_reference pieces is a windings JSON path or "fibers"')
+    return dict(constraints=reference['constraints'],windings=reference['windings'],file_weights=weights,pieces=pieces)
 
 
 def scaffold_reference_arcs(reference,ids,weights):
-    """The scaffold's cross constraints as arcs to one extra node (index ``len(ids)``).
+    """The scaffold's cross constraints as arcs to the scaffold's nodes (indices from ``len(ids)``): one
+    node, or with ``pieces`` one per piece (``report['nodes']`` of them; ``report['piece']`` is each
+    scaffold fiber's node offset, -1 outside the largest component).
 
     The scaffold is solved: fiber s sits at winding w_s, so "volume fiber v is t windings from s"
-    states the step from the scaffold's node to v as w_s + t, an equation or one-sided as the crossing
+    states the step from the node of s to v as w_s + t, an equation or one-sided as the crossing
     is. The evidence of each crossing stays; its type weight becomes this stage's."""
     constraints=Path(reference['constraints'])
     names=json.loads(Path(str(constraints)+'.json').read_text())
@@ -129,8 +140,18 @@ def scaffold_reference_arcs(reference,ids,weights):
     report=dict(scaffold_fibers=int((component==largest).sum()),constraints=int(len(rows)),used=int(use.sum()),
                 equations=int((use&(side==0)).sum()),sign_constraints=int((use&(side!=0)).sum()),
                 volume_fibers=int(len(np.unique(node[use]))),outside_graph=int((node<0).sum()))
-    extra=len(ids)
-    return dict(a=np.full(int(use.sum()),extra,np.int64),b=node[use],target=(winding[scaffold]+rows[:,3].astype(np.int64))[use],
+    group=np.zeros(len(winding),np.int64)
+    if reference.get('pieces')=='fibers':group=np.arange(len(winding))
+    elif reference.get('pieces'):
+        grouped=json.loads(Path(reference['pieces']).read_text())
+        if list(grouped['ids'])!=list(solved['ids']):raise ValueError('scaffold_reference: pieces and windings name different scaffold fibers')
+        group=np.asarray(grouped['component'],np.int64)
+    # Pieces numbered from the one with the most fibers (the origin of the scaffold's numbering).
+    labels,inverse,size=np.unique(group[component==largest],return_inverse=True,return_counts=True)
+    rank=np.empty(len(labels),np.int64);rank[np.argsort(-size,kind='stable')]=np.arange(len(labels))
+    piece=np.full(len(winding),-1,np.int64);piece[component==largest]=rank[inverse]
+    report.update(nodes=int(len(labels)),piece=piece.tolist())
+    return dict(a=len(ids)+piece[scaffold[use]],b=node[use],target=(winding[scaffold]+rows[:,3].astype(np.int64))[use],
                 weight=(rows[:,4]*scale)[use],side=side[use]),report
 
 
@@ -431,7 +452,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
     ``distance`` (turns) that replace those rows' measured winding distances, e.g. a classifier's."""
     from .fiber_packed_priors import _geometry
     weights=settings['weights'];parts=[];counts={}
-    distance=graph.distance
+    distance=None if graph is None else graph.distance  # no graph: manual links alone
     if config.get('distance_override'):
         override=np.load(config['distance_override'])
         rows=np.asarray(override['row'],np.int64);values=np.asarray(override['distance'],np.float64)
@@ -469,7 +490,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
             **_step_cost_table(config),
             constraint_batch=int(config.get('constraint_batch',500000)),
             read_batch=int(config.get('read_batch',32768)),
-            workers=int(config.get('workers',32)))
+            workers=int(config.get('workers',32)),progress=True)
         counts['automatic']=dict(read=int(g['read']),used=int(g['used']),expanded=int(g['expanded']),arcs=len(g['a']),
                                  without_distance=int(g.get('without_distance',0)),
                                  crossing_filtered=int(g.get('crossing_filtered',0)))
@@ -494,7 +515,7 @@ def _assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,sign_run=N
         arcs,report=scaffold_reference_arcs(settings['scaffold_reference'],ids,weights)
         if not len(arcs['a']):raise ValueError('scaffold_reference: no cross constraint reaches the graph')
         part(arcs['a'],arcs['b'],arcs['target'],arcs['weight'],arcs['side'])
-        counts['scaffold_reference']=report;scaffold_node=nodes;nodes+=1
+        counts['scaffold_reference']=report;scaffold_node=nodes;nodes+=report['nodes']
     if settings.get('surfaces'):
         from .fiber_wgraph_surfaces import surface_arcs
         arcs,report,surface_uuids=surface_arcs(settings['surfaces'],ids,family,paths,sign_run,nodes,
@@ -558,8 +579,10 @@ def _solve_winding_direct(config):
     selected=_input_lineage(config,settings=settings)
     graph,paths,ids,family,normal_sign,timings=_read_winding_inputs(config,input_source,selected,stage='winding',modes=settings)
     phase=time.monotonic()
-    g,counts,(fixed_root,fixed_offset)=_assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,
-                                                      sign_run=selected['normal_sign'])
+    from .fiber_wgraph_stages import stage_progress
+    with stage_progress('winding_graph'):
+        g,counts,(fixed_root,fixed_offset)=_assemble_arcs(config,settings,graph,paths,ids,family,normal_sign,
+                                                          sign_run=selected['normal_sign'])
     if getattr(paths,'tag_counts',None) is not None:counts['record_family']=paths.tag_counts
     counts['handedness']=int(getattr(getattr(paths,'seam',None),'handedness',0))
     timings['native_winding_graph']=time.monotonic()-phase
@@ -622,7 +645,15 @@ def _solve_winding_direct(config):
             # scaffold's own numbering.
             attached=component==component[scaffold_node]
             labels[attached]-=labels[scaffold_node];x[attached]-=x[scaffold_node]
-            counts['scaffold_reference']['attached_fibers']=int(attached[:fibers].sum())
+            report=counts['scaffold_reference'];report['attached_fibers']=int(attached[:fibers].sum())
+            piece=np.asarray(report.pop('piece'),np.int64)
+            if settings['scaffold_reference']['pieces']:
+                # Where the solve put each piece, beside the result: its fibers' windings there.
+                solved=json.loads(Path(settings['scaffold_reference']['windings']).read_text())
+                at=scaffold_node+np.maximum(piece,0);placed=(piece>=0)&attached[at]
+                write(root/'scaffold_windings.json',dict(ids=solved['ids'],piece=piece.tolist(),placed=placed.tolist(),
+                    piece_offset=np.where(placed,labels[at],0).tolist(),
+                    selected_winding=np.where(placed,np.asarray(solved['selected_winding'],np.int64)+labels[at],0).tolist()))
         if surface_uuids is not None:
             # The surfaces' windings go beside the result; only fibers are result rows.
             start=n-len(surface_uuids)

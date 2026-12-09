@@ -67,7 +67,7 @@ def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=3
         np.ascontiguousarray(graph.connector[keep]), np.ascontiguousarray(graph.valid_a[keep]),
         np.ascontiguousarray(graph.valid_b[keep]), np.ascontiguousarray(graph.valid_connector[keep]),
         **findings, parallel_weight=float(parallel), perpendicular_weight=float(not parallel), event_targets=True,
-        workers=workers)
+        workers=workers, progress=True)
     return dict(ids=np.array([str(u) for u in ids]), family=np.asarray(family, np.int64),
                 sign=np.asarray(normal_sign, np.int64), graph=graph, paths=paths,
                 a=np.asarray(prepared['event_a'], np.int64), b=np.asarray(prepared['event_b'], np.int64),

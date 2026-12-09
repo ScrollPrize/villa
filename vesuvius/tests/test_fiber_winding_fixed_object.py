@@ -118,5 +118,15 @@ def test_scaffold_reference_states_cross_constraints_against_one_extra_node(tmp_
     assert list(arcs['a']) == [2, 2] and list(arcs['b']) == [1, 0]
     assert list(arcs['target']) == [5 + 2, 7 - 1] and list(arcs['side']) == [0, 1]
     assert list(arcs['weight']) == [.5, 50. * 4 / 100]
+    assert report['nodes'] == 1 and report['piece'] == [0, 0, -1]
+    # Floating: every fiber of the largest component its own node, or the pieces a grouping names (largest first).
+    floating = scaffold_reference_settings(dict(scaffold_reference=dict(constraints=str(tmp_path / 'cross.bin'), windings=str(tmp_path / 'windings.json'), pieces='fibers')))
+    arcs, report = scaffold_reference_arcs(floating, ['v1', 'v0'], dict(perpendicular=1., parallel=.1, sign=4.))
+    assert report['nodes'] == 2 and list(arcs['a']) == [2, 3] and list(arcs['target']) == [5 + 2, 7 - 1]
+    (tmp_path / 'windings.json').write_text(json.dumps(dict(ids=['s0', 's1', 's2'], selected_winding=[5, 7, 40], component=[0, 0, 0])))
+    (tmp_path / 'pieces.json').write_text(json.dumps(dict(ids=['s0', 's1', 's2'], component=[3, 8, 8])))
+    grouped = scaffold_reference_settings(dict(scaffold_reference=dict(constraints=str(tmp_path / 'cross.bin'), windings=str(tmp_path / 'windings.json'), pieces=str(tmp_path / 'pieces.json'))))
+    arcs, report = scaffold_reference_arcs(grouped, ['v1', 'v0'], dict(perpendicular=1., parallel=.1, sign=4.))
+    assert report['piece'] == [1, 0, 0] and list(arcs['a']) == [3, 2, 2] and list(arcs['b']) == [1, 0, 1]
     with pytest.raises(ValueError, match='use one'):
         scaffold_reference_settings(dict(scaffold_reference=dict(constraints='a', windings='b'), fixed_object=dict(windings='c')))
