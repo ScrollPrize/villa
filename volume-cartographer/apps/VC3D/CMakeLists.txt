@@ -13,6 +13,14 @@ set(srcs
     CState.hpp
     Keybinds.cpp
     Keybinds.hpp
+    KeybindsSheet.cpp
+    KeybindsSheet.hpp
+    CommandCatalog.cpp
+    CommandCatalog.hpp
+    CommandPalette.cpp
+    CommandPalette.hpp
+    StoreCommands.cpp
+    StoreCommands.hpp
     CWindow.cpp
     FiberCollectionGenerator.cpp
     FiberCollectionGeneratorDialog.cpp
@@ -92,6 +100,8 @@ set(srcs
     LineAnnotationFiberSegments.cpp
     LineAnnotationStructuralEdits.cpp
     LineAnnotationFiberSegments.hpp
+    LineAnnotationCsplineOnly.hpp
+    LineAnnotationSpanMetrics.hpp
     LineAnnotationDialog.cpp
     LineAnnotationDialog.hpp
     LineAnnotationGeneratedViews.cpp
@@ -139,8 +149,13 @@ set(srcs
     elements/ViewerStatsBar.cpp
     elements/ViewerStatsBar.hpp
     elements/GrowOnlyLabel.hpp
+    elements/PaneBorder.hpp
+    elements/DataActivityIndicator.hpp
+    elements/SpinBoxFit.hpp
     elements/ViewerSplitGrid.cpp
     elements/ViewerSplitGrid.hpp
+    SettingsFilter.cpp
+    SettingsFilter.hpp
     SettingsDialog.cpp
     SurfaceTreeWidget.hpp
     SurfaceTreeWidget.cpp

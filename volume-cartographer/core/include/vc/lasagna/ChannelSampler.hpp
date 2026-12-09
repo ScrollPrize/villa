@@ -9,6 +9,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include <stdexcept>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,19 +23,44 @@
 
 namespace vcr { class Array; }
 
+namespace vc::lasagna { class LasagnaChunkInventory; }
+
 namespace vcr::reader_cuda { class Reader; }
 
 namespace vc::lasagna {
 
+// Encoded byte channels may also be stored as float32 integer values.
+inline uint8_t encodedLasagnaByteValue(double value)
+{
+    if(!std::isfinite(value)||value<0||value>255)
+        throw std::runtime_error("invalid packed encoded byte value");
+    return static_cast<uint8_t>(std::lround(value));
+}
+
 // The channel-group arrays of one dataset, each opened once through vc_reader
-// (openLasagnaGroupArray) and sharing one memory cache. Channels of one packed
-// group share its array.
+// (openLasagnaGroupArray) with the dataset's caches: their decoded chunks are
+// held in the memory cache every reader of the dataset shares. There is no
+// other cache to give it. Channels of one packed group share its array.
+// Bindings name groups of the dataset's manifest, so the dataset outlives the
+// bindings made here.
 struct LasagnaGroupArrays {
-    explicit LasagnaGroupArrays(std::size_t memoryCacheBytes)
-        : cache(std::make_shared<vcr::MemoryCache>(memoryCacheBytes)) {}
-    explicit LasagnaGroupArrays(std::shared_ptr<vcr::MemoryCache> sharedCache)
-        : cache(std::move(sharedCache)) {}
-    std::shared_ptr<vcr::MemoryCache> cache;
+    explicit LasagnaGroupArrays(const LasagnaDataset& dataset, bool channelCache = false)
+        : dataset(&dataset), channelCache(channelCache) {}
+    // Arrays opened without a memory cache (openLasagnaGroupArray, memoryCached false),
+    // for bindings that are only inspected (shape, chunks, spacing, dtype) or
+    // read once in one pass: checking a dataset creates no cache, and a
+    // one-off region read does not displace what samplers hold. Reads through
+    // such bindings keep nothing in memory; samplers never use this.
+    [[nodiscard]] static LasagnaGroupArrays uncached(const LasagnaDataset& dataset)
+    {
+        LasagnaGroupArrays arrays(dataset);
+        arrays.memoryCached = false;
+        return arrays;
+    }
+    const LasagnaDataset* dataset;                 // read when a channel is bound
+    bool memoryCached = true;
+    bool channelCache = false;
+    std::size_t readerThreads=0;
     // The opened level of each group, whole: its cache layers (and a VC3D layer's lease)
     // live as long as any binding shares its array.
     std::map<const LasagnaChannelGroup*, std::shared_ptr<vcr::zarr::OpenedArray>> arrays;
@@ -50,20 +77,58 @@ struct LasagnaChannelBinding {
     vcr::reader_cuda::Reader* cuda = nullptr;
     bool packed = false;
     bool float32 = false;  // stored as float32; otherwise uint8
+    // A validity binding of a dataset whose validity_channel is "chunks": it reads
+    // 255 at every voxel whose chunk (of `array`, the channel chunk holding
+    // channelIndex) is stored and 0 elsewhere, through `inventory`. It shares the
+    // grid of the binding it was derived from and never has a GPU reader.
+    bool chunkValidity = false;
+    std::shared_ptr<LasagnaChunkInventory> inventory;
     std::array<size_t, 3> shapeZYX{0, 0, 0};
     std::array<size_t, 3> chunksZYX{0, 0, 0};
     double spacing = 1.0;
 };
 
+// Which chunks of an array are stored, asked once per chunk and remembered;
+// thread-safe. Packed arrays are addressed by their channel chunk and spatial
+// chunk; a chunk the array's caches and source do not hold is not stored.
+class LasagnaChunkInventory {
+public:
+    LasagnaChunkInventory(std::shared_ptr<vcr::Array> array, size_t channelIndex);
+    ~LasagnaChunkInventory();
+    // Whether the chunk holding voxel (x, y, z) of the spatial grid is stored.
+    [[nodiscard]] bool storedAt(int64_t x, int64_t y, int64_t z);
+    // Whether spatial chunk (cx, cy, cz) is stored.
+    [[nodiscard]] bool storedChunk(int64_t cx, int64_t cy, int64_t cz);
+    [[nodiscard]] const std::array<int64_t, 3>& chunkShapeXYZ() const noexcept { return chunkXYZ_; }
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+    std::array<int64_t, 3> chunkXYZ_{1, 1, 1};
+};
+
+// A channel of the arrays' dataset.
 [[nodiscard]] LasagnaChannelBinding bindLasagnaChannel(
-    const LasagnaDatasetManifest& manifest,
-    std::string_view channel,
     LasagnaGroupArrays& arrays,
+    std::string_view channel,
     bool allowFloat32 = false);
 
+// The dataset's validity: its validity channel (on its own grid), or, with
+// validity_channel "chunks", a chunk-validity binding over `lattice`'s array and
+// grid. Throws when the manifest declares no validity.
+[[nodiscard]] LasagnaChannelBinding bindLasagnaValidity(
+    LasagnaGroupArrays& arrays,
+    const LasagnaChannelBinding& lattice);
+
+// The validity bytes (255 stored, 0 not stored or outside the grid) of every voxel
+// of the box [originXYZ, originXYZ + shapeXYZ), [z][y][x], for a chunk-validity binding.
+void readLasagnaChunkValidityBox(
+    const LasagnaChannelBinding& binding,
+    const std::array<int64_t, 3>& originXYZ,
+    const std::array<int64_t, 3>& shapeXYZ,
+    std::vector<uint8_t>& out);
+
 [[nodiscard]] std::vector<LasagnaChannelBinding> bindLasagnaEmbeddingChannels(
-    const LasagnaDatasetManifest& manifest, const LasagnaChannelBinding& lattice,
-    LasagnaGroupArrays& arrays);
+    LasagnaGroupArrays& arrays, const LasagnaChannelBinding& lattice);
 
 [[nodiscard]] bool sameLasagnaSamplingGrid(
     const LasagnaChannelBinding& a,
@@ -72,8 +137,9 @@ struct LasagnaChannelBinding {
 // Trilinear cubes. A point's cube is the voxel below it (floor of p / spacing)
 // and the seven above; corner k adds (k & 1, k >> 1 & 1, k >> 2) to (x, y, z),
 // clamped to the last voxel. Points that are not finite or lie outside
-// [0, n - 1] on an axis have none. Each binding's corners are one
-// Array::read_points call; chunks that are not stored read as the fill value.
+// [0, n - 1] on an axis have none. CPU bindings sharing a packed array are read
+// together; chunks that are not stored read as the fill value. A chunk-validity
+// binding reads 255/0 corners from chunk existence.
 
 // Byte channels (uint8, or float32 holding integers in [0, 255]) in float
 // geometry (p / float(spacing)), for the tracer's hot paths. All bindings must

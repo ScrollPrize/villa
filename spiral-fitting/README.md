@@ -4,10 +4,35 @@ Code and helpers to fit a canonical Archimedean spiral to deformed scrolls.
 `spiral_service.py` hosts one persistent interactive fit session over HTTP for
 the VC3D Spiral workspace; `fit_spiral.py` is the underlying fitter.
 
+## Citing
+
+If you use spiral fitting in academic work, please cite both of the following:
+
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Rafael Dal Pr{\'a}, Elian and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
+
+```bibtex
+@inproceedings{henderson2026spiral,
+  title     = {Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting},
+  author    = {Henderson, Paul},
+  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2512.04927}
+}
+```
+
 ## Running the object-store workflow
 
 Use VC3D and the Spiral service from the same checkout: the store-location
-protocol is API **47**. Update the existing Spiral environment with `uv sync`
+protocol is API **48**. Update the existing Spiral environment with `uv sync`
 from this directory when deploying this checkout (native prerequisites must
 already be installed). This builds the Python bindings, not the standalone
 `vc_object_ingest`, `vc_object_server` and `vc_object_convert` tools; use
@@ -65,9 +90,11 @@ another host that VC3D should edit against needs its store served by
 `vc_object_server` and bound by endpoint; see **Object store, positions and
 input updates**.
 
-Startup normally writes refreshed relationships, including track crossings.
-`object_store_refresh_links: false` consumes existing relationships instead;
-there is no fallback crossing scan in the fitter. Track selection uses
+Startup normally writes refreshed relationships.
+`object_store_refresh_links: false` consumes existing relationships instead.
+Track crossings are no relationships of the fit: it computes them itself from
+the selected tracks' stored points (see **Object-store inputs**), whatever
+`object_store_refresh_links` says. Track selection uses
 `object_store_track_uuids` / `object_store_track_tags`, like the other kinds.
 Remove the retired `track_scale_factor` config setting; each stored track
 now declares its frame. Track databases are never input paths.
@@ -140,6 +167,11 @@ comparing a CPU run with an MPS one. `get_ink_metrics.py --device` picks the
 nnU-Net device; without it the folds take CUDA, else MPS, else the CPU, whatever
 the fitting variables say.
 
+The spiral's winding angles (`sample_spiral.get_spiral_yxs`) are always built
+in float64, since float32 angles move the outer nodes by up to half a voxel.
+Where `float_hi()` is float32 they are built on the CPU and only the node
+positions are copied to the device.
+
 ## Opt-in flow-field switches
 
 Both are off by default and do not change the math.
@@ -182,8 +214,9 @@ the fitter's checkpoint input-manifest checks still apply when fitting resumes.
   "scroll": {
     "name": "PHerc0826",
     "voxel_size_um": 9.362,
-    "base_shape_zyx": [12000, 8000, 8000],
-    "spiral_outward_sense": "CW"
+    "base_shape_zyx": [16920, 8169, 8169],
+    "z_direction_is_top_to_bottom": true,
+    "left_handed_coordinates": false
   },
   "umbilicus": {"path": "umbilicus.json", "coordinate_scale": 1},
   "lasagna": {
@@ -310,8 +343,9 @@ Migrating a dataset directory: write a manifest beside it naming its
 `fit_spiral.py` reads patches, fibers, point collections (PCLs) and tracks,
 and the relationships between them, from a `vc_object_store` database
 (`object_store_inputs.py`). It never reads patch directories, fiber JSONs,
-PCL documents or track databases, and never links points to patches or finds
-track crossings itself: the store's detectors do. The other inputs (umbilicus,
+PCL documents or track databases, and never links points to patches itself:
+the store's detectors do. Track crossings are the exception: the fit computes
+them from the selected tracks. The other inputs (umbilicus,
 lasagna normal/gradient stores, fiber directions, winding inference) are
 named by the input manifest (`--inputs`; see "Input manifest").
 
@@ -371,7 +405,7 @@ to update a store; edit objects through the store's API instead.
 
 The command-line fit reads its inputs from the store named by `--object-store`
 (required: a store file, or the endpoint of the `vc_object_server` serving one,
-`http://host:port` or `ssh://host:port`; the config keys `object_store_location`,
+`https://host:port` or `ssh://host:port`; the config keys `object_store_location`,
 `object_store_author` and `object_store_link_timeout_s` are set from the command
 line, and `FIT_SPIRAL_CONFIG_OVERRIDES` cannot name them). A served store links
 on its server, so `--object-store-link-timeout` must cover the longest link
@@ -390,9 +424,10 @@ override that identity. The service keeps its `spiral-service@<host>` default.
 At startup rank 0 resolves the selection (`object_store_{patch,pcl,fiber,track}_{uuids,tags}`;
 unset selects every active object, an empty list none; `input_use_*` toggles
 off select none), validates every selected object's frame, then refreshes the
-PCL-patch, fiber-patch, patch-overlap and track-crossing links as
+PCL-patch, fiber-patch and patch-overlap links as
 `--object-store-author`,
-writing them back to the store. Detectors whose object kinds are not all
+writing them back to the store. Tracks are not linked: the store's
+`track-track` detector is not run and no `crossing` relationship is written. Detectors whose object kinds are not all
 selected are skipped. `input_use_patch_overlaps: false` skips the
 patch-overlap detector and adds no overlap pairs to the fit (a rebuild
 setting). The refresh is one `link_objects` request of the store: every
@@ -406,8 +441,12 @@ links' own commit (two concurrent refreshes conflict): the position, the fit
 volume, the link parameters, normal source and detector versions, and the
 selection. The next refresh skips the detectors when the marker's inputs
 match, the selection is the same or smaller, and nothing since its position
-touched a selected object, a detector relationship (point-surface,
-same-surface, crossing) or a volume registration. A service input update
+touched a selected surface, point collection or fiber, a detector relationship
+(point-surface, same-surface) or a volume registration. Changed tracks and
+live `crossing` relationships do not relink (no detector reads them); a
+deleted relationship, whose kind the store no longer tells, does. A marker
+written before API 48 (with a track selection) is replaced by one full
+refresh. A service input update
 links only objects added since (pairs with a new object, partners found by
 stored bounds); those links are approximate (an existing PCL keeps its old
 surface link alongside one to a new surface), and the next startup refreshes
@@ -438,12 +477,55 @@ patch grids, PCL points by stable ID with their `wind_a`, fibers trimmed and
 decimated with every patch contact and branch endpoint kept, branch links,
 patch overlaps as same-surface point pairs (`pcl_patch_overlap_*`, sampling
 group `patch_overlaps`), and the tracks lying entirely inside the z window
-with the crossing CSR of their `crossing` relationships, from which the fit
-builds its track crossing graph. Track-surface relationships are not used. Attachments on patch quads the losses do not sample
+with the crossing CSR the fit computes from every selected track, from which it
+builds its track crossing graph (see **Track crossings** below). No
+relationship of a track is read: `crossing` and track-surface relationships
+are not used. Attachments on patch quads the losses do not sample
 are dropped and reported. The ranks' input digests must agree. The log prints
 the selection, consumed relationships and constraint counts; `python
 object_store_inputs.py dataset.vcobj --z-begin Z0 --z-end Z1` prints the same
 report without training.
+
+**Track crossings.** A fit's crossings are a function of its selected track
+revisions alone: exact shared voxels of opposite-family tracks, found with the
+native kernel `vc_spiral.track_crossings` (required for store tracks) and its
+fixed parameters (30 degrees, tangent radius 12 voxels, cluster radius 4 point
+indices, one representative per pair), the implementation the store's
+`track-track` detector shares. Tracks pair only within their dataset, in
+numeric `external_key` order; the dataset of a track (its owning store's
+directory / its `dataset_ref`, resolved), the grouping, the order and their
+checks are the store's, shared with that detector (`selected_inputs`'
+`track_datasets`, `vc_object_store.group_track_datasets`), so two spellings of
+one path are one dataset and one file name beside two source stores is two. An
+`external_key` that is no canonical decimal source ID
+or repeats within its dataset, a family other than `horizontal`, `vertical` or
+blank (blank: no crossings), coordinates outside `[0, 2^20)` and a dataset
+whose tracks declare different frame scales are input errors; nothing is
+dropped silently. Crossings are computed automatically at startup, whatever the
+fit's crossing limits, and cached under the fit's cache
+directory as `track_crossings/v2/<key>.vcobj`, keyed by the track revisions
+(not by the store's commit, the fit level or a frame scale), so the next fit of
+the same tracks loads them. That file is itself a small object store, local to
+the cache and never served: a sealed, history-off collection with one
+`crossing` edge per pair of crossing tracks and one row of the
+`ext_track_crossings` table (point index and arclength on each track, and the
+clearance, in stored voxels), written with the store's sharded streaming
+importer and read back as columns (`vc_object_store/docs/extensions.md`). It
+names the tracks by UUID and records the store position they were read at; it
+holds no tracks. A cache that cannot be read is recomputed and replaced, and
+one that cannot be written (a read-only cache directory, a filesystem without
+hard links) only costs the computation again: neither fails a fit. Processes
+that miss one cache together (the ranks of a distributed fit) take its
+`.lock`: one computes, the others wait and load its store. A crashed write can
+leave `.building-*` or `.compact-*` files beside it, which are safe to delete.
+The input manifest records the crossings as
+`derived_inputs.track_crossing` (`source`, `algorithm`, `parameters`, `count`,
+`sha256`), which a resume and an input update compare. `crossing`
+relationships a store holds, and approvals, rejections or edits of them, no
+longer affect fitting, and `object_store_approved_links_only` does not apply
+to crossings. A checkpoint written before API 48, whose manifest lists its
+crossings as relationships, resumes only with
+`object_store_allow_changed_inputs`.
 
 The inputs are a **position** of the store, `{store, generation,
 commit_sequence}` (its UUID, its history generation and one of its commits,
@@ -536,8 +618,8 @@ incremental relinking, the same links, pins, service binding and commits
 through a `vc_object_server` endpoint (`test_object_store_hosted.py` runs a
 server subprocess when `VC_OBJECT_SERVER` names the binary and is skipped
 otherwise), tracks and
-their crossings (equal to the ones Spiral's own exact-crossing builder
-finds), and the runtime constraints against
+the crossings computed from them (equal to the links the store's `track-track`
+detector publishes for the same tracks), and the runtime constraints against
 `tests/data/object_store_reference.json`, which the removed file loader
 produced from the same fixture. An opt-in startup test refreshes and
 materializes a real store (give it a scratch copy: it writes links):
@@ -815,9 +897,9 @@ authenticated HTTP protocol:
   tunnel, reads the service's auto-generated API key over SSH, and attaches to
   a persistent loopback service you start on the host. VC3D never starts the
   service on a remote host.
-- **Remote (LAN)** — direct HTTP on a trusted network, authenticated with the
-  service's auto-generated API key. No reverse proxies, VPNs, or manual
-  tunnels are ever required.
+- **Remote (LAN)** — direct HTTPS through a TLS reverse proxy, authenticated with the
+  service's auto-generated API key. An HTTP-only deployment should use
+  the SSH profile instead.
 
 In every mode the service — not the client — owns the host paths: it is
 launched with `--object-store` (patches, point collections, fibers, tracks and
@@ -1002,7 +1084,29 @@ lease file under its output directory. Uploads accept resume checkpoints only.
 ### Creating the Spiral Python environment
 
 The service host needs the Spiral environment (a CUDA-capable PyTorch plus the
-dependencies in `pyproject.toml`, Python ≥ 3.14). With [uv](https://docs.astral.sh/uv/):
+dependencies in `pyproject.toml`, Python ≥ 3.14).
+
+`uv sync` compiles the local `vc_reader` and `vc_object_store` packages, and
+`uv` does not install system C++ libraries. Install them first. On Ubuntu,
+with the Universe component enabled:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build pkg-config git \
+  libboost-dev libconcurrentqueue-dev nlohmann-json3-dev libsqlite3-dev \
+  libssl-dev libcurl4-openssl-dev zlib1g-dev libblosc-dev libblosc2-dev \
+  liblz4-dev libzstd-dev libopencv-dev libtiff-dev libpng-dev libjpeg-dev \
+  python3-dev
+```
+
+`python3-dev` is needed when `uv` builds against the system Python, as it does
+on Ubuntu 26.04 (Python 3.14) unless it already has a managed 3.14.
+`volume-cartographer/scripts/install_build_deps.sh` installs the C++ libraries
+(plus Qt and the other VC3D dependencies). The standalone `vc_object_ingest`,
+`vc_object_server` and `vc_object_convert` tools build from `vc_object_store`
+with the same packages; leave `VC_OBJECT_STORE_BUILD_LINKING` on (the default,
+unlike its README's test build), because Spiral's link refresh needs it in
+`vc_object_server`. Then, with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 cd spiral-fitting
@@ -1011,7 +1115,8 @@ uv sync            # creates .venv from pyproject.toml
 
 This also builds Spiral's native helpers as `vc_spiral.spiral_sampling`,
 `vc_spiral.track_crossings` and `vc_spiral.track_store`. OpenMP is used when the toolchain provides it; the
-same modules build with serial kernels when it does not.
+same modules build with serial kernels when it does not, and always on Windows
+(MSVC) and macOS, where torch's wheels load their own OpenMP runtime.
 
 or with conda/pip, install `torch` for your CUDA version and then
 `pip install -e . --group cuda` from `spiral-fitting/` (pip 25.1 or newer).
@@ -1038,6 +1143,24 @@ uv pip install -e '.[cpu]'
 
 Use `.venv/bin/python` (or `uv run --no-sync`) afterwards: a plain `uv sync`
 or `uv run` would reinstall the CUDA build of torch and the `cuda` group.
+
+On macOS, `vc_object_store` links Homebrew's OpenCV, which links OpenBLAS, which
+loads Homebrew's `libomp.dylib`, and torch loads its own copy. The two copies share
+symbols, and whichever loads first serves both, which crashes torch's threads when
+`vc_object_store` is imported first. So on macOS, when torch is installed,
+importing `vc_object_store` loads and starts torch's `libomp.dylib` first and keeps
+the copy it brings itself to one thread. Two runtimes stop Python with
+`OMP: Error #15` unless `KMP_DUPLICATE_LIB_OK=TRUE` is set, so the import sets it
+while the two start and then removes it (a value you set is left alone): torch and
+`vc_object_store` can be imported in either order, and later loads and child
+processes keep the check. If another `libomp.dylib` was loaded before torch's when
+`vc_object_store` is imported (pykdtree's, which `import kimimaro` loads), or you set
+`KMP_DUPLICATE_LIB_OK` to a false value, the import arranges nothing and OpenMP's own
+check reports it. Wheels that bundle a `libomp.dylib` are otherwise not covered:
+`import kimimaro` before `import torch` crashes torch's threads, with or without
+`vc_object_store`; pykdtree's copy stops Python with `OMP: Error #15` when it starts
+beside torch's, and with `KMP_DUPLICATE_LIB_OK=TRUE` the two crash when both run
+threads. Spiral's own modules use no OpenMP on macOS.
 
 ### Resident sparse field pools
 
@@ -1147,23 +1270,18 @@ restarts the remote service and reconnects automatically. The service replaces
 its own process in place, so a containing `tmux` session remains alive and an
 attached terminal is not disconnected.
 
-### Trusted-LAN flow (direct HTTP)
+### Direct HTTPS flow
 
-```sh
-python spiral_service.py --bind 0.0.0.0 --port 8765 \
-    --object-store /data/scrolls/s1.vcobj \
-    --output /data/spiral-output/s1
-```
+The Python service speaks HTTP. Keep it bound to loopback (the default) and put
+an HTTPS reverse proxy on the same machine in front of it. Configure the proxy
+with a trusted certificate and support for the service's streaming responses.
+Create a *Remote (LAN)* profile with the proxy's `https://` URL and HTTPS port,
+and copy the API key printed at service startup into the API key field. A direct
+remote `http://` profile is rejected before sending the key.
 
-Copy the API key printed at startup into the *Remote (LAN)* profile's API key
-field (or export `SPIRAL_API_KEY` before starting VC3D). A non-loopback bind
-always requires an API key (auto-generated when absent).
-
-**Plaintext-HTTP risk note:** direct HTTP is not encrypted — on-path observers
-can read the API key and the transferred data, so use it only on networks the
-operator trusts. Over the internet, use an SSH profile instead. HTTPS
-endpoints behind an existing TLS proxy also work; VC3D uses normal system CA
-validation and never ignores certificate errors.
+If no TLS proxy is configured, use *Remote (SSH)* instead; VC3D manages an
+encrypted forward to the service's loopback HTTP port. HTTP on `127.0.0.1`,
+`localhost`, or `::1` remains supported for local services and SSH forwards.
 
 ### API key file
 
@@ -1580,9 +1698,13 @@ bypassing DBM and pickle decoding.
 
 ## Caching exact track crossings
 
-A fit takes its track crossings from the object store (its link refresh runs
-the store's track-crossing detector, which uses the same exact-crossing
-kernel). `grow_track_graph.py` instead reads them from a CSR sidecar beside
+A fit computes its track crossings automatically from the tracks it selects
+in the object store, with the same exact-crossing kernel, and caches them
+under its cache directory (`track_crossings/v2/<key>.vcobj`; see **Track
+crossings** under the object-store inputs). It does not read the store's
+`crossing` relationships, so approving, rejecting or editing stored crossings
+no longer affects fitting, and no build step is needed for it.
+`grow_track_graph.py` instead reads crossings from a CSR sidecar beside
 the DBM; build it once:
 
 ```sh

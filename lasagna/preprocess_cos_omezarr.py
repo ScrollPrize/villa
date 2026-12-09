@@ -5,6 +5,7 @@ _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 del _os
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
@@ -38,21 +39,21 @@ except ImportError:
 	_HAS_NUMBA = False
 import torch
 import vc_reader
-from vc_reader.reader import ZarrGroup, ZarrWriter, open_group, open_node, open_zarr
+from vc_reader.reader import ZarrWriter, create_group, open_zarr
 
 try:
-	from live_omezarr_cache import (
-		DEFAULT_LIVE_CACHE_GIB,
-		DEFAULT_LIVE_FETCH_AHEAD_TILES,
-		LiveOmeZarrCache,
-		path_has_download_source,
+	from input_level import (
+		DEFAULT_INPUT_CONNECTIONS,
+		DEFAULT_READ_AHEAD_TILES,
+		InputLevel,
+		split_level_location,
 	)
 except ImportError:
-	from lasagna.live_omezarr_cache import (
-		DEFAULT_LIVE_CACHE_GIB,
-		DEFAULT_LIVE_FETCH_AHEAD_TILES,
-		LiveOmeZarrCache,
-		path_has_download_source,
+	from lasagna.input_level import (
+		DEFAULT_INPUT_CONNECTIONS,
+		DEFAULT_READ_AHEAD_TILES,
+		InputLevel,
+		split_level_location,
 	)
 
 try:
@@ -69,16 +70,17 @@ try:
 		OmeZarrOutputAdapter,
 		OutputChannelSpec,
 		OutputProductSpec,
-		_auto_download as _shared_auto_download,
 		_cleanup_predict3d_temp_files,
 		_format_eta,
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
 		_remove_path_quiet,
+		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -99,16 +101,17 @@ except ImportError:
 		OmeZarrOutputAdapter,
 		OutputChannelSpec,
 		OutputProductSpec,
-		_auto_download as _shared_auto_download,
 		_cleanup_predict3d_temp_files,
 		_format_eta,
 		_iter_chunk_origins_for_region,
 		_omezarr_level_shape,
 		_open_or_create_omezarr,
+		_output_chunk_has_source,
 		_predict3d_finalized_status,
 		_predict3d_overall_eta,
 		_read_tile_zarr,
 		_remove_path_quiet,
+		_resolve_base_shape,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -154,6 +157,11 @@ def _ds_size(v: int, f: int) -> int:
 	return max(1, int(v) // int(f))
 
 
+def _ds_end(v: int, f: int) -> int:
+	"""Exclusive output bound of an input bound: stored pyramid levels are ceil-sized."""
+	return (max(0, int(v)) + int(f) - 1) // int(f)
+
+
 def _ds_index(v: int, f: int) -> int:
 	return max(0, int(v) // int(f))
 
@@ -166,6 +174,32 @@ def _round_up_to_multiple(v: int, f: int) -> int:
 def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 	"""Scale grad_mag from input-voxel density units to base-voxel density units."""
 	return 1.0 / float(max(1, int(input_sd)))
+
+
+CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
+
+
+class _MPSResumeRequired(ValueError):
+	def __init__(self):
+		super().__init__(
+			"Output was started with MPS 2-D convolution kernels. "
+			"Resume inference on MPS or choose a new output path."
+		)
+
+
+def _conv3d_2d_kernels_for_run(
+	*, device: str | torch.device, output_exists: bool, marker_exists: bool, keep_native: bool,
+) -> bool:
+	"""Whether predict3d runs the UNet's 3-D convolutions through vesuvius' 2-D kernels for Apple GPUs.
+
+	The two kernel paths agree only to rounding, so a resumed output keeps the path it was started
+	with and its chunks never mix them. The marker attribute records a start with 2-D kernels; an output
+	holding chunks without it was started with PyTorch's own kernels. A fresh output on MPS uses the 2-D
+	kernels unless ``VESUVIUS_MPS_NATIVE_CONV3D=1``.
+	"""
+	if output_exists:
+		return marker_exists
+	return torch.device(device).type == "mps" and not keep_native
 
 
 class LasagnaCosPredict3DAdapter:
@@ -204,6 +238,7 @@ class LasagnaCosPredict3DAdapter:
 		self.upsample_mode = None
 		self.output_sigmoid = True
 		self.calibrated_instance_norm = False
+		self.conv3d_2d_kernels = False
 
 	@property
 	def model_output_products(self) -> tuple[OutputProductSpec, ...]:
@@ -234,6 +269,9 @@ class LasagnaCosPredict3DAdapter:
 		)
 		self.output_sigmoid = bool(output_sigmoid)
 		model.eval()
+		if self.conv3d_2d_kernels and device.type == "mps":
+			from vesuvius.models.utilities.mps_conv3d import speed_up_3d_convs
+			speed_up_3d_convs(model)
 		return model
 
 	def prepare_model_for_state_load(self, model, state, *, device: torch.device) -> None:
@@ -249,6 +287,8 @@ class LasagnaCosPredict3DAdapter:
 			module.running_var = torch.ones(module.num_features, device=device)
 
 	def run_tile_inference(self, model, tile: torch.Tensor, *, device: torch.device):
+		if self.conv3d_2d_kernels and device.type != "mps":
+			raise _MPSResumeRequired()
 		with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
 			output = model(tile)
 		return output["output"] if isinstance(output, dict) else output
@@ -1289,55 +1329,6 @@ def _calibrate_instance_norm(
 	print("[calibrate_norm] done")
 
 
-def _resolve_base_shape(
-	input_path: str,
-	base_ref: str | None,
-	base_scale: int | None,
-) -> tuple[int, int, int] | None:
-	"""Resolve base_shape_zyx from --base-ref/--base-scale or auto-detect.
-
-	Three modes (checked in order):
-	1. base_ref + base_scale: read zarr shape, multiply by 2^base_scale
-	2. base_ref alone: zarr IS 1× base, use shape directly
-	3. Neither: try to open the input as a zarr group and read level 0
-	"""
-	if base_ref is not None:
-		ref = open_node(base_ref)
-		if isinstance(ref, ZarrGroup):
-			raise ValueError(f"--base-ref must point to a zarr array, got group: {base_ref}")
-		sh = tuple(int(v) for v in ref.shape)
-		# Strip leading channel dim if present
-		if len(sh) == 4:
-			sh = sh[1:]
-		if len(sh) != 3:
-			raise ValueError(f"--base-ref array must be 3D or 4D (CZYX), got shape={sh}")
-		scale = base_scale if base_scale is not None else 0
-		f = 2 ** scale
-		return (sh[0] * f, sh[1] * f, sh[2] * f)
-
-	# Auto-detect: find the zarr group root and read actual level 0 shape.
-	try:
-		inp = Path(str(input_path).rstrip("/"))
-		group = open_group(inp.parent if inp.name.isdigit() else inp)
-		level_keys = sorted(int(k) for k in group.keys() if k.isdigit())
-		if level_keys:
-			finest_lv = level_keys[0]
-			sh = tuple(int(v) for v in group[str(finest_lv)].shape)
-			if len(sh) == 3 and finest_lv == 0:
-				print(f"[predict3d] base shape from level 0: {sh}", flush=True)
-				return sh
-			# Fall back to finest available level × 2^level (approximate!)
-			if len(sh) == 3:
-				f = 2 ** finest_lv
-				base = (sh[0] * f, sh[1] * f, sh[2] * f)
-				print(f"[predict3d] WARNING: base shape estimated from level {finest_lv} "
-					  f"shape={sh} × {f} → {base} (may be off by a few voxels)", flush=True)
-				return base
-	except Exception:
-		pass
-	return None
-
-
 def run_preprocess_3d(
 	*,
 	input_path: str,
@@ -1361,7 +1352,7 @@ def run_preprocess_3d(
 	base_scale: int | None = None,
 	n_levels: int = 5,
 	ome_chunk: int = 64,
-	ome_compressor: str = DEFAULT_OME_COMPRESSOR,
+	ome_compressor: str | None = DEFAULT_OME_COMPRESSOR,
 	devices: str | tuple[str, ...] | None = None,
 	prefetch_workers: int = 0,
 	slots_per_gpu: int = 2,
@@ -1370,11 +1361,15 @@ def run_preprocess_3d(
 	prefetch_tiles_per_gpu: int = DEFAULT_PREFETCH_TILES_PER_GPU,
 	input_cache_gib: float = DEFAULT_INPUT_CACHE_BYTES / float(1 << 30),
 	input_io_threads: int = DEFAULT_INPUT_IO_THREADS,
-	download_workers: int = 64,
-	live_cache: LiveOmeZarrCache | None = None,
+	input_disk_cache_dir: str | None = None,
+	input_disk_cache_gib: float | None = None,
+	input_connections: int = DEFAULT_INPUT_CONNECTIONS,
+	read_ahead_tiles: int = DEFAULT_READ_AHEAD_TILES,
+	input_level: InputLevel | None = None,
 	profile_pipeline: bool = False,
 	product_accumulator_dtype: str = "float16",
 	output_format: str = "compact",
+	on_output_start: Callable[[], None] | None = None,
 ) -> None:
 	"""Run 3D UNet inference and write .lasagna.json with OME-Zarr pyramids.
 
@@ -1395,8 +1390,14 @@ def run_preprocess_3d(
 			)
 		tile_size = int(_ckpt_meta["patch_size"])
 		print(f"[predict3d] tile_size={tile_size} from checkpoint metadata", flush=True)
-	if int(download_workers) <= 0:
-		raise ValueError("download_workers must be a positive integer")
+	if int(input_connections) <= 0:
+		raise ValueError("input_connections must be a positive integer")
+	if int(read_ahead_tiles) <= 0:
+		raise ValueError("read_ahead_tiles must be > 0")
+	if input_disk_cache_gib is not None and (
+		not math.isfinite(float(input_disk_cache_gib)) or float(input_disk_cache_gib) <= 0
+	):
+		raise ValueError("input_disk_cache_gib must be finite and > 0")
 	if int(flush_workers) < 0:
 		raise ValueError("flush_workers must be >= 0")
 	if int(accumulator_workers) < 0:
@@ -1410,14 +1411,22 @@ def run_preprocess_3d(
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
 
-	input_memory = int(float(input_cache_gib) * (1 << 30))
-	if live_cache is not None:
-		a_in = live_cache.open_reader(memory_cache=input_memory, threads=int(input_io_threads))
-	else:
-		a_in = open_zarr(input_path, memory_cache=input_memory, threads=int(input_io_threads))
-	sh = tuple(int(v) for v in a_in.shape)
-	if len(sh) != 3:
-		raise ValueError(f"input array must be (Z,Y,X), got shape {sh}")
+	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
+	owned_input_level = input_level is None
+	if input_level is None:
+		input_level = InputLevel(
+			str(input_path),
+			cache_dir=input_disk_cache_dir,
+			cache_max_bytes=(
+				None if input_disk_cache_gib is None else int(float(input_disk_cache_gib) * (1 << 30))
+			),
+			memory_cache=int(float(input_cache_gib) * (1 << 30)),
+			threads=int(input_io_threads),
+			connections=int(input_connections),
+			read_ahead_tiles=int(read_ahead_tiles),
+		)
+	a_in = input_level.reader
+	sh = tuple(input_level.shape)
 
 	# Resolve base shape first (needed to scale crop from base to input coords)
 	base_shape_zyx = _resolve_base_shape(input_path, base_ref, base_scale)
@@ -1467,21 +1476,18 @@ def run_preprocess_3d(
 	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
 	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
 	prefix = f"{json_stem}_" if json_stem else ""
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
-	if _removed_tmp > 0:
-		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
 
 	# Output dimensions for each resolution
 	cos_sd = max(1, int(cos_scaledown))
 	other_sd = max(1, int(scaledown))
 
-	full_cos_z = _ds_size(sh[0], cos_sd)
-	full_cos_y = _ds_size(sh[1], cos_sd)
-	full_cos_x = _ds_size(sh[2], cos_sd)
+	full_cos_z = _ds_end(sh[0], cos_sd)
+	full_cos_y = _ds_end(sh[1], cos_sd)
+	full_cos_x = _ds_end(sh[2], cos_sd)
 
-	full_other_z = _ds_size(sh[0], other_sd)
-	full_other_y = _ds_size(sh[1], other_sd)
-	full_other_x = _ds_size(sh[2], other_sd)
+	full_other_z = _ds_end(sh[0], other_sd)
+	full_other_y = _ds_end(sh[1], other_sd)
+	full_other_x = _ds_end(sh[2], other_sd)
 
 	# OME-Zarr output chunk size (needed for crop rounding)
 	oc = max(1, int(ome_chunk))
@@ -1491,16 +1497,16 @@ def run_preprocess_3d(
 	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
 	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
 	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_index(z0, cos_sd) + _ds_size(nz, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_index(y0, cos_sd) + _ds_size(ny, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_index(x0, cos_sd) + _ds_size(nx_dim, cos_sd) + oc - 1) // oc) * oc)
+	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
 
 	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
 	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
 	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_index(z0, other_sd) + _ds_size(nz, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_index(y0, other_sd) + _ds_size(ny, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_index(x0, other_sd) + _ds_size(nx_dim, other_sd) + oc - 1) // oc) * oc)
+	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
 
 	# Expand input crop to cover the rounded output chunk boundaries.
 	# The accumulator must produce data for every output chunk.
@@ -1517,15 +1523,15 @@ def run_preprocess_3d(
 	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
 	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
 	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_index(z0, cos_sd) + _ds_size(nz, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_index(y0, cos_sd) + _ds_size(ny, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_index(x0, cos_sd) + _ds_size(nx_dim, cos_sd) + oc - 1) // oc) * oc)
+	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
 	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
 	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
 	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_index(z0, other_sd) + _ds_size(nz, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_index(y0, other_sd) + _ds_size(ny, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_index(x0, other_sd) + _ds_size(nx_dim, other_sd) + oc - 1) // oc) * oc)
+	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
 
 	# Recompute output region sizes with expanded crop
 	cos_wz = cos_oz1 - cos_oz0
@@ -1626,18 +1632,77 @@ def run_preprocess_3d(
 			else None
 		),
 	)
+	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
+	# The marker is a store attribute so it stays with the chunks it describes.
+	kernel_stores = [Path(output_path)] if output_format == "compact" else [
+		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+	stored_kernels = set()
+	for store in kernel_stores:
+		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+			attrs_path = store / ".zattrs"
+			stored_kernels.add(attrs_path.is_file()
+				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+	if len(stored_kernels) > 1:
+		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
+			"delete them and rerun")
+	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
+		device=torch_device,
+		output_exists=bool(stored_kernels),
+		marker_exists=True in stored_kernels,
+		keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
+	)
+	if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
+		print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
+	elif torch_device.type == "mps":
+		reason = ("VESUVIUS_MPS_NATIVE_CONV3D=1" if os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1"
+			else "resuming an output started with them")
+		print(f"[predict3d] 3-D convolutions: PyTorch's own kernels ({reason})", flush=True)
 	if output_format == "compact":
 		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
 			n_levels=n_levels, validity_channel="grad_mag")
+	else:
+		output_adapter = OmeZarrOutputAdapter(
+			products=predict_adapter.output_products, n_levels=n_levels,
+		)
+	cos_product = predict_adapter.cos_product
+	normal_product = predict_adapter.normal_product
+	output_regions = {
+		cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
+		normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
+	}
+	output_shapes = {
+		cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
+		normal_product.name: (full_other_z, full_other_y, full_other_x),
+	}
+	# A different backend can reopen stored chunks, but must reject missing
+	# supported chunks before publishing a crop or replacing its provenance.
+	if predict_adapter.conv3d_2d_kernels and any(d.type != "mps" for d in resolved_devices):
+		for product in predict_adapter.model_output_products:
+			z0_out, y0_out, x0_out, z1_out, y1_out, x1_out = output_regions[product.name]
+			shape = output_shapes[product.name]
+			array_exists = output_format != "compact" or (
+				output_adapter.array_path(product) / ".zarray"
+			).is_file()
+			for origin in _iter_chunk_origins_for_region(
+				z0_out, z1_out, y0_out, y1_out, x0_out, x1_out, oc, shape,
+			):
+				if array_exists and output_adapter.product_chunk_complete(product, chunk_origin_zyx=origin):
+					continue
+				if _output_chunk_has_source(origin, oc, shape, product.inference_scaledown, sh, input_level):
+					if owned_input_level:
+						input_level.close()
+					raise _MPSResumeRequired()
+	if on_output_start is not None:
+		on_output_start()
+	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+	if _removed_tmp > 0:
+		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
+	if output_format == "compact":
 		output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
 			source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,
 			crop=crop_xyzwhd, provenance="../inference.json")
 		output_groups = None
 	else:
-		output_adapter = OmeZarrOutputAdapter(
-			products=predict_adapter.output_products,
-			n_levels=n_levels,
-		)
 		output_groups = create_product_omezarr_groups(
 			products=predict_adapter.output_products,
 			base_shape_zyx=base_shape_zyx,
@@ -1654,8 +1719,11 @@ def run_preprocess_3d(
 			grad_mag_factor=_grad_mag_factor_from_input_sd(input_sd),
 			provenance_json="inference.json",
 		)
-	cos_product = predict_adapter.cos_product
-	normal_product = predict_adapter.normal_product
+	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
+		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
+	for group in kernel_groups:
+		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
+			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 
 	# Level arrays (3D) for writing
 	if dt_omezarr_path and output_format == "compact":
@@ -1740,7 +1808,7 @@ def run_preprocess_3d(
 			output_omezarr_path=dt_omezarr_path,
 			output_level_key=str(cos_level),
 			pred_z0=base_z0 // pred_sd,
-			pred_z1=base_z1 // pred_sd,
+			pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
 			pred_y0=pdt_y0,
 			pred_y1=pdt_y1,
 			pred_x0=pdt_x0,
@@ -1767,15 +1835,8 @@ def run_preprocess_3d(
 			model_adapter=predict_adapter,
 			output_adapter=output_adapter,
 			products=predict_adapter.model_output_products,
-			output_regions_zyx={
-				cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
-				normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
-			},
-			full_output_shapes_zyx={
-				cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
-				normal_product.name: (full_other_z, full_other_y, full_other_x),
-			},
-			input_zarr_path=str(input_path),
+			output_regions_zyx=output_regions,
+			full_output_shapes_zyx=output_shapes,
 			output_scaledown_base={
 				cos_product.name: effective_cos_sd,
 				normal_product.name: effective_other_sd,
@@ -1795,7 +1856,7 @@ def run_preprocess_3d(
 			profile_pipeline=bool(profile_pipeline),
 			product_accumulator_dtype=str(product_accumulator_dtype),
 			accumulator_workers=int(accumulator_workers),
-			live_cache=live_cache,
+			input_level=input_level,
 		)
 	except BaseException:
 		if _gpu_ctx is not None:
@@ -1806,6 +1867,8 @@ def run_preprocess_3d(
 		del model
 		if torch_device.type == "cuda":
 			torch.cuda.empty_cache()
+		if owned_input_level:
+			input_level.close()
 
 
 	if output_format == "legacy":
@@ -2603,14 +2666,14 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Raw product ring dtype; float16 halves product backing (default: float16).")
 	p.add_argument("--accumulator-workers", type=int, default=DEFAULT_ACCUMULATOR_WORKERS,
 		help="Spawned chunk accumulation processes (default: min(CPU count, 32)); 0 is synchronous.")
-	p.add_argument("--download-workers", type=int, default=64,
-		help="Parallel S3 chunk download threads used by automatic download.")
-	p.add_argument("--live-fetch", action="store_true",
-		help="Fetch the selected input scale lazily and evict only safe old Z-chunk planes.")
-	p.add_argument("--live-cache-gib", type=float, default=None,
-		help=f"Selected-scale disk-cache target in GiB (default: {DEFAULT_LIVE_CACHE_GIB}).")
-	p.add_argument("--live-fetch-ahead-tiles", type=int, default=None,
-		help=f"Lazy materialization lookahead in canonical tiles (default: {DEFAULT_LIVE_FETCH_AHEAD_TILES}).")
+	p.add_argument("--input-disk-cache-dir", default=None,
+		help="vc_reader disk cache for a remote --input; chunks are kept decoded there across runs.")
+	p.add_argument("--input-disk-cache-gib", type=float, default=None,
+		help="Bound on the input disk cache in GiB; past it the least recently used chunks are removed.")
+	p.add_argument("--input-connections", type=int, default=DEFAULT_INPUT_CONNECTIONS,
+		help=f"Parallel remote input reads (default: {DEFAULT_INPUT_CONNECTIONS}).")
+	p.add_argument("--read-ahead-tiles", type=int, default=DEFAULT_READ_AHEAD_TILES,
+		help=f"Tiles of a remote input read ahead into the caches (default: {DEFAULT_READ_AHEAD_TILES}).")
 	p.add_argument("--chunk-z", type=int, default=32, help="Output zarr chunk size along Z.")
 	p.add_argument("--chunk-yx", type=int, default=32, help="Output zarr chunk size for Y and X.")
 	p.add_argument("--edt-chunk-depth", type=int, default=256, help="EDT chunk depth in Z (default 256).")
@@ -2623,10 +2686,6 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			 "If omitted, auto-detect from input zarr group level 0.")
 	p.add_argument("--base-scale", type=int, default=None,
 		help="How many 2x downsamples the --base-ref zarr is from the true base.")
-	p.add_argument("--no-download", action="store_true", default=False,
-		help="Skip automatic S3 download of input data. By default, predict3d "
-			 "checks for _download metadata in the zarr's .zattrs and downloads "
-			 "needed chunks before inference.")
 	p.add_argument("--levels", type=int, default=5,
 		help="Number of OME-Zarr pyramid levels to generate (default 5).")
 	p.add_argument("--ome-chunk", type=int, default=64,
@@ -2639,8 +2698,14 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Private manager context JSON used to author portable inference.json.",
 	)
 	args = p.parse_args(argv)
-	if int(args.download_workers) <= 0:
-		p.error("--download-workers must be a positive integer")
+	if int(args.input_connections) <= 0:
+		p.error("--input-connections must be a positive integer")
+	if int(args.read_ahead_tiles) <= 0:
+		p.error("--read-ahead-tiles must be > 0")
+	if args.input_disk_cache_gib is not None and (
+		not math.isfinite(float(args.input_disk_cache_gib)) or float(args.input_disk_cache_gib) <= 0
+	):
+		p.error("--input-disk-cache-gib must be finite and > 0")
 	if int(args.flush_workers) < 0:
 		p.error("--flush-workers must be >= 0")
 	if int(args.accumulator_workers) < 0:
@@ -2651,34 +2716,6 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		p.error("--input-cache-gib must be finite and >= 0")
 	if int(args.input_io_threads) <= 0:
 		p.error("--input-io-threads must be > 0")
-	if not args.live_fetch and (args.live_cache_gib is not None or args.live_fetch_ahead_tiles is not None):
-		p.error("--live-cache-gib/--live-fetch-ahead-tiles require --live-fetch")
-	if args.live_fetch and args.no_download:
-		p.error("--live-fetch conflicts with --no-download")
-	if args.live_fetch and args.crop_xyzwhd is not None:
-		p.error("--live-fetch supports only full, non-cropped inference")
-	if args.live_fetch and args.pred_dt and path_has_download_source(args.pred_dt):
-		p.error("--live-fetch does not yet support a separately remote --pred-dt source")
-	if args.live_fetch:
-		live_cache_gib = float(
-			DEFAULT_LIVE_CACHE_GIB if args.live_cache_gib is None else args.live_cache_gib
-		)
-		live_lookahead = int(
-			DEFAULT_LIVE_FETCH_AHEAD_TILES
-			if args.live_fetch_ahead_tiles is None else args.live_fetch_ahead_tiles
-		)
-		if not math.isfinite(live_cache_gib) or live_cache_gib <= 0:
-			p.error("--live-cache-gib must be finite and > 0")
-		if live_lookahead <= 0:
-			p.error("--live-fetch-ahead-tiles must be > 0")
-
-	if not args.no_download and not args.live_fetch:
-		_shared_auto_download(
-			input_path=str(args.input),
-			crop_xyzwhd=tuple(int(v) for v in args.crop_xyzwhd) if args.crop_xyzwhd else None,
-			pred_dt_path=str(args.pred_dt) if args.pred_dt else None,
-			download_workers=int(args.download_workers),
-		)
 
 	try:
 		from inference_provenance import (
@@ -2726,18 +2763,14 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			"border": int(args.border),
 			"overlap": int(args.overlap),
 			"ome_chunk": int(args.ome_chunk),
-			"ome_compressor_requested": str(args.ome_compressor),
+			"ome_compressor_requested": args.ome_compressor,
 			"product_accumulator_dtype": str(args.product_accumulator_dtype),
-			"live_fetch": {
-				"enabled": bool(args.live_fetch),
-				"cache_target_gib": float(
-					DEFAULT_LIVE_CACHE_GIB if args.live_cache_gib is None else args.live_cache_gib
-				),
-				"lookahead_tiles": int(
-					DEFAULT_LIVE_FETCH_AHEAD_TILES
-					if args.live_fetch_ahead_tiles is None else args.live_fetch_ahead_tiles
-				),
-				"download_workers": int(args.download_workers),
+			"input": {
+				"location": str(args.input),
+				"disk_cache_dir": args.input_disk_cache_dir,
+				"disk_cache_gib": None if args.input_disk_cache_gib is None else float(args.input_disk_cache_gib),
+				"connections": int(args.input_connections),
+				"read_ahead_tiles": int(args.read_ahead_tiles),
 			},
 		},
 		"atlas_model_identity": {
@@ -2753,28 +2786,27 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		},
 		"manifest": output_manifest.name,
 	})
-	write_provenance(provenance_path, provenance)
-	live_cache = None
+	input_level = None
 	try:
-		if args.live_fetch:
-			live_cache = LiveOmeZarrCache(
-				str(args.input),
-				max_bytes=int(float(
-					DEFAULT_LIVE_CACHE_GIB if args.live_cache_gib is None else args.live_cache_gib
-				) * (1 << 30)),
-				lookahead_tiles=int(
-					DEFAULT_LIVE_FETCH_AHEAD_TILES
-					if args.live_fetch_ahead_tiles is None else args.live_fetch_ahead_tiles
-				),
-				workers=int(args.download_workers),
-			)
-		a_in = open_zarr(args.input)
-		input_shape = tuple(int(value) for value in a_in.shape)
+		input_level = InputLevel(
+			str(args.input),
+			cache_dir=args.input_disk_cache_dir,
+			cache_max_bytes=(
+				None if args.input_disk_cache_gib is None
+				else int(float(args.input_disk_cache_gib) * (1 << 30))
+			),
+			memory_cache=int(float(args.input_cache_gib) * (1 << 30)),
+			threads=int(args.input_io_threads),
+			connections=int(args.input_connections),
+			read_ahead_tiles=int(args.read_ahead_tiles),
+		)
+		provenance["inference"]["input"]["remote"] = bool(input_level.remote)
+		input_shape = tuple(input_level.shape)
 		base_shape = _resolve_base_shape(str(args.input), args.base_ref, args.base_scale)
 		input_sd = max(1, round(base_shape[0] / input_shape[0])) if base_shape else None
 		requested = context.get("source", {}).get("requested_group") if isinstance(context.get("source"), dict) else None
-		if requested is None and Path(str(args.input).rstrip("/")).name.isdigit():
-			requested = int(Path(str(args.input).rstrip("/")).name)
+		if requested is None:
+			requested = split_level_location(str(args.input))[1]
 		provenance["source_scale"] = {
 			"requested_group": requested,
 			"observed_input_shape_zyx": list(input_shape),
@@ -2805,7 +2837,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		base_scale=args.base_scale,
 		n_levels=int(args.levels),
 		ome_chunk=int(args.ome_chunk),
-		ome_compressor=str(args.ome_compressor),
+		ome_compressor=args.ome_compressor,
 		prefetch_workers=int(args.prefetch_workers),
 		slots_per_gpu=int(args.slots_per_gpu),
 		flush_workers=int(args.flush_workers),
@@ -2815,21 +2847,28 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_io_threads=int(args.input_io_threads),
 		profile_pipeline=bool(args.profile_pipeline),
 		product_accumulator_dtype=str(args.product_accumulator_dtype),
-		download_workers=int(args.download_workers),
-		live_cache=live_cache,
+		input_disk_cache_dir=args.input_disk_cache_dir,
+		input_disk_cache_gib=(
+			None if args.input_disk_cache_gib is None else float(args.input_disk_cache_gib)
+		),
+		input_connections=int(args.input_connections),
+		read_ahead_tiles=int(args.read_ahead_tiles),
+		input_level=input_level,
+		on_output_start=lambda: write_provenance(provenance_path, provenance),
 		)
-		if live_cache is not None:
-			live_cache.close()
-			provenance["inference"]["live_fetch"]["final_stats"] = live_cache.snapshot()
+		input_level.close()
+		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
 		provenance["product"] = _lasagna_product_provenance(output_manifest)
 		finalize_document(
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
+	except _MPSResumeRequired:
+		raise
 	except BaseException as error:
-		if live_cache is not None:
-			live_cache.close()
-			provenance["inference"]["live_fetch"]["final_stats"] = live_cache.snapshot()
+		if input_level is not None:
+			input_level.close()
+			provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
 		finalize_document(
 			provenance, path=provenance_path,
 			status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
@@ -2838,8 +2877,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		)
 		raise
 	finally:
-		if live_cache is not None:
-			live_cache.close()
+		if input_level is not None:
+			input_level.close()
 	return 0
 
 

@@ -14,6 +14,7 @@
 #include <vc_reader/affine.hpp>
 
 #include "vc/core/util/Compositing.hpp"
+#include "volume_viewers/ViewerHud.hpp"
 
 
 class QMdiArea;
@@ -172,6 +173,17 @@ public:
     // --- Fleet setters: apply a viewer preference to every viewer ---
     void setShowSurfaceNormals(bool show);
     void setShowCoordinateFrames(bool show);
+    // Measurement overlays: histogram, line profile, volume grid, loupe. They are
+    // switched for every manager at once (setFleetHudOptions), from the View menu and
+    // the agent bridge alike; setHudOptions applies them to this manager's viewers.
+    void setHudOptions(const vc3d::hud::Options& options);
+    const vc3d::hud::Options& hudOptions() const { return _hudOptions; }
+    static const vc3d::hud::Options& fleetHudOptions();
+    static void setFleetHudOptions(const vc3d::hud::Options& options);
+    // Turn the line profile on and arm every slice view for one left drag that draws it.
+    static void armFleetProfileLine();
+    // Disarm every slice view (a drag started in one of them, or Escape).
+    static void disarmFleetProfileLine();
     void setPlaneIntersectionLinesVisible(bool visible);
 
     // --- Reset-view-on-surface-change policy ---
@@ -209,6 +221,7 @@ public:
                                                        float tolerance) const;
 
 signals:
+    void hudOptionsChanged(const vc3d::hud::Options& options);
     // Request the shared Composite View mode from another viewer control.
     void volumetricModeRequested(bool enabled);
     void baseViewerCreated(VolumeViewerBase* viewer);
@@ -222,6 +235,9 @@ signals:
     void surfaceActivationRequested(const std::string& surfaceId);
     // Aggregated per-viewer cache statistics (RAM / disk / network).
     void sharedCacheStatsChanged(const QStringList& items);
+    // Once per status tick (every 250 ms), viewers or not: the clock other
+    // status items sample from.
+    void statusTicked();
     void overlayWindowChanged(float low, float high);
     void volumeWindowChanged(float low, float high);
     void overlayVolumeAvailabilityChanged(bool hasOverlay);
@@ -276,6 +292,7 @@ private:
     VolumeViewerBase* _pendingLinkedCursorSource{nullptr};
     std::optional<cv::Vec3f> _pendingLinkedCursorPoint;
     bool _showCoordinateFrames{true};
+    vc3d::hud::Options _hudOptions;
     double _zScrollSensitivity{1.0};
 
 

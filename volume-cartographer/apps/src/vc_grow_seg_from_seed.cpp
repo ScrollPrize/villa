@@ -27,8 +27,10 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -322,16 +324,16 @@ static int run_main(int argc, char *argv[])
     nlohmann::json remote_metadata;
     if (std::isfinite(requested_voxelsize) && requested_voxelsize > 0.0)
         remote_metadata["voxelsize"] = requested_voxelsize;
+    // cache_size is the decoded-chunk budget of the process caches the volume
+    // is read through.
+    vcr::cache::configureProcessCaches({.memoryBytes = size_t(params.value("cache_size", 1e9))});
     auto volume = remote_volume
         ? Volume::NewFromUrl(volume_arg, remote_metadata)
         : Volume::New(vol_path);
-    auto level0_options = volume->sourceOpenOptions();
-    level0_options.memoryCache = std::make_shared<vcr::MemoryCache>(size_t(params.value("cache_size", 1e9)));
     // The tracer reads this level only: a sparse pyramid without it fails here.
     std::shared_ptr<vcr::zarr::OpenedArray> level0;
     try {
-        level0 = std::make_shared<vcr::zarr::OpenedArray>(vcr::zarr::openPyramidLevel(
-            volume->sourceLocation(), volume->baseScaleLevel(), level0_options));
+        level0 = std::make_shared<vcr::zarr::OpenedArray>(volume->openLevel(0));
     } catch (const std::out_of_range& e) {
         std::cerr << "ERROR: the tracer needs the volume's full-resolution level: " << e.what() << std::endl;
         return EXIT_FAILURE;
@@ -382,6 +384,9 @@ static int run_main(int argc, char *argv[])
     std::string name_prefix = "auto_grown_";
     int tgt_overlap_count = params.value("tgt_overlap_count", 20);
     float min_area_cm = params.value("min_area_cm", 0.3);
+    // A trace stopped by time_limit_s keeps its partial surface under the default
+    // cutoff; only a min_area_cm the params file sets can reject it.
+    const bool min_area_explicit = params.contains("min_area_cm");
     int search_effort = params.value("search_effort", 10);
     int thread_limit = params.value("thread_limit", 0);
 
@@ -579,12 +584,18 @@ static int run_main(int argc, char *argv[])
     else if (mode != "gen_neighbor") {
         if (resuming) {
             mode = "resume";
-        } else if (use_old_args && argc == 7) {
+        } else if ((use_old_args && argc == 7) || (!use_old_args && explicit_seed)) {
             mode = "explicit_seed";
-            const double v = volume_value(tracing_volume, origin);
-            std::cout << "seed location " << origin << " value is " << v << std::endl;
-        } else if (!use_old_args && explicit_seed) {
-            mode = "explicit_seed";
+            // Outside the volume every read is 0, yet growth still runs and saves a surface that
+            // lies wholly outside the scan, with exit status 0. The usual cause is z y x order.
+            if (!(origin[0] >= 0 && origin[0] < volume_shape_zyx[2] &&
+                  origin[1] >= 0 && origin[1] < volume_shape_zyx[1] &&
+                  origin[2] >= 0 && origin[2] < volume_shape_zyx[0])) {
+                std::cerr << "ERROR: seed " << origin << " is outside the volume (x < " << volume_shape_zyx[2]
+                          << ", y < " << volume_shape_zyx[1] << ", z < " << volume_shape_zyx[0]
+                          << "); --seed takes x y z" << std::endl;
+                return EXIT_FAILURE;
+            }
             const double v = volume_value(tracing_volume, origin);
             std::cout << "seed location " << origin << " value is " << v << std::endl;
         }
@@ -824,58 +835,73 @@ static int run_main(int argc, char *argv[])
                                 : 0;
 
         // Traverse grid
+        // An exception cannot leave the OpenMP loop: keep the first and rethrow it after.
+        std::atomic<bool> ray_failed{false};
+        std::exception_ptr ray_error;
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < cols; ++c) {
-                const cv::Vec3f start = src_points(r, c);
-                if (!vc::geometry::validSurfacePoint(start)) {
-                    continue;
-                }
-
-                const cv::Vec3f n = ray_dirs(r, c);
-                if (!has_ray_dir(r, c)) {
-                    continue; // leave invalid
-                }
-
-                // March along the ray until threshold is hit or max distance reached
-                bool clearance_met = (required_clearance_steps == 0);
-                bool left_surface = false;
-                int below_counter = 0;
-
-                for (int k = 1; k <= max_steps; ++k) {
-                    const double t = neighbor_step * static_cast<double>(k);
-                    if (!clearance_met && k >= required_clearance_steps) {
-                        clearance_met = true;
-                    }
-
-                    const cv::Vec3d pos = cv::Vec3d(start[0], start[1], start[2]) + cv::Vec3d(n[0], n[1], n[2]) * t;
-                    const float v = volume_value(tracing_volume, pos);
-                    if (!std::isfinite(v)) {
+            if (ray_failed.load(std::memory_order_relaxed)) continue;
+            try {
+                for (int c = 0; c < cols; ++c) {
+                    const cv::Vec3f start = src_points(r, c);
+                    if (!vc::geometry::validSurfacePoint(start)) {
                         continue;
                     }
 
-                    if (!clearance_met) {
-                        continue;
+                    const cv::Vec3f n = ray_dirs(r, c);
+                    if (!has_ray_dir(r, c)) {
+                        continue; // leave invalid
                     }
 
-                    if (!left_surface) {
-                        if (v <= neighbor_exit_threshold) {
-                            below_counter += 1;
-                            if (below_counter >= neighbor_exit_count) {
-                                left_surface = true;
-                            }
-                        } else {
-                            below_counter = 0;
+                    // March along the ray until threshold is hit or max distance reached
+                    bool clearance_met = (required_clearance_steps == 0);
+                    bool left_surface = false;
+                    int below_counter = 0;
+
+                    for (int k = 1; k <= max_steps; ++k) {
+                        const double t = neighbor_step * static_cast<double>(k);
+                        if (!clearance_met && k >= required_clearance_steps) {
+                            clearance_met = true;
                         }
-                        continue;
-                    }
 
-                    if (v >= neighbor_threshold) {
-                        hit_dist(r, c) = static_cast<float>(t);
-                        break;
+                        const cv::Vec3d pos = cv::Vec3d(start[0], start[1], start[2]) + cv::Vec3d(n[0], n[1], n[2]) * t;
+                        const float v = volume_value(tracing_volume, pos);
+                        if (!std::isfinite(v)) {
+                            continue;
+                        }
+
+                        if (!clearance_met) {
+                            continue;
+                        }
+
+                        if (!left_surface) {
+                            if (v <= neighbor_exit_threshold) {
+                                below_counter += 1;
+                                if (below_counter >= neighbor_exit_count) {
+                                    left_surface = true;
+                                }
+                            } else {
+                                below_counter = 0;
+                            }
+                            continue;
+                        }
+
+                        if (v >= neighbor_threshold) {
+                            hit_dist(r, c) = static_cast<float>(t);
+                            break;
+                        }
                     }
                 }
+            } catch (...) {
+                #pragma omp critical(neighbor_ray_error)
+                {
+                    if (!ray_error) ray_error = std::current_exception();
+                }
+                ray_failed = true;
             }
+        }
+        if (ray_error) {
+            std::rethrow_exception(ray_error);
         }
 
         auto endpoint_from_dist = [&](const cv::Mat_<float>& dist_map,
@@ -1511,9 +1537,35 @@ static int run_main(int argc, char *argv[])
         return EXIT_SUCCESS;
     }
 
+    // Never lose a surface this run did not make. When the output directory already
+    // exists (--segment-name names an existing surface), snapshots go to a staging
+    // directory beside it, and a result the area cutoff rejects leaves it untouched.
+    const bool target_preexisting = !store && !seg_dir.empty() && std::filesystem::exists(seg_dir);
+    std::filesystem::path staging_dir;
+    if (target_preexisting && params.value("snapshot-interval", 0) > 0) {
+        std::filesystem::path base = seg_dir.lexically_normal();
+        if (base.filename().empty()) {
+            base = base.parent_path();
+        }
+        // Claim a new directory so siblings and other runs' snapshots are never overwritten or removed.
+        std::random_device rd;
+        do {
+            staging_dir = base;
+            staging_dir += ".tracing-" + std::to_string(rd());
+        } while (!std::filesystem::create_directory(staging_dir));
+        std::cout << "snapshots go to " << staging_dir << " until the trace is accepted" << std::endl;
+    }
+    auto remove_staging = [&] {
+        if (!staging_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(staging_dir, ec);
+        }
+    };
+
     QuadSurface *surf = nullptr;
     try {
-        surf = tracer(tracing_volume, 1.0, origin, params, voxelsize, resume_surf.get(), seg_dir, meta_params, corrections, nullptr);
+        surf = tracer(tracing_volume, 1.0, origin, params, voxelsize, resume_surf.get(),
+                      staging_dir.empty() ? seg_dir : staging_dir, meta_params, corrections, nullptr);
     } catch (const std::exception& e) {
         // A growth failure (e.g. a remote normal-grid store whose metadata
         // could not be fetched) must exit as a normal tool failure, not crash
@@ -1521,17 +1573,28 @@ static int run_main(int argc, char *argv[])
         // GUI runner report a non-zero exit + this stderr line cleanly.
         std::cerr << "ERROR: vc_grow_seg_from_seed: segment growth failed: "
                   << e.what() << std::endl;
+        if (!staging_dir.empty()) {
+            std::cerr << "snapshots of the failed trace are in " << staging_dir.string() << std::endl;
+        }
         return EXIT_FAILURE;
     }
 
+    const bool timed_stop = surf->meta.value("stop_reason", std::string()) == "time_limit";
     if (min_area_cm > 0.0f) {
         // area_cm2 is guaranteed present here: the startup check rejects an
         // unusable voxel size, and storeAreaMeta() omits the key only then.
         const double area_cm2 = surf->meta["area_cm2"].get<double>();
-        if (area_cm2 < min_area_cm) {
+        if (area_cm2 < min_area_cm && timed_stop && !min_area_explicit) {
+            std::cout << "keeping the surface stopped by time_limit_s although area_cm2 " << area_cm2
+                      << " is below the default min_area_cm " << min_area_cm
+                      << " (set min_area_cm to apply a cutoff to timed stops)" << std::endl;
+        } else if (area_cm2 < min_area_cm) {
             std::cout << "discarding generated surface because area_cm2 " << area_cm2
                       << " is below min_area_cm " << min_area_cm << std::endl;
-            if (!store && std::filesystem::exists(seg_dir)) {
+            remove_staging();
+            if (target_preexisting) {
+                std::cout << "kept the existing surface in " << seg_dir.string() << std::endl;
+            } else if (!store && !seg_dir.empty() && std::filesystem::exists(seg_dir)) {
                 std::filesystem::remove_all(seg_dir);
             }
 #if defined(_WIN32)
@@ -1558,6 +1621,7 @@ static int run_main(int argc, char *argv[])
     std::cout << "saving " << seg_dir.string() << std::endl;
     surf->saveAsNew(seg_dir, true);
     surf->path = seg_dir;
+    remove_staging();
 
     delete surf;
     for (auto sm : surfs_v) {

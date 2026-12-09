@@ -71,7 +71,7 @@ For VC3D integration, VC3D is transport only: it sends the selected tifxyz/model
 ### Stored surfaces (VC3D)
 
 VC3D works on surfaces in a VC object store, never on tifxyz directories. Start the service with `--store LOCATION`:
-a store file, or the endpoint of the `vc_object_server` that hosts the store (`http://host:8750`, e.g. through an SSH
+a store file, or the endpoint of the `vc_object_server` that hosts the store (`https://host:8750`, e.g. through an SSH
 tunnel), so a service on another machine works on the store VC3D attached; `/health` reports its `store_uuid`. VC3D
 starts its internal service on its attached store (file or endpoint) with `--shared-store`. A VC3D request names that store
 (`store_uuid`) and the volume it works in (`volume_uuid`); its selected surface references are

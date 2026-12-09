@@ -321,26 +321,34 @@ Fiber generatedAnnotationFiber(const line_annotation::GeneratedViews& views)
     Fiber fiber;
     const auto gaps = line_annotation::generatedGapLineRanges(views.controlPoints);
     const auto damaged = line_annotation::generatedDamagedLineRanges(views.controlPoints);
+    // In displayed positions, like the span ranges: these index views.linePoints.
+    const auto controlRange = line_annotation::generatedShownControlLinePositionRange(views.controlPoints);
     Run run;
+    const auto finishRun = [&] {
+        // An empty style list means all solid.
+        if (std::all_of(run.styles.begin(), run.styles.end(), [](SpanStyle s) { return s == SpanStyle::Solid; }))
+            run.styles.clear();
+        if (run.points.size() > 1)
+            fiber.runs.push_back(std::move(run));
+        run = {};
+    };
     for (size_t i = 0; i < views.linePoints.size(); ++i) {
         const auto& p = views.linePoints[i];
         if (!line_annotation::finiteGeneratedPoint(p)) {
-            if (run.points.size() > 1)
-                fiber.runs.push_back(std::move(run));
-            run = {};
+            finishRun();
             run.firstPoint = int64_t(i + 1);
         } else {
-            if (!run.points.empty() && (!gaps.empty() || !damaged.empty())) {
-                const auto style = line_annotation::generatedLineSegmentInGap(double(i - 1), double(i), gaps)      ? SpanStyle::Gap
-                                   : line_annotation::generatedLineSegmentInGap(double(i - 1), double(i), damaged) ? SpanStyle::Damaged
-                                                                                                                   : SpanStyle::Solid;
-                run.styles.push_back(style);
+            if (!run.points.empty()) {
+                const double from = double(i - 1), to = double(i);
+                run.styles.push_back(line_annotation::generatedLineSegmentIsTail(from, to, controlRange)      ? SpanStyle::Tail
+                                     : line_annotation::generatedLineSegmentInGap(from, to, gaps)    ? SpanStyle::Gap
+                                     : line_annotation::generatedLineSegmentInGap(from, to, damaged) ? SpanStyle::Damaged
+                                                                                                     : SpanStyle::Solid);
             }
             run.points.push_back({p[0], p[1], p[2]});
         }
     }
-    if (run.points.size() > 1)
-        fiber.runs.push_back(std::move(run));
+    finishRun();
     for (const auto& cp : views.controlPoints) {
         if (!line_annotation::finiteGeneratedPoint(cp.point))
             continue;

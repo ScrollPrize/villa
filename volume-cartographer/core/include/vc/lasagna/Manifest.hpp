@@ -1,8 +1,10 @@
 #pragma once
 
+#include <vc_reader/activity.hpp>
 #include <vc_reader/native/reader_types.hpp>
 
 #include <filesystem>
+#include <memory>
 #include <array>
 #include <cstddef>
 #include <optional>
@@ -24,9 +26,9 @@ struct LasagnaChannelGroup {
     // Authoritative local path or remote locator serialized into VC projects;
     // a remote group's array is opened at this URL.
     std::string sourceLocation;
-    // Remote groups: the vc_reader disk cache directory of their chunks and
-    // whether the environment's AWS credentials may sign requests (vcr::zarr::resolveAccess).
-    std::filesystem::path remoteCacheRoot;
+    // Remote groups: whether the environment's AWS credentials may sign
+    // requests (vcr::zarr::resolveAccess). Their chunks are cached on disk
+    // under the remote cache root of the dataset's caches.
     bool discoverAwsCredentials = true;
     int scaledown = 0;
     std::vector<std::string> channels;
@@ -49,6 +51,10 @@ struct LasagnaDatasetManifest {
     // multiplied by this value to obtain the dataset's base-volume L0 point.
     // It is not serialized into the Lasagna manifest.
     double workingToBaseScale = 1.0;
+    // Runtime only: where the chunk reads of every array opened from this
+    // manifest are reported (LasagnaDatasetOpenOptions::activity). Copies of
+    // the manifest share it. Null: not reported.
+    std::shared_ptr<vcr::ActivityMeter> activity;
     std::optional<std::array<std::size_t, 3>> baseShapeZYX;
     std::optional<std::filesystem::path> initShellDir;
     std::vector<LasagnaChannelGroup> groups;
@@ -57,12 +63,20 @@ struct LasagnaDatasetManifest {
     // with the VC read-through-cache marker) or the remote manifest's parent (openLocation), as
     // requests use it, a signed query included. Empty for a plain local manifest.
     std::string remoteSourceBaseLocation;
-    std::filesystem::path remoteCacheRoot;
     // A cached public catalog marker sets this false so later group opens do
     // not accidentally inherit invalid credentials from the host machine.
     bool discoverAwsCredentials = true;
 
     nlohmann::json raw = nlohmann::json::object();
+
+    // The manifest's validity_channel: the channel whose stored zero marks a voxel
+    // without data, or kValidityByChunks (a voxel is valid iff the chunk of its
+    // group's finest level that holds it is stored). A legacy manifest without the
+    // field keeps its historical channel: grad_mag when present, else presence;
+    // empty when neither exists.
+    static constexpr std::string_view kValidityByChunks = "chunks";
+    std::string validityChannel;
+    [[nodiscard]] bool validityByChunks() const noexcept { return validityChannel == kValidityByChunks; }
 
     [[nodiscard]] bool hasNormalSource() const noexcept;
     [[nodiscard]] const LasagnaChannelGroup* groupForChannel(std::string_view channel) const noexcept;
@@ -94,7 +108,9 @@ struct LasagnaDatasetManifest {
     int maximumAbsoluteLevel = 30);
 
 
-// Alias predicted sheet_* heads as normals without changing packed channel indices.
+// Alias the predicted sheet_nx/sheet_ny heads as nx/ny without changing packed
+// channel indices. The result keeps the prediction's validity declaration (chunk
+// existence, or a channel such as presence) and carries no winding density.
 [[nodiscard]] LasagnaDatasetManifest fiberNormalManifest(const LasagnaDatasetManifest&);
 
 } // namespace vc::lasagna

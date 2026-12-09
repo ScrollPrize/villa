@@ -50,6 +50,9 @@ RenderSurface renderSurface(const QuadSurface& surf, vcr::grid::Interpolation in
     }
     auto options = surf.gridOptions();
     options.interpolation = interpolation;
+    options.patchNormalFallback = true;  // where a fold leaves the vertex normals undefined
+    // Linear patches interpolate vertex normals across cells instead of jumping at their edges.
+    options.vertexNormals = interpolation == vcr::grid::Interpolation::Linear;
     r.grid = std::make_unique<vcr::grid::Surface>(
         vcr::grid::Vertices{reinterpret_cast<const float*>(r.vertices.ptr()), r.vertices.rows, r.vertices.cols,
                             r.vertices.step1(), nullptr, valid.data()},

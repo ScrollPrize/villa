@@ -91,21 +91,24 @@ choose the **Fiber inference** role. The browser accepts directories as well as
 JSON manifests, locally or remotely. In the annotation
 window's menu, **Tracing / annotation normals** selects:
 
-- **Predicted fiber normals** — requires `sheet_nx`, `sheet_ny`, and
-  `sheet_grad_mag`; reports an error rather
-  than silently falling back when they are unavailable.
+- **Predicted fiber normals** — requires `sheet_nx` and `sheet_ny`; reports an
+  error rather than silently falling back when they are unavailable.
 - **Lasagna normals** — explicitly uses the external Lasagna dataset even when
   the fiber volume supplies normals.
 
-There is no Automatic option. Attaching the first dataset initializes an unset
-project choice to **Predicted fiber normals** when the selected fiber dataset
-contains `sheet_nx`, `sheet_ny`, and `sheet_grad_mag`; otherwise it selects
-**Lasagna normals**. An existing Lasagna selection is preserved. Subsequent
-attachments and dataset changes never override the saved choice. User changes
-are persisted in the `.vcproj` view field `annotation_normal_source` (`fiber`
-or `lasagna`), independently for each project and across reopening. Legacy
-projects without that field use Lasagna until initial attachment setup or an
-explicit user selection. Tracing never silently switches sources.
+When the selected fiber dataset has predicted normals, they are the default,
+whatever datasets are attached and in whatever order. Lasagna normals replace
+them only after choosing **Lasagna normals** in this menu; attaching or
+selecting a Lasagna dataset does not do it. The choice is stored for that fiber
+dataset, in the project view field `lasagna_normal_choices`, and does not carry
+over to another fiber dataset. Choosing **Predicted fiber normals** removes it.
+Without a fiber dataset that has predicted normals, Lasagna normals are used.
+Choices written by versions that set `annotation_normal_source` on attachment
+are ignored. Tracing never falls back to Lasagna instead of available predicted
+normals.
+
+Without a selected fiber dataset, the first attached one with predicted normals
+is used, else the first attached one.
 
 A compound volume with predicted normals needs **no attached Lasagna volume**
 for seeding, tracing, reoptimization, generated views, or alignment metrics.
@@ -865,7 +868,7 @@ controls, branches, focus, and optimization status remain unchanged. Reciprocal
 branch updates for a multi-control collapse are saved only after asynchronous
 optimization and generated-view rebuilding succeed.
 
-The independent **Max extrap CP dist** setting limits how far a new control may
+The independent **Max extrap CP dist** setting (hamburger menu) limits how far a new control may
 be placed beyond the first or last control point. It is measured along the
 optimized polyline in base-volume voxels from the relevant outer control. It
 does not restrict insertion between existing controls, and `0` means unlimited.
@@ -901,8 +904,8 @@ arclength back into optimized-line position. Pressing the opposite arrow
 mid-pan decelerates through zero and reverses. Up and Down scale the cruising
 speed (default 96 base voxels of optimized-polyline arclength per second, the same
 physical speed in 4 vx trace spans and ~32 vx cspline spans; shift+wheel in the
-current cut and the Space snap use the same arclength unit, one strip column
-(8 vx) per notch and a quarter column for the snap),
+current cut and the Space snap use the same arclength unit, the Z-scroll
+sensitivity in base voxels per notch and a quarter strip column for the snap),
 which is shown in a transient badge and remembered between sessions. A Left or
 Right press pauses the mouse hover-follow exactly as the space bar does, so the
 ❚❚ badge appears; space (or a click in a strip or cut view) resumes hover-follow
@@ -912,7 +915,9 @@ on the current-position line and scroll underneath it.
 Ctrl+Shift+wheel (Cmd+Shift+wheel on macOS) in the current cut slides the cut
 plane straight ahead along its own normal instead of following the optimized
 line: the plane travels the same arclength per notch that the green
-current-position marker advances (8 base voxels times the slice step size), so
+current-position marker advances (the Z-scroll sensitivity of Viewer Controls,
+in base voxels, unrounded; Shift+wheel in the side cut moves its plane offset
+by the same distance), so
 with an unrotated cut on a straight stretch of a correct model the two gestures
 coincide, and where the model has curved away from the true fiber the plane
 keeps going straight while the marker keeps counting along the line. The
@@ -937,9 +942,9 @@ combo box has the keyboard.
 
 The toolbar's hamburger menu owns Auto-reoptimize, Reinit reoptimization,
 Show as mesh, the Lasagna/Fiber dataset submenus, embedded spinbox rows for
-the initial centerline length, the base-voxel extrapolation distance and the
+the initial centerline length, the base-voxel extrapolation distance, the
 break extrapolation (the ray length past a lone break or a kollesis end, see
-above), Mirror cursor across panes, and Reset views. Mirror cursor across panes drives
+above) and Max extrap CP dist (applied as it is edited), Mirror cursor across panes, and Reset views. Mirror cursor across panes drives
 the shared cursor cross between the four generated panes: on by default,
 remembered between sessions, and independent of the global "Sync cursor across
 views" setting, so unchecking it keeps the cross in the hovered pane even while

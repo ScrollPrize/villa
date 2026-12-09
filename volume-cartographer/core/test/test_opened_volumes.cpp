@@ -39,7 +39,7 @@ TEST_CASE("OpenedVolumes shares opened levels and maps coordinates through place
     vcr::zarr::Writer::open(dir / "0").writeRegion({0, 0, 0}, {16, 16, 16}, level0.data());
     vcr::zarr::Writer::open(dir / "1").writeRegion({0, 0, 0}, {8, 8, 8}, level1.data());
 
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     const auto& pyramid = opened.pyramid(*volume);
     CHECK(pyramid.levels == std::vector<int>{0, 1});
     CHECK(pyramid.count() == 2);
@@ -90,13 +90,13 @@ TEST_CASE("OpenedVolumes describes each working base of one source, sharing the 
         return levels;
     };
     {
-        OpenedVolumes opened(64 << 20);
+        OpenedVolumes opened;
         const auto levels = describe(opened, {0, 1});
         CHECK(levels[0] == std::vector<int>{0, 1, 2});
         CHECK(levels[1] == std::vector<int>{0, 1});
     }
     {
-        OpenedVolumes opened(64 << 20);
+        OpenedVolumes opened;
         const auto levels = describe(opened, {1, 0});
         CHECK(levels[0] == std::vector<int>{0, 1});
         CHECK(levels[1] == std::vector<int>{0, 1, 2});
@@ -114,12 +114,12 @@ TEST_CASE("OpenedVolumes gives only uint8 CT a GPU reader, and a listed level th
     vcr::zarr::createGroup(dir, nlohmann::json{{"multiscales", nlohmann::json::array({vcr::zarr::omeMultiscales({.levels = 1})})}});
     const auto volume = Volume::New(dir);
     {
-        OpenedVolumes opened(64 << 20, 64 << 20);
+        OpenedVolumes opened(64 << 20);
         CHECK(opened.pyramid(*volume).dtype == "<u2");
         CHECK_FALSE(opened.level(*volume, 0).cuda);
     }
     fs::remove(dir / "1" / ".zarray");
-    OpenedVolumes opened(64 << 20);
+    OpenedVolumes opened;
     CHECK_THROWS(opened.pyramid(*volume));
     fs::remove_all(dir);
 }

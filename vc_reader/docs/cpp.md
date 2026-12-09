@@ -28,6 +28,8 @@ For CUDA, set `VC_READER_ENABLE_CUDA=ON` and choose
 auto-detection when the option is omitted. The toolkit supplies CUDA Runtime
 and cuFFT. No Python development files are needed when Python is disabled.
 
+Native headers and shared CPU scheduling require Boost headers; the MPMC queue does not link a Boost runtime library. Install `libboost-dev` on Ubuntu or `boost` with Homebrew. The installed headers target propagates the dependency to C++ consumers.
+
 Reader dependencies are libcurl, c-blosc, zstd, zlib, LZ4, SQLite, libtiff, libpng,
 libjpeg, nlohmann-json, and VC-Delta3D. The volcomp codec is vendored under `third_party/volcomp`. CMake uses an installed VC-Delta3D package or fetches its pinned
 revision. A transforms-only build uses `VC_READER_BUILD_READER=OFF` and needs
@@ -91,6 +93,14 @@ authentication, storage-layer and sampling controls directly. Catalog lookup,
 Python DLPack wrappers are not C++ types. `vcr::zarr::openPyramidLevel` opens a
 level of local, HTTP/S3 and `sftp://` arrays of any dtype, with the access in its options.
 
+Every HTTP request of a process goes through one client lookup,
+`vcr::httpClient(options)`: readers with the same credentials and limits share
+one client, and with it its `connections` request slots. No component keeps
+clients of its own. Open connections, TLS sessions and DNS answers are shared
+process-wide below the clients. A client's credentials are fixed; a reader
+whose keys were refreshed asks for the client of the new keys. A forked child
+gets clients of its own.
+
 `sftp://[user@]host[:port]/path` (and the `ssh://` alias) work wherever an
 HTTP URL does, including `ArraySpec::remote_url` and `source_root`. Requests
 go through the system OpenSSH `ssh` program (`ssh -s host sftp`), so
@@ -137,10 +147,75 @@ out.writeRegion({0, 0, 0}, {64, 64, 64}, crop.data());
 ```
 
 The opener and the Python reader share one implementation, including cache
-discovery, VC3D leases and offline metadata. `OpenOptions::metadata` replaces
-metadata requests (for example with a caller's metadata cache), and
-`vc3dVolumeDir` names a VC3D cache directory directly. Writers encode every
-supported codec except LZW and replace chunk files atomically.
+discovery. An open takes a path or a URL and nothing else about the store.
+
+A remote store is immutable to its readers, so everything read from it is kept
+and never asked for again: in the process's memory, and on disk under
+`OpenOptions::cacheDirs`, in one folder per node at the URL's own place
+(`<cache dir>/<scheme>/<host or bucket>/<path>/`).
+
+| What | Kept as | When the store has none |
+|---|---|---|
+| chunks | the decoded cache array in the node's folder | `<key>.missing` |
+| the store's files: Zarr documents (`.zarray`, `zarr.json`, `.zgroup`, `.zattrs`, `.zmetadata`) and sidecars (`meta.json`, `metadata.json`) | `.vc_reader_source/<name>` in the node's folder | `.vc_reader_source/<name>.missing` |
+
+The cached chunks are stored decoded, not as the store publishes them, so the
+node's folder has two kinds of metadata at fixed places: the cache array's own
+`.zarray`/`.zattrs` (how the chunks are stored there, and the source URL) and,
+under `.vc_reader_source/`, the store's files as published. The cache key is
+the node's location alone: an array's group is not part of it.
+
+- A read asks the process, then the disk caches, then the store.
+  `OpenOptions::offline` is the same without the store; the disk lookup is the
+  same in both modes.
+- A probe for one of several files (`.zarray` or `zarr.json`) looks in the
+  process and on disk for all of them before it asks the store for any.
+- Without cache directories only the process keeps what it read. A file a
+  cache directory should hold but could not take (disk full) is not
+  remembered: the next read asks the store again and offers it again.
+- What the process remembers is its own: a forked child starts with nothing
+  remembered and reads from the disk caches.
+- A kept "missing" is as final as a kept file.
+- Cached chunks are used when they fit the array: data type, shape, chunk
+  shape, key separator and fill value, checked against the cache array's own
+  `.zarray`. This guards against a corrupt or foreign cache folder; it does
+  not detect a changed store.
+- A file that should be JSON and is not (a kept document, a cache folder's
+  `.zarray`, VC3D's `cache.json`) is an error naming the file, never taken for
+  absent.
+- Local stores keep nothing: their files are read at every call.
+- A failed request (no connection, a server error, no permission) is an error
+  and is never kept as an answer.
+- A remote store never changes. Nothing re-reads one, and no interface has a
+  refresh for a store. Not supported: a store that changes after it was read,
+  including one published later at a location that was read while it had
+  nothing.
+- A group's children are listed once and kept with its files, so they are the
+  same online and offline.
+- An array opened by its own location is described by its own documents. A
+  node with none of its own (`.zarray`, `zarr.json`, `.zgroup`; offline: none
+  kept) is looked up in the consolidated metadata (`.zmetadata`) of the
+  nearest group above it that has one, with its attributes. So an array a
+  group read opens offline by its own location too, and a store that
+  publishes an array only in consolidated metadata is read either way. A
+  group opens its arrays from its consolidated metadata when it has one.
+- A store is kept under its location, whatever credentials or endpoint it is
+  reached with: an `s3://` location read through a custom endpoint and through
+  AWS shares one cache folder, files and chunks alike. Endpoints are taken to
+  be mirrors of each other; two unrelated servers that use the same bucket
+  name and key are not supported.
+- The Open Data catalog is not a file of a store and changes as data is
+  published: it has its own cache and its own refresh (`catalog::loadCatalog`),
+  the only refresh there is; code that does not use catalog metadata has
+  nothing to refresh. What is known
+  about a volume (`volumeMetadata`) is computed at each call from the store's
+  kept files and the catalog's cache, and stored nowhere of its own.
+
+Writers encode every supported codec except LZW and replace chunk files
+atomically. A `Writer` reads and writes the store itself, never a cache. A
+local store is not cached, so what a process writes there it reads back as
+written. Reading a remote store through the cache while it is being written is
+not supported.
 
 `CreateOptions::version` defaults to 2; set it to 3 for `zarr.json` metadata
 and default `c/…` or `c.…` chunk keys, selected by `separator`. `Writer::open`
@@ -149,7 +224,9 @@ also edits v3 arrays with v2 chunk key encoding. `readAttributes` and
 `zarr.json`, preserving its other fields. A writer cannot change a node's
 Zarr format in place. Chunk data uses the byte order declared by `dtype`.
 `setFillValue` updates absent-chunk fill without rewriting stored chunks;
-independently opened arrays must be reopened after metadata changes.
+independently opened arrays of a local store must be reopened after metadata
+changes. A remote store's metadata is read once (see above), so a reader of a
+remote store does not see a change written to it.
 
 For indexed shards, set `version = 3` and `shardShape` to the outer shape in
 elements, for example `{256, 256, 256}` with `{64, 64, 64}` chunks. Each shard
@@ -278,3 +355,14 @@ must fit memory. CUDA tracing uses several image-sized work arrays and up to
 `transforms::RidgeTrace` produces uint8 visit-index fields. `MedialSurface.method`
 selects the shared skeleton algorithm. These transforms accept explicit `on`
 fields or default to label targets and keep intermediate CUDA arrays resident.
+
+## Patch-lattice views
+
+Link `vc_reader::views` and include `views.hpp` for self-supervised view
+construction on a token lattice: orientation ids, token support, teacher/student
+placement, token correspondence, token masks and masked-cell fill. Each seed
+draws from its own SplitMix64 stream; the header documents the order of draws.
+`views::cuda::tokenSupport`, `correspondence` and `maskPatchCells` take device
+pointers (correspondence pairs stay on the host) and enqueue on the calling
+thread's vc_reader stream without waiting; order consumers on that stream or
+call `device::complete()`. CPU and CUDA correspondence results are identical.

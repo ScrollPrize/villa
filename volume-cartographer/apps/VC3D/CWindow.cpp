@@ -1,4 +1,7 @@
 #include "CWindow.hpp"
+#include "DataActivity.hpp"
+#include "elements/DataActivityIndicator.hpp"
+#include <QHBoxLayout>
 
 #include <vc_reader/array.hpp>
 #include <vc_reader/zarr.hpp>
@@ -26,6 +29,7 @@
 #include "VCSettings.hpp"
 #include "SessionDrafts.hpp"
 #include "Keybinds.hpp"
+#include "CommandCatalog.hpp"
 #include "OpenDataNormalGrids.hpp"
 #include "viewer_controls/panels/ViewerCompositePanel.hpp"
 #include "viewer_controls/panels/ViewerInkDetectionPanel.hpp"
@@ -42,6 +46,9 @@
 #include <QMdiSubWindow>
 #include <QApplication>
 #include <QGuiApplication>
+#include <QBrush>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QStyleHints>
 #include <QWindow>
 #include <QScreen>
@@ -975,6 +982,42 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _hostedStatusLabel->setContentsMargins(8, 0, 8, 0);
     _hostedStatusLabel->hide();
     statusBar()->addPermanentWidget(_hostedStatusLabel);
+
+    // Shown while a surface growth runs. It takes its place in the bar now,
+    // hidden, so that the icons added after it stay the right-most items.
+    _segmentationGrowthWarning = new QLabel(statusBar());
+    _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
+    _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
+    _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
+    _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
+    _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    _segmentationGrowthWarning->setMinimumWidth(260);
+    _segmentationGrowthWarning->hide();
+    statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
+
+    // Right-most: what is being read right now, per data stream. Sampled on
+    // the viewer manager's status clock.
+    {
+        auto* group = new QWidget(statusBar());
+        group->setObjectName(QStringLiteral("dataActivityIndicators"));
+        auto* row = new QHBoxLayout(group);
+        row->setContentsMargins(6, 0, 6, 0);
+        row->setSpacing(4);
+        const vc3d::DataStream streams[] = {vc3d::DataStream::Raw, vc3d::DataStream::Fiber,
+                                            vc3d::DataStream::Lasagna};
+        for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+            _dataActivityIndicators[i] = new DataActivityIndicator(streams[i], group);
+            row->addWidget(_dataActivityIndicators[i]);
+        }
+        group->setFixedWidth(group->sizeHint().width());
+        statusBar()->addPermanentWidget(group);
+        // The icons are watched from the Line Annotation window, while this
+        // window is inactive. Qt reads this attribute from the tooltip
+        // widget's window, so it is set here and covers this window's tooltips.
+        setAttribute(Qt::WA_AlwaysShowToolTips, true);
+        connect(_viewerManager.get(), &ViewerManager::statusTicked,
+                this, &CWindow::updateDataActivityIndicators);
+    }
     auto* hostedStatusTimer = new QTimer(this);
     hostedStatusTimer->setInterval(1000);
     connect(hostedStatusTimer, &QTimer::timeout, this, &CWindow::updateHostedStatus);
@@ -1115,6 +1158,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
     _storeImportController = std::make_unique<StoreImportController>(this);
 
     // create menus/actions controller
+    _commandCatalog = new CommandCatalog(this);
     _menuController = std::make_unique<MenuActionController>(this);
     _menuController->populateMenus(menuBar());
     connect(_menuController.get(), &MenuActionController::growTrackPatchesFromMenuRequested,
@@ -1127,7 +1171,10 @@ CWindow::CWindow(size_t cacheSizeGB) :
             });
 
     // The Project tab drives the File menu's project actions.
-    _state->prepareStoreSwitch = [this]() {
+    // Saves what an editor holds before stores or routes change. Line
+    // annotation is prepared (its sessions saved and closed) only when the
+    // change touches what it reads.
+    const auto prepareEditors = [this](bool annotation) {
         try { _state->savePointCollections(); }
         catch (const std::exception&) { return false; }
         if (_segmentationModule) {
@@ -1138,7 +1185,14 @@ CWindow::CWindow(size_t cacheSizeGB) :
                 if (!active || !_segmentationModule->saveSurface(active.get())) return false;
             }
         }
-        return !_lineAnnotationController || _lineAnnotationController->prepareForPackageSwitch();
+        return !annotation || !_lineAnnotationController || _lineAnnotationController->prepareForPackageSwitch();
+    };
+    _state->prepareStoreSwitch = [prepareEditors]() { return prepareEditors(true); };
+    // A change to some kinds' routes only (selection change, a referenced
+    // store removed or replaced): nothing to prepare when no kind selects it.
+    _state->prepareStoreKindsSwitch = [prepareEditors](const std::set<std::string>& kinds) {
+        if (kinds.empty()) return true;
+        return prepareEditors(kinds.contains("fiber") || kinds.contains("umbilicus"));
     };
     _projectWorkspace = new ProjectWorkspace(_state, _menuController.get(), this);
     _projectWorkspace->setProperty("workspaceId", QStringLiteral("project"));
@@ -1382,6 +1436,7 @@ CWindow::CWindow(size_t cacheSizeGB) :
                                   static_cast<QDockWidget*>(_wrapAnnotationWidget),
                                   static_cast<QDockWidget*>(_fiberWidget)}) {
             _statusDockPanelHost->addDock(dock);
+            _commandCatalog->addPanel(dock, _statusDockPanelHost->openAction(dock));
         }
     }
 
@@ -1407,7 +1462,9 @@ CWindow::CWindow(size_t cacheSizeGB) :
             QString path = files[0];
             scheduledStartupAction = true;
             QTimer::singleShot(0, this, [this, path]() {
-                if (_menuController) {
+                // A project opened before the event loop started (--project)
+                // wins over the remembered one.
+                if (_menuController && !_state->hasVpkg()) {
                     _menuController->openVolpkgAt(path);
                 }
             });
@@ -1426,18 +1483,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
     }
 
     // Create application-wide keyboard shortcuts
-    fCompositeViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CompositeView), this);
-    fCompositeViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCompositeViewShortcut, &QShortcut::activated, [this]() {
+    fCompositeViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CompositeView, this);
+    connect(fCompositeViewShortcut, &QAction::triggered, [this]() {
         if (_viewerCompositePanel) {
             _viewerCompositePanel->toggleSegmentationComposite();
         }
     });
 
     // Toggle surface normals visualization (Ctrl+N)
-    fSurfaceNormalsShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::SurfaceNormals), this);
-    fSurfaceNormalsShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fSurfaceNormalsShortcut, &QShortcut::activated, [this]() {
+    fSurfaceNormalsShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::SurfaceNormals, this);
+    connect(fSurfaceNormalsShortcut, &QAction::triggered, [this]() {
         using namespace vc3d::settings;
         QSettings settings(vc3d::settingsFilePath(), QSettings::IniFormat);
         bool current = settings.value(viewer::SHOW_SURFACE_NORMALS, viewer::SHOW_SURFACE_NORMALS_DEFAULT).toBool();
@@ -1449,18 +1504,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
         showStatusBarMessage(next ? tr("Surface normals: ON") : tr("Surface normals: OFF"), 2000);
     });
 
-    fAxisAlignedSlicesShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::AxisAlignedSlices), this);
-    fAxisAlignedSlicesShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fAxisAlignedSlicesShortcut, &QShortcut::activated, [this]() {
+    fAxisAlignedSlicesShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::AxisAlignedSlices, this);
+    connect(fAxisAlignedSlicesShortcut, &QAction::triggered, [this]() {
         if (chkAxisAlignedSlices) {
             chkAxisAlignedSlices->toggle();
         }
     });
 
     // Raw points overlay shortcut (P key)
-    auto* rawPointsShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::RawPointsOverlay), this);
-    rawPointsShortcut->setContext(Qt::ApplicationShortcut);
-    connect(rawPointsShortcut, &QShortcut::activated, [this]() {
+    auto* rawPointsShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::RawPointsOverlay, this);
+    connect(rawPointsShortcut, &QAction::triggered, [this]() {
         if (_rawPointsOverlay) {
             bool newEnabled = !_rawPointsOverlay->isEnabled();
             _rawPointsOverlay->setEnabled(newEnabled);
@@ -1473,26 +1526,23 @@ CWindow::CWindow(size_t cacheSizeGB) :
     // Zoom shortcuts (Shift+= for zoom in, Shift+- for zoom out)
     // Use 15% steps for smooth, proportional zooming - only affects active viewer
     constexpr float ZOOM_FACTOR = 1.15f;
-    fZoomInShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomIn), this);
-    fZoomInShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomInShortcut, &QShortcut::activated, [this]() {
+    fZoomInShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomIn, this);
+    connect(fZoomInShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustZoomByFactor(ZOOM_FACTOR);
         }
     });
 
-    fZoomOutShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomOut), this);
-    fZoomOutShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomOutShortcut, &QShortcut::activated, [this]() {
+    fZoomOutShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomOut, this);
+    connect(fZoomOutShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustZoomByFactor(1.0f / ZOOM_FACTOR);
         }
     });
 
     // Reset view shortcut (m to fit surface in view and reset all offsets)
-    fResetViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ResetView), this);
-    fResetViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fResetViewShortcut, &QShortcut::activated, [this]() {
+    fResetViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ResetView, this);
+    connect(fResetViewShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->resetSurfaceOffsets();
             viewer->fitSurfaceInView();
@@ -1502,9 +1552,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
 
     // Zoom-to-fit shortcut (Ctrl+0): fit the current segment in the flattened
     // segmentation viewer, adjusting pan and zoom to its full extent.
-    fZoomToFitShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ZoomToFit), this);
-    fZoomToFitShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fZoomToFitShortcut, &QShortcut::activated, [this]() {
+    fZoomToFitShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ZoomToFit, this);
+    connect(fZoomToFitShortcut, &QAction::triggered, [this]() {
         VolumeViewerBase* viewer = _viewerManager ? _viewerManager->segmentationViewer() : nullptr;
         if (viewer) {
             viewer->resetViewForCurrentContent();
@@ -1512,26 +1561,23 @@ CWindow::CWindow(size_t cacheSizeGB) :
     });
 
     // Z offset: Ctrl+. = +Z (further/deeper), Ctrl+, = -Z (closer)
-    fWorldOffsetZPosShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::WorldOffsetZPos), this);
-    fWorldOffsetZPosShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fWorldOffsetZPosShortcut, &QShortcut::activated, [this]() {
+    fWorldOffsetZPosShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::WorldOffsetZPos, this);
+    connect(fWorldOffsetZPosShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustSurfaceOffset(1.0f);
         }
     });
 
-    fWorldOffsetZNegShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::WorldOffsetZNeg), this);
-    fWorldOffsetZNegShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fWorldOffsetZNegShortcut, &QShortcut::activated, [this]() {
+    fWorldOffsetZNegShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::WorldOffsetZNeg, this);
+    connect(fWorldOffsetZNegShortcut, &QAction::triggered, [this]() {
         if (auto* viewer = activeBaseViewer()) {
             viewer->adjustSurfaceOffset(-1.0f);
         }
     });
 
     // Segment cycling shortcuts (] for next, [ for previous)
-    fCycleNextSegmentShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CycleNextSegment), this);
-    fCycleNextSegmentShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCycleNextSegmentShortcut, &QShortcut::activated, [this]() {
+    fCycleNextSegmentShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CycleNextSegment, this);
+    connect(fCycleNextSegmentShortcut, &QAction::triggered, [this]() {
         if (!_surfacePanel) {
             return;
         }
@@ -1550,9 +1596,8 @@ CWindow::CWindow(size_t cacheSizeGB) :
         }
     });
 
-    fCyclePrevSegmentShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::CyclePrevSegment), this);
-    fCyclePrevSegmentShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fCyclePrevSegmentShortcut, &QShortcut::activated, [this]() {
+    fCyclePrevSegmentShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::CyclePrevSegment, this);
+    connect(fCyclePrevSegmentShortcut, &QAction::triggered, [this]() {
         if (!_surfacePanel) {
             return;
         }
@@ -1571,18 +1616,16 @@ CWindow::CWindow(size_t cacheSizeGB) :
         }
     });
 
-    fApplyApprovedTagShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ApplyApprovedTag), this);
-    fApplyApprovedTagShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fApplyApprovedTagShortcut, &QShortcut::activated, [this]() {
+    fApplyApprovedTagShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ApplyApprovedTag, this);
+    connect(fApplyApprovedTagShortcut, &QAction::triggered, [this]() {
         if (_surfacePanel &&
             _surfacePanel->setTagChecked(SurfacePanelController::Tag::Approved, true)) {
             showStatusBarMessage(tr("Applied Approved tag"), 2000);
         }
     });
 
-    fApplyDefectiveTagShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::ApplyDefectiveTag), this);
-    fApplyDefectiveTagShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fApplyDefectiveTagShortcut, &QShortcut::activated, [this]() {
+    fApplyDefectiveTagShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::ApplyDefectiveTag, this);
+    connect(fApplyDefectiveTagShortcut, &QAction::triggered, [this]() {
         if (_surfacePanel &&
             _surfacePanel->setTagChecked(SurfacePanelController::Tag::Defective, true)) {
             showStatusBarMessage(tr("Applied Defective tag"), 2000);
@@ -1590,18 +1633,15 @@ CWindow::CWindow(size_t cacheSizeGB) :
     });
 
     // Focused view toggle (Shift+Ctrl+F) - hides dock widgets, keeps all viewers
-    fFocusedViewShortcut = new QShortcut(vc3d::keybinds::sequenceFor(vc3d::keybinds::shortcuts::FocusedView), this);
-    fFocusedViewShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fFocusedViewShortcut, &QShortcut::activated, this, &CWindow::toggleFocusedView);
+    fFocusedViewShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::FocusedView, this);
+    connect(fFocusedViewShortcut, &QAction::triggered, this, &CWindow::toggleFocusedView);
 
-    fOpenLasagnaWorkspaceShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+L")), this);
-    fOpenLasagnaWorkspaceShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fOpenLasagnaWorkspaceShortcut, &QShortcut::activated,
+    fOpenLasagnaWorkspaceShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::OpenLasagnaWorkspace, this);
+    connect(fOpenLasagnaWorkspaceShortcut, &QAction::triggered,
             this, &CWindow::switchToLasagnaWorkspace);
 
-    fRepeatLasagnaActionShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+L")), this);
-    fRepeatLasagnaActionShortcut->setContext(Qt::ApplicationShortcut);
-    connect(fRepeatLasagnaActionShortcut, &QShortcut::activated,
+    fRepeatLasagnaActionShortcut = _commandCatalog->addShortcut(vc3d::keybinds::shortcuts::RepeatLasagnaAction, this);
+    connect(fRepeatLasagnaActionShortcut, &QAction::triggered,
             this, &CWindow::repeatLastLasagnaAction);
 }
 
@@ -1616,7 +1656,7 @@ CWindow::~CWindow()
     setStatusBar(nullptr);
 
     if (_lineAnnotationController) {
-        _lineAnnotationController->saveOpenFibers();
+        (void)_lineAnnotationController->saveOpenFibers();
     }
     CloseVolume();
 }
@@ -2395,6 +2435,8 @@ void CWindow::refreshCurrentVolumePackageUi(const QString& preferredVolumeId)
     if (!_state || !_state->vpkg()) {
         return;
     }
+    // Volumes or datasets were attached or detached: their streams first.
+    _state->publishVolumeStreams();
 
     if (_segmentationWidget) {
         _segmentationWidget->setVolumePackagePath(_state->projectDirectory());
@@ -2418,6 +2460,9 @@ void CWindow::refreshCurrentVolumePackageUi(const QString& preferredVolumeId)
 
     if (_projectWorkspace) {
         _projectWorkspace->refresh();
+    }
+    if (_lineAnnotationController) {
+        _lineAnnotationController->syncAnnotationInputsWithProject();
     }
 }
 
@@ -2952,8 +2997,27 @@ void CWindow::CreateWidgets(void)
     _segmentationOverlay = std::make_unique<SegmentationOverlayController>(_state, this);
     _segmentationOverlay->setViewerManager(_viewerManager.get());
     _surfaceRotationOverlay = std::make_unique<SurfaceRotationOverlayController>(_state, this);
-    _surfaceRotationOverlay->setSaver([this](QuadSurface* surface) {
-        return _segmentationModule && _segmentationModule->saveSurface(surface);
+    _surfaceRotationOverlay->setSaver([this](QuadSurface* surface, const std::optional<std::string>& geometryRevision) {
+        return _segmentationModule && _segmentationModule->saveSurface(surface, true, {}, geometryRevision);
+    });
+    // Apply saves only over the geometry revision Rotate transformed: the one the segment's
+    // edits continue from when Rotate opens, and still the stored one.
+    _surfaceRotationOverlay->setSourceRevisionReader([this](QuadSurface* surface) -> std::optional<std::string> {
+        const auto pin = _segmentationModule ? _segmentationModule->storePin(surface) : std::nullopt;
+        return pin ? pin->geometryRevision : std::nullopt;
+    });
+    _surfaceRotationOverlay->setRevisionReader([this](const std::string& id) -> std::optional<std::string> {
+        const auto* row = _surfaceCatalog ? _surfaceCatalog->row(id) : nullptr;
+        if (!row) return std::nullopt;
+        try {
+            const auto head = _surfaceCatalog->session()->currentObject(row->source, id);
+            return head ? head->geometryRevision : std::nullopt;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    });
+    _surfaceRotationOverlay->setReopener([this](const std::string& id) {
+        return _surfacePanel && _surfacePanel->activateSurfaceById(id);
     });
     _surfaceRotationOverlay->setViewerManager(_viewerManager.get());
 
@@ -3989,8 +4053,21 @@ void CWindow::closeEvent(QCloseEvent* event)
         return;
     }
     _destroyingWindow = true;
-    if (_lineAnnotationController) {
-        _lineAnnotationController->saveOpenFibers();
+    if (_lineAnnotationController && !_lineAnnotationController->saveOpenFibers()) {
+        // Quitting abandons what could not be stored (a save the object
+        // store has not confirmed and the edits behind it): only on request.
+        const auto answer = QMessageBox::warning(
+            this, tr("Fiber edits not saved"),
+            tr("Some fiber edits could not be saved to the object store. Quitting now loses them.\n\n"
+               "Cancel to keep VC3D open and try again once the store answers."),
+            QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Discard) {
+            // The close is off: a later one asks about Spiral work again.
+            _destroyingWindow = false;
+            _spiralCloseGuardBypass = false;
+            event->ignore();
+            return;
+        }
     }
     saveWindowState();
     event->accept();
@@ -4123,17 +4200,8 @@ void CWindow::onSegmentationGrowthStatusChanged(bool running)
     }
 
     if (running) {
-        if (!_segmentationGrowthWarning) {
-            _segmentationGrowthWarning = new QLabel(statusBar());
-            _segmentationGrowthWarning->setObjectName(QStringLiteral("segmentationGrowthWarning"));
-            _segmentationGrowthWarning->setStyleSheet(QStringLiteral("color: #c62828; font-weight: 600;"));
-            _segmentationGrowthWarning->setContentsMargins(8, 0, 8, 0);
-            _segmentationGrowthWarning->setAlignment(Qt::AlignCenter);
-            _segmentationGrowthWarning->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-            _segmentationGrowthWarning->setMinimumWidth(260);
-            _segmentationGrowthWarning->hide();
-            statusBar()->addPermanentWidget(_segmentationGrowthWarning, 1);
-        }
+        // Created with the status bar (before the data activity icons, which
+        // stay right-most); only shown here.
         _segmentationGrowthStatusText = tr("Surface growth in progress - surface selection locked");
         _segmentationGrowthWarning->setText(_segmentationGrowthStatusText);
         _segmentationGrowthWarning->setVisible(true);
@@ -5387,9 +5455,14 @@ void CWindow::onSegmentationEditingModeChanged(bool enabled)
 
     if (enabled) {
         auto activeSurfaceShared = std::dynamic_pointer_cast<QuadSurface>(_state->surface("segmentation"));
+        // While Rotate is open the viewer can show its unsaved preview: edits and their autosave
+        // would publish the preview's geometry outside Apply.
+        const bool rotating = _surfaceRotationOverlay && _surfaceRotationOverlay->isOpen();
 
-        if (!_segmentationModule->beginEditingSession(activeSurfaceShared)) {
-            showStatusBarMessage(tr("Unable to start segmentation editing"), 3000);
+        if (rotating || !_segmentationModule->beginEditingSession(activeSurfaceShared)) {
+            showStatusBarMessage(rotating ? tr("Apply Rotate or select the segment again before editing it")
+                                          : tr("Unable to start segmentation editing"),
+                                 3000);
             if (_segmentationWidget && _segmentationWidget->isEditingEnabled()) {
                 QSignalBlocker blocker(_segmentationWidget);
                 _segmentationWidget->setEditingEnabled(false);
@@ -5655,6 +5728,22 @@ std::vector<vc::objects::AttachmentIdentity> openStores(const CState& state)
     for (const auto& attached : state.attachedStores()) stores.push_back(attached);
     return stores;
 }
+}
+
+void CWindow::updateDataActivityIndicators()
+{
+    if (_destroyingWindow) {
+        return;
+    }
+    const auto& meters = vc3d::dataActivity();
+    const vcr::ActivityMeter* streams[] = {meters.raw.get(), meters.fiber.get(), meters.lasagna.get()};
+    const auto now = vc3d::DataActivityTracker::Clock::now();
+    for (std::size_t i = 0; i < _dataActivityIndicators.size(); ++i) {
+        if (_dataActivityIndicators[i]) {
+            _dataActivityIndicators[i]->setState(_dataActivityTrackers[i].sample(
+                vc3d::DataActivityTracker::read(*streams[i]), now));
+        }
+    }
 }
 
 void CWindow::updateHostedStatus()

@@ -48,6 +48,16 @@ class AutoMemoryCacheTests(unittest.TestCase):
         self.assertFalse(restored.is_auto)
         self.assertEqual(restored.max_bytes, 1234)
 
+    def test_fixed_budget_is_resized_in_place(self):
+        cache = MemoryCache(4096)
+        cache.set_max_bytes(8192)
+        self.assertEqual(cache.max_bytes, 8192)
+        self.assertEqual(pickle.loads(pickle.dumps(cache)).max_bytes, 8192)
+        with self.assertRaises(ValueError):
+            cache.set_max_bytes(-1)
+        with self.assertRaises(ValueError):
+            MemoryCache("auto").set_max_bytes(4096)
+
     def test_smoothing_configuration(self):
         self.assertEqual(MemoryCache("auto", smoothing_seconds=0).smoothing_seconds, 0)
         for seconds in (-1, float("nan"), float("inf")):

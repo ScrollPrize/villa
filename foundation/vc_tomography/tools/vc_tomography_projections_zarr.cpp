@@ -1,0 +1,272 @@
+// vc_tomography_projections_zarr: the reduced projection copies of a mosaic (python -m vc_tomography.download_projections) as one
+// multiscale Zarr v3 store.
+//
+//     vc_tomography_projections_zarr OUT.zarr SCALE_DIR [SCALE_DIR ...] [--tiles T1-03 ...] [--threads N] [--level L] [--no_verify]
+//
+// Each SCALE_DIR holds a plan.json and the files it lists, at one scale (reduce 1, 2 or 3). The store:
+//
+//     OUT.zarr/<tile>/<scan>/        a group per detector scan of a tile (darks, flats, the projections)
+//         0, 1, 2, 3                 (frame, row, col) at 1, 1/2, 1/4, 1/8 of the detector; every frame at every level
+//         angle_deg, epoch, height_mm, original_frame_index      one value per frame (NaN / -1 where no file gave one)
+//
+// A level is written from the SCALE_DIR of its reduce; a level no SCALE_DIR gives is an array without chunks (it
+// reads as zeros) and the group's "vc_tomography" attribute lists which levels are stored and, per detector file, which of
+// the scan's frames it holds ("files": frame `first` + i of the scan is frame `source_first` + i of `file`). Value (j, k) of level l is the
+// wavelet low band at the stored pixel (j, k) 2^l (vc_tomography/raw_reader.hpp), so the levels share an origin: the
+// "multiscales" attribute declares scales and no translation.
+//
+// Arrays: blosc (bitshuffle, lz4), chunks of one frame by 128 rows by all columns, a shard per 100 frames, values
+// as stored in the files (uint16 projections, float32 reduced darks and flats). The store's layout and writing
+// are the library's (vc_tomography/projection_store.hpp, on vc_reader's zarr::Writer); each file is one shard, written once and, unless --no_verify, read back and compared. Running it
+// again skips the files already stored.
+#include <hdf5.h>
+
+#include "io/command_line.hpp"
+#include "io/h5.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "vc_tomography/projection_store.hpp"
+#include "vc_reader/zarr_write.hpp"
+
+namespace fs = std::filesystem;
+using vcr::Index;
+using vcr::zarr::Json;
+
+namespace {
+
+constexpr int kLevels = vc_tomography::kProjectionStoreLevels;
+
+struct Job {
+    fs::path file;
+    std::string dataset, dtype;  // numpy typestr of the plan's dtype
+    std::string source;  // the detector's file under the scan's directory
+    std::int64_t first = 0, count = 0, source_first = 0;  // frames [first, first + count) are its frames from source_first on
+    Json metadata;
+};
+struct Scan {
+    std::string tile, name, role;
+    std::int64_t rows = 0, cols = 0, base = std::numeric_limits<std::int64_t>::max(), end = 0;  // stored size; frames [base, end)
+    std::map<int, std::vector<Job>> levels;  // reduce -> files
+    std::map<int, std::string> source;       // reduce -> SCALE_DIR
+    std::int64_t frames() const { return end - base; }
+};
+
+std::mutex h5_mutex;  // libhdf5's serial build is not thread safe
+
+using vc_tomography::projection_store_typestr;
+
+// the whole dataset, whose shape must be `shape`, as `dtype`; false when the file is not marked complete
+bool read_file(const Job& job, const Index& shape, std::vector<std::uint8_t>& out) {
+    std::lock_guard lock(h5_mutex);
+    const vc_tomography::h5::Id file(H5Fopen(job.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT), H5Fclose);
+    if (!file) return false;
+    bool ok = false;
+    std::string error;
+    hbool_t complete = 0;
+    if (H5Aexists(file.id, "complete") > 0) {
+        const vc_tomography::h5::Id a(H5Aopen(file.id, "complete", H5P_DEFAULT), H5Aclose);
+        if (a) H5Aread(a.id, H5T_NATIVE_HBOOL, &complete);
+    }
+    if (complete) {
+        const vc_tomography::h5::Id data(H5Dopen2(file.id, job.dataset.c_str(), H5P_DEFAULT), H5Dclose);
+        if (!data) {
+            error = "no dataset " + job.dataset;
+        } else {
+            const vc_tomography::h5::Id space(H5Dget_space(data.id), H5Sclose), type(H5Dget_type(data.id), H5Tclose);
+            hsize_t dims[3] = {0, 0, 0};
+            const hid_t want = job.dtype == "<u2" ? H5T_NATIVE_UINT16 : H5T_NATIVE_FLOAT;
+            if (H5Sget_simple_extent_ndims(space.id) != 3 || H5Sget_simple_extent_dims(space.id, dims, nullptr) != 3 ||
+                std::int64_t(dims[0]) != shape[0] || std::int64_t(dims[1]) != shape[1] || std::int64_t(dims[2]) != shape[2])
+                error = "unexpected shape";
+            else if (H5Tequal(type.id, want) <= 0)
+                error = "values are not " + job.dtype;  // no conversion: the store holds the file's values
+            else
+                ok = H5Dread(data.id, want, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data()) >= 0;
+            if (!ok && error.empty()) error = "cannot read " + job.dataset;
+        }
+    }
+    if (!error.empty()) throw std::runtime_error(job.file.string() + ": " + error);
+    return ok;
+}
+
+void read_plan(const fs::path& dir, const std::set<std::string>& only, std::map<std::string, Scan>& scans, std::map<std::string, Json>& tiles) {
+    std::ifstream in(dir / "plan.json");
+    if (!in) throw std::runtime_error("no plan.json in " + dir.string());
+    const Json plan = Json::parse(in);
+    const int reduce = plan.at("settings").at("reduce").get<int>();
+    if (reduce < 1 || reduce >= kLevels) throw std::runtime_error(dir.string() + ": reduce must be 1, 2 or 3");
+    for (const auto& t : plan.at("tiles")) {
+        Json kept = t;
+        for (const char* key : {"source_master", "output_shape", "slices"}) kept.erase(key);  // of one download, not of the tile
+        tiles.emplace(t.at("label").get<std::string>(), std::move(kept));
+    }
+    for (const auto& j : plan.at("jobs")) {
+        const auto tile = j.at("tile").get<std::string>();
+        if (!only.empty() && !only.count(tile)) continue;
+        const fs::path output = j.at("output").get<std::string>();
+        const std::string name = output.parent_path().filename().string();
+        Scan& s = scans[tile + "/" + name];
+        const auto rows = j.at("rows").get<std::int64_t>(), cols = j.at("cols").get<std::int64_t>();
+        const auto role = j.at("role").get<std::string>();
+        if (s.tile.empty()) {
+            s.tile = tile, s.name = name, s.role = role, s.rows = rows, s.cols = cols;
+        } else if (s.rows != rows || s.cols != cols || s.role != role) {
+            throw std::runtime_error(dir.string() + ": " + tile + "/" + name + " differs between plans");
+        }
+        vc_tomography::check_projection_store_detector(rows, cols);
+        if (s.source.count(reduce) && s.source[reduce] != dir.string()) throw std::runtime_error("two folders give reduce " + std::to_string(reduce));
+        s.source[reduce] = dir.string();
+        Job job;
+        job.file = dir / output;
+        job.dataset = j.at("dataset").get<std::string>();
+        job.first = j.at("first").get<std::int64_t>();
+        job.count = j.at("count").get<std::int64_t>();
+        job.source = fs::path(j.value("relative_file", output.string())).filename().string();
+        job.source_first = j.value("source_first", std::int64_t{0});
+        // reduced darks and flats are float32 (calibration.at_resolution); the projections keep the source's dtype
+        job.dtype = role == "projection" ? projection_store_typestr(j.at("dtype").get<std::string>()) : "<f4";
+        job.metadata = j.value("metadata", Json::object());
+        s.base = std::min(s.base, job.first);
+        s.end = std::max(s.end, job.first + job.count);
+        s.levels[reduce].push_back(std::move(job));
+    }
+}
+
+// what the library declares a scan group from (vc_tomography/projection_store.hpp)
+std::string spec_of(const Scan& s, const Json& tile) {
+    const std::size_t n = std::size_t(s.frames());
+    std::map<std::int64_t, Json> sources;
+    Json values = Json::object();
+    for (const auto& [reduce, jobs] : s.levels)
+        for (const auto& job : jobs) {
+            sources.emplace(job.first, Json{{"file", job.source}, {"source_first", job.source_first}, {"first", job.first}, {"count", job.count}});
+            for (const auto& [key, list] : job.metadata.items()) {
+                if (!list.is_array() || std::int64_t(list.size()) != job.count) continue;
+                if (!values.contains(key)) values[key] = Json::array_t(n);  // n nulls
+                for (std::int64_t i = 0; i < job.count; ++i) values[key][std::size_t(job.first - s.base + i)] = list[std::size_t(i)];
+            }
+        }
+    Json files = Json::array();
+    for (auto& [first, entry] : sources) files.push_back(std::move(entry));
+    return Json{{"tile", s.tile}, {"scan", s.name}, {"role", s.role}, {"rows", s.rows}, {"cols", s.cols}, {"frame_first", s.base}, {"frames", s.frames()},
+                {"tile_attributes", tile}, {"files", files}, {"frame_values", values}}.dump();
+}
+
+int usage() {
+    std::fprintf(stderr, "usage: vc_tomography_projections_zarr OUT.zarr SCALE_DIR [SCALE_DIR ...] [--tiles T ...] [--threads N] [--level L] [--no_verify]\n"
+                         "(see the head of tools/vc_tomography_projections_zarr.cpp and docs/reconstruction.md)\n");
+    return 2;
+}
+
+int run(int argc, char** argv) {
+    namespace cl = vc_tomography::command_line;
+    const cl::Spec spec{{{"tiles", -1, 's'}, {"threads", 1, 'i'}, {"level", 1, 'i'}, {"no_verify", 0, 'b'}}, {}, "paths", true};
+    const cl::Args a{cl::parse(argc, argv, spec)};
+    std::vector<fs::path> positional;
+    for (const std::string& p : a.texts("paths")) positional.emplace_back(p);
+    const std::vector<std::string> named = a.texts("tiles");
+    const std::set<std::string> only(named.begin(), named.end());
+    const unsigned threads = a.get("threads") ? unsigned(std::max(1, static_cast<int>(a.number("threads")))) : std::max(1u, std::thread::hardware_concurrency());
+    const int level = a.get("level") ? static_cast<int>(a.number("level")) : 1;
+    const bool verify = !a.flag("no_verify");
+    if (positional.size() < 2) return usage();
+    vc_tomography::h5::quiet();
+    const fs::path root = positional[0];
+    std::map<std::string, Scan> scans;
+    std::map<std::string, Json> tiles;
+    for (std::size_t i = 1; i < positional.size(); ++i) read_plan(positional[i], only, scans, tiles);
+    if (scans.empty()) throw std::runtime_error("the plans list no files for these tiles");
+
+    // groups, arrays and attributes first: a reader can open the store while it fills
+    struct Work {
+        const Scan* scan;
+        const Job* job;
+        vc_tomography::ProjectionStoreWriter* writer;
+        Index shape;
+    };
+    std::vector<std::unique_ptr<vc_tomography::ProjectionStoreWriter>> writers;
+    std::vector<Work> work;
+    for (const auto& [key, s] : scans) {
+        const std::string spec = spec_of(s, tiles.at(s.tile));
+        for (const auto& [l, jobs] : s.levels) {
+            const std::string dtype = jobs.front().dtype == "<u2" ? "uint16" : "float32";
+            vc_tomography::declare_projection_store_scan(root.string(), spec, l, s.source.at(l), dtype, level);
+            writers.push_back(std::make_unique<vc_tomography::ProjectionStoreWriter>((root / s.tile / s.name).string(), l));
+            for (const auto& job : jobs) {
+                if (job.dtype != jobs.front().dtype) throw std::runtime_error(key + ": files of one level differ in dtype");
+                work.push_back({&s, &job, writers.back().get(), {job.count, s.rows >> l, s.cols >> l}});
+            }
+        }
+    }
+
+    std::atomic<std::size_t> next{0}, finished{0}, written{0}, skipped{0}, incomplete{0}, bytes{0};
+    std::mutex report;
+    std::string failure;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto run = [&] {
+        std::vector<std::uint8_t> data;
+        for (std::size_t i; (i = next++) < work.size();) {
+            const Work& w = work[i];
+            try {
+                if (w.writer->holds(w.job->first, w.job->count)) {
+                    ++skipped;
+                } else {
+                    const std::size_t size = std::size_t(w.shape[0] * w.shape[1] * w.shape[2]) * (w.job->dtype == "<u2" ? 2 : 4);
+                    data.resize(size);
+                    if (!read_file(*w.job, w.shape, data)) {
+                        ++incomplete;
+                        ++finished;
+                        std::lock_guard lock(report);
+                        std::fprintf(stderr, "not complete, left out: %s\n", w.job->file.c_str());
+                        continue;
+                    }
+                    w.writer->write(w.job->first, w.job->count, data.data(), verify);
+                    bytes += size;
+                    ++written;
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard lock(report);
+                if (failure.empty()) failure = w.job->file.string() + ": " + e.what();
+                next = work.size();
+                return;
+            }
+            const std::size_t done = ++finished;  // each count is seen by one thread
+            if (done % 100 == 0 || done == work.size()) {
+                std::lock_guard lock(report);
+                const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "%zu/%zu files (%zu already stored), %.1f GiB at %.2f GiB/s\n", done, work.size(), skipped.load(),
+                             double(bytes) / double(1ull << 30), double(bytes) / double(1ull << 30) / std::max(seconds, 1e-9));
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < std::min<std::size_t>(threads, work.size()); ++t) pool.emplace_back(run);
+    for (auto& t : pool) t.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+    std::printf("%s: %zu files written%s, %zu already stored, %zu not complete\n", root.c_str(), written.load(), verify ? " and verified" : "", skipped.load(),
+                incomplete.load());
+    return incomplete ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    return vc_tomography::command_line::tool_main("vc_tomography_projections_zarr", [&] { return run(argc, argv); }, usage);
+}
