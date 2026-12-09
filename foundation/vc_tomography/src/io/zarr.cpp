@@ -471,7 +471,8 @@ std::string vc_tomography_record(const std::string& group_attrs_json, double vox
     record["voxel_size_um"] = voxel_size_um;
     record["origin_zyx"] = {origin[0], origin[1], origin[2]};
     record["shape_zyx"] = {shape[0], shape[1], shape[2]};
-    return vz::Json{{"vc_tomography_record", std::move(record)}}.dump(1) + "\n";
+    // voxel_size_um also at the top: readers take a store's voxel size from there (vc_reader's storeMetadata)
+    return vz::Json{{"voxel_size_um", voxel_size_um}, {"vc_tomography_record", std::move(record)}}.dump(1) + "\n";
 }
 
 AssembledVolume assemble_parts(const std::string& path, bool allow_gaps, bool plan_only, int threads, const std::function<void(const std::string&)>& log) {

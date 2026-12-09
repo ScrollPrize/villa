@@ -112,7 +112,8 @@ struct AssembledVolume {
     int first_shared_level = 0;  // the lowest level with chunks the parts share (0: none)
     std::int64_t chunks_written = 0;  // of the further levels (written, or left out as all 0)
 };
-// The record of a reconstruction that metadata.json holds: {"vc_tomography_record": {...}} with every member of the
+// The record of a reconstruction that metadata.json holds: {"voxel_size_um": V, "vc_tomography_record": {...}} (the
+// voxel size also at the top, where readers look for a store's) with every member of the
 // group's attributes but the OME ones ("vc_tomography", "vc_tomography_calibration", the window, the reference
 // volume, whatever the caller's attrs_json adds, and for a volume written in parts "vc_tomography_parts"), the voxel
 // size, the array's origin in the full volume (voxels, z y x) and its shape.

@@ -199,7 +199,11 @@ def test_atlas_layout(tmp_path, compression):
         if compression == "vc-delta3d":
             assert cfg["codecs"][1] == {"name": "vc-delta3d", "configuration": {"predictor": "fast", "quant": 1}}
     assert not (root / "0" / "c" / "0" / "0" / "0").exists()     # (the empty shard row: no shards)
-    record = json.loads((root / "metadata.json").read_text())["vc_tomography_record"]
+    metadata = json.loads((root / "metadata.json").read_text())
+    assert set(metadata) == {"voxel_size_um", "vc_tomography_record"} and metadata["voxel_size_um"] == 2.0
+    from vc_reader.reader import ZarrReader                    # (a store no catalog knows yet)
+    assert ZarrReader.open(str(root), level=1).voxel_size == pytest.approx(4.0)
+    record = metadata["vc_tomography_record"]
     assert record["origin_zyx"] == [100, 3, 5] and record["voxel_size_um"] == 2.0 and record["shape_zyx"] == list(vol.shape)
     assert record["vc_tomography_calibration"] == {"geometry": "g"}
     if compression == "none":                               # the shards as another reader sees them
@@ -242,6 +246,8 @@ def test_atlas_layout_in_parts_is_the_volume_written_whole(tmp_path):
     assert not (merged / "vc_tomography_parts").exists()
     got, want = (json.loads((p / "zarr.json").read_text())["attributes"] for p in (merged, tmp_path / "whole.zarr"))
     assert got["ome"] == want["ome"]
-    record = json.loads((merged / "metadata.json").read_text())["vc_tomography_record"]
+    metadata = json.loads((merged / "metadata.json").read_text())
+    assert metadata["voxel_size_um"] == 2.0
+    record = metadata["vc_tomography_record"]
     assert [p["z"] for p in record["vc_tomography_parts"]] == [[0, 32], [32, 64], [64, 70]]
     assert record["origin_zyx"] == [100, 3, 5]
