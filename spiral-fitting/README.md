@@ -665,7 +665,16 @@ python refit_gap_table.py --checkpoint run/checkpoint_fitted.ckpt --inputs spira
 ```
 
 `--overrides` may change any loss or sampling setting and the gap lattice's
-own model keys, nothing else of the model.
+own model keys, nothing else of the model. `--train all` continues the whole
+loaded model instead (no new lattice, `--init warm`, the optimizer state
+kept), and `--train flow` does the same with the gap expander frozen. Both
+continue at the learning rate the fit ended at (its schedule at the
+checkpoint's iteration), held constant unless `--lr-final-factor` is given;
+`--lr` overrides the starting rate. The report records the learning rate
+used and whether the gap expander's parameters had optimizer state on load,
+and also gives, before and after on fixed seeded samples, the
+symmetric Dirichlet, the dense-normals loss (unweighted; when the fit has
+one) and the largest component's fiber distances in fit voxels per family.
 
 `splice_patches.py` splices patches into the outputs of a fit trained without
 them (the fibers-only fit, or a checkpoint `pin_gap_table.py` wrote from one),

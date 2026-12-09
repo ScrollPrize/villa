@@ -178,3 +178,70 @@ def test_refit_harness_train_all_continues_the_whole_model_with_the_slice_penalt
     with pytest.raises(SystemExit):
         refit_gap_table.main(['--checkpoint', checkpoint, '--inputs', manifest, '--cache', 'c',
                               '--out-dir', str(tmp_path / 'x'), '--steps', '1', '--train', 'all'])
+
+
+def test_refit_harness_train_flow_freezes_the_gap_table(tmp_path, monkeypatch):
+    import refit_gap_table
+    from checkpoint_io import load_checkpoint_cpu
+    checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
+    before = load_checkpoint_cpu(checkpoint)['spiral_and_transform']
+    out = tmp_path / 'flow'
+    assert refit_gap_table.main([
+        '--checkpoint', checkpoint, '--inputs', manifest, '--cache', str(tmp_path / 'cache'),
+        '--out-dir', str(out), '--steps', '5', '--init', 'warm', '--train', 'flow',
+        '--no-export', '--metric-points', '2000', '--log-every', '1']) == 0
+    after = load_checkpoint_cpu(str(out / 'checkpoint_fitted.ckpt'))['spiral_and_transform']
+    assert torch.equal(after['gap_expander_params.logits'], before['gap_expander_params.logits'])
+    assert any(not torch.equal(after[k], before[k]) for k in after if k.startswith('flow_field'))
+    report = json.loads((out / 'refit_report.json').read_text())
+    # Without --lr a continuation runs at the rate the fit ended at, held.
+    resolved = load_checkpoint_cpu(checkpoint)['resolved_config']
+    assert report['lr'] == {'initial': refit_gap_table.ended_lr(resolved, 12),
+                            'final_factor': 1.0, 'initial_source': 'fit_end'}
+    assert report['gap_expander_optimizer_state_on_load'] is True
+    for label in ('measured_before', 'measured_after'):
+        measured = report[label]
+        assert math.isfinite(measured['sym_dirichlet'])
+        assert measured['dense_normals'] is None  # the fixture fit has no normals loss
+        assert 'median_voxels' in measured['fiber_voxels']['All']
+
+
+def test_ended_lr_follows_the_fit_schedule():
+    from fit_spiral import get_exponential_lr_at_step
+    from refit_gap_table import ended_lr
+    config = Config({'optimizer_learning_rate': 0.01, 'optimizer_lr_final_factor': 0.25,
+                     'optimizer_num_training_steps': 100, 'optimizer_exp_lr_schedule': True}).as_dict()
+    assert ended_lr(config, 100) == get_exponential_lr_at_step(0.01, 0.25, 100, 100)
+    assert ended_lr(config, 100) == pytest.approx(0.0025)
+    assert ended_lr(config, 50) == pytest.approx(0.005)
+    config['optimizer_exp_lr_schedule'] = False
+    assert ended_lr(config, 100) == 0.01
+
+
+def test_metric_sample_counts_are_exact_and_a_stand_in_normals_value_is_none(monkeypatch):
+    import losses
+    import pin_gap_table
+    from refit_gap_table import dense_normals_value
+    assert pin_gap_table.chunk_sizes(2000) == [2000]
+    assert pin_gap_table.chunk_sizes(400_000) == [50_000] * 8
+    assert pin_gap_table.chunk_sizes(120_000) == [50_000, 50_000, 20_000]
+    assert pin_gap_table.chunk_sizes(0) == [1]
+    seen = []
+
+    def fake(transform, dr, volume, outer, num_points, **kwargs):
+        seen.append(num_points)
+        yield 'dense_normals', torch.tensor(float(num_points))
+    monkeypatch.setattr(losses, 'iter_lasagna_losses', fake)
+    ctx = types.SimpleNamespace(
+        dense_normals_enabled=True, config={'loss_weight_dense_normals': 1.0},
+        lasagna_volume=object(), shell_outer_winding_idx=5, device=torch.device('cpu'),
+        z_begin=0, z_end=10)
+    # Size-weighted: (50000^2 + 50000^2 + 20000^2) / 120000.
+    assert dense_normals_value(ctx, None, torch.tensor(1.0), 120_000) == pytest.approx(
+        (2 * 50_000 ** 2 + 20_000 ** 2) / 120_000)
+    assert seen == [50_000, 50_000, 20_000]
+    # Where iter_lasagna_losses would yield its stand-in 0: None.
+    ctx.shell_outer_winding_idx = None
+    assert dense_normals_value(ctx, None, torch.tensor(1.0), 2000) is None
+    ctx.shell_outer_winding_idx, ctx.lasagna_volume = 5, None
+    assert dense_normals_value(ctx, None, torch.tensor(1.0), 2000) is None

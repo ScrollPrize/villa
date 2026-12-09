@@ -322,18 +322,31 @@ def far_pin_distribution(sheet, scroll_z, fiber, far, considered):
                 fiber, torch.nonzero((far_count == total) & (far_count > 0)).squeeze(-1))].sum())}
 
 
+def chunk_sizes(points, chunk=50_000):
+    """Chunk sizes summing to exactly ``points`` (at least 1): full chunks,
+    then the remainder."""
+    points = max(1, int(points))
+    return [chunk] * (points // chunk) + ([points % chunk] if points % chunk else [])
+
+
 def dirichlet(ctx, transform, dr, points, seed=0x5D1):
+    """The symmetric Dirichlet over a fixed seeded sample of exactly
+    ``points`` points (chunk_sizes; the chunk means weighted by their
+    sizes). Drawn in spiral space scaled by ``dr``: the same seed gives the
+    same draws, the same scroll points only at the same dr and transform."""
     from losses import get_symmetric_dirichlet_loss
     values = []
-    chunk = 50_000
+    sizes = chunk_sizes(points)
     with torch.random.fork_rng(devices=[ctx.device] if ctx.device.type == 'cuda' else []):
         torch.manual_seed(seed)
         with torch.no_grad():
-            for _ in range(max(1, points // chunk)):
+            for size in sizes:
                 values.append(float(get_symmetric_dirichlet_loss(
-                    transform, dr, ctx.shell_outer_winding_idx, chunk, cfg=ctx.config,
+                    transform, dr, ctx.shell_outer_winding_idx, size, cfg=ctx.config,
                     z_begin=ctx.z_begin, z_end=ctx.z_end)))
-    return float(np.mean(values))
+    if len(set(sizes)) == 1:
+        return float(np.mean(values))  # equal chunks: as before
+    return float(np.average(values, weights=sizes))
 
 
 def round_trip(transform, zyx):
