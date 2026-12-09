@@ -616,6 +616,9 @@ class _JointDDPModule(nn.Module):
                     use_closest_point_fine=bool(cfg.get("use_closest_point_fine", False)),
                     tangent_weight=float(cfg.get("tangent_weight", 0.5)),
                     auto_valid_in_cube_target=bool(cfg.get("auto_valid_in_cube_target", False)),
+                    coarse_pos_weight=(
+                        float(cfg["coarse_pos_weight"]) if cfg.get("coarse_pos_weight") is not None else None
+                    ),
                 )
                 loss = loss + float(cfg["surface_loss_weight"]) * l_surf
                 m_all.update(m_surf)
@@ -823,6 +826,7 @@ def main() -> None:
         grad_checkpointing=bool(cfg["grad_checkpointing"]),
         refine_final_dphi_scale=float(cfg.get("refine_final_dphi_scale", 1.0)),
         refine_final_dphi_dropout=float(cfg.get("refine_final_dphi_dropout", 0.0)),
+        coarse_phi_jitter_std=float(cfg.get("coarse_phi_jitter_std", 0.0)),
     ).to(device)
 
     if cfg.get("surface_head_ckpt") and Path(cfg["surface_head_ckpt"]).is_file() and not cfg.get("resume"):

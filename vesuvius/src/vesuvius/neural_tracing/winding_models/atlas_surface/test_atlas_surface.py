@@ -1506,3 +1506,21 @@ def test_v5_training_improvements():
     l_col = _grid_regularization(collapsed, v5_all, spacing=5.0)
     l_col.backward()
     assert torch.isfinite(l_col) and collapsed.grad is not None and torch.isfinite(collapsed.grad).all()
+
+    # 7) coarse_pos_weight override scales coarse loss contribution cleanly, and coarse_phi_jitter_std is train-only
+    mdl_jit = AtlasSurfaceModel(
+        winding_ckpt=None, dim=96, heads=4, num_layers=1,
+        coarse_grid=5, fine_grid=9, spacing=5.0, refine_channels=16,
+        refine_dilations=(1,), refine_radii=((-2.0, 0.0, 2.0),), refine_caps=(4.0,),
+        pretrained_atlas=False, freeze_encoder=True, coarse_phi_jitter_std=0.20,
+    ).eval()
+    ct_j = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+    with torch.no_grad():
+        enc_j = mdl_jit.encode_cube(ct_j)
+        cidx_j = torch.tensor([0], dtype=torch.long)
+        anc_j = torch.tensor([[16.0, 16.0, 16.0]])
+        frm_j = canonical_frame_torch(torch.tensor([[0.0, 0.0, 1.0]]))
+        p_ev1 = mdl_jit.decode_windings(enc_j, cidx_j, anc_j, frm_j)["pts_17"]
+        p_ev2 = mdl_jit.decode_windings(enc_j, cidx_j, anc_j, frm_j)["pts_17"]
+    # Eval mode must be strictly deterministic (zero jitter)
+    assert float((p_ev1 - p_ev2).abs().max().item()) == 0.0

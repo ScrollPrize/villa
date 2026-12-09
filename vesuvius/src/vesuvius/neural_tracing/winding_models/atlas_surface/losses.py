@@ -420,6 +420,7 @@ def surface_decoder_loss(
     use_closest_point_fine: bool = False,
     tangent_weight: float = 0.5,
     auto_valid_in_cube_target: bool = False,
+    coarse_pos_weight: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute coarse + iterative fine surface loss + partial-GT-safe validity + reg + winding consistency."""
     gt_n_f = grid_normals_torch(gt_pts_33, frame_zyx[:, 2, :], valid=gt_valid_33)
@@ -450,10 +451,13 @@ def surface_decoder_loss(
         stage_v_w = tuple(0.25 + 0.55 * (i / max(n_ref - 1, 1)) for i in range(n_ref))
         stage_betas = tuple(max(0.45, 1.0 - 0.55 * (i / max(n_ref - 1, 1))) for i in range(n_ref))
 
+    if coarse_pos_weight is not None:
+        w_pc = float(coarse_pos_weight)
+
     l_pc, en_c, e3_c = _decomposed_vertex_loss(
         pred["pts_17"], gt_pts_c, gt_valid_c, gt_n_c,
         tangent_weight=min(float(tangent_weight), 0.20) if use_closest_point_fine else float(tangent_weight),
-        beta=1.5, vertex_weights=vw_c, tail_weight=tail_weight * 0.5, tail_frac=tail_frac,
+        beta=1.5, vertex_weights=vw_c, tail_weight=tail_weight, tail_frac=tail_frac,
     )
 
     # Direct GT out-of-cube overhang position supervision from uncropped tifxyz so outer rings

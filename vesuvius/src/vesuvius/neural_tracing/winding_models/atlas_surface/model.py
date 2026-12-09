@@ -341,6 +341,7 @@ class AtlasSurfaceModel(nn.Module):
         pretrained_atlas: bool = True,
         refine_final_dphi_scale: float = 1.0,
         refine_final_dphi_dropout: float = 0.0,
+        coarse_phi_jitter_std: float = 0.0,
     ):
         super().__init__()
         self.dim = int(dim)
@@ -368,6 +369,7 @@ class AtlasSurfaceModel(nn.Module):
         self.grad_checkpointing = bool(grad_checkpointing)
         self.refine_final_dphi_scale = float(refine_final_dphi_scale)
         self.refine_final_dphi_dropout = float(refine_final_dphi_dropout)
+        self.coarse_phi_jitter_std = float(coarse_phi_jitter_std)
 
         self.winding = AtlasWindingModel(
             embed_dim=self.embed_dim,
@@ -818,7 +820,11 @@ class AtlasSurfaceModel(nn.Module):
                 eps=1e-6,
             )
 
-        aff_tok = self._build_winding_affinity_tok(enc, cube_idx, anchor_zyx, frame_zyx, phi_m, emb_m)
+        phi_aff = phi_m
+        if self.training and self.coarse_phi_jitter_std > 0.0:
+            jitter = (torch.randn_like(phi_m.float()) * self.coarse_phi_jitter_std).clamp(-0.35, 0.35)
+            phi_aff = phi_m + jitter.to(dtype=phi_m.dtype)
+        aff_tok = self._build_winding_affinity_tok(enc, cube_idx, anchor_zyx, frame_zyx, phi_aff, emb_m)
         aff_f = self.aff_proj(aff_tok)
         # Factor the 1x1x1 scene_fuse conv so tok_proj is projected once per cube instead of
         # duplicating (M, dim-64, D/8, H/8, W/8) and concatenating across all M sheets.
