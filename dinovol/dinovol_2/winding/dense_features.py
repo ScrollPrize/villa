@@ -49,9 +49,9 @@ def level_placement(embedding, volume, cache_dir):
 
 
 def crossing_stream(crossings, index, *, embedding, placement, masks=None, window=32, crop=None, sigma_tokens=1.0,
-                    workers=24, reader_threads=8, slab_chunk_rows=8):
+                    workers=24, reader_threads=8, slab_chunk_rows=8, cuda_device=-1):
     """The native stream of crossings `index` of `crossings`: pooled by `masks` (specs, see parse_mask) in a
-    `window`, or token crops of side `crop`."""
+    `window`, or token crops of side `crop`. With `cuda_device` the pools are computed on that GPU."""
     from vc_object_store import FiberCrossingStream
     labels, fibers = crossings.labels, crossings.fibers
     ids = fibers['ids']
@@ -67,7 +67,8 @@ def crossing_stream(crossings, index, *, embedding, placement, masks=None, windo
         np.ascontiguousarray(labels['anchor_inner'], np.float64), np.ascontiguousarray(labels['anchor_outer'], np.float64),
         np.ascontiguousarray(index, np.int64), float(scale), float(offset),
         masks=None if masks is None else [parse_mask(m) for m in masks], window=window, crop=crop,
-        sigma_tokens=sigma_tokens, workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows)
+        sigma_tokens=sigma_tokens, workers=workers, reader_threads=reader_threads, slab_chunk_rows=slab_chunk_rows,
+        cuda_device=cuda_device)
 
 
 def pooled(crossings, index, *, embedding, placement, window, masks, workers, reader_threads, slab_chunk_rows,

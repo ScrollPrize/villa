@@ -9,9 +9,15 @@ while the GPU classifies the previous batch.
 
 Only crossings whose anchors are at least the training minimum apart are classified (``Crossings.usable``).
 
+The crossing set states its kind by its classes: perpendicular crossings (``fiber_winding_labels --order sign``) or
+parallel constraints (``--kind parallel``), each with a run trained on that kind. ``--gpu-pooling`` computes the
+pooled features on ``--device`` instead of the CPU (vc_object_store built with CUDA): the CPU then only reads the
+embedding and prepares the mask geometry, ahead of the GPU. One line a minute reports the crossings classified.
+
 Output ``--out`` (npz), per classified crossing: ``row`` (the constraint-graph row), ``head``, ``probability``
-(3 classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override`` (class direct -> 0.5 turns,
-one over -> 1.5, farther -> the larger of 2.5 and the measured separation); a JSON summary with the timing is printed.
+(3 classes), ``predicted`` and ``distance`` - the winding stage's ``distance_override``: the nearest class's
+separation (perpendicular ``direct`` 0.5 turns, parallel ``same`` 0), one turn more for one over, and for farther the
+larger of two turns more and the measured separation; a JSON summary with the timing is printed.
 """
 import argparse
 import json
@@ -26,8 +32,7 @@ import torch
 from dinovol_2.winding.crossings import Crossings
 from dinovol_2.winding.dense_features import crossing_stream, level_placement
 
-CLASS_DISTANCE = (0.5, 1.5)  # direct, one over; farther: max(2.5, measured)
-FARTHER_MIN = 2.5
+NEAREST_DISTANCE = dict(direct=0.5, same=0.0)  # turns of class 0; class 1 is one more, farther at least two more
 
 
 class Classifier:
@@ -96,6 +101,7 @@ def main(argv=None):
     parser.add_argument('--workers', type=int, default=24, help='crossings computed in parallel')
     parser.add_argument('--reader-threads', type=int, default=8, help='threads decoding a slab')
     parser.add_argument('--slab-chunk-rows', type=int, default=8, help='chunk rows of window starts per slab')
+    parser.add_argument('--gpu-pooling', action='store_true', help='pool the features on --device (CUDA build)')
     parser.add_argument('--limit', type=int, default=0, help='only the first N usable crossings (for timing)')
     args = parser.parse_args(argv)
     started = time.monotonic()
@@ -111,7 +117,8 @@ def main(argv=None):
     stream = crossing_stream(crossings, index, embedding=embedding,
                              placement=level_placement(embedding, args.volume, args.cache_dir),
                              workers=args.workers, reader_threads=args.reader_threads,
-                             slab_chunk_rows=args.slab_chunk_rows, **classifier.stream_options())
+                             slab_chunk_rows=args.slab_chunk_rows,
+                             cuda_device=device.index if args.gpu_pooling else -1, **classifier.stream_options())
     batch = args.batch or (4096 if classifier.kind == 'pools' else 256)
     heads = np.array([HEADS.index(h) for h in crossings.labels['head']], np.int64)
     probability = np.full((len(crossings), len(CLASSES)), np.nan, np.float32)
@@ -134,7 +141,7 @@ def main(argv=None):
         except BaseException as error:  # noqa: BLE001 - re-raised on the main thread
             filled.put(error)
     threading.Thread(target=produce, daemon=True).start()
-    done, waiting, gpu = 0, 0.0, 0.0
+    done, waiting, gpu, reported = 0, 0.0, 0.0, opened
     while True:
         t = time.monotonic()
         item = filled.get()
@@ -152,12 +159,15 @@ def main(argv=None):
         free.put((got, features))
         probability[rows] = p
         done += n
+        if time.monotonic() - reported >= 60:
+            reported = time.monotonic()
+            print(json.dumps(dict(classified=done, of=int(len(index)), seconds=round(reported - opened))), flush=True)
     seconds = time.monotonic() - opened
 
     predicted = probability[index].argmax(1)
     measured = crossings.labels['measured_separation'][index]
-    distance = np.where(predicted == 0, CLASS_DISTANCE[0],
-                        np.where(predicted == 1, CLASS_DISTANCE[1], np.maximum(FARTHER_MIN, measured)))
+    nearest = NEAREST_DISTANCE[str(CLASSES[0])]
+    distance = np.where(predicted < 2, nearest + predicted, np.maximum(nearest + 2, measured))
     np.savez(args.out, row=crossings.labels['row'][index], head=crossings.labels['head'][index],
              probability=probability[index], predicted=predicted, distance=distance, crossing=index,
              classes=np.array(CLASSES), run=np.array(str(args.run)))
