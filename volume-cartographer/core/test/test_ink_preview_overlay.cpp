@@ -907,6 +907,36 @@ TEST_CASE("a view hidden before the settle timer fires starts no request, and as
     CHECK(preview.requestsStartedForTesting() == 1);
 }
 
+TEST_CASE("a view shown again over its own image says what the image is, not that it is paused")
+{
+    Scene scene;
+    RecordingServer server;
+
+    ProbePreviewController preview(&scene.state);
+    preview.clientForTesting()->setServerUrl(server.url());
+    preview.setEnabled(true);
+    REQUIRE(waitFor([&] { return preview.health().has_value(); }));
+    preview.setLevelsForTesting("preview-volume", {{0, 1.0f, 9.0}});
+
+    preview.images(&scene.viewer);
+    preview.settleForTesting();
+    REQUIRE_MESSAGE(waitFor([&] { return server.count() == 1 && preview.statusText().startsWith("Model output"); }),
+                    preview.statusText().toStdString());
+    const QString shownStatus = preview.statusText();
+
+    scene.viewer.setShown(false);
+    CHECK(preview.statusText() == QStringLiteral("Paused while the view is hidden."));
+
+    // Shown again over the same view: the image is reused, no request goes out, and the
+    // status line describes it again.
+    scene.viewer.setShown(true);
+    REQUIRE_MESSAGE(waitFor([&] { return preview.statusText() == shownStatus; }), preview.statusText().toStdString());
+    waitFor([] { return false; }, 300);
+    CHECK(server.count() == 1);
+    CHECK(preview.requestsStartedForTesting() == 1);
+    CHECK(preview.statusText() == shownStatus);
+}
+
 TEST_CASE("a view hidden while the server answers samples and uploads nothing")
 {
     Scene scene;

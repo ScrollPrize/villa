@@ -701,6 +701,9 @@ void InkPreviewOverlayController::startRequest()
         cancelFlight();
     }
     if (_shown && _shown->frame.key == frame->key && _shown->reversed == _reversed && _shown->rect.contains(*visible)) {
+        // The image on screen is reused: every check above passed, so any earlier pause
+        // or error text (hidden view, over the budget) gives way to what the image is.
+        setStatus(_shown->status);
         return;
     }
     if (_sampling) {
@@ -910,16 +913,16 @@ void InkPreviewOverlayController::install(const InkPreviewClient::Reply& reply)
     // A fixed mapping: byte value v is probability v / 255 in every view.
     shown.image = vc3d::scalarOverlayImage(shown.scalar, _colormapId);
     shown.pixmap = QPixmap::fromImage(shown.image);
-    _shown = std::move(shown);
-
     const QString layers = _flight->reversed ? tr("layers reversed (control view)") : tr("forward layers");
-    setStatus(tr("Model output, %1: %2 (%3), %4 x %5 px of level %6; %7 patches computed, %8 cached.")
-                  .arg(layers, _health ? _health->model : QString(), reply.backend)
-                  .arg(rect.width())
-                  .arg(rect.height())
-                  .arg(_flight->frame.level)
-                  .arg(reply.computed)
-                  .arg(reply.cached));
+    shown.status = tr("Model output, %1: %2 (%3), %4 x %5 px of level %6; %7 patches computed, %8 cached.")
+                       .arg(layers, _health ? _health->model : QString(), reply.backend)
+                       .arg(rect.width())
+                       .arg(rect.height())
+                       .arg(_flight->frame.level)
+                       .arg(reply.computed)
+                       .arg(reply.cached);
+    _shown = std::move(shown);
+    setStatus(_shown->status);
     if (_target) {
         refreshViewer(_target);
     }
@@ -969,7 +972,12 @@ void InkPreviewOverlayController::pauseHidden()
     cancelFlight();
     // Shown again, the next rebuild or the show event asks for the view as it is then.
     _seenKey.clear();
-    setStatus(tr("Paused while the view is hidden."));
+    setStatus(pausedText());
+}
+
+QString InkPreviewOverlayController::pausedText() const
+{
+    return tr("Paused while the view is hidden.");
 }
 
 bool InkPreviewOverlayController::eventFilter(QObject* watched, QEvent* event)

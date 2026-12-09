@@ -133,6 +133,7 @@ private:
         cv::Mat_<uint8_t> scalar;
         QImage image;
         QPixmap pixmap;
+        QString status;  // the status line that describes this image
     };
     struct InFlight {
         quint64 id = 0;
@@ -168,6 +169,7 @@ private:
     void install(const InkPreviewClient::Reply& reply);
     void setStatus(const QString& text, bool error = false);
     QString connectedText() const;
+    QString pausedText() const;
 
     CState* _state{nullptr};
     InkPreviewClient* _client{nullptr};
