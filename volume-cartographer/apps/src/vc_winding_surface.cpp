@@ -15,6 +15,7 @@
 //   fiber          UUID of the seed fiber
 //   sample         index of the seed sample on the fiber (default 2)
 //   half_size      half the surface size in voxels (default 2500)
+//   half_around    half the surface size around the scroll axis in voxels, with the slab (default half_size)
 //   margin         field box beyond the surface, voxels (default 300)
 //   windings       windings used on each side of the seed's (default 2.5)
 //   holdout        radius in voxels around the seed inside which the seed sheet's own samples are
@@ -245,6 +246,13 @@ int run(const std::string& configPath)
     vc::geometry::WindingRegionOptions regionOptions;
     regionOptions.halfSize = halfSize + margin;
     regionOptions.windings = cfg.value("windings", regionOptions.windings);
+    // Around the axis the region ends where the surface and its margin do, at the seed's distance from the axis.
+    const double halfAround = cfg.value("half_around", halfSize);
+    if (cfg.contains("half_around")) {
+        if (!cfg.contains("slab")) throw std::invalid_argument("half_around needs the slab");
+        const auto from = seam.relative(geometry.point(offsets[seedFiber] + seedSample));
+        regionOptions.maxPhase = std::min(regionOptions.maxPhase, (halfAround + margin) / (2 * std::numbers::pi * std::hypot(from[0], from[1])));
+    }
     regionOptions.workers = workers;
     started = Clock::now();
     const auto region = vc::geometry::windingRegion(geometry, winding, family, use, seedFiber, offsets[seedFiber] + seedSample, regionOptions);
@@ -495,8 +503,8 @@ int run(const std::string& configPath)
         startOptions.cell = surfaceOptions.step * slabOptions.refine;
         startOptions.refine = 1;
         startOptions.thick = 0;
-        const auto startRadius = std::int64_t(std::ceil((halfSize + margin) / startOptions.cell));
-        const auto cylinder = vc::geometry::cylinderSection(sheetXyz, [&](const Point& p) { return seam.relative(p); }, region.center, startOptions.cell, startRadius);
+        const auto startRows = std::int64_t(std::ceil((halfSize + margin) / startOptions.cell)), startColumns = std::int64_t(std::ceil((halfAround + margin) / startOptions.cell));
+        const auto cylinder = vc::geometry::cylinderSection(sheetXyz, [&](const Point& p) { return seam.relative(p); }, region.center, startOptions.cell, startRows, startColumns);
         // Twice: over the cylinder, then over the sheet that gave. The grid of each is stretched where the sheet
         // leans against its base, so its points are spread evenly again.
         auto start = cylinder;
@@ -504,9 +512,10 @@ int run(const std::string& configPath)
         vc::geometry::WindingSurface read;
         for (int round = 0; round < 2; ++round) {
             // Over its own sheet the field starts close: the two coarsest levels have nothing left to place.
-            if (round) startField.levels = std::max(1, startField.levels - 2);
+            // And the sheet is within a cell or two of the base: the slab over it is that thin.
+            if (round) { startField.levels = std::max(1, startField.levels - 2); startOptions.thick = 2 * startOptions.cell; }
             rough = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, startOptions, startField);
-            read = rough.surface(startRadius, 0, true);
+            read = rough.surface(startRows, startColumns, 0, true);
             start = vc::geometry::evenWindingSurface(read, startOptions.cell);
         }
         timings["start_field"] = seconds(started);
@@ -516,7 +525,7 @@ int run(const std::string& configPath)
         slab = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, slabOptions, slabField);
         timings["field"] = seconds(started);
         started = Clock::now();
-        surface = slab->surface(surfaceOptions.radius);
+        surface = slab->surface(surfaceOptions.radius, std::int64_t(std::llround(halfAround / surfaceOptions.step)));
         timings["surface"] = seconds(started);
     } else {
         started = Clock::now();
@@ -628,7 +637,7 @@ int run(const std::string& configPath)
     std::vector<double> baseFlattest, baseSteepest, baseWideFlattest, baseWideSteepest;
     if (slab) {
         vc::geometry::WindingSurface base;
-        base.rows = base.columns = slab->side; base.xyz = slab->xyz; base.valid = slab->valid;
+        base.rows = slab->rows; base.columns = slab->columns; base.xyz = slab->xyz; base.valid = slab->valid;
         principal(base, baseFlattest, baseSteepest, baseWideFlattest, baseWideSteepest);
     }
     // The bending of the surface where the seed sheet's H fibers lie on it, at the grid point nearest to each of
@@ -689,6 +698,22 @@ int run(const std::string& configPath)
         if (c + 1 < surface.columns) edge(r*surface.columns + c, r*surface.columns + c + 1);
         if (r + 1 < surface.rows) edge(r*surface.columns + c, (r + 1)*surface.columns + c);
     }
+    // Quads facing against the next one along their row or column: the surface folds over there.
+    std::int64_t folded = 0;
+    {
+        const std::int64_t quadRows = surface.rows - 1, quadColumns = surface.columns - 1;
+        std::vector<Point> facing(std::size_t(quadRows * quadColumns), Point{0, 0, 0});
+        for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c) {
+            const std::int64_t i = r*surface.columns + c;
+            if (!surface.valid[i] || !surface.valid[i + 1] || !surface.valid[i + surface.columns] || !surface.valid[i + surface.columns + 1]) continue;
+            Point a, b;
+            for (int k = 0; k < 3; ++k) { a[k] = surface.xyz[3*(i + surface.columns + 1) + k] - surface.xyz[3*i + k]; b[k] = surface.xyz[3*(i + surface.columns) + k] - surface.xyz[3*(i + 1) + k]; }
+            facing[r*quadColumns + c] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+        }
+        const auto against = [&](std::int64_t i, std::int64_t j) { return facing[i][0]*facing[j][0] + facing[i][1]*facing[j][1] + facing[i][2]*facing[j][2] < 0; };
+        for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c)
+            folded += (c + 1 < quadColumns && against(r*quadColumns + c, r*quadColumns + c + 1)) || (r + 1 < quadRows && against(r*quadColumns + c, (r + 1)*quadColumns + c));
+    }
     Json wrongSide = Json::array();
     for (const auto& [label, side] : sides)
         wrongSide.push_back(Json{{"label", label}, {"samples", side[0]}, {"wrong", side[1]},
@@ -717,7 +742,7 @@ int run(const std::string& configPath)
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
-                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step},
+                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step}, {"folded_quads", folded},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
                      {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)},
                      {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)},
@@ -895,7 +920,7 @@ int run(const std::string& configPath)
         auto full = vcr::zarr::openPyramidLevel(render.at("volume").get<std::string>(), 0, openOptions);
         vcr::grid::Request fullRequest;
         fullRequest.levels = {vcr::zarr::gridLevel(full)};
-        const std::int64_t middle = surfaceOptions.radius, side = surface.columns;
+        const std::int64_t middle = (surface.rows - 1) / 2, side = surface.columns;
         const auto vertex = [&](std::int64_t r, std::int64_t c) {
             const auto i = 3 * (r * side + c);
             return Point{surface.xyz[i], surface.xyz[i + 1], surface.xyz[i + 2]};
@@ -1013,7 +1038,7 @@ int run(const std::string& configPath)
                 return Placed{dot(d, along) + width / 2, dot(d, normal) + height / 2, dot(d, across), true};
             });
         };
-        flatProfile(middle, "profile.tif");
+        flatProfile((side - 1) / 2, "profile.tif");
 
         // The unrolled profile: column `column` of the surface straightened out. Image x is the position
         // along the column (the render's y, in level-0 voxels), image y the distance from the surface
@@ -1064,7 +1089,7 @@ int run(const std::string& configPath)
         };
         const int unrolled = render.value("unrolled_profiles", 5);
         for (int k = 0; k < unrolled; ++k) {
-            const auto column = unrolled > 1 ? std::int64_t(std::llround(double(k) * double(side - 1) / (unrolled - 1))) : middle;
+            const auto column = unrolled > 1 ? std::int64_t(std::llround(double(k) * double(side - 1) / (unrolled - 1))) : (side - 1) / 2;
             char name[64];
             std::snprintf(name, sizeof name, "profile_unrolled_column_%03d.tif", int(column));
             unrolledProfile(column, name);

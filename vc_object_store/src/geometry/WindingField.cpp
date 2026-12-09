@@ -314,8 +314,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             if (columned) {
                 const auto& columns = options.columns;
                 std::vector<uint8_t> flat(size_t(grid.shape[0] * grid.shape[1]), 0);
-                for (int64_t r = 0; r < columns.side; ++r) for (int64_t c = 0; c < columns.side; ++c) {
-                    if (!columns.mask[size_t(r * columns.side + c)]) continue;
+                for (int64_t r = 0; r < columns.rows; ++r) for (int64_t c = 0; c < columns.columns; ++c) {
+                    if (!columns.mask[size_t(r * columns.columns + c)]) continue;
                     const double x = (double(c) * columns.cell - grid.origin[0]) / cell, y = (double(r) * columns.cell - grid.origin[1]) / cell;
                     for (const double j : {std::floor(y), std::ceil(y)}) for (const double i : {std::floor(x), std::ceil(x)})
                         flat[size_t(std::clamp<int64_t>(int64_t(j), 0, grid.shape[1] - 1) * grid.shape[0] + std::clamp<int64_t>(int64_t(i), 0, grid.shape[0] - 1))] = 1;

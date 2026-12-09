@@ -108,7 +108,7 @@ void fieldOnASlab(int device, bool graded)
     options.iterations = 2000; options.device = device;
     if (graded) options.grade = {0, 10, 1.2};
     const auto solved = solveWindingSlab(data.xyz, data.label, weight, {}, {}, {}, {}, start, slab, options);
-    require(solved.side == 41, "slab base shape");
+    require(solved.rows == 41 && solved.columns == 41, "slab base shape");
     require(solved.field.heights.empty() != graded, "slab layers");
     for (const auto& level : solved.field.levels) require(level.residual <= options.tolerance, "a slab level did not converge");
     const Point probeLow{low[0] + 120, low[1] + 120, low[2] + 120}, probeHigh{high[0] - 120, high[1] - 120, high[2] - 120};
@@ -128,7 +128,7 @@ void fieldOnASlab(int device, bool graded)
     require(close > .95 * inside, "the slab field misses the sheets between samples");
     require(aligned > .95 * inside, "the slab field gradient is not the sheet normal");
     require(std::abs(slope / inside * pitch - 1) < .05, "the slab field slope is not one winding per pitch");
-    const auto surface = solved.surface(12);
+    const auto surface = solved.surface(12, 12);
     for (int64_t n = 0; n < surface.rows * surface.columns; ++n) {
         require(surface.valid[n], "a slab surface point was not placed");
         require(std::abs(std::hypot(surface.xyz[3*n], surface.xyz[3*n+1]) - radius) < .05 * pitch, "a slab surface point is off the sheet");

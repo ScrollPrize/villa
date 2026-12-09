@@ -117,9 +117,9 @@ struct WindingFieldOptions {
                                // winding, as the next coarser level places it; the other nodes keep the coarser
                                // level's field. 0: every level solves all its nodes
     double maskRadius = 150;   // nodes within this distance (per axis) of a sample are solved, level-0 voxels
-    // With a mask: the nodes are instead those over the marked points of a grid in X and Y (side x side points,
+    // With a mask: the nodes are instead those over the marked points of a grid in X and Y (rows x columns points,
     // `cell` apart from the origin) at the heights (Z) within [low, high], and a few nodes around them.
-    struct Columns { std::span<const uint8_t> mask; int64_t side = 0; double cell = 0, low = 0, high = 0; } columns;
+    struct Columns { std::span<const uint8_t> mask; int64_t rows = 0, columns = 0; double cell = 0, low = 0, high = 0; } columns;
     int levels = 4;            // grid levels, each twice as coarse as the next
     int iterations = 400;      // conjugate gradient iterations per Newton step at most
     int rounds = 100;          // Newton steps per level at most; a level stops when converged

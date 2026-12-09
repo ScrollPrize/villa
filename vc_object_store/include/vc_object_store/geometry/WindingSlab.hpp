@@ -5,6 +5,8 @@
 // to the sheet's samples, then the sheet of the field solved coarsely on the slab over that. The slab's coordinates are (column, row, height): the base's grid position times
 // its node spacing, and the distance from the base along its direction there, which is the base's normal
 // taken over about two sheet spacings (a rough base's own normals would cross between the sheets).
+// Where the lines along those directions would still cross within the slab, the directions are made alike until
+// they do not: the slab's coordinates are in the order of the volume's everywhere in it.
 // The same field is then solved in these coordinates: its grid's two first axes run along the sheets and
 // the third across them. Its nodes are those over the base where the sheet is taken to be (`valid`), as far to
 // either side as the slab is thick, and the sheets lie flat in it; the samples elsewhere are left out. The curvature of the field is measured in slab coordinates, which leaves out the
@@ -22,13 +24,13 @@ struct WindingSlabOptions {
 };
 
 struct WindingSlab {
-    int64_t side = 0;             // the base is side x side nodes, the seed at its centre
+    int64_t rows = 0, columns = 0; // the base's nodes, the seed at its centre
     int64_t coarse = 1;           // base nodes per cell of the start surface
     double cell = 0;
     std::size_t workers = 1;      // threads of `surface`
-    std::vector<double> xyz;      // side x side x 3
-    std::vector<double> normal;   // side x side x 3, toward rising windings: the direction of the height
-    // side x side: where the sheet is taken to be, between samples of winding 0 along a row or a column of the
+    std::vector<double> xyz;      // rows x columns x 3
+    std::vector<double> normal;   // rows x columns x 3, toward rising windings: the direction of the height
+    // rows x columns: where the sheet is taken to be, between samples of winding 0 along a row or a column of the
     // base, or enclosed by such nodes
     std::vector<uint8_t> valid;
     WindingField field;           // in slab coordinates
@@ -39,23 +41,23 @@ struct WindingSlab {
     Point place(const Point& slab) const;
     // The winding number and its level-0 gradient at p; false off the base or the field's nodes.
     bool sample(const Point& p, double& value, Point& gradient) const;
-    // The sheet of winding `level` at the base nodes within `radius` nodes of the centre: at the `valid` ones, or
-    // with `everywhere` at all the field reaches.
-    WindingSurface surface(int64_t radius, double level = 0, bool everywhere = false) const;
+    // The sheet of winding `level` at the base nodes within `rowRadius` rows and `columnRadius` columns of the
+    // centre: at the `valid` ones, or with `everywhere` at all the field reaches.
+    WindingSurface surface(int64_t rowRadius, int64_t columnRadius, double level = 0, bool everywhere = false) const;
 };
 
-// A section of the circular cylinder around the scroll axis that fits `xyz`, points of one sheet: a square grid of
-// 2*radius + 1 points per side, `step` apart, columns around the axis (counter-clockwise seen along -Z) and rows
-// along Z, its centre at the angle and Z of `seed`. `relative` gives a point's X and Y from the axis at its Z.
+// A section of the circular cylinder around the scroll axis at the mean distance of `xyz`, points of one sheet, from it: a grid of
+// 2*rowRadius + 1 rows along Z and 2*columnRadius + 1 columns around the axis (counter-clockwise seen along
+// -Z), `step` apart, its centre at the angle and Z of `seed`. `relative` gives a point's X and Y from the axis at its Z.
 WindingSurface cylinderSection(std::span<const double> xyz, const std::function<std::array<double,2>(const Point&)>& relative,
-                               const Point& seed, double step, int64_t radius);
+                               const Point& seed, double step, int64_t rowRadius, int64_t columnRadius);
 
-// `start` (square) with its points moved within it until they are `step` apart along rows and columns, as far
+// `start` with its points moved within it until they are `step` apart along rows and columns, as far
 // as the sheet's shape lets them; the centre point stays. Its unplaced points are continued from the placed ones.
 WindingSurface evenWindingSurface(const WindingSurface& start, double step);
 
 // The field of solveWindingField through the same samples and bounds, on the slab over `start`: the target
-// sheet placed roughly, a square grid of `slab.cell * slab.refine` spacing whose normals point to rising windings.
+// sheet placed roughly, a grid of `slab.cell * slab.refine` spacing whose normals point to rising windings.
 WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                              std::span<const double> boundXyz, std::span<const double> boundLow,
                              std::span<const double> boundHigh, std::span<const double> boundWeight,
