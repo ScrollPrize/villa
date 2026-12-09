@@ -1,9 +1,11 @@
 #include "vc_object_store/geometry/WindingSlab.hpp"
 #include "vc_object_store/ParallelFor.hpp"
+#include "geometry/Enclosed.hpp"
 #include "geometry/PointOps.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <utility>
 
@@ -63,7 +65,10 @@ bool foot(const WindingSlab& s, const Point& p, double& column, double& row, dou
         column = std::clamp(column + da / most, -1., double(s.side)); row = std::clamp(row + db / most, -1., double(s.side)); height += dh / most;
         found = std::abs(da) < 1e-4 && std::abs(db) < 1e-4;
     }
-    return found && column >= 0 && row >= 0 && column <= double(s.side - 1) && row <= double(s.side - 1);
+    if (!found || !(column >= 0 && row >= 0 && column <= double(s.side - 1) && row <= double(s.side - 1))) return false;
+    // Beyond where the base's directions cross, the coordinates are those of another place.
+    const auto q = patch(s, column, row);
+    return dot(axpy(q.alongColumn, height, q.normalAlongColumn), cross(axpy(q.alongRow, height, q.normalAlongRow), q.normal)) > 0;
 }
 
 // The directions of the height: the base's normals taken over `span` nodes to either side.
@@ -82,9 +87,8 @@ void setNormals(WindingSlab& s, int64_t span, size_t workers)
     });
 }
 
-// The base from the traced start surface: its unplaced points continued from the placed ones, then
-// `factor` nodes per start cell on the smooth (Catmull-Rom) surface through the start points.
-void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
+// The points of the start surface, the unplaced ones continued from the placed ones.
+std::vector<double> continued(const WindingSurface& start)
 {
     const int64_t m = start.rows;
     if (start.columns != m || m < 3 || !(m & 1)) throw std::invalid_argument("the winding slab start surface must be square with an odd side of at least 3");
@@ -110,6 +114,15 @@ void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
         }
         if (open && !progress) throw std::invalid_argument("the winding slab start surface has too few placed points");
     }
+    return xyz;
+}
+
+// The base from the start surface: `factor` nodes per start cell on the smooth (Catmull-Rom) surface through
+// its points.
+void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
+{
+    const int64_t m = start.rows;
+    const auto xyz = continued(start);
     // The start points, continued by one beyond the border.
     const auto along = [&](int64_t r, int64_t c) {
         if (c < 0) return axpy(axpy(Point{0, 0, 0}, 2., node(xyz, m, r, 0)), -1., node(xyz, m, r, 1));
@@ -171,7 +184,7 @@ bool WindingSlab::sample(const Point& p, double& value, Point& gradient) const
     return true;
 }
 
-WindingSurface WindingSlab::surface(int64_t radius, double level) const
+WindingSurface WindingSlab::surface(int64_t radius, double level, bool everywhere) const
 {
     const int64_t centre = (side - 1) / 2;
     if (radius < 1 || radius > centre) throw std::invalid_argument("the winding slab does not reach that far");
@@ -181,7 +194,7 @@ WindingSurface WindingSlab::surface(int64_t radius, double level) const
     out.valid.assign(size_t(out.rows * out.columns), 0);
     for (int64_t r = 0; r < out.rows; ++r) for (int64_t c = 0; c < out.columns; ++c) {
         const int64_t row = centre - radius + r, column = centre - radius + c;
-        if (!valid[row*side + column]) { ++out.rejected[3]; continue; }
+        if (!everywhere && !valid[row*side + column]) { ++out.rejected[3]; continue; }
         // The height at which the field is `level` over the node.
         Point slab{double(column) * cell, double(row) * cell, 0};
         bool found = false, inside = true;
@@ -193,7 +206,25 @@ WindingSurface WindingSlab::surface(int64_t radius, double level) const
             slab[2] -= move;
             found = std::abs(move) < 1e-3;
         }
-        if (!found) { ++out.rejected[inside ? 1 : 0]; continue; }
+        if (!found) {
+            // The walk left the field's nodes or did not settle: the crossing nearest to the base among the
+            // field's layers over the node. Between two layers the field is linear along the height.
+            bool any = false, before = false;
+            double last = 0, lastHeight = 0;
+            for (int64_t k = 0; k < field.shape[2]; ++k) {
+                const double height = field.heights.empty() ? field.origin[2] + field.cell * double(k) : field.heights[size_t(k)];
+                double value; Point rise;
+                const bool here = field.sample(Point{slab[0], slab[1], height}, value, rise);
+                any = any || here;
+                if (here && before && last <= level && value > level) {
+                    const double crossing = lastHeight + (level - last) / (value - last) * (height - lastHeight);
+                    if (!found || std::abs(crossing) < std::abs(slab[2])) slab[2] = crossing;
+                    found = true;
+                }
+                before = here; last = value; lastHeight = height;
+            }
+            if (!found) { ++out.rejected[any ? 1 : 0]; continue; }
+        }
         const Point at = place(slab);
         std::copy(at.begin(), at.end(), out.xyz.begin() + 3*(r*out.columns + c));
         out.valid[r*out.columns + c] = 1;
@@ -203,32 +234,19 @@ WindingSurface WindingSlab::surface(int64_t radius, double level) const
 
 namespace {
 // `start` with its holes closed: the points not placed that the placed ones enclose are put where the grid lines
-// through their placed neighbours lead (between two of them, or on from two on one side). The slab only needs a
-// base there; where the sheet is, the field says.
+// through their placed neighbours lead (between two of them, or on from two on one side).
 WindingSurface closed(WindingSurface start)
 {
     const int64_t rows = start.rows, columns = start.columns;
-    const auto in = [&](int64_t r, int64_t c) { return r >= 0 && c >= 0 && r < rows && c < columns; };
-    // The points not placed that reach the grid's edge stay as they are.
-    std::vector<uint8_t> open(size_t(rows * columns), 0);
-    std::vector<int64_t> front;
-    for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c)
-        if ((r == 0 || c == 0 || r == rows - 1 || c == columns - 1) && !start.valid[r*columns + c]) { open[r*columns + c] = 1; front.push_back(r*columns + c); }
-    while (!front.empty()) {
-        const int64_t n = front.back(); front.pop_back();
-        for (const auto [dr, dc] : {std::pair{-1, 0}, std::pair{1, 0}, std::pair{0, -1}, std::pair{0, 1}}) {
-            const int64_t r = n / columns + dr, c = n % columns + dc;
-            if (!in(r, c) || start.valid[r*columns + c] || open[r*columns + c]) continue;
-            open[r*columns + c] = 1; front.push_back(r*columns + c);
-        }
-    }
+    auto inside = start.valid;
+    fillEnclosed(inside.data(), rows, columns, columns, 1);
     for (bool placed = true; placed;) {
         placed = false;
         std::vector<int64_t> found;
         std::vector<double> at;
         for (int64_t r = 0; r < rows; ++r) for (int64_t c = 0; c < columns; ++c) {
-            if (start.valid[r*columns + c] || open[r*columns + c]) continue;
-            const auto have = [&](int64_t dr, int64_t dc) { return in(r + dr, c + dc) && start.valid[(r + dr)*columns + c + dc]; };
+            if (start.valid[r*columns + c] || !inside[r*columns + c]) continue;
+            const auto have = [&](int64_t dr, int64_t dc) { return r + dr >= 0 && c + dc >= 0 && r + dr < rows && c + dc < columns && start.valid[(r + dr)*columns + c + dc]; };
             const auto point = [&](int64_t dr, int64_t dc, int k) { return start.xyz[3*((r + dr)*columns + c + dc) + k]; };
             double sum[3] = {0, 0, 0}; int count = 0;
             for (const auto [dr, dc] : {std::pair{-1, 0}, std::pair{1, 0}, std::pair{0, -1}, std::pair{0, 1}}) {
@@ -250,6 +268,100 @@ WindingSurface closed(WindingSurface start)
 }
 }
 
+WindingSurface evenWindingSurface(const WindingSurface& start, double step)
+{
+    if (!(step > 0)) throw std::invalid_argument("an even winding surface needs a step");
+    // The sheet between and beyond the start points.
+    WindingSlab sheet;
+    sheet.side = start.rows;
+    sheet.xyz = continued(closed(start));
+    sheet.normal.assign(sheet.xyz.size(), 0.);
+    const int64_t m = sheet.side, centre = (m - 1) / 2 * (m + 1);
+    // Where on it each point lies, in start cells. The points move toward where their eight neighbours want them,
+    // `step` (the diagonal ones its root-two-fold) away, the centre one stays.
+    std::vector<double> column(size_t(m * m)), row(column.size());
+    for (int64_t i = 0; i < m * m; ++i) { column[i] = double(i % m); row[i] = double(i / m); }
+    std::vector<Patch> at(column.size());
+    auto nextColumn = column, nextRow = row;
+    for (int64_t iteration = 0; iteration < 50 * m; ++iteration) {
+        for (int64_t i = 0; i < m * m; ++i) at[i] = patch(sheet, column[i], row[i]);
+        double most = 0;
+        for (int64_t i = 0; i < m * m; ++i) {
+            if (i == centre) continue;
+            Point move{0, 0, 0};
+            int count = 0;
+            for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+                const int64_t r = i / m + dr, c = i % m + dc;
+                if ((!dr && !dc) || r < 0 || c < 0 || r >= m || c >= m) continue;
+                const Point d = minus(at[i].at, at[r*m + c].at);
+                const double length = std::sqrt(dot(d, d));
+                if (!(length > 0)) continue;
+                move = axpy(move, step * (dr && dc ? std::numbers::sqrt2 : 1.) / length - 1, d);
+                ++count;
+            }
+            // Within the sheet: the nearest step along its two directions there.
+            const Point& a = at[i].alongColumn; const Point& b = at[i].alongRow;
+            const double aa = dot(a, a), ab = dot(a, b), bb = dot(b, b), det = aa*bb - ab*ab;
+            if (!count || !(det > 0)) continue;
+            const double ma = dot(a, move) / count, mb = dot(b, move) / count;
+            const double dc = .5 * (bb*ma - ab*mb) / det, dr = .5 * (aa*mb - ab*ma) / det;
+            nextColumn[i] = std::clamp(column[i] + dc, -2., double(m + 1)); nextRow[i] = std::clamp(row[i] + dr, -2., double(m + 1));
+            most = std::max({most, std::abs(dc), std::abs(dr)});
+        }
+        column = nextColumn; row = nextRow;
+        if (most < 1e-4) break;
+    }
+    WindingSurface out;
+    out.rows = out.columns = m;
+    out.xyz.resize(sheet.xyz.size());
+    out.valid.assign(size_t(m * m), 1);
+    for (int64_t i = 0; i < m * m; ++i) { const Point p = patch(sheet, column[i], row[i]).at; std::copy(p.begin(), p.end(), out.xyz.begin() + 3*i); }
+    return out;
+}
+
+WindingSurface cylinderSection(std::span<const double> xyz, const std::function<std::array<double,2>(const Point&)>& relative,
+                               const Point& seed, double step, int64_t radius)
+{
+    const size_t count = xyz.size() / 3;
+    if (count < 3 || !(step > 0) || radius < 1) throw std::invalid_argument("a cylinder section needs three points, a step and a radius");
+    // The circle through the points' positions from the axis, by least squares on x^2 + y^2 + D x + E y + F
+    // (about their mean, which keeps the sums small).
+    std::vector<std::array<double,2>> from(count);
+    std::array<double,2> mean{0, 0};
+    for (size_t i = 0; i < count; ++i) { from[i] = relative(pointAt(xyz, i)); mean[0] += from[i][0] / double(count); mean[1] += from[i][1] / double(count); }
+    Point rows[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, right{0, 0, 0};
+    for (const auto& p : from) {
+        const double x = p[0] - mean[0], y = p[1] - mean[1], square = x*x + y*y;
+        const Point u{x, y, 1};
+        for (size_t a = 0; a < 3; ++a) { rows[a] = axpy(rows[a], u[a], u); right[a] -= u[a] * square; }
+    }
+    const double det = dot(rows[0], cross(rows[1], rows[2]));
+    if (!(std::abs(det) > 0)) throw std::invalid_argument("the points of the sheet do not determine a cylinder");
+    const Point columns[3] = {{rows[0][0], rows[1][0], rows[2][0]}, {rows[0][1], rows[1][1], rows[2][1]}, {rows[0][2], rows[1][2], rows[2][2]}};
+    const double d = dot(right, cross(columns[1], columns[2])) / det, e = dot(columns[0], cross(right, columns[2])) / det, f = dot(columns[0], cross(columns[1], right)) / det;
+    const std::array<double,2> centre{mean[0] - d/2, mean[1] - e/2};
+    const double around = std::sqrt(d*d/4 + e*e/4 - f);
+    // The heights of the slab over it rise away from the cylinder's own axis: that is outward only with the scroll axis inside.
+    if (!(around > 0) || !(std::hypot(centre[0], centre[1]) < around)) throw std::invalid_argument("the sheet does not curve around the scroll axis");
+    if (!(double(radius) * step < std::numbers::pi * around)) throw std::invalid_argument("the cylinder section is longer than a turn");
+    const auto seedFrom = relative(seed);
+    const double angle = std::atan2(seedFrom[1] - centre[1], seedFrom[0] - centre[0]);
+    WindingSurface out;
+    out.rows = out.columns = 2*radius + 1;
+    out.xyz.resize(size_t(out.rows * out.columns * 3));
+    out.valid.assign(size_t(out.rows * out.columns), 1);
+    for (int64_t r = 0; r < out.rows; ++r) {
+        const double z = seed[2] + double(r - radius) * step;
+        const auto axis = relative(Point{0, 0, z});  // minus the axis' X and Y at z
+        for (int64_t c = 0; c < out.columns; ++c) {
+            const double turn = angle + double(c - radius) * step / around;
+            const Point at{centre[0] - axis[0] + around * std::cos(turn), centre[1] - axis[1] + around * std::sin(turn), z};
+            std::copy(at.begin(), at.end(), out.xyz.begin() + 3*(r*out.columns + c));
+        }
+    }
+    return out;
+}
+
 WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double> value, std::span<const double> weight,
                              std::span<const double> boundXyz, std::span<const double> boundLow,
                              std::span<const double> boundHigh, std::span<const double> boundWeight,
@@ -258,7 +370,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     const size_t count = value.size(), bounds = boundWeight.size();
     if (xyz.size() != count*3 || weight.size() != count || boundXyz.size() != bounds*3 || boundLow.size() != bounds || boundHigh.size() != bounds)
         throw std::invalid_argument("winding slab sample column sizes differ");
-    if (!(slab.cell > 0) || slab.refine < 1 || !slab.workers) throw std::invalid_argument("invalid winding slab options");
+    if (!(slab.cell > 0) || slab.refine < 1 || !(slab.thick >= 0) || !slab.workers) throw std::invalid_argument("invalid winding slab options");
     WindingSlab out;
     out.cell = slab.cell; out.coarse = slab.refine;
     setBase(closed(start), out.coarse, out);
@@ -272,10 +384,25 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
         over[i] = out.locate(i < count ? pointAt(xyz, i) : pointAt(boundXyz, i - count), to);
         std::copy(to.begin(), to.end(), at.begin() + 3*i);
     });
+    // Where the sheet is: between its own samples along a row or a column of the base, and in what those nodes enclose.
+    std::fill(out.valid.begin(), out.valid.end(), uint8_t(0));
+    const auto nodeOf = [&](size_t i, int a) { return std::clamp<int64_t>(std::llround(at[3*i + a] / slab.cell), 0, out.side - 1); };
+    std::vector<int64_t> first[2], last[2];
+    for (int a = 0; a < 2; ++a) { first[a].assign(size_t(out.side), out.side); last[a].assign(size_t(out.side), -1); }
+    for (size_t i = 0; i < count; ++i) {
+        if (!over[i] || value[i] != 0) continue;
+        // Along the row nodeOf(i, 1) the sample is at column nodeOf(i, 0), and the other way round.
+        for (int a = 0; a < 2; ++a) { auto& low = first[a][nodeOf(i, 1 - a)]; auto& high = last[a][nodeOf(i, 1 - a)]; low = std::min(low, nodeOf(i, a)); high = std::max(high, nodeOf(i, a)); }
+    }
+    for (int64_t r = 0; r < out.side; ++r) for (int64_t c = 0; c < out.side; ++c)
+        out.valid[r*out.side + c] = (c >= first[0][r] && c <= last[0][r]) || (r >= first[1][c] && r <= last[1][c]);
+    fillEnclosed(out.valid.data(), out.side, out.side, out.side, 1);
+
+    // The slab: over those nodes, as thick as asked or as the samples over them reach. Its samples.
     std::vector<double> slabXyz, slabValue, slabWeight, slabBoundXyz, slabLow, slabHigh, slabBoundWeight, normalXyz, normal, normalWeight;
     double lowest = std::numeric_limits<double>::infinity(), highest = -lowest;
     for (size_t i = 0; i < count + bounds; ++i) {
-        if (!over[i]) { ++out.outside; continue; }
+        if (!over[i] || !out.valid[nodeOf(i, 1)*out.side + nodeOf(i, 0)] || (slab.thick > 0 && std::abs(at[3*i + 2]) > slab.thick)) { ++out.outside; continue; }
         lowest = std::min(lowest, at[3*i + 2]); highest = std::max(highest, at[3*i + 2]);
         auto& to = i < count ? slabXyz : slabBoundXyz;
         to.insert(to.end(), at.begin() + 3*i, at.begin() + 3*i + 3);
@@ -288,10 +415,13 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
             slabLow.push_back(boundLow[i - count]); slabHigh.push_back(boundHigh[i - count]); slabBoundWeight.push_back(boundWeight[i - count]);
         }
     }
-    if (slabValue.empty()) throw std::invalid_argument("no winding slab sample lies over the start surface");
+    if (slabValue.empty()) throw std::invalid_argument("no winding slab sample lies in the slab");
+    if (slab.thick > 0) { lowest = -slab.thick; highest = slab.thick; }
+    auto columned = options;
+    columned.columns = {out.valid, out.side, slab.cell, lowest, highest};
     const double extent = double(out.side - 1) * slab.cell, reach = options.maskRadius + options.cell;
     out.field = solveWindingField(slabXyz, slabValue, slabWeight, slabBoundXyz, slabLow, slabHigh, slabBoundWeight, normalXyz, normal, normalWeight,
-                                  Point{0, 0, lowest - reach}, Point{extent, extent, highest + reach}, options);
+                                  Point{0, 0, lowest - reach}, Point{extent, extent, highest + reach}, columned);
     return out;
 }
 

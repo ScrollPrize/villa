@@ -23,11 +23,13 @@
 //                  tolerance, device, v_margin, v_weight, v_seed_weight, v_inner_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
-//   slab           optional {start_cell, start_levels, refine, tolerance, bend, bend_change, stiff, straight, straight_reach, straight_smooth}: the field is solved on a grid that follows the sheets
-//                  (vc_object_store/geometry/WindingSlab.hpp). A field of `start_levels` levels down to `start_cell`
-//                  voxels (default 4 levels to 128) on the box places the seed sheet roughly; it is traced at
-//                  `surface.step * refine` voxels (default refine 8) and is the slab's base. `field` is then the
-//                  solve in the slab, and the surface is its seed sheet over the base nodes
+//   slab           optional {start_cell, start_levels, refine, thick, tolerance, bend, bend_change, stiff, straight, straight_reach, straight_smooth}: the field is solved on a grid that follows the sheets
+//                  (vc_object_store/geometry/WindingSlab.hpp). Its first base is a section of the cylinder around the
+//                  scroll axis fitted to the seed sheet's samples, `surface.step * refine` voxels between its points
+//                  (default refine 8). A field of `start_levels` levels down to `start_cell` voxels (default 4 levels
+//                  to 128) is solved over it and then over its own seed sheet, spread evenly; that one's seed sheet is
+//                  the base of `field`, the solve in a slab reaching `thick` voxels (default 300) to either side. The
+//                  surface is its seed sheet over the base nodes between the seed sheet's samples
 //   surface        optional {step, relax_sweeps}
 //   render         optional {volume, cache_dir, level}: also writes render.tif, one page per layer
 //                  (image editors show them as layers), at one pixel per voxel of pyramid level
@@ -463,6 +465,7 @@ int run(const std::string& configPath)
         vc::geometry::WindingSlabOptions slabOptions;
         slabOptions.cell = surfaceOptions.step;
         slabOptions.refine = slabCfg.value("refine", slabOptions.refine);
+        slabOptions.thick = slabCfg.value("thick", 300.);
         slabOptions.workers = workers;
         // The seed sheet placed roughly, by a coarse field on the box.
         started = Clock::now();
@@ -482,14 +485,29 @@ int run(const std::string& configPath)
         slabField.straight = slabCfg.value("straight", 0.);
         slabField.straightReach = slabCfg.value("straight_reach", slabField.straightReach);
         slabField.straightSmooth = slabCfg.value("straight_smooth", slabField.straightSmooth);
-        const auto rough = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
-                                                           normalXyz, solveNormal, normalWeight, low, high, startField);
+        // The first base: the cylinder around the scroll axis through the seed sheet's samples. The sheet of the
+        // field solved coarsely over it is the base of the slab proper.
+        std::vector<double> sheetXyz;
+        for (std::size_t i = 0; i < solveValue.size(); ++i)
+            if (solveValue[i] == 0) sheetXyz.insert(sheetXyz.end(), solveXyz.begin() + 3*i, solveXyz.begin() + 3*i + 3);
+        auto startOptions = slabOptions;
+        startOptions.cell = surfaceOptions.step * slabOptions.refine;
+        startOptions.refine = 1;
+        startOptions.thick = 0;
+        const auto startRadius = std::int64_t(std::ceil((halfSize + margin) / startOptions.cell));
+        const auto cylinder = vc::geometry::cylinderSection(sheetXyz, [&](const Point& p) { return seam.relative(p); }, region.center, startOptions.cell, startRadius);
+        // Twice: over the cylinder, then over the sheet that gave. The grid of each is stretched where the sheet
+        // leans against its base, so its points are spread evenly again.
+        auto start = cylinder;
+        vc::geometry::WindingSlab rough;
+        vc::geometry::WindingSurface read;
+        for (int round = 0; round < 2; ++round) {
+            rough = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, startOptions, startField);
+            read = rough.surface(startRadius, 0, true);
+            start = vc::geometry::evenWindingSurface(read, startOptions.cell);
+        }
         timings["start_field"] = seconds(started);
         started = Clock::now();
-        auto startSurface = surfaceOptions;
-        startSurface.step = surfaceOptions.step * slabOptions.refine;
-        startSurface.radius = std::int64_t(std::ceil((halfSize + margin) / startSurface.step));
-        const auto start = vc::geometry::traceWindingSurface(rough, region.center, along, startSurface);
         timings["start_surface"] = seconds(started);
         started = Clock::now();
         slab = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, slabOptions, slabField);

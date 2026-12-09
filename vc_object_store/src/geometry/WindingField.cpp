@@ -242,7 +242,10 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             Grid grid;
             const double cell = options.cell * double(int64_t(1) << depth);
             grid.cell = cell;
-            const int64_t reach = std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell)));
+            // Over columns: as far as a point between the marked ones is from them, and far enough for every node to
+            // have the coarser level's nodes around it.
+            const bool columned = !options.columns.mask.empty();
+            const int64_t reach = columned ? 2 + int64_t(std::ceil(options.columns.cell / cell)) : std::max<int64_t>(2, int64_t(std::ceil(options.maskRadius / cell)));
             const bool graded = options.grade.step > 0;
             std::vector<double> heights;
             // How far the nodes reach from a sample along Z with graded layers: farther on a coarser level, by the
@@ -308,8 +311,23 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 if (!grid.locate(p, base, f)) throw std::invalid_argument(outside);
                 for (int c = 0; c < corners; ++c) active[base + offsets[c]] = 1;
             };
-            for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
-            for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
+            if (columned) {
+                const auto& columns = options.columns;
+                std::vector<uint8_t> flat(size_t(grid.shape[0] * grid.shape[1]), 0);
+                for (int64_t r = 0; r < columns.side; ++r) for (int64_t c = 0; c < columns.side; ++c) {
+                    if (!columns.mask[size_t(r * columns.side + c)]) continue;
+                    const double x = (double(c) * columns.cell - grid.origin[0]) / cell, y = (double(r) * columns.cell - grid.origin[1]) / cell;
+                    for (const double j : {std::floor(y), std::ceil(y)}) for (const double i : {std::floor(x), std::ceil(x)})
+                        flat[size_t(std::clamp<int64_t>(int64_t(j), 0, grid.shape[1] - 1) * grid.shape[0] + std::clamp<int64_t>(int64_t(i), 0, grid.shape[0] - 1))] = 1;
+                }
+                for (int64_t k = 0; k < grid.shape[2]; ++k) {
+                    if (grid.height(k) < columns.low - cell || grid.height(k) > columns.high + cell) continue;
+                    for (size_t m = 0; m < flat.size(); ++m) if (flat[m]) active[size_t(k * stride[2]) + m] = 1;
+                }
+            } else {
+                for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
+                for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
+            }
             dilate(active, grid, reach, radius, inner);
 
             winding_field::LevelInput in;
