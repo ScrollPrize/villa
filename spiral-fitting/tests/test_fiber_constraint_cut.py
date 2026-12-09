@@ -150,3 +150,167 @@ def test_the_setting_is_registered_as_a_new_fit_input():
     assert 'fiber_constraint_cut_turns' in config_descriptions()
     with pytest.raises(ValueError):
         Config({'fiber_constraint_cut_turns': -1.0})
+
+
+def reference_cut_components(solve_component, a, b, violation, cut_turns):
+    """cut_components as it was before ComponentCut (all crossings at once)."""
+    from fiber_constraint_cut import CUT_HISTOGRAM_TURNS, _components, _first_per_group, \
+        canonical_labels
+    solve = canonical_labels(solve_component)
+    count = len(solve)
+    a, b = np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)
+    violation = np.asarray(violation, dtype=np.float64)
+    inside = solve[a] == solve[b]
+    cut = inside & (violation > float(cut_turns))
+    uncut = _components(count, a[inside], b[inside])
+    component = kept = _components(count, a[inside & ~cut], b[inside & ~cut])
+    joined_pieces = joined_fibers = 0
+    if count:
+        pairs, sizes = np.unique(np.stack([uncut, kept], 1), axis=0, return_counts=True)
+        anchor = _first_per_group(pairs[:, 0], sizes, pairs[:, 1])
+        piece_solve = np.zeros(len(anchor), dtype=np.int64)
+        piece_solve[uncut] = solve
+        piece_size = np.bincount(uncut)
+        main_piece = _first_per_group(piece_solve, piece_size, np.arange(len(anchor)))
+        joins = _components(int(kept.max()) + 1, anchor, anchor[main_piece[piece_solve]])
+        component = canonical_labels(joins[kept])
+        joined_pieces = len(anchor) - len(main_piece)
+        joined_fibers = count - int(piece_size[main_piece].sum())
+    solve_sizes = np.bincount(solve, minlength=1)
+    sizes = np.bincount(component, minlength=1)
+    left = int(((solve == solve_sizes.argmax()) & (component != sizes.argmax())).sum())
+    between = int((~inside).sum())
+    histogram = ', '.join(f'> {bound:g}: {int((inside & (violation > bound)).sum()):,}'
+                          for bound in CUT_HISTOGRAM_TURNS)
+    return component, (
+        f'fiber constraints: violation |W_b - W_a - t| {histogram} turns; '
+        f'cut {int(cut.sum()):,} above {float(cut_turns):g} turns'
+        + (f', dropped {between:,} joining two solve components' if between else '')
+        + f'; components {len(np.unique(solve)):,} -> {len(np.unique(component)):,}, '
+        f'largest {int(solve_sizes.max()):,} -> {int(sizes.max()):,} fibers, '
+        f'{left:,} left the largest'
+        + (f'; {joined_pieces:,} pieces ({joined_fibers:,} fibers) the read crossings leave '
+           'apart kept joined' if joined_pieces else ''))
+
+
+@pytest.mark.parametrize('seed', range(6))
+@pytest.mark.parametrize('batch', [1, 7, 1 << 24])
+def test_crossings_cut_batch_by_batch_match_the_whole_graph_cut(seed, batch, monkeypatch):
+    """ComponentCut fed the crossings in pieces (shuffled, split at random,
+    merged every ``batch`` crossings) gives the components and log line of the
+    cut over all of them at once."""
+    import fiber_constraint_cut
+    monkeypatch.setattr(fiber_constraint_cut, 'MERGE_BATCH', batch)
+    rng = np.random.default_rng(seed)
+    fibers = 300
+    solve = rng.integers(0, 4, fibers) * (rng.random(fibers) < 0.9)
+    count = 900
+    a, b = rng.integers(0, fibers, count), rng.integers(0, fibers, count)
+    violation = np.abs(rng.normal(0, 2.5, count))
+    for cut_turns in (1.5, 4.0):
+        expected, expected_line = reference_cut_components(solve, a, b, violation, cut_turns)
+        cut = fiber_constraint_cut.ComponentCut(solve, cut_turns)
+        order = rng.permutation(count)
+        for part in np.split(order, np.sort(rng.integers(0, count, 5))):
+            cut.add(a[part], b[part], violation[part])
+        component, line = cut.finish()
+        np.testing.assert_array_equal(component, expected)
+        assert line == expected_line
+
+
+def winding_fixture(seed, handedness):
+    """Fibers wound around a straight axis and measured crossings between them
+    (and a node outside the run), as the store gives them."""
+    from vc_object_store import pack_winding_geometry
+    rng = np.random.default_rng(seed)
+    axis = np.array([[0.0, 0.0, -80.0], [0.0, 0.0, 80.0]])
+    curves = []
+    for i in range(23):
+        radius, z = 8.0 + 0.7 * i, rng.uniform(-30, 30)
+        theta = np.linspace(rng.uniform(-4, 0), rng.uniform(1, 9), int(rng.integers(3, 60)))
+        curves.append(np.column_stack((radius * np.cos(theta), radius * np.sin(theta),
+                                       z + rng.normal(0, 0.3, len(theta)))))
+    offsets = np.r_[0, np.cumsum([len(c) for c in curves])].astype(np.int64)
+    xyz = np.concatenate(curves)
+    packed = pack_winding_geometry(offsets, xyz, axis, -np.pi / 2, handedness)
+    fibers = len(curves)
+    family = rng.integers(0, 2, fibers).astype(np.int64)
+    signs = rng.choice([-1, 1], fibers).astype(np.int64)
+    graph_index = np.r_[rng.permutation(fibers), -1].astype(np.int64)
+    n = 3000
+    endpoints = rng.integers(0, fibers + 1, size=(n, 2)).astype(np.int64)
+    catalog = graph_index[endpoints]
+    lengths = np.r_[np.asarray(packed['arc'])[offsets[1:] - 1], 1.0]
+    arcs = (rng.random((n, 2)) * lengths[np.where(catalog < 0, fibers, catalog)]).astype(
+        np.float32).astype(np.float64)
+    arcs = np.minimum(arcs, lengths[np.where(catalog < 0, fibers, catalog)])
+    unit = lambda v: v / np.linalg.norm(v, axis=1)[:, None]  # noqa: E731
+    parallel = (family[np.maximum(catalog[:, 0], 0)] == family[np.maximum(catalog[:, 1], 0)])
+    parallel ^= rng.random(n) < 0.05
+    events = dict(
+        endpoints=endpoints, arcs=arcs,
+        distance=rng.integers(1, 81, n) / 16.0, parallel=parallel.astype(np.uint8),
+        normal_a=unit(rng.normal(size=(n, 3))), normal_b=unit(rng.normal(size=(n, 3))),
+        connector=rng.normal(size=(n, 3)),
+        valid_a=(rng.random(n) > 0.03).astype(np.uint8),
+        valid_b=(rng.random(n) > 0.03).astype(np.uint8),
+        valid_connector=(rng.random(n) > 0.03).astype(np.uint8))
+    return axis, offsets, xyz, packed, family, signs, graph_index, events
+
+
+SETTINGS = dict(weight_parallel=0.1, weight_perpendicular=1.0, normal_dot_weight_power=2.0,
+                winding_distance_damped=True)
+
+
+@pytest.mark.parametrize('handedness', [1, -1])
+@pytest.mark.parametrize('chunk', [1, 5, 64])
+def test_streamed_crossings_match_the_whole_geometry_builder(handedness, chunk):
+    """The crossings rebuilt chunk by chunk (measure_events over slices of the
+    measurements, StreamedCrossings over chunks of fibers) are the builder's
+    over all of them at once: the same pairs and bit-identical targets."""
+    import fiber_constraint_cut as fcc
+    if not fcc.streaming_available():
+        pytest.skip('vc_object_store without the winding builder\'s split form')
+    from vc_object_store import PackedWindingGeometry, pack_winding_geometry
+    from fiber_solve_inputs import SEAM_ANGLE
+    axis, offsets, xyz, packed, family, signs, graph_index, events = winding_fixture(
+        chunk, handedness)
+    whole = PackedWindingGeometry(offsets, packed['arc'], xyz, packed['turns'], axis,
+                                  SEAM_ANGLE, handedness)
+    flag = lambda name: events[name].view(bool)  # noqa: E731
+    built = whole.prepare_winding_graph(
+        np.ascontiguousarray(events['endpoints'][:, 0]),
+        np.ascontiguousarray(events['endpoints'][:, 1]), graph_index, family, signs,
+        np.ascontiguousarray(events['arcs'][:, 0]), np.ascontiguousarray(events['arcs'][:, 1]),
+        events['distance'], flag('parallel'), events['normal_a'], events['normal_b'],
+        events['connector'], flag('valid_a'), flag('valid_b'), flag('valid_connector'),
+        parallel_weight=0.1, perpendicular_weight=1.0, dot_weight_power=2.0,
+        damp_by_winding_distance=True, event_targets=True, workers=2)
+    expected = sorted(zip(np.asarray(built['event_a']).tolist(),
+                          np.asarray(built['event_b']).tolist(),
+                          np.asarray(built['event_target']).tolist()))
+    assert len(expected) > 1000
+    parts, read, used = [], 0, 0
+    for rows in np.array_split(np.arange(len(events['distance'])), 3):
+        part, r, u = fcc.measure_events({k: v[rows] for k, v in events.items()}, graph_index,
+                                        family, signs, SETTINGS)
+        parts.append(part)
+        read, used = read + r, used + u
+    assert (read, used) == (int(built['read']), int(built['used']))
+    fibers = len(offsets) - 1
+    crossings = fcc.StreamedCrossings(parts, fibers, axis, handedness, chunk, read, used)
+    got = []
+    for begin in range(0, fibers, chunk):
+        end = min(begin + chunk, fibers)
+        local = offsets[begin:end + 1] - offsets[begin]
+        part_xyz = np.ascontiguousarray(xyz[offsets[begin]:offsets[end]])
+        columns = pack_winding_geometry(local, part_xyz, axis, SEAM_ANGLE, handedness,
+                                        first_owner=begin)
+        a, b, t = crossings.add_chunk(begin, local, part_xyz, np.asarray(columns['arc']),
+                                      np.asarray(columns['turns']))
+        got += zip(a.tolist(), b.tolist(), t.tolist())
+    crossings.finish()
+    assert sorted(got) == expected
+    with pytest.raises(ValueError, match='out of order'):
+        crossings.add_chunk(0, local, part_xyz, np.asarray(columns['arc']),
+                            np.asarray(columns['turns']))

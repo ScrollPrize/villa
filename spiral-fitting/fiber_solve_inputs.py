@@ -469,20 +469,16 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
     family = values[:, index['family']].astype(np.int8)
     selected_winding = values[:, index['selected_winding']].astype(np.int64)
     component = values[:, index['component']].astype(np.int64)
-    # The run's measured crossings, read before the fibers' geometry (the
-    # read's transient memory is the step's peak), and the whole fibers'
-    # packed geometry, for rebuilding them (fiber_constraint_cut).
-    cutting = cut_enabled(constraint_cut_turns)
-    packed, measurements, read_seconds = None, None, 0.0
-    if cutting:
-        from fiber_constraint_cut import read_measurements
-        started = time.perf_counter()
-        packed = []
-        with CollectionReader(run_store_path) as reader:
-            measurements = read_measurements(reader, run_uuid, settings, fiber_uuid, volume_uuid)
-        if excluded_uuid is not None:
-            measurements['fibers_excluded'] = int(len(excluded_uuid))
-        read_seconds = time.perf_counter() - started
+    # The constraint cut (fiber_constraint_cut.SolveCut) reads the run's
+    # measured crossings now and rebuilds them from the fibers' whole
+    # geometry chunk by chunk as they are read below.
+    solve_cut = None
+    if cut_enabled(constraint_cut_turns):
+        from fiber_constraint_cut import SolveCut
+        solve_cut = SolveCut(
+            run_store_path, run_uuid, settings, fiber_uuid, volume_uuid, family,
+            selected_winding, component, axis_xyz, handedness, constraint_cut_turns,
+            chunk_fibers, excluded=0 if excluded_uuid is None else len(excluded_uuid))
 
     with ObjectStore.open(str(fibers_path), read_only=True, position=position) as store:
         store_fiber_count = int(store.object_count('fiber'))
@@ -511,12 +507,12 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
                 name=lambda i: name(begin + i))
             w_min[begin:end] = np.minimum.reduceat(w, first)
             w_max[begin:end] = np.maximum.reduceat(w, first)
-            if cutting:
+            if solve_cut is not None:
                 xyz = np.ascontiguousarray(xyz, dtype=np.float64)
                 columns = pack_winding_geometry(offsets, xyz, np.ascontiguousarray(
                     axis_xyz, dtype=np.float64), SEAM_ANGLE, handedness, first_owner=begin)
-                packed.append([counts, xyz, np.asarray(columns['arc']),
-                               np.asarray(columns['turns'])])
+                solve_cut.add_chunk(begin, offsets, xyz, np.asarray(columns['arc']),
+                                    np.asarray(columns['turns']))
                 del columns
             steps = np.abs(np.diff(w))
             steps[first[1:] - 1] = 0.0
@@ -550,11 +546,9 @@ def read_winding_solve(*, fibers_path, run_store_path, run_uuid, volume_uuid,
             exclude_source, chunk_fibers)
 
     constraint_cut = None
-    if cutting:
-        constraint_cut = _cut_constraints(
-            measurements, family, selected_winding, component, packed, axis_xyz, handedness,
-            constraint_cut_turns, read_seconds)
-        del packed, measurements
+    if solve_cut is not None:
+        constraint_cut = solve_cut.finish()
+        del solve_cut
         fit_component = constraint_cut.pop('component')
     else:
         fit_component = component
@@ -619,40 +613,3 @@ def _exclusion_report(fibers_path, position, volume_uuid, frame, z_window, exclu
             'dropped': int(len(excluded_uuid)), 'not_in_run': int(len(unmatched)),
             'window_fibers': window_fibers, 'window_points': window_points,
             'source': str(source)}
-
-
-def _cut_constraints(measurements, family, selected_winding, component, packed, axis_xyz,
-                     handedness, cut_turns, read_seconds):
-    """Rebuild the run's crossings from its ``measurements``
-    (fiber_constraint_cut.read_measurements) over the packed whole-fiber
-    geometry (``packed``: per read chunk, the fibers' point counts, XYZ, arc
-    and turns; both emptied here), cut the most violated and find the
-    components again. ``read_seconds`` is the measurement read's time, for
-    the log. Returns the fit ``component`` per fiber, the log ``lines`` and
-    the checkpoint ``identity``."""
-    from fiber_constraint_cut import build_crossings, cut_components, partition_sha256, violation
-    started = time.perf_counter()
-
-    def take(column, dtype, shape=(0,)):
-        # One column at a time, each chunk's part released once joined.
-        if not packed:
-            return np.zeros(shape, dtype)
-        joined = np.ascontiguousarray(np.concatenate([part[column] for part in packed]),
-                                      dtype=dtype)
-        for part in packed:
-            part[column] = None
-        return joined
-
-    counts = take(0, np.int64)
-    geometry = (np.concatenate([[0], np.cumsum(counts)]).astype(np.int64),
-                take(2, np.float64), take(1, np.float64, (0, 3)), take(3, np.int64))
-    packed.clear()
-    a, b, target, lines = build_crossings(measurements, family, geometry, axis_xyz, handedness)
-    del geometry
-    fit_component, line = cut_components(component, a, b,
-                                         violation(selected_winding, a, b, target), cut_turns)
-    del a, b, target
-    seconds = read_seconds + time.perf_counter() - started
-    return {'component': fit_component, 'lines': lines + [f'{line} ({seconds:.1f}s)'],
-            'identity': {'turns': float(cut_turns),
-                         'components_sha256': partition_sha256(fit_component)}}

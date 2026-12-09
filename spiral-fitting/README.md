@@ -477,9 +477,22 @@ solve components (removed by the run's crossing filter) are dropped; those
 the filter removed inside a component are kept and scored, as are crossings
 inside one `fixed_object` group. What only unrebuilt constraints
 (`fixed_object` groups, `scaffold_reference`, manual links) join is kept
-joined, never cut; the log names them. On PHerc0332 (239 k fibers, 6 M
-crossings) the cut adds 15–20 s and raises the solve read's peak RSS from
-2–4 GiB to 5.5–7 GiB.
+joined, never cut; the log names them.
+
+The rebuild streams: the measurements are read in slices of the edge UUID
+space, each usable crossing keeps its fibers, anchors and measured step
+(24 bytes) until the fiber chunks holding both its anchors have been read,
+and the components are merged a batch of crossings at a time. This needs a
+vc_object_store built from this tree (`fiber_graph_column_ranges` and the
+winding builder's split form); with an older one the cut falls back to
+holding the measurements, every fiber's geometry and all crossings at once,
+with identical results. On PHerc0332 (239 k fibers, 6 M crossings) the cut
+adds about 15–25 s and leaves the solve read's peak RSS at about 3.3 GiB, the
+read's own (the fallback: 6.8 GiB). On PHercParis4 (3.3 M fibers, 368 M
+vertices, 124.5 M crossings) the solve read with the cut peaks at 9.7 GiB;
+the measurement read is I/O-bound (25 min on a cold, busy disk) and scoring
+the crossings in the fiber loop adds about 3 minutes. The fallback would need
+about 60 GiB there.
 
 A checkpoint records the threshold and a digest of the components; a resume
 with another threshold or other components is refused unless
