@@ -29,6 +29,12 @@ signed normals put inside (``fiber_signed_order`` of the connector and the two
 inward normals: +1 puts the row's fiber i inside). The crossings a classifier
 predicts for.
 
+With ``--scaffold-crossings`` (``scaffold_sign_ordered_crossings``) the crossings are a scaffold
+solve's instead, read from its ``crossings_output``: the perpendicular crossings with a measured
+separation that pass its crossing filter, ordered by the scaffold's signed normals. ``row`` is the
+crossing's event index and ``crossing`` its identity. ``--scaffold-override`` turns a classifier's
+result for them into the scaffold solve's ``constraints.distance_override``.
+
 Alongside, ``<out>.fibers.npz`` holds the geometry of every fiber a crossing
 names, packed: ``ids`` (sorted), ``offset`` (n + 1 point offsets), ``xyz``
 (float32, level-0 voxels) and ``arc`` (float32 arc length per point, the
@@ -111,7 +117,7 @@ def winding_labels(config, root, kind='perpendicular', workers=32):
         # Inner first: i is inner when it is the H fiber and H is inside, or the V fiber and V is inside.
         i_inner = i_is_h == h_inner
         head = np.where(h_inner, 'hv', 'vh')
-    out = _ordered(events, i_inner, dict(head=head, label=label, separation=separation))
+    out = _ordered(**_event_columns(events), i_inner=i_inner, columns=dict(head=head, label=label, separation=separation))
     out = {key: value[keep] for key, value in out.items()}
     out.update(solve_run=np.array(run), classes=np.array(classes), heads=np.array(HEADS[kind]))
     return out, fiber_geometry(events['paths'], np.union1d(out['inner'], out['outer']))
@@ -140,9 +146,43 @@ def sign_ordered_crossings(config, root, workers=32):
         raise ValueError(f'{int((order == 0).sum())} used perpendicular crossings have no sign order')
     i_inner = order > 0
     family_inner = np.where(i_inner, events['family'][at_i], events['family'][at_j])
-    out = _ordered(events, i_inner, dict(head=np.where(family_inner == 0, 'hv', 'vh')))
+    out = _ordered(**_event_columns(events), i_inner=i_inner, columns=dict(head=np.where(family_inner == 0, 'hv', 'vh')))
     out.update(classes=np.array(CLASSES['perpendicular']), heads=np.array(HEADS['perpendicular']))
     return out, fiber_geometry(events['paths'], np.union1d(out['inner'], out['outer']))
+
+
+def scaffold_sign_ordered_crossings(path):
+    """The perpendicular crossings of a scaffold solve's ``crossings_output`` that have a measured separation,
+    a signed order and pass its crossing filter, inner fiber first by the scaffold's signed normals (the
+    crossing's ``sign``: +1 puts fiber a inside); and the packed geometry of their fibers."""
+    data = json.loads(Path(path).read_text())
+    family = {fiber['id']: fiber['family'] for fiber in data['fibers']}
+    used = [c for c in data['crossings'] if not c['parallel'] and not c['filtered'] and c['sign']
+            and c['distance'] is not None and family[c['a']] != family[c['b']]]
+    column = lambda key, dtype=None: np.array([c[key] for c in used], dtype)
+    i_inner = column('sign') > 0
+    fibers = column('a'), column('b')
+    family_inner = np.array([family[name] for name in np.where(i_inner, *fibers)])
+    out = _ordered(row=column('event', np.int64), fibers=fibers, arcs=(column('arc_a', float), column('arc_b', float)),
+                   anchors=np.stack([column('point_a', float), column('point_b', float)], axis=1).reshape(-1, 2, 3),
+                   distance=column('distance', float), i_inner=i_inner,
+                   columns=dict(head=np.where(family_inner == 0, 'hv', 'vh'), crossing=column('crossing')))
+    out.update(classes=np.array(CLASSES['perpendicular']), heads=np.array(HEADS['perpendicular']))
+    lines = {fiber['id']: fiber for fiber in data['fibers']}
+    ids = np.union1d(out['inner'], out['outer'])
+    points = [np.asarray(lines[name]['points'], np.float32).reshape(-1, 3) for name in ids]
+    return out, dict(ids=ids, offset=np.r_[0, np.cumsum([len(line) for line in points])].astype(np.int64),
+                     xyz=np.concatenate(points) if points else np.zeros((0, 3), np.float32),
+                     arc=np.concatenate([np.asarray(lines[name]['arcs'], np.float32) for name in ids]) if points
+                     else np.zeros(0, np.float32))
+
+
+def scaffold_distance_override(crossings, inferred):
+    """A classifier's distances (``infer_crossings`` result, by ``row``) for scaffold crossings, as the scaffold
+    solve's ``constraints.distance_override``: the crossings' identities and their distances in turns."""
+    crossings, inferred = np.load(crossings), np.load(inferred)
+    at = _positions(crossings['row'], inferred['row'])
+    return dict(crossing=crossings['crossing'][at].tolist(), distance=np.asarray(inferred['distance'], float).tolist())
 
 
 def _positions(ids, names):
@@ -153,18 +193,22 @@ def _positions(ids, names):
     return order[at]
 
 
-def _ordered(events, i_inner, columns):
-    """Per crossing of ``events`` (row order i, j) with ``i_inner``: row, fibers, arcs and anchors inner first,
-    the measured separation, and ``columns``."""
+def _event_columns(events):
+    """What ``_ordered`` reads of ``crossing_events``' result (row order i, j)."""
     graph, row = events['graph'], events['row']
-    fiber_i, fiber_j = graph.ids[graph.i[row]], graph.ids[graph.j[row]]
-    arc_i, arc_j = np.asarray(graph.arc_a)[row], np.asarray(graph.arc_b)[row]
-    anchors = events['anchors']
+    return dict(row=row, fibers=(graph.ids[graph.i[row]], graph.ids[graph.j[row]]),
+                arcs=(np.asarray(graph.arc_a)[row], np.asarray(graph.arc_b)[row]),
+                anchors=events['anchors'], distance=events['distance'])
+
+
+def _ordered(row, fibers, arcs, anchors, distance, i_inner, columns):
+    """Per crossing (fibers, arcs and the two anchors in the order i, j) with ``i_inner``: row, fibers, arcs and
+    anchors inner first, the measured separation, and ``columns``."""
     pick = lambda first, second: np.where(i_inner.reshape((-1,) + (1,) * (np.ndim(first) - 1)), first, second)
-    return dict(row=row, **columns, inner=pick(fiber_i, fiber_j), outer=pick(fiber_j, fiber_i),
-                arc_inner=pick(arc_i, arc_j), arc_outer=pick(arc_j, arc_i),
+    return dict(row=row, **columns, inner=pick(*fibers), outer=pick(*fibers[::-1]),
+                arc_inner=pick(*arcs), arc_outer=pick(*arcs[::-1]),
                 anchor_inner=pick(anchors[:, 0], anchors[:, 1]), anchor_outer=pick(anchors[:, 1], anchors[:, 0]),
-                measured_separation=np.abs(events['distance']))
+                measured_separation=np.abs(distance))
 
 
 def fiber_geometry(paths, ids):
@@ -181,19 +225,31 @@ def fiber_geometry(paths, ids):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--config', required=True, help="the solve's stage config (.vcobj.work/config.json)")
-    parser.add_argument('--root', required=True, help="directory the config's relative paths resolve against")
+    parser.add_argument('--config', help="the solve's stage config (.vcobj.work/config.json)")
+    parser.add_argument('--root', help="directory the config's relative paths resolve against")
+    parser.add_argument('--scaffold-crossings', help="a scaffold solve's crossings_output: its crossings instead")
+    parser.add_argument('--scaffold-override', nargs=2, metavar=('CROSSINGS', 'INFERRED'),
+                        help="write the scaffold solve's distance_override (JSON) from the --scaffold-crossings "
+                             "result and a classifier's result for it")
     parser.add_argument('--kind', choices=tuple(CLASSES), default='perpendicular')
     parser.add_argument('--order', choices=('winding', 'sign'), default='winding',
                         help="winding: labels from the config's winding solve; sign: unlabelled, ordered by the sign solve")
     parser.add_argument('--out', required=True)
     parser.add_argument('--workers', type=int, default=32)
     args = parser.parse_args(argv)
-    config = json.loads(Path(args.config).read_text())
-    if args.order == 'sign':
+    if args.scaffold_override:
+        override = scaffold_distance_override(*args.scaffold_override)
+        Path(args.out).write_text(json.dumps(override))
+        print(json.dumps(dict(crossings=len(override['crossing']))))
+        return
+    if not args.scaffold_crossings and not (args.config and args.root):
+        raise SystemExit('--config and --root are required')
+    config = None if args.scaffold_crossings else json.loads(Path(args.config).read_text())
+    if args.scaffold_crossings or args.order == 'sign':
         if args.kind != 'perpendicular':
             raise SystemExit('--order sign orders perpendicular crossings only')
-        crossings, fibers = sign_ordered_crossings(config, args.root, workers=args.workers)
+        crossings, fibers = (scaffold_sign_ordered_crossings(args.scaffold_crossings) if args.scaffold_crossings
+                             else sign_ordered_crossings(config, args.root, workers=args.workers))
         np.savez(args.out, **crossings)
         np.savez(str(Path(args.out).with_suffix('')) + '.fibers.npz', **fibers)
         print(json.dumps(dict(crossings=int(len(crossings['row'])),
