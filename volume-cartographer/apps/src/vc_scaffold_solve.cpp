@@ -419,6 +419,7 @@ int run(const std::string& configPath)
     std::optional<ScaffoldSignOptions> signOptions;
     std::optional<ScaffoldNormals> normals;
     std::vector<ScaffoldEvent> events;
+    std::int64_t distanceOverrides = 0;
     ScaffoldEventReport eventReport;
     ScaffoldMeasuredReport measuredReport;
     ScaffoldSignResult signs;
@@ -580,6 +581,18 @@ int run(const std::string& configPath)
         normalSeconds = seconds(started);
         started = Clock::now();
         events = scaffoldEvents(graph, geometry, *normals, *eventOptions, distances, eventReport);
+        // constraints.distance_override: {"crossing": [...], "distance": [...]} - separations in turns that
+        // replace those crossings' measured ones, as the traced volume's distance_override does for its rows.
+        if (const auto section = cfg.value("constraints", Json::object()); section.contains("distance_override")) {
+            const auto file = readJson(section.at("distance_override").get<std::string>());
+            const auto names = file.at("crossing").get<std::vector<std::string>>();
+            const auto values = file.at("distance").get<std::vector<double>>();
+            if (names.size() != values.size())
+                throw std::invalid_argument("constraints.distance_override: crossing and distance differ in length");
+            std::unordered_map<std::string, double> stated;
+            for (std::size_t i = 0; i < names.size(); ++i) stated.emplace(names[i], values[i]);
+            distanceOverrides = std::int64_t(overrideScaffoldEventDistances(events, stated));
+        }
         eventSeconds = seconds(started);
         started = Clock::now();
         facingReport = vc::fiber_graph::scaffoldFaceApprovedNormals(graph, geometry, *normals, events, *normalOptions,
@@ -921,6 +934,7 @@ int run(const std::string& configPath)
                                    {"enclosure_one_sided", measuredReport.enclosureOneSided},
                                    {"enclosure_contradictory", measuredReport.enclosureContradictory},
                                    {"enclosure_nonunique", measuredReport.enclosureNonunique}};
+        summary["measured"]["distance_overrides"] = distanceOverrides;
         summary["constraint_approvals"] = Json{{"rows", approvalReport.rows},
                                                {"live", approvalReport.live},
                                                {"approved", approvalReport.approved},
@@ -1137,8 +1151,9 @@ int run(const std::string& configPath)
     }
     const double reportSeconds = seconds(reportStarted) - persistSeconds;
     const auto filesStarted = Clock::now();
-    // crossings_output: every measured crossing as measured (no calibration) with its signed order and
-    // transport, and every constraint of the solve - what a calibration of the separations is fitted on.
+    // crossings_output: every measured crossing as measured (no calibration) with its identity, signed order
+    // and transport, every constraint of the solve, and the fibers' resampled lines the arcs run along - what
+    // a calibration of the separations is fitted on and a classifier of them reads.
     if (cfg.contains("crossings_output") && measure) {
         const auto readouts = scaffoldEventReadouts(graph, geometry, events, signs.sign, *measuredOptions);
         Json rows = Json::array();
@@ -1146,7 +1161,7 @@ int run(const std::string& configPath)
             const auto& event = events[i];
             const auto& readout = readouts[i];
             if (!readout.states) continue;
-            rows.push_back({{"event", i}, {"a", graph.fibers[std::size_t(event.a)].uuid},
+            rows.push_back({{"event", i}, {"crossing", event.crossing}, {"a", graph.fibers[std::size_t(event.a)].uuid},
                             {"b", graph.fibers[std::size_t(event.b)].uuid}, {"arc_a", event.arcA}, {"arc_b", event.arcB},
                             {"point_a", event.pointA}, {"point_b", event.pointB},
                             {"distance", std::isfinite(event.distance) ? Json(event.distance) : Json()},
@@ -1162,8 +1177,22 @@ int run(const std::string& configPath)
                                    {"b", graph.fibers[std::size_t(constraint.b)].uuid}, {"target", constraint.target},
                                    {"step", constraint.step}, {"weight", constraint.weight}, {"event", constraint.event},
                                    {"link", constraint.link}});
+        Json fibers = Json::array();
+        const auto& packed = geometry.packed();
+        for (std::size_t fiber = 0; fiber < graph.fibers.size(); ++fiber) {
+            const auto [first, last] = packed.pointRange(std::int64_t(fiber));
+            Json points = Json::array(), arcs = Json::array();
+            for (auto point = first; point < last; ++point) {
+                points.push_back(packed.point(point));
+                arcs.push_back(geometry.arcs()[std::size_t(point)]);
+            }
+            fibers.push_back({{"id", graph.fibers[fiber].uuid},
+                              {"family", int(graph.fibers[fiber].family)},
+                              {"points", std::move(points)}, {"arcs", std::move(arcs)}});
+        }
         writeJson(cfg.at("crossings_output").get<std::string>(),
-                  Json{{"crossings", std::move(rows)}, {"constraints", std::move(constraints)}});
+                  Json{{"crossings", std::move(rows)}, {"constraints", std::move(constraints)},
+                       {"fibers", std::move(fibers)}});
     }
     if (cfg.contains("windings_output")) {
         Json windings{{"ids", Json::array()}, {"family", Json::array()}, {"selected_winding", Json::array()},

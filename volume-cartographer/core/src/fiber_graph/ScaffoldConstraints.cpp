@@ -1003,6 +1003,21 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph& gra
     return readouts;
 }
 
+std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent> events,
+                                           const std::unordered_map<std::string, double>& distances)
+{
+    for (const auto& [crossing, distance] : distances)
+        if (!std::isfinite(distance) || distance < 0)
+            throw std::invalid_argument("scaffold constraints: an overriding distance must be finite and >= 0");
+    std::size_t replaced = 0;
+    for (auto& event : events)
+        if (const auto found = distances.find(event.crossing); found != distances.end()) {
+            event.distance = found->second;
+            ++replaced;
+        }
+    return replaced;
+}
+
 std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(std::span<const ScaffoldEvent> events,
                                                          std::span<const objects::FiberConstraintApproval> rows,
                                                          ScaffoldApprovalReport& report)

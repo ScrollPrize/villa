@@ -1535,3 +1535,19 @@ TEST_CASE("a stretch ties a violated constraint to other crossings of its fiber"
     REQUIRE(suspects.size() == 1);
     CHECK(suspects[0].constraints == 3);
 }
+
+TEST_CASE("a distance override replaces the separation of the crossings it names")
+{
+    std::vector<vc::fiber_graph::ScaffoldEvent> events(3);
+    events[0].crossing = "first";
+    events[0].distance = 0.4;
+    events[1].crossing = "second";
+    events[2].crossing = "third";
+    events[2].distance = 2.2;
+    CHECK(vc::fiber_graph::overrideScaffoldEventDistances(events, {{"first", 1.5}, {"second", 0.5}, {"absent", 2.5}}) == 2);
+    CHECK(events[0].distance == 1.5);
+    CHECK(events[1].distance == 0.5);
+    CHECK(events[2].distance == 2.2);
+    CHECK_THROWS_AS(vc::fiber_graph::overrideScaffoldEventDistances(events, {{"first", -1.0}}), std::invalid_argument);
+    CHECK(events[0].distance == 1.5);
+}

@@ -32,6 +32,8 @@
 #include <optional>
 #include <limits>
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vc::fiber_graph {
@@ -374,6 +376,14 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, co
                                                         std::span<const ScaffoldEvent>,
                                                         std::span<const std::int64_t> normalSign,
                                                         const ScaffoldMeasuredOptions&);
+
+// Replaces the measured separation (turns) of the crossings `distances` names
+// by their identity, e.g. with a classifier's distances: what the traced
+// volume's distance_override does for the rows of its constraint graph. The
+// fiber outside still comes from the normals. Returns the crossings replaced;
+// throws std::invalid_argument for a distance that is not finite and >= 0.
+std::size_t overrideScaffoldEventDistances(std::span<ScaffoldEvent>,
+                                           const std::unordered_map<std::string, double>& distances);
 
 struct ScaffoldApprovalReport {
     std::int64_t rows = 0, live = 0, approved = 0;
