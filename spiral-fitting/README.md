@@ -4,6 +4,31 @@ Code and helpers to fit a canonical Archimedean spiral to deformed scrolls.
 `spiral_service.py` hosts one persistent interactive fit session over HTTP for
 the VC3D Spiral workspace; `fit_spiral.py` is the underlying fitter.
 
+## Citing
+
+If you use spiral fitting in academic work, please cite both of the following:
+
+```bibtex
+@misc{angelotti2026complete,
+  title         = {Complete virtual unwrapping and reading of a rolled Herculaneum papyrus},
+  author        = {Angelotti, Giorgio and Parsons, Stephen and Nicolardi, Federica and Nader, Youssef and Johnson, Sean and Josey, David and Henderson, Paul and Schilling, Hendrik and Rudolph, Johannes and McDonald, Forrest and Rafael Dal Pr{\'a}, Elian and Tafforeau, Paul and Mirone, Alessandro and Parker, C. Seth and Posma, Jan Paul and Kyles, Benjamin and Vergara, Claudio and Lavorante, Alessia and Villa, Rossella and Robustelli, Maria Chiara and D'Angelo, Marzia and Del Mastro, Gianluca and McOsker, Michael and Fleischer, Kilian and Chapman, Christy and Friedman, Nat and Seales, W. Brent},
+  year          = {2026},
+  eprint        = {2606.29085},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2606.29085}
+}
+```
+
+```bibtex
+@inproceedings{henderson2026spiral,
+  title     = {Virtually Unrolling the Herculaneum Papyri by Diffeomorphic Spiral Fitting},
+  author    = {Henderson, Paul},
+  booktitle = {Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2512.04927}
+}
+```
+
 ## Running the object-store workflow
 
 Use VC3D and the Spiral service from the same checkout: the store-location
@@ -380,7 +405,7 @@ to update a store; edit objects through the store's API instead.
 
 The command-line fit reads its inputs from the store named by `--object-store`
 (required: a store file, or the endpoint of the `vc_object_server` serving one,
-`http://host:port` or `ssh://host:port`; the config keys `object_store_location`,
+`https://host:port` or `ssh://host:port`; the config keys `object_store_location`,
 `object_store_author` and `object_store_link_timeout_s` are set from the command
 line, and `FIT_SPIRAL_CONFIG_OVERRIDES` cannot name them). A served store links
 on its server, so `--object-store-link-timeout` must cover the longest link
@@ -872,9 +897,9 @@ authenticated HTTP protocol:
   tunnel, reads the service's auto-generated API key over SSH, and attaches to
   a persistent loopback service you start on the host. VC3D never starts the
   service on a remote host.
-- **Remote (LAN)** — direct HTTP on a trusted network, authenticated with the
-  service's auto-generated API key. No reverse proxies, VPNs, or manual
-  tunnels are ever required.
+- **Remote (LAN)** — direct HTTPS through a TLS reverse proxy, authenticated with the
+  service's auto-generated API key. An HTTP-only deployment should use
+  the SSH profile instead.
 
 In every mode the service — not the client — owns the host paths: it is
 launched with `--object-store` (patches, point collections, fibers, tracks and
@@ -1245,23 +1270,18 @@ restarts the remote service and reconnects automatically. The service replaces
 its own process in place, so a containing `tmux` session remains alive and an
 attached terminal is not disconnected.
 
-### Trusted-LAN flow (direct HTTP)
+### Direct HTTPS flow
 
-```sh
-python spiral_service.py --bind 0.0.0.0 --port 8765 \
-    --object-store /data/scrolls/s1.vcobj \
-    --output /data/spiral-output/s1
-```
+The Python service speaks HTTP. Keep it bound to loopback (the default) and put
+an HTTPS reverse proxy on the same machine in front of it. Configure the proxy
+with a trusted certificate and support for the service's streaming responses.
+Create a *Remote (LAN)* profile with the proxy's `https://` URL and HTTPS port,
+and copy the API key printed at service startup into the API key field. A direct
+remote `http://` profile is rejected before sending the key.
 
-Copy the API key printed at startup into the *Remote (LAN)* profile's API key
-field (or export `SPIRAL_API_KEY` before starting VC3D). A non-loopback bind
-always requires an API key (auto-generated when absent).
-
-**Plaintext-HTTP risk note:** direct HTTP is not encrypted — on-path observers
-can read the API key and the transferred data, so use it only on networks the
-operator trusts. Over the internet, use an SSH profile instead. HTTPS
-endpoints behind an existing TLS proxy also work; VC3D uses normal system CA
-validation and never ignores certificate errors.
+If no TLS proxy is configured, use *Remote (SSH)* instead; VC3D manages an
+encrypted forward to the service's loopback HTTP port. HTTP on `127.0.0.1`,
+`localhost`, or `::1` remains supported for local services and SSH forwards.
 
 ### API key file
 

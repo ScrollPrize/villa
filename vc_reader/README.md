@@ -15,14 +15,29 @@ training pipelines; its Zarr reader and transforms also work with your own data.
   transforms to 2D or 3D inputs while keeping images and labels aligned.
   `CudaLoader` adds GPU transforms and prefetching to a PyTorch DataLoader.
 
+CPU point metadata can share image geometry without allocating an image:
+
+```python
+from vc_reader import transforms as A
+
+geometry = A.Pipeline([A.Transpose(order="xyz"), A.Flip(axes="z", p_axis=1)],
+                      targets={"points": A.Points()})
+mapped = geometry.map_points({"points": points}, shape=(128, 128, 128), seed=42)
+```
+
+`map_points()` uses native geometry for Flip, Rotate90, Transpose, CropPad and
+Affine, with the same seed semantics as CPU/CUDA image processing. Point arrays
+stay on CPU and preserve their NumPy or Torch container type. Label targets use
+nearest-neighbor geometry; image intensity transforms do not change labels.
 
 ### Volume metadata
 
 Opening a volume also gathers what is known about it, from the store's `meta.json` /
 `metadata.json` and the Open Data catalog, merged into one value per field (the store's
-own documents win). Remote stores do this on first open only; the result is kept with
-the volume in the disk cache. `ZarrReader.open(url, refresh=True)` reads both sources again
-and replaces it.
+own documents win). A remote store's files are read once and then come from the disk
+cache, like its chunks; the merged result is computed from them and from the catalog's
+cache and is stored nowhere of its own. A store never changes; the catalog does and is
+refreshed as a catalog (`Catalog.load(..., refresh=True)`).
 
 ```python
 volume = ZarrReader.open(url, level=2, cache_dir=cache)
@@ -78,8 +93,10 @@ entry points, so also search `include/vc_reader/` before concluding something is
 | List S3 prefixes; URL helpers | `zarr.hpp`: `zarr::listChildren`, `listObjects`, `listPage`, `isRemote`, `httpUrl`, `s3Location`, `levelGroupLocation`; `s3_listing.hpp`: `s3::listUrl`, `parseListPage` | `zarr/access.cpp`, `s3_listing.cpp` | `ObjectStore`, `reader/auth.py` |
 | SFTP sessions, pooled fetches, directory listing; owned SSH forwards to hosted services | `sftp.hpp`: `sftp::Session`, `Fetcher`, `Url`, `setAuthenticator`, `Forward`, `parseForwardUrl` | `sftp/` | through any `sftp://` location; `SshForward` |
 | Prefill array chunks or download a remote prefix through the existing disk caches, with progress and cancellation | `cache.hpp`: `cache::prefill`, `cache::downloadPrefix` | `cache.cpp` | `ZarrReader.prefill`, `ZarrReader.prefill_chunks`, `_reader.download_prefix`, `_reader.CacheCancellation` |
-| Decoded chunk memory cache; optional available-memory budget and shared channel-selective caching/decoding | `array.hpp`: `MemoryCache::automatic`, `Array::request_channel_cache`, `read_many` | `memory_cache.hpp`, `channel_policy.hpp`, `channel_decode.hpp`, `lru.hpp` | `MemoryCache("auto")`, `ZarrReader.request_channel_cache`, `read_many` |
-| Disk caches: budgets, cache discovery, VC3D cache roots and leases, low-disk handling | `zarr.hpp`: `zarr::openLayers`, `diskBudget`, `decodedCachePath`, `vc3dConfigDirectory`, `vc3dCacheRoot`, `selectedVc3dCacheRoot`, `vc3dVolumeId`, `createVc3dVolumeDir`, `Vc3dLease`, `LowDiskSpace` | `zarr/layers.cpp`, `disk_budget.cpp`, `disk_cache.hpp`, `write_behind.hpp` | `reader/disk_cache.py` |
+| Live read activity of a set of arrays: network requests started and in flight, disk reads completed and in progress | `activity.hpp`: `ActivityMeter`, `NetworkActivity`, `DiskActivity`; `zarr.hpp`: `OpenOptions::activity` | `array.hpp`, `zarr_storage.hpp` | `_reader.ActivityMeter`, `OpenOptions.activity` |
+| Decoded chunk memory cache; optional available-memory budget and shared channel-selective caching/decoding; resizing a fixed budget | `array.hpp`: `MemoryCache::automatic`, `MemoryCache::set_max_bytes`, `Array::request_channel_cache`, `read_many` | `memory_cache.hpp`, `channel_policy.hpp`, `channel_decode.hpp`, `lru.hpp` | `MemoryCache("auto")`, `MemoryCache.set_max_bytes`, `ZarrReader.request_channel_cache`, `read_many` |
+| The caches of a process: one memory cache, created on first use, and the disk cache directory of remote sources, both set by the application or tool | `cache.hpp`: `cache::processMemoryCache`, `configureProcessCaches`, `ProcessCacheSettings`, `processCacheRoot`, `processMemoryCacheCreated` | `cache.cpp` | `_reader.process_memory_cache`, `_reader.configure_process_caches`, `_reader.process_memory_cache_created` |
+| Disk caches: budgets, cache discovery, VC3D's cache root, low-disk handling; a remote store's chunks and files (Zarr documents, sidecars) kept once read, in one folder per node | `zarr.hpp`: `zarr::openLayers`, `diskBudget`, `decodedCachePath`, `vc3dConfigDirectory`, `vc3dCacheRoot`, `selectedVc3dCacheRoot`, `vc3dVolumeId`, `LowDiskSpace` | `zarr/layers.cpp`, `zarr/source_documents.cpp`, `disk_budget.cpp`, `disk_cache.hpp`, `write_behind.hpp` | `reader/disk_cache.py` |
 | Write arrays (v2/v3, shards, local or S3), attributes, groups, inventories | `zarr_write.hpp`: `zarr::Writer`, `createGroup`, `removeNode`, `nodeChildren`, `readAttributes`, `writeAttributes`, `inventory`, `atomicWrite`, `compressBytes`, `decompressBytes`, `decompressZstdFrame` | `zarr/writer.cpp` | `reader/writer.py`: `ZarrWriter`, `create_group`, `zarr_inventory`, `atomic_write`, `compress_bytes`, `decompress_bytes`, `decompress_zstd_frame` |
 | Object store over a local directory or S3 prefix | `zarr_write.hpp`: `zarr::Store` | `zarr/store.cpp` | `ObjectStore` |
 | Build pyramids and OME multiscales metadata | `zarr_write.hpp`: `zarr::writePyramid`, `writePyramidLevel`, `createPyramidLevels`, `omeMultiscales` | `zarr/pyramid.cpp` | `write_pyramid`, `write_pyramid_level`, `create_pyramid_levels`, `ome_multiscales` |
@@ -95,6 +112,7 @@ For opt-in memory-pressure-aware budgets and selective compound-channel reads, s
 | Read TIFF, PNG or JPEG, whole, by page or windowed; memory-map a TIFF | `source_reader.hpp`: `sources::imageSource`, `readImage`, `readImagePage`, `tiffMapping`, `ImageFile` | `sources/image_file.cpp`, `sources/source_reader.cpp` | `images.py`: `read`, `open`, `memmap` |
 | Write TIFF, PNG or JPEG atomically; encode to memory | `image_write.hpp`: `sources::writeTiff`, `TiffWriter`, `writeImage`, `encodePng`, `encodeJpeg` | `sources/image_write.cpp`, `sources/image_encode.cpp` | `images.py`: `write_tiff`, `TiffWriter`; `write_image`, `encode_png`, `encode_jpeg` |
 | Crops of any Zarr, image or stack source, with exact encodings and decode budgets | `source_reader.hpp`: `sources::SourceReader`, `DecodedCache`, `EncodedFiles` | `sources/source_reader.cpp`, `sources/caches.cpp` | `reader/source_reader.py`, `reader/decoded_cache.py` |
+| Byte ranges of one local or remote file without downloading it whole, pinned to one object version | `source_reader.hpp`: `sources::EncodedFiles::readRanges` | `sources/caches.cpp` | — |
 | Aligned multi-target reads in a reference grid; flattened image and label pairs | `aligned_reader.hpp`: `sources::SampleReader`, `PairedReader` | `sources/aligned_reader.cpp` | `sampling.py`: `open_sample`; `paired.py`: `PairedReader` |
 
 ### Surfaces and tifxyz
@@ -105,7 +123,7 @@ For opt-in memory-pressure-aware budgets and selective compound-channel reads, s
 | Write tifxyz with channels and rollback | `tifxyz.hpp`: `tifxyz::write`, `WriteOptions`, `Channel` | `tifxyz/tifxyz.cpp` | `tifxyz.write` |
 | In-memory surface: bounds, retargeting to another level, positions, normals and tangents | `tifxyz.hpp`: `tifxyz::Surface` | `tifxyz/tifxyz.cpp` | `tifxyz.Surface` |
 | Bilinear or bicubic Hermite interpolation of a vertex grid, with normals and tangents | `grid.hpp`: `grid::Surface`, `resample`, `pointsAt`, `snapshot`, `Raster`, `Interpolation` | `grid/grid.cpp`, `grid/points.hpp` | `tifxyz.Surface.resample`, `.points_at` |
-| Sample a volume along a surface or plane: layers along the normal, pyramid fallback, cache-only reads, masks; scalar CZYX channel views (CPU and uint8 CUDA, shared packed chunk cache) | `grid.hpp`: `grid::sample`, `Request`, `Level` (`channel` for CZYX), `Plane`, `Points`, `levelFromMap` | `grid/grid.cpp`, `grid/level_map.hpp`, `grid/kernels.cu` | `grid.sample_grid` (every request field); `GridLevel.channel`; `ZarrReader.cuda(channel=…)`; `SampleReader.render_surface`; prepared per-pixel XYZ/directions: `ZarrReader.render_points` |
+| Sample a volume along a surface or plane: layers along the normal, pyramid fallback, cache-only reads, masks, whether each value read only in-volume voxels (`reportInside`); scalar CZYX channel views (CPU and uint8 CUDA, shared packed chunk cache) | `grid.hpp`: `grid::sample`, `Request`, `Level` (`channel` for CZYX), `Plane`, `Points`, `levelFromMap` | `grid/grid.cpp`, `grid/level_map.hpp`, `grid/kernels.cu` | `grid.sample_grid` (every request field except `reportInside`, which is C++ only); `GridLevel.channel`; `ZarrReader.cuda(channel=…)`; `SampleReader.render_surface`; prepared per-pixel XYZ/directions: `ZarrReader.render_points` |
 | Reduce layers to one value per pixel: mean, max, min, median, min-abs, alpha, Beer-Lambert | `composite.hpp`: `composite::reduce` | `composite/` | `_reader.composite_reduce` |
 | Render surface layers; project a label patch into CT | `aligned_reader.hpp`: `sources::SampleReader`, `SurfaceProjection` | `sources/surface_reader.cpp`, `projection/` | `SampleReader.render_surface`, `.project_surface`, `.iter_project_surface` |
 
@@ -176,10 +194,11 @@ integer writes. All these operations use float32 on CPU and CUDA.
 | Need | C++ API | Implementation | Python |
 | --- | --- | --- | --- |
 | Augmentation and processing pipelines with seeded replay, on CPU or CUDA ([catalog](#transforms)) | `transforms.hpp`: `transforms::Pipeline`, `Op`, `Sample`, `Plan`, `save_plan`, `load_plan` | `transforms/pipeline.hpp`, `transforms/ops/`, `transforms/cpu/`, `transforms/cuda/` | `vc_reader.transforms` |
-| Device buffers, streams, resident pipelines and batches; how much freed memory the default CUDA pool keeps (all, by default) | `cuda.hpp`: `transforms::cuda::begin_device`, `run_device`, `run_batch`; `cuda_available.hpp`: `cuda::available` | `cuda_buffer.hpp`, `cuda_stream.hpp`, `cuda_pool.hpp`, `transforms/cuda/device_run.hpp` | `cuda.py`: `DeviceArray`, `is_available`, `asarray`, `wrap`, `set_pool_release_threshold`, `pool_release_threshold` |
+| Device buffers, streams, resident pipelines and batches; how much freed memory the default CUDA pool keeps (all, by default) | `cuda.hpp`: `transforms::cuda::begin_device`, `run_device`, `run_batch`; `cuda_available.hpp`: `cuda::available` | `cuda_buffer.hpp`, `cuda_stream.hpp`, `cuda_pool.hpp`, `transforms/cuda/device_run.hpp` | `cuda.py`: `DeviceArray`, `is_available`, `asarray`, `wrap`, `set_pool_release_threshold`, `pool_release_threshold`, `pool_stats` |
 | PyTorch GPU transforms and prefetching; masked normalization; differentiable structure tensors | `transforms.hpp`: `StructureTensor` (component cotangent via `gradient`) | `transforms/` | `torch.py`: `CudaLoader`, `structure_tensor`; direct calls `A.Normalize(...).batch` |
 | Pavel/Gaussian structure components, directions; Euclidean distances; Hessian ridge responses | `transforms.hpp`: `StructureTensor`, `DistanceTransform`, `Ridges` | `transforms/cpu/`, `transforms/cuda/` | `transforms.StructureTensor`, `DistanceTransform`, `Ridges` |
 | Coherence-enhancing diffusion of a single image or volume, on CPU or CUDA | `transforms.hpp`: `CoherenceEnhancingDiffusion` | `transforms/cpu/coherence_enhancing_diffusion.hpp`, `transforms/cuda/coherence_enhancing_diffusion.cu` | `transforms.CoherenceEnhancingDiffusion` |
+| Self-supervised patch-lattice views: 48 signed axis orientations, token support, teacher/student crop placement, oriented token correspondence, random or 3D multiblock token masks, masked-cell fill. Support, correspondence and fill run on CPU or CUDA; placement and masks are sequential host code | `views.hpp`: `views::orientation`, `drawOrientations`, `tokenSupport`, `planViewSets`, `correspondence`, `patchMasks`, `maskPatchCells`, `views::cuda::` | `views/` | `views.py`: `orientation`, `draw_orientations`, `token_support`, `plan_view_sets`, `correspondence`, `patch_masks`, `mask_patch_cells` |
 
 ### Shared primitives
 
@@ -189,6 +208,7 @@ included as `vc_reader/native/<file>`. They have no stability guarantee beyond t
 | Need | File |
 | --- | --- |
 | Tie rules for rounding coordinates and values | `rounding.hpp` |
+| Counter-based SplitMix64 stream for seeded draws on CPU and CUDA | `splitmix.hpp` |
 | Bilinear, trilinear and masked interpolation; corner weights | `sampling_math.hpp`, `sample_point.hpp` |
 | Numpy typestrs and element types; encoding element values | `element_type.hpp`, `element_value.hpp` |
 | Symmetric eigendecomposition | `symmetric_eigen.hpp` |
@@ -465,6 +485,9 @@ Rotate, translate and scale the volume, applying the same geometry to images and
 
 ```python
 A.Affine(degrees=5, translate=2, scale=0.95)
+# Resize each spatial axis with voxel-center alignment (Y,X or Z,Y,X).
+A.Affine(shape=target_shape, border=True,
+         scale_factors=[out / size for out, size in zip(target_shape, input_shape)])
 ```
 
 | CPU | CUDA uploaded | CUDA resident | Uploaded speedup | Resident speedup |
@@ -758,6 +781,21 @@ A.FDA(reference=reference, blend=1, fraction=0.1)
 | Z slice · YX plane | Y slice · ZX plane | X slice · ZY plane |
 | :---: | :---: | :---: |
 | [![FDA: original and transformed Z slices](docs/transforms/previews/FDA-z.webp)](docs/transforms/previews/FDA-z.webp) | [![FDA: original and transformed Y slices](docs/transforms/previews/FDA-y.webp)](docs/transforms/previews/FDA-y.webp) | [![FDA: original and transformed X slices](docs/transforms/previews/FDA-x.webp)](docs/transforms/previews/FDA-x.webp) |
+
+A named reference target supports a different style crop per sample, including
+CUDA tensors passed to `Pipeline.batch()`:
+
+```python
+pipeline = A.Pipeline(
+    [A.FDA("style", blend=(0.1, 0.3), fraction=0.05, on="image")],
+    targets={"image": A.Image(valid=None), "style": A.ScalarField()},
+    backend="cuda",
+)
+result = pipeline.batch({"image": crops, "style": reference_crops}, seeds=seeds)
+```
+
+Spatial dimensions must match; reference channels must be one or match the image.
+`on="image"` keeps the reference unchanged. CUDA references stay on device.
 
 </details>
 
@@ -1199,6 +1237,12 @@ A.PixelDistributionAdaptation(reference=reference, blend=1, mode='standard')
 | Z slice · YX plane | Y slice · ZX plane | X slice · ZY plane |
 | :---: | :---: | :---: |
 | [![PixelDistributionAdaptation: original and transformed Z slices](docs/transforms/previews/PixelDistributionAdaptation-z.webp)](docs/transforms/previews/PixelDistributionAdaptation-z.webp) | [![PixelDistributionAdaptation: original and transformed Y slices](docs/transforms/previews/PixelDistributionAdaptation-y.webp)](docs/transforms/previews/PixelDistributionAdaptation-y.webp) | [![PixelDistributionAdaptation: original and transformed X slices](docs/transforms/previews/PixelDistributionAdaptation-x.webp)](docs/transforms/previews/PixelDistributionAdaptation-x.webp) |
+
+`reference` can also name a sample target, as in
+`A.PixelDistributionAdaptation("style", blend=(0.1, 0.3), on="image")`.
+Declare `style` as `ScalarField()` and pass a crop with matching spatial shape
+and one or matching image channels. CPU and CUDA support named references;
+`Pipeline.batch()` keeps CUDA reference crops and their statistics on device.
 
 </details>
 
@@ -1703,6 +1747,19 @@ To validate these APIs against an existing local build (no installation):
 AGENTS_AGENT_MODE=1 CCACHE_DISABLE=1 cmake --build vc_reader/build-native-cuda --target _transforms _reader _catalog -j 2
 AGENTS_AGENT_MODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 VC_READER_BUILD_DIR="$PWD/vc_reader/build-native-cuda" vesuvius/.venv/bin/python -m pytest vc_reader/tests/test_image_processing.py
 ```
+
+To run the whole Python suite, run it in parallel with
+[pytest-xdist](https://pypi.org/project/pytest-xdist/) (`pip install pytest-xdist`);
+each test uses its own temporary directories and loopback servers:
+
+```bash
+VC_READER_BUILD_DIR="$PWD/vc_reader/build-native" python -m pytest vc_reader/tests -n 32
+```
+
+With `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` add `-p xdist`. On a 240-core host the
+652 tests took 51 s with 64 workers against 169 s serially (one run each);
+`-n auto` starts one worker per core, 240 there, and took 110 s. Name a worker
+count such as 32, all the more on a shared machine.
 
 Run these commands from the monorepo root, substituting your existing CMake
 build and Python environment. Tests cover forward values, gradients, EDT edge

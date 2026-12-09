@@ -25,6 +25,8 @@ struct VertexDelta
     cv::Mat previousMask;
     uint8_t previousExclusion{0};
     std::optional<cv::Vec3f> previousHiddenWorld;
+    // Tracer inpaint's support flag, cleared when the vertex is edited.
+    uint8_t previousInpaintSupport{0};
 };
 
 class UndoHistory

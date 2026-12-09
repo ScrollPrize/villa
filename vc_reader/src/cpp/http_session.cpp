@@ -21,4 +21,11 @@ Response Session::request(const char* method, const std::string& url, std::strin
     return result;
 }
 
+long Session::get_stream(const std::string& url, std::function<void()> reset,
+                         std::function<void(const char*, std::size_t)> write,
+                         const Headers& headers, long bodyStatus)
+{
+    return impl_->client.get_stream(url, std::move(reset), std::move(write), headers, bodyStatus).status;
+}
+
 } // namespace vcr::http

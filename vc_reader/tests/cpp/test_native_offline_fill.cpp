@@ -45,7 +45,7 @@ int main()
         spec.chunks = {4, 4, 4};
         spec.fill = {7};
         spec.identity = "remote";
-        spec.layers = {{"decoded", cache.string(), "", "", false}};
+        spec.layers = {{"decoded", cache.string(), "", false}};
         spec.remote_url = "http://127.0.0.1:9/never-fetched";  // nothing listens: a fetch fails
         spec.http.retries = 0;
         spec.offline = true;
@@ -86,7 +86,7 @@ int main()
         local.chunks = spec.chunks;
         local.fill = spec.fill;
         local.identity = store.string();
-        local.layers = {{"array", store.string(), "", "", false}};
+        local.layers = {{"array", store.string(), "", false}};
         write_chunk(store, "0.0.0", 1);
         vcr::Array localArray(local, std::make_shared<vcr::MemoryCache>(1 << 20));
         const auto result = vcr::cache::prefill(localArray, std::vector<vcr::Index>{{0, 0, 0}, {0, 0, 2}});

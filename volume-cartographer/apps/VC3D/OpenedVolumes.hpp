@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DataActivity.hpp"
+
 #include <vc_reader/zarr.hpp>
 
 #include <algorithm>
@@ -18,7 +20,10 @@ class Volume;
 namespace vcr::reader_cuda { class Reader; class Pool; }
 
 // The pyramid levels of volumes that VC3D's tools sample, each opened once and
-// shared, holding their decoded chunks in one memory cache.
+// shared. Their decoded chunks are held in the process memory cache
+// (vcr::cache::processMemoryCache), which every volume and Lasagna dataset
+// reads through; CState sets its budget
+// from the RAM cache setting before the first volume is read.
 class OpenedVolumes {
 public:
     struct Level {
@@ -33,7 +38,7 @@ public:
     // gpuCacheBytes > 0 samples on the GPU, keeping up to that many bytes resident in
     // one device cache that every level of every volume shares, as the memory cache
     // (builds with CUDA, when a device is present).
-    explicit OpenedVolumes(std::size_t cacheBytes, std::size_t gpuCacheBytes = 0);
+    explicit OpenedVolumes(std::size_t gpuCacheBytes = 0);
 
     // Working level `level` of `volume` (physical level level + baseScaleLevel()),
     // opened on first use. Map volume coordinates to the level's indices with
@@ -55,7 +60,7 @@ public:
     struct CacheStats {
         std::size_t bytes = 0, capacity = 0;
     };
-    // The decoded bytes the shared memory cache holds, and its limit.
+    // The decoded bytes the process memory cache holds, and its limit.
     CacheStats cacheStats() const { return {cache_->nbytes(), cache_->max_bytes()}; }
     struct TransferStats {
         std::uint64_t chunks = 0, bytes = 0;
@@ -72,14 +77,29 @@ public:
     };
     std::vector<OfflineMisses> offlineMisses();
 
+    // Which data stream each project volume belongs to (by Volume::id()); a
+    // volume not listed is raw. A level is opened with its stream's activity
+    // meter, so a volume whose stream changes is opened anew on its next use
+    // while current holders keep their arrays. Published from the GUI thread
+    // whenever the project's volumes, their tags or its datasets change; read
+    // under this object's own lock, so workers never touch project state.
+    void setVolumeStreams(std::shared_ptr<const vc3d::VolumeStreams> streams);
+
 private:
     std::shared_ptr<vcr::zarr::OpenedArray> open(const Volume& volume, int physical);
 
     std::mutex mutex_;
-    std::shared_ptr<vcr::MemoryCache> cache_;
+    std::shared_ptr<vcr::MemoryCache> cache_;  // the process memory cache
     std::size_t gpuCacheBytes_ = 0;
     std::shared_ptr<vcr::reader_cuda::Pool> gpuPool_;  // before readers_: they release into it
-    std::map<std::pair<std::string, int>, std::shared_ptr<vcr::zarr::OpenedArray>> levels_;  // (location, level)
+    std::shared_ptr<const vc3d::VolumeStreams> streams_;
+    struct LevelKey {
+        std::string location;
+        int level = 0;  // physical pyramid level
+        vc3d::DataStream stream = vc3d::DataStream::Raw;
+        auto operator<=>(const LevelKey&) const = default;
+    };
+    std::map<LevelKey, std::shared_ptr<vcr::zarr::OpenedArray>> levels_;
     std::map<std::pair<const vcr::Array*, std::optional<std::int64_t>>, std::shared_ptr<vcr::reader_cuda::Reader>> readers_;
     std::map<std::pair<std::string, int>, Pyramid> pyramids_;  // (location, working base): levels are renumbered from the base
 };

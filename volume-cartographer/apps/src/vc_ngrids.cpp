@@ -34,6 +34,13 @@
 #include "vc/core/util/QuadSurface.hpp"
 #include "vc/core/util/SparseChunkSpool.hpp"
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <random>
+#include <sstream>
+
 namespace fs = std::filesystem;
 namespace po = boost::program_options;
 
@@ -274,8 +281,80 @@ static CropBox3i crop_from_args(const std::vector<int>& v) {
     return c;
 }
 
+// A private file of this run's own, beside `target`: created exclusively (an
+// existing file of that name, anyone's, is never truncated or taken over),
+// readable by its owner only, and removed by this object.
+class PrivateFile {
+public:
+    PrivateFile(const fs::path& target, const std::string& role)
+    {
+        std::random_device rd;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            char suffix[24];
+            std::snprintf(suffix, sizeof suffix, "%08x%08x", rd(), rd());
+            fs::path candidate = target;
+            candidate += "." + role + ".tmp." + suffix;
+#ifndef _WIN32
+            const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                throw std::runtime_error("Failed to create " + candidate.string() + ": " + std::strerror(errno));
+            }
+            ::close(fd);
+#else
+            std::error_code ec;
+            if (fs::exists(candidate, ec)) continue;
+            std::ofstream(candidate, std::ios::out | std::ios::trunc);
+#endif
+            path_ = std::move(candidate);
+            return;
+        }
+        throw std::runtime_error("Failed to create a temporary file beside " + target.string());
+    }
+    PrivateFile(const PrivateFile&) = delete;
+    PrivateFile& operator=(const PrivateFile&) = delete;
+    ~PrivateFile()
+    {
+        std::error_code ec;
+        fs::remove(path_, ec);  // this run's own file: created exclusively above
+    }
+    const fs::path& path() const { return path_; }
+
+private:
+    fs::path path_;
+};
+
+// Copies a whole text file onto `out` (both in text mode, so line endings
+// come out as main wrote them, on Windows too); an empty one adds nothing
+// (inserting an empty stream buffer would set failbit). Throws when a read or
+// write fails.
+static void append_file(std::ostream& out, const fs::path& from)
+{
+    std::ifstream in(from, std::ios::in);
+    if (!in) throw std::runtime_error("Failed to open " + from.string() + " for reading");
+    std::vector<char> buffer(1 << 20);
+    while (in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        if (in.bad()) throw std::runtime_error("Failed to read " + from.string());
+        if (in.gcount() > 0) out.write(buffer.data(), in.gcount());
+        if (!out) throw std::runtime_error("Failed to write while copying " + from.string());
+    }
+}
+
+// Writes a PLY as main always did: its header and vertices straight into
+// `path`, its edges spooled to a private file and appended at the end, so a
+// PLY takes no more disk than the file itself and its edges, and `path` keeps
+// the access it had (or, new, gets what its directory gives a new file). A
+// write that fails is reported. Callers that read normal grids check their
+// reads before they start one (a failed read must not replace a PLY).
 struct PlyWriter {
     explicit PlyWriter(const fs::path& path) : path(path) {}
+    PlyWriter(const PlyWriter&) = delete;
+    PlyWriter& operator=(const PlyWriter&) = delete;
+    ~PlyWriter()
+    {
+        edges_out.close();  // before the spool is removed
+    }
 
     void begin_ascii_streaming() {
         // We must output vertices first, then edges (PLY element order).
@@ -286,11 +365,10 @@ struct PlyWriter {
             throw std::runtime_error("Failed to open output file for writing: " + path.string());
         }
 
-        tmp_edges_path = path;
-        tmp_edges_path += ".edges.tmp";
-        edges_out.open(tmp_edges_path, std::ios::out | std::ios::trunc);
+        edges.emplace(path, "edges");
+        edges_out.open(edges->path(), std::ios::out | std::ios::trunc);
         if (!edges_out) {
-            throw std::runtime_error("Failed to open temp edge file for writing: " + tmp_edges_path.string());
+            throw std::runtime_error("Failed to open temp edge file for writing: " + edges->path().string());
         }
 
         write_header_with_counts(0, 0);
@@ -334,33 +412,23 @@ struct PlyWriter {
 
     void end_streaming() {
         edges_out.close();
+        if (edges_out.fail()) throw std::runtime_error("Failed to write temp edge file: " + edges->path().string());
 
         // Append edges after vertices.
-        {
-            std::ifstream edges_in(tmp_edges_path, std::ios::in);
-            if (!edges_in) {
-                throw std::runtime_error("Failed to open temp edge file for reading: " + tmp_edges_path.string());
-            }
-            out << edges_in.rdbuf();
-        }
+        append_file(out, edges->path());
 
         // Patch header in-place with final counts (fixed width => same header length).
         out.seekp(0, std::ios::beg);
         write_header_with_counts(vertex_count, edge_count);
         out.flush();
         out.close();
-
-        std::error_code ec;
-        fs::remove(tmp_edges_path, ec);
+        if (out.fail()) throw std::runtime_error("Failed to write " + path.string() + "; it is incomplete");
+        edges.reset();  // removes the edge spool
     }
 
     // Helpers for manual streaming/merge (avoid making internals public).
     void append_vertex_lines_from_file(const fs::path& vtx_file, size_t vtx_count_to_add) {
-        std::ifstream in(vtx_file, std::ios::in);
-        if (!in) {
-            throw std::runtime_error("Failed to open temp vertex file for merge: " + vtx_file.string());
-        }
-        out << in.rdbuf();
+        append_file(out, vtx_file);  // a worker that wrote no vertex adds nothing
         vertex_count += vtx_count_to_add;
         next_vertex_idx += static_cast<uint32_t>(vtx_count_to_add);
     }
@@ -410,11 +478,11 @@ private:
     }
 
     fs::path path;
+    std::optional<PrivateFile> edges;  // spooled, then appended
     size_t vertex_count = 0;
     size_t edge_count = 0;
 
     std::fstream out;
-    fs::path tmp_edges_path;
     std::ofstream edges_out;
     uint32_t next_vertex_idx = 0;
 };
@@ -487,11 +555,27 @@ static void write_quad_surface_as_ply_quads(const ::QuadSurface& surf, const fs:
             out << "4 " << v00 << " " << v01 << " " << v11 << " " << v10 << "\n";
         }
     }
+    out.close();
+    if (out.fail()) throw std::runtime_error("Failed to write " + out_ply.string() + "; it is incomplete");
 }
 
-static void add_gridstore_paths_as_ply_polylines(
+// The region of a slice of plane `plane_idx` that lies in `crop`, in the
+// slice's (u, v) coordinates.
+static cv::Rect crop_query_rect(int plane_idx, const CropBox3i& crop) {
+    const int u_axis = (plane_idx == 2) ? 1 : 0;
+    const int v_axis = (plane_idx == 0) ? 1 : 2;
+    return cv::Rect(crop.min[u_axis],
+                    crop.min[v_axis],
+                    crop.max[u_axis] - crop.min[u_axis],
+                    crop.max[v_axis] - crop.min[v_axis]);
+}
+
+// The paths of one slice, as GridStore::get answers them.
+using SlicePaths = std::vector<std::shared_ptr<std::vector<cv::Point>>>;
+
+static void add_paths_as_ply_polylines(
     PlyWriter& ply,
-    const vc::core::util::GridStore& grid,
+    const SlicePaths& paths,
     int plane_idx,
     int slice_idx,
     const CropBox3i& crop,
@@ -504,13 +588,6 @@ static void add_gridstore_paths_as_ply_polylines(
     const int v_axis = (plane_idx == 0) ? 1 : 2;
     const int s_axis = (plane_idx == 0) ? 2 : (plane_idx == 1) ? 1 : 0;
 
-    // Use GridStore ROI query to avoid decompressing/loading all paths in the slice.
-    const cv::Rect query(crop.min[u_axis],
-                         crop.min[v_axis],
-                         crop.max[u_axis] - crop.min[u_axis],
-                         crop.max[v_axis] - crop.min[v_axis]);
-
-    const auto paths = grid.get(query);
     for (const auto& path_ptr : paths) {
         if (!path_ptr || path_ptr->size() < 2) continue;
 
@@ -579,6 +656,18 @@ static void add_gridstore_paths_as_ply_polylines(
             }
         }
     }
+}
+
+
+static void add_gridstore_paths_as_ply_polylines(
+    PlyWriter& ply,
+    const vc::core::util::GridStore& grid,
+    int plane_idx,
+    int slice_idx,
+    const CropBox3i& crop,
+    const cv::Vec3b& color_bgr) {
+    // Use GridStore ROI query to avoid decompressing/loading all paths in the slice.
+    add_paths_as_ply_polylines(ply, grid.get(crop_query_rect(plane_idx, crop)), plane_idx, slice_idx, crop, color_bgr);
 }
 
 static bool clip_segment_to_crop(cv::Point3f& a, cv::Point3f& b, const CropBox3i& crop) {
@@ -924,8 +1013,21 @@ static std::optional<cv::Vec3i> infer_volume_shape_from_grids(const fs::path& ng
     return cv::Vec3i(*X, *Y, *Z);
 }
 
+// With range reads, a normal-grid read that failed answered with no paths, as
+// for an empty region: what was derived from it is incomplete, so it is not
+// published (GrowPatch does the same before it saves a patch).
+static void throw_if_normal_grid_reads_failed(const vc::core::util::NormalGridVolume& ngv, const fs::path& output) {
+    if (const uint64_t failures = ngv.readFailures())
+        throw std::runtime_error("normal grid reads failed " + std::to_string(failures) + " time(s); " +
+                                 output.string() + " was not written");
+}
+
 static void run_vis_ply(const fs::path& input_dir, const fs::path& out_ply, const std::optional<CropBox3i>& crop_opt) {
-    vc::core::util::NormalGridVolume ngv(input_dir.string());
+    // Every path in the crop is read, so range reads could save nothing: the
+    // slices are read whole, as without them (main's export, unchanged: the
+    // memory, disk and access it takes, and a slice that cannot be read
+    // left out of the PLY, as it always was).
+    vc::core::util::NormalGridVolume ngv(input_dir.string(), vc::core::util::NormalGridVolume::Reads::Whole);
     const int sparse_volume = ngv.metadata().value("sparse-volume", 1);
 
     const CropBox3i crop = crop_opt.value_or(CropBox3i{
@@ -1471,6 +1573,7 @@ static void run_fit_normals(
     // Optional PLY output: per-thread temp files then merge.
     const int nthreads = std::max(1, omp_get_max_threads());
     struct ThreadOut {
+        std::unique_ptr<PrivateFile> vtx_file, edg_file;  // this run's own; removed with it
         fs::path vtx_path;
         fs::path edg_path;
         std::ofstream vtx;
@@ -1483,10 +1586,10 @@ static void run_fit_normals(
         const fs::path& out_ply = *out_ply_opt;
         t_out.resize(static_cast<size_t>(nthreads));
         for (int t = 0; t < nthreads; ++t) {
-            t_out[t].vtx_path = out_ply;
-            t_out[t].vtx_path += ".normals.vtx.part" + std::to_string(t);
-            t_out[t].edg_path = out_ply;
-            t_out[t].edg_path += ".normals.edg.part" + std::to_string(t);
+            t_out[t].vtx_file = std::make_unique<PrivateFile>(out_ply, "normals.vtx.part" + std::to_string(t));
+            t_out[t].edg_file = std::make_unique<PrivateFile>(out_ply, "normals.edg.part" + std::to_string(t));
+            t_out[t].vtx_path = t_out[t].vtx_file->path();
+            t_out[t].edg_path = t_out[t].edg_file->path();
             t_out[t].vtx.open(t_out[t].vtx_path, std::ios::out | std::ios::trunc);
             t_out[t].edg.open(t_out[t].edg_path, std::ios::out | std::ios::trunc);
             if (!t_out[t].vtx || !t_out[t].edg) {
@@ -2172,6 +2275,16 @@ static void run_fit_normals(
     }
     const auto ngv_cache_stats = ngv.cacheStats();
 
+    if (ngv.readFailures()) {
+        t_out.clear();  // closes and removes the worker parts
+        if (output_spool) {
+            output_spool.reset();
+            std::error_code ec;
+            fs::remove_all(spool_dir, ec);
+        }
+        throw_if_normal_grid_reads_failed(ngv, out_ply_opt ? *out_ply_opt : out_zarr_opt ? *out_zarr_opt : fs::path("output"));
+    }
+
     if (dbg_tif) {
         // Write float TIFFs into the current working directory.
         vcr::sources::writeTiff(fs::path("dbg_fit_rms.tif"), vc::core::util::imageBuffer(dbg_rms).view());
@@ -2192,10 +2305,16 @@ static void run_fit_normals(
     if (out_ply_opt.has_value()) {
         const fs::path& out_ply = *out_ply_opt;
 
-        // Close per-thread temp files before merge.
+        // Close per-thread temp files before merge. A worker's count is of
+        // what it meant to write: a write of its that failed (a full disk)
+        // stops the export before anything is published, while a worker that
+        // fit no normal (an empty part) is fine.
         for (auto& to : t_out) {
             to.vtx.close();
             to.edg.close();
+            if (to.vtx.fail() || to.edg.fail())
+                throw std::runtime_error("Failed to write the fitted normals' temporary files beside " + out_ply.string() +
+                                         "; nothing was written");
         }
 
         // Merge into a single PLY (streaming).
@@ -2215,13 +2334,7 @@ static void run_fit_normals(
         }
 
         merged.end_streaming();
-
-        // Cleanup temp files.
-        for (const auto& to : t_out) {
-            std::error_code ec;
-            fs::remove(to.vtx_path, ec);
-            fs::remove(to.edg_path, ec);
-        }
+        t_out.clear();  // removes the worker parts
     }
 
     FitOutputMaterializeStats materialize_stats;
@@ -2330,7 +2443,18 @@ static void run_fit_normals(
 
 } // namespace
 
+static int run(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}
+
+static int run(int argc, char** argv) {
     po::options_description desc("vc_ngrids options");
     desc.add_options()
         ("help,h", "Print help")

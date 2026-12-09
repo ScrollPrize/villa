@@ -171,6 +171,47 @@ NB_MODULE(_reader, m)
     // still referenced at exit; that is not a leak worth reporting.
     nb::set_leak_warnings(false);
 
+    m.def("_encode_delta3d_verified", [](nb::bytes input, const std::vector<int>& shape,
+                                         std::size_t itemsize) {
+        if (shape.size() != 3)
+            throw std::invalid_argument("Delta3D needs three chunk dimensions");
+        const auto* data = reinterpret_cast<const std::uint8_t*>(input.c_str());
+        const auto size = input.size();
+        std::vector<std::uint8_t> encoded;
+        {
+            nb::gil_scoped_release release;
+            encoded = vcr::encode_delta3d(data, size, {shape[0], shape[1], shape[2]}, itemsize);
+            std::vector<std::uint8_t> decoded(size);
+            vcr::decode(vcr::Codec::Delta3d, encoded.data(), encoded.size(), decoded.data(), size);
+            if (std::memcmp(data, decoded.data(), size))
+                throw std::runtime_error("Delta3D round-trip verification failed");
+        }
+        return nb::bytes(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    }, "input"_a, "shape"_a, "itemsize"_a);
+
+    // Multi-channel chunks (e.g. (z, y, x, c) embeddings): one lossless Delta3D field per channel.
+    m.def("_encode_delta3d_channels_verified", [](nb::bytes input, const std::vector<int>& shape,
+                                                  int channels, bool channels_last, std::size_t itemsize) {
+        if (shape.size() != 3)
+            throw std::invalid_argument("Delta3D channel chunks need three spatial dimensions");
+        const auto* data = reinterpret_cast<const std::byte*>(input.c_str());
+        const auto size = input.size();
+        std::vector<std::byte> encoded;
+        {
+            nb::gil_scoped_release release;
+            encoded = vc_delta3d::compressChannels(
+                std::span(data, size), {shape[0], shape[1], shape[2]}, channels,
+                channels_last ? vc_delta3d::ChannelLayout::Last : vc_delta3d::ChannelLayout::First, itemsize,
+                vc_delta3d::kQuantizationLossless);
+            std::vector<std::uint8_t> decoded(size);
+            vcr::decode(vcr::Codec::Delta3d, reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(),
+                        decoded.data(), size);
+            if (std::memcmp(data, decoded.data(), size))
+                throw std::runtime_error("Delta3D channel round-trip verification failed");
+        }
+        return nb::bytes(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    }, "input"_a, "shape"_a, "channels"_a, "channels_last"_a, "itemsize"_a);
+
     // C++ exceptions with a Python meaning: offline cache misses and refused requests.
     nb::register_exception_translator([](const std::exception_ptr& p, void*) {
         try {
@@ -222,6 +263,7 @@ NB_MODULE(_reader, m)
         .def_prop_ro("smoothing_seconds", &vcr::MemoryCache::smoothing_seconds)
         .def("refresh_budget", &vcr::MemoryCache::refresh_budget)
         .def_prop_ro("max_bytes", &vcr::MemoryCache::max_bytes)
+        .def("set_max_bytes", &vcr::MemoryCache::set_max_bytes, "max_bytes"_a)
         .def_prop_ro("nbytes", &vcr::MemoryCache::nbytes)
         .def_prop_ro("hits", &vcr::MemoryCache::hits)
         .def_prop_ro("misses", &vcr::MemoryCache::misses)
@@ -329,13 +371,27 @@ NB_MODULE(_reader, m)
         .def_ro("kind", &CacheLayer::kind)
         .def_ro("root", &CacheLayer::root)
         .def_ro("stored", &CacheLayer::stored)
-        .def_ro("empty_root", &CacheLayer::emptyRoot)
         .def_ro("allow_lossy", &CacheLayer::allowLossy)
         .def_ro("budget_root", &CacheLayer::budgetRoot)
         .def("__repr__", [](const CacheLayer& l) { return "CacheLayer('" + l.kind + "', '" + l.root + "')"; });
 
+    nb::class_<vcr::ActivityMeter>(m, "ActivityMeter",
+            "Live read activity of the arrays opened with it (OpenOptions.activity): network requests "
+            "started and in flight, disk reads completed and in progress.")
+        .def(nb::init<>())
+        .def("snapshot", [](const vcr::ActivityMeter& meter) {
+            nb::dict d;
+            d["network_started"] = meter.network_started.load();
+            d["network_active"] = meter.network_active.load();
+            d["disk_completed"] = meter.disk_completed.load();
+            d["disk_active"] = meter.disk_active.load();
+            return d;
+        });
+
     using vcr::zarr::OpenOptions;
     nb::class_<OpenOptions>(m, "OpenOptions")
+        .def_rw("activity", &OpenOptions::activity, nb::arg().none(),
+                "An ActivityMeter that receives the opened array's read activity, or None.")
         .def("__init__", [](OpenOptions* self, Access access, std::vector<std::string> cache_dirs, bool cache_writes,
                             std::optional<std::int64_t> cache_max_bytes, bool compress_cache, bool allow_lossy_cache,
                             std::shared_ptr<vcr::MemoryCache> memory_cache, std::size_t threads, int connections,
@@ -363,14 +419,8 @@ NB_MODULE(_reader, m)
         .def_ro("store", &OpenedArray::store)
         .def_ro("level_key", &OpenedArray::levelKey)
         .def_ro("writer", &OpenedArray::writer)
-        .def_ro("busy", &OpenedArray::busy)
         .def_prop_ro("array", [](OpenedArray& o) -> vcr::Array& { return *o.array; }, nb::rv_policy::reference_internal)
-        .def_prop_ro("layers", [](const OpenedArray& o) {
-            auto layers = o.layers;  // a view: the leases stay with the opened array
-            for (auto& layer : layers)
-                layer.lease.reset();
-            return layers;
-        })
+        .def_ro("layers", &OpenedArray::layers)
         .def_prop_ro("placement_scale", [](const OpenedArray& o) { return o.placement.scale; })
         .def("attributes", [](OpenedArray& o, const OpenOptions& options) {
             {
@@ -383,19 +433,10 @@ NB_MODULE(_reader, m)
             return o.attributesRead ? py_json(o.attributes) : nb::none();
         })
         .def("close", &OpenedArray::close, nb::call_guard<nb::gil_scoped_release>());
-    m.def("open_array", [](const std::string& location, const OpenOptions& options, std::optional<std::string> group,
-                           std::optional<std::string> level_key, nb::object metadata, nb::object attributes) {
-        vcr::zarr::ArrayHints hints;
-        hints.group = std::move(group);
-        hints.levelKey = std::move(level_key);
-        if (!metadata.is_none())
-            hints.metadata = to_json(metadata);
-        if (!attributes.is_none())
-            hints.attributes = to_json(attributes);
+    m.def("open_array", [](const std::string& location, const OpenOptions& options) {
         nb::gil_scoped_release release;
-        return vcr::zarr::openArray(location, options, std::move(hints));
-    }, "location"_a, "options"_a, "group"_a.none() = nb::none(), "level_key"_a.none() = nb::none(),
-       "metadata"_a.none() = nb::none(), "attributes"_a.none() = nb::none());
+        return vcr::zarr::openArray(location, options);
+    }, "location"_a, "options"_a);
 
     using vcr::zarr::Group;
     m.def("window_level_lut", [](float low, float high, bool cuda) {
@@ -645,26 +686,23 @@ NB_MODULE(_reader, m)
         }, "key"_a, "'array' or 'group' for a child path; None when there is none.")
         .def("array", &Group::array, "key"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("group", &Group::group, "key"_a, nb::call_guard<nb::gil_scoped_release>())
-        .def("metadata_json", [](Group& g, bool refresh) {
+        .def("metadata_json", [](Group& g) {
             std::string text;
             {
                 nb::gil_scoped_release release;
-                text = vcr::zarr::storeMetadataJson(g.metadata(refresh)).dump();
+                text = vcr::zarr::storeMetadataJson(g.metadata()).dump();
             }
             return text;
-        }, "refresh"_a = false);
-    m.def("volume_metadata_json", [](const std::string& location, const OpenOptions& options, bool refresh) {
+        });
+    m.def("volume_metadata_json", [](const std::string& location, const OpenOptions& options) {
         nb::gil_scoped_release release;
-        return vcr::zarr::storeMetadataJson(vcr::zarr::volumeMetadata(location, options, refresh)).dump();
-    }, "location"_a, "options"_a, "refresh"_a = false,
-       "What is known about the volume at a location, as JSON (see vcr::zarr::volumeMetadata).");
-    m.def("forget_volume_metadata", &vcr::zarr::forgetVolumeMetadata);
-    m.def("is_array_node", &vcr::zarr::isArrayNode, "location"_a, "options"_a, nb::call_guard<nb::gil_scoped_release>());
-    m.def("forget_kept_metadata", &vcr::zarr::forgetKeptMetadata, "location"_a, "options"_a);
-    m.def("forget_known_arrays", [](const std::string& location, const OpenOptions& options) {
-        vcr::zarr::detail::forgetKnownArrays(location, options.access);
+        return vcr::zarr::storeMetadataJson(vcr::zarr::volumeMetadata(location, options)).dump();
     }, "location"_a, "options"_a,
-       "Drops the array documents this process read at or below a location (not the kept metadata on disk).");
+       "What is known about the volume at a location, as JSON (see vcr::zarr::volumeMetadata).");
+    m.def("drop_remembered_documents", &vcr::zarr::detail::dropRememberedSourceDocuments,
+          "Drops the store files this process remembers, not what the disk caches hold: the state a later "
+          "process starts from. For tests.");
+    m.def("is_array_node", &vcr::zarr::isArrayNode, "location"_a, "options"_a, nb::call_guard<nb::gil_scoped_release>());
     m.def("level_voxel_size_zyx", [](std::optional<double> voxel_size, const nb::object& documents, const std::string& level_key) {
         vcr::zarr::StoreMetadata metadata;
         metadata.voxelSizeUm = voxel_size;
@@ -770,6 +808,7 @@ NB_MODULE(_reader, m)
             else
                 w.writeChunk(chunk, bytes, data.nbytes());
         }, "chunk"_a, "data"_a, "skip_empty"_a = false)
+        .def("open_reader", &Writer::openReader, nb::call_guard<nb::gil_scoped_release>())
         .def("chunk_exists", &Writer::chunkExists, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
         .def("stored_chunks", &Writer::storedChunks, "strict"_a = false, nb::call_guard<nb::gil_scoped_release>())
         .def("remove_chunk", &Writer::removeChunk, "chunk"_a, nb::call_guard<nb::gil_scoped_release>())
@@ -944,7 +983,7 @@ NB_MODULE(_reader, m)
         .def(
             "read_many",
             [](vcr::Array& a, const std::vector<vcr::Index>& starts, const std::vector<vcr::Index>& sizes,
-               std::vector<Bytes> outs, std::size_t itemsize) {
+               std::vector<Bytes> outs, std::size_t itemsize, const std::vector<vcr::Index>& steps) {
                 if (starts.size() != sizes.size() || outs.size() != sizes.size())
                     throw nb::value_error("starts, sizes and outs must have the same length");
                 std::vector<std::uint8_t*> ptrs(outs.size());
@@ -956,15 +995,16 @@ NB_MODULE(_reader, m)
                     ptrs[i] = outs[i].data();
                 }
                 nb::gil_scoped_release release;
-                a.read_many(starts, sizes, ptrs);
+                a.read_many(starts, sizes, ptrs, nullptr, false, nullptr, nullptr, steps);
             },
-            "starts"_a, "sizes"_a, "outs"_a, "itemsize"_a,
-            "Read regions into flat uint8 views of C-order outputs (the GIL is released).")
+            "starts"_a, "sizes"_a, "outs"_a, "itemsize"_a, "steps"_a = std::vector<vcr::Index>{},
+            "Read regions into flat uint8 views of C-order outputs (the GIL is released). "
+            "steps: empty, or one positive step per axis for every region.")
         .def(
             "read_many_float",
             [](vcr::Array& a, const std::vector<vcr::Index>& starts, const std::vector<vcr::Index>& sizes,
                std::vector<Bytes> outs, const std::string& kind, std::size_t itemsize, bool swap,
-               bool out64) {
+               bool out64, const std::vector<vcr::Index>& steps) {
                 if (starts.size() != sizes.size()) throw nb::value_error("starts and sizes must match");
                 if (itemsize != a.itemsize()) throw nb::value_error("source itemsize does not match");
                 const auto type = sample_type(kind, itemsize, swap);
@@ -972,9 +1012,10 @@ NB_MODULE(_reader, m)
                 std::vector<std::uint8_t*> ptrs;
                 for (auto& out : outs) ptrs.push_back(out.data());
                 nb::gil_scoped_release release;
-                a.read_many_float(starts, sizes, ptrs, type, out64);
+                a.read_many_float(starts, sizes, ptrs, type, out64, steps);
             },
             "starts"_a, "sizes"_a, "outs"_a, "kind"_a, "itemsize"_a, "swap"_a, "out64"_a,
+            "steps"_a = std::vector<vcr::Index>{},
             "Read directly into floating outputs.")
         .def(
             "read_points",
