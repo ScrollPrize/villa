@@ -66,8 +66,9 @@ vc_tomography_reconstruct "https://vesuvius-challenge-open-data.s3.us-east-1.ama
   tool plans the run first: a frame file whose rows the run reads again and again is fetched whole into the stream
   directory when it is first needed, and deleted when the last chunk that reads it is done. A file is on disk only
   while later chunks of the same run still read it, and the stream directory is empty when the run ends (also
-  when it fails). The log says how many files will be held and how much disk they take at most. At most the
-  stream directory's free space less 2 GiB is held at once (or `--stream_max_gb GIB`): where the files worth
+  when it fails). The log says how many files will be held and how much disk they take at most. At most 70 % of
+  the stream directory's free space is held at once (or `--stream_max_gb GIB`), leaving room for the output and a
+  kubelet's eviction threshold (10 % of a node's disk by default): where the files worth
   holding would take more, those that save the most transfer per byte held are held and the others are read by
   byte ranges (the log says how many of them fit).
 - `--stream_dir DIR` sets the stream directory (default `OUT_ROOT/TAG/stream`). A run through a helix may hold a few
