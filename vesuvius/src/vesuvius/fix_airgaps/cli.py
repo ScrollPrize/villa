@@ -12,6 +12,33 @@ from pathlib import Path
 from .scale_guard import check_pr2686_scale_guard
 
 
+def _resolve_cli_device(requested: str | None) -> tuple[str | None, str]:
+    """Return `(device, "")`, or `(None, reason)` when an explicitly requested device is unavailable or unknown.
+
+    Only the default (`auto`) falls back to CPU; an explicit request never silently runs on another device.
+    """
+    import torch
+
+    name = "auto" if requested is None else requested.strip().lower()
+    if name in ("", "auto"):
+        if torch.cuda.is_available():
+            return "cuda", ""
+        print("[fix_airgaps] CUDA not available; running on CPU (much slower).", file=sys.stderr, flush=True)
+        return "cpu", ""
+    if name == "cpu":
+        return name, ""
+    if name == "cuda" or (name.startswith("cuda:") and name[5:].isdigit()):
+        if torch.cuda.is_available():
+            return name, ""
+        return None, f"--device {requested} was requested but CUDA is not available"
+    if name == "mps":
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return name, ""
+        return None, f"--device {requested} was requested but MPS is not available"
+    return None, f"unknown --device {requested!r} (expected auto, cpu, cuda, cuda:N or mps)"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="vesuvius.fix_airgaps",
@@ -52,7 +79,13 @@ def main(argv: list[str] | None = None) -> int:
         default=0.10,
         help="Soft multiscale excess-slope diffusion threshold dz/dx (default 0.10 reduces 3D ink-slab shear; 0 disables)",
     )
-    ap.add_argument("--device", type=str, default="cuda", help="PyTorch device (cuda, mps, or cpu)")
+    ap.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="PyTorch device: auto (default; cuda when available, else cpu), cpu, cuda, cuda:N or mps; "
+        "an explicit device that is unavailable is an error",
+    )
     args = ap.parse_args(argv)
 
     if not args.tifxyz.is_dir():
@@ -86,6 +119,21 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rep, indent=2))
         return 0 if rep["scale_guard"]["pr2686_pass"] else 2
 
+    if args.fix:
+        scale_res = check_pr2686_scale_guard(args.tifxyz)
+        if not scale_res["pr2686_pass"]:
+            print(json.dumps({"tifxyz": str(args.tifxyz), "scale_guard": scale_res}, indent=2))
+            print(
+                "error: --fix cannot export because the meta.json scale guard failed (see scale_guard); "
+                "fix or add meta.json, or rerun without --fix for a verification-only report.",
+                file=sys.stderr,
+            )
+            return 2
+    device, device_error = _resolve_cli_device(args.device)
+    if device is None:
+        print(f"error: {device_error}. Pass --device cpu (or omit --device) to run on CPU.", file=sys.stderr)
+        return 2
+
     from .repair import verify_and_repair_tifxyz
 
     out_dir = args.out_dir or (args.tifxyz.parent / f"{args.tifxyz.name}_verified")
@@ -104,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             max_slope=args.max_slope,
             uv_step=args.uv_step,
             max_native_side=args.max_native_side,
-            device=args.device,
+            device=device,
             fix=args.fix,
         )
     except FileExistsError as exc:

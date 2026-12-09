@@ -1628,6 +1628,20 @@ def test_v12_multistrip_8x_subcell_parity_chord_valley_and_phase2_oob(tmp_path: 
             vol_shape=(64, 64, 64), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(63.0, 63.0, 63.0),
             tile_cache=tc, side=64, ray_m=0, strip_max_samples=512,
         )
+        # Caching the offset-independent strip fields (none, some, all) must not change a single bit.
+        for cache_bytes in (0, 40_000):
+            res_cache = R._damp_stored_offsets_bicubic(
+                dz_jump,
+                surf_orig=surf_o, x_orig=x_o, y_orig=y_o, z_orig=z_o,
+                nx_orig=nx0, ny_orig=ny0, nz_orig=nz0, ok_orig=ok_o, in_scan_v=ok_o,
+                orig_bic_xyz=orig_bic, rows_q=rq, cols_q=cq, nx=nx0, ny=ny0, nz=nz0,
+                b_raw_map=b_raw, lobe_lo=lobe_lo, lobe_hi=lobe_hi, valid=ok_o,
+                max_off=8, valley_thr=0.20, scale_zyx=(1.0, 1.0, 1.0), offset_zyx=(0.0, 0.0, 0.0),
+                vol_shape=(64, 64, 64), vol_min_l0=(0.0, 0.0, 0.0), vol_max_l0=(63.0, 63.0, 63.0),
+                tile_cache=tc, side=64, ray_m=0, strip_max_samples=512, strip_const_cache_bytes=cache_bytes,
+            )
+            assert res_cache[0].tobytes() == res_multi[0].tobytes() and res_cache[6] == res_multi[6]
+            assert res_cache[4] == res_multi[4] and res_cache[5] == res_multi[5]
         assert np.array_equal(res_single[0], res_multi[0])
         assert res_single[5] == pytest.approx(res_multi[5], abs=1e-7)
         assert res_single[6] == res_multi[6]
@@ -1810,3 +1824,191 @@ def test_v12_phase2b_recovers_failing_patch_locally_and_keeps_safe_patch(tmp_pat
         assert st["residual_band_violations"] == 0
         assert float(np.abs(dz_out[3:7, 1:3]).max()) <= 1.6
         assert float(dz_out[3:7, 9].mean()) == pytest.approx(4.0, abs=1e-4)
+
+
+def test_trilinear_u8_flat_gather_matches_eight_corner_formula_on_non_cubic_tiles() -> None:
+    from vesuvius.fix_airgaps import repair as R
+
+    rng = np.random.default_rng(7)
+    cube = rng.integers(0, 256, size=(9, 13, 17), dtype=np.uint8)
+    sz = rng.uniform(-1.0, 9.5, 4000).astype(np.float32)
+    sy = rng.uniform(-1.0, 13.5, 4000).astype(np.float32)
+    sx = rng.uniform(-1.0, 17.5, 4000).astype(np.float32)
+    zc, yc, xc = np.clip(sz, 0.0, 8.0), np.clip(sy, 0.0, 12.0), np.clip(sx, 0.0, 16.0)
+    z0, y0, x0 = (np.floor(v).astype(np.int32) for v in (zc, yc, xc))
+    z1, y1, x1 = np.minimum(z0 + 1, 8), np.minimum(y0 + 1, 12), np.minimum(x0 + 1, 16)
+    fz, fy, fx = (zc - z0).astype(np.float32), (yc - y0).astype(np.float32), (xc - x0).astype(np.float32)
+    gz, gy, gx = 1.0 - fz, 1.0 - fy, 1.0 - fx
+    want = (
+        cube[z0, y0, x0].astype(np.float32) * (gz * gy * gx)
+        + cube[z0, y0, x1].astype(np.float32) * (gz * gy * fx)
+        + cube[z0, y1, x0].astype(np.float32) * (gz * fy * gx)
+        + cube[z0, y1, x1].astype(np.float32) * (gz * fy * fx)
+        + cube[z1, y0, x0].astype(np.float32) * (fz * gy * gx)
+        + cube[z1, y0, x1].astype(np.float32) * (fz * gy * fx)
+        + cube[z1, y1, x0].astype(np.float32) * (fz * fy * gx)
+        + cube[z1, y1, x1].astype(np.float32) * (fz * fy * fx)
+    )
+    got = R._trilinear_u8(cube, sz, sy, sx)
+    assert got.dtype == np.float32 and got.tobytes() == (want * (1.0 / 255.0)).astype(np.float32).tobytes()
+
+
+def test_tile_sampler_is_identical_on_masked_grid_and_compacted_queries(tmp_path: Path) -> None:
+    """The query layout (full grid with a mask vs only the masked points) must not change a single bit."""
+    from vesuvius.fix_airgaps import repair as R
+
+    rng = np.random.default_rng(11)
+    vol_shape = (56, 56, 56)
+    with R._TileProbCache(ram_limit=3, side=16, spill_parent=tmp_path, max_open_mmaps=4) as tc:
+        for gz in range(4):
+            for gy in range(4):
+                for gx in range(4):
+                    tc.add(gz * 12, gy * 12, gx * 12, rng.uniform(0.0, 1.0, size=(16, 16, 16)).astype(np.float32))
+        assert tc.spilled_tiles == 61
+        pts = rng.uniform(-3.0, 58.0, size=(48, 40, 3)).astype(np.float32)
+        pts[5, 7] = np.nan
+        mask = rng.random((48, 40)) < 0.7
+        args = ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), vol_shape, tc)
+        b_serial, c_serial = R._sample_b_at_world_xyz(pts, mask, *args, side=16, ray_m=2)
+        b_cmp, c_cmp = R._sample_b_at_world_xyz(
+            pts[mask][None], np.ones((1, int(mask.sum())), dtype=bool), *args, side=16, ray_m=2
+        )
+    assert c_serial.any() and not c_serial[~mask].any() and not c_serial[5, 7]
+    assert b_cmp[0].tobytes() == b_serial[mask].tobytes() and np.array_equal(c_cmp[0], c_serial[mask])
+
+
+@pytest.mark.parametrize(
+    "shape, vol_shape, max_off",
+    [((61, 97), (200, 333, 417), 8), ((40, 70), (97, 300, 150), 24), ((33, 45), (260, 290, 300), 56), ((24, 24), (128, 128, 128), 4)],
+)
+def test_tile_pixel_assignment_matches_brute_force_full_image_masks(shape, vol_shape, max_off) -> None:
+    from vesuvius.fix_airgaps import repair as R
+
+    rng = np.random.default_rng(shape[0] * 100 + max_off)
+    side = 128
+    stride_tile = min(96, max(16, side - 2 * max_off))
+    ray_m = min(max_off, (side - stride_tile) // 2)
+    hi = np.array(vol_shape, dtype=np.float64) - 1.0
+    r, c = np.indices(shape, dtype=np.float64)
+    z = 0.35 * hi[0] + 0.3 * hi[0] * np.sin(c / shape[1] * 5.0) * np.cos(r / shape[0] * 3.0)
+    y = r / (shape[0] - 1) * (hi[1] + 6.0) - 3.0
+    x = c / (shape[1] - 1) * (hi[2] + 6.0) - 3.0
+    on_seam = rng.random(shape) < 0.3
+    z, y, x = (np.where(on_seam, np.round(v), v) for v in (z, y, x))
+    ok = rng.random(shape) >= 0.1
+    z, y, x = (np.where(ok, v, -1.0) for v in (z, y, x))
+    in_vol = ok & (x >= 0.0) & (x <= hi[2]) & (y >= 0.0) & (y <= hi[1]) & (z >= 0.0) & (z <= hi[0])
+    tiles = collect_sparse_tiles(
+        z[in_vol].astype(np.float32), y[in_vol].astype(np.float32), x[in_vol].astype(np.float32),
+        vol_shape, side=side, stride_tile=stride_tile, ray_margin=ray_m,
+    ) + [(vol_shape[0] + 4096, 0, 0)]
+
+    want = []
+    for z0, y0, x0 in tiles:
+        owned = in_vol.copy()
+        for v, v0, n_vol in ((z, z0, vol_shape[0]), (y, y0, vol_shape[1]), (x, x0, vol_shape[2])):
+            owned &= v >= float(v0 + (0 if v0 == 0 else ray_m))
+            owned &= (v <= float(n_vol - 1)) if v0 + side >= n_vol else (v < float(v0 + side - ray_m))
+        if owned.any():
+            want.append((z0, y0, x0, *np.where(owned)))
+
+    got = R._assign_pixels_to_tiles(tiles, z, y, x, in_vol, vol_shape, side=side, ray_m=ray_m)
+    assert len(want) >= 1 and sum(t[3].size for t in want) >= int(in_vol.sum())
+    assert [t[:3] for t in got] == [t[:3] for t in want]
+    for (_, _, _, vi_g, ui_g), (_, _, _, vi_w, ui_w) in zip(got, want):
+        assert vi_g.dtype == vi_w.dtype and np.array_equal(vi_g, vi_w) and np.array_equal(ui_g, ui_w)
+
+
+def test_subcell_strips_stay_within_cv2_remap_size_limit_on_wide_and_tall_meshes() -> None:
+    """A stored side >= 4097 makes an 8x/cell strip >= 32767 samples long, which `cv2.remap` rejects."""
+    from vesuvius.fix_airgaps import repair as R
+
+    for n_cells_r, n_cells_c, sub_r, sub_c in ((2, 4099, 1, 8), (2, 7299, 8, 8), (4099, 2, 8, 1), (9000, 9000, 8, 8)):
+        step_r, step_c = R._subcell_strip_steps(n_cells_r, n_cells_c, sub_c * n_cells_c + 1, sub_r, sub_c, 524_288)
+        assert 1 <= step_r <= n_cells_r and 1 <= step_c <= n_cells_c
+        assert step_r * sub_r + 1 < 32767 and step_c * sub_c + 1 < 32767
+    assert R._subcell_strip_steps(9, 9, 73, 8, 8, 10_000_000) == (9, 9)
+    assert R._subcell_strip_steps(9, 9, 73, 8, 8, 512) == (1, 7)
+
+    gy, gx = np.indices((3, 33000), dtype=np.float32)
+    flat = np.zeros((3, 33000), dtype=np.float32)
+    with pytest.raises(ValueError, match="subsample or split the stored mesh"):
+        upsample_tifxyz_to_native(8.0 + gx, gy, flat + 9.0, flat, flat, flat + 1.0, np.ones((3, 33000), dtype=bool), max_native_side=0)
+    gy, gx = np.indices((3, 5000), dtype=np.float32)
+    flat = np.zeros((3, 5000), dtype=np.float32)
+    long_x = upsample_tifxyz_to_native(
+        8.0 + gx * 7.0, 8.0 + gy * 7.0, flat + 9.0, flat, flat, flat + 1.0, np.ones((3, 5000), dtype=bool), max_native_side=0
+    )[0]
+    assert long_x.shape[1] == 32766
+
+
+@pytest.mark.parametrize(
+    "stored, spacing, uv_step, cap, native, blamed",
+    [
+        ((30, 30), 1.0, 1, 4096, (30, 30), []),
+        ((30, 30), 2.0, 2, 4096, (30, 30), []),
+        ((15, 20), 20.0, 2, 20, (15, 20), []),
+        ((9, 31), 20.0, 2, 200, (54, 200), []),
+        ((30, 30), 1.0, 4, 4096, (30, 30), ["--uv-step 4"]),
+        ((30, 30), 1.0, 1, 16, (30, 30), ["--max-native-side 16"]),
+        ((30, 30), 1.0, 1, 0, (30, 30), []),
+    ],
+)
+def test_floored_native_grid_warns_only_when_a_flag_is_overridden(
+    capsys: pytest.CaptureFixture[str], stored, spacing, uv_step, cap, native, blamed
+) -> None:
+    gy, gx = np.indices(stored, dtype=np.float32)
+    flat = np.zeros(stored, dtype=np.float32)
+    out = upsample_tifxyz_to_native(
+        8.0 + gx * spacing, 8.0 + gy * spacing, flat + 9.0, flat, flat, flat + 1.0, np.ones(stored, dtype=bool),
+        target_vx_per_px=float(uv_step), max_native_side=cap, uv_step=uv_step,
+    )
+    assert out[0].shape == native
+    err = capsys.readouterr().err
+    assert ("WARNING" in err) is bool(blamed)
+    for flag in ("--uv-step", "--max-native-side"):
+        assert (flag in err) is any(b.startswith(flag) for b in blamed)
+
+
+def test_cli_rejects_unavailable_device_and_fails_fast_when_fix_cannot_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    torch = pytest.importorskip("torch")
+    from vesuvius.fix_airgaps import repair as R
+
+    good = _make_mesh(tmp_path / "good", step=20.0, scale=[0.05, 0.05])
+    bad_scale = _make_mesh(tmp_path / "bad_scale", step=20.0, scale=[0.5, 0.5])
+    seen: list[dict] = []
+
+    def _fake_run(tdir, zarr_url, **kw):
+        seen.append(kw)
+        return {"scale_guard": {"pr2686_pass": True}, "verdict": "PASS_VERIFIED_SINGLE_SHEET", "damping": {"within_checked_limits": True}}
+
+    monkeypatch.setattr(R, "verify_and_repair_tifxyz", _fake_run)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    base = [str(good), "--zarr", str(tmp_path / "never_opened.zarr"), "--out-dir", str(tmp_path / "out")]
+
+    for device, message in (("cuda", "CUDA is not available"), (" CUDA:0 ", "CUDA is not available"), ("gpu", "unknown --device"), ("cuda:x", "unknown --device")):
+        assert cli_main(base + ["--device", device]) == 2
+        assert message in capsys.readouterr().err
+    assert not seen and not (tmp_path / "out").exists()
+
+    assert cli_main(base) == 0 and seen[-1]["device"] == "cpu"
+    assert "running on CPU" in capsys.readouterr().err
+    assert cli_main(base + ["--device", " CPU "]) == 0 and seen[-1]["device"] == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert cli_main(base + ["--device", "cuda:1"]) == 0 and seen[-1]["device"] == "cuda:1"
+    assert cli_main(base) == 0 and seen[-1]["device"] == "cuda"
+
+    n_runs = len(seen)
+    capsys.readouterr()
+    assert cli_main([str(bad_scale), "--zarr", str(tmp_path / "never_opened.zarr"), "--out-dir", str(tmp_path / "out_bad"), "--fix"]) == 2
+    captured = capsys.readouterr()
+    assert "scale guard failed" in captured.err and '"pr2686_pass": false' in captured.out
+    assert len(seen) == n_runs and not (tmp_path / "out_bad").exists()
+    assert cli_main([str(bad_scale), "--zarr", str(tmp_path / "never_opened.zarr"), "--out-dir", str(tmp_path / "out_bad")]) == 0
+    assert len(seen) == n_runs + 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    for requested in (None, "auto", " AUTO ", "cuda"):
+        assert R._select_device_and_amp(requested)[0].type == "cpu"

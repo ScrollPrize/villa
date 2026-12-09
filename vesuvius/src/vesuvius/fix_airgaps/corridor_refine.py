@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import sys
 
 import cv2
 import numpy as np
@@ -112,6 +113,35 @@ def compute_masked_normals(
     return nx, ny, nz
 
 
+# cv2.remap rejects any source or destination side >= SHRT_MAX (32767).
+_CV_REMAP_MAX_SIDE = 32766
+
+
+def _warn_if_native_grid_floored(
+    stored_shape: tuple[int, int],
+    native_shape: tuple[int, int],
+    *,
+    uv_step_floored: bool,
+    uv_step: int,
+    max_native_side: int,
+) -> None:
+    """The native grid never drops below the stored grid, so `--uv-step` / `--max-native-side` cannot shrink a dense mesh."""
+    (h_s, w_s), (h_n, w_n) = stored_shape, native_shape
+    ignored = []
+    if max_native_side > 0 and max(h_n, w_n) > max_native_side:
+        ignored.append(f"--max-native-side {max_native_side}")
+    if uv_step_floored:
+        ignored.append(f"--uv-step {uv_step}")
+    if not ignored:
+        return
+    print(
+        f"[fix_airgaps] WARNING: {' and '.join(ignored)} cannot reduce the evaluation grid below the stored "
+        f"{h_s}x{w_s} mesh; evaluating at {h_n}x{w_n} native px. Subsample or split the stored mesh to lower memory use.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def upsample_tifxyz_to_native(
     x_g: np.ndarray,
     y_g: np.ndarray,
@@ -123,6 +153,7 @@ def upsample_tifxyz_to_native(
     *,
     target_vx_per_px: float = 1.0,
     max_native_side: int = 4096,
+    uv_step: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """Upsample a coarse (16-20 vx/px) tifxyz UV grid cleanly to native 1.0 vx/px resolution without hole bleed."""
     Hg, Wg = x_g.shape
@@ -147,10 +178,27 @@ def upsample_tifxyz_to_native(
     raw_h = max(Hg, int(round((Hg - 1) * step_v / max(target_vx_per_px, 0.5))) + 1)
     raw_w = max(Wg, int(round((Wg - 1) * step_u / max(target_vx_per_px, 0.5))) + 1)
     cap_scale = 1.0
-    if max_native_side > 0 and max(raw_h, raw_w) > max_native_side:
-        cap_scale = float(max_native_side) / float(max(raw_h, raw_w))
+    side_cap = min(int(max_native_side), _CV_REMAP_MAX_SIDE) if max_native_side > 0 else _CV_REMAP_MAX_SIDE
+    if max(raw_h, raw_w) > side_cap:
+        cap_scale = float(side_cap) / float(max(raw_h, raw_w))
     H_nat = max(Hg, int(round(raw_h * cap_scale)))
     W_nat = max(Wg, int(round(raw_w * cap_scale)))
+    if max(H_nat, W_nat) > _CV_REMAP_MAX_SIDE:
+        raise ValueError(
+            f"Stored grid {Hg}x{Wg} exceeds the {_CV_REMAP_MAX_SIDE}-px evaluation limit per side; "
+            f"subsample or split the stored mesh."
+        )
+    _warn_if_native_grid_floored(
+        (Hg, Wg),
+        (H_nat, W_nat),
+        uv_step_floored=int(uv_step) > 1
+        and (
+            int(round((Hg - 1) * step_v / max(target_vx_per_px, 0.5))) + 1 < Hg
+            or int(round((Wg - 1) * step_u / max(target_vx_per_px, 0.5))) + 1 < Wg
+        ),
+        uv_step=int(uv_step),
+        max_native_side=int(max_native_side),
+    )
     eff_u = float((Wg - 1) * med_u / max(W_nat - 1, 1)) if Wg > 1 else med_u
     eff_v = float((Hg - 1) * med_v / max(H_nat - 1, 1)) if Hg > 1 else med_v
     eff_vx_per_px = float(0.5 * (eff_u + eff_v))
