@@ -591,56 +591,67 @@ def failure_report(loss, model, points, plan, used, candidate, phase_ok, within,
     return out
 
 
-def collect_points(ctx):
+def collect_points(ctx, out_device=None, pin_fields=True, chunk=CHUNK):
     """Every largest-component point (both families) under the loaded fit:
     the loss's s and acceptance, family, fiber, and its intermediate-space
     theta, z, radius, phase rho and canonical sheet k = n + c0; for V points
     the normal stretch and the pin radius with the
     loss's vertical offset applied (offset_pin_radius, with the full
-    transform's normal stretch the loss itself uses)."""
+    transform's normal stretch the loss itself uses).
+
+    Evaluated ``chunk`` points at a time on the model device, each chunk's
+    results moved to ``out_device`` (default: the model device) as they
+    come, so only the gathered arrays (not every intermediate) are held
+    whole; every value is per point, so the chunking does not change them.
+    ``pin_fields=False`` gathers only what the fiber distances need (index,
+    s, ok, fiber, vertical, stretch, offset, scroll_z)."""
     loss, model, device = ctx.fiber_cc_loss, ctx.spiral_and_transform, ctx.device
+    out = torch.device(device if out_device is None else out_device)
     dr = model.get_dr_per_winding().detach()
     transform = model.get_slice_to_spiral_transform()
-    index = torch.nonzero(torch.as_tensor(loss.point_largest, device=device)).squeeze(-1)
-    s, ok = loss.evaluate_points(transform, dr, index)
-    point_count = torch.as_tensor(loss.fiber_point_count, device=device)
-    fiber = torch.repeat_interleave(torch.arange(len(point_count), device=device),
-                                    point_count)[index]
+    index = torch.nonzero(torch.as_tensor(loss.point_largest).cpu()).squeeze(-1)
+    point_count = torch.as_tensor(loss.fiber_point_count).cpu()
+    fiber = torch.repeat_interleave(torch.arange(len(point_count)), point_count)[index].to(out)
+    vertical = torch.as_tensor(loss.vertical).to(out)[index.to(out)]
     gap_expander, to_intermediate = model.get_slice_to_intermediate_transform()
-    parts = {k: [] for k in ('theta', 'z', 'r', 'rho', 'sheet', 'winding')}
+    offset = vertical_radial_offset(ctx.config)
+    keys = ('s', 'ok', 'stretch', 'scroll_z')
+    if pin_fields:
+        keys += ('theta', 'z', 'r', 'rho', 'sheet', 'winding', 'r_pin')
+    parts = {k: [] for k in keys}
     consistency = 0.0
     with torch.no_grad():
-        for begin in range(0, index.numel(), CHUNK):
-            sel = index[begin:begin + CHUNK]
-            inter = _transform_shape_bucketed(to_intermediate, loss.zyx[sel])
-            theta, radius, _ = get_theta_and_radii(inter[..., 1:], dr)
-            n, rho = branch_target(loss.w_s[sel], theta)
-            if begin == 0:
-                consistency = float((gap_expander.inv(inter) - transform(loss.zyx[sel])).abs().max())
-            for key, value in (('theta', theta), ('z', inter[..., 0]), ('r', radius),
-                               ('rho', rho), ('sheet', (n + loss.c0).long()),
-                               ('winding', containing_winding(gap_expander, inter))):
-                parts[key].append(value)
-    points = {k: torch.cat(v) for k, v in parts.items()}
-    vertical = loss.vertical[index]
-    offset = vertical_radial_offset(ctx.config)
-    r_pin = points['r'].clone()
-    # The loss's normal stretch at every point (V offsets and voxel distances).
-    stretch = get_radial_normal_stretch(transform, loss.zyx[index], device=device)
-    if offset and bool(vertical.any()):
-        v = torch.nonzero(vertical).squeeze(-1)
-        # The gap of the winding holding the point (its bracket in the
-        # gap expander's inverse), which the loss's stretch carries.
-        winding = points['winding'][v]
-        theta, z = points['theta'][v], points['z'][v]
-        gap = (pin_radii(gap_expander, theta, z, winding + 1)
-               - pin_radii(gap_expander, theta, z, winding))
-        r_pin[v] = offset_pin_radius(points['r'][v], offset, stretch[v], gap, dr)
-    points.update({
-        'index': index, 's': s, 'ok': ok, 'fiber': fiber, 'vertical': vertical,
-        'stretch': stretch, 'offset': offset, 'scroll_z': loss.zyx[index, 0],
-        'r_pin': r_pin, 'split_check': consistency,
-    })
+        for begin in range(0, index.numel(), chunk):
+            sel = index[begin:begin + chunk].to(device)
+            zyx = loss.zyx[sel]
+            s, ok = loss.evaluate_points(transform, dr, sel)
+            # The loss's normal stretch (V offsets and voxel distances).
+            stretch = get_radial_normal_stretch(transform, zyx, device=device)
+            values = {'s': s, 'ok': ok, 'stretch': stretch, 'scroll_z': zyx[:, 0]}
+            if pin_fields:
+                inter = _transform_shape_bucketed(to_intermediate, zyx)
+                theta, radius, _ = get_theta_and_radii(inter[..., 1:], dr)
+                n, rho = branch_target(loss.w_s[sel], theta)
+                if begin == 0:
+                    consistency = float((gap_expander.inv(inter) - transform(zyx)).abs().max())
+                winding = containing_winding(gap_expander, inter)
+                r_pin = radius.clone()
+                v = torch.nonzero(loss.vertical[sel]).squeeze(-1)
+                if offset and v.numel():
+                    # The gap of the winding holding the point (its bracket in
+                    # the gap expander's inverse), which the loss's stretch carries.
+                    gap = (pin_radii(gap_expander, theta[v], inter[v, 0], winding[v] + 1)
+                           - pin_radii(gap_expander, theta[v], inter[v, 0], winding[v]))
+                    r_pin[v] = offset_pin_radius(radius[v], offset, stretch[v], gap, dr)
+                values.update({'theta': theta, 'z': inter[..., 0], 'r': radius, 'rho': rho,
+                               'sheet': (n + loss.c0).long(), 'winding': winding,
+                               'r_pin': r_pin})
+            for key in keys:
+                parts[key].append(values[key].to(out))
+            del values
+    points = {k: (torch.cat(v) if v else torch.zeros(0, device=out)) for k, v in parts.items()}
+    points.update({'index': index.to(out), 'fiber': fiber, 'vertical': vertical,
+                   'offset': offset, 'split_check': consistency})
     return points
 
 

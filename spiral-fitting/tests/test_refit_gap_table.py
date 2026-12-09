@@ -245,3 +245,50 @@ def test_metric_sample_counts_are_exact_and_a_stand_in_normals_value_is_none(mon
     assert dense_normals_value(ctx, None, torch.tensor(1.0), 2000) is None
     ctx.shell_outer_winding_idx, ctx.lasagna_volume = 5, None
     assert dense_normals_value(ctx, None, torch.tensor(1.0), 2000) is None
+
+
+def test_collect_points_chunked_on_the_cpu_equals_one_chunk_on_the_model_device(
+        tmp_path, monkeypatch):
+    """collect_points evaluates per point: chunks of any size, gathered on
+    another device, give the same arrays (V points with an offset included),
+    and pin_fields=False gathers the same distance fields alone."""
+    import pin_gap_table
+    from refit_gap_table import fiber_voxel_distances
+    checkpoint, manifest, _ = _finished_fixture_fit(tmp_path, monkeypatch)
+    args = types.SimpleNamespace(checkpoint=checkpoint, inputs=manifest,
+                                 cache=str(tmp_path / 'cache'), object_store=None,
+                                 out_dir=str(tmp_path / 'again'), run_tag='again')
+    ctx = pin_gap_table.load_context(pin_gap_table.build_parser(), args)
+    loss = ctx.fiber_cc_loss
+    # Every other point vertical, with an offset, so the V pin radii are exercised.
+    loss.vertical = torch.arange(loss.vertical.numel(), device=loss.vertical.device) % 2 == 1
+    pin_gap_table.apply_v_offset(ctx, 4.0)
+    whole = pin_gap_table.collect_points(ctx, chunk=10**9)
+    assert whole['index'].numel() > 20 and bool(whole['vertical'].any())
+    assert not torch.equal(whole['r_pin'][whole['vertical']], whole['r'][whole['vertical']])
+    # Chunks of 16: CPU kernels round a vector's scalar tail differently from
+    # its vectorised body (sin, atan2, ...), so here each chunk keeps the
+    # whole run's vector alignment; on CUDA every element is computed alike.
+    chunked = pin_gap_table.collect_points(ctx, out_device='cpu', chunk=16)
+    lean = pin_gap_table.collect_points(ctx, out_device='cpu', pin_fields=False, chunk=16)
+    assert set(chunked) == set(whole)
+    for key, value in whole.items():
+        if isinstance(value, torch.Tensor):
+            assert chunked[key].device.type == 'cpu'
+            assert torch.equal(chunked[key], value.cpu()), key
+        else:
+            assert chunked[key] == value, key
+    assert set(lean) == {'index', 's', 'ok', 'fiber', 'vertical', 'stretch', 'offset',
+                         'scroll_z', 'split_check'}
+    for key in ('index', 's', 'ok', 'fiber', 'vertical', 'stretch', 'scroll_z'):
+        assert torch.equal(lean[key], whole[key].cpu()), key
+    # The refit's fiber distances (CPU, lean) are those of the whole arrays.
+    tolerances = (1.0, 2.0)
+    dr = float(ctx.spiral_and_transform.get_dr_per_winding().detach())
+    distance = pin_gap_table.normal_distance_fit_voxels(whole['s'], loss.c0, dr, whole['stretch'])
+    vertical = whole['vertical']
+    expected = {name: pin_gap_table.voxel_metrics(distance, whole['ok'], whole['fiber'], mask,
+                                                  tolerances)
+                for name, mask in (('All', torch.ones_like(vertical)), ('H', ~vertical),
+                                   ('V', vertical))}
+    assert fiber_voxel_distances(ctx, tolerances) == expected

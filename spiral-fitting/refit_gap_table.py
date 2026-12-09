@@ -226,12 +226,15 @@ def fiber_voxel_distances(ctx, tolerances):
     """The largest component's distances to their target sheets along the
     normal in fit voxels, per family (All, H, V; V at the fixed offset),
     as pin_gap_table reports them (collect_points,
-    normal_distance_fit_voxels, voxel_metrics); None without the fiber loss."""
+    normal_distance_fit_voxels, voxel_metrics); None without the fiber loss.
+    The per-point arrays are gathered and measured on the CPU (the
+    transform evaluated in chunks on the model device), so the GPU holds
+    one chunk of points beside the model, whatever the point count."""
     from pin_gap_table import collect_points, normal_distance_fit_voxels, voxel_metrics
     loss = getattr(ctx, 'fiber_cc_loss', None)
     if loss is None or not ctx._fiber_loss_active():
         return None
-    points = collect_points(ctx)
+    points = collect_points(ctx, out_device='cpu', pin_fields=False)
     dr = float(ctx.spiral_and_transform.get_dr_per_winding().detach())
     distance = normal_distance_fit_voxels(points['s'], loss.c0, dr, points['stretch'])
     vertical = points['vertical']
