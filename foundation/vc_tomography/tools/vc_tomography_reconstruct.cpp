@@ -30,8 +30,9 @@
 // PROJECTIONS may be a remote location (a public S3 prefix: s3://bucket/prefix, its https address, or the address a
 // bucket's browser page shows; vc_tomography/remote.hpp). Nothing is downloaded beforehand: frames are requested by
 // byte ranges, and the frame files a range of slices comes back to chunk after chunk are held in --stream_dir
-// (default OUT/stream) only while later chunks of the run still read them: as many as fit at once in its free space
-// less 2 GiB, or --stream_max_gb GIB (those that save the most transfer first; the others are read by byte ranges).
+// (default OUT/stream) only while later chunks of the run still read them: as many as fit at once in 70 % of its free
+// space (the rest for the output, other users of the disk and a kubelet's eviction threshold, 10 % of a node's disk
+// by default), or --stream_max_gb GIB (those that save the most transfer first; the others are read by byte ranges).
 // While a chunk waits for its frames, a line every --fetch_report SECONDS (default 30; 0: none) says what has been
 // fetched.
 // --scans NAME ...: the scans are taken from these folders below PROJECTIONS alone (each searched for the scans it
@@ -427,7 +428,8 @@ struct Run {
         std::size_t held_files = 0;
         if (is_remote(a.text("projections"))) {
             // what of the remote frames this run reads again in a later chunk is held on disk until then, as much as
-            // the stream directory takes (its free space less 2 GiB, or --stream_max_gb)
+            // the stream directory takes: 70 % of its free space, or --stream_max_gb. (Free space less 2 GiB filled a
+            // node's disk past the kubelet's eviction threshold, with the slices still to be written beside it.)
             std::int64_t room = INT64_MAX;
             std::string where;
             if (a.get("stream_max_gb")) {
@@ -438,8 +440,8 @@ struct Run {
                 fs::create_directories(stream_directory(), ec);
                 const fs::space_info space = fs::space(stream_directory(), ec);
                 if (!ec) {
-                    room = std::max<std::int64_t>(0, static_cast<std::int64_t>(space.available) - (std::int64_t{2} << 30));
-                    where = "the stream directory's free space";
+                    room = static_cast<std::int64_t>(0.7 * static_cast<double>(space.available));
+                    where = "70 % of the stream directory's free space";
                 }
             }
             const SliceReconstructor::StreamPlan held = rec->plan(chunks, room);
