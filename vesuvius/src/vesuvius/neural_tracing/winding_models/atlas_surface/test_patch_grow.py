@@ -20,6 +20,7 @@ from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
     keep_connected_component,
     load_surface_model,
     make_blend_window,
+    untangle_tangential_pinwheels,
 )
 
 
@@ -309,3 +310,38 @@ def test_self_overlap_index_returns_wrap_ref_pts():
     assert not bool(hit_s[0])
     assert bool(hit_w[0])
     assert np.allclose(ref_pts[0], [0.0, 30.0, 30.0], atol=1e-4)
+
+
+def test_untangle_tangential_pinwheels_preserves_cylinder_and_removes_shear():
+    G = 25
+    R = 120.0
+    spacing = 5.0
+    half = (G - 1) / 2.0
+    ii, jj = np.meshgrid(np.arange(G, dtype=np.float64) - half, np.arange(G, dtype=np.float64) - half, indexing="ij")
+    # Inject a strong radial + swirl pinwheel distortion at the center on a curved cylinder
+    r2 = ii * ii + jj * jj
+    w = np.exp(-r2 / 8.0)
+    ang_swirl = 0.75 * w
+    u_d = ii * np.cos(ang_swirl) - jj * np.sin(ang_swirl) - 0.55 * w * ii
+    v_d = ii * np.sin(ang_swirl) + jj * np.cos(ang_swirl) - 0.55 * w * jj
+    theta = u_d * spacing / R
+    z = v_d * spacing
+    y = R * np.sin(theta)
+    x = R * np.cos(theta)
+    pts = np.stack([z, y, x], axis=-1).astype(np.float32)
+    valid = np.ones((G, G), dtype=bool)
+
+    def max_shear(p):
+        er = p[1:, :-1] - p[:-1, :-1]
+        ec = p[:-1, 1:] - p[:-1, :-1]
+        c = np.abs((er * ec).sum(axis=-1)) / np.maximum(np.linalg.norm(er, axis=-1) * np.linalg.norm(ec, axis=-1), 1e-6)
+        return float(c.max())
+
+    before_sh = max_shear(pts)
+    fixed = untangle_tangential_pinwheels(pts, valid, n_iters=20, alpha=0.5, project_every=3)
+    after_sh = max_shear(fixed)
+    # Radius on cylinder must stay tightly preserved (zero normal shrinkage!)
+    rad_err = np.abs(np.hypot(fixed[..., 1], fixed[..., 2]) - R)
+    assert before_sh > 0.45
+    assert after_sh < 0.35 * before_sh
+    assert float(rad_err.max()) < 0.25

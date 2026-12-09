@@ -59,6 +59,10 @@ class GrowConfig:
     encoder_normal_max_deg: float = 45.0
     use_confidence_blending: bool = True     # weight blend by band_p, (cos, dphi), and refiner convergence
     use_encoder_wrap_verify: bool = True     # verify overlap & two-wrap collisions with enc phase + embedding
+    untangle_pinwheels: bool = True          # surface-constrained tangential relaxation to remove UV pinwheels
+    pinwheel_tile_iters: int = 10            # per-tile tangential untangling iterations before quad filtering
+    pinwheel_final_iters: int = 15           # final post-blend tangential untangling iterations on canvas
+    pinwheel_shear_downweight: bool = True   # down-weight high-shear quads in blend so clean overlapping tiles win
     filter_winding_cos: float = 0.52
     filter_winding_dphi: float = 0.36
     min_vertex_band_p: float = 0.12
@@ -229,6 +233,14 @@ def load_surface_model(
         "refine_channels": refine_channels,
         "refine_dilations": refine_dilations,
         "use_local_normal_input": bool(meta.get("use_local_normal_input", False)),
+        "use_local_refine_frame": bool(meta.get("use_local_refine_frame", False)),
+        "detach_physical_heads_for_surface": bool(meta.get("detach_physical_heads_for_surface", False)),
+        "use_pooled_kv_deformable": bool(meta.get("use_pooled_kv_deformable", False)),
+        "use_cross_sheet_attn": bool(meta.get("use_cross_sheet_attn", False)),
+        "cross_sheet_pool_grid": int(meta.get("cross_sheet_pool_grid", 5)),
+        "coarse_span_scale": float(meta.get("coarse_span_scale", 1.0)),
+        "embed_dim": int(meta.get("embed_dim", 32)),
+        "half_res_winding_heads": bool(meta.get("half_res_winding_heads", False)),
         "token_refine_dilations": token_refine_dilations,
         "freeze_encoder": True,
         "pretrained_atlas": False,
@@ -709,6 +721,115 @@ def align_frame_to_normal(
     tv = np.cross(n1, tu)
     tv /= max(float(np.linalg.norm(tv)), 1e-8)
     return np.stack([tu, tv, n1], axis=0).astype(np.float32)
+
+
+def _vertex_max_quad_shear(pts: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Compute per-vertex max incident quad shear |cos(e_r, e_c)| in [0, 1]."""
+    H, W, _ = pts.shape
+    vq = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+    sh_v = np.zeros((H, W), dtype=np.float32)
+    if not vq.any():
+        return sh_v
+    er0 = pts[1:, :-1] - pts[:-1, :-1]
+    ec0 = pts[:-1, 1:] - pts[:-1, :-1]
+    er1 = pts[1:, 1:] - pts[:-1, 1:]
+    ec1 = pts[1:, 1:] - pts[1:, :-1]
+    c0 = np.abs((er0 * ec0).sum(axis=-1)) / np.maximum(
+        np.linalg.norm(er0, axis=-1) * np.linalg.norm(ec0, axis=-1), 1e-6
+    )
+    c1 = np.abs((er1 * ec1).sum(axis=-1)) / np.maximum(
+        np.linalg.norm(er1, axis=-1) * np.linalg.norm(ec1, axis=-1), 1e-6
+    )
+    sh_q = np.where(vq, np.maximum(c0, c1), 0.0).astype(np.float32)
+    np.maximum(sh_v[:-1, :-1], sh_q, out=sh_v[:-1, :-1])
+    np.maximum(sh_v[1:, :-1], sh_q, out=sh_v[1:, :-1])
+    np.maximum(sh_v[:-1, 1:], sh_q, out=sh_v[:-1, 1:])
+    np.maximum(sh_v[1:, 1:], sh_q, out=sh_v[1:, 1:])
+    return sh_v
+
+
+def untangle_tangential_pinwheels(
+    pts: np.ndarray,
+    valid: np.ndarray,
+    *,
+    n_iters: int = 12,
+    alpha: float = 0.5,
+    project_every: int = 3,
+    max_step_vx: float = 4.0,
+) -> np.ndarray:
+    """Relax in-plane UV pinwheel / bunching distortions while keeping vertices on the original 3D surface.
+
+    Alternates tangential-only Laplacian smoothing (removing only the in-plane component orthogonal to
+    local surface normals) with Gauss-Newton re-projection back onto the exact original piecewise-bilinear
+    surface so 3D normal geometry is preserved even on tight folds.
+    """
+    H, W, _ = pts.shape
+    if H < 3 or W < 3 or n_iters <= 0:
+        return pts
+    interior = np.zeros((H, W), dtype=bool)
+    interior[1:-1, 1:-1] = (
+        valid[1:-1, 1:-1]
+        & valid[:-2, 1:-1]
+        & valid[2:, 1:-1]
+        & valid[1:-1, :-2]
+        & valid[1:-1, 2:]
+    )
+    if not interior.any():
+        return pts
+
+    p0 = pts.astype(np.float64)
+    p = p0.copy()
+    ii, jj = np.where(interior)
+    u = ii.astype(np.float64).copy()
+    v = jj.astype(np.float64).copy()
+
+    def _project_back(
+        p_cur: np.ndarray, u_cur: np.ndarray, v_cur: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        targets = p_cur[ii, jj]
+        uu = u_cur.copy()
+        vv = v_cur.copy()
+        for _ in range(3):
+            pf, du, dv = _bilinear_eval_and_jac(p0, uu, vv)
+            res = targets - pf
+            j00 = (du * du).sum(axis=-1) + 1e-4
+            j01 = (du * dv).sum(axis=-1)
+            j11 = (dv * dv).sum(axis=-1) + 1e-4
+            r0 = (du * res).sum(axis=-1)
+            r1 = (dv * res).sum(axis=-1)
+            det = j00 * j11 - j01 * j01
+            ok = np.abs(det) > 1e-6
+            su = np.where(ok, (j11 * r0 - j01 * r1) / np.where(ok, det, 1.0), 0.0)
+            sv = np.where(ok, (-j01 * r0 + j00 * r1) / np.where(ok, det, 1.0), 0.0)
+            uu = np.clip(uu + np.clip(su, -1.5, 1.5), 0.0, H - 1.0001)
+            vv = np.clip(vv + np.clip(sv, -1.5, 1.5), 0.0, W - 1.0001)
+        u0 = np.floor(uu).astype(np.int64)
+        v0 = np.floor(vv).astype(np.int64)
+        cell_ok = valid[u0, v0] & valid[u0 + 1, v0] & valid[u0, v0 + 1] & valid[u0 + 1, v0 + 1]
+        pf_final, _, _ = _bilinear_eval_and_jac(p0, uu, vv)
+        p_out = p_cur.copy()
+        p_out[ii[cell_ok], jj[cell_ok]] = pf_final[cell_ok]
+        uu = np.where(cell_ok, uu, u_cur)
+        vv = np.where(cell_ok, vv, v_cur)
+        return p_out, uu, vv
+
+    for it in range(1, n_iters + 1):
+        nrm, nok = _grid_normals_np(p.astype(np.float32), valid)
+        n64 = nrm.astype(np.float64)
+        avg = 0.25 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+        lap = avg - p[1:-1, 1:-1]
+        n_int = n64[1:-1, 1:-1]
+        lap_tan = lap - (lap * n_int).sum(axis=-1, keepdims=True) * n_int
+        # Clamp per-step tangential displacement to avoid jumping across cracks
+        step = alpha * lap_tan
+        step_norm = np.linalg.norm(step, axis=-1, keepdims=True)
+        scale = np.minimum(1.0, max_step_vx / np.maximum(step_norm, 1e-6))
+        upd = interior[1:-1, 1:-1] & nok[1:-1, 1:-1]
+        p[1:-1, 1:-1][upd] += (step * scale)[upd]
+        if it % project_every == 0 or it == n_iters:
+            p, u, v = _project_back(p, u, v)
+
+    return p.astype(np.float32)
 
 
 def _bilinear_eval_and_jac(
@@ -1205,6 +1326,14 @@ def grow_surface_from_seed(
 
         p_world = p_loc + origin_zyx[None, None, :]
 
+        # Record pre-untangle shear so clean overlapping tiles dominate any localized pinwheel,
+        # then untangle tangential pinwheels on the exact predicted surface before quad filtering.
+        raw_shear = _vertex_max_quad_shear(p_world, v_mask) if cfg.pinwheel_shear_downweight else None
+        if cfg.untangle_pinwheels and cfg.pinwheel_tile_iters > 0 and v_mask.any():
+            p_world = untangle_tangential_pinwheels(
+                p_world, v_mask, n_iters=cfg.pinwheel_tile_iters, alpha=0.5, project_every=3
+            )
+
         # Local geometry, encoder-normal alignment, and air-bridge guard
         if cfg.filter_local_geometry and v_mask.any():
             v_mask = filter_patch_local_geometry(
@@ -1244,6 +1373,10 @@ def grow_surface_from_seed(
             else:
                 w_stab = 1.0
             conf_map = np.clip(w_band * w_wind * w_stab, 0.05, 1.0).astype(np.float32)
+        if cfg.pinwheel_shear_downweight and raw_shear is not None:
+            ex_sh = np.maximum(raw_shear - 0.25, 0.0)
+            w_sh = np.exp(-0.5 * (ex_sh / 0.30) ** 2).astype(np.float32)
+            conf_map = np.clip(conf_map * w_sh, 0.05, 1.0).astype(np.float32)
 
         uv_shift = 0.0
         p_use = p_world
@@ -1261,7 +1394,7 @@ def grow_surface_from_seed(
                 max_disp=cfg.uv_align_max_disp,
             )
             w_prob = _bilinear_sample_2d(v_prob.astype(np.float32), uv_map[..., 0], uv_map[..., 1])
-            if cfg.use_confidence_blending:
+            if cfg.use_confidence_blending or cfg.pinwheel_shear_downweight:
                 w_conf = _bilinear_sample_2d(conf_map, uv_map[..., 0], uv_map[..., 1])
             if cfg.keep_anchor_component and v_use.any():
                 v_use = keep_connected_component(v_use, ov_val, (half_g, half_g))
@@ -1450,7 +1583,7 @@ def grow_surface_from_seed(
         # Smooth raised-cosine weighted accumulation into global canvas
         # Include a smooth 3D cube-wall cosine taper so spacing=5.0 grids exiting cube walls blend seamlessly.
         w_patch = win_2d * np.clip(w_prob, 0.0, 1.0)
-        if cfg.use_confidence_blending:
+        if cfg.use_confidence_blending or cfg.pinwheel_shear_downweight:
             w_patch = w_patch * np.clip(w_conf, 0.05, 1.0)
         if cfg.cube_taper_vx > 0.0:
             p_use_loc = p_use - origin_zyx[None, None, :]
@@ -1642,6 +1775,17 @@ def grow_surface_from_seed(
             pool.shutdown(wait=False, cancel_futures=True)
 
     pts_out, val_out = _current_surface()
+    if cfg.untangle_pinwheels and cfg.pinwheel_final_iters > 0 and val_out.any():
+        rs_f, cs_f = np.where(val_out)
+        r0_f, r1_f = int(rs_f.min()), int(rs_f.max()) + 1
+        c0_f, c1_f = int(cs_f.min()), int(cs_f.max()) + 1
+        pts_out[r0_f:r1_f, c0_f:c1_f] = untangle_tangential_pinwheels(
+            pts_out[r0_f:r1_f, c0_f:c1_f],
+            val_out[r0_f:r1_f, c0_f:c1_f],
+            n_iters=cfg.pinwheel_final_iters,
+            alpha=0.5,
+            project_every=3,
+        )
     return GrowResult(
         pts_zyx=pts_out,
         valid=val_out,
