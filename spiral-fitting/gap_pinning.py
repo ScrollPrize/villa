@@ -836,11 +836,57 @@ def interpolate_grid_at_pins(grid, geom, u, z, row0=0):
     return out
 
 
-def residual_stats(residual, absolute=False):
-    """count, mean, median, p95 and max of |residual| (``absolute``: the
-    values are |residual| already, and are not copied when float64 on their
-    work device)."""
-    a = as_float64(residual)
+# residual_stats over more values than this works chunk by chunk (no
+# float64 copy of the whole, no sort workspace).
+STATS_WHOLE_LIMIT = 2 ** 26
+STATS_CHUNK = 2 ** 24
+
+
+def _kth_smallest_nonnegative(chunks, k):
+    """The k-th smallest (1-based) of the nonnegative float64 values the
+    ``chunks()`` iterator yields, exactly: a bisection over the IEEE bit
+    patterns (monotone in the value for nonnegative doubles) counting the
+    values at or below each candidate, one chunk at a time."""
+    top = max(int(c.max().view(torch.int64)) for c in chunks())
+    lo, hi = 0, top  # the answer's bit pattern lies in [lo, hi]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        t = torch.tensor(mid, dtype=torch.int64).view(torch.float64).item()
+        if sum(int((c <= t).sum()) for c in chunks()) >= k:
+            hi = mid
+        else:
+            lo = mid + 1
+    return torch.tensor(lo, dtype=torch.int64).view(torch.float64).item()
+
+
+def residual_stats(residual, absolute=False, mask=None):
+    """count, mean, median, p95 and max of |residual| (of residual[mask]
+    with a ``mask``; ``absolute``: the values are |residual| already, and are
+    not copied when float64 on their work device). Beyond STATS_WHOLE_LIMIT
+    values they are taken chunk by chunk (no copy of the whole): the same
+    median (the lower one, as torch.median), p95 and max (exact order
+    statistics), the mean summed per chunk."""
+    flat = residual.reshape(-1)
+    keep = None if mask is None else mask.reshape(-1)
+    if flat.numel() > STATS_WHOLE_LIMIT:
+        def chunks():
+            for begin in range(0, flat.numel(), STATS_CHUNK):
+                part = flat[begin:begin + STATS_CHUNK]
+                if keep is not None:
+                    part = part[keep[begin:begin + STATS_CHUNK]]
+                if part.numel():
+                    part = as_float64(part)
+                    yield part if absolute else part.abs()
+        n = sum(c.numel() for c in chunks())
+        total = sum(float(c.sum()) for c in chunks())
+        if not n:
+            return {'count': 0}
+        if math.isfinite(total):
+            return {'count': n, 'mean': total / n,
+                    'median': _kth_smallest_nonnegative(chunks, (n - 1) // 2 + 1),
+                    'p95': _kth_smallest_nonnegative(chunks, max(1, math.ceil(0.95 * n))),
+                    'max': max(float(c.max()) for c in chunks())}
+    a = as_float64(residual if mask is None else residual[mask])
     a = (a if absolute else a.abs()).flatten()
     if not a.numel():
         return {'count': 0}
@@ -1080,7 +1126,8 @@ def _write_once(plan, geom, make_gap_expander, logits, pins, holdout, changed_no
     entry = {
         'floored_pixels': floored,
         'node_write_error': residual_stats(node_error, absolute=True),
-        'node_write_error_changed_nodes': residual_stats(node_error[changed_nodes], absolute=True),
+        'node_write_error_changed_nodes': residual_stats(node_error, absolute=True,
+                                                         mask=changed_nodes),
         'pin_write_error': residual_stats(achieved - plan.pin_intended),
         'pin_residual': residual_stats(as_float64(pins['r']).to(geom.work) - achieved),
     }
@@ -1446,5 +1493,5 @@ def direct_write(make_gap_expander, logits, pins, settings, chunk=262144, check_
             'peak_cuda_allocated_gib': (torch.cuda.max_memory_allocated() / 2**30
                                         if device.type == 'cuda' else None),
             'limits': limits,
-            'unpinned_gap_change': residual_stats((final_gaps - start_gaps)[~footprint]),
+            'unpinned_gap_change': residual_stats(final_gaps - start_gaps, mask=~footprint),
             'min_gap': float(final_gaps.min())}

@@ -1052,3 +1052,38 @@ def test_direct_write_regulariser_in_row_blocks_matches_one_block(monkeypatch):
     assert last[0]['regulariser'] < 1e-12
     for a, b in zip(first, last):
         assert b['mean'] == pytest.approx(a['mean'], rel=2e-2)
+
+
+def test_residual_stats_in_chunks_matches_the_whole(monkeypatch):
+    import gap_pinning
+    from gap_pinning import residual_stats
+    generator = torch.Generator().manual_seed(5)
+    for n in (1, 2, 7, 1000, 1001):
+        x = torch.randn(n, generator=generator, dtype=torch.float64) * 3
+        x[::7] = 0.0
+        if n > 10:
+            x[3] = x[5]  # ties
+        whole = residual_stats(x)
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 0)
+        monkeypatch.setattr(gap_pinning, 'STATS_CHUNK', 64)
+        for value, absolute in ((x, False), (x.abs(), True)):
+            chunked = residual_stats(value, absolute=absolute)
+            for key in ('count', 'median', 'p95', 'max'):
+                assert chunked[key] == whole[key], (n, key)
+            assert chunked['mean'] == pytest.approx(whole['mean'], rel=1e-12)
+        mask = torch.rand(n, generator=generator) < 0.6
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 2 ** 26)
+        masked_whole = residual_stats(x[mask])
+        assert residual_stats(x, mask=mask) == masked_whole
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 0)
+        masked = residual_stats(x, mask=mask)
+        for key in ('count', 'median', 'p95', 'max'):
+            assert masked.get(key) == masked_whole.get(key), (n, key)
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 2 ** 26)
+        # float32 input: the same as the whole path on that input.
+        f32 = residual_stats(x.float())
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 0)
+        chunked32 = residual_stats(x.float())
+        for key in ('count', 'median', 'p95', 'max'):
+            assert chunked32[key] == f32[key], (n, key)
+        monkeypatch.setattr(gap_pinning, 'STATS_WHOLE_LIMIT', 2 ** 26)
