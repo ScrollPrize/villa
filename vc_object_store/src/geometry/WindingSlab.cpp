@@ -3,6 +3,7 @@
 #include "geometry/Enclosed.hpp"
 #include "geometry/PointOps.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -488,6 +489,10 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     if (xyz.size() != count*3 || weight.size() != count || boundXyz.size() != bounds*3 || boundLow.size() != bounds || boundHigh.size() != bounds)
         throw std::invalid_argument("winding slab sample column sizes differ");
     if (!(slab.cell > 0) || slab.refine < 1 || !(slab.thick >= 0) || !slab.workers) throw std::invalid_argument("invalid winding slab options");
+    const auto began = std::chrono::steady_clock::now();
+    const auto tell = [&](const std::string& what) {
+        if (options.progress) options.progress("winding slab " + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()) + " s: " + what);
+    };
     WindingSlab out;
     out.cell = slab.cell; out.coarse = slab.refine; out.workers = slab.workers;
     setBase(closed(start), out.coarse, out);
@@ -501,6 +506,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     const int64_t sides[2] = {out.columns, out.rows};
     const auto nodeOf = [&](size_t i, int a) { return std::clamp<int64_t>(std::llround(at[3*i + a] / slab.cell), 0, sides[a] - 1); };
     const auto kept = [&](size_t i) { return over[i] && out.valid[nodeOf(i, 1)*out.columns + nodeOf(i, 0)] && !(slab.thick > 0 && std::abs(at[3*i + 2]) > slab.thick); };
+    tell("base and directions set, " + std::to_string(out.rows) + " x " + std::to_string(out.columns) + " nodes");
     for (int pass = 0;; ++pass) {
         // The samples and bounds in slab coordinates; those not over the base are left out.
         // Placed again, a sample is looked for from where it was.
@@ -513,6 +519,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
             }
             at[3*i] = column * slab.cell; at[3*i + 1] = row * slab.cell; at[3*i + 2] = height;
         });
+        tell("pass " + std::to_string(pass) + ": samples placed");
         // Where the sheet is: between its own samples along a row or a column of the base, and in what those nodes enclose.
         std::fill(out.valid.begin(), out.valid.end(), uint8_t(0));
         std::vector<int64_t> first[2], last[2];
@@ -538,7 +545,10 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
                 within[r*out.columns + c] = before[r*out.columns + c] || (c > 0 && before[r*out.columns + c - 1]) || (c + 1 < out.columns && before[r*out.columns + c + 1]) ||
                                             (r > 0 && before[(r-1)*out.columns + c]) || (r + 1 < out.rows && before[(r+1)*out.columns + c]);
         }
-        if (!untangle(out, within, low - options.cell, high + options.cell, slab.workers)) break;
+        tell("pass " + std::to_string(pass) + ": sheet outlined, heights " + std::to_string(low) + " to " + std::to_string(high));
+        const bool crossed = untangle(out, within, low - options.cell, high + options.cell, slab.workers);
+        tell("pass " + std::to_string(pass) + (crossed ? ": height lines untangled" : ": no height lines cross"));
+        if (!crossed) break;
         if (pass == 8) throw std::runtime_error("the height lines of the winding slab keep crossing as its samples are placed again");
     }
 

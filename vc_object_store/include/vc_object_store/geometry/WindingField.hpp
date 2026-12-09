@@ -96,6 +96,8 @@ struct WindingFieldOptions {
     double bendChange = 0;     // weight of the change of that curvature from node to node (its third derivatives): a steady
                                // bend costs nothing here, one that comes and goes does. Samples along lines crease a field held
                                // by its curvature alone; this spreads the bending out
+    double twist = 0;          // weight of the double bending of the winding number in the X-Y plane, the squared product of its
+                               // two bendings there: on a slab, of the sheets along the base. Paper bends one way at a place
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
                                // derivative of the field along it, on top of the curvature above. The directions are unknowns of

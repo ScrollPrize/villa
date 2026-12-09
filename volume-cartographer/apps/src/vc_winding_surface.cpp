@@ -24,7 +24,7 @@
 //                  tolerance, device, v_margin, v_weight, v_seed_weight, v_inner_weight, v_offset_weight, v_clearance, rounds, bend, stiff, min_gradient, focus, settle, barrier_reach, barrier_start, barrier_floor}; device is a CUDA device index, -1
 //                  solves on CPU threads. H fibers fix the field at their winding; V fibers only
 //                  bound it between their winding + v_margin and the next - v_margin (default 0)
-//   slab           optional {start_cell, start_levels, refine, thick, tolerance, bend, bend_change, stiff, straight, straight_reach, straight_smooth}: the field is solved on a grid that follows the sheets
+//   slab           optional {start_cell, start_levels, refine, thick, tolerance, bend, bend_change, twist, stiff, straight, straight_reach, straight_smooth}: the field is solved on a grid that follows the sheets
 //                  (vc_object_store/geometry/WindingSlab.hpp). Its first base is a section of the cylinder around the
 //                  scroll axis fitted to the seed sheet's samples, `surface.step * refine` voxels between its points
 //                  (default refine 8). A field of `start_levels` levels down to `start_cell` voxels (default 4 levels
@@ -491,6 +491,7 @@ int run(const std::string& configPath)
         slabField.bend = slabCfg.value("bend", fieldOptions.bend);
         // Lines of samples crease a field held by its curvature alone; the change of the curvature spreads the bending out.
         slabField.bendChange = slabCfg.value("bend_change", 3e-4);
+        slabField.twist = slabCfg.value("twist", .1);
         slabField.straight = slabCfg.value("straight", 0.);
         slabField.straightReach = slabCfg.value("straight_reach", slabField.straightReach);
         slabField.straightSmooth = slabCfg.value("straight_smooth", slabField.straightSmooth);

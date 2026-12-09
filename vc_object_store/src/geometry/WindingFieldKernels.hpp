@@ -90,6 +90,7 @@ struct SolveOptions {
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double change = 0;            // weight of the change of the curvature
+    double twist = 0;             // weight of the double bending in the X-Y plane
     double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
@@ -246,7 +247,9 @@ struct Bending { double weight; double axis[3]; const double* layer = nullptr; i
                  const float* straight = nullptr; int64_t reach = 1; double along = 0;
                  // The change of the curvature: see changeApply.
                  double change = 0; const uint8_t* has = nullptr; const double* wide = nullptr; const float* wide32 = nullptr;
-                 const double* curve = nullptr; const float* curve32 = nullptr; const double* diagonal = nullptr; };
+                 const double* curve = nullptr; const float* curve32 = nullptr; const double* diagonal = nullptr;
+                 // The double bending: see twistApply.
+                 const float* twist = nullptr; double twisted = 0; };
 VC_WINDING_FIELD_FN const double* changeField(const Bending& bend, double) { return bend.wide; }
 VC_WINDING_FIELD_FN const float* changeField(const Bending& bend, float) { return bend.wide32; }
 VC_WINDING_FIELD_FN const double* curveField(const Bending& bend, double) { return bend.curve; }
@@ -481,6 +484,73 @@ VC_WINDING_FIELD_FN bool flexAt(const Net& near, const double* x, int64_t n, int
     h[1] = .25 * (x[n + s + t] - x[n + s - t] - x[n - s + t] + x[n - s - t]);
     return true;
 }
+// The double bending of the sheets, which paper has none of: `twisted` times the square, per node, of
+// the product Dxx Dyy - Dxy^2 of the field's two bendings in the X-Y plane. That product is not linear in the
+// field: a Newton step has it as it was plus its change, a Dxx + 2 b Dxy + c Dyy of the step with (a, b, c) =
+// `twist` the field's own (Dyy, -Dxy, Dxx) as they were (Gauss-Newton). In terms of the whole field that is
+// the sum minus the product as it was, which twistRight has on the right-hand side; the numbers are taken anew
+// before every Newton step, and TwistChange gives the line search what the step leaves out.
+// The factor on node n in that sum of the node (i, j) away from it.
+VC_WINDING_FIELD_FN float twistFactor(const float* of, int i, int j)
+{
+    return !i && !j ? -2 * (of[0] + of[2]) : !j ? of[0] : !i ? of[2] : .5f * of[1] * float(i * j);
+}
+template<class T> VC_WINDING_FIELD_FN T twistApply(const T* x, const Net& near, int64_t n, const Bending& bend)
+{
+    const int64_t s = near.step[0], t = near.step[1];
+    T total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!inSheet(near, n, 1, i, j)) continue;
+        const int64_t m = n + i * s + j * t;
+        const float* of = bend.twist + 3 * m;
+        if (of[0] == 0 && of[1] == 0 && of[2] == 0) continue;
+        const T sum = T(of[0]) * (x[m - s] - 2*x[m] + x[m + s]) + T(of[2]) * (x[m - t] - 2*x[m] + x[m + t]) +
+                      T(.5f * of[1]) * (x[m + s + t] - x[m + s - t] - x[m - s + t] + x[m - s - t]);
+        total += T(twistFactor(of, i, j)) * sum;
+    }
+    return T(2 * bend.twisted) * total;
+}
+VC_WINDING_FIELD_FN double twistRight(const Net& near, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!inSheet(near, n, 1, i, j)) continue;
+        const float* of = bend.twist + 3 * (n + i * near.step[0] + j * near.step[1]);
+        total += double(twistFactor(of, i, j)) * (double(of[0]) * of[2] - double(of[1]) * of[1]);
+    }
+    return 2 * bend.twisted * total;
+}
+VC_WINDING_FIELD_FN double twistDiagonal(const Net& near, int64_t n, const Bending& bend)
+{
+    double total = 0;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!inSheet(near, n, 1, i, j)) continue;
+        const double factor = twistFactor(bend.twist + 3 * (n + i * near.step[0] + j * near.step[1]), i, j);
+        total += factor * factor;
+    }
+    return 2 * bend.twisted * total;
+}
+// The change of a node's double bending energy over `length` of the step, less what the Newton step's system has of it.
+struct TwistChange {
+    Net near; const double* x; const double* step; double length, twisted;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const {
+        double h[3], d[3];
+        if (!flexAt(near, x, n, 1, h) || !flexAt(near, step, n, 1, d)) return 0.;
+        const double linear = h[0]*h[2] - h[1]*h[1] + length * (h[2]*d[0] - 2*h[1]*d[1] + h[0]*d[2]);
+        const double whole = linear + length * length * (d[0]*d[2] - d[1]*d[1]);
+        return twisted * (whole * whole - linear * linear);
+    }
+};
+// The numbers of the double bending at a node, from the field as it is.
+struct Twist {
+    Net near; const double* x; float* twist;
+    VC_WINDING_FIELD_FN void operator()(int64_t n) const {
+        float* of = twist + 3 * n;
+        double h[3];
+        if (!flexAt(near, x, n, 1, h)) { of[0] = of[1] = of[2] = 0; return; }
+        of[0] = float(h[2]); of[1] = float(-h[1]); of[2] = float(h[0]);
+    }
+};
 // Their squared size, for the mean over the nodes.
 struct FlexSize {
     Net near; const double* x; int64_t reach;
@@ -849,11 +919,11 @@ struct RowState {
 // Starts the right-hand side and the diagonal of a node: the curvature and the barrier.
 struct NodeSetup {
     Net near; Bending bend; Walls walls;
-    double* b; double* diagonal;
+    double* b; double* diagonal; bool own;  // `own`: the level being solved, whose right-hand side has the double bending
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        b[n] = 0;
+        b[n] = own && bend.twist ? twistRight(near, n, bend) : 0.;
         diagonal[n] = (bend.weight > 0 ? bendDiagonal(near, n, bend) + (bend.straight ? straightDiagonal(near, n, bend) : 0.) : 0.) +
-                      (bend.has ? bend.diagonal[n] : 0.) + wallApply<double>(walls, nullptr, n);
+                      (bend.has ? bend.diagonal[n] : 0.) + (bend.twist ? twistDiagonal(near, n, bend) : 0.) + wallApply<double>(walls, nullptr, n);
     }
 };
 // The rows [first, last) of one cell as they pull now, added to `fromMatrix` and `fromRight` (to nothing
@@ -912,6 +982,7 @@ template<class T> struct ApplyNodes {
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
         T total = curveApply(in, near, n, bend, f);
+        if (bend.twist) total += twistApply(in, near, n, bend);
         if (barrier && (f & walled)) total += T(wallApply(walls, in, n));
         out[n] = total;
     }
@@ -972,6 +1043,7 @@ struct Smooth {
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
         const uint8_t f = flags[n];
         float applied = curveApply(in, near, n, bend, f);
+        if (bend.twist) applied += twistApply(in, near, n, bend);
         if (f & walled) applied += float(wallApply(walls, in, n));
         if (f & rowed) for (Index e = touchedStart[slot[n]]; e < touchedStart[slot[n] + 1]; ++e) applied += cellValue[entrySlot[e]];
         const float d = keep * dir[n] + gain * inverse[n] * (rhs[n] - applied), v = in[n] + d;
@@ -1054,6 +1126,7 @@ template<class B> struct Rung {
     Bending bend{};
     Array<double> layer, heights;  // with graded layers: the table of `bend`, the heights of `lattice`
     Array<float> straight;         // the directions of `bend`
+    Array<float> twist;            // the numbers of its double bending
     Array<uint8_t> has;            // with the change of the curvature: which differences exist, and them of what is applied
     Array<double> change, curve, changeDiagonal;
     Array<float> change32, curve32;
@@ -1156,9 +1229,9 @@ template<class B> void invertRung(B& backend, Rung<B>& rung)
 }
 // The rung's right-hand side without the barrier into b, the inverse of its diagonal, and the
 // bound on its eigenvalues over the diagonal.
-template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b)
+template<class B> void prepareRung(B& backend, Rung<B>& rung, double* b, bool own = false)
 {
-    backend.each(rung.free, rung.on(NodeSetup{rung.near(), rung.bend, rung.walls(), b, rung.inverse.data()}));
+    backend.each(rung.free, rung.on(NodeSetup{rung.near(), rung.bend, rung.walls(), b, rung.inverse.data(), own}));
     backend.each(rung.touched, TouchedSetup{rung.mark.data(), rung.touchedNode.data(), rung.touchedStart.data(), rung.entrySlot.data(),
                                             rung.cellMatrix.data(), rung.cellRight.data(), b, rung.inverse.data()});
     if (backend.sum(rung.free, rung.on(Invert{rung.inverse.data()})) > 0) throw std::runtime_error("a winding field node has no equation");
@@ -1249,6 +1322,7 @@ template<class B> std::unique_ptr<Rung<B>> uploadRung(B& backend, const Rung<Hos
     to->bend.has = nullptr; to->bend.wide = nullptr; to->bend.wide32 = nullptr; to->bend.change = 0;
     to->bend.curve = nullptr; to->bend.curve32 = nullptr; to->bend.diagonal = nullptr;
     to->straight = backend.upload(from.straight); to->bend.straight = from.bend.straight ? to->straight.data() : nullptr;
+    to->twist = backend.upload(from.twist); to->bend.twist = from.bend.twist ? to->twist.data() : nullptr;
     to->heights = backend.upload(from.heights); to->lattice.heights = from.lattice.heights ? to->heights.data() : nullptr; to->weight = from.weight; to->scale = from.scale; to->largest = from.largest; to->warm = from.warm;
     to->state = std::make_unique<LevelState<B>>();
     to->state->lattice = to->lattice; to->state->active = backend.upload(from.state->active); to->state->x = backend.upload(from.state->x);
@@ -1312,6 +1386,13 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             rung.straight = backend.template array<float>(2 * nodes);
             backend.each(2 * nodes, Unstraight{rung.straight.data()});
             rung.bend.straight = rung.straight.data(); rung.bend.reach = span; rung.bend.along = std::sqrt(options.straight) / double(span * span);
+        }
+        if (options.twist > 0) {
+            if (!in.heights.empty()) throw std::invalid_argument("the winding field's double bending does not go with graded layers");
+            rung.twist = backend.template array<float>(3 * nodes);
+            backend.each(3 * nodes, Unstraight{rung.twist.data()});
+            // One node: the cell's volume times the squared product of two curvatures of unit second differences.
+            rung.bend.twist = rung.twist.data(); rung.bend.twisted = options.twist / (edge * edge * edge * edge * edge);
         }
         // The least rise is per height at the centre.
         const double flat = in.lattice.flat;
@@ -1496,6 +1577,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         }
         for (; outcome.rounds < options.rounds; ++outcome.rounds) {
             if (span > 0 && outcome.rounds) turn(2);
+            if (options.twist > 0) backend.each(actives, all(Twist{near, x.data(), rung.twist.data()}));
             outcome.heldBounds = int64_t(backend.sum(rows, RowState{x.data(), rowCell.data(), cellNode.data(), rowCoefficient.data(), rowWeight.data(),
                                                                     rowLow.data(), rowHigh.data(), nowWeight.data(), target.data()}));
             backend.each(rung.cells, CellSetup{cellSplit.data(), cellStart.data() + 1, cellRow.data(), rowCoefficient.data(), nowWeight.data(), target.data(),
@@ -1504,7 +1586,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             if (!outcome.rounds) {
                 // The weight a level starts at: a limit at a rise of one cell at one winding per spacing
                 // is as stiff as a tenth of the mean diagonal.
-                prepareRung(backend, rung, b.data());
+                prepareRung(backend, rung, b.data(), true);
                 const double whole = .1 * edge * edge * double(free) / backend.sum(free, on(Value{inverse.data()}));
                 last = options.floor * whole;
                 weight = options.start * whole;
@@ -1514,7 +1596,7 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 throw std::runtime_error("the winding field left its limits");
             rung.weight = weight; rung.scale = 1;
             backend.each(rimmed, around(WallMark{rung.walls(), rung.flags.data()}));
-            prepareRung(backend, rung, b.data());
+            prepareRung(backend, rung, b.data(), true);
             if (single) backend.each(free, on(Single{inverse.data(), rung.inverse32.data()}));
             // The coarser levels with this level's barrier weight: a limit there stands for 8 here per level between.
             double finer = 8;
@@ -1562,7 +1644,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             int halvings = 0;
             for (; halvings < 40; ++halvings, length *= .5) {
                 const double change = -length * (descent - push) + .5 * length * length * curvature +
-                                      weight * backend.sum(rimmed, around(BarrierChange{guard, x.data(), step.data(), length, options.reach}));
+                                      weight * backend.sum(rimmed, around(BarrierChange{guard, x.data(), step.data(), length, options.reach})) +
+                                      (options.twist > 0 ? backend.sum(actives, all(TwistChange{near, x.data(), step.data(), length, rung.bend.twisted})) : 0.);
                 if (change <= -1e-4 * length * descent) break;
             }
             if (halvings == 40) break;
@@ -1576,6 +1659,10 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
             // The weight falls once a step is taken whole or nothing is left to gain at this weight.
             if (length > .5 || settled) weight = .1 * weight < 1.5 * last ? last : .1 * weight;
         }
+        if (!outcome.converged)
+            throw std::runtime_error("the winding field did not converge on the " + std::to_string(int64_t(cell)) + "-voxel level in " +
+                std::to_string(outcome.rounds) + " Newton steps (at most " + std::to_string(options.rounds) + "): the last step could lower " +
+                std::to_string(outcome.left) + " of the first");
         // What the construction is for: every node rising along its guide, and no pocket.
         outcome.minRise = backend.least(actives, all(Rise{guard, x.data()})) / (cell * flat);
         outcome.tight = int64_t(backend.sum(actives, all(Tight{guard, x.data()})));
