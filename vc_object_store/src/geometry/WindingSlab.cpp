@@ -231,12 +231,12 @@ std::vector<double> continued(const WindingSurface& start)
     return xyz;
 }
 
-// The base from the rough one: `factor` nodes per cell of it on the smooth (Catmull-Rom) surface through its
-// nodes, with its directions between them.
-void setBase(const WindingSlab& rough, int64_t factor, WindingSlab& s)
+// The base from the start surface: `factor` nodes per start cell on the smooth (Catmull-Rom) surface through
+// its points.
+void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
 {
-    const int64_t rows = rough.rows, m = rough.columns;
-    const auto& xyz = rough.xyz;
+    const int64_t rows = start.rows, m = start.columns;
+    const auto xyz = continued(start);
     // The start points, continued by one beyond the border.
     const auto along = [&](int64_t r, int64_t c) {
         if (c < 0) return axpy(axpy(Point{0, 0, 0}, 2., node(xyz, m, r, 0)), -1., node(xyz, m, r, 1));
@@ -253,7 +253,6 @@ void setBase(const WindingSlab& rough, int64_t factor, WindingSlab& s)
     };
     s.rows = (rows - 1) * factor + 1; s.columns = (m - 1) * factor + 1;
     s.xyz.assign(size_t(s.rows * s.columns * 3), 0.);
-    s.normal.assign(s.xyz.size(), 0.);
     s.valid.assign(size_t(s.rows * s.columns), 0);
     for (int64_t row = 0; row < s.rows; ++row) for (int64_t column = 0; column < s.columns; ++column) {
         const int64_t r = std::min(row / factor, rows - 2), c = std::min(column / factor, m - 2);
@@ -261,11 +260,7 @@ void setBase(const WindingSlab& rough, int64_t factor, WindingSlab& s)
         Point at{0, 0, 0};
         for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) at = axpy(at, wr[i] * wc[j], point(r - 1 + i, c - 1 + j));
         std::copy(at.begin(), at.end(), s.xyz.begin() + 3*(row*s.columns + column));
-        const double fr = double(row - r*factor) / double(factor), fc = double(column - c*factor) / double(factor);
-        Point to{0, 0, 0};
-        for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) to = axpy(to, (i ? fr : 1 - fr) * (j ? fc : 1 - fc), node(rough.normal, m, r + i, c + j));
-        if (!normalize(to)) throw std::runtime_error("the winding slab base folds onto itself");
-        std::copy(to.begin(), to.end(), s.normal.begin() + 3*(row*s.columns + column));
+        s.valid[row*s.columns + column] = start.valid[r*m + c] && start.valid[r*m + c + 1] && start.valid[(r+1)*m + c] && start.valid[(r+1)*m + c + 1];
     }
 }
 
@@ -495,12 +490,8 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     if (!(slab.cell > 0) || slab.refine < 1 || !(slab.thick >= 0) || !slab.workers) throw std::invalid_argument("invalid winding slab options");
     WindingSlab out;
     out.cell = slab.cell; out.coarse = slab.refine; out.workers = slab.workers;
-    // The start surface with its height directions, and the base laid through it.
-    WindingSlab rough;
-    rough.rows = start.rows; rough.columns = start.columns;
-    rough.xyz = continued(closed(start));
-    setNormals(rough, std::max<int64_t>(1, int64_t(std::ceil(2 * options.spacing / (slab.cell * double(slab.refine))))), slab.workers);
-    setBase(rough, out.coarse, out);
+    setBase(closed(start), out.coarse, out);
+    setNormals(out, std::max(out.coarse, int64_t(std::ceil(2 * options.spacing / slab.cell))), slab.workers);
 
     // The height lines must not cross within the slab: over where the sheet is and a few nodes around, as far as
     // the slab is thick or its samples reach. Where they did, the samples are placed again.
@@ -547,18 +538,7 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
                 within[r*out.columns + c] = before[r*out.columns + c] || (c > 0 && before[r*out.columns + c - 1]) || (c + 1 < out.columns && before[r*out.columns + c + 1]) ||
                                             (r > 0 && before[(r-1)*out.columns + c]) || (r + 1 < out.rows && before[(r+1)*out.columns + c]);
         }
-        // First between the nodes of the start surface, which the base follows, then what is left on the base.
-        bool changed = false;
-        if (out.coarse > 1) {
-            std::vector<uint8_t> roughWithin(size_t(rough.rows * rough.columns), 0);
-            for (int64_t r = 0; r < out.rows; ++r) for (int64_t c = 0; c < out.columns; ++c) {
-                if (!within[r*out.columns + c]) continue;
-                for (const int64_t r1 : {r / out.coarse, (r + out.coarse - 1) / out.coarse}) for (const int64_t c1 : {c / out.coarse, (c + out.coarse - 1) / out.coarse}) roughWithin[r1*rough.columns + c1] = 1;
-            }
-            if (untangle(rough, roughWithin, low - options.cell, high + options.cell, slab.workers)) { setBase(rough, out.coarse, out); changed = true; }
-        }
-        changed = untangle(out, within, low - options.cell, high + options.cell, slab.workers) || changed;
-        if (!changed) break;
+        if (!untangle(out, within, low - options.cell, high + options.cell, slab.workers)) break;
         if (pass == 8) throw std::runtime_error("the height lines of the winding slab keep crossing as its samples are placed again");
     }
 

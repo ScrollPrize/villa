@@ -203,4 +203,8 @@ struct WindingSurface {
 WindingSurface traceWindingSurface(const WindingField& field, const Point& seed, const Point& along,
                                    const WindingSurfaceOptions& options = {});
 
+// How many pairs of the surface's triangles pass through each other: an edge of one pierces the other. Each quad
+// of four placed points is two triangles, split from its first point; triangles with a common point do not count.
+int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers);
+
 }

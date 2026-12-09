@@ -714,6 +714,7 @@ int run(const std::string& configPath)
         for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c)
             folded += (c + 1 < quadColumns && against(r*quadColumns + c, r*quadColumns + c + 1)) || (r + 1 < quadRows && against(r*quadColumns + c, (r + 1)*quadColumns + c));
     }
+    const auto throughItself = vc::geometry::windingSurfaceSelfIntersections(surface, workers);
     Json wrongSide = Json::array();
     for (const auto& [label, side] : sides)
         wrongSide.push_back(Json{{"label", label}, {"samples", side[0]}, {"wrong", side[1]},
@@ -742,7 +743,7 @@ int run(const std::string& configPath)
         {"seed_sheet_distance_voxels", percentiles(sheetDistance)},
         {"seed_sheet_within_voxels", {{"5", within(sheetDistance, 5)}, {"10", within(sheetDistance, 10)}, {"20", within(sheetDistance, 20)}, {"35", within(sheetDistance, 35)}}},
         {"surface", {{"points", placed}, {"of", surface.rows * surface.columns},
-                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step}, {"folded_quads", folded},
+                     {"rejected", {{"left_the_field", surface.rejected[0]}, {"not_on_level_set", surface.rejected[1]}, {"stretched", surface.rejected[2]}, {"no_slab_base", surface.rejected[3]}}}, {"step", surfaceOptions.step}, {"folded_quads", folded}, {"self_intersecting_triangle_pairs", throughItself},
                      {"edge_length_voxels", percentiles(edges)}, {"off_neighbour_middle_voxels", percentiles(bends)},
                      {"bend_flattest_direction_voxels", percentiles(flattest)}, {"bend_steepest_direction_voxels", percentiles(steepest)},
                      {"bend_wide_flattest_direction_voxels", percentiles(wideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(wideSteepest)},
@@ -1107,6 +1108,8 @@ int run(const std::string& configPath)
     vcr::tifxyz::write(output / "surface", grid, writeOptions);
     std::ofstream(output / "report.json") << report.dump(1) << '\n';
     std::cout << report.dump(1) << '\n';
+    // Everything is written for looking at it; the surface is not one to use.
+    if (throughItself) throw std::runtime_error("the surface passes through itself: " + std::to_string(throughItself) + " pairs of its triangles");
     return 0;
 }
 

@@ -15,6 +15,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace vc::geometry {
 namespace {
@@ -609,6 +610,75 @@ WindingSurface traceWindingSurface(const WindingField& field, const Point& seed,
             std::copy(p.begin(), p.end(), out.xyz.begin() + 3*at);
         }
     return out;
+}
+
+namespace {
+// The segment from a to b passes through the inside of the triangle p, q, r.
+bool pierces(const Point& a, const Point& b, const Point& p, const Point& q, const Point& r)
+{
+    const Point d = minus(b, a), e1 = minus(q, p), e2 = minus(r, p), h = cross(d, e2);
+    const double det = dot(e1, h);
+    if (det == 0) return false;
+    const Point s = minus(a, p), g = cross(s, e1);
+    const double u = dot(s, h) / det, v = dot(d, g) / det, t = dot(e2, g) / det;
+    return u > 0 && v > 0 && u + v < 1 && t > 0 && t < 1;
+}
+}
+
+int64_t windingSurfaceSelfIntersections(const WindingSurface& surface, std::size_t workers)
+{
+    // The triangles, and the boxes of a grid about as wide as they are that each one's bounds touch.
+    std::vector<std::array<int64_t,3>> triangles;
+    double edges = 0;
+    for (int64_t r = 0; r + 1 < surface.rows; ++r) for (int64_t c = 0; c + 1 < surface.columns; ++c) {
+        const int64_t i = r*surface.columns + c, right = i + 1, below = i + surface.columns, across = below + 1;
+        if (!surface.valid[i] || !surface.valid[right] || !surface.valid[below] || !surface.valid[across]) continue;
+        triangles.push_back({i, right, across}); triangles.push_back({i, across, below});
+        edges += norm(minus(pointAt(surface.xyz, right), pointAt(surface.xyz, i)));
+    }
+    if (triangles.empty()) return 0;
+    const double box = 2 * edges / double(triangles.size() / 2);
+    if (!(box > 0)) throw std::invalid_argument("the winding surface has no extent");
+    const auto bounds = [&](const std::array<int64_t,3>& t, std::array<int64_t,3>& low, std::array<int64_t,3>& high) {
+        for (size_t a = 0; a < 3; ++a) {
+            const double x = surface.xyz[3*t[0] + a], y = surface.xyz[3*t[1] + a], z = surface.xyz[3*t[2] + a];
+            low[a] = int64_t(std::floor(std::min({x, y, z}) / box)); high[a] = int64_t(std::floor(std::max({x, y, z}) / box));
+        }
+    };
+    struct Hash { size_t operator()(const std::array<int64_t,3>& b) const { return size_t((uint64_t(b[0]) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(b[1]) * 0xC2B2AE3D27D4EB4Full) ^ (uint64_t(b[2]) * 0x165667B19E3779F9ull)); } };
+    std::unordered_map<std::array<int64_t,3>, std::vector<int64_t>, Hash> boxes;
+    for (size_t n = 0; n < triangles.size(); ++n) {
+        std::array<int64_t,3> low, high;
+        bounds(triangles[n], low, high);
+        for (int64_t x = low[0]; x <= high[0]; ++x) for (int64_t y = low[1]; y <= high[1]; ++y) for (int64_t z = low[2]; z <= high[2]; ++z) boxes[{x, y, z}].push_back(int64_t(n));
+    }
+    std::vector<const std::pair<const std::array<int64_t,3>, std::vector<int64_t>>*> lists;
+    for (const auto& entry : boxes) if (entry.second.size() > 1) lists.push_back(&entry);
+    std::vector<int64_t> found(lists.size(), 0);
+    objects::parallelFor((lists.size() + 255) / 256, workers, [&](size_t block) {
+        for (size_t l = block*256; l < std::min(lists.size(), (block + 1)*256); ++l) {
+            const auto& list = lists[l]->second;
+            for (size_t i = 0; i < list.size(); ++i) for (size_t j = i + 1; j < list.size(); ++j) {
+                const auto& s = triangles[size_t(list[i])]; const auto& t = triangles[size_t(list[j])];
+                bool common = false;
+                for (const auto a : s) for (const auto b : t) common |= a == b;
+                if (common) continue;
+                // A pair is counted in the first box the two have in common.
+                std::array<int64_t,3> lowS, highS, lowT, highT;
+                bounds(s, lowS, highS); bounds(t, lowT, highT);
+                bool first = true;
+                for (size_t a = 0; a < 3; ++a) first &= std::max(lowS[a], lowT[a]) == lists[l]->first[a];
+                if (!first) continue;
+                const Point p[3] = {pointAt(surface.xyz, size_t(s[0])), pointAt(surface.xyz, size_t(s[1])), pointAt(surface.xyz, size_t(s[2]))};
+                const Point q[3] = {pointAt(surface.xyz, size_t(t[0])), pointAt(surface.xyz, size_t(t[1])), pointAt(surface.xyz, size_t(t[2]))};
+                bool through = false;
+                for (int e = 0; e < 3 && !through; ++e)
+                    through = pierces(p[e], p[(e + 1) % 3], q[0], q[1], q[2]) || pierces(q[e], q[(e + 1) % 3], p[0], p[1], p[2]);
+                found[l] += through;
+            }
+        }
+    });
+    return std::accumulate(found.begin(), found.end(), int64_t{0});
 }
 
 }

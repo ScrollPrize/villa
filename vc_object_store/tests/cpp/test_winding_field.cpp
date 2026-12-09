@@ -166,11 +166,30 @@ void regionAcrossTheSeam()
         require(region.value[i] == double(region.fiber[i] / 3 - 1), "a strand is not one sheet across the seam");
 }
 
+
+// A strip that runs through itself is found, a flat one is not.
+void surfaceThroughItself()
+{
+    const double flat[8][2] = {{0, 0}, {2, 0}, {4, 0}, {6, 0}, {8, 0}, {10, 0}, {12, 0}, {14, 0}};
+    const double looped[8][2] = {{0, 0}, {2, 0}, {4, 0}, {4, 2}, {2, 2}, {1, 1}, {1, -1}, {1, -3}};
+    for (const bool loop : {false, true}) {
+        WindingSurface surface;
+        surface.rows = 3; surface.columns = 8;
+        for (int64_t r = 0; r < surface.rows; ++r) for (int64_t c = 0; c < surface.columns; ++c) {
+            const auto& at = loop ? looped[c] : flat[c];
+            surface.xyz.insert(surface.xyz.end(), {at[0], double(r) + .07 * double(c), at[1]});
+            surface.valid.push_back(1);
+        }
+        require((windingSurfaceSelfIntersections(surface, 2) > 0) == loop, "self-intersections of a surface");
+    }
+}
+
 }
 
 int main(int argc, char** argv)
 {
     try {
+        surfaceThroughItself();
         regionAcrossTheSeam();
         fieldAndSurface(argc > 1 ? std::atoi(argv[1]) : -1);
         for (const bool graded : {false, true}) fieldOnASlab(argc > 1 ? std::atoi(argv[1]) : -1, graded);
