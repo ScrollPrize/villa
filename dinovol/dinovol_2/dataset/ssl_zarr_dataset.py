@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from scipy import ndimage as ndi
 from scipy.ndimage import binary_dilation
+from scipy.spatial.transform import Rotation
 from torch.utils.data import Dataset
 
 from dinovol_2.dataset.cuda_pipeline import CropView, SpatialPlan
@@ -120,6 +121,10 @@ class Volume:
     start_cells: np.ndarray | None = None
     start_cells_origin: tuple[int, int, int] | None = None
     start_cells_shape: tuple[int, int, int] | None = None
+    # The object mask itself (cells of occupancy_factor voxels, bit-packed along x), kept to
+    # check rotated source windows, which the axis-aligned start cells do not describe.
+    inside_cells: np.ndarray | None = None
+    inside_shape: tuple[int, int, int] | None = None
     # Pseudo-object label sources aligned with the selected scale (see object_points).
     surface_path: str | None = None
     surface_level: int = 0
@@ -151,9 +156,12 @@ class ObjectPoints:
 class SourcePlan:
     volume: Volume
     array: Any
-    starts: tuple[int, int, int]
+    # Volume voxel coordinates of the window's first voxel. With axes, window voxel u lies at
+    # starts + axes @ u (a rotated window); without, at starts + u.
+    starts: tuple
     anchor_index: int | None
     mesh_anchor: np.ndarray | None = None
+    axes: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +224,8 @@ class SSLZarrDataset(Dataset):
         self.volume_auth = self.config["volume_auth"] if "volume_auth" in self.config else None
         self.s3_storage_options = self.config.get("s3_storage_options")
         self.volume_cache_dir = self.config.get("volume_cache_dir")
+        # volume_cache_writes=false reads the cache without adding chunks to it (misses stay in memory).
+        self.volume_cache_writes = bool(self.config.get("volume_cache_writes", True))
         self.vol_trim_pct = self.config.get("vol_trim_pct", 0.60)
         point_config = dict(self.config.get("point_supervision") or {})
         self.point_supervision_enabled = bool(point_config.get("enabled", False)) and not self.single_crop_only
@@ -265,6 +275,14 @@ class SSLZarrDataset(Dataset):
                 raise ValueError("object_mask requires occupancy_level (the pyramid level the mask is computed on)")
             if not 0.0 <= self.object_mask_z_trim_pct < 0.5:
                 raise ValueError(f"object_mask.z_trim_pct must be in [0, 0.5), got {self.object_mask_z_trim_pct}")
+        # source_rotation: "uniform" reads every source window in a uniformly random 3D
+        # orientation (the crops, views and object labels follow it); "none" keeps windows
+        # axis-aligned.
+        self.source_rotation = str(self.config.get("source_rotation", "none"))
+        if self.source_rotation not in ("none", "uniform"):
+            raise ValueError(f"source_rotation must be 'none' or 'uniform', got {self.source_rotation!r}")
+        if self.source_rotation != "none" and self.point_supervision_enabled:
+            raise ValueError("point_supervision does not support rotated source windows")
         # read_ahead: source crops each process reads in background threads while it
         # augments the current sample. Their locations are drawn in the calling thread.
         self.read_ahead = int(self.config.get("read_ahead", 0))
@@ -365,6 +383,20 @@ class SSLZarrDataset(Dataset):
         augmentation = str(self.config.get("augmentation", "full"))
         if augmentation not in ("full", "dino"):
             raise ValueError(f"augmentation must be 'full' or 'dino', got {augmentation!r}")
+        # jem: two patch-lattice view sets per source (see dinovol_2/dataset/jem_views.py).
+        self.jem = None
+        if self.config.get("jem") is not None:
+            from dinovol_2.dataset.jem_views import JemViewSpec
+            jem = dict(self.config["jem"])
+            if self.single_crop_only or self.source_rotation != "none" or self.object_points_enabled \
+                    or self.point_supervision_enabled or self.gram_teacher_crop_size is not None:
+                raise ValueError("JEM views need source_rotation='none' and no single-crop, object-point, "
+                                 "point-supervision or Gram-teacher sampling")
+            self.jem = JemViewSpec.from_config(jem, patch_size=jem.get("patch", 8))
+            if tuple(self.source_sampling_size) != tuple(self.jem.source_size):
+                raise ValueError(f"JEM source_size {self.jem.source_size} must equal source_sampling_size "
+                                 f"{self.source_sampling_size}")
+        self._volume_spacing: dict[int, tuple[float, float, float]] = {}
         self.global_transforms = [SpatialPlan(self.global_crop_size) for _ in range(self.num_global_crops)]
         self.local_transforms = ([SpatialPlan(self.local_crop_size) for _ in range(self.num_local_crops)]
                                  if self.local_crop_size is not None else [])
@@ -375,7 +407,7 @@ class SSLZarrDataset(Dataset):
             volume_path = dataset["volume_path"]
             volume_scale = dataset["volume_scale"]
             handle = open_volume(volume_path, volume_scale, self.volume_auth, self.s3_storage_options,
-                                 cache_dir=self.volume_cache_dir)
+                                 cache_dir=self.volume_cache_dir, cache_writes=self.volume_cache_writes)
             try:
                 d_zarr = handle
                 z, y, x = d_zarr.shape
@@ -547,6 +579,7 @@ class SSLZarrDataset(Dataset):
                     self.volume_auth,
                     self.s3_storage_options,
                     cache_dir=self.volume_cache_dir,
+                    cache_writes=self.volume_cache_writes,
                 )
                 scale0_shape = tuple(int(value) for value in scale0_handle.shape)
 
@@ -595,7 +628,7 @@ class SSLZarrDataset(Dataset):
         bbox_lo = np.asarray(volume.usable_bbox[:3]) // factor
         bbox_hi = -(-np.asarray(volume.usable_bbox[3:]) // factor)
         handle = open_volume(volume.path, level, self.volume_auth, self.s3_storage_options,
-                             cache_dir=self.volume_cache_dir)
+                             cache_dir=self.volume_cache_dir, cache_writes=self.volume_cache_writes)
         try:
             array = handle
             # Read one extra cell on each side for the dilation below.
@@ -628,7 +661,7 @@ class SSLZarrDataset(Dataset):
         pool = max(1, 2 ** level // read_factor)
         factor = read_factor * pool
         handle = open_volume(volume.path, level, self.volume_auth, self.s3_storage_options,
-                             cache_dir=self.volume_cache_dir)
+                             cache_dir=self.volume_cache_dir, cache_writes=self.volume_cache_writes)
         try:
             array = handle
             cells = -(-np.asarray(array.shape) // pool)
@@ -657,6 +690,9 @@ class SSLZarrDataset(Dataset):
         else:
             raise ValueError(f"object_mask_source must be 'object' or 'sam2', got {volume.object_mask_source!r}")
         bbox = np.asarray(volume.usable_bbox)
+        if self.source_rotation != "none":
+            volume.inside_cells = np.packbits(inside, axis=2)
+            volume.inside_shape = tuple(int(v) for v in inside.shape)
         starts = window_start_cells(
             inside, factor, self.source_sampling_size, bbox[:3], bbox[3:], volume.object_mask_min_inside
         )
@@ -707,6 +743,72 @@ class SSLZarrDataset(Dataset):
         block = volume.occupancy[tuple(slices)].astype(np.float64)
         return float(np.einsum("ijk,i,j,k->", block, *weights)) / math.prod(self.source_sampling_size)
 
+    def _rotated_window_allowed(self, volume: Volume, origin, axes) -> bool:
+        """Whether a rotated source window stays inside the usable bbox and, with object_mask,
+        the scanned object (points spaced half an object-mask cell apart across the window)."""
+        size = np.asarray(self.source_sampling_size, dtype=np.float64)
+        step = max(1.0, volume.occupancy_factor / 2) if self.object_mask_enabled else 16.0
+        grids = [np.linspace(0.0, n - 1.0, max(2, int(math.ceil((n - 1.0) / step)) + 1)) for n in size]
+        window = np.stack(np.meshgrid(*grids, indexing="ij"), axis=-1).reshape(-1, 3)
+        points = np.asarray(origin, dtype=np.float64) + window @ np.asarray(axes, dtype=np.float64).T
+        lo = np.asarray(volume.usable_bbox[:3], dtype=np.float64)
+        hi = np.asarray(volume.usable_bbox[3:], dtype=np.float64) - 1.0
+        if not np.all((points >= lo) & (points <= hi)):
+            return False
+        if not self.object_mask_enabled:
+            return True
+        cells = (points // volume.occupancy_factor).astype(np.int64)
+        if np.any(cells >= np.asarray(volume.inside_shape)):
+            return False
+        z, y, x = cells.T
+        inside = (volume.inside_cells[z, y, x >> 3] >> (7 - (x & 7))) & 1
+        return float(inside.mean()) >= volume.object_mask_min_inside - 1e-9
+
+    def _sample_rotated_window(self, volume: Volume, anchor=None):
+        """(origin, axes) of a uniformly rotated source window, optionally containing `anchor`."""
+        size = np.asarray(self.source_sampling_size, dtype=np.float64)
+        center = (size - 1.0) / 2.0
+        for _ in range(16):
+            axes = Rotation.random(random_state=int(np.random.randint(2**31))).as_matrix()
+            if anchor is None:
+                starts = (self._sample_object_start(volume) if self.object_mask_enabled
+                          else self._sample_source_start(volume.usable_bbox))
+                origin = np.asarray(starts, dtype=np.float64) + center - axes @ center
+            else:
+                # Keep the anchor within the margin global crop regions clip anchors to.
+                origin = np.asarray(anchor, dtype=np.float64) - axes @ np.random.uniform(1.0, size - 2.0)
+            if self._rotated_window_allowed(volume, origin, axes):
+                return tuple(float(v) for v in origin), axes
+        return None
+
+    @staticmethod
+    def _to_window(plan: SourcePlan, points):
+        """Volume voxel coordinates -> the plan's source-window coordinates."""
+        shifted = np.asarray(points, dtype=np.float64) - np.asarray(plan.starts, dtype=np.float64)
+        return shifted if plan.axes is None else shifted @ plan.axes
+
+    def _read_plan_window(self, plan: SourcePlan):
+        if plan.axes is None:
+            return self._read_source_window(plan.array, plan.starts)
+        values = plan.array.read_affine(self.source_sampling_size, plan.starts, plan.axes, order=1)
+        dtype = np.dtype(plan.array.dtype)
+        if dtype.kind in "iu":
+            info = np.iinfo(dtype)
+            values = np.clip(np.rint(values), info.min, info.max)
+        return values.astype(dtype, copy=False)
+
+    def _read_plan_region(self, plan: SourcePlan, array, lo, hi, factor=1):
+        """Window region [lo, hi) of a label array `factor` times coarser than the volume, nearest-sampled."""
+        lo, hi = np.asarray(lo), np.asarray(hi)
+        if plan.axes is None:
+            starts = np.asarray(plan.starts)
+            if factor == 1:
+                return self._read_region(array, starts + lo, starts + hi)
+            return self._read_coarse_region(array, starts + lo, starts + hi, factor)
+        # Coarse voxel c covers fine voxels [c * factor, (c + 1) * factor): fine p -> (p + .5) / factor - .5.
+        origin = (np.asarray(plan.starts, dtype=np.float64) + plan.axes @ lo.astype(np.float64) + 0.5) / factor - 0.5
+        return array.read_affine(tuple(int(v) for v in hi - lo), origin, plan.axes / factor, order=0)
+
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_volume_handles"] = {}
@@ -743,7 +845,7 @@ class SSLZarrDataset(Dataset):
         handle = self._volume_handles.get(key)
         if handle is None:
             handle = open_volume(path, level, self.volume_auth, self.s3_storage_options,
-                                 cache_dir=self.volume_cache_dir)
+                                 cache_dir=self.volume_cache_dir, cache_writes=self.volume_cache_writes)
             self._volume_handles[key] = handle
         return handle
 
@@ -776,15 +878,12 @@ class SSLZarrDataset(Dataset):
         picks = [int(order[rng.integers(edges[i], max(edges[i] + 1, edges[i + 1]))]) for i in range(count)]
         return voxels[np.asarray(picks, dtype=np.int64)]
 
-    def _sample_object_points(self, volume: Volume, window_starts, crop_regions) -> ObjectPoints:
+    def _sample_object_points(self, volume: Volume, plan: SourcePlan, crop_regions) -> ObjectPoints:
         """Points inside both global crops; labeled ones come from meshes/ink and/or slab/volume predictions."""
         overlap_lo = np.max([region.starts for region in crop_regions], axis=0)
         overlap_hi = np.min([np.add(region.starts, region.shape) for region in crop_regions], axis=0)
         if np.any(overlap_hi <= overlap_lo):
             raise RuntimeError("Global crops of one source window must overlap.")
-        window_starts_arr = np.asarray(window_starts)
-        absolute_lo = window_starts_arr + overlap_lo
-        absolute_hi = window_starts_arr + overlap_hi
 
         rng = np.random.default_rng(np.random.randint(2**31))
         sources, objects, kinds, inks = [], [], [], []
@@ -795,10 +894,12 @@ class SSLZarrDataset(Dataset):
         # 1. Surface sheets + ink from pre-cached 3D meshes (when available on this volume).
         if volume.meshes:
             max_mesh_sheets = min(self.max_sheets, self.max_objects)
+            window_starts = np.asarray(plan.starts)
             sampled_sheets, mesh_neg_pairs = crop_mesh_objects(
                 volume.meshes,
-                absolute_lo,
-                absolute_hi,
+                overlap_lo if plan.axes is not None else window_starts + overlap_lo,
+                overlap_hi if plan.axes is not None else window_starts + overlap_hi,
+                frame=None if plan.axes is None else (window_starts, plan.axes),
                 min_points=self.mesh_min_points,
                 dedup_distance=self.mesh_dedup_distance,
                 min_separation=self.mesh_min_separation,
@@ -831,14 +932,14 @@ class SSLZarrDataset(Dataset):
         # 2. Fallback binary surface predictions (when meshes are absent) and 3D fiber predictions.
         surface = None
         if not volume.meshes and volume.surface_path:
-            surface = self._read_region(
-                self._get_array(volume.surface_path, volume.surface_level), absolute_lo, absolute_hi
+            surface = self._read_plan_region(
+                plan, self._get_array(volume.surface_path, volume.surface_level), overlap_lo, overlap_hi
             )
         presence = direction = None
         if volume.fiber_paths is not None and budget > 0 and next_obj_id <= self.max_objects:
             presence_path, nx_path, ny_path = volume.fiber_paths
-            presence = self._read_coarse_region(
-                self._get_array(presence_path, volume.fiber_level), absolute_lo, absolute_hi, volume.fiber_factor
+            presence = self._read_plan_region(
+                plan, self._get_array(presence_path, volume.fiber_level), overlap_lo, overlap_hi, volume.fiber_factor
             )
             if int((presence > self.fiber_presence_threshold).sum()) < self.fiber_min_voxels:
                 presence = None
@@ -848,11 +949,14 @@ class SSLZarrDataset(Dataset):
                 if self._read_executor is None:
                     self._read_executor = ThreadPoolExecutor(max_workers=max(2, self.read_ahead), thread_name_prefix="source-read")
                 fut_nx = self._read_executor.submit(
-                    self._read_coarse_region, nx_arr, absolute_lo, absolute_hi, volume.fiber_factor
+                    self._read_plan_region, plan, nx_arr, overlap_lo, overlap_hi, volume.fiber_factor
                 )
-                ny = self._read_coarse_region(ny_arr, absolute_lo, absolute_hi, volume.fiber_factor)
+                ny = self._read_plan_region(plan, ny_arr, overlap_lo, overlap_hi, volume.fiber_factor)
                 nx = fut_nx.result()
                 direction = decode_fiber_directions(nx, ny)
+                if plan.axes is not None:
+                    # Directions are (z, y, x) in volume space: express them along the window axes.
+                    direction = direction @ plan.axes.astype(direction.dtype)
 
         if surface is not None or presence is not None:
             labels = slab_objects(
@@ -1167,8 +1271,8 @@ class SSLZarrDataset(Dataset):
         vol: Volume,
         *,
         prefer_ink: bool | None = None,
-    ) -> tuple[tuple[int, int, int], np.ndarray] | None:
-        """Sample a source window start centered around a valid mesh or ink point."""
+    ) -> tuple[tuple, np.ndarray, np.ndarray | None] | None:
+        """Sample a source window (starts, anchor, axes) around a valid mesh or ink point."""
         if not vol.meshes:
             return None
         if prefer_ink is None:
@@ -1194,13 +1298,18 @@ class SSLZarrDataset(Dataset):
             pt = pts[int(np.random.randint(pts.shape[0]))]
             if not np.all((pt >= bbox_lo) & (pt < bbox_hi)):
                 continue
+            if self.source_rotation != "none":
+                rotated = self._sample_rotated_window(vol, anchor=pt)
+                if rotated is None:
+                    continue
+                return rotated[0], pt.astype(np.float64, copy=True), rotated[1]
             try:
                 starts = self._sample_point_centered_source_start(vol.usable_bbox, pt)
             except ValueError:
                 continue
             if self.object_mask_enabled and not self._start_allowed(vol, starts):
                 continue
-            return starts, pt.astype(np.float64, copy=True)
+            return starts, pt.astype(np.float64, copy=True), None
         return None
 
     def _draw_source_plan(self, nonzero_threshold):
@@ -1209,6 +1318,7 @@ class SSLZarrDataset(Dataset):
             anchor_index = None
             mesh_anchor = None
             starts = None
+            axes = None
             u_anchor = np.random.random()
             if (
                 self.object_points_enabled
@@ -1218,7 +1328,7 @@ class SSLZarrDataset(Dataset):
                 vol = self.volumes[int(np.random.choice(len(self.volumes), p=self.ink_anchor_vol_weights))]
                 centered = self._sample_mesh_centered_start(vol, prefer_ink=True)
                 if centered is not None:
-                    starts, mesh_anchor = centered
+                    starts, mesh_anchor, axes = centered
             elif (
                 self.object_points_enabled
                 and self.mesh_anchor_vol_weights is not None
@@ -1227,7 +1337,7 @@ class SSLZarrDataset(Dataset):
                 vol = self.volumes[int(np.random.choice(len(self.volumes), p=self.mesh_anchor_vol_weights))]
                 centered = self._sample_mesh_centered_start(vol, prefer_ink=False)
                 if centered is not None:
-                    starts, mesh_anchor = centered
+                    starts, mesh_anchor, axes = centered
             else:
                 vol = self.volumes[int(np.random.choice(len(self.volumes), p=vol_weights))]
                 if (
@@ -1241,6 +1351,14 @@ class SSLZarrDataset(Dataset):
                         vol.usable_bbox,
                         vol.point_coordinates[anchor_index],
                     )
+            if starts is None and self.source_rotation != "none":
+                rotated = self._sample_rotated_window(vol)
+                if rotated is None:
+                    continue
+                starts, axes = rotated
+            if axes is not None:
+                # Rotated windows were already checked against the object mask and bbox.
+                return SourcePlan(vol, self._get_volume_array(vol), starts, anchor_index, mesh_anchor, axes)
             if starts is None:
                 if self.object_mask_enabled:
                     starts = self._sample_object_start(vol)
@@ -1261,7 +1379,7 @@ class SSLZarrDataset(Dataset):
                 source_crop = future.result()
             else:
                 plan = self._draw_source_plan(nonzero_threshold)
-                source_crop = self._read_source_window(plan.array, plan.starts)
+                source_crop = self._read_plan_window(plan)
             if source_crop.size == 0:
                 continue
             # Windows drawn from the object mask are kept as they are; otherwise the
@@ -1274,17 +1392,42 @@ class SSLZarrDataset(Dataset):
             while len(self._pending_reads) < self.read_ahead:
                 next_plan = self._draw_source_plan(nonzero_threshold)
                 self._pending_reads.append(
-                    (next_plan, self._read_executor.submit(self._read_source_window, next_plan.array, next_plan.starts))
+                    (next_plan, self._read_executor.submit(self._read_plan_window, next_plan))
                 )
         return plan, source_crop
 
+    def volume_spacing(self, volume: Volume) -> tuple[float, float, float]:
+        """Voxel spacing (ZYX, micrometers) of the selected level: store metadata, else pixel_size_um."""
+        key = self.volumes.index(volume)
+        if key not in self._volume_spacing:
+            spacing = None
+            try:
+                spacing = getattr(self._get_volume_array(volume), "voxel_size_zyx", None)
+            except Exception:
+                spacing = None
+            if spacing is None or any(value is None or not float(value) > 0 for value in spacing):
+                if volume.pixel_size_um is None:
+                    spacing = (1.0, 1.0, 1.0)
+                else:
+                    # pixel_size_um describes the selected level (see the object mask closing).
+                    spacing = (float(volume.pixel_size_um),) * 3
+            self._volume_spacing[key] = tuple(float(value) for value in spacing)
+        return self._volume_spacing[key]
+
     def __getitem__(self, idx):
+        if self.jem is not None:
+            from dinovol_2.dataset.jem_views import sample_view_sets
+            return sample_view_sets(self, self.jem, augment=self.do_augmentations)
         nonzero_threshold = float(self.config.get("nonzero_threshold", 0.30))
         plan, source_crop = self._next_source_crop(nonzero_threshold)
         vol = plan.volume
         anchor_index = plan.anchor_index
         mesh_anchor = plan.mesh_anchor
         source_starts = plan.starts if (anchor_index is not None or mesh_anchor is not None) else None
+        if plan.axes is not None and mesh_anchor is not None:
+            # A rotated window's anchor in window coordinates, which start at zero.
+            mesh_anchor = self._to_window(plan, mesh_anchor)
+            source_starts = (0.0, 0.0, 0.0)
 
         if self.single_crop_only:
             crop = self._random_resized_crop_3d_from_array(
@@ -1311,7 +1454,7 @@ class SSLZarrDataset(Dataset):
                 for _ in self.global_transforms
             ]
         if self.object_points_enabled:
-            object_points = self._sample_object_points(vol, plan.starts, crop_regions)
+            object_points = self._sample_object_points(vol, plan, crop_regions)
         for view_index, (transform, crop_region) in enumerate(zip(self.global_transforms, crop_regions)):
             # Sample one shared region so the student and Gram teacher observe the
             # exact same 3D field of view, optionally at different resolutions.

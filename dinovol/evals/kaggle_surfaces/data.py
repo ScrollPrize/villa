@@ -33,7 +33,7 @@ class SurfaceData:
         self.backend = self.device.type
         self.max_open, self.min_valid_fraction = max_open, min_valid_fraction
         self.readers = OrderedDict()
-        targets = {"image": A.Image(valid=None), "label": A.Label(ignore_value=2)}
+        targets = {"image": A.Image(valid=None), "label": A.Label(fill=2)}
         # Only rotate equal-length axes, so anisotropic crops retain their shape.
         planes = ["zyx"[a] + "zyx"[b] for a in range(3) for b in range(a + 1, 3)
                   if self.crop_size[a] == self.crop_size[b]]

@@ -151,6 +151,8 @@ def parser():
                    help="Compile encoder and decoder forwards with TorchInductor (default: enabled)")
     p.add_argument("--compile-mode", choices=["default", "max-autotune-no-cudagraphs"], default="default")
     p.add_argument("--blocks", type=int, default=2)
+    p.add_argument("--skips", choices=["cnn", "none"], default="cnn",
+                   help="none zeroes the CNN skips so the decoder sees only transformer tokens")
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--steps", type=int, default=50000)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -215,21 +217,23 @@ def main(argv=None):
         raise FileExistsError("Run output already exists; choose another --output or use --resume")
     encoder, metadata = load_encoder(args.checkpoint, args.branch)
     metadata["checkpoint"] = str(args.checkpoint)
-    model = SurfaceModel(encoder, blocks=args.blocks, vesuvius_source=args.vesuvius_source).to(device)
+    model = SurfaceModel(encoder, blocks=args.blocks, vesuvius_source=args.vesuvius_source,
+                         skips=args.skips).to(device)
     model.train()
     criterion = medial_loss(args.vesuvius_source).to(device)
     parameters = [v for v in model.decoder.parameters() if v.requires_grad]
     optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and args.precision == "float16")
     manifest_hash = hashlib.sha256((args.data / "manifest.json").read_bytes()).hexdigest()
-    signature = {k: getattr(args, k) for k in ("branch", "patch_size", "blocks", "normalization", "seed",
+    signature = {k: getattr(args, k) for k in ("branch", "patch_size", "blocks", "skips", "normalization", "seed",
                                                "batch_size", "lr", "weight_decay", "precision", "min_valid_fraction")}
     signature.update(checkpoint=str(args.checkpoint), checkpoint_bytes=args.checkpoint.stat().st_size,
                      checkpoint_mtime_ns=args.checkpoint.stat().st_mtime_ns, manifest_sha256=manifest_hash)
     start, best = 0, -math.inf
     if args.resume:
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
-        if state.get("format") != "dinovol-surface-decoder/1" or state["signature"] != signature:
+        # Runs saved before --skips existed used the CNN skips.
+        if state.get("format") != "dinovol-surface-decoder/1" or {"skips": "cnn", **state["signature"]} != signature:
             raise ValueError("Resume configuration, encoder checkpoint, or dataset differs from saved run")
         model.decoder.load_state_dict(state["decoder"], strict=True)
         optimizer.load_state_dict(state["optimizer"])

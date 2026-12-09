@@ -212,7 +212,7 @@ def worker(args) -> None:
 def embed(args, work: Path, shell: Shell, statistics, reader, lattice) -> dict:
     z_lo, z_hi = int(shell.voxels[:, 0].min()) - SHELL_DILATION, int(shell.voxels[:, 0].max()) + SHELL_DILATION + 1
     stride = lattice[0].stride
-    slab = SLAB_CELLS * stride
+    slab = args.slab_cells * stride
     start = max(0, z_lo) // stride * stride
     slabs = plan_slabs((start, min(z_hi, reader.shape[0])), slab)
     plan = {"slabs": slabs, "array_z": [0, int(reader.shape[0])], "statistics": statistics}
@@ -369,6 +369,9 @@ def render(args, work: Path, out: Path, name: str, meta, um, tif_level, step, gr
             score = ink_score(v, proto)
             focus[n] = (proto, torch.quantile(score[torch.randperm(len(score), device=score.device)[:1_000_000]],
                                               torch.tensor([0.01, 0.99], device=score.device)))
+        # The coarse samples reach several GB on large segments; release them before the full-resolution pass.
+        del samples, focus_samples, v
+        torch.cuda.empty_cache()
         # Pass 2: full resolution.
         images = {n: np.zeros((H, W, 3), np.uint8) for n in OUTPUTS}
         images["ct"] = np.zeros((H, W), np.uint8)
@@ -446,6 +449,8 @@ def parse_args(argv=None):
     p.add_argument("--render-step", type=int, default=None, help="UV pixels between output pixels (default: 1 per voxel)")
     p.add_argument("--render-tile", type=int, default=1024)
     p.add_argument("--strip-device", default="cuda", help="where pending overlap strips live (cuda or cpu)")
+    p.add_argument("--slab-cells", type=int, default=SLAB_CELLS,
+                   help="lattice cells of z per embedding slab; fewer bounds GPU memory on smaller cards")
     p.add_argument("--normalization-stats", default=None, help="statistics JSON or an embedding group's .zattrs")
     p.add_argument("--work", default=None, help="scratch directory for the embeddings (default: OUT/work_<name>)")
     p.add_argument("--keep-embeddings", action="store_true")

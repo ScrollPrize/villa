@@ -10,20 +10,19 @@ merged into one. Pairs of objects are marked as different only when that is prov
 from __future__ import annotations
 
 from dataclasses import dataclass
-import io
 import json
 import math
 from pathlib import Path
 import re
 from typing import Any, Mapping
 
-import fsspec
 import numpy as np
 from scipy import ndimage as ndi
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
-import tifffile
+from vc_reader import images
+from vc_reader.reader import ObjectStore
 from dinovol_2.dataset.volume_reader import open_volume
 
 from dinovol_2.dataset.point_annotations import map_scale0_voxel_centers, xyz_to_zyx
@@ -504,14 +503,17 @@ def parse_sample_and_volume_id(volume_path: str) -> tuple[str | None, str | None
     return None, None
 
 
+def s3_auth(storage_options: Mapping[str, Any] | None) -> str | None:
+    """How to reach ``s3://`` locations: anonymous unless ``anon`` is false, then AWS credentials from the environment."""
+    options = dict(storage_options or {})
+    unknown = set(options) - {"anon"}
+    if unknown:
+        raise ValueError(f"s3_storage_options supports only 'anon', got {sorted(unknown)}")
+    return None if options.get("anon", True) else "aws"
+
+
 def _read_tiff(url_or_path: str, storage_options: dict[str, Any] | None = None) -> np.ndarray:
-    path_str = str(url_or_path)
-    opts = dict(storage_options or {})
-    if path_str.startswith("s3://"):
-        opts.setdefault("anon", True)
-    with fsspec.open(path_str, "rb", **opts) as f:
-        data = f.read()
-    return np.asarray(tifffile.imread(io.BytesIO(data)))
+    return images.read(str(url_or_path), auth=s3_auth(storage_options))
 
 
 def _open_ink_zarr_level(url_or_path: str, level: str = "4", storage_options: dict[str, Any] | None = None) -> np.ndarray:
@@ -693,8 +695,14 @@ _METADATA_CACHE: dict[str, dict[str, Any]] = {}
 def _load_metadata_json(metadata_path: str | Path) -> dict[str, Any]:
     key = str(metadata_path)
     if key not in _METADATA_CACHE:
-        with fsspec.open(key, "rt", encoding="utf-8") as f:
-            _METADATA_CACHE[key] = json.load(f)
+        if key.startswith(("http://", "https://", "s3://")):
+            parent, _, name = key.rpartition("/")
+            text = ObjectStore(parent, auth=None).read(name)
+            if text is None:
+                raise FileNotFoundError(key)
+        else:
+            text = Path(key).read_text(encoding="utf-8")
+        _METADATA_CACHE[key] = json.loads(text)
     return _METADATA_CACHE[key]
 
 
@@ -943,8 +951,12 @@ def crop_mesh_objects(
     max_sheets: int = 6,
     points_per_sheet: int = 48,
     rng: np.random.Generator | None = None,
+    frame: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[int, int]]]:
     """Extract single-layer mesh sheet components and their negative pairs in [crop_lo, crop_hi).
+
+    With frame=(origin, axes) the crop is given in rotated window coordinates u, whose volume
+    position is origin + axes @ u; returned coordinates are then window coordinates too.
 
     Each mesh is split into 2D (u, v) connected components inside the crop so multi-wrap
     spiral segments become separate sheet objects. Duplicate overlapping tracings (within
@@ -958,13 +970,23 @@ def crop_mesh_objects(
     rng = np.random.default_rng() if rng is None else rng
     crop_lo = np.asarray(crop_lo, dtype=np.float32)
     crop_hi = np.asarray(crop_hi, dtype=np.float32)
+    if frame is None:
+        box_lo, box_hi = crop_lo, crop_hi
+        to_crop = lambda points: points
+    else:
+        origin, axes = (np.asarray(value, dtype=np.float32) for value in frame)
+        corners = np.stack(np.meshgrid(*zip(crop_lo, crop_hi), indexing="ij"), axis=-1).reshape(-1, 3)
+        corners = origin + corners @ axes.T
+        # The crop's volume-space bounding box preselects segments and tiles.
+        box_lo, box_hi = corners.min(axis=0) - 1.0, corners.max(axis=0) + 1.0
+        to_crop = lambda points: (points - origin) @ axes
 
     candidates: list[CropMeshSheet] = []
     for seg in meshes:
-        if np.any(seg.bbox_hi < crop_lo) or np.any(seg.bbox_lo >= crop_hi):
+        if np.any(seg.bbox_hi < box_lo) or np.any(seg.bbox_lo >= box_hi):
             continue
         seg.ensure_spatial_index()
-        tile_hit = seg.tile_valid & np.all((seg.tile_hi >= crop_lo) & (seg.tile_lo < crop_hi), axis=-1)
+        tile_hit = seg.tile_valid & np.all((seg.tile_hi >= box_lo) & (seg.tile_lo < box_hi), axis=-1)
         if not tile_hit.any():
             continue
         h, w = seg.valid.shape
@@ -980,7 +1002,8 @@ def crop_mesh_objects(
             sub_zyx = seg.zyx[u0:u1, v0:v1]
             sub_valid = seg.valid[u0:u1, v0:v1]
             with np.errstate(invalid="ignore"):
-                inside = sub_valid & np.all((sub_zyx >= crop_lo) & (sub_zyx < crop_hi), axis=-1)
+                local = to_crop(sub_zyx)
+                inside = sub_valid & np.all((local >= crop_lo) & (local < crop_hi), axis=-1)
             if int(inside.sum()) < min_points:
                 continue
             cc_labels, n_cc = ndi.label(inside, structure=EIGHT_CONNECTED_2D)
@@ -995,7 +1018,7 @@ def crop_mesh_objects(
                 u_local, v_local = np.nonzero(local_mask)
                 u = u_local + (u0 + bounds[0].start)
                 v = v_local + (v0 + bounds[1].start)
-                coords = seg.zyx[u, v] - crop_lo
+                coords = to_crop(seg.zyx[u, v]) - crop_lo
                 ink = seg.ink_state[u, v]
                 uv = np.stack([u, v], axis=-1).astype(np.int32)
                 candidates.append(CropMeshSheet(coords=coords, ink_state=ink, uv_coords=uv))

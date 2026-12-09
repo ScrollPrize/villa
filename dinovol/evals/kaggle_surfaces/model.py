@@ -22,8 +22,13 @@ def load_encoder(path, branch="teacher"):
 
 
 class SurfaceModel(nn.Module):
-    def __init__(self, encoder, *, blocks=2, vesuvius_source=None):
+    def __init__(self, encoder, *, blocks=2, vesuvius_source=None, skips="cnn"):
         super().__init__()
+        if skips not in ("cnn", "none"):
+            raise ValueError(f"skips must be 'cnn' or 'none', got {skips!r}")
+        # "none" zeroes the CNN skips, so the decoder sees only transformer tokens
+        # while keeping the same architecture and parameter count.
+        self.skips = skips
         self.encoder = encoder.requires_grad_(False).eval()
         if encoder.embedding_type != "deeper":
             raise ValueError("Surface skips require the deeper CNN embedding")
@@ -69,4 +74,7 @@ class SurfaceModel(nn.Module):
             features = self.encoder.forward_features(image)
             bottleneck = features["x_norm_patchtokens"].transpose(1, 2).reshape(
                 image.shape[0], self.encoder.embed_dim, *grid)
-        return self.decoder([*features["embed_skips"], bottleneck])
+        skips = features["embed_skips"]
+        if self.skips == "none":
+            skips = [torch.zeros_like(skip) for skip in skips]
+        return self.decoder([*skips, bottleneck])

@@ -88,7 +88,7 @@ class SurfaceTests(unittest.TestCase):
         labels[:, :, 6:10, 2:14] = 1
         labels[:, :2] = 2
         transforms = [A.MedialSurface(on=["label"], ignore={"label": 2})]
-        native = A.Pipeline(transforms, targets={"label": A.Label(ignore_value=2)}, backend="cpu")
+        native = A.Pipeline(transforms, targets={"label": A.Label(fill=2)}, backend="cpu")
         actual = native({"label": labels}, seed=0)["label_skel"]
         # vc_reader's native thinning is not bit-identical to skimage's. Check
         # the supervision contract: binary medial tube restricted to foreground.
@@ -145,6 +145,31 @@ class SurfaceTests(unittest.TestCase):
         opt.step()
         for k, v in encoder.state_dict().items():
             torch.testing.assert_close(v, before[k], rtol=0, atol=0)
+
+    def test_token_only_decoder_ignores_cnn_skips(self):
+        encoder = build_backbone(dict(
+            model_type="v3", input_channels=1, global_crops_size=(16, 16, 16),
+            local_crops_size=(16, 16, 16), embedding_type="deeper", patch_size=(8, 8, 8),
+            embed_dim=36, depth=1, num_heads=3, mlp_ratio=2, num_reg_tokens=0,
+            deeper_embed_stage_channels=[4, 8, 12, 16], deeper_embed_stage_strides=[1, 2, 2, 2],
+            deeper_embed_depth_per_level=[1, 1, 1, 1], deeper_embed_stem_channels=4,
+            attention_backend="math"))
+        torch.manual_seed(0)
+        model = SurfaceModel(encoder, blocks=1, vesuvius_source=self.source, skips="none").eval()
+        image = torch.randn(1, 1, 16, 16, 16)
+        reference = model(image)
+        features = encoder.forward_features(image)
+        # Perturb only the CNN skips: the token-only output must not change.
+        original = encoder.forward_features
+        encoder.forward_features = lambda x: {**features, "embed_skips": [s + 1 for s in features["embed_skips"]]}
+        try:
+            torch.testing.assert_close(model(image), reference)
+            model.skips = "cnn"
+            self.assertFalse(torch.allclose(model(image), reference))
+        finally:
+            encoder.forward_features = original
+        with self.assertRaises(ValueError):
+            SurfaceModel(encoder, blocks=1, vesuvius_source=self.source, skips="tokens")
 
     @unittest.skipUnless(torch.cuda.is_available() and cuda.is_available(), "CUDA device/build required")
     def test_cuda_reader_and_transform_pipeline(self):

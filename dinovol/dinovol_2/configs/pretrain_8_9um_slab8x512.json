@@ -434,7 +434,8 @@
       "s3_storage_options": {
         "anon": true
       },
-      "volume_cache_dir": "/mnt/raid_nvme/volume_cache"
+      "volume_cache_dir": "/mnt/raid_nvme/volume_cache",
+      "source_rotation": "uniform"
     }
   },
   "backbone": {

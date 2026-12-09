@@ -171,6 +171,47 @@ NB_MODULE(_reader, m)
     // still referenced at exit; that is not a leak worth reporting.
     nb::set_leak_warnings(false);
 
+    m.def("_encode_delta3d_verified", [](nb::bytes input, const std::vector<int>& shape,
+                                         std::size_t itemsize) {
+        if (shape.size() != 3)
+            throw std::invalid_argument("Delta3D needs three chunk dimensions");
+        const auto* data = reinterpret_cast<const std::uint8_t*>(input.c_str());
+        const auto size = input.size();
+        std::vector<std::uint8_t> encoded;
+        {
+            nb::gil_scoped_release release;
+            encoded = vcr::encode_delta3d(data, size, {shape[0], shape[1], shape[2]}, itemsize);
+            std::vector<std::uint8_t> decoded(size);
+            vcr::decode(vcr::Codec::Delta3d, encoded.data(), encoded.size(), decoded.data(), size);
+            if (std::memcmp(data, decoded.data(), size))
+                throw std::runtime_error("Delta3D round-trip verification failed");
+        }
+        return nb::bytes(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    }, "input"_a, "shape"_a, "itemsize"_a);
+
+    // Multi-channel chunks (e.g. (z, y, x, c) embeddings): one lossless Delta3D field per channel.
+    m.def("_encode_delta3d_channels_verified", [](nb::bytes input, const std::vector<int>& shape,
+                                                  int channels, bool channels_last, std::size_t itemsize) {
+        if (shape.size() != 3)
+            throw std::invalid_argument("Delta3D channel chunks need three spatial dimensions");
+        const auto* data = reinterpret_cast<const std::byte*>(input.c_str());
+        const auto size = input.size();
+        std::vector<std::byte> encoded;
+        {
+            nb::gil_scoped_release release;
+            encoded = vc_delta3d::compressChannels(
+                std::span(data, size), {shape[0], shape[1], shape[2]}, channels,
+                channels_last ? vc_delta3d::ChannelLayout::Last : vc_delta3d::ChannelLayout::First, itemsize,
+                vc_delta3d::kQuantizationLossless);
+            std::vector<std::uint8_t> decoded(size);
+            vcr::decode(vcr::Codec::Delta3d, reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(),
+                        decoded.data(), size);
+            if (std::memcmp(data, decoded.data(), size))
+                throw std::runtime_error("Delta3D channel round-trip verification failed");
+        }
+        return nb::bytes(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    }, "input"_a, "shape"_a, "channels"_a, "channels_last"_a, "itemsize"_a);
+
     // C++ exceptions with a Python meaning: offline cache misses and refused requests.
     nb::register_exception_translator([](const std::exception_ptr& p, void*) {
         try {
@@ -942,7 +983,7 @@ NB_MODULE(_reader, m)
         .def(
             "read_many",
             [](vcr::Array& a, const std::vector<vcr::Index>& starts, const std::vector<vcr::Index>& sizes,
-               std::vector<Bytes> outs, std::size_t itemsize) {
+               std::vector<Bytes> outs, std::size_t itemsize, const std::vector<vcr::Index>& steps) {
                 if (starts.size() != sizes.size() || outs.size() != sizes.size())
                     throw nb::value_error("starts, sizes and outs must have the same length");
                 std::vector<std::uint8_t*> ptrs(outs.size());
@@ -954,15 +995,16 @@ NB_MODULE(_reader, m)
                     ptrs[i] = outs[i].data();
                 }
                 nb::gil_scoped_release release;
-                a.read_many(starts, sizes, ptrs);
+                a.read_many(starts, sizes, ptrs, nullptr, false, nullptr, nullptr, steps);
             },
-            "starts"_a, "sizes"_a, "outs"_a, "itemsize"_a,
-            "Read regions into flat uint8 views of C-order outputs (the GIL is released).")
+            "starts"_a, "sizes"_a, "outs"_a, "itemsize"_a, "steps"_a = std::vector<vcr::Index>{},
+            "Read regions into flat uint8 views of C-order outputs (the GIL is released). "
+            "steps: empty, or one positive step per axis for every region.")
         .def(
             "read_many_float",
             [](vcr::Array& a, const std::vector<vcr::Index>& starts, const std::vector<vcr::Index>& sizes,
                std::vector<Bytes> outs, const std::string& kind, std::size_t itemsize, bool swap,
-               bool out64) {
+               bool out64, const std::vector<vcr::Index>& steps) {
                 if (starts.size() != sizes.size()) throw nb::value_error("starts and sizes must match");
                 if (itemsize != a.itemsize()) throw nb::value_error("source itemsize does not match");
                 const auto type = sample_type(kind, itemsize, swap);
@@ -970,9 +1012,10 @@ NB_MODULE(_reader, m)
                 std::vector<std::uint8_t*> ptrs;
                 for (auto& out : outs) ptrs.push_back(out.data());
                 nb::gil_scoped_release release;
-                a.read_many_float(starts, sizes, ptrs, type, out64);
+                a.read_many_float(starts, sizes, ptrs, type, out64, steps);
             },
             "starts"_a, "sizes"_a, "outs"_a, "kind"_a, "itemsize"_a, "swap"_a, "out64"_a,
+            "steps"_a = std::vector<vcr::Index>{},
             "Read directly into floating outputs.")
         .def(
             "read_points",

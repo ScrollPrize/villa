@@ -8,10 +8,10 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from vc_reader.reader import open_group
 from skimage.filters import threshold_otsu
 from skimage.morphology import ball
 from skimage.morphology.binary import binary_dilation
+from vc_reader.reader import open_group
 
 from dinovol_2.dataset.cuda_pipeline import NORMALIZATION_SCHEMES, normalize_batch
 from dinovol_2.dataset.volume_reader import open_volume
@@ -1479,7 +1479,7 @@ if _QT_AVAILABLE:
             multiscale_data = []
             for scale in self.ome_zarr_spec.scales:
                 zarr_array = root[scale.path]
-                dask_array = da.from_array(zarr_array, chunks=zarr_array.chunks, asarray=False, fancy=False)
+                dask_array = da.from_array(zarr_array, chunks=zarr_array.chunks, asarray=False, fancy=False, lock=False)
                 channel_axis = scale.channel_axis
                 target_axes = ("c", "z", "y", "x") if channel_axis is not None else ("z", "y", "x")
                 permutation = tuple(scale.axes.index(name) for name in target_axes)
