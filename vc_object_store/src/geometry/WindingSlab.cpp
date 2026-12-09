@@ -114,6 +114,13 @@ double leastSpread(const WindingSlab& s, int64_t r, int64_t c, int fc, int fr, d
     return area > 0 ? least / area : -1.;
 }
 
+// work(i) for the i below `count`, on the workers when they are many.
+template<class F> void each(size_t count, size_t workers, const F& work)
+{
+    const size_t grain = 1024, blocks = (count + grain - 1) / grain;
+    objects::parallelFor(blocks, blocks < 8 ? 1 : workers, [&](size_t block) { for (size_t i = block*grain; i < std::min(count, (block + 1)*grain); ++i) work(i); });
+}
+
 // The height directions made alike where the height lines would come nearer than `kept` allows between the
 // heights `low` and `high` over the base cells with a node marked in `within`: around each such cell, and the
 // farther around the longer it stays one, each direction becomes the mean of itself and its neighbours. True
@@ -121,58 +128,75 @@ double leastSpread(const WindingSlab& s, int64_t r, int64_t c, int fc, int fr, d
 bool untangle(WindingSlab& s, const std::vector<uint8_t>& within, double low, double high, size_t workers)
 {
     const double kept = .25;  // of a base cell's area is left at the least
-    const int64_t rows = s.rows, columns = s.columns;
-    std::vector<uint8_t> loose(size_t(rows * columns)), steep(loose.size()), tight(size_t((rows - 1) * (columns - 1)));
+    const int64_t rows = s.rows, columns = s.columns, across = columns - 1;
+    std::vector<uint8_t> loose(size_t(rows * columns), 0), steep(loose.size(), 0), tight(size_t((rows - 1) * across), 0), listed(tight.size(), 0);
     std::vector<int> age(tight.size(), 0);
+    // The cells to look at: all at first, then those with a node that changed.
+    std::vector<int64_t> cells, nodes;
+    for (int64_t r = 0; r + 1 < rows; ++r) for (int64_t c = 0; c + 1 < columns; ++c)
+        if (within[r*columns + c] || within[r*columns + c + 1] || within[(r+1)*columns + c] || within[(r+1)*columns + c + 1]) cells.push_back(r*across + c);
+    std::vector<double> turnedTo, movedTo;
     for (int round = 0;; ++round) {
-        objects::parallelFor(size_t(rows - 1), workers, [&](size_t line) {
-            const auto r = int64_t(line);
-            for (int64_t c = 0; c + 1 < columns; ++c) {
-                bool crossing = false;
-                if (within[r*columns + c] || within[r*columns + c + 1] || within[(r+1)*columns + c] || within[(r+1)*columns + c + 1])
-                    for (int fr = 0; fr < 2; ++fr) for (int fc = 0; fc < 2; ++fc) crossing |= !(leastSpread(s, r, c, fc, fr, low, high) >= kept);
-                tight[r*(columns - 1) + c] = crossing;
-            }
+        each(cells.size(), workers, [&](size_t i) {
+            const int64_t r = cells[i] / across, c = cells[i] % across;
+            bool crossing = false;
+            for (int fr = 0; fr < 2; ++fr) for (int fc = 0; fc < 2; ++fc) crossing |= !(leastSpread(s, r, c, fc, fr, low, high) >= kept);
+            tight[cells[i]] = crossing;
         });
         int64_t crossing = 0;
-        std::fill(loose.begin(), loose.end(), uint8_t(0));
-        std::fill(steep.begin(), steep.end(), uint8_t(0));
-        for (int64_t r = 0; r + 1 < rows; ++r) for (int64_t c = 0; c + 1 < columns; ++c) {
-            auto& old = age[r*(columns - 1) + c];
-            if (!tight[r*(columns - 1) + c]) { old = 0; continue; }
+        nodes.clear();
+        for (const auto cell : cells) {
+            if (!tight[cell]) { age[cell] = 0; continue; }
             ++crossing;
             // A cell that stays one is where the base itself is too steep against any such directions: its nodes move
             // toward their neighbours too.
-            const int64_t around = old++ / 8;
+            const int64_t r = cell / across, c = cell % across, around = age[cell]++ / 8;
             for (int64_t r1 = std::max<int64_t>(r - around, 0); r1 <= std::min(r + 1 + around, rows - 1); ++r1)
-                for (int64_t c1 = std::max<int64_t>(c - around, 0); c1 <= std::min(c + 1 + around, columns - 1); ++c1) { loose[r1*columns + c1] = 1; steep[r1*columns + c1] = around > 0; }
+                for (int64_t c1 = std::max<int64_t>(c - around, 0); c1 <= std::min(c + 1 + around, columns - 1); ++c1) {
+                    if (!loose[r1*columns + c1]) { loose[r1*columns + c1] = 1; nodes.push_back(r1*columns + c1); }
+                    steep[r1*columns + c1] |= around > 0;
+                }
         }
         if (!crossing) return round > 0;
         if (round == 2000) throw std::runtime_error("the height lines of the winding slab cross over " + std::to_string(crossing) + " of its base cells");
+        turnedTo.resize(3 * nodes.size()); movedTo.resize(3 * nodes.size());
         for (int sweep = 0; sweep < 4; ++sweep) {
-            const auto before = s.normal, beforeXyz = s.xyz;
-            objects::parallelFor(size_t(rows), workers, [&](size_t line) {
-                const auto r = int64_t(line);
-                for (int64_t c = 0; c < columns; ++c) {
-                    if (!loose[r*columns + c]) continue;
-                    Point mean{0, 0, 0};
-                    for (int64_t r1 = std::max<int64_t>(r - 1, 0); r1 <= std::min(r + 1, rows - 1); ++r1)
-                        for (int64_t c1 = std::max<int64_t>(c - 1, 0); c1 <= std::min(c + 1, columns - 1); ++c1) mean = axpy(mean, 1., node(before, columns, r1, c1));
-                    if (normalize(mean)) std::copy(mean.begin(), mean.end(), s.normal.begin() + 3*(r*columns + c));
-                    if (!steep[r*columns + c]) continue;
-                    // A node on the border stays on it: there the neighbours along the border only; a corner stays.
-                    const int64_t dr = c == 0 || c == columns - 1 ? 1 : 0, dc = r == 0 || r == rows - 1 ? 1 : 0;
+            each(nodes.size(), workers, [&](size_t i) {
+                const int64_t r = nodes[i] / columns, c = nodes[i] % columns;
+                Point mean{0, 0, 0};
+                for (int64_t r1 = std::max<int64_t>(r - 1, 0); r1 <= std::min(r + 1, rows - 1); ++r1)
+                    for (int64_t c1 = std::max<int64_t>(c - 1, 0); c1 <= std::min(c + 1, columns - 1); ++c1) mean = axpy(mean, 1., node(s.normal, columns, r1, c1));
+                if (!normalize(mean)) mean = node(s.normal, columns, r, c);
+                std::copy(mean.begin(), mean.end(), turnedTo.begin() + 3*i);
+                Point to = node(s.xyz, columns, r, c);
+                // A node on the border stays on it: there the neighbours along the border only; a corner stays.
+                const int64_t dr = c == 0 || c == columns - 1 ? 1 : 0, dc = r == 0 || r == rows - 1 ? 1 : 0;
+                if (steep[nodes[i]] && !(dr && dc)) {
                     const bool border = dr || dc;
-                    if (dr && dc) continue;
                     Point middle{0, 0, 0};
                     int near = 0;
                     for (int64_t r1 = r - 1; r1 <= r + 1; ++r1) for (int64_t c1 = c - 1; c1 <= c + 1; ++c1) {
                         if (r1 < 0 || c1 < 0 || r1 >= rows || c1 >= columns || (border && (std::abs(r1 - r) != dr || std::abs(c1 - c) != dc))) continue;
-                        middle = axpy(middle, 1., node(beforeXyz, columns, r1, c1)); ++near;
+                        middle = axpy(middle, 1., node(s.xyz, columns, r1, c1)); ++near;
                     }
-                    for (size_t a = 0; a < 3; ++a) s.xyz[3*(r*columns + c) + a] = .5 * (beforeXyz[3*(r*columns + c) + a] + middle[a] / near);
+                    for (size_t a = 0; a < 3; ++a) to[a] = .5 * (to[a] + middle[a] / near);
                 }
+                std::copy(to.begin(), to.end(), movedTo.begin() + 3*i);
             });
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                std::copy(turnedTo.begin() + 3*i, turnedTo.begin() + 3*i + 3, s.normal.begin() + 3*nodes[i]);
+                std::copy(movedTo.begin() + 3*i, movedTo.begin() + 3*i + 3, s.xyz.begin() + 3*nodes[i]);
+            }
+        }
+        for (const auto cell : cells) listed[cell] = 0;
+        cells.clear();
+        for (const auto n : nodes) {
+            loose[n] = steep[n] = 0;
+            const int64_t r = n / columns, c = n % columns;
+            for (int64_t r1 = std::max<int64_t>(r - 1, 0); r1 <= std::min(r, rows - 2); ++r1) for (int64_t c1 = std::max<int64_t>(c - 1, 0); c1 <= std::min(c, columns - 2); ++c1) {
+                const int64_t cell = r1*across + c1;
+                if (!listed[cell] && (within[r1*columns + c1] || within[r1*columns + c1 + 1] || within[(r1+1)*columns + c1] || within[(r1+1)*columns + c1 + 1])) { listed[cell] = 1; cells.push_back(cell); }
+            }
         }
     }
 }
@@ -207,12 +231,12 @@ std::vector<double> continued(const WindingSurface& start)
     return xyz;
 }
 
-// The base from the start surface: `factor` nodes per start cell on the smooth (Catmull-Rom) surface through
-// its points.
-void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
+// The base from the rough one: `factor` nodes per cell of it on the smooth (Catmull-Rom) surface through its
+// nodes, with its directions between them.
+void setBase(const WindingSlab& rough, int64_t factor, WindingSlab& s)
 {
-    const int64_t rows = start.rows, m = start.columns;
-    const auto xyz = continued(start);
+    const int64_t rows = rough.rows, m = rough.columns;
+    const auto& xyz = rough.xyz;
     // The start points, continued by one beyond the border.
     const auto along = [&](int64_t r, int64_t c) {
         if (c < 0) return axpy(axpy(Point{0, 0, 0}, 2., node(xyz, m, r, 0)), -1., node(xyz, m, r, 1));
@@ -229,6 +253,7 @@ void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
     };
     s.rows = (rows - 1) * factor + 1; s.columns = (m - 1) * factor + 1;
     s.xyz.assign(size_t(s.rows * s.columns * 3), 0.);
+    s.normal.assign(s.xyz.size(), 0.);
     s.valid.assign(size_t(s.rows * s.columns), 0);
     for (int64_t row = 0; row < s.rows; ++row) for (int64_t column = 0; column < s.columns; ++column) {
         const int64_t r = std::min(row / factor, rows - 2), c = std::min(column / factor, m - 2);
@@ -236,7 +261,11 @@ void setBase(const WindingSurface& start, int64_t factor, WindingSlab& s)
         Point at{0, 0, 0};
         for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) at = axpy(at, wr[i] * wc[j], point(r - 1 + i, c - 1 + j));
         std::copy(at.begin(), at.end(), s.xyz.begin() + 3*(row*s.columns + column));
-        s.valid[row*s.columns + column] = start.valid[r*m + c] && start.valid[r*m + c + 1] && start.valid[(r+1)*m + c] && start.valid[(r+1)*m + c + 1];
+        const double fr = double(row - r*factor) / double(factor), fc = double(column - c*factor) / double(factor);
+        Point to{0, 0, 0};
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) to = axpy(to, (i ? fr : 1 - fr) * (j ? fc : 1 - fc), node(rough.normal, m, r + i, c + j));
+        if (!normalize(to)) throw std::runtime_error("the winding slab base folds onto itself");
+        std::copy(to.begin(), to.end(), s.normal.begin() + 3*(row*s.columns + column));
     }
 }
 
@@ -466,8 +495,12 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     if (!(slab.cell > 0) || slab.refine < 1 || !(slab.thick >= 0) || !slab.workers) throw std::invalid_argument("invalid winding slab options");
     WindingSlab out;
     out.cell = slab.cell; out.coarse = slab.refine; out.workers = slab.workers;
-    setBase(closed(start), out.coarse, out);
-    setNormals(out, std::max(out.coarse, int64_t(std::ceil(2 * options.spacing / slab.cell))), slab.workers);
+    // The start surface with its height directions, and the base laid through it.
+    WindingSlab rough;
+    rough.rows = start.rows; rough.columns = start.columns;
+    rough.xyz = continued(closed(start));
+    setNormals(rough, std::max<int64_t>(1, int64_t(std::ceil(2 * options.spacing / (slab.cell * double(slab.refine))))), slab.workers);
+    setBase(rough, out.coarse, out);
 
     // The height lines must not cross within the slab: over where the sheet is and a few nodes around, as far as
     // the slab is thick or its samples reach. Where they did, the samples are placed again.
@@ -479,10 +512,15 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
     const auto kept = [&](size_t i) { return over[i] && out.valid[nodeOf(i, 1)*out.columns + nodeOf(i, 0)] && !(slab.thick > 0 && std::abs(at[3*i + 2]) > slab.thick); };
     for (int pass = 0;; ++pass) {
         // The samples and bounds in slab coordinates; those not over the base are left out.
-        objects::parallelFor(count + bounds, slab.workers, [&](size_t i) {
-            Point to;
-            over[i] = out.locate(i < count ? pointAt(xyz, i) : pointAt(boundXyz, i - count), to);
-            std::copy(to.begin(), to.end(), at.begin() + 3*i);
+        // Placed again, a sample is looked for from where it was.
+        each(count + bounds, slab.workers, [&](size_t i) {
+            const Point p = i < count ? pointAt(xyz, i) : pointAt(boundXyz, i - count);
+            double column = at[3*i] / slab.cell, row = at[3*i + 1] / slab.cell, height = 0;
+            if (!(pass && over[i] && foot(out, p, column, row, height))) {
+                nearest(out, p, column, row);
+                over[i] = foot(out, p, column, row, height);
+            }
+            at[3*i] = column * slab.cell; at[3*i + 1] = row * slab.cell; at[3*i + 2] = height;
         });
         // Where the sheet is: between its own samples along a row or a column of the base, and in what those nodes enclose.
         std::fill(out.valid.begin(), out.valid.end(), uint8_t(0));
@@ -509,7 +547,18 @@ WindingSlab solveWindingSlab(std::span<const double> xyz, std::span<const double
                 within[r*out.columns + c] = before[r*out.columns + c] || (c > 0 && before[r*out.columns + c - 1]) || (c + 1 < out.columns && before[r*out.columns + c + 1]) ||
                                             (r > 0 && before[(r-1)*out.columns + c]) || (r + 1 < out.rows && before[(r+1)*out.columns + c]);
         }
-        if (!untangle(out, within, low - options.cell, high + options.cell, slab.workers)) break;
+        // First between the nodes of the start surface, which the base follows, then what is left on the base.
+        bool changed = false;
+        if (out.coarse > 1) {
+            std::vector<uint8_t> roughWithin(size_t(rough.rows * rough.columns), 0);
+            for (int64_t r = 0; r < out.rows; ++r) for (int64_t c = 0; c < out.columns; ++c) {
+                if (!within[r*out.columns + c]) continue;
+                for (const int64_t r1 : {r / out.coarse, (r + out.coarse - 1) / out.coarse}) for (const int64_t c1 : {c / out.coarse, (c + out.coarse - 1) / out.coarse}) roughWithin[r1*rough.columns + c1] = 1;
+            }
+            if (untangle(rough, roughWithin, low - options.cell, high + options.cell, slab.workers)) { setBase(rough, out.coarse, out); changed = true; }
+        }
+        changed = untangle(out, within, low - options.cell, high + options.cell, slab.workers) || changed;
+        if (!changed) break;
         if (pass == 8) throw std::runtime_error("the height lines of the winding slab keep crossing as its samples are placed again");
     }
 
