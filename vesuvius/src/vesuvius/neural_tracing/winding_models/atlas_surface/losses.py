@@ -353,6 +353,16 @@ def _grid_regularization(
     total = total + _masked_mean(F.relu(min_proj - proj_v_bwd).square(), ok_v_next) * has_v_next
     cnt = cnt + has_v_next
 
+    # Quad orthogonality / anti-shear: penalize (du_hat . dv_hat)^2 across all valid quads so
+    # vertices cannot shear diagonally into pinwheel creases while keeping edge lengths = spacing.
+    du_q = du[:, :, :-1]
+    dv_q = dv[:, :-1, :]
+    vq = vu[:, :, :-1] & vv[:, :-1, :]
+    has_vq = vq.any().to(dt)
+    cos_uv = (du_q * dv_q).sum(dim=-1) / (lu[:, :, :-1] * lv[:, :-1, :]).clamp_min(1e-4)
+    total = total + 4.0 * _masked_mean(cos_uv.square(), vq) * has_vq
+    cnt = cnt + has_vq
+
     return total / cnt.clamp_min(1.0)
 
 

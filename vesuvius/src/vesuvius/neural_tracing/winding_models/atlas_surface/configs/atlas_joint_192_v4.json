@@ -41,7 +41,7 @@
   "spacing_deadzone_frac": 0.05,
   "reg_weight": 0.25,
   "use_closest_point_fine": true,
-  "tangent_weight": 0.05,
+  "tangent_weight": 0.20,
   "winding_snap_weight": 0.0,
   "cross_crop_weight": 0.0,
   "completeness_mask_gt_negatives": true,

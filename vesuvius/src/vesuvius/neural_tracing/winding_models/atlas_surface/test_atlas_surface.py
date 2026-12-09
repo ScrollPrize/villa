@@ -1336,3 +1336,15 @@ def test_two_view_consensus_and_pseudo_dataset(tmp_path):
     pred_off = gt_cyl + 2.0 * gn_cyl
     _, en_off, _, _ = _local_closest_surface_loss(pred_off, gt_cyl, val_cyl, gn_cyl, tangent_weight=0.05)
     assert abs(float(en_off.item()) - 2.0) < 0.05, f"Expected 2.0 vx off-surface err, got {en_off.item()}"
+
+    # 7) Anti-shear quad orthogonality in _grid_regularization: 0 on orthogonal plane, >0 on sheared diamond with exact spacing
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _grid_regularization
+
+    u_idx = torch.arange(5, dtype=torch.float32)
+    uu, vv = torch.meshgrid(u_idx, u_idx, indexing="ij")
+    ortho = torch.stack([uu * 5.0, vv * 5.0, torch.zeros_like(uu)], dim=-1)[None]
+    # 60-deg sheared diamond with exact edge lengths = 5.0 along both u and v!
+    sheared = torch.stack([uu * 5.0 + vv * 2.5, vv * (5.0 * (3.0 ** 0.5) / 2.0), torch.zeros_like(uu)], dim=-1)[None]
+    v_all = torch.ones((1, 5, 5), dtype=torch.bool)
+    assert float(_grid_regularization(ortho, v_all, spacing=5.0).item()) < 1e-6
+    assert float(_grid_regularization(sheared, v_all, spacing=5.0).item()) > 0.05
