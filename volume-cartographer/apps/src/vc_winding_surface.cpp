@@ -517,7 +517,7 @@ int run(const std::string& configPath)
             if (round) { startField.levels = std::max(1, startField.levels - 2); startOptions.thick = 2 * startOptions.cell; }
             rough = vc::geometry::solveWindingSlab(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight, start, startOptions, startField);
             read = rough.surface(startRows, startColumns, 0, true);
-            start = vc::geometry::evenWindingSurface(read, startOptions.cell);
+            start = vc::geometry::evenWindingSurface(read, startOptions.cell, workers);
         }
         timings["start_field"] = seconds(started);
         started = Clock::now();
