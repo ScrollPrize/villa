@@ -216,6 +216,33 @@ inline void bindCollectionApi(nb::module_& module) {
         {nb::gil_scoped_release release;columns=vo::readFiberGraphColumns(*self.collection,*self.txn,workers,report);}
         return fiberGraphColumnsToPy(std::move(columns),workers);
     },"workers"_a=32,"progress"_a=false,"One native parallel numeric graph snapshot; dense endpoints, binary edge UUIDs and selected node lengths.")
+    .def("fiber_graph_column_ranges",[](PyCollectionReader& self,size_t ranges,nb::callable visit,size_t workers,bool lengths,bool progress){
+        // `ranges` equal slices of the edge UUID space by its first four
+        // bytes; `visit(fibers, events)` per range, fibers the same dict each time.
+        self.check();
+        if(!ranges||ranges>(size_t(1)<<32))throw std::invalid_argument("graph range count must be in [1, 2^32]");
+        std::vector<vo::FiberGraphUuidRange> bounds(ranges);
+        for(size_t i=0;i<ranges;++i){
+            const auto start=[&](size_t k){vo::FiberGraphUuid key{};const uint64_t prefix=(uint64_t(k)<<32)/ranges;
+                for(int b=0;b<4;++b)key[b]=uint8_t(prefix>>(8*(3-b)));return key;};
+            bounds[i].from=start(i);if(i+1<ranges)bounds[i].to=start(i+1);
+        }
+        std::function<void(const char*,size_t,size_t)> report;
+        const auto started=std::chrono::steady_clock::now();
+        if(progress)report=[started](const char* stage,size_t rows,size_t partition){
+            std::clog<<"{\"stage\":\"fiber_graph_"<<stage<<"\",\"rows\":"<<rows
+                     <<",\"partition\":"<<partition<<",\"seconds\":"
+                     <<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"}\n"<<std::flush;
+        };
+        nb::object fibers;
+        nb::gil_scoped_release release;
+        vo::readFiberGraphColumnRanges(*self.collection,*self.txn,bounds,lengths,workers,
+            [&](vo::FiberGraphColumns&& columns){nb::gil_scoped_acquire acquire;fibers=fiberGraphNodesToPy(std::move(columns));},
+            [&](vo::FiberGraphColumns&& columns){nb::gil_scoped_acquire acquire;visit(fibers,fiberGraphRangeToPy(std::move(columns)));},
+            report);
+    },"ranges"_a,"visit"_a,"workers"_a=32,"lengths"_a=false,"progress"_a=false,
+      "fiber_graph_columns read in `ranges` slices of the edge UUID space, each handed to `visit(fibers, events)` "
+      "and released after it, so a caller that keeps only what it needs of each holds one slice's rows at a time.")
     .def("fiber_constraints",[](PyCollectionReader& self){
         self.check();std::vector<vo::CompactFiberConstraint> records;
         {nb::gil_scoped_release release;records=vo::readCompactFiberConstraintGraph(*self.collection,*self.txn);}

@@ -13,6 +13,35 @@ void compare(ObjectCollection& store) {
         const auto columns=readFiberGraphColumns(store,txn,workers);
         require(columns.nodes==8,"graph retains all fibers");
         for(size_t i=0;i<columns.nodes;++i)require(columns.lengths[i]==5.,"length comes from selected geometry, not ingestion summary");
+        // The same columns read one edge-UUID range at a time, with and
+        // without the fibers' lengths.
+        for(size_t parts:{size_t(1),size_t(3),size_t(7)})for(bool lengths:{true,false}){
+            std::vector<FiberGraphUuidRange> ranges(parts);
+            for(size_t i=0;i<parts;++i){
+                ranges[i].from[0]=uint8_t(256*i/parts);
+                if(i+1<parts){FiberGraphUuid to{};to[0]=uint8_t(256*(i+1)/parts);ranges[i].to=to;}
+            }
+            size_t seen=0;bool fibers=false;
+            readFiberGraphColumnRanges(store,txn,ranges,lengths,workers,[&](FiberGraphColumns&& f){
+                require(!fibers&&f.nodes==columns.nodes&&f.events==0&&f.volume==columns.volume,"range read gives the fibers first");
+                for(size_t i=0;i<f.nodes;++i)require(f.fiberUuids[i]==columns.fiberUuids[i]&&
+                    (lengths?f.lengths[i]==columns.lengths[i]:std::isnan(f.lengths[i])),"range read fibers");
+                fibers=true;
+            },[&](FiberGraphColumns&& e){
+                require(fibers&&e.nodes==0,"range events follow the fibers");
+                for(size_t i=0;i<e.events;++i,++seen){
+                    require(seen<columns.events&&e.edgeUuids[i]==columns.edgeUuids[seen]&&e.eventIds[i]==columns.eventIds[seen]&&
+                        e.endpoints[i]==columns.endpoints[seen]&&e.arcs[i]==columns.arcs[seen]&&e.normalA[i]==columns.normalA[seen]&&
+                        e.normalB[i]==columns.normalB[seen]&&e.connector[i]==columns.connector[seen]&&
+                        (e.distance[i]==columns.distance[seen]||(std::isnan(e.distance[i])&&std::isnan(columns.distance[seen])))&&
+                        e.parallel[i]==columns.parallel[seen]&&e.validA[i]==columns.validA[seen]&&e.validB[i]==columns.validB[seen]&&
+                        e.validConnector[i]==columns.validConnector[seen],"range read events equal the whole read's, in order");
+                }
+            });
+            require(fibers&&seen==columns.events,"ranges cover every event");
+        }
+        mustFail([&]{std::vector<FiberGraphUuidRange> bad(2);bad[0].from[0]=9;bad[0].to=FiberGraphUuid{};
+            readFiberGraphColumnRanges(store,txn,bad,false,workers,[](auto&&){},[](auto&&){});});
         const auto rows=readCompactFiberConstraintGraph(store,txn,workers);
         require(rows.size()==rich.size(),"compact graph event count");
         for(size_t i=0;i<rows.size();++i){const auto& a=rows[i];const auto& b=rich[i];

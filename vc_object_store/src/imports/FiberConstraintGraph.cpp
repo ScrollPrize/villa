@@ -44,16 +44,31 @@ void requireFormat(const ExtensionTableInfo& info){
         throw std::invalid_argument("unsupported fiber measurement format; explicitly convert to compact format 4");
 }
 }
-static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
-    const std::function<void(const char*,size_t,size_t)>& progress,std::vector<FiberGraphNodeColumn>* nodes=nullptr,
-    std::string* targetVolume=nullptr){
+// A pass's WHERE clause over the edge UUID column: none for the whole graph.
+static std::string rangeClause(const char* column,const FiberGraphUuidRange* range){
+    if(!range)return {};
+    return std::string(" WHERE ")+column+">=?1"+(range->to?std::string(" AND ")+column+"<?2":std::string());
+}
+static void bindRange(detail::Statement& statement,const FiberGraphUuidRange* range){
+    if(!range)return;
+    statement.bind(1,std::span<const uint8_t>(range->from.data(),range->from.size()));
+    if(range->to)statement.bind(2,std::span<const uint8_t>(range->to->data(),range->to->size()));
+}
+// Reads the partitions' object states, the selected fibers (with `nodes`) and
+// then, one pass per edge-UUID range (one unbounded pass without ranges), that
+// range's edges and measurements, resolved to the winning rows in UUID order
+// and handed to `visit`; a pass's edge indexes are released before the next.
+static void readCompactFiberConstraintGraphImpl(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
+    const std::function<void(const char*,size_t,size_t)>& progress,std::vector<FiberGraphNodeColumn>* nodes,
+    std::string* targetVolume,bool lengths,std::span<const FiberGraphUuidRange> ranges,
+    const std::function<void(std::vector<CompactFiberConstraint>&&)>& visit){
     using namespace detail;if(!workers)throw std::invalid_argument("graph read workers must be positive");
     const auto parts=CollectionScanAccess::partitions(store,txn);
     struct Edge {FiberGraphUuid a,b;int state=0,kind=-1,measurementOwner=INT_MAX;};
     using EdgeMap=std::pmr::unordered_map<FiberGraphUuid,Edge,UuidHash>;
     struct Part {
-        std::unique_ptr<std::pmr::monotonic_buffer_resource> arena=std::make_unique<std::pmr::monotonic_buffer_resource>();
-        std::unique_ptr<EdgeMap> edges=std::make_unique<EdgeMap>(arena.get());
+        std::unique_ptr<std::pmr::monotonic_buffer_resource> arena;
+        std::unique_ptr<EdgeMap> edges;
         std::unordered_map<FiberGraphUuid,int,UuidHash> states;
         std::optional<ExtensionTableInfo> schema;std::vector<CompactFiberConstraint> rows;
     };
@@ -102,12 +117,6 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
     const auto report=[&](const char* phase,size_t count,size_t node){if(progress){std::lock_guard lock(progressMutex);progress(phase,count,node);}};
     parallelFor(parts.size(),workers,[&](size_t n){auto* db=parts[n].db;auto& p=data[n];
         Statement objects(db,"SELECT uuid,state FROM objects");while(objects.row())p.states.emplace(objects.blob16(0),int(objects.i64(1)));
-        Statement count(db,"SELECT count(*) FROM edges");count.row();p.edges->reserve(count.i64(0));
-        Statement edges(db,"SELECT uuid,a_uuid,b_uuid,"+edgeReadColumn(db,"state")+",kind FROM edges");size_t local=0;
-        while(edges.row()){
-            p.edges->emplace(edges.blob16(0),Edge{edges.blob16(1),edges.blob16(2),int(edges.i64(3)),int(edges.i64(4))});
-            if(++local%1000000==0)report("endpoints",readEdges.fetch_add(1000000)+1000000,n);
-        }report("endpoints",readEdges.fetch_add(local%1000000)+local%1000000,n);
     });
     const auto eligible=[&](size_t n,uint64_t hash,const char* space){for(const auto& r:parts[n].uuidRoutes)if(r.keySpace==space)return hash%r.divisor==r.remainder;return true;};
     const auto candidates=[&](const char* space,bool edges){size_t period=1;
@@ -120,12 +129,7 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
             if((edges?!data[n].edges->empty():!data[n].states.empty())&&(period==1||eligible(n,h,space)))out[h].push_back(n);
         return out;
     };
-    const auto edgeCandidates=candidates("edges.uuid",true),objectCandidates=candidates("objects.uuid",false);
-    const auto edgeOwner=[&](const FiberGraphUuid& uuid)->std::pair<size_t,Edge*>{const auto hash=UuidHash{}(uuid);
-        for(auto n:edgeCandidates[hash%edgeCandidates.size()])if(eligible(n,hash,"edges.uuid")){
-            auto it=data[n].edges->find(uuid);if(it!=data[n].edges->end())return {n,&it->second};
-        }return {data.size(),nullptr};
-    };
+    const auto objectCandidates=candidates("objects.uuid",false);
     const auto objectOwner=[&](const FiberGraphUuid& uuid){const auto hash=UuidHash{}(uuid);
         for(auto n:objectCandidates[hash%objectCandidates.size()])if(eligible(n,hash,"objects.uuid")){
             auto it=data[n].states.find(uuid);if(it!=data[n].states.end())return std::pair{n,it->second};
@@ -149,6 +153,7 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
                     frameMapping(nlohmann::json{{"volume_uuid",source},{"scale_factor",scale}},volume,&transforms);
                 if(!mapping)throw std::invalid_argument("fiber is not mapped to the measurement volume");
                 if(rows.isNull(3)||!rows.i64(4))throw std::invalid_argument("mapped fiber has no geometry");
+                if(!lengths){output.push_back({uuid,std::numeric_limits<double>::quiet_NaN()});continue;}
                 const auto length=transformedLength(db,readGeometryTokenColumn(rows,3),*mapping,"fiber");
                 if(!std::isfinite(length)||length<0)throw std::invalid_argument("invalid measured fiber length");
                 output.push_back({uuid,length});
@@ -161,56 +166,80 @@ static std::vector<CompactFiberConstraint> readCompactFiberConstraintGraphImpl(c
         if(selected&&nodes->size()!=selected->size())throw std::invalid_argument("extraction selects missing or inactive fibers");
         report("fibers",nodes->size(),parts.size());
     }
-    parallelFor(parts.size(),workers,[&](size_t n){if(!data[n].schema)return;auto* db=parts[n].db;auto& rows=data[n].rows;
-        Statement count(db,std::string("SELECT count(*) FROM ")+kFiberConstraintTable);count.row();rows.reserve(count.i64(0));
-        Statement scan(db,std::string("SELECT edge_uuid,arc_a,arc_b,normal_a,normal_b,connector,winding_distance FROM ")+kFiberConstraintTable);size_t local=0;
-        while(scan.row()){
-            CompactFiberConstraint r;r.uuid=scan.blob16(0);r.measurementPartition=n;const auto [owner,edge]=edgeOwner(r.uuid);(void)owner;
-            if(!edge||edge->state!=0||(edge->kind!=0&&edge->kind!=1)||!active(edge->a)||!active(edge->b))
-                throw std::invalid_argument("measurement references missing/inactive/wrong-kind edge");
-            r.a=edge->a;r.b=edge->b;r.parallel=edge->kind==0;
-            std::atomic_ref<int> winning(edge->measurementOwner);int old=winning.load();while(old>int(n)&&!winning.compare_exchange_weak(old,int(n))){}
-            r.arcA=decodeFiberArc(blob(scan,1,4));r.arcB=decodeFiberArc(blob(scan,2,4));
-            const auto a=blob(scan,3,3),b=blob(scan,4,3),c=blob(scan,5,3);
-            r.normalA=decodeFiberDirection(a);r.normalB=decodeFiberDirection(b);r.connector=decodeFiberDirection(c);
-            r.validA=a[2]!=0;r.validB=b[2]!=0;r.validConnector=c[2]!=0;
-            // Byte 0 is a relation without a winding distance (NaN), still a graph edge.
-            const auto distance=blob(scan,6,1);r.windingDistance=decodeFiberWindingDistance(distance);rows.push_back(r);
-            if(++local%1000000==0)report("measurements",readRows.fetch_add(1000000)+1000000,n);
-        }report("measurements",readRows.fetch_add(local%1000000)+local%1000000,n);
-    });
-    parallelFor(parts.size(),workers,[&](size_t n){auto& rows=data[n].rows;std::erase_if(rows,[&](const auto& r){return edgeOwner(r.uuid).second->measurementOwner!=int(n);});});
-    report("resolved",readRows.load(),parts.size());
-    parallelFor(data.size(),workers,[&](size_t n){auto& p=data[n];p.edges.reset();p.arena.reset();p.states.clear();p.states.rehash(0);});
-    report("indexes_released",readRows.load(),parts.size());
-    size_t total=0;for(const auto& p:data)total+=p.rows.size();std::vector<CompactFiberConstraint> result;result.reserve(total);
-    for(auto& p:data){result.insert(result.end(),std::make_move_iterator(p.rows.begin()),std::make_move_iterator(p.rows.end()));std::vector<CompactFiberConstraint>().swap(p.rows);}
-    std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.uuid<b.uuid;});
-    for(size_t i=0;i<result.size();++i){if(i&&result[i-1].uuid==result[i].uuid)throw std::invalid_argument("duplicate compact edge UUID");result[i].runtimeIndex=i;}
-    report("complete",result.size(),parts.size());return result;
+    size_t visited=0;
+    const auto pass=[&](const FiberGraphUuidRange* range,bool last){
+        parallelFor(parts.size(),workers,[&](size_t n){auto* db=parts[n].db;auto& p=data[n];
+            p.arena=std::make_unique<std::pmr::monotonic_buffer_resource>();p.edges=std::make_unique<EdgeMap>(p.arena.get());
+            if(!range){Statement count(db,"SELECT count(*) FROM edges");count.row();p.edges->reserve(count.i64(0));}
+            Statement edges(db,"SELECT uuid,a_uuid,b_uuid,"+edgeReadColumn(db,"state")+",kind FROM edges"+rangeClause("uuid",range));
+            bindRange(edges,range);size_t local=0;
+            while(edges.row()){
+                p.edges->emplace(edges.blob16(0),Edge{edges.blob16(1),edges.blob16(2),int(edges.i64(3)),int(edges.i64(4))});
+                if(++local%1000000==0)report("endpoints",readEdges.fetch_add(1000000)+1000000,n);
+            }report("endpoints",readEdges.fetch_add(local%1000000)+local%1000000,n);
+        });
+        const auto edgeCandidates=candidates("edges.uuid",true);
+        const auto edgeOwner=[&](const FiberGraphUuid& uuid)->std::pair<size_t,Edge*>{const auto hash=UuidHash{}(uuid);
+            for(auto n:edgeCandidates[hash%edgeCandidates.size()])if(eligible(n,hash,"edges.uuid")){
+                auto it=data[n].edges->find(uuid);if(it!=data[n].edges->end())return {n,&it->second};
+            }return {data.size(),nullptr};
+        };
+        parallelFor(parts.size(),workers,[&](size_t n){if(!data[n].schema)return;auto* db=parts[n].db;auto& rows=data[n].rows;
+            if(!range){Statement count(db,std::string("SELECT count(*) FROM ")+kFiberConstraintTable);count.row();rows.reserve(count.i64(0));}
+            Statement scan(db,std::string("SELECT edge_uuid,arc_a,arc_b,normal_a,normal_b,connector,winding_distance FROM ")+kFiberConstraintTable
+                +rangeClause("edge_uuid",range));
+            bindRange(scan,range);size_t local=0;
+            while(scan.row()){
+                CompactFiberConstraint r;r.uuid=scan.blob16(0);r.measurementPartition=n;const auto [owner,edge]=edgeOwner(r.uuid);(void)owner;
+                if(!edge||edge->state!=0||(edge->kind!=0&&edge->kind!=1)||!active(edge->a)||!active(edge->b))
+                    throw std::invalid_argument("measurement references missing/inactive/wrong-kind edge");
+                r.a=edge->a;r.b=edge->b;r.parallel=edge->kind==0;
+                std::atomic_ref<int> winning(edge->measurementOwner);int old=winning.load();while(old>int(n)&&!winning.compare_exchange_weak(old,int(n))){}
+                r.arcA=decodeFiberArc(blob(scan,1,4));r.arcB=decodeFiberArc(blob(scan,2,4));
+                const auto a=blob(scan,3,3),b=blob(scan,4,3),c=blob(scan,5,3);
+                r.normalA=decodeFiberDirection(a);r.normalB=decodeFiberDirection(b);r.connector=decodeFiberDirection(c);
+                r.validA=a[2]!=0;r.validB=b[2]!=0;r.validConnector=c[2]!=0;
+                // Byte 0 is a relation without a winding distance (NaN), still a graph edge.
+                const auto distance=blob(scan,6,1);r.windingDistance=decodeFiberWindingDistance(distance);rows.push_back(r);
+                if(++local%1000000==0)report("measurements",readRows.fetch_add(1000000)+1000000,n);
+            }report("measurements",readRows.fetch_add(local%1000000)+local%1000000,n);
+        });
+        parallelFor(parts.size(),workers,[&](size_t n){auto& rows=data[n].rows;std::erase_if(rows,[&](const auto& r){return edgeOwner(r.uuid).second->measurementOwner!=int(n);});});
+        report("resolved",readRows.load(),parts.size());
+        parallelFor(data.size(),workers,[&](size_t n){auto& p=data[n];p.edges.reset();p.arena.reset();
+            if(last){p.states.clear();p.states.rehash(0);}});
+        report("indexes_released",readRows.load(),parts.size());
+        size_t total=0;for(const auto& p:data)total+=p.rows.size();std::vector<CompactFiberConstraint> result;result.reserve(total);
+        for(auto& p:data){result.insert(result.end(),std::make_move_iterator(p.rows.begin()),std::make_move_iterator(p.rows.end()));std::vector<CompactFiberConstraint>().swap(p.rows);}
+        std::sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.uuid<b.uuid;});
+        for(size_t i=0;i<result.size();++i){if(i&&result[i-1].uuid==result[i].uuid)throw std::invalid_argument("duplicate compact edge UUID");result[i].runtimeIndex=visited+i;}
+        visited+=result.size();
+        report("complete",visited,parts.size());visit(std::move(result));
+    };
+    if(ranges.empty())pass(nullptr,true);
+    for(size_t i=0;i<ranges.size();++i){
+        if(i&&ranges[i].from<*ranges[i-1].to)throw std::invalid_argument("edge UUID ranges must be ordered and disjoint");
+        if(i+1<ranges.size()&&!ranges[i].to)throw std::invalid_argument("only the last edge UUID range may be unbounded");
+        if(ranges[i].to&&*ranges[i].to<ranges[i].from)throw std::invalid_argument("empty edge UUID range");
+        pass(&ranges[i],i+1==ranges.size());
+    }
 }
 std::vector<CompactFiberConstraint> readCompactFiberConstraintGraph(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
     const std::function<void(const char*,size_t,size_t)>& progress){
-    return readCompactFiberConstraintGraphImpl(store,txn,workers,progress);
+    std::vector<CompactFiberConstraint> result;
+    readCompactFiberConstraintGraphImpl(store,txn,workers,progress,nullptr,nullptr,true,{},
+        [&](std::vector<CompactFiberConstraint>&& rows){result=std::move(rows);});
+    return result;
 }
-
-FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
-    const std::function<void(const char*,size_t,size_t)>& progress){
-    FiberGraphColumns out;std::vector<FiberGraphNodeColumn> nodes;
-    auto records=readCompactFiberConstraintGraphImpl(store,txn,workers,progress,&nodes,&out.volume);
-    const size_t n=nodes.size(),m=records.size();
-    if(progress)progress("column_projection",0,workers);
-    out.nodes=n;out.events=m;
-    out.fiberUuids=std::make_unique_for_overwrite<FiberGraphUuid[]>(n);out.lengths=std::make_unique_for_overwrite<double[]>(n);
+static FiberGraphColumns projectFiberGraphEvents(std::vector<CompactFiberConstraint>&& records,
+    const std::vector<FiberGraphNodeColumn>& nodes,size_t workers){
+    FiberGraphColumns out;const size_t m=records.size();out.events=m;
     out.edgeUuids=std::make_unique_for_overwrite<FiberGraphUuid[]>(m);out.eventIds=std::make_unique_for_overwrite<int64_t[]>(m);
     out.endpoints=std::make_unique_for_overwrite<std::array<int64_t,2>[]>(m);out.arcs=std::make_unique_for_overwrite<std::array<double,2>[]>(m);
     out.normalA=std::make_unique_for_overwrite<std::array<double,3>[]>(m);out.normalB=std::make_unique_for_overwrite<std::array<double,3>[]>(m);
     out.connector=std::make_unique_for_overwrite<std::array<double,3>[]>(m);out.distance=std::make_unique_for_overwrite<double[]>(m);
     out.parallel=std::make_unique_for_overwrite<uint8_t[]>(m);out.validA=std::make_unique_for_overwrite<uint8_t[]>(m);
     out.validB=std::make_unique_for_overwrite<uint8_t[]>(m);out.validConnector=std::make_unique_for_overwrite<uint8_t[]>(m);
-    parallelFor((n+4095)/4096,workers,[&](size_t task){
-        for(size_t i=task*4096;i<std::min(n,(task+1)*4096);++i){out.fiberUuids[i]=nodes[i].uuid;out.lengths[i]=nodes[i].length;}
-    });
     const auto index=[&](const FiberGraphUuid& key){
         const auto found=std::lower_bound(nodes.begin(),nodes.end(),key,[](const auto& row,const auto& value){return row.uuid<value;});
         if(found==nodes.end()||found->uuid!=key)throw std::invalid_argument("constraint refers to a fiber outside the extracted graph");
@@ -223,8 +252,37 @@ FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const Coll
             out.distance[i]=r.windingDistance;out.parallel[i]=r.parallel;out.validA[i]=r.validA;out.validB[i]=r.validB;out.validConnector[i]=r.validConnector;
         }
     });
-    if(progress)progress("columns_complete",m,workers);
     return out;
+}
+static void projectFiberGraphNodes(FiberGraphColumns& out,const std::vector<FiberGraphNodeColumn>& nodes,size_t workers){
+    const size_t n=nodes.size();out.nodes=n;
+    out.fiberUuids=std::make_unique_for_overwrite<FiberGraphUuid[]>(n);out.lengths=std::make_unique_for_overwrite<double[]>(n);
+    parallelFor((n+4095)/4096,workers,[&](size_t task){
+        for(size_t i=task*4096;i<std::min(n,(task+1)*4096);++i){out.fiberUuids[i]=nodes[i].uuid;out.lengths[i]=nodes[i].length;}
+    });
+}
+
+FiberGraphColumns readFiberGraphColumns(const ObjectCollection& store,const CollectionTxn& txn,size_t workers,
+    const std::function<void(const char*,size_t,size_t)>& progress){
+    std::vector<FiberGraphNodeColumn> nodes;std::string volume;std::vector<CompactFiberConstraint> records;
+    readCompactFiberConstraintGraphImpl(store,txn,workers,progress,&nodes,&volume,true,{},
+        [&](std::vector<CompactFiberConstraint>&& rows){records=std::move(rows);});
+    if(progress)progress("column_projection",0,workers);
+    auto out=projectFiberGraphEvents(std::move(records),nodes,workers);
+    out.volume=std::move(volume);projectFiberGraphNodes(out,nodes,workers);
+    if(progress)progress("columns_complete",out.events,workers);
+    return out;
+}
+void readFiberGraphColumnRanges(const ObjectCollection& store,const CollectionTxn& txn,std::span<const FiberGraphUuidRange> ranges,
+    bool lengths,size_t workers,const std::function<void(FiberGraphColumns&&)>& fibers,
+    const std::function<void(FiberGraphColumns&&)>& events,const std::function<void(const char*,size_t,size_t)>& progress){
+    if(ranges.empty())throw std::invalid_argument("graph range read needs at least one edge UUID range");
+    std::vector<FiberGraphNodeColumn> nodes;std::string volume;bool first=true;
+    readCompactFiberConstraintGraphImpl(store,txn,workers,progress,&nodes,&volume,lengths,ranges,
+        [&](std::vector<CompactFiberConstraint>&& rows){
+            if(first){FiberGraphColumns head;head.volume=volume;projectFiberGraphNodes(head,nodes,workers);fibers(std::move(head));first=false;}
+            auto out=projectFiberGraphEvents(std::move(rows),nodes,workers);out.volume=volume;events(std::move(out));
+        });
 }
 std::function<void()> prepareFiberConstraintMeasurementScan(const ObjectCollection& store,const CollectionTxn& txn,
     std::span<const CompactFiberConstraint> records,size_t workers,const std::function<void(FiberMeasurementBatch&&)>& visit){

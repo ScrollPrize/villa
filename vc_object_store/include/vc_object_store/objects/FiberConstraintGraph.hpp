@@ -1,6 +1,8 @@
 #pragma once
 #include "vc_object_store/objects/ObjectCollection.hpp"
 #include "vc_object_store/objects/FiberImportExtension.hpp"
+#include <optional>
+#include <span>
 
 namespace vc::objects {
 using FiberGraphUuid = std::array<unsigned char,16>;
@@ -37,6 +39,20 @@ std::vector<CompactFiberConstraint> readCompactFiberConstraintGraph(
 // their lengths in the measurement frame. UUID joins and all corpus loops are
 // native; endpoints are dense indices, never repeated UUID text columns.
 FiberGraphColumns readFiberGraphColumns(const ObjectCollection&,const CollectionTxn&,size_t workers=32,
+    const std::function<void(const char*,size_t,size_t)>& progress={});
+// Edge UUIDs [from, to); no `to` is unbounded above.
+struct FiberGraphUuidRange {FiberGraphUuid from{};std::optional<FiberGraphUuid> to;};
+// readFiberGraphColumns one edge-UUID range at a time, so a caller that
+// consumes the events range by range holds one range's rows, not the graph's:
+// `fibers` first receives the graph's fibers (nodes, fiberUuids, lengths,
+// volume; no events), then `events` each range's events in turn (UUID order,
+// eventIds continuing those of the ranges before, endpoints indexing the
+// fibers; no fiber columns). The ranges must be ordered and disjoint, only the
+// last unbounded; together they cover what the caller wants read. Without
+// `lengths` the fibers' lengths are NaN (their geometry is not read).
+void readFiberGraphColumnRanges(const ObjectCollection&,const CollectionTxn&,std::span<const FiberGraphUuidRange> ranges,
+    bool lengths,size_t workers,const std::function<void(FiberGraphColumns&&)>& fibers,
+    const std::function<void(FiberGraphColumns&&)>& events,
     const std::function<void(const char*,size_t,size_t)>& progress={});
 // Stream original rows only when a caller needs to publish modified measurements.
 // Visitor calls are concurrent, batches bounded, and winning overlay rows only.
