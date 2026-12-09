@@ -562,7 +562,9 @@ off nothing is written.
 
 `configs/fibers_only_single_phase.json` is the override set of the fibers-only
 fit of PHerc0332 (no patches, tracks or shell; fiber weight 150 with 64
-points per fiber component per step; gap table on an 8-voxel lattice; one
+points per fiber component per step, the fibers' points thinned to 4 voxels;
+vertical fibers as one-sided barriers behind their sheet; gap table on an
+8-voxel lattice with the winding-surface smoothness penalty at weight 3; one
 phase of 30,000 steps with the high-resolution flow only). The z range,
 volume UUID, winding counts, `shell_outer_winding_idx`, flow bounds and core
 radius in it are that scroll's; the rest is the method.

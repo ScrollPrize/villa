@@ -40,5 +40,12 @@
  "fiber_constraint_cut_turns": 4.0,
  "fiber_sampling_length_exponent": 1.0,
  "fit_volume_uuid": "20251211183505",
- "model_gap_expander_logit_resolution": 8
+ "model_gap_expander_logit_resolution": 8,
+ "loss_weight_gap_surface_smoothness": 3.0,
+ "loss_gap_smoothness_norm": "l2",
+ "fiber_min_point_spacing": 4.0,
+ "fiber_vertical_barrier_enabled": true,
+ "fiber_vertical_barrier_margin_voxels": 1.0,
+ "fiber_vertical_barrier_free_voxels": 8.0,
+ "fiber_vertical_barrier_pull_weight": 0.25
 }
