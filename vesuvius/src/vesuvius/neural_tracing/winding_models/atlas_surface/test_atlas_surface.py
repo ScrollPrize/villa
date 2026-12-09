@@ -1483,3 +1483,26 @@ def test_v5_training_improvements():
     mdl.train()
     prof_drop = mdl._sample_normal_profile(enc_p, torch.tensor([0]), p_in, n_in, torch.tensor([2.0]), enc_p["embedding"][0, :, 0, 0, 0][None], (0.0,), dphi_scale=0.25, dphi_dropout=1.0)
     assert float(prof_drop[0, 2].abs().max().item()) == 0.0
+
+    # 6) Symmetric Dirichlet + bending regularization: 0 on isometric plane, 0 inside 5% deadzone,
+    #    strong penalty on 180-deg foldover & finite gradients on completely collapsed zero-area quad
+    from vesuvius.neural_tracing.winding_models.atlas_surface.losses import _grid_regularization
+
+    u5 = torch.arange(5, dtype=torch.float32)
+    uu5, vv5 = torch.meshgrid(u5, u5, indexing="ij")
+    v5_all = torch.ones((1, 5, 5), dtype=torch.bool)
+    plane_iso = torch.stack([uu5 * 5.0, vv5 * 5.0, torch.zeros_like(uu5)], dim=-1)[None]
+    plane_4pct = torch.stack([uu5 * 5.2, vv5 * 5.2, torch.zeros_like(uu5)], dim=-1)[None]  # +4% stretch < 5% dz
+    assert float(_grid_regularization(plane_iso, v5_all, spacing=5.0).item()) < 1e-6
+    assert float(_grid_regularization(plane_4pct, v5_all, spacing=5.0, spacing_deadzone_frac=0.05).item()) < 1e-6
+
+    # 180-deg accordion foldover along u=2 (rows 3,4 fold back onto rows 1,0): metric is isometric yet bending catches it!
+    u_fold = torch.tensor([0.0, 5.0, 10.0, 5.0, 0.0])[:, None].expand(5, 5)
+    folded = torch.stack([u_fold, vv5 * 5.0, torch.zeros_like(vv5)], dim=-1)[None]
+    assert float(_grid_regularization(folded, v5_all, spacing=5.0).item()) > 0.25
+
+    # Completely collapsed zero-area grid must produce finite gradients (no NaN from 1/det)
+    collapsed = torch.zeros((1, 5, 5, 3), dtype=torch.float32, requires_grad=True)
+    l_col = _grid_regularization(collapsed, v5_all, spacing=5.0)
+    l_col.backward()
+    assert torch.isfinite(l_col) and collapsed.grad is not None and torch.isfinite(collapsed.grad).all()

@@ -312,6 +312,33 @@ def _local_closest_surface_loss(
     return loss, err_n, err_3d, n_err_abs_map
 
 
+def _tri_symmetric_dirichlet(
+    eu: torch.Tensor,
+    ev: torch.Tensor,
+    *,
+    sd_deadzone: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Clamped Symmetric Dirichlet energy on 3D triangle tangent pairs (eu, ev) normalized by spacing.
+
+    Returns (energy, unit_normal, area). Unique minimum is exact isometry (|eu|=|ev|=1, eu perp ev),
+    with a bounded log1p tail and smooth low-area barrier so collapsed overhang quads never NaN in BF16.
+    """
+    tr_g = eu.square().sum(dim=-1) + ev.square().sum(dim=-1)
+    cross = torch.cross(eu, ev, dim=-1)
+    det_g = cross.square().sum(dim=-1)
+    area = (det_g + 1e-8).sqrt()
+    n_hat = cross / area.unsqueeze(-1).clamp_min(1e-4)
+
+    det_safe = det_g.clamp_min(0.05)
+    e_raw = (0.5 * tr_g * (1.0 + 1.0 / det_safe) - 2.0).clamp_min(0.0)
+    e_sd = e_raw + 4.0 * F.relu(0.25 - area).square()
+    # Compress extreme collapsed-quad outliers smoothly above 2.0 to prevent gradient spikes
+    e_smooth = torch.where(e_sd <= 2.0, e_sd, 2.0 + torch.log1p((e_sd - 2.0).clamp_min(0.0)))
+    if sd_deadzone > 0.0:
+        e_smooth = F.relu(e_smooth - sd_deadzone)
+    return e_smooth, n_hat, area
+
+
 def _grid_regularization(
     pts: torch.Tensor,
     valid: torch.Tensor,
@@ -319,89 +346,57 @@ def _grid_regularization(
     *,
     spacing_deadzone_frac: float = 0.0,
 ) -> torch.Tensor:
-    """Isometric spacing + 2nd-order smoothness + outward anti-collapse / anti-foldback barrier (zero-sync)."""
-    du = pts[:, 1:, :] - pts[:, :-1, :]
-    vu = valid[:, 1:, :] & valid[:, :-1, :]
-    dv = pts[:, :, 1:] - pts[:, :, :-1]
-    vv = valid[:, :, 1:] & valid[:, :, :-1]
+    """Two-term discrete thin-shell regularization: Symmetric Dirichlet membrane + bending/anti-foldback."""
+    pts_f = pts.float()
+    inv_s = 1.0 / max(float(spacing), 1e-4)
+    dz_f = max(float(spacing_deadzone_frac), 0.0)
+    sd_dz = ((1.0 + dz_f) ** 2 + 1.0 / ((1.0 + dz_f) ** 2) - 2.0) if dz_f > 0.0 else 0.0
 
-    min_proj = 0.65 * float(spacing)
-    dz = float(spacing_deadzone_frac) * float(spacing)
-    dt = pts.dtype
-    total = pts.new_zeros(())
-    cnt = pts.new_zeros(())
+    # 1. Membrane energy: Symmetric Dirichlet on BOTH triangles of every quad (covers all edges + bowties)
+    p00 = pts_f[:, :-1, :-1]
+    p10 = pts_f[:, 1:, :-1]
+    p01 = pts_f[:, :-1, 1:]
+    p11 = pts_f[:, 1:, 1:]
+    vq = valid[:, :-1, :-1] & valid[:, 1:, :-1] & valid[:, :-1, 1:] & valid[:, 1:, 1:]
+    has_vq = vq.any().to(torch.float32)
 
-    lu = (du.square().sum(dim=-1) + 1e-8).sqrt()
-    has_vu = vu.any().to(dt)
-    lu_err = F.relu((lu - spacing).abs() - dz) if dz > 0.0 else (lu - spacing)
-    total = total + (
-        _masked_mean(F.smooth_l1_loss(lu_err, torch.zeros_like(lu_err), beta=1.0, reduction="none"), vu)
-        + _masked_mean(F.relu(min_proj - lu).square(), vu)
-    ) * has_vu
-    cnt = cnt + 2.0 * has_vu
+    e_a, n_a, area_a = _tri_symmetric_dirichlet((p10 - p00) * inv_s, (p01 - p00) * inv_s, sd_deadzone=sd_dz)
+    e_b, n_b, area_b = _tri_symmetric_dirichlet((p11 - p01) * inv_s, (p11 - p10) * inv_s, sd_deadzone=sd_dz)
+    l_membrane = 0.5 * (_masked_mean(e_a, vq) + _masked_mean(e_b, vq)) * has_vq
 
-    lv = (dv.square().sum(dim=-1) + 1e-8).sqrt()
-    has_vv = vv.any().to(dt)
-    lv_err = F.relu((lv - spacing).abs() - dz) if dz > 0.0 else (lv - spacing)
-    total = total + (
-        _masked_mean(F.smooth_l1_loss(lv_err, torch.zeros_like(lv_err), beta=1.0, reduction="none"), vv)
-        + _masked_mean(F.relu(min_proj - lv).square(), vv)
-    ) * has_vv
-    cnt = cnt + 2.0 * has_vv
-
-    lap_u = pts[:, 2:, :] - 2.0 * pts[:, 1:-1, :] + pts[:, :-2, :]
+    # 2. Bending + anti-foldback energy (discrete thin-plate bending + adjacent-quad normal consistency):
+    #    - Near-zero on smooth real papyrus curvature (quadratic in lap/s for small curvature),
+    #    - Strong outward push on collapsed wall skirts and huge penalty on 180-deg accordion foldovers.
+    lap_u = (pts_f[:, 2:, :] - 2.0 * pts_f[:, 1:-1, :] + pts_f[:, :-2, :]) * inv_s
     vlu = valid[:, 2:, :] & valid[:, 1:-1, :] & valid[:, :-2, :]
-    has_vlu = vlu.any().to(dt)
-    lap_u_loss = F.smooth_l1_loss(lap_u, torch.zeros_like(lap_u), beta=0.5, reduction="none").mean(dim=-1)
-    total = total + 0.5 * _masked_mean(lap_u_loss, vlu) * has_vlu
-    cnt = cnt + has_vlu
+    has_vlu = vlu.any().to(torch.float32)
+    lu_sq = lap_u.square().sum(dim=-1)
+    # Quadratic 0.5*||lap/s||^2 up to ||lap/s||=2 (lu_sq=4), linear above for BF16 safety
+    l_lap_u = _masked_mean(torch.where(lu_sq <= 4.0, 0.5 * lu_sq, 2.0 * (lu_sq + 1e-8).sqrt() - 2.0), vlu) * has_vlu
 
-    lu_det = du.detach().norm(dim=-1, keepdim=True)
-    u_dir = du.detach() / lu_det.clamp_min(1e-4)
-    ok_u_prev = vlu & (lu_det[:, :-1, 0] > 0.40 * spacing)
-    has_u_prev = ok_u_prev.any().to(dt)
-    proj_u_fwd = (du[:, 1:, :] * u_dir[:, :-1, :]).sum(dim=-1)
-    total = total + _masked_mean(F.relu(min_proj - proj_u_fwd).square(), ok_u_prev) * has_u_prev
-    cnt = cnt + has_u_prev
-
-    ok_u_next = vlu & (lu_det[:, 1:, 0] > 0.40 * spacing)
-    has_u_next = ok_u_next.any().to(dt)
-    proj_u_bwd = (du[:, :-1, :] * u_dir[:, 1:, :]).sum(dim=-1)
-    total = total + _masked_mean(F.relu(min_proj - proj_u_bwd).square(), ok_u_next) * has_u_next
-    cnt = cnt + has_u_next
-
-    lap_v = pts[:, :, 2:] - 2.0 * pts[:, :, 1:-1] + pts[:, :, :-2]
+    lap_v = (pts_f[:, :, 2:] - 2.0 * pts_f[:, :, 1:-1] + pts_f[:, :, :-2]) * inv_s
     vlv = valid[:, :, 2:] & valid[:, :, 1:-1] & valid[:, :, :-2]
-    has_vlv = vlv.any().to(dt)
-    lap_v_loss = F.smooth_l1_loss(lap_v, torch.zeros_like(lap_v), beta=0.5, reduction="none").mean(dim=-1)
-    total = total + 0.5 * _masked_mean(lap_v_loss, vlv) * has_vlv
-    cnt = cnt + has_vlv
+    has_vlv = vlv.any().to(torch.float32)
+    lv_sq = lap_v.square().sum(dim=-1)
+    l_lap_v = _masked_mean(torch.where(lv_sq <= 4.0, 0.5 * lv_sq, 2.0 * (lv_sq + 1e-8).sqrt() - 2.0), vlv) * has_vlv
 
-    lv_det = dv.detach().norm(dim=-1, keepdim=True)
-    v_dir = dv.detach() / lv_det.clamp_min(1e-4)
-    ok_v_prev = vlv & (lv_det[:, :, :-1, 0] > 0.40 * spacing)
-    has_v_prev = ok_v_prev.any().to(dt)
-    proj_v_fwd = (dv[:, :, 1:] * v_dir[:, :, :-1]).sum(dim=-1)
-    total = total + _masked_mean(F.relu(min_proj - proj_v_fwd).square(), ok_v_prev) * has_v_prev
-    cnt = cnt + has_v_prev
+    # Average quad normal from both triangles; penalize (1 - n1 . n2) across adjacent non-degenerate quads
+    n_q = F.normalize(n_a + n_b, dim=-1, eps=1e-4)
+    q_ok = vq & (area_a.detach() > 0.10) & (area_b.detach() > 0.10)
+    l_norm = pts_f.new_zeros(())
+    if n_q.shape[1] >= 2:
+        ok_nu = q_ok[:, 1:, :] & q_ok[:, :-1, :]
+        has_nu = ok_nu.any().to(torch.float32)
+        dot_u = (n_q[:, 1:, :] * n_q[:, :-1, :]).sum(dim=-1).clamp(-1.0, 1.0)
+        l_norm = l_norm + _masked_mean(1.0 - dot_u, ok_nu) * has_nu
+    if n_q.shape[2] >= 2:
+        ok_nv = q_ok[:, :, 1:] & q_ok[:, :, :-1]
+        has_nv = ok_nv.any().to(torch.float32)
+        dot_v = (n_q[:, :, 1:] * n_q[:, :, :-1]).sum(dim=-1).clamp(-1.0, 1.0)
+        l_norm = l_norm + _masked_mean(1.0 - dot_v, ok_nv) * has_nv
 
-    ok_v_next = vlv & (lv_det[:, :, 1:, 0] > 0.40 * spacing)
-    has_v_next = ok_v_next.any().to(dt)
-    proj_v_bwd = (dv[:, :, :-1] * v_dir[:, :, 1:]).sum(dim=-1)
-    total = total + _masked_mean(F.relu(min_proj - proj_v_bwd).square(), ok_v_next) * has_v_next
-    cnt = cnt + has_v_next
-
-    # Quad orthogonality / anti-shear: penalize (du_hat . dv_hat)^2 across all valid quads so
-    # vertices cannot shear diagonally into pinwheel creases while keeping edge lengths = spacing.
-    du_q = du[:, :, :-1]
-    dv_q = dv[:, :-1, :]
-    vq = vu[:, :, :-1] & vv[:, :-1, :]
-    has_vq = vq.any().to(dt)
-    cos_uv = (du_q * dv_q).sum(dim=-1) / (lu[:, :, :-1] * lv[:, :-1, :]).clamp_min(1e-4)
-    total = total + 4.0 * _masked_mean(cos_uv.square(), vq) * has_vq
-    cnt = cnt + has_vq
-
-    return total / cnt.clamp_min(1.0)
+    l_bend = 2.0 * (l_lap_u + l_lap_v) + 0.5 * l_norm
+    return (l_membrane + l_bend).to(dtype=pts.dtype)
 
 
 def surface_decoder_loss(

@@ -2,7 +2,7 @@
   "out": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v5",
   "winding_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4/ckpt_024000.pt",
   "surface_head_ckpt": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v4/ckpt_024000.pt",
-  "resume": "",
+  "resume": "/scratch/sean/winding_atlas/runs/atlas_joint_192_v5/last.pt",
   "sheets_config": "/scratch/sean/winding_atlas/sheets_config_fixed.json",
   "cache_dir": "/scratch/sean/volume_cache",
   "index_path": "/scratch/sean/winding_atlas/window_index_192_fixed.json",
@@ -43,7 +43,7 @@
   "tail_weight": 0.50,
   "tail_frac": 0.15,
   "spacing_deadzone_frac": 0.05,
-  "reg_weight": 0.60,
+  "reg_weight": 0.20,
   "use_closest_point_fine": true,
   "tangent_weight": 0.20,
   "band_pos_weight": 2.0,
@@ -95,5 +95,5 @@
   "log_every": 10,
   "val_every": 500,
   "ckpt_every": 1000,
-  "val_on_start": true
+  "val_on_start": false
 }
