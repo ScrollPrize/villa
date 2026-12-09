@@ -12,6 +12,7 @@ import torch
 
 import spiral_helpers
 from sample_spiral import get_spiral_yxs
+from surface_orientation import GridLayout
 from satisfaction_metrics import (
     _ListPatchAtlas,
     evaluate_patch_satisfaction_packed,
@@ -140,3 +141,92 @@ def test_splice_overlay_honours_the_preview_first_winding():
     # and must not be written into anyone else's columns.
     assert changed[:, :num_thetas[0]].any()
     assert not changed[:, num_thetas[0]:].any()
+
+
+class Wobble:
+    """A smooth non-identity transform, so chunked and whole-grid inverses
+    are compared on real arithmetic."""
+    def __init__(self):
+        self.inv_sizes = []
+
+    def __call__(self, points):
+        return points - 0.2 * torch.sin(0.07 * points.flip(-1))
+
+    def inv(self, points):
+        self.inv_sizes.append(points.shape[0])
+        return points + 0.2 * torch.sin(0.07 * points.flip(-1))
+
+
+def test_final_mesh_matches_whole_grid_reference(tmp_path):
+    """save_mesh transforms the grid chunk by chunk into a host grid and
+    splices in place after writing the plain windings; every written grid
+    equals the whole-grid computation (the same 65536-point transform chunks,
+    ROI mask, spliced copy)."""
+    # The overlapping patches write some cells twice; on one thread the last
+    # write wins, in save_mesh and in the reference alike.
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        check_final_mesh_matches_whole_grid_reference(tmp_path)
+    finally:
+        torch.set_num_threads(threads)
+
+
+def check_final_mesh_matches_whole_grid_reference(tmp_path):
+    thetas = [0.1 * step for step in range(1, 20)]
+    zs = [4.0 * step for step in range(18)]
+    patches = [patch_on_spiral(11.3, thetas, zs),
+               patch_on_spiral(11.25, thetas[3:], zs[2:]),
+               patch_on_spiral(7.2, thetas, zs)]
+    atlas = _ListPatchAtlas(patches, torch.device("cpu"))
+    transform = Wobble()
+    dr = torch.tensor(DR)
+    z_begin, z_end, margin = 0, 80, 3
+    evaluation = evaluate_patch_satisfaction_packed(
+        transform, dr, patches, atlas, z_begin, z_end, include_splicing=True)
+    cfg = {"shell_outer_winding_idx": None, "output_step_size": STEP,
+           "model_flow_bounds_z_margin": margin}
+    written = {}
+
+    def capture(zyxs, path, uuid, **kwargs):
+        written[uuid] = zyxs.copy()
+
+    with mock.patch.object(spiral_helpers, "save_tifxyz", side_effect=capture):
+        spiral_helpers.save_mesh(
+            transform, dr, patches, str(tmp_path), cfg, z_begin, z_end, 9.6,
+            winding_range=(2, 13), patch_satisfaction_evaluation=evaluation,
+            patch_atlas=atlas, z_direction_is_top_to_bottom=None)
+    assert len(transform.inv_sizes) > 1
+    assert max(transform.inv_sizes) <= 65536
+
+    yxs_by_winding = get_spiral_yxs(13, dr, STEP, group_by_winding=True,
+                                    device="cpu")
+    num_thetas = [yxs.shape[0] for yxs in yxs_by_winding]
+    yxs = torch.cat(yxs_by_winding)
+    spiral_zs = torch.arange(z_begin - margin, z_end + margin, STEP,
+                             dtype=torch.float32)
+    spiral = torch.cat([spiral_zs[:, None, None].expand(-1, yxs.shape[0], 1),
+                        yxs[None].expand(spiral_zs.shape[0], -1, 2)], dim=-1)
+    flat = spiral.reshape(-1, 3)
+    plain = torch.cat([transform.inv(flat[start:start + 65536])
+                       for start in range(0, flat.shape[0], 65536)]).reshape(spiral.shape)
+    plain[(plain[..., 0] < z_begin) | (plain[..., 0] >= z_end)] = -1.0
+    spliced = plain.clone()
+    spiral_helpers._build_spliced_overlay(
+        spliced, num_thetas, z_begin - margin, STEP, transform, dr,
+        atlas, evaluation)
+    assert (spliced != plain).any()
+
+    offsets = [0]
+    for count in num_thetas:
+        offsets.append(offsets[-1] + count)
+    expected_windings = [w for w in range(2, 13) if num_thetas[w] >= 2]
+    layout = GridLayout.export(None)
+    assert sorted(written) == sorted(
+        [f"w{w:03d}" for w in expected_windings]
+        + [f"w{w:03d}_spliced" for w in expected_windings])
+    for winding in expected_windings:
+        columns = slice(offsets[winding], offsets[winding + 1])
+        for suffix, reference in (("", plain), ("_spliced", spliced)):
+            assert torch.equal(torch.from_numpy(written[f"w{winding:03d}{suffix}"]),
+                               layout.apply(reference[:, columns]))

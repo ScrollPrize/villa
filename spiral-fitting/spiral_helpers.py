@@ -558,7 +558,10 @@ def _rasterize_triangles_into_mesh(
     winding_offsets_t,
     num_thetas_t,
 ):
-    device = scroll_zyxs.device
+    """Write the triangles' interpolated scroll points into the grid cells
+    they cover. The work runs on the triangles' device; ``scroll_zyxs`` may
+    live elsewhere (the host), and only the cells written are copied to it."""
+    device = tri_uvs.device
     T = tri_uvs.shape[0]
     if T == 0:
         return
@@ -640,7 +643,14 @@ def _rasterize_triangles_into_mesh(
         target_v_local = vs.reshape(-1)[sel]
         target_w_flat = tri_target_w[s:e][:, None, None].expand(-1, max_h, max_w).reshape(-1)[sel]
         target_v_global = winding_offsets_t[target_w_flat] + target_v_local
-        scroll_zyxs[target_u, target_v_global] = interp.reshape(-1, 3)[sel]
+        # Cells hit more than once resolve on the triangles' device as a
+        # direct write would; each written cell then goes to the grid once.
+        target_cells, cell_slots = torch.unique(
+            target_u * scroll_zyxs.shape[1] + target_v_global, return_inverse=True)
+        cell_zyxs = interp.new_empty((target_cells.shape[0], 3))
+        cell_zyxs[cell_slots] = interp.reshape(-1, 3)[sel]
+        scroll_zyxs.view(-1, 3)[target_cells.to(scroll_zyxs.device)] = \
+            cell_zyxs.to(scroll_zyxs.device)
 
 
 @torch.inference_mode()
@@ -665,7 +675,8 @@ def _build_spliced_overlay(
     is the theta count of winding ``first_winding + k``.
     """
     started = time.perf_counter()
-    device = scroll_zyxs.device
+    # ``scroll_zyxs`` may be on the host; the splice runs on the model's device.
+    device = dr_per_winding.device
     dr = dr_per_winding.detach()
     first_winding = int(first_winding)
     num_windings = first_winding + len(num_thetas_by_winding)
@@ -791,32 +802,32 @@ def save_mesh(
     spiral_yxs = torch.cat(spiral_yxs_by_winding, dim=0)
     z0 = z_begin - z_margin
     spiral_zs = torch.arange(z0, z_end + z_margin, grid_spacing, dtype=torch.float32, device=spiral_yxs.device)
-    spiral_zyxs = torch.cat([spiral_zs[:, None, None].expand(-1, spiral_yxs.shape[0], 1), spiral_yxs[None, :, :].expand(spiral_zs.shape[0], -1, 2)], dim=-1)
+    # The whole grid (z rows by the windings' thetas side by side) lives on
+    # the host; each chunk of its flattened points is built, transformed and
+    # range-masked on the model's device, then copied into place.
+    num_zs, num_thetas_total = spiral_zs.shape[0], spiral_yxs.shape[0]
+    scroll_zyxs = torch.empty((num_zs, num_thetas_total, 3), dtype=torch.float32)
+    flat_scroll_zyxs = scroll_zyxs.view(-1, 3)
     chunk = 65536
-    flat_spiral_zyxs = spiral_zyxs.reshape(-1, 3)
-    scroll_pieces = []
     transform_chunk_total = (
-        flat_spiral_zyxs.shape[0] + chunk - 1) // chunk
+        flat_scroll_zyxs.shape[0] + chunk - 1) // chunk
     if progress is not None:
         progress.begin(
             'finalizing', 'Transforming final mesh',
             step=0, total_steps=transform_chunk_total, unit='chunks')
     for chunk_number, start in enumerate(
-            range(0, flat_spiral_zyxs.shape[0], chunk), start=1):
-        scroll_pieces.append(slice_to_spiral_transform.inv(flat_spiral_zyxs[start : start + chunk]))
+            range(0, flat_scroll_zyxs.shape[0], chunk), start=1):
+        flat_ids = torch.arange(
+            start, min(start + chunk, flat_scroll_zyxs.shape[0]), device=spiral_yxs.device)
+        spiral_chunk = torch.cat([
+            spiral_zs[flat_ids // num_thetas_total, None],
+            spiral_yxs[flat_ids % num_thetas_total]], dim=-1)
+        scroll_chunk = slice_to_spiral_transform.inv(spiral_chunk)
+        out_of_roi = (scroll_chunk[:, 0] < z_begin) | (scroll_chunk[:, 0] >= z_end)
+        scroll_chunk[out_of_roi] = -1.0
+        flat_scroll_zyxs[start:start + scroll_chunk.shape[0]] = scroll_chunk.cpu()
         if progress is not None:
             progress.update(chunk_number)
-    scroll_zyxs = torch.cat(scroll_pieces, dim=0).reshape(*spiral_zyxs.shape)
-
-    out_of_roi = (scroll_zyxs[..., 0] < z_begin) | (scroll_zyxs[..., 0] >= z_end)
-    scroll_zyxs[out_of_roi] = -1.0
-
-    spliced_scroll_zyxs = scroll_zyxs.clone()
-    _build_spliced_overlay(
-        spliced_scroll_zyxs, num_thetas_by_winding, z0, grid_spacing,
-        slice_to_spiral_transform, dr_per_winding,
-        patch_atlas, patch_satisfaction_evaluation,
-    )
 
     step_size = grid_spacing
     tag_suffix = f'_{run_tag}' if run_tag else ''
@@ -830,14 +841,21 @@ def save_mesh(
         progress.begin(
             'finalizing', 'Writing final mesh windings',
             step=0, total_steps=output_total, unit='windings')
-    for uuid_suffix, variant_zyxs in [('', scroll_zyxs), ('_spliced', spliced_scroll_zyxs)]:
+    for uuid_suffix in ['', '_spliced']:
+        if uuid_suffix == '_spliced':
+            # The plain windings are written: splice into the same grid.
+            _build_spliced_overlay(
+                scroll_zyxs, num_thetas_by_winding, z0, grid_spacing,
+                slice_to_spiral_transform, dr_per_winding,
+                patch_atlas, patch_satisfaction_evaluation,
+            )
         offset = 0
         for winding_idx, num_thetas in enumerate(tqdm(
                 num_thetas_by_winding,
                 desc=f'saving winding patches ({name}{uuid_suffix})',
                 disable=progress is not None)):
             if num_thetas >= 2 and winding_idx >= min_winding_idx:
-                winding_slice = variant_zyxs[:, offset:offset + num_thetas]
+                winding_slice = scroll_zyxs[:, offset:offset + num_thetas]
                 invalid_mask = (winding_slice == -1.0).all(dim=-1).cpu().numpy()
                 winding_zyxs = winding_slice.cpu().numpy().astype(np.float32)
                 winding_zyxs[invalid_mask] = -1.0
