@@ -1276,6 +1276,17 @@ LineAnnotationDialog::LineAnnotationDialog(ViewerManager* viewerManager,
         _approvalLabel = new QLabel(_approvalPanel);
         _approvalLabel->setObjectName(QStringLiteral("lineAnnotationApprovalLabel"));
         layout->addWidget(_approvalLabel);
+        _approvalStopButton = new QPushButton(tr("Stop iterative"), _approvalPanel);
+        _approvalStopButton->setObjectName(QStringLiteral("lineAnnotationApprovalStopIterative"));
+        _approvalStopButton->setToolTip(tr("Stop iterative annotation and close this window; closing it otherwise "
+                                           "(Esc) opens the next stretch."));
+        _approvalStopButton->hide();
+        layout->addWidget(_approvalStopButton);
+        connect(_approvalStopButton, &QPushButton::clicked, this, [this]() {
+            // Stopped first, so that the closing window opens nothing.
+            emit iterativeStopRequested();
+            close();
+        });
     }
     // A row of its own under the tool row, which has no room left for it.
     static_cast<QHBoxLayout*>(_approvalPanel->layout())->addStretch(1);
@@ -2449,6 +2460,31 @@ void LineAnnotationDialog::setApprovalDisplay(const ApprovalDisplay& display)
     text += tr(" · %1 normal points").arg(display.normalPoints);
     if (!display.stale.empty()) text += tr(" · %1 stale").arg(display.stale.size());
     _approvalLabel->setText(text);
+    _approvalStopButton->setVisible(display.iterative);
+    if (!display.costs.isEmpty() && !_approvalCostDock) {
+        auto* dock = new QDockWidget(tr("Costs"), this);
+        dock->setObjectName(QStringLiteral("lineAnnotationApprovalCostDock"));
+        dock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+        _approvalCostLabel = new QLabel(dock);
+        _approvalCostLabel->setObjectName(QStringLiteral("lineAnnotationApprovalCosts"));
+        _approvalCostLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        _approvalCostLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        _approvalCostLabel->setMargin(6);
+        dock->setWidget(_approvalCostLabel);
+        addDockWidget(Qt::LeftDockWidgetArea, dock);
+        // Above the Fibers 3D dock, in its column.
+        if (_fibers3DDock && dockWidgetArea(_fibers3DDock) == Qt::LeftDockWidgetArea)
+            splitDockWidget(dock, _fibers3DDock, Qt::Vertical);
+        _approvalCostDock = dock;
+    }
+    if (_approvalCostDock) {
+        _approvalCostLabel->setText(display.costs);
+        _approvalCostDock->setVisible(!display.costs.isEmpty());
+    }
+    const QString frame = QStringLiteral("QComboBox { border: 2px solid %1; }")
+                              .arg(vc3d::line_annotation::approvalMarkedColor().name());
+    _approvalGeometryCombo->setStyleSheet(display.markGeometry ? frame : QString());
+    _approvalNormalsCombo->setStyleSheet(display.markNormals ? frame : QString());
     // On the overview bar: approved geometry, broken (as stale is drawn) and
     // everything outside the selected stretch dimmed.
     LineRangeDisplay ranges;
@@ -2461,11 +2497,11 @@ void LineAnnotationDialog::setApprovalDisplay(const ApprovalDisplay& display)
     }
     setLineRangeDisplay(ranges);
     rebuildApprovalCrossingBar();
+    // The crossings are circled in the cut views too.
+    if (_hasGeneratedViews && !_closing) rebuildGeneratedDynamicOverlays();
 }
 
 namespace {
-// The relations of the cycle an approval window was opened for.
-const QColor kApprovalCycleColor(255, 64, 200);
 // Draws the lines from the neighbour dropdowns to the crossing points; mouse
 // events pass through to the strip.
 class ApprovalCrossingLines : public QWidget
@@ -2490,7 +2526,7 @@ protected:
         painter.setBrush(Qt::NoBrush);
         // The cycle's relations last, so nothing is drawn over them.
         for (const bool cycle : {false, true}) {
-            painter.setPen(cycle ? QPen(kApprovalCycleColor, 4.0) : QPen(QColor(255, 214, 64, 220), 1.5));
+            painter.setPen(cycle ? QPen(vc3d::line_annotation::approvalMarkedColor(), 4.0) : QPen(QColor(255, 214, 64, 220), 1.5));
             const int radius = cycle ? 8 : 4;
             for (const auto& line : lines) {
                 if (line.cycle != cycle) continue;
@@ -2528,7 +2564,7 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         const QString estimate = crossing.estimateHalves > 0
             ? QStringLiteral("±%1").arg(crossing.estimateHalves / 2.0, 0, 'f', 1)
             : QStringLiteral("±?");
-        const QString cycleFrame = QStringLiteral("border: 2px solid %1;").arg(kApprovalCycleColor.name());
+        const QString cycleFrame = QStringLiteral("border: 2px solid %1;").arg(vc3d::line_annotation::approvalMarkedColor().name());
         if (crossing.marker) {
             // A relation of the cycle that is no crossing: a named mark.
             auto* mark = new QLabel(tr("%1 %2").arg(crossing.kind, crossing.other), viewer);
@@ -2554,6 +2590,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         }
         QString tip = crossing.cycle ? tr("Relation of the opened cycle.\n") : QString();
         tip += tr("Crossing with fiber %1.\n").arg(crossing.other);
+        if (crossing.windingCost > 0)
+            tip += tr("Its winding steps cost %1 in the solve (its sign bound not counted).\n")
+                       .arg(crossing.windingCost, 0, 'f', 3);
         tip += crossing.estimateHalves > 0
             ? tr("Measured separation: %1 windings (0.5 is a direct neighbour, 1.5 one sheet over; "
                  "it does not say which fiber lies outside).\n").arg(estimate)
@@ -2575,7 +2614,9 @@ void LineAnnotationDialog::rebuildApprovalCrossingBar()
         auto* layout = new QHBoxLayout(full);
         layout->setContentsMargins(3, 1, 3, 1);
         layout->setSpacing(3);
-        auto* label = new QLabel(crossing.signKnown ? estimate : tr("%1 sign ?").arg(estimate), full);
+        QString text = crossing.signKnown ? estimate : tr("%1 sign ?").arg(estimate);
+        if (crossing.windingCost > 0) text += tr(" · cost %1").arg(crossing.windingCost, 0, 'f', 2);
+        auto* label = new QLabel(text, full);
         if (!crossing.signKnown) label->setStyleSheet(QStringLiteral("color: #d99a2b;"));
         layout->addWidget(label);
         auto* combo = new QComboBox(full);
@@ -2668,18 +2709,15 @@ void LineAnnotationDialog::layoutApprovalCrossingBar()
         const QPoint onLine = toParent(vc3d::line_annotation::generatedStripLinePositionToScene(
             viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap));
         if (onLine.x() < area.left() || onLine.x() > area.right()) continue;
-        // The other fiber's crossing point in this strip decides the edge.
+        // The other fiber's crossing point in this strip decides the edge. It
+        // is placed in this crossing's cross-section: its offset across the
+        // strip there. A search for the nearest strip point instead finds
+        // anything for a point off the strip, the fiber itself included.
         QPoint target = onLine;
-        if (std::isfinite(crossing.otherPoint[0]) && !_generatedViews.lineBreaks.empty()) {
-            // A joined line: the other fiber may be a stretch of this same
-            // strip, so its point is placed in this crossing's cross-section.
+        if (std::isfinite(crossing.otherPoint[0]))
             if (const auto scene = vc3d::line_annotation::generatedStripCrossSectionPointToScene(
                     viewer, quad, crossing.linePosition, &_generatedViews.stripPositionMap, crossing.otherPoint))
                 target = toParent(*scene);
-        } else if (std::isfinite(crossing.otherPoint[0])) {
-            const QPointF scene = viewer->volumeToScene(crossing.otherPoint);
-            if (std::isfinite(scene.x()) && std::isfinite(scene.y())) target = toParent(scene);
-        }
         const int edge = target.y() > onLine.y() ? 1 : 0;
         // The dropdown where it fits beside what is placed on its edge, the
         // small button otherwise; the button moves to a further row if needed.
@@ -4228,7 +4266,24 @@ vc3d::line_annotation::GeneratedOverlay LineAnnotationDialog::sideCutOverlayFor(
                     control.linePosition > highPosition);
         });
     }
+    overlay.constraintCrossings = constraintCrossingsNear(_sideCutViewer, views.sideCutSurface.get());
     return overlay;
+}
+
+std::vector<LineAnnotationDialog::GeneratedOverlay::ConstraintCrossingMarker> LineAnnotationDialog::constraintCrossingsNear(
+    CChunkedVolumeViewer* viewer, PlaneSurface* plane) const
+{
+    std::vector<GeneratedOverlay::ConstraintCrossingMarker> out;
+    if (!_approvalMode || !plane || !viewer || _approvalDisplay.crossings.empty()) return out;
+    const auto threshold = vc3d::line_annotation::generatedCrossSliceControlPointDistanceThreshold(viewer);
+    if (!threshold) return out;
+    for (const auto& crossing : _approvalDisplay.crossings) {
+        if (!finitePoint(crossing.otherPoint)) continue;
+        const float distance = plane->pointDist(crossing.otherPoint);
+        if (std::isfinite(distance) && std::abs(distance) <= *threshold)
+            out.push_back({crossing.otherPoint, crossing.cycle});
+    }
+    return out;
 }
 
 std::optional<std::pair<double, uint64_t>> LineAnnotationDialog::nearestVisibleLinePosition(
@@ -5920,6 +5975,8 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
         !_fastCurrentCutOverlayItems.breakRings ||
         !_fastCurrentCutOverlayItems.fiberIntersections ||
         !_fastCurrentCutOverlayItems.linkCandidateFiberIntersections ||
+        !_fastCurrentCutOverlayItems.constraintCrossings ||
+        !_fastCurrentCutOverlayItems.markedConstraintCrossings ||
         std::any_of(_fastCurrentCutOverlayItems.branchLinkFiberIntersections.begin(),
                     _fastCurrentCutOverlayItems.branchLinkFiberIntersections.end(),
                     [](const QGraphicsPathItem* item) { return !item; }) ||
@@ -6051,6 +6108,16 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
             linkCandidateFiberIntersectionPen);
         _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setBrush(Qt::NoBrush);
         _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setZValue(168.5);
+        _fastCurrentCutOverlayItems.constraintCrossings = new QGraphicsPathItem();
+        _fastCurrentCutOverlayItems.constraintCrossings->setPen(fiberIntersectionPen);
+        _fastCurrentCutOverlayItems.constraintCrossings->setBrush(Qt::NoBrush);
+        _fastCurrentCutOverlayItems.constraintCrossings->setZValue(168.6);
+        QPen markedConstraintCrossingPen(vc3d::line_annotation::approvalMarkedColor());
+        markedConstraintCrossingPen.setWidthF(2.5);
+        _fastCurrentCutOverlayItems.markedConstraintCrossings = new QGraphicsPathItem();
+        _fastCurrentCutOverlayItems.markedConstraintCrossings->setPen(markedConstraintCrossingPen);
+        _fastCurrentCutOverlayItems.markedConstraintCrossings->setBrush(Qt::NoBrush);
+        _fastCurrentCutOverlayItems.markedConstraintCrossings->setZValue(168.7);
 
         // Linked-fiber X markers and their connectors, one item per link
         // state so each wears its control point's colour.
@@ -6107,7 +6174,9 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
             _fastCurrentCutOverlayItems.kollesisRings,
             _fastCurrentCutOverlayItems.breakRings,
             _fastCurrentCutOverlayItems.fiberIntersections,
-            _fastCurrentCutOverlayItems.linkCandidateFiberIntersections};
+            _fastCurrentCutOverlayItems.linkCandidateFiberIntersections,
+            _fastCurrentCutOverlayItems.constraintCrossings,
+            _fastCurrentCutOverlayItems.markedConstraintCrossings};
         for (auto* item : _fastCurrentCutOverlayItems.branchLinkFiberIntersections) {
             groupItems.push_back(item);
         }
@@ -6378,6 +6447,17 @@ void LineAnnotationDialog::updateGeneratedDynamicOverlaysFast(bool updateCurrent
     _fastCurrentCutOverlayItems.fiberIntersections->setPath(fiberIntersectionPath);
     _fastCurrentCutOverlayItems.linkCandidateFiberIntersections->setPath(
         linkCandidateFiberIntersectionPath);
+    {
+        QPainterPath plain, marked;
+        for (const auto& crossing : constraintCrossingsNear(viewer, currentCutPlane)) {
+            const QPointF scenePoint = viewer->volumeToScene(crossing.point);
+            if (!std::isfinite(scenePoint.x()) || !std::isfinite(scenePoint.y())) continue;
+            const qreal radius = crossing.marked ? 9.0 : 7.0;
+            (crossing.marked ? marked : plain).addEllipse(scenePoint, radius, radius);
+        }
+        _fastCurrentCutOverlayItems.constraintCrossings->setPath(plain);
+        _fastCurrentCutOverlayItems.markedConstraintCrossings->setPath(marked);
+    }
     for (size_t state = 0; state < FastCurrentCutOverlayItems::kLinkStateCount; ++state) {
         _fastCurrentCutOverlayItems.branchLinkFiberIntersections[state]->setPath(
             branchLinkFiberIntersectionPaths[state]);

@@ -113,7 +113,7 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
             required("target", Type::Integer), required("weight", Type::Real), required("residual", Type::Real),
             optional("edge_uuid", Type::Blob), optional("arc_a", Type::Real), optional("arc_b", Type::Real),
             optional("cycle_hops", Type::Integer), optional("cycle_piece_length", Type::Real),
-            optional("redundancy", Type::Integer)};
+            optional("redundancy", Type::Integer), optional("crossing_uuid", Type::Blob)};
         table.primaryKey = {"run_uuid", "residual_index"};
         table.indexes = {{{"run_uuid", "residual"}, false}, {{"run_uuid", "cycle_hops"}, false}};
         break;
@@ -135,7 +135,7 @@ ExtensionTable fiberGraphSolveTable(FiberGraphTable kind)
             required("step", Type::Integer), required("target", Type::Integer), required("weight", Type::Real),
             required("residual", Type::Real), required("node_a", Type::Integer), required("node_b", Type::Integer),
             required("winding_a", Type::Integer), required("winding_b", Type::Integer),
-            optional("edge_uuid", Type::Blob), optional("event", Type::Integer),
+            optional("edge_uuid", Type::Blob), optional("crossing_uuid", Type::Blob),
             optional("winding_distance", Type::Real)};
         table.primaryKey = {"run_uuid", "constraint_index"};
         table.indexes = {{{"run_uuid", "fiber_a"}, false}, {{"run_uuid", "fiber_b"}, false}};
@@ -285,7 +285,7 @@ void validateFiberGraphField(const ExtensionColumn& column,const ExtensionValue&
     if(column.name=="iteration"||column.name=="commit_sequence"||column.name=="count"||
        column.name=="node_index"||column.name=="sample_index"||column.name=="evaluation_index"||
        column.name=="residual_index"||column.name=="member_index"||column.name=="kind"||
-       column.name=="constraint_index"||column.name=="node_a"||column.name=="node_b"||column.name=="event"||
+       column.name=="constraint_index"||column.name=="node_a"||column.name=="node_b"||
        column.name=="control_from"||column.name=="control_to")
         if(std::get<int64_t>(value)<0)throw std::invalid_argument("fiber graph: negative count/index");
     if(column.name=="arc"||column.name=="anchor_arc"||column.name=="winding_sigma"||

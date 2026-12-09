@@ -220,11 +220,9 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
                 for (std::size_t k = 0; k < std::min(annotations.size(), fresh->content.annotations.size()); ++k)
                     if (annotations[k].is_object()) fresh->content.annotations[k] = annotations[k];
             fresh->content.resolveLineIndices();
-            // The fiber as the store holds it: the fingerprints and the
-            // approval layer are over its own frame, tails included.
+            // The fiber as the store holds it: the approval layer is over its
+            // own frame, tails included.
             const auto stored = objects::fiberPieceContent(snapshot.fiber(revision).load(), annotations);
-            for (std::size_t span = 0; span + 1 < stored.controlPoints.size(); ++span)
-                fresh->spanFingerprints.push_back(objects::fiberSpanFingerprint(stored, span));
             fresh->storedLinePoints = stored.linePoints;
             if (options.reads) options.reads->keep(key, fresh);
             read = std::move(fresh);
@@ -242,7 +240,6 @@ ScaffoldGraph loadScaffoldGraph(const objects::StoreReader& reader, const Scaffo
         fiber.pointFirst = graph.offsets.back();
         fiber.pointCount = std::int64_t(read->content.linePoints.size());
         fiber.content = read->content;
-        fiber.spanFingerprints = read->spanFingerprints;
         mappingOf.insert_or_assign(fiber.uuid, read->mapping);
         if (options.readApprovals) {
             if (const auto layer = objects::readFiberApproval(reader, fiber.uuid); layer && !layer->empty()) {

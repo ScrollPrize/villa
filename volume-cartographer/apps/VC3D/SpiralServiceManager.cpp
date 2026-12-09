@@ -1,4 +1,5 @@
 #include "SpiralServiceManager.hpp"
+#include "ServiceEndpoint.hpp"
 #include "DataActivity.hpp"
 
 #include "SpiralArtifactCache.hpp"
@@ -273,8 +274,9 @@ void SpiralServiceManager::connectToService(const SpiralServiceProfile& profile)
         startTunnel();
         return;
     }
-    if (!profile.baseUrl.isValid() || profile.baseUrl.host().isEmpty()) {
-        setConnectionState(ConnectionState::Failed, tr("The service URL is not valid"));
+    if (!vc3d::isSecureServiceEndpoint(profile.baseUrl)) {
+        setConnectionState(ConnectionState::Failed,
+                           tr("Use HTTPS for remote services, or an SSH profile. HTTP is allowed only on loopback."));
         return;
     }
     _baseUrl = profile.baseUrl;

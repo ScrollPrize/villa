@@ -449,7 +449,7 @@ QJsonObject AgentBridgeServer::handleFiberOpenApproval(const QJsonValue& params)
     // fiber map handed over; a stretch is given as stored line indices.
     const QString err = captureFiberError(ctrl, [&] {
         ctrl->openFiberApproval(fiberId, p.value("run").toString().toStdString(), p.value("lineFrom").toDouble(-1),
-                                p.value("lineTo").toDouble(-1), -1, -1);
+                                p.value("lineTo").toDouble(-1), -1, -1, {});
     });
     if (!err.isEmpty()) {
         QJsonObject data;

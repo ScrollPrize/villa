@@ -10,6 +10,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -315,6 +316,144 @@ private slots:
         // moved. The other group's two fibers shifted by 9 and 10; the tie
         // goes to the lower offset, so the other one is the fiber counted.
         QCOMPARE(diff.winding, 1);
+    }
+
+    void splitConstraintsAreOneSourceWithTheirSummedCost()
+    {
+        using vc::fiber_graph::ScaffoldStoredConstraint;
+        using Kind = vc::fiber_graph::ScaffoldConstraintKind;
+        const auto constraint = [](std::int64_t index, Kind kind, const std::string& crossing, const std::string& edge,
+                                   double weight, double residual) {
+            ScaffoldStoredConstraint entry;
+            entry.index = index;
+            entry.kind = std::int64_t(kind);
+            entry.fiberA = "a";
+            entry.fiberB = "b";
+            entry.arcA = 100. * double(index);
+            entry.arcB = 200.;
+            entry.crossing = crossing;
+            entry.edgeUuid = edge;
+            entry.weight = weight;
+            entry.residual = residual;
+            return entry;
+        };
+        const std::vector<ScaffoldStoredConstraint> constraints{
+            // Crossing 7: a held sign bound and a separation split in two.
+            constraint(0, Kind::SignAtLeast, "c7", "", 3., 0.), constraint(1, Kind::Perpendicular, "c7", "", 0.7, 3.),
+            constraint(2, Kind::Perpendicular, "c7", "", 0.3, 2.),
+            // Crossing 8: only its sign bound is broken.
+            constraint(3, Kind::SignAtMost, "c8", "", 3., 1.), constraint(4, Kind::Perpendicular, "c8", "", 1., 0.),
+            // Crossing 9 holds: not a violated source.
+            constraint(5, Kind::Perpendicular, "c9", "", 1., 0.),
+            // A link with two relations.
+            constraint(6, Kind::Perpendicular, "", "edge", 100., 1.), constraint(7, Kind::Parallel, "", "edge", 100., 0.5)};
+        const auto sources = scaffoldViolatedSources(constraints);
+        QCOMPARE(sources.size(), std::size_t(3));
+        QCOMPARE(sources[0].kind, ScaffoldSourceKind::Crossing);
+        QCOMPARE(sources[0].crossing, std::string("c7"));
+        QCOMPARE(sources[0].cost, 0.7 * 3. + 0.3 * 2.);
+        QVERIFY(sources[0].windingViolated && !sources[0].signViolated);
+        QCOMPARE(sources[1].cost, 3.);
+        QVERIFY(!sources[1].windingViolated && sources[1].signViolated);
+        QCOMPARE(sources[2].kind, ScaffoldSourceKind::Link);
+        QCOMPARE(sources[2].cost, 150.);
+        // A crossing a reviewer gave a neighbour state costs nothing any more;
+        // a link is not a crossing and stays.
+        const auto unreviewed = scaffoldUnreviewedSources(sources, {"c7"});
+        QCOMPARE(unreviewed.size(), std::size_t(2));
+        QCOMPARE(unreviewed[0].cost, 3.);
+        QCOMPARE(unreviewed[1].kind, ScaffoldSourceKind::Link);
+        // Violated of all, per statement: crossing 7 is decided, so of the
+        // three crossings' sign bounds one is violated (8), of their
+        // separations none, of the link's relations one.
+        const auto counts = scaffoldViolationCounts(scaffoldSources(constraints), {"c7"});
+        QCOMPARE(counts.sign, std::int64_t(1));
+        QCOMPARE(counts.signTotal, std::int64_t(2));
+        QCOMPARE(counts.winding, std::int64_t(1));
+        QCOMPARE(counts.windingTotal, std::int64_t(4));
+        QCOMPARE(counts.cost, 3. + 150.);
+        // A measured constraint that names no crossing is refused, not guessed.
+        auto orphan = constraints;
+        orphan[1].crossing.clear();
+        QVERIFY_EXCEPTION_THROWN(scaffoldViolatedSources(orphan), std::invalid_argument);
+    }
+
+    void iterativePickTakesTheDensestStretchAndMarksItsExpensiveSources()
+    {
+        using vc::fiber_graph::ScaffoldStoredCrossing;
+        std::map<std::string, ScaffoldApprovalSpans> approvals;
+        for (const char* uuid : {"a", "b", "c"}) approvals[uuid].controlArcs = {0., 1000., 2000., 3000., 4000.};
+        std::map<std::string, ScaffoldStoredWinding> windings{
+            {"a", winding(0, 0, 1)}, {"b", winding(1, 0, 1)}, {"c", winding(2, 0, 1)}};
+        const auto crossing = [](const std::string& a, double arcA, const std::string& b, double arcB) {
+            ScaffoldStoredCrossing entry;
+            entry.fiberA = a;
+            entry.fiberB = b;
+            entry.arcA = arcA;
+            entry.arcB = arcB;
+            entry.separation = true;
+            return entry;
+        };
+        const std::vector<ScaffoldStoredCrossing> crossings{
+            crossing("a", 500., "b", 500.), crossing("a", 800., "c", 800.), crossing("a", 3500., "b", 3500.),
+            crossing("b", 1500., "c", 1500.)};
+        const auto source = [](ScaffoldSourceKind kind, const std::string& a, double arcA, const std::string& b,
+                               double arcB, double cost) {
+            ScaffoldSourceConstraint entry;
+            entry.kind = kind;
+            entry.fiberA = a;
+            entry.fiberB = b;
+            entry.arcA = arcA;
+            entry.arcB = arcB;
+            entry.cost = cost;
+            entry.windingViolated = true;
+            return entry;
+        };
+        const std::vector<ScaffoldSourceConstraint> violated{
+            source(ScaffoldSourceKind::Crossing, "a", 500., "b", 500., 4.),
+            source(ScaffoldSourceKind::Crossing, "a", 800., "c", 800., 1.),
+            source(ScaffoldSourceKind::Continuation, "a", 650., "a", 650., 3.),
+            source(ScaffoldSourceKind::Crossing, "a", 3500., "b", 3500., 2.5)};
+
+        const auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
+        QVERIFY(!stretches.empty());
+        const auto pick = scaffoldIterativePick(stretches, violated, std::nullopt);
+        QVERIFY(pick.has_value());
+        // The densest of the listed stretches.
+        for (const auto& stretch : stretches) QVERIFY(stretch.density <= pick->stretch.density);
+        // Marked: the most expensive source on the stretch and what costs at
+        // least half of it, never the continuation.
+        QVERIFY(!pick->marked.empty());
+        for (const auto& marked : pick->marked) {
+            QVERIFY(marked.cost >= 0.5 * pick->marked.front().cost);
+            QVERIFY(marked.kind != ScaffoldSourceKind::Continuation);
+            QVERIFY(scaffoldSourceOn(marked, pick->stretch.fiberUuid, pick->stretch.arcFrom, pick->stretch.arcTo));
+        }
+        QVERIFY(std::is_sorted(pick->marked.begin(), pick->marked.end(),
+                               [](const auto& x, const auto& y) { return x.cost > y.cost; }));
+
+        // The open stretch is skipped; the next pick does not overlap it.
+        const ScaffoldStretchRange open{pick->stretch.fiberUuid, pick->stretch.arcFrom, pick->stretch.arcTo};
+        const auto next = scaffoldIterativePick(stretches, violated, open);
+        QVERIFY(next.has_value());
+        QVERIFY(next->stretch.fiberUuid != open.fiberUuid || next->stretch.arcTo <= open.arcFrom ||
+                next->stretch.arcFrom >= open.arcTo);
+        // Nothing listed, nothing picked.
+        QVERIFY(!scaffoldIterativePick({}, violated, std::nullopt).has_value());
+
+        // Its geometry approved (and no sign bound violated on it): done, it
+        // costs nothing and is not picked again.
+        auto approved = approvals;
+        approved[pick->stretch.fiberUuid].approvedArcs[0] = {{pick->stretch.arcFrom - 1., pick->stretch.arcTo + 1.}};
+        QVERIFY(scaffoldRangeApproved(approved[pick->stretch.fiberUuid], pick->stretch.arcFrom, pick->stretch.arcTo)[0]);
+        const auto after = scaffoldListedStretches(violated, crossings, windings, approved);
+        for (const auto& stretch : after)
+            if (stretch.fiberUuid == pick->stretch.fiberUuid && stretch.arcFrom >= pick->stretch.arcFrom - 1. &&
+                stretch.arcTo <= pick->stretch.arcTo + 1.)
+                QCOMPARE(stretch.cost, 0.);
+        const auto again = scaffoldIterativePick(after, violated, std::nullopt);
+        QVERIFY(!again || again->stretch.fiberUuid != pick->stretch.fiberUuid ||
+                again->stretch.arcTo <= pick->stretch.arcFrom || again->stretch.arcFrom >= pick->stretch.arcTo);
     }
 
     void normalSignsAreComparedWhereBothRunsStateThem()

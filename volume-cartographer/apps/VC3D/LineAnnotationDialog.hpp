@@ -115,6 +115,10 @@ public:
         QGraphicsPathItem* breakRings = nullptr;
         QGraphicsPathItem* fiberIntersections = nullptr;
         QGraphicsPathItem* linkCandidateFiberIntersections = nullptr;
+        // An approval window's crossings of the solve (constraintCrossingsNear):
+        // circles, the marked ones in the approval colour.
+        QGraphicsPathItem* constraintCrossings = nullptr;
+        QGraphicsPathItem* markedConstraintCrossings = nullptr;
         // One item per link state (kLinkStateCount, indexed by
         // linkStateIndex): the projected X of a linked fiber and the
         // connector from the local control point, both in that state's colour.
@@ -269,6 +273,7 @@ public:
     [[nodiscard]] size_t generatedLinePointCount() const { return _hasGeneratedViews ? _generatedViews.linePoints.size() : 0; }
     using ApprovalDisplay = vc3d::line_annotation::ApprovalDisplay;
     void setApprovalDisplay(const ApprovalDisplay& display);
+    [[nodiscard]] const ApprovalDisplay& approvalDisplay() const { return _approvalDisplay; }
     // Called by the receiver of an edit commit (crossSectionDragFinished,
     // controlDirectionCreated, controlDirectionChanged) as it takes it over.
     void acknowledgeEditCommit() { _editCommitReceived = true; }
@@ -385,6 +390,9 @@ signals:
     // A crossing's neighbour state (ApprovalDisplay::Crossing::state), by its
     // index in the display's crossings.
     void approvalCrossingStateRequested(int index, int state);
+    // "Stop iterative" in an iterative annotation window; the window closes
+    // after it.
+    void iterativeStopRequested();
     void closeFinalizationRequested(QCloseEvent* event);
     void reoptimizationModeChanged(LineAnnotationDialog::ReoptimizationMode mode);
     void fiberOptimizationModeChanged(
@@ -444,6 +452,10 @@ private:
         const GeneratedViews& views,
         const vc3d::line_annotation::GeneratedControlPointLinePositionIndex& controlIndex,
         double linePosition) const;
+    // An approval window's crossings of the solve whose other fiber lies near
+    // a cut plane (as near as the X markers drawn there).
+    [[nodiscard]] std::vector<GeneratedOverlay::ConstraintCrossingMarker> constraintCrossingsNear(
+        CChunkedVolumeViewer* viewer, PlaneSurface* plane) const;
     // Coalesced entry point for the mouse-follow path: stores the latest line position and
     // applies it at most once per ~render tick via _lineUpdateTimer, so a burst of mouse-move
     // events collapses into a single (potentially O(N)) plane/overlay rebuild instead of one
@@ -731,8 +743,13 @@ private:
     bool _approvalMode = false;
     QWidget* _approvalPanel = nullptr;
     QLabel* _approvalLabel = nullptr;
+    // The approval window's costs (ApprovalDisplay::costs), in a dock of its
+    // own above the Fibers 3D dock; made with the first costs shown.
+    QPointer<QDockWidget> _approvalCostDock;
+    QLabel* _approvalCostLabel = nullptr;
     QComboBox* _approvalGeometryCombo = nullptr;
     QComboBox* _approvalNormalsCombo = nullptr;
+    QPushButton* _approvalStopButton = nullptr;
     ApprovalDisplay _approvalDisplay;
     // The neighbour dropdowns: one per crossing along the top or bottom edge
     // of the side strip (the side the other fiber crosses on), moved with the

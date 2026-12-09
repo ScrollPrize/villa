@@ -39,6 +39,10 @@ namespace vc::fiber_graph {
 // One measured crossing of two scaffold fibers, in the fibers' own normal
 // gauges (the whole-fiber signs are applied later, by the assembly).
 struct ScaffoldEvent {
+    // The crossing's identity (FiberScaffoldCrossingRow::crossingUuid): given
+    // when the pair is extracted and kept while the cache serves the pair.
+    // What a run's constraints and an approval name the crossing by.
+    std::string crossing;
     std::int64_t a = 0, b = 0; // fiber indices in graph order
     double arcA = 0, arcB = 0;
     geometry::Point pointA{}, pointB{};
@@ -343,9 +347,10 @@ struct ScaffoldMeasuredReport {
 // fractional separation asserts the two integers around it, with the
 // weight split between them). `normalSign` holds one +-1 per fiber.
 // `stated` holds what a reviewer stated per event (scaffoldCrossingApprovals),
-// or is empty: a direct neighbour replaces the measured separation, a distant
-// one keeps a measurement that agrees and otherwise leaves only the sign
-// bound, moved one winding out. `crossings` receives the perpendicular
+// or is empty: a direct neighbour replaces the measured separation with the
+// direct one at the reviewed weight; a distant one keeps a measurement that
+// agrees, as measured and weighted, and otherwise leaves only the sign bound,
+// moved one winding out. `crossings` receives the perpendicular
 // crossings that passed the crossing rule, in event order.
 std::vector<ScaffoldConstraint> scaffoldMeasuredConstraints(const ScaffoldGraph&, const ScaffoldGeometry&,
                                                            std::span<const ScaffoldEvent>,
@@ -370,42 +375,16 @@ std::vector<ScaffoldEventReadout> scaffoldEventReadouts(const ScaffoldGraph&, co
                                                         std::span<const std::int64_t> normalSign,
                                                         const ScaffoldMeasuredOptions&);
 
-// A measured constraint's identity in the store, and the spans an approval of
-// it is fingerprinted over. A manual link is not one of these: its approval is
-// its edge record's state.
-objects::FiberConstraintKind scaffoldConstraintStoreKind(ScaffoldConstraintKind);
-
-// The covering span of each endpoint: the span of that fiber between the two
-// control points around the constraint's anchor. Nullopt when a fiber carries
-// too few control points to have one.
-struct ScaffoldConstraintSpans {
-    std::size_t spanA = 0, spanB = 0;
-};
-std::optional<ScaffoldConstraintSpans> scaffoldConstraintSpans(const ScaffoldGraph&, const ScaffoldGeometry&,
-                                                               const ScaffoldConstraint&);
-
-objects::FiberConstraintIdentity scaffoldConstraintIdentity(const ScaffoldGraph&, const ScaffoldConstraint&);
-
-// A fresh approval row for one measured constraint, fingerprinted over the
-// two covering spans of the loaded scaffold. Throws std::invalid_argument for
-// a manual link or a constraint whose spans cannot be resolved.
-objects::FiberConstraintApproval approveScaffoldConstraint(const ScaffoldGraph&, const ScaffoldGeometry&,
-                                                          const ScaffoldConstraint&, objects::FiberConstraintDistance,
-                                                          const std::string& author, const std::string& approvedAt,
-                                                          const std::string& host);
-
 struct ScaffoldApprovalReport {
     std::int64_t rows = 0, live = 0, approved = 0;
-    // Live rows whose crossing this run did not measure, and rows whose
-    // covering spans have changed since they were approved.
-    std::int64_t unmatched = 0, stale = 0;
+    // Live rows whose crossing is none of this run's: a crossing of fiber
+    // versions since edited, or of a pair the run did not read.
+    std::int64_t unmatched = 0;
 };
 
-// What the live approval rows state per event; Undecided where none does. A
-// row whose spans no longer hash to what it recorded states nothing: the
-// annotation moved under it. Only perpendicular crossings are reviewed.
-std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(const ScaffoldGraph&, const ScaffoldGeometry&,
-                                                         std::span<const ScaffoldEvent>,
+// What the live approval rows state per event, by the crossing each names;
+// Undecided where none does. Only perpendicular crossings are reviewed.
+std::vector<ScaffoldNeighbour> scaffoldCrossingApprovals(std::span<const ScaffoldEvent>,
                                                          std::span<const objects::FiberConstraintApproval>,
                                                          ScaffoldApprovalReport&);
 

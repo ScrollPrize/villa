@@ -489,3 +489,26 @@ _Widget for creating initial segmentations which can be used for traces or later
 - `Run Seeding` : creates segmentations from the current seed points
 - `Expand Seeds` : expands the current seed points to the given number of iterations
 - `Clear All Paths` / `Reset Points` : clears the drawn paths and the detected peaks
+
+### Encrypted downloads and remote services
+
+Build dependencies use HTTPS APT sources with certificate verification and bounded
+retries. The minimal Ubuntu builder seeds a pinned Mozilla CA bundle through
+BuildKit's verified HTTPS download, then installs the current signed
+`ca-certificates` package. The AppImage build also upgrades the sources inherited
+from older pinned builder images before its first package request.
+
+Direct remote Lasagna and Spiral service connections require HTTPS with a trusted
+certificate. Lasagna's external host field defaults to HTTPS for remote hostnames;
+use the separate port field for the HTTPS listener's port. Existing plain HTTP
+services can remain behind an encrypted SSH forward, for example:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19999:127.0.0.1:9999 USER@SERVICE-HOST
+```
+
+Keep that terminal open, select external Lasagna, and connect to `127.0.0.1`,
+port `19999`. For Spiral, select an SSH profile to manage the forward in VC3D.
+HTTP remains supported on loopback for local services and SSH forwards. Generic
+reader/store APIs also accept HTTP for such endpoints; use HTTPS or their SSH/SFTP
+support across machines. Do not disable TLS certificate verification.

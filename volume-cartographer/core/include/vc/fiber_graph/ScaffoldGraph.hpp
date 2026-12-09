@@ -81,10 +81,6 @@ struct ScaffoldFiber {
     // axis on the stretches approved for normals and at the normal points,
     // zero elsewhere. Empty when there is none.
     std::vector<geometry::Point> approvedLineNormals;
-    // Per control span, its fingerprint over the fiber as the store holds it
-    // (its own frame, tails included): what a constraint approval records.
-    // Empty for a scaffold not read from a store.
-    std::vector<objects::FiberSpanFingerprint> spanFingerprints;
 };
 
 // One annotation link between two fibers. Both anchors are the annotated
@@ -145,7 +141,6 @@ struct ScaffoldFiberRead {
     // Control points and the annotated line, mapped; ScaffoldFiber::content
     // with its line points still in place.
     objects::FiberPieceContent content;
-    std::vector<objects::FiberSpanFingerprint> spanFingerprints;
     // The line points as stored (own frame, tails included), which an
     // approval layer is over; `shift` of them precede the annotated line and
     // `rawPoints` is their number as read mapped.

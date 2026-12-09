@@ -301,7 +301,12 @@ TEST_CASE("the cache reuses unchanged fibers and pairs, and nothing else")
         CHECK(secondEvents[i].arcB == doctest::Approx(firstEvents[i].arcB));
         CHECK(secondEvents[i].parallel == firstEvents[i].parallel);
         CHECK(secondEvents[i].distance == doctest::Approx(firstEvents[i].distance));
+        // A reused crossing is the same crossing: it keeps its identity.
+        CHECK_FALSE(firstEvents[i].crossing.empty());
+        CHECK(secondEvents[i].crossing == firstEvents[i].crossing);
     }
+    for (const auto& row : sink.crossings)
+        CHECK(row.crossingUuid.empty() == (row.eventIndex == vc::objects::kFiberScaffoldNoCrossings));
 
     // An edited fiber: its version moved, so its normals and every pair it
     // is in are computed again.
@@ -311,8 +316,12 @@ TEST_CASE("the cache reuses unchanged fibers and pairs, and nothing else")
     const ScaffoldNormals third(edited.graph, editedGeometry, reuseNormals);
     CHECK(third.report().reused == 1);
     ScaffoldEventReport thirdReport;
-    scaffoldEvents(edited.graph, editedGeometry, third, reuseEvents, constantDistance(1.), thirdReport);
+    const auto thirdEvents =
+        scaffoldEvents(edited.graph, editedGeometry, third, reuseEvents, constantDistance(1.), thirdReport);
     CHECK(thirdReport.reusedPairs == 0);
+    // Extracted again, from the edited fiber: new crossings, new identities.
+    for (const auto& event : thirdEvents)
+        for (const auto& earlier : firstEvents) CHECK(event.crossing != earlier.crossing);
 
     // A changed parameter: a different question, so nothing matches.
     ScaffoldNormalOptions otherParams = reuseNormals;
@@ -1196,6 +1205,9 @@ TEST_CASE("a reviewed crossing states its distance, never its side")
     CHECK(distant.separation->target == measured.separation->target);
     CHECK(distant.sign->target == measured.sign->target + side);
     CHECK(distant.report.statedDistantKept >= 1);
+    // An approximate separation is not made heavier: it keeps the weight it
+    // was measured with.
+    CHECK(distant.separation->weight == doctest::Approx(measured.separation->weight));
 
     // Distant against a measurement of a direct neighbour: how far is not
     // known, so only the moved bound is left.
@@ -1220,41 +1232,37 @@ TEST_CASE("a reviewed crossing states its distance, never its side")
         entry.approval.approvedNormals.clear();
     }
 
-    // The store row: what it states per event, a revocation, and an edit of
-    // a covering span.
+    // The store row names the crossing by its identity: what it states per
+    // event, a revocation, and a crossing that is none of the run's.
     ScaffoldEventReport report;
     const auto events = scaffoldEvents(scaffold.graph, geometry, normals, {}, constantDistance(1.6), report);
-    const auto row = approveScaffoldConstraint(scaffold.graph, geometry, *measured.separation,
-                                               vc::objects::FiberConstraintDistance::Distant, "alice",
-                                               "2026-11-17T10:00:00Z", "host-a");
-    CHECK(row.identity == scaffoldConstraintIdentity(scaffold.graph, *measured.separation));
-    CHECK(row.identity.fiberA < row.identity.fiberB);
+    REQUIRE(measured.separation->event >= 0);
+    const auto& crossing = events.at(std::size_t(measured.separation->event)).crossing;
+    REQUIRE_FALSE(crossing.empty());
+    const auto row = vc::objects::approveFiberConstraint(crossing, vc::objects::FiberConstraintDistance::Distant,
+                                                         "alice", "2026-11-17T10:00:00Z", "host-a");
     ScaffoldApprovalReport approvals;
-    auto stated = scaffoldCrossingApprovals(scaffold.graph, geometry, events, {&row, 1}, approvals);
+    auto stated = scaffoldCrossingApprovals(events, {&row, 1}, approvals);
     CHECK(approvals.live == 1);
     CHECK(approvals.approved == 1);
     CHECK(approvals.unmatched == 0);
-    CHECK(stated.at(0) == ScaffoldNeighbour::Distant);
+    CHECK(stated.at(std::size_t(measured.separation->event)) == ScaffoldNeighbour::Distant);
 
     const auto revoked = vc::objects::revokeFiberConstraintApproval(row, "bob", "2026-11-17T11:00:00Z");
     const std::vector<vc::objects::FiberConstraintApproval> both{row, revoked};
-    stated = scaffoldCrossingApprovals(scaffold.graph, geometry, events, both, approvals);
+    stated = scaffoldCrossingApprovals(events, both, approvals);
     CHECK(approvals.rows == 2);
     CHECK(approvals.live == 0);
-    CHECK(stated.at(0) == ScaffoldNeighbour::Undecided);
+    CHECK(stated.at(std::size_t(measured.separation->event)) == ScaffoldNeighbour::Undecided);
 
-    Scaffold moved = scaffold;
-    const auto spans = scaffoldConstraintSpans(scaffold.graph, geometry, *measured.separation);
-    REQUIRE(spans);
-    const auto& fiber = moved.graph.fibers[std::size_t(measured.separation->a)];
-    const auto line = std::size_t(fiber.content.controlLineIndex.at(spans->spanA));
-    moved.graph.linePoints[3 * (std::size_t(fiber.pointFirst) + line) + 2] += 0.5;
-    const ScaffoldGeometry movedGeometry(moved.graph);
-    stated = scaffoldCrossingApprovals(moved.graph, movedGeometry, events, {&row, 1}, approvals);
+    // A crossing extracted again (an edited fiber) is another crossing: the
+    // approval of the earlier one states nothing about it.
+    const auto again = scaffoldEvents(scaffold.graph, geometry, normals, {}, constantDistance(1.6), report);
+    stated = scaffoldCrossingApprovals(again, {&row, 1}, approvals);
     CHECK(approvals.live == 1);
     CHECK(approvals.approved == 0);
-    CHECK(approvals.stale == 1);
-    CHECK(stated.at(0) == ScaffoldNeighbour::Undecided);
+    CHECK(approvals.unmatched == 1);
+    for (const auto neighbour : stated) CHECK(neighbour == ScaffoldNeighbour::Undecided);
 }
 
 TEST_CASE("a prediction's sheet axis pulls the strip normals")

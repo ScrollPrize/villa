@@ -9,10 +9,12 @@
 // testable on its own.
 #include "vc/fiber_graph/ScaffoldSolveRuns.hpp"
 
+
 #include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -180,6 +182,110 @@ struct ScaffoldSegment {
     const std::vector<vc::fiber_graph::ScaffoldStoredResidual>& residuals,
     const std::map<std::string, ScaffoldApprovalSpans>& fibers, const ScaffoldSegmentOptions& options = {});
 
+// One raw constraint of a run - what a crossing measured, a map link states,
+// an enclosure bounds or a continuation link holds - with what the solve made
+// of it. The solve expands a raw constraint into several constraints: a
+// crossing into its sign bound and its separation, a fractional separation
+// into the two whole windings around it, each with its share of the weight.
+// A stored constraint names its source (ScaffoldStoredConstraint::crossing for
+// a crossing or an enclosure, edgeUuid for a link), so they are one here again.
+enum class ScaffoldSourceKind { Crossing, Link, Enclosure, Continuation };
+struct ScaffoldSourceConstraint {
+    ScaffoldSourceKind kind = ScaffoldSourceKind::Crossing;
+    // The crossing (ScaffoldEvent::crossing) of a crossing or an enclosure.
+    std::string crossing;
+    std::string fiberA, fiberB;
+    double arcA = 0, arcB = 0;
+    // weight x residual summed over its constraints the solve left violated,
+    // and the part of it its winding steps (not its sign bound) cost.
+    double cost = 0, windingCost = 0;
+    // What it states - a winding step (a separation, a link, an enclosure, a
+    // continuation) and/or a sign bound - and which of them the solve broke.
+    bool winding = false, sign = false;
+    bool windingViolated = false, signViolated = false;
+};
+// Every raw constraint of a run's constraints, in the order their first
+// constraint appears.
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+// The ones the solve left violated (a cost above zero).
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldViolatedSources(
+    const std::vector<vc::fiber_graph::ScaffoldStoredConstraint>& constraints);
+
+// Without the crossings a reviewer has given a neighbour state
+// (ext_fiber_constraint_approval, `approved` the crossings): a crossing that
+// is decided asks for no look, so its cost is not counted anywhere.
+[[nodiscard]] std::vector<ScaffoldSourceConstraint> scaffoldUnreviewedSources(
+    std::vector<ScaffoldSourceConstraint> violated, const std::set<std::string>& approved);
+
+// The stretches a stored run asks to be approved: what the approval dock
+// lists as "violated stretches" and iterative annotation walks through
+// (vc::fiber_graph::scaffoldStretches). Derived from the raw constraints the
+// run left violated, its crossings and what is approved now, on the fibers
+// the run solved that have at least two controls. A stretch that is done -
+// its geometry approved, and its normals too where a sign bound on it is
+// violated - costs nothing. Highest cost first.
+struct ScaffoldListedStretch {
+    std::string fiberUuid;
+    // The other fiber of the stretch's worst violation; empty when that is
+    // not a solved fiber.
+    std::string otherUuid;
+    double arcFrom = 0, arcTo = 0;
+    // Summed cost of the violated constraints on it, and cost per voxel.
+    double cost = 0, density = 0;
+};
+[[nodiscard]] std::vector<ScaffoldListedStretch> scaffoldListedStretches(
+    const std::vector<ScaffoldSourceConstraint>& violated,
+    const std::vector<vc::fiber_graph::ScaffoldStoredCrossing>& crossings,
+    const std::map<std::string, vc::fiber_graph::ScaffoldStoredWinding>& windings,
+    const std::map<std::string, ScaffoldApprovalSpans>& approvals);
+
+// Whether a range of a fiber is approved from end to end, per aspect (0
+// geometry, 1 normals), by the approved stretches of its layer.
+[[nodiscard]] std::array<bool, 2> scaffoldRangeApproved(const ScaffoldApprovalSpans&, double arcFrom, double arcTo);
+
+// Whether a raw constraint is anchored on a stretch of a fiber.
+[[nodiscard]] bool scaffoldSourceOn(const ScaffoldSourceConstraint&, const std::string& fiberUuid, double arcFrom,
+                                    double arcTo);
+
+
+// A stretch of one fiber, as arcs of a run: what iterative annotation skips.
+struct ScaffoldStretchRange {
+    std::string fiberUuid;
+    double arcFrom = 0, arcTo = 0;
+    bool operator==(const ScaffoldStretchRange&) const = default;
+};
+
+// What a run's raw constraints add up to, per statement: how many state a
+// sign bound, a winding step (crossing separation, link, enclosure) or a
+// continuation link, and how many of those the solve left violated - a
+// crossing a reviewer decided (`reviewed`) counts as not violated. A crossing
+// states both a sign bound and a separation and counts under both. `cost` is
+// the summed cost of the violated ones.
+struct ScaffoldViolationCounts {
+    double cost = 0;
+    std::int64_t sign = 0, winding = 0, continuation = 0;
+    std::int64_t signTotal = 0, windingTotal = 0, continuationTotal = 0;
+};
+// Over all of them, or over those anchored on `on`.
+[[nodiscard]] ScaffoldViolationCounts scaffoldViolationCounts(const std::vector<ScaffoldSourceConstraint>& all,
+                                                              const std::set<std::string>& reviewed,
+                                                              const std::optional<ScaffoldStretchRange>& on = std::nullopt);
+
+// What iterative annotation opens next: the listed stretch with the highest
+// cost per voxel that does not overlap `skip` (same fiber, overlapping arcs),
+// and the violated raw constraints on it that are marked: the most expensive
+// one and every one costing at least half of it. Continuation links lie on
+// the fiber itself and are never among them. nullopt when no stretch is left.
+struct ScaffoldIterativePick {
+    ScaffoldListedStretch stretch;
+    // Most expensive first.
+    std::vector<ScaffoldSourceConstraint> marked;
+};
+[[nodiscard]] std::optional<ScaffoldIterativePick> scaffoldIterativePick(
+    const std::vector<ScaffoldListedStretch>& stretches, const std::vector<ScaffoldSourceConstraint>& violated,
+    const std::optional<ScaffoldStretchRange>& skip);
+
 // What a selected row asks the map to show: the control ranges to draw - a
 // stretch, or the two pieces a constraint's anchors lie on - and the fibers
 // they are on. A row always names stretches: there is no whole-fiber form of
@@ -218,6 +324,8 @@ struct ScaffoldCycleOpen {
         double arcA = 0, arcB = 0;
         // A map link rather than a crossing of the solve.
         bool link = false;
+        // The crossing it is (ScaffoldEvent::crossing); empty for a link.
+        std::string crossing;
     };
     std::vector<Stretch> stretches;
     std::vector<Relation> relations;

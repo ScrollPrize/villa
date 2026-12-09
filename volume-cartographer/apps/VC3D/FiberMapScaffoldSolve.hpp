@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,7 @@ class QPushButton;
 class QRadioButton;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QThreadPool;
 class QTimer;
 template <class T> class QFutureWatcher;
 
@@ -102,6 +104,8 @@ struct ScaffoldRunView {
 
 // One crossing of a fiber as the approval window offers it.
 struct ScaffoldFiberCrossing {
+    // The crossing's identity (ScaffoldEvent::crossing).
+    std::string crossing;
     double arc = 0, otherArc = 0;
     std::string otherUuid;
     // The separation the measurement rounds to, in half windings (1: a direct
@@ -134,7 +138,12 @@ public:
     // highlight checkboxes ask for them) and dropped when the store changes.
     [[nodiscard]] const std::map<std::string, ScaffoldApprovalSpans>& approvals() const { return _approvals; }
     [[nodiscard]] bool approvalsLoaded() const { return _approvalsLoaded; }
+    // Reads them now (a first use waits for them).
     void loadApprovals();
+    // Reads them again on a worker and swaps them in when read: what a
+    // changed approval or a finished solve asks for. Until then the ones read
+    // before stay. A read the store or the frame moved away from is dropped.
+    void reloadApprovalsInBackground();
     void dropApprovals();
     // The volume the runs are solved in. A run states its anchors and
     // stretches as arc lengths in that frame, so the control arcs they are
@@ -151,6 +160,18 @@ public:
         std::vector<cv::Vec3f> points, normals;
     };
     [[nodiscard]] std::optional<RunFiberNormals> runFiberNormals(const std::string& fiberUuid, QString* why = nullptr) const;
+    // The same off the GUI thread: what the read needs, captured from the
+    // selected run, and the read itself. `normalSign` is the run's sign for
+    // the fiber (ScaffoldStoredWinding::normalSign).
+    struct RunNormalsSource {
+        std::shared_ptr<vc::objects::ObjectStoreSession> session;
+        vc::objects::AttachmentIdentity store;
+        std::string frameVolume, runUuid;
+    };
+    [[nodiscard]] std::optional<RunNormalsSource> runNormalsSource(QString* why = nullptr) const;
+    [[nodiscard]] static std::optional<RunFiberNormals> readRunFiberNormals(const RunNormalsSource&,
+                                                                            const std::string& fiberUuid,
+                                                                            std::int64_t normalSign, QString* why = nullptr);
     // The span of a fiber covering an anchor arc, and whether it is approved.
     // Answers from the loaded approvals, so it needs loadApprovals().
     [[nodiscard]] ScaffoldAnchorSpan anchorSpan(const std::string& fiberUuid, double arc) const;
@@ -185,16 +206,21 @@ public:
     // store starts empty.
     struct KeptReads;
 
-    // Approval of a *measured* constraint (a crossing). A link's approval is
-    // its edge record's review state and is not touched here.
+    // Approval of a *measured* constraint (a crossing), by the crossing's
+    // identity. A link's approval is its edge record's review state and is
+    // not touched here.
     void reloadConstraintApprovals();
-    [[nodiscard]] bool constraintApproved(const vc::fiber_graph::ScaffoldStoredResidual&) const;
+    // The crossings a reviewer gave a neighbour state.
+    [[nodiscard]] std::set<std::string> approvedConstraints() const;
+    // Per crossing of the selected solve, what its winding steps cost (its
+    // sign bound not counted); crossings that hold or are decided are absent.
+    [[nodiscard]] std::map<std::string, double> crossingWindingCosts() const;
     // The crossings of one fiber in the selected solve, along the fiber,
     // with the state a reviewer gave each.
     [[nodiscard]] std::vector<ScaffoldFiberCrossing> crossingsOf(const std::string& fiberUuid) const;
     // Stores a crossing's neighbour state (0 takes it back); the returned
     // message is empty when the store took it.
-    QString setCrossingApproval(const std::string& fiberUuid, const ScaffoldFiberCrossing&, int state);
+    QString setCrossingApproval(const std::string& crossingUuid, int state);
 
     // Re-read the store's run rows (after a solve, or when the store changed).
     void reloadRuns();
@@ -232,6 +258,11 @@ signals:
 private:
     struct SolveJob;
     void finishSolve();
+    // Every fiber's approved spans in `frame`, read from the store; throws.
+    [[nodiscard]] static std::map<std::string, ScaffoldApprovalSpans> readApprovalSpans(
+        const std::shared_ptr<vc::objects::ObjectStoreSession>&, const vc::objects::AttachmentIdentity&,
+        const std::string& frame);
+    void applyApprovals(std::map<std::string, ScaffoldApprovalSpans> loaded);
     [[nodiscard]] std::optional<vc::objects::AttachmentIdentity> attachment() const;
 
     CState* _state = nullptr;
@@ -244,10 +275,14 @@ private:
     std::int64_t _lastAnnotationCommit = 0;
     std::optional<ScaffoldRunView> _selected;
     std::map<std::string, ScaffoldApprovalSpans> _approvals;
+    // Background re-reads: one at a time, and only the newest one counts.
+    std::unique_ptr<QThreadPool> _approvalPool;
+    std::uint64_t _approvalReads = 0;
     std::string _frameVolume;
     bool _approvalsLoaded = false;
     bool _runsLoaded = false;
-    std::map<vc::objects::FiberConstraintIdentity, vc::objects::FiberConstraintApproval> _constraintApprovals;
+    // The live approvals, by the crossing each names.
+    std::map<std::string, vc::objects::FiberConstraintApproval> _constraintApprovals;
     std::shared_ptr<SolveJob> _job;
     QFutureWatcher<void>* _watcher = nullptr;
     WindingSamplerResolver _windingSampler;
@@ -267,9 +302,13 @@ public:
     // the panel does not go looking for either.
     void setFrame(const std::string& volume, std::optional<int> fallbackHandedness);
     [[nodiscard]] ScaffoldSolveRequest request() const;
+    // Shows whether iterative annotation runs, without asking for it.
+    void setIterative(bool on);
 
 signals:
     void solveRequested();
+    // The iterative annotation button: start (true) or stop.
+    void iterativeToggled(bool on);
 
 private:
     void updateEnabled();
@@ -281,6 +320,7 @@ private:
     QCheckBox* _uvCheck = nullptr;
     QPushButton* _runButton = nullptr;
     QPushButton* _cancelButton = nullptr;
+    QPushButton* _iterativeButton = nullptr;
     QLabel* _statusLabel = nullptr;
     QLabel* _progressLabel = nullptr;
     QProgressBar* _progressBar = nullptr;
@@ -418,6 +458,8 @@ private:
         std::string fiberUuid, otherUuid;
         // A relation that is a map link.
         bool link = false;
+        // A relation's crossing (ScaffoldEvent::crossing); empty for a link.
+        std::string crossing;
         std::int64_t controlFrom = -1, controlTo = -1;
         // A segment's exact ends as control positions (3.42: 42 % of the way
         // from control point 3 to 4); -1 for a row that names whole spans.

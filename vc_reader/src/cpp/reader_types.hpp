@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <stdexcept>
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vcr {
@@ -51,6 +53,16 @@ inline std::string withoutTrailingSlashes(std::string text, bool keepRoot = fals
 inline bool isLevelName(std::string_view name)
 {
     return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+// When `location` (without trailing slashes) is a pyramid level, a digits-only
+// path under its group: the group and the level's key.
+inline std::optional<std::pair<std::string, std::string>> levelOf(const std::string& location)
+{
+    const auto slash = location.rfind('/');
+    if (slash == std::string::npos || slash == 0 || !isLevelName(std::string_view(location).substr(slash + 1)))
+        return std::nullopt;
+    return std::pair{location.substr(0, slash), location.substr(slash + 1)};
 }
 
 // The location above `location`: its last path segment removed, trailing slashes ignored, a

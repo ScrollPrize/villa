@@ -27,32 +27,56 @@ import numpy as np
 DISTANCE_CUTS = (0, 1, 2)
 
 
-def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=32):
-    """Every perpendicular crossing within `distance_cut` windings, as measured."""
+def crossing_events(config, settings, distance_cut=max(DISTANCE_CUTS), workers=32, crossing_filter=False,
+                    parallel=False):
+    """Every perpendicular crossing (or with `parallel` every parallel constraint) within `distance_cut`
+    windings (None: all), as measured.
+
+    `crossing_filter` drops what the solve's crossing filter drops (the
+    extraction's crossing findings, as ``crossing_filter: true`` applies them).
+    Per crossing also: the constraint row of ``graph`` it came from, the
+    whole-fiber transport of the a->b step in that row's order (graph.i ->
+    graph.j), so the step a solve realized there is ``w_j - w_i - transport``,
+    and the two anchors' xyz (row order). ``graph`` and ``paths`` are the
+    constraint graph and fiber geometry they were read from.
+    """
     from vc_object_store import CollectionReader
     from . import fiber_wgraph_geometry as adapter
     from .fiber_packed_priors import _geometry
     with CollectionReader(str(config['database'])) as source:
         pinned = source.source
-    graph, paths, ids, family, sign, _ = adapter._read_winding_inputs(
+    graph, paths, ids, family, normal_sign, _ = adapter._read_winding_inputs(
         config, pinned, adapter._input_lineage(config, settings=settings), stage='winding', modes=settings)
     distance = np.asarray(graph.distance, float)
-    keep = np.flatnonzero(~np.asarray(graph.parallel) & np.isfinite(distance)
-                          & (np.abs(np.round(distance)) <= distance_cut))
+    measured = (np.asarray(graph.parallel) == parallel) & np.isfinite(distance)
+    if distance_cut is not None:
+        measured &= np.abs(np.round(distance)) <= distance_cut
+    keep = np.flatnonzero(measured)
+    findings = {}
+    if crossing_filter:
+        if not graph.has_crossing_findings:
+            raise ValueError('crossing_filter needs an extraction with crossing_findings')
+        findings = dict(crossing_findings=np.ascontiguousarray(np.asarray(graph.crossing_findings)[keep], dtype=np.uint8),
+                        crossing_alternative=np.ascontiguousarray(np.asarray(graph.crossing_alternative)[keep], dtype=np.float64))
     prepared = _geometry(paths).prepare_winding_graph(
         np.ascontiguousarray(graph.i[keep]), np.ascontiguousarray(graph.j[keep]),
-        np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, sign,
+        np.ascontiguousarray(paths.graph_index, dtype=np.int64), family, normal_sign,
         np.ascontiguousarray(graph.arc_a[keep]), np.ascontiguousarray(graph.arc_b[keep]),
         np.ascontiguousarray(distance[keep]), np.ascontiguousarray(graph.parallel[keep]),
         np.ascontiguousarray(graph.normal_a[keep]), np.ascontiguousarray(graph.normal_b[keep]),
         np.ascontiguousarray(graph.connector[keep]), np.ascontiguousarray(graph.valid_a[keep]),
         np.ascontiguousarray(graph.valid_b[keep]), np.ascontiguousarray(graph.valid_connector[keep]),
-        parallel_weight=0., perpendicular_weight=1., event_targets=True, workers=workers)
-    return dict(ids=np.array([str(u) for u in ids]),
+        **findings, parallel_weight=float(parallel), perpendicular_weight=float(not parallel), event_targets=True,
+        workers=workers)
+    return dict(ids=np.array([str(u) for u in ids]), family=np.asarray(family, np.int64),
+                sign=np.asarray(normal_sign, np.int64), graph=graph, paths=paths,
                 a=np.asarray(prepared['event_a'], np.int64), b=np.asarray(prepared['event_b'], np.int64),
                 target=np.asarray(prepared['event_measured'], float),
                 distance=np.asarray(prepared['event_distance'], float),
-                weight=np.asarray(prepared['event_weight'], float))
+                weight=np.asarray(prepared['event_weight'], float),
+                row=keep[np.asarray(prepared['event_row'], np.int64)],
+                transport=np.asarray(prepared['event_transport'], np.int64),
+                anchors=np.asarray(prepared['event_anchors'], float).reshape(-1, 2, 3))
 
 
 def metrics(step, target):

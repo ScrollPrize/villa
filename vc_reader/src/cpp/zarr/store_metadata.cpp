@@ -177,9 +177,8 @@ StoreMetadata sidecarMetadata(const std::string& input, const OpenOptions& optio
     auto location = withoutTrailingSlashes(input, true);
     std::vector<std::string> nodes{location};
     // The documents sit at the store's root, above a numbered level.
-    const auto slash = location.rfind('/');
-    if (slash != std::string::npos && isLevelName(std::string_view(location).substr(slash + 1)))
-        nodes.push_back(location.substr(0, slash));
+    if (const auto level = levelOf(location))
+        nodes.push_back(level->first);
     StoreMetadata out;
     for (const auto& node : nodes) {
         for (const auto* name : {"meta.json", "metadata.json"}) {

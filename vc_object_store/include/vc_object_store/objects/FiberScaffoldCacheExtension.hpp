@@ -19,7 +19,9 @@
 //   an identity of its own, `normalsUuid`;
 // - the crossings of one fiber *pair*, keyed by both UUIDs in order, both
 //   object versions, the extraction parameters as `inputs`, and the
-//   identities of the two normals rows the extraction read.
+//   identities of the two normals rows the extraction read. Every crossing
+//   has an identity of its own, `crossingUuid`, given when it is extracted:
+//   what a run's constraints and a reviewer's approval of the crossing name.
 //
 // A fiber edit advances its object version, so its own normals row and every
 // crossing row naming it stop matching, and only those are recomputed. A
@@ -41,7 +43,7 @@ inline constexpr const char* kFiberScaffoldNormalsTable = "ext_fiber_strip_norma
 inline constexpr const char* kFiberScaffoldCrossingsTable = "ext_fiber_pair_crossings";
 inline constexpr const char* kFiberScaffoldRunNormalsTable = "ext_fiber_scaffold_run_normals";
 inline constexpr const char* kFiberScaffoldCacheExtension = "fiber-scaffold-cache";
-inline constexpr int64_t kFiberScaffoldCacheFormat = 1;
+inline constexpr int64_t kFiberScaffoldCacheFormat = 2;
 
 // One fiber's cached strip normals. `normals` holds three float64 per line
 // point of the fiber at `fiberVersion`, in its stored order - the solve's own
@@ -78,6 +80,8 @@ struct FiberScaffoldCrossingRow {
     std::string inputs;
     std::string normalsA, normalsB;
     int64_t eventIndex = 0;       // within this pair, in extraction order
+    // The crossing's own identity; empty only for the "no crossings" row.
+    std::string crossingUuid;
     double arcA = 0, arcB = 0;
     std::array<double, 3> pointA{}, pointB{};
     double parallelScore = 0, perpendicularScore = 0;

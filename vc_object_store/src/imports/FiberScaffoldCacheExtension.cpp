@@ -67,6 +67,8 @@ void validateCrossing(const FiberScaffoldCrossingRow& row)
         throw std::invalid_argument("fiber scaffold cache: a crossing row needs its inputs and both normals rows");
     if (row.eventIndex < kFiberScaffoldNoCrossings)
         throw std::invalid_argument("fiber scaffold cache: invalid crossing index");
+    if ((row.eventIndex == kFiberScaffoldNoCrossings) != row.crossingUuid.empty())
+        throw std::invalid_argument("fiber scaffold cache: a crossing row names its crossing, the no-crossings row none");
 }
 } // namespace
 
@@ -181,6 +183,7 @@ ExtensionTable fiberScaffoldCrossingsTable()
                      required("version_a", Type::Integer), required("version_b", Type::Integer),
                      required("normals_a", Type::Blob),    required("normals_b", Type::Blob),
                      required("inputs", Type::Text),       required("event_index", Type::Integer),
+                     optional("crossing_uuid", Type::Blob),
                      required("arc_a", Type::Real),        required("arc_b", Type::Real),
                      required("point_a_x", Type::Real),    required("point_a_y", Type::Real),
                      required("point_a_z", Type::Real),    required("point_b_x", Type::Real),
@@ -192,7 +195,7 @@ ExtensionTable fiberScaffoldCrossingsTable()
                      required("computed_at", Type::Text)};
     table.primaryKey = {"fiber_a", "fiber_b", "version_a", "version_b", "normals_a", "normals_b", "inputs",
                         "event_index"};
-    table.indexes = {{{"fiber_b", "fiber_a"}, false}};
+    table.indexes = {{{"fiber_b", "fiber_a"}, false}, {{"crossing_uuid"}, false}};
     return table;
 }
 
@@ -216,6 +219,7 @@ ExtensionRow fiberScaffoldCrossingsRow(const FiberScaffoldCrossingRow& row)
             extensionUuid(row.normalsB),
             row.inputs,
             row.eventIndex,
+            row.crossingUuid.empty() ? ExtensionValue{} : extensionUuid(row.crossingUuid),
             row.arcA,
             row.arcB,
             row.pointA[0],
@@ -264,7 +268,7 @@ std::vector<FiberScaffoldCrossingRow> readFiberScaffoldCrossings(const StoreRead
     std::vector<FiberScaffoldCrossingRow> out;
     try {
         reader.scanExtensionRows(kFiberScaffoldCrossingsTable, [&](const ExtensionRow& row) {
-            if (row.size() < 23) throw std::invalid_argument("fiber scaffold cache: short crossing row");
+            if (row.size() < 24) throw std::invalid_argument("fiber scaffold cache: short crossing row");
             FiberScaffoldCrossingRow entry;
             entry.fiberA = extensionUuid(row[0]);
             entry.fiberB = extensionUuid(row[1]);
@@ -274,17 +278,18 @@ std::vector<FiberScaffoldCrossingRow> readFiberScaffoldCrossings(const StoreRead
             entry.normalsB = extensionUuid(row[5]);
             entry.inputs = text(row[6], "inputs");
             entry.eventIndex = integer(row[7], "event index");
-            entry.arcA = real(row[8], "arc a");
-            entry.arcB = real(row[9], "arc b");
-            entry.pointA = {real(row[10], "point a"), real(row[11], "point a"), real(row[12], "point a")};
-            entry.pointB = {real(row[13], "point b"), real(row[14], "point b"), real(row[15], "point b")};
-            entry.parallelScore = real(row[16], "parallel score");
-            entry.perpendicularScore = real(row[17], "perpendicular score");
-            entry.windingDistance = real(row[18], "winding distance");
-            entry.parallelWindingDistance = real(row[19], "parallel winding distance");
-            entry.parallel = integer(row[20], "parallel") != 0;
-            entry.author = text(row[21], "author");
-            entry.computedAt = text(row[22], "computed at");
+            if (!std::holds_alternative<std::monostate>(row[8])) entry.crossingUuid = extensionUuid(row[8]);
+            entry.arcA = real(row[9], "arc a");
+            entry.arcB = real(row[10], "arc b");
+            entry.pointA = {real(row[11], "point a"), real(row[12], "point a"), real(row[13], "point a")};
+            entry.pointB = {real(row[14], "point b"), real(row[15], "point b"), real(row[16], "point b")};
+            entry.parallelScore = real(row[17], "parallel score");
+            entry.perpendicularScore = real(row[18], "perpendicular score");
+            entry.windingDistance = real(row[19], "winding distance");
+            entry.parallelWindingDistance = real(row[20], "parallel winding distance");
+            entry.parallel = integer(row[21], "parallel") != 0;
+            entry.author = text(row[22], "author");
+            entry.computedAt = text(row[23], "computed at");
             out.push_back(std::move(entry));
             return true;
         });

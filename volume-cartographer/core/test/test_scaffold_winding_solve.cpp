@@ -962,7 +962,7 @@ TEST_CASE("a solve round-trips through the store's extension tables")
         CHECK(constraints[i].arcB == doctest::Approx(constraint.arcB));
         CHECK(constraints[i].edgeUuid.empty() == (constraint.link < 0));
         CHECK(std::isnan(constraints[i].distance));
-        CHECK(constraints[i].event == -1);
+        CHECK(constraints[i].crossing.empty());
         CHECK(constraints[i].nodeA == result.constraintNodeA[i]);
         // The stored windings state the residual: the step the solve realized
         // against the target.

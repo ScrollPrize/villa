@@ -1054,6 +1054,36 @@ struct FiberMapWorkspace::ScaffoldOpenCache {
     }
 };
 
+struct FiberMapWorkspace::IterativeAnnotation {
+    // The open window, and its stretch: the one the next pick skips.
+    std::string surface;
+    std::optional<vc3d::fiber_map::ScaffoldStretchRange> skip;
+    // Counts the changes of what the pick reads (the selected solve, the
+    // approvals, the skipped stretch); a preparation is current when it was
+    // made at the present count.
+    std::uint64_t generation = 0;
+    bool preparing = false;
+    // The window closed: the next stretch opens once it is prepared.
+    bool openWhenReady = true;
+    struct Prepared {
+        std::uint64_t generation = 0;
+        // What it was picked from: the solve, and the stretch it skipped.
+        std::string runUuid;
+        std::optional<vc3d::fiber_map::ScaffoldStretchRange> skip;
+        std::optional<vc3d::fiber_map::ScaffoldIterativePick> pick;
+        // The solve's raw constraints, and the picked stretch's, violated of all.
+        vc3d::fiber_map::ScaffoldViolationCounts solve, stretch;
+        std::optional<vc3d::fiber_map::ScaffoldSolveController::RunFiberNormals> normals;
+        QString error;
+        // Seconds the worker spent: listing and picking, reading the normals.
+        double pickSeconds = 0, normalsSeconds = 0;
+    };
+    std::optional<Prepared> prepared;
+    // One worker: preparations never run side by side.
+    QThreadPool pool;
+    IterativeAnnotation() { pool.setMaxThreadCount(1); }
+};
+
 FiberMapWorkspace::ScaffoldOpenCache& FiberMapWorkspace::scaffoldOpenCache() const
 {
     if (!_scaffoldOpenCache) _scaffoldOpenCache = std::make_shared<ScaffoldOpenCache>();
@@ -1423,6 +1453,19 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
     });
     connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::statusMessage, this,
             [this](const QString& message) { setOperationStatus(message); });
+    connect(_solverPanel, &vc3d::fiber_map::ScaffoldSolverPanel::iterativeToggled, this, [this](bool on) {
+        if (on) startIterativeAnnotation();
+        else stopIterativeAnnotation(tr("Iterative annotation stopped"));
+    });
+    // The next stretch is picked from the newest solve and the approvals as
+    // they are now.
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::selectionChanged, this,
+            [this]() { iterativeInputsChanged(); });
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::approvalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
+    // A crossing given a neighbour state costs nothing any more.
+    connect(_solveController, &vc3d::fiber_map::ScaffoldSolveController::constraintApprovalsChanged, this,
+            [this]() { iterativeInputsChanged(); });
     _approvalPanel = new vc3d::fiber_map::ScaffoldApprovalPanel(_solveController, this);
     _approvalPanel->setLabelLookup([this](const std::string& uuid) -> QString {
         const auto found = _fiberIdByUuid.find(uuid);
@@ -1483,8 +1526,17 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 if (!_solveController) return out;
                 const auto uuid = uuidOfFiber(fiberId);
                 if (uuid.empty()) return out;
+                std::map<std::string, double> costs;
+                try {
+                    costs = _solveController->crossingWindingCosts();
+                } catch (const std::exception& problem) {
+                    setOperationStatus(tr("The crossings' costs cannot be read: %1").arg(QString::fromUtf8(problem.what())));
+                }
                 for (const auto& crossing : _solveController->crossingsOf(uuid)) {
                     LineAnnotationController::ApprovalCrossing entry;
+                    entry.crossing = crossing.crossing;
+                    if (const auto cost = costs.find(crossing.crossing); cost != costs.end())
+                        entry.windingCost = cost->second;
                     entry.arc = crossing.arc;
                     entry.otherArc = crossing.otherArc;
                     entry.otherUuid = crossing.otherUuid;
@@ -1501,17 +1553,28 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
                 }
                 return out;
             },
-            [this, uuidOfFiber](uint64_t fiberId, const LineAnnotationController::ApprovalCrossing& crossing,
-                                int state) {
+            [this](uint64_t, const LineAnnotationController::ApprovalCrossing& crossing, int state) {
                 if (!_solveController) return tr("no solve is selected");
-                const auto uuid = uuidOfFiber(fiberId);
-                if (uuid.empty()) return tr("the fiber is not on the map");
-                vc3d::fiber_map::ScaffoldFiberCrossing stored;
-                stored.arc = crossing.arc;
-                stored.otherArc = crossing.otherArc;
-                stored.otherUuid = crossing.otherUuid;
-                return _solveController->setCrossingApproval(uuid, stored, state);
+                return _solveController->setCrossingApproval(crossing.crossing, state);
             });
+        connect(_controller, &LineAnnotationController::iterativeAnnotationStopRequested, this,
+                [this](const QString& surface) {
+                    if (_iterative && _iterative->surface == surface.toStdString())
+                        stopIterativeAnnotation(tr("Iterative annotation stopped"));
+                });
+        connect(_controller, &LineAnnotationController::approvalWindowClosed, this,
+                [this](const QString& surface) {
+                    if (!_iterative || _iterative->surface != surface.toStdString()) return;
+                    Logger()->info("iterative annotation: window closed, {} prepared",
+                                   _iterative->prepared ? "a stretch is" : "nothing is");
+                    _iterative->surface.clear();
+                    _iterative->openWhenReady = true;
+                    // The stretch prepared meanwhile opens at once, one solve
+                    // behind: what the closed window changed is read back and
+                    // solved in the background, and feeds the stretch after it.
+                    if (_iterative->prepared) openPreparedIterativeStretch();
+                    else setOperationStatus(tr("Iterative annotation: the next stretch is still being prepared"));
+                });
         connect(_controller, &LineAnnotationController::fiberApprovalChanged, this, [this](const QString&) {
             // The windows of a cycle close together: one solve for all of them.
             if (_approvalChangePending) return;
@@ -1519,8 +1582,9 @@ FiberMapWorkspace::FiberMapWorkspace(CState* state, LineAnnotationController* co
             QTimer::singleShot(0, this, [this]() {
                 _approvalChangePending = false;
                 if (!_solveController || !_solverPanel) return;
-                // The list shows the new approvals at once, before the solve.
-                _solveController->loadApprovals();
+                // The list takes the new approvals in as soon as they are read
+                // (on a worker), before the solve.
+                _solveController->reloadApprovalsInBackground();
                 if (_solveController->busy()) {
                     _solveAgainWhenIdle = true;
                     setOperationStatus(tr("Approval changed - solving again when the running solve has finished"));
@@ -4857,6 +4921,32 @@ void FiberMapWorkspace::openScaffoldPiece(const std::string& fiberUuid, std::int
                                     int(controlTo));
 }
 
+std::vector<LineAnnotationController::ApprovalCrossing> FiberMapWorkspace::scaffoldMarkedRelations(
+    uint64_t fiberId, const std::string& fiberUuid,
+    const std::vector<vc3d::fiber_map::ScaffoldCycleOpen::Relation>& relations) const
+{
+    std::vector<LineAnnotationController::ApprovalCrossing> out;
+    for (const auto& relation : relations) {
+        for (const bool first : {true, false}) {
+            if ((first ? relation.fiberA : relation.fiberB) != fiberUuid) continue;
+            LineAnnotationController::ApprovalCrossing entry;
+            entry.crossing = relation.crossing;
+            entry.arc = first ? relation.arcA : relation.arcB;
+            entry.otherArc = first ? relation.arcB : relation.arcA;
+            entry.otherUuid = first ? relation.fiberB : relation.fiberA;
+            entry.marker = relation.link;
+            if (relation.link) entry.kind = tr("link");
+            const auto place = placeScaffoldCrossing(fiberId, fiberUuid, entry.arc, entry.otherUuid, entry.otherArc);
+            if (!place) continue;
+            entry.linePosition = place->linePosition;
+            entry.otherPoint = place->otherPoint;
+            entry.otherLabel = scaffoldFiberLabel(entry.otherUuid);
+            out.push_back(std::move(entry));
+        }
+    }
+    return out;
+}
+
 void FiberMapWorkspace::openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOpen& cycle)
 {
     if (!_controller || !_solveController || !_solveController->selected()) return;
@@ -4881,27 +4971,253 @@ void FiberMapWorkspace::openScaffoldCycle(const vc3d::fiber_map::ScaffoldCycleOp
         open.lengthVx = piece->lengthVx;
         open.label = scaffoldFiberLabel(stretch.fiberUuid);
         // The cycle's relations that end on this fiber, seen from it.
-        for (const auto& relation : cycle.relations) {
-            for (const bool first : {true, false}) {
-                if ((first ? relation.fiberA : relation.fiberB) != stretch.fiberUuid) continue;
-                LineAnnotationController::ApprovalCrossing entry;
-                entry.arc = first ? relation.arcA : relation.arcB;
-                entry.otherArc = first ? relation.arcB : relation.arcA;
-                entry.otherUuid = first ? relation.fiberB : relation.fiberA;
-                entry.marker = relation.link;
-                if (relation.link) entry.kind = tr("link");
-                const auto place = placeScaffoldCrossing(piece->fiberId, stretch.fiberUuid, entry.arc,
-                                                         entry.otherUuid, entry.otherArc);
-                if (!place) continue;
-                entry.linePosition = place->linePosition;
-                entry.otherPoint = place->otherPoint;
-                entry.otherLabel = scaffoldFiberLabel(entry.otherUuid);
-                open.relations.push_back(std::move(entry));
-            }
-        }
+        open.relations = scaffoldMarkedRelations(piece->fiberId, stretch.fiberUuid, cycle.relations);
         stretches.push_back(std::move(open));
     }
     _controller->openCycleApproval(_solveController->selected()->run.runUuid, stretches);
+}
+
+void FiberMapWorkspace::startIterativeAnnotation()
+{
+    if (!_solveController || !_solveController->selected()) {
+        stopIterativeAnnotation(tr("Iterative annotation needs a selected solve: select one in the solves dock or "
+                                   "press Solve."));
+        return;
+    }
+    _iterative = std::make_shared<IterativeAnnotation>();
+    if (_solverPanel) _solverPanel->setIterative(true);
+    iterativeInputsChanged();
+}
+
+void FiberMapWorkspace::stopIterativeAnnotation(const QString& why)
+{
+    _iterative.reset();
+    if (_solverPanel) _solverPanel->setIterative(false);
+    if (!why.isEmpty()) setOperationStatus(why);
+}
+
+bool FiberMapWorkspace::iterativePreparedUsable(const std::string& run,
+                                                const std::optional<vc3d::fiber_map::ScaffoldStretchRange>& skip) const
+{
+    // Of the selected solve - its normals are that solve's - and picked
+    // around the stretch open now. Approvals read since do not matter: the
+    // stretch after it is picked against them.
+    return _iterative && _solveController && _solveController->selected() &&
+           run == _solveController->selected()->run.runUuid && skip == _iterative->skip;
+}
+
+void FiberMapWorkspace::iterativeInputsChanged()
+{
+    if (!_iterative) return;
+    ++_iterative->generation;
+    // A prepared stretch stays ready to open until a newer one replaces it.
+    if (_iterative->prepared && !iterativePreparedUsable(_iterative->prepared->runUuid, _iterative->prepared->skip))
+        _iterative->prepared.reset();
+    prepareIterativeStretch();
+}
+
+void FiberMapWorkspace::prepareIterativeStretch()
+{
+    using namespace vc3d::fiber_map;
+    auto iterative = _iterative;
+    if (!iterative || iterative->preparing || !_solveController) return;
+    const auto* view = _solveController->selected();
+    if (!view) {
+        setOperationStatus(tr("Iterative annotation: waiting for a solve to be selected"));
+        return;
+    }
+    // A solve of an annotation that has changed since names stretches that
+    // may no longer exist; the next solve is waited for.
+    if (_solveController->runStale(view->run)) {
+        setOperationStatus(tr("Iterative annotation: the selected solve is outdated - waiting for a new one"));
+        return;
+    }
+    if (view->constraints.empty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the selected solve was saved without its "
+                                   "constraints. Press Solve in the scaffold solver dock."));
+        return;
+    }
+    if (!_solveController->approvalsLoaded()) {
+        // Announced by approvalsChanged, which prepares again.
+        _solveController->loadApprovals();
+        if (!_solveController->approvalsLoaded())
+            stopIterativeAnnotation(tr("Iterative annotation stopped: the fiber approvals could not be read (%1)")
+                                        .arg(_solveController->lastError()));
+        return;
+    }
+    QString why;
+    auto source = _solveController->runNormalsSource(&why);
+    if (!source) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: %1").arg(why));
+        return;
+    }
+    iterative->preparing = true;
+    setOperationStatus(tr("Iterative annotation: preparing the next stretch"));
+    auto* watcher = new QFutureWatcher<IterativeAnnotation::Prepared>(this);
+    connect(watcher, &QFutureWatcher<IterativeAnnotation::Prepared>::finished, this, [this, watcher, iterative]() {
+        watcher->deleteLater();
+        iterative->preparing = false;
+        // Stopped, or stopped and started again, meanwhile.
+        if (_iterative != iterative) return;
+        auto result = watcher->result();
+        Logger()->info("iterative annotation: prepared in {:.2f} s pick + {:.2f} s normals (generation {}, now {})",
+                       result.pickSeconds, result.normalsSeconds, result.generation, iterative->generation);
+        const bool current = result.generation == iterative->generation;
+        // An older preparation still serves until the current one is ready.
+        if (iterativePreparedUsable(result.runUuid, result.skip) &&
+            (!iterative->prepared || iterative->prepared->generation < result.generation))
+            iterative->prepared = std::move(result);
+        if (!current) prepareIterativeStretch();
+        if (iterative->openWhenReady && iterative->prepared) openPreparedIterativeStretch();
+        else if (iterative->prepared) setOperationStatus(tr("Iterative annotation: the next stretch is ready"));
+    });
+    watcher->setFuture(QtConcurrent::run(
+        &iterative->pool,
+        [generation = iterative->generation, skip = iterative->skip, source = std::move(*source),
+         constraints = view->constraints, crossings = view->crossings, windings = view->windings,
+         approvals = _solveController->approvals(), reviewed = _solveController->approvedConstraints()]() {
+            IterativeAnnotation::Prepared out;
+            const auto started = std::chrono::steady_clock::now();
+            out.generation = generation;
+            out.runUuid = source.runUuid;
+            out.skip = skip;
+            std::vector<ScaffoldSourceConstraint> all, violated;
+            try {
+                all = scaffoldSources(constraints);
+            } catch (const std::exception& problem) {
+                out.error = QString::fromUtf8(problem.what());
+                return out;
+            }
+            // A crossing a reviewer decided costs nothing any more.
+            for (const auto& source : all)
+                if (source.cost > 0) violated.push_back(source);
+            violated = scaffoldUnreviewedSources(std::move(violated), reviewed);
+            out.solve = scaffoldViolationCounts(all, reviewed);
+            // A stretch is reviewed on its solve's normals: one on a fiber the
+            // solve solved no normal for cannot open, so it is not picked.
+            auto stretches = scaffoldListedStretches(violated, crossings, windings, approvals);
+            std::erase_if(stretches, [&](const ScaffoldListedStretch& stretch) {
+                const auto found = windings.find(stretch.fiberUuid);
+                return found == windings.end() || !found->second.normalSign;
+            });
+            out.pick = scaffoldIterativePick(stretches, violated, skip);
+            out.pickSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            if (!out.pick) return out;
+            out.stretch = scaffoldViolationCounts(
+                all, reviewed, ScaffoldStretchRange{out.pick->stretch.fiberUuid, out.pick->stretch.arcFrom,
+                                                    out.pick->stretch.arcTo});
+            const auto& fiber = out.pick->stretch.fiberUuid;
+            const auto normalsStarted = std::chrono::steady_clock::now();
+            out.normals = ScaffoldSolveController::readRunFiberNormals(
+                source, fiber, *windings.at(fiber).normalSign, &out.error);
+            out.normalsSeconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - normalsStarted).count();
+            return out;
+        }));
+}
+
+void FiberMapWorkspace::openPreparedIterativeStretch()
+{
+    using namespace vc3d::fiber_map;
+    auto iterative = _iterative;
+    if (!iterative || !iterative->openWhenReady || !iterative->prepared ||
+        !iterativePreparedUsable(iterative->prepared->runUuid, iterative->prepared->skip) || !_solveController ||
+        !_controller)
+        return;
+    const auto prepared = std::move(*iterative->prepared);
+    iterative->prepared.reset();
+    if (!prepared.pick && !prepared.error.isEmpty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: %1").arg(prepared.error));
+        return;
+    }
+    if (!prepared.pick) {
+        stopIterativeAnnotation(tr("Iterative annotation finished: the selected solve leaves no stretch to approve"));
+        return;
+    }
+    const auto& pick = *prepared.pick;
+    if (!prepared.normals) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the solve's normals for fiber %1 cannot be read: %2")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid), prepared.error));
+        return;
+    }
+    // The normals read on the worker are the ones the open hands over.
+    auto normals = std::make_shared<LineAnnotationController::SolverLineNormals>();
+    normals->points = prepared.normals->points;
+    normals->normals = prepared.normals->normals;
+    scaffoldOpenCache().normals[pick.stretch.fiberUuid] = std::move(normals);
+    // The stretch window, as a double-click on the listed stretch opens it,
+    // with the stretch's expensive violations marked.
+    const auto piece = resolveScaffoldPiece(pick.stretch.fiberUuid, pick.stretch.arcFrom, pick.stretch.arcTo);
+    if (!piece) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the stretch of fiber %1 could not be placed")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid)));
+        return;
+    }
+    std::vector<ScaffoldCycleOpen::Relation> relations;
+    for (const auto& source : pick.marked)
+        relations.push_back({source.fiberA, source.fiberB, source.arcA, source.arcB,
+                             source.kind == ScaffoldSourceKind::Link, source.crossing});
+    LineAnnotationController::ApprovalMarks marks;
+    marks.relations = scaffoldMarkedRelations(piece->fiberId, pick.stretch.fiberUuid, relations);
+    // The geometry is to be approved on every stretch; the normals where a
+    // sign bound on it is violated.
+    marks.geometry = true;
+    marks.normals = prepared.stretch.sign > 0;
+    marks.iterative = true;
+    const auto countsText = [](const ScaffoldViolationCounts& counts) {
+        return tr("violated, of all:\n  sign %1/%2\n  winding %3/%4\n  continuation %5/%6")
+            .arg(counts.sign).arg(counts.signTotal)
+            .arg(counts.winding).arg(counts.windingTotal)
+            .arg(counts.continuation).arg(counts.continuationTotal);
+    };
+    marks.costs = tr("Solve: cost %1\n%2\n\nStretch: cost %3\n%4 per 1000 vx\n%5")
+                      .arg(prepared.solve.cost, 0, 'f', 1)
+                      .arg(countsText(prepared.solve))
+                      .arg(pick.stretch.cost, 0, 'f', 2)
+                      .arg(1000. * pick.stretch.density, 0, 'f', 2)
+                      .arg(countsText(prepared.stretch));
+    const auto& marked = marks.relations;
+    // Where each mark lies: on this fiber and on the other one, so a mark the
+    // window draws in the wrong place can be told from a crossing that is.
+    {
+        const auto* own = scaffoldOpenCache().line(*_controller, piece->fiberId);
+        const double length = scaffoldRunLength(pick.stretch.fiberUuid);
+        for (std::size_t i = 0; i < marked.size(); ++i) {
+            const auto& entry = marked[i];
+            const auto here = own ? own->point(entry.arc, length) : std::nullopt;
+            const auto& there = entry.otherPoint;
+            const double apart = here && std::isfinite(there[0]) ? double(cv::norm(*here - there))
+                                                                 : std::numeric_limits<double>::quiet_NaN();
+            Logger()->info("iterative annotation: mark {} of {}: fiber {} arc {:.1f} (line position {:.2f}) at "
+                           "({:.1f}, {:.1f}, {:.1f}); other fiber {} arc {:.1f} at ({:.1f}, {:.1f}, {:.1f}); "
+                           "{:.1f} vx apart",
+                           i + 1, marked.size(), scaffoldFiberLabel(pick.stretch.fiberUuid).toStdString(), entry.arc,
+                           entry.linePosition, here ? (*here)[0] : NAN, here ? (*here)[1] : NAN,
+                           here ? (*here)[2] : NAN, entry.otherLabel.toStdString(), entry.otherArc, there[0],
+                           there[1], there[2], apart);
+        }
+    }
+    const auto surface = _controller->openFiberApproval(
+        piece->fiberId, _solveController->selected()->run.runUuid, piece->lineFrom, piece->lineTo, -1, -1,
+        std::move(marks));
+    if (surface.empty()) {
+        stopIterativeAnnotation(tr("Iterative annotation stopped: the stretch of fiber %1 could not be opened")
+                                    .arg(scaffoldFiberLabel(pick.stretch.fiberUuid)));
+        return;
+    }
+    Logger()->info("iterative annotation: opened fiber {} arcs {:.0f}-{:.0f}, cost {:.3f}, {:.3f} per 1000 vx",
+                   scaffoldFiberLabel(pick.stretch.fiberUuid).toStdString(), pick.stretch.arcFrom,
+                   pick.stretch.arcTo, pick.stretch.cost, 1000. * pick.stretch.density);
+    setOperationStatus(tr("Iterative annotation: fiber %1, %2-%3 vx, cost %4 per 1000 vx, %5 constraints marked")
+                           .arg(scaffoldFiberLabel(pick.stretch.fiberUuid))
+                           .arg(pick.stretch.arcFrom, 0, 'f', 0)
+                           .arg(pick.stretch.arcTo, 0, 'f', 0)
+                           .arg(1000. * pick.stretch.density, 0, 'f', 3)
+                           .arg(pick.marked.size()));
+    iterative->surface = surface;
+    iterative->skip = ScaffoldStretchRange{pick.stretch.fiberUuid, pick.stretch.arcFrom, pick.stretch.arcTo};
+    iterative->openWhenReady = false;
+    iterativeInputsChanged();
 }
 
 void FiberMapWorkspace::paintFiberEmphasis(FiberEntry& entry,

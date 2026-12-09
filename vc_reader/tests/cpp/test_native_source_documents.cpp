@@ -182,6 +182,74 @@ void pyramids(const fs::path& root)
             "offline lists the levels from what is kept");
 }
 
+// A group with consolidated metadata (.zmetadata). An array's own documents
+// decide; one the store publishes only in a group's consolidated metadata is
+// looked up there, also offline once the group's metadata is kept.
+void consolidated(const fs::path& root)
+{
+    const auto store = root / "consolidated-store";
+    makeStore(store);
+    // nested/0 is published only in the root's consolidated metadata.
+    array(store / "a.zarr" / "nested" / "0");
+    write(store / "a.zarr" / "nested" / "0" / ".zattrs", R"({"note": "nested"})");
+    write(store / "a.zarr" / "nested" / ".zgroup", R"({"zarr_format": 2})");
+    Json metadata = Json::object();
+    for (const char* name : {".zgroup", ".zattrs", "0/.zarray", "0/.zattrs", "1/.zarray", "nested/.zgroup",
+                             "nested/0/.zarray", "nested/0/.zattrs"})
+        metadata[name] = *detail::readJsonFile(store / "a.zarr" / name);
+    write(store / "a.zarr" / ".zmetadata", Json({{"metadata", metadata}, {"zarr_consolidated_format", 1}}).dump());
+    fs::remove(store / "a.zarr" / "nested" / "0" / ".zarray");
+    fs::remove(store / "a.zarr" / "nested" / "0" / ".zattrs");
+    LoopbackHttpServer server;
+    server.serveDirectory(store);
+    bool denyConsolidated = false;
+    server.setHandler([&](const LoopbackHttpServer::Request& request) -> std::optional<LoopbackHttpServer::Response> {
+        if (!denyConsolidated || !request.path.ends_with("/.zmetadata"))
+            return std::nullopt;
+        LoopbackHttpServer::Response response;
+        response.status = 403;  // as S3 answers for a missing object without s3:ListBucket
+        return response;
+    });
+    const std::string url = server.url() + "/a.zarr";
+    OpenOptions options;
+    options.cacheDirs = {(root / "consolidated-cache").string()};
+
+    denyConsolidated = true;
+    require(openArray(url + "/1", options).meta.shape == vcr::Index{2, 2, 2} && asked(server, "/a.zarr/.zmetadata") == 0,
+            "an array with its own documents opens from them, without asking for its group's consolidated metadata");
+    denyConsolidated = false;
+
+    // Asked for directly before the group was read: its own documents are kept as missing.
+    auto nested = openArray(url + "/nested/0", options);
+    require(nested.meta.shape == vcr::Index{2, 2, 2} && arrayAttributes(nested, options).value("note", "") == "nested",
+            "an array published only in consolidated metadata opens by its own location, with its attributes");
+    require(asked(server, "/a.zarr/nested/.zmetadata") == 1 && asked(server, "/a.zarr/.zmetadata") == 1,
+            "found in the nearest group above it that has consolidated metadata");
+
+    auto group = Group::open(url, options);
+    require(group.array("0").meta.shape == vcr::Index{2, 2, 2} && group.array("nested/0").meta.shape == vcr::Index{2, 2, 2},
+            "the group opens its arrays from its consolidated metadata");
+    require(asked(server, "/a.zarr/0/.zarray") == 0, "and asks for no array's own document");
+    const auto read = askedAll(server);
+    auto offline = options;
+    offline.offline = true;
+    detail::dropRememberedSourceDocuments();
+    auto level = openArray(url + "/0", offline);
+    require(level.meta.shape == vcr::Index{2, 2, 2} && arrayAttributes(level, offline).value("note", "") == "zero",
+            "offline, a level the group read opens by its own location, with its attributes");
+    auto again = openArray(url + "/nested/0", offline);
+    require(again.meta.shape == vcr::Index{2, 2, 2} && arrayAttributes(again, offline).value("note", "") == "nested",
+            "so does the array published only in consolidated metadata");
+    require(askedAll(server) == read, "from what was kept");
+
+    // A local store's own documents are read at every open: a writer's change is seen at once, whatever its
+    // consolidated metadata still states.
+    const auto local = (store / "a.zarr").string();
+    auto writer = Writer::open(store / "a.zarr" / "0");
+    writer.setFillValue(7);
+    require(readArrayDocument(local + "/0")->at("fill_value") == 7, "a local reopen sees the writer's new fill value");
+}
+
 // A store's sidecar files are kept the same way; the volume's metadata is
 // computed from them at every call and stored nowhere of its own.
 void sidecars(const fs::path& root)
@@ -352,6 +420,7 @@ int main()
         arrays(root);
         failures(root);
         pyramids(root);
+        consolidated(root);
         sidecars(root);
         catalog(root);
         children(root);
