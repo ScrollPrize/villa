@@ -1039,6 +1039,27 @@ def validate_resume(saved: dict, expected: dict, path: Path) -> None:
         raise ValueError("cannot resume: invalid completed_slabs manifest")
 
 
+@contextmanager
+def manifest_lock(path: Path):
+    """Serializes the slab manifest (.zattrs) between the worker processes of one run."""
+    import fcntl  # supported on both Linux and macOS
+
+    with (path / ".manifest.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def release_slab_claims(path: Path) -> None:
+    """Forget the slabs an earlier, interrupted run had claimed. Only before a run's workers start."""
+    with manifest_lock(path):
+        attrs = json.loads((path / ".zattrs").read_text())
+        if attrs.pop("claimed_slabs", None):
+            atomic_json(path / ".zattrs", attrs)
+
+
 def pending_slab_groups(slabs, completed, group_size):
     """Consecutive unfinished slabs, never spanning a committed slab or a gap."""
     if group_size < 1:
@@ -1055,42 +1076,123 @@ def pending_slab_groups(slabs, completed, group_size):
 
 
 def run_slabs(embedder, sink, attrs: dict, *, resume: bool, read: str = "band",
-              slab_group_size: int = 1) -> dict[str, int]:
-    """Commit each slab only after its async chunk writes succeed; retry partial slabs cleanly."""
+              slab_group_size: int = 1, worker: str = "0") -> dict[str, int]:
+    """Commit each slab only after its async chunk writes succeed; retry partial slabs cleanly.
+
+    Several processes may run this on one group (one per GPU): each claims its next slab group in the
+    manifest under manifest_lock, so no slab is embedded twice, and commits it there. Slabs cover whole
+    chunks of every output, so the processes never write the same chunk. `attrs` follows the manifest."""
     z_range = tuple(attrs["z_range"])
-    completed = attrs.setdefault("completed_slabs", {})
     steps = {name: info["step_zyx"][0] for name, info in attrs["outputs"].items()}
-    for group in pending_slab_groups(attrs["slabs"], completed, slab_group_size):
+    manifest = sink.path / ".zattrs"
+
+    def reread() -> dict:
+        current = json.loads(manifest.read_text())
+        attrs.clear()
+        attrs.update(current)
+        return attrs
+
+    def claim():
+        with manifest_lock(sink.path):
+            completed = reread().setdefault("completed_slabs", {})
+            claimed = attrs.setdefault("claimed_slabs", {})
+            group = next(pending_slab_groups(attrs["slabs"], {**completed, **claimed}, slab_group_size), None)
+            if group is not None:
+                for i in group:
+                    claimed[str(i)] = worker
+                atomic_json(manifest, attrs)
+            return group
+
+    while (group := claim()) is not None:
         slab = (attrs["slabs"][group[0]][0], attrs["slabs"][group[-1]][1])
         print(f"slabs {group[0] + 1}-{group[-1] + 1}/{len(attrs['slabs'])}: "
               f"z={slab[0]}:{min(slab[1], z_range[1])}", flush=True)
-        if resume:
-            sink.clear_z_range(slab, array_z_start=z_range[0], steps=steps)
-        stats = embedder.run(sink, z_range=slab, array_z_range=z_range,
-                             y_range=attrs["y_range"], x_range=attrs["x_range"], read=read)
-        sink.flush()
+        try:
+            if resume:
+                sink.clear_z_range(slab, array_z_start=z_range[0], steps=steps)
+            stats = embedder.run(sink, z_range=slab, array_z_range=z_range,
+                                 y_range=attrs["y_range"], x_range=attrs["x_range"], read=read)
+            sink.flush()
+        except BaseException:
+            # Give the group back, for another worker or a resumed run.
+            with manifest_lock(sink.path):
+                claimed = reread()["claimed_slabs"]
+                for i in group:
+                    claimed.pop(str(i), None)
+                atomic_json(manifest, attrs)
+            raise
         # One atomic manifest update commits the entire group after all its writes.
         # Counts describe actual work (including reused boundary tiles), so store
         # them once on the group's first slab; the other completion entries are empty.
-        for i in group:
-            completed[str(i)] = stats if i == group[0] else {}
-            # Performance backends may change between slabs (small rounding differences
-            # are allowed). Record them without invalidating old manifests.
-            attrs.setdefault("slab_runtime", {})[str(i)] = {
-                "point_sampler": embedder.sampling_backend,
-                "async_output": sink.async_transfers,
-                "group_slabs": group,
-                "column_block_size": embedder.column_block_size,
-            }
-        atomic_json(sink.path / ".zattrs", attrs)
-    totals: dict[str, int] = {}
-    for stats in completed.values():
-        for key, value in stats.items():
-            totals[key] = totals.get(key, 0) + value
-    attrs["run"] = totals
-    attrs["complete"] = True
-    atomic_json(sink.path / ".zattrs", attrs)
+        with manifest_lock(sink.path):
+            completed = reread()["completed_slabs"]
+            for i in group:
+                completed[str(i)] = stats if i == group[0] else {}
+                attrs["claimed_slabs"].pop(str(i), None)
+                # Performance backends may change between slabs (small rounding differences
+                # are allowed). Record them without invalidating old manifests.
+                attrs.setdefault("slab_runtime", {})[str(i)] = {
+                    "point_sampler": embedder.sampling_backend,
+                    "async_output": sink.async_transfers,
+                    "group_slabs": group,
+                    "column_block_size": embedder.column_block_size,
+                    "worker": worker,
+                }
+            atomic_json(manifest, attrs)
+    # Nothing is left to claim; the run is complete once every worker has committed its last group.
+    with manifest_lock(sink.path):
+        completed = reread().setdefault("completed_slabs", {})
+        totals: dict[str, int] = {}
+        for stats in completed.values():
+            for key, value in stats.items():
+                totals[key] = totals.get(key, 0) + value
+        if len(completed) == len(attrs["slabs"]):
+            attrs.pop("claimed_slabs", None)
+            attrs["run"] = totals
+            attrs["complete"] = True
+            atomic_json(manifest, attrs)
     return totals
+
+
+def embed_on_devices(args, devices: Sequence[str]) -> None:
+    """One worker process per device (CUDA_VISIBLE_DEVICES values) on the same output group. The first
+    creates the group unless the run resumes; the others join once it has claimed its first slab."""
+    import importlib
+    import multiprocessing
+    import time
+
+    path = Path(args.output)
+    context = multiprocessing.get_context("spawn")
+    workers = []
+
+    def start(device: str, resume: bool) -> None:
+        # By its module name, so a worker finds it however this module was started.
+        target = importlib.import_module("dinovol_2.eval.embed_volume")._device_worker
+        workers.append(context.Process(target=target, args=(args, device, resume), name=f"cuda{device}"))
+        workers[-1].start()
+
+    def created() -> bool:
+        manifest = path / ".zattrs"
+        return manifest.is_file() and bool(json.loads(manifest.read_text()).get("claimed_slabs"))
+
+    start(devices[0], args.resume)
+    if not args.resume:
+        while workers[0].is_alive() and not created():
+            time.sleep(1)
+    for device in devices[1:]:
+        if workers[0].exitcode in (None, 0):
+            start(device, True)
+    for worker in workers:
+        worker.join()
+    failed = [worker.name for worker in workers if worker.exitcode]
+    if failed:
+        raise RuntimeError(f"embedding workers failed: {', '.join(failed)}; rerun with --resume")
+
+
+def _device_worker(args, device: str, resume: bool) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = device
+    args.worker, args.resume, args.overwrite = f"cuda{device}", resume, args.overwrite and not resume
+    embed_volume(args)
 
 
 def parse_args(argv=None):
@@ -1128,6 +1230,10 @@ def parse_args(argv=None):
     parser.add_argument("--slab-group-size", type=int, default=1,
                         help="process adjacent unfinished slabs together to reuse boundary tiles; "
                              "increases working memory, preserves the saved slab plan (default: 1)")
+    parser.add_argument("--devices", default=None,
+                        help="comma-separated CUDA_VISIBLE_DEVICES values: one worker process per device on "
+                             "the same output, each claiming its next slab; --threads, --writer-workers and "
+                             "--torch-threads count per worker (default: one process on the current device)")
     parser.add_argument("--read", choices=("band", "column"), default="band",
                         help="band prefetches a row within the column block; column uses less host memory")
     parser.add_argument("--y-range", type=int, nargs=2, default=None, help="restrict to lattice cells overlapping [lo, hi)")
@@ -1227,7 +1333,12 @@ def main(argv=None) -> None:
             print(f"wrote {add_unit_tokens(args.add_unit_tokens, overwrite=args.overwrite)} tokens_unit chunks")
         return
     with output_lock(Path(args.output)):
-        embed_volume(args)
+        if args.resume:
+            release_slab_claims(Path(args.output))
+        if args.devices:
+            embed_on_devices(args, args.devices.split(","))
+        else:
+            embed_volume(args)
 
 
 def embed_volume(args) -> None:
@@ -1351,7 +1462,7 @@ def _embed_volume(args, reader, volume: str, saved: dict | None) -> None:
             embedder.create_arrays(sink, z_range, z_cell=True)
             atomic_json(Path(args.output) / ".zattrs", attrs)
         stats = run_slabs(embedder, sink, attrs, resume=args.resume, read=args.read,
-                          slab_group_size=args.slab_group_size)
+                          slab_group_size=args.slab_group_size, worker=getattr(args, "worker", "0"))
     finally:
         sink.close()
     print(json.dumps(stats))

@@ -1150,6 +1150,13 @@ same voxel, 192³ and 384³ tiles agree at cosine 0.71 (tokens) and 0.70 (dense)
 and the drift does not converge up to 448³. Keep one tile size for outputs
 that will be compared; the default matches training.
 
+`--devices 0,1,2` runs one worker process per GPU on the same output. Each worker
+claims its next slab in the output's manifest (`claimed_slabs` in `.zattrs`, under
+a file lock) and commits it there, so no slab is embedded twice; slabs cover whole
+chunks of every output, so workers never write the same chunk. The read, writer
+and torch thread counts apply per worker. An interrupted run continues with
+`--resume`, on any set of devices.
+
 Volume reads and normalization use vc_reader. Training normalized each crop with
 its own statistics, which would make adjacent tiles disagree, so the
 checkpoint's scheme is applied with fixed statistics. They come from the nonzero
