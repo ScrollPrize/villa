@@ -5736,6 +5736,82 @@ def test_native_3d_trace2cp_fusion_preserves_wrong_direction_trace_order() -> No
     assert np.allclose(fusion.fused_zyx[-1], target, atol=1.0e-6)
 
 
+def test_native_3d_trace2cp_fusion_disjoint_traces_report_no_overlap() -> None:
+    forward = np.asarray([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]], dtype=np.float32)
+    reverse = np.asarray([[0.0, 0.0, 64.0], [-4.0, 0.0, 64.0], [-8.0, 0.0, 64.0]], dtype=np.float32)
+
+    fusion = fuse_forward_reverse_traces(
+        forward,
+        reverse,
+        start_zyx=forward[0],
+        target_zyx=reverse[0],
+        step_voxels=4.0,
+    )
+
+    assert not fusion.reached_overlap
+    assert fusion.reason == "no_trace_overlap"
+    assert fusion.raw_gap_voxels == pytest.approx(64.0, abs=1.0e-6)
+    assert np.allclose(fusion.fused_zyx[0], forward[0], atol=1.0e-6)
+    assert np.allclose(fusion.fused_zyx[-1], reverse[0], atol=1.0e-6)
+
+
+def test_native_3d_trace2cp_fusion_partial_advance_without_meeting_reports_no_overlap() -> None:
+    start = np.asarray([0.0, 0.0, 0.0], dtype=np.float32)
+    target = np.asarray([0.0, 0.0, 64.0], dtype=np.float32)
+    forward = np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [0.0, 0.0, 20.0]], dtype=np.float32)
+    reverse = np.asarray([[0.0, 0.0, 64.0], [0.0, 0.0, 54.0], [0.0, 0.0, 44.0]], dtype=np.float32)
+
+    fusion = fuse_forward_reverse_traces(
+        forward,
+        reverse,
+        start_zyx=start,
+        target_zyx=target,
+        step_voxels=4.0,
+    )
+
+    assert not fusion.reached_overlap
+    assert fusion.reason == "no_trace_overlap"
+    assert fusion.raw_gap_voxels == pytest.approx(24.0, abs=1.0e-6)
+
+
+def test_native_3d_trace2cp_fusion_overlap_counts_turns_skipped_by_resampling() -> None:
+    forward = np.asarray(
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 11.0], [0.0, 1.0, 10.0], [0.0, 4.0, 8.0]], dtype=np.float32
+    )
+    reverse = np.asarray([[0.0, 0.0, 20.0], [0.0, 0.0, 16.0], [0.0, 0.0, 10.5]], dtype=np.float32)
+
+    fusion = fuse_forward_reverse_traces(
+        forward,
+        reverse,
+        start_zyx=forward[0],
+        target_zyx=reverse[0],
+        step_voxels=4.0,
+    )
+
+    assert fusion.reason != "no_trace_overlap"
+
+
+def test_native_3d_trace2cp_fusion_anchor_only_chord_fallback_reports_no_overlap() -> None:
+    start = np.asarray([0.0, 0.0, 0.0], dtype=np.float32)
+    target = np.asarray([0.0, 0.0, 20.0], dtype=np.float32)
+    # Both traces overshoot laterally far away from the chord while technically overlapping
+    # along the chord axis, so the pairwise score collapses to the anchor pair (start, target).
+    forward = np.asarray([[0.0, 0.0, 0.0], [0.0, 40.0, 12.0]], dtype=np.float32)
+    reverse = np.asarray([[0.0, 0.0, 20.0], [0.0, -40.0, 8.0]], dtype=np.float32)
+
+    fusion = fuse_forward_reverse_traces(
+        forward,
+        reverse,
+        start_zyx=start,
+        target_zyx=target,
+        step_voxels=4.0,
+    )
+
+    assert not fusion.reached_overlap
+    assert fusion.reason == "anchor_only_chord_fallback"
+    assert fusion.raw_gap_voxels == pytest.approx(20.0, abs=1.0e-6)
+
+
 def test_native_3d_trace2cp_plane_crossing_interpolates() -> None:
     crossing = _interpolate_plane_crossing(
         np.asarray([0.0, 0.0, 0.0], dtype=np.float32),
