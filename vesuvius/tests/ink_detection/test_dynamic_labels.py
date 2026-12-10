@@ -191,7 +191,7 @@ def test_dino_rejects_bad_reference_input_shape_and_token_contract():
 
 def test_dino_checkpoint_schema_is_validated_before_model_construction(tmp_path):
     checkpoint = tmp_path / "malformed-dino.pth"
-    torch.save({}, checkpoint)
+    torch.save({"rng_state": {"numpy": np.random.get_state()}}, checkpoint)
 
     with pytest.raises(ValueError, match="config.model"):
         labels.load_frozen_dino_backbone(
