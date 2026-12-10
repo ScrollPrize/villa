@@ -96,8 +96,9 @@ struct WindingFieldOptions {
     double bendChange = 0;     // weight of the change of that curvature from node to node (its third derivatives): a steady
                                // bend costs nothing here, one that comes and goes does. Samples along lines crease a field held
                                // by its curvature alone; this spreads the bending out
-    double twist = 0;          // weight of the double bending of the winding number in the X-Y plane, the squared product of its
-                               // two bendings there: on a slab, of the sheets along the base. Paper bends one way at a place
+    double twist = 0;          // weight of the double bending of the sheets: the squared product of a sheet's two bendings
+                               // (times the squared slope of the field), from the field's own slope and second derivatives
+                               // at each node. Paper bends one way at a place
     std::array<double,3> stiff{1, 1, 1};  // per axis X, Y, Z: factor on the curvature terms with a derivative along it
     double straight = 0;       // > 0: every node has a direction of its own in the X-Y plane, and this factor on the squared second
                                // derivative of the field along it, on top of the curvature above. The directions are unknowns of
@@ -108,6 +109,18 @@ struct WindingFieldOptions {
                                // bending over that distance. A level with larger cells has no such term
     double straightSmooth = 256;  // level-0 voxels over which the directions are held alike
     double minGradient = .1;   // the least rise along a node's guide, windings per `spacing`
+    // The sheet of winding 0 placed roughly, its grid normals (columns x rows) toward rising windings: the coarsest
+    // level starts as the distance from it in windings. Without one it starts as a ramp along the mean normal.
+    const struct WindingSurface* start = nullptr;
+    // The field solved before on a grid as coarse as this one's coarsest level: that level starts as it, and no
+    // level has nodes where it has none.
+    const struct WindingField* before = nullptr;
+    // The band, with `start`: a level has the nodes within a distance of the start sheet and no others, whatever
+    // samples are near; the samples and bounds beyond are left out, and `focus` and `maskRadius` do not apply.
+    double band = 0;           // > 0: that distance, level-0 voxels, on every level; all those nodes are solved
+    double bandUnder = 0;      // > 0 with `band`: the distance on the side of falling windings, where it is another
+    double bandCells = 0;      // > 0: a level solves the nodes within this many of its cells of the start sheet, and has
+                               // those within two cells more, which keep the coarser level's field
     int risingAxis = -1;       // >= 0: every node's guide is this grid axis, so the field rises along it everywhere
     double barrierReach = 3;     // the barrier acts on a node only while its rise along the guide is within this many
                                  // times the least rise above the least: a field well inside its limits is not bent

@@ -48,6 +48,8 @@
 //                  voxel, `profile_half_height` voxels to either side of the seed (default 400):
 //                  "ct", the field's distance from the seed winding, its level sets, the seed's sheet, the H fibers as dots where they
 //                  cross the plane and the V fibers within `profile_slab` voxels of it (default 40)
+//   samples_table  true: also writes samples.txt, a line per sample: x y z, family (0 H, 1 V), its winding from
+//                  the seed's, weight, whether the field reaches it, the field there and its slope per voxel
 //   workers        CPU threads (default 32)
 //   output         directory: surface/ (tifxyz), report.json, render.tif, profile*.tif, and obj/:
 //                  surface.obj (quads) and fibers_{h_seed,h_other,v_plus,v_minus,v_other}.obj
@@ -84,6 +86,7 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <sstream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -168,6 +171,49 @@ double within(const std::vector<double>& values, double limit)
     return values.empty() ? 0. : double(std::count_if(values.begin(), values.end(), [&](double v) { return v <= limit; })) / double(values.size());
 }
 
+// The quads of the surface facing against the next one along their row or column: the surface folds over there.
+// `first`, when given, takes the row and column of the first of them.
+std::int64_t foldedQuads(const vc::geometry::WindingSurface& surface, std::array<std::int64_t,2>* first = nullptr)
+{
+    std::int64_t folded = 0;
+    const std::int64_t quadRows = surface.rows - 1, quadColumns = surface.columns - 1;
+    std::vector<Point> facing(std::size_t(quadRows * quadColumns), Point{0, 0, 0});
+    for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c) {
+        const std::int64_t i = r*surface.columns + c;
+        if (!surface.valid[i] || !surface.valid[i + 1] || !surface.valid[i + surface.columns] || !surface.valid[i + surface.columns + 1]) continue;
+        Point a, b;
+        for (int k = 0; k < 3; ++k) { a[k] = surface.xyz[3*(i + surface.columns + 1) + k] - surface.xyz[3*i + k]; b[k] = surface.xyz[3*(i + surface.columns) + k] - surface.xyz[3*(i + 1) + k]; }
+        facing[r*quadColumns + c] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+    }
+    const auto against = [&](std::int64_t i, std::int64_t j) { return facing[i][0]*facing[j][0] + facing[i][1]*facing[j][1] + facing[i][2]*facing[j][2] < 0; };
+    for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c) {
+        if (!((c + 1 < quadColumns && against(r*quadColumns + c, r*quadColumns + c + 1)) || (r + 1 < quadRows && against(r*quadColumns + c, (r + 1)*quadColumns + c)))) continue;
+        if (first && !folded) *first = {r, c};
+        ++folded;
+    }
+    return folded;
+}
+
+// The surface's placed points and the quads between them, in level-0 voxels, for a mesh viewer.
+void writeSurfaceObj(const std::filesystem::path& path, const vc::geometry::WindingSurface& surface)
+{
+    std::ofstream quads(path);
+    quads.precision(9);
+    std::vector<std::int64_t> number(surface.valid.size(), 0);
+    std::int64_t vertices = 0;
+    for (std::size_t i = 0; i < surface.valid.size(); ++i) {
+        if (!surface.valid[i]) continue;
+        number[i] = ++vertices;
+        quads << "v " << surface.xyz[3*i] << ' ' << surface.xyz[3*i+1] << ' ' << surface.xyz[3*i+2] << '\n';
+    }
+    for (std::int64_t r = 0; r + 1 < surface.rows; ++r) for (std::int64_t c = 0; c + 1 < surface.columns; ++c) {
+        const std::int64_t a = number[r*surface.columns + c], b = number[r*surface.columns + c + 1],
+                           d = number[(r+1)*surface.columns + c], e = number[(r+1)*surface.columns + c + 1];
+        if (a && b && d && e) quads << "f " << a << ' ' << b << ' ' << e << ' ' << d << '\n';
+    }
+    if (!quads.flush()) throw std::runtime_error("cannot write " + path.string());
+}
+
 int run(const std::string& configPath)
 {
     const Json cfg = readJson(configPath);
@@ -249,7 +295,7 @@ int run(const std::string& configPath)
     // Around the axis the region ends where the surface and its margin do, at the seed's distance from the axis.
     const double halfAround = cfg.value("half_around", halfSize);
     if (cfg.contains("half_around")) {
-        if (!cfg.contains("slab")) throw std::invalid_argument("half_around needs the slab");
+        if (!cfg.contains("slab") && !cfg.contains("band")) throw std::invalid_argument("half_around needs the slab or the band");
         const auto from = seam.relative(geometry.point(offsets[seedFiber] + seedSample));
         regionOptions.maxPhase = std::min(regionOptions.maxPhase, (halfAround + margin) / (2 * std::numbers::pi * std::hypot(from[0], from[1])));
     }
@@ -467,6 +513,7 @@ int run(const std::string& configPath)
     const Point along{-radial[1], radial[0], 0};
     vc::geometry::WindingField field;
     std::optional<vc::geometry::WindingSlab> slab;
+    Json bandStages = Json::array();
     vc::geometry::WindingSurface surface;
     if (cfg.contains("slab")) {
         const Json slabCfg = cfg.at("slab");
@@ -528,6 +575,170 @@ int run(const std::string& configPath)
         started = Clock::now();
         surface = slab->surface(surfaceOptions.radius, std::int64_t(std::llround(halfAround / surfaceOptions.step)));
         timings["surface"] = seconds(started);
+    } else if (cfg.contains("band")) {
+        // The field on the volume's own grid, over the nodes within `distance` of a reference surface that is carried
+        // from scale to scale: the cylinder around the scroll axis through the seed sheet's samples first; then, per
+        // stage, the field is solved around it, the sheet is read off it, refined twofold and its grid evened.
+        const Json bandCfg = cfg.at("band");
+        const int stages = bandCfg.value("stages", 4);
+        if (stages < 1) throw std::invalid_argument("band.stages must be at least 1");
+        started = Clock::now();
+        std::vector<double> sheetXyz;
+        for (std::size_t i = 0; i < solveValue.size(); ++i)
+            if (solveValue[i] == 0) sheetXyz.insert(sheetXyz.end(), solveXyz.begin() + 3*i, solveXyz.begin() + 3*i + 3);
+        const double coarseStep = surfaceOptions.step * double(1 << (stages - 1));
+        auto reference = vc::geometry::cylinderSection(sheetXyz, [&](const Point& p) { return seam.relative(p); }, region.center, coarseStep,
+                                                       std::int64_t(std::ceil((halfSize + margin) / coarseStep)), std::int64_t(std::ceil((halfAround + margin) / coarseStep)));
+        double solving = 0, reading = 0;
+        // The first band, around the cylinder: as far as the samples and bounds reach from it toward rising and
+        // toward falling windings, and a border.
+        double farthest = 0, farthestUnder = 0;
+        {
+            std::vector<double> far(solveValue.size() + boundLow.size(), 0.);
+            vc::objects::parallelFor(far.size(), workers, [&](std::size_t i) {
+                const double* p = i < solveValue.size() ? &solveXyz[3*i] : &boundXyz[3*(i - solveValue.size())];
+                double least = std::numeric_limits<double>::infinity();
+                std::size_t at = 0;
+                for (std::size_t k = 0; k < reference.valid.size(); ++k) {
+                    const double dx = p[0] - reference.xyz[3*k], dy = p[1] - reference.xyz[3*k + 1], dz = p[2] - reference.xyz[3*k + 2];
+                    if (dx*dx + dy*dy + dz*dz < least) { least = dx*dx + dy*dy + dz*dz; at = k; }
+                }
+                // The side: the cylinder's windings rise away from the scroll axis.
+                const auto out = seam.relative(Point{reference.xyz[3*at], reference.xyz[3*at + 1], reference.xyz[3*at + 2]});
+                const bool rising = (p[0] - reference.xyz[3*at]) * out[0] + (p[1] - reference.xyz[3*at + 1]) * out[1] > 0;
+                far[i] = (rising ? 1. : -1.) * std::sqrt(least);
+            });
+            for (const double d : far) { farthest = std::max(farthest, d); farthestUnder = std::max(farthestUnder, -d); }
+        }
+        // The sheet is as far from the cylinder as its samples: the first field is over a section that much larger,
+        // so that it is over all of the sheet.
+        const double beside = margin + std::max(farthest, farthestUnder);
+        const auto wide = vc::geometry::cylinderSection(sheetXyz, [&](const Point& p) { return seam.relative(p); }, region.center, coarseStep,
+                                                        std::int64_t(std::ceil((halfSize + beside) / coarseStep)), std::int64_t(std::ceil((halfAround + beside) / coarseStep)));
+        // The points of the surface that are on the field's sheet: one where the field ends before the sheet is not.
+        std::vector<std::uint8_t> onSheet;
+        std::vector<int> schedule;
+        for (int stage = stages - 1; stage >= 0; --stage) schedule.push_back(stage);
+        for (std::size_t turn = 0; turn < schedule.size(); ++turn) {
+            const int stage = schedule[turn], next = turn + 1 < schedule.size() ? schedule[turn + 1] : -1;
+            auto options = fieldOptions;
+            options.cell = fieldOptions.cell * double(1 << stage);
+            options.levels = bandCfg.value("levels", 2);
+            // The terms of the slab's field: the change of the curvature and the double bending of the sheets.
+            options.bendChange = bandCfg.value("bend_change", 3e-4);
+            options.twist = bandCfg.value("twist", .1);
+            options.tolerance = bandCfg.value("tolerance", .1);
+            options.start = turn ? &reference : &wide;
+            // Around the cylinder the band holds all the samples; around a sheet of the field it is a few cells of each level.
+            if (!turn) { options.band = farthest + bandCfg.value("border", 300.); options.bandUnder = farthestUnder + bandCfg.value("border", 300.); }
+            else options.bandCells = bandCfg.value("cells", 4.);
+            const auto solveStarted = Clock::now();
+            const auto before = std::move(field);
+            if (turn) options.before = &before;
+            field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
+                                                    normalXyz, solveNormal, normalWeight, low, high, options);
+            const double solved = seconds(solveStarted);
+            const auto readStarted = Clock::now();
+            Json levelsNow = Json::array();
+            for (const auto& level : field.levels) levelsNow.push_back({{"cell", level.cell}, {"solved_nodes", level.solvedNodes}, {"rounds", level.rounds}, {"iterations", level.iterations}, {"solve_seconds", level.solveSeconds}});
+            // The surface for the stage after: with twice the points when that is a finer one; its grid evened and
+            // its points on the field's sheet, both at once.
+            const double stepAfter = surfaceOptions.step * double(1 << std::max(next, 0));
+            // A surface that folds over or passes through itself is an error at the step that made it.
+            const auto whole = [&](const vc::geometry::WindingSurface& made, const char* step) {
+                std::array<std::int64_t,2> first{0, 0};
+                const auto folded = foldedQuads(made, &first);
+                const auto through = vc::geometry::windingSurfaceSelfIntersections(made, workers);
+                // How even and how smooth it is: its edges against the step, and the turn from quad to quad.
+                std::vector<double> edges, turns;
+                {
+                    const auto at = [&](std::int64_t r, std::int64_t c) { const std::size_t i = std::size_t(r*made.columns + c); return Point{made.xyz[3*i], made.xyz[3*i + 1], made.xyz[3*i + 2]}; };
+                    const auto in = [&](std::int64_t r, std::int64_t c) { return r >= 0 && c >= 0 && r < made.rows && c < made.columns && made.valid[std::size_t(r*made.columns + c)]; };
+                    const auto minus = [](const Point& a, const Point& b) { return Point{a[0]-b[0], a[1]-b[1], a[2]-b[2]}; };
+                    const auto length = [](const Point& a) { return std::sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]); };
+                    const auto quad = [&](std::int64_t r, std::int64_t c, Point& normal) {
+                        if (!in(r, c) || !in(r, c + 1) || !in(r + 1, c) || !in(r + 1, c + 1)) return false;
+                        const Point a = minus(at(r + 1, c + 1), at(r, c)), b = minus(at(r + 1, c), at(r, c + 1));
+                        normal = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
+                        const double size = length(normal);
+                        if (!(size > 0)) return false;
+                        for (auto& v : normal) v /= size;
+                        return true;
+                    };
+                    for (std::int64_t r = 0; r < made.rows; ++r) for (std::int64_t c = 0; c < made.columns; ++c) {
+                        if (in(r, c) && in(r, c + 1)) edges.push_back(length(minus(at(r, c + 1), at(r, c))));
+                        if (in(r, c) && in(r + 1, c)) edges.push_back(length(minus(at(r + 1, c), at(r, c))));
+                        Point here, beside;
+                        if (!quad(r, c, here)) continue;
+                        for (const auto [dr, dc] : {std::pair{0, 1}, std::pair{1, 0}})
+                            if (quad(r + dr, c + dc, beside)) turns.push_back(std::acos(std::clamp(here[0]*beside[0] + here[1]*beside[1] + here[2]*beside[2], -1., 1.)) * 180 / std::numbers::pi);
+                    }
+                    std::sort(edges.begin(), edges.end()); std::sort(turns.begin(), turns.end());
+                }
+                std::cerr << "band stage, " << options.cell << "-voxel cell, surface " << step << ": " << made.rows << " x " << made.columns << " points, " << folded
+                          << " folded quads, " << through << " pairs of triangles through each other";
+                if (!edges.empty() && !turns.empty())
+                    std::cerr << "; edges min/median/max " << edges.front() << " / " << edges[edges.size() / 2] << " / " << edges.back() << " voxels; turn between quads beside each other median/p99/max "
+                              << turns[turns.size() / 2] << " / " << turns[turns.size() * 99 / 100] << " / " << turns.back() << " degrees";
+                std::cerr << std::endl;
+                {
+                    std::string name = "stage_" + std::to_string(int(options.cell)) + "_" + step + ".obj";
+                    std::replace(name.begin(), name.end(), ' ', '_');
+                    const auto folder = std::filesystem::path(cfg.at("output").get<std::string>()) / "obj";
+                    std::filesystem::create_directories(folder);
+                    writeSurfaceObj(folder / name, made);
+                }
+                // A sheet with a sharp crease turns more than 90 degrees from one quad to the next without being broken:
+                // those are reported, as for the surface at the end. A surface through itself is an error.
+                if (!through) return;
+                const std::filesystem::path broken = std::filesystem::path(cfg.at("output").get<std::string>()) / "obj" / "broken_surface.obj";
+                std::filesystem::create_directories(broken.parent_path());
+                writeSurfaceObj(broken, made);
+                    throw std::runtime_error(std::string("the band's surface is broken ") + step + " of the " + std::to_string(options.cell) + "-voxel stage: " + std::to_string(folded) +
+                                             " folded quads (the first at row " + std::to_string(first[0]) + ", column " + std::to_string(first[1]) + " of " + std::to_string(made.rows) + " x " +
+                                             std::to_string(made.columns) + "), " + std::to_string(through) + " pairs of triangles through each other; written to " + broken.string());
+            };
+            if (next >= 0 && next != stage) { reference = vc::geometry::refineWindingSurface(reference, 2); whole(reference, "after its refinement"); }
+            reference = vc::geometry::evenWindingSurface(reference, stepAfter, workers, &field, 0, fieldOptions.spacing, bandCfg.value("pull", 10.), bandCfg.value("bend", 1.), &onSheet, fieldOptions.device);
+            std::cerr << "band stage, " << options.cell << "-voxel cell: " << std::count(onSheet.begin(), onSheet.end(), 1) << " of the surface's " << onSheet.size() << " points are on the sheet, "
+                      << std::count(reference.valid.begin(), reference.valid.end(), 1) << " in the field" << std::endl;
+            whole(reference, "after its fit to the field");
+            // How even its grid is and how far from the sheet its points are.
+            std::vector<double> edges, off;
+            for (std::int64_t r = 0; r < reference.rows; ++r) for (std::int64_t c = 0; c < reference.columns; ++c) {
+                const std::size_t i = std::size_t(r * reference.columns + c);
+                const auto at = [&](std::size_t k) { return Point{reference.xyz[3*k], reference.xyz[3*k + 1], reference.xyz[3*k + 2]}; };
+                const auto apart = [&](const Point& a, const Point& b) { return std::sqrt((a[0]-b[0])*(a[0]-b[0]) + (a[1]-b[1])*(a[1]-b[1]) + (a[2]-b[2])*(a[2]-b[2])); };
+                double value; Point gradient;
+                if (field.sample(at(i), value, gradient)) off.push_back(std::abs(value));
+                if (c + 1 < reference.columns) edges.push_back(apart(at(i), at(i + 1)));
+                if (r + 1 < reference.rows) edges.push_back(apart(at(i), at(i + std::size_t(reference.columns))));
+            }
+            const auto quantiles = [](std::vector<double>& of) {
+                if (of.empty()) return Json::array();
+                std::sort(of.begin(), of.end());
+                return Json::array({of[of.size() / 100], of[of.size() / 2], of[of.size() * 99 / 100], of.back()});
+            };
+            bandStages.push_back({{"cell", options.cell}, {"band_voxels", options.band}, {"band_under_voxels", options.bandUnder}, {"band_cells", options.bandCells}, {"solve_seconds", solved}, {"refine_even_seconds", seconds(readStarted)}, {"surface_step_after", stepAfter},
+                                  {"surface_rows", reference.rows}, {"surface_columns", reference.columns}, {"surface_points_in_field", std::int64_t(off.size())}, {"surface_points_within_half_a_step_of_the_sheet", std::int64_t(std::count(onSheet.begin(), onSheet.end(), 1))},
+                                  {"surface_edge_voxels_p1_median_p99_max", quantiles(edges)}, {"surface_off_sheet_windings_abs_p1_median_p99_max", quantiles(off)},
+                                  {"levels", levelsNow}});
+            solving += solved; reading += seconds(readStarted);
+        }
+        timings["field"] = solving; timings["surface"] = reading;
+        // The part asked for, around the centre.
+        const std::int64_t rowRadius = surfaceOptions.radius, columnRadius = std::int64_t(std::llround(halfAround / surfaceOptions.step));
+        const std::int64_t centreRow = (reference.rows - 1) / 2, centreColumn = (reference.columns - 1) / 2;
+        if (rowRadius > centreRow || columnRadius > centreColumn) throw std::runtime_error("the band's reference surface does not reach as far as the surface asked for");
+        surface.rows = 2 * rowRadius + 1; surface.columns = 2 * columnRadius + 1;
+        surface.xyz.resize(std::size_t(surface.rows * surface.columns * 3)); surface.valid.resize(std::size_t(surface.rows * surface.columns));
+        for (std::int64_t r = 0; r < surface.rows; ++r) for (std::int64_t c = 0; c < surface.columns; ++c) {
+            const std::size_t from = std::size_t((centreRow - rowRadius + r) * reference.columns + centreColumn - columnRadius + c), to = std::size_t(r * surface.columns + c);
+            std::copy(reference.xyz.begin() + 3*from, reference.xyz.begin() + 3*from + 3, surface.xyz.begin() + 3*to);
+            // A point off the sheet stays: its distance is an error of the fit.
+            surface.valid[to] = reference.valid[from];
+        }
+        surface.rejected = reference.rejected;
     } else {
         started = Clock::now();
         field = vc::geometry::solveWindingField(solveXyz, solveValue, solveWeight, boundXyz, boundLow, boundHigh, boundWeight,
@@ -551,10 +762,15 @@ int run(const std::string& configPath)
     std::map<double, std::array<std::int64_t, 2>> sides;
     std::int64_t reversed = 0, measured = 0;
     std::int64_t holdoutMissed = 0, heldCount = 0;
+    std::ostringstream table;
+    table.precision(9);
+    const bool tabled = cfg.value("samples_table", false);
     for (std::size_t i = 0; i < samples; ++i) {
         double value; Point gradient;
         const bool inside = windingAt({region.xyz[3*i], region.xyz[3*i+1], region.xyz[3*i+2]}, value, gradient);
         const double slope = inside ? std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] + gradient[2]*gradient[2]) : 0.;
+        if (tabled) table << region.xyz[3*i] << ' ' << region.xyz[3*i+1] << ' ' << region.xyz[3*i+2] << ' ' << family[region.fiber[i]] << ' ' << region.value[i] << ' '
+                          << region.weight[i] << ' ' << inside << ' ' << (inside ? value : 0.) << ' ' << slope << '\n';
         if (held[i]) {
             ++heldCount;
             if (inside && slope > 0) holdoutDistance.push_back(std::abs(value) / slope); else ++holdoutMissed;
@@ -699,22 +915,7 @@ int run(const std::string& configPath)
         if (c + 1 < surface.columns) edge(r*surface.columns + c, r*surface.columns + c + 1);
         if (r + 1 < surface.rows) edge(r*surface.columns + c, (r + 1)*surface.columns + c);
     }
-    // Quads facing against the next one along their row or column: the surface folds over there.
-    std::int64_t folded = 0;
-    {
-        const std::int64_t quadRows = surface.rows - 1, quadColumns = surface.columns - 1;
-        std::vector<Point> facing(std::size_t(quadRows * quadColumns), Point{0, 0, 0});
-        for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c) {
-            const std::int64_t i = r*surface.columns + c;
-            if (!surface.valid[i] || !surface.valid[i + 1] || !surface.valid[i + surface.columns] || !surface.valid[i + surface.columns + 1]) continue;
-            Point a, b;
-            for (int k = 0; k < 3; ++k) { a[k] = surface.xyz[3*(i + surface.columns + 1) + k] - surface.xyz[3*i + k]; b[k] = surface.xyz[3*(i + surface.columns) + k] - surface.xyz[3*(i + 1) + k]; }
-            facing[r*quadColumns + c] = {a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
-        }
-        const auto against = [&](std::int64_t i, std::int64_t j) { return facing[i][0]*facing[j][0] + facing[i][1]*facing[j][1] + facing[i][2]*facing[j][2] < 0; };
-        for (std::int64_t r = 0; r < quadRows; ++r) for (std::int64_t c = 0; c < quadColumns; ++c)
-            folded += (c + 1 < quadColumns && against(r*quadColumns + c, r*quadColumns + c + 1)) || (r + 1 < quadRows && against(r*quadColumns + c, (r + 1)*quadColumns + c));
-    }
+    const std::int64_t folded = foldedQuads(surface);
     const auto throughItself = vc::geometry::windingSurfaceSelfIntersections(surface, workers);
     Json wrongSide = Json::array();
     for (const auto& [label, side] : sides)
@@ -736,7 +937,7 @@ int run(const std::string& configPath)
         {"v_samples_lifted_outside_box", liftedOutside},
         {"slab_base", {{"bend_flattest_direction_voxels", percentiles(baseFlattest)}, {"bend_steepest_direction_voxels", percentiles(baseSteepest)},
                        {"bend_wide_flattest_direction_voxels", percentiles(baseWideFlattest)}, {"bend_wide_steepest_direction_voxels", percentiles(baseWideSteepest)}}},
-        {"levels", levels}, {"samples_not_over_the_slab_base", slab ? slab->outside : 0}, {"seconds", timings},
+        {"levels", levels}, {"samples_not_over_the_slab_base", slab ? slab->outside : 0}, {"band_stages", bandStages}, {"seconds", timings},
         {"residual_windings", {{"h", percentiles(residual[0])}, {"v", percentiles(residual[1])}}},
         {"spacing_voxels", percentiles(spacing)},
         {"wrong_side", wrongSide},
@@ -771,21 +972,7 @@ int run(const std::string& configPath)
     // The surface as quads and each fiber group as line segments, in level-0 voxels, for a mesh viewer.
     {
         std::filesystem::create_directories(output / "obj");
-        std::ofstream quads(output / "obj" / "surface.obj");
-        quads.precision(9);
-        std::vector<std::int64_t> number(surface.valid.size(), 0);
-        std::int64_t vertices = 0;
-        for (std::size_t i = 0; i < surface.valid.size(); ++i) {
-            if (!surface.valid[i]) continue;
-            number[i] = ++vertices;
-            quads << "v " << surface.xyz[3*i] << ' ' << surface.xyz[3*i+1] << ' ' << surface.xyz[3*i+2] << '\n';
-        }
-        for (std::int64_t r = 0; r + 1 < surface.rows; ++r) for (std::int64_t c = 0; c + 1 < surface.columns; ++c) {
-            const std::int64_t a = number[r*surface.columns + c], b = number[r*surface.columns + c + 1],
-                               d = number[(r+1)*surface.columns + c], e = number[(r+1)*surface.columns + c + 1];
-            if (a && b && d && e) quads << "f " << a << ' ' << b << ' ' << e << ' ' << d << '\n';
-        }
-        if (!quads.flush()) throw std::runtime_error("cannot write obj/surface.obj");
+        writeSurfaceObj(output / "obj" / "surface.obj", surface);
         const char* names[] = {"fibers_h_seed", "fibers_h_other", "fibers_v_plus", "fibers_v_minus", "fibers_v_other"};
         for (int g = 0; g < 5; ++g) {
             std::ofstream lines(output / "obj" / (std::string(names[g]) + ".obj"));
@@ -1107,6 +1294,7 @@ int run(const std::string& configPath)
     vcr::tifxyz::WriteOptions writeOptions;
     writeOptions.overwrite = true;
     vcr::tifxyz::write(output / "surface", grid, writeOptions);
+    if (tabled) std::ofstream(output / "samples.txt") << table.str();
     std::ofstream(output / "report.json") << report.dump(1) << '\n';
     std::cout << report.dump(1) << '\n';
     // Everything is written for looking at it; the surface is not one to use.

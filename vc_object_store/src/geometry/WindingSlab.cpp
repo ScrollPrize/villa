@@ -2,6 +2,10 @@
 #include "vc_object_store/ParallelFor.hpp"
 #include "geometry/Enclosed.hpp"
 #include "geometry/PointOps.hpp"
+#include "geometry/WindingSurfaceFitKernels.hpp"
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+#include "geometry/WindingFieldCuda.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -379,9 +383,11 @@ WindingSurface closed(WindingSurface start)
 }
 }
 
-WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers)
+WindingSurface evenWindingSurface(const WindingSurface& start, double step, size_t workers, const WindingField* field, double level, double spacing, double pull,
+                                  double bend, std::vector<uint8_t>* onSheet, int device)
 {
     if (!(step > 0) || !workers) throw std::invalid_argument("an even winding surface needs a step and workers");
+    if (field && (!(spacing > 0) || !(pull > 0) || !(bend >= 0))) throw std::invalid_argument("a winding surface fitted to a field needs the spacing and the weights");
     // The sheet between and beyond the start points.
     const auto sheet = continued(closed(start));
     const int64_t rows = start.rows, m = start.columns;
@@ -394,26 +400,28 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
     std::vector<double> column(size_t(rows * m)), row(column.size());
     for (int64_t i = 0; i < rows * m; ++i) { column[i] = double(i % m); row[i] = double(i / m); }
     std::vector<Point> at(column.size());
-    int64_t stride = 1;
-    while (stride < 8 && (rows - 1) % (4 * stride) == 0 && (m - 1) % (4 * stride) == 0 && (std::min(rows, m) - 1) / (2 * stride) >= 4) stride *= 2;
+    // The energy of the cells of `stride` points and side `side` around the point (r0, c0) with that point at `here`.
+    const auto cells = [&](int64_t stride, double side, int64_t r0, int64_t c0, const Point& here) {
+        double total = 0;
+        for (int64_t r = r0 - stride; r <= r0; r += stride) for (int64_t c = c0 - stride; c <= c0; c += stride) {
+            if (r < 0 || c < 0 || r + stride >= rows || c + stride >= m) continue;
+            Point q[2][2];
+            for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) q[j][i] = r + j*stride == r0 && c + i*stride == c0 ? here : at[(r + j*stride)*m + c + i*stride];
+            for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) {
+                Point u = minus(q[j][1 - i], q[j][i]), v = minus(q[1 - j][i], q[j][i]);
+                const double a = dot(u, u) / (side * side), b = dot(u, v) / (side * side), d = dot(v, v) / (side * side);
+                total += a + d + (a + d) / std::max(a * d - b * b, 1e-12) - 4;
+            }
+        }
+        return total;
+    };
+    // With a field the points only move in space, from where they are.
+    int64_t stride = field ? 0 : 1;
+    while (stride && stride < 8 && (rows - 1) % (4 * stride) == 0 && (m - 1) % (4 * stride) == 0 && (std::min(rows, m) - 1) / (2 * stride) >= 4) stride *= 2;
     for (; stride >= 1; stride /= 2) {
         for (int64_t r = 0; r < rows; r += stride) for (int64_t c = 0; c < m; c += stride) at[r*m + c] = patch(sheet.data(), rows, m, column[r*m + c], row[r*m + c]).at;
         const double side = step * double(stride);
-        // The energy of the cells around the point (r0, c0) with that point at `here`.
-        const auto around = [&](int64_t r0, int64_t c0, const Point& here) {
-            double total = 0;
-            for (int64_t r = r0 - stride; r <= r0; r += stride) for (int64_t c = c0 - stride; c <= c0; c += stride) {
-                if (r < 0 || c < 0 || r + stride >= rows || c + stride >= m) continue;
-                Point q[2][2];
-                for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) q[j][i] = r + j*stride == r0 && c + i*stride == c0 ? here : at[(r + j*stride)*m + c + i*stride];
-                for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) {
-                    Point u = minus(q[j][1 - i], q[j][i]), v = minus(q[1 - j][i], q[j][i]);
-                    const double a = dot(u, u) / (side * side), b = dot(u, v) / (side * side), d = dot(v, v) / (side * side);
-                    total += a + d + (a + d) / std::max(a * d - b * b, 1e-12) - 4;
-                }
-            }
-            return total;
-        };
+        const auto around = [&](int64_t r0, int64_t c0, const Point& here) { return cells(stride, side, r0, c0, here); };
         std::vector<int64_t> coloured[4];
         for (int64_t r = 0; r < rows; r += stride) for (int64_t c = 0; c < m; c += stride) coloured[(r / stride & 1) * 2 + (c / stride & 1)].push_back(r*m + c);
         std::vector<double> moved(column.size(), 0.);
@@ -461,11 +469,50 @@ WindingSurface evenWindingSurface(const WindingSurface& start, double step, size
             column[r*m + c] = sumColumn / near; row[r*m + c] = sumRow / near;
         }
     }
+    for (int64_t i = 0; i < rows * m; ++i) at[i] = patch(sheet.data(), rows, m, column[i], row[i]).at;
     WindingSurface out;
     out.rows = rows; out.columns = m;
     out.xyz.resize(sheet.size());
     out.valid.assign(size_t(rows * m), 1);
-    for (int64_t i = 0; i < rows * m; ++i) { const Point p = patch(sheet.data(), rows, m, column[i], row[i]).at; std::copy(p.begin(), p.end(), out.xyz.begin() + 3*i); }
+    if (field) {
+        // Evened, smooth and on the field's level set at once: geometry/WindingSurfaceFitKernels.hpp.
+        std::vector<double> xyz(3 * at.size());
+        for (size_t i = 0; i < at.size(); ++i) std::copy(at[i].begin(), at[i].end(), xyz.begin() + 3*i);
+        winding_field::Lattice lattice{};
+        std::copy(field->origin.begin(), field->origin.end(), lattice.origin); std::copy(field->shape.begin(), field->shape.end(), lattice.shape);
+        lattice.cell = field->cell; lattice.heights = field->heights.empty() ? nullptr : field->heights.data();
+        winding_field::SurfaceFit fit;
+        fit.rows = rows; fit.columns = m; fit.step = step; fit.level = level; fit.spacing = spacing; fit.pull = pull; fit.bend = bend;
+        if (device >= 0) {
+#ifdef VC_OBJECT_STORE_HAS_CUDA
+            winding_field::fitSurfaceCuda(lattice, field->values, field->active, fit, xyz, device);
+#else
+            throw std::runtime_error("this build has no CUDA winding surface fit (VC_OBJECT_STORE_WITH_CUDA)");
+#endif
+        } else {
+            winding_field::HostBackend host{workers};
+            winding_field::fitSurface(host, lattice, field->values, field->active, fit, xyz);
+        }
+        for (size_t i = 0; i < at.size(); ++i) std::copy(xyz.begin() + 3*i, xyz.begin() + 3*i + 3, at[i].begin());
+        if (onSheet) {
+            onSheet->assign(at.size(), 0);
+            each(at.size(), workers, [&](size_t i) {
+                double value; Point gradient;
+                (*onSheet)[i] = field->sample(at[i], value, gradient) && std::abs(value - level) * spacing <= .5 * step;
+            });
+        }
+    }
+    for (int64_t i = 0; i < rows * m; ++i) std::copy(at[i].begin(), at[i].end(), out.xyz.begin() + 3*i);
+    return out;
+}
+
+WindingSurface refineWindingSurface(const WindingSurface& start, int factor)
+{
+    if (factor < 1) throw std::invalid_argument("a winding surface is refined by a whole factor");
+    WindingSlab fine;
+    setBase(closed(start), factor, fine);
+    WindingSurface out;
+    out.rows = fine.rows; out.columns = fine.columns; out.xyz = std::move(fine.xyz); out.valid = std::move(fine.valid);
     return out;
 }
 

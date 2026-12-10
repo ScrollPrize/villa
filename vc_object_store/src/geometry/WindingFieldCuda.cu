@@ -126,4 +126,23 @@ std::vector<double> solveLevelsCuda(const std::vector<LevelInput>& inputs, const
     return values;
 }
 
+
+SurfaceFitOutcome fitSurfaceCuda(const Lattice& lattice, const std::vector<double>& fieldValues, const std::vector<uint8_t>& fieldActive,
+                                 const SurfaceFit& fit, std::vector<double>& xyz, int device)
+{
+    check(cudaSetDevice(device), "cudaSetDevice");
+    CudaBackend backend;
+    // The layers' heights, where the lattice has them, on the device as the rest.
+    Lattice there = lattice;
+    Buffer<double> heights;
+    if (lattice.heights) {
+        heights = Buffer<double>(size_t(lattice.shape[2]));
+        check(cudaMemcpy(heights.data(), lattice.heights, size_t(lattice.shape[2]) * sizeof(double), cudaMemcpyHostToDevice), "upload");
+        there.heights = heights.data();
+    }
+    const auto outcome = fitSurface(backend, there, fieldValues, fieldActive, fit, xyz);
+    check(cudaGetLastError(), "winding surface fit kernels");
+    return outcome;
+}
+
 }

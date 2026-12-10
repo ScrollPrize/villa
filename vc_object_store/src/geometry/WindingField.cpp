@@ -53,6 +53,33 @@ std::array<int64_t,corners> cornerOffsets(const Grid& g) {
     for (int c = 0; c < corners; ++c) out[c] = (c&1)*s[0] + ((c>>1)&1)*s[1] + ((c>>2)&1)*s[2];
     return out;
 }
+
+// Per node of the grid, the nearest of `points` when it is within `far`: its index in `nearest` (-1 without one)
+// and its distance in `away`. Carried from node to node from the cells the points lie in.
+void closestPoints(const Grid& grid, const std::vector<double>& points, double far, std::vector<double>& away, std::vector<int32_t>& nearest)
+{
+    const auto stride = grid.stride();
+    const auto offsets = cornerOffsets(grid);
+    away.assign(size_t(grid.nodes()), std::numeric_limits<double>::infinity());
+    nearest.assign(size_t(grid.nodes()), -1);
+    std::vector<int64_t> queue;
+    const auto offer = [&](int64_t n, int32_t i) {
+        const Point at{grid.origin[0] + grid.cell * double(n % grid.shape[0]), grid.origin[1] + grid.cell * double(n / grid.shape[0] % grid.shape[1]), grid.height(n / stride[2])};
+        const double d = norm(minus(at, pointAt(points, size_t(i))));
+        if (d < away[size_t(n)] && d <= far) { away[size_t(n)] = d; nearest[size_t(n)] = i; queue.push_back(n); }
+    };
+    for (size_t i = 0; i < points.size() / 3; ++i) {
+        int64_t base; std::array<double,3> f;
+        if (!grid.locate(pointAt(points, i), base, f)) continue;
+        for (int c = 0; c < corners; ++c) offer(base + offsets[c], int32_t(i));
+    }
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const int64_t n = queue[head];
+        const int64_t ijk[3] = {n % grid.shape[0], n / grid.shape[0] % grid.shape[1], n / stride[2]};
+        for (int a = 0; a < 3; ++a) for (const int64_t side : {int64_t(-1), int64_t(1)})
+            if (ijk[a] + side >= 0 && ijk[a] + side < grid.shape[size_t(a)]) offer(n + side * stride[size_t(a)], nearest[size_t(n)]);
+    }
+}
 // Trilinear weights of the 8 corners, and their derivatives along each axis (per cell length).
 void trilinear(const std::array<double,3>& f, std::array<double,corners>& w, std::array<std::array<double,corners>,3>& d) {
     for (int c = 0; c < corners; ++c) {
@@ -156,27 +183,28 @@ WindingRegion windingRegion(const PackedFiberGeometry& geometry, std::span<const
     return out;
 }
 
-bool WindingField::sample(const Point& p, double& value, Point& gradient) const
+// The field at p from the nodes around it that p is not right between others of; false when one of them has none.
+static bool held(const WindingField& field, const Point& p, double& value)
 {
-    const Grid grid{origin, cell, shape, heights};
+    const Grid grid{field.origin, field.cell, field.shape, field.heights};
     int64_t base; std::array<double,3> f;
     if (!grid.locate(p, base, f)) return false;
     const auto offsets = cornerOffsets(grid);
     std::array<double,corners> w; std::array<std::array<double,corners>,3> d;
     trilinear(f, w, d);
-    value = 0; gradient = {0, 0, 0};
+    value = 0;
     for (int c = 0; c < corners; ++c) {
-        const int64_t n = base + offsets[c];
-        if (!active[n]) return false;
-        value += w[c] * values[n];
-        for (int a = 0; a < 3; ++a) gradient[a] += d[a][c] * values[n] / cell;
-    }
-    // Per height, not per layer.
-    if (!heights.empty()) {
-        const int64_t k = base / (shape[0] * shape[1]);
-        gradient[2] *= cell / (heights[size_t(k + 1)] - heights[size_t(k)]);
+        if (!(std::abs(w[c]) > 1e-9)) continue;
+        if (!field.active[size_t(base + offsets[c])]) return false;
+        value += w[c] * field.values[size_t(base + offsets[c])];
     }
     return true;
+}
+
+bool WindingField::sample(const Point& p, double& value, Point& gradient) const
+{
+    const Grid grid{origin, cell, shape, heights};
+    return winding_field::sampleField(grid.lattice(), values.data(), active.data(), p.data(), value, gradient.data());
 }
 
 void startWindingFieldDevice(int device)
@@ -206,6 +234,7 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
         options.levels < 1 || options.iterations < 1 || options.rounds < 1 || !(options.tolerance > 0) || !options.workers ||
         options.device < -1 || !(options.grade.step >= 0) || !(options.grade.growth >= 1))
         throw std::invalid_argument("invalid winding field options");
+    if (!(options.band >= 0) || !(options.bandCells >= 0) || !(options.bandUnder >= 0) || (options.bandUnder > 0 && !(options.band > 0)) || (options.band > 0 && options.bandCells > 0)) throw std::invalid_argument("the winding field band is negative, or given both as a distance and in cells");
     if (!(options.twist >= 0)) throw std::invalid_argument("the weight of the winding field's double bending is negative");
     if (!(options.bendChange >= 0)) throw std::invalid_argument("the weight of the change of the winding field's curvature is negative");
     if (!(options.straight >= 0) || !(options.straightReach > 0) || !(options.straightSmooth >= 0))
@@ -235,8 +264,32 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             for (size_t i = 0; i < points.size(); ++i) {
                 sampleLow[i % 3] = std::min(sampleLow[i % 3], points[i]); sampleHigh[i % 3] = std::max(sampleHigh[i % 3], points[i]);
             }
+        // The start sheet's placed points with their normals.
+        std::vector<double> sheetPoints, sheetNormals;
+        std::vector<uint8_t> sheetRim;  // the point is at the edge of the placed part
+        if (options.start) {
+            const auto& sheet = *options.start;
+            for (int64_t r = 1; r + 1 < sheet.rows; ++r) for (int64_t c = 1; c + 1 < sheet.columns; ++c) {
+                const auto at = [&](int64_t r1, int64_t c1) { return pointAt(sheet.xyz, size_t(r1 * sheet.columns + c1)); };
+                if (!sheet.valid[r*sheet.columns + c] || !sheet.valid[r*sheet.columns + c - 1] || !sheet.valid[r*sheet.columns + c + 1] ||
+                    !sheet.valid[(r-1)*sheet.columns + c] || !sheet.valid[(r+1)*sheet.columns + c]) continue;
+                Point direction = cross(minus(at(r, c + 1), at(r, c - 1)), minus(at(r + 1, c), at(r - 1, c)));
+                if (!normalize(direction)) continue;
+                const Point p = at(r, c);
+                sheetPoints.insert(sheetPoints.end(), p.begin(), p.end()); sheetNormals.insert(sheetNormals.end(), direction.begin(), direction.end());
+                bool rim = false;
+                for (int64_t r1 = r - 2; r1 <= r + 2; ++r1) for (int64_t c1 = c - 2; c1 <= c + 2; ++c1)
+                    rim = rim || r1 < 0 || c1 < 0 || r1 >= sheet.rows || c1 >= sheet.columns || !sheet.valid[r1*sheet.columns + c1];
+                sheetRim.push_back(rim);
+            }
+            if (sheetPoints.empty()) throw std::invalid_argument("the winding field start sheet has no placed points");
+        }
+        const bool banded = options.band > 0 || options.bandCells > 0;
+        if (banded && !options.start) throw std::invalid_argument("the winding field band needs the start sheet");
         inputs.resize(levels); out.resize(levels);
-        objects::parallelFor(levels, std::min(options.workers, levels), [&](size_t index) {
+        // With a band the levels are set up in turn: a level's nodes depend on the coarser level's.
+        Grid coarserGrid; std::vector<uint8_t> coarserActive;
+        objects::parallelFor(levels, banded ? size_t(1) : std::min(options.workers, levels), [&](size_t index) {
             const int depth = options.levels - 1 - int(index);
             // The two finest levels have most of the nodes.
             const size_t inner = std::max<size_t>(1, depth == 0 ? options.workers / 2 : depth == 1 ? options.workers / 4 : 1);
@@ -326,12 +379,96 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                     if (grid.height(k) < columns.low - cell || grid.height(k) > columns.high + cell) continue;
                     for (size_t m = 0; m < flat.size(); ++m) if (flat[m]) active[size_t(k * stride[2]) + m] = 1;
                 }
-            } else {
+            } else if (!banded) {
                 for (size_t i = 0; i < samples; ++i) mark(pointAt(xyz, i), "a winding field sample lies outside the box");
                 for (size_t i = 0; i < bounds; ++i) mark(pointAt(boundXyz, i), "a winding field bound lies outside the box");
             }
-            dilate(active, grid, reach, radius, inner);
+            if (!banded) dilate(active, grid, reach, radius, inner);
+            // The band: the nodes within its width of the start sheet, at least two nodes inside the box. In cells,
+            // those within `bandCells` are solved and two cells more hold the coarser level's field around them.
+            // As a distance it is four cells wider on every level, so that every node has the coarser level's around it.
+            std::vector<double> away; std::vector<int32_t> nearest;
+            std::vector<uint8_t> solved;
+            if (banded || (!index && options.start))
+                closestPoints(grid, sheetPoints, options.bandCells > 0 ? (options.bandCells + 2) * cell : banded ? std::max(options.band, options.bandUnder) + 4 * cell : std::numeric_limits<double>::infinity(), away, nearest);
+            const auto nodePoint = [&](int64_t m) {
+                return Point{grid.origin[0] + cell * double(m % grid.shape[0]), grid.origin[1] + cell * double(m / grid.shape[0] % grid.shape[1]), grid.height(m / (grid.shape[0] * grid.shape[1]))};
+            };
+            int64_t count[6] = {};  // nodes: within the width, not beside the edge, on the side's width, inside the box, with the field before, with the coarser nodes
+            const auto counted = [&] { return int64_t(std::count(active.begin(), active.end(), uint8_t(1))); };
+            if (banded) {
+                for (int64_t m = 0; m < grid.nodes(); ++m) {
+                    count[0] += nearest[size_t(m)] >= 0;
+                    count[1] += nearest[size_t(m)] >= 0 && !sheetRim[size_t(nearest[size_t(m)])];
+                    // A field that starts as the distance from the sheet is over the sheet only: beside its edge that
+                    // distance says nothing of the windings.
+                    bool inside = nearest[size_t(m)] >= 0 && (options.before || !sheetRim[size_t(nearest[size_t(m)])]);
+                    // On the side of falling windings the band may be another width.
+                    if (inside && options.bandUnder > 0 && away[size_t(m)] > options.bandUnder + 4 * cell)
+                        inside = dot(minus(nodePoint(m), pointAt(sheetPoints, size_t(nearest[size_t(m)]))), pointAt(sheetNormals, size_t(nearest[size_t(m)]))) > 0;
+                    count[2] += inside;
+                    const int64_t ijk[3] = {m % grid.shape[0], m / grid.shape[0] % grid.shape[1], m / (grid.shape[0] * grid.shape[1])};
+                    for (size_t a = 0; a < 3; ++a) inside = inside && ijk[a] >= 2 && ijk[a] < grid.shape[a] - 2;
+                    active[size_t(m)] = inside;
+                    count[3] += inside;
+                }
+            }
+            // With the field before: only where it is, and the coarsest level starts as it.
+            const auto nodeAt = [&](int64_t n) {
+                return Point{grid.origin[0] + cell * double(n % grid.shape[0]), grid.origin[1] + cell * double(n / grid.shape[0] % grid.shape[1]), grid.height(n / (grid.shape[0] * grid.shape[1]))};
+            };
+            std::vector<double> begun;
+            if (options.before) {
+                if (!index) begun.assign(active.size(), 0.);
+                objects::parallelFor(size_t(grid.shape[2]), inner, [&](size_t k) {
+                    for (int64_t n = int64_t(k) * grid.shape[0] * grid.shape[1]; n < int64_t(k + 1) * grid.shape[0] * grid.shape[1]; ++n) {
+                        if (!active[size_t(n)]) continue;
+                        double value;
+                        if (!held(*options.before, nodeAt(n), value)) { active[size_t(n)] = 0; continue; }
+                        if (!index) begun[size_t(n)] = value;
+                    }
+                });
+            }
 
+            if (banded) {
+                count[4] = counted();
+                // Every node has the nodes of the coarser level it lies between: its start is theirs, and rises as theirs.
+                if (index) for (int64_t m = 0; m < grid.nodes(); ++m) {
+                    if (!active[size_t(m)]) continue;
+                    int64_t base; std::array<double,3> f;
+                    bool all = false;
+                    if (coarserGrid.locate(nodePoint(m), base, f)) {
+                        all = true;
+                        // Those it lies between: a node on a coarser node has that one alone.
+                        const auto around = cornerOffsets(coarserGrid);
+                        std::array<double,corners> share; std::array<std::array<double,corners>,3> unused;
+                        trilinear(f, share, unused);
+                        for (int c = 0; c < corners; ++c) all = all && (!(share[c] > 1e-9) || coarserActive[size_t(base + around[c])]);
+                    }
+                    if (!all) active[size_t(m)] = 0;
+                }
+                count[5] = counted();
+                // Only the nodes of whole cells: every node then has a neighbour along every axis, to rise along and
+                // to bend with.
+                {
+                    std::vector<uint8_t> whole(active.size(), 0);
+                    for (int64_t m = 0; m < grid.nodes(); ++m) {
+                        const int64_t ijk[3] = {m % grid.shape[0], m / grid.shape[0] % grid.shape[1], m / (grid.shape[0] * grid.shape[1])};
+                        if (ijk[0] + 1 >= grid.shape[0] || ijk[1] + 1 >= grid.shape[1] || ijk[2] + 1 >= grid.shape[2]) continue;
+                        bool full = true;
+                        for (int c = 0; c < corners; ++c) full = full && active[size_t(m + offsets[c])];
+                        if (full) for (int c = 0; c < corners; ++c) whole[size_t(m + offsets[c])] = 1;
+                    }
+                    active = std::move(whole);
+                }
+                solved.assign(active.size(), 0);
+                for (size_t m = 0; m < active.size(); ++m) solved[m] = active[m] && (!(options.bandCells > 0) || away[m] <= options.bandCells * cell);
+                coarserGrid = grid; coarserActive = active;
+                if (options.progress) options.progress("winding field band, " + std::to_string(cell) + "-voxel level, box " + std::to_string(grid.shape[0]) + " x " + std::to_string(grid.shape[1]) + " x " + std::to_string(grid.shape[2]) +
+                    ": nodes within the width " + std::to_string(count[0]) + ", not beside the sheet's edge " + std::to_string(count[1]) + ", within the side's width " + std::to_string(count[2]) +
+                    ", inside the box " + std::to_string(count[3]) + ", with the field before " + std::to_string(count[4]) + ", with the coarser level's nodes " + std::to_string(count[5]) +
+                    ", of whole cells " + std::to_string(counted()) + ", solved " + std::to_string(std::count(solved.begin(), solved.end(), uint8_t(1))));
+            }
             winding_field::LevelInput in;
             std::copy(grid.origin.begin(), grid.origin.end(), in.lattice.origin);
             std::copy(grid.shape.begin(), grid.shape.end(), in.lattice.shape);
@@ -360,7 +497,8 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
             // The value at p, pulled into [rowLow, rowHigh].
             const auto valueRow = [&](const Point& p, double rowWeight, double rowLow, double rowHigh, const char* boundary) {
                 int64_t base;
-                if (!cellOf(p, base)) throw std::invalid_argument(boundary);
+                // Outside the band a sample has no nodes.
+                if (!cellOf(p, base)) { if (banded) return; throw std::invalid_argument(boundary); }
                 row(base, w, rowWeight, rowLow, rowHigh);
             };
             report.valueRows = int64_t(samples);
@@ -421,9 +559,23 @@ WindingField solveWindingField(std::span<const double> xyz, std::span<const doub
                 field.origin = grid.origin; field.cell = cell; field.shape = grid.shape; field.active = active;
                 field.heights = heights;
             }
+            if (!index && options.before) in.start = std::move(begun);
+            else if (!index && options.start) {
+                // The coarsest level starts as the distance from the start sheet in windings, toward its normals.
+                // Beside the sheet's edge it is the distance from the sheet's plane there.
+                in.start.assign(active.size(), 0.);
+                const int64_t wide = grid.shape[0], level2 = grid.shape[0] * grid.shape[1];
+                for (int64_t n = 0; n < int64_t(active.size()); ++n) {
+                    if (!active[size_t(n)] || nearest[size_t(n)] < 0) continue;
+                    const Point p{grid.origin[0] + cell * double(n % wide), grid.origin[1] + cell * double(n / wide % grid.shape[1]), heights.empty() ? grid.origin[2] + cell * double(n / level2) : heights[size_t(n / level2)]};
+                    const double along = dot(minus(p, pointAt(sheetPoints, size_t(nearest[size_t(n)]))), pointAt(sheetNormals, size_t(nearest[size_t(n)])));
+                    in.start[size_t(n)] = (sheetRim[size_t(nearest[size_t(n)])] ? along : (along < 0 ? -1. : 1.) * away[size_t(n)]) / options.spacing;
+                }
+            }
             in.heights = std::move(heights);
             in.lattice.heights = in.heights.empty() ? nullptr : in.heights.data();
             in.active = std::move(active);
+            in.solve = std::move(solved);
             report.setupSeconds = std::chrono::duration<double>(Clock::now() - started).count();
             inputs[index] = std::move(in); out[index] = report;
         });

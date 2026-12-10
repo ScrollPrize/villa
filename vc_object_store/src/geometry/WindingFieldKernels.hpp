@@ -54,6 +54,36 @@ struct Lattice {
         return double(low) + (z - heights[low]) / (heights[high] - heights[low]);
     }
 };
+// The field of `values` on the lattice and its gradient at p (level-0 voxels) by trilinear interpolation; false
+// outside the lattice or where a node of p's cell is not `active`.
+VC_WINDING_FIELD_FN bool sampleField(const Lattice& lattice, const double* values, const uint8_t* active, const double* p, double& value, double* gradient)
+{
+    const int64_t stride[3] = {1, lattice.shape[0], lattice.shape[0] * lattice.shape[1]};
+    int64_t base = 0;
+    double f[3];
+    for (int a = 0; a < 3; ++a) {
+        const double g = a == 2 ? lattice.layer(p[a]) : (p[a] - lattice.origin[a]) / lattice.cell, i = floor(g);
+        if (!(i >= 0) || !(i < double(lattice.shape[a] - 1))) return false;
+        f[a] = g - i; base += int64_t(i) * stride[a];
+    }
+    value = 0; gradient[0] = gradient[1] = gradient[2] = 0;
+    for (int c = 0; c < 8; ++c) {
+        const int64_t n = base + (c & 1) * stride[0] + ((c >> 1) & 1) * stride[1] + ((c >> 2) & 1) * stride[2];
+        if (!active[n]) return false;
+        double u[3], du[3];
+        for (int a = 0; a < 3; ++a) { const bool high = (c >> a) & 1; u[a] = high ? f[a] : 1 - f[a]; du[a] = high ? 1. : -1.; }
+        value += u[0]*u[1]*u[2] * values[n];
+        gradient[0] += du[0]*u[1]*u[2] * values[n] / lattice.cell;
+        gradient[1] += u[0]*du[1]*u[2] * values[n] / lattice.cell;
+        gradient[2] += u[0]*u[1]*du[2] * values[n] / lattice.cell;
+    }
+    // Per height, not per layer.
+    if (lattice.heights) {
+        const int64_t k = base / stride[2];
+        gradient[2] *= lattice.cell / (lattice.heights[k + 1] - lattice.heights[k]);
+    }
+    return true;
+}
 // The neighbours of a node: side 2a is before it along axis a, side 2a + 1 after it; -1 where the box
 // has no field. A node with a field is at least two nodes inside the box.
 struct Net {
@@ -72,6 +102,8 @@ struct LevelInput {
     std::vector<uint8_t> active;               // nodes: it has a field
     std::vector<Index> dense;                  // the nodes with a field, in order
     std::array<double,3> direction{};          // toward rising values: what the level without a coarser one starts along
+    std::vector<double> start;                 // nodes: what that level starts as instead, when not empty
+    std::vector<uint8_t> solve;                // nodes: the ones the level solves, when not empty; else those of Focus
     // Least-squares rows, each on the 8 corners of a cell: the row's value is pulled into [low, high].
     // The rows of one cell act together, as one matrix on its corners.
     std::vector<Index> rowCell;                // rows: the row's cell in the lists below
@@ -90,7 +122,7 @@ struct SolveOptions {
     double bend = 0;        // weight of the curvature of the winding number
     double stiff[3] = {1, 1, 1};  // per axis: the factor on the curvature terms with a derivative along it
     double change = 0;            // weight of the change of the curvature
-    double twist = 0;             // weight of the double bending in the X-Y plane
+    double twist = 0;             // weight of the double bending of the sheets
     double straight = 0;          // the factor on the squared second derivative along each node's own direction of the X-Y plane
     double span = 0;              // voxels to either side that derivative is taken over; a level with larger cells has no such term
     double smooth = 0;            // voxels over which the directions are held alike
@@ -215,6 +247,11 @@ VC_WINDING_FIELD_FN void nodeGradient(const double* x, Net near, int64_t n, doub
 // the winding number and the gradient they start with. Returns 1 for a marked node.
 // With graded layers also by the layers between the node and the target along Z: the gradient at a node says
 // nothing of the spacing of the layers nearer the centre.
+// The solved nodes as the host gives them.
+struct Given {
+    const uint8_t* given; Index* solved;
+    VC_WINDING_FIELD_FN double operator()(int64_t n) const { solved[n] = given[n]; return double(solved[n]); }
+};
 struct Focus {
     const double* x; Net near; Lattice lattice; double least, reach; Index* solved;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
@@ -484,48 +521,102 @@ VC_WINDING_FIELD_FN bool flexAt(const Net& near, const double* x, int64_t n, int
     h[1] = .25 * (x[n + s + t] - x[n + s - t] - x[n - s + t] + x[n - s - t]);
     return true;
 }
-// The double bending of the sheets, which paper has none of: `twisted` times the square, per node, of
-// the product Dxx Dyy - Dxy^2 of the field's two bendings in the X-Y plane. That product is not linear in the
-// field: a Newton step has it as it was plus its change, a Dxx + 2 b Dxy + c Dyy of the step with (a, b, c) =
-// `twist` the field's own (Dyy, -Dxy, Dxx) as they were (Gauss-Newton). In terms of the whole field that is
-// the sum minus the product as it was, which twistRight has on the right-hand side; the numbers are taken anew
-// before every Newton step, and TwistChange gives the line search what the step leaves out.
-// The factor on node n in that sum of the node (i, j) away from it.
-VC_WINDING_FIELD_FN float twistFactor(const float* of, int i, int j)
+// The double bending of the sheets, which paper has none of: `twisted` times the square, per node, of the product
+// of the sheet's two bendings there, times the squared slope of the field: the determinant of the field's second
+// derivatives within the sheet, T11 T22 - T12^2 with T = (t1, t2)' H (t1, t2), H the field's second differences and
+// t1, t2 two unit directions across its slope. (With the slope along Z that is Dxx Dyy - Dxy^2.) It is not linear
+// in the field: a Newton step has it as it was plus its change, C : H of the step with
+// C = T22 t1 t1' + T11 t2 t2' - T12 (t1 t2' + t2 t1') of the field as it was (Gauss-Newton, the directions kept).
+// In terms of the whole field that is C : H minus the product as it was, which twistRight has on the right-hand
+// side; the numbers are taken anew before every Newton step, and TwistChange gives the line search what the step
+// leaves out. Per node 7 numbers: C as xx, yy, zz, xy, xz, yz, and the product; all zero where the node has no
+// such term (a node beside it has no field, or the field has no slope there).
+constexpr int twistNumbers = 7;
+// The field's double bending at n and its numbers there, of x + length * step (`step` may be null). False where it has none.
+VC_WINDING_FIELD_FN bool twistAt(const Net& near, const double* x, const double* step, double length, int64_t n, double of[twistNumbers])
 {
-    return !i && !j ? -2 * (of[0] + of[2]) : !j ? of[0] : !i ? of[2] : .5f * of[1] * float(i * j);
+    const int64_t s[3] = {near.step[0], near.step[1], near.step[2]};
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i)
+        if ((i != 0) + (j != 0) + (k != 0) < 3 && !near.active[n + i * s[0] + j * s[1] + k * s[2]]) return false;
+    const auto value = [&](int64_t m) { return step ? x[m] + length * step[m] : x[m]; };
+    double slope[3], second[3], mixed[3];  // mixed: xy, xz, yz
+    for (int a = 0; a < 3; ++a) {
+        slope[a] = .5 * (value(n + s[a]) - value(n - s[a]));
+        second[a] = value(n - s[a]) - 2 * value(n) + value(n + s[a]);
+    }
+    const int pair[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+    for (int e = 0; e < 3; ++e) {
+        const int64_t p = s[pair[e][0]], q = s[pair[e][1]];
+        mixed[e] = .25 * (value(n + p + q) - value(n + p - q) - value(n - p + q) + value(n - p - q));
+    }
+    const double steep = sqrt(slope[0]*slope[0] + slope[1]*slope[1] + slope[2]*slope[2]);
+    if (!(steep > 1e-12)) return false;
+    const double up[3] = {slope[0] / steep, slope[1] / steep, slope[2] / steep};
+    // Two unit directions across the slope: from the axis the slope is least along.
+    const int least = fabs(up[0]) <= fabs(up[1]) && fabs(up[0]) <= fabs(up[2]) ? 0 : fabs(up[1]) <= fabs(up[2]) ? 1 : 2;
+    double axis[3] = {0, 0, 0}; axis[least] = 1;
+    double t1[3] = {up[1]*axis[2] - up[2]*axis[1], up[2]*axis[0] - up[0]*axis[2], up[0]*axis[1] - up[1]*axis[0]};
+    const double size = sqrt(t1[0]*t1[0] + t1[1]*t1[1] + t1[2]*t1[2]);
+    for (double& v : t1) v /= size;
+    const double t2[3] = {up[1]*t1[2] - up[2]*t1[1], up[2]*t1[0] - up[0]*t1[2], up[0]*t1[1] - up[1]*t1[0]};
+    const auto within = [&](const double* a, const double* b) {
+        return second[0]*a[0]*b[0] + second[1]*a[1]*b[1] + second[2]*a[2]*b[2] +
+               mixed[0]*(a[0]*b[1] + a[1]*b[0]) + mixed[1]*(a[0]*b[2] + a[2]*b[0]) + mixed[2]*(a[1]*b[2] + a[2]*b[1]);
+    };
+    const double t11 = within(t1, t1), t22 = within(t2, t2), t12 = within(t1, t2);
+    for (int a = 0; a < 3; ++a) of[a] = t22*t1[a]*t1[a] + t11*t2[a]*t2[a] - 2*t12*t1[a]*t2[a];
+    for (int e = 0; e < 3; ++e) {
+        const int a = pair[e][0], b = pair[e][1];
+        of[3 + e] = t22*t1[a]*t1[b] + t11*t2[a]*t2[b] - t12*(t1[a]*t2[b] + t1[b]*t2[a]);
+    }
+    of[6] = t11*t22 - t12*t12;
+    return true;
 }
+// C : H of x at m, with the numbers `of` of m.
+template<class T, class N> VC_WINDING_FIELD_FN T twistSum(const T* x, const Net& near, int64_t m, const N* of)
+{
+    const int64_t s = near.step[0], t = near.step[1], u = near.step[2];
+    return T(of[0]) * (x[m - s] - 2*x[m] + x[m + s]) + T(of[1]) * (x[m - t] - 2*x[m] + x[m + t]) + T(of[2]) * (x[m - u] - 2*x[m] + x[m + u]) +
+           T(.5) * T(of[3]) * (x[m + s + t] - x[m + s - t] - x[m - s + t] + x[m - s - t]) +
+           T(.5) * T(of[4]) * (x[m + s + u] - x[m + s - u] - x[m - s + u] + x[m - s - u]) +
+           T(.5) * T(of[5]) * (x[m + t + u] - x[m + t - u] - x[m - t + u] + x[m - t - u]);
+}
+// The factor on node n in that sum of the node (i, j, k) away from it.
+VC_WINDING_FIELD_FN float twistFactor(const float* of, int i, int j, int k)
+{
+    const int away = (i != 0) + (j != 0) + (k != 0);
+    if (!away) return -2 * (of[0] + of[1] + of[2]);
+    if (away == 1) return i ? of[0] : j ? of[1] : of[2];
+    if (away == 2) return .5f * (!k ? of[3] * float(i * j) : !j ? of[4] * float(i * k) : of[5] * float(j * k));
+    return 0;
+}
+VC_WINDING_FIELD_FN bool twistHas(const float* of) { return of[0] != 0 || of[1] != 0 || of[2] != 0 || of[3] != 0 || of[4] != 0 || of[5] != 0; }
 template<class T> VC_WINDING_FIELD_FN T twistApply(const T* x, const Net& near, int64_t n, const Bending& bend)
 {
-    const int64_t s = near.step[0], t = near.step[1];
     T total = 0;
-    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
-        if (!inSheet(near, n, 1, i, j)) continue;
-        const int64_t m = n + i * s + j * t;
-        const float* of = bend.twist + 3 * m;
-        if (of[0] == 0 && of[1] == 0 && of[2] == 0) continue;
-        const T sum = T(of[0]) * (x[m - s] - 2*x[m] + x[m + s]) + T(of[2]) * (x[m - t] - 2*x[m] + x[m + t]) +
-                      T(.5f * of[1]) * (x[m + s + t] - x[m + s - t] - x[m - s + t] + x[m - s - t]);
-        total += T(twistFactor(of, i, j)) * sum;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if ((i != 0) + (j != 0) + (k != 0) == 3) continue;
+        const int64_t m = n + i * near.step[0] + j * near.step[1] + k * near.step[2];
+        const float* of = bend.twist + twistNumbers * m;
+        if (!twistHas(of)) continue;
+        total += T(twistFactor(of, i, j, k)) * twistSum(x, near, m, of);
     }
     return T(2 * bend.twisted) * total;
 }
 VC_WINDING_FIELD_FN double twistRight(const Net& near, int64_t n, const Bending& bend)
 {
     double total = 0;
-    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
-        if (!inSheet(near, n, 1, i, j)) continue;
-        const float* of = bend.twist + 3 * (n + i * near.step[0] + j * near.step[1]);
-        total += double(twistFactor(of, i, j)) * (double(of[0]) * of[2] - double(of[1]) * of[1]);
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const float* of = bend.twist + twistNumbers * (n + i * near.step[0] + j * near.step[1] + k * near.step[2]);
+        total += double(twistFactor(of, i, j, k)) * of[6];
     }
     return 2 * bend.twisted * total;
 }
 VC_WINDING_FIELD_FN double twistDiagonal(const Net& near, int64_t n, const Bending& bend)
 {
     double total = 0;
-    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
-        if (!inSheet(near, n, 1, i, j)) continue;
-        const double factor = twistFactor(bend.twist + 3 * (n + i * near.step[0] + j * near.step[1]), i, j);
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const double factor = twistFactor(bend.twist + twistNumbers * (n + i * near.step[0] + j * near.step[1] + k * near.step[2]), i, j, k);
         total += factor * factor;
     }
     return 2 * bend.twisted * total;
@@ -534,10 +625,10 @@ VC_WINDING_FIELD_FN double twistDiagonal(const Net& near, int64_t n, const Bendi
 struct TwistChange {
     Net near; const double* x; const double* step; double length, twisted;
     VC_WINDING_FIELD_FN double operator()(int64_t n) const {
-        double h[3], d[3];
-        if (!flexAt(near, x, n, 1, h) || !flexAt(near, step, n, 1, d)) return 0.;
-        const double linear = h[0]*h[2] - h[1]*h[1] + length * (h[2]*d[0] - 2*h[1]*d[1] + h[0]*d[2]);
-        const double whole = linear + length * length * (d[0]*d[2] - d[1]*d[1]);
+        double was[twistNumbers], now[twistNumbers];
+        if (!twistAt(near, x, nullptr, 0, n, was)) return 0.;
+        const double linear = was[6] + length * twistSum(step, near, n, was);
+        const double whole = twistAt(near, x, step, length, n, now) ? now[6] : 0.;
         return twisted * (whole * whole - linear * linear);
     }
 };
@@ -545,10 +636,10 @@ struct TwistChange {
 struct Twist {
     Net near; const double* x; float* twist;
     VC_WINDING_FIELD_FN void operator()(int64_t n) const {
-        float* of = twist + 3 * n;
-        double h[3];
-        if (!flexAt(near, x, n, 1, h)) { of[0] = of[1] = of[2] = 0; return; }
-        of[0] = float(h[2]); of[1] = float(-h[1]); of[2] = float(h[0]);
+        float* of = twist + twistNumbers * n;
+        double numbers[twistNumbers];
+        const bool has = twistAt(near, x, nullptr, 0, n, numbers);
+        for (int a = 0; a < twistNumbers; ++a) of[a] = has ? float(numbers[a]) : 0;
     }
 };
 // Their squared size, for the mean over the nodes.
@@ -1389,8 +1480,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         }
         if (options.twist > 0) {
             if (!in.heights.empty()) throw std::invalid_argument("the winding field's double bending does not go with graded layers");
-            rung.twist = backend.template array<float>(3 * nodes);
-            backend.each(3 * nodes, Unstraight{rung.twist.data()});
+            rung.twist = backend.template array<float>(twistNumbers * nodes);
+            backend.each(twistNumbers * nodes, Unstraight{rung.twist.data()});
             // One node: the cell's volume times the squared product of two curvatures of unit second differences.
             rung.bend.twist = rung.twist.data(); rung.bend.twisted = options.twist / (edge * edge * edge * edge * edge);
         }
@@ -1422,7 +1513,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
                 throw std::runtime_error("a winding field node has no node of the coarser level around it");
         } else {
             // One winding per spacing along the one direction, at the height the rows ask for.
-            backend.each(actives, all(Ramp{rung.lattice, {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()}));
+            if (in.start.empty()) backend.each(actives, all(Ramp{rung.lattice, {in.direction[0], in.direction[1], in.direction[2]}, 1 / options.spacing, x.data()}));
+            else { const auto given = backend.upload(in.start); backend.each(actives, all(Copy{given.data(), x.data()})); }
             double share = 0;
             for (int64_t r = 0; r < rows; ++r) {
                 double sum = 0;
@@ -1465,7 +1557,8 @@ std::vector<double> solveLevels(B& backend, const std::vector<LevelInput>& input
         const Guard guard{near, rung.up.data(), margin.data()};
         // The solved nodes, in order.
         rung.mark = backend.template array<Index>(nodes);
-        outcome.solved = int64_t(backend.sum(actives, all(Focus{x.data(), near, rung.lattice, options.least * flat, options.focus * cell, rung.mark.data()})));
+        if (in.solve.empty()) outcome.solved = int64_t(backend.sum(actives, all(Focus{x.data(), near, rung.lattice, options.least * flat, options.focus * cell, rung.mark.data()})));
+        else { const auto given = backend.upload(in.solve); outcome.solved = int64_t(backend.sum(actives, all(Given{given.data(), rung.mark.data()}))); }
         backend.select(nodes, rung.mark, outcome.solved, rung.list);
         const int64_t free = rung.free = outcome.solved;
         // The limits a step can change are those of the solved nodes and their neighbours; the others stay as they start.
