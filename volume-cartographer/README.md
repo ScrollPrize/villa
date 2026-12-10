@@ -217,7 +217,10 @@ has no usable normal, that substep uses the projection walk; if its midpoint
 normal is also missing, it continues straight. There is no positional snapping
 or automatic stop rule. Smaller steps do not guarantee the correct winding.
 The report's legacy `steps_without_normal` field counts failed normal queries,
-including intermediate integration and derivative queries.
+including intermediate integration and derivative queries. Modes that drop
+untraced or incoherent vertices (such as `foldbridge`) report those separately
+under `rejected_vertices` (per step and in the top-level summary) without
+inflating `steps_without_normal`.
 
 Build and run the extension tests with existing dependencies:
 
