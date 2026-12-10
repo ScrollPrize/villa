@@ -130,15 +130,59 @@ def _decimate_ordered_points_min_spacing(points, min_spacing, return_indices=Fal
         keep = list(range(len(points)))
         return (points, np.asarray(keep, dtype=np.int64)) if return_indices else points
 
-    keep = [0]
-    last_kept = points[0]
-    for i in range(1, len(points)):
-        if i in force_keep or np.linalg.norm(points[i] - last_kept) >= min_spacing:
-            keep.append(i)
-            last_kept = points[i]
+    keep = _decimation_keep(points, min_spacing, force_keep)
     if return_indices:
         return points[keep], np.asarray(keep, dtype=np.int64)
     return points[keep]
+
+
+# Relative width of the band around min_spacing in which _decimation_keep lets
+# np.linalg.norm decide. The norm's own rounding (subtraction, dot, sqrt in the
+# points' dtype) stays far below it, so outside the band both agree.
+_DECIMATION_TIE_BAND = {np.dtype(np.float32): 1e-4, np.dtype(np.float64): 1e-10}
+
+
+def _decimation_keep(points, min_spacing, force_keep):
+    """Indices of the greedy walk: keep a point if forced or >= min_spacing from the last kept.
+
+    The test is ``np.linalg.norm(points[i] - last_kept) >= min_spacing``. For
+    (N, 3) float32/float64 input the squared distance is first computed on
+    Python floats, which settles every point clearly nearer or farther than
+    min_spacing without a NumPy call per point; points within the tie band,
+    and non-finite ones, still go through the norm, so the result is the same.
+    """
+    band = _DECIMATION_TIE_BAND.get(getattr(points, 'dtype', None))
+    if band is None or points.ndim != 2 or points.shape[1] != 3:
+        keep = [0]
+        last_kept = points[0]
+        for i in range(1, len(points)):
+            if i in force_keep or np.linalg.norm(points[i] - last_kept) >= min_spacing:
+                keep.append(i)
+                last_kept = points[i]
+        return keep
+    spacing = float(min_spacing)
+    clearly_near = (spacing * (1.0 - band)) ** 2
+    clearly_far = (spacing * (1.0 + band)) ** 2
+    norm = np.linalg.norm
+    rows = points.tolist()
+    keep = [0]
+    last = 0
+    lx, ly, lz = rows[0]
+    for i in range(1, len(rows)):
+        x, y, z = rows[i]
+        if i not in force_keep:
+            dx = x - lx
+            dy = y - ly
+            dz = z - lz
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < clearly_near:
+                continue
+            if not d2 >= clearly_far and not norm(points[i] - points[last]) >= min_spacing:
+                continue
+        keep.append(i)
+        last = i
+        lx, ly, lz = x, y, z
+    return keep
 
 
 def fiber_control_span(control_xyz, line_xyz):
