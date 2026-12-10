@@ -63,7 +63,7 @@ struct SpacingOptions {
     std::size_t rowStride = 0;            // floats from one row to the next; 0 means cols * 3
     std::int64_t maxPairs = 0;            // > 0: each axis on a lattice of about this many valid pairs (one per
                                           // cell, start rows/columns offset by the golden ratio so periodic gaps
-                                          // are not stepped over); if it meets no valid pair, every q-th one
+                                          // are not stepped over); if it measures nothing, every q-th pair that does
     unsigned medians = kSpacingAll;       // SpacingMedian bits
 };
 [[nodiscard]] GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t cols, const SpacingOptions& options = {});

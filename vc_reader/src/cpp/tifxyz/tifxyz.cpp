@@ -397,7 +397,8 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
     // All distances go into one buffer: those along rows first, then those along columns.
     std::vector<double> d;
     d.reserve(rowLattice.reserve + colLattice.reserve);
-    const auto add = [&](std::int64_t r, std::int64_t c, std::int64_t dr, std::int64_t dc) {
+    // 0 for a pair that gives no spacing (coincident or not finite).
+    const auto distance = [&](std::int64_t r, std::int64_t c, std::int64_t dr, std::int64_t dc) {
         const float* a = at(r, c);
         const float* b = at(r + dr, c + dc);
         // Float differences, squares summed in double: the same arithmetic as cv::norm(b - a) on Vec3f, so
@@ -408,7 +409,7 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
         s += double(y) * double(y);
         s += double(z) * double(z);
         const double v = std::sqrt(s);
-        if (std::isfinite(v) && v > 0) d.push_back(v);
+        return std::isfinite(v) ? v : 0.0;
     };
     // With a step above 1, lattice row k starts at k * step plus an offset in [0, step) that follows the golden
     // ratio (k * 0.618... mod 1, times step), and lattice column m likewise, independently. A fixed offset (0 on
@@ -425,7 +426,6 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
     const auto axis = [&](std::int64_t dr, std::int64_t dc, const Lattice& l) {
         if (rows - dr <= 0 || cols - dc <= 0) return;
         const std::size_t before = d.size();
-        std::int64_t sampled = 0;  // lattice pairs whose two vertices are valid
         for (std::int64_t k = 0;; ++k) {
             const std::int64_t r = start(k, l.step);
             if (r + dr >= rows) break;
@@ -433,19 +433,19 @@ GridSpacing measureSpacing(const float* xyz, std::int64_t rows, std::int64_t col
                 const std::int64_t c = start(m, l.step);
                 if (c + dc >= cols) break;
                 if (!ok(r, c) || !ok(r + dr, c + dc)) continue;
-                ++sampled;
-                add(r, c, dr, dc);
+                if (const double v = distance(r, c, dr, dc); v > 0) d.push_back(v);
             }
         }
-        // A lattice that meets none of the valid pairs (they exist: l.valid was counted) falls back to every q-th
-        // valid pair in grid order, no more than the reserved count, so an axis without a measurement is one that
-        // has no valid pairs at all.
-        if (sampled > 0 || l.step <= 1 || l.valid <= 0 || d.size() != before) return;
+        // A lattice that measures nothing falls back to every q-th measurable pair in grid order, no more than
+        // the reserved count, so an axis without a measurement is one that has no measurable pairs at all.
+        if (l.step <= 1 || l.valid <= 0 || d.size() != before) return;
         const std::int64_t q = (l.valid + std::int64_t(l.reserve) - 1) / std::int64_t(l.reserve);
         std::int64_t n = 0;
         for (std::int64_t r = 0; r + dr < rows; ++r)
-            for (std::int64_t c = 0; c + dc < cols; ++c)
-                if (ok(r, c) && ok(r + dr, c + dc) && n++ % q == 0) add(r, c, dr, dc);
+            for (std::int64_t c = 0; c + dc < cols; ++c) {
+                if (!ok(r, c) || !ok(r + dr, c + dc)) continue;
+                if (const double v = distance(r, c, dr, dc); v > 0 && n++ % q == 0) d.push_back(v);
+            }
     };
     if (needRows) axis(1, 0, rowLattice);
     const std::size_t nRows = d.size();

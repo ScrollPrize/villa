@@ -220,6 +220,13 @@ static void scaleCheck()
             if (!fallback.rows) std::fprintf(stderr, "fallback: rows %d-%d unmeasured\n", r0, r0 + 1);
             CHECK(fallback.rows && std::abs(*fallback.rows - 3) < 1e-9 && fallback.rowPairs > 0 && fallback.rowPairs <= 1000);
             CHECK(fallback.cols && std::abs(*fallback.cols - 2) < 1e-9);
+            // Coincident pairs measure nothing, whether the lattice or the fallback (every 3rd pair) meets them; the
+            // only measurable pair, at column 1, must still be found.
+            for (int c = 0; c < fc; ++c)
+                if (c != 1) one[(std::size_t(r0 + 1) * fc + std::size_t(c)) * 3 + 1] = float(r0) * 3;
+            o.maxPairs = 1;
+            const auto coincident = tifxyz::measureSpacing(one.data(), fr, fc, o);
+            CHECK(coincident.rows && std::abs(*coincident.rows - 3) < 1e-9);
         }
     }
 
