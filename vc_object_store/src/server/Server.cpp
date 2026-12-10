@@ -449,6 +449,7 @@ struct ServerState {
         }
         return jsonReply(Json{
             {"connections", connections.load()}, {"max_connections", options.maxConnections},
+            {"idle_timeout_s", options.idleTimeout.count()},
             {"queues", {{"writer", writer->queued()}, {"read", readers->queued()}, {"control", control->queued()},
                         {"transfer", transfers->queued()}}},
             {"response_bytes_in_flight", responseBytes.load()},
@@ -1138,7 +1139,7 @@ private:
         header_->header_limit(64 * 1024);
         // Body limits depend on the request; they are set once the header names it.
         header_->body_limit(std::numeric_limits<std::uint64_t>::max());
-        stream_.expires_after(server_.options.requestDeadline);
+        stream_.expires_after(server_.options.idleTimeout);
         http::async_read_header(stream_, buffer_, *header_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->onHeader(ec); });
     }
@@ -1154,6 +1155,8 @@ private:
             return refuse(http::status::payload_too_large, "request body exceeds the server limit");
         command_.emplace(std::move(*header_));
         command_->body_limit(server_.options.maxCommandBytes);
+        // The header read's deadline was the idle timeout; the body gets the request's.
+        stream_.expires_after(server_.options.requestDeadline);
         http::async_read(stream_, buffer_, *command_,
             [self = shared_from_this()](beast::error_code ec, std::size_t) { self->onCommand(ec); });
     }

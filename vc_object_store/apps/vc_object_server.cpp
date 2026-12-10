@@ -3,23 +3,40 @@
 
 #include <chrono>
 #include <charconv>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 
 namespace {
+// `value` as a whole number from 1 to `most`, or invalid_argument naming `flag`.
+uint64_t positive(const std::string& flag, const std::string& value, uint64_t most)
+{
+    uint64_t number = 0;
+    const auto end = value.data() + value.size();
+    const auto [next, error] = std::from_chars(value.data(), end, number);
+    if (error != std::errc{} || next != end || number < 1 || number > most)
+        throw std::invalid_argument(flag + " must be a whole number from 1 to " + std::to_string(most));
+    return number;
+}
+
 int usage()
 {
     std::cerr << "usage: vc_object_server STORE.vcobj [--listen ADDRESS] [--port N] [--read-workers N]\n"
                  "    [--max-payload-mib N] [--max-staged-mib N] [--staging-dir DIR]\n"
-                 "    [--request-deadline SECONDS] [--strip-cache DIR]\n"
+                 "    [--max-connections N] [--idle-timeout SECONDS] [--request-deadline SECONDS]\n"
+                 "    [--strip-cache DIR]\n"
                  "Serves STORE over HTTP until SIGINT/SIGTERM. There is no authentication: the\n"
                  "default listen address is 127.0.0.1 (reach it through an SSH tunnel); use a\n"
                  "trusted private network address only. Standalone writers must be closed first.\n"
                  "Uploads are staged in DIR (default STORE.vcobj.staging); staged payloads are dropped at startup.\n"
-                 "--request-deadline bounds one request on a connection (default 300); a link_objects request\n"
-                 "answers only when its detection is done, so set it above the longest link. --strip-cache keeps\n"
-                 "the fiber strips of link_objects requests between runs.\n";
+                 "--max-connections caps the open connections of all clients together (default 64); a\n"
+                 "connection beyond it is closed unanswered and the client retries. --idle-timeout closes a\n"
+                 "connection that waits longer for a request header, its first or next one (default 30).\n"
+                 "--request-deadline bounds reading a request body, each upload chunk, and writing a reply\n"
+                 "(default 300); no deadline applies while a request is being worked on: a client's wait for\n"
+                 "a link_objects detection is bounded by its own link timeout, and the detection runs on after\n"
+                 "it gives up. --strip-cache keeps the fiber strips of link_objects requests between runs.\n";
     return 2;
 }
 } // namespace
@@ -45,7 +62,10 @@ int main(int argc, char** argv)
             else if (flag == "--max-payload-mib") options.maxPayloadBytes = std::stoull(value) << 20;
             else if (flag == "--max-staged-mib") options.maxStagedBytes = std::stoull(value) << 20;
             else if (flag == "--staging-dir") options.stagingDirectory = value;
-            else if (flag == "--request-deadline") options.requestDeadline = std::chrono::seconds(std::stol(value));
+            else if (flag == "--max-connections") options.maxConnections = positive(flag, value, 1u << 20);
+            else if (flag == "--idle-timeout") options.idleTimeout = std::chrono::seconds(positive(flag, value, 1u << 30));
+            else if (flag == "--request-deadline")
+                options.requestDeadline = std::chrono::seconds(positive(flag, value, 1u << 30));
             else if (flag == "--strip-cache") options.linkScratchDirectory = value;
             else return usage();
         }

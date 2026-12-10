@@ -3,7 +3,8 @@
 // downloads, full lanes answering 503 while status stays responsive, status
 // latency during simultaneous transfers, 2-4 concurrent writers, a client
 // that disconnects after sending a transaction (its outcome is recovered by
-// receipt), and scheduled WAL checkpoints.
+// receipt), scheduled WAL checkpoints, and connection deadlines (idle
+// connections are closed; a request body has its own deadline).
 #include "TestSupport.hpp"
 #include "vc_object_store/client/HostedStore.hpp"
 #include "vc_object_store/objects/Artifacts.hpp"
@@ -20,8 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -67,6 +70,120 @@ std::string rawExchange(uint16_t port, const std::string& text, bool awaitReply)
     }
     ::close(fd);
     return reply;
+}
+
+// A connected socket to the service on `port`.
+int rawConnect(uint16_t port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::runtime_error("socket failed");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+        ::close(fd);
+        throw std::runtime_error("connect failed");
+    }
+    return fd;
+}
+
+void sendAll(int fd, const std::string& text)
+{
+    for (std::size_t sent = 0; sent < text.size();) {
+        const auto n = ::send(fd, text.data() + sent, text.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0) throw std::runtime_error("send failed");
+        sent += std::size_t(n);
+    }
+}
+
+// What arrives on `fd` until `done(received)` or the peer closes (`closed`
+// set), for at most `limit`. Never blocks past the limit.
+std::string receiveFor(int fd, std::chrono::seconds limit, bool& closed,
+                       const std::function<bool(const std::string&)>& done = {})
+{
+    std::string received;
+    closed = false;
+    for (const auto deadline = Clock::now() + limit; Clock::now() < deadline;) {
+        pollfd ready{fd, POLLIN, 0};
+        if (::poll(&ready, 1, 50) <= 0) continue;
+        char buffer[4096];
+        const auto n = ::recv(fd, buffer, sizeof buffer, 0);
+        if (n <= 0) {
+            closed = true;
+            break;
+        }
+        received.append(buffer, std::size_t(n));
+        if (done && done(received)) break;
+    }
+    return received;
+}
+
+// One whole response on a kept-alive connection: header and Content-Length body.
+bool completeResponse(const std::string& received)
+{
+    const auto end = received.find("\r\n\r\n");
+    if (end == std::string::npos) return false;
+    const auto at = received.find("Content-Length: ");
+    if (at == std::string::npos || at > end) return true;
+    return received.size() >= end + 4 + std::stoull(received.substr(at + 16));
+}
+
+// Idle connections are closed after idleTimeout, also after a kept-alive
+// exchange; a command body has requestDeadline, not the header's idle deadline.
+void connectionDeadlines(const std::filesystem::path& path, server::ServerOptions o)
+{
+    o.checkpointInterval = std::chrono::milliseconds(0);
+    const std::string status = "GET /v1/status HTTP/1.1\r\nHost: x\r\n\r\n";
+    // A body request: status ignores the body, but the server reads it first.
+    const std::string withBody = "GET /v1/status HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{";
+    bool closed = false;
+    {
+        o.idleTimeout = std::chrono::seconds(1);
+        o.requestDeadline = std::chrono::seconds(30);
+        server::Server service(path, o);
+        service.start();
+        // A connection that never sends a request.
+        const int idle = rawConnect(service.port());
+        (void)receiveFor(idle, std::chrono::seconds(15), closed);
+        ::close(idle);
+        require(closed, "an idle connection is closed after the idle timeout");
+        // A kept-alive connection after one exchange.
+        const int kept = rawConnect(service.port());
+        sendAll(kept, status);
+        const auto first = receiveFor(kept, std::chrono::seconds(15), closed, completeResponse);
+        require(first.starts_with("HTTP/1.1 200"), "the first request on a kept-alive connection is answered");
+        (void)receiveFor(kept, std::chrono::seconds(15), closed);
+        ::close(kept);
+        require(closed, "a kept-alive connection is closed once idle past the idle timeout");
+    }
+    {
+        // The regression for the body deadline: with only the idle timeout
+        // (60 s) the stalled body below would keep its connection open.
+        o.idleTimeout = std::chrono::seconds(60);
+        o.requestDeadline = std::chrono::seconds(2);
+        server::Server service(path, o);
+        service.start();
+        const int stalled = rawConnect(service.port());
+        sendAll(stalled, withBody);
+        (void)receiveFor(stalled, std::chrono::seconds(15), closed);
+        ::close(stalled);
+        require(closed, "a stalled request body is cut at the request deadline, not the idle timeout");
+    }
+    {
+        // A body may take longer than the idle timeout.
+        o.idleTimeout = std::chrono::seconds(2);
+        o.requestDeadline = std::chrono::seconds(30);
+        server::Server service(path, o);
+        service.start();
+        const int slow = rawConnect(service.port());
+        sendAll(slow, withBody);
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        sendAll(slow, "}");
+        const auto reply = receiveFor(slow, std::chrono::seconds(15), closed, completeResponse);
+        ::close(slow);
+        require(reply.starts_with("HTTP/1.1 200"), "a body slower than the idle timeout is still read");
+    }
 }
 
 template<class F> void eventually(F&& condition, const char* what)
@@ -323,6 +440,8 @@ try {
         const auto raw = rawExchange(busy.port(), "GET /v1/changes?x=1 HTTP/1.1\r\nHost: x\r\n\r\n", true);
         require(raw.find("Retry-After: 1") != std::string::npos, "busy answers carry Retry-After");
     }
+
+    connectionDeadlines(path, o);
 
     service = std::make_unique<server::Server>(path, o);
     service->start();
